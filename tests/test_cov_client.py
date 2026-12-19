@@ -602,6 +602,29 @@ def test_finalized_responses_without_stream_are_silent(srv, cfg, recwarn):
     half.__del__()
 
 
+@pytest.mark.parametrize(
+    ("index", "value", "error"),
+    [
+        (1, "a b", "invalid host"),
+        (1, "", "invalid host"),
+        (3, "/x y", "invalid request target"),
+        (3, "/x\r\nX-Evil: 1", "invalid request target"),
+        (3, "no-slash", "invalid request target"),
+        (0, "ftp", "unsupported URL scheme"),
+    ],
+)
+def test_native_websocket_validates_like_request(cfg, index, value, error):
+    """Pool.websocket checks scheme, host and target before connecting, as Pool.request does."""
+    from wirehawk.client import USE_CLIENT_DEFAULT
+
+    with Client(cfg) as c:
+        handshake = c._websocket_open("ws://127.0.0.1:9/", None, (), None, USE_CLIENT_DEFAULT)
+        args = list(handshake.native_args)
+        args[index] = value
+        with pytest.raises(InvalidRequestError, match=error):
+            handshake.pool.websocket_sync(*args)
+
+
 def test_sync_websocket_headers_and_subprotocols(srv, cfg):
     with Client(cfg) as c:
         with c.websocket(srv.url() + "/ws", headers={"X-T": "1"}, subprotocols=["chat"], timeout=5) as ws:

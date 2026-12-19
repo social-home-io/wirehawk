@@ -13,6 +13,20 @@ namespace {
 bool idempotent(std::string_view m) {
   return m == "GET" || m == "HEAD" || m == "OPTIONS" || m == "PUT" || m == "DELETE" || m == "TRACE";
 }
+
+// Protocol-independent request-line checks shared by request() and
+// websocket(): HTTP/2 and HTTP/3 carry these in pseudo-headers, and an
+// intermediary downgrading to HTTP/1 would otherwise split the request on
+// CR/LF/space.
+Error check_target_and_host(const ClientRequest& req) {
+  if (req.target.empty() || (req.target.front() != '/' && req.target != "*") ||
+      std::any_of(req.target.begin(), req.target.end(),
+                  [](char c) { return static_cast<unsigned char>(c) <= 0x20 || c == 0x7f; }))
+    return Error::make(ErrorKind::invalid, "invalid request target (whitespace or control characters)");
+  if (req.origin.host.empty() || !valid_authority(req.origin.host))
+    return Error::make(ErrorKind::invalid, "invalid host");
+  return {};
+}
 }  // namespace
 
 std::shared_ptr<Pool> Pool::create(std::shared_ptr<Engine> engine, PoolOptions opts) {
@@ -69,21 +83,12 @@ RequestHandlePtr Pool::request(ClientRequest req, ResponseCb user_cb) {
       cb(nullptr, Error::make(ErrorKind::invalid, "unsupported URL scheme: " + req.origin.scheme));
       return;
     }
-    // Protocol-independent request-line checks: HTTP/2 and HTTP/3 carry these
-    // in pseudo-headers, and an intermediary downgrading to HTTP/1 would
-    // otherwise split the request on CR/LF/space.
     if (!is_token(req.method)) {
       cb(nullptr, Error::make(ErrorKind::invalid, "invalid HTTP method"));
       return;
     }
-    if (req.target.empty() || (req.target.front() != '/' && req.target != "*") ||
-        std::any_of(req.target.begin(), req.target.end(),
-                    [](char c) { return static_cast<unsigned char>(c) <= 0x20 || c == 0x7f; })) {
-      cb(nullptr, Error::make(ErrorKind::invalid, "invalid request target (whitespace or control characters)"));
-      return;
-    }
-    if (req.origin.host.empty() || !valid_authority(req.origin.host)) {
-      cb(nullptr, Error::make(ErrorKind::invalid, "invalid host"));
+    if (Error e = check_target_and_host(req)) {
+      cb(nullptr, std::move(e));
       return;
     }
     if (req.version == 3 && !self->opts_.proxy.scheme.empty()) {
@@ -503,6 +508,15 @@ RequestHandlePtr Pool::websocket(ClientRequest req, WsOptions opts, WsConnectCb 
     }
     if (handle->cancelled_) {
       cb({}, Error::make(ErrorKind::cancelled, "websocket connect cancelled"));
+      return;
+    }
+    const std::string& scheme = req.origin.scheme;
+    if (scheme != "ws" && scheme != "wss" && scheme != "http" && scheme != "https") {
+      cb({}, Error::make(ErrorKind::invalid, "unsupported URL scheme: " + scheme));
+      return;
+    }
+    if (Error e = check_target_and_host(req)) {
+      cb({}, std::move(e));
       return;
     }
     ConnectSpec spec;
