@@ -373,6 +373,11 @@ void H2ClientConn::notify_available() {
 }
 
 void H2ClientConn::close() {
+  if (!t_->io().in_thread()) {  // nghttp2 is driven only from the I/O thread
+    auto self = shared_from_this();
+    t_->io().submit([self] { self->close(); });
+    return;
+  }
   if (closed_) return;
   if (ng_ && !terminating_) {
     terminating_ = true;
@@ -390,6 +395,11 @@ void H2ClientConn::reset_stream(int32_t id, uint32_t code) {
 
 // ================================================================= submit
 void H2ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
+  if (!t_->io().in_thread()) {
+    auto self = shared_from_this();
+    t_->io().submit([self, pr = std::move(pr)]() mutable { self->submit(std::move(pr)); });
+    return;
+  }
   if (!usable()) {
     retry_or_fail(pr, Error::make(ErrorKind::closed, "HTTP/2 connection is closing"), true);
     return;

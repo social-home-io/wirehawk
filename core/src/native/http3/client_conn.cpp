@@ -617,7 +617,7 @@ nghttp3_ssize H3ClientConn::h3_read_data(nghttp3_conn*, int64_t, nghttp3_vec* ve
 
 // ---- requests
 void H3ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
-  if (in_lib_) {
+  if (in_lib_ || !io_.in_thread()) {
     auto s = self();
     post(io_, [s, pr = std::move(pr)]() mutable { s->do_submit(std::move(pr)); });
     return;

@@ -1,6 +1,7 @@
 // wirehawk core: client connection interface implemented by HTTP/1.1,
-// HTTP/2 and HTTP/3 client connections. All methods run on the pool's I/O
-// thread.
+// HTTP/2 and HTTP/3 client connections. All state lives on the connection's
+// I/O thread; submit() and close() may be called from any thread (they hop
+// to the I/O thread), the rest only on it.
 #pragma once
 
 #include <memory>

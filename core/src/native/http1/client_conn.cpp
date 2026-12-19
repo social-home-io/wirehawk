@@ -205,6 +205,11 @@ std::string H1ClientConn::serialize(const ClientRequest& r, Error& err) {
 }
 
 void H1ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
+  if (!t_->io().in_thread()) {  // connection state is owned by its I/O thread
+    auto self = shared_from_this();
+    t_->io().submit([self, pr = std::move(pr)]() mutable { self->submit(std::move(pr)); });
+    return;
+  }
   if (closed_ || cur_) {
     pr->fail(Error::make(ErrorKind::closed, "connection not usable"));
     return;
@@ -392,7 +397,14 @@ void H1ClientConn::shutdown(Error e) {
   if (auto o = owner.lock()) o->conn_closed(this);
 }
 
-void H1ClientConn::close() { shutdown(Error::make(ErrorKind::cancelled, "connection closed")); }
+void H1ClientConn::close() {
+  if (!t_->io().in_thread()) {
+    auto self = shared_from_this();
+    t_->io().submit([self] { self->close(); });
+    return;
+  }
+  shutdown(Error::make(ErrorKind::cancelled, "connection closed"));
+}
 
 // ======================================================================
 // WebSocket client handshake

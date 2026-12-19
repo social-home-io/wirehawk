@@ -98,7 +98,8 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   void alt_svc(const Origin& o, const std::string& value) override;
   bool retry(std::shared_ptr<PendingRequest> pr) override;
 
-  size_t connection_count() const noexcept { return total_conns_; }
+  // Any thread (the binding reads it from Python).
+  size_t connection_count() const noexcept { return total_conns_.load(std::memory_order_relaxed); }
 
  private:
   Pool(std::shared_ptr<Engine> engine, PoolOptions opts);
@@ -138,7 +139,7 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   std::unordered_map<std::string, AltSvc> alt_svc_;
   // Origins whose advertised HTTP/3 endpoint failed: ignore Alt-Svc until then.
   std::unordered_map<std::string, Clock::time_point> alt_svc_broken_;
-  size_t total_conns_ = 0;
+  std::atomic<size_t> total_conns_{0};  // written on the I/O thread only
   bool closed_ = false;
   asio::steady_timer reaper_;
   bool reaper_armed_ = false;
