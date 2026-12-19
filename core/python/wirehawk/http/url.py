@@ -1,15 +1,15 @@
-"""Immutable URL model used by the client (and for redirects)."""
+"""Immutable URL model: WHATWG parsing (ada) for the client, its redirects and the server."""
 
 from __future__ import annotations
 
 import functools
-import ipaddress
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from typing import TypeAlias
-from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urlencode
 
+from .. import _core
 from ..exceptions import InvalidRequestError
 
 __all__ = ["URL", "QueryParams", "encode_query"]
@@ -20,69 +20,27 @@ QueryParams: TypeAlias = (
 )
 
 DEFAULT_PORTS: dict[str, int] = {"http": 80, "https": 443, "ws": 80, "wss": 443}
-_FORBIDDEN = frozenset("\r\n\t\0 ")
-# Characters left unescaped in paths/queries we normalise (RFC 3986 pchar + "/?")
-_SAFE_PATH = "/:@!$&'()*+,;=-._~%"
+#: WHATWG drops tab/newline anywhere and trims spaces/controls at the ends;
+#: a client library refuses them instead (header injection, ambiguous input).
+_FORBIDDEN = re.compile(r"[\x00-\x20\x7f]")
+# Characters left unescaped in raw query strings we normalise (RFC 3986 query)
 _SAFE_QUERY = "/?:@!$&'()*+,;=-._~%"
+#: Placeholder base a relative URL is resolved against; its scheme and host are dropped again.
+_RELATIVE_BASE = "http://relative.invalid/"
+_SLASHES = ("/", "\\")
+#: Longest (escaped) input quoted in an error message.
+_SHOWN_MAX = 200
 
 
-_HOST_RE = re.compile(r"[a-z0-9._~!$&'()*+,;=-]+")
-#: A last label WHATWG's host parser reads as a number (decimal, ``0x`` hex, octal).
-_NUMERIC_LABEL = re.compile(r"[0-9]+|0x[0-9a-f]*")
-
-#: Characters IDNA2003 (Python's ``idna`` codec) maps differently from
-#: IDNA2008/UTS 46 as browsers apply it: ß -> "ss" (browsers: xn--...),
-#: final sigma -> sigma, ZWNJ/ZWJ dropped. A host containing one would reach
-#: another server than in a browser, so it is refused.
-_IDNA_DEVIATIONS = {"\u00df": "sharp s", "\u03c2": "final sigma", "\u200c": "ZWNJ", "\u200d": "ZWJ"}
+def _shown(url: str) -> str:
+    """``url`` for an error message: escaped (repr) and capped."""
+    shown = repr(url[: _SHOWN_MAX + 1])
+    return shown if len(shown) <= _SHOWN_MAX else shown[:_SHOWN_MAX] + "..."
 
 
-def _encode_host(host: str) -> str:
-    """The ASCII (lower-case, IDNA2003-encoded) form of ``host``.
-
-    IP addresses are taken as they are (IPv4 only in strict dotted-quad
-    decimal form: a host whose last label is numeric is refused otherwise).
-    Non-ASCII names are encoded with Python's ``idna`` codec (IDNA2003; no
-    extra dependency). Names containing an IDNA2003/2008 deviation character
-    are refused rather than resolved differently from browsers; pass the
-    ``xn--`` form for those.
-    """
-    if not host:
-        return host
-    try:
-        ipaddress.ip_address(host)
-        return host
-    except ValueError:
-        pass
-    try:
-        host.encode("ascii")
-        out = host.lower()
-    except UnicodeEncodeError:
-        for ch, label in _IDNA_DEVIATIONS.items():
-            if ch in host.lower():
-                raise InvalidRequestError(
-                    f"host name {host!r} contains {label} (U+{ord(ch):04X}), which IDNA2003 and IDNA2008"
-                    " encode differently; use the xn-- (punycode) form of the name"
-                ) from None
-        try:
-            out = host.encode("idna").decode("ascii").lower()
-        except UnicodeError as exc:
-            raise InvalidRequestError(f"invalid host name: {host!r}") from exc
-    # RFC 3986 reg-name only: no whitespace, controls or delimiters that
-    # would reshape the request line / Host header.
-    if not _HOST_RE.fullmatch(out):
-        raise InvalidRequestError(f"invalid host name: {host!r}")
-    # One trailing dot (a fully qualified name) is fine; other empty labels
-    # (".a", "a..b", "a..") are not names a resolver or a cookie jar agree on.
-    labels = (out[:-1] if out.endswith(".") else out).split(".")
-    if "" in labels:
-        raise InvalidRequestError(f"invalid host name: {host!r} (empty label)")
-    if _NUMERIC_LABEL.fullmatch(labels[-1]):
-        # WHATWG "ends in a number": browsers read 127.1, 0x7f.1 or 0177.0.0.1
-        # as IPv4 addresses that differ from the name a resolver sees; only
-        # the dotted-quad decimal form (accepted above) is allowed.
-        raise InvalidRequestError(f"invalid host name: {host!r} (IPv4 addresses must be dotted-quad decimal)")
-    return out
+def _check(url: str) -> None:
+    if _FORBIDDEN.search(url):
+        raise InvalidRequestError("URL contains whitespace or control characters")
 
 
 def _stringify(v: object) -> str:
@@ -117,7 +75,17 @@ def encode_query(params: QueryParams) -> str:
 class URL:
     """A parsed absolute (or relative) URL.
 
-    ``username`` and ``password`` hold the percent-decoded userinfo.
+    Parsing follows the WHATWG URL Standard (the ada parser), so a URL names
+    the same host, port and path as in a browser: backslashes in http(s)
+    URLs read as ``/``, IPv4 addresses are canonical (``127.1`` ->
+    ``127.0.0.1``), host names are lower-case ASCII after IDNA (UTS 46, as
+    browsers apply it), dot segments are resolved and path, query and
+    fragment are percent-encoded. Whitespace and control characters are
+    refused rather than stripped.
+
+    ``host`` holds an IPv6 address without brackets (``netloc`` adds them).
+    ``port`` is ``None`` when absent or the scheme's default. ``username``
+    and ``password`` hold the percent-decoded userinfo.
     """
 
     scheme: str = ""
@@ -140,31 +108,35 @@ class URL:
 
     @classmethod
     def _parse(cls, url: str) -> URL:
-        if any(c in _FORBIDDEN for c in url.strip()):
-            raise InvalidRequestError("URL contains whitespace or control characters")
-        url = url.strip()
-        if "\\" in url.partition("#")[0].partition("?")[0]:
-            # Browsers (WHATWG) read a backslash as "/" in http(s) URLs,
-            # urlsplit does not: http://a<backslash>@b/ names host b here and a there.
-            raise InvalidRequestError(f"invalid URL {url!r}: backslash in authority or path")
-        try:
-            parts = urlsplit(url)
-            port = parts.port
-        except ValueError as exc:
-            raise InvalidRequestError(f"invalid URL {url!r}: {exc}") from exc
-        scheme = parts.scheme.lower()
-        path = quote(parts.path, safe=_SAFE_PATH) if parts.path else ("/" if parts.netloc else "")
-        return cls(
-            scheme=scheme,
-            host=_encode_host(parts.hostname or ""),
-            port=port,
-            path=path,
-            query=quote(parts.query, safe=_SAFE_QUERY),
-            fragment=parts.fragment,
+        """Parse ``url`` without the cache (peer-controlled input, credentials)."""
+        _check(url)
+        parts = _core.parse_url(url)
+        if parts is not None:
+            return cls._from_parts(parts)
+        # Not an absolute URL: a relative reference (base_url joins it later),
+        # parsed with WHATWG rules against a placeholder base that is dropped again.
+        parts = _core.parse_url(url, _RELATIVE_BASE)
+        if parts is None:
+            raise InvalidRequestError(f"invalid URL: {_shown(url)}")
+        if url[:1] in _SLASHES and url[1:2] in _SLASHES:
+            # Scheme-relative ("//host/path"): keeps its host, has no scheme.
+            return cls._from_parts(("", *parts[1:]))
+        _, _, _, path, query, fragment, _, _ = parts
+        if url[:1] not in _SLASHES:
+            path = path[1:]  # path-relative ("users/1", "?q=1") stays relative
+        return cls(path=path, query=query, fragment=fragment)
+
+    @classmethod
+    def _from_parts(cls, parts: tuple[str, str, int | None, str, str, str, str, str]) -> URL:
+        """A URL from :func:`wirehawk._core.parse_url`'s components (same field order)."""
+        scheme, host, port, path, query, fragment, username, password = parts
+        if host[:1] == "[" or username or password:
+            if host[:1] == "[":
+                host = host[1:-1]  # IPv6: stored bare, netloc adds the brackets
             # Userinfo is stored decoded; __str__ re-encodes it.
-            username=unquote(parts.username or ""),
-            password=unquote(parts.password or ""),
-        )
+            username, password = unquote(username), unquote(password)
+            return cls(scheme, host, port, path, query, fragment, username, password)
+        return cls(*parts)  # ada refuses http(s)/ws(s) URLs without a host
 
     # ------------------------------------------------------------ properties
     @property
@@ -199,8 +171,16 @@ class URL:
 
     # ------------------------------------------------------------ operations
     def join(self, other: str | URL) -> URL:
-        """Resolve ``other`` against this URL (RFC 3986 section 5)."""
-        return URL.parse(urljoin(str(self), str(other)))
+        """Resolve ``other`` against this URL as a browser does (WHATWG; redirects use this).
+
+        The result is not cached: ``other`` is typically a peer's ``Location``.
+        """
+        ref = str(other)
+        _check(ref)
+        parts = _core.parse_url(ref, str(self))
+        if parts is None:
+            raise InvalidRequestError(f"invalid URL: {_shown(ref)}")  # not the base: it may hold credentials
+        return URL._from_parts(parts)
 
     def with_query(self, params: QueryParams, *, merge: bool = True) -> URL:
         extra = encode_query(params)
@@ -218,13 +198,24 @@ class URL:
         return replace(self, fragment="") if self.fragment else self
 
     def __str__(self) -> str:
-        netloc = self.netloc
-        if self.username:
-            cred = quote(self.username, safe="")
-            if self.password:
-                cred += ":" + quote(self.password, safe="")
-            netloc = f"{cred}@{netloc}"
-        return urlunsplit((self.scheme, netloc, self.path, self.query, self.fragment))
+        out = f"{self.scheme}:" if self.scheme else ""
+        path = self.path
+        if self.host or self.scheme == "file":
+            netloc = self.netloc
+            if self.username or self.password:
+                cred = quote(self.username, safe="")
+                if self.password:
+                    cred += ":" + quote(self.password, safe="")
+                netloc = f"{cred}@{netloc}"
+            out += f"//{netloc}"
+            if path and path[0] != "/":
+                path = "/" + path
+        out += path
+        if self.query:
+            out += f"?{self.query}"
+        if self.fragment:
+            out += f"#{self.fragment}"
+        return out
 
 
 #: URLs longer than this are parsed without the cache.

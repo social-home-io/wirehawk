@@ -46,84 +46,147 @@ def test_url_rejects_whitespace_and_controls(raw):
 @pytest.mark.parametrize(
     "raw",
     [
-        "http://exa$mple<.com/",  # delimiter not allowed in reg-name
-        "http://" + "\u00fc" * 70 + ".com/",  # IDNA label longer than 63 octets
+        " http://example.com/",  # WHATWG would trim; a client refuses
+        "http://example.com/\n",
+        "http://example.com/\x7f",
+        "http://exa\x01mple.com/",
     ],
 )
-def test_url_rejects_invalid_hosts(raw):
-    with pytest.raises(InvalidRequestError, match="invalid host name"):
+def test_url_rejects_controls_at_either_end_and_inside(raw):
+    with pytest.raises(InvalidRequestError, match="whitespace or control"):
         URL.parse(raw)
-
-
-@pytest.mark.parametrize(
-    ("host", "reason"),
-    [
-        ("evil.com..", "empty label"),
-        ("a..b.example", "empty label"),
-        (".a.example", "empty label"),
-        ("127.1", "dotted-quad"),  # browsers: 127.0.0.1
-        ("1.2.3", "dotted-quad"),
-        ("2130706433", "dotted-quad"),
-        ("0x7f.0.0.1", "dotted-quad"),
-        ("0177.0.0.1", "dotted-quad"),  # octal
-        ("01.2.3.4", "dotted-quad"),
-        ("127.0.0.1.", "dotted-quad"),
-        ("example.123", "dotted-quad"),
-        ("a.0x", "dotted-quad"),
-    ],
-)
-def test_url_rejects_empty_labels_and_legacy_ipv4(host, reason):
-    with pytest.raises(InvalidRequestError, match=f"invalid host name.*{reason}"):
-        URL.parse(f"http://{host}/")
-
-
-@pytest.mark.parametrize("host", ["127.0.0.1", "example.com.", "a.0xg", "1e3.example", "a.b-1", "localhost"])
-def test_url_accepts_dotted_quad_and_names_ending_in_non_numbers(host):
-    assert URL.parse(f"http://{host}/").host == host
 
 
 @pytest.mark.parametrize(
     "raw",
     [
-        "http://evil.example\\@good.example/",  # browsers: host evil.example
-        "http://good.example\\evil.example/",
-        "https://h.example/a\\b",
-        "/\\evil.example/path",  # a browser resolves this protocol-relative
+        "http://exa$mple<.com/",  # forbidden host code point
+        "http://[::1/",
+        "http://1.2.3.4.5/",  # ends in a number: must be IPv4
+        "http://256.0.0.1/",
+        "http://0x100000000/",
+        "http://example.123/",
+        "http://a.0x/",
+        "http://a%00b/",
+        "http://\u0661.com/",  # IDNA: Arabic-Indic digit, bidi rule
+        "http://a\u200cb\u00fc.example/",  # IDNA: ZWNJ outside its joining context
+        "http://h:65536/",
+        "http://",
+        "http:///",
+        "https://@/",
     ],
 )
-def test_url_rejects_backslash_in_authority_or_path(raw):
-    with pytest.raises(InvalidRequestError, match="backslash"):
+def test_url_rejects_what_browsers_reject(raw):
+    with pytest.raises(InvalidRequestError, match="invalid URL"):
         URL.parse(raw)
 
 
-def test_url_backslash_allowed_in_query_and_fragment():
-    u = URL.parse("http://h.example/p?q=a\\b#f\\g")
-    assert u.host == "h.example" and u.query == "q=a%5Cb" and u.fragment == "f\\g"
+def test_url_error_message_escapes_and_caps_the_input():
+    with pytest.raises(InvalidRequestError) as exc:
+        URL.parse("http://[" + "\u202e" * 1000)
+    message = str(exc.value)
+    assert "\\u202e" in message and "\u202e" not in message  # repr-escaped
+    assert len(message) < 300 and message.endswith("...")
 
 
-def test_redirect_location_with_backslash_is_refused():
-    with pytest.raises(InvalidRequestError, match="backslash"):
-        URL.parse("http://h.example/a").join("/\\evil.example/")
+# WHATWG URL Standard expectations (web-platform-tests style): what a browser's
+# URL object holds for the input. Columns: input, host, port, path, query, fragment.
+WHATWG_CASES = [
+    # IPv4: every legacy form is canonicalised to dotted-quad decimal
+    ("http://127.1/", "127.0.0.1", None, "/", "", ""),
+    ("http://1.2.3/", "1.2.0.3", None, "/", "", ""),
+    ("http://2130706433/", "127.0.0.1", None, "/", "", ""),
+    ("http://0x7f.0.0.1/", "127.0.0.1", None, "/", "", ""),
+    ("http://0177.0.0.1/", "127.0.0.1", None, "/", "", ""),
+    ("http://01.2.3.4/", "1.2.3.4", None, "/", "", ""),
+    ("http://127.0.0.1./", "127.0.0.1", None, "/", "", ""),
+    ("http://0.1/", "0.0.0.1", None, "/", "", ""),
+    ("http://a.0xg/", "a.0xg", None, "/", "", ""),
+    ("http://1e3.example/", "1e3.example", None, "/", "", ""),
+    # IPv6: compressed, lower-case, stored without brackets
+    ("http://[2001:DB8:0:0:0::1]/", "2001:db8::1", None, "/", "", ""),
+    ("http://[::ffff:127.0.0.1]:8080/", "::ffff:7f00:1", 8080, "/", "", ""),
+    ("http://[0:0::1]/", "::1", None, "/", "", ""),
+    # Host names: lower case, percent-decoded, IDNA UTS 46 (nontransitional)
+    ("HTTP://EXAMPLE.com./", "example.com.", None, "/", "", ""),
+    ("http://%41.com/", "a.com", None, "/", "", ""),
+    ("http://a%2eb/", "a.b", None, "/", "", ""),
+    ("http://\uff21.example/", "a.example", None, "/", "", ""),  # full-width A
+    ("http://a\u00ad.example/", "a.example", None, "/", "", ""),  # soft hyphen is ignored
+    ("http://b\u00fccher.DE/", "xn--bcher-kva.de", None, "/", "", ""),
+    ("http://stra\u00dfe.example/", "xn--strae-oqa.example", None, "/", "", ""),  # not "strasse"
+    ("http://STRA\u1e9eE.example/", "xn--strae-oqa.example", None, "/", "", ""),
+    ("http://\u03c3\u03bf\u03c6\u03bf\u03c2.example/", "xn--0xaajbq.example", None, "/", "", ""),  # final sigma kept
+    ("http://\U0001f4a9.la/", "xn--ls8h.la", None, "/", "", ""),
+    ("http://" + "\u00fc" * 70 + ".com/", "xn--tda" + "a" * 69 + ".com", None, "/", "", ""),  # no DNS length check
+    ("http://a..b.example/", "a..b.example", None, "/", "", ""),  # empty labels are kept
+    ("http://.a.example/", ".a.example", None, "/", "", ""),
+    # Backslash is "/" in special URLs (authority and path), literal in query and fragment
+    ("http://evil.example\\@good.example/", "evil.example", None, "/@good.example/", "", ""),
+    ("http://good.example\\evil.example/", "good.example", None, "/evil.example/", "", ""),
+    ("https:\\\\h\\a\\b", "h", None, "/a/b", "", ""),
+    ("http://h.example/p?q=a\\b#f\\g", "h.example", None, "/p", "q=a\\b", "f\\g"),
+    # Missing or extra slashes after a special scheme
+    ("http:h/x", "h", None, "/x", "", ""),
+    ("http:/h/x", "h", None, "/x", "", ""),
+    ("http:////h/x", "h", None, "/x", "", ""),
+    # Ports: the scheme's default is dropped, leading zeros are not significant
+    ("http://h:80/", "h", None, "/", "", ""),
+    ("https://h:0443/", "h", None, "/", "", ""),
+    ("ws://h:80/", "h", None, "/", "", ""),
+    ("wss://h:443/", "h", None, "/", "", ""),
+    ("https://h:80/", "h", 80, "/", "", ""),
+    ("http://h:/", "h", None, "/", "", ""),
+    # Paths: dot segments (also percent-encoded ones) are resolved
+    ("http://h/a/./b/../c", "h", None, "/a/c", "", ""),
+    ("http://h/a/b/%2e%2E/c", "h", None, "/a/c", "", ""),
+    ("http://h/../../x", "h", None, "/x", "", ""),
+    ("http://h", "h", None, "/", "", ""),
+    # Percent-encoding sets differ per component; existing escapes are kept
+    ('http://h/"<>`{}|^', "h", None, "/%22%3C%3E%60%7B%7D|%5E", "", ""),
+    ("http://h/?\"<>`'", "h", None, "/", "%22%3C%3E`%27", ""),
+    ('http://h/#"<>`', "h", None, "/", "", "%22%3C%3E%60"),
+    ("http://h/%zz?%zz", "h", None, "/%zz", "%zz", ""),
+    ("http://h/\u00e4?\u00fc#\u00f6", "h", None, "/%C3%A4", "%C3%BC", "%C3%B6"),
+    ("http://h/?", "h", None, "/", "", ""),
+    ("http://h/#", "h", None, "/", "", ""),
+]
+
+
+@pytest.mark.parametrize(("raw", "host", "port", "path", "query", "fragment"), WHATWG_CASES)
+def test_url_parses_like_a_browser(raw, host, port, path, query, fragment):
+    u = URL.parse(raw)
+    assert (u.host, u.port, u.path, u.query, u.fragment) == (host, port, path, query, fragment)
+    assert u.is_absolute
+    assert URL._parse(str(u)) == u  # the serialisation parses back to the same URL
 
 
 @pytest.mark.parametrize(
-    ("host", "label"),
+    ("raw", "username", "password", "serialised"),
     [
-        ("stra\u00dfe.example", "sharp s"),
-        ("STRA\u1e9eE.example", "sharp s"),  # capital sharp s lower-cases to U+00DF
-        ("\u03c3\u03bf\u03c6\u03bf\u03c2.example", "final sigma"),
-        ("a\u200cb\u00fc.example", "ZWNJ"),
-        ("a\u200db\u00fc.example", "ZWJ"),
+        ("http://u:@h/", "u", "", "http://u@h/"),
+        ("http://:p@h/", "", "p", "http://:p@h/"),
+        ("http://u\u00fc:p%20w@h/", "u\u00fc", "p w", "http://u%C3%BC:p%20w@h/"),
+        ("http://a@b@h/", "a@b", "", "http://a%40b@h/"),  # the last "@" ends the userinfo
     ],
 )
-def test_url_rejects_idna_deviation_characters(host, label):
-    with pytest.raises(InvalidRequestError, match=f"contains {label}.*xn--"):
-        URL.parse(f"http://{host}/")
+def test_url_userinfo_is_decoded(raw, username, password, serialised):
+    u = URL.parse(raw)
+    assert (u.host, u.username, u.password, str(u)) == ("h", username, password, serialised)
 
 
-def test_url_punycode_form_of_deviation_host_is_accepted():
-    # The IDNA2008 form of "straße.example", as a browser sends it.
-    assert URL.parse("http://xn--strae-oqa.example/").host == "xn--strae-oqa.example"
+@pytest.mark.parametrize(
+    ("raw", "scheme", "host", "path"),
+    [
+        ("ftp://x:21/", "ftp", "x", "/"),
+        ("file:///etc/hosts", "file", "", "/etc/hosts"),
+        ("mailto:a@b", "mailto", "", "a@b"),
+    ],
+)
+def test_url_other_schemes_parse_but_are_not_absolute_network_urls(raw, scheme, host, path):
+    u = URL.parse(raw)
+    assert (u.scheme, u.host, u.path, u.port) == (scheme, host, path, None)
+    assert str(u) == raw.replace(":21", "")
 
 
 def test_url_rejects_bad_port():
@@ -176,7 +239,33 @@ def test_url_relative_and_target():
     assert rel.path == "users/1"
     assert URL.parse("http://h").path == "/"
     assert URL(scheme="http", host="h", path="").target == "/"
+    assert str(URL(scheme="http", host="h", path="x")) == "http://h/x"
     assert URL.parse("http://h/p?a=1").target == "/p?a=1"
+
+
+@pytest.mark.parametrize(
+    ("raw", "host", "path", "query", "fragment", "serialised"),
+    [
+        ("users/1", "", "users/1", "", "", "users/1"),
+        ("a b/../c", None, None, None, None, None),  # whitespace: refused
+        ("../c?x=\u00fc", "", "c", "x=%C3%BC", "", "c?x=%C3%BC"),  # dot segments resolved as a browser does
+        ("/x?y=1#f", "", "/x", "y=1", "f", "/x?y=1#f"),
+        ("?q=1", "", "", "q=1", "", "?q=1"),
+        ("#frag", "", "", "", "frag", "#frag"),
+        ("", "", "", "", "", ""),
+        ("//cdn.example/z", "cdn.example", "/z", "", "", "//cdn.example/z"),  # scheme-relative
+        ("/\\cdn.example/z", "cdn.example", "/z", "", "", "//cdn.example/z"),
+        ("\\\\cdn.example/z", "cdn.example", "/z", "", "", "//cdn.example/z"),
+    ],
+)
+def test_url_relative_references(raw, host, path, query, fragment, serialised):
+    if host is None:
+        with pytest.raises(InvalidRequestError, match="whitespace"):
+            URL.parse(raw)
+        return
+    u = URL.parse(raw)
+    assert not u.is_absolute and u.scheme == ""
+    assert (u.host, u.path, u.query, u.fragment, str(u)) == (host, path, query, fragment, serialised)
 
 
 @pytest.mark.parametrize(
@@ -185,12 +274,42 @@ def test_url_relative_and_target():
         ("http://h/a/b", "c", "http://h/a/c"),
         ("http://h/a/b", "/x?y=1", "http://h/x?y=1"),
         ("http://h/a/b", "../c", "http://h/c"),
+        ("http://h/a/b", "../../../c", "http://h/c"),
         ("http://h/a/b", "https://other/z", "https://other/z"),
         ("http://h/a/b", "//cdn/z", "http://cdn/z"),
+        ("https://h/a/b", "\\\\cdn\\z", "https://cdn/z"),  # browsers: scheme-relative
+        ("http://h/a/b", "/\\evil.example/", "http://evil.example/"),
+        ("http://h/a/b?q", "?r", "http://h/a/b?r"),
+        ("http://h/a/b?q", "#f", "http://h/a/b?q#f"),
+        ("http://h/a/b", "", "http://h/a/b"),
+        ("http://h:8080/a", "b", "http://h:8080/b"),
+        ("http://h/a", "http:x", "http://h/x"),  # same special scheme, no slashes: relative
+        ("http://h/a", "https:x", "https://x/"),
+        ("http://h/a", "HTTPS://\u00fc.example:443/", "https://xn--tda.example/"),
+        ("http://u:p@h/a", "b", "http://u:p@h/b"),
     ],
 )
 def test_url_join(base, ref, expected):
     assert str(URL.parse(base).join(ref)) == expected
+
+
+def test_url_join_refuses_controls_and_invalid_references():
+    base = URL.parse("http://h/a")
+    with pytest.raises(InvalidRequestError, match="whitespace or control"):
+        base.join("/x\r\nInjected: 1")
+    with pytest.raises(InvalidRequestError, match="invalid URL"):
+        base.join("http://[::1/")
+    with pytest.raises(InvalidRequestError, match="invalid URL"):
+        URL.parse("users/1").join("x")  # a relative URL is no base
+
+
+def test_url_join_is_not_cached():
+    from wirehawk.http.url import _parse_cached
+
+    base = URL._parse("http://h/a")
+    before = _parse_cached.cache_info()
+    assert str(base.join("/uncached-redirect-target")) == "http://h/uncached-redirect-target"
+    assert _parse_cached.cache_info() == before  # a Location never reaches the cache
 
 
 @pytest.mark.parametrize(
