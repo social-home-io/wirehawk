@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 import wirehawk
-from wirehawk import ConnectError, WebSocketHandshakeError, WirehawkError
+from wirehawk import ConnectError, ReadTimeout, WebSocketHandshakeError, WirehawkError
 from wirehawk.client import (
     AsyncClient,
     Client,
@@ -25,6 +25,7 @@ from wirehawk.client import (
     StreamClosed,
     StreamConsumed,
     Timeout,
+    TooManyRedirects,
 )
 from wirehawk.client._pool import PoolGroup
 from wirehawk.client.api import DefaultClient
@@ -95,6 +96,18 @@ def make_app() -> Application:
         for _ in range(600):
             await resp.write(b"x" * 64)
             await asyncio.sleep(0.05)
+        return resp
+
+    @app.get("/stall")
+    async def stall(request: ServerRequest) -> StreamResponse:
+        # One chunk, then 1 s gaps (longer than the test's read timeout); the
+        # write after the client gave up ends the handler.
+        resp = StreamResponse(content_type="text/plain")
+        await resp.prepare(request)
+        await resp.write(b"first")
+        for _ in range(30):
+            await asyncio.sleep(1)
+            await resp.write(b"x")
         return resp
 
     @app.get("/set")
@@ -536,6 +549,45 @@ async def test_dropped_async_streamed_response_frees_its_connection(srv, cfg):
             del r
             gc.collect()
         assert (await c.get("/status/200")).status_code == 200
+
+
+def _no_resource_warnings(recwarn: pytest.WarningsRecorder) -> None:
+    gc.collect()
+    assert not [str(w.message) for w in recwarn if issubclass(w.category, ResourceWarning)]
+
+
+@pytest.mark.parametrize(
+    ("path", "max_redirects", "error"),
+    [("/redirect/302", 0, TooManyRedirects), ("/redirect/302?to=ftp://elsewhere/", 5, InvalidRequestError)],
+)
+def test_streamed_redirect_failure_closes_the_last_response(srv, cfg, recwarn, path, max_redirects, error):
+    with Client(_one_connection(cfg), base_url=srv.url(), max_redirects=max_redirects) as c:
+        with pytest.raises(error):
+            c.send(c.build_request("GET", path), stream=True, follow_redirects=True)
+        _no_resource_warnings(recwarn)
+        assert c.get("/status/200").status_code == 200  # the slot was released
+
+
+async def test_async_streamed_redirect_failure_closes_the_last_response(srv, cfg, recwarn):
+    async with AsyncClient(_one_connection(cfg), base_url=srv.url(), max_redirects=0) as c:
+        with pytest.raises(TooManyRedirects):
+            await c.send(c.build_request("GET", "/redirect/302"), stream=True, follow_redirects=True)
+        _no_resource_warnings(recwarn)
+        assert (await c.get("/status/200")).status_code == 200
+
+
+def test_iter_bytes_read_failure_closes_the_stream(srv, cfg, recwarn):
+    with Client(_one_connection(cfg), base_url=srv.url()) as c:
+        r = c.send(c.build_request("GET", "/stall", timeout=Timeout(5, read=0.3)), stream=True)
+        chunks: list[bytes] = []
+        with pytest.raises(ReadTimeout):
+            for chunk in r.iter_bytes():
+                chunks.append(chunk)
+        assert b"".join(chunks) == b"first"
+        assert r._stream is None
+        del r
+        _no_resource_warnings(recwarn)
+        assert c.get("/status/200").status_code == 200
 
 
 def test_finalized_responses_without_stream_are_silent(srv, cfg, recwarn):
