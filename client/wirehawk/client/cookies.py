@@ -10,6 +10,11 @@ Limitations, by design (no bundled Public Suffix List):
   one such suffix should use one jar per tenant, or ``cookie_jar=False``.
 * Storage is capped (RFC 6265 section 6.1 minimums): 50 cookies per domain
   and 3000 in total by default; the least recently used cookies are evicted.
+
+Cookies are indexed by domain: storing or looking up a cookie touches the
+request host's own domains (``a.b.example.com``, ``b.example.com``, ...),
+not the whole jar. A fully qualified host or domain (``example.com.``) is
+matched without its trailing dot.
 """
 
 from __future__ import annotations
@@ -45,7 +50,7 @@ class Cookie:
         return self.expires is not None and self.expires <= (now or time.time())
 
     def matches(self, url: URL) -> bool:
-        host = url.host
+        host = _canonical(url.host)
         if self.host_only:
             if host != self.domain:
                 return False
@@ -62,6 +67,29 @@ def _is_ip(host: str) -> bool:
         return True
     except ValueError:
         return False
+
+
+def _canonical(host: str) -> str:
+    """``host`` without the one trailing dot of a fully qualified name."""
+    return host[:-1] if host.endswith(".") else host
+
+
+def _domains_of(host: str) -> Iterator[str]:
+    """The domains a cookie for ``host`` can be stored under: itself, then each parent."""
+    yield host
+    if _is_ip(host):
+        return
+    dot = host.find(".")
+    while dot >= 0:
+        host = host[dot + 1 :]
+        if host:
+            yield host
+        dot = host.find(".")
+
+
+def _has_prefix(name: str, prefix: str) -> bool:
+    """RFC 6265bis 4.1.3: cookie name prefixes match case-insensitively."""
+    return name[: len(prefix)].lower() == prefix
 
 
 def _domain_match(host: str, domain: str) -> bool:
@@ -101,6 +129,9 @@ def _secure_scheme(url: URL) -> bool:
     return url.scheme in ("https", "wss")
 
 
+_Bucket = dict[tuple[str, str], Cookie]  # (path, name) -> cookie, one domain
+
+
 class CookieJar:
     """Thread-safe cookie storage keyed by (domain, path, name).
 
@@ -126,7 +157,9 @@ class CookieJar:
         if cookies is not None and not isinstance(cookies, Mapping):
             raise TypeError(f"cookies must be a mapping of name to value, not {type(cookies).__name__}")
         self._lock = threading.Lock()
-        self._cookies: dict[tuple[str, str, str], Cookie] = {}
+        #: domain -> that domain's cookies.
+        self._domains: dict[str, _Bucket] = {}
+        self._count = 0
         #: Domain-less cookies waiting for :meth:`bind`.
         self._pending: dict[str, str] = dict(cookies or {})
         self._origin: URL | None = None
@@ -154,13 +187,15 @@ class CookieJar:
 
     def _origin_cookie(self, name: str, value: str, path: str) -> Cookie:
         assert self._origin is not None
-        return Cookie(name, value, self._origin.host, path, host_only=True, secure=_secure_scheme(self._origin))
+        host = _canonical(self._origin.host)
+        return Cookie(name, value, host, path, host_only=True, secure=_secure_scheme(self._origin))
 
     def set(self, name: str, value: str, *, domain: str = "", path: str = "/", secure: bool = False) -> None:
         """Store a cookie; without ``domain`` it belongs to the jar's :attr:`origin` (see the class doc)."""
         with self._lock:
             if domain:
-                self._store(Cookie(name, value, domain.lstrip(".").lower(), path, host_only=False, secure=secure))
+                domain = _canonical(domain.lstrip(".").lower())
+                self._store(Cookie(name, value, domain, path, host_only=False, secure=secure))
             elif self._origin is None:
                 self._pending[name] = value
             else:
@@ -179,21 +214,22 @@ class CookieJar:
 
     def _extract_one(self, url: URL, sc: SetCookie, now: float) -> None:
         secure_origin = _secure_scheme(url)
-        domain = sc.domain or ""
+        host = _canonical(url.host)
+        domain = _canonical(sc.domain or "")
         host_only = not domain
         if host_only:
-            domain = url.host
-        elif domain == url.host:
+            domain = host
+        elif domain == host:
             # RFC 6265 5.3 step 5: a public-suffix domain equal to the host is host-only.
             host_only = _is_public_suffix_like(domain)
-        elif not _domain_match(url.host, domain) or _is_public_suffix_like(domain):
+        elif not _domain_match(host, domain) or _is_public_suffix_like(domain):
             return  # foreign, top-level or registry domain: reject
         if sc.secure and not secure_origin:
             return  # RFC 6265bis: only secure origins set Secure cookies
         name = sc.name
-        if name.startswith("__Secure-") and not (sc.secure and secure_origin):
+        if _has_prefix(name, "__secure-") and not (sc.secure and secure_origin):
             return
-        if name.startswith("__Host-") and not (sc.secure and secure_origin and host_only and sc.path == "/"):
+        if _has_prefix(name, "__host-") and not (sc.secure and secure_origin and host_only and sc.path == "/"):
             return
         expires: float | None = None
         if sc.max_age is not None:  # Max-Age wins over Expires
@@ -216,56 +252,71 @@ class CookieJar:
             if not secure_origin and self._shadows_secure(cookie):
                 return  # an insecure origin may not overwrite a Secure cookie
             if cookie.expired(now):
-                self._cookies.pop((cookie.domain, cookie.path, cookie.name), None)
+                self._remove(cookie)
             else:
                 self._store(cookie)
 
+    def _remove(self, cookie: Cookie) -> None:
+        """Drop the cookie stored under ``cookie``'s key, if any (lock held)."""
+        bucket = self._domains.get(cookie.domain)
+        if bucket is not None and bucket.pop((cookie.path, cookie.name), None) is not None:
+            self._count -= 1
+            if not bucket:
+                del self._domains[cookie.domain]
+
     def _store(self, cookie: Cookie) -> None:
         """Insert or replace ``cookie`` and enforce the caps (lock held)."""
-        key = (cookie.domain, cookie.path, cookie.name)
-        old = self._cookies.pop(key, None)
+        bucket = self._domains.setdefault(cookie.domain, {})
+        key = (cookie.path, cookie.name)
+        old = bucket.pop(key, None)
         if old is not None:
             cookie.created = old.created  # RFC 6265 5.3 step 11.3
-        self._cookies[key] = cookie
-        same_domain = [c for c in self._cookies.values() if c.domain == cookie.domain]
-        if len(same_domain) > self.max_per_domain:
-            self._evict(same_domain, len(same_domain) - self.max_per_domain)
-        if len(self._cookies) > self.max_total:
-            self._evict(list(self._cookies.values()), len(self._cookies) - self.max_total)
+        else:
+            self._count += 1
+        bucket[key] = cookie
+        if len(bucket) > self.max_per_domain:
+            self._evict(list(bucket.values()), len(bucket) - self.max_per_domain)
+        if self._count > self.max_total:  # rare: the only whole-jar scan
+            self._evict([c for b in self._domains.values() for c in b.values()], self._count - self.max_total)
 
     def _evict(self, candidates: list[Cookie], count: int) -> None:
         now = time.time()
         # Expired cookies first, then the least recently used (RFC 6265 5.3 step 12).
         candidates.sort(key=lambda c: (not c.expired(now), c.last_access or c.created))
         for c in candidates[:count]:
-            del self._cookies[(c.domain, c.path, c.name)]
+            self._remove(c)
 
     def _shadows_secure(self, new: Cookie) -> bool:
-        for c in self._cookies.values():
-            if (
-                c.secure
-                and c.name == new.name
-                and (_domain_match(c.domain, new.domain) or _domain_match(new.domain, c.domain))
-                and _path_match(new.path, c.path)
-            ):
-                return True
+        # Secure cookies of the same name on a domain that domain-matches the
+        # new one either way; only the domain keys are scanned, not every cookie.
+        for domain, bucket in self._domains.items():
+            if not (_domain_match(domain, new.domain) or _domain_match(new.domain, domain)):
+                continue
+            for c in bucket.values():
+                if c.secure and c.name == new.name and _path_match(new.path, c.path):
+                    return True
         return False
 
     # ------------------------------------------------------------ Cookie header
     def cookies_for(self, url: URL) -> list[Cookie]:
         """The cookies to send to ``url`` in Cookie-header order (longest path first)."""
-        if not self._cookies and not self._pending:
+        if not self._count and not self._pending:
             return []
         now = time.time()
+        matching: list[Cookie] = []
         with self._lock:
             if self._pending:
                 self._bind_locked(url)
-            for key in [k for k, c in self._cookies.items() if c.expired(now)]:
-                del self._cookies[key]
-            matching = sorted(
-                (c for c in self._cookies.values() if c.matches(url)),
-                key=lambda c: (-len(c.path), c.created),
-            )
+            for domain in _domains_of(_canonical(url.host)):
+                bucket = self._domains.get(domain)
+                if bucket is None:
+                    continue
+                for c in list(bucket.values()):
+                    if c.expired(now):
+                        self._remove(c)
+                    elif c.matches(url):
+                        matching.append(c)
+            matching.sort(key=lambda c: (-len(c.path), c.created))
             for c in matching:
                 c.last_access = now
         return matching
@@ -276,21 +327,23 @@ class CookieJar:
 
     def clear(self) -> None:
         with self._lock:
-            self._cookies.clear()
+            self._domains.clear()
+            self._count = 0
             self._pending.clear()
 
     def __iter__(self) -> Iterator[Cookie]:
         with self._lock:
-            return iter(list(self._cookies.values()))
+            return iter([c for bucket in self._domains.values() for c in bucket.values()])
 
     def __len__(self) -> int:
-        return len(self._cookies) + len(self._pending)
+        return self._count + len(self._pending)
 
     def get(self, name: str, default: str | None = None) -> str | None:
         with self._lock:
             if name in self._pending:
                 return self._pending[name]
-            for c in self._cookies.values():
-                if c.name == name:
-                    return c.value
+            for bucket in self._domains.values():
+                for c in bucket.values():
+                    if c.name == name:
+                        return c.value
         return default
