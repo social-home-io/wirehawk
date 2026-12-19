@@ -15,6 +15,11 @@ namespace {
 
 int connect_to(uint16_t port) {
   int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  // Small receive buffer so the server's writes stall quickly. Set it before
+  // connect(): shrinking it afterwards leaves a window scale negotiated for
+  // the large buffer, and the transfer then crawls (16 KiB per ~200 ms on CI).
+  int small = 16 * 1024;
+  ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small));
   sockaddr_in a{};
   a.sin_family = AF_INET;
   a.sin_port = htons(port);
@@ -23,8 +28,6 @@ int connect_to(uint16_t port) {
     ::close(fd);
     return -1;
   }
-  int small = 16 * 1024;  // let the server's writes stall quickly
-  ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small));
   return fd;
 }
 
