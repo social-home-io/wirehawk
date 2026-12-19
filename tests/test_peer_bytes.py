@@ -257,8 +257,7 @@ async def test_quic_close_reason_server(serve, pki):
 
     with serve(app, tls=pki.server_tls(), http3=True) as srv:
         port = srv.server.addresses[0].port
-        # The peer keeps opening the window, so the close can land between two
-        # writes (the next one then fails with a plain "response not
-        # writable"): retry until it hits a parked write, which carries the reason.
-        errors = [str(await attempt(port)) for _ in range(5)]
-        assert any(r"bye \xff\xfe" in e for e in errors), errors
+        # Whether the close lands on a parked write or between two writes,
+        # the handler's error carries the (escaped) peer reason.
+        for _ in range(3):
+            assert r"bye \xff\xfe" in str(await attempt(port))

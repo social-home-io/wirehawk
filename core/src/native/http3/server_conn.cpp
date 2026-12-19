@@ -564,6 +564,7 @@ void H3ServerConn::on_stream_closed(int64_t sid, bool tx_error) {
 
 void H3ServerConn::finalize_stream(const std::shared_ptr<H3Exchange>& ex, bool clean, const Error& err) {
   ex->closed = true;
+  if (!clean && err) ex->close_err = err;
   std::vector<Exchange::DoneCb> ok, failed;
   for (auto& f : ex->inflight)
     if (f.done) (clean ? ok : failed).push_back(std::move(f.done));

@@ -130,6 +130,7 @@ class H3Exchange final : public Exchange {
   uint64_t unacked = 0;
   DoneCb final_done;
   bool closed = false;
+  Error close_err;  // why the stream ended uncleanly (reported to later writes)
 
  protected:
   void do_respond(int status, Headers headers, Payload body, DoneCb done) override;
@@ -161,6 +162,9 @@ class H3ServerConn final : public QuicConnBase,
   void ex_respond(H3Exchange* ex, int status, Headers headers, Payload body, Exchange::DoneCb done);
   void ex_start(H3Exchange* ex, int status, Headers headers, Exchange::DoneCb done);
   void ex_write(H3Exchange* ex, Payload chunk, Exchange::DoneCb done);
+  // The error for a write/finish that can no longer go out: the stream's or
+  // the connection's close reason when known, else a plain "not writable".
+  Error not_writable_error(const H3Exchange* ex) const;
   void ex_finish(H3Exchange* ex, Headers trailers, Exchange::DoneCb done);
   void ex_body_consumed(H3Exchange* ex, size_t n);
   void ex_abort(H3Exchange* ex, uint64_t code);

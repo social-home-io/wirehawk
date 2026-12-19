@@ -167,9 +167,15 @@ void H3ServerConn::ex_start(H3Exchange* ex, int status, Headers headers, Exchang
     ex_abort(ex, NGHTTP3_H3_INTERNAL_ERROR);
 }
 
+Error H3ServerConn::not_writable_error(const H3Exchange* ex) const {
+  if (ex->close_err) return ex->close_err;
+  if (!usable_state()) return closing_error();
+  return closed_error("response not writable");
+}
+
 void H3ServerConn::ex_write(H3Exchange* ex, Payload chunk, Exchange::DoneCb done) {
   if (ex->closed || !ex->resp_started || ex->resp_finished || !usable_state()) {
-    if (done) done(closed_error("response not writable"));
+    if (done) done(not_writable_error(ex));
     return;
   }
   if (ex->out_remaining >= 0 && chunk.size > static_cast<uint64_t>(ex->out_remaining)) {
@@ -190,7 +196,7 @@ void H3ServerConn::ex_write(H3Exchange* ex, Payload chunk, Exchange::DoneCb done
 
 void H3ServerConn::ex_finish(H3Exchange* ex, Headers trailers, Exchange::DoneCb done) {
   if (ex->closed || !ex->resp_started || ex->resp_finished || !usable_state()) {
-    if (done) done(closed_error("response not writable"));
+    if (done) done(not_writable_error(ex));
     return;
   }
   if (ex->out_remaining > 0) {
