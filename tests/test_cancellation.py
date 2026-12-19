@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 
 import pytest
@@ -120,16 +121,30 @@ async def test_cancel_while_waiting_for_a_connection(serve):
 
 
 async def test_cancelled_stream_read_releases_connection(serve):
+    release = threading.Event()
+    app = make_app()
+
+    @app.get("/held-body")
+    async def held_body(request: Request) -> StreamResponse:
+        resp = StreamResponse()
+        await resp.prepare(request)
+        await asyncio.to_thread(release.wait, 30)  # no body until the test is done
+        await resp.write(b"late")
+        return resp
+
     cfg = ClientConfig(trust_env=False, limits=Limits(max_connections=1))
-    with serve(make_app()) as srv:
-        async with AsyncClient(config=cfg) as c:
-            async with c.stream("GET", srv.url() + "/trickle") as r:
-                with pytest.raises(TimeoutError):
-                    await asyncio.wait_for(anext(r.aiter_bytes()), 0.1)
-                assert r._stream is None  # abandoned natively right away
-            start = time.perf_counter()
-            assert (await c.get(srv.url() + "/fast")).text == "ok"
-            assert time.perf_counter() - start < 0.5
+    with serve(app) as srv:
+        try:
+            async with AsyncClient(config=cfg) as c:
+                async with c.stream("GET", srv.url() + "/held-body") as r:
+                    with pytest.raises(TimeoutError):  # no chunk can arrive: no timing guess
+                        await asyncio.wait_for(anext(r.aiter_bytes()), 0.1)
+                    assert r._stream is None  # abandoned natively right away
+                # The only connection is free again while /held-body still holds
+                # its response open: without the release this waits for the pool.
+                assert (await asyncio.wait_for(c.get(srv.url() + "/fast"), 10)).text == "ok"
+        finally:
+            release.set()
 
 
 async def test_concurrent_body_reads_do_not_share_a_chunk(serve):
