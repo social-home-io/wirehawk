@@ -1,6 +1,8 @@
 #include "http1/server_conn.hpp"
 
+#include <algorithm>
 #include <charconv>
+#include <cstdint>
 #include <cstring>
 
 #include "server/request_head.hpp"
@@ -178,7 +180,16 @@ struct H1Callbacks {
       c->fail_request(400, "missing or duplicate Host header");
       return -1;
     }
-    if (p->flags & F_CONTENT_LENGTH) h.content_length = static_cast<int64_t>(p->content_length);
+    if (p->flags & F_CONTENT_LENGTH) {
+      // llhttp accepts any uint64 length; one beyond int64 would turn
+      // negative below and bypass every body limit.
+      uint64_t max_body = c->cfg_.limits.max_body_size;
+      if (p->content_length > static_cast<uint64_t>(INT64_MAX) || (max_body && p->content_length > max_body)) {
+        c->fail_request(413, "request body too large");
+        return -1;
+      }
+      h.content_length = static_cast<int64_t>(p->content_length);
+    }
     if (RequestReject r = check_request(h, c->cfg_.limits)) {
       c->fail_request(r.status, r.reason);
       return -1;
@@ -214,6 +225,14 @@ struct H1Callbacks {
     auto* c = self(p);
     auto& ex = *c->cur_;
     if (!c->streaming_) {
+      // Defence in depth: an inline body never exceeds its declared length
+      // (itself capped by inline_body_limit); anything else is a framing bug.
+      uint64_t cap = std::min<uint64_t>(static_cast<uint64_t>(std::max<int64_t>(ex.head.content_length, 0)),
+                                        c->cfg_.limits.inline_body_limit);
+      if (ex.body.size() + n > cap) {
+        c->fail_request(413, "request body too large");
+        return -1;
+      }
       ex.body.append(at, n);
       return 0;
     }
