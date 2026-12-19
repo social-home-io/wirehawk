@@ -118,6 +118,29 @@ def test_url_repr_hides_the_password_but_equality_uses_it():
     assert u == URL.parse("http://user:secret@h/")
 
 
+#: Host characters the native pool accepts (wh::valid_authority, RFC 3986 reg-name / IP literal).
+_POOL_HOST_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~%:[]!$&'()*+,;=")
+
+
+@pytest.mark.parametrize("ch", [chr(c) for c in range(0x21, 0x7F)] + ["%22", "%60", "%7B", "%7D"])
+def test_url_parse_accepts_only_hosts_the_pool_accepts(ch):
+    """URL.parse refuses the host characters WHATWG allows but the connection pool refuses (" ` { })."""
+    for raw in (f"http://a{ch}b/", f"wss://a{ch}b/"):
+        try:
+            u = URL.parse(raw)
+        except InvalidRequestError:
+            continue
+        assert set(u.netloc) <= _POOL_HOST_CHARS, (raw, u.host)
+
+
+@pytest.mark.parametrize("host", ['a"b', "a`b", "a{b", "a}b", "a%7Bb"])
+def test_url_refuses_hosts_the_pool_refuses(host):
+    with pytest.raises(InvalidRequestError, match="invalid host name"):
+        URL.parse(f"http://{host}/")
+    with pytest.raises(InvalidRequestError, match="invalid host name"):
+        URL.parse("http://h/").join(f"//{host}/x")  # a redirect to it fails as the request would
+
+
 # WHATWG URL Standard expectations (web-platform-tests style): what a browser's
 # URL object holds for the input. Columns: input, host, port, path, query, fragment.
 WHATWG_CASES = [

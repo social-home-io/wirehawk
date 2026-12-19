@@ -33,6 +33,9 @@ _SPECIAL = frozenset(("http", "https", "ws", "wss", "ftp"))
 #: A URL's scheme (RFC 3986 / WHATWG): an input starting with one is no relative reference.
 _SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
 _PATH_END = re.compile(r"[?#]")
+#: Host characters WHATWG allows but an RFC 3986 reg-name does not (the native
+#: pool's check: wh::valid_authority); refused so URL.parse and the pool agree.
+_HOST_REFUSED = re.compile(r'["`{}]')
 #: Scheme and authority of an absolute-form request target.
 _ABSOLUTE_FORM = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^/?#]*")
 #: Request-target characters a URL does not hold as they are: non-ASCII (bytes
@@ -163,6 +166,9 @@ class URL:
     def _from_parts(cls, parts: tuple[str, str, int | None, str, str, str, str, str]) -> URL:
         """A URL from :func:`wirehawk._core.parse_url`'s components (same field order)."""
         scheme, host, port, path, query, fragment, username, password = parts
+        if _HOST_REFUSED.search(host):
+            # WHATWG allows these in a host name, RFC 3986 (and the connection pool) does not.
+            raise InvalidRequestError(f"invalid host name: {_shown(host)}")
         if host[:1] == "[" or username or password:
             if host[:1] == "[":
                 host = host[1:-1]  # IPv6: stored bare, netloc adds the brackets
