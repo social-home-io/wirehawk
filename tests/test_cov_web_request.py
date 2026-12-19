@@ -512,3 +512,25 @@ def test_request_target_that_is_no_origin_form_is_400_h2(serve, scheme, path, me
         port = srv.server.addresses[0].port
         assert _h2c_get(port, b"h", path, scheme=scheme, method=method)[0] == 400
         assert _h2c_get(port, b"h", b"/admin/a/b", scheme=scheme)[0] == 200
+
+
+def _asterisk_app() -> Application:
+    async def url_of(request: Request, handler) -> Response:  # sees requests no route matches
+        u = request.url
+        return json_response({"method": request.method, "path": request.path, "url_path": u.path, "url": str(u)})
+
+    return Application(middlewares=[url_of])
+
+
+def test_request_url_for_options_asterisk_h1(serve):
+    with serve(_asterisk_app()) as srv:
+        head, body = raw_request(srv, b"OPTIONS * HTTP/1.1\r\nHost: h:81\r\nConnection: close\r\n\r\n")
+    assert head.startswith(b"HTTP/1.1 200"), head
+    assert json.loads(body) == {"method": "OPTIONS", "path": "*", "url_path": "*", "url": "http://h:81"}
+
+
+def test_request_url_for_options_asterisk_h2(serve):
+    with serve(_asterisk_app()) as srv:
+        status, body = _h2c_get(srv.server.addresses[0].port, b"h", b"*", method=b"OPTIONS")
+    assert status == 200, body
+    assert json.loads(body) == {"method": "OPTIONS", "path": "*", "url_path": "*", "url": "http://h"}

@@ -231,7 +231,9 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   UTF-8. A request target must be origin-form (`/p?q`) or, for `OPTIONS`
   only, `*`: any other target (`GET ftp://h/x`, `GET * HTTP/1.1`, an HTTP/2
   or HTTP/3 `:path` such as `x://h/x` sent with a non-http `:scheme`) is
-  answered 400 before routing.
+  answered 400 before routing. For `OPTIONS *`, `request.path` and
+  `request.url.path` are `*` and `str(request.url)` is the origin
+  (`http://h`, the target URI of RFC 9112 3.3), not `http://h/*`.
 
 ## Performance
 

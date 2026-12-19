@@ -721,3 +721,25 @@ def test_url_cache_skips_credentials_and_long_urls():
 def test_url_for_request_accepts_equivalent_ipv6_and_port_spellings(authority, host, port):
     u = URL._for_request("http", authority, "/x")
     assert (u.host, u.port, u.path) == (host, port, "/x")
+
+
+@pytest.mark.parametrize(
+    ("authority", "serialised"),
+    [("h", "http://h"), ("h:81", "http://h:81"), ("[::1]", "http://[::1]"), ("", "http:/./")],
+)
+def test_url_for_asterisk_form_serialises_the_origin(authority, serialised):
+    """OPTIONS *: path "*" (routing sees "*"), str() is the target URI, the origin with an empty path (RFC 9112 3.3)."""
+    u = URL._for_request("http", authority, "*")
+    assert (u.path, u.target, str(u)) == ("*", "*", serialised)
+
+
+@pytest.mark.parametrize(
+    ("url", "serialised"),
+    [
+        (URL(path="*"), "*"),
+        (URL(scheme="foo", path="*"), "foo:*"),
+        (URL(scheme="https", host="h", path="/*"), "https://h/*"),
+    ],
+)
+def test_url_asterisk_path_is_only_special_for_special_schemes(url, serialised):
+    assert str(url) == serialised

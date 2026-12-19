@@ -229,7 +229,7 @@ class URL:
                 raise InvalidRequestError(f"request authority is not canonical: {_shown(authority)}")
         else:
             origin = cls(scheme=scheme)
-        if target == "*":  # asterisk-form (OPTIONS *)
+        if target == "*":  # asterisk-form (OPTIONS *): str() gives the origin, see __str__
             return replace(origin, path="*")
         if target[:1] != "/":
             # The engine answers 400 to any other form (wh::check_request), and
@@ -301,6 +301,11 @@ class URL:
     def __str__(self) -> str:
         out = f"{self.scheme}:" if self.scheme else ""
         path = self.path
+        if path == "*" and self.scheme in _SPECIAL:
+            # An asterisk-form request's URL (OPTIONS *): its target URI is the
+            # origin with an empty path (RFC 9112 3.3), not "/*". The path of
+            # any other special URL starts with "/".
+            path = ""
         if self.host or self.scheme == "file":
             netloc = self.netloc
             if self.username or self.password:
