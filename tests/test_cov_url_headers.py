@@ -226,6 +226,14 @@ def test_headers_setdefault_update_copy():
         hash(h)
 
 
+def test_headers_update_from_headers_keeps_repeated_fields():
+    h = Headers([("Set-Cookie", "old=1"), ("X", "keep")])
+    h.update(Headers([("set-cookie", "a=1"), ("Set-Cookie", "b=2")]))
+    assert h.multi_items() == [("X", "keep"), ("set-cookie", "a=1"), ("Set-Cookie", "b=2")]
+    h.update(h)  # updating from itself changes nothing
+    assert h.get_all("set-cookie") == ["a=1", "b=2"] and h["x"] == "keep"
+
+
 # --------------------------------------------------------- status and JSON
 
 
