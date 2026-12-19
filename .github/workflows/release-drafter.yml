@@ -1,0 +1,63 @@
+name: Release drafter
+
+# On every push to main: update the draft GitHub release (notes grouped by PR
+# label, CalVer name/tag). On pull requests: label the PR from its branch name,
+# title and changed paths (.github/release-drafter.yml).
+# Publishing the draft triggers wheels.yml, which builds and uploads to PyPI.
+
+on:
+  push:
+    branches: [main]
+  # pull_request_target so PRs from forks get labels too. Safe here: the
+  # autolabel job never checks out or runs code from the PR.
+  pull_request_target:
+    types: [opened, reopened, synchronize, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  # pull_request_target runs on the base ref: key PRs by number so they do not cancel each other.
+  group: release-drafter-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  draft:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write  # create/update the draft release
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # tags, for the next CalVer
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      # release-drafter's version-resolver only does SemVer bumps.
+      - name: Next CalVer
+        id: next
+        run: echo "version=$(python scripts/bump_version.py --next --print)" >> "$GITHUB_OUTPUT"
+      - uses: release-drafter/release-drafter@v6
+        with:
+          version: ${{ steps.next.outputs.version }}
+          tag: v${{ steps.next.outputs.version }}
+          name: v${{ steps.next.outputs.version }}
+          disable-autolabeler: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+  autolabel:
+    if: github.event_name == 'pull_request_target'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write  # add labels
+    steps:
+      # No checkout (required for pull_request_target safety): release-drafter
+      # reads its config from the base branch through the GitHub API.
+      - uses: release-drafter/release-drafter@v6
+        with:
+          disable-releaser: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}

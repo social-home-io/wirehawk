@@ -16,10 +16,10 @@ from wirehawk.web import (
     FileResponse,
     HTTPBadRequest,
     HTTPFound,
-    LimitsConfig,
     Request,
     Response,
     RouteTableDef,
+    ServerLimits,
     StreamResponse,
     SyncRequest,
     json_response,
@@ -40,7 +40,7 @@ async def user(request: Request) -> Response:
 
 @routes.get("/sync/{name}")
 def sync_handler(request: SyncRequest) -> Response:
-    return json_response({"name": request.match_info["name"], "version": request.version})
+    return json_response({"name": request.match_info["name"], "version": request.http_version})
 
 
 @routes.post("/echo")
@@ -172,7 +172,7 @@ async def test_basic_routes_async_client(serve, cfg, mode):
             r = await c.head("/")
             assert r.status_code == 200 and r.content == b"" and r.headers["content-length"] == "5"
             r = await c.get("/sync/bob")
-            assert r.json() == {"name": "bob", "version": "1.1"}
+            assert r.json() == {"name": "bob", "version": "HTTP/1.1"}
 
 
 def test_basic_routes_sync_client(serve, cfg):
@@ -274,7 +274,7 @@ async def test_compression(serve, cfg):
 
 
 async def test_limits(serve, cfg):
-    with serve(make_app(), limits=LimitsConfig(max_body_size=1024, max_header_size=4096)) as srv:
+    with serve(make_app(), limits=ServerLimits(max_body_size=1024, max_header_size=4096)) as srv:
         async with AsyncClient(config=cfg, base_url=srv.url()) as c:
             r = await c.post("/echo", content=b"x" * 2048)
             assert r.status_code == 413

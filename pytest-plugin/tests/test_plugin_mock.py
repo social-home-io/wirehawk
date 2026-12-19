@@ -20,6 +20,7 @@ from wirehawk.client import (
     TooManyRedirects,
 )
 from wirehawk.client.interceptor import active_interceptor
+from wirehawk.http import Address
 from wirehawk.testing import UNSET, Call, MockResponse, MockRouter, UnmatchedRequestError
 from wirehawk.testing.mock import _is_loopback
 from wirehawk.web import Application, Response, SyncRequest, json_response
@@ -51,14 +52,14 @@ def test_json_response_is_a_real_response(mock: MockRouter, client: Client) -> N
     assert r.headers["content-length"] == str(len(r.content))
     assert r.http_version == "HTTP/1.1"
     assert r.url == r.request.url and str(r.url) == f"{API}/users"
-    assert r.remote_address == ("api.test", 443)
+    assert r.remote_address == Address("api.test", 443)
     assert r.tls is None
     assert r.history == []
     assert route.called and route.call_count == 1
 
 
 def test_text_content_and_version(mock: MockRouter, client: Client) -> None:
-    mock.get(f"{API}/t", text="héllo", http_version="2")
+    mock.get(f"{API}/t", text="héllo", http_version="HTTP/2")
     mock.get(f"{API}/b", content=b"\x00\x01", headers=[("Content-Type", "application/octet-stream")])
     mock.get(f"{API}/s", content="str body", http_version="HTTP/3")
     r = client.get(f"{API}/t")
@@ -93,8 +94,9 @@ def test_mock_response_validation() -> None:
         MockResponse(chunks=[b"a"], text="x")
     with pytest.raises(ValueError, match="status"):
         MockResponse(42)
-    with pytest.raises(ValueError, match="http_version"):
-        MockResponse(http_version="4")
+    for bad in ("4", "1.1", "HTTP/4"):
+        with pytest.raises(ValueError, match=r"http_version must be 'HTTP/1\.1'"):
+            MockResponse(http_version=bad)
     r = MockResponse(201, json={"a": 1}, headers={"content-type": "application/vnd+json"})
     assert r.status_code == 201 and r.json_body() == {"a": 1} and r.text_body == '{"a":1}'
     assert dict(r.header_list)["content-type"] == "application/vnd+json"

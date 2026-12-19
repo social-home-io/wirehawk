@@ -1,0 +1,50 @@
+# Labels used by release-drafter (.github/release-drafter.yml) for release-note
+# categories and autolabeling. Synced by .github/workflows/labels.yml; labels
+# not listed here are left alone.
+# Release-note categories
+- name: breaking
+  color: "b60205"
+  description: Breaking change (listed first in the release notes)
+- name: security
+  color: "d93f0b"
+  description: Security fix or hardening
+- name: feature
+  color: "0e8a16"
+  description: New feature
+- name: enhancement
+  color: "a2eeef"
+  description: Improvement to an existing feature
+- name: bugfix
+  color: "d73a4a"
+  description: Bug fix
+- name: performance
+  color: "fbca04"
+  description: Speed or memory improvement
+- name: dependencies
+  color: "0366d6"
+  description: Dependency update (Python, GitHub Actions or native libraries)
+- name: documentation
+  color: "0075ca"
+  description: Documentation only
+- name: ci
+  color: "ededed"
+  description: CI, packaging and release tooling
+- name: maintenance
+  color: "ededed"
+  description: Refactoring and housekeeping
+- name: skip-changelog
+  color: "ffffff"
+  description: Leave out of the release notes
+# Areas (set by the autolabeler from changed paths)
+- name: native
+  color: "5319e7"
+  description: C++ engine (core/src, core/cmake)
+- name: client
+  color: "c5def5"
+  description: wirehawk-client
+- name: server
+  color: "c5def5"
+  description: wirehawk-server
+- name: testing
+  color: "c5def5"
+  description: pytest-wirehawk

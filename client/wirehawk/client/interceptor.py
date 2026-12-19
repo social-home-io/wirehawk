@@ -40,12 +40,18 @@ class NativeResponseLike(Protocol):
     ``tls`` is ``None`` for plaintext; ``remote`` is ``(host, port)``.
     """
 
-    status: int
-    version: str
-    headers: list[tuple[str, str]]
-    stream: Any
-    tls: Any
-    remote: tuple[str, int]
+    @property
+    def status(self) -> int: ...
+    @property
+    def version(self) -> str: ...
+    @property
+    def headers(self) -> list[tuple[str, str]]: ...
+    @property
+    def stream(self) -> Any: ...
+    @property
+    def tls(self) -> Any: ...
+    @property
+    def remote(self) -> tuple[str, int]: ...
 
     def has_header(self, name: str) -> bool: ...
 

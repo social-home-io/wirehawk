@@ -217,7 +217,7 @@ std::string wire_alpn(const std::vector<std::string>& protos) {
 
 }  // namespace
 
-int alpn_select_cb(SSL* ssl, const unsigned char** out, unsigned char* outlen,
+int alpn_select_cb(SSL*, const unsigned char** out, unsigned char* outlen,
                    const unsigned char* in, unsigned int inlen, void* arg) {
   auto* tc = static_cast<TlsContext*>(arg);
   // Server preference order: walk our list, pick the first the client offers.

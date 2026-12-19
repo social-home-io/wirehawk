@@ -10,7 +10,7 @@ from enum import IntEnum
 from urllib.parse import unquote, urlsplit
 
 from wirehawk import _core
-from wirehawk.http import URL, Headers, HeadersInput
+from wirehawk.http import Headers, HeadersInput
 from wirehawk.json import JSONCodec, default_codec
 from wirehawk.tls import TLSConfig
 from wirehawk.websocket import WebSocketConfig
@@ -74,6 +74,8 @@ class Limits:
     max_headers: int = 256
     h2_initial_window_size: int = 4 * 1024 * 1024
     h2_connection_window_size: int = 16 * 1024 * 1024
+    #: Largest HTTP/2 response header list accepted (SETTINGS_MAX_HEADER_LIST_SIZE).
+    h2_max_header_list_size: int = 64 * 1024
     h3_initial_max_data: int = 16 * 1024 * 1024
     h3_initial_max_stream_data: int = 4 * 1024 * 1024
     h3_idle_timeout: float = 30.0
@@ -103,16 +105,21 @@ class ProxyConfig:
     """
 
     url: str
+    #: Extra headers for the proxy. Only ``Proxy-Authorization`` is supported
+    #: (it overrides credentials in ``url``); anything else raises ``ValueError``.
     headers: Mapping[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        unsupported = sorted(k for k in self.headers if k.lower() != "proxy-authorization")
+        if unsupported:
+            raise ValueError(
+                f"ProxyConfig.headers only supports Proxy-Authorization; unsupported: {', '.join(unsupported)}"
+            )
 
     @property
     def normalized_url(self) -> str:
         """``url`` with ``http://`` prepended when it has no scheme (``host:port``)."""
         return self.url if "://" in self.url else f"http://{self.url}"
-
-    @property
-    def parsed(self) -> URL:
-        return URL.parse(self.normalized_url)
 
     def to_native(self) -> _core.ProxyOptions:
         p = urlsplit(self.normalized_url)
@@ -225,6 +232,7 @@ class ClientConfig:
         lim.max_headers = self.limits.max_headers
         lim.h2_initial_window_size = self.limits.h2_initial_window_size
         lim.h2_connection_window_size = self.limits.h2_connection_window_size
+        lim.h2_max_header_list_size = self.limits.h2_max_header_list_size
         lim.h3_initial_max_data = self.limits.h3_initial_max_data
         lim.h3_initial_max_stream_data = self.limits.h3_initial_max_stream_data
         lim.h3_idle_timeout = self.limits.h3_idle_timeout

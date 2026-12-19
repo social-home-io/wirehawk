@@ -30,6 +30,10 @@ struct ServerTimeouts {
 struct Http1Settings {
   bool enabled = true;
   bool keepalive = true;
+  // Pipelined requests are answered in order, one at a time; the next one is
+  // parsed as soon as the current response is queued, while fewer than this
+  // many responses are still being written (0 behaves like 1: the next
+  // request waits until the previous response was written).
   size_t max_pipelined = 16;
 };
 
@@ -46,7 +50,7 @@ struct Http2Settings {
 };
 
 struct Http3Settings {
-  bool enabled = false;
+  bool enabled = false;  // listeners with ListenSpec::http3 are refused unless set
   uint64_t max_streams_bidi = 100;
   double idle_timeout = 30.0;
   uint64_t initial_max_data = 16 * 1024 * 1024;

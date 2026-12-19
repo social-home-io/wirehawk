@@ -1,0 +1,64 @@
+name: Native dependency updates
+
+# Dependabot cannot see the C/C++ libraries pinned in
+# core/cmake/WirehawkDeps.cmake. Check them weekly and keep a single issue
+# listing the outdated ones (closed again once everything is current).
+
+on:
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-deps
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      ISSUE_TITLE: "Native dependency updates available"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Compare pins with upstream releases
+        id: check
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        # Exit status 1 (outdated) is reported through the issue, not as a
+        # failed run; errors (status 2) fail the job in the last step.
+        run: python scripts/check_native_deps.py --markdown "$RUNNER_TEMP/body.md" --github-output || true
+      - name: Open, update or close the tracking issue
+        # Skipped if the script crashed before reporting (no outputs).
+        if: steps.check.outputs.errors != ''
+        env:
+          OUTDATED: ${{ steps.check.outputs.outdated }}
+          ERRORS: ${{ steps.check.outputs.errors }}
+        run: |
+          set -euo pipefail
+          number=$(gh issue list --state open --limit 200 --json number,title \
+            --jq '.[] | select(.title == env.ISSUE_TITLE) | .number' | head -n1)
+          if [ "${OUTDATED:-0}" != "0" ] || [ "${ERRORS:-0}" != "0" ]; then
+            if [ -n "$number" ]; then
+              gh issue edit "$number" --body-file "$RUNNER_TEMP/body.md"
+            else
+              gh issue create --title "$ISSUE_TITLE" --body-file "$RUNNER_TEMP/body.md"
+            fi
+          elif [ -n "$number" ]; then
+            gh issue close "$number" --comment "All pinned native dependencies are current."
+          fi
+      - name: Fail on check errors
+        if: steps.check.outputs.errors != '0'
+        run: |
+          echo "::error::scripts/check_native_deps.py reported errors; see the check step log"
+          exit 1

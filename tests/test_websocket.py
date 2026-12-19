@@ -13,7 +13,7 @@ def make_app() -> Application:
 
     @app.websocket("/ws")
     async def ws_echo(request: Request) -> None:
-        ws = await request.websocket(protocols=["chat", "other"])
+        ws = await request.websocket(subprotocols=["chat", "other"])
         async for msg in ws:
             if msg.type is WSMsgType.TEXT:
                 if msg.data == "close":

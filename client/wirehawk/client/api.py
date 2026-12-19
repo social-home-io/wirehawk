@@ -10,11 +10,12 @@ import atexit
 import threading
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from typing import Any, ClassVar
+from typing import ClassVar, Unpack
 
 from wirehawk.http import URL, HeadersInput
 from wirehawk.websocket import SyncWebSocket, WebSocketConfig
 
+from ._base import RequestKwargs
 from .models import Response
 from .sync_client import Client
 
@@ -58,41 +59,41 @@ class DefaultClient:
                 cls._client = None
 
 
-def request(method: str, url: str | URL, **kwargs: Any) -> Response:
+def request(method: str, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> Response:
     return DefaultClient.get().request(method, url, **kwargs)
 
 
 @contextmanager
-def stream(method: str, url: str | URL, **kwargs: Any) -> Iterator[Response]:
+def stream(method: str, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> Iterator[Response]:
     with DefaultClient.get().stream(method, url, **kwargs) as r:
         yield r
 
 
-def get(url: str | URL, **kwargs: Any) -> Response:
+def get(url: str | URL, **kwargs: Unpack[RequestKwargs]) -> Response:
     return request("GET", url, **kwargs)
 
 
-def head(url: str | URL, **kwargs: Any) -> Response:
+def head(url: str | URL, **kwargs: Unpack[RequestKwargs]) -> Response:
     return request("HEAD", url, **kwargs)
 
 
-def options(url: str | URL, **kwargs: Any) -> Response:
+def options(url: str | URL, **kwargs: Unpack[RequestKwargs]) -> Response:
     return request("OPTIONS", url, **kwargs)
 
 
-def delete(url: str | URL, **kwargs: Any) -> Response:
+def delete(url: str | URL, **kwargs: Unpack[RequestKwargs]) -> Response:
     return request("DELETE", url, **kwargs)
 
 
-def post(url: str | URL, **kwargs: Any) -> Response:
+def post(url: str | URL, **kwargs: Unpack[RequestKwargs]) -> Response:
     return request("POST", url, **kwargs)
 
 
-def put(url: str | URL, **kwargs: Any) -> Response:
+def put(url: str | URL, **kwargs: Unpack[RequestKwargs]) -> Response:
     return request("PUT", url, **kwargs)
 
 
-def patch(url: str | URL, **kwargs: Any) -> Response:
+def patch(url: str | URL, **kwargs: Unpack[RequestKwargs]) -> Response:
     return request("PATCH", url, **kwargs)
 
 

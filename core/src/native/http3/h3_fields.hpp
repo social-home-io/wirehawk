@@ -31,11 +31,15 @@ struct FieldList {
     nv.push_back(nghttp3_nv{reinterpret_cast<const uint8_t*>(n.data()), reinterpret_cast<const uint8_t*>(v.data()),
                             n.size(), v.size(), NGHTTP3_NV_FLAG_NONE});
   }
-  // Static strings that outlive the submit call.
-  void add_static(std::string_view name, std::string_view value) {
-    nv.push_back(nghttp3_nv{reinterpret_cast<const uint8_t*>(name.data()),
-                            reinterpret_cast<const uint8_t*>(value.data()), name.size(), value.size(),
-                            NGHTTP3_NV_FLAG_NONE});
+  // Adds the field with its name lower-cased (HTTP/3 field names).
+  void add_lower(std::string_view name, std::string_view value) {
+    store.emplace_back(name);
+    to_lower_inplace(store.back());
+    const std::string& n = store.back();
+    store.emplace_back(value);
+    const std::string& v = store.back();
+    nv.push_back(nghttp3_nv{reinterpret_cast<const uint8_t*>(n.data()), reinterpret_cast<const uint8_t*>(v.data()),
+                            n.size(), v.size(), NGHTTP3_NV_FLAG_NONE});
   }
 };
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from wirehawk import _core
 
 __all__ = ["PoolGroup"]
@@ -14,7 +16,8 @@ def _share(limit: int, shards: int, index: int) -> int:
 
 
 def _inflight(pool: _core.Pool) -> int:
-    return pool.inflight
+    inflight: int = pool.inflight
+    return inflight
 
 
 class PoolGroup:
@@ -34,7 +37,7 @@ class PoolGroup:
         shards = max(1, min([shards, *(n for n in (total, per_host) if n)]))
         # Pool.create copies the options and picks the engine's next I/O thread,
         # so shards land on different threads.
-        self.pools = []
+        self.pools: list[_core.Pool] = []
         for i in range(shards):
             if total:
                 options.max_connections = _share(total, shards, i)
@@ -52,10 +55,11 @@ class PoolGroup:
             return first
         return min(pools, key=_inflight)
 
-    @property
-    def connection_count(self) -> int:
-        return sum(p.connection_count for p in self.pools)
-
     def close_sync(self) -> None:
+        """Close every shard, blocking (each waits up to 5 s for its connections)."""
         for p in self.pools:
             p.close_sync()
+
+    async def aclose(self) -> None:
+        """Close the shards concurrently in worker threads, keeping the event loop free."""
+        await asyncio.gather(*(asyncio.to_thread(p.close_sync) for p in self.pools))

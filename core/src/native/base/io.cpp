@@ -157,20 +157,6 @@ IoThread& Engine::next() noexcept {
   return *threads_[rr_.fetch_add(1, std::memory_order_relaxed) % threads_.size()];
 }
 
-std::shared_ptr<Engine> Engine::default_engine() {
-  static std::mutex mu;
-  static std::weak_ptr<Engine> weak;
-  std::lock_guard lk(mu);
-  auto e = weak.lock();
-  if (!e) {
-    unsigned n = std::thread::hardware_concurrency();
-    n = n == 0 ? 1 : (n > 4 ? 4 : n);
-    e = Engine::create(n);
-    weak = e;
-  }
-  return e;
-}
-
 // --------------------------------------------------------- CompletionQueue
 CompletionQueue::CompletionQueue() {
 #if defined(__linux__)

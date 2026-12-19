@@ -3,23 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import functools
 import logging
 import time
 import traceback
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from concurrent.futures import Executor
 from typing import TYPE_CHECKING, Any
 
 from wirehawk import _core
 from wirehawk._runtime.bridge import LoopBridge
+from wirehawk.json import default_codec
 from wirehawk.websocket import AsyncWebSocket, CloseCode, SyncWebSocket
 
 from ._channel import AsyncChannel, SyncChannel
 from .compression import ResponseCompressor
 from .exceptions import HTTPException, HTTPMethodNotAllowed, HTTPNotFound
 from .request import BaseRequest, Request, SyncRequest
-from .response import Response, StreamResponse
+from .response import Response, StreamResponse, request_json_codec
 from .routing import MatchInfo, Route
 
 if TYPE_CHECKING:
@@ -37,6 +39,8 @@ class _DispatchBase:
         self.app = app
         self.config = app.config
         self.router = app.router
+        #: ServerConfig.json for json_response(); None for the default codec (nothing to set per request).
+        self.codec = self.config.json if self.config.json is not default_codec else None
         self.compressor = ResponseCompressor(self.config.compression) if self.config.compression.enabled else None
         self.access_log = logging.getLogger(self.config.access_log.logger) if self.config.access_log.enabled else None
 
@@ -54,10 +58,10 @@ class _DispatchBase:
             return HTTPMethodNotAllowed(request.method, allowed).to_response()
         return HTTPNotFound().to_response()
 
-    def finalize(self, request: BaseRequest, response: Any) -> StreamResponse | None:
+    def finalize(self, request: BaseRequest, response: object) -> StreamResponse | None:
         """Validate a handler result; ``None`` means nothing to send (WebSocket)."""
         if response is None:
-            if request.state.get("_websocket"):
+            if request._websocket is not None:
                 return None
             raise TypeError(f"handler for {request.method} {request.path} returned None")
         if not isinstance(response, StreamResponse):
@@ -72,11 +76,11 @@ class _DispatchBase:
         status = response.status if response is not None else 101
         self.access_log.log(
             self.config.access_log.level,
-            '%s "%s %s HTTP/%s" %d %.3fms',
-            request.remote[0],
+            '%s "%s %s %s" %d %.3fms',
+            request.remote_address.host,
             request.method,
             request.raw_path,
-            request.version,
+            request.http_version,
             status,
             (time.perf_counter() - start) * 1000,
         )
@@ -94,7 +98,7 @@ class AsyncDispatcher(_DispatchBase):
         self.tasks: set[asyncio.Task[None]] = set()
         self.chain = self._build_chain()
 
-    def _build_chain(self) -> Callable[[Request, Route | None], Any] | None:
+    def _build_chain(self) -> Callable[[Request], Awaitable[Any]] | None:
         """Compose middlewares around the route handler; ``None`` when there are none (fast path)."""
         if not self.app.middlewares:
             return None
@@ -106,41 +110,50 @@ class AsyncDispatcher(_DispatchBase):
             if route.is_async:
                 return await route.handler(request)
             sreq = _sync_view(request)
+            # copy_context(): the handler sees the request's context variables (JSON codec, user vars).
+            ctx = contextvars.copy_context()
             try:
-                return await self.loop.run_in_executor(self.executor, route.handler, sreq)
+                return await self.loop.run_in_executor(self.executor, ctx.run, route.handler, sreq)
             finally:
                 request._channel.started |= sreq._channel.started
+                if sreq._websocket is not None:
+                    request._websocket = sreq._websocket
 
-        handler: Callable[[Request], Any] = call_route
+        handler: Callable[[Request], Awaitable[Any]] = call_route
         for mw in reversed(self.app.middlewares):
+            # MiddlewareFunc is Callable[[Any, Any], Any]: mypy cannot see the `handler` parameter name.
             handler = functools.partial(mw, handler=handler)  # type: ignore[call-arg]
-        return lambda request, _route: handler(request)
+        return handler
 
     # Called by the native bridge, on the loop thread, once per request.
     def __call__(self, ex: _core.Exchange) -> None:
         request = Request(AsyncChannel(ex, self.bridge), self.app, MatchInfo())
         match = self.router.resolve(ex.method, request.path)
         route = match.route
-        if route is None and self.chain is None:
-            self.no_route(request, match.allowed).send_sync(request)  # type: ignore[arg-type]
-            return
-        request.match_info = MatchInfo(route, match.params, match.allowed)
-        if self.chain is None and not route.is_async:  # type: ignore[union-attr]
-            self.workers.submit(self._run_sync, request, route)
-            return
-        task = asyncio.Task(self._run(request, route), loop=self.loop, eager_start=True)
+        handler = self.chain
+        if handler is None:  # no middlewares: answer unmatched requests and sync handlers right here
+            if route is None:
+                self.no_route(request, match.allowed)._respond(request)
+                return
+            request.match_info = MatchInfo(route, match.params, match.allowed)
+            if not route.is_async:
+                self.workers.submit(self._run_sync, request, route)
+                return
+            handler = route.handler
+        else:
+            request.match_info = MatchInfo(route, match.params, match.allowed)
+        task = asyncio.Task(self._run(request, handler), loop=self.loop, eager_start=True)
         if not task.done():
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)
 
-    async def _run(self, request: Request, route: Route | None) -> None:
+    async def _run(self, request: Request, handler: Callable[[Request], Awaitable[Any]]) -> None:
         start = time.perf_counter()
+        if self.codec is not None:
+            request_json_codec.set(self.codec)  # this task's own context: no reset needed
         response: StreamResponse | None
         try:
-            if self.chain is not None:
-                result = await self.chain(request, route)
-            else:
-                result = await route.handler(request)  # type: ignore[union-attr]
+            result = await handler(request)
             response = self.finalize(request, result)
             if response is not None:
                 await response.send_async(request)
@@ -154,7 +167,7 @@ class AsyncDispatcher(_DispatchBase):
         self.log_access(request, response, start)
 
     async def _close_websocket(self, request: Request, code: CloseCode) -> None:
-        ws = request.state.get("_websocket")
+        ws = request._websocket
         if ws is None or ws.closed:
             return
         try:
@@ -169,7 +182,7 @@ class AsyncDispatcher(_DispatchBase):
             ws.abort()
 
     async def _fail(self, request: Request, exc: BaseException) -> StreamResponse | None:
-        if request.state.get("_websocket"):
+        if request._websocket is not None:
             log.error("WebSocket handler failed", exc_info=exc)
             await self._close_websocket(request, CloseCode.INTERNAL_ERROR)
             return None
@@ -188,6 +201,7 @@ class AsyncDispatcher(_DispatchBase):
         sreq = _sync_view(request)
         start = time.perf_counter()
         response: StreamResponse | None = None
+        token = request_json_codec.set(self.codec) if self.codec is not None else None
         try:
             response = self.finalize(sreq, route.handler(sreq))
             if response is not None:
@@ -196,6 +210,9 @@ class AsyncDispatcher(_DispatchBase):
                 _close_websocket_sync(sreq, CloseCode.NORMAL)
         except BaseException as exc:
             response = _send_error_sync(self, sreq, exc)
+        finally:
+            if token is not None:
+                request_json_codec.reset(token)
         self.log_access(sreq, response, start)
 
     async def drain(self, timeout: float) -> None:
@@ -222,6 +239,7 @@ class ThreadedDispatcher(_DispatchBase):
         super().__init__(app)
         handler: Callable[[SyncRequest], Any] = self._call_route
         for mw in reversed(app.middlewares):
+            # MiddlewareFunc is Callable[[Any, Any], Any]: mypy cannot see the `handler` parameter name.
             handler = functools.partial(mw, handler=handler)  # type: ignore[call-arg]
         self.chain = handler
 
@@ -230,12 +248,13 @@ class ThreadedDispatcher(_DispatchBase):
         route = request.match_info.route
         if route is None:
             request.match_info.raise_unmatched(request.method)
-        return route.handler(request)  # type: ignore[union-attr]
+        return route.handler(request)
 
     def __call__(self, ex: _core.Exchange) -> None:
         request = SyncRequest(SyncChannel(ex), self.app, MatchInfo())
         start = time.perf_counter()
         response: StreamResponse | None = None
+        token = request_json_codec.set(self.codec) if self.codec is not None else None
         try:
             match = self.router.resolve(ex.method, request.path)
             request.match_info = MatchInfo(match.route, match.params, match.allowed)
@@ -246,6 +265,9 @@ class ThreadedDispatcher(_DispatchBase):
                 _close_websocket_sync(request, CloseCode.NORMAL)
         except BaseException as exc:
             response = _send_error_sync(self, request, exc)
+        finally:
+            if token is not None:
+                request_json_codec.reset(token)
         self.log_access(request, response, start)
 
 
@@ -257,7 +279,7 @@ def _sync_view(request: Request) -> SyncRequest:
 
 
 def _send_error_sync(d: _DispatchBase, request: SyncRequest, exc: BaseException) -> StreamResponse | None:
-    if request.state.get("_websocket"):
+    if request._websocket is not None:
         log.error("WebSocket handler failed", exc_info=exc)
         _close_websocket_sync(request, CloseCode.INTERNAL_ERROR)
         return None
@@ -274,7 +296,7 @@ def _send_error_sync(d: _DispatchBase, request: SyncRequest, exc: BaseException)
 
 def _close_websocket_sync(request: SyncRequest, code: CloseCode) -> None:
     """Close a WebSocket its handler left open (1000 on return, 1011 on error)."""
-    ws = request.state.get("_websocket")
+    ws = request._websocket
     if ws is None or ws.closed:
         return
     try:

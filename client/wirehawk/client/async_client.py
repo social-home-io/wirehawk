@@ -4,27 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, Unpack
 
 from wirehawk._runtime import LoopBridge
 from wirehawk.exceptions import ConnectError
-from wirehawk.http import URL, Headers, HeadersInput, QueryParams
+from wirehawk.http import URL, HeadersInput, QueryParams
 from wirehawk.websocket import AsyncWebSocket, WebSocketConfig
 
-from ._base import _REDIRECT_CODES, USE_CLIENT_DEFAULT, AuthInput, BaseClient, UseClientDefault
-from .auth import NoAuth
-from .config import HTTPVersion, Timeout
+from ._base import USE_CLIENT_DEFAULT, AuthArg, BaseClient, FollowArg, RequestKwargs, TimeoutArg
+from .config import HTTPVersion
 from .encoding import FilesInput
-from .interceptor import RequestInterceptor, _state
+from .interceptor import _state
 from .models import Request, Response
 
 __all__ = ["AsyncClient"]
-
-TimeoutArg = Timeout | float | None | UseClientDefault
-AuthArg = AuthInput | UseClientDefault
-FollowArg = bool | UseClientDefault
 
 
 class AsyncClient(BaseClient):
@@ -37,6 +32,13 @@ class AsyncClient(BaseClient):
     ...     r = await client.get("https://example.com")
     """
 
+    def _loop_bridge(self) -> LoopBridge:
+        """The bridge to the running event loop (re-created when the loop changed)."""
+        bridge = self._bridge
+        if bridge is None or bridge.closed or bridge.loop is not asyncio.get_running_loop():
+            bridge = self._bridge = LoopBridge.current()
+        return bridge
+
     async def send(
         self,
         request: Request,
@@ -45,84 +47,44 @@ class AsyncClient(BaseClient):
         auth: AuthArg = USE_CLIENT_DEFAULT,
         follow_redirects: FollowArg = USE_CLIENT_DEFAULT,
     ) -> Response:
-        auth_obj = self._effective_auth(auth)
-        flow = self._flow(request, auth_obj, self._resolve_redirects(follow_redirects))
-        outgoing = next(flow)
-        previous: Response | None = None
-        if type(auth_obj) is NoAuth:
-            # Fast path: one exchange unless the response is a redirect.
-            response = await self._send_single(outgoing, stream)
-            if response.status_code not in _REDIRECT_CODES:
-                flow.close()
-                response.history = []
-                return response
-            try:
-                outgoing = flow.send(response)
-            except StopIteration as done:
-                return done.value  # type: ignore[no-any-return]
-            previous = response
-        while True:
-            if previous is not None:
-                previous.close()
-            response = await self._send_single(outgoing, stream)
-            try:
-                outgoing = flow.send(response)
-            except StopIteration as done:
-                return done.value  # type: ignore[no-any-return]
-            previous = response
+        """Send a prepared request, following redirects and auth challenges."""
+        flow = self._begin_send(request, auth, follow_redirects)
+        while (response := flow.advance(await self._send_single(flow.outgoing, stream))) is None:
+            pass
+        return response
 
     async def _send_single(self, request: Request, stream: bool) -> Response:
+        """One exchange on the network (or with the installed interceptor), with connect retries."""
         if self._closed:
             raise RuntimeError("client is closed")
+        bridge = self._loop_bridge()
         interceptor = _state.active
-        if interceptor is not None and interceptor.intercepts(self, request):
-            return await self._send_intercepted(interceptor, request, stream)
-        bridge = self._bridge
-        if bridge is None or bridge.closed or bridge.loop is not asyncio.get_running_loop():
-            bridge = self._bridge = LoopBridge.current()
-        pool = self._pool_for(request.url)
-        args = self._native_call(request, stream)
-        attempts = self.config.retries.connect_retries
-        delay = self.config.retries.backoff_factor
-        while True:
-            start = time.perf_counter()
-            fut = bridge.loop.create_future()
-            pool.request(*args, bridge.native, fut)
-            try:
-                native = await fut
-                break
-            except ConnectError:
-                if attempts <= 0:
-                    raise
-                attempts -= 1
-                await asyncio.sleep(delay)
-                delay *= 2
-        response = Response(native, request, elapsed=time.perf_counter() - start, codec=self.config.json, bridge=bridge)
-        self._store_cookies(response)
-        return response
-
-    async def _send_intercepted(self, interceptor: RequestInterceptor, request: Request, stream: bool) -> Response:
-        """Like the network path, but the response comes from ``interceptor`` (see :mod:`.interceptor`)."""
-        bridge = self._bridge
-        if bridge is None or bridge.closed or bridge.loop is not asyncio.get_running_loop():
-            bridge = self._bridge = LoopBridge.current()
-        self._wire_headers(request)
-        attempts = self.config.retries.connect_retries
-        delay = self.config.retries.backoff_factor
+        if interceptor is not None and not interceptor.intercepts(self, request):
+            interceptor = None
+        if interceptor is None:
+            pool = self._pool_for(request.url)
+            args = self._native_call(request, stream)
+        else:
+            self._wire_headers(request)
+        backoff: Iterator[float] | None = None
         while True:
             start = time.perf_counter()
             try:
-                native = await interceptor.send_async(self, request, stream)
+                if interceptor is None:
+                    fut = bridge.loop.create_future()
+                    pool.request(*args, bridge.native, fut)
+                    native = await fut
+                else:
+                    native = await interceptor.send_async(self, request, stream)
                 break
             except ConnectError:
-                if attempts <= 0:
+                if backoff is None:
+                    backoff = self._connect_backoff()
+                delay = next(backoff, None)
+                if delay is None:
                     raise
-                attempts -= 1
                 await asyncio.sleep(delay)
-                delay *= 2
-        response = Response(native, request, elapsed=time.perf_counter() - start, codec=self.config.json, bridge=bridge)
-        self._store_cookies(response)
-        return response
+        return self._response(native, request, time.perf_counter() - start, bridge)
 
     async def request(
         self,
@@ -141,6 +103,7 @@ class AsyncClient(BaseClient):
         follow_redirects: FollowArg = USE_CLIENT_DEFAULT,
         http_version: HTTPVersion | None = None,
     ) -> Response:
+        """Build and send a request (the verb helpers take the same keyword arguments)."""
         request = self.build_request(
             method,
             url,
@@ -157,37 +120,43 @@ class AsyncClient(BaseClient):
         return await self.send(request, auth=auth, follow_redirects=follow_redirects)
 
     @asynccontextmanager
-    async def stream(self, method: str, url: str | URL, **kwargs: Any) -> AsyncIterator[Response]:
-        auth = kwargs.pop("auth", USE_CLIENT_DEFAULT)
-        follow = kwargs.pop("follow_redirects", USE_CLIENT_DEFAULT)
-        request = self.build_request(method, url, **kwargs)
-        response = await self.send(request, stream=True, auth=auth, follow_redirects=follow)
+    async def stream(self, method: str, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> AsyncIterator[Response]:
+        """Send a request and stream the response body (``async with client.stream(...) as r``)."""
+        request = self._build_from(method, url, kwargs)
+        response = await self.send(
+            request,
+            stream=True,
+            auth=kwargs.get("auth", USE_CLIENT_DEFAULT),
+            follow_redirects=kwargs.get("follow_redirects", USE_CLIENT_DEFAULT),
+        )
         try:
             yield response
         finally:
             response.close()
 
-    async def get(self, url: str | URL, **kwargs: Any) -> Response:
+    # --------------------------------------------------------- verb helpers
+    async def get(self, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> Response:
         return await self.request("GET", url, **kwargs)
 
-    async def head(self, url: str | URL, **kwargs: Any) -> Response:
+    async def head(self, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> Response:
         return await self.request("HEAD", url, **kwargs)
 
-    async def options(self, url: str | URL, **kwargs: Any) -> Response:
+    async def options(self, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> Response:
         return await self.request("OPTIONS", url, **kwargs)
 
-    async def delete(self, url: str | URL, **kwargs: Any) -> Response:
+    async def delete(self, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> Response:
         return await self.request("DELETE", url, **kwargs)
 
-    async def post(self, url: str | URL, **kwargs: Any) -> Response:
+    async def post(self, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> Response:
         return await self.request("POST", url, **kwargs)
 
-    async def put(self, url: str | URL, **kwargs: Any) -> Response:
+    async def put(self, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> Response:
         return await self.request("PUT", url, **kwargs)
 
-    async def patch(self, url: str | URL, **kwargs: Any) -> Response:
+    async def patch(self, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> Response:
         return await self.request("PATCH", url, **kwargs)
 
+    # ------------------------------------------------------------ websocket
     async def websocket(
         self,
         url: str | URL,
@@ -197,52 +166,24 @@ class AsyncClient(BaseClient):
         config: WebSocketConfig | None = None,
         timeout: TimeoutArg = USE_CLIENT_DEFAULT,
     ) -> AsyncWebSocket:
-        target = self._ws_target(url)
-        hdrs = Headers(self.headers)
-        for name in ("accept-encoding", "accept"):
-            hdrs.pop(name, None)
-        if headers is not None:
-            hdrs.update(headers)
-        if subprotocols:
-            hdrs["Sec-WebSocket-Protocol"] = ", ".join(subprotocols)
-        http_url = URL.parse(str(target).replace("ws", "http", 1))
-        req_timeout = None if isinstance(timeout, UseClientDefault) else Timeout.of(timeout)
-        req = Request("GET", http_url, hdrs, timeout=req_timeout)
-        pool = self._pool_for(http_url)
-        bridge = self._bridge
-        if bridge is None or bridge.closed or bridge.loop is not asyncio.get_running_loop():
-            bridge = self._bridge = LoopBridge.current()
-        ws_cfg = config or self.config.websocket
+        """Open a WebSocket (``ws://`` / ``wss://``, or an http(s) URL)."""
+        handshake = self._websocket_open(url, headers, subprotocols, config, timeout)
+        bridge = self._loop_bridge()
         fut = bridge.loop.create_future()
-        pool.websocket(
-            target.scheme,
-            target.host,
-            target.effective_port,
-            target.target,
-            self._wire_headers(req),
-            self._options(req, False),
-            ws_cfg.to_native(),
-            bridge.native,
-            fut,
-        )
+        handshake.pool.websocket(*handshake.native_args, bridge.native, fut)
         native_ws, _response, protocol, extensions = await fut
-        if subprotocols and protocol and protocol not in subprotocols:
-            native_ws.abort()
-            raise ConnectError(f"server selected unexpected subprotocol {protocol!r}")
+        handshake.check_subprotocol(native_ws, protocol)
         return AsyncWebSocket(native_ws, bridge, subprotocol=protocol, extensions=extensions, codec=self.config.json)
 
+    # ------------------------------------------------------------ lifecycle
     async def aclose(self) -> None:
-        self._close_pools()
+        """Close every pool without blocking the event loop (shards close concurrently in threads)."""
+        groups = self._detach_pools()
+        if groups:
+            await asyncio.gather(*(group.aclose() for group in groups))
 
     async def __aenter__(self) -> AsyncClient:
         return self
 
     async def __aexit__(self, *exc: object) -> None:
         await self.aclose()
-
-    def __del__(self) -> None:
-        try:
-            if not self._closed:
-                self._close_pools()
-        except Exception:
-            pass

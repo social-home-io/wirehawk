@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar, TypedDict, Unpack
 
 from wirehawk.http import Headers, HeadersInput, reason_phrase
+
+if TYPE_CHECKING:
+    from .response import Response
 
 __all__ = [
     "HTTPBadRequest",
@@ -33,6 +36,16 @@ __all__ = [
     "HTTPUnprocessableEntity",
     "HTTPUnsupportedMediaType",
 ]
+
+
+class HTTPExceptionKwargs(TypedDict, total=False):
+    """Keyword arguments of :class:`HTTPException` (accepted by every subclass)."""
+
+    text: str | None
+    body: bytes | None
+    headers: HeadersInput
+    content_type: str | None
+    reason: str | None
 
 
 class HTTPException(Exception):
@@ -64,8 +77,8 @@ class HTTPException(Exception):
             self.headers["Content-Type"] = content_type
         super().__init__(f"{self.status} {self.reason}")
 
-    def to_response(self):  # -> Response (import cycle)
-        from .response import Response
+    def to_response(self) -> Response:
+        from .response import Response  # import cycle: response.py raises HTTP exceptions
 
         return Response(body=self.body, status=self.status, headers=self.headers, reason=self.reason)
 
@@ -73,7 +86,7 @@ class HTTPException(Exception):
 class HTTPRedirection(HTTPException):
     status = 302
 
-    def __init__(self, location: str, **kw) -> None:
+    def __init__(self, location: str, **kw: Unpack[HTTPExceptionKwargs]) -> None:
         if not location or any(c in location for c in "\r\n\0"):
             raise ValueError("invalid redirect location")
         kw.setdefault("text", None)
@@ -129,7 +142,7 @@ class HTTPNotFound(HTTPError):
 class HTTPMethodNotAllowed(HTTPError):
     status = 405
 
-    def __init__(self, method: str, allowed: Iterable[str], **kw) -> None:
+    def __init__(self, method: str, allowed: Iterable[str], **kw: Unpack[HTTPExceptionKwargs]) -> None:
         super().__init__(**kw)
         self.method = method
         self.allowed = frozenset(allowed)

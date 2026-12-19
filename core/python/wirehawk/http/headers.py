@@ -86,7 +86,7 @@ class Headers(MutableMapping[str, str]):
     def __repr__(self) -> str:
         return f"Headers({self._items!r})"
 
-    @overload  # type: ignore[override]
+    @overload  # type: ignore[override]  # narrower than MutableMapping.get: values are always str
     def get(self, key: str) -> str | None: ...
     @overload
     def get(self, key: str, default: str) -> str: ...
@@ -107,14 +107,14 @@ class Headers(MutableMapping[str, str]):
         """Append a field without removing existing ones."""
         self._items.append((key, str(value)))
 
-    def setdefault(self, key: str, default: str = "") -> str:  # type: ignore[override]
+    def setdefault(self, key: str, default: str = "") -> str:
         existing = self.get(key)
         if existing is not None:
             return existing
         self._items.append((key, default))
         return default
 
-    def update(self, other: HeadersInput = None, /, **kwargs: str) -> None:  # type: ignore[override]
+    def update(self, other: HeadersInput = None, /, **kwargs: str) -> None:  # type: ignore[override]  # also accepts Headers / pairs
         if other is not None:
             src = (
                 other.multi_items()

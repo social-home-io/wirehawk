@@ -13,7 +13,7 @@ def make_app() -> Application:
 
     @app.get("/")
     async def index(request: Request) -> Response:
-        return json_response({"version": request.version, "tls": request.tls.version if request.tls else None})
+        return json_response({"version": request.http_version, "tls": request.tls.version if request.tls else None})
 
     @app.post("/echo")
     async def echo(request: Request) -> Response:
@@ -21,7 +21,7 @@ def make_app() -> Application:
 
     @app.get("/sync")
     def sync(request) -> Response:
-        return Response(text=f"sync over {request.version}")
+        return Response(text=f"sync over {request.http_version}")
 
     return app
 
@@ -33,11 +33,11 @@ async def test_forced_http3(serve, pki):
         async with AsyncClient(config=cfg) as c:
             r = await c.get(base + "/")
             assert r.http_version == "HTTP/3"
-            assert r.json() == {"version": "3", "tls": "TLSv1.3"}
+            assert r.json() == {"version": "HTTP/3", "tls": "TLSv1.3"}
             payload = os.urandom(3 * 1024 * 1024)
             r = await c.post(base + "/echo", content=payload)
             assert r.content == payload
-            assert (await c.get(base + "/sync")).text == "sync over 3"
+            assert (await c.get(base + "/sync")).text == "sync over HTTP/3"
 
 
 def test_alt_svc_upgrade_to_http3(serve, pki):

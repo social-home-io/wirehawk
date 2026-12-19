@@ -1,10 +1,7 @@
-// Native server, request exchanges and the sync worker pool.
-#include <condition_variable>
-#include <deque>
-#include <thread>
-
+// Native server, request exchanges and the sync worker pool binding.
 #include "bind_common.hpp"
 #include "server/server.hpp"
+#include "worker_pool.hpp"
 
 namespace whpy {
 
@@ -26,118 +23,6 @@ wh::Headers response_headers(nb::handle seq) {
 void check_status(int status) {
   if (status < 100 || status > 999) throw nb::value_error("status code must be in [100, 999]");
 }
-
-// Native threads running Python callables (sync handlers).
-//
-// GIL strategy (as in aiolibdatachannel's inbox): a worker takes the GIL
-// once and keeps it while the queue has work, draining bursts without a
-// GIL hand-off per job. More workers are woken only when needed:
-//  * immediately, when queued jobs outnumber draining workers;
-//  * by a supervisor thread, when the oldest queued job has waited longer
-//    than `kStall` (the draining workers are probably blocked in I/O with
-//    the GIL released). The supervisor only ticks while jobs are queued.
-// CPU-bound bursts therefore stay on one thread (no GIL ping-pong), while
-// blocking handlers still overlap.
-class WorkerPool {
- public:
-  using Job = std::function<void()>;  // runs with the GIL held
-  static constexpr auto kStall = std::chrono::microseconds(1000);
-
-  explicit WorkerPool(unsigned n) {
-    if (n == 0) n = 1;
-    for (unsigned i = 0; i < n; ++i) threads_.emplace_back([this] { run(); });
-    if (n > 1) supervisor_ = std::thread([this] { supervise(); });
-  }
-  ~WorkerPool() { stop(); }
-
-  void push(Job job) {
-    bool wake, was_empty;
-    {
-      std::lock_guard lk(mu_);
-      was_empty = q_.empty();
-      q_.push_back(Entry{std::move(job), Clock::now()});
-      wake = q_.size() > draining_ && idle_ > 0;
-    }
-    if (wake) cv_.notify_one();
-    if (was_empty) sup_cv_.notify_one();
-  }
-
-  void stop() {
-    {
-      std::lock_guard lk(mu_);
-      if (stopped_) return;
-      stopped_ = true;
-    }
-    cv_.notify_all();
-    sup_cv_.notify_all();
-    auto self = std::this_thread::get_id();
-    for (auto& t : threads_)
-      if (t.joinable() && t.get_id() != self) t.join();
-    if (supervisor_.joinable() && supervisor_.get_id() != self) supervisor_.join();
-  }
-
- private:
-  using Clock = std::chrono::steady_clock;
-  struct Entry {
-    Job job;
-    Clock::time_point queued;
-  };
-
-  void run() {
-    std::unique_lock lk(mu_);
-    for (;;) {
-      ++idle_;
-      cv_.wait(lk, [&] { return stopped_ || !q_.empty(); });
-      --idle_;
-      if (q_.empty()) return;  // stopped and drained
-      ++draining_;
-      lk.unlock();
-      if (!Py_IsInitialized()) return;
-      {
-        nb::gil_scoped_acquire g;
-        for (;;) {
-          Job job;
-          {
-            std::lock_guard l2(mu_);
-            if (q_.empty()) break;
-            job = std::move(q_.front().job);
-            q_.pop_front();
-          }
-          job();  // destroyed under the GIL at the end of this scope
-        }
-      }
-      lk.lock();
-      --draining_;
-    }
-  }
-
-  void supervise() {
-    std::unique_lock lk(mu_);
-    while (!stopped_) {
-      if (q_.empty()) {
-        sup_cv_.wait(lk, [&] { return stopped_ || !q_.empty(); });
-        continue;
-      }
-      auto age = Clock::now() - q_.front().queued;
-      if (age >= kStall) {
-        if (idle_ > 0) cv_.notify_one();
-        sup_cv_.wait_for(lk, kStall);
-      } else {
-        sup_cv_.wait_for(lk, kStall - age);
-      }
-    }
-  }
-
-  std::vector<std::thread> threads_;
-  std::thread supervisor_;
-  std::mutex mu_;
-  std::condition_variable cv_;
-  std::condition_variable sup_cv_;
-  std::deque<Entry> q_;
-  size_t draining_ = 0;
-  size_t idle_ = 0;
-  bool stopped_ = false;
-};
 
 // Server handler job: call the Python handler, answer 500 if it raises.
 WorkerPool::Job handler_job(const PyRef& handler, ExPtr ex) {
@@ -242,7 +127,7 @@ void op_sync(Op&& op) {
   if (e) raise_error(e);
 }
 
-nb::object chunk_to_py(const wh::Payload& p, bool eof) {
+nb::bytes chunk_to_py(const wh::Payload& p, bool eof) {
   if (eof) return nb::bytes("", 0);
   return nb::bytes(p.data, p.size);
 }
@@ -356,11 +241,12 @@ void init_server(nb::module_& m) {
         std::string().swap(e.body);
         return b;
       })
-      .def_prop_ro("remote", [](const wh::Exchange& e) { return nb::make_tuple(e.peer.address, e.peer.port); })
+      .def_prop_ro("remote", [](const wh::Exchange& e) { return nb::make_tuple(e.peer.address, e.peer.port); },
+                   nb::for_getter(nb::sig("def remote(self, /) -> tuple[str, int]")))
       .def_prop_ro("tls", [](const wh::Exchange& e) -> nb::object {
         if (!e.peer.tls) return nb::none();
         return nb::cast(*e.peer.tls);
-      })
+      }, nb::for_getter(nb::sig("def tls(self, /) -> TlsInfo | None")))
       .def("respond", [](ExPtr ex, int status, nb::handle headers, nb::handle body) {
         check_status(status);
         wh::Headers h = response_headers(headers);
@@ -447,7 +333,7 @@ void init_server(nb::module_& m) {
         R r = wait_slot(slot);
         if (r.e) raise_error(r.e);
         return r.ws;
-      })
+      }, nb::arg("headers"), nb::arg("options"))
       .def("abort", [](ExPtr ex) { ex->abort(); });
 }
 

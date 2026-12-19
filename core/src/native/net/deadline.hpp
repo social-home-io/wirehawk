@@ -19,7 +19,6 @@ class Deadline {
   explicit Deadline(IoThread& io) : timer_(io.context()), alive_(std::make_shared<char>(0)) {}
   ~Deadline() {
     alive_.reset();
-    asio::error_code ec;
     timer_.cancel();
   }
   Deadline(const Deadline&) = delete;

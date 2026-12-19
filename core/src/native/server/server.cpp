@@ -168,18 +168,17 @@ struct Server::TcpListener : std::enable_shared_from_this<TcpListener> {
 
   void accept() {
     if (!acceptor.is_open()) return;
-    IoThread& target = core->engine->next();
+    IoThread* target = &core->engine->next();
     // Weak capture: a pending accept must not keep the listener (and through
-    // it the core and engine) alive; Server::listeners_ owns it.
+    // it the core and engine) alive; Server::listeners_ owns it. `target` is
+    // only used once `self` is locked: self->core->engine owns that thread.
     std::weak_ptr<TcpListener> weak = shared_from_this();
-    acceptor.async_accept(target.context(), [weak, &target](const asio::error_code& ec, tcp::socket s) {
+    acceptor.async_accept(target->context(), [weak, target](const asio::error_code& ec, tcp::socket s) {
       auto self = weak.lock();
       if (!self || ec == asio::error::operation_aborted || !self->acceptor.is_open()) return;
       if (!ec && !self->core->draining.load()) {
         auto sock = std::make_shared<tcp::socket>(std::move(s));
-        asio::post(target.context(), [self, &target, sock] {
-          self->core->serve_tcp(target, std::move(*sock), self->tls);
-        });
+        target->submit([self, target, sock] { self->core->serve_tcp(*target, std::move(*sock), self->tls); });
       }
       if (ec == asio::error::no_descriptors || ec == asio::error::no_buffer_space) {
         // EMFILE: back off briefly instead of spinning.
@@ -204,7 +203,6 @@ Server::Server(std::shared_ptr<Engine> engine, ServerConfig cfg, RequestHandler 
 
 Server::~Server() {
   for (auto& l : listeners_) {
-    asio::error_code ec;
     auto lp = l;
     l->io.submit([lp] {
       asio::error_code e;
@@ -292,10 +290,12 @@ void Server::stop(double grace, std::function<void()> done) {
   st->done = std::move(done);
   auto& io = core_->engine->at(0);
   std::weak_ptr<ServerCore> weak_core = core_;
+  std::weak_ptr<Engine> weak_engine = core_->engine;
   // Runs once: when the last connection leaves or the grace period ends.
   // Cancels the grace timer and clears the idle callback so nothing keeps
-  // the ServerCore (and through it the Engine) alive afterwards.
-  auto fire = [st, weak_core, &io] {
+  // the ServerCore (and through it the Engine) alive afterwards. It may run
+  // after the core is gone (grace timer), so it holds nothing by reference.
+  auto fire = [st, weak_core, weak_engine] {
     std::function<void()> d;
     std::shared_ptr<asio::steady_timer> timer;
     {
@@ -305,7 +305,8 @@ void Server::stop(double grace, std::function<void()> done) {
       d = std::move(st->done);
       timer = std::move(st->timer);
     }
-    if (timer) io.submit([timer] { timer->cancel(); });
+    if (timer)
+      if (auto engine = weak_engine.lock()) engine->at(0).submit([timer] { timer->cancel(); });
     if (auto core = weak_core.lock()) core->set_idle_callback(nullptr);
     if (d) d();
   };

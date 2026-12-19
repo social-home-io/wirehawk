@@ -1,10 +1,24 @@
 version: 2
+# The C/C++ libraries pinned in core/cmake/WirehawkDeps.cmake are invisible to
+# Dependabot; .github/workflows/native-deps.yml covers them.
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
   - package-ecosystem: pip
-    directories: ["/core", "/client", "/server", "/meta"]
+    # Root: requirements-test.txt / requirements-dev.txt; the others: build
+    # requirements and runtime dependencies in each pyproject.toml.
+    directories: ["/", "/core", "/client", "/server", "/pytest-plugin", "/meta"]
     schedule:
       interval: weekly
+    ignore:
+      # Released in lockstep from this repo; pins are set by scripts/bump_version.py.
+      - dependency-name: "wirehawk*"
+      - dependency-name: "pytest-wirehawk"
+    groups:
+      python-dev-tools:
+        patterns: ["*"]

@@ -1,8 +1,12 @@
 name: Wheels
 
+# Release builds: publishing a GitHub release (normally the draft kept by
+# release-drafter.yml) runs this workflow; the version comes from the release
+# tag (vYYYY.M.PATCH[bN]), is written into every package in each build job
+# (not committed) and the artefacts are uploaded to PyPI.
+# Manual runs build with the committed 0.0.0.dev0 placeholder and never publish.
+
 on:
-  push:
-    tags: ["v*"]
   release:
     types: [published]
   workflow_dispatch:
@@ -14,8 +18,40 @@ env:
   WIREHAWK_DEPS_CACHE: /tmp/wirehawk-deps
 
 jobs:
+  version:
+    name: version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # all tags: a release must be newer than every earlier one
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Committed version locations agree
+        run: python scripts/check_version.py
+      - name: Version from the release tag
+        id: version
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = release ]; then
+            version="${TAG#v}"
+            python scripts/bump_version.py "$version"
+            # CalVer, not .devN/placeholder, not a future month, newer than all other tags.
+            python scripts/check_version.py --tag "$TAG" --release
+          else
+            version="$(cat VERSION)"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Building version **$version**" >> "$GITHUB_STEP_SUMMARY"
+
   core-wheels:
     name: wirehawk-core (${{ matrix.os }}${{ matrix.libc && format(', {0}', matrix.libc) || '' }})
+    needs: version
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -32,6 +68,33 @@ jobs:
           - { os: windows-11-arm }
     steps:
       - uses: actions/checkout@v4
+      # Must run before cibuildwheel: wirehawk-core's version is read from
+      # core/python/wirehawk/_version.py at build time.
+      - uses: ./.github/actions/set-version
+        with:
+          version: ${{ needs.version.outputs.version }}
+      # cibuildwheel runs the pytest suite against every wheel (test-command in
+      # core/pyproject.toml); tests/conftest.py needs the openssl CLI. Windows
+      # tests run on the host, so make sure one is on PATH without exposing the
+      # rest of Git's usr/bin (its link.exe would shadow MSVC's).
+      - name: Ensure an openssl CLI (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (Get-Command openssl -ErrorAction SilentlyContinue) { openssl version; exit 0 }
+          $git = Split-Path (Split-Path (Get-Command git).Source)
+          foreach ($sub in 'clangarm64\bin', 'mingw64\bin', 'usr\bin') {
+            $dir = Join-Path $git $sub
+            if (Test-Path (Join-Path $dir 'openssl.exe')) {
+              $dest = Join-Path $env:RUNNER_TEMP 'openssl-bin'
+              New-Item -ItemType Directory -Force $dest | Out-Null
+              Copy-Item (Join-Path $dir 'openssl.exe'), (Join-Path $dir '*.dll') $dest
+              Add-Content $env:GITHUB_PATH $dest
+              & (Join-Path $dest 'openssl.exe') version
+              exit 0
+            }
+          }
+          Write-Error 'no openssl CLI found; the wheel tests need one'
       - name: Build (Linux, ${{ matrix.libc }})
         if: matrix.libc
         uses: pypa/cibuildwheel@v3.3
@@ -52,9 +115,13 @@ jobs:
           path: dist/*.whl
 
   core-sdist:
+    needs: version
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/set-version
+        with:
+          version: ${{ needs.version.outputs.version }}
       - run: pipx run build --sdist core --outdir dist
       - uses: actions/upload-artifact@v4
         with:
@@ -63,9 +130,13 @@ jobs:
 
   pure:
     name: client / server / pytest-plugin / meta
+    needs: version
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/set-version
+        with:
+          version: ${{ needs.version.outputs.version }}
       - run: |
           for p in client server pytest-plugin meta; do pipx run build "$p" --outdir dist; done
       - uses: actions/upload-artifact@v4
@@ -75,19 +146,29 @@ jobs:
 
   publish:
     if: github.event_name == 'release'
-    needs: [core-wheels, core-sdist, pure]
+    needs: [version, core-wheels, core-sdist, pure]
     runs-on: ubuntu-latest
     environment:
       name: pypi
-      url: https://pypi.org/project/wirehawk/
+      url: https://pypi.org/project/wirehawk/${{ needs.version.outputs.version }}/
     permissions:
-      id-token: write     # PyPI trusted publishing
-      attestations: write
+      id-token: write     # PyPI trusted publishing (and its attestations)
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      - name: Every artefact carries the release version
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          ls -l dist
+          case "$VERSION" in *dev*|0.0.0*|"") echo "::error::refusing to publish $VERSION"; exit 1 ;; esac
+          bad=$(find dist -type f ! -name "*-${VERSION}-*.whl" ! -name "*-${VERSION}.tar.gz" -print)
+          if [ -n "$bad" ]; then echo "::error::unexpected files: $bad"; exit 1; fi
+          # 5 distributions: 4 pure wheels + 5 sdists + the core wheels.
+          [ "$(find dist -name '*.tar.gz' | wc -l)" -eq 5 ]
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           attestations: true

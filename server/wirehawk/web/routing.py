@@ -207,23 +207,23 @@ class RouteTableDef:
 
         return decorator
 
-    def get(self, path: str, **kw: Any) -> Callable[[Handler], Handler]:
-        return self.route("GET", path, **kw)
+    def get(self, path: str, *, name: str | None = None) -> Callable[[Handler], Handler]:
+        return self.route("GET", path, name=name)
 
-    def post(self, path: str, **kw: Any) -> Callable[[Handler], Handler]:
-        return self.route("POST", path, **kw)
+    def post(self, path: str, *, name: str | None = None) -> Callable[[Handler], Handler]:
+        return self.route("POST", path, name=name)
 
-    def put(self, path: str, **kw: Any) -> Callable[[Handler], Handler]:
-        return self.route("PUT", path, **kw)
+    def put(self, path: str, *, name: str | None = None) -> Callable[[Handler], Handler]:
+        return self.route("PUT", path, name=name)
 
-    def patch(self, path: str, **kw: Any) -> Callable[[Handler], Handler]:
-        return self.route("PATCH", path, **kw)
+    def patch(self, path: str, *, name: str | None = None) -> Callable[[Handler], Handler]:
+        return self.route("PATCH", path, name=name)
 
-    def delete(self, path: str, **kw: Any) -> Callable[[Handler], Handler]:
-        return self.route("DELETE", path, **kw)
+    def delete(self, path: str, *, name: str | None = None) -> Callable[[Handler], Handler]:
+        return self.route("DELETE", path, name=name)
 
-    def view(self, path: str, **kw: Any) -> Callable[[Handler], Handler]:
-        return self.route("*", path, **kw)
+    def view(self, path: str, *, name: str | None = None) -> Callable[[Handler], Handler]:
+        return self.route("*", path, name=name)
 
     def __iter__(self) -> Iterator[RouteDef]:
         return iter(self.routes)

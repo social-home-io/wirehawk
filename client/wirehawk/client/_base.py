@@ -1,22 +1,24 @@
 """Protocol-independent client logic shared by Client and AsyncClient.
 
 Everything here is sans-I/O: request building, cookie handling, proxy
-selection and the redirect/auth state machine (`_flow`). The sync and async
-clients only differ in how they drive the native pool.
+selection, the redirect/auth state machine (`_flow` driven by `SendFlow`),
+connect-retry backoff, WebSocket handshake preparation and pool lifetime.
+The sync and async clients only differ in how they wait for the native pool.
 """
 
 from __future__ import annotations
 
 import threading
-from collections.abc import Generator, Mapping
-from dataclasses import fields, replace
-from typing import TYPE_CHECKING, Any, Final
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from dataclasses import dataclass, fields, replace
+from typing import TYPE_CHECKING, Any, Final, TypedDict
 
 from wirehawk import _core
 from wirehawk._runtime import EngineProvider
-from wirehawk.exceptions import InvalidRequestError
+from wirehawk.exceptions import ConnectError, InvalidRequestError
 from wirehawk.http import URL, Headers, HeadersInput, QueryParams
 from wirehawk.tls import TLSConfig
+from wirehawk.websocket import WebSocketConfig
 
 from ._pool import PoolGroup
 from .auth import Auth, BasicAuth, FunctionAuth, NoAuth
@@ -28,7 +30,18 @@ from .models import Request, Response, TooManyRedirects
 if TYPE_CHECKING:
     from wirehawk._runtime.bridge import LoopBridge
 
-__all__ = ["USE_CLIENT_DEFAULT", "AuthInput", "BaseClient", "UseClientDefault"]
+__all__ = [
+    "USE_CLIENT_DEFAULT",
+    "AuthArg",
+    "AuthInput",
+    "BaseClient",
+    "FollowArg",
+    "RequestKwargs",
+    "SendFlow",
+    "TimeoutArg",
+    "UseClientDefault",
+    "WebSocketOpen",
+]
 
 
 _REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
@@ -50,13 +63,38 @@ class UseClientDefault:
 
 USE_CLIENT_DEFAULT: Final = UseClientDefault()
 
-AuthInput = Auth | tuple[str, str] | None
+#: ``auth=``: an :class:`Auth`, a ``(username, password)`` pair (Basic) or a
+#: ``callable(request) -> request`` (wrapped in :class:`FunctionAuth`).
+AuthInput = Auth | tuple[str, str] | Callable[[Request], Request] | None
+AuthArg = AuthInput | UseClientDefault
+TimeoutArg = Timeout | float | None | UseClientDefault
+FollowArg = bool | UseClientDefault
+
+
+class RequestKwargs(TypedDict, total=False):
+    """Keyword arguments of ``request()``, ``stream()`` and the verb helpers (``get()``, ...).
+
+    Mirrors the keyword-only parameters of ``Client.request`` / ``AsyncClient.request``.
+    """
+
+    params: QueryParams
+    headers: HeadersInput
+    content: bytes | str | None
+    data: Mapping[str, Any] | None
+    files: FilesInput | None
+    json: Any
+    cookies: Mapping[str, str] | None
+    auth: AuthArg
+    timeout: TimeoutArg
+    follow_redirects: FollowArg
+    http_version: HTTPVersion | None
+
 
 _CONFIG_FIELDS = frozenset(f.name for f in fields(ClientConfig))
 _STRIP_ON_REDIRECT = ("authorization", "cookie", "proxy-authorization")
 
 
-def _coerce_auth(auth: Any) -> Auth:
+def _coerce_auth(auth: AuthInput) -> Auth:
     if auth is None:
         return NoAuth()
     if isinstance(auth, Auth):
@@ -105,6 +143,62 @@ def resolve_config(config: ClientConfig | None, overrides: Mapping[str, Any]) ->
         base_tls: TLSConfig = direct.get("tls", cfg.tls)
         direct["tls"] = replace(base_tls, **tls_changes)
     return replace(cfg, **direct)
+
+
+@dataclass(slots=True)
+class SendFlow:
+    """Drives :meth:`BaseClient._flow` for one ``send()``: the client only performs the I/O.
+
+    >>> flow = client._begin_send(request, auth, follow)
+    >>> while (done := flow.advance(transport(flow.outgoing))) is None:
+    ...     pass
+    """
+
+    flow: Generator[Request, Response, Response]
+    outgoing: Request
+    #: No auth flow and no response seen yet: a non-redirect answer ends the
+    #: exchange without resuming the generator.
+    fast: bool
+
+    def advance(self, response: Response) -> Response | None:
+        """Feed the response to :attr:`outgoing`; the final response, or ``None`` to send :attr:`outgoing` next."""
+        if self.fast:
+            self.fast = False
+            if response.status_code not in _REDIRECT_CODES:
+                self.flow.close()
+                response.history = []
+                return response
+        try:
+            self.outgoing = self.flow.send(response)
+        except StopIteration as done:
+            final: Response = done.value
+            return final
+        response.close()  # superseded (redirect / auth retry): free its stream before the next send
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class WebSocketOpen:
+    """A prepared WebSocket opening handshake (shared by both clients)."""
+
+    pool: _core.Pool
+    target: URL
+    headers: list[tuple[str, str]]
+    options: _core.RequestOptions
+    ws_options: _core.WsOptions
+    subprotocols: Sequence[str]
+
+    @property
+    def native_args(self) -> tuple[str, str, int, str, list[tuple[str, str]], _core.RequestOptions, _core.WsOptions]:
+        """Positional arguments of the native ``Pool.websocket[_sync]`` call."""
+        t = self.target
+        return (t.scheme, t.host, t.effective_port, t.target, self.headers, self.options, self.ws_options)
+
+    def check_subprotocol(self, native_ws: Any, protocol: str | None) -> None:
+        """Abort and raise when the server picked a subprotocol that was not offered."""
+        if self.subprotocols and protocol and protocol not in self.subprotocols:
+            native_ws.abort()
+            raise ConnectError(f"server selected unexpected subprotocol {protocol!r}")
 
 
 class BaseClient:
@@ -269,7 +363,9 @@ class BaseClient:
                 self._options_cache[key] = opts
         return opts
 
-    def _native_call(self, request: Request, stream: bool) -> tuple[Any, ...]:
+    def _native_call(
+        self, request: Request, stream: bool
+    ) -> tuple[str, str, str, int, str, list[tuple[str, str]], bytes | None, _core.RequestOptions]:
         url = request.url
         return (
             request.method,
@@ -349,22 +445,100 @@ class BaseClient:
     def _effective_auth(self, auth: AuthInput | UseClientDefault) -> Auth:
         return self.auth if isinstance(auth, UseClientDefault) else _coerce_auth(auth)
 
-    def _close_pools(self) -> None:
+    # ---------------------------------------------------------------- sending
+    def _build_from(self, method: str, url: str | URL, options: RequestKwargs) -> Request:
+        """:meth:`build_request` from :class:`RequestKwargs` (``stream()``)."""
+        return self.build_request(
+            method,
+            url,
+            params=options.get("params"),
+            headers=options.get("headers"),
+            content=options.get("content"),
+            data=options.get("data"),
+            files=options.get("files"),
+            json=options.get("json"),
+            cookies=options.get("cookies"),
+            timeout=options.get("timeout", USE_CLIENT_DEFAULT),
+            http_version=options.get("http_version"),
+        )
+
+    def _begin_send(self, request: Request, auth: AuthArg, follow_redirects: FollowArg) -> SendFlow:
+        auth_obj = self._effective_auth(auth)
+        flow = self._flow(request, auth_obj, self._resolve_redirects(follow_redirects))
+        return SendFlow(flow, next(flow), type(auth_obj) is NoAuth)
+
+    def _connect_backoff(self) -> Iterator[float]:
+        """Delays before each connect retry (``RetryConfig``), doubling every time.
+
+        Created on the first connect failure only (keeps it off the hot path).
+        """
+        retries = self.config.retries
+        delay = retries.backoff_factor
+        for _ in range(retries.connect_retries):
+            yield delay
+            delay *= 2
+
+    def _response(self, native: Any, request: Request, elapsed: float, bridge: LoopBridge | None = None) -> Response:
+        """Wrap a native (or intercepted) response and store its cookies."""
+        response = Response(native, request, elapsed=elapsed, codec=self.config.json, bridge=bridge)
+        self._store_cookies(response)
+        return response
+
+    # ------------------------------------------------------------ websocket
+    def _ws_target(self, url: str | URL) -> URL:
+        """``ws://`` / ``wss://`` as given; http(s) and relative URLs are mapped (``_merge_url`` checks them)."""
+        raw = str(url)
+        if raw.startswith(("ws://", "wss://")):
+            return URL.parse(raw)
+        parsed = self._merge_url(url)
+        return replace(parsed, scheme="wss" if parsed.scheme == "https" else "ws")
+
+    def _websocket_open(
+        self,
+        url: str | URL,
+        headers: HeadersInput,
+        subprotocols: Sequence[str],
+        config: WebSocketConfig | None,
+        timeout: TimeoutArg,
+    ) -> WebSocketOpen:
+        """Everything the native WebSocket handshake needs, minus the I/O."""
+        target = self._ws_target(url)
+        hdrs = Headers(self.headers)
+        for name in ("accept-encoding", "accept"):
+            hdrs.pop(name, None)
+        if headers is not None:
+            hdrs.update(headers)
+        if subprotocols:
+            hdrs["Sec-WebSocket-Protocol"] = ", ".join(subprotocols)
+        http_url = replace(target, scheme="https" if target.scheme == "wss" else "http")
+        req_timeout = None if isinstance(timeout, UseClientDefault) else Timeout.of(timeout)
+        req = Request("GET", http_url, hdrs, timeout=req_timeout)
+        pool = self._pool_for(http_url)
+        return WebSocketOpen(
+            pool=pool,
+            target=target,
+            headers=self._wire_headers(req),
+            options=self._options(req, False),
+            ws_options=(config or self.config.websocket).to_native(),
+            subprotocols=tuple(subprotocols),
+        )
+
+    # ------------------------------------------------------------ lifecycle
+    def _detach_pools(self) -> list[PoolGroup]:
+        """Mark the client closed and hand over its pools (to close them)."""
         with self._pool_lock:
             self._closed = True
             pools = list(self._pools.values())
             self._pools.clear()
-        for pool in pools:
-            pool.close_sync()
+        return pools
 
-    # ------------------------------------------------------------ websocket
-    def _ws_target(self, url: str | URL) -> URL:
-        raw = str(url)
-        if raw.startswith(("ws://", "wss://")):
-            parsed = URL.parse(raw)
-        else:
-            parsed = self._merge_url(url)
-            parsed = replace(parsed, scheme="wss" if parsed.scheme == "https" else "ws")
-        if parsed.scheme not in ("ws", "wss"):
-            raise InvalidRequestError("websocket URLs must use ws:// or wss://")
-        return parsed
+    def _close_pools(self) -> None:
+        for group in self._detach_pools():
+            group.close_sync()
+
+    def __del__(self) -> None:
+        try:
+            if not self._closed:
+                self._close_pools()
+        except Exception:  # interpreter shutdown, or a half-constructed client
+            pass

@@ -25,26 +25,36 @@ endif()
 
 include(cmake/WirehawkDeps.cmake)
 
+# Warnings for our own code (third-party headers come in as SYSTEM includes).
+function(wh_warnings target)
+  if(MSVC)
+    target_compile_options(${target} PRIVATE /W4)
+  else()
+    target_compile_options(${target} PRIVATE -Wall -Wextra)
+  endif()
+endfunction()
+
 file(GLOB_RECURSE WH_CORE_SOURCES CONFIGURE_DEPENDS src/native/*.cpp)
 add_library(wh_core STATIC ${WH_CORE_SOURCES})
 target_include_directories(wh_core PUBLIC src/native)
 target_link_libraries(wh_core PUBLIC wh_deps wh_llhttp wh_ada wh_asio)
 set_target_properties(wh_core PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+wh_warnings(wh_core)
 if(MSVC)
-  target_compile_options(wh_core PRIVATE /W4 /permissive- /Zc:__cplusplus)
+  target_compile_options(wh_core PRIVATE /permissive- /Zc:__cplusplus)
   target_compile_definitions(wh_core PUBLIC _WIN32_WINNT=0x0A00 NOMINMAX WIN32_LEAN_AND_MEAN)
-else()
-  target_compile_options(wh_core PRIVATE -Wall -Wextra -Wno-unused-parameter)
 endif()
 
 if(WIREHAWK_PYTHON)
-  find_package(Python 3.12 COMPONENTS Interpreter Development.Module ${SKBUILD_SABI_COMPONENT} REQUIRED)
+  # One extension per CPython version (full C API, no stable ABI / abi3).
+  find_package(Python 3.12 COMPONENTS Interpreter Development.Module REQUIRED)
   execute_process(COMMAND "${Python_EXECUTABLE}" -m nanobind --cmake_dir
     OUTPUT_STRIP_TRAILING_WHITESPACE OUTPUT_VARIABLE nanobind_ROOT)
   find_package(nanobind CONFIG REQUIRED)
   file(GLOB WH_BIND_SOURCES CONFIGURE_DEPENDS src/bindings/*.cpp)
   nanobind_add_module(_core NB_STATIC LTO ${WH_BIND_SOURCES})
   target_link_libraries(_core PRIVATE wh_core)
+  wh_warnings(_core)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # Keep AWS-LC & friends private so they never clash with the OpenSSL
     # that Python's own ssl module loads into the same process.
@@ -59,6 +69,7 @@ if(WIREHAWK_NATIVE_TESTS)
     get_filename_component(name ${src} NAME_WE)
     add_executable(${name} ${src})
     target_link_libraries(${name} PRIVATE wh_core)
+    wh_warnings(${name})
   endforeach()
 endif()
 

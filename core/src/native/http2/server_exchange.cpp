@@ -1,0 +1,244 @@
+// wirehawk core: HTTP/2 server exchanges and the response side of the
+// session (see server_session_impl.hpp).
+#include <charconv>
+
+#include "http2/server_session_impl.hpp"
+#include "server/exchange_stream.hpp"
+#include "websocket/websocket.hpp"
+
+namespace wh {
+
+// ================================================================ exchange
+// A hook may detach this exchange (dropping owner_, the session's last
+// owner) while the session is still working: each keeps its own reference.
+void H2Exchange::do_respond(int status, Headers headers, Payload body, DoneCb done) {
+  auto keep = owner_;
+  impl_->respond(id_, status, std::move(headers), std::move(body), std::move(done));
+}
+
+void H2Exchange::do_start_response(int status, Headers headers, DoneCb done) {
+  auto keep = owner_;
+  impl_->start_response(id_, status, std::move(headers), std::move(done));
+}
+
+void H2Exchange::do_write(Payload chunk, DoneCb done) {
+  auto keep = owner_;
+  impl_->write(id_, std::move(chunk), std::move(done));
+}
+
+void H2Exchange::do_finish(Headers trailers, DoneCb done) {
+  auto keep = owner_;
+  impl_->finish(id_, std::move(trailers), std::move(done));
+}
+
+void H2Exchange::do_abort() {
+  auto keep = owner_;
+  impl_->reset_stream(id_, NGHTTP2_INTERNAL_ERROR);
+}
+
+void H2Exchange::do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) {
+  auto keep = owner_;
+  impl_->accept_websocket(std::static_pointer_cast<H2Exchange>(shared_from_this()), std::move(headers), opts,
+                          std::move(cb));
+}
+
+void H2Exchange::on_body_consumed(size_t) {
+  auto keep = owner_;
+  impl_->body_taken(id_);
+}
+
+void H2Exchange::on_body_timeout() {
+  auto keep = owner_;
+  impl_->body_timeout(id_);
+}
+
+// ========================================================= response side
+bool Impl::build_head(const std::string& method, int status, const Headers& headers, int64_t body_size,
+                      h2::NvList& nv, ResponseFraming& f) {
+  char num[24];
+  auto r = std::to_chars(num, num + sizeof(num), status);
+  nv.add(":status", std::string(num, r.ptr));
+  bool ok = build_response_head(cfg, method, status, headers, body_size, /*http1=*/false, /*alt_svc=*/true, f,
+                                [&nv](std::string_view k, std::string_view v) {
+                                  std::string name(k);
+                                  to_lower_inplace(name);
+                                  nv.add(std::move(name), std::string(v));
+                                });
+  if (!ok) return false;
+  if (f.content_length >= 0) {
+    r = std::to_chars(num, num + sizeof(num), f.content_length);
+    nv.add("content-length", std::string(num, r.ptr));
+  }
+  return true;
+}
+
+int Impl::submit(SStream* s, h2::NvList& nv, bool with_body) {
+  nghttp2_data_provider2 prd{};
+  prd.source.ptr = nullptr;
+  prd.read_callback = &Impl::read_cb;
+  s->last_out = Clock::now();
+  int rv = nghttp2_submit_response2(ng, s->id, nv.data(), nv.size(), with_body ? &prd : nullptr);
+  flush();
+  return rv;
+}
+
+void Impl::direct_response(SStream* s, int status, const char* msg) {
+  if (s->resp_started) return;
+  s->discard = true;
+  std::string method;
+  if (s->ex) {
+    // The application never sees this stream (or loses it).
+    method = s->ex->head.method;
+    s->ex->release_body(h2_closed_error());
+    s->ex->detach();
+    defer_pump(s->ex);
+    s->ex.reset();
+  }
+  if (s->unconsumed) {
+    nghttp2_session_consume(ng, s->id, s->unconsumed);
+    s->unconsumed = 0;
+  }
+  std::string body = std::string(msg ? msg : "") + "\n";
+  h2::NvList nv;
+  ResponseFraming f;
+  build_head(method, status, {{"content-type", "text/plain"}}, static_cast<int64_t>(body.size()), nv, f);
+  s->resp_started = true;
+  s->head_only = f.no_content;
+  if (!f.no_content) s->out.push(Payload::from_string(std::move(body)), nullptr);
+  s->out_eof = true;
+  submit(s, nv, !f.no_content);
+}
+
+void Impl::respond(int32_t id, int status, Headers headers, Payload body, h2::DoneFn done) {
+  SStream* s = find(id);
+  if (closed || !s || !s->ex || s->resp_started) {
+    if (done) done(Error::make(ErrorKind::invalid, "response already sent or stream closed"));
+    return;
+  }
+  h2::NvList nv;
+  ResponseFraming f;
+  if (!build_head(s->ex->head.method, status, headers, static_cast<int64_t>(body.size), nv, f)) {
+    if (done) done(Error::make(ErrorKind::invalid, "invalid status or header (CR/LF/NUL or bad name)"));
+    return;
+  }
+  s->head_only = f.no_content;
+  s->resp_started = true;
+  s->finish_done = std::move(done);
+  bool with_body = !s->head_only && body.size > 0;
+  if (with_body) s->out.push(std::move(body), nullptr);
+  s->out_eof = true;
+  int rv = submit(s, nv, with_body);
+  if (rv != 0) {
+    // The stream may be gone (rst) by now; fail if we still own the callback.
+    if (SStream* s2 = find(id); s2 && s2->finish_done) {
+      auto d = std::move(s2->finish_done);
+      d(Error::make(ErrorKind::closed, "http2: " + h2::error_string(rv)));
+    }
+  }
+}
+
+void Impl::start_response(int32_t id, int status, Headers headers, h2::DoneFn done) {
+  SStream* s = find(id);
+  if (closed || !s || !s->ex || s->resp_started) {
+    if (done) done(Error::make(ErrorKind::invalid, "response already started or stream closed"));
+    return;
+  }
+  h2::NvList nv;
+  ResponseFraming f;
+  if (!build_head(s->ex->head.method, status, headers, kStreamedBody, nv, f)) {
+    if (done) done(Error::make(ErrorKind::invalid, "invalid status or header (CR/LF/NUL or bad name)"));
+    return;
+  }
+  s->head_only = f.no_content;
+  s->resp_started = true;
+  s->head_done = std::move(done);
+  if (s->head_only) s->out_eof = true;
+  int rv = submit(s, nv, !s->head_only);
+  if (rv != 0) {
+    if (SStream* s2 = find(id); s2 && s2->head_done) {
+      auto d = std::move(s2->head_done);
+      d(Error::make(ErrorKind::closed, "http2: " + h2::error_string(rv)));
+    }
+  }
+}
+
+void Impl::write(int32_t id, Payload chunk, h2::DoneFn done) {
+  SStream* s = find(id);
+  if (closed || !s || !s->resp_started || (s->out_eof && !s->head_only)) {
+    if (done) done(h2_closed_error("response not writable"));
+    return;
+  }
+  if (s->head_only || chunk.empty()) {
+    if (done) done({});
+    return;
+  }
+  s->out.push(std::move(chunk), std::move(done));
+  resume(s);
+}
+
+void Impl::finish(int32_t id, Headers trailers, h2::DoneFn done) {
+  SStream* s = find(id);
+  if (closed || !s || !s->resp_started || (s->out_eof && !s->head_only) || s->finish_done) {
+    if (done) done(h2_closed_error("response not writable"));
+    return;
+  }
+  if (s->head_only) {
+    if (s->end_sent) {
+      if (done) done({});
+    } else {
+      s->finish_done = std::move(done);
+    }
+    return;
+  }
+  s->out_eof = true;
+  s->trailers = std::move(trailers);
+  s->finish_done = std::move(done);
+  resume(s);
+}
+
+void Impl::body_taken(int32_t id) {
+  SStream* s = find(id);
+  if (!s || closed) return;
+  if (s->unconsumed) {
+    settle(s);
+    flush();
+  }
+}
+
+void Impl::body_timeout(int32_t id) {
+  SStream* s = find(id);
+  if (!s || closed) return;
+  s->discard = true;
+  reset_stream(id, NGHTTP2_CANCEL);
+}
+
+void Impl::accept_websocket(const std::shared_ptr<H2Exchange>& ex, Headers headers, WsOptions opts,
+                            Exchange::WsCb cb) {
+  SStream* s = find(ex->id());
+  if (closed || !s) {
+    cb(nullptr, h2_closed_error("stream closed"));
+    return;
+  }
+  if (!s->tunnel || !iequals(ex->head.protocol, "websocket")) {
+    cb(nullptr, Error::make(ErrorKind::invalid, "not an extended CONNECT (RFC 8441) websocket request"));
+    return;
+  }
+  if (s->resp_started) {
+    cb(nullptr, Error::make(ErrorKind::invalid, "response already started"));
+    return;
+  }
+  h2::NvList nv;
+  ResponseFraming f;
+  if (!build_head(ex->head.method, 200, headers, kStreamedBody, nv, f)) {
+    cb(nullptr, Error::make(ErrorKind::invalid, "invalid handshake header"));
+    return;
+  }
+  s->resp_started = true;
+  submit(s, nv, true);
+  opts.is_client = false;
+  auto ws = WebSocket::create(std::make_shared<ExchangeStream>(ex), opts, "");
+  cb(ws, {});
+  ws->start();
+}
+
+}  // namespace wh

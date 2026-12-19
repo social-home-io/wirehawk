@@ -95,7 +95,7 @@ void init_websocket(nb::module_& m) {
         auto slot = std::make_shared<wh::SyncSlot<wh::WsMessage>>();
         ws->receive([slot](wh::WsMessage msg) { slot->set(std::move(msg)); });
         return ws_message_to_py(wait_slot(slot));
-      })
+      }, nb::sig("def receive_sync(self) -> tuple[int, str | bytes | None, int, str]"))
       .def("send", [](WsPtr ws, int opcode, nb::handle data, std::shared_ptr<Bridge> b, nb::handle fut) {
         wh::Payload p = to_payload(data);
         done_to_future(b, fut, [&](wh::WebSocket::DoneCb cb) { ws->send(opcode, std::move(p), std::move(cb)); });

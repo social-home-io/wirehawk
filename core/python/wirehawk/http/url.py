@@ -100,7 +100,7 @@ class URL:
     def parse(cls, url: str | URL) -> URL:
         if isinstance(url, URL):
             return url
-        return _parse_cached(cls, url)  # type: ignore[arg-type]
+        return _parse_cached(cls, url)  # type: ignore[arg-type]  # a class object is hashable; mypy checks it as an instance
 
     @classmethod
     def _parse(cls, url: str) -> URL:

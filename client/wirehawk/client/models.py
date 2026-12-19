@@ -7,20 +7,21 @@ import re
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from wirehawk.exceptions import WirehawkError
-from wirehawk.http import URL, Headers, reason_phrase
+from wirehawk.http import URL, Address, Headers, http_version_label, reason_phrase
 from wirehawk.json import JSONCodec, default_codec
 from wirehawk.tls import TLSInfo
 
 from .config import HTTPVersion, Timeout
 
 if TYPE_CHECKING:
-    from wirehawk import _core
     from wirehawk._runtime import LoopBridge
 
-__all__ = ["HTTPStatusError", "Request", "Response", "TooManyRedirects"]
+    from .interceptor import NativeResponseLike
+
+__all__ = ["HTTPStatusError", "Request", "Response", "StreamClosed", "StreamConsumed", "TooManyRedirects"]
 
 _CHARSET_RE = re.compile(r"charset\s*=\s*\"?([\w.:-]+)\"?", re.IGNORECASE)
 
@@ -53,6 +54,18 @@ class TooManyRedirects(WirehawkError):
     """The redirect limit was exceeded."""
 
 
+class StreamConsumed(WirehawkError):
+    """A streamed body was already iterated, so it cannot be read (again).
+
+    Call :meth:`Response.read` / :meth:`Response.aread` *before* iterating to
+    keep the body, or collect the chunks while iterating.
+    """
+
+
+class StreamClosed(WirehawkError):
+    """A streamed body was closed (``Response.close()``) before it was read."""
+
+
 class Response:
     """An HTTP response.
 
@@ -68,17 +81,17 @@ class Response:
         "_headers",
         "_native",
         "_stream",
+        "_streamed",
         "_tls",
         "elapsed",
         "history",
-        "http_version",
         "request",
         "status_code",
     )
 
     def __init__(
         self,
-        native: _core.Response,
+        native: NativeResponseLike,
         request: Request,
         *,
         elapsed: float,
@@ -88,13 +101,13 @@ class Response:
         self._native = native
         self.request = request
         self.status_code: int = native.status
-        self.http_version: str = "HTTP/" + native.version
         self.elapsed = timedelta(seconds=elapsed)
         self.history: list[Response] = []
         self._codec = codec
         self._headers: Headers | None = None
-        self._tls: TLSInfo | None | bool = False
+        self._tls: TLSInfo | None | Literal[False] = False  # False: not converted yet
         self._stream = native.stream
+        self._streamed = False  # iter_bytes()/aiter_bytes() started pulling from the stream
         self._content: bytes | None = None if self._stream is not None else native.take_body()
         self._bridge = bridge
 
@@ -110,18 +123,25 @@ class Response:
         return self.request.url
 
     @property
+    def http_version(self) -> str:
+        """``"HTTP/1.1"``, ``"HTTP/2"`` or ``"HTTP/3"``."""
+        return http_version_label(self._native.version)
+
+    @property
     def reason_phrase(self) -> str:
         return reason_phrase(self.status_code)
 
     @property
     def tls(self) -> TLSInfo | None:
-        if self._tls is False:
-            self._tls = TLSInfo.from_native(self._native.tls)
-        return self._tls  # type: ignore[return-value]
+        tls = self._tls
+        if tls is False:
+            tls = self._tls = TLSInfo.from_native(self._native.tls)
+        return tls
 
     @property
-    def remote_address(self) -> tuple[str, int]:
-        return self._native.remote
+    def remote_address(self) -> Address:
+        """The peer (server or proxy) the response came from."""
+        return Address.from_native(self._native.remote)
 
     @property
     def is_informational(self) -> bool:
@@ -165,7 +185,8 @@ class Response:
     # ------------------------------------------------------------------ body
     @property
     def is_stream_consumed(self) -> bool:
-        return self._content is not None
+        """``True`` once the body was read or streaming it has started."""
+        return self._content is not None or self._streamed
 
     @property
     def content(self) -> bytes:
@@ -192,16 +213,26 @@ class Response:
     def text(self) -> str:
         return self.content.decode(self.encoding, errors="replace")
 
-    def json(self, **kwargs: Any) -> Any:
+    def json(self) -> Any:
         return self._codec.loads(self.content)
 
+    def _check_readable(self) -> None:
+        """Raise unless the unread streamed body can still be read."""
+        if self._streamed:
+            raise StreamConsumed("the response body was already streamed (iter_bytes()/aiter_bytes())")
+        if self._stream is None:
+            raise StreamClosed("the streamed response was closed before its body was read")
+
     def read(self) -> bytes:
+        """The complete body; for streamed responses it is received now (once)."""
         if self._content is None:
+            self._check_readable()
             self._content = b"".join(self.iter_bytes())
         return self._content
 
     async def aread(self) -> bytes:
         if self._content is None:
+            self._check_readable()
             self._content = b"".join([chunk async for chunk in self.aiter_bytes()])
         return self._content
 
@@ -210,9 +241,9 @@ class Response:
             if self._content:
                 yield self._content
             return
+        self._check_readable()
         stream = self._stream
-        if stream is None:
-            return
+        self._streamed = True
         while True:
             chunk = stream.read_sync()
             if not chunk:
@@ -225,12 +256,12 @@ class Response:
             if self._content:
                 yield self._content
             return
-        stream = self._stream
-        if stream is None:
-            return
+        self._check_readable()
         if self._bridge is None:
             raise WirehawkError("response was not produced by an AsyncClient")
+        stream = self._stream
         bridge = self._bridge
+        self._streamed = True
         while True:
             fut = bridge.loop.create_future()
             stream.read(bridge.native, fut)

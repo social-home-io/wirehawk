@@ -2,6 +2,7 @@
 // the HTTP version that carries it.
 #pragma once
 
+#include <deque>
 #include <functional>
 #include <memory>
 #include <string>
@@ -13,6 +14,7 @@
 
 namespace wh {
 
+class Deadline;
 class WebSocket;
 
 struct RequestHead {
@@ -37,33 +39,98 @@ struct PeerInfo {
   std::shared_ptr<const TlsInfo> tls;  // null for plaintext
 };
 
+// One request/response exchange.
+//
+// Application API (respond ... accept_websocket, read_body): thread-safe. Each
+// call hops to the exchange's I/O thread and is forwarded to the protocol
+// (do_* hooks) while the exchange is attached to its connection or stream;
+// once detached it fails with ErrorKind::closed. Callbacks run on the I/O
+// thread.
+//
+// Request bodies that are not delivered inline (body_complete == false) go
+// through the body queue below, shared by HTTP/1.1, HTTP/2 and HTTP/3: the
+// protocol appends received bytes (coalesced into chunks of up to
+// kBodyCoalesce bytes), then marks EOF or an error; the queue hands chunks to
+// one waiting read_body() callback at a time. Delivery order: queued chunks,
+// then the error if there is one, else EOF (an error always wins over EOF; an
+// error reported after EOF is ignored). A reader that waits longer than the
+// body timeout without data fails with ErrorKind::timeout. Protocol hooks
+// return flow-control credit as chunks are consumed.
 class Exchange : public std::enable_shared_from_this<Exchange> {
  public:
   using DoneCb = std::function<void(Error)>;
   using ChunkCb = std::function<void(Payload chunk, bool eof, Error err)>;
   using WsCb = std::function<void(std::shared_ptr<WebSocket>, Error)>;
 
-  explicit Exchange(IoThread& io) : io_(io) {}
-  virtual ~Exchange() = default;
+  // Received body bytes are sealed into one chunk at this size (or when a
+  // reader takes them): many tiny DATA frames must not become many heap
+  // payloads and many handler round trips.
+  static constexpr size_t kBodyCoalesce = 64 * 1024;
+
+  explicit Exchange(IoThread& io);
+  virtual ~Exchange();
+  Exchange(const Exchange&) = delete;
+  Exchange& operator=(const Exchange&) = delete;
 
   RequestHead head;
   std::string body;            // complete body when body_complete
   bool body_complete = false;  // false: stream via read_body()
   PeerInfo peer;
 
-  // All methods are thread-safe; callbacks run on the exchange's I/O thread.
-  virtual void respond(int status, Headers headers, Payload body, DoneCb done) = 0;
-  virtual void start_response(int status, Headers headers, DoneCb done) = 0;
-  virtual void write(Payload chunk, DoneCb done) = 0;
-  virtual void finish(Headers trailers, DoneCb done) = 0;
-  virtual void read_body(ChunkCb cb) = 0;
-  virtual void abort() = 0;
-  virtual void accept_websocket(Headers headers, WsOptions opts, WsCb cb) = 0;
+  // ---- application API
+  void respond(int status, Headers headers, Payload body, DoneCb done);
+  void start_response(int status, Headers headers, DoneCb done);
+  void write(Payload chunk, DoneCb done);
+  void finish(Headers trailers, DoneCb done);
+  void read_body(ChunkCb cb);
+  void abort();
+  void accept_websocket(Headers headers, WsOptions opts, WsCb cb);
   virtual const char* http_version() const noexcept = 0;
+  // False once the connection/stream carrying the exchange is gone (I/O thread).
+  virtual bool attached() const noexcept = 0;
 
   IoThread& io() noexcept { return io_; }
 
+  // ---- body queue: protocol side, I/O thread only
+  void body_append(const char* data, size_t n);
+  void body_end() noexcept;  // EOF (ignored after an error)
+  void body_fail(Error e);   // first error wins (ignored after EOF)
+  // The whole body arrived before dispatch: move the queue into `body` and
+  // mark it complete (no further hooks run for it).
+  void body_to_inline();
+  // The exchange leaves its connection: fail a pending read with `why`
+  // (unless the body is complete) and drop the read deadline. The caller
+  // runs pump() afterwards, outside any protocol-library callback.
+  void release_body(Error why);
+  // Hand queued chunks / the error / EOF to a waiting reader.
+  void pump();
+  // Idle limit for a waiting reader; <= 0 disables (tunnels, WebSockets).
+  void set_body_timeout(double seconds) noexcept { body_timeout_ = seconds; }
+
+  size_t body_queued() const noexcept { return queued_; }
+  bool body_eof() const noexcept { return eof_; }
+  bool body_failed() const noexcept { return static_cast<bool>(error_); }
+  const Error& body_error() const noexcept { return error_; }
+  bool body_finished() const noexcept { return eof_ || error_; }
+  bool body_waiting() const noexcept { return static_cast<bool>(waiter_); }
+
  protected:
+  // ---- protocol hooks (I/O thread; do_* only while attached)
+  virtual void do_respond(int status, Headers headers, Payload body, DoneCb done) = 0;
+  virtual void do_start_response(int status, Headers headers, DoneCb done) = 0;
+  virtual void do_write(Payload chunk, DoneCb done) = 0;
+  virtual void do_finish(Headers trailers, DoneCb done) = 0;
+  virtual void do_abort() = 0;
+  virtual void do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) = 0;
+  // A reader registered (after queued data was offered): e.g. send
+  // 100-continue, resume reading the socket.
+  virtual void on_body_read() {}
+  // `n` body bytes were handed to the reader: return flow-control credit.
+  virtual void on_body_consumed(size_t) {}
+  // A reader waited the body timeout without data (the error is already
+  // set): stop receiving the body.
+  virtual void on_body_timeout() {}
+
   template <class F>
   void on_io(F&& f) {
     if (io_.in_thread())
@@ -72,6 +139,21 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
       io_.submit(std::forward<F>(f));
   }
   IoThread& io_;
+
+ private:
+  void seal();
+  void arm_body_deadline();
+  void drop_deadline();
+
+  std::deque<Payload> chunks_;
+  std::string acc_;  // received bytes not yet sealed into chunks_
+  size_t queued_ = 0;
+  bool eof_ = false;
+  bool pumping_ = false;
+  Error error_;
+  ChunkCb waiter_;
+  double body_timeout_ = 0;
+  std::unique_ptr<Deadline> deadline_;
 };
 
 using RequestHandler = std::function<void(std::shared_ptr<Exchange>)>;

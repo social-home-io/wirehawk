@@ -5,9 +5,15 @@ translates to the native structs with :meth:`ServerConfig.to_native`.
 
 >>> ServerConfig(
 ...     listen=[ListenConfig(port=8443, tls=TLSConfig(cert_file="c.pem", key_file="k.pem"), http3=True)],
-...     limits=LimitsConfig(max_body_size=16 * 1024 * 1024),
-...     execution=ExecutionConfig(mode=ExecutionMode.ASYNC),
+...     limits=ServerLimits(max_body_size=16 * 1024 * 1024),
+...     execution=ExecutionConfig(mode=ExecutionMode.THREADED),
 ... )
+
+Naming: the per-section dataclasses end in ``Config``; the two value-like
+groups that also exist on the client are prefixed instead (``ServerLimits``,
+``ServerTimeouts`` vs. the client's ``Limits`` and ``Timeout``) so that both
+can be imported side by side, matching the native ``ServerLimits`` /
+``ServerTimeouts`` structs.
 """
 
 from __future__ import annotations
@@ -32,12 +38,16 @@ __all__ = [
     "HTTP1Config",
     "HTTP2Config",
     "HTTP3Config",
-    "LimitsConfig",
     "ListenConfig",
+    "ListenerTLS",
     "ServerConfig",
-    "TimeoutsConfig",
+    "ServerLimits",
+    "ServerTimeouts",
     "WorkersConfig",
 ]
+
+
+_QUIC_VARINT_MAX = 2**62 - 1
 
 
 def _positive(name: str, value: float, *, allow_zero: bool = False) -> None:
@@ -70,7 +80,7 @@ class ListenConfig:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class LimitsConfig:
+class ServerLimits:
     """Request size and connection limits (protect against abuse)."""
 
     max_request_line: int = 8 * 1024
@@ -100,7 +110,7 @@ class LimitsConfig:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class TimeoutsConfig:
+class ServerTimeouts:
     """Connection timeouts in seconds."""
 
     keepalive: float = 75.0
@@ -127,9 +137,14 @@ class TimeoutsConfig:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class HTTP1Config:
+    """HTTP/1.x settings."""
+
     enabled: bool = True
     keepalive: bool = True
-    max_pipelined: int = 16
+    max_pipelined: int = 16  # requests read ahead on one connection
+
+    def __post_init__(self) -> None:
+        _positive("max_pipelined", self.max_pipelined)
 
     def to_native(self) -> _core.Http1Settings:
         n = _core.Http1Settings()
@@ -141,6 +156,8 @@ class HTTP1Config:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class HTTP2Config:
+    """HTTP/2 settings (RFC 9113)."""
+
     enabled: bool = True
     cleartext: bool = True  # h2c (prior knowledge) on plaintext listeners
     max_concurrent_streams: int = 128
@@ -182,6 +199,16 @@ class HTTP3Config:
     alt_svc_max_age: int = 86400
     enable_connect_protocol: bool = True  # RFC 9220 WebSockets over HTTP/3
 
+    def __post_init__(self) -> None:
+        for name in ("max_streams_bidi", "idle_timeout", "initial_max_data", "initial_max_stream_data"):
+            _positive(name, getattr(self, name))
+        _positive("alt_svc_max_age", self.alt_svc_max_age, allow_zero=True)
+        for name in ("max_streams_bidi", "initial_max_data", "initial_max_stream_data"):
+            if getattr(self, name) > _QUIC_VARINT_MAX:
+                raise ValueError(f"{name} must be < 2**62")
+        if self.alt_svc_max_age > 2**32 - 1:
+            raise ValueError("alt_svc_max_age must be < 2**32")
+
     def to_native(self, enabled: bool) -> _core.Http3Settings:
         n = _core.Http3Settings()
         n.enabled = enabled
@@ -199,14 +226,12 @@ class ExecutionMode(str, Enum):
 
     * ``AUTO``: asyncio loop; ``async def`` handlers run on the loop, plain
       ``def`` handlers in a thread pool. Supports everything.
-    * ``ASYNC``: same as AUTO (explicit).
     * ``THREADED``: no event loop; native worker threads call plain ``def``
       handlers directly (lowest overhead for blocking code). ``async def``
       handlers are rejected at startup.
     """
 
     AUTO = "auto"
-    ASYNC = "async"
     THREADED = "threaded"
 
 
@@ -289,8 +314,8 @@ class ServerConfig:
     """Complete server configuration."""
 
     listen: Sequence[ListenConfig] = (ListenConfig(),)
-    limits: LimitsConfig = field(default_factory=LimitsConfig)
-    timeouts: TimeoutsConfig = field(default_factory=TimeoutsConfig)
+    limits: ServerLimits = field(default_factory=ServerLimits)
+    timeouts: ServerTimeouts = field(default_factory=ServerTimeouts)
     http1: HTTP1Config = field(default_factory=HTTP1Config)
     http2: HTTP2Config = field(default_factory=HTTP2Config)
     http3: HTTP3Config = field(default_factory=HTTP3Config)
@@ -337,11 +362,19 @@ class ServerConfig:
             protos.append("http/1.1")
         return protos
 
-    def build_tls(self, spec: ListenConfig) -> tuple[_core.TlsContext | None, _core.TlsContext | None]:
-        """Native (TCP, QUIC) TLS contexts for one listener."""
+    def build_tls(self, spec: ListenConfig) -> ListenerTLS:
+        """Native TLS contexts for one listener."""
         if spec.tls is None:
-            return None, None
+            return ListenerTLS()
         tcp = spec.tls.build(server=True, alpn=self.alpn())
         # The native side forces TLS 1.3 for QUIC contexts.
         quic = spec.tls.build(server=True, alpn=["h3"], quic=True) if spec.http3 else None
-        return tcp, quic
+        return ListenerTLS(tcp=tcp, quic=quic)
+
+
+@dataclass(frozen=True, slots=True)
+class ListenerTLS:
+    """Native TLS contexts of one listener: TCP (HTTP/1.1, HTTP/2) and QUIC (HTTP/3); ``None`` = plaintext/off."""
+
+    tcp: _core.TlsContext | None = None
+    quic: _core.TlsContext | None = None

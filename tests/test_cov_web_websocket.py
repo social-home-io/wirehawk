@@ -48,7 +48,7 @@ def hs_app() -> Application:
     @app.websocket("/hs")
     async def hs(request: Request) -> None:
         cfg = WebSocketConfig(compression=request.query.get("deflate") == "1")
-        ws = await request.websocket(protocols=["v2", "v1"], config=cfg, headers={"X-Extra": "yes"})
+        ws = await request.websocket(subprotocols=["v2", "v1"], config=cfg, headers={"X-Extra": "yes"})
         await ws.close()
 
     @app.route("*", "/any-ws")
@@ -57,7 +57,7 @@ def hs_app() -> Application:
 
     @app.get("/sync-hs")
     def sync_hs(request: SyncRequest) -> None:
-        ws = request.websocket(protocols=["only"])
+        ws = request.websocket(subprotocols=["only"])
         ws.close()
 
     return app
@@ -418,7 +418,7 @@ def test_extended_connect_websocket_over_h2c(serve):
 
     @app.websocket("/h2ws")
     async def h2ws(request: Request) -> None:
-        seen.append((request.method, request.version, request.is_websocket))
+        seen.append((request.method, request.http_version, request.is_websocket))
         ws = await request.websocket(headers={"x-extra": "1"})
         await ws.send_text("hi")
         await ws.close()
@@ -431,7 +431,7 @@ def test_extended_connect_websocket_over_h2c(serve):
         headers, data = _h2_connect(port, "chat")
         assert headers[0] == 0x8C  # HPACK static index 12 -> ":status: 400"
         assert data == b"not a WebSocket CONNECT request"
-    assert seen == [("CONNECT", "2", True), ("CONNECT", "2", False)]
+    assert seen == [("CONNECT", "HTTP/2", True), ("CONNECT", "HTTP/2", False)]
 
 
 # ------------------------------------------------ concurrent receive() (the only native ERROR message)

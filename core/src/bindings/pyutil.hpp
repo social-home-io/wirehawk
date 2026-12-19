@@ -25,8 +25,8 @@ class PyHandle {
   explicit PyHandle(nb::handle h) : obj_(h.ptr()) { Py_XINCREF(obj_); }
   ~PyHandle() {
     if (!obj_ || !Py_IsInitialized()) return;
-    // PyGILState_Ensure is re-entrant (cheap when this thread already holds
-    // the GIL) and, unlike PyGILState_Check, part of the stable ABI.
+    // PyGILState_Ensure is re-entrant: cheap when this thread already holds
+    // the GIL, attaches the thread otherwise.
     PyGILState_STATE st = PyGILState_Ensure();
     Py_DECREF(obj_);
     PyGILState_Release(st);
@@ -75,17 +75,6 @@ inline nb::bytes to_bytes(std::string_view s) { return nb::bytes(s.data(), s.siz
 // Wait for a SyncSlot with the GIL released, honouring Ctrl-C.
 template <class T>
 T wait_slot(const std::shared_ptr<wh::SyncSlot<T>>& slot);
-
-// Run `fn` on the Python side for an async op: through the bridge when
-// given, otherwise directly (sync callers never use this path).
-inline void post_to(Bridge* b, std::function<void()> fn) {
-  if (b)
-    b->post(std::move(fn));
-  else {
-    nb::gil_scoped_acquire g;
-    fn();
-  }
-}
 
 }  // namespace whpy
 

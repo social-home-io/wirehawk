@@ -39,7 +39,7 @@ struct ClientRequest {
   bool stream = false;          // false: buffer the whole body natively
   bool decompress = true;
   uint64_t max_body_size = 0;   // buffered mode limit (0 = unlimited)
-  uint64_t max_decoded_size = 0;  // decompressed output limit, both modes (0 = unlimited)
+  uint64_t max_decoded_size = 256ull * 1024 * 1024;  // decompressed output cap, both modes (0 = unlimited)
   int version = 0;              // 0 = negotiate, 1 = HTTP/1.1 only, 2 = require h2, 3 = h3
 };
 

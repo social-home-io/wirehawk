@@ -37,7 +37,7 @@ class WebSocketHandshake:
     def negotiate(
         cls,
         request: BaseRequest,
-        protocols: Sequence[str],
+        subprotocols: Sequence[str],
         config: WebSocketConfig,
         extra_headers: Mapping[str, str] | None,
     ) -> WebSocketHandshake:
@@ -60,9 +60,9 @@ class WebSocketHandshake:
             raise HTTPBadRequest(text="unsupported WebSocket version", headers={"Sec-WebSocket-Version": "13"})
 
         subprotocol = None
-        if protocols:
+        if subprotocols:
             offered = [p.strip() for v in h.get_all("sec-websocket-protocol") for p in v.split(",") if p.strip()]
-            subprotocol = next((p for p in protocols if p in offered), None)
+            subprotocol = next((p for p in subprotocols if p in offered), None)
             if subprotocol:
                 out.append(("Sec-WebSocket-Protocol", subprotocol))
 

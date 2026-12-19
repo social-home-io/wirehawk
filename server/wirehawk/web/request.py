@@ -7,7 +7,7 @@ from http.cookies import CookieError, SimpleCookie
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, unquote
 
-from wirehawk.http import URL, Headers
+from wirehawk.http import URL, Address, Headers, http_version_label
 from wirehawk.tls import TLSInfo
 from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocketConfig
 
@@ -35,6 +35,7 @@ class BaseRequest:
         "_query",
         "_query_string",
         "_raw_path",
+        "_websocket",
         "app",
         "match_info",
         "state",
@@ -49,6 +50,8 @@ class BaseRequest:
         self._cookies: dict[str, str] | None = None
         self._query: dict[str, str] | None = None
         self._body: bytes | None = None
+        #: The accepted WebSocket; the dispatcher closes it when the handler exits.
+        self._websocket: AsyncWebSocket | SyncWebSocket | None = None
         target = channel.exchange.target
         raw_path, sep, qs = target.partition("?")
         self._raw_path = raw_path
@@ -96,9 +99,9 @@ class BaseRequest:
         return URL.parse(f"{self.scheme}://{self.host}{self._channel.exchange.target}")
 
     @property
-    def version(self) -> str:
-        """``"1.0"``, ``"1.1"``, ``"2"`` or ``"3"``."""
-        return self._channel.exchange.version
+    def http_version(self) -> str:
+        """``"HTTP/1.0"``, ``"HTTP/1.1"``, ``"HTTP/2"`` or ``"HTTP/3"``."""
+        return http_version_label(self._channel.exchange.version)
 
     @property
     def secure(self) -> bool:
@@ -147,9 +150,9 @@ class BaseRequest:
 
     # ------------------------------------------------------------ connection
     @property
-    def remote(self) -> tuple[str, int]:
-        """Peer (address, port)."""
-        return self._channel.exchange.remote
+    def remote_address(self) -> Address:
+        """The peer (client or proxy) address."""
+        return Address.from_native(self._channel.exchange.remote)
 
     @property
     def tls(self) -> TLSInfo | None:
@@ -186,7 +189,7 @@ class Request(BaseRequest):
     _channel: AsyncChannel
 
     async def read(self) -> bytes:
-        """The complete body (bounded by ``LimitsConfig.max_body_size``)."""
+        """The complete body (bounded by ``ServerLimits.max_body_size``)."""
         if self._body is None:
             ex = self._channel.exchange
             if ex.body_complete:
@@ -229,12 +232,16 @@ class Request(BaseRequest):
     async def websocket(
         self,
         *,
-        protocols: Sequence[str] = (),
+        subprotocols: Sequence[str] = (),
         config: WebSocketConfig | None = None,
         headers: Mapping[str, str] | None = None,
     ) -> AsyncWebSocket:
-        """Accept a WebSocket upgrade (HTTP/1.1 Upgrade, or extended CONNECT on HTTP/2 and HTTP/3)."""
-        hs = WebSocketHandshake.negotiate(self, protocols, config or self.app.config.websocket, headers)
+        """Accept a WebSocket upgrade (HTTP/1.1 Upgrade, or extended CONNECT on HTTP/2 and HTTP/3).
+
+        ``subprotocols`` lists the subprotocols this server speaks, in order of
+        preference; the first one the client offered is selected.
+        """
+        hs = WebSocketHandshake.negotiate(self, subprotocols, config or self.app.config.websocket, headers)
         native = await self._channel.accept_websocket(hs.response_headers, hs.options)
         ws = AsyncWebSocket(
             native,
@@ -243,7 +250,7 @@ class Request(BaseRequest):
             extensions=hs.extensions,
             codec=self.app.config.json,
         )
-        self.state["_websocket"] = ws  # the dispatcher closes it when the handler exits
+        self._websocket = ws
         return ws
 
 
@@ -293,12 +300,12 @@ class SyncRequest(BaseRequest):
     def websocket(
         self,
         *,
-        protocols: Sequence[str] = (),
+        subprotocols: Sequence[str] = (),
         config: WebSocketConfig | None = None,
         headers: Mapping[str, str] | None = None,
     ) -> SyncWebSocket:
-        hs = WebSocketHandshake.negotiate(self, protocols, config or self.app.config.websocket, headers)
+        hs = WebSocketHandshake.negotiate(self, subprotocols, config or self.app.config.websocket, headers)
         native = self._channel.accept_websocket(hs.response_headers, hs.options)
         ws = SyncWebSocket(native, subprotocol=hs.subprotocol, extensions=hs.extensions, codec=self.app.config.json)
-        self.state["_websocket"] = ws  # the dispatcher closes it when the handler exits
+        self._websocket = ws
         return ws

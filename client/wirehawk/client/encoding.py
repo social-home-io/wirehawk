@@ -39,7 +39,7 @@ class FileField:
         if isinstance(value, tuple):
             filename, content = value[0], value[1]
             if len(value) > 2:
-                ctype = value[2]  # type: ignore[misc]
+                ctype = value[2]
         else:
             content = value
             raw_name = getattr(value, "name", None)

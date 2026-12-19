@@ -193,16 +193,18 @@ class AsyncWebSocket(_WebSocketBase):
         return self._note(WSMessage._from_native(await fut))
 
     async def receive_text(self) -> str:
-        return self._expect(await self.receive(), WSMsgType.TEXT)
+        text: str = self._expect(await self.receive(), WSMsgType.TEXT)
+        return text
 
     async def receive_bytes(self) -> bytes:
-        return self._expect(await self.receive(), WSMsgType.BINARY)
+        data: bytes = self._expect(await self.receive(), WSMsgType.BINARY)
+        return data
 
     async def receive_json(self) -> Any:
         msg = await self.receive()
         if msg.type not in (WSMsgType.TEXT, WSMsgType.BINARY):
             self._expect(msg, WSMsgType.TEXT)
-        return self._codec.loads(msg.data)  # type: ignore[arg-type]
+        return msg.json(self._codec)
 
     async def _send(self, opcode: int, data: str | bytes) -> None:
         self._check_open()
@@ -269,16 +271,18 @@ class SyncWebSocket(_WebSocketBase):
         return self._note(WSMessage._from_native(self._native.receive_sync()))
 
     def receive_text(self) -> str:
-        return self._expect(self.receive(), WSMsgType.TEXT)
+        text: str = self._expect(self.receive(), WSMsgType.TEXT)
+        return text
 
     def receive_bytes(self) -> bytes:
-        return self._expect(self.receive(), WSMsgType.BINARY)
+        data: bytes = self._expect(self.receive(), WSMsgType.BINARY)
+        return data
 
     def receive_json(self) -> Any:
         msg = self.receive()
         if msg.type not in (WSMsgType.TEXT, WSMsgType.BINARY):
             self._expect(msg, WSMsgType.TEXT)
-        return self._codec.loads(msg.data)  # type: ignore[arg-type]
+        return msg.json(self._codec)
 
     def _send(self, opcode: int, data: str | bytes) -> None:
         self._check_open()

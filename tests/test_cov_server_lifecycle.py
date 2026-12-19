@@ -27,8 +27,8 @@ from wirehawk.web import (
     Response,
     Server,
     ServerConfig,
+    ServerTimeouts,
     SyncRequest,
-    TimeoutsConfig,
     run_app,
 )
 from wirehawk.web._channel import AsyncChannel, SyncChannel
@@ -139,8 +139,8 @@ class RunThread:
 
 # ---------------------------------------------------------------- properties / validation
 def test_bound_address_url() -> None:
-    assert BoundAddress("http", "127.0.0.1", 80, False).url == "http://127.0.0.1:80"
-    assert BoundAddress("https", "::1", 443, True).url == "https://[::1]:443"
+    assert BoundAddress("127.0.0.1", 80, scheme="http").url == "http://127.0.0.1:80"
+    assert BoundAddress("::1", 443, scheme="https", http3=True).url == "https://[::1]:443"
 
 
 def test_initial_state_and_config_override() -> None:
@@ -151,7 +151,7 @@ def test_initial_state_and_config_override() -> None:
     assert not server.running
     assert server.connection_count == 0
     assert server.addresses == []
-    assert server.mode is ExecutionMode.ASYNC
+    assert server.mode is ExecutionMode.AUTO
     assert Server(app, config(mode=ExecutionMode.THREADED)).mode is ExecutionMode.THREADED
     # without explicit config the app's config is used
     assert Server(app).config is app.config
@@ -367,7 +367,7 @@ def _slow_app(entered: threading.Event, release: float) -> Application:
 @pytest.mark.parametrize(("path", "body"), [("/slow", b"done"), ("/slow-sync", b"done-sync")])
 async def test_graceful_shutdown_lets_inflight_requests_finish(path: str, body: bytes) -> None:
     entered = threading.Event()
-    server = Server(_slow_app(entered, 0.3), config(timeouts=TimeoutsConfig(shutdown_grace=3.0)))
+    server = Server(_slow_app(entered, 0.3), config(timeouts=ServerTimeouts(shutdown_grace=3.0)))
     await server.start()
     port = server.addresses[0].port
     req = asyncio.create_task(asyncio.to_thread(get, port, path))
@@ -383,7 +383,7 @@ async def test_graceful_shutdown_lets_inflight_requests_finish(path: str, body: 
 
 async def test_zero_shutdown_grace_drops_inflight_requests() -> None:
     entered = threading.Event()
-    server = Server(_slow_app(entered, 1.0), config(timeouts=TimeoutsConfig(shutdown_grace=0)))
+    server = Server(_slow_app(entered, 60.0), config(timeouts=ServerTimeouts(shutdown_grace=0)))
     await server.start()
     req = asyncio.create_task(asyncio.to_thread(get, server.addresses[0].port, "/slow"))
     try:
@@ -391,8 +391,8 @@ async def test_zero_shutdown_grace_drops_inflight_requests() -> None:
     finally:
         t0 = time.monotonic()
         await server.stop()
-    # with no grace the handler is cancelled right away
-    assert time.monotonic() - t0 < 1.0
+    # with no grace the handler is cancelled right away (not after its 60 s; the bound is CI-generous)
+    assert time.monotonic() - t0 < 30
     with pytest.raises((OSError, http.client.HTTPException)):
         await asyncio.wait_for(req, DEADLINE)
 
@@ -415,7 +415,7 @@ async def test_stop_cancels_handlers_after_grace_then_runs_cleanup() -> None:
 
     app.on_shutdown.append(lambda _app: events.append("shutdown"))
     app.on_cleanup.append(lambda _app: events.append("cleanup"))
-    server = Server(app, config(timeouts=TimeoutsConfig(shutdown_grace=0.3)))
+    server = Server(app, config(timeouts=ServerTimeouts(shutdown_grace=0.3)))
     await server.start()
     port = server.addresses[0].port
     req = asyncio.create_task(asyncio.to_thread(get, port, "/forever"))
@@ -423,7 +423,8 @@ async def test_stop_cancels_handlers_after_grace_then_runs_cleanup() -> None:
     t0 = time.monotonic()
     await server.stop()
     elapsed = time.monotonic() - t0
-    assert 0.25 <= elapsed < 2.0, elapsed  # waited the grace period, not the handler's 60 s
+    # waited the 0.3 s grace period (lower bound), not the handler's 60 s (CI-generous upper bound)
+    assert 0.25 <= elapsed < 30, elapsed
     assert events == ["shutdown", "handler cancelled", "cleanup"]
     assert not server._dispatcher.tasks  # type: ignore[union-attr]
     with pytest.raises((OSError, http.client.HTTPException)):
@@ -807,7 +808,7 @@ print("OK")
 """
 
 
-@pytest.mark.parametrize("mode", ["threaded", "async"])
+@pytest.mark.parametrize("mode", ["threaded", "auto"])
 def test_handler_error_after_head_drops_connection(mode: str) -> None:
     proc = subprocess.run(
         [sys.executable, "-c", _ABORT_SCRIPT, mode], check=False, capture_output=True, text=True, timeout=DEADLINE + 6

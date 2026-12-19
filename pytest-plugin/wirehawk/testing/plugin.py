@@ -111,19 +111,19 @@ async def wirehawk_client() -> AsyncIterator[WirehawkClientFactory]:
 
     ``client = await wirehawk_client(app_or_test_server, server_kwargs={...}, **client_kwargs)``
     """
-    from .server import Application, TestClient, TestServer  # clear ImportError without wirehawk-server
+    from .server import TestClient, TestServer  # clear ImportError without wirehawk-server
 
     clients: list[TestClient] = []
 
     async def factory(
         app: Application | TestServer, *, server_kwargs: dict[str, Any] | None = None, **kwargs: Any
     ) -> TestClient:
-        if isinstance(app, Application):
-            server = TestServer(app, **(server_kwargs or {}))
-        elif server_kwargs:
-            raise TypeError("server_kwargs only apply when passing an Application")
-        else:
+        if isinstance(app, TestServer):
+            if server_kwargs:
+                raise TypeError("server_kwargs only apply when passing an Application")
             server = app
+        else:
+            server = TestServer(app, **(server_kwargs or {}))
         client = TestClient(server, **kwargs)
         await client.start()
         clients.append(client)
@@ -142,19 +142,19 @@ def wirehawk_sync_client() -> Iterator[WirehawkSyncClientFactory]:
 
     ``client = wirehawk_sync_client(app_or_test_server, server_kwargs={...}, **client_kwargs)``
     """
-    from .server import Application, SyncTestClient, TestServer  # clear ImportError without wirehawk-server
+    from .server import SyncTestClient, TestServer  # clear ImportError without wirehawk-server
 
     clients: list[SyncTestClient] = []
 
     def factory(
         app: Application | TestServer, *, server_kwargs: dict[str, Any] | None = None, **kwargs: Any
     ) -> SyncTestClient:
-        if isinstance(app, Application):
-            server = TestServer(app, **(server_kwargs or {}))
-        elif server_kwargs:
-            raise TypeError("server_kwargs only apply when passing an Application")
-        else:
+        if isinstance(app, TestServer):
+            if server_kwargs:
+                raise TypeError("server_kwargs only apply when passing an Application")
             server = app
+        else:
+            server = TestServer(app, **(server_kwargs or {}))
         client = SyncTestClient(server, **kwargs)
         client.start()
         clients.append(client)

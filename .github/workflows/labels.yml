@@ -1,0 +1,26 @@
+name: Labels
+
+# Create/update the labels in .github/labels.yml (release-note categories and
+# autolabeler areas). Labels not in the file are kept.
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/labels.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write  # labels are managed through the issues API
+    steps:
+      - uses: actions/checkout@v4
+      - uses: crazy-max/ghaction-github-labeler@v5
+        with:
+          yaml-file: .github/labels.yml
+          skip-delete: true

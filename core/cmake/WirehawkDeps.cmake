@@ -201,8 +201,9 @@ wh_dep_url(_u ada-${WH_ADA_VERSION}-singleheader.zip
   https://github.com/ada-url/ada/releases/download/v${WH_ADA_VERSION}/singleheader.zip ${WH_ADA_SHA256})
 FetchContent_Declare(ada_src URL ${_u} URL_HASH SHA256=${WH_ADA_SHA256}
   DOWNLOAD_EXTRACT_TIMESTAMP ON)
+string(REPLACE "." "-" _wh_asio_tag "${WH_ASIO_VERSION}")
 wh_dep_url(_u asio-${WH_ASIO_VERSION}.tar.gz
-  https://github.com/chriskohlhoff/asio/archive/refs/tags/asio-1-39-0.tar.gz ${WH_ASIO_SHA256})
+  https://github.com/chriskohlhoff/asio/archive/refs/tags/asio-${_wh_asio_tag}.tar.gz ${WH_ASIO_SHA256})
 FetchContent_Declare(asio_src URL ${_u} URL_HASH SHA256=${WH_ASIO_SHA256}
   DOWNLOAD_EXTRACT_TIMESTAMP ON)
 FetchContent_Populate(llhttp_src)

@@ -1,0 +1,19 @@
+# Development and CI tooling: `pip install -r requirements-dev.txt`, then the
+# packages themselves (see README "Development").
+-r requirements-test.txt
+
+# Lint and type checks (ci.yml lint job). mypy checks the sources without
+# installing wirehawk-core, so its runtime dependency is listed here too.
+ruff>=0.8
+mypy>=1.13
+nbjson>=2026.12.12
+
+# Building core/ outside pip (CMake presets, sanitizer builds); keep in step
+# with [build-system] requires in core/pyproject.toml.
+scikit-build-core>=0.10
+nanobind==3.1.0  # also generates core/python/wirehawk/_core.pyi (scripts/gen_core_stubs.py)
+ninja
+
+# HTTP/2 interop peers for the native tests (WH_H2_PYTHON, ASan job).
+h2>=4.1
+hypercorn>=0.17
