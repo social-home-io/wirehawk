@@ -439,6 +439,53 @@ def test_absolute_form_target_authority_replaces_host(serve):
     }
 
 
+def _query_echo_app() -> Application:
+    app = Application()
+
+    @app.get("/{rest:.*}")
+    async def echo(request: Request) -> Response:
+        u = request.url
+        return json_response(
+            {
+                "path": request.path,
+                "url_path": u.path,
+                "query_string": request.query_string,
+                "url_query": u.query,
+                "query": request.query,
+                "k_all": request.query_all("k"),
+            }
+        )
+
+    return app
+
+
+@pytest.mark.parametrize(
+    ("path", "query_string", "query", "k_all"),
+    [
+        # raw UTF-8 bytes: encoded once as in request.url.query, values decoded as UTF-8 (not Latin-1 mojibake)
+        (b"/s?k=\xc3\xa9", "k=%C3%A9", {"k": "\u00e9"}, ["\u00e9"]),
+        (
+            b"/s?k=\xc3\xa9&k=\xff&\xc3\xa9=1",
+            "k=%C3%A9&k=%FF&%C3%A9=1",
+            {"k": "\u00e9", "\u00e9": "1"},
+            ["\u00e9", "\ufffd"],
+        ),
+        (b"/s?k=a#b", "k=a%23b", {"k": "a#b"}, ["a#b"]),  # "#" starts no fragment in a target
+        (b"/s?k=%C3%A9", "k=%C3%A9", {"k": "\u00e9"}, ["\u00e9"]),  # ASCII: as sent
+        (b"/\xc3\xa9", "", {}, []),
+    ],
+)
+def test_request_query_agrees_with_request_url_h2(serve, path, query_string, query, k_all):
+    """request.query_string is request.url.query, also for raw non-ASCII bytes (HTTP/1 refuses them)."""
+    with serve(_query_echo_app()) as srv:
+        status, body = _h2c_get(srv.server.addresses[0].port, b"h", path)
+    assert status == 200, body
+    got = json.loads(body)
+    assert (got["query_string"], got["query"], got["k_all"]) == (query_string, query, k_all)
+    assert got["query_string"] == got["url_query"]
+    assert unquote(got["url_path"]) == got["path"]
+
+
 @pytest.mark.parametrize(
     "request_line",
     [

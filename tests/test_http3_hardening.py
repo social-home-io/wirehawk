@@ -438,6 +438,16 @@ async def test_request_url_path_is_the_path_routing_sees_h3(serve, pki, path, ro
         assert got["url"] == "https://localhost" + url_path  # host from :authority, never from the path
 
 
+async def test_request_query_agrees_with_request_url_h3(serve, pki):
+    with serve(_url_app(), tls=pki.server_tls(), http3=True) as srv:
+        async with peer(h3_port(srv), str(pki.ca)) as p:
+            r = await p.wait(_send_raw(p, {b":path": b"/s?k=\xc3\xa9&x=\xff&h=a#b"}))
+    assert r["headers"][":status"] == "200", r
+    got = json.loads(r["data"])
+    assert got["query"] == {"k": "\u00e9", "x": "\ufffd", "h": "a#b"}
+    assert got["query_string"] == got["url_query"] == "k=%C3%A9&x=%FF&h=a%23b"
+
+
 @pytest.mark.parametrize(
     ("authority", "status"),
     [
