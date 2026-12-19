@@ -70,6 +70,8 @@ struct SStream {
   bool deferred = false;
   bool head_only = false;
   bool out_eof = false;
+  // Streamed response with a Content-Length: bytes still owed (-1: none).
+  int64_t out_remaining = -1;
   h2::OutQueue out;
   Headers trailers;
   h2::DoneFn head_done, finish_done;

@@ -154,6 +154,7 @@ void Impl::start_response(int32_t id, int status, Headers headers, h2::DoneFn do
   }
   s->head_only = f.no_content;
   s->resp_started = true;
+  s->out_remaining = f.no_content ? -1 : f.content_length;
   s->head_done = std::move(done);
   if (s->head_only) s->out_eof = true;
   int rv = submit(s, nv, !s->head_only);
@@ -171,10 +172,16 @@ void Impl::write(int32_t id, Payload chunk, h2::DoneFn done) {
     if (done) done(h2_closed_error("response not writable"));
     return;
   }
+  if (s->out_remaining >= 0 && chunk.size > static_cast<uint64_t>(s->out_remaining)) {
+    // Refused whole; finish() then resets the stream (shortfall).
+    if (done) done(Error::make(ErrorKind::invalid, "write exceeds the declared Content-Length"));
+    return;
+  }
   if (s->head_only || chunk.empty()) {
     if (done) done({});
     return;
   }
+  if (s->out_remaining >= 0) s->out_remaining -= static_cast<int64_t>(chunk.size);
   s->out.push(std::move(chunk), std::move(done));
   resume(s);
 }
@@ -191,6 +198,12 @@ void Impl::finish(int32_t id, Headers trailers, h2::DoneFn done) {
     } else {
       s->finish_done = std::move(done);
     }
+    return;
+  }
+  if (s->out_remaining > 0) {
+    // Fewer bytes than declared: never end the stream as if complete.
+    reset_stream(id, NGHTTP2_INTERNAL_ERROR);
+    if (done) done(Error::make(ErrorKind::invalid, "response ended before the declared Content-Length was sent"));
     return;
   }
   s->out_eof = true;

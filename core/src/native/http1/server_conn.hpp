@@ -108,6 +108,10 @@ class H1ServerConn final : public ServerConnection,
   bool response_ending_ = false;  // the final write is queued
   bool response_chunked_ = false;
   bool response_head_only_ = false;
+  // Streamed response with a Content-Length: bytes still owed (-1: none
+  // declared). Writes past it are refused; finishing short closes the
+  // connection (the peer must not take the next bytes as a new response).
+  int64_t response_remaining_ = -1;
   bool keep_alive_ = true;
   bool closing_ = false;  // close once the output queue is flushed
   bool graceful_close_ = false;
