@@ -13,8 +13,9 @@ fixtures use pytest-asyncio (``@pytest.mark.asyncio`` or ``asyncio_mode = auto``
 
 Marker
 ------
-``@pytest.mark.wirehawk_mock(assert_all_called=False, passthrough=[...], passthrough_loopback=True)``
-configures ``wirehawk_mock`` for one test (or a module/class via ``pytestmark``).
+``@pytest.mark.wirehawk_mock(assert_all_called=False, assert_all_matched=False, passthrough=[...],
+passthrough_loopback=True)`` configures ``wirehawk_mock`` for one test (or a
+module/class via ``pytestmark``).
 """
 
 from __future__ import annotations
@@ -51,7 +52,7 @@ _REPORTS = pytest.StashKey[dict[str, pytest.TestReport]]()
 def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line(
         "markers",
-        "wirehawk_mock(assert_all_called=True, passthrough=(), passthrough_loopback=True): "
+        "wirehawk_mock(assert_all_called=True, assert_all_matched=True, passthrough=(), passthrough_loopback=True): "
         "options of the wirehawk_mock fixture",
     )
 
@@ -171,8 +172,11 @@ def wirehawk_sync_client() -> Iterator[WirehawkSyncClientFactory]:
 def wirehawk_mock(request: pytest.FixtureRequest) -> Iterator[MockRouter]:
     """Intercept all wirehawk client requests during the test (see :class:`~wirehawk.testing.MockRouter`).
 
-    At teardown every registered route must have been called, unless the test
-    failed already or ``@pytest.mark.wirehawk_mock(assert_all_called=False)``.
+    At teardown, unless the test failed already, every registered route must
+    have been called (opt out: ``@pytest.mark.wirehawk_mock(assert_all_called=False)``)
+    and no request may have gone unmatched, even when the code under test
+    caught the :class:`~wirehawk.testing.UnmatchedRequestError` (opt out:
+    ``assert_all_matched=False``).
     """
     options: dict[str, Any] = {}
     for marker in reversed(list(request.node.iter_markers("wirehawk_mock"))):
@@ -185,5 +189,5 @@ def wirehawk_mock(request: pytest.FixtureRequest) -> Iterator[MockRouter]:
         yield router
     finally:
         router.stop()
-    if router.assert_all_called_on_exit and not _test_failed(request.node):
-        router.assert_all_called()
+    if not _test_failed(request.node):
+        router.verify()

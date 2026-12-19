@@ -161,7 +161,7 @@ def test_sequence_and_callback(wirehawk_mock):
 ### Routes
 
 `wirehawk_mock.add(method, url, **options)`, or `.get/.post/.put/.patch/.delete/.head/.options(url, **options)`,
-returns a `Route` (`route.called`, `route.call_count`, `route.calls`).
+returns a `MockRoute` (`route.called`, `route.call_count`, `route.calls`).
 
 * **URL**: an exact URL string (a query in it must match exactly, in any
   order; without a query any query matches), a compiled regex (`re.match`
@@ -196,13 +196,15 @@ def test_x(wirehawk_mock):
     wirehawk_mock.add_passthrough(re.compile(r"https://.*\.internal/"))
 ```
 
-### Unused routes
+### Unused routes and unmatched requests
 
-At teardown, `wirehawk_mock` fails the test if a route was never called
-(skipped when the test failed already). Opt out per test, class or module:
+At teardown, `wirehawk_mock` fails the test if a route was never called, or
+if a request matched no route, even when the code under test caught the
+`UnmatchedRequestError` (both skipped when the test failed already). Opt out
+per test, class or module:
 
 ```python
-@pytest.mark.wirehawk_mock(assert_all_called=False)
+@pytest.mark.wirehawk_mock(assert_all_called=False, assert_all_matched=False)
 def test_optional_calls(wirehawk_mock): ...
 ```
 
@@ -211,7 +213,7 @@ def test_optional_calls(wirehawk_mock): ...
 ```python
 from wirehawk.testing import MockRouter
 
-with MockRouter() as mock:  # checks assert_all_called() on a clean exit
+with MockRouter() as mock:  # runs verify() on a clean exit: all called, all matched
     mock.get("https://api.test/", text="ok")
     ...
 ```

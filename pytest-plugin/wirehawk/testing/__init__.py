@@ -5,7 +5,7 @@
   ``wirehawk_server``, ``wirehawk_client``, ``wirehawk_sync_client`` and
   ``wirehawk_unused_port``.
 * Client mocking: :class:`MockRouter` (the ``wirehawk_mock`` fixture),
-  :class:`MockResponse`, :class:`Route`, :class:`Call`.
+  :class:`MockResponse`, :class:`MockRoute`, :class:`Call`.
 
 The pytest fixtures are registered automatically (``pytest11`` entry point).
 """
@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from .mock import UNSET, Call, MockResponse, MockRouter, Route, UnmatchedRequestError
+from .mock import UNSET, Call, MockResponse, MockRoute, MockRouter, UnmatchedRequestError
 
 if TYPE_CHECKING:
     from .server import SyncTestClient, TestClient, TestServer
@@ -24,7 +24,7 @@ __all__ = [
     "Call",
     "MockResponse",
     "MockRouter",
-    "Route",
+    "MockRoute",
     "SyncTestClient",
     "TestClient",
     "TestServer",

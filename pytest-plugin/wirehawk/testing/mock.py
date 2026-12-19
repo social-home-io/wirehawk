@@ -36,7 +36,7 @@ __all__ = [
     "Call",
     "MockResponse",
     "MockRouter",
-    "Route",
+    "MockRoute",
     "RouteKwargs",
     "UnmatchedRequestError",
 ]
@@ -61,7 +61,7 @@ _HTTP_VERSIONS: Final = frozenset({"HTTP/1.0", "HTTP/1.1", "HTTP/2", "HTTP/3"})
 class UnmatchedRequestError(AssertionError):
     """A request reached an active :class:`MockRouter` and no route matched it."""
 
-    def __init__(self, request: Request, routes: Sequence[Route]) -> None:
+    def __init__(self, request: Request, routes: Sequence[MockRoute]) -> None:
         listed = "\n".join(f"  - {r.describe()}" for r in routes) or "  (no routes registered)"
         super().__init__(f"no wirehawk mock route matches {request.method} {request.url}\nregistered routes:\n{listed}")
         self.request = request
@@ -195,7 +195,7 @@ class Call:
     request: Request
     response: MockResponse | None
     exception: BaseException | None = None
-    route: Route | None = field(default=None, repr=False)
+    route: MockRoute | None = field(default=None, repr=False)
 
     @property
     def method(self) -> str:
@@ -211,7 +211,7 @@ def _query_pairs(query: str) -> list[tuple[str, str]]:
 
 
 @dataclass(eq=False)
-class Route:
+class MockRoute:
     """A request pattern and the responses it serves (create with :meth:`MockRouter.add`).
 
     Response ``i`` is ``responses[min(i, len(responses) - 1)]``. The route
@@ -383,6 +383,10 @@ class MockRouter:
 
     :param assert_all_called: checked by the pytest fixture at teardown (and by
         ``__exit__`` when no exception is pending): every route was used.
+    :param assert_all_matched: checked the same way: no request went
+        unmatched. An :class:`UnmatchedRequestError` is raised in the code
+        under test, which may swallow it (``except Exception``); this check
+        still fails the test then.
     :param passthrough: URL prefixes (``str``) or ``re.Pattern`` s whose
         *unmatched* requests go to the real network.
     :param passthrough_loopback: let unmatched requests to ``localhost`` /
@@ -396,13 +400,15 @@ class MockRouter:
         self,
         *,
         assert_all_called: bool = True,
+        assert_all_matched: bool = True,
         passthrough: Iterable[str | re.Pattern[str]] = (),
         passthrough_loopback: bool = True,
     ) -> None:
         self.assert_all_called_on_exit = assert_all_called
+        self.assert_all_matched_on_exit = assert_all_matched
         self.passthrough_loopback = passthrough_loopback
         self._passthrough: list[str | re.Pattern[str]] = list(passthrough)
-        self.routes: list[Route] = []
+        self.routes: list[MockRoute] = []
         self.calls: list[Call] = []
         #: Requests that matched no route (an :class:`UnmatchedRequestError` was raised for each).
         self.unmatched: list[Request] = []
@@ -432,7 +438,7 @@ class MockRouter:
         match_content: bytes | str | None = None,
         match: Callable[[Request], bool] | None = None,
         name: str | None = None,
-    ) -> Route:
+    ) -> MockRoute:
         """Register a route; returns it (for ``route.called`` / ``route.call_count`` / ``route.calls``).
 
         ``method`` ``None`` or ``"*"`` and ``url`` ``None`` match anything.
@@ -472,7 +478,7 @@ class MockRouter:
                     json=json,
                 )
             ]
-        route = Route(
+        route = MockRoute(
             method,
             url,
             specs,
@@ -488,25 +494,25 @@ class MockRouter:
             self.routes.append(route)
         return route
 
-    def get(self, url: UrlPattern = None, **kwargs: Unpack[RouteKwargs]) -> Route:
+    def get(self, url: UrlPattern = None, **kwargs: Unpack[RouteKwargs]) -> MockRoute:
         return self.add("GET", url, **kwargs)
 
-    def post(self, url: UrlPattern = None, **kwargs: Unpack[RouteKwargs]) -> Route:
+    def post(self, url: UrlPattern = None, **kwargs: Unpack[RouteKwargs]) -> MockRoute:
         return self.add("POST", url, **kwargs)
 
-    def put(self, url: UrlPattern = None, **kwargs: Unpack[RouteKwargs]) -> Route:
+    def put(self, url: UrlPattern = None, **kwargs: Unpack[RouteKwargs]) -> MockRoute:
         return self.add("PUT", url, **kwargs)
 
-    def patch(self, url: UrlPattern = None, **kwargs: Unpack[RouteKwargs]) -> Route:
+    def patch(self, url: UrlPattern = None, **kwargs: Unpack[RouteKwargs]) -> MockRoute:
         return self.add("PATCH", url, **kwargs)
 
-    def delete(self, url: UrlPattern = None, **kwargs: Unpack[RouteKwargs]) -> Route:
+    def delete(self, url: UrlPattern = None, **kwargs: Unpack[RouteKwargs]) -> MockRoute:
         return self.add("DELETE", url, **kwargs)
 
-    def head(self, url: UrlPattern = None, **kwargs: Unpack[RouteKwargs]) -> Route:
+    def head(self, url: UrlPattern = None, **kwargs: Unpack[RouteKwargs]) -> MockRoute:
         return self.add("HEAD", url, **kwargs)
 
-    def options(self, url: UrlPattern = None, **kwargs: Unpack[RouteKwargs]) -> Route:
+    def options(self, url: UrlPattern = None, **kwargs: Unpack[RouteKwargs]) -> MockRoute:
         return self.add("OPTIONS", url, **kwargs)
 
     def add_passthrough(self, *urls: str | re.Pattern[str]) -> None:
@@ -523,7 +529,7 @@ class MockRouter:
     def called(self) -> bool:
         return bool(self.calls)
 
-    def uncalled_routes(self) -> list[Route]:
+    def uncalled_routes(self) -> list[MockRoute]:
         return [r for r in self.routes if not r.called]
 
     def assert_all_called(self) -> None:
@@ -532,6 +538,21 @@ class MockRouter:
         if missing:
             listed = "\n".join(f"  - {r.describe()}" for r in missing)
             raise AssertionError(f"wirehawk mock routes were never called:\n{listed}")
+
+    def assert_all_matched(self) -> None:
+        """Fail if a request matched no route (even if the code under test swallowed the error)."""
+        with self._lock:
+            unmatched = list(self.unmatched)
+        if unmatched:
+            listed = "\n".join(f"  - {r.method} {r.url}" for r in unmatched)
+            raise AssertionError(f"requests matched no wirehawk mock route:\n{listed}")
+
+    def verify(self) -> None:
+        """The end-of-test checks this router is configured for (``assert_all_called`` / ``assert_all_matched``)."""
+        if self.assert_all_matched_on_exit:
+            self.assert_all_matched()
+        if self.assert_all_called_on_exit:
+            self.assert_all_called()
 
     def reset(self) -> None:
         """Forget calls (routes stay registered and become available again)."""
@@ -574,8 +595,8 @@ class MockRouter:
         self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
     ) -> None:
         self.stop()
-        if exc_type is None and self.assert_all_called_on_exit:
-            self.assert_all_called()
+        if exc_type is None:
+            self.verify()
 
     # ------------------------------------------------------------ interceptor protocol
     def _passes_through(self, request: Request) -> bool:
@@ -593,7 +614,7 @@ class MockRouter:
                 return True
         return False
 
-    def _find(self, request: Request) -> Route | None:
+    def _find(self, request: Request) -> MockRoute | None:
         for route in self.routes:
             if not route.exhausted and route.matches(request):
                 return route
@@ -607,7 +628,7 @@ class MockRouter:
                 return True
         return not self._passes_through(request)
 
-    def _select(self, request: Request) -> tuple[Route, Any]:
+    def _select(self, request: Request) -> tuple[MockRoute, Any]:
         with self._lock:
             route = self._find(request)
             if route is None:
@@ -616,7 +637,9 @@ class MockRouter:
             # Taken under the lock: concurrent requests consume a sequence in order.
             return route, route._take_response()
 
-    def _record(self, route: Route, request: Request, response: MockResponse | None, exc: BaseException | None) -> None:
+    def _record(
+        self, route: MockRoute, request: Request, response: MockResponse | None, exc: BaseException | None
+    ) -> None:
         call = Call(request, response, exc, route)
         with self._lock:
             route.calls.append(call)
@@ -631,7 +654,7 @@ class MockRouter:
         return None
 
     @staticmethod
-    def _check(result: Any, route: Route) -> MockResponse:
+    def _check(result: Any, route: MockRoute) -> MockResponse:
         if not isinstance(result, MockResponse):
             raise TypeError(f"mock callback for {route.describe()} returned {result!r}; expected a MockResponse")
         return result
