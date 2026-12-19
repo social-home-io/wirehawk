@@ -30,6 +30,9 @@ _RELATIVE_BASE = "http://relative.invalid/"
 _SLASHES = ("/", "\\")
 #: WHATWG special schemes other than file: "\" is "/" and a host is required.
 _SPECIAL = frozenset(("http", "https", "ws", "wss", "ftp"))
+#: A URL's scheme (RFC 3986 / WHATWG): an input starting with one is no relative reference.
+_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
+_PATH_END = re.compile(r"[?#]")
 #: Longest (escaped) input quoted in an error message.
 _SHOWN_MAX = 200
 
@@ -123,7 +126,9 @@ class URL:
             return cls._from_parts(parts)
         # Not an absolute URL: a relative reference (base_url joins it later),
         # parsed with WHATWG rules against a placeholder base that is dropped again.
-        parts = _core.parse_url(url, _RELATIVE_BASE)
+        # A scheme that did not parse ("http:", "http:?q") is no reference: the
+        # placeholder's own scheme would make it one.
+        parts = None if _SCHEME.match(url) else _core.parse_url(url, _RELATIVE_BASE)
         if parts is None:
             raise InvalidRequestError(f"invalid URL: {_shown(url)}")
         if url[:1] in _SLASHES and url[1:2] in _SLASHES:
@@ -131,7 +136,9 @@ class URL:
             return cls._from_parts(("", *parts[1:]))
         _, _, _, path, query, fragment, _, _ = parts
         if url[:1] not in _SLASHES:
-            path = path[1:]  # path-relative ("users/1", "?q=1") stays relative
+            # Path-relative ("users/1", "../x", "?q=1"): the path is kept as
+            # written, as its dot segments depend on the base it is joined to.
+            path = _PATH_END.split(url, 1)[0]
         return cls(path=path, query=query, fragment=fragment)
 
     @classmethod
