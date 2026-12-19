@@ -188,8 +188,7 @@ Defaults are chosen for internet-facing use; every limit is a config field.
 
 ## Performance
 
-Server numbers as of commit `4295275` (a C++ refactor is in progress; they
-will be re-measured afterwards), from
+Server numbers from
 
 ```bash
 bash benchmarks/run_server_bench.sh 10s 1000   # 10 s per run, 1000 connections
