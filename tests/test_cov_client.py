@@ -462,8 +462,19 @@ def test_failed_construction_and_gc_are_silent(srv, cfg):
     c = Client(cfg, base_url=srv.url())
     assert c.get("/status/200").status_code == 200
     a = AsyncClient(cfg)
-    del c, a
-    gc.collect()
+    with pytest.warns(ResourceWarning, match="unclosed (Async)?Client") as record:
+        del c, a
+        gc.collect()
+    assert {str(w.message).split()[1] for w in record} >= {"Client", "AsyncClient"}
+
+
+async def test_unclosed_async_client_finalizer_does_not_block_the_loop(srv, cfg):
+    a = AsyncClient(cfg, base_url=srv.url())
+    assert (await a.get("/status/200")).status_code == 200
+    assert a._pools  # a live pool with a kept-alive connection
+    with pytest.warns(ResourceWarning, match="unclosed AsyncClient"):
+        del a
+        gc.collect()  # runs on the loop thread: must not wait for the pool to close
 
 
 def test_sync_websocket_headers_and_subprotocols(srv, cfg):
