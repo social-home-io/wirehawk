@@ -479,3 +479,10 @@ async def test_request_target_that_is_no_origin_form_is_400_h3(serve, pki, schem
             ok = await p.wait(_send_raw(p, {b":scheme": scheme, b":path": b"/admin/a/b"}))
     assert bad["headers"][":status"] == "400", bad
     assert ok["headers"][":status"] == "200", ok
+
+
+async def test_request_url_for_options_asterisk_h3(serve, pki):
+    with serve(_url_app(), tls=pki.server_tls(), http3=True) as srv:
+        async with peer(h3_port(srv), str(pki.ca)) as p:
+            r = await p.wait(_send_raw(p, {b":method": b"OPTIONS", b":path": b"*"}))
+    assert (r["headers"][":status"], r["data"]) == ("404", b"no route https://localhost"), r
