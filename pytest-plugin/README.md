@@ -107,7 +107,20 @@ async with TestServer(app) as server:  # or: with TestServer(app) as server:  (b
 | `wirehawk_unused_port` | `wirehawk_unused_port()` → a free TCP port |
 | `wirehawk_mock` | an active `MockRouter` |
 
-Everything created through a fixture is closed at teardown.
+Everything created through a fixture is closed at teardown. A `TestClient`
+stops the server it started on `await client.aclose()` (`close()` is an alias)
+and on leaving `async with`.
+
+For type checkers, annotate the fixtures with the factory protocols
+(`ServerOptions` and `wirehawk.client.ClientOptions` type the keyword arguments):
+
+```python
+from wirehawk.testing import WirehawkClientFactory
+
+
+async def test_typed(wirehawk_client: WirehawkClientFactory) -> None:
+    client = await wirehawk_client(app, http2=True)  # TestClient
+```
 
 ## Mocking the client
 

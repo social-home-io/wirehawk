@@ -10,8 +10,14 @@ from typing import Any
 import pytest
 from wirehawk import ConnectError
 from wirehawk.client import AsyncClient, Client
-from wirehawk.testing import SyncTestClient, TestClient, TestServer
-from wirehawk.testing.plugin import WirehawkClientFactory, WirehawkServerFactory, WirehawkSyncClientFactory
+from wirehawk.testing import (
+    SyncTestClient,
+    TestClient,
+    TestServer,
+    WirehawkClientFactory,
+    WirehawkServerFactory,
+    WirehawkSyncClientFactory,
+)
 from wirehawk.web import (
     Application,
     ExecutionMode,
@@ -128,6 +134,16 @@ async def test_config_is_kept_but_listen_replaced() -> None:
     assert [(spec.host, spec.port) for spec in server.config.listen] == [("127.0.0.1", 0)]
     async with TestClient(server) as client:
         assert (await client.get("/sync")).headers["server"] == "test-server"
+
+
+async def test_aclose_stops_the_owned_server_like_close() -> None:
+    client = TestClient(make_app())
+    await client.start()
+    port = client.server.port
+    await client.aclose()  # the AsyncClient spelling stops the server too
+    assert not client.server.started and port_closed(port)
+    await client.close()  # alias, idempotent
+    await client.aclose()
 
 
 async def test_client_does_not_close_a_server_it_did_not_start() -> None:
