@@ -32,6 +32,8 @@ __all__ = [
     "TooManyRedirects",
 ]
 
+#: Statuses the client follows (with a ``Location``) when redirects are enabled.
+REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _CHARSET_RE = re.compile(r"charset\s*=\s*\"?([\w.:-]+)\"?", re.IGNORECASE)
 
 
@@ -166,7 +168,7 @@ class Response:
 
     @property
     def is_redirect(self) -> bool:
-        return self.status_code in (301, 302, 303, 307, 308) and "location" in self.headers
+        return self.status_code in REDIRECT_STATUSES and "location" in self.headers
 
     @property
     def is_client_error(self) -> bool:

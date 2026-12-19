@@ -38,7 +38,7 @@ from .config import (
 )
 from .cookies import CookieJar
 from .encoding import FilesInput, RequestBodyEncoder
-from .models import Request, Response, TooManyRedirects
+from .models import REDIRECT_STATUSES, Request, Response, TooManyRedirects
 
 if TYPE_CHECKING:
     from wirehawk._runtime.bridge import LoopBridge
@@ -56,9 +56,6 @@ __all__ = [
     "UseClientDefault",
     "WebSocketOpen",
 ]
-
-
-_REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
 
 
 class UseClientDefault:
@@ -215,7 +212,7 @@ class SendFlow:
         """Feed the response to :attr:`outgoing`; the final response, or ``None`` to send :attr:`outgoing` next."""
         if self.fast:
             self.fast = False
-            if response.status_code not in _REDIRECT_CODES:
+            if response.status_code not in REDIRECT_STATUSES:
                 self.flow.close()
                 response.history = []
                 return response
