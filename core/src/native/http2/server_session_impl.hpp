@@ -11,9 +11,16 @@
 //    new batch is only produced after the previous write completed.
 //  * No application callback ever runs inside an nghttp2 callback: such work
 //    is queued in `pending` and executed after nghttp2 returned.
-//  * Request bodies use manual flow control: bytes are returned to the peer
-//    (nghttp2_session_consume) only while the per-stream buffer is below
-//    body_high_water, i.e. as fast as the application consumes them.
+//  * Request bodies use manual flow control. Stream-level credit is returned
+//    (nghttp2_session_consume_stream) while the stream's buffer is below
+//    body_high_water. Connection-level credit for streamed bodies is only
+//    returned once the application took the bytes (or they were discarded),
+//    so connection_window_size bounds the streamed request-body bytes
+//    buffered per connection, as HTTP/3's initial_max_data does (without
+//    it, max_concurrent_streams x (body_high_water + initial_window_size)
+//    could be buffered). Inline bodies (<= inline_body_limit, collected
+//    before dispatch) are credited at once: holding their credit could
+//    deadlock concurrent uploads that each wait for their END_STREAM.
 #pragma once
 
 #include <nghttp2/nghttp2.h>
@@ -54,7 +61,8 @@ struct SStream {
   // request body
   bool in_eof = false;
   uint64_t received = 0;
-  size_t unconsumed = 0;
+  size_t unconsumed = 0;  // stream-level credit not yet returned
+  size_t conn_owed = 0;   // queued for the application, connection credit not yet returned
 
   // response
   bool resp_started = false;
@@ -72,8 +80,9 @@ struct SStream {
 // --------------------------------------------------------------- exchange
 class H2Exchange final : public Exchange {
  public:
-  H2Exchange(IoThread& io, std::shared_ptr<H2ServerSession> owner, Impl* impl, int32_t id)
-      : Exchange(io), owner_(std::move(owner)), impl_(impl), id_(id) {}
+  H2Exchange(IoThread& io, std::weak_ptr<Engine> engine, std::shared_ptr<H2ServerSession> owner, Impl* impl,
+             int32_t id)
+      : Exchange(io, std::move(engine)), owner_(std::move(owner)), impl_(impl), id_(id) {}
 
   const char* http_version() const noexcept override { return "2"; }
   bool attached() const noexcept override { return impl_ != nullptr; }
@@ -183,6 +192,7 @@ struct H2ServerSession::Impl {
   void schedule_dispatch(SStream* s);
   void dispatch(int32_t id);
   void settle(SStream* s);
+  void consume_connection(SStream* s, size_t n);
   void reset_stream(int32_t id, uint32_t code);
   void stream_timeout(SStream* s, const char* why);
 
@@ -194,7 +204,7 @@ struct H2ServerSession::Impl {
   void start_response(int32_t id, int status, Headers headers, h2::DoneFn done);
   void write(int32_t id, Payload chunk, h2::DoneFn done);
   void finish(int32_t id, Headers trailers, h2::DoneFn done);
-  void body_taken(int32_t id);
+  void body_taken(int32_t id, size_t n);
   void body_timeout(int32_t id);
   void accept_websocket(const std::shared_ptr<H2Exchange>& ex, Headers headers, WsOptions opts,
                         Exchange::WsCb cb);

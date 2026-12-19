@@ -162,6 +162,8 @@ class HTTP2Config:
     cleartext: bool = True  # h2c (prior knowledge) on plaintext listeners
     max_concurrent_streams: int = 128
     initial_window_size: int = 1024 * 1024
+    # Also bounds the streamed request-body bytes buffered per connection:
+    # connection credit is only returned as handlers consume the bodies.
     connection_window_size: int = 16 * 1024 * 1024
     max_frame_size: int = 16 * 1024
     max_header_list_size: int = 64 * 1024
@@ -193,8 +195,8 @@ class HTTP3Config:
     """QUIC/HTTP/3 settings (used by listeners with ``http3=True``)."""
 
     max_streams_bidi: int = 100
-    idle_timeout: float = 30.0
-    initial_max_data: int = 16 * 1024 * 1024
+    idle_timeout: float = 30.0  # QUIC transport idle timeout; idle connections close after timeouts.keepalive
+    initial_max_data: int = 16 * 1024 * 1024  # bounds buffered request-body bytes per connection
     initial_max_stream_data: int = 1024 * 1024
     alt_svc_max_age: int = 86400
     enable_connect_protocol: bool = True  # RFC 9220 WebSockets over HTTP/3

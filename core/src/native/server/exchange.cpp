@@ -8,14 +8,14 @@ namespace {
 Error closed_error() { return Error::make(ErrorKind::closed, "connection closed"); }
 }  // namespace
 
-Exchange::Exchange(IoThread& io) : io_(io) {}
+Exchange::Exchange(IoThread& io, std::weak_ptr<Engine> engine) : io_(io), engine_(std::move(engine)) {}
 Exchange::~Exchange() { drop_deadline(); }
 
 // ------------------------------------------------------------- application
 void Exchange::respond(int status, Headers headers, Payload body, DoneCb done) {
   on_io([self = shared_from_this(), status, headers = std::move(headers), body = std::move(body),
-         done = std::move(done)]() mutable {
-    if (!self->attached()) {
+         done = std::move(done)](bool live) mutable {
+    if (!live || !self->attached()) {
       if (done) done(closed_error());
       return;
     }
@@ -24,8 +24,8 @@ void Exchange::respond(int status, Headers headers, Payload body, DoneCb done) {
 }
 
 void Exchange::start_response(int status, Headers headers, DoneCb done) {
-  on_io([self = shared_from_this(), status, headers = std::move(headers), done = std::move(done)]() mutable {
-    if (!self->attached()) {
+  on_io([self = shared_from_this(), status, headers = std::move(headers), done = std::move(done)](bool live) mutable {
+    if (!live || !self->attached()) {
       if (done) done(closed_error());
       return;
     }
@@ -34,8 +34,8 @@ void Exchange::start_response(int status, Headers headers, DoneCb done) {
 }
 
 void Exchange::write(Payload chunk, DoneCb done) {
-  on_io([self = shared_from_this(), chunk = std::move(chunk), done = std::move(done)]() mutable {
-    if (!self->attached()) {
+  on_io([self = shared_from_this(), chunk = std::move(chunk), done = std::move(done)](bool live) mutable {
+    if (!live || !self->attached()) {
       if (done) done(closed_error());
       return;
     }
@@ -44,8 +44,8 @@ void Exchange::write(Payload chunk, DoneCb done) {
 }
 
 void Exchange::finish(Headers trailers, DoneCb done) {
-  on_io([self = shared_from_this(), trailers = std::move(trailers), done = std::move(done)]() mutable {
-    if (!self->attached()) {
+  on_io([self = shared_from_this(), trailers = std::move(trailers), done = std::move(done)](bool live) mutable {
+    if (!live || !self->attached()) {
       if (done) done(closed_error());
       return;
     }
@@ -54,14 +54,14 @@ void Exchange::finish(Headers trailers, DoneCb done) {
 }
 
 void Exchange::abort() {
-  on_io([self = shared_from_this()] {
-    if (self->attached()) self->do_abort();
+  on_io([self = shared_from_this()](bool live) {
+    if (live && self->attached()) self->do_abort();
   });
 }
 
 void Exchange::accept_websocket(Headers headers, WsOptions opts, WsCb cb) {
-  on_io([self = shared_from_this(), headers = std::move(headers), opts, cb = std::move(cb)]() mutable {
-    if (!self->attached()) {
+  on_io([self = shared_from_this(), headers = std::move(headers), opts, cb = std::move(cb)](bool live) mutable {
+    if (!live || !self->attached()) {
       cb(nullptr, closed_error());
       return;
     }
@@ -70,7 +70,7 @@ void Exchange::accept_websocket(Headers headers, WsOptions opts, WsCb cb) {
 }
 
 void Exchange::read_body(ChunkCb cb) {
-  on_io([self = shared_from_this(), cb = std::move(cb)]() mutable {
+  on_io([self = shared_from_this(), cb = std::move(cb)](bool live) mutable {
     if (self->body_complete) {
       // Delivered inline: hand it out once, then EOF.
       if (!self->body.empty()) {
@@ -80,6 +80,10 @@ void Exchange::read_body(ChunkCb cb) {
       } else {
         cb({}, true, {});
       }
+      return;
+    }
+    if (!live) {  // no I/O thread left (see on_io): the queue is not ours to touch
+      cb({}, false, closed_error());
       return;
     }
     if (self->waiter_) {
@@ -186,6 +190,14 @@ void Exchange::drop_deadline() {
   // reference). The timer belongs to the I/O thread. Protocols release the
   // body (release_body) on the I/O thread before dropping an exchange, so
   // the destructor normally finds no deadline left.
+  auto engine = engine_.lock();
+  if (!engine) {
+    // The I/O thread and its io_context are gone: the timer can be neither
+    // cancelled nor destroyed safely. Leak it (only reachable when an
+    // exchange outlived its server's engine with a read deadline armed).
+    static_cast<void>(deadline_.release());
+    return;
+  }
   std::shared_ptr<Deadline> d(std::move(deadline_));
   if (io_.in_thread()) d->cancel();
   io_.submit([d] {});

@@ -6,6 +6,7 @@ import asyncio
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -19,7 +20,16 @@ from aioquic.h3.events import DataReceived, HeadersReceived  # noqa: E402
 from aioquic.h3.exceptions import InvalidConnectionStateError  # noqa: E402
 from aioquic.quic.configuration import QuicConfiguration  # noqa: E402
 from aioquic.quic.events import ConnectionTerminated, StreamReset  # noqa: E402
-from wirehawk.web import Application, HTTP2Config, Request, Response, ServerTimeouts  # noqa: E402
+from wirehawk.web import (  # noqa: E402
+    Application,
+    HTTP2Config,
+    HTTP3Config,
+    Request,
+    Response,
+    ServerLimits,
+    ServerTimeouts,
+    WSMsgType,
+)
 
 H3_EXCESSIVE_LOAD = 0x107
 H3_REQUEST_CANCELLED = 0x10C
@@ -215,3 +225,114 @@ async def test_incomplete_header_section_times_out(serve, pki):
             assert p.terminated is None
             ok = await p.wait(p.request("/where"))
             assert ok["headers"][":status"] == "200"
+
+
+def h3_server(serve: Any, app: Application, pki: Any, h3: HTTP3Config | None = None, **config: Any) -> Any:
+    # serve()'s own ``http3`` argument is the listener flag: HTTP3Config goes in through app.config.
+    if h3 is not None:
+        app.config = replace(app.config, http3=h3)
+    return serve(app, tls=pki.server_tls(), http3=True, **config)
+
+
+def post(p: Peer, path: str, body: bytes) -> int:
+    sid = p.request(path, [("content-length", str(len(body)))], method="POST", end=False)
+    p.h3.send_data(sid, body, end_stream=True)
+    p.transmit()
+    return sid
+
+
+async def test_unread_bodies_return_connection_credit(serve, pki):
+    """Request bodies a handler never reads must not use up the connection's flow-control window."""
+    app = Application()
+
+    @app.post("/ignore")
+    async def ignore(request: Request) -> Response:
+        await asyncio.sleep(0.2)  # the body arrives (and is queued), but is never read
+        return Response(status=404, text="no")
+
+    @app.post("/count")
+    async def count(request: Request) -> Response:
+        return Response(text=str(len(await request.read())))
+
+    body = b"x" * (64 * 1024)
+    h3 = HTTP3Config(initial_max_data=256 * 1024, initial_max_stream_data=128 * 1024)
+    with h3_server(serve, app, pki, h3, limits=ServerLimits(inline_body_limit=1024)) as srv:
+        async with peer(h3_port(srv), str(pki.ca)) as p:
+            for _ in range(12):  # 768 KiB of unread bodies, 3x the connection window
+                r = await p.wait(post(p, "/ignore", body), timeout=10)
+                assert r["headers"] is not None and r["headers"][":status"] == "404"
+            r = await p.wait(post(p, "/count", body), timeout=10)
+            assert r["headers"] is not None, "connection flow control exhausted by unread bodies"
+            assert r["headers"][":status"] == "200" and r["data"] == str(len(body)).encode()
+
+
+def ws_frame(payload: bytes) -> bytes:
+    """A masked text frame (client to server), payload < 64 KiB."""
+    mask = b"\x01\x02\x03\x04"
+    n = len(payload)
+    head = bytes([0x81, 0x80 | n]) if n < 126 else bytes([0x81, 0xFE]) + n.to_bytes(2, "big")
+    return head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+
+
+def ws_texts(data: bytes) -> list[str]:
+    out = []
+    while len(data) >= 2 and data[0] == 0x81:
+        n = data[1] & 0x7F
+        out.append(data[2 : 2 + n].decode())
+        data = data[2 + n :]
+    return out
+
+
+async def test_websocket_tunnel_not_limited_by_max_body_size(serve, pki):
+    """max_body_size limits request bodies, not an extended-CONNECT tunnel (as on HTTP/2)."""
+    app = Application()
+
+    @app.websocket("/ws")
+    async def ws_handler(request: Request) -> Any:
+        ws = await request.websocket()
+        async for msg in ws:
+            if msg.type is WSMsgType.TEXT:
+                await ws.send_text(str(len(msg.data)))
+        return ws
+
+    with h3_server(serve, app, pki, limits=ServerLimits(max_body_size=1000)) as srv:
+        async with peer(h3_port(srv), str(pki.ca)) as p:
+            sid = p._quic.get_next_available_stream_id()
+            hs = [
+                (b":method", b"CONNECT"),
+                (b":protocol", b"websocket"),
+                (b":scheme", b"https"),
+                (b":authority", b"localhost"),
+                (b":path", b"/ws"),
+                (b"sec-websocket-version", b"13"),
+            ]
+            p.h3.send_headers(sid, hs, end_stream=False)
+            p.transmit()
+            deadline = time.monotonic() + 5
+            while p._s(sid)["headers"] is None and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+            assert p._s(sid)["headers"] is not None and p._s(sid)["headers"][":status"] == "200"
+            for _ in range(4):  # 2400 bytes through the tunnel, max_body_size is 1000
+                p.h3.send_data(sid, ws_frame(b"y" * 600), end_stream=False)
+                p.transmit()
+            deadline = time.monotonic() + 5
+            while len(ws_texts(p._s(sid)["data"])) < 4 and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+            assert ws_texts(p._s(sid)["data"]) == ["600"] * 4
+            assert p._s(sid)["reset"] is None
+
+
+async def test_idle_connection_is_closed(serve, pki):
+    """A connection without requests closes after timeouts.keepalive, however long the QUIC idle timeout."""
+    app = make_app({})
+    with h3_server(serve, app, pki, HTTP3Config(idle_timeout=60), timeouts=ServerTimeouts(keepalive=0.5)) as srv:
+        async with peer(h3_port(srv), str(pki.ca)) as p:
+            ok = await p.wait(p.request("/where"))
+            assert ok["headers"][":status"] == "200"
+            deadline = time.monotonic() + 10  # hang guard
+            while not p.terminated and time.monotonic() < deadline:
+                p._quic.send_ping(0)  # transport keep-alive must not keep it open
+                p.transmit()
+                await asyncio.sleep(0.1)
+            assert p.terminated is not None
+            assert srv.server is not None and srv.server.connection_count == 0

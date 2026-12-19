@@ -66,6 +66,7 @@ class H1ServerConn final : public ServerConnection,
   void close_after_output(bool graceful = false);
   void set_deadline(double seconds);
   void on_deadline();
+  void on_write_deadline();
   void release_exchange(H1Exchange& ex, const char* why);
   size_t max_pipelined() const noexcept { return cfg_.http1.max_pipelined ? cfg_.http1.max_pipelined : 1; }
 
@@ -73,7 +74,12 @@ class H1ServerConn final : public ServerConnection,
   std::shared_ptr<Transport> t_;
   std::shared_ptr<const TlsInfo> tls_;
   const ServerConfig& cfg_;
+  // Read side: keep-alive idle / request head / inline body (one at a time,
+  // by phase). Handler time is unbounded.
   Deadline deadline_;
+  // Write side: armed while a write is in flight, cleared when the output
+  // queue drains (a paused streamed response is not a stalled peer).
+  Deadline write_deadline_;
 
   llhttp_t parser_{};
   void resize_buffer(size_t cap);
@@ -121,7 +127,8 @@ class H1ServerConn final : public ServerConnection,
 
 class H1Exchange final : public Exchange {
  public:
-  H1Exchange(IoThread& io, std::shared_ptr<H1ServerConn> conn) : Exchange(io), conn_(std::move(conn)) {}
+  H1Exchange(IoThread& io, std::weak_ptr<Engine> engine, std::shared_ptr<H1ServerConn> conn)
+      : Exchange(io, std::move(engine)), conn_(std::move(conn)) {}
 
   const char* http_version() const noexcept override { return head.version_minor == 0 ? "1.0" : "1.1"; }
   bool attached() const noexcept override { return conn_ != nullptr; }

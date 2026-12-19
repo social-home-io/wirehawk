@@ -16,6 +16,34 @@ constexpr size_t kMaxReadBuf = 64 * 1024;
 
 const char* kBadRequest =
     "HTTP/1.1 %d %s\r\nContent-Type: text/plain\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s";
+
+// An HTTP/1.1 connection upgraded to a WebSocket stays registered with the
+// server, under the connection's id, through this adapter: shutdown reaches
+// the session (graceful: closing handshake with 1001 Going Away, bounded by
+// the session's close timeout; force: abort). The session owns the adapter
+// (WebSocket::set_keepalive), which keeps the server core and its Engine
+// alive for as long as the application holds the session.
+class H1WsConnection final : public ServerConnection {
+ public:
+  explicit H1WsConnection(std::shared_ptr<ServerCore> core) : core_(std::move(core)) {}
+  // The session can be dropped without ever closing (e.g. while reads are
+  // paused by backpressure): never leave a stale registry entry behind.
+  ~H1WsConnection() override { core_->remove(id); }
+  void attach(const std::shared_ptr<WebSocket>& ws) { ws_ = ws; }
+  void graceful_shutdown() override {
+    if (auto ws = ws_.lock()) ws->close(1001, "server shutting down", nullptr);
+  }
+  void force_close() override {
+    if (auto ws = ws_.lock())
+      ws->abort();
+    else
+      core_->remove(id);
+  }
+
+ private:
+  std::shared_ptr<ServerCore> core_;
+  std::weak_ptr<WebSocket> ws_;
+};
 }  // namespace
 
 // ---------------------------------------------------------------- llhttp glue
@@ -26,7 +54,7 @@ struct H1Callbacks {
     auto* c = self(p);
     c->phase_ = H1ServerConn::Phase::head;
     c->set_deadline(c->cfg_.timeouts.request_header);
-    c->cur_ = std::make_shared<H1Exchange>(c->t_->io(), c->shared_from_this());
+    c->cur_ = std::make_shared<H1Exchange>(c->t_->io(), c->core_->engine, c->shared_from_this());
     c->cur_->peer.address = c->t_->remote_address();
     c->cur_->peer.port = c->t_->remote_port();
     c->cur_->peer.tls = c->tls_;
@@ -233,7 +261,7 @@ struct H1Callbacks {
 H1ServerConn::H1ServerConn(std::shared_ptr<ServerCore> core, std::shared_ptr<Transport> t,
                            std::shared_ptr<const TlsInfo> tls)
     : core_(std::move(core)), t_(std::move(t)), tls_(std::move(tls)), cfg_(core_->config),
-      deadline_(t_->io()) {
+      deadline_(t_->io()), write_deadline_(t_->io()) {
   io = &t_->io();
   llhttp_init(&parser_, HTTP_REQUEST, &H1Callbacks::settings());
   parser_.data = this;
@@ -260,6 +288,9 @@ void H1ServerConn::start(std::string initial) {
   deadline_.on_expire([weak] {
     if (auto s = weak.lock()) s->on_deadline();
   });
+  write_deadline_.on_expire([weak] {
+    if (auto s = weak.lock()) s->on_write_deadline();
+  });
   set_deadline(cfg_.timeouts.keepalive);
   if (!initial.empty()) {
     while (rcap_ < initial.size() && rcap_ < kMaxReadBuf) resize_buffer(rcap_ * 2);
@@ -279,8 +310,24 @@ void H1ServerConn::on_deadline() {
     fail_request(408, "request header timeout");
     return;
   }
+  if (phase_ == Phase::idle && (writing_ || !outq_.empty())) {
+    // Idle time counts from the last response's write (which has its own
+    // deadline), not from when it was queued.
+    set_deadline(cfg_.timeouts.keepalive);
+    return;
+  }
   if (cur_ && phase_ == Phase::dispatched_streaming && !cur_->body_eof()) {
     cur_->body_fail(Error::make(ErrorKind::timeout, "request body read timeout"));
+    cur_->pump();
+  }
+  close_now();
+}
+
+void H1ServerConn::on_write_deadline() {
+  if (phase_ == Phase::closed || phase_ == Phase::upgraded || !writing_) return;
+  // The peer stopped reading. The connection is unusable.
+  if (cur_ && phase_ == Phase::dispatched_streaming && !cur_->body_finished()) {
+    cur_->body_fail(Error::make(ErrorKind::timeout, "response write timeout"));
     cur_->pump();
   }
   close_now();
@@ -394,21 +441,29 @@ void H1ServerConn::parse_once() {
       continue;
     }
     if (phase_ == Phase::closed) return;
+    const char* reason = llhttp_get_error_reason(&parser_);
     bool too_large = false;
-    if (streaming_ && cur_ && cur_->body_failed()) {
-      too_large = cur_->body_error().kind == ErrorKind::too_large;  // set by on_body
-      cur_->pump();
-      if (phase_ == Phase::closed) return;
+    if (streaming_ && cur_) {
+      // A response is already under way, so no error response can be sent:
+      // the body reader learns about the malformed body instead.
+      if (response_started_ && !cur_->body_finished())
+        cur_->body_fail(Error::make(ErrorKind::protocol, std::string("malformed request body: ") +
+                                                             (reason ? reason : "parse error")));
+      if (cur_->body_failed()) {
+        too_large = cur_->body_error().kind == ErrorKind::too_large;  // set by on_body
+        cur_->pump();
+        if (phase_ == Phase::closed) return;
+      }
     }
     // Parse error: 400 unless a more specific failure was already sent.
     if (!response_started_) {
-      const char* reason = llhttp_get_error_reason(&parser_);
       if (too_large)
         fail_request(413, "request body too large");
       else
         fail_request(400, reason ? reason : "bad request");
     } else {
       keep_alive_ = false;  // close once the started response is complete
+      paused_ = true;       // llhttp is in its error state: never parse further
     }
     return;
   }
@@ -421,7 +476,8 @@ void H1ServerConn::dispatch() {
   if (!cur_) return;
   phase_ = streaming_ && !message_done_ ? Phase::dispatched_streaming : Phase::waiting_response;
   // Handler time is not bounded; a reader waiting for body bytes is (the
-  // exchange's body timeout).
+  // exchange's body timeout). Only the read-side deadline is cleared: a
+  // pipelined earlier response may still be being written (write_deadline_).
   deadline_.clear();
   response_started_ = false;
   keep_alive_ = cur_->head.keep_alive && cfg_.http1.keepalive && !shutting_down_;
@@ -501,7 +557,12 @@ void H1ServerConn::send_full(H1Exchange* ex, int status, Headers headers, Payloa
   ResponseFraming f;
   bool chunked;
   if (!build_head(status, headers, static_cast<int64_t>(body.size), keep_alive, it.head, f, chunked)) {
-    if (done) done(Error::make(ErrorKind::invalid, "invalid status or header (CR/LF/NUL or bad name)"));
+    // Nobody to tell (fire-and-forget respond): never leave the client
+    // waiting for a response that will not come.
+    if (done)
+      done(Error::make(ErrorKind::invalid, "invalid status or header (CR/LF/NUL or bad name)"));
+    else
+      close_now();
     return;
   }
   keep_alive_ = keep_alive;
@@ -510,7 +571,6 @@ void H1ServerConn::send_full(H1Exchange* ex, int status, Headers headers, Payloa
   if (!f.no_content) it.body = std::move(body);
   it.done = std::move(done);
   it.last = true;
-  set_deadline(cfg_.timeouts.write);
   queue_write(std::move(it));
   response_queued();
 }
@@ -525,7 +585,12 @@ void H1ServerConn::send_head(H1Exchange* ex, int status, Headers headers, Exchan
   ResponseFraming f;
   bool chunked;
   if (!build_head(status, headers, kStreamedBody, keep_alive, it.head, f, chunked)) {
-    if (done) done(Error::make(ErrorKind::invalid, "invalid status or header (CR/LF/NUL or bad name)"));
+    // Nobody to tell (fire-and-forget respond): never leave the client
+    // waiting for a response that will not come.
+    if (done)
+      done(Error::make(ErrorKind::invalid, "invalid status or header (CR/LF/NUL or bad name)"));
+    else
+      close_now();
     return;
   }
   keep_alive_ = keep_alive;
@@ -533,7 +598,6 @@ void H1ServerConn::send_head(H1Exchange* ex, int status, Headers headers, Exchan
   response_head_only_ = f.no_content;
   response_chunked_ = chunked;
   it.done = std::move(done);
-  set_deadline(cfg_.timeouts.write);
   queue_write(std::move(it));
 }
 
@@ -556,7 +620,6 @@ void H1ServerConn::send_chunk(H1Exchange* ex, Payload chunk, Exchange::DoneCb do
     it.tail = "\r\n";
   }
   it.body = std::move(chunk);
-  set_deadline(cfg_.timeouts.write);
   queue_write(std::move(it));
 }
 
@@ -594,8 +657,10 @@ void H1ServerConn::queue_write(OutItem item) {
 }
 
 void H1ServerConn::flush() {
-  if (outq_.empty() || phase_ == Phase::closed) return;
+  // A completion callback may have started the next write already.
+  if (writing_ || outq_.empty() || phase_ == Phase::closed) return;
   writing_ = true;
+  if (phase_ != Phase::upgraded) write_deadline_.expire_after(cfg_.timeouts.write);
   wbufs_.clear();
   inflight_.clear();
   // Coalesce everything queued into one gathered write.
@@ -614,6 +679,7 @@ void H1ServerConn::flush() {
 
 void H1ServerConn::on_written(const asio::error_code& ec) {
   writing_ = false;
+  write_deadline_.clear();  // re-armed by flush() if more output is queued
   auto done_items = std::move(inflight_);
   inflight_.clear();
   size_t finished = 0;
@@ -669,7 +735,7 @@ void H1ServerConn::advance() {
     return;
   }
   reset_message();
-  set_deadline(writing_ ? cfg_.timeouts.write : cfg_.timeouts.keepalive);
+  set_deadline(cfg_.timeouts.keepalive);  // writes in flight have write_deadline_
   llhttp_resume(&parser_);
   paused_ = false;
   parse();
@@ -692,9 +758,21 @@ void H1ServerConn::reset_message() {
 
 void H1ServerConn::fail_request(int status, const char* why) {
   if (phase_ == Phase::closed) return;
-  response_started_ = true;
   keep_alive_ = false;
   paused_ = true;
+  if (response_started_) {
+    // The handler's response is already on the wire (e.g. the trailers of a
+    // streamed upload broke a limit): an error head would corrupt it. Fail
+    // the body reader instead; the connection closes once the started
+    // response is complete. Inside llhttp the caller (parse_once) delivers
+    // the error after llhttp_execute returned.
+    if (cur_ && !cur_->body_finished()) {
+      cur_->body_fail(Error::make(ErrorKind::protocol, why));
+      if (!in_parse_) cur_->pump();
+    }
+    return;
+  }
+  response_started_ = true;
   if (cur_) {
     release_exchange(*cur_, why);
     cur_.reset();
@@ -734,6 +812,7 @@ void H1ServerConn::close_after_output(bool graceful) {
   auto self = shared_from_this();
   phase_ = Phase::closed;
   deadline_.cancel();
+  write_deadline_.cancel();
   if (cur_) {
     release_exchange(*cur_, "connection closed");
     cur_.reset();
@@ -747,6 +826,7 @@ void H1ServerConn::close_now() {
   auto keep = shared_from_this();
   phase_ = Phase::closed;
   deadline_.cancel();
+  write_deadline_.cancel();
   if (cur_) {
     release_exchange(*cur_, "connection closed");
     cur_.reset();
@@ -797,6 +877,7 @@ void H1ServerConn::upgrade_websocket(H1Exchange* ex, Headers headers, WsOptions 
   response_started_ = true;
   phase_ = Phase::upgraded;
   deadline_.cancel();
+  write_deadline_.cancel();
   std::string leftover(rbuf_.get() + rbeg_, rend_ - rbeg_);
   rbeg_ = rend_ = 0;
   auto head_ptr = std::make_shared<std::string>(std::move(head));
@@ -817,10 +898,17 @@ void H1ServerConn::upgrade_websocket(H1Exchange* ex, Headers headers, WsOptions 
     }
     auto ws = WebSocket::create(self->t_, opts, std::move(leftover));
     auto core = self->core_;
+    auto conn = std::make_shared<H1WsConnection>(core);
+    conn->io = self->io;
+    conn->attach(ws);
+    core->replace(self->id, conn);  // the session now answers for this connection
+    ws->set_keepalive(conn);
     auto id = self->id;
     ws->set_on_close([core, id] { core->remove(id); });
+    bool shutting = self->shutting_down_ || core->draining.load();
     cb(ws, {});
     ws->start();
+    if (shutting) ws->close(1001, "server shutting down", nullptr);  // missed the broadcast
   };
   if (writing_ || !outq_.empty()) {
     // Wait for pending output (e.g. 100-continue) by queueing behind it.

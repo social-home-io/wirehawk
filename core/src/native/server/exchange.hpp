@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <type_traits>
 
 #include "base/common.hpp"
 #include "base/io.hpp"
@@ -45,7 +46,12 @@ struct PeerInfo {
 // call hops to the exchange's I/O thread and is forwarded to the protocol
 // (do_* hooks) while the exchange is attached to its connection or stream;
 // once detached it fails with ErrorKind::closed. Callbacks run on the I/O
-// thread.
+// thread - except once the Engine that owns the I/O thread is gone (the
+// server was stopped and released while the application still held the
+// exchange): calls then fail with ErrorKind::closed on the calling thread.
+// The exchange only holds the Engine weakly: an attached exchange keeps its
+// connection, and through it the Engine, alive; a detached one must not
+// extend the life of a server's dedicated I/O threads.
 //
 // Request bodies that are not delivered inline (body_complete == false) go
 // through the body queue below, shared by HTTP/1.1, HTTP/2 and HTTP/3: the
@@ -57,6 +63,33 @@ struct PeerInfo {
 // body timeout without data fails with ErrorKind::timeout. Protocol hooks
 // return flow-control credit as chunks are consumed.
 class Exchange : public std::enable_shared_from_this<Exchange> {
+  // A copyable task that runs f(true) once, or f(false) when the last copy is
+  // destroyed without having run (IoThread::stop drops queued tasks).
+  template <class F>
+  class OnceTask {
+   public:
+    explicit OnceTask(F f) : st_(std::make_shared<State>(std::move(f))) {}
+    void operator()() {
+      st_->ran = true;
+      st_->f(true);
+    }
+
+   private:
+    struct State {
+      explicit State(F fn) : f(std::move(fn)) {}
+      ~State() {
+        if (ran) return;
+        try {
+          f(false);
+        } catch (...) {
+        }
+      }
+      F f;
+      bool ran = false;
+    };
+    std::shared_ptr<State> st_;
+  };
+
  public:
   using DoneCb = std::function<void(Error)>;
   using ChunkCb = std::function<void(Payload chunk, bool eof, Error err)>;
@@ -67,7 +100,7 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   // payloads and many handler round trips.
   static constexpr size_t kBodyCoalesce = 64 * 1024;
 
-  explicit Exchange(IoThread& io);
+  Exchange(IoThread& io, std::weak_ptr<Engine> engine);
   virtual ~Exchange();
   Exchange(const Exchange&) = delete;
   Exchange& operator=(const Exchange&) = delete;
@@ -131,14 +164,25 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   // set): stop receiving the body.
   virtual void on_body_timeout() {}
 
+  // Run f(live) on the I/O thread: live == true. When the Engine owning
+  // that thread is gone, or the task is dropped unrun because the Engine is
+  // being torn down, f(false) runs instead, on the calling (or tearing-down)
+  // thread: it must then only fail the operation's callback.
   template <class F>
   void on_io(F&& f) {
-    if (io_.in_thread())
-      f();
-    else
-      io_.submit(std::forward<F>(f));
+    auto engine = engine_.lock();  // keeps io_ alive while submitting
+    if (!engine) {
+      f(false);
+      return;
+    }
+    if (io_.in_thread()) {
+      f(true);
+      return;
+    }
+    io_.submit(OnceTask<std::decay_t<F>>(std::forward<F>(f)));
   }
   IoThread& io_;
+  const std::weak_ptr<Engine> engine_;
 
  private:
   void seal();

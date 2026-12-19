@@ -6,6 +6,7 @@
 #include <sys/socket.h>
 
 #include "test_h2_common.hpp"
+#include "websocket/websocket.hpp"
 
 using namespace wh;
 using namespace wh::test;
@@ -163,6 +164,425 @@ void test_streamed_body_limits() {
   }
 }
 
+
+// Reads until `pred(buf)` holds, EOF/error (sets *eof) or the timeout.
+std::string recv_until(int fd, const std::function<bool(const std::string&)>& pred, int timeout_ms,
+                       bool* eof = nullptr) {
+  std::string buf;
+  char tmp[65536];
+  if (eof) *eof = false;
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  while (!pred(buf) && std::chrono::steady_clock::now() < deadline) {
+    pollfd p{fd, POLLIN, 0};
+    if (::poll(&p, 1, 50) <= 0) continue;
+    ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
+    if (r <= 0) {
+      if (eof) *eof = true;
+      break;
+    }
+    buf.append(tmp, static_cast<size_t>(r));
+  }
+  return buf;
+}
+
+std::string recv_to_eof(int fd, int timeout_ms, bool* eof) {
+  return recv_until(fd, [](const std::string&) { return false; }, timeout_ms, eof);
+}
+
+size_t count_of(const std::string& s, std::string_view needle) {
+  size_t n = 0;
+  for (size_t p = 0; (p = s.find(needle, p)) != std::string::npos; p += needle.size()) ++n;
+  return n;
+}
+
+template <class Pred>
+bool wait_for(Pred pred, int timeout_ms) {
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  while (!pred()) {
+    if (std::chrono::steady_clock::now() >= deadline) return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  return true;
+}
+
+// A streamed response that pauses longer than the write timeout is not a
+// stalled peer: the write deadline only runs while output is pending.
+void test_paused_stream_survives_write_timeout() {
+  auto engine = Engine::create(1);
+  ServerConfig cfg;
+  cfg.timeouts.write = 0.3;
+  TestServer srv(engine, cfg, [](std::shared_ptr<Exchange> ex) {
+    ex->start_response(200, {}, [ex](Error e) {
+      if (e) return;
+      ex->write(Payload::from_string("first;"), [ex](Error e2) {
+        if (e2) return;
+        std::thread([ex] {
+          std::this_thread::sleep_for(std::chrono::milliseconds(900));  // 3x the write timeout
+          ex->write(Payload::from_string("second;"), nullptr);
+          ex->finish({}, nullptr);
+        }).detach();
+      });
+    });
+  });
+  int fd = connect_to(srv.port);
+  send_all(fd, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+  std::string out = recv_until(fd, [](const std::string& b) { return b.find("\r\n0\r\n\r\n") != std::string::npos; }, 5000);
+  CHECK(out.find("first;") != std::string::npos);
+  CHECK(out.find("second;") != std::string::npos);
+  CHECK(out.find("\r\n0\r\n\r\n") != std::string::npos);
+  ::close(fd);
+  srv.stop();
+}
+
+// Dispatching a pipelined request must not disarm the write timeout of an
+// earlier response the peer is not reading.
+void test_pipelined_dispatch_keeps_write_timeout() {
+  auto engine = Engine::create(1);
+  ServerConfig cfg;
+  cfg.timeouts.write = 0.4;
+  std::mutex mu;
+  std::vector<std::shared_ptr<Exchange>> held;
+  std::atomic<int> dispatched{0};
+  TestServer srv(engine, cfg, [&](std::shared_ptr<Exchange> ex) {
+    ++dispatched;
+    if (ex->head.target == "/big") {
+      ex->respond(200, {}, Payload::from_string(std::string(16 << 20, 'x')), nullptr);
+    } else {
+      std::lock_guard lk(mu);
+      held.push_back(ex);  // never answered
+    }
+  });
+  int fd = connect_to(srv.port);
+  send_all(fd, "GET /big HTTP/1.1\r\nHost: x\r\n\r\nGET /hold HTTP/1.1\r\nHost: x\r\n\r\n");
+  CHECK(wait_for([&] { return dispatched.load() == 2; }, 2000));
+  // The client never reads: the write timeout must close the connection.
+  bool closed = wait_for([&] { return srv.server->connection_count() == 0; }, 3000);
+  if (!closed) std::fprintf(stderr, "  connection still open after the write timeout\n");
+  CHECK(closed);
+  ::close(fd);
+  srv.stop();
+  std::lock_guard lk(mu);
+  held.clear();
+}
+
+// Writes chained from completion callbacks (several in one gathered write)
+// must not start a second write while one is in flight.
+void test_writes_from_completion_callbacks() {
+  auto engine = Engine::create(1);
+  ServerConfig cfg;
+  struct Chain {
+    std::shared_ptr<Exchange> ex;
+    int issued = 0, done = 0;
+    std::string expect;  // in issue order (all on the I/O thread)
+  };
+  constexpr int kChains = 4, kWrites = 400;
+  std::mutex mu;
+  std::string expect;
+  std::promise<void> finished;
+  TestServer srv(engine, cfg, [&](std::shared_ptr<Exchange> ex) {
+    auto c = std::make_shared<Chain>();
+    c->ex = ex;
+    auto issue = std::make_shared<std::function<void()>>();
+    *issue = [c, issue, &mu, &expect, &finished] {
+      if (c->issued == kWrites) return;
+      int i = c->issued++;
+      std::string chunk = "<" + std::to_string(i) + std::string(static_cast<size_t>(i % 97) + 1, 'a' + i % 26) + ">";
+      c->expect += chunk;
+      c->ex->write(Payload::from_string(std::move(chunk)), [c, issue, &mu, &expect, &finished](Error e) {
+        if (e) return;
+        if (++c->done == kWrites) {
+          {
+            std::lock_guard lk(mu);
+            expect = c->expect;
+          }
+          c->ex->finish({}, nullptr);
+          *issue = nullptr;
+          finished.set_value();
+          return;
+        }
+        (*issue)();  // synchronously, from inside the completion
+      });
+    };
+    ex->start_response(200, {}, [issue](Error e) {
+      if (e) return;
+      for (int k = 0; k < kChains; ++k) (*issue)();
+    });
+  });
+  int fd = connect_to(srv.port);
+  send_all(fd, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+  bool eof = false;
+  std::string out = recv_to_eof(fd, 10000, &eof);
+  CHECK(eof);
+  CHECK(finished.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+  // De-chunk.
+  std::string body;
+  size_t pos = out.find("\r\n\r\n");
+  CHECK(pos != std::string::npos);
+  if (pos != std::string::npos) {
+    pos += 4;
+    for (;;) {
+      size_t eol = out.find("\r\n", pos);
+      if (eol == std::string::npos) break;
+      size_t n = std::stoul(out.substr(pos, eol - pos), nullptr, 16);
+      if (n == 0) break;
+      body += out.substr(eol + 2, n);
+      pos = eol + 2 + n + 2;
+    }
+  }
+  std::lock_guard lk(mu);
+  CHECK_EQ(body.size(), expect.size());
+  CHECK(body == expect);
+  ::close(fd);
+  srv.stop();
+}
+
+// A limit broken by the request (trailers) or a malformed body after the
+// handler started its response: the reader fails, and no error head is
+// written into the response.
+void test_request_error_after_response_started(bool malformed) {
+  auto engine = Engine::create(1);
+  ServerConfig cfg;
+  cfg.limits.max_headers = 4;
+  cfg.timeouts.body_read = 5;
+  std::promise<Error> got;
+  TestServer srv(engine, cfg, [&](std::shared_ptr<Exchange> ex) {
+    ex->start_response(200, {}, [ex, &got](Error e) {
+      if (e) return;
+      read_all(ex, [ex, &got](std::string, Error err) {
+        got.set_value(err);
+        ex->write(Payload::from_string("bye"), nullptr);
+        ex->finish({}, nullptr);
+      });
+    });
+  });
+  int fd = connect_to(srv.port);
+  send_all(fd, "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n");
+  std::string out = recv_until(fd, [](const std::string& b) { return b.find("\r\n\r\n") != std::string::npos; }, 3000);
+  CHECK(out.rfind("HTTP/1.1 200", 0) == 0);
+  auto t0 = std::chrono::steady_clock::now();
+  if (malformed) {
+    send_all(fd, "zz\r\n");
+  } else {
+    std::string trailers = "0\r\n";
+    for (int i = 0; i < 6; ++i) trailers += "x-t" + std::to_string(i) + ": v\r\n";
+    send_all(fd, trailers + "\r\n");
+  }
+  auto f = got.get_future();
+  CHECK(f.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+  double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  CHECK(secs < 2.0);  // not the 5 s body timeout
+  Error err = f.get();
+  CHECK(err.kind == ErrorKind::protocol);
+  bool eof = false;
+  out += recv_to_eof(fd, 3000, &eof);
+  CHECK(eof);  // closed after the response
+  CHECK_EQ(count_of(out, "HTTP/1.1"), size_t(1));
+  CHECK(out.find("bye") != std::string::npos);
+  CHECK(out.find("\r\n0\r\n\r\n") != std::string::npos);
+  ::close(fd);
+  srv.stop();
+}
+
+// A response head that cannot be built and has no callback to report to
+// (fire-and-forget respond) must not leave the client waiting forever.
+void test_unbuildable_head_without_callback() {
+  auto engine = Engine::create(1);
+  ServerConfig cfg;
+  TestServer srv(engine, cfg, [](std::shared_ptr<Exchange> ex) {
+    ex->respond(150, {}, Payload::from_string("x"), nullptr);
+  });
+  int fd = connect_to(srv.port);
+  send_all(fd, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+  bool eof = false;
+  std::string out = recv_to_eof(fd, 3000, &eof);
+  CHECK(eof);
+  CHECK(out.empty());
+  ::close(fd);
+  srv.stop();
+}
+
+// Masked client frame.
+std::string ws_frame(uint8_t opcode, std::string_view payload) {
+  std::string f;
+  f.push_back(static_cast<char>(0x80 | opcode));
+  f.push_back(static_cast<char>(0x80 | payload.size()));  // < 126
+  const uint8_t key[4] = {1, 2, 3, 4};
+  f.append(reinterpret_cast<const char*>(key), 4);
+  for (size_t i = 0; i < payload.size(); ++i) f.push_back(static_cast<char>(payload[i] ^ key[i % 4]));
+  return f;
+}
+
+int ws_connect(uint16_t port, std::string& rest) {
+  int fd = connect_to(port);
+  send_all(fd, "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+               "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+  std::string out = recv_until(fd, [](const std::string& b) { return b.find("\r\n\r\n") != std::string::npos; }, 3000);
+  CHECK(out.rfind("HTTP/1.1 101", 0) == 0);
+  size_t end = out.find("\r\n\r\n");
+  rest = end == std::string::npos ? std::string() : out.substr(end + 4);
+  return fd;
+}
+
+void ws_accept(std::shared_ptr<Exchange> ex, std::function<void(std::shared_ptr<WebSocket>)> then) {
+  ex->accept_websocket({{"Sec-WebSocket-Accept", ws::accept_key(header(ex->head.headers, "sec-websocket-key"))}},
+                       WsOptions{}, [then](std::shared_ptr<WebSocket> ws, Error e) {
+                         if (!e) then(ws);
+                       });
+}
+
+// An HTTP/1.1 connection upgraded to a WebSocket stays under the server's
+// control: a graceful stop sends a 1001 close frame and completes once the
+// peer answers (not after the full grace period); a forced stop aborts it.
+void test_websocket_shutdown() {
+  auto engine = Engine::create(1);
+  ServerConfig cfg;
+  std::promise<WsMessage> received;
+  std::mutex mu;
+  std::shared_ptr<WebSocket> held;
+  TestServer srv(engine, cfg, [&](std::shared_ptr<Exchange> ex) {
+    ws_accept(ex, [&](std::shared_ptr<WebSocket> ws) {
+      {
+        std::lock_guard lk(mu);
+        held = ws;
+      }
+      ws->receive([&received](WsMessage m) { received.set_value(std::move(m)); });
+    });
+  });
+  std::string rest;
+  int fd = ws_connect(srv.port, rest);
+  CHECK(wait_for([&] { std::lock_guard lk(mu); return held != nullptr; }, 2000));
+  CHECK_EQ(srv.server->connection_count(), size_t(1));
+  auto t0 = std::chrono::steady_clock::now();
+  std::promise<void> stopped;
+  srv.server->stop(10.0, [&stopped] { stopped.set_value(); });
+  // The server's close frame: FIN|close, length 2 + reason, code 1001.
+  std::string fr = rest + recv_until(fd, [](const std::string& b) { return b.size() >= 4; }, 3000);
+  CHECK(fr.size() >= 4 && static_cast<uint8_t>(fr[0]) == 0x88);
+  CHECK(fr.size() >= 4 && static_cast<uint8_t>(fr[2]) == 0x03 && static_cast<uint8_t>(fr[3]) == 0xE9);
+  send_all(fd, ws_frame(0x8, std::string("\x03\xE9", 2)));  // answer the close
+  auto sf = stopped.get_future();
+  CHECK(sf.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+  double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  CHECK(secs < 3.0);  // not the 10 s grace period
+  auto rf = received.get_future();
+  CHECK(rf.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+  if (rf.valid()) CHECK(rf.get().type == WsMessage::close);
+  ::close(fd);
+
+  // Forced: the peer never answers; the session is aborted at the end of
+  // the grace period and the waiting receive completes.
+  auto engine2 = Engine::create(1);
+  std::promise<WsMessage> received2;
+  std::shared_ptr<WebSocket> held2;
+  TestServer srv2(engine2, cfg, [&](std::shared_ptr<Exchange> ex) {
+    ws_accept(ex, [&](std::shared_ptr<WebSocket> ws) {
+      {
+        std::lock_guard lk(mu);
+        held2 = ws;
+      }
+      ws->receive([&received2](WsMessage m) {
+        if (m.type == WsMessage::close) received2.set_value(std::move(m));
+      });
+    });
+  });
+  fd = ws_connect(srv2.port, rest);
+  CHECK(wait_for([&] { std::lock_guard lk(mu); return held2 != nullptr; }, 2000));
+  t0 = std::chrono::steady_clock::now();
+  srv2.stop(0.3);
+  secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  CHECK(secs < 2.0);
+  auto rf2 = received2.get_future();
+  CHECK(rf2.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+  CHECK(held2->closed());
+  CHECK_EQ(srv2.server->connection_count(), size_t(0));
+  ::close(fd);
+  std::lock_guard lk(mu);
+  held.reset();
+  held2.reset();
+}
+
+// The application may hold an exchange (or WebSocket) after the server and
+// its Engine are gone. Exchange calls then fail with `closed` instead of
+// touching the freed I/O thread; a WebSocket keeps its Engine alive.
+void test_objects_outlive_engine() {
+  std::shared_ptr<Exchange> kept;
+  std::weak_ptr<Engine> weak_engine;
+  {
+    auto engine = Engine::create(1);
+    weak_engine = engine;
+    std::promise<void> got;
+    auto srv = std::make_unique<TestServer>(engine, ServerConfig{}, [&](std::shared_ptr<Exchange> ex) {
+      kept = ex;
+      got.set_value();
+    });
+    int fd = connect_to(srv->port);
+    send_all(fd, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1000000\r\n\r\nabc");
+    CHECK(got.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    srv->stop(0.1);
+    srv.reset();
+    engine.reset();
+    ::close(fd);
+  }
+  CHECK(wait_for([&] { return weak_engine.expired(); }, 3000));
+  CHECK(kept != nullptr);
+  if (kept) {
+    int calls = 0;
+    Error last;
+    auto record = [&](Error e) {
+      ++calls;
+      last = e;
+    };
+    kept->respond(200, {}, Payload::from_string("late"), record);
+    CHECK(calls == 1 && last.kind == ErrorKind::closed);
+    kept->start_response(200, {}, record);
+    kept->write(Payload::from_string("x"), record);
+    kept->finish({}, record);
+    CHECK_EQ(calls, 4);
+    kept->abort();
+    bool read_done = false;
+    kept->read_body([&](Payload, bool, Error e) {
+      read_done = true;
+      last = e;
+    });
+    CHECK(read_done && last.kind == ErrorKind::closed);
+    bool ws_failed = false;
+    kept->accept_websocket({}, WsOptions{}, [&](std::shared_ptr<WebSocket> ws, Error e) { ws_failed = !ws && e; });
+    CHECK(ws_failed);
+    kept.reset();  // destroyed without the engine
+  }
+
+  // A WebSocket keeps the engine alive until the application drops it.
+  std::shared_ptr<WebSocket> ws_kept;
+  {
+    auto engine = Engine::create(1);
+    weak_engine = engine;
+    std::promise<void> got;
+    auto srv = std::make_unique<TestServer>(engine, ServerConfig{}, [&](std::shared_ptr<Exchange> ex) {
+      ws_accept(ex, [&](std::shared_ptr<WebSocket> ws) {
+        ws_kept = ws;
+        got.set_value();
+      });
+    });
+    std::string rest;
+    int fd = ws_connect(srv->port, rest);
+    CHECK(got.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    srv->stop(0.1);
+    srv.reset();
+    engine.reset();
+    ::close(fd);
+  }
+  CHECK(!weak_engine.expired());
+  if (ws_kept) {
+    std::promise<Error> sent;
+    ws_kept->send(WsMessage::text, Payload::from_string("late"), [&sent](Error e) { sent.set_value(e); });
+    auto f = sent.get_future();
+    CHECK(f.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    if (f.valid()) CHECK(static_cast<bool>(f.get()));
+    ws_kept.reset();
+  }
+  CHECK(wait_for([&] { return weak_engine.expired(); }, 3000));
+}
+
 }  // namespace
 
 int main() {
@@ -173,5 +593,20 @@ int main() {
   test_pipelined_order();
   std::fprintf(stderr, "[streamed body limits]\n");
   test_streamed_body_limits();
+  std::fprintf(stderr, "[paused stream vs write timeout]\n");
+  test_paused_stream_survives_write_timeout();
+  std::fprintf(stderr, "[pipelined dispatch keeps the write timeout]\n");
+  test_pipelined_dispatch_keeps_write_timeout();
+  std::fprintf(stderr, "[writes from completion callbacks]\n");
+  test_writes_from_completion_callbacks();
+  std::fprintf(stderr, "[request error after the response started]\n");
+  test_request_error_after_response_started(false);
+  test_request_error_after_response_started(true);
+  std::fprintf(stderr, "[unbuildable head without callback]\n");
+  test_unbuildable_head_without_callback();
+  std::fprintf(stderr, "[websocket shutdown]\n");
+  test_websocket_shutdown();
+  std::fprintf(stderr, "[exchange / websocket outlive the engine]\n");
+  test_objects_outlive_engine();
   return finish_tests("test_h1_server");
 }

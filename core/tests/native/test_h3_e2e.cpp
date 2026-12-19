@@ -103,6 +103,8 @@ void handler(std::shared_ptr<Exchange> ex, IoThread* io) {
       // invalid header must be rejected; then send a proper response
       ex->respond(e ? 299 : 500, {}, Payload::from_string(e ? "rejected" : "accepted"), nullptr);
     });
+  } else if (path == "/1xx") {
+    ex->respond(150, {}, Payload::from_string("x"), nullptr);  // cannot be built, nobody to tell
   } else if (path == "/nocontent") {
     ex->respond(204, {}, Payload::from_string("ignored"), nullptr);
   } else {
@@ -183,6 +185,16 @@ int main(int argc, char** argv) {
   {
     auto r = request_async(cio, conn, make_req(port, "GET", "/badheader")).get();
     H3CHECK(!r.err && r.resp && r.resp->status == 299);
+  }
+  // ---- unbuildable head without a callback: the stream is reset, not left open
+  {
+    auto req = make_req(port, "GET", "/1xx");
+    req.read_timeout = 5;
+    auto t0 = Clock::now();
+    auto r = request_async(cio, conn, req).get();
+    double secs = std::chrono::duration<double>(Clock::now() - t0).count();
+    H3CHECK(r.err && r.err.kind != ErrorKind::timeout && !r.resp);
+    H3CHECK(secs < 2.0);
   }
   // ---- 404
   {

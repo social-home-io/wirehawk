@@ -73,6 +73,23 @@ nb::object make_exception(const wh::Error& e) {
   return nb::steal(PyObject_CallFunction(PyExc_RuntimeError, "s", e.message.c_str()));
 }
 
+void report_native_exception(const char* where) noexcept {
+  try {
+    std::string what = "unknown C++ exception";
+    try {
+      throw;
+    } catch (const std::exception& e) {
+      what = e.what();
+    } catch (...) {
+    }
+    PyErr_Format(PyExc_RuntimeError, "unexpected native exception: %s", what.c_str());
+    nb::python_error err;
+    err.discard_as_unraisable(where);
+  } catch (...) {
+    PyErr_Clear();
+  }
+}
+
 void raise_error(const wh::Error& e) {
   nb::object exc = make_exception(e);
   PyErr_SetObject(reinterpret_cast<PyObject*>(Py_TYPE(exc.ptr())), exc.ptr());

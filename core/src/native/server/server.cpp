@@ -23,6 +23,14 @@ void ServerCore::add(const std::shared_ptr<ServerConnection>& c) {
   conns_.emplace(c->id, c);
 }
 
+void ServerCore::replace(uint64_t id, const std::shared_ptr<ServerConnection>& c) {
+  std::lock_guard lk(mu_);
+  auto it = conns_.find(id);
+  if (it == conns_.end()) return;
+  c->id = id;
+  it->second = c;
+}
+
 void ServerCore::remove(uint64_t id) {
   std::function<void()> cb;
   {

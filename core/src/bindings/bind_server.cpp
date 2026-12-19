@@ -20,8 +20,10 @@ wh::Headers response_headers(nb::handle seq) {
   return h;
 }
 
+// Informational (1xx) responses cannot be sent through respond/start_response
+// (101 is accept_websocket's), and the core would refuse them.
 void check_status(int status) {
-  if (status < 100 || status > 999) throw nb::value_error("status code must be in [100, 999]");
+  if (status < 200 || status > 999) throw nb::value_error("status code must be in [200, 999]");
 }
 
 // Server handler job: call the Python handler, answer 500 if it raises.
@@ -32,6 +34,14 @@ WorkerPool::Job handler_job(const PyRef& handler, ExPtr ex) {
     } catch (nb::python_error& e) {
       e.discard_as_unraisable("wirehawk sync handler");
       ex->respond(500, {}, wh::Payload::from_string("Internal Server Error"), nullptr);
+    } catch (...) {
+      // A C++ exception (std::bad_alloc, a failed cast): report it and drop
+      // the exchange; escaping would terminate the process.
+      report_native_exception("wirehawk sync handler");
+      try {
+        ex->abort();
+      } catch (...) {
+      }
     }
   };
 }
@@ -197,6 +207,8 @@ void init_server(nb::module_& m) {
             f->get()(*nb::borrow<nb::tuple>(a->get()));
           } catch (nb::python_error& e) {
             e.discard_as_unraisable("wirehawk worker");
+          } catch (...) {
+            report_native_exception("wirehawk worker");
           }
         });
       }, nb::arg("fn"), nb::arg("args"))

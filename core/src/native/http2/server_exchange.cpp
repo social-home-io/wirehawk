@@ -42,9 +42,9 @@ void H2Exchange::do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) {
                           std::move(cb));
 }
 
-void H2Exchange::on_body_consumed(size_t) {
+void H2Exchange::on_body_consumed(size_t n) {
   auto keep = owner_;
-  impl_->body_taken(id_);
+  impl_->body_taken(id_, n);
 }
 
 void H2Exchange::on_body_timeout() {
@@ -94,10 +94,7 @@ void Impl::direct_response(SStream* s, int status, const char* msg) {
     defer_pump(s->ex);
     s->ex.reset();
   }
-  if (s->unconsumed) {
-    nghttp2_session_consume(ng, s->id, s->unconsumed);
-    s->unconsumed = 0;
-  }
+  settle(s);  // discarded: return all credit
   std::string body = std::string(msg ? msg : "") + "\n";
   h2::NvList nv;
   ResponseFraming f;
@@ -118,7 +115,10 @@ void Impl::respond(int32_t id, int status, Headers headers, Payload body, h2::Do
   h2::NvList nv;
   ResponseFraming f;
   if (!build_head(s->ex->head.method, status, headers, static_cast<int64_t>(body.size), nv, f)) {
-    if (done) done(Error::make(ErrorKind::invalid, "invalid status or header (CR/LF/NUL or bad name)"));
+    if (done)
+      done(Error::make(ErrorKind::invalid, "invalid status or header (CR/LF/NUL or bad name)"));
+    else
+      reset_stream(id, NGHTTP2_INTERNAL_ERROR);  // nobody to tell: don't leave the stream hanging
     return;
   }
   s->head_only = f.no_content;
@@ -146,7 +146,10 @@ void Impl::start_response(int32_t id, int status, Headers headers, h2::DoneFn do
   h2::NvList nv;
   ResponseFraming f;
   if (!build_head(s->ex->head.method, status, headers, kStreamedBody, nv, f)) {
-    if (done) done(Error::make(ErrorKind::invalid, "invalid status or header (CR/LF/NUL or bad name)"));
+    if (done)
+      done(Error::make(ErrorKind::invalid, "invalid status or header (CR/LF/NUL or bad name)"));
+    else
+      reset_stream(id, NGHTTP2_INTERNAL_ERROR);
     return;
   }
   s->head_only = f.no_content;
@@ -196,19 +199,20 @@ void Impl::finish(int32_t id, Headers trailers, h2::DoneFn done) {
   resume(s);
 }
 
-void Impl::body_taken(int32_t id) {
+void Impl::body_taken(int32_t id, size_t n) {
   SStream* s = find(id);
   if (!s || closed) return;
-  if (s->unconsumed) {
-    settle(s);
-    flush();
-  }
+  if (!s->unconsumed && !s->conn_owed) return;
+  consume_connection(s, n);
+  settle(s);
+  flush();
 }
 
 void Impl::body_timeout(int32_t id) {
   SStream* s = find(id);
   if (!s || closed) return;
   s->discard = true;
+  settle(s);
   reset_stream(id, NGHTTP2_CANCEL);
 }
 
@@ -237,6 +241,7 @@ void Impl::accept_websocket(const std::shared_ptr<H2Exchange>& ex, Headers heade
   submit(s, nv, true);
   opts.is_client = false;
   auto ws = WebSocket::create(std::make_shared<ExchangeStream>(ex), opts, "");
+  ws->set_keepalive(core->engine);  // the application may hold it past the server's shutdown
   cb(ws, {});
   ws->start();
 }

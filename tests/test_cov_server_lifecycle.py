@@ -836,3 +836,96 @@ async def test_channels_forward_abort_to_the_exchange() -> None:
     assert sch.exchange is ex and not sch.started and not sch.is_async
     sch.abort()
     assert ex.aborted == 2
+
+
+# ---------------------------------------------------------------- shutdown vs. held handlers
+def ws_upgrade(port: int) -> socket.socket:
+    s = socket.create_connection(("127.0.0.1", port), timeout=DEADLINE)
+    s.sendall(
+        b"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    )
+    head = b""
+    while b"\r\n\r\n" not in head:
+        chunk = s.recv(4096)
+        assert chunk, "connection closed during the handshake"
+        head += chunk
+    assert head.startswith(b"HTTP/1.1 101")
+    return s
+
+
+def test_threaded_stop_releases_handler_blocked_on_websocket() -> None:
+    """stop_threaded() reaches upgraded HTTP/1.1 connections: a handler blocked in receive() returns."""
+    app = Application()
+    receiving = threading.Event()
+    seen: list[str] = []
+
+    @app.websocket("/ws")
+    def ws_handler(request: SyncRequest) -> object:
+        ws = request.websocket()
+        receiving.set()
+        seen.append(ws.receive().type.name)  # the peer never sends anything
+        return ws
+
+    server = Server(app, config(mode=ExecutionMode.THREADED, timeouts=ServerTimeouts(shutdown_grace=0.5)))
+    server.start_threaded()
+    sock = ws_upgrade(server.addresses[0].port)
+    try:
+        assert receiving.wait(DEADLINE)
+        stopper = threading.Thread(target=server.stop_threaded, daemon=True)
+        stopper.start()
+        stopper.join(DEADLINE)
+        assert not stopper.is_alive(), "stop_threaded() blocked on a handler waiting for a WebSocket message"
+        assert seen == ["CLOSE"]
+        assert sock.recv(2)[:1] == b"\x88"  # the server's close frame (1001 Going Away)
+    finally:
+        sock.close()
+
+
+def test_informational_status_is_rejected() -> None:
+    """1xx statuses cannot be sent as a response: the handler fails instead of the client hanging."""
+    app = Application()
+
+    @app.get("/")
+    async def index(request: Request) -> Response:
+        return Response(status=103)
+
+    server = Server(app, config())
+    with RunThread(server):
+        try:
+            status: int | None = get(server.addresses[0].port)[0]
+        except http.client.RemoteDisconnected:  # the respond() call itself raised: dropped
+            status = None
+        assert status in (500, None)
+
+
+def test_sync_handler_finishing_after_stop() -> None:
+    """A plain handler still running when the server (and its engine) is gone fails cleanly."""
+    app = Application()
+    started, finished = threading.Event(), threading.Event()
+
+    @app.get("/slow")
+    def slow(request: SyncRequest) -> Response:
+        started.set()
+        time.sleep(0.8)
+        finished.set()
+        return Response(text="late")  # answered after stop(): the exchange is closed
+
+    server = Server(app, config(timeouts=ServerTimeouts(shutdown_grace=0.1)))
+    outcome: list[object] = []
+
+    def call(port: int) -> None:
+        try:
+            outcome.append(get(port, "/slow"))
+        except OSError as exc:  # the connection was closed at the end of the grace period
+            outcome.append(exc)
+
+    with RunThread(server):
+        client = threading.Thread(target=call, args=(server.addresses[0].port,))
+        client.start()
+        assert started.wait(DEADLINE)
+    del server
+    assert finished.wait(DEADLINE)
+    time.sleep(0.2)  # the late response ran against the released engine
+    client.join(DEADLINE)
+    assert len(outcome) == 1 and isinstance(outcome[0], OSError)
