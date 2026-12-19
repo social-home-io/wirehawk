@@ -1,0 +1,212 @@
+"""Client configuration dataclasses."""
+
+from __future__ import annotations
+
+import base64
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from enum import IntEnum
+from urllib.parse import unquote, urlsplit
+
+from wirehawk import _core
+from wirehawk.http import URL, Headers, HeadersInput
+from wirehawk.json import JSONCodec, default_codec
+from wirehawk.tls import TLSConfig
+from wirehawk.websocket import WebSocketConfig
+
+__all__ = [
+    "ClientConfig",
+    "HTTPVersion",
+    "Limits",
+    "ProxyConfig",
+    "RedirectConfig",
+    "RetryConfig",
+    "Timeout",
+]
+
+
+class HTTPVersion(IntEnum):
+    """Protocol selection for requests."""
+
+    AUTO = 0      # HTTP/2 when ALPN agrees, HTTP/3 via Alt-Svc when enabled
+    HTTP_1_1 = 1
+    HTTP_2 = 2
+    HTTP_3 = 3
+
+
+@dataclass(frozen=True, slots=True)
+class Timeout:
+    """Timeouts in seconds. ``None`` disables a timeout."""
+
+    connect: float | None = 10.0
+    read: float | None = 30.0
+    write: float | None = 30.0
+    pool: float | None = 30.0
+
+    @classmethod
+    def of(cls, value: Timeout | float | None) -> Timeout:
+        if isinstance(value, Timeout):
+            return value
+        if value is None:
+            return cls(None, None, None, None)
+        return cls(float(value), float(value), float(value), float(value))
+
+    def apply(self, o: _core.RequestOptions) -> None:
+        big = 365 * 24 * 3600.0
+        o.connect_timeout = self.connect if self.connect is not None else big
+        o.read_timeout = self.read if self.read is not None else big
+        o.write_timeout = self.write if self.write is not None else big
+        o.pool_timeout = self.pool if self.pool is not None else big
+
+
+@dataclass(frozen=True, slots=True)
+class Limits:
+    """Connection pool and protocol limits."""
+
+    max_connections: int = 100
+    max_connections_per_host: int = 0  # 0 = unlimited
+    keepalive_expiry: float = 30.0
+    max_response_body: int = 0  # buffered responses; 0 = unlimited
+    max_header_size: int = 64 * 1024
+    max_headers: int = 256
+    h2_initial_window_size: int = 4 * 1024 * 1024
+    h2_connection_window_size: int = 16 * 1024 * 1024
+    h3_initial_max_data: int = 16 * 1024 * 1024
+    h3_initial_max_stream_data: int = 4 * 1024 * 1024
+    h3_idle_timeout: float = 30.0
+
+
+@dataclass(frozen=True, slots=True)
+class RedirectConfig:
+    follow: bool = True
+    max_redirects: int = 20
+
+
+@dataclass(frozen=True, slots=True)
+class RetryConfig:
+    """Retries for connection failures (not for HTTP error statuses)."""
+
+    connect_retries: int = 0
+    backoff_factor: float = 0.1
+
+
+@dataclass(frozen=True, slots=True)
+class ProxyConfig:
+    """An outbound proxy: ``http://``, ``socks5://`` or ``socks5h://``."""
+
+    url: str
+    headers: Mapping[str, str] = field(default_factory=dict)
+
+    @property
+    def parsed(self) -> URL:
+        return URL.parse(self.url)
+
+    def to_native(self) -> _core.ProxyOptions:
+        p = urlsplit(self.url)
+        scheme = (p.scheme or "http").lower()
+        if scheme not in ("http", "https", "socks5", "socks5h"):
+            raise ValueError(f"unsupported proxy scheme: {scheme}")
+        o = _core.ProxyOptions()
+        o.scheme = scheme
+        o.host = p.hostname or ""
+        o.port = p.port or (1080 if scheme.startswith("socks") else 80 if scheme == "http" else 443)
+        user = unquote(p.username or "")
+        password = unquote(p.password or "")
+        if scheme.startswith("socks"):
+            o.username = user
+            o.password = password
+        elif user:
+            token = base64.b64encode(f"{user}:{password}".encode()).decode("ascii")
+            o.authorization = f"Basic {token}"
+        auth = {k.lower(): v for k, v in self.headers.items()}.get("proxy-authorization")
+        if auth:
+            o.authorization = auth
+        return o
+
+    @classmethod
+    def from_environment(cls, scheme: str, host: str) -> ProxyConfig | None:
+        """``HTTPS_PROXY`` / ``HTTP_PROXY`` / ``ALL_PROXY`` honouring ``NO_PROXY``."""
+        env = {k.lower(): v for k, v in os.environ.items()}
+        no_proxy = env.get("no_proxy", "")
+        if no_proxy == "*":
+            return None
+        for entry in filter(None, (e.strip().lower() for e in no_proxy.split(","))):
+            entry = entry.lstrip(".")
+            if host == entry or host.endswith("." + entry):
+                return None
+        url = env.get(f"{scheme}_proxy") or env.get("all_proxy")
+        return cls(url) if url else None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ClientConfig:
+    """Everything a :class:`~wirehawk.client.Client` needs.
+
+    All fields have production-ready defaults; pass a ``ClientConfig`` or the
+    same names as keyword arguments to the client constructor.
+    """
+
+    base_url: str | None = None
+    headers: HeadersInput = None
+    timeout: Timeout = field(default_factory=Timeout)
+    limits: Limits = field(default_factory=Limits)
+    tls: TLSConfig = field(default_factory=TLSConfig)
+    http_version: HTTPVersion = HTTPVersion.AUTO
+    http1: bool = True
+    http2: bool = True
+    http3: bool = False
+    redirects: RedirectConfig = field(default_factory=RedirectConfig)
+    retries: RetryConfig = field(default_factory=RetryConfig)
+    proxy: ProxyConfig | None = None
+    trust_env: bool = True
+    decompress: bool = True
+    cookies: bool = True
+    user_agent: str | None = "wirehawk"
+    websocket: WebSocketConfig = field(default_factory=WebSocketConfig)
+    json: JSONCodec = default_codec
+    local_address: str | None = None
+    happy_eyeballs_delay: float = 0.25
+    io_threads: int | None = None  # None: share the process-wide engine
+
+    def default_headers(self) -> Headers:
+        h = Headers(self.headers)
+        if self.user_agent and "user-agent" not in h:
+            h["User-Agent"] = self.user_agent
+        if "accept" not in h:
+            h["Accept"] = "*/*"
+        if self.decompress and "accept-encoding" not in h:
+            h["Accept-Encoding"] = "gzip, deflate, br, zstd"
+        return h
+
+    def pool_options(self, proxy: ProxyConfig | None) -> _core.PoolOptions:
+        o = _core.PoolOptions()
+        alpn: list[str] = []
+        if self.http2:
+            alpn.append("h2")
+        if self.http1:
+            alpn.append("http/1.1")
+        o.tls = self.tls.build(server=False, alpn=alpn or ["http/1.1"])
+        o.tls_h1 = self.tls.build(server=False, alpn=["http/1.1"])
+        if self.http3 or self.http_version is HTTPVersion.HTTP_3:
+            o.quic_tls = self.tls.build(server=False, alpn=["h3"], quic=True)
+            o.http3 = self.http3
+        o.http1 = self.http1
+        o.http2 = self.http2
+        o.max_connections = self.limits.max_connections
+        o.max_connections_per_host = self.limits.max_connections_per_host
+        o.keepalive_expiry = self.limits.keepalive_expiry
+        o.happy_eyeballs_delay = self.happy_eyeballs_delay
+        o.local_address = self.local_address or ""
+        if proxy is not None:
+            o.proxy = proxy.to_native()
+        lim = _core.ClientConnLimits()
+        lim.max_header_size = self.limits.max_header_size
+        lim.max_headers = self.limits.max_headers
+        lim.h2_initial_window_size = self.limits.h2_initial_window_size
+        lim.h2_connection_window_size = self.limits.h2_connection_window_size
+        lim.h3_initial_max_data = self.limits.h3_initial_max_data
+        lim.h3_initial_max_stream_data = self.limits.h3_initial_max_stream_data
+        lim.h3_idle_timeout = self.limits.h3_idle_timeout
+        o.limits = lim
+        return o

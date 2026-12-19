@@ -1,0 +1,138 @@
+"""Shared fixtures: generated PKI and servers running on a background event loop."""
+
+from __future__ import annotations
+
+import asyncio
+import subprocess
+import threading
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+import pytest
+
+from wirehawk.client import ClientConfig
+from wirehawk.tls import ClientAuth, TLSConfig
+from wirehawk.web import Application, ExecutionConfig, ExecutionMode, ListenConfig, Server, ServerConfig
+
+
+@dataclass(frozen=True)
+class PKI:
+    ca: Path
+    server_cert: Path
+    server_key: Path
+    client_cert: Path
+    client_key: Path
+
+    def server_tls(self, *, client_auth: ClientAuth = ClientAuth.NONE) -> TLSConfig:
+        return TLSConfig(cert_file=self.server_cert, key_file=self.server_key, ca_file=self.ca,
+                         use_system_store=False, client_auth=client_auth)
+
+    def client_tls(self, *, with_cert: bool = False) -> TLSConfig:
+        extra = {"cert_file": self.client_cert, "key_file": self.client_key} if with_cert else {}
+        return TLSConfig(ca_file=self.ca, use_system_store=False, **extra)
+
+
+def _openssl(*args: str, cwd: Path) -> None:
+    subprocess.run(["openssl", *args], cwd=cwd, check=True, capture_output=True)
+
+
+@pytest.fixture(scope="session")
+def pki(tmp_path_factory: pytest.TempPathFactory) -> PKI:
+    d = tmp_path_factory.mktemp("pki")
+    _openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+             "-keyout", "ca.key", "-out", "ca.pem", "-days", "2", "-subj", "/CN=wirehawk test CA",
+             "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign", cwd=d)
+    for name, ext in (("server", "subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth"),
+                      ("client", "extendedKeyUsage=clientAuth")):
+        (d / f"{name}.ext").write_text(ext + "\n")
+        _openssl("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+                 "-keyout", f"{name}.key", "-out", f"{name}.csr", "-subj", f"/CN={name}", cwd=d)
+        _openssl("x509", "-req", "-in", f"{name}.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
+                 "-CAcreateserial", "-out", f"{name}.pem", "-days", "2", "-extfile", f"{name}.ext", cwd=d)
+    return PKI(d / "ca.pem", d / "server.pem", d / "server.key", d / "client.pem", d / "client.key")
+
+
+class ServerThread:
+    """Runs an application on its own event loop thread (usable from sync and async tests)."""
+
+    def __init__(self, app: Application, config: ServerConfig) -> None:
+        self.app = app
+        self.config = config
+        self.server: Server | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._ready = threading.Event()
+        self._error: BaseException | None = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self) -> None:
+        if self.config.execution.mode is ExecutionMode.THREADED:
+            try:
+                self.server = Server(self.app, self.config)
+                self.server.start_threaded()
+            except BaseException as exc:  # noqa: BLE001
+                self._error = exc
+            self._ready.set()
+            return
+        loop = asyncio.new_event_loop()
+        self._loop = loop
+
+        async def start() -> None:
+            self.server = Server(self.app, self.config)
+            await self.server.start()
+
+        try:
+            loop.run_until_complete(start())
+        except BaseException as exc:  # noqa: BLE001
+            self._error = exc
+            self._ready.set()
+            return
+        self._ready.set()
+        loop.run_forever()
+        loop.close()
+
+    def __enter__(self) -> ServerThread:
+        self._thread.start()
+        self._ready.wait(30)
+        if self._error:
+            raise self._error
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        assert self.server is not None
+        if self._loop is None:
+            self.server.stop_threaded()
+            return
+        fut = asyncio.run_coroutine_threadsafe(self.server.stop(), self._loop)
+        fut.result(30)
+        self._loop.call_soon_threadsafe(self._loop.stop)
+        self._thread.join(30)
+
+    def url(self, index: int = 0, host: str | None = None) -> str:
+        assert self.server is not None
+        a = self.server.addresses[index]
+        return f"{a.scheme}://{host or a.host}:{a.port}"
+
+
+ServeFn = Callable[..., ServerThread]
+
+
+@pytest.fixture
+def serve() -> Iterator[ServeFn]:
+    """``with serve(app, tls=..., mode=...) as srv: srv.url()``"""
+    started: list[ServerThread] = []
+
+    def make(app: Application, *, tls: TLSConfig | None = None, http3: bool = False,
+             mode: ExecutionMode = ExecutionMode.AUTO, **config: object) -> ServerThread:
+        base = replace(app.config, listen=(ListenConfig(host="127.0.0.1", port=0, tls=tls, http3=http3),),
+                       execution=ExecutionConfig(mode=mode), **config)
+        st = ServerThread(app, base)
+        started.append(st)
+        return st
+
+    yield make
+
+
+@pytest.fixture
+def client_config() -> ClientConfig:
+    return ClientConfig(trust_env=False)

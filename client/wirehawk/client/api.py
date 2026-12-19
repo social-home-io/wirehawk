@@ -1,0 +1,90 @@
+"""Module-level convenience functions (``wirehawk.get(...)``).
+
+Each call uses a process-wide shared :class:`Client` so connections are
+reused between calls. Use your own :class:`Client` for custom settings.
+"""
+
+from __future__ import annotations
+
+import atexit
+import threading
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from typing import Any, ClassVar
+
+from wirehawk.http import URL, HeadersInput
+from wirehawk.websocket import SyncWebSocket, WebSocketConfig
+
+from .models import Response
+from .sync_client import Client
+
+__all__ = ["DefaultClient", "delete", "get", "head", "options", "patch", "post", "put", "request", "stream",
+           "websocket_connect"]
+
+
+class DefaultClient:
+    """Owns the lazily created shared client used by the module functions."""
+
+    _lock: ClassVar[threading.Lock] = threading.Lock()
+    _client: ClassVar[Client | None] = None
+
+    @classmethod
+    def get(cls) -> Client:
+        client = cls._client
+        if client is None or client.is_closed:
+            with cls._lock:
+                if cls._client is None or cls._client.is_closed:
+                    cls._client = Client()
+                    atexit.register(cls.close)
+                client = cls._client
+        return client
+
+    @classmethod
+    def close(cls) -> None:
+        with cls._lock:
+            if cls._client is not None:
+                cls._client.close()
+                cls._client = None
+
+
+def request(method: str, url: str | URL, **kwargs: Any) -> Response:
+    return DefaultClient.get().request(method, url, **kwargs)
+
+
+@contextmanager
+def stream(method: str, url: str | URL, **kwargs: Any) -> Iterator[Response]:
+    with DefaultClient.get().stream(method, url, **kwargs) as r:
+        yield r
+
+
+def get(url: str | URL, **kwargs: Any) -> Response:
+    return request("GET", url, **kwargs)
+
+
+def head(url: str | URL, **kwargs: Any) -> Response:
+    return request("HEAD", url, **kwargs)
+
+
+def options(url: str | URL, **kwargs: Any) -> Response:
+    return request("OPTIONS", url, **kwargs)
+
+
+def delete(url: str | URL, **kwargs: Any) -> Response:
+    return request("DELETE", url, **kwargs)
+
+
+def post(url: str | URL, **kwargs: Any) -> Response:
+    return request("POST", url, **kwargs)
+
+
+def put(url: str | URL, **kwargs: Any) -> Response:
+    return request("PUT", url, **kwargs)
+
+
+def patch(url: str | URL, **kwargs: Any) -> Response:
+    return request("PATCH", url, **kwargs)
+
+
+def websocket_connect(url: str | URL, *, headers: HeadersInput = None, subprotocols: Sequence[str] = (),
+                      config: WebSocketConfig | None = None) -> SyncWebSocket:
+    return DefaultClient.get().websocket(url, headers=headers, subprotocols=subprotocols, config=config)

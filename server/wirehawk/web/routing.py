@@ -1,0 +1,226 @@
+"""URL routing: static paths in a dict, dynamic ``{name}`` / ``{name:regex}`` patterns compiled once."""
+
+from __future__ import annotations
+
+import functools
+import inspect
+import re
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass, field
+from typing import Any
+
+__all__ = ["Handler", "MatchInfo", "Route", "RouteDef", "RouteTableDef", "Router", "RouteMatch"]
+
+Handler = Callable[..., Any]
+
+_PARAM = re.compile(r"\{(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?::(?P<regex>[^{}]*(?:\{[^{}]*\}[^{}]*)*))?\}")
+_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE"})
+
+
+class MatchInfo(dict[str, str]):
+    """Path parameters of the matched route (``request.match_info["id"]``)."""
+
+    __slots__ = ("allowed", "route")
+
+    def __init__(self, route: Route | None = None, params: Mapping[str, str] | None = None,
+                 allowed: frozenset[str] = frozenset()) -> None:
+        super().__init__(params or {})
+        self.route = route
+        self.allowed = allowed  # methods valid for the path when no route matched (405)
+
+    def raise_unmatched(self, method: str) -> None:
+        """Raise 404/405 for a request without a matching route."""
+        from .exceptions import HTTPMethodNotAllowed, HTTPNotFound
+
+        if self.allowed:
+            raise HTTPMethodNotAllowed(method, self.allowed)
+        raise HTTPNotFound()
+
+
+@dataclass(slots=True)
+class Route:
+    """One (method, path) -> handler mapping."""
+
+    method: str  # "*" matches any method
+    path: str
+    handler: Handler
+    name: str | None = None
+    is_async: bool = False
+    regex: re.Pattern[str] | None = None  # None: static path
+    # A Route may carry a prefix matcher instead (static file trees).
+    prefix: bool = False
+
+    def __post_init__(self) -> None:
+        self.method = self.method.upper()
+        if self.method != "*" and self.method not in _METHODS:
+            raise ValueError(f"unsupported method: {self.method}")
+        if not self.path.startswith("/"):
+            raise ValueError(f"route path must start with '/': {self.path!r}")
+        self.is_async = _is_async(self.handler)
+        if not self.prefix and _PARAM.search(self.path):
+            self.regex = _compile(self.path)
+
+    @property
+    def dynamic(self) -> bool:
+        return self.regex is not None or self.prefix
+
+    def match(self, path: str) -> dict[str, str] | None:
+        if self.prefix:
+            base = self.path.rstrip("/")
+            if path == base or path.startswith(base + "/"):
+                return {"tail": path[len(base) + 1:]}
+            return None
+        if self.regex is None:
+            return {} if path == self.path else None
+        m = self.regex.fullmatch(path)
+        return m.groupdict() if m else None
+
+    def url_for(self, **params: str) -> str:
+        if self.regex is None:
+            return self.path
+        from urllib.parse import quote
+
+        def sub(m: re.Match[str]) -> str:
+            value = params[m.group("name")]
+            return quote(str(value), safe="")
+        return _PARAM.sub(sub, self.path)
+
+
+def _is_async(handler: Handler) -> bool:
+    while isinstance(handler, functools.partial):
+        handler = handler.func
+    if inspect.iscoroutinefunction(handler):
+        return True
+    call = getattr(handler, "__call__", None)  # noqa: B004 - callable objects
+    return call is not None and inspect.iscoroutinefunction(call)
+
+
+def _compile(path: str) -> re.Pattern[str]:
+    parts: list[str] = []
+    pos = 0
+    names: set[str] = set()
+    for m in _PARAM.finditer(path):
+        parts.append(re.escape(path[pos:m.start()]))
+        name, rx = m.group("name"), m.group("regex")
+        if name in names:
+            raise ValueError(f"duplicate route parameter {name!r} in {path!r}")
+        names.add(name)
+        parts.append(f"(?P<{name}>{rx or '[^/]+'})")
+        pos = m.end()
+    parts.append(re.escape(path[pos:]))
+    return re.compile("".join(parts))
+
+
+@dataclass(frozen=True, slots=True)
+class RouteMatch:
+    """Router lookup result: a route, or the methods allowed on the path (405)."""
+
+    route: Route | None
+    params: dict[str, str]
+    allowed: frozenset[str] = frozenset()
+
+
+class Router:
+    """Resolves requests to routes. Static paths are O(1) dict lookups."""
+
+    __slots__ = ("_by_name", "_dynamic", "_frozen", "_static")
+
+    def __init__(self) -> None:
+        self._static: dict[str, dict[str, Route]] = {}
+        self._dynamic: list[Route] = []
+        self._by_name: dict[str, Route] = {}
+        self._frozen = False
+
+    def add(self, route: Route) -> Route:
+        if self._frozen:
+            raise RuntimeError("routes cannot be added after the server started")
+        if route.name:
+            if route.name in self._by_name:
+                raise ValueError(f"duplicate route name {route.name!r}")
+            self._by_name[route.name] = route
+        if route.dynamic:
+            self._dynamic.append(route)
+        else:
+            methods = self._static.setdefault(route.path, {})
+            if route.method in methods:
+                raise ValueError(f"duplicate route {route.method} {route.path}")
+            methods[route.method] = route
+        return route
+
+    def add_route(self, method: str, path: str, handler: Handler, *, name: str | None = None) -> Route:
+        return self.add(Route(method, path, handler, name))
+
+    def freeze(self) -> None:
+        self._frozen = True
+
+    def __iter__(self) -> Iterator[Route]:
+        for methods in self._static.values():
+            yield from methods.values()
+        yield from self._dynamic
+
+    def __len__(self) -> int:
+        return sum(len(m) for m in self._static.values()) + len(self._dynamic)
+
+    def named(self, name: str) -> Route:
+        return self._by_name[name]
+
+    def resolve(self, method: str, path: str) -> RouteMatch:
+        allowed: set[str] = set()
+        methods = self._static.get(path)
+        if methods is not None:
+            route = methods.get(method) or methods.get("*")
+            if route is None and method == "HEAD":
+                route = methods.get("GET")
+            if route is not None:
+                return RouteMatch(route, {})
+            allowed.update(methods)
+        for route in self._dynamic:
+            params = route.match(path)
+            if params is None:
+                continue
+            if route.method in (method, "*") or (method == "HEAD" and route.method == "GET"):
+                return RouteMatch(route, params)
+            allowed.add(route.method)
+        return RouteMatch(None, {}, frozenset(allowed))
+
+
+@dataclass(frozen=True, slots=True)
+class RouteDef:
+    method: str
+    path: str
+    handler: Handler
+    name: str | None = None
+
+
+@dataclass(slots=True)
+class RouteTableDef:
+    """Decorator-based route collection (``routes = RouteTableDef(); @routes.get("/")``)."""
+
+    routes: list[RouteDef] = field(default_factory=list)
+
+    def route(self, method: str, path: str, *, name: str | None = None) -> Callable[[Handler], Handler]:
+        def decorator(handler: Handler) -> Handler:
+            self.routes.append(RouteDef(method, path, handler, name))
+            return handler
+        return decorator
+
+    def get(self, path: str, **kw: Any) -> Callable[[Handler], Handler]:
+        return self.route("GET", path, **kw)
+
+    def post(self, path: str, **kw: Any) -> Callable[[Handler], Handler]:
+        return self.route("POST", path, **kw)
+
+    def put(self, path: str, **kw: Any) -> Callable[[Handler], Handler]:
+        return self.route("PUT", path, **kw)
+
+    def patch(self, path: str, **kw: Any) -> Callable[[Handler], Handler]:
+        return self.route("PATCH", path, **kw)
+
+    def delete(self, path: str, **kw: Any) -> Callable[[Handler], Handler]:
+        return self.route("DELETE", path, **kw)
+
+    def view(self, path: str, **kw: Any) -> Callable[[Handler], Handler]:
+        return self.route("*", path, **kw)
+
+    def __iter__(self) -> Iterator[RouteDef]:
+        return iter(self.routes)

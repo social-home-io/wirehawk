@@ -1,0 +1,228 @@
+"""Request dispatch: the hot path from a native exchange to a handler and back."""
+
+from __future__ import annotations
+
+import asyncio
+import functools
+import logging
+import time
+import traceback
+from collections.abc import Callable
+from concurrent.futures import Executor
+from typing import TYPE_CHECKING, Any
+
+from wirehawk import _core
+from wirehawk._runtime.bridge import LoopBridge
+
+from ._channel import AsyncChannel, SyncChannel
+from .compression import ResponseCompressor
+from .exceptions import HTTPException, HTTPMethodNotAllowed, HTTPNotFound
+from .request import BaseRequest, Request, SyncRequest
+from .response import Response, StreamResponse
+from .routing import MatchInfo, Route
+
+if TYPE_CHECKING:
+    from .app import Application
+
+__all__ = ["AsyncDispatcher", "ThreadedDispatcher"]
+
+log = logging.getLogger("wirehawk.web")
+
+
+class _DispatchBase:
+    """Shared error handling, compression and access logging."""
+
+    def __init__(self, app: Application) -> None:
+        self.app = app
+        self.config = app.config
+        self.router = app.router
+        self.compressor = ResponseCompressor(self.config.compression) if self.config.compression.enabled else None
+        self.access_log = logging.getLogger(self.config.access_log.logger) if self.config.access_log.enabled else None
+
+    def error_response(self, request: BaseRequest, exc: BaseException) -> Response:
+        if isinstance(exc, HTTPException):
+            return exc.to_response()
+        log.error("Error handling %s %s", request.method, request.raw_path, exc_info=exc)
+        if self.config.debug:
+            text = "".join(traceback.format_exception(exc))
+            return Response(status=500, text=text)
+        return Response(status=500, text="500: Internal Server Error")
+
+    def no_route(self, request: BaseRequest, allowed: frozenset[str]) -> Response:
+        if allowed:
+            return HTTPMethodNotAllowed(request.method, allowed).to_response()
+        return HTTPNotFound().to_response()
+
+    def finalize(self, request: BaseRequest, response: Any) -> StreamResponse | None:
+        """Validate a handler result; ``None`` means nothing to send (WebSocket)."""
+        if response is None:
+            if request.state.get("_websocket"):
+                return None
+            raise TypeError(f"handler for {request.method} {request.path} returned None")
+        if not isinstance(response, StreamResponse):
+            raise TypeError(f"handler returned {type(response).__name__}, expected a Response")
+        if self.compressor is not None and type(response) is Response:
+            self.compressor.apply(response, request.headers.get("accept-encoding"))
+        return response
+
+    def log_access(self, request: BaseRequest, response: StreamResponse | None, start: float) -> None:
+        if self.access_log is None:
+            return
+        status = response.status if response is not None else 101
+        self.access_log.log(self.config.access_log.level, '%s "%s %s HTTP/%s" %d %.3fms',
+                            request.remote[0], request.method, request.raw_path, request.version, status,
+                            (time.perf_counter() - start) * 1000)
+
+
+class AsyncDispatcher(_DispatchBase):
+    """Runs on the event loop. ``async`` handlers run as eager tasks; plain handlers in a thread pool."""
+
+    def __init__(self, app: Application, bridge: LoopBridge, executor: Executor) -> None:
+        super().__init__(app)
+        self.bridge = bridge
+        self.loop = bridge.loop
+        self.executor = executor
+        self.tasks: set[asyncio.Task[None]] = set()
+        self.chain = self._build_chain()
+
+    def _build_chain(self) -> Callable[[Request, Route], Any] | None:
+        """Compose middlewares around the route handler; ``None`` when there are none (fast path)."""
+        if not self.app.middlewares:
+            return None
+
+        async def call_route(request: Request) -> Any:
+            route = request.match_info.route
+            if route is None:
+                request.match_info.raise_unmatched(request.method)
+            if route.is_async:
+                return await route.handler(request)
+            sreq = _sync_view(request)
+            try:
+                return await self.loop.run_in_executor(self.executor, route.handler, sreq)
+            finally:
+                request._channel.started |= sreq._channel.started
+
+        handler: Callable[[Request], Any] = call_route
+        for mw in reversed(self.app.middlewares):
+            handler = functools.partial(mw, handler=handler)
+        return lambda request, _route: handler(request)
+
+    # Called by the native bridge, on the loop thread, once per request.
+    def __call__(self, ex: _core.Exchange) -> None:
+        request = Request(AsyncChannel(ex, self.bridge), self.app, MatchInfo())
+        match = self.router.resolve(ex.method, request.path)
+        route = match.route
+        if route is None and self.chain is None:
+            self.no_route(request, match.allowed).send_sync(request)  # type: ignore[arg-type]
+            return
+        request.match_info = MatchInfo(route, match.params, match.allowed)
+        if self.chain is None and not route.is_async:  # type: ignore[union-attr]
+            self.loop.run_in_executor(self.executor, self._run_sync, request, route)
+            return
+        task = asyncio.Task(self._run(request, route), loop=self.loop, eager_start=True)
+        if not task.done():
+            self.tasks.add(task)
+            task.add_done_callback(self.tasks.discard)
+
+    async def _run(self, request: Request, route: Route | None) -> None:
+        start = time.perf_counter()
+        response: StreamResponse | None
+        try:
+            if self.chain is not None:
+                result = await self.chain(request, route)
+            else:
+                result = await route.handler(request)  # type: ignore[union-attr]
+            response = self.finalize(request, result)
+            if response is not None:
+                await response.send_async(request)
+        except asyncio.CancelledError:
+            request._channel.abort()
+            raise
+        except BaseException as exc:  # noqa: BLE001 - report every handler failure
+            response = await self._fail(request, exc)
+        self.log_access(request, response, start)
+
+    async def _fail(self, request: Request, exc: BaseException) -> StreamResponse | None:
+        if request.state.get("_websocket"):
+            log.error("WebSocket handler failed", exc_info=exc)
+            return None
+        response = self.error_response(request, exc)
+        if request._channel.started:  # too late for an error page: drop the connection
+            request._channel.abort()
+            return response
+        try:
+            await response.send_async(request)
+        except Exception:  # noqa: BLE001
+            request._channel.abort()
+        return response
+
+    def _run_sync(self, request: Request, route: Route) -> None:
+        """Plain handler without middlewares: the whole exchange runs in the worker thread."""
+        sreq = _sync_view(request)
+        start = time.perf_counter()
+        response: StreamResponse | None = None
+        try:
+            response = self.finalize(sreq, route.handler(sreq))
+            if response is not None:
+                response.send_sync(sreq)
+        except BaseException as exc:  # noqa: BLE001
+            response = _send_error_sync(self, sreq, exc)
+        self.log_access(sreq, response, start)
+
+    async def drain(self, timeout: float) -> None:
+        if self.tasks:
+            await asyncio.wait(set(self.tasks), timeout=timeout)
+
+
+class ThreadedDispatcher(_DispatchBase):
+    """Runs on native worker threads; plain handlers and blocking middlewares only."""
+
+    def __init__(self, app: Application) -> None:
+        super().__init__(app)
+        handler: Callable[[SyncRequest], Any] = self._call_route
+        for mw in reversed(app.middlewares):
+            handler = functools.partial(mw, handler=handler)
+        self.chain = handler
+
+    @staticmethod
+    def _call_route(request: SyncRequest) -> Any:
+        route = request.match_info.route
+        if route is None:
+            request.match_info.raise_unmatched(request.method)
+        return route.handler(request)  # type: ignore[union-attr]
+
+    def __call__(self, ex: _core.Exchange) -> None:
+        request = SyncRequest(SyncChannel(ex), self.app, MatchInfo())
+        start = time.perf_counter()
+        response: StreamResponse | None = None
+        try:
+            match = self.router.resolve(ex.method, request.path)
+            request.match_info = MatchInfo(match.route, match.params, match.allowed)
+            response = self.finalize(request, self.chain(request))
+            if response is not None:
+                response.send_sync(request)
+        except BaseException as exc:  # noqa: BLE001
+            response = _send_error_sync(self, request, exc)
+        self.log_access(request, response, start)
+
+
+def _sync_view(request: Request) -> SyncRequest:
+    """A blocking view of an async request (shares state and match info)."""
+    sreq = SyncRequest(SyncChannel(request._channel.exchange), request.app, request.match_info)
+    sreq.state = request.state
+    return sreq
+
+
+def _send_error_sync(d: _DispatchBase, request: SyncRequest, exc: BaseException) -> StreamResponse | None:
+    if request.state.get("_websocket"):
+        log.error("WebSocket handler failed", exc_info=exc)
+        return None
+    response = d.error_response(request, exc)
+    if request._channel.started:
+        request._channel.abort()
+        return response
+    try:
+        response.send_sync(request)
+    except Exception:  # noqa: BLE001
+        request._channel.abort()
+    return response

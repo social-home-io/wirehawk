@@ -1,0 +1,76 @@
+// wirehawk core: HTTP/1.1 client connection and WebSocket client handshake.
+#pragma once
+
+#include <llhttp.h>
+
+#include <memory>
+#include <string>
+
+#include "client/conn.hpp"
+#include "net/transport.hpp"
+#include "websocket/websocket.hpp"
+
+namespace wh {
+
+struct H1ClientOptions {
+  bool absolute_form = false;      // plain HTTP via an HTTP proxy
+  std::string proxy_authorization;  // sent with absolute-form requests
+  ClientConnLimits limits;
+};
+
+class H1ClientConn final : public ClientConn {
+ public:
+  H1ClientConn(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> tls, Origin origin,
+               H1ClientOptions opts, std::weak_ptr<ConnOwner> owner);
+  ~H1ClientConn() override;
+
+  void start();
+  const char* version() const noexcept override { return "1.1"; }
+  bool multiplexed() const noexcept override { return false; }
+  size_t active() const noexcept override { return cur_ ? 1 : 0; }
+  size_t capacity() const noexcept override { return 1; }
+  bool usable() const noexcept override { return !closed_ && !cur_ && keep_alive_; }
+  void submit(std::shared_ptr<PendingRequest> pr) override;
+  void close() override;
+
+ private:
+  friend struct H1ClientCallbacks;
+  void do_read();
+  void on_read(const asio::error_code& ec, size_t n);
+  void finish_response();
+  void fail_current(Error e, bool close_conn);
+  void shutdown(Error e);
+  std::string serialize(const ClientRequest& r, Error& err);
+
+  std::shared_ptr<Transport> t_;
+  std::shared_ptr<const TlsInfo> tls_;
+  H1ClientOptions opts_;
+  std::string remote_addr_;
+  uint16_t remote_port_ = 0;
+
+  llhttp_t parser_{};
+  std::unique_ptr<char[]> rbuf_;
+  size_t rcap_ = 64 * 1024;
+  bool reading_ = false;
+  bool closed_ = false;
+  bool keep_alive_ = true;
+  bool paused_for_backpressure_ = false;
+  bool head_done_ = false;
+  bool got_bytes_ = false;
+  uint64_t served_ = 0;
+
+  std::string field_, value_;
+  Headers headers_;
+  size_t head_bytes_ = 0;
+  std::shared_ptr<PendingRequest> cur_;
+  std::string out_head_;
+};
+
+// Perform an RFC 6455 client handshake over `t` (already connected, TLS
+// done). `req.headers` may carry Sec-WebSocket-Protocol, Origin, auth, ...
+using WsHandshakeCb = std::function<void(std::shared_ptr<WebSocket>, std::shared_ptr<ClientResponse>,
+                                         std::string extensions, Error)>;
+void h1_websocket_handshake(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> tls,
+                            const ClientRequest& req, WsOptions opts, WsHandshakeCb cb);
+
+}  // namespace wh
