@@ -27,6 +27,8 @@ _SAFE_QUERY = "/?:@!$&'()*+,;=-._~%"
 
 
 _HOST_RE = re.compile(r"[a-z0-9._~!$&'()*+,;=-]+")
+#: A last label WHATWG's host parser reads as a number (decimal, ``0x`` hex, octal).
+_NUMERIC_LABEL = re.compile(r"[0-9]+|0x[0-9a-f]*")
 
 #: Characters IDNA2003 (Python's ``idna`` codec) maps differently from
 #: IDNA2008/UTS 46 as browsers apply it: ß -> "ss" (browsers: xn--...),
@@ -38,6 +40,8 @@ _IDNA_DEVIATIONS = {"\u00df": "sharp s", "\u03c2": "final sigma", "\u200c": "ZWN
 def _encode_host(host: str) -> str:
     """The ASCII (lower-case, IDNA2003-encoded) form of ``host``.
 
+    IP addresses are taken as they are (IPv4 only in strict dotted-quad
+    decimal form: a host whose last label is numeric is refused otherwise).
     Non-ASCII names are encoded with Python's ``idna`` codec (IDNA2003; no
     extra dependency). Names containing an IDNA2003/2008 deviation character
     are refused rather than resolved differently from browsers; pass the
@@ -68,6 +72,16 @@ def _encode_host(host: str) -> str:
     # would reshape the request line / Host header.
     if not _HOST_RE.fullmatch(out):
         raise InvalidRequestError(f"invalid host name: {host!r}")
+    # One trailing dot (a fully qualified name) is fine; other empty labels
+    # (".a", "a..b", "a..") are not names a resolver or a cookie jar agree on.
+    labels = (out[:-1] if out.endswith(".") else out).split(".")
+    if "" in labels:
+        raise InvalidRequestError(f"invalid host name: {host!r} (empty label)")
+    if _NUMERIC_LABEL.fullmatch(labels[-1]):
+        # WHATWG "ends in a number": browsers read 127.1, 0x7f.1 or 0177.0.0.1
+        # as IPv4 addresses that differ from the name a resolver sees; only
+        # the dotted-quad decimal form (accepted above) is allowed.
+        raise InvalidRequestError(f"invalid host name: {host!r} (IPv4 addresses must be dotted-quad decimal)")
     return out
 
 
