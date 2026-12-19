@@ -97,8 +97,9 @@ class BaseRequest:
 
     @property
     def url(self) -> URL:
-        # Peer-controlled: parsed without the process-wide client URL cache.
-        return URL._parse(f"{self.scheme}://{self.host}{self._channel.exchange.target}")
+        # Peer-controlled: parsed without the process-wide client URL cache,
+        # host and port from the authority only (never from the target).
+        return URL._for_request(self.scheme, self.host, self._channel.exchange.target)
 
     @property
     def http_version(self) -> str:

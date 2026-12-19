@@ -1,4 +1,4 @@
-"""Immutable URL model: WHATWG parsing (ada) for the client, its redirects and the server."""
+"""Immutable URL model: WHATWG parsing (ada) for the client, its redirects and the server's ``request.url``."""
 
 from __future__ import annotations
 
@@ -137,6 +137,28 @@ class URL:
             username, password = unquote(username), unquote(password)
             return cls(scheme, host, port, path, query, fragment, username, password)
         return cls(*parts)  # ada refuses http(s)/ws(s) URLs without a host
+
+    @classmethod
+    def _for_request(cls, scheme: str, authority: str, target: str) -> URL:
+        """The URL of a received request: host and port from ``authority`` only, path and query from ``target``.
+
+        Both are peer-controlled. The server engine has checked ``authority``
+        (no ``/``, ``\\``, ``?``, ``#`` or ``@``); it is checked again here, as
+        the host must never come from the target (``//evil/x``, ``\\evil``).
+        """
+        if any(c in authority for c in "/\\?#@"):
+            raise InvalidRequestError(f"invalid request authority: {_shown(authority)}")
+        if authority and target[:1] == "/":
+            # The authority ends where the target's leading "/" starts: one parse.
+            return cls._parse(f"{scheme}://{authority}{target}")
+        origin = cls._parse(f"{scheme}://{authority}/") if authority else cls(scheme=scheme)
+        if target == "*":  # asterisk-form (OPTIONS *)
+            return replace(origin, path="*")
+        # Origin-form without a Host, or absolute-form: only its path and query count.
+        ref = cls._parse(f"{scheme}://h{target}" if target[:1] == "/" else target)
+        if not ref.scheme:
+            raise InvalidRequestError(f"invalid request target: {_shown(target)}")
+        return replace(origin, path=ref.path, query=ref.query)
 
     # ------------------------------------------------------------ properties
     @property

@@ -238,3 +238,29 @@ async def test_async_client_streamed_sync_read(serve):
         async with AsyncClient(config=CFG, base_url=srv.url()) as c:
             r = await c.post("/s/stream-read", content=payload)
             assert r.content == payload
+
+
+@pytest.mark.parametrize(
+    ("target", "url"),
+    [
+        ("//evil.example/x", "http://good.example:81//evil.example/x"),
+        ("/\\evil.example/x", "http://good.example:81//evil.example/x"),
+        ("/@evil.example/x", "http://good.example:81/@evil.example/x"),
+        ("/a/../b?q=1", "http://good.example:81/b?q=1"),
+    ],
+)
+def test_request_url_host_comes_from_the_authority_only(serve, target, url):
+    """A peer-chosen target never becomes the host of request.url (browsers would read "//h" as a host)."""
+    app = Application()
+
+    @app.get("/{rest:.*}")
+    async def echo(request: Request) -> Response:
+        u = request.url
+        return json_response({"url": str(u), "host": u.host, "port": u.port})
+
+    with serve(app) as srv:
+        head, body = raw_request(
+            srv, f"GET {target} HTTP/1.1\r\nHost: GOOD.example:81\r\nConnection: close\r\n\r\n".encode()
+        )
+    assert head.startswith(b"HTTP/1.1 200"), head
+    assert json.loads(body) == {"url": url, "host": "good.example", "port": 81}
