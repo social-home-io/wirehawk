@@ -60,6 +60,18 @@ set(WH_BROTLI_SHA256   98d35d11a78dc453aebb7d10c3748f3f73ff78c8267c0dc697b8631f6
 set(WH_ZSTD_VERSION    1.6.0)
 set(WH_ZSTD_SHA256     2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8)
 
+# nghttp2, nghttp3 and ngtcp2 deliberately strip -DNDEBUG from their
+# per-build-type flags, so their internal assert()s would stay live in a
+# Release extension and abort the whole Python process. Define NDEBUG through
+# the base flags (which they leave alone) unless this is a Debug or sanitizer
+# build, where the assertions are wanted.
+set(WH_DEP_C_FLAGS "${CMAKE_C_FLAGS}")
+set(WH_DEP_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+if(NOT CMAKE_BUILD_TYPE STREQUAL "Debug" AND NOT WIREHAWK_SANITIZE AND NOT WIREHAWK_FUZZ)
+  string(APPEND WH_DEP_C_FLAGS " -DNDEBUG")
+  string(APPEND WH_DEP_CXX_FLAGS " -DNDEBUG")
+endif()
+
 set(WH_EP_COMMON_ARGS
   -DCMAKE_BUILD_TYPE=Release
   -DCMAKE_INSTALL_PREFIX=${WH_DEPS_PREFIX}
@@ -69,8 +81,8 @@ set(WH_EP_COMMON_ARGS
   -DBUILD_TESTING=OFF
   -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
   -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
-  -DCMAKE_C_FLAGS=${CMAKE_C_FLAGS}
-  -DCMAKE_CXX_FLAGS=${CMAKE_CXX_FLAGS}
+  -DCMAKE_C_FLAGS=${WH_DEP_C_FLAGS}
+  -DCMAKE_CXX_FLAGS=${WH_DEP_CXX_FLAGS}
   -DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}
   -DCMAKE_OSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}
   -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded$<$<CONFIG:Debug>:Debug>DLL
