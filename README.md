@@ -7,14 +7,10 @@ C++20 (Asio, AWS-LC, llhttp, nghttp2, ngtcp2/nghttp3) bound with nanobind;
 the Python layer is plain, typed, dataclass-configured OOP.
 
 ```bash
-pip install wirehawk            # everything
-pip install wirehawk-client     # client only
+pip install wirehawk            # client
+pip install "wirehawk[server]"  # client + server
 pip install wirehawk-server     # server only
 ```
-
-`wirehawk[client]` / `wirehawk[server]` are accepted too, but because pip
-extras can only *add* packages, they install everything like plain
-`wirehawk`. Use `wirehawk-client` / `wirehawk-server` for a minimal install.
 
 Python 3.12+ · Linux (x86_64, aarch64, glibc and musl), macOS (arm64), Windows (x64, arm64).
 Wheels are built per CPython version (3.12, 3.13, 3.14); free-threaded
@@ -172,7 +168,7 @@ HTTP/2 (native engine, h2load, 4 I/O threads): ~1.2M req/s.
 | `wirehawk-core` | native engine, TLS, shared types (`wirehawk`) |
 | `wirehawk-client` | `wirehawk.client` |
 | `wirehawk-server` | `wirehawk.web` |
-| `wirehawk` | all of the above |
+| `wirehawk` | core + client; `wirehawk[server]` adds the server |
 
 ## Development
 
