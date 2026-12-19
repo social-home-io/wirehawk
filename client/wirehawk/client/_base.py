@@ -43,6 +43,8 @@ from .models import REDIRECT_STATUSES, Request, Response, TooManyRedirects
 if TYPE_CHECKING:
     from wirehawk._runtime.bridge import LoopBridge
 
+    from .interceptor import NativeResponseLike
+
 __all__ = [
     "USE_CLIENT_DEFAULT",
     "AuthArg",
@@ -586,7 +588,9 @@ class BaseClient:
             yield delay
             delay *= 2
 
-    def _response(self, native: Any, request: Request, elapsed: float, bridge: LoopBridge | None = None) -> Response:
+    def _response(
+        self, native: NativeResponseLike, request: Request, elapsed: float, bridge: LoopBridge | None = None
+    ) -> Response:
         """Wrap a native (or intercepted) response and store its cookies."""
         response = Response(native, request, elapsed=elapsed, codec=self.config.json, bridge=bridge)
         self._store_cookies(response)

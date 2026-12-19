@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 from wirehawk import ConnectError
-from wirehawk.client import AsyncClient, Client
+from wirehawk.client import AsyncClient, Client, ClientConfig
 from wirehawk.testing import (
     SyncTestClient,
     TestClient,
@@ -240,6 +240,31 @@ def test_wirehawk_sync_client_fixture(wirehawk_sync_client: WirehawkSyncClientFa
         assert client3.get("/sync").status_code == 200
         with pytest.raises(TypeError, match="server_kwargs"):
             wirehawk_sync_client(server, server_kwargs={"tls": None})
+
+
+def headers_app() -> Application:
+    app = Application()
+
+    @app.get("/headers")
+    async def headers(request: Request) -> Response:
+        return json_response({k.lower(): v for k, v in request.headers.items()})
+
+    return app
+
+
+async def test_client_factory_takes_config_auth_and_cookies(wirehawk_client: WirehawkClientFactory) -> None:
+    config = ClientConfig(headers={"X-From-Config": "1"})
+    client = await wirehawk_client(headers_app(), config=config, auth=("u", "p"), cookies={"c": "1"})
+    seen = (await client.get("/headers")).json()
+    assert seen["x-from-config"] == "1" and seen["authorization"] == "Basic dTpw" and seen["cookie"] == "c=1"
+    assert client.config.trust_env is False  # still forced for test clients
+
+
+def test_sync_client_factory_takes_config_auth_and_cookies(wirehawk_sync_client: WirehawkSyncClientFactory) -> None:
+    config = ClientConfig(headers={"X-From-Config": "1"})
+    client = wirehawk_sync_client(headers_app(), config=config, auth=("u", "p"), cookies={"c": "1"})
+    seen = client.get("/headers").json()
+    assert seen["x-from-config"] == "1" and seen["authorization"] == "Basic dTpw" and seen["cookie"] == "c=1"
 
 
 def test_unused_port(wirehawk_unused_port: Callable[[], int]) -> None:

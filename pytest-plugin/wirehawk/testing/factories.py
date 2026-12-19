@@ -9,7 +9,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Protocol, TypedDict, Unpack
 
 if TYPE_CHECKING:
-    from wirehawk.client import ClientOptions
+    from collections.abc import Mapping
+
+    from wirehawk.client import AuthInput, ClientConfig, ClientOptions
     from wirehawk.tls import TLSConfig
     from wirehawk.web import Application, ExecutionMode, ServerConfig
 
@@ -48,6 +50,9 @@ class WirehawkClientFactory(Protocol):
         app: Application | TestServer,
         *,
         server_kwargs: ServerOptions | None = None,
+        config: ClientConfig | None = None,
+        auth: AuthInput = None,
+        cookies: Mapping[str, str] | None = None,
         **kwargs: Unpack[ClientOptions],
     ) -> TestClient: ...
 
@@ -60,5 +65,8 @@ class WirehawkSyncClientFactory(Protocol):
         app: Application | TestServer,
         *,
         server_kwargs: ServerOptions | None = None,
+        config: ClientConfig | None = None,
+        auth: AuthInput = None,
+        cookies: Mapping[str, str] | None = None,
         **kwargs: Unpack[ClientOptions],
     ) -> SyncTestClient: ...
