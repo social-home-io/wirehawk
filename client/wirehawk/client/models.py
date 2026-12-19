@@ -265,7 +265,14 @@ class Response:
         while True:
             fut = bridge.loop.create_future()
             stream.read(bridge.native, fut)
-            chunk = await fut
+            try:
+                chunk = await fut
+            except BaseException:
+                # Cancelled (or failed): the iterator is gone and the body can
+                # never be resumed, so abandon it natively (closes the HTTP/1.1
+                # connection, resets the HTTP/2 or HTTP/3 stream).
+                self.close()
+                raise
             if not chunk:
                 self._stream = None
                 return

@@ -115,6 +115,11 @@ inline void to_lower_inplace(std::string& s) noexcept {
 bool is_token(std::string_view s) noexcept;
 // Field values must not contain CR, LF or NUL (response splitting).
 bool is_valid_field_value(std::string_view s) noexcept;
+// Peer (or caller) bytes quoted in an error message: printable ASCII is
+// kept, every other byte (and the backslash) becomes \xNN, and the result is
+// cut at `max` input bytes ("..." marks the cut). The output is always ASCII,
+// so error messages stay valid UTF-8 whatever the peer sent.
+std::string printable(std::string_view s, size_t max = 128);
 
 // Cached IMF-fixdate for the Date header, refreshed at most once per second.
 std::string_view http_date_now();

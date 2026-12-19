@@ -26,29 +26,58 @@ void check_status(int status) {
   if (status < 200 || status > 999) throw nb::value_error("status code must be in [200, 999]");
 }
 
+// The handler could not take the exchange: answer 500, or drop the
+// connection/stream when a response is already under way. Thread-safe.
+void fail_exchange(const ExPtr& ex) {
+  ex->respond(500, {}, wh::Payload::from_string("Internal Server Error"), [ex](wh::Error e) {
+    if (e) ex->abort();
+  });
+}
+
+// Run the Python handler (GIL held) on one exchange; never leave the client
+// without an answer when it raises.
+void call_handler(const PyRef& handler, const ExPtr& ex, const char* where) {
+  try {
+    handler->get()(nb::cast(ex));
+  } catch (nb::python_error& e) {
+    e.discard_as_unraisable(where);
+    fail_exchange(ex);
+  }
+  WH_RETHROW_FORCED_UNWIND  // the worker thread is being exited: let it unwind
+  catch (...) {
+    // A C++ exception (std::bad_alloc, a failed cast): report it; escaping
+    // would terminate the process.
+    report_native_exception(where);
+    try {
+      ex->abort();
+    }
+    WH_RETHROW_FORCED_UNWIND
+    catch (...) {
+    }
+  }
+}
+
 // Server handler job: call the Python handler, answer 500 if it raises.
 WorkerPool::Job handler_job(const PyRef& handler, ExPtr ex) {
-  return [handler, ex = std::move(ex)] {
-    try {
-      handler->get()(nb::cast(ex));
-    } catch (nb::python_error& e) {
-      e.discard_as_unraisable("wirehawk sync handler");
-      ex->respond(500, {}, wh::Payload::from_string("Internal Server Error"), nullptr);
-    }
-    WH_RETHROW_FORCED_UNWIND  // the worker thread is being exited: let it unwind
-    catch (...) {
-      // A C++ exception (std::bad_alloc, a failed cast): report it and drop
-      // the exchange; escaping would terminate the process.
-      report_native_exception("wirehawk sync handler");
-      try {
-        ex->abort();
-      }
-      WH_RETHROW_FORCED_UNWIND
-      catch (...) {
-      }
-    }
-  };
+  return [handler, ex = std::move(ex)] { call_handler(handler, ex, "wirehawk sync handler"); };
 }
+
+// Owns an exchange on its way to the event loop. Destroyed without having
+// been handed to the handler (the loop's bridge was closed, the process is
+// exiting), it aborts the exchange instead of leaving the peer waiting.
+struct PendingDispatch {
+  explicit PendingDispatch(ExPtr e) : ex(std::move(e)) {}
+  ~PendingDispatch() {
+    if (!ex) return;
+    try {
+      ex->abort();
+    } catch (...) {
+    }
+  }
+  PendingDispatch(const PendingDispatch&) = delete;
+  PendingDispatch& operator=(const PendingDispatch&) = delete;
+  ExPtr ex;
+};
 
 class PyServer {
  public:
@@ -60,14 +89,20 @@ class PyServer {
     if (bridge_) {
       auto b = bridge_;
       native = [b, h](ExPtr ex) {
-        b->post([h, ex = std::move(ex)]() mutable { h->get()(nb::cast(std::move(ex))); });
+        auto pd = std::make_shared<PendingDispatch>(std::move(ex));
+        b->post([h, pd] {
+          ExPtr e = std::move(pd->ex);
+          call_handler(h, e, "wirehawk handler");
+        });
       };
     } else {
       check_running();
       pool_ = std::make_shared<WorkerPool>(workers ? workers : 1);
       register_pool(pool_);
       auto p = pool_;
-      native = [p, h](ExPtr ex) { p->push(handler_job(h, std::move(ex))); };
+      native = [p, h](ExPtr ex) {
+        if (!p->push(handler_job(h, ex))) ex->abort();  // stopped: the job would never run
+      };
     }
     srv_ = std::make_unique<wh::Server>(std::move(engine), std::move(cfg), std::move(native));
   }
@@ -98,7 +133,9 @@ class PyServer {
   void start() { srv_->start(); }
   void stop(double grace, std::shared_ptr<Bridge> b, nb::handle fut) {
     auto f = ref(fut);
-    srv_->stop(grace, [b, f] { b->post([f] { resolve(f->get(), nb::none()); }); });
+    srv_->stop(grace, [b, f] {
+      post_settle(b, f, [](nb::handle fu) { resolve(fu, nb::none()); });
+    });
   }
   void stop_sync(double grace) {
     auto slot = std::make_shared<wh::SyncSlot<bool>>();
@@ -126,12 +163,7 @@ void op_async(std::shared_ptr<Bridge> b, nb::handle fut, Op&& op) {
   }
   auto f = ref(fut);
   op([b, f](wh::Error e) {
-    b->post([f, e = std::move(e)] {
-      if (e)
-        reject(f->get(), e);
-      else
-        resolve(f->get(), nb::none());
-    });
+    post_settle(b, f, [e = std::move(e)](nb::handle fu) { settle_error(fu, e, [] { return nb::none(); }); });
   });
 }
 
@@ -214,7 +246,7 @@ void init_server(nb::module_& m) {
       .def("submit", [](WorkerPool& p, nb::callable fn, nb::args args) {
         auto f = ref(fn);
         auto a = ref(args);
-        p.push([f, a] {
+        bool queued = p.push([f, a] {
           try {
             f->get()(*nb::borrow<nb::tuple>(a->get()));
           } catch (nb::python_error& e) {
@@ -225,6 +257,9 @@ void init_server(nb::module_& m) {
             report_native_exception("wirehawk worker");
           }
         });
+        // A stopped pool never runs the job: tell the caller (the dispatcher
+        // then fails the exchange) instead of dropping it silently.
+        if (!queued) raise_error(wh::Error::make(wh::ErrorKind::closed, "worker pool is stopped"));
       }, nb::arg("fn"), nb::arg("args"),
          nb::sig("def submit(self, fn: collections.abc.Callable[..., object], /, *args: object) -> None"))
       .def("stop", [](WorkerPool& p) {
@@ -255,7 +290,10 @@ void init_server(nb::module_& m) {
         return nb::steal<nb::str>(PyUnicode_DecodeLatin1(e.head.authority.data(),
                                                          static_cast<Py_ssize_t>(e.head.authority.size()), nullptr));
       })
-      .def_prop_ro("protocol", [](const wh::Exchange& e) { return e.head.protocol; })
+      .def_prop_ro("protocol", [](const wh::Exchange& e) {
+        return nb::steal<nb::str>(PyUnicode_DecodeLatin1(e.head.protocol.data(),
+                                                         static_cast<Py_ssize_t>(e.head.protocol.size()), nullptr));
+      })
       .def_prop_ro("version", [](const wh::Exchange& e) { return e.http_version(); })
       .def_prop_ro("keep_alive", [](const wh::Exchange& e) { return e.head.keep_alive; })
       .def_prop_ro("upgrade", [](const wh::Exchange& e) { return e.head.upgrade; })
@@ -316,11 +354,8 @@ void init_server(nb::module_& m) {
       .def("read", [](ExPtr ex, std::shared_ptr<Bridge> b, nb::handle fut) {
         auto f = ref(fut);
         ex->read_body([b, f](wh::Payload p, bool eof, wh::Error e) {
-          b->post([f, p = std::move(p), eof, e = std::move(e)] {
-            if (e)
-              reject(f->get(), e);
-            else
-              resolve(f->get(), chunk_to_py(p, eof));
+          post_settle(b, f, [p = std::move(p), eof, e = std::move(e)](nb::handle fu) {
+            settle_error(fu, e, [&] { return chunk_to_py(p, eof); });
           });
         });
       }, nb::arg("bridge"), nb::arg("future"))
@@ -342,10 +377,14 @@ void init_server(nb::module_& m) {
         auto f = ref(fut);
         ex->accept_websocket(std::move(h), opts, [b, f](std::shared_ptr<wh::WebSocket> ws, wh::Error e) {
           b->post([f, ws = std::move(ws), e = std::move(e)] {
-            if (e)
-              reject(f->get(), e);
-            else
-              resolve(f->get(), nb::cast(ws));
+            settle(f->get(), [&] {
+              // Nobody awaits a cancelled accept: close the session it produced.
+              if (!e && ws && future_is_done(f->get())) {
+                ws->abort();
+                return;
+              }
+              settle_error(f->get(), e, [&] { return nb::cast(ws); });
+            });
           });
         });
       }, nb::arg("headers"), nb::arg("options"), nb::arg("bridge"), nb::arg("future"))

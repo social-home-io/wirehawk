@@ -73,7 +73,9 @@ void init_core(nb::module_& m) {
       .def_ro("version", &wh::TlsInfo::version)
       .def_ro("cipher", &wh::TlsInfo::cipher)
       .def_ro("alpn", &wh::TlsInfo::alpn)
-      .def_ro("sni", &wh::TlsInfo::sni)
+      .def_prop_ro("sni", [](const wh::TlsInfo& i) {
+        return nb::steal<nb::str>(PyUnicode_DecodeLatin1(i.sni.data(), static_cast<Py_ssize_t>(i.sni.size()), nullptr));
+      })
       .def_ro("session_reused", &wh::TlsInfo::session_reused)
       .def_prop_ro("peer_cert_der", [](const wh::TlsInfo& i) -> nb::object {
         if (i.peer_cert_der.empty()) return nb::none();

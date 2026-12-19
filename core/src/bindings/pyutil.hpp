@@ -131,9 +131,40 @@ nb::object make_exception(const wh::Error& e);
 void report_native_exception(const char* where) noexcept;
 
 // ---- future helpers (GIL held)
+bool future_is_done(nb::handle fut);
 void resolve(nb::handle fut, nb::handle value);
 void reject(nb::handle fut, const wh::Error& e);
 void reject_obj(nb::handle fut, nb::handle exc);
+// From inside a catch handler: reject `fut` with the exception in flight
+// (a C++ exception becomes RuntimeError). Never throws.
+void settle_failed(nb::handle fut) noexcept;
+
+// Run `body` (GIL held, loop thread) to resolve or reject `fut`. Whatever
+// it throws (a failed conversion, MemoryError, ...) rejects the future
+// instead: an awaiting coroutine is never stranded.
+template <class F>
+void settle(nb::handle fut, F&& body) noexcept {
+  try {
+    body();
+  } catch (...) {
+    settle_failed(fut);
+  }
+}
+// Queue the completion of `fut` (a PyRef) on the bridge, settled by `body`.
+template <class F>
+void post_settle(const std::shared_ptr<Bridge>& b, PyRef fut, F&& body) {
+  b->post([fut = std::move(fut), body = std::forward<F>(body)]() mutable {
+    settle(fut->get(), [&] { body(fut->get()); });
+  });
+}
+// Settle `fut` from a wh::Error: reject on error, else resolve with value().
+template <class V>
+void settle_error(nb::handle fut, const wh::Error& e, V&& value) {
+  if (e)
+    reject(fut, e);
+  else
+    resolve(fut, value());
+}
 
 // ---- conversions
 wh::Payload to_payload(nb::handle obj);  // bytes (zero-copy), bytearray/memoryview/str (copy)

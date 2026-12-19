@@ -52,14 +52,37 @@ struct WsConnectResult {
 };
 using WsConnectCb = std::function<void(WsConnectResult, Error)>;
 
+class Pool;
+
+// Cancels one submitted request or WebSocket connect, from any thread.
+// cancel() is idempotent and harmless once the operation completed. A
+// request still waiting for a connection leaves the queue; one in flight is
+// abandoned on the wire (HTTP/1.1: the connection is closed; HTTP/2 and
+// HTTP/3: the stream is reset), which frees its pool slot. Either way its
+// callback runs with ErrorKind::cancelled (unless it already ran).
+class RequestHandle : public std::enable_shared_from_this<RequestHandle> {
+ public:
+  void cancel();
+
+ private:
+  friend class Pool;
+  std::weak_ptr<Pool> pool_;
+  // I/O thread only.
+  std::weak_ptr<PendingRequest> pr_;
+  std::weak_ptr<Transport> transport_;  // WebSocket handshake in progress
+  bool cancelled_ = false;
+};
+using RequestHandlePtr = std::shared_ptr<RequestHandle>;
+
 class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
  public:
   static std::shared_ptr<Pool> create(std::shared_ptr<Engine> engine, PoolOptions opts);
   ~Pool() override;
 
-  // Thread-safe. The callback runs on the pool's I/O thread.
-  void request(ClientRequest req, ResponseCb cb);
-  void websocket(ClientRequest handshake, WsOptions opts, WsConnectCb cb);
+  // Thread-safe. The callback runs on the pool's I/O thread. The handle
+  // cancels the operation (see RequestHandle).
+  RequestHandlePtr request(ClientRequest req, ResponseCb cb);
+  RequestHandlePtr websocket(ClientRequest handshake, WsOptions opts, WsConnectCb cb);
   // Fails waiters and closes all connections; `done` runs (on the I/O thread)
   // once that has happened.
   void close(std::function<void()> done = {});
@@ -93,6 +116,8 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
     Clock::time_point expires;
   };
 
+  friend class RequestHandle;
+  void cancel(RequestHandle& h);
   void enqueue(std::shared_ptr<PendingRequest> pr);
   void dispatch(Host& h);
   // auto: HTTP/3 when forced or advertised, else TCP; race: background

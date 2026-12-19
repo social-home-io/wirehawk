@@ -33,6 +33,25 @@ bool is_valid_field_value(std::string_view s) noexcept {
   return true;
 }
 
+std::string printable(std::string_view s, size_t max) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  const bool cut = s.size() > max;
+  if (cut) s = s.substr(0, max);
+  std::string out;
+  out.reserve(s.size() + 3);
+  for (unsigned char c : s) {
+    if (c >= 0x20 && c < 0x7f && c != '\\') {
+      out += static_cast<char>(c);
+    } else {
+      out += "\\x";
+      out += kHex[c >> 4];
+      out += kHex[c & 15];
+    }
+  }
+  if (cut) out += "...";
+  return out;
+}
+
 namespace {
 struct DateCache {
   std::mutex mu;

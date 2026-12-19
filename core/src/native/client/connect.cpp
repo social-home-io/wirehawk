@@ -197,7 +197,7 @@ struct Connector : std::enable_shared_from_this<Connector> {
           std::from_chars(head.data() + 9, head.data() + 12, status);
         if (status < 200 || status >= 300) {
           self->finish(nullptr, nullptr,
-                       Error::make(ErrorKind::proxy, "proxy CONNECT rejected: " + head.substr(0, head.find("\r\n"))));
+                       Error::make(ErrorKind::proxy, "proxy CONNECT rejected: " + printable(std::string_view(head).substr(0, head.find("\r\n")), 200)));
           return;
         }
         if (buf->size() > n) {

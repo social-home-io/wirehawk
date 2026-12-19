@@ -38,16 +38,18 @@ void WorkerPool::spawn(void (WorkerPool::*fn)(), std::thread& slot) {
   }
 }
 
-void WorkerPool::push(Job job) {
+bool WorkerPool::push(Job job) {
   bool wake, was_empty;
   {
     std::lock_guard lk(mu_);
+    if (stopped_) return false;
     was_empty = q_.empty();
     q_.push_back(Entry{std::move(job), Clock::now()});
     wake = q_.size() > draining_ && idle_ > 0;
   }
   if (wake) cv_.notify_one();
   if (was_empty) sup_cv_.notify_one();
+  return true;
 }
 
 void WorkerPool::stop() {

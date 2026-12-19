@@ -114,7 +114,6 @@ class H3ClientConn final : public QuicConnBase, public ClientConn {
   void notify_available();
   void maybe_finish_goaway();
   // Re-queue through the owner when safe, else fail.
-  void retry_or_fail(const std::shared_ptr<PendingRequest>& pr, const Error& err);
 
   std::shared_ptr<TlsContext> tls_;
   ClientConnLimits limits_;
@@ -621,7 +620,7 @@ void H3ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
 void H3ClientConn::do_submit(std::shared_ptr<PendingRequest> pr) {
   if (pr->done()) return;
   if (!usable()) {
-    retry_or_fail(pr, Error::make(ErrorKind::closed, "HTTP/3 connection is closing"));
+    retry_or_fail(pr, Error::make(ErrorKind::closed, "HTTP/3 connection is closing"), true);
     return;
   }
   if (ngtcp2_conn_get_streams_bidi_left2(conn_) == 0) {
@@ -650,7 +649,7 @@ void H3ClientConn::open_stream(std::shared_ptr<PendingRequest> pr) {
   bool has_cl = false;
   for (auto& [k, v] : req.headers) {
     if (!is_token(k) || !is_valid_field_value(v)) {
-      pr->fail(Error::make(ErrorKind::invalid, "invalid request header: " + k));
+      pr->fail(Error::make(ErrorKind::invalid, "invalid request header: " + printable(k, 64)));
       return;
     }
     std::string name = k;
@@ -673,7 +672,7 @@ void H3ClientConn::open_stream(std::shared_ptr<PendingRequest> pr) {
     return;
   }
   if (rv != 0) {
-    retry_or_fail(pr, Error::make(ErrorKind::closed, std::string("cannot open stream: ") + ngtcp2_strerror(rv)));
+    retry_or_fail(pr, Error::make(ErrorKind::closed, std::string("cannot open stream: ") + ngtcp2_strerror(rv)), true);
     return;
   }
   auto cs = std::make_shared<CStream>();
@@ -704,6 +703,14 @@ void H3ClientConn::open_stream(std::shared_ptr<PendingRequest> pr) {
     pr->deadline.expire_after(req.read_timeout + (req.has_body ? req.write_timeout : 0));
   else
     pr->deadline.clear();
+  pr->set_abort([w, sid] {
+    auto s = w.lock();
+    if (!s) return;
+    auto it = s->streams_.find(sid);
+    if (it == s->streams_.end() || it->second->finished) return;
+    it->second->finished = true;  // the caller fails the request
+    s->reset_stream(sid, NGHTTP3_H3_REQUEST_CANCELLED);
+  });
   idle_since = Clock::now();
   schedule_flush();
 }
@@ -738,8 +745,7 @@ void H3ClientConn::on_stream_closed(int64_t sid, bool rx_error, uint64_t rx_code
       auto pr = cs->pr;
       auto s = self();
       post(io_, [s, pr] {
-        pr->sent_any = false;
-        s->retry_or_fail(pr, Error::make(ErrorKind::closed, "request rejected by HTTP/3 server"));
+        s->retry_or_fail(pr, Error::make(ErrorKind::closed, "request rejected by HTTP/3 server"), true);
       });
     } else {
       char buf[64];
@@ -766,12 +772,11 @@ void H3ClientConn::on_goaway(int64_t id) {
   for (auto& cs : unprocessed) {
     cs->finished = true;
     reset_stream(cs->sid, NGHTTP3_H3_REQUEST_CANCELLED);
-    cs->pr->sent_any = false;
-    retry_or_fail(cs->pr, Error::make(ErrorKind::closed, "HTTP/3 GOAWAY: request not processed"));
+    retry_or_fail(cs->pr, Error::make(ErrorKind::closed, "HTTP/3 GOAWAY: request not processed"), true);
   }
   auto waiting = std::move(waiting_);
   waiting_.clear();
-  for (auto& pr : waiting) retry_or_fail(pr, Error::make(ErrorKind::closed, "HTTP/3 GOAWAY"));
+  for (auto& pr : waiting) retry_or_fail(pr, Error::make(ErrorKind::closed, "HTTP/3 GOAWAY"), true);
   maybe_finish_goaway();
 }
 
@@ -781,15 +786,6 @@ void H3ClientConn::maybe_finish_goaway() {
   for (auto& [sid, cs] : streams_)
     if (!cs->finished) busy = true;
   if (!busy) close_application(NGHTTP3_H3_NO_ERROR, "");
-}
-
-void H3ClientConn::retry_or_fail(const std::shared_ptr<PendingRequest>& pr, const Error& err) {
-  if (pr->done()) return;
-  if (!pr->sent_any && !pr->head_delivered()) {
-    if (auto o = owner.lock())
-      if (o->retry(pr)) return;
-  }
-  pr->fail(err);
 }
 
 void H3ClientConn::notify_available() {
@@ -825,13 +821,13 @@ void H3ClientConn::fail_everything(const Error& err) {
     if (cs->finished) continue;
     cs->finished = true;
     if (!cs->pr->sent_any)
-      retry_or_fail(cs->pr, e);
+      retry_or_fail(cs->pr, e, true);
     else
       cs->pr->deliver_end(e);
   }
   auto waiting = std::move(waiting_);
   waiting_.clear();
-  for (auto& pr : waiting) retry_or_fail(pr, e);
+  for (auto& pr : waiting) retry_or_fail(pr, e, true);
   if (handed_out_ && !closed_notified_) {
     closed_notified_ = true;
     auto s = self();

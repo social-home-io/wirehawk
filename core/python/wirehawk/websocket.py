@@ -175,11 +175,14 @@ class _WebSocketBase:
 class AsyncWebSocket(_WebSocketBase):
     """An open WebSocket used from asyncio code."""
 
-    __slots__ = ("_bridge",)
+    __slots__ = ("_bridge", "_pending")
 
     def __init__(self, native: _core.WebSocket, bridge: LoopBridge, **kw: Any) -> None:
         super().__init__(native, **kw)
         self._bridge = bridge
+        #: A native receive whose caller was cancelled (e.g. ``wait_for``):
+        #: the next ``receive()`` takes its message, so none is lost.
+        self._pending: asyncio.Future[Any] | None = None
 
     def _future(self) -> asyncio.Future[Any]:
         return self._bridge.loop.create_future()
@@ -188,9 +191,18 @@ class AsyncWebSocket(_WebSocketBase):
         """Next message; a CLOSE message once the session ends."""
         if self._closed_msg is not None:
             return self._closed_msg
-        fut = self._future()
-        self._native.receive(self._bridge.native, fut)
-        return self._note(WSMessage._from_native(await fut))
+        fut = self._pending
+        if fut is None:
+            fut = self._pending = self._future()
+            self._native.receive(self._bridge.native, fut)
+        # Shielded: cancelling the caller must not cancel the native receive,
+        # whose message would otherwise be lost (it stays for the next call).
+        try:
+            raw = await asyncio.shield(fut)
+        finally:
+            if fut.done():
+                self._pending = None
+        return self._note(WSMessage._from_native(raw))
 
     async def receive_text(self) -> str:
         text: str = self._expect(await self.receive(), WSMsgType.TEXT)

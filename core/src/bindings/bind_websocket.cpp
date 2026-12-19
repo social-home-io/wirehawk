@@ -29,12 +29,7 @@ void done_to_future(std::shared_ptr<Bridge> b, nb::handle fut, std::function<voi
   }
   auto f = ref(fut);
   op([b, f](wh::Error e) {
-    b->post([f, e = std::move(e)] {
-      if (e)
-        reject(f->get(), e);
-      else
-        resolve(f->get(), nb::none());
-    });
+    post_settle(b, f, [e = std::move(e)](nb::handle fu) { settle_error(fu, e, [] { return nb::none(); }); });
   });
 }
 
@@ -79,16 +74,17 @@ void init_websocket(nb::module_& m) {
       .def_prop_ro("close_code", &wh::WebSocket::close_code)
       .def("receive", [](WsPtr ws, std::shared_ptr<Bridge> b, nb::handle fut) {
         auto f = ref(fut);
-        ws->receive([b, f](wh::WsMessage msg) {
-          b->post([f, msg = std::move(msg)] {
-            nb::object v;
-            try {
-              v = ws_message_to_py(msg);
-            } catch (nb::python_error& e) {
-              reject_obj(f->get(), e.value());
-              return;
-            }
-            resolve(f->get(), v);
+        std::weak_ptr<wh::WebSocket> weak = ws;
+        ws->receive([b, f, weak](wh::WsMessage msg) {
+          b->post([f, weak, msg = std::move(msg)]() mutable {
+            settle(f->get(), [&] {
+              // The receiver went away (cancelled): never lose the message.
+              if (future_is_done(f->get())) {
+                if (auto w = weak.lock()) w->unreceive(std::move(msg));
+                return;
+              }
+              resolve(f->get(), ws_message_to_py(msg));
+            });
           });
         });
       }, nb::arg("bridge"), nb::arg("future"))

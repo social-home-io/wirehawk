@@ -195,6 +195,7 @@ void PendingRequest::deliver_end(Error err) {
     if (req.stream && !tail.empty()) resp_->stream->push(Payload::from_string(std::move(tail)));
   }
   finished_ = true;
+  abort_ = nullptr;
   deadline.cancel();
   if (req.stream) {
     resp_->stream->finish({});
@@ -203,9 +204,20 @@ void PendingRequest::deliver_end(Error err) {
   }
 }
 
+void PendingRequest::cancel() {
+  if (finished_) return;
+  cancelled_ = true;
+  if (auto a = std::move(abort_)) {
+    abort_ = nullptr;
+    a();
+  }
+  fail(Error::make(ErrorKind::cancelled, "request cancelled"));
+}
+
 void PendingRequest::fail(Error err) {
   if (finished_) return;
   finished_ = true;
+  abort_ = nullptr;
   deadline.cancel();
   if (!fired_) {
     fired_ = true;

@@ -552,6 +552,23 @@ void WebSocket::receive(RecvCb cb) {
   });
 }
 
+void WebSocket::unreceive(WsMessage m) {
+  if (m.type != WsMessage::text && m.type != WsMessage::binary && m.type != WsMessage::ping &&
+      m.type != WsMessage::pong)
+    return;  // close / error messages are regenerated from the state
+  auto self = shared_from_this();
+  on_io([self, m = std::move(m)]() mutable {
+    if (self->waiter_) {
+      auto cb = std::move(self->waiter_);
+      self->waiter_ = nullptr;
+      cb(std::move(m));
+      return;
+    }
+    self->inbox_bytes_ += m.data.size();
+    self->inbox_.push_front(std::move(m));
+  });
+}
+
 void WebSocket::send(int opcode, Payload data, DoneCb done) {
   auto self = shared_from_this();
   on_io([self, opcode, data = std::move(data), done = std::move(done)]() mutable {

@@ -107,6 +107,14 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   bool deliver_data(const char* data, size_t n);
   void deliver_end(Error err);
   void fail(Error err);
+  // Abandon the request (the application cancelled it): run the
+  // connection's abort hook (HTTP/1.1 closes the connection, HTTP/2 and
+  // HTTP/3 reset the stream), then fail it with ErrorKind::cancelled.
+  void cancel();
+  // Connection side: how to abandon this request on the wire. Cleared when
+  // the request finishes or is re-queued.
+  void set_abort(std::function<void()> fn) { abort_ = std::move(fn); }
+  bool cancelled() const noexcept { return cancelled_; }
   bool done() const noexcept { return finished_; }
   bool head_delivered() const noexcept { return resp_ != nullptr; }
   // Backpressure for streaming mode: true when the connection may read more.
@@ -127,6 +135,8 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   uint64_t received_ = 0;
   bool finished_ = false;
   bool fired_ = false;
+  bool cancelled_ = false;
+  std::function<void()> abort_;
 };
 
 }  // namespace wh

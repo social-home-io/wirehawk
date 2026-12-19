@@ -7,6 +7,8 @@ import base64
 import hashlib
 import re
 import socket
+import time
+from dataclasses import replace
 
 import pytest
 import wirehawk
@@ -19,6 +21,7 @@ from wirehawk.client import (
     ClientConfig,
     DigestAuth,
     HTTPStatusError,
+    Limits,
     TooManyRedirects,
 )
 from wirehawk.web import Application, HTTPFound, Request, Response, json_response
@@ -162,11 +165,16 @@ def test_module_level_api(serve):
 
 
 async def test_async_cancellation(serve, cfg):
+    # One connection only: the next request must not queue behind the
+    # cancelled one (which would wait for /slow to finish).
+    one = replace(cfg, limits=Limits(max_connections=1))
     with serve(make_app([""])) as srv:
-        async with AsyncClient(config=cfg, base_url=srv.url()) as c:
+        async with AsyncClient(config=one, base_url=srv.url()) as c:
             task = asyncio.create_task(c.get("/slow"))
             await asyncio.sleep(0.1)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
+            start = time.perf_counter()
             assert (await c.get("/status/200")).status_code == 200
+            assert time.perf_counter() - start < 1.0
