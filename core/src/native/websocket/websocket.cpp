@@ -290,6 +290,12 @@ void WebSocket::arm_ping() {
   ping_timer_.async_wait([self](const asio::error_code& ec) {
     if (ec || self->state_ != State::open) return;
     if (self->awaiting_pong_) {
+      // Reads are paused by inbox backpressure, so a pong may simply be
+      // waiting unread: that is the application being slow, not a dead peer.
+      if (self->inbox_full()) {
+        self->arm_ping();
+        return;
+      }
       self->fail(1011, "keepalive ping timeout");
       return;
     }

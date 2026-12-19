@@ -58,6 +58,10 @@ void Pool::request(ClientRequest req, ResponseCb user_cb) {
       cb(nullptr, Error::make(ErrorKind::invalid, "invalid host"));
       return;
     }
+    if (req.version == 3 && !self->opts_.proxy.scheme.empty()) {
+      cb(nullptr, Error::make(ErrorKind::invalid, "HTTP/3 cannot be used through a proxy"));
+      return;
+    }
     if (req.origin.secure() && !self->opts_.tls) {
       cb(nullptr, Error::make(ErrorKind::invalid, "no TLS context configured"));
       return;
@@ -109,7 +113,7 @@ void Pool::dispatch(Host& h) {
       use_h3(h, 0) &&
       std::none_of(h.conns.begin(), h.conns.end(), [](auto& c) { return std::string_view(c->version()) == "3"; })) {
     h.h3_racing = true;
-    open_connection(h, 0);
+    open_connection(h, 0, Dial::race);
   }
   while (!h.waiting.empty()) {
     auto pr = h.waiting.front();
@@ -141,8 +145,12 @@ void Pool::dispatch(Host& h) {
   if (h.waiting.empty()) return;
 
   // Need more connections.
+  // While HTTP/3 is only being raced in the background, size the TCP side as
+  // if it did not exist: requests must not queue behind a QUIC dial.
+  const int front_version = h.waiting.front()->req.version;
+  const Dial mode = h.h3_racing && front_version != 3 ? Dial::tcp : Dial::auto_;
   size_t want_new;
-  if (h.h2_known || use_h3(h, h.waiting.front()->req.version))
+  if (h.h2_known || (mode == Dial::auto_ && use_h3(h, front_version)))
     want_new = h.connecting == 0 ? 1 : 0;  // one multiplexed connection is enough
   else
     want_new = h.waiting.size() > h.connecting ? h.waiting.size() - h.connecting : 0;
@@ -161,26 +169,27 @@ void Pool::dispatch(Host& h) {
       victim->close();
       if (opts_.max_connections && total_conns_ >= opts_.max_connections) break;
     }
-    open_connection(h, h.waiting.front()->req.version);
+    open_connection(h, front_version, mode);
   }
 }
 
-void Pool::open_connection(Host& h, int version) {
-  ++h.connecting;
+void Pool::open_connection(Host& h, int version, Dial mode) {
+  const bool race = mode == Dial::race;
+  if (!race) ++h.connecting;
   ++total_conns_;
   std::string key = h.origin.key();
   auto self = shared_from_this();
   std::weak_ptr<ConnOwner> owner = std::static_pointer_cast<ConnOwner>(self);
   double timeout = h.waiting.empty() ? 10.0 : h.waiting.front()->req.connect_timeout;
 
-  if (use_h3(h, version)) {
+  if (mode != Dial::tcp && use_h3(h, version)) {
     uint16_t port = h.origin.port;
     auto it = alt_svc_.find(key);
     if (version != 3 && it != alt_svc_.end()) port = it->second.port;
     connect_h3(io_, h.origin, port, opts_.quic_tls, opts_.limits, timeout, owner,
-               [self, key, version](std::shared_ptr<ClientConn> c, Error e) {
+               [self, key, version, race](std::shared_ptr<ClientConn> c, Error e) {
                  // 3 = HTTP/3 forced by the request, 13 = chosen via Alt-Svc
-                 self->on_connected(key, std::move(c), std::move(e), version == 3 ? 3 : 13);
+                 self->on_connected(key, std::move(c), std::move(e), version == 3 ? 3 : 13, race);
                });
     return;
   }
@@ -195,20 +204,20 @@ void Pool::open_connection(Host& h, int version) {
   connect_transport(io_, std::move(spec),
                     [self, key, version, owner](std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info, Error e) {
                       if (e) {
-                        self->on_connected(key, nullptr, std::move(e), version);
+                        self->on_connected(key, nullptr, std::move(e), version, false);
                         return;
                       }
                       auto hit = self->hosts_.find(key);
                       if (hit == self->hosts_.end() || self->closed_) {
                         t->close();
-                        self->on_connected(key, nullptr, Error::make(ErrorKind::cancelled, "pool closed"), version);
+                        self->on_connected(key, nullptr, Error::make(ErrorKind::cancelled, "pool closed"), version, false);
                         return;
                       }
                       const Origin& origin = hit->second.origin;
                       bool h2 = (info && info->alpn == "h2") || (!info && version == 2);
                       if (version == 2 && !h2) {
                         t->close();
-                        self->on_connected(key, nullptr, Error::make(ErrorKind::protocol, "server does not support HTTP/2"), version);
+                        self->on_connected(key, nullptr, Error::make(ErrorKind::protocol, "server does not support HTTP/2"), version, false);
                         return;
                       }
                       std::shared_ptr<ClientConn> conn;
@@ -216,7 +225,7 @@ void Pool::open_connection(Host& h, int version) {
                         conn = make_h2_client_conn(t, info, origin, self->opts_.limits, owner);
                         if (!conn) {
                           t->close();
-                          self->on_connected(key, nullptr, Error::make(ErrorKind::internal, "HTTP/2 unavailable"), version);
+                          self->on_connected(key, nullptr, Error::make(ErrorKind::internal, "HTTP/2 unavailable"), version, false);
                           return;
                         }
                       } else {
@@ -230,26 +239,29 @@ void Pool::open_connection(Host& h, int version) {
                         c1->start();
                         conn = c1;
                       }
-                      self->on_connected(key, std::move(conn), {}, version);
+                      self->on_connected(key, std::move(conn), {}, version, false);
                     });
 }
 
-void Pool::on_connected(const std::string& key, std::shared_ptr<ClientConn> c, Error err, int version) {
+void Pool::on_connected(const std::string& key, std::shared_ptr<ClientConn> c, Error err, int version,
+                        bool race) {
   auto it = hosts_.find(key);
   if (it == hosts_.end()) {
     if (c) c->close();
     return;
   }
   Host& h = it->second;
-  if (h.connecting) --h.connecting;
+  if (!race && h.connecting) --h.connecting;
   bool h3_auto = version == 13;  // HTTP/3 chosen through Alt-Svc
   if (h3_auto) h.h3_racing = false;
   if (err || !c) {
     --total_conns_;
     if (closed_) return;
     if (h3_auto) {
-      // Alt-Svc endpoint unreachable: forget it and fall back to TCP.
+      // Alt-Svc endpoint unreachable: forget it, and ignore re-advertisements
+      // for a while so every response does not restart a doomed dial.
       alt_svc_.erase(key);
+      alt_svc_broken_[key] = Clock::now() + std::chrono::minutes(5);
       dispatch(h);
       return;
     }
@@ -306,32 +318,78 @@ bool Pool::retry(std::shared_ptr<PendingRequest> pr) {
   return true;
 }
 
+namespace {
+std::string_view trim_ows(std::string_view v) {
+  while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.remove_prefix(1);
+  while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.remove_suffix(1);
+  return v;
+}
+
+// Split on `sep` outside double quotes.
+std::vector<std::string_view> split_unquoted(std::string_view v, char sep) {
+  std::vector<std::string_view> out;
+  bool quoted = false;
+  size_t start = 0;
+  for (size_t i = 0; i < v.size(); ++i) {
+    if (v[i] == '"') quoted = !quoted;
+    else if (v[i] == sep && !quoted) {
+      out.push_back(trim_ows(v.substr(start, i - start)));
+      start = i + 1;
+    }
+  }
+  out.push_back(trim_ows(v.substr(start)));
+  return out;
+}
+}  // namespace
+
+// RFC 7838: `clear`, or a list of `proto="[host]:port"; ma=N; persist=1`.
+// Only same-host "h3" alternatives are used.
 void Pool::alt_svc(const Origin& o, const std::string& value) {
   if (!opts_.http3 || !o.secure()) return;
-  std::string_view v = value;
-  if (v.find("clear") == 0) {
-    alt_svc_.erase(o.key());
+  const std::string key = o.key();
+  const auto now = Clock::now();
+  if (trim_ows(value) == "clear") {
+    alt_svc_.erase(key);
     return;
   }
-  // Look for h3="[host]:port"; ma=N
-  size_t p = v.find("h3=\"");
-  if (p == std::string_view::npos) return;
-  size_t q = v.find('"', p + 4);
-  if (q == std::string_view::npos) return;
-  std::string_view auth = v.substr(p + 4, q - p - 4);
-  size_t colon = auth.rfind(':');
-  if (colon == std::string_view::npos) return;
-  std::string_view host = auth.substr(0, colon);
-  if (!host.empty() && host != o.host) return;  // only same-host alternatives
-  uint16_t port = 0;
-  auto r = std::from_chars(auth.data() + colon + 1, auth.data() + auth.size(), port);
-  if (r.ec != std::errc() || port == 0) return;
-  uint32_t ma = 86400;
-  size_t m = v.find("ma=", q);
-  size_t next_entry = v.find(',', q);
-  if (m != std::string_view::npos && (next_entry == std::string_view::npos || m < next_entry))
-    std::from_chars(v.data() + m + 3, v.data() + v.size(), ma);
-  alt_svc_[o.key()] = AltSvc{port, Clock::now() + std::chrono::seconds(ma)};
+  if (auto b = alt_svc_broken_.find(key); b != alt_svc_broken_.end()) {
+    if (b->second > now) return;
+    alt_svc_broken_.erase(b);
+  }
+  for (auto entry : split_unquoted(value, ',')) {
+    auto params = split_unquoted(entry, ';');
+    std::string_view alt = params[0];
+    size_t eq = alt.find('=');
+    if (eq == std::string_view::npos || trim_ows(alt.substr(0, eq)) != "h3") continue;
+    std::string_view auth = trim_ows(alt.substr(eq + 1));
+    if (auth.size() < 2 || auth.front() != '"' || auth.back() != '"') continue;
+    auth = auth.substr(1, auth.size() - 2);
+    size_t colon = auth.rfind(':');
+    if (colon == std::string_view::npos) continue;
+    std::string_view host = auth.substr(0, colon);
+    if (!host.empty() && !iequals(host, o.host)) continue;  // only same-host alternatives
+    uint16_t port = 0;
+    auto r = std::from_chars(auth.data() + colon + 1, auth.data() + auth.size(), port);
+    if (r.ec != std::errc() || r.ptr != auth.data() + auth.size() || port == 0) continue;
+    uint32_t ma = 86400;
+    for (size_t i = 1; i < params.size(); ++i) {
+      std::string_view p = params[i];
+      if (p.size() > 3 && p.substr(0, 3) == "ma=") {
+        uint32_t v = 0;
+        auto rr = std::from_chars(p.data() + 3, p.data() + p.size(), v);
+        if (rr.ec == std::errc()) ma = std::min<uint32_t>(v, 7 * 86400);
+      }
+    }
+    if (ma == 0) {
+      alt_svc_.erase(key);
+      return;
+    }
+    // Bound the cache: drop expired entries before adding new origins.
+    if (alt_svc_.size() >= 1024) std::erase_if(alt_svc_, [&](auto& kv) { return kv.second.expires <= now; });
+    if (alt_svc_.size() < 4096 || alt_svc_.count(key))
+      alt_svc_[key] = AltSvc{port, now + std::chrono::seconds(ma)};
+    return;  // first usable h3 alternative wins
+  }
 }
 
 void Pool::reap_idle() {

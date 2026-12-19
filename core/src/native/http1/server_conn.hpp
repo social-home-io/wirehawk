@@ -99,6 +99,7 @@ class H1ServerConn final : public ServerConnection,
   // response state
   bool response_started_ = false;
   bool response_done_ = false;
+  bool response_ending_ = false;  // the final write is queued
   bool response_chunked_ = false;
   bool response_head_only_ = false;
   bool keep_alive_ = true;

@@ -51,7 +51,7 @@ jobs:
           key: deps-${{ hashFiles('core/cmake/WirehawkDeps.cmake') }}
       - name: Build and install packages
         run: pip install -v ./core ./client ./server
-      - run: pip install pytest pytest-asyncio pytest-timeout
+      - run: pip install pytest pytest-asyncio pytest-timeout aioquic
       - name: Test
         run: python -m pytest -q --timeout=300
 

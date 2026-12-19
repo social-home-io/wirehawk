@@ -153,6 +153,9 @@ struct H1Callbacks {
       std::string rest = slash == std::string::npos ? "/" : h.target.substr(slash);
       if (rest.front() == '?') rest.insert(rest.begin(), '/');
       h.target = std::move(rest);
+      // The Host header must not disagree with what routing uses.
+      for (auto& [k, v] : h.headers)
+        if (iequals(k, "host")) v = auth;
       h.authority = std::move(auth);
     }
     // RFC 9112 3.2: exactly one Host header for HTTP/1.1
@@ -571,6 +574,7 @@ void H1ServerConn::send_full(H1Exchange* ex, int status, Headers headers, Payloa
     return;
   }
   response_started_ = true;
+  response_ending_ = true;
   // Responding before the whole request body arrived: can't reuse the connection.
   if (!message_done_) keep_alive_ = false;
   bool head_only = cur_->head.method == "HEAD";
@@ -613,7 +617,7 @@ void H1ServerConn::send_head(H1Exchange* ex, int status, Headers headers, Exchan
 }
 
 void H1ServerConn::send_chunk(H1Exchange* ex, Payload chunk, Exchange::DoneCb done) {
-  if (ex != cur_.get() || !response_started_ || response_done_ || phase_ == Phase::closed) {
+  if (ex != cur_.get() || !response_started_ || response_done_ || response_ending_ || phase_ == Phase::closed) {
     if (done) done(Error::make(ErrorKind::closed, "response not writable"));
     return;
   }
@@ -636,10 +640,11 @@ void H1ServerConn::send_chunk(H1Exchange* ex, Payload chunk, Exchange::DoneCb do
 }
 
 void H1ServerConn::send_end(H1Exchange* ex, Headers trailers, Exchange::DoneCb done) {
-  if (ex != cur_.get() || !response_started_ || response_done_ || phase_ == Phase::closed) {
+  if (ex != cur_.get() || !response_started_ || response_done_ || response_ending_ || phase_ == Phase::closed) {
     if (done) done(Error::make(ErrorKind::closed, "response not writable"));
     return;
   }
+  response_ending_ = true;
   OutItem it;
   if (response_chunked_) {
     it.head = "0\r\n";
@@ -718,6 +723,7 @@ void H1ServerConn::after_response() {
   cur_.reset();
   if (!can_continue) {
     closing_ = true;
+    paused_ = true;  // never parse (or answer) bytes after the last response
     if (!writing_ && outq_.empty()) {
       phase_ = Phase::closed;
       deadline_.cancel();
@@ -746,7 +752,7 @@ void H1ServerConn::reset_message() {
   body_acc_.clear();
   continue_sent_ = false;
   total_streamed_ = 0;
-  response_started_ = response_done_ = response_chunked_ = response_head_only_ = false;
+  response_started_ = response_done_ = response_ending_ = response_chunked_ = response_head_only_ = false;
 }
 
 void H1ServerConn::fail_request(int status, const char* why) {
