@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import socket
-from typing import Any
+import threading
+from dataclasses import dataclass, field
 
 import pytest
 from wirehawk import WirehawkError
@@ -12,7 +13,26 @@ from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion
 from wirehawk.web import Application, Request, Response, StreamResponse
 
 
-def make_app(state: dict[str, Any]) -> Application:
+@dataclass
+class Errors:
+    """Errors the handlers saw, keyed by route; set on the server thread."""
+
+    seen: dict[str, BaseException] = field(default_factory=dict)
+    cond: threading.Condition = field(default_factory=threading.Condition)
+
+    def record(self, key: str, exc: BaseException) -> None:
+        with self.cond:
+            self.seen[key] = exc
+            self.cond.notify_all()
+
+    def wait(self, key: str, timeout: float = 10) -> BaseException:
+        """The client can see EOF before the handler's write_eof() raised: wait for it."""
+        with self.cond:
+            assert self.cond.wait_for(lambda: key in self.seen, timeout), f"handler for {key!r} saw no error"
+            return self.seen[key]
+
+
+def make_app(state: Errors) -> Application:
     app = Application()
 
     @app.get("/short")
@@ -23,7 +43,7 @@ def make_app(state: dict[str, Any]) -> Application:
         try:
             await resp.write_eof()
         except WirehawkError as exc:
-            state["short"] = exc
+            state.record("short", exc)
         return resp
 
     @app.get("/long")
@@ -34,7 +54,7 @@ def make_app(state: dict[str, Any]) -> Application:
         try:
             await resp.write(b"EXTRA")
         except WirehawkError as exc:
-            state["long"] = exc
+            state.record("long", exc)
         await resp.write_eof()
         return resp
 
@@ -65,7 +85,7 @@ def _recv_all(sock: socket.socket) -> bytes:
 
 
 def test_http1_short_body_closes_connection(serve):
-    state: dict[str, Any] = {}
+    state = Errors()
     with serve(make_app(state)) as srv:
         port = srv.server.addresses[0].port
         with socket.create_connection(("127.0.0.1", port)) as s:
@@ -76,11 +96,11 @@ def test_http1_short_body_closes_connection(serve):
         head, _, body = data.partition(b"\r\n\r\n")
         assert b"Content-Length: 10" in head
         assert body == b"12345"
-        assert "declared Content-Length" in str(state["short"])
+        assert "declared Content-Length" in str(state.wait("short"))
 
 
 def test_http1_overrun_is_refused(serve):
-    state: dict[str, Any] = {}
+    state = Errors()
     with serve(make_app(state)) as srv:
         port = srv.server.addresses[0].port
         with socket.create_connection(("127.0.0.1", port)) as s:
@@ -97,12 +117,12 @@ def test_http1_overrun_is_refused(serve):
         assert b"EXTRA" not in data
         _, _, rest = data.partition(b"\r\n\r\n")
         assert rest.startswith(b"abcd")
-        assert "declared Content-Length" in str(state["long"])
+        assert "declared Content-Length" in str(state.wait("long"))
 
 
 @pytest.mark.parametrize("version", [HTTPVersion.HTTP_1_1, HTTPVersion.HTTP_2, HTTPVersion.HTTP_3])
 async def test_short_body_is_an_error_for_the_client(serve, pki, version):
-    state: dict[str, Any] = {}
+    state = Errors()
     cfg = ClientConfig(trust_env=False, tls=pki.client_tls(), http3=True, http_version=version)
     with serve(make_app(state), tls=pki.server_tls(), http3=True) as srv:
         base = srv.url(host="localhost")
@@ -114,5 +134,5 @@ async def test_short_body_is_an_error_for_the_client(serve, pki, version):
             r = await c.get(base + "/exact")
             assert r.content == b"abcdef"
             assert (await c.get(base + "/next")).text == "next"
-        assert "declared Content-Length" in str(state["short"])
-        assert "declared Content-Length" in str(state["long"])
+        assert "declared Content-Length" in str(state.wait("short"))
+        assert "declared Content-Length" in str(state.wait("long"))
