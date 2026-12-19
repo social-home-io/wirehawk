@@ -1,6 +1,8 @@
 // wirehawk bindings: GIL-safe handles, the asyncio bridge and conversions.
 #pragma once
 
+// Python.h (via nanobind) must precede every system header: it defines
+// _POSIX_C_SOURCE/_XOPEN_SOURCE. Every bindings source includes this first.
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/shared_ptr.h>

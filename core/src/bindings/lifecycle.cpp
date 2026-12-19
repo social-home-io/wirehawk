@@ -8,6 +8,8 @@
 // thread forever instead. The atexit hook below runs before the finalizing
 // flag is set and stops all live engines and pools, so no native thread is
 // left to touch Python afterwards.
+#include "pyutil.hpp"  // first: includes Python.h
+
 #include <pthread.h>
 #include <unistd.h>
 
@@ -17,7 +19,6 @@
 #include <new>
 #include <vector>
 
-#include "pyutil.hpp"
 #include "worker_pool.hpp"
 
 namespace whpy {
