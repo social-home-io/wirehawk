@@ -722,6 +722,13 @@ void WebSocket::fail(uint16_t code, std::string reason) {
     close_code_ = code;
     auto self = shared_from_this();
     queue_frame(WsMessage::close, pl, {}, false, [self](Error) { self->finish_close(); });
+    // The close frame may never drain (a peer that stopped reading, with
+    // write_timeout disabled): bound the wait so the session always ends.
+    close_timer_.expires_after(std::chrono::duration_cast<Clock::duration>(
+        std::chrono::duration<double>(opts_.close_timeout > 0 ? opts_.close_timeout : 5.0)));
+    close_timer_.async_wait([self](const asio::error_code& ec) {
+      if (!ec) self->finish_close();
+    });
   } else {
     finish_close();
   }
