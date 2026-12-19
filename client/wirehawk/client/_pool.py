@@ -55,6 +55,11 @@ class PoolGroup:
             return first
         return min(pools, key=_inflight)
 
+    def close_nowait(self) -> None:
+        """Ask every shard to close its connections without waiting (finalizers, any thread)."""
+        for p in self.pools:
+            p.close()
+
     def close_sync(self) -> None:
         """Close every shard, blocking (each waits up to 5 s for its connections)."""
         for p in self.pools:

@@ -9,6 +9,7 @@ The sync and async clients only differ in how they wait for the native pool.
 from __future__ import annotations
 
 import threading
+import warnings
 import weakref
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, fields, replace
@@ -596,8 +597,13 @@ class BaseClient:
             group.close_sync()
 
     def __del__(self) -> None:
+        # A finalizer may run on any thread, an event loop's included: never
+        # block here. Unclosed clients are a bug in the caller, so say so.
         try:
-            if not self._closed:
-                self._close_pools()
+            if self._closed:
+                return
+            for group in self._detach_pools():
+                group.close_nowait()
+            warnings.warn(f"unclosed {type(self).__name__} {self!r}", ResourceWarning, source=self, stacklevel=1)
         except Exception:  # interpreter shutdown, or a half-constructed client
             pass
