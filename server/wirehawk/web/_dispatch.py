@@ -162,8 +162,11 @@ class AsyncDispatcher(_DispatchBase):
         except asyncio.CancelledError:
             request._channel.abort()
             raise
-        except BaseException as exc:
+        except Exception as exc:
             response = await self._fail(request, exc)
+        except BaseException:  # SystemExit, KeyboardInterrupt: not an error page, the exchange is dropped
+            _abort(request)
+            raise
         self.log_access(request, response, start)
 
     async def _close_websocket(self, request: Request, code: CloseCode) -> None:
@@ -181,7 +184,7 @@ class AsyncDispatcher(_DispatchBase):
         except Exception:
             ws.abort()
 
-    async def _fail(self, request: Request, exc: BaseException) -> StreamResponse | None:
+    async def _fail(self, request: Request, exc: Exception) -> StreamResponse | None:
         if request._websocket is not None:
             log.error("WebSocket handler failed", exc_info=exc)
             await self._close_websocket(request, CloseCode.INTERNAL_ERROR)
@@ -208,8 +211,11 @@ class AsyncDispatcher(_DispatchBase):
                 response.send_sync(sreq)
             else:
                 _close_websocket_sync(sreq, CloseCode.NORMAL)
-        except BaseException as exc:
+        except Exception as exc:
             response = _send_error_sync(self, sreq, exc)
+        except BaseException:
+            _abort(sreq)
+            raise
         finally:
             if token is not None:
                 request_json_codec.reset(token)
@@ -263,8 +269,11 @@ class ThreadedDispatcher(_DispatchBase):
                 response.send_sync(request)
             else:
                 _close_websocket_sync(request, CloseCode.NORMAL)
-        except BaseException as exc:
+        except Exception as exc:
             response = _send_error_sync(self, request, exc)
+        except BaseException:
+            _abort(request)
+            raise
         finally:
             if token is not None:
                 request_json_codec.reset(token)
@@ -278,7 +287,14 @@ def _sync_view(request: Request) -> SyncRequest:
     return sreq
 
 
-def _send_error_sync(d: _DispatchBase, request: SyncRequest, exc: BaseException) -> StreamResponse | None:
+def _abort(request: BaseRequest) -> None:
+    """Drop the exchange (and an accepted WebSocket) without answering."""
+    if request._websocket is not None:
+        request._websocket.abort()
+    request._channel.abort()
+
+
+def _send_error_sync(d: _DispatchBase, request: SyncRequest, exc: Exception) -> StreamResponse | None:
     if request._websocket is not None:
         log.error("WebSocket handler failed", exc_info=exc)
         _close_websocket_sync(request, CloseCode.INTERNAL_ERROR)

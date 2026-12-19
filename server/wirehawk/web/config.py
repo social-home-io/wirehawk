@@ -267,6 +267,10 @@ class WorkersConfig:
     longer than ``restart_reset_after`` seconds resets its slot's count. After
     ``max_rapid_restarts`` consecutive quick failures the slot is given up
     (logged as an error) and not restarted.
+
+    On shutdown the supervisor sends SIGTERM to the workers and SIGKILL to
+    those still running ``ServerTimeouts.shutdown_grace + kill_after`` seconds
+    later (the extra time covers cancelling handlers and the cleanup hooks).
     """
 
     processes: int = 1
@@ -275,6 +279,7 @@ class WorkersConfig:
     restart_backoff_max: float = 5.0
     restart_reset_after: float = 10.0
     max_rapid_restarts: int = 10
+    kill_after: float = 10.0
 
     def __post_init__(self) -> None:
         _positive("processes", self.processes)
@@ -282,6 +287,7 @@ class WorkersConfig:
         _positive("restart_backoff_max", self.restart_backoff_max, allow_zero=True)
         _positive("restart_reset_after", self.restart_reset_after, allow_zero=True)
         _positive("max_rapid_restarts", self.max_rapid_restarts)
+        _positive("kill_after", self.kill_after, allow_zero=True)
         if self.processes > 1 and os.name == "nt":
             raise ValueError("multiple worker processes are not supported on Windows")
 
