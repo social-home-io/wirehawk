@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import socket
+import time
 
 import pytest
 from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion
@@ -49,7 +50,13 @@ def test_alt_svc_upgrade_to_http3(serve, pki):
         first = c.get(base + "/")
         assert first.http_version in ("HTTP/2", "HTTP/1.1")
         assert "h3=" in first.headers.get("alt-svc", "")
-        versions = {c.get(base + "/").http_version for _ in range(5)}
+        # The HTTP/3 connection is set up in the background: requests keep
+        # using HTTP/2 until its handshake is done (slow runners need longer).
+        deadline = time.monotonic() + 10
+        versions: set[str] = set()
+        while "HTTP/3" not in versions and time.monotonic() < deadline:
+            versions.add(c.get(base + "/").http_version)
+            time.sleep(0.05)
         assert "HTTP/3" in versions
 
 
