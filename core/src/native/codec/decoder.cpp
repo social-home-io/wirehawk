@@ -21,6 +21,12 @@ class Single {
 };
 
 Error too_large() { return Error::make(ErrorKind::too_large, "decoded response body exceeds limit"); }
+Error truncated() {
+  return Error::make(ErrorKind::protocol, "truncated compressed response body", ErrorDetail::decoding);
+}
+
+// zlib counts in uInt (32 bits): feed larger inputs in slices.
+constexpr size_t kZlibSlice = size_t(1) << 30;
 
 class ZlibDec final : public Single {
  public:
@@ -32,8 +38,21 @@ class ZlibDec final : public Single {
     if (ok_) zng_inflateEnd(&s_);
   }
   Error feed(std::string_view in, std::string& out, uint64_t limit) override {
+    while (in.size() > kZlibSlice) {
+      if (Error e = feed_slice(in.substr(0, kZlibSlice), out, limit)) return e;
+      in.remove_prefix(kZlibSlice);
+    }
+    return feed_slice(in, out, limit);
+  }
+  // A stream that never reached its end marker was cut short. (An empty
+  // body is accepted: servers label empty answers with their coding.)
+  Error finish(std::string&, uint64_t) override { return done_ || !fed_ ? Error{} : truncated(); }
+
+ private:
+  Error feed_slice(std::string_view in, std::string& out, uint64_t limit) {
     if (!ok_) return Error::make(ErrorKind::internal, "zlib init failed");
     if (done_) return {};  // ignore trailing garbage after the stream
+    if (!in.empty()) fed_ = true;
     s_.next_in = reinterpret_cast<const uint8_t*>(in.data());
     s_.avail_in = static_cast<uint32_t>(in.size());
     char buf[kOut];
@@ -46,7 +65,7 @@ class ZlibDec final : public Single {
         tried_raw_ = true;
         zng_inflateEnd(&s_);
         ok_ = zng_inflateInit2(&s_, -15) == Z_OK;
-        return feed(in, out, limit);
+        return feed_slice(in, out, limit);
       }
       if (rc != Z_OK && rc != Z_STREAM_END && rc != Z_BUF_ERROR)
         return Error::make(ErrorKind::protocol, "invalid compressed response body", ErrorDetail::decoding);
@@ -61,13 +80,12 @@ class ZlibDec final : public Single {
       if (produced == 0) return {};
     }
   }
-  Error finish(std::string&, uint64_t) override { return {}; }
 
- private:
   zng_stream s_{};
   int mode_;
   bool ok_ = false;
   bool done_ = false;
+  bool fed_ = false;
   bool tried_raw_ = false;
 };
 
@@ -76,6 +94,7 @@ class BrotliDec final : public Single {
   BrotliDec() : st_(BrotliDecoderCreateInstance(nullptr, nullptr, nullptr)) {}
   ~BrotliDec() override { BrotliDecoderDestroyInstance(st_); }
   Error feed(std::string_view in, std::string& out, uint64_t limit) override {
+    if (!in.empty()) fed_ = true;
     size_t avail_in = in.size();
     const uint8_t* next_in = reinterpret_cast<const uint8_t*>(in.data());
     uint8_t buf[kOut];
@@ -92,10 +111,13 @@ class BrotliDec final : public Single {
       return {};
     }
   }
-  Error finish(std::string&, uint64_t) override { return {}; }
+  Error finish(std::string&, uint64_t) override {
+    return !fed_ || BrotliDecoderIsFinished(st_) ? Error{} : truncated();
+  }
 
  private:
   BrotliDecoderState* st_;
+  bool fed_ = false;
 };
 
 class ZstdDec final : public Single {
@@ -107,12 +129,14 @@ class ZstdDec final : public Single {
   }
   ~ZstdDec() override { ZSTD_freeDStream(st_); }
   Error feed(std::string_view in, std::string& out, uint64_t limit) override {
+    if (!in.empty()) fed_ = true;
     ZSTD_inBuffer ib{in.data(), in.size(), 0};
     char buf[kOut];
     while (ib.pos < ib.size) {
       ZSTD_outBuffer ob{buf, sizeof(buf), 0};
       size_t rc = ZSTD_decompressStream(st_, &ob, &ib);
       if (ZSTD_isError(rc)) return Error::make(ErrorKind::protocol, "invalid zstd response body", ErrorDetail::decoding);
+      frame_done_ = rc == 0;
       if (limit && out.size() + ob.pos > limit) return too_large();
       out.append(buf, ob.pos);
     }
@@ -122,16 +146,21 @@ class ZstdDec final : public Single {
       ZSTD_inBuffer empty{nullptr, 0, 0};
       size_t rc = ZSTD_decompressStream(st_, &ob, &empty);
       if (ZSTD_isError(rc)) return Error::make(ErrorKind::protocol, "invalid zstd response body", ErrorDetail::decoding);
+      // Without input at a frame boundary rc is the next header's size hint.
+      if (ob.pos > 0 || rc == 0) frame_done_ = rc == 0;
       if (limit && out.size() + ob.pos > limit) return too_large();
       out.append(buf, ob.pos);
       if (ob.pos < sizeof(buf)) break;
     }
     return {};
   }
-  Error finish(std::string&, uint64_t) override { return {}; }
+  // ZSTD_decompressStream returns 0 once a frame is complete and flushed.
+  Error finish(std::string&, uint64_t) override { return !fed_ || frame_done_ ? Error{} : truncated(); }
 
  private:
   ZSTD_DStream* st_;
+  bool fed_ = false;
+  bool frame_done_ = false;
 };
 
 class Chain final : public ContentDecoder {
@@ -150,7 +179,11 @@ class Chain final : public ContentDecoder {
     out.append(cur);
     return {};
   }
-  Error finish(std::string&) override { return {}; }
+  Error finish(std::string& out) override {
+    for (auto& s : stages)
+      if (Error e = s->finish(out, limit_)) return e;
+    return {};
+  }
 
  private:
   uint64_t limit_;
@@ -236,13 +269,29 @@ Error encode(std::string_view enc, std::string_view in, std::string& out, int le
     int wbits = iequals(enc, "gzip") ? 16 + 15 : 15;
     if (zng_deflateInit2(&s, level < 0 ? 6 : std::min(level, 9), Z_DEFLATED, wbits, 8, Z_DEFAULT_STRATEGY) != Z_OK)
       return Error::make(ErrorKind::internal, "deflateInit failed");
-    out.resize(zng_deflateBound(&s, in.size()) + 32);
-    s.next_in = reinterpret_cast<const uint8_t*>(in.data());
-    s.avail_in = static_cast<uint32_t>(in.size());
-    s.next_out = reinterpret_cast<uint8_t*>(out.data());
-    s.avail_out = static_cast<uint32_t>(out.size());
-    int rc = zng_deflate(&s, Z_FINISH);
-    out.resize(out.size() - s.avail_out);
+    // zlib counts in 32 bits: stream through slices so inputs (and outputs)
+    // of 4 GiB and more are not truncated.
+    out.resize(std::min<size_t>(zng_deflateBound(&s, std::min(in.size(), kZlibSlice)) + 32, kZlibSlice));
+    size_t used = 0;
+    int rc = Z_OK;
+    while (rc != Z_STREAM_END) {
+      size_t take = std::min(in.size(), kZlibSlice);
+      s.next_in = reinterpret_cast<const uint8_t*>(in.data());
+      s.avail_in = static_cast<uint32_t>(take);
+      const int flush = take == in.size() ? Z_FINISH : Z_NO_FLUSH;
+      do {
+        if (out.size() - used < 64 * 1024) out.resize(out.size() + std::max<size_t>(out.size() / 2, 64 * 1024));
+        size_t room = std::min(out.size() - used, kZlibSlice);
+        s.next_out = reinterpret_cast<uint8_t*>(out.data() + used);
+        s.avail_out = static_cast<uint32_t>(room);
+        rc = zng_deflate(&s, flush);
+        used += room - s.avail_out;
+        if (rc != Z_OK && rc != Z_STREAM_END && rc != Z_BUF_ERROR) break;
+      } while (s.avail_in > 0 || (flush == Z_FINISH && rc != Z_STREAM_END));
+      if (rc != Z_OK && rc != Z_STREAM_END && rc != Z_BUF_ERROR) break;
+      in.remove_prefix(take);
+    }
+    out.resize(used);
     zng_deflateEnd(&s);
     if (rc != Z_STREAM_END) return Error::make(ErrorKind::internal, "deflate failed");
     return {};
