@@ -928,3 +928,14 @@ class Pool:
 
     @property
     def inflight(self) -> int: ...
+
+def parse_url(input: str, base: str | None = None) -> tuple[str, str, int | None, str, str, str, str, str] | None:
+    """
+    Parse ``input`` (resolved against ``base``) as a WHATWG URL with ada.
+
+    Returns ``(scheme, host, port, path, query, fragment, username, password)``
+    as a browser's URL object holds them: scheme without ``:``, userinfo
+    percent-encoded, host ASCII (IDNA UTS 46, IPv4 canonical, IPv6 in
+    brackets), port ``None`` when absent or the scheme's default, query and
+    fragment without ``?`` / ``#``. ``None`` when the input is not a valid URL.
+    """
