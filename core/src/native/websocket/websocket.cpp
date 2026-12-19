@@ -44,48 +44,44 @@ bool valid_key(std::string_view key) {
          outlen == 16;
 }
 
-// Bjoern Hoehrmann's UTF-8 DFA (MIT), with an ASCII fast path.
-namespace {
-const uint8_t kUtf8d[] = {
-    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-    1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,
-    7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,
-    8,8,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,
-    0xa,0x3,0x3,0x3,0x3,0x3,0x3,0x3,0x3,0x3,0x3,0x3,0x3,0x4,0x3,0x3,
-    0xb,0x6,0x6,0x6,0x5,0x8,0x8,0x8,0x8,0x8,0x8,0x8,0x8,0x8,0x8,0x8,
-    0x0,0x1,0x2,0x3,0x5,0x8,0x7,0x1,0x1,0x1,0x4,0x6,0x1,0x1,0x1,0x1,
-    1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,0,1,1,1,1,1,0,1,0,1,1,1,1,1,1,
-    1,2,1,1,1,1,1,2,1,2,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
-    1,2,1,1,1,1,1,1,1,2,1,1,1,1,1,1,1,1,1,1,1,1,1,3,1,3,1,1,1,1,1,1,
-    1,3,1,1,1,1,1,3,1,3,1,1,1,1,1,1,1,3,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
-    1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
-};
-}  // namespace
-
+// UTF-8 validation per RFC 3629 (well-formed byte sequences, Table 3-7 of
+// the Unicode standard), with an 8-byte ASCII fast path.
 bool valid_utf8(std::string_view s) noexcept {
   const auto* p = reinterpret_cast<const uint8_t*>(s.data());
-  size_t n = s.size(), i = 0;
-  uint32_t state = 0;
+  const size_t n = s.size();
+  size_t i = 0;
+  auto cont = [&](size_t k, uint8_t lo = 0x80, uint8_t hi = 0xBF) { return p[k] >= lo && p[k] <= hi; };
   while (i < n) {
-    if (state == 0) {
-      // ASCII fast path, 8 bytes at a time
-      while (i + 8 <= n) {
-        uint64_t w;
-        std::memcpy(&w, p + i, 8);
-        if (w & 0x8080808080808080ull) break;
-        i += 8;
-      }
-      if (i >= n) break;
+    while (i + 8 <= n) {
+      uint64_t w;
+      std::memcpy(&w, p + i, 8);
+      if (w & 0x8080808080808080ull) break;
+      i += 8;
     }
-    uint32_t type = kUtf8d[p[i]];
-    state = kUtf8d[256 + state * 16 + type];
-    if (state == 1) return false;
-    ++i;
+    if (i >= n) break;
+    const uint8_t c = p[i];
+    if (c < 0x80) {
+      ++i;
+    } else if (c >= 0xC2 && c <= 0xDF) {
+      if (i + 1 >= n || !cont(i + 1)) return false;
+      i += 2;
+    } else if (c >= 0xE0 && c <= 0xEF) {
+      if (i + 2 >= n) return false;
+      const uint8_t lo = c == 0xE0 ? 0xA0 : 0x80;  // no overlongs
+      const uint8_t hi = c == 0xED ? 0x9F : 0xBF;  // no surrogates
+      if (!cont(i + 1, lo, hi) || !cont(i + 2)) return false;
+      i += 3;
+    } else if (c >= 0xF0 && c <= 0xF4) {
+      if (i + 3 >= n) return false;
+      const uint8_t lo = c == 0xF0 ? 0x90 : 0x80;  // no overlongs
+      const uint8_t hi = c == 0xF4 ? 0x8F : 0xBF;  // <= U+10FFFF
+      if (!cont(i + 1, lo, hi) || !cont(i + 2) || !cont(i + 3)) return false;
+      i += 4;
+    } else {
+      return false;
+    }
   }
-  return state == 0;
+  return true;
 }
 
 void apply_mask(char* data, size_t n, const uint8_t key[4], size_t offset) noexcept {

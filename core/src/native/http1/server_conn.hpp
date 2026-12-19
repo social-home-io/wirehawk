@@ -62,6 +62,7 @@ class H1ServerConn final : public ServerConnection,
   void set_deadline(double seconds);
   void on_deadline();
   void notify_body_waiter();
+  void release_exchange(H1Exchange& ex, const char* why);
 
   std::shared_ptr<ServerCore> core_;
   std::shared_ptr<Transport> t_;
@@ -74,6 +75,8 @@ class H1ServerConn final : public ServerConnection,
   std::unique_ptr<char[]> rbuf_;
   size_t rcap_ = 0, rbeg_ = 0, rend_ = 0;
   bool reading_ = false;
+  bool in_parse_ = false;
+  bool delivering_ = false;
   bool read_eof_ = false;
   bool paused_ = false;
 

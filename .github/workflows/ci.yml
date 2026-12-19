@@ -112,5 +112,6 @@ jobs:
           set -e
           for f in core/build/fuzz/fuzz_*; do
             [ -x "$f" ] || continue
-            "$f" -max_total_time=60 -rss_limit_mb=2048 fuzz/corpus/$(basename "$f") || exit 1
+            n=$(basename "$f"); mkdir -p "fuzz/corpus/$n"
+            "$f" -max_total_time=60 -rss_limit_mb=2048 "fuzz/corpus/$n" "fuzz/seeds/$n" || exit 1
           done
