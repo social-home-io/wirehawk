@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import socket
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -16,13 +17,16 @@ from wirehawk.client import (
     ClientConfig,
     DigestAuth,
     HTTPStatusError,
+    Limits,
     Request,
     Response,
     ResponseNotRead,
     RetryConfig,
     StreamClosed,
     StreamConsumed,
+    Timeout,
 )
+from wirehawk.client._pool import PoolGroup
 from wirehawk.client.api import DefaultClient
 from wirehawk.client.interceptor import install_interceptor
 from wirehawk.exceptions import InvalidRequestError
@@ -81,6 +85,16 @@ def make_app() -> Application:
         for chunk in STREAM_CHUNKS:
             await resp.write(chunk)
         await resp.write_eof()
+        return resp
+
+    @app.get("/drip")
+    async def drip(request: ServerRequest) -> StreamResponse:
+        # A body that outlives any test: only the client giving up ends it.
+        resp = StreamResponse(content_type="text/plain")
+        await resp.prepare(request)
+        for _ in range(600):
+            await resp.write(b"x" * 64)
+            await asyncio.sleep(0.05)
         return resp
 
     @app.get("/set")
@@ -276,6 +290,7 @@ def test_read_after_partial_iteration_raises():
     assert next(r.iter_bytes()) == STREAM_CHUNKS[0]
     with pytest.raises(StreamConsumed):
         r.read()
+    r.close()
 
 
 def test_read_after_close_raises_stream_closed():
@@ -342,6 +357,7 @@ async def test_async_iteration_needs_async_client_bridge():
     r = fake_response(stream=FakeStream([b"a"]))
     with pytest.raises(WirehawkError, match="not produced by an AsyncClient"):
         await r.aread()
+    r.close()
     assert [c async for c in fake_response(body=b"").aiter_bytes()] == []
 
 
@@ -473,13 +489,65 @@ def test_failed_construction_and_gc_are_silent(srv, cfg):
     assert {str(w.message).split()[1] for w in record} >= {"Client", "AsyncClient"}
 
 
-async def test_unclosed_async_client_finalizer_does_not_block_the_loop(srv, cfg):
+async def test_unclosed_async_client_finalizer_does_not_block_the_loop(srv, cfg, monkeypatch):
+    closed_nowait: list[PoolGroup] = []
+
+    def blocking_close(self: PoolGroup) -> None:
+        raise AssertionError("the finalizer must not block on close_sync()")
+
+    monkeypatch.setattr(PoolGroup, "close_sync", blocking_close)
+
+    def close_nowait(self: PoolGroup) -> None:
+        closed_nowait.append(self)
+
+    monkeypatch.setattr(PoolGroup, "close_nowait", close_nowait)
     a = AsyncClient(cfg, base_url=srv.url())
     assert (await a.get("/status/200")).status_code == 200
     assert a._pools  # a live pool with a kept-alive connection
     with pytest.warns(ResourceWarning, match="unclosed AsyncClient"):
         del a
         gc.collect()  # runs on the loop thread: must not wait for the pool to close
+    assert len(closed_nowait) == 1
+    monkeypatch.undo()
+    for group in closed_nowait:
+        group.close_sync()
+
+
+def _one_connection(cfg: ClientConfig) -> ClientConfig:
+    return replace(cfg, limits=Limits(max_connections=1), timeout=Timeout(connect=5, read=5, write=5, pool=5))
+
+
+def test_dropped_streamed_response_frees_its_connection(srv, cfg):
+    with Client(_one_connection(cfg), base_url=srv.url()) as c:
+        r = c.send(c.build_request("GET", "/drip"), stream=True)
+        assert r.status_code == 200
+        with pytest.warns(ResourceWarning, match="unclosed streamed response"):
+            del r
+            gc.collect()
+        # The only connection was released: no PoolTimeout.
+        assert c.get("/status/200").status_code == 200
+
+
+async def test_dropped_async_streamed_response_frees_its_connection(srv, cfg):
+    async with AsyncClient(_one_connection(cfg), base_url=srv.url()) as c:
+        r = await c.send(c.build_request("GET", "/drip"), stream=True)
+        assert r.status_code == 200
+        with pytest.warns(ResourceWarning, match="unclosed streamed response"):
+            del r
+            gc.collect()
+        assert (await c.get("/status/200")).status_code == 200
+
+
+def test_finalized_responses_without_stream_are_silent(srv, cfg, recwarn):
+    with Client(cfg, base_url=srv.url()) as c:
+        r = c.get("/stream")  # fully read
+        with c.stream("GET", "/drip") as streamed:
+            assert streamed.status_code == 200  # closed by the context manager
+        del r, streamed
+        gc.collect()
+    assert not [w for w in recwarn if issubclass(w.category, ResourceWarning)]
+    half = Response.__new__(Response)  # half-constructed: no attributes yet
+    half.__del__()
 
 
 def test_sync_websocket_headers_and_subprotocols(srv, cfg):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import codecs
 import re
+import warnings
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -338,6 +339,21 @@ class Response:
 
     async def aclose(self) -> None:
         self.close()
+
+    def __del__(self) -> None:
+        # An unread streamed body holds a pool slot (HTTP/1.1 connection,
+        # HTTP/2 or HTTP/3 stream) until it is read or cancelled. Finalizers
+        # may run on any thread, an event loop's included: cancel() only
+        # posts to the I/O thread, it never blocks.
+        try:
+            stream = self._stream
+            if stream is None:
+                return
+            self._stream = None
+            stream.cancel()
+            warnings.warn(f"unclosed streamed response {self!r}", ResourceWarning, source=self, stacklevel=1)
+        except Exception:  # interpreter shutdown, or a half-constructed response
+            pass
 
     def __enter__(self) -> Response:
         return self
