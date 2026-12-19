@@ -147,6 +147,7 @@ Error H3ServerConn::submit_head(H3Exchange* ex, int status, const Headers& heade
     return Error::make(ErrorKind::invalid, "invalid status or header (CR/LF/NUL or bad name)");
   ex->resp_started = true;
   ex->head_only = f.no_content;
+  ex->out_remaining = f.no_content ? -1 : f.content_length;
   nghttp3_data_reader dr{h3_read_data};
   int rv = nghttp3_conn_submit_response(h3_, ex->sid, nv.nv.data(), nv.nv.size(), ex->head_only ? nullptr : &dr);
   if (rv != 0) {
@@ -171,10 +172,16 @@ void H3ServerConn::ex_write(H3Exchange* ex, Payload chunk, Exchange::DoneCb done
     if (done) done(closed_error("response not writable"));
     return;
   }
+  if (ex->out_remaining >= 0 && chunk.size > static_cast<uint64_t>(ex->out_remaining)) {
+    // Refused whole; finish() then resets the stream (shortfall).
+    if (done) done(Error::make(ErrorKind::invalid, "write exceeds the declared Content-Length"));
+    return;
+  }
   if (ex->head_only || chunk.empty()) {
     if (done) done({});
     return;
   }
+  if (ex->out_remaining >= 0) ex->out_remaining -= static_cast<int64_t>(chunk.size);
   if (ex->outq.empty() && ex->unacked == 0) ex->last_out = Clock::now();
   ex->outq.push_back({std::move(chunk), std::move(done)});
   nghttp3_conn_resume_stream(h3_, ex->sid);
@@ -184,6 +191,12 @@ void H3ServerConn::ex_write(H3Exchange* ex, Payload chunk, Exchange::DoneCb done
 void H3ServerConn::ex_finish(H3Exchange* ex, Headers trailers, Exchange::DoneCb done) {
   if (ex->closed || !ex->resp_started || ex->resp_finished || !usable_state()) {
     if (done) done(closed_error("response not writable"));
+    return;
+  }
+  if (ex->out_remaining > 0) {
+    // Fewer bytes than declared: never end the stream as if complete.
+    ex_abort(ex, NGHTTP3_H3_INTERNAL_ERROR);
+    if (done) done(Error::make(ErrorKind::invalid, "response ended before the declared Content-Length was sent"));
     return;
   }
   ex->resp_finished = true;

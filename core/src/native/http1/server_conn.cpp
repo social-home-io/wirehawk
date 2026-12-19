@@ -597,6 +597,7 @@ void H1ServerConn::send_head(H1Exchange* ex, int status, Headers headers, Exchan
   response_started_ = true;
   response_head_only_ = f.no_content;
   response_chunked_ = chunked;
+  response_remaining_ = f.no_content ? -1 : f.content_length;
   it.done = std::move(done);
   queue_write(std::move(it));
 }
@@ -606,12 +607,21 @@ void H1ServerConn::send_chunk(H1Exchange* ex, Payload chunk, Exchange::DoneCb do
     if (done) done(Error::make(ErrorKind::closed, "response not writable"));
     return;
   }
+  if (response_remaining_ >= 0 && chunk.size > static_cast<uint64_t>(response_remaining_)) {
+    // Refused whole: a declared length is a promise about the framing. The
+    // response can no longer end cleanly, so the connection will not be
+    // reused (send_end closes it on the shortfall).
+    keep_alive_ = false;
+    if (done) done(Error::make(ErrorKind::invalid, "write exceeds the declared Content-Length"));
+    return;
+  }
   OutItem it;
   it.done = std::move(done);
   if (response_head_only_ || chunk.empty()) {
     queue_write(std::move(it));
     return;
   }
+  if (response_remaining_ >= 0) response_remaining_ -= static_cast<int64_t>(chunk.size);
   if (response_chunked_) {
     char hex[24];
     auto r = std::to_chars(hex, hex + sizeof(hex), chunk.size, 16);
@@ -629,6 +639,13 @@ void H1ServerConn::send_end(H1Exchange* ex, Headers trailers, Exchange::DoneCb d
     return;
   }
   response_ending_ = true;
+  Error shortfall;
+  if (response_remaining_ > 0) {
+    // Fewer bytes than declared: the peer would read the next response as
+    // the rest of this body. Flush what was sent, then close.
+    keep_alive_ = false;
+    shortfall = Error::make(ErrorKind::invalid, "response ended before the declared Content-Length was sent");
+  }
   OutItem it;
   if (response_chunked_) {
     it.head = "0\r\n";
@@ -640,7 +657,10 @@ void H1ServerConn::send_end(H1Exchange* ex, Headers trailers, Exchange::DoneCb d
     });
     it.head += "\r\n";
   }
-  it.done = std::move(done);
+  if (shortfall && done)
+    it.done = [done = std::move(done), shortfall](Error e) { done(e ? e : shortfall); };
+  else
+    it.done = std::move(done);
   it.last = true;
   queue_write(std::move(it));
   response_queued();
@@ -754,6 +774,7 @@ void H1ServerConn::reset_message() {
   continue_sent_ = false;
   total_streamed_ = 0;
   response_started_ = response_ending_ = response_chunked_ = response_head_only_ = false;
+  response_remaining_ = -1;
 }
 
 void H1ServerConn::fail_request(int status, const char* why) {

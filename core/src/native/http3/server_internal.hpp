@@ -111,6 +111,8 @@ class H3Exchange final : public Exchange {
   bool resp_started = false;
   bool head_only = false;
   bool resp_finished = false;  // finish()/respond() queued the end
+  // Streamed response with a Content-Length: bytes still owed (-1: none).
+  int64_t out_remaining = -1;
   bool fin_read = false;       // EOF handed to nghttp3
   bool stop_reading_sent = false;
   Headers trailers;
