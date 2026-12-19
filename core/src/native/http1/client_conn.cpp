@@ -1,5 +1,6 @@
 #include "http1/client_conn.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <cstring>
 
@@ -134,14 +135,22 @@ H1ClientConn::~H1ClientConn() = default;
 
 void H1ClientConn::start() {
   // write_timeout bounds a stalled upload, not the whole request: every bit
-  // of progress re-arms it, until the final response head arrived (an
-  // early answer): from then on the read timeout bounds the exchange.
+  // of progress re-arms it. Once the final response head arrived (an early
+  // answer) the exchange is a read: reads re-arm the read timeout, and upload
+  // progress re-arms max(read, write) timeout, so a server that answered
+  // early and is still consuming the body is not timed out for its silence;
+  // when both directions stall the read timeout is reported. A disabled read
+  // timeout stays disabled.
   std::weak_ptr<ClientConn> weak = shared_from_this();
   t_->set_write_progress([weak] {
     auto s = std::static_pointer_cast<H1ClientConn>(weak.lock());
-    if (s && s->writing_ && !s->head_done_ && s->cur_ && !s->cur_->done()) {
-      s->cur_->deadline.expire_after(s->cur_->req.write_timeout);
+    if (!s || !s->writing_ || !s->cur_ || s->cur_->done()) return;
+    const ClientRequest& req = s->cur_->req;
+    if (!s->head_done_) {
+      s->cur_->deadline.expire_after(req.write_timeout);
       s->write_deadline_ = true;
+    } else if (req.read_timeout > 0) {
+      s->cur_->deadline.expire_after(std::max(req.read_timeout, req.write_timeout));
     }
   });
   do_read();
