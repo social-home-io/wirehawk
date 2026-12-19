@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 from wirehawk import _core
 from wirehawk.websocket import WebSocketConfig
 
-from .exceptions import HTTPBadRequest
+from .exceptions import HTTPBadRequest, HTTPForbidden
 
 if TYPE_CHECKING:
     from .request import BaseRequest
@@ -58,6 +58,10 @@ class WebSocketHandshake:
             out.append(("Sec-WebSocket-Accept", _core.ws_accept_key(key)))
         if h.get("sec-websocket-version", "").strip() != "13":
             raise HTTPBadRequest(text="unsupported WebSocket version", headers={"Sec-WebSocket-Version": "13"})
+        if config.allowed_origins is not None:
+            origins = h.get_all("origin")
+            if len(origins) > 1 or not config.origin_allowed(origins[0] if origins else None):
+                raise HTTPForbidden(text="WebSocket origin not allowed")
 
         subprotocol = None
         if subprotocols:
