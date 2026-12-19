@@ -159,7 +159,9 @@ struct H1Callbacks {
       return -1;
     }
     // RFC 9112 3.2.2: absolute-form target; its authority replaces Host.
-    if (h.target.size() > 7 && (h.target.compare(0, 7, "http://") == 0 || h.target.compare(0, 8, "https://") == 0)) {
+    // The scheme is case-insensitive (RFC 3986 3.1): HTTP://h/p is absolute-form too.
+    std::string_view tgt = h.target;
+    if (tgt.size() > 7 && (iequals(tgt.substr(0, 7), "http://") || iequals(tgt.substr(0, 8), "https://"))) {
       size_t start = h.target.find("://") + 3;
       size_t slash = h.target.find_first_of("/?", start);
       std::string auth = h.target.substr(start, slash == std::string::npos ? std::string::npos : slash - start);

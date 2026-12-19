@@ -123,10 +123,12 @@ def test_lenient_http1_inputs_rejected(serve, request_bytes, status):
         assert raw(port_of(srv), request_bytes).startswith(b"HTTP/1.1 " + status)
 
 
-def test_absolute_form_target(serve):
+@pytest.mark.parametrize("scheme", [b"http", b"HTTP", b"Https"])
+def test_absolute_form_target(serve, scheme):
     with serve(make_app()) as srv:
         r = raw(
-            port_of(srv), b"GET http://example.test:8080/where HTTP/1.1\r\nHost: other\r\nConnection: close\r\n\r\n"
+            port_of(srv),
+            b"GET " + scheme + b"://example.test:8080/where HTTP/1.1\r\nHost: other\r\nConnection: close\r\n\r\n",
         )
         assert r.startswith(b"HTTP/1.1 200")
         # The Host header is rewritten too, so nothing can route on the stale value.
