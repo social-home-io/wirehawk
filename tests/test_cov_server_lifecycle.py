@@ -1012,3 +1012,160 @@ def test_sync_handler_finishing_after_stop() -> None:
     time.sleep(0.2)  # the late response ran against the released engine
     client.join(DEADLINE)
     assert len(outcome) == 1 and isinstance(outcome[0], OSError)
+
+
+# ---------------------------------------------------------------- failing startup hooks, hook loop, fatal errors
+def _failing_startup(app: Application, calls: list[str]) -> None:
+    async def boom(_app: Application) -> None:
+        calls.append("boom")
+        raise RuntimeError("startup failed")
+
+    app.on_startup.append(boom)
+
+
+async def test_failing_startup_hook_runs_cleanup() -> None:
+    app = async_app()
+    calls = hooks(app)  # the first startup hook succeeds ...
+    _failing_startup(app, calls)  # ... the second fails
+    server = Server(app, config())
+    with pytest.raises(RuntimeError, match="startup failed"):
+        await server.start()
+    assert calls == ["startup", "boom", "shutdown", "cleanup"]
+    assert not server.running
+
+
+def test_threaded_failing_startup_hook_runs_cleanup() -> None:
+    app = sync_app()
+    calls = hooks(app)
+    _failing_startup(app, calls)
+    server = Server(app, config(mode=ExecutionMode.THREADED))
+    with pytest.raises(RuntimeError, match="startup failed"):
+        server.start_threaded()
+    assert calls == ["startup", "boom", "shutdown", "cleanup"]
+    assert not server.running and server._hooks is None
+
+
+def test_threaded_hooks_share_one_event_loop() -> None:
+    """Resources made by startup hooks (bound to their loop) stay usable until cleanup."""
+    app = sync_app()
+    seen: dict[str, object] = {}
+
+    async def startup(app: Application) -> None:
+        seen["startup"] = asyncio.get_running_loop()
+        app["ticker"] = asyncio.get_running_loop().create_task(asyncio.sleep(3600))
+
+    async def shutdown(app: Application) -> None:
+        seen["shutdown"] = asyncio.get_running_loop()
+        assert not app["ticker"].done()  # still running between the phases
+
+    async def cleanup(app: Application) -> None:
+        seen["cleanup"] = asyncio.get_running_loop()
+        app["ticker"].cancel()
+
+    app.on_startup.append(startup)
+    app.on_shutdown.append(shutdown)
+    app.on_cleanup.append(cleanup)
+    server = Server(app, config(mode=ExecutionMode.THREADED))
+    server.start_threaded()
+    server.stop_threaded()
+    assert seen["startup"] is seen["shutdown"] is seen["cleanup"]
+    loop = seen["startup"]
+    assert isinstance(loop, asyncio.AbstractEventLoop) and loop.is_closed()
+
+
+def test_hook_loop_cancels_leftover_tasks_on_close() -> None:
+    from wirehawk.web.server import _HookLoop
+
+    hook_loop = _HookLoop()
+    cancelled: list[bool] = []
+
+    async def leave_task() -> None:
+        async def forever() -> None:
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                cancelled.append(True)
+                raise
+
+        asyncio.get_running_loop().create_task(forever())
+        await asyncio.sleep(0)
+
+    hook_loop.run(leave_task)
+    hook_loop.close()
+    assert cancelled == [True]
+
+
+class _ScriptedExchange:
+    """Just enough of a native exchange for the dispatchers."""
+
+    method = "GET"
+    target = "/"
+    headers: list[tuple[str, str]] = []  # noqa: RUF012 - read-only in these tests
+
+    def __init__(self) -> None:
+        self.aborted = 0
+        self.responses: list[int] = []
+
+    def respond(self, status: int, headers: object, body: object) -> None:
+        self.responses.append(status)
+
+    def abort(self) -> None:
+        self.aborted += 1
+
+
+def _raising_app(exc: BaseException, *, sync: bool) -> Application:
+    app = Application()
+    if sync:
+
+        @app.get("/")
+        def handler(request: SyncRequest) -> Response:
+            raise exc
+
+    else:
+
+        @app.get("/")
+        async def ahandler(request: Request) -> Response:
+            raise exc
+
+    return app
+
+
+@pytest.mark.parametrize("exc", [KeyboardInterrupt(), SystemExit(3)], ids=["KeyboardInterrupt", "SystemExit"])
+def test_threaded_dispatch_reraises_fatal_exceptions(exc: BaseException) -> None:
+    from wirehawk.web._dispatch import ThreadedDispatcher
+
+    ex = _ScriptedExchange()
+    with pytest.raises(type(exc)):
+        ThreadedDispatcher(_raising_app(exc, sync=True))(ex)  # type: ignore[arg-type]
+    assert ex.aborted == 1 and ex.responses == []  # dropped, not a 500
+    ok = _ScriptedExchange()
+    ThreadedDispatcher(_raising_app(ValueError("bug"), sync=True))(ok)  # type: ignore[arg-type]
+    assert ok.responses == [500] and ok.aborted == 0
+
+
+@pytest.mark.parametrize("exc", [KeyboardInterrupt(), SystemExit(3)], ids=["KeyboardInterrupt", "SystemExit"])
+async def test_async_dispatch_reraises_fatal_exceptions(exc: BaseException) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from wirehawk import _core
+    from wirehawk.web._dispatch import AsyncDispatcher
+    from wirehawk.web.routing import MatchInfo
+
+    app = _raising_app(exc, sync=False)
+    bridge = LoopBridge.current()
+    workers = _core.WorkerPool(1)
+    with ThreadPoolExecutor(1) as executor:
+        dispatcher = AsyncDispatcher(app, bridge, executor, workers)
+        ex = _ScriptedExchange()
+        request = Request(AsyncChannel(ex, bridge), app, MatchInfo())  # type: ignore[arg-type]
+        route = next(iter(app.router))
+        with pytest.raises(type(exc)):
+            await dispatcher._run(request, route.handler)
+        assert ex.aborted == 1 and ex.responses == []
+        sync_ex = _ScriptedExchange()
+        sync_app_ = _raising_app(exc, sync=True)
+        sreq = Request(AsyncChannel(sync_ex, bridge), sync_app_, MatchInfo())  # type: ignore[arg-type]
+        with pytest.raises(type(exc)):
+            dispatcher._run_sync(sreq, next(iter(sync_app_.router)))
+        assert sync_ex.aborted == 1 and sync_ex.responses == []
+    workers.stop()

@@ -69,6 +69,7 @@ class Server:
         self._workers: _core.WorkerPool | None = None
         self._dispatcher: AsyncDispatcher | ThreadedDispatcher | None = None
         self._stop_event: asyncio.Event | threading.Event | None = None
+        self._hooks: _HookLoop | None = None  # threaded mode: the event loop of the lifecycle hooks
         # Set by request_stop() even before serve_forever()/run() has created
         # its stop event (e.g. SIGTERM while startup hooks run).
         self._stop_requested = False
@@ -125,10 +126,10 @@ class Server:
             raise RuntimeError("threaded mode servers use start_threaded()/run()")
         self._check_app()
         self.app.freeze()
-        await self.app.startup()
         executor: ThreadPoolExecutor | None = None
         workers: _core.WorkerPool | None = None
         try:
+            await self.app.startup()
             loop = asyncio.get_running_loop()
             self._bridge = LoopBridge.for_loop(loop)
             threads = self.config.execution.resolved_handler_threads
@@ -143,7 +144,7 @@ class Server:
                 executor.shutdown(wait=False)
             if workers is not None:
                 workers.stop()
-            # Startup hooks ran: give the app its shutdown/cleanup hooks too.
+            # Startup hooks ran (maybe only some): give the app its shutdown/cleanup hooks too.
             await _undo_startup(self.app.shutdown, self.app.cleanup)
             raise
         self._native = native
@@ -223,12 +224,20 @@ class Server:
 
     # ------------------------------------------------------------ threaded lifecycle
     def start_threaded(self) -> None:
+        """Run startup hooks, bind and start (threaded mode).
+
+        All lifecycle hooks of a threaded server run on one event loop (on a
+        helper thread) that lives until :meth:`stop_threaded` finished, so
+        resources created by startup hooks (connection pools, tasks) are
+        still usable from the shutdown and cleanup hooks.
+        """
         if self._native is not None:
             raise RuntimeError("server already started")
         self._check_app()
         self.app.freeze()
-        _run_hooks(self.app.startup)
+        hooks = self._hooks = _HookLoop(self.config.execution.loop_factory)
         try:
+            hooks.run(self.app.startup)
             self._dispatcher = ThreadedDispatcher(self.app)
             native = _core.Server(
                 self._engine(),
@@ -240,8 +249,11 @@ class Server:
             self._listen(native)
             native.start()
         except BaseException:
-            # Startup hooks ran: give the app its shutdown/cleanup hooks too.
-            _run_hooks(lambda: _undo_startup(self.app.shutdown, self.app.cleanup))
+            # Startup hooks ran (maybe only some): give the app its shutdown/cleanup hooks too.
+            try:
+                hooks.run(lambda: _undo_startup(self.app.shutdown, self.app.cleanup))
+            finally:
+                self._close_hooks()
             raise
         self._native = native
         for addr in self.addresses:
@@ -256,14 +268,24 @@ class Server:
         native, self._native = self._native, None
         if native is None:
             return
+        hooks = self._hooks
+        assert hooks is not None
         try:
             try:
-                _run_hooks(self.app.shutdown)
+                hooks.run(self.app.shutdown)
             finally:
                 native.stop_sync(self.config.timeouts.shutdown_grace)
         finally:
             self._stop_requested = False
-            _run_hooks(self.app.cleanup)
+            try:
+                hooks.run(self.app.cleanup)
+            finally:
+                self._close_hooks()
+
+    def _close_hooks(self) -> None:
+        hooks, self._hooks = self._hooks, None
+        if hooks is not None:
+            hooks.close()
 
     # ------------------------------------------------------------ blocking entry point
     def run(self) -> None:
@@ -278,8 +300,6 @@ class Server:
         if self.mode is ExecutionMode.THREADED:
             event = threading.Event()
             self._stop_event = event
-            if self._stop_requested:
-                event.set()
             with _SignalHandlers(self.request_stop):
                 self.start_threaded()
                 try:
@@ -322,15 +342,43 @@ async def _undo_startup(*steps: Callable[[], Coroutine[Any, Any, None]]) -> None
             log.exception("error in lifecycle hooks after a failed server start")
 
 
-def _run_hooks(hooks: Callable[[], Coroutine[Any, Any, None]]) -> None:
-    """Run async lifecycle hooks from blocking code (even if this thread has a running loop)."""
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        asyncio.run(hooks())
-        return
-    with ThreadPoolExecutor(1) as pool:
-        pool.submit(lambda: asyncio.run(hooks())).result()
+class _HookLoop:
+    """An event loop on its own thread for the lifecycle hooks of a threaded server.
+
+    Blocking code (even a thread that runs another loop) submits hook
+    coroutines with :meth:`run`; :meth:`close` cancels what the hooks left
+    running, finalizes async generators and closes the loop.
+    """
+
+    __slots__ = ("_loop", "_thread")
+
+    def __init__(self, loop_factory: Callable[[], asyncio.AbstractEventLoop] | None = None) -> None:
+        self._loop = (loop_factory or asyncio.new_event_loop)()
+        self._thread = threading.Thread(target=self._main, name="wirehawk-hooks", daemon=True)
+        self._thread.start()
+
+    def _main(self) -> None:
+        loop = self._loop
+        asyncio.set_event_loop(loop)
+        try:
+            loop.run_forever()
+            tasks = asyncio.all_tasks(loop)
+            for task in tasks:
+                task.cancel()
+            loop.run_until_complete(asyncio.gather(*tasks, return_exceptions=True))
+            loop.run_until_complete(loop.shutdown_asyncgens())
+            loop.run_until_complete(loop.shutdown_default_executor())
+        finally:
+            asyncio.set_event_loop(None)
+            loop.close()
+
+    def run(self, hooks: Callable[[], Coroutine[Any, Any, None]]) -> None:
+        """Run ``hooks()`` on the hook loop and wait for it (its exception is raised here)."""
+        asyncio.run_coroutine_threadsafe(hooks(), self._loop).result()
+
+    def close(self) -> None:
+        self._loop.call_soon_threadsafe(self._loop.stop)
+        self._thread.join()
 
 
 class _SignalHandlers:
@@ -366,6 +414,9 @@ class WorkerSupervisor:
     Exited workers are restarted with exponential backoff (see
     :class:`~wirehawk.web.WorkersConfig`); a slot whose workers keep failing
     quickly is given up after ``max_rapid_restarts`` attempts.
+
+    On SIGINT/SIGTERM the workers get SIGTERM; those still running
+    ``shutdown_grace + WorkersConfig.kill_after`` seconds later get SIGKILL.
     """
 
     server: Server
@@ -376,6 +427,8 @@ class WorkerSupervisor:
     #: Injectable for tests.
     clock: Callable[[], float] = field(init=False, default=time.monotonic)
     sleep: Callable[[float], None] = field(init=False, default=time.sleep)
+    #: Sends SIGKILL to the workers left after the shutdown deadline.
+    killer: threading.Timer | None = field(init=False, default=None)
 
     def __post_init__(self) -> None:
         if not hasattr(os, "fork"):
@@ -430,6 +483,13 @@ class WorkerSupervisor:
         def on_signal(signum: int, _frame: object) -> None:
             self.stopping = True
             self._signal_children(signal.SIGTERM)
+            if self.killer is None:
+                cfg = self.server.config
+                self.killer = threading.Timer(
+                    cfg.timeouts.shutdown_grace + cfg.workers.kill_after, self._kill_stragglers
+                )
+                self.killer.daemon = True
+                self.killer.start()
 
         prev = {s: signal.signal(s, on_signal) for s in (signal.SIGINT, signal.SIGTERM)}
         try:
@@ -463,8 +523,15 @@ class WorkerSupervisor:
                 if not self.stopping:
                     self._spawn(slot)
         finally:
+            if self.killer is not None:
+                self.killer.cancel()
             for s, h in prev.items():
                 signal.signal(s, h)
+
+    def _kill_stragglers(self) -> None:
+        if self.children:
+            log.warning("%d worker(s) did not stop in time; killing them", len(self.children))
+            self._signal_children(signal.SIGKILL)
 
 
 def run_app(app: Application, *, host: str = "127.0.0.1", port: int = 8080, config: ServerConfig | None = None) -> None:

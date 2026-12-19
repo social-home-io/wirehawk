@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 
 import pytest
 from wirehawk.web import Application, ListenConfig, Request, Response, Server, ServerConfig, WorkersConfig
@@ -449,3 +450,47 @@ def test_real_workers_share_port_restart_and_stop_on_sigterm() -> None:
 
 def test_server_module_exports() -> None:
     assert set(server_mod.__all__) == {"BoundAddress", "Server", "run_app"}
+
+
+@main_thread_only
+def test_supervisor_kills_workers_that_ignore_sigterm(monkeypatch: pytest.MonkeyPatch, saved_signals: None) -> None:
+    def stuck(fake: FakeOS) -> tuple[int, int]:
+        fake.deliver(signal.SIGTERM)
+        end = time.monotonic() + DEADLINE
+        while not any(sig == signal.SIGKILL for _, sig in fake.killed):  # the kill timer fires
+            assert time.monotonic() < end, "no SIGKILL"
+            time.sleep(0.01)
+        return fake.forked[0], 9
+
+    fake = FakeOS(monkeypatch, [stuck, lambda f: (f.forked[1], 9)])
+    server = make_server(processes=2)
+    server.config = replace(
+        server.config,
+        timeouts=replace(server.config.timeouts, shutdown_grace=0.0),
+        workers=replace(server.config.workers, kill_after=0.05),
+    )
+    sup = WorkerSupervisor(server)
+    sup.run()
+    assert sorted(fake.killed) == [
+        (1001, signal.SIGKILL),
+        (1001, signal.SIGTERM),
+        (1002, signal.SIGKILL),
+        (1002, signal.SIGTERM),
+    ]
+    assert sup.children == {}
+    assert sup.killer is not None and not sup.killer.is_alive()
+
+
+@main_thread_only
+def test_supervisor_cancels_kill_timer_when_workers_exit(monkeypatch: pytest.MonkeyPatch, saved_signals: None) -> None:
+    def stop(fake: FakeOS) -> tuple[int, int]:
+        fake.deliver(signal.SIGTERM)
+        return fake.forked[0], exited(0)
+
+    fake = FakeOS(monkeypatch, [stop, lambda f: (f.forked[1], exited(0))])
+    sup = WorkerSupervisor(make_server(processes=2))
+    sup.run()
+    assert all(sig == signal.SIGTERM for _, sig in fake.killed)
+    assert sup.killer is not None
+    sup.killer.join(1)
+    assert not sup.killer.is_alive()  # cancelled, not waiting for the 20 s deadline
