@@ -75,10 +75,6 @@ def test_formdata_urlencoded_with_charset_and_blank_values():
     assert form.getall("x") == ["é", "2 3"] and form["y"] == ""
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="forms.py:69 decodes percent-escapes as UTF-8 regardless of the form charset (parse_qsl encoding unset)",
-)
 def test_formdata_urlencoded_percent_escapes_use_charset():
     form = FormData.parse(b"x=%E9", "application/x-www-form-urlencoded", charset="latin-1")
     assert form["x"] == "é"
@@ -241,16 +237,30 @@ def test_route_table_def_all_methods():
 
 
 # ------------------------------------------------------------------ application
-def test_application_state_mapping():
+def test_application_state_and_item_shortcuts():
     app = Application()
-    assert bool(app) and len(app) == 0
+    assert bool(app) and app.state == {}
     app["db"] = 1
-    app["cache"] = 2
-    assert app["db"] == 1 and list(app) == ["db", "cache"] and len(app) == 2
+    app.state["cache"] = 2
+    assert app["db"] == 1 and app["cache"] == 2 and list(app.state) == ["db", "cache"]
+    assert "db" in app and "nope" not in app
     del app["db"]
-    assert "db" not in app and len(app) == 1
+    assert "db" not in app and app.state == {"cache": 2}
     with pytest.raises(KeyError):
         app["db"]
+
+
+def test_application_is_not_a_mapping():
+    from collections.abc import Mapping
+
+    app = Application()
+    app["db"] = "conn"
+    assert not isinstance(app, Mapping)
+    # app.get is the GET route decorator, never Mapping.get
+    decorator = app.get("/db")
+    assert callable(decorator) and decorator is not app["db"]
+    with pytest.raises(TypeError):
+        iter(app)
 
 
 def test_application_lifecycle_hooks_sync_and_async():

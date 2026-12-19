@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Awaitable, Callable, Iterable, Iterator, MutableMapping
+from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -20,11 +20,15 @@ __all__ = ["Application", "LifecycleHook"]
 LifecycleHook = Callable[["Application"], Awaitable[None] | None]
 
 
-class Application(MutableMapping[str, Any]):
+class Application:
     """A web application.
 
     Handlers may be ``async def`` (receive :class:`~wirehawk.web.Request`)
     or plain ``def`` (receive :class:`~wirehawk.web.SyncRequest`).
+
+    Shared state lives in :attr:`state` (a plain ``dict``); ``app["db"]``
+    item access is a shortcut for ``app.state["db"]``. The application is not
+    a mapping: ``app.get(path)`` is the GET route decorator.
 
     >>> app = Application()
     >>> @app.get("/hello/{name}")
@@ -40,27 +44,26 @@ class Application(MutableMapping[str, Any]):
         self.on_startup: list[LifecycleHook] = []
         self.on_shutdown: list[LifecycleHook] = []
         self.on_cleanup: list[LifecycleHook] = []
-        self._state: dict[str, Any] = {}
+        #: Application-wide shared state (database pools, caches, ...).
+        self.state: dict[str, Any] = {}
         self._frozen = False
 
-    # ------------------------------------------------------------ state (app["db"] = ...)
+    # ------------------------------------------------------------ state shortcuts (app["db"] = ...)
     def __getitem__(self, key: str) -> Any:
-        return self._state[key]
+        return self.state[key]
 
     def __setitem__(self, key: str, value: Any) -> None:
-        self._state[key] = value
+        self.state[key] = value
 
     def __delitem__(self, key: str) -> None:
-        del self._state[key]
+        del self.state[key]
 
-    def __iter__(self) -> Iterator[str]:
-        return iter(self._state)
+    def __contains__(self, key: object) -> bool:
+        return key in self.state
 
-    def __len__(self) -> int:
-        return len(self._state)
-
-    def __bool__(self) -> bool:  # an app is truthy even with empty state
-        return True
+    # Not a container to iterate: without this, the __getitem__ above would
+    # make iter(app) silently try app[0], app[1], ...
+    __iter__ = None
 
     # ------------------------------------------------------------ routes
     def add_route(self, method: str, path: str, handler: Handler, *, name: str | None = None) -> Route:
@@ -77,7 +80,7 @@ class Application(MutableMapping[str, Any]):
 
         return decorator
 
-    def get(self, path: str, **kw: Any) -> Callable[[Handler], Handler]:  # type: ignore[override]
+    def get(self, path: str, **kw: Any) -> Callable[[Handler], Handler]:
         return self.route("GET", path, **kw)
 
     def post(self, path: str, **kw: Any) -> Callable[[Handler], Handler]:

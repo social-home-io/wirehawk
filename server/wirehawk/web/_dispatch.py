@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from wirehawk import _core
 from wirehawk._runtime.bridge import LoopBridge
+from wirehawk.websocket import AsyncWebSocket, CloseCode, SyncWebSocket
 
 from ._channel import AsyncChannel, SyncChannel
 from .compression import ResponseCompressor
@@ -143,6 +144,8 @@ class AsyncDispatcher(_DispatchBase):
             response = self.finalize(request, result)
             if response is not None:
                 await response.send_async(request)
+            else:  # WebSocket handler returned: end the session if it did not
+                await self._close_websocket(request, CloseCode.NORMAL)
         except asyncio.CancelledError:
             request._channel.abort()
             raise
@@ -150,9 +153,25 @@ class AsyncDispatcher(_DispatchBase):
             response = await self._fail(request, exc)
         self.log_access(request, response, start)
 
+    async def _close_websocket(self, request: Request, code: CloseCode) -> None:
+        ws = request.state.get("_websocket")
+        if ws is None or ws.closed:
+            return
+        try:
+            if isinstance(ws, AsyncWebSocket):
+                await ws.close(code)
+            else:  # a sync handler behind async middlewares accepted it
+                await self.loop.run_in_executor(self.executor, ws.close, code)
+        except asyncio.CancelledError:
+            ws.abort()
+            raise
+        except Exception:
+            ws.abort()
+
     async def _fail(self, request: Request, exc: BaseException) -> StreamResponse | None:
         if request.state.get("_websocket"):
             log.error("WebSocket handler failed", exc_info=exc)
+            await self._close_websocket(request, CloseCode.INTERNAL_ERROR)
             return None
         response = self.error_response(request, exc)
         if request._channel.started:  # too late for an error page: drop the connection
@@ -173,13 +192,27 @@ class AsyncDispatcher(_DispatchBase):
             response = self.finalize(sreq, route.handler(sreq))
             if response is not None:
                 response.send_sync(sreq)
+            else:
+                _close_websocket_sync(sreq, CloseCode.NORMAL)
         except BaseException as exc:
             response = _send_error_sync(self, sreq, exc)
         self.log_access(sreq, response, start)
 
     async def drain(self, timeout: float) -> None:
-        if self.tasks:
+        """Wait up to ``timeout`` seconds for the running handler tasks."""
+        if self.tasks and timeout > 0:
             await asyncio.wait(set(self.tasks), timeout=timeout)
+
+    async def cancel_all(self, timeout: float) -> None:
+        """Cancel the handler tasks still running and wait (up to ``timeout``) until they finished."""
+        tasks = [t for t in self.tasks if not t.done()]
+        if not tasks:
+            return
+        for task in tasks:
+            task.cancel()
+        _, pending = await asyncio.wait(tasks, timeout=timeout)
+        if pending:
+            log.warning("%d handler task(s) did not finish after cancellation", len(pending))
 
 
 class ThreadedDispatcher(_DispatchBase):
@@ -209,6 +242,8 @@ class ThreadedDispatcher(_DispatchBase):
             response = self.finalize(request, self.chain(request))
             if response is not None:
                 response.send_sync(request)
+            else:
+                _close_websocket_sync(request, CloseCode.NORMAL)
         except BaseException as exc:
             response = _send_error_sync(self, request, exc)
         self.log_access(request, response, start)
@@ -224,6 +259,7 @@ def _sync_view(request: Request) -> SyncRequest:
 def _send_error_sync(d: _DispatchBase, request: SyncRequest, exc: BaseException) -> StreamResponse | None:
     if request.state.get("_websocket"):
         log.error("WebSocket handler failed", exc_info=exc)
+        _close_websocket_sync(request, CloseCode.INTERNAL_ERROR)
         return None
     response = d.error_response(request, exc)
     if request._channel.started:
@@ -234,3 +270,17 @@ def _send_error_sync(d: _DispatchBase, request: SyncRequest, exc: BaseException)
     except Exception:
         request._channel.abort()
     return response
+
+
+def _close_websocket_sync(request: SyncRequest, code: CloseCode) -> None:
+    """Close a WebSocket its handler left open (1000 on return, 1011 on error)."""
+    ws = request.state.get("_websocket")
+    if ws is None or ws.closed:
+        return
+    try:
+        if isinstance(ws, SyncWebSocket):
+            ws.close(code)
+        else:  # not reachable from sync handlers; never block on an async close
+            ws.abort()
+    except Exception:
+        ws.abort()

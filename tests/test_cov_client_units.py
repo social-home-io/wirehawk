@@ -166,11 +166,6 @@ def test_jar_set_get_clear_and_loose_cookies():
     assert len(jar) == 0 and jar.header_for(U("http://www.example.com/")) is None
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG cookies.py:CookieJar.header_for returns None early when there are no domain cookies, "
-    "so cookies given as CookieJar(cookies=...) / Client(cookies=...) / jar.set(name, value) are never sent alone",
-)
 def test_loose_cookies_sent_without_domain_cookies():
     assert CookieJar({"a": "1"}).header_for(U("http://h/")) == "a=1"
 
@@ -357,7 +352,6 @@ def test_timeout_of(value, expected):
     [
         ("http://proxy:3128", "http", "proxy", 3128, "", "", ""),
         ("http://proxy", "http", "proxy", 80, "", "", ""),
-        ("https://proxy", "https", "proxy", 443, "", "", ""),
         ("socks5://proxy", "socks5", "proxy", 1080, "", "", ""),
         ("socks5h://u%40x:p%3A@proxy:9050", "socks5h", "proxy", 9050, "u@x", "p:", ""),
         ("HTTP://u%40x:p%3A@proxy:8080", "http", "proxy", 8080, "", "", "Basic dUB4OnA6"),
@@ -386,14 +380,19 @@ def test_proxy_rejects_unknown_scheme():
         ProxyConfig("ftp://proxy").to_native()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG config.py:ProxyConfig.to_native: schemeless proxy URLs ('host:port', common in *_PROXY "
-    "variables) are mis-parsed by urlsplit - 'proxy.local:3128' becomes scheme 'proxy.local'",
-)
 def test_proxy_schemeless_url_defaults_to_http():
     o = ProxyConfig("proxy.local:3128").to_native()
     assert (o.scheme, o.host, o.port) == ("http", "proxy.local", 3128)
+    o = ProxyConfig("127.0.0.1:3128").to_native()
+    assert (o.scheme, o.host, o.port) == ("http", "127.0.0.1", 3128)
+    o = ProxyConfig("u:p@[::1]:8080").to_native()
+    assert (o.scheme, o.host, o.port, o.authorization) == ("http", "::1", 8080, "Basic dTpw")
+    assert ProxyConfig("proxy.local:3128").parsed.host == "proxy.local"
+
+
+def test_proxy_rejects_https_scheme():
+    with pytest.raises(ValueError, match="https:// proxies are not supported"):
+        ProxyConfig("https://proxy").to_native()
 
 
 PROXY_VARS = ("http_proxy", "https_proxy", "all_proxy", "no_proxy", "REQUEST_METHOD")
@@ -519,6 +518,8 @@ def test_build_request_merging():
         assert r.headers["authorization"] == "Basic dTpw"
         assert (r.url.username, r.url.password) == ("", "")
         assert r.headers["cookie"] == "only=1"
+        r = c.build_request("GET", "http://u%40x:p%3Aw@other/x")
+        assert r.headers["authorization"] == "Basic dUB4OnA6dw=="  # decoded "u@x:p:w"
         r = c.build_request("GET", "http://u:p@other/x", headers={"Authorization": "Bearer keep"})
         assert r.headers["authorization"] == "Bearer keep"
         r = c.build_request("POST", "/x", content=b"raw", headers={"Content-Type": "text/custom"})

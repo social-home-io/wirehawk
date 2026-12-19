@@ -1,0 +1,189 @@
+"""pytest plugin: wirehawk fixtures (registered through the ``pytest11`` entry point ``wirehawk``).
+
+Fixtures
+--------
+``wirehawk_server``       async factory: ``server = await wirehawk_server(app, **TestServer_kwargs)``
+``wirehawk_client``       async factory: ``client = await wirehawk_client(app_or_server, **client_kwargs)``
+``wirehawk_sync_client``  sync factory:  ``client = wirehawk_sync_client(app_or_server, **client_kwargs)``
+``wirehawk_unused_port``  ``port = wirehawk_unused_port()``
+``wirehawk_mock``         an active :class:`~wirehawk.testing.MockRouter`
+
+Everything created through a fixture is closed at teardown. The async
+fixtures use pytest-asyncio (``@pytest.mark.asyncio`` or ``asyncio_mode = auto``).
+
+Marker
+------
+``@pytest.mark.wirehawk_mock(assert_all_called=False, passthrough=[...], passthrough_loopback=True)``
+configures ``wirehawk_mock`` for one test (or a module/class via ``pytestmark``).
+"""
+
+from __future__ import annotations
+
+import socket
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Iterator
+from typing import TYPE_CHECKING, Any
+
+import pytest
+import pytest_asyncio
+
+from .mock import MockRouter
+
+if TYPE_CHECKING:
+    from wirehawk.web import Application
+
+    from .server import SyncTestClient, TestClient, TestServer
+
+__all__ = [
+    "wirehawk_client",
+    "wirehawk_mock",
+    "wirehawk_server",
+    "wirehawk_sync_client",
+    "wirehawk_unused_port",
+]
+
+WirehawkServerFactory = Callable[..., Awaitable["TestServer"]]
+WirehawkClientFactory = Callable[..., Awaitable["TestClient"]]
+WirehawkSyncClientFactory = Callable[..., "SyncTestClient"]
+
+_REPORTS = pytest.StashKey[dict[str, pytest.TestReport]]()
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line(
+        "markers",
+        "wirehawk_mock(assert_all_called=True, passthrough=(), passthrough_loopback=True): "
+        "options of the wirehawk_mock fixture",
+    )
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_makereport(
+    item: pytest.Item, call: pytest.CallInfo[None]
+) -> Generator[None, pytest.TestReport, pytest.TestReport]:
+    report = yield
+    item.stash.setdefault(_REPORTS, {})[report.when] = report
+    return report
+
+
+def _test_failed(node: pytest.Item) -> bool:
+    reports = node.stash.get(_REPORTS, {})
+    return any(r.failed for r in reports.values())
+
+
+def _unused_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+@pytest.fixture
+def wirehawk_unused_port() -> Callable[[], int]:
+    """A function returning a currently free TCP port on 127.0.0.1."""
+    return _unused_port
+
+
+@pytest_asyncio.fixture
+async def wirehawk_server() -> AsyncIterator[WirehawkServerFactory]:
+    """Factory starting a :class:`~wirehawk.testing.TestServer` on the test's event loop.
+
+    ``server = await wirehawk_server(app, tls=..., http3=..., mode=..., config=...)``
+    """
+    from .server import TestServer
+
+    servers: list[TestServer] = []
+
+    async def factory(app: Application, **kwargs: Any) -> TestServer:
+        server = TestServer(app, **kwargs)
+        await server.start()
+        servers.append(server)
+        return server
+
+    try:
+        yield factory
+    finally:
+        for server in reversed(servers):
+            await server.close()
+
+
+@pytest_asyncio.fixture
+async def wirehawk_client() -> AsyncIterator[WirehawkClientFactory]:
+    """Factory for a :class:`~wirehawk.testing.TestClient` (like ``aiohttp_client``).
+
+    ``client = await wirehawk_client(app_or_test_server, server_kwargs={...}, **client_kwargs)``
+    """
+    from .server import Application, TestClient, TestServer  # clear ImportError without wirehawk-server
+
+    clients: list[TestClient] = []
+
+    async def factory(
+        app: Application | TestServer, *, server_kwargs: dict[str, Any] | None = None, **kwargs: Any
+    ) -> TestClient:
+        if isinstance(app, Application):
+            server = TestServer(app, **(server_kwargs or {}))
+        elif server_kwargs:
+            raise TypeError("server_kwargs only apply when passing an Application")
+        else:
+            server = app
+        client = TestClient(server, **kwargs)
+        await client.start()
+        clients.append(client)
+        return client
+
+    try:
+        yield factory
+    finally:
+        for client in reversed(clients):
+            await client.close()
+
+
+@pytest.fixture
+def wirehawk_sync_client() -> Iterator[WirehawkSyncClientFactory]:
+    """Factory for a blocking :class:`~wirehawk.testing.SyncTestClient` (server on a background thread).
+
+    ``client = wirehawk_sync_client(app_or_test_server, server_kwargs={...}, **client_kwargs)``
+    """
+    from .server import Application, SyncTestClient, TestServer  # clear ImportError without wirehawk-server
+
+    clients: list[SyncTestClient] = []
+
+    def factory(
+        app: Application | TestServer, *, server_kwargs: dict[str, Any] | None = None, **kwargs: Any
+    ) -> SyncTestClient:
+        if isinstance(app, Application):
+            server = TestServer(app, **(server_kwargs or {}))
+        elif server_kwargs:
+            raise TypeError("server_kwargs only apply when passing an Application")
+        else:
+            server = app
+        client = SyncTestClient(server, **kwargs)
+        client.start()
+        clients.append(client)
+        return client
+
+    try:
+        yield factory
+    finally:
+        for client in reversed(clients):
+            client.close()
+
+
+@pytest.fixture
+def wirehawk_mock(request: pytest.FixtureRequest) -> Iterator[MockRouter]:
+    """Intercept all wirehawk client requests during the test (see :class:`~wirehawk.testing.MockRouter`).
+
+    At teardown every registered route must have been called, unless the test
+    failed already or ``@pytest.mark.wirehawk_mock(assert_all_called=False)``.
+    """
+    options: dict[str, Any] = {}
+    for marker in reversed(list(request.node.iter_markers("wirehawk_mock"))):
+        if marker.args:
+            raise TypeError("@pytest.mark.wirehawk_mock takes keyword arguments only")
+        options.update(marker.kwargs)  # closest marker wins
+    router = MockRouter(**options)
+    router.start()
+    try:
+        yield router
+    finally:
+        router.stop()
+    if router.assert_all_called_on_exit and not _test_failed(request.node):
+        router.assert_all_called()

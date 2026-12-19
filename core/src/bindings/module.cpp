@@ -1,6 +1,7 @@
 // wirehawk._core: native engine module.
 #include <openssl/crypto.h>
 
+#include "base/io.hpp"
 #include "pyutil.hpp"
 
 namespace whpy {
@@ -9,6 +10,24 @@ void init_websocket(nb::module_& m);
 void init_server(nb::module_& m);
 void init_client(nb::module_& m);
 }  // namespace whpy
+
+namespace {
+// Engine teardown joins I/O threads that may be waiting for the GIL (to
+// release a Python object, resolve a future...). Join with the GIL released;
+// while the interpreter is finalizing such a thread can never get the GIL
+// again, so the engine is abandoned instead of joined.
+bool engine_abandon() { return Py_IsFinalizing() != 0; }
+
+void engine_blocking(void (*fn)(void*), void* arg) {
+  if (!Py_IsInitialized() || !PyGILState_Check()) {
+    fn(arg);
+    return;
+  }
+  PyThreadState* ts = PyEval_SaveThread();
+  fn(arg);
+  PyEval_RestoreThread(ts);
+}
+}  // namespace
 
 NB_MODULE(_core, m) {
   m.doc() = "wirehawk native engine (C++20 / Asio / AWS-LC / nghttp2 / ngtcp2 / nghttp3)";
@@ -19,6 +38,7 @@ NB_MODULE(_core, m) {
   // and debug builds keep the check.
   nb::set_leak_warnings(false);
 #endif
+  wh::Engine::set_teardown_hooks({&engine_abandon, &engine_blocking});
   whpy::init_core(m);
   whpy::init_websocket(m);
   whpy::init_server(m);

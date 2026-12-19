@@ -66,7 +66,10 @@ class FormData:
         media, params = _parse_content_type(content_type)
         if media == "application/x-www-form-urlencoded":
             text = body.decode(charset, errors="replace")
-            return cls(list(parse_qsl(text, keep_blank_values=True, max_num_fields=max_fields)))
+            pairs = parse_qsl(
+                text, keep_blank_values=True, max_num_fields=max_fields, encoding=charset, errors="replace"
+            )
+            return cls(list(pairs))
         if media == "multipart/form-data":
             boundary = params.get("boundary")
             if not boundary:

@@ -1195,6 +1195,7 @@ bool H3ServerConn::build_response(H3Exchange* ex, int status, Headers& headers, 
   out.add(":status", std::string_view(num, static_cast<size_t>(r.ptr - num)));
   bool has_server = false, has_date = false;
   for (auto& [k, v] : headers) {
+    if (k == kReasonField) continue;  // no reason phrase in HTTP/3
     if (!is_token(k) || !is_valid_field_value(v)) return false;
     std::string name = k;
     to_lower_inplace(name);
@@ -1210,7 +1211,6 @@ bool H3ServerConn::build_response(H3Exchange* ex, int status, Headers& headers, 
   }
   if (!has_server && !cfg_.server_header.empty()) out.add("server", cfg_.server_header);
   if (!has_date && cfg_.date_header) out.add("date", http_date_now());
-  (void)ex;
   return true;
 }
 
@@ -1220,8 +1220,9 @@ void H3ServerConn::ex_respond(H3Exchange* ex, int status, Headers headers, Paylo
     return;
   }
   FieldList nv;
-  if (status < 200 || status > 999 ||
-      !build_response(ex, status, headers, static_cast<int64_t>(body.size), nv)) {
+  int64_t cl = head_keeps_length(ex->head.method == "HEAD", body.size, headers) ? -1
+                                                                               : static_cast<int64_t>(body.size);
+  if (status < 200 || status > 999 || !build_response(ex, status, headers, cl, nv)) {
     if (done) done(Error::make(ErrorKind::invalid, "invalid status or header (CR/LF/NUL or bad name)"));
     return;
   }

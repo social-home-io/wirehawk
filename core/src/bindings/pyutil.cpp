@@ -68,7 +68,7 @@ void set_error_factory(nb::object factory) {
 nb::object make_exception(const wh::Error& e) {
   if (g_error_factory) {
     nb::handle f(g_error_factory);
-    return f(static_cast<int>(e.kind), e.message);
+    return f(static_cast<int>(e.kind), e.message, static_cast<int>(e.detail));
   }
   return nb::steal(PyObject_CallFunction(PyExc_RuntimeError, "s", e.message.c_str()));
 }

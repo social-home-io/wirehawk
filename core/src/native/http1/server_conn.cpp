@@ -498,10 +498,14 @@ std::string H1ServerConn::build_head(int status, Headers& headers, int64_t conte
   auto r = std::to_chars(num, num + sizeof(num), status);
   out.append(num, r.ptr);
   out += ' ';
-  out += reason_phrase(status);
+  std::string_view reason = reason_phrase(status);
+  for (auto& [k, v] : headers)
+    if (k == kReasonField) reason = v;  // validated: no CR/LF/NUL
+  out += reason;
   out += "\r\n";
-  bool has_date = false, has_server = false, user_close = false;
+  bool has_date = false, has_server = false, has_alt = false, user_close = false;
   for (auto& [k, v] : headers) {
+    if (k == kReasonField) continue;
     if (iequals(k, "content-length") || iequals(k, "transfer-encoding")) {
       if (head_only && iequals(k, "content-length") && content_length < 0) {
         // HEAD responses may advertise the length of the GET body
@@ -515,6 +519,7 @@ std::string H1ServerConn::build_head(int status, Headers& headers, int64_t conte
     }
     if (iequals(k, "date")) has_date = true;
     if (iequals(k, "server")) has_server = true;
+    if (iequals(k, "alt-svc")) has_alt = true;
     out += k;
     out += ": ";
     out += v;
@@ -530,7 +535,7 @@ std::string H1ServerConn::build_head(int status, Headers& headers, int64_t conte
     out += http_date_now();
     out += "\r\n";
   }
-  if (!cfg_.alt_svc.empty()) {
+  if (!has_alt && !cfg_.alt_svc.empty()) {
     out += "Alt-Svc: ";
     out += cfg_.alt_svc;
     out += "\r\n";
@@ -559,7 +564,7 @@ std::string H1ServerConn::build_head(int status, Headers& headers, int64_t conte
 
 static bool validate_headers(const Headers& hs) {
   for (auto& [k, v] : hs)
-    if (!is_token(k) || !is_valid_field_value(v)) return false;
+    if ((k != kReasonField && !is_token(k)) || !is_valid_field_value(v)) return false;
   return true;
 }
 
@@ -580,7 +585,8 @@ void H1ServerConn::send_full(H1Exchange* ex, int status, Headers headers, Payloa
   bool head_only = cur_->head.method == "HEAD";
   bool no_body = head_only || status == 204 || status == 304;
   OutItem it;
-  it.head = build_head(status, headers, static_cast<int64_t>(body.size), false, keep_alive_, head_only);
+  int64_t cl = head_keeps_length(head_only, body.size, headers) ? -1 : static_cast<int64_t>(body.size);
+  it.head = build_head(status, headers, cl, false, keep_alive_, head_only);
   if (!no_body) it.body = std::move(body);
   it.done = std::move(done);
   it.last = true;
@@ -796,6 +802,8 @@ void H1ServerConn::release_exchange(H1Exchange& ex, const char* why) {
 
 void H1ServerConn::close_now() {
   if (phase_ == Phase::closed) return;
+  // Releasing the exchange and leaving the core may drop the last owners.
+  auto keep = shared_from_this();
   phase_ = Phase::closed;
   deadline_.cancel();
   if (cur_) {
@@ -888,7 +896,7 @@ void H1Exchange::respond(int status, Headers headers, Payload body, DoneCb done)
       if (done) done(Error::make(ErrorKind::closed, "connection closed"));
       return;
     }
-    self->conn_->send_full(self.get(), status, std::move(headers), std::move(body), std::move(done));
+    std::shared_ptr<H1ServerConn>(self->conn_)->send_full(self.get(), status, std::move(headers), std::move(body), std::move(done));
   });
 }
 
@@ -899,7 +907,7 @@ void H1Exchange::start_response(int status, Headers headers, DoneCb done) {
       if (done) done(Error::make(ErrorKind::closed, "connection closed"));
       return;
     }
-    self->conn_->send_head(self.get(), status, std::move(headers), std::move(done));
+    std::shared_ptr<H1ServerConn>(self->conn_)->send_head(self.get(), status, std::move(headers), std::move(done));
   });
 }
 
@@ -910,7 +918,7 @@ void H1Exchange::write(Payload chunk, DoneCb done) {
       if (done) done(Error::make(ErrorKind::closed, "connection closed"));
       return;
     }
-    self->conn_->send_chunk(self.get(), std::move(chunk), std::move(done));
+    std::shared_ptr<H1ServerConn>(self->conn_)->send_chunk(self.get(), std::move(chunk), std::move(done));
   });
 }
 
@@ -921,7 +929,7 @@ void H1Exchange::finish(Headers trailers, DoneCb done) {
       if (done) done(Error::make(ErrorKind::closed, "connection closed"));
       return;
     }
-    self->conn_->send_end(self.get(), std::move(trailers), std::move(done));
+    std::shared_ptr<H1ServerConn>(self->conn_)->send_end(self.get(), std::move(trailers), std::move(done));
   });
 }
 
@@ -945,7 +953,7 @@ void H1Exchange::read_body(ChunkCb cb) {
     }
     self->waiter = std::move(cb);
     if (self->conn_) {
-      self->conn_->want_body(self.get());
+      std::shared_ptr<H1ServerConn>(self->conn_)->want_body(self.get());
     } else {
       auto w = std::move(self->waiter);
       self->waiter = nullptr;
@@ -965,7 +973,7 @@ void H1Exchange::read_body(ChunkCb cb) {
 void H1Exchange::abort() {
   auto self = std::static_pointer_cast<H1Exchange>(shared_from_this());
   on_io([self] {
-    if (self->conn_) self->conn_->abort_exchange(self.get());
+    if (self->conn_) std::shared_ptr<H1ServerConn>(self->conn_)->abort_exchange(self.get());
   });
 }
 
@@ -976,7 +984,7 @@ void H1Exchange::accept_websocket(Headers headers, WsOptions opts, WsCb cb) {
       cb(nullptr, Error::make(ErrorKind::closed, "connection closed"));
       return;
     }
-    self->conn_->upgrade_websocket(self.get(), std::move(headers), opts, std::move(cb));
+    std::shared_ptr<H1ServerConn>(self->conn_)->upgrade_websocket(self.get(), std::move(headers), opts, std::move(cb));
   });
 }
 

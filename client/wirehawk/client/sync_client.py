@@ -15,6 +15,7 @@ from ._base import _REDIRECT_CODES, USE_CLIENT_DEFAULT, AuthInput, BaseClient, U
 from .auth import NoAuth
 from .config import HTTPVersion, Timeout
 from .encoding import FilesInput
+from .interceptor import RequestInterceptor, _state
 from .models import Request, Response
 
 __all__ = ["Client"]
@@ -75,6 +76,9 @@ class Client(BaseClient):
     def _send_single(self, request: Request, stream: bool) -> Response:
         if self._closed:
             raise RuntimeError("client is closed")
+        interceptor = _state.active
+        if interceptor is not None and interceptor.intercepts(self, request):
+            return self._send_intercepted(interceptor, request, stream)
         pool = self._pool_for(request.url)
         args = self._native_call(request, stream)
         attempts = self.config.retries.connect_retries
@@ -83,6 +87,26 @@ class Client(BaseClient):
             start = time.perf_counter()
             try:
                 native = pool.request_sync(*args)
+                break
+            except ConnectError:
+                if attempts <= 0:
+                    raise
+                attempts -= 1
+                time.sleep(delay)
+                delay *= 2
+        response = Response(native, request, elapsed=time.perf_counter() - start, codec=self.config.json)
+        self._store_cookies(response)
+        return response
+
+    def _send_intercepted(self, interceptor: RequestInterceptor, request: Request, stream: bool) -> Response:
+        """Like the network path, but the response comes from ``interceptor`` (see :mod:`.interceptor`)."""
+        self._wire_headers(request)
+        attempts = self.config.retries.connect_retries
+        delay = self.config.retries.backoff_factor
+        while True:
+            start = time.perf_counter()
+            try:
+                native = interceptor.send_sync(self, request, stream)
                 break
             except ConnectError:
                 if attempts <= 0:

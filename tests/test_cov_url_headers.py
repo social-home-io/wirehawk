@@ -9,6 +9,7 @@ from wirehawk.exceptions import (
     ConnectionClosedError,
     ConnectTimeout,
     DecodingError,
+    ErrorDetail,
     ErrorKind,
     InvalidRequestError,
     PayloadTooLargeError,
@@ -156,11 +157,6 @@ def test_credentials_roundtrip_and_strip():
     assert str(URL.parse("http://onlyuser@h/")) == "http://onlyuser@h/"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG: URL._parse keeps percent-encoded userinfo undecoded, so str() double-encodes it "
-    "and Basic auth from URL credentials sends the literal escape",
-)
 def test_percent_encoded_credentials_are_decoded():
     u = URL.parse("http://user%40example.com:p%3Aw@h/")
     assert u.username == "user@example.com"
@@ -261,28 +257,30 @@ def test_json_module_helpers_and_codec_options():
 
 
 @pytest.mark.parametrize(
-    ("kind", "message", "cls"),
+    ("kind", "detail", "message", "cls"),
     [
-        (ErrorKind.TIMEOUT, "connect timed out", ConnectTimeout),
-        (ErrorKind.TIMEOUT, "pool timeout", PoolTimeout),
-        (ErrorKind.TIMEOUT, "write timed out", WriteTimeout),
-        (ErrorKind.TIMEOUT, "timed out", ReadTimeout),
-        (ErrorKind.PROTOCOL, "bad compressed data", DecodingError),
-        (ErrorKind.PROTOCOL, "unknown content encoding", DecodingError),
-        (ErrorKind.PROTOCOL, "malformed frame", ProtocolError),
-        (ErrorKind.CONNECT, "refused", ConnectError),
-        (ErrorKind.TLS, "handshake", TLSError),
-        (ErrorKind.CLOSED, "eof", ConnectionClosedError),
-        (ErrorKind.TOO_LARGE, "big", PayloadTooLargeError),
-        (ErrorKind.CANCELLED, "cancelled", RequestCancelledError),
-        (ErrorKind.INVALID, "bad", InvalidRequestError),
-        (ErrorKind.PROXY, "proxy said no", ProxyError),
-        (ErrorKind.INTERNAL, "oops", WirehawkError),
-        (999, "unknown kind", WirehawkError),
+        (ErrorKind.TIMEOUT, ErrorDetail.CONNECT_TIMEOUT, "connect timeout", ConnectTimeout),
+        # The sub-code decides, not the text ("connection" used to look like a connect timeout).
+        (ErrorKind.TIMEOUT, ErrorDetail.POOL_TIMEOUT, "timed out waiting for a connection", PoolTimeout),
+        (ErrorKind.TIMEOUT, ErrorDetail.WRITE_TIMEOUT, "write timeout", WriteTimeout),
+        (ErrorKind.TIMEOUT, ErrorDetail.READ_TIMEOUT, "read timeout", ReadTimeout),
+        (ErrorKind.TIMEOUT, ErrorDetail.NONE, "connect timed out", ReadTimeout),
+        (ErrorKind.TIMEOUT, 999, "unknown detail", ReadTimeout),
+        (ErrorKind.PROTOCOL, ErrorDetail.DECODING, "invalid zstd response body", DecodingError),
+        (ErrorKind.PROTOCOL, ErrorDetail.NONE, "bad compressed data", ProtocolError),
+        (ErrorKind.CONNECT, ErrorDetail.NONE, "refused", ConnectError),
+        (ErrorKind.TLS, ErrorDetail.NONE, "handshake", TLSError),
+        (ErrorKind.CLOSED, ErrorDetail.NONE, "eof", ConnectionClosedError),
+        (ErrorKind.TOO_LARGE, ErrorDetail.NONE, "big", PayloadTooLargeError),
+        (ErrorKind.CANCELLED, ErrorDetail.NONE, "cancelled", RequestCancelledError),
+        (ErrorKind.INVALID, ErrorDetail.NONE, "bad", InvalidRequestError),
+        (ErrorKind.PROXY, ErrorDetail.NONE, "proxy said no", ProxyError),
+        (ErrorKind.INTERNAL, ErrorDetail.NONE, "oops", WirehawkError),
+        (999, ErrorDetail.NONE, "unknown kind", WirehawkError),
     ],
 )
-def test_error_from_native(kind, message, cls):
-    err = error_from_native(int(kind), message)
+def test_error_from_native(kind, detail, message, cls):
+    err = error_from_native(int(kind), message, int(detail))
     assert type(err) is cls
     assert str(err) == message
 

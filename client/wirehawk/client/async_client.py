@@ -17,6 +17,7 @@ from ._base import _REDIRECT_CODES, USE_CLIENT_DEFAULT, AuthInput, BaseClient, U
 from .auth import NoAuth
 from .config import HTTPVersion, Timeout
 from .encoding import FilesInput
+from .interceptor import RequestInterceptor, _state
 from .models import Request, Response
 
 __all__ = ["AsyncClient"]
@@ -73,8 +74,11 @@ class AsyncClient(BaseClient):
     async def _send_single(self, request: Request, stream: bool) -> Response:
         if self._closed:
             raise RuntimeError("client is closed")
+        interceptor = _state.active
+        if interceptor is not None and interceptor.intercepts(self, request):
+            return await self._send_intercepted(interceptor, request, stream)
         bridge = self._bridge
-        if bridge is None or bridge.loop is not asyncio.get_running_loop() or bridge.closed:
+        if bridge is None or bridge.closed or bridge.loop is not asyncio.get_running_loop():
             bridge = self._bridge = LoopBridge.current()
         pool = self._pool_for(request.url)
         args = self._native_call(request, stream)
@@ -86,6 +90,29 @@ class AsyncClient(BaseClient):
             pool.request(*args, bridge.native, fut)
             try:
                 native = await fut
+                break
+            except ConnectError:
+                if attempts <= 0:
+                    raise
+                attempts -= 1
+                await asyncio.sleep(delay)
+                delay *= 2
+        response = Response(native, request, elapsed=time.perf_counter() - start, codec=self.config.json, bridge=bridge)
+        self._store_cookies(response)
+        return response
+
+    async def _send_intercepted(self, interceptor: RequestInterceptor, request: Request, stream: bool) -> Response:
+        """Like the network path, but the response comes from ``interceptor`` (see :mod:`.interceptor`)."""
+        bridge = self._bridge
+        if bridge is None or bridge.closed or bridge.loop is not asyncio.get_running_loop():
+            bridge = self._bridge = LoopBridge.current()
+        self._wire_headers(request)
+        attempts = self.config.retries.connect_retries
+        delay = self.config.retries.backoff_factor
+        while True:
+            start = time.perf_counter()
+            try:
+                native = await interceptor.send_async(self, request, stream)
                 break
             except ConnectError:
                 if attempts <= 0:
@@ -183,7 +210,7 @@ class AsyncClient(BaseClient):
         req = Request("GET", http_url, hdrs, timeout=req_timeout)
         pool = self._pool_for(http_url)
         bridge = self._bridge
-        if bridge is None or bridge.loop is not asyncio.get_running_loop() or bridge.closed:
+        if bridge is None or bridge.closed or bridge.loop is not asyncio.get_running_loop():
             bridge = self._bridge = LoopBridge.current()
         ws_cfg = config or self.config.websocket
         fut = bridge.loop.create_future()

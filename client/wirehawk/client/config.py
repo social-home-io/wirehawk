@@ -96,24 +96,35 @@ class RetryConfig:
 
 @dataclass(frozen=True, slots=True)
 class ProxyConfig:
-    """An outbound proxy: ``http://``, ``socks5://`` or ``socks5h://``."""
+    """An outbound proxy: ``http://``, ``socks5://`` or ``socks5h://``.
+
+    A URL without a scheme (``proxy.local:3128``) means ``http://``. TLS to the
+    proxy itself (``https://``) is not supported and raises ``ValueError``.
+    """
 
     url: str
     headers: Mapping[str, str] = field(default_factory=dict)
 
     @property
+    def normalized_url(self) -> str:
+        """``url`` with ``http://`` prepended when it has no scheme (``host:port``)."""
+        return self.url if "://" in self.url else f"http://{self.url}"
+
+    @property
     def parsed(self) -> URL:
-        return URL.parse(self.url)
+        return URL.parse(self.normalized_url)
 
     def to_native(self) -> _core.ProxyOptions:
-        p = urlsplit(self.url)
-        scheme = (p.scheme or "http").lower()
-        if scheme not in ("http", "https", "socks5", "socks5h"):
+        p = urlsplit(self.normalized_url)
+        scheme = p.scheme.lower()
+        if scheme == "https":
+            raise ValueError("https:// proxies are not supported; use http:// or socks5://")
+        if scheme not in ("http", "socks5", "socks5h"):
             raise ValueError(f"unsupported proxy scheme: {scheme}")
         o = _core.ProxyOptions()
         o.scheme = scheme
         o.host = p.hostname or ""
-        o.port = p.port or (1080 if scheme.startswith("socks") else 80 if scheme == "http" else 443)
+        o.port = p.port or (1080 if scheme.startswith("socks") else 80)
         user = unquote(p.username or "")
         password = unquote(p.password or "")
         if scheme.startswith("socks"):

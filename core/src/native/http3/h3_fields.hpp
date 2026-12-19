@@ -15,7 +15,7 @@ namespace wh::h3 {
 // HTTP/1.x connection-specific fields that must never appear in HTTP/3.
 inline bool is_connection_specific(std::string_view lname) noexcept {
   return lname == "connection" || lname == "keep-alive" || lname == "proxy-connection" ||
-         lname == "transfer-encoding" || lname == "upgrade";
+         lname == "transfer-encoding" || lname == "upgrade" || lname == "te";
 }
 
 // Owns the strings behind an nghttp3_nv array (nghttp3 copies on submit).

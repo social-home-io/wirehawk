@@ -6,11 +6,35 @@ import asyncio
 import contextlib
 import threading
 import weakref
+from collections.abc import Callable
 from typing import ClassVar
 
 from .. import _core
 
 __all__ = ["LoopBridge"]
+
+_LoopRef = Callable[[], asyncio.AbstractEventLoop | None]
+
+
+class _StrongRef:
+    """``weakref.ref``-alike for loop types that do not support weak references."""
+
+    __slots__ = ("_obj",)
+
+    def __init__(self, obj: asyncio.AbstractEventLoop) -> None:
+        self._obj = obj
+
+    def __call__(self) -> asyncio.AbstractEventLoop:
+        return self._obj
+
+
+def _release_native(native: _core.Bridge) -> None:
+    """Finalizer for a garbage-collected loop: free the bridge's wakeup fd.
+
+    Must not reference the loop (or the bridge, which would keep it alive).
+    """
+    with contextlib.suppress(Exception):
+        native.close()
 
 
 class LoopBridge:
@@ -20,19 +44,32 @@ class LoopBridge:
     file descriptor (``loop.add_reader``). Loops without ``add_reader``
     support (Windows proactor) are woken with ``call_soon_threadsafe``.
     Completions are processed in batches, one Python call per wakeup.
+
+    The bridge refers to its loop weakly, so neither the registry nor a
+    client or server holding the bridge keeps a finished loop alive. When the
+    loop is garbage-collected, its bridge's native queue (and wakeup fd) is
+    closed.
     """
 
     _registry: ClassVar[weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, LoopBridge]] = weakref.WeakKeyDictionary()
-    _fallback: ClassVar[dict[int, tuple[asyncio.AbstractEventLoop, LoopBridge]]] = {}
+    #: Bridges of loops without weakref support, keyed by ``id(loop)``.
+    #: Entries are removed when the bridge is closed or its loop found closed.
+    _fallback: ClassVar[dict[int, LoopBridge]] = {}
     _lock: ClassVar[threading.Lock] = threading.Lock()
 
-    __slots__ = ("__weakref__", "_closed", "_reader", "loop", "native")
+    __slots__ = ("__weakref__", "_closed", "_finalizer", "_loop_ref", "_reader", "native")
 
     def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
-        self.loop = loop
+        loop_ref: _LoopRef
+        try:
+            loop_ref = weakref.ref(loop)
+        except TypeError:  # loop type without weakref support
+            loop_ref = _StrongRef(loop)
+        self._loop_ref = loop_ref
         self.native = _core.Bridge()
         self._closed = False
         self._reader = False
+        self._finalizer: weakref.finalize[[_core.Bridge], None] | None = None
         fd = self.native.fd
         if fd >= 0:
             try:
@@ -42,19 +79,34 @@ class LoopBridge:
                 self._reader = False
         if not self._reader:
             drain = self.native.drain
-            call = loop.call_soon_threadsafe
 
             def signal() -> None:
+                target = loop_ref()
+                if target is None:
+                    return
                 try:  # noqa: SIM105
-                    call(drain)
+                    target.call_soon_threadsafe(drain)
                 except RuntimeError:  # loop closed (hot path: no contextlib)
                     pass
 
             self.native.set_signal(signal)
+        if isinstance(loop_ref, weakref.ref):
+            self._finalizer = weakref.finalize(loop, _release_native, self.native)
+            self._finalizer.atexit = False
+
+    @property
+    def loop(self) -> asyncio.AbstractEventLoop:
+        loop = self._loop_ref()
+        if loop is None:
+            raise RuntimeError("the bridge's event loop was garbage-collected")
+        return loop
 
     @property
     def closed(self) -> bool:
-        return self._closed or self.loop.is_closed()
+        if self._closed:
+            return True
+        loop = self._loop_ref()
+        return loop is None or loop.is_closed()
 
     @classmethod
     def current(cls) -> LoopBridge:
@@ -63,26 +115,62 @@ class LoopBridge:
 
     @classmethod
     def for_loop(cls, loop: asyncio.AbstractEventLoop) -> LoopBridge:
-        with cls._lock:
-            try:
-                bridge = cls._registry.get(loop)
-            except TypeError:  # loop type without weakref support
-                entry = cls._fallback.get(id(loop))
-                bridge = entry[1] if entry and entry[0] is loop else None
-            if bridge is not None and not bridge._closed and not loop.is_closed():
+        stale: list[LoopBridge] = []
+        try:
+            with cls._lock:
+                try:
+                    bridge = cls._registry.get(loop)
+                    weak = True
+                except TypeError:  # loop type without weakref support
+                    weak = False
+                    stale.extend(cls._pop_dead_fallbacks())
+                    bridge = cls._fallback.get(id(loop))
+                    if bridge is not None and bridge._loop_ref() is not loop:
+                        bridge = None  # stale entry for an object that reused the id
+                if bridge is not None:
+                    if not bridge._closed and not loop.is_closed():
+                        return bridge
+                    stale.append(bridge)
+                bridge = cls(loop)
+                if weak:
+                    cls._registry[loop] = bridge
+                else:
+                    cls._fallback[id(loop)] = bridge
                 return bridge
-            bridge = cls(loop)
-            try:
-                cls._registry[loop] = bridge
-            except TypeError:
-                cls._fallback[id(loop)] = (loop, bridge)
-            return bridge
+        finally:
+            # Closing drains (runs callbacks): never under the class lock.
+            for old in stale:
+                old.close()
+
+    @classmethod
+    def _pop_dead_fallbacks(cls) -> list[LoopBridge]:
+        dead: list[LoopBridge] = []
+        for key, bridge in list(cls._fallback.items()):
+            target = bridge._loop_ref()
+            if bridge._closed or target is None or target.is_closed():
+                dead.append(bridge)
+                del cls._fallback[key]
+        return dead
 
     def close(self) -> None:
+        """Stop delivering completions: remove the reader, drain, close the fd."""
         if self._closed:
             return
         self._closed = True
-        if self._reader and not self.loop.is_closed():
+        if self._finalizer is not None:
+            self._finalizer.detach()
+            self._finalizer = None
+        loop = self._loop_ref()
+        if self._reader and loop is not None and not loop.is_closed():
             with contextlib.suppress(RuntimeError, ValueError):
-                self.loop.remove_reader(self.native.fd)
-        self.native.drain()
+                loop.remove_reader(self.native.fd)
+        try:
+            self.native.drain()
+        finally:
+            with contextlib.suppress(Exception):
+                self.native.close()
+            if isinstance(self._loop_ref, _StrongRef):
+                with self._lock:
+                    key = id(loop)
+                    if self._fallback.get(key) is self:
+                        del self._fallback[key]

@@ -150,7 +150,7 @@ void H3ClientConn::connect(const asio::ip::udp::endpoint& ep, double timeout, H3
       if (ec) return;
       auto c = w.lock();
       if (!c || !c->connect_cb_) return;
-      c->terminal_error_ = Error::make(ErrorKind::timeout, "HTTP/3 connect timed out");
+      c->terminal_error_ = Error::make(ErrorKind::timeout, "HTTP/3 connect timed out", ErrorDetail::connect_timeout);
       c->fire_connect(c->terminal_error_);
       if (c->conn_ && c->usable_state())
         c->close_application(NGHTTP3_H3_NO_ERROR, "");
@@ -698,7 +698,7 @@ void H3ClientConn::open_stream(std::shared_ptr<PendingRequest> pr) {
     if (it == s->streams_.end()) return;
     auto sp = it->second;
     if (sp->finished) return;
-    s->fail_stream(sp, Error::make(ErrorKind::timeout, "HTTP/3 read timeout"));
+    s->fail_stream(sp, Error::make(ErrorKind::timeout, "HTTP/3 read timeout", ErrorDetail::read_timeout));
     s->reset_stream(sid, NGHTTP3_H3_REQUEST_CANCELLED);
   });
   if (req.read_timeout > 0)
@@ -910,7 +910,7 @@ struct H3Dialer : std::enable_shared_from_this<H3Dialer> {
       timer.async_wait([self](const asio::error_code& ec) {
         if (ec || !self->eps.empty()) return;  // attempts carry their own timers
         self->resolver.cancel();
-        self->finish(nullptr, Error::make(ErrorKind::timeout, "HTTP/3 connect timed out"));
+        self->finish(nullptr, Error::make(ErrorKind::timeout, "HTTP/3 connect timed out", ErrorDetail::connect_timeout));
       });
     }
     resolver.async_resolve(origin.host, std::to_string(port),
@@ -934,7 +934,7 @@ struct H3Dialer : std::enable_shared_from_this<H3Dialer> {
     if (deadline) {
       double rem = remaining();
       if (rem <= 0) {
-        finish(nullptr, Error::make(ErrorKind::timeout, "HTTP/3 connect timed out"));
+        finish(nullptr, Error::make(ErrorKind::timeout, "HTTP/3 connect timed out", ErrorDetail::connect_timeout));
         return;
       }
       budget = left > 1 ? rem / static_cast<double>(left) : rem;

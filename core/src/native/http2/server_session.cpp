@@ -709,8 +709,14 @@ int Impl::on_header(SStream* s, const nghttp2_frame* frame, std::string_view nam
   if (!name.empty() && name[0] == ':') {
     if (name == ":method")
       h.method.assign(value);
-    else if (name == ":path")
+    else if (name == ":path") {
+      if (value.size() > lim.max_request_line) {  // same rule as HTTP/1 and HTTP/3
+        s->reject = 414;
+        s->reject_msg = "request target too long";
+        return 0;
+      }
       h.target.assign(value);
+    }
     else if (name == ":scheme")
       h.scheme.assign(value);
     else if (name == ":authority")
@@ -972,6 +978,7 @@ bool Impl::build_head(SStream* s, int status, const Headers& headers, int64_t co
   bool has_server = false, has_date = false, has_alt = false;
   bool no_cl = status < 200 || status == 204;
   for (auto& [k, v] : headers) {
+    if (k == kReasonField) continue;  // no reason phrase in HTTP/2
     std::string name = k;
     if (!h2::normalize_field(name, v)) return false;
     if (h2::is_connection_specific(name)) continue;
@@ -1013,7 +1020,8 @@ void Impl::respond(int32_t id, int status, Headers headers, Payload body, h2::Do
   }
   s->head_only = s->ex->head.method == "HEAD" || status == 204 || status == 304;
   h2::NvList nv;
-  if (!build_head(s, status, headers, static_cast<int64_t>(body.size), false, nv)) {
+  bool keep_cl = head_keeps_length(s->ex->head.method == "HEAD", body.size, headers);
+  if (!build_head(s, status, headers, keep_cl ? -1 : static_cast<int64_t>(body.size), keep_cl, nv)) {
     if (done) done(Error::make(ErrorKind::invalid, "invalid header (bad name or CR/LF/NUL in value)"));
     return;
   }

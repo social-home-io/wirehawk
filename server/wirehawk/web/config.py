@@ -228,13 +228,29 @@ class ExecutionConfig:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class WorkersConfig:
-    """Multi-process serving: ``processes`` > 1 forks workers sharing the ports via SO_REUSEPORT."""
+    """Multi-process serving: ``processes`` > 1 forks workers sharing the ports via SO_REUSEPORT.
+
+    A worker that exits is restarted (``restart_on_crash``) after an
+    exponential backoff: ``restart_backoff`` seconds, doubling per consecutive
+    failure of the same slot up to ``restart_backoff_max``. A worker that ran
+    longer than ``restart_reset_after`` seconds resets its slot's count. After
+    ``max_rapid_restarts`` consecutive quick failures the slot is given up
+    (logged as an error) and not restarted.
+    """
 
     processes: int = 1
     restart_on_crash: bool = True
+    restart_backoff: float = 0.1
+    restart_backoff_max: float = 5.0
+    restart_reset_after: float = 10.0
+    max_rapid_restarts: int = 10
 
     def __post_init__(self) -> None:
         _positive("processes", self.processes)
+        _positive("restart_backoff", self.restart_backoff, allow_zero=True)
+        _positive("restart_backoff_max", self.restart_backoff_max, allow_zero=True)
+        _positive("restart_reset_after", self.restart_reset_after, allow_zero=True)
+        _positive("max_rapid_restarts", self.max_rapid_restarts)
         if self.processes > 1 and os.name == "nt":
             raise ValueError("multiple worker processes are not supported on Windows")
 

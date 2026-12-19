@@ -65,7 +65,7 @@ struct Connector : std::enable_shared_from_this<Connector> {
     auto self = shared_from_this();
     deadline.expires_after(std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(spec.timeout)));
     deadline.async_wait([self](const asio::error_code& ec) {
-      if (!ec) self->finish(nullptr, nullptr, Error::make(ErrorKind::timeout, "connect timeout"));
+      if (!ec) self->finish(nullptr, nullptr, Error::make(ErrorKind::timeout, "connect timeout", ErrorDetail::connect_timeout));
     });
     const ProxyOptions* px = spec.proxy;
     if (px && !px->scheme.empty()) {

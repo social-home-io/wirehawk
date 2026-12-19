@@ -35,6 +35,11 @@ class IoThread {
 
   void start();
   void stop();
+  // Stop the loop and join the thread without dropping queued tasks (they
+  // may own objects that must be released elsewhere, see Engine teardown).
+  void halt();
+  // Stop the loop and detach the thread (process exit: never wait).
+  void abandon();
 
  private:
   void drain();
@@ -65,6 +70,17 @@ class Engine : public std::enable_shared_from_this<Engine> {
   IoThread& at(size_t i) noexcept { return *threads_[i % threads_.size()]; }
   size_t size() const noexcept { return threads_.size(); }
   void stop();
+
+  // Hooks installed by language bindings so tearing an engine down never
+  // deadlocks on a runtime lock (the Python GIL) its I/O threads may need.
+  struct TeardownHooks {
+    // True when the host runtime is exiting: threads are detached and the
+    // engine is leaked instead of joined.
+    bool (*abandon)() = nullptr;
+    // Run fn(arg) with the runtime lock released (joining the I/O threads).
+    void (*blocking)(void (*fn)(void*), void* arg) = nullptr;
+  };
+  static void set_teardown_hooks(TeardownHooks hooks) noexcept;
 
   // Process-wide default engine, created lazily.
   static std::shared_ptr<Engine> default_engine();

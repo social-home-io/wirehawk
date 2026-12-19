@@ -15,6 +15,32 @@ namespace wh {
 
 using Header = std::pair<std::string, std::string>;
 using Headers = std::vector<Header>;
+
+// Case-insensitive presence check for a response/request header name.
+inline bool has_header(const Headers& hs, std::string_view name) noexcept {
+  for (const auto& h : hs) {
+    if (h.first.size() != name.size()) continue;
+    bool eq = true;
+    for (size_t i = 0; i < name.size() && eq; ++i) {
+      char a = h.first[i], b = name[i];
+      if (a >= 'A' && a <= 'Z') a = static_cast<char>(a + 32);
+      if (b >= 'A' && b <= 'Z') b = static_cast<char>(b + 32);
+      eq = a == b;
+    }
+    if (eq) return true;
+  }
+  return false;
+}
+
+// Pseudo field carrying a custom HTTP/1 reason phrase from the application;
+// never sent as a header (HTTP/2 and HTTP/3 have no reason phrase).
+inline constexpr std::string_view kReasonField = ":reason";
+
+// A bodiless HEAD response may advertise the length of the GET body
+// (RFC 9110 9.3.2): the handler's Content-Length is kept, not replaced by 0.
+inline bool head_keeps_length(bool is_head, size_t body_size, const Headers& hs) noexcept {
+  return is_head && body_size == 0 && has_header(hs, "content-length");
+}
 using Clock = std::chrono::steady_clock;
 
 // Error categories surfaced to Python (mapped to exception classes there).
@@ -32,11 +58,26 @@ enum class ErrorKind : int {
   internal = 10,
 };
 
+// Finer classification where Python maps one kind onto several exception
+// types (ConnectTimeout / PoolTimeout / ReadTimeout / WriteTimeout,
+// DecodingError). Never inferred from the message text.
+enum class ErrorDetail : int {
+  none = 0,
+  connect_timeout = 1,
+  pool_timeout = 2,
+  read_timeout = 3,
+  write_timeout = 4,
+  decoding = 5,
+};
+
 struct Error {
   ErrorKind kind = ErrorKind::none;
   std::string message;
+  ErrorDetail detail = ErrorDetail::none;
   explicit operator bool() const noexcept { return kind != ErrorKind::none; }
-  static Error make(ErrorKind k, std::string m) { return Error{k, std::move(m)}; }
+  static Error make(ErrorKind k, std::string m, ErrorDetail d = ErrorDetail::none) {
+    return Error{k, std::move(m), d};
+  }
 };
 
 // An immutable byte payload with shared ownership. `owner` keeps whatever

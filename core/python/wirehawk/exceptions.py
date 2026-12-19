@@ -43,6 +43,17 @@ class ErrorKind(IntEnum):
     INTERNAL = 10
 
 
+class ErrorDetail(IntEnum):
+    """Native error sub-codes (mirrors ``wh::ErrorDetail``)."""
+
+    NONE = 0
+    CONNECT_TIMEOUT = 1
+    POOL_TIMEOUT = 2
+    READ_TIMEOUT = 3
+    WRITE_TIMEOUT = 4
+    DECODING = 5
+
+
 class WirehawkError(Exception):
     """Base class for every wirehawk error."""
 
@@ -132,21 +143,27 @@ _SIMPLE: dict[ErrorKind, type[WirehawkError]] = {
 }
 
 
-def error_from_native(kind: int, message: str) -> WirehawkError:
+_BY_DETAIL: dict[ErrorDetail, type[WirehawkError]] = {
+    ErrorDetail.CONNECT_TIMEOUT: ConnectTimeout,
+    ErrorDetail.POOL_TIMEOUT: PoolTimeout,
+    ErrorDetail.READ_TIMEOUT: ReadTimeout,
+    ErrorDetail.WRITE_TIMEOUT: WriteTimeout,
+    ErrorDetail.DECODING: DecodingError,
+}
+
+
+def error_from_native(kind: int, message: str, detail: int = 0) -> WirehawkError:
     """Build the Python exception for a native error (registered with ``_core``)."""
     try:
         k = ErrorKind(kind)
     except ValueError:
         return WirehawkError(message)
+    try:
+        exc_type = _BY_DETAIL.get(ErrorDetail(detail))
+    except ValueError:
+        exc_type = None
+    if exc_type is not None:
+        return exc_type(message)
     if k is ErrorKind.TIMEOUT:
-        lowered = message.lower()
-        if "connect" in lowered:
-            return ConnectTimeout(message)
-        if "pool" in lowered:
-            return PoolTimeout(message)
-        if "write" in lowered:
-            return WriteTimeout(message)
-        return ReadTimeout(message)
-    if k is ErrorKind.PROTOCOL and ("compressed" in message or "encoding" in message):
-        return DecodingError(message)
+        return ReadTimeout(message)  # an unclassified deadline (e.g. server side)
     return _SIMPLE.get(k, WirehawkError)(message)

@@ -1,0 +1,42 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pytest-wirehawk"
+version = "0.1.0"
+description = "pytest plugin for wirehawk: test servers and clients, and mocking of wirehawk.client requests"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+authors = [{ name = "Social Home" }]
+# The server helpers (TestServer, TestClient, wirehawk_server, ...) also need
+# wirehawk-server; it is imported lazily, so mocking works with the client alone.
+dependencies = [
+  "wirehawk-client==0.1.0",
+  "pytest>=8.0",
+  "pytest-asyncio>=0.24",
+]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Framework :: AsyncIO",
+  "Framework :: Pytest",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3 :: Only",
+  "Topic :: Internet :: WWW/HTTP",
+  "Topic :: Software Development :: Testing",
+  "Topic :: Software Development :: Testing :: Mocking",
+  "Typing :: Typed",
+]
+
+[project.optional-dependencies]
+server = ["wirehawk-server==0.1.0"]
+
+[project.entry-points.pytest11]
+wirehawk = "wirehawk.testing.plugin"
+
+[project.urls]
+Homepage = "https://github.com/social-home-io/wirehawk"
+
+[tool.hatch.build.targets.wheel]
+only-include = ["wirehawk/testing"]

@@ -522,3 +522,23 @@ def test_default_client_is_shared_and_recreated(default_client):
     default_client.close()
     assert b.is_closed
     default_client.close()  # no client: no-op
+
+
+def test_async_client_reused_across_event_loops(srv, cfg):
+    """The client's cached LoopBridge must not keep a finished loop alive or break on the next one."""
+    c = AsyncClient(cfg, base_url=srv.url())
+
+    async def one() -> int:
+        return (await c.get("/echo")).status_code
+
+    assert asyncio.run(one()) == 200
+    gc.collect()  # the first loop is gone; the client still holds its (closed) bridge
+    assert c._bridge is not None and c._bridge.closed
+
+    async def last() -> int:
+        try:
+            return await one()
+        finally:
+            await c.aclose()
+
+    assert asyncio.run(last()) == 200

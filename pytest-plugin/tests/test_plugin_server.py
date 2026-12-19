@@ -1,0 +1,261 @@
+"""TestServer / TestClient / SyncTestClient and the server fixtures (used directly)."""
+
+from __future__ import annotations
+
+import socket
+import sys
+from collections.abc import Callable
+from typing import Any
+
+import pytest
+from wirehawk import ConnectError
+from wirehawk.client import AsyncClient, Client
+from wirehawk.testing import SyncTestClient, TestClient, TestServer
+from wirehawk.testing.plugin import WirehawkClientFactory, WirehawkServerFactory, WirehawkSyncClientFactory
+from wirehawk.web import (
+    Application,
+    ExecutionMode,
+    Request,
+    Response,
+    ServerConfig,
+    SyncRequest,
+    TimeoutsConfig,
+    json_response,
+)
+
+
+def make_app(*, with_async: bool = True) -> Application:
+    app = Application()
+    app.state["events"] = []
+    app.on_startup.append(lambda a: a.state["events"].append("startup"))
+    app.on_cleanup.append(lambda a: a.state["events"].append("cleanup"))
+
+    @app.get("/sync")
+    def sync_handler(request: SyncRequest) -> Response:
+        return json_response({"kind": "sync", "q": request.query.get("q")})
+
+    @app.post("/echo")
+    def echo(request: SyncRequest) -> Response:
+        return Response(body=request.read(), content_type="application/octet-stream")
+
+    if with_async:
+
+        @app.get("/async/{name}")
+        async def async_handler(request: Request) -> Response:
+            return Response(text=f"hello {request.match_info['name']}")
+
+        @app.websocket("/ws")
+        async def ws(request: Request) -> None:
+            sock = await request.websocket()
+            async for msg in sock:
+                await sock.send_text(msg.data.upper())
+
+    return app
+
+
+def port_closed(port: int) -> bool:
+    with socket.socket() as s:
+        s.settimeout(1)
+        return s.connect_ex(("127.0.0.1", port)) != 0
+
+
+# ---------------------------------------------------------------- async
+async def test_test_client_async_and_sync_handlers() -> None:
+    app = make_app()
+    async with TestClient(TestServer(app)) as client:
+        r = await client.get("/async/hawk")
+        assert r.status_code == 200 and r.text == "hello hawk"
+        assert (await client.get("/sync", params={"q": "x"})).json() == {"kind": "sync", "q": "x"}
+        assert (await client.post("/echo", content=b"abc")).content == b"abc"
+        assert client.url("/sync") == client.server.url("sync") == f"http://127.0.0.1:{client.server.port}/sync"
+        assert client.app is app and app.state["events"] == ["startup"]
+        port = client.server.port
+    assert app.state["events"] == ["startup", "cleanup"]
+    assert not client.server.started and port_closed(port)
+
+
+async def test_test_client_websocket() -> None:
+    async with TestClient(make_app()) as client:
+        async with await client.websocket("/ws") as ws:
+            await ws.send_text("hi")
+            assert await ws.receive_text() == "HI"
+
+
+async def test_threaded_mode_from_async_test() -> None:
+    server = TestServer(make_app(with_async=False), mode=ExecutionMode.THREADED)
+    assert server.threaded
+    async with TestClient(server) as client:
+        assert (await client.get("/sync")).json()["kind"] == "sync"
+        assert "mode=threaded" in repr(server) and repr(client).startswith("<TestClient <TestServer http://")
+    assert not server.started
+
+
+async def test_test_server_properties_and_errors() -> None:
+    server = TestServer(make_app())
+    assert repr(server).startswith("<TestServer not started")
+    with pytest.raises(RuntimeError, match="not started"):
+        server.url("/")
+    async with server:
+        assert server.started and server.host == "127.0.0.1" and server.scheme == "http"
+        assert server.base_url == f"http://127.0.0.1:{server.port}"
+        with pytest.raises(RuntimeError, match="already started"):
+            await server.start()
+        with pytest.raises(RuntimeError, match="already started"):
+            server.start_sync()
+        with pytest.raises(RuntimeError, match="await close"):
+            server.close_sync()
+        assert server.started
+        async with AsyncClient(trust_env=False) as c:
+            assert (await c.get(server.url("/async/x"))).text == "hello x"
+    await server.close()  # idempotent
+
+
+async def test_failed_start_resets_the_server() -> None:
+    app = make_app()  # has async handlers: invalid in threaded mode
+    server = TestServer(app, mode=ExecutionMode.THREADED)
+    with pytest.raises(TypeError, match="threaded mode"):
+        await server.start()
+    assert server.server is None
+    with pytest.raises(TypeError, match="threaded mode"):
+        server.start_sync()
+    assert server.server is None
+
+
+async def test_config_is_kept_but_listen_replaced() -> None:
+    config = ServerConfig(timeouts=TimeoutsConfig(shutdown_grace=0.5), server_header="test-server")
+    server = TestServer(make_app(), config=config, host="127.0.0.1", port=0)
+    assert server.config.timeouts.shutdown_grace == 0.5
+    assert [(spec.host, spec.port) for spec in server.config.listen] == [("127.0.0.1", 0)]
+    async with TestClient(server) as client:
+        assert (await client.get("/sync")).headers["server"] == "test-server"
+
+
+async def test_client_does_not_close_a_server_it_did_not_start() -> None:
+    async with TestServer(make_app()) as server:
+        async with TestClient(server) as client:
+            assert (await client.get("/sync")).status_code == 200
+        assert server.started
+        with SyncTestClient(TestServer(make_app())) as sc:  # sync client next to it
+            assert sc.get("/sync").status_code == 200
+
+
+async def test_tls_server(self_signed: Any) -> None:
+    server = TestServer(make_app(), tls=self_signed.server_tls())
+    async with TestClient(server, verify=str(self_signed.cert)) as client:
+        assert server.scheme == "https"
+        r = await client.get("/async/tls")
+        assert r.text == "hello tls" and r.tls is not None
+        assert r.http_version == "HTTP/2"  # ALPN
+
+
+async def test_sync_started_server_closes_from_async() -> None:
+    server = TestServer(make_app())
+    server.start_sync()
+    assert server.started
+    await server.close()
+    assert not server.started
+
+
+# ---------------------------------------------------------------- sync
+def test_sync_test_client_auto_mode() -> None:
+    app = make_app()
+    with SyncTestClient(app) as client:
+        assert client.get("/async/x").text == "hello x"
+        assert client.get("/sync").json()["kind"] == "sync"
+        assert client.app is app and client.url("/a").endswith("/a")
+        assert repr(client).startswith("<SyncTestClient <TestServer http://127.0.0.1:")
+        port = client.server.port
+    assert port_closed(port) and app.state["events"] == ["startup", "cleanup"]
+
+
+def test_sync_test_client_threaded_mode() -> None:
+    server = TestServer(make_app(with_async=False), mode=ExecutionMode.THREADED)
+    with SyncTestClient(server) as client:
+        assert client.post("/echo", content=b"x" * 10_000).content == b"x" * 10_000
+    assert not server.started
+
+
+def test_sync_server_context_manager() -> None:
+    with TestServer(make_app()) as server, Client(trust_env=False) as c:
+        assert c.get(server.url("/sync")).status_code == 200
+        port = server.port
+    assert port_closed(port)
+    server.close_sync()  # idempotent
+
+
+def test_sync_server_with_shared_client_sees_closed_port() -> None:
+    with TestServer(make_app()) as server:
+        url = server.url("/sync")
+    with Client(trust_env=False) as c, pytest.raises(ConnectError):
+        c.get(url)
+
+
+# ---------------------------------------------------------------- fixtures used directly
+async def test_wirehawk_server_fixture(wirehawk_server: WirehawkServerFactory) -> None:
+    server = await wirehawk_server(make_app())
+    other = await wirehawk_server(make_app(with_async=False), mode=ExecutionMode.THREADED)
+    async with AsyncClient(trust_env=False) as c:
+        assert (await c.get(server.url("/async/a"))).text == "hello a"
+        assert (await c.get(other.url("/sync"))).status_code == 200
+
+
+async def test_wirehawk_client_fixture(
+    wirehawk_client: WirehawkClientFactory, wirehawk_server: WirehawkServerFactory
+) -> None:
+    client = await wirehawk_client(make_app())
+    assert (await client.get("/async/b")).text == "hello b"
+    server = await wirehawk_server(make_app())
+    client2 = await wirehawk_client(server, http2=True)
+    assert client2.server is server
+    client3 = await wirehawk_client(make_app(with_async=False), server_kwargs={"mode": ExecutionMode.THREADED})
+    assert client3.server.threaded
+    with pytest.raises(TypeError, match="server_kwargs"):
+        await wirehawk_client(server, server_kwargs={"tls": None})
+
+
+def test_wirehawk_sync_client_fixture(wirehawk_sync_client: WirehawkSyncClientFactory) -> None:
+    client = wirehawk_sync_client(make_app())
+    assert client.get("/sync").status_code == 200
+    client2 = wirehawk_sync_client(make_app(with_async=False), server_kwargs={"mode": ExecutionMode.THREADED})
+    assert client2.get("/sync").status_code == 200
+    server = TestServer(make_app())
+    with server:
+        client3 = wirehawk_sync_client(server)
+        assert client3.get("/sync").status_code == 200
+        with pytest.raises(TypeError, match="server_kwargs"):
+            wirehawk_sync_client(server, server_kwargs={"tls": None})
+
+
+def test_unused_port(wirehawk_unused_port: Callable[[], int]) -> None:
+    port = wirehawk_unused_port()
+    assert 0 < port < 65536
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", port))
+
+
+def test_missing_server_distribution_gives_a_clear_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    import wirehawk.testing
+
+    monkeypatch.delitem(sys.modules, "wirehawk.testing.server")
+    monkeypatch.delattr(wirehawk.testing, "server", raising=False)
+    monkeypatch.setitem(sys.modules, "wirehawk.web", None)
+    with pytest.raises(ImportError, match=r"pip install wirehawk-server"):
+        wirehawk.testing.TestServer  # noqa: B018
+    with pytest.raises(AttributeError, match="no attribute 'Nope'"):
+        wirehawk.testing.Nope  # noqa: B018
+    from wirehawk.testing import MockRouter  # mocking needs only the client
+
+    assert MockRouter
+
+
+def test_sync_start_error_in_auto_mode() -> None:
+    app = make_app()
+
+    def blocking_middleware(request: Any, handler: Any) -> Any:
+        return handler(request)
+
+    app.middlewares.append(blocking_middleware)
+    server = TestServer(app)
+    with pytest.raises(TypeError, match="async middlewares"):
+        server.start_sync()
+    assert server.server is None and not server.started

@@ -124,7 +124,7 @@ class RunThread:
         return self
 
     def stop(self, timeout: float = DEADLINE) -> bool:
-        # request_stop() is a no-op until serve_forever() has created its stop event: retry.
+        # request_stop() is remembered even before serve_forever() runs; retrying is harmless.
         end = time.monotonic() + timeout
         while self.thread.is_alive() and time.monotonic() < end:
             self.server.request_stop()
@@ -272,10 +272,6 @@ async def test_bind_failure_on_second_address() -> None:
         blocker.close()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG: Server.start() runs on_startup hooks but never runs on_shutdown/on_cleanup when binding fails",
-)
 async def test_bind_failure_runs_cleanup_hooks() -> None:
     app = async_app()
     calls = hooks(app)
@@ -286,6 +282,39 @@ async def test_bind_failure_runs_cleanup_hooks() -> None:
     finally:
         blocker.close()
     assert calls == ["startup", "shutdown", "cleanup"]
+
+
+def test_threaded_bind_failure_runs_cleanup_hooks() -> None:
+    app = sync_app()
+    calls = hooks(app)
+    blocker = occupied_port()
+    try:
+        server = Server(
+            app, config(ListenConfig(host="127.0.0.1", port=blocker.getsockname()[1]), mode=ExecutionMode.THREADED)
+        )
+        with pytest.raises(WirehawkError):
+            server.start_threaded()
+    finally:
+        blocker.close()
+    assert calls == ["startup", "shutdown", "cleanup"]
+
+
+async def test_bind_failure_hook_errors_do_not_mask_the_bind_error(caplog: pytest.LogCaptureFixture) -> None:
+    app = async_app()
+    calls = hooks(app)
+
+    def bad_shutdown(_app: Application) -> None:
+        raise RuntimeError("shutdown hook failed")
+
+    app.on_shutdown.insert(0, bad_shutdown)
+    blocker = occupied_port()
+    try:
+        with pytest.raises(WirehawkError):
+            await Server(app, config(ListenConfig(host="127.0.0.1", port=blocker.getsockname()[1]))).start()
+    finally:
+        blocker.close()
+    assert calls == ["startup", "cleanup"]
+    assert "after a failed server start" in caplog.text
 
 
 async def test_serve_forever_and_request_stop() -> None:
@@ -362,10 +391,108 @@ async def test_zero_shutdown_grace_drops_inflight_requests() -> None:
     finally:
         t0 = time.monotonic()
         await server.stop()
-    # stop() still waits for the dispatcher to drain (up to 1 s), but does not wait the full grace
-    assert time.monotonic() - t0 < 3.0
+    # with no grace the handler is cancelled right away
+    assert time.monotonic() - t0 < 1.0
     with pytest.raises((OSError, http.client.HTTPException)):
         await asyncio.wait_for(req, DEADLINE)
+
+
+async def test_stop_cancels_handlers_after_grace_then_runs_cleanup() -> None:
+    entered = threading.Event()
+    events: list[str] = []
+    app = Application()
+
+    @app.get("/forever")
+    async def forever(request: Request) -> Response:
+        entered.set()
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.05)  # some unwinding work
+            events.append("handler cancelled")
+            raise
+        return Response(text="never")
+
+    app.on_shutdown.append(lambda _app: events.append("shutdown"))
+    app.on_cleanup.append(lambda _app: events.append("cleanup"))
+    server = Server(app, config(timeouts=TimeoutsConfig(shutdown_grace=0.3)))
+    await server.start()
+    port = server.addresses[0].port
+    req = asyncio.create_task(asyncio.to_thread(get, port, "/forever"))
+    assert await asyncio.to_thread(entered.wait, DEADLINE)
+    t0 = time.monotonic()
+    await server.stop()
+    elapsed = time.monotonic() - t0
+    assert 0.25 <= elapsed < 2.0, elapsed  # waited the grace period, not the handler's 60 s
+    assert events == ["shutdown", "handler cancelled", "cleanup"]
+    assert not server._dispatcher.tasks  # type: ignore[union-attr]
+    with pytest.raises((OSError, http.client.HTTPException)):
+        await asyncio.wait_for(req, DEADLINE)
+
+
+async def test_stop_closes_listeners_before_shutdown_hooks() -> None:
+    app = async_app()
+    refused: list[bool] = []
+    server = Server(app, config())
+
+    async def probe(_app: Application) -> None:
+        try:
+            await asyncio.to_thread(get, port, "/", "127.0.0.1", 1.0)
+            refused.append(False)
+        except OSError:
+            refused.append(True)
+
+    app.on_shutdown.append(probe)
+    await server.start()
+    port = server.addresses[0].port
+    await server.stop()
+    assert refused == [True]
+
+
+@pytest.mark.parametrize("failing", ["shutdown", "cleanup"])
+async def test_stop_always_stops_native_server_when_a_hook_raises(failing: str) -> None:
+    app = async_app()
+    calls: list[str] = []
+
+    def hook(name: str) -> Callable[[Application], None]:
+        def run(_app: Application) -> None:
+            calls.append(name)
+            if name == failing:
+                raise RuntimeError(f"{name} hook failed")
+
+        return run
+
+    app.on_shutdown.append(hook("shutdown"))
+    app.on_cleanup.append(hook("cleanup"))
+    server = Server(app, config())
+    await server.start()
+    port = server.addresses[0].port
+    with pytest.raises(RuntimeError, match=f"{failing} hook failed"):
+        await server.stop()
+    assert calls == ["shutdown", "cleanup"]
+    assert not server.running
+    with pytest.raises(OSError):
+        await asyncio.to_thread(get, port, "/", "127.0.0.1", 1.0)
+
+
+def test_threaded_stop_runs_cleanup_when_shutdown_hook_raises() -> None:
+    app = sync_app()
+    calls: list[str] = []
+
+    def bad(_app: Application) -> None:
+        calls.append("shutdown")
+        raise RuntimeError("boom")
+
+    app.on_shutdown.append(bad)
+    app.on_cleanup.append(lambda _app: calls.append("cleanup"))
+    server = Server(app, config(mode=ExecutionMode.THREADED))
+    server.start_threaded()
+    port = server.addresses[0].port
+    with pytest.raises(RuntimeError, match="boom"):
+        server.stop_threaded()
+    assert calls == ["shutdown", "cleanup"]
+    with pytest.raises(OSError):
+        get(port, "/", "127.0.0.1", 1.0)
 
 
 # ---------------------------------------------------------------- threaded lifecycle
@@ -477,11 +604,6 @@ def test_run_propagates_bind_failure() -> None:
         blocker.close()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG: request_stop() before serve_forever() creates its stop event is silently lost "
-    "(e.g. SIGTERM during startup)",
-)
 def test_request_stop_during_startup_is_honoured() -> None:
     app = async_app()
     server = Server(app, config())
@@ -494,6 +616,33 @@ def test_request_stop_during_startup_is_honoured() -> None:
     finally:
         assert rt.stop()
     assert not hung, "run() kept serving after a stop was requested during startup"
+
+
+def test_threaded_request_stop_during_startup_is_honoured() -> None:
+    app = sync_app()
+    server = Server(app, config(mode=ExecutionMode.THREADED))
+    app.on_startup.append(lambda _app: server.request_stop())
+    rt = RunThread(server)
+    rt.thread.start()
+    try:
+        rt.thread.join(2.0)
+        hung = rt.thread.is_alive()
+    finally:
+        assert rt.stop()
+    assert not hung, "run() kept serving after a stop was requested during startup"
+
+
+async def test_request_stop_before_serve_forever() -> None:
+    server = Server(async_app(), config())
+    server.request_stop()
+    await asyncio.wait_for(server.serve_forever(), DEADLINE)
+    assert not server.running
+    # the request was consumed: a new serve cycle runs until asked again
+    task = asyncio.create_task(server.serve_forever())
+    await asyncio.sleep(0.1)
+    assert server.running
+    server.request_stop()
+    await asyncio.wait_for(task, DEADLINE)
 
 
 # ---------------------------------------------------------------- blocking run() in the main thread with signals
@@ -658,11 +807,6 @@ print("OK")
 """
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG: Exchange.abort() after the response head was sent kills the process "
-    "('pure virtual method called' -> std::terminate) in H1ServerConn::abort_exchange/close_now",
-)
 @pytest.mark.parametrize("mode", ["threaded", "async"])
 def test_handler_error_after_head_drops_connection(mode: str) -> None:
     proc = subprocess.run(
@@ -681,7 +825,7 @@ class _FakeExchange:
 
 
 async def test_channels_forward_abort_to_the_exchange() -> None:
-    # Unit-level check of the channel wrappers (the end-to-end path above currently crashes natively).
+    # Unit-level check of the channel wrappers.
     ex = _FakeExchange()
     bridge = LoopBridge.current()
     ach = AsyncChannel(ex, bridge)  # type: ignore[arg-type]
