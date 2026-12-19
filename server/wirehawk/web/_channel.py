@@ -62,7 +62,7 @@ class NativeExchange(Protocol):
 class AsyncChannel:
     """Exchange operations completing on the event loop."""
 
-    __slots__ = ("_bridge", "_ex", "_loop", "_native", "_pending_read", "started")
+    __slots__ = ("_bridge", "_ex", "_loop", "_native", "_pending_read", "_reading", "started")
 
     is_async = True
 
@@ -74,6 +74,7 @@ class AsyncChannel:
         self.started = False  # a response head was (or is being) sent
         #: A native body read whose caller was cancelled: the next read() takes its chunk.
         self._pending_read: asyncio.Future[bytes] | None = None
+        self._reading = False  # a caller is awaiting ``_pending_read``
 
     @property
     def exchange(self) -> NativeExchange:
@@ -85,15 +86,22 @@ class AsyncChannel:
         self._ex.respond(status, headers, body)
 
     async def read(self) -> bytes:
+        if self._reading:
+            # A concurrent read: let the native side report it.
+            other: asyncio.Future[bytes] = self._loop.create_future()
+            self._ex.read(self._native, other)
+            return await other
         fut = self._pending_read
         if fut is None:
             fut = self._pending_read = self._loop.create_future()
             self._ex.read(self._native, fut)
         # Shielded: cancelling the caller (wait_for, ...) must not lose the
         # chunk the native read delivers; the next read() picks it up.
+        self._reading = True
         try:
             return await asyncio.shield(fut)
         finally:
+            self._reading = False
             if fut.done():
                 self._pending_read = None
 

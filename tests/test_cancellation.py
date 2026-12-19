@@ -32,6 +32,14 @@ def make_app() -> Application:
         await resp.write_eof()
         return resp
 
+    @app.post("/twice")
+    async def twice(request: Request) -> Response:
+        # Two reads at once: one gets the chunk, the other the native error;
+        # never the same chunk twice.
+        ch = request._channel
+        got = await asyncio.gather(ch.read(), ch.read(), return_exceptions=True)
+        return Response(text=" ".join(type(g).__name__ if isinstance(g, BaseException) else g.decode() for g in got))
+
     @app.websocket("/ws")
     async def ws_late(request: Request) -> None:
         ws = await request.websocket()
@@ -122,6 +130,13 @@ async def test_cancelled_stream_read_releases_connection(serve):
             start = time.perf_counter()
             assert (await c.get(srv.url() + "/fast")).text == "ok"
             assert time.perf_counter() - start < 0.5
+
+
+async def test_concurrent_body_reads_do_not_share_a_chunk(serve):
+    with serve(make_app()) as srv:
+        async with AsyncClient(config=ClientConfig(trust_env=False)) as c:
+            r = await c.post(srv.url() + "/twice", content=b"body")
+            assert r.text.split(" ").count("body") == 1, r.text
 
 
 async def test_websocket_receive_timeout_loses_no_message(serve):
