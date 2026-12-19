@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 import wirehawk
-from wirehawk import ConnectError, WirehawkError
+from wirehawk import ConnectError, WebSocketHandshakeError, WirehawkError
 from wirehawk.client import (
     AsyncClient,
     Client,
@@ -486,7 +486,7 @@ def test_sync_websocket_headers_and_subprotocols(srv, cfg):
 
 
 def test_sync_websocket_rejects_unexpected_subprotocol(srv, cfg):
-    with Client(cfg) as c, pytest.raises(ConnectError, match="unexpected subprotocol 'rogue'"):
+    with Client(cfg) as c, pytest.raises(WebSocketHandshakeError, match="unexpected subprotocol 'rogue'"):
         c.websocket(srv.url() + "/rogue-ws", subprotocols=["chat"])
 
 
@@ -532,7 +532,7 @@ async def test_async_websocket_headers_and_rogue_subprotocol(srv, cfg):
             assert ws.subprotocol == "chat"
             await ws.send_text("hi")
             assert await ws.receive_text() == "hi"
-        with pytest.raises(ConnectError, match="unexpected subprotocol 'rogue'"):
+        with pytest.raises(WebSocketHandshakeError, match="unexpected subprotocol 'rogue'"):
             await c.websocket(srv.url() + "/rogue-ws", subprotocols=["chat"])
 
 

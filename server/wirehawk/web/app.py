@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from .config import ServerConfig
 from .middleware import MiddlewareFunc
-from .routing import Handler, Route, RouteDef, Router
+from .routing import Handler, Route, RouteDecorators, RouteDef, Router
 from .static import StaticFiles
 
 if TYPE_CHECKING:
@@ -20,7 +20,7 @@ __all__ = ["Application", "LifecycleHook"]
 LifecycleHook = Callable[["Application"], Awaitable[None] | None]
 
 
-class Application:
+class Application(RouteDecorators):
     """A web application.
 
     Handlers may be ``async def`` (receive :class:`~wirehawk.web.Request`)
@@ -73,37 +73,8 @@ class Application:
         for r in routes:
             self.add_route(r.method, r.path, r.handler, name=r.name)
 
-    def route(self, method: str, path: str, *, name: str | None = None) -> Callable[[Handler], Handler]:
-        def decorator(handler: Handler) -> Handler:
-            self.add_route(method, path, handler, name=name)
-            return handler
-
-        return decorator
-
-    def get(self, path: str, *, name: str | None = None) -> Callable[[Handler], Handler]:
-        return self.route("GET", path, name=name)
-
-    def post(self, path: str, *, name: str | None = None) -> Callable[[Handler], Handler]:
-        return self.route("POST", path, name=name)
-
-    def put(self, path: str, *, name: str | None = None) -> Callable[[Handler], Handler]:
-        return self.route("PUT", path, name=name)
-
-    def patch(self, path: str, *, name: str | None = None) -> Callable[[Handler], Handler]:
-        return self.route("PATCH", path, name=name)
-
-    def delete(self, path: str, *, name: str | None = None) -> Callable[[Handler], Handler]:
-        return self.route("DELETE", path, name=name)
-
-    def websocket(self, path: str, *, name: str | None = None) -> Callable[[Handler], Handler]:
-        """Route for WebSocket handlers (GET upgrades and HTTP/2-3 extended CONNECT)."""
-
-        def decorator(handler: Handler) -> Handler:
-            self.add_route("GET", path, handler, name=name)
-            self.add_route("CONNECT", path, handler)
-            return handler
-
-        return decorator
+    def _register(self, method: str, path: str, handler: Handler, name: str | None) -> None:
+        self.add_route(method, path, handler, name=name)
 
     def add_static(
         self,

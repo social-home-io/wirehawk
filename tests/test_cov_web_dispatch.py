@@ -19,6 +19,7 @@ from wirehawk.web import (
     Middleware,
     Request,
     Response,
+    RouteTableDef,
     ServerConfig,
     SyncMiddleware,
     SyncRequest,
@@ -86,6 +87,38 @@ def test_websocket_decorator_registers_get_and_connect():
 
     assert sorted(r.method for r in app.router) == ["CONNECT", "GET"]
     assert app.url_for("ws") == "/ws"
+
+
+@pytest.mark.parametrize("kind", ["app", "table"])
+def test_route_decorators_are_symmetric(kind):
+    """Application and RouteTableDef offer the same decorators, all returning the handler unchanged."""
+    app = Application()
+    target = app if kind == "app" else RouteTableDef()
+
+    async def h(request: Request) -> Response:
+        return Response()
+
+    for verb in ("get", "head", "post", "put", "patch", "delete", "options"):
+        assert getattr(target, verb)(f"/{verb}")(h) is h
+    assert target.view("/view", name="v")(h) is h
+    assert target.websocket("/ws", name="ws")(h) is h
+    assert target.route("TRACE", "/trace")(h) is h
+    if isinstance(target, RouteTableDef):
+        app.add_routes(target)
+    assert sorted((r.method, r.path) for r in app.router) == [
+        ("*", "/view"),
+        ("CONNECT", "/ws"),
+        ("DELETE", "/delete"),
+        ("GET", "/get"),
+        ("GET", "/ws"),
+        ("HEAD", "/head"),
+        ("OPTIONS", "/options"),
+        ("PATCH", "/patch"),
+        ("POST", "/post"),
+        ("PUT", "/put"),
+        ("TRACE", "/trace"),
+    ]
+    assert app.url_for("v") == "/view" and app.url_for("ws") == "/ws"
 
 
 def test_lifecycle_hooks_run_with_server(serve):

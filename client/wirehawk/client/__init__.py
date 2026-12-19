@@ -3,7 +3,7 @@
 from wirehawk.tls import TLSConfig
 from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocketConfig
 
-from ._base import USE_CLIENT_DEFAULT, AuthInput, RequestKwargs
+from ._base import USE_CLIENT_DEFAULT, AuthInput, ClientOptions, RequestKwargs
 from .api import delete, get, head, options, patch, post, put, request, stream, websocket_connect
 from .async_client import AsyncClient
 from .auth import Auth, BasicAuth, BearerAuth, DigestAuth, FunctionAuth
@@ -22,6 +22,7 @@ __all__ = [
     "BearerAuth",
     "Client",
     "ClientConfig",
+    "ClientOptions",
     "Cookie",
     "CookieJar",
     "DigestAuth",

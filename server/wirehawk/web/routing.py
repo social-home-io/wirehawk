@@ -5,12 +5,15 @@ from __future__ import annotations
 import functools
 import inspect
 import re
+from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, NoReturn
 
-__all__ = ["Handler", "MatchInfo", "Route", "RouteDef", "RouteTableDef", "Router", "RouteMatch"]
+__all__ = ["Handler", "MatchInfo", "Route", "RouteDecorators", "RouteDef", "RouteTableDef", "Router", "RouteMatch"]
 
+#: A request handler: ``async def h(request: Request) -> StreamResponse | None``
+#: or ``def h(request: SyncRequest) -> StreamResponse | None`` (or a callable object).
 Handler = Callable[..., Any]
 
 _PARAM = re.compile(r"\{(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?::(?P<regex>[^{}]*(?:\{[^{}]*\}[^{}]*)*))?\}")
@@ -194,36 +197,70 @@ class RouteDef:
     name: str | None = None
 
 
-@dataclass(slots=True)
-class RouteTableDef:
-    """Decorator-based route collection (``routes = RouteTableDef(); @routes.get("/")``)."""
+class RouteDecorators(ABC):
+    """The route decorators of :class:`~wirehawk.web.Application` and :class:`RouteTableDef`.
 
-    routes: list[RouteDef] = field(default_factory=list)
+    Each returns the decorated handler unchanged (its type included), so
+    decorated functions keep their signatures for type checkers.
+    """
 
-    def route(self, method: str, path: str, *, name: str | None = None) -> Callable[[Handler], Handler]:
-        def decorator(handler: Handler) -> Handler:
-            self.routes.append(RouteDef(method, path, handler, name))
+    __slots__ = ()
+
+    @abstractmethod
+    def _register(self, method: str, path: str, handler: Handler, name: str | None) -> None: ...
+
+    def route[H: Handler](self, method: str, path: str, *, name: str | None = None) -> Callable[[H], H]:
+        def decorator(handler: H) -> H:
+            self._register(method, path, handler, name)
             return handler
 
         return decorator
 
-    def get(self, path: str, *, name: str | None = None) -> Callable[[Handler], Handler]:
+    def get[H: Handler](self, path: str, *, name: str | None = None) -> Callable[[H], H]:
+        """GET (HEAD requests are served by the GET route unless a HEAD route exists)."""
         return self.route("GET", path, name=name)
 
-    def post(self, path: str, *, name: str | None = None) -> Callable[[Handler], Handler]:
+    def head[H: Handler](self, path: str, *, name: str | None = None) -> Callable[[H], H]:
+        return self.route("HEAD", path, name=name)
+
+    def post[H: Handler](self, path: str, *, name: str | None = None) -> Callable[[H], H]:
         return self.route("POST", path, name=name)
 
-    def put(self, path: str, *, name: str | None = None) -> Callable[[Handler], Handler]:
+    def put[H: Handler](self, path: str, *, name: str | None = None) -> Callable[[H], H]:
         return self.route("PUT", path, name=name)
 
-    def patch(self, path: str, *, name: str | None = None) -> Callable[[Handler], Handler]:
+    def patch[H: Handler](self, path: str, *, name: str | None = None) -> Callable[[H], H]:
         return self.route("PATCH", path, name=name)
 
-    def delete(self, path: str, *, name: str | None = None) -> Callable[[Handler], Handler]:
+    def delete[H: Handler](self, path: str, *, name: str | None = None) -> Callable[[H], H]:
         return self.route("DELETE", path, name=name)
 
-    def view(self, path: str, *, name: str | None = None) -> Callable[[Handler], Handler]:
+    def options[H: Handler](self, path: str, *, name: str | None = None) -> Callable[[H], H]:
+        return self.route("OPTIONS", path, name=name)
+
+    def view[H: Handler](self, path: str, *, name: str | None = None) -> Callable[[H], H]:
+        """Every method (``*``): the handler dispatches on ``request.method`` itself."""
         return self.route("*", path, name=name)
+
+    def websocket[H: Handler](self, path: str, *, name: str | None = None) -> Callable[[H], H]:
+        """Route for WebSocket handlers (GET upgrades and HTTP/2-3 extended CONNECT)."""
+
+        def decorator(handler: H) -> H:
+            self._register("GET", path, handler, name)
+            self._register("CONNECT", path, handler, None)
+            return handler
+
+        return decorator
+
+
+@dataclass(slots=True)
+class RouteTableDef(RouteDecorators):
+    """Decorator-based route collection (``routes = RouteTableDef(); @routes.get("/")``)."""
+
+    routes: list[RouteDef] = field(default_factory=list)
+
+    def _register(self, method: str, path: str, handler: Handler, name: str | None) -> None:
+        self.routes.append(RouteDef(method, path, handler, name))
 
     def __iter__(self) -> Iterator[RouteDef]:
         return iter(self.routes)
