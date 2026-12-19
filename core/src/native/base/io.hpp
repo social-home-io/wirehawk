@@ -69,7 +69,14 @@ class Engine : public std::enable_shared_from_this<Engine> {
   IoThread& next() noexcept;
   IoThread& at(size_t i) noexcept { return *threads_[i % threads_.size()]; }
   size_t size() const noexcept { return threads_.size(); }
+  // Stop the loops, join the threads and drop queued tasks. Idempotent.
   void stop();
+  // Stop the loops and join the threads, keeping queued tasks (they are
+  // dropped by stop() or the destructor). Not from an engine thread.
+  void halt();
+  // Wait until engines handed to a helper thread for destruction (last
+  // reference dropped on their own I/O thread) are gone.
+  static bool wait_deferred_deletes(std::chrono::milliseconds timeout);
 
   // Hooks installed by language bindings so tearing an engine down never
   // deadlocks on a runtime lock (the Python GIL) its I/O threads may need.
@@ -86,6 +93,7 @@ class Engine : public std::enable_shared_from_this<Engine> {
   std::vector<std::unique_ptr<IoThread>> threads_;
   std::atomic<size_t> rr_{0};
   std::atomic<bool> stopped_{false};
+  std::mutex teardown_mu_;  // serializes stop() / halt() (never taken on I/O threads)
 };
 
 // Multi-producer queue of callbacks that must run on the runtime thread.

@@ -817,6 +817,89 @@ def test_handler_error_after_head_drops_connection(mode: str) -> None:
     assert proc.stdout.strip() == "OK"
 
 
+# Interpreter exit with live native threads: servers never stopped, a sync
+# handler still running, requests in flight and the main thread holding the
+# GIL while I/O threads need it. On CPython 3.12/3.13 a native thread that
+# takes the GIL after finalization started is pthread_exit()ed (an abort
+# when it unwinds through a noexcept frame); 3.14 blocks it forever. The
+# _core atexit hook must stop every engine and worker pool first.
+_EXIT_SCRIPT = r"""
+import atexit, socket, sys, threading, time
+
+def late_hook():
+    # Registered before wirehawk is imported, so it runs after the _core
+    # exit hook: native objects must now fail cleanly instead of starting
+    # threads or blocking forever.
+    from wirehawk import _core
+    try:
+        _core.new_engine(1)
+    except Exception as e:
+        print("late:", type(e).__name__)
+
+atexit.register(late_hook)
+
+from wirehawk.web import (Application, ExecutionConfig, ExecutionMode, ListenConfig, Response, Server,
+                          ServerConfig, StreamResponse)
+
+app = Application()
+entered = threading.Event()
+
+@app.get("/slow")
+def slow(request):
+    time.sleep(0.3)
+    return Response(body=b"slow")
+
+@app.post("/upload")
+def upload(request):
+    entered.set()
+    return Response(body=request.read())  # the body never arrives: blocked at exit
+
+def gen():
+    yield b"partial"
+    raise RuntimeError("boom in body")
+
+@app.get("/fail")
+def fail(request):
+    return StreamResponse(content=gen())
+
+def serve():
+    cfg = ServerConfig(listen=(ListenConfig(host="127.0.0.1", port=0),),
+                       execution=ExecutionConfig(mode=ExecutionMode.THREADED, io_threads=2, handler_threads=2))
+    server = Server(app, cfg)
+    server.start_threaded()
+    return server
+
+servers = [serve() for _ in range(2)]
+socks = []
+for srv in servers:
+    for head in ("GET /slow", "GET /fail", "POST /upload", "GET /fail"):
+        s = socket.create_connection(("127.0.0.1", srv.addresses[0].port), timeout=4)
+        # The upload body (above the inline limit, so the handler starts) never comes.
+        length = b"\r\nContent-Length: 10000000" if head.startswith("POST") else b""
+        s.sendall(head.encode() + b" HTTP/1.1\r\nHost: x" + length + b"\r\n\r\n")
+        socks.append(s)
+assert entered.wait(4)
+for s in socks[1::2]:
+    s.recv(1)  # /fail: the response is under way
+# Keep the GIL busy while the I/O threads deliver and drop references.
+n = 0
+for _ in range(200_000):
+    n += 1
+print("OK", flush=True)
+"""
+
+
+def test_exit_with_live_native_threads() -> None:
+    for _ in range(3):
+        start = time.monotonic()
+        proc = subprocess.run(
+            [sys.executable, "-c", _EXIT_SCRIPT], check=False, capture_output=True, text=True, timeout=DEADLINE + 10
+        )
+        assert proc.returncode == 0, proc.stderr[-2000:]
+        assert proc.stdout.split() == ["OK", "late:", "ConnectionClosedError"], proc.stdout
+        assert time.monotonic() - start < DEADLINE + 4
+
+
 class _FakeExchange:
     def __init__(self) -> None:
         self.aborted = 0

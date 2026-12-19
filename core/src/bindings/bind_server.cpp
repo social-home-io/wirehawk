@@ -34,13 +34,17 @@ WorkerPool::Job handler_job(const PyRef& handler, ExPtr ex) {
     } catch (nb::python_error& e) {
       e.discard_as_unraisable("wirehawk sync handler");
       ex->respond(500, {}, wh::Payload::from_string("Internal Server Error"), nullptr);
-    } catch (...) {
+    }
+    WH_RETHROW_FORCED_UNWIND  // the worker thread is being exited: let it unwind
+    catch (...) {
       // A C++ exception (std::bad_alloc, a failed cast): report it and drop
       // the exchange; escaping would terminate the process.
       report_native_exception("wirehawk sync handler");
       try {
         ex->abort();
-      } catch (...) {
+      }
+      WH_RETHROW_FORCED_UNWIND
+      catch (...) {
       }
     }
   };
@@ -59,7 +63,9 @@ class PyServer {
         b->post([h, ex = std::move(ex)]() mutable { h->get()(nb::cast(std::move(ex))); });
       };
     } else {
+      check_running();
       pool_ = std::make_shared<WorkerPool>(workers ? workers : 1);
+      register_pool(pool_);
       auto p = pool_;
       native = [p, h](ExPtr ex) { p->push(handler_job(h, std::move(ex))); };
     }
@@ -197,8 +203,14 @@ void init_server(nb::module_& m) {
       .def_rw("date_header", &wh::ServerConfig::date_header)
       .def_rw("alt_svc", &wh::ServerConfig::alt_svc);
 
+  // Held by shared_ptr so the exit hook can reach (and outlive) live pools.
   nb::class_<WorkerPool>(m, "WorkerPool")
-      .def(nb::init<unsigned>(), nb::arg("threads"))
+      .def(nb::new_([](unsigned threads) {
+        check_running();
+        auto p = std::make_shared<WorkerPool>(threads);
+        register_pool(p);
+        return p;
+      }), nb::arg("threads"))
       .def("submit", [](WorkerPool& p, nb::callable fn, nb::args args) {
         auto f = ref(fn);
         auto a = ref(args);
@@ -207,11 +219,14 @@ void init_server(nb::module_& m) {
             f->get()(*nb::borrow<nb::tuple>(a->get()));
           } catch (nb::python_error& e) {
             e.discard_as_unraisable("wirehawk worker");
-          } catch (...) {
+          }
+          WH_RETHROW_FORCED_UNWIND
+          catch (...) {
             report_native_exception("wirehawk worker");
           }
         });
-      }, nb::arg("fn"), nb::arg("args"))
+      }, nb::arg("fn"), nb::arg("args"),
+         nb::sig("def submit(self, fn: collections.abc.Callable[..., object], /, *args: object) -> None"))
       .def("stop", [](WorkerPool& p) {
         nb::gil_scoped_release r;
         p.stop();
@@ -245,7 +260,8 @@ void init_server(nb::module_& m) {
       .def_prop_ro("keep_alive", [](const wh::Exchange& e) { return e.head.keep_alive; })
       .def_prop_ro("upgrade", [](const wh::Exchange& e) { return e.head.upgrade; })
       .def_prop_ro("content_length", [](const wh::Exchange& e) { return e.head.content_length; })
-      .def_prop_ro("headers", [](const wh::Exchange& e) { return headers_to_list(e.head.headers); })
+      .def_prop_ro("headers", [](const wh::Exchange& e) { return headers_to_list(e.head.headers); },
+                   nb::for_getter(nb::sig("def headers(self, /) -> list[tuple[str, str]]")))
       .def_prop_ro("body_complete", [](const wh::Exchange& e) { return e.body_complete; })
       .def("take_body", [](wh::Exchange& e) {
         // The inline body, handed out once (avoids keeping two copies).

@@ -13,10 +13,69 @@
 
 #include "base/common.hpp"
 #include "base/io.hpp"
+#include "base/unwind.hpp"
 
 namespace nb = nanobind;
 
 namespace whpy {
+
+class WorkerPool;
+
+// ---- interpreter state, safe to query from any thread
+inline bool py_finalizing() noexcept {
+#if PY_VERSION_HEX >= 0x030D0000
+  return Py_IsFinalizing() != 0;
+#else
+  return _Py_IsFinalizing() != 0;  // public as Py_IsFinalizing() from 3.13
+#endif
+}
+// True when the calling thread has an attached thread state (holds the GIL).
+inline bool holds_gil() noexcept {
+#if PY_VERSION_HEX >= 0x030D0000
+  return PyThreadState_GetUnchecked() != nullptr;
+#else
+  return _PyThreadState_UncheckedGet() != nullptr;
+#endif
+}
+
+// Run f() with the GIL from a native (non-Python) thread. Returns false
+// without running f when the interpreter is gone or finalizing: CPython
+// 3.12/3.13 pthread_exit() a thread that takes the GIL then (3.14 blocks it
+// forever). The check alone is not enough: a thread already waiting for
+// the GIL when finalization starts is exited too. The exit hook (see
+// lifecycle.cpp) closes that window by stopping every native thread before
+// the finalizing flag is set.
+//
+// Never call this from a noexcept frame (destructors included): a forced
+// unwind out of PyGILState_Ensure must reach the thread entry point. When
+// it unwinds, the GIL is not held and must not be released.
+template <class F>
+bool with_gil(F&& f) {
+  if (!Py_IsInitialized() || py_finalizing()) return false;
+  PyGILState_STATE st = PyGILState_Ensure();
+  try {
+    f();
+  }
+  WH_RETHROW_FORCED_UNWIND
+  catch (...) {
+    PyGILState_Release(st);
+    throw;
+  }
+  PyGILState_Release(st);
+  return true;
+}
+
+// ---- process exit
+// True once the atexit hook ran: every native engine and worker pool has
+// been stopped, and creating new ones raises a closed error.
+bool quiesced() noexcept;
+// Raise a closed error (GIL held) if quiesced().
+void check_running();
+// Track an engine / worker pool so the exit hook can stop it.
+void register_engine(const std::shared_ptr<wh::Engine>& e);
+void register_pool(const std::shared_ptr<WorkerPool>& p);
+// Registers the exit hook with Python's atexit module (module init).
+void install_exit_hook();
 
 // Owns a strong reference to a Python object and can be destroyed from any
 // thread: it attaches to the interpreter if needed before releasing.
@@ -25,8 +84,15 @@ class PyHandle {
   explicit PyHandle(nb::handle h) : obj_(h.ptr()) { Py_XINCREF(obj_); }
   ~PyHandle() {
     if (!obj_ || !Py_IsInitialized()) return;
-    // PyGILState_Ensure is re-entrant: cheap when this thread already holds
-    // the GIL, attaches the thread otherwise.
+    if (holds_gil()) {
+      Py_DECREF(obj_);
+      return;
+    }
+    // A thread without the GIL (typically an I/O thread). While the
+    // interpreter finalizes, attaching would pthread_exit this thread from
+    // inside a noexcept destructor (3.12/3.13: std::terminate) or block it
+    // forever (3.14): leak the reference instead.
+    if (py_finalizing()) return;
     PyGILState_STATE st = PyGILState_Ensure();
     Py_DECREF(obj_);
     PyGILState_Release(st);
@@ -75,7 +141,9 @@ wh::Headers to_headers(nb::handle seq);  // iterable of (name, value) str/bytes 
 nb::list headers_to_list(const wh::Headers& h);
 inline nb::bytes to_bytes(std::string_view s) { return nb::bytes(s.data(), s.size()); }
 
-// Wait for a SyncSlot with the GIL released, honouring Ctrl-C.
+// Wait for a SyncSlot with the GIL released, honouring Ctrl-C. Raises a
+// closed error once the exit hook stopped the engines (the slot would never
+// be completed).
 template <class T>
 T wait_slot(const std::shared_ptr<wh::SyncSlot<T>>& slot);
 
@@ -93,6 +161,7 @@ T wait_slot(const std::shared_ptr<wh::SyncSlot<T>>& slot) {
     }
     if (ready) return slot->take();
     if (PyErr_CheckSignals() != 0) throw nb::python_error();
+    check_running();
   }
 }
 }  // namespace whpy
