@@ -232,8 +232,8 @@ async def test_quic_close_reason_server(serve, pki):
             raise
         return resp
 
-    with serve(app, tls=pki.server_tls(), http3=True) as srv:
-        port = srv.server.addresses[0].port
+    async def attempt(port: int) -> BaseException:
+        state.update(flag=False, error=None)
         cfg = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN, server_name="localhost")
         cfg.load_verify_locations(str(pki.ca))
         async with connect("127.0.0.1", port, configuration=cfg, wait_connected=True) as p:
@@ -248,9 +248,17 @@ async def test_quic_close_reason_server(serve, pki):
                 await asyncio.sleep(0.01)
             p._quic.close(error_code=0x101, reason_phrase=BadReason("x"))
             p.transmit()
-        for _ in range(500):  # the handler's pending write() must resume with an error
+        for _ in range(500):  # the handler's write() must resume with an error
             if state["error"] is not None:
                 break
             await asyncio.sleep(0.01)
         assert isinstance(state["error"], WirehawkError), state["error"]
-        assert r"bye \xff\xfe" in str(state["error"]), str(state["error"])
+        return state["error"]
+
+    with serve(app, tls=pki.server_tls(), http3=True) as srv:
+        port = srv.server.addresses[0].port
+        # The peer keeps opening the window, so the close can land between two
+        # writes (the next one then fails with a plain "response not
+        # writable"): retry until it hits a parked write, which carries the reason.
+        errors = [str(await attempt(port)) for _ in range(5)]
+        assert any(r"bye \xff\xfe" in e for e in errors), errors
