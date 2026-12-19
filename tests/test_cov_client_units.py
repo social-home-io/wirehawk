@@ -462,6 +462,12 @@ def test_multipart_layout_and_quoting():
     assert text.endswith(f"--{boundary}--\r\n")
 
 
+@pytest.mark.parametrize("ctype", ["text/plain\r\nX-Injected: 1", "text/plain\n", "text/\rplain", "text/plain\0"])
+def test_multipart_rejects_line_breaks_and_nul_in_content_type(ctype):
+    with pytest.raises(ValueError, match="invalid content type for file field 'f'"):
+        ENC.encode(files={"f": ("a.txt", b"x", ctype)})
+
+
 def test_multipart_keeps_bytes_like_inputs_without_copies():
     payload = bytearray(b"0123456789")
     view = memoryview(b"abcdef")[1:4]
