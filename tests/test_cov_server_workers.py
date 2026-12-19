@@ -1,0 +1,344 @@
+"""Multi-process workers: the WorkerSupervisor's fork/wait/restart logic and a real end-to-end run."""
+
+from __future__ import annotations
+
+import contextlib
+import http.client
+import logging
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable, Iterator
+
+import pytest
+from wirehawk.web import Application, ListenConfig, Request, Response, Server, ServerConfig, WorkersConfig
+from wirehawk.web import server as server_mod
+from wirehawk.web.server import WorkerSupervisor
+
+DEADLINE = 4.0
+
+pytestmark = pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork()")
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def make_server(processes: int = 2, restart_on_crash: bool = True) -> Server:
+    app = Application()
+
+    @app.get("/")
+    async def index(request: Request) -> Response:
+        return Response(text="ok")
+
+    cfg = ServerConfig(
+        listen=(ListenConfig(host="127.0.0.1", port=free_port()), ListenConfig(host="127.0.0.1", port=free_port())),
+        workers=WorkersConfig(processes=processes, restart_on_crash=restart_on_crash),
+    )
+    return Server(app, cfg)
+
+
+def exited(code: int) -> int:
+    """A wait() status for a normal exit with ``code``."""
+    return (code & 0xFF) << 8
+
+
+class FakeOS:
+    """Scripted os.fork / os.wait / os.kill for driving the supervisor in-process."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, waits: list[Callable[[FakeOS], tuple[int, int]]]) -> None:
+        self.next_pid = 1000
+        self.forked: list[int] = []
+        self.killed: list[tuple[int, int]] = []
+        self.dead: set[int] = set()
+        self.waits = list(waits)
+        monkeypatch.setattr(os, "fork", self.fork)
+        monkeypatch.setattr(os, "wait", self.wait)
+        monkeypatch.setattr(os, "kill", self.kill)
+
+    def fork(self) -> int:
+        self.next_pid += 1
+        self.forked.append(self.next_pid)
+        return self.next_pid
+
+    def wait(self) -> tuple[int, int]:
+        if not self.waits:
+            raise ChildProcessError("no children")
+        return self.waits.pop(0)(self)
+
+    def kill(self, pid: int, sig: int) -> None:
+        if pid in self.dead:
+            raise ProcessLookupError(pid)
+        self.killed.append((pid, sig))
+
+    @staticmethod
+    def deliver(sig: int) -> None:
+        handler = signal.getsignal(sig)
+        assert callable(handler)
+        handler(sig, None)
+
+
+@pytest.fixture
+def saved_signals() -> Iterator[None]:
+    before = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        yield
+    finally:
+        for s, h in before.items():
+            signal.signal(s, h)
+    # the supervisor restores the handlers itself
+    assert {s: signal.getsignal(s) for s in before} == before
+
+
+main_thread_only = pytest.mark.skipif(
+    threading.current_thread() is not threading.main_thread(), reason="installs signal handlers"
+)
+
+
+# ---------------------------------------------------------------- configuration
+def test_supervisor_config_forces_reuse_port_and_single_process_children() -> None:
+    server = make_server(processes=3)
+    sup = WorkerSupervisor(server)
+    assert sup.server is server
+    assert all(spec.reuse_port for spec in sup.config.listen)
+    assert [s.port for s in sup.config.listen] == [s.port for s in server.config.listen]
+    assert sup.config.workers.processes == 1
+    assert server.config.workers.processes == 3  # the original config is untouched
+    assert sup.children == {} and not sup.stopping
+
+
+def test_supervisor_needs_fork(monkeypatch: pytest.MonkeyPatch) -> None:
+    server = make_server()
+    monkeypatch.delattr(os, "fork")
+    with pytest.raises(RuntimeError, match=r"os\.fork"):
+        WorkerSupervisor(server)
+
+
+def test_multi_process_config_needs_fixed_ports() -> None:
+    with pytest.raises(ValueError, match="fixed ports"):
+        ServerConfig(listen=(ListenConfig(port=0),), workers=WorkersConfig(processes=2))
+
+
+def test_run_delegates_to_supervisor(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[WorkerSupervisor] = []
+
+    def fake_run(self: WorkerSupervisor) -> None:
+        calls.append(self)
+
+    monkeypatch.setattr(WorkerSupervisor, "run", fake_run)
+    monkeypatch.setattr(Server, "run_single", lambda self: pytest.fail("run_single must not be called"))
+    server = make_server(processes=2)
+    server.run()
+    assert len(calls) == 1 and calls[0].server is server
+
+
+# ---------------------------------------------------------------- parent side
+@main_thread_only
+def test_supervisor_restarts_crashed_workers_then_stops_on_signal(
+    monkeypatch: pytest.MonkeyPatch, saved_signals: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    def crash_first(fake: FakeOS) -> tuple[int, int]:
+        return fake.forked[0], exited(3)
+
+    def interrupted(fake: FakeOS) -> tuple[int, int]:
+        raise InterruptedError
+
+    def unknown_child(fake: FakeOS) -> tuple[int, int]:
+        return 4242, exited(0)
+
+    def sigterm(fake: FakeOS) -> tuple[int, int]:
+        fake.dead.add(fake.forked[1])  # already gone: kill() raises ProcessLookupError
+        fake.deliver(signal.SIGTERM)
+        return fake.forked[2], exited(0)
+
+    fake = FakeOS(monkeypatch, [crash_first, interrupted, unknown_child, sigterm])
+    sup = WorkerSupervisor(make_server(processes=2))
+    with caplog.at_level(logging.WARNING, logger="wirehawk.web"):
+        sup.run()
+    # two workers, one restart into the crashed worker's slot
+    assert fake.forked == [1001, 1002, 1003]
+    assert sup.stopping
+    assert sup.children == {}
+    assert fake.killed == [(1003, signal.SIGTERM)]
+    assert "worker 1001 exited with 3" in caplog.text
+
+
+@main_thread_only
+def test_supervisor_restart_reuses_slot(monkeypatch: pytest.MonkeyPatch, saved_signals: None) -> None:
+    slots: list[dict[int, int]] = []
+
+    def crash_second(fake: FakeOS) -> tuple[int, int]:
+        slots.append(dict(sup.children))
+        return fake.forked[1], exited(1)
+
+    def stop(fake: FakeOS) -> tuple[int, int]:
+        slots.append(dict(sup.children))
+        fake.deliver(signal.SIGINT)
+        return fake.forked[0], exited(0)
+
+    def last(fake: FakeOS) -> tuple[int, int]:
+        return fake.forked[2], exited(0)
+
+    fake = FakeOS(monkeypatch, [crash_second, stop, last])
+    sup = WorkerSupervisor(make_server(processes=2))
+    sup.run()
+    assert slots == [{1001: 0, 1002: 1}, {1001: 0, 1003: 1}]
+    assert sorted(fake.killed) == [(1001, signal.SIGTERM), (1003, signal.SIGTERM)]
+
+
+@main_thread_only
+def test_supervisor_without_restart_exits_when_workers_die(
+    monkeypatch: pytest.MonkeyPatch, saved_signals: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    fake = FakeOS(
+        monkeypatch,
+        [lambda f: (f.forked[0], exited(2)), lambda f: (f.forked[1], 9)],  # 9 = killed by SIGKILL
+    )
+    sup = WorkerSupervisor(make_server(processes=2, restart_on_crash=False))
+    with caplog.at_level(logging.WARNING, logger="wirehawk.web"):
+        sup.run()
+    assert fake.forked == [1001, 1002]
+    assert sup.children == {} and not sup.stopping
+    assert "worker 1001 exited with 2" in caplog.text
+    assert "worker 1002 exited with -9" in caplog.text
+
+
+@main_thread_only
+def test_supervisor_stops_when_no_children_remain(monkeypatch: pytest.MonkeyPatch, saved_signals: None) -> None:
+    fake = FakeOS(monkeypatch, [])  # wait() raises ChildProcessError immediately
+    sup = WorkerSupervisor(make_server(processes=2))
+    sup.run()
+    assert fake.forked == [1001, 1002]
+    assert sup.children == {1001: 0, 1002: 1}  # loop left via ChildProcessError
+
+
+# ---------------------------------------------------------------- child side
+class _Exit(Exception):
+    def __init__(self, code: int) -> None:
+        self.code = code
+
+
+@pytest.mark.parametrize("crash", [False, True])
+def test_child_branch_runs_single_server_and_exits(
+    monkeypatch: pytest.MonkeyPatch, saved_signals: None, caplog: pytest.LogCaptureFixture, crash: bool
+) -> None:
+    ran: list[Server] = []
+
+    def run_single(self: Server) -> None:
+        ran.append(self)
+        if crash:
+            raise OSError("bind failed")
+
+    def fake_exit(code: int) -> None:
+        raise _Exit(code)
+
+    monkeypatch.setattr(os, "fork", lambda: 0)
+    monkeypatch.setattr(os, "_exit", fake_exit)
+    monkeypatch.setattr(Server, "run_single", run_single)
+    server = make_server(processes=2)
+    sup = WorkerSupervisor(server)
+    with caplog.at_level(logging.ERROR, logger="wirehawk.web"), pytest.raises(_Exit) as info:
+        sup._spawn(0)
+    assert info.value.code == (1 if crash else 0)
+    assert ("crashed" in caplog.text) is crash
+    assert len(ran) == 1
+    child = ran[0]
+    assert child.app is server.app
+    assert child.config.workers.processes == 1
+    assert all(spec.reuse_port for spec in child.config.listen)
+    assert sup.children == {}  # the child never registers itself
+
+
+# ---------------------------------------------------------------- real processes
+_WORKERS_SCRIPT = r"""
+import os, sys
+from wirehawk.web import Application, ExecutionConfig, ListenConfig, Response, ServerConfig, WorkersConfig, run_app
+
+app = Application()
+
+@app.get("/")
+async def index(request):
+    return Response(text=str(os.getpid()))
+
+@app.get("/crash")
+async def crash(request):
+    os._exit(3)
+
+cfg = ServerConfig(
+    listen=(ListenConfig(host="127.0.0.1", port=int(sys.argv[1])),),
+    execution=ExecutionConfig(io_threads=1, handler_threads=1),
+    workers=WorkersConfig(processes=2, restart_on_crash=True),
+)
+print("supervisor", os.getpid(), flush=True)
+run_app(app, config=cfg)
+print("supervisor exit", flush=True)
+"""
+
+
+def _get(port: int, path: str = "/") -> str | None:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1.0)
+    try:
+        conn.request("GET", path, headers={"Connection": "close"})
+        return conn.getresponse().read().decode()
+    except (OSError, http.client.HTTPException):
+        return None
+    finally:
+        conn.close()
+
+
+def _wait_for_pids(port: int, want: Callable[[set[int]], bool], seen: set[int]) -> set[int]:
+    end = time.monotonic() + DEADLINE
+    while not want(seen):
+        if time.monotonic() > end:
+            raise AssertionError(f"workers seen so far: {seen}")
+        body = _get(port)
+        if body:
+            seen.add(int(body))
+        else:
+            time.sleep(0.02)
+    return seen
+
+
+def test_real_workers_share_port_restart_and_stop_on_sigterm() -> None:
+    port = free_port()
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _WORKERS_SCRIPT, str(port)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    workers: set[int] = set()
+    try:
+        first = _wait_for_pids(port, lambda s: len(s) >= 2, workers)
+        assert proc.pid not in first  # requests are served by forked workers
+        first = set(first)
+        assert _get(port, "/crash") is None  # the worker dies mid-request
+        # the supervisor forks a replacement
+        _wait_for_pids(port, lambda s: bool(s - first), workers)
+        proc.send_signal(signal.SIGTERM)
+        out, err = proc.communicate(timeout=DEADLINE)
+        assert proc.returncode == 0, err[-2000:]
+        assert "supervisor exit" in out
+        assert "exited with 3" in err
+        # all workers were reaped by the supervisor before it exited
+        for pid in workers:
+            with pytest.raises(ProcessLookupError):
+                os.kill(pid, 0)
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(DEADLINE)
+        for pid in workers:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+
+
+def test_server_module_exports() -> None:
+    assert set(server_mod.__all__) == {"BoundAddress", "Server", "run_app"}

@@ -8,3 +8,6 @@ dist/
 .pytest_cache/
 *.profraw
 fuzz/corpus/
+.coverage
+.coverage.*
+htmlcov/

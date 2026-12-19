@@ -1,0 +1,524 @@
+"""Client against real local servers: Response model, streaming, redirects, retries, websockets, module API."""
+
+from __future__ import annotations
+
+import asyncio
+import gc
+import socket
+from types import SimpleNamespace
+
+import pytest
+import wirehawk
+from wirehawk import ConnectError, WirehawkError
+from wirehawk.client import (
+    AsyncClient,
+    Client,
+    ClientConfig,
+    DigestAuth,
+    HTTPStatusError,
+    Request,
+    Response,
+    RetryConfig,
+)
+from wirehawk.client.api import DefaultClient
+from wirehawk.exceptions import InvalidRequestError
+from wirehawk.http import URL
+from wirehawk.web import Application, StreamResponse, json_response
+from wirehawk.web import Request as ServerRequest
+from wirehawk.web import Response as ServerResponse
+
+METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD")
+STREAM_CHUNKS = [b"alpha\nbe", b"ta\r\n\xc3", b"\xa9t\xc3\xa9\n", b"tail"]  # 'é' split across chunks
+
+
+def make_app() -> Application:
+    app = Application()
+
+    async def echo(request: ServerRequest) -> ServerResponse:
+        body = await request.read()
+        return json_response(
+            {
+                "method": request.method,
+                "path": request.path,
+                "query": request.query_string,
+                "body": body.decode(),
+                "headers": {k.lower(): v for k, v in request.headers.items()},
+            },
+            headers={"X-Method": request.method},
+        )
+
+    for m in METHODS:
+        if m != "HEAD":
+            app.route(m, "/echo")(echo)
+
+    @app.get("/text/{charset}")
+    async def text(request: ServerRequest) -> ServerResponse:
+        cs = request.match_info["charset"]
+        return ServerResponse(body="caf\u00e9".encode("latin-1"), headers={"Content-Type": f"text/plain; charset={cs}"})
+
+    @app.get("/status/{code}")
+    async def status(request: ServerRequest) -> ServerResponse:
+        return ServerResponse(status=int(request.match_info["code"]))
+
+    @app.route("GET", "/redirect/{code}")
+    @app.route("POST", "/redirect/{code}")
+    async def redirect(request: ServerRequest) -> ServerResponse:
+        to = request.query.get("to", "/echo")
+        return ServerResponse(status=int(request.match_info["code"]), headers={"Location": to})
+
+    @app.get("/noloc")
+    async def noloc(request: ServerRequest) -> ServerResponse:
+        return ServerResponse(status=302)
+
+    @app.get("/stream")
+    async def stream(request: ServerRequest) -> StreamResponse:
+        resp = StreamResponse(content_type="text/plain; charset=utf-8")
+        await resp.prepare(request)
+        for chunk in STREAM_CHUNKS:
+            await resp.write(chunk)
+        await resp.write_eof()
+        return resp
+
+    @app.get("/set")
+    async def set_cookie(request: ServerRequest) -> ServerResponse:
+        r = ServerResponse(text="set")
+        r.set_cookie("jar", "1")
+        return r
+
+    @app.websocket("/ws")
+    async def ws(request: ServerRequest) -> None:
+        sock = await request.websocket(protocols=["chat"])
+        async for msg in sock:
+            await sock.send_text(msg.data)
+
+    @app.websocket("/rogue-ws")
+    async def rogue_ws(request: ServerRequest) -> None:
+        # Misbehaving server: picks a subprotocol the client never offered.
+        sock = await request.websocket(headers={"Sec-WebSocket-Protocol": "rogue"})
+        async for _ in sock:
+            pass
+
+    return app
+
+
+@pytest.fixture
+def cfg() -> ClientConfig:
+    return ClientConfig(trust_env=False)
+
+
+@pytest.fixture
+def srv(serve):
+    with serve(make_app()) as s:
+        yield s
+
+
+def free_port() -> int:
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+# ======================================================= Response (offline)
+
+
+class FakeStream:
+    """Stands in for the native body stream: hands out fixed chunks then b""."""
+
+    def __init__(self, chunks: list[bytes]) -> None:
+        self.chunks = list(chunks)
+        self.cancelled = False
+
+    def read_sync(self) -> bytes:
+        return self.chunks.pop(0) if self.chunks else b""
+
+    def read(self, _native: object, fut: asyncio.Future) -> None:
+        fut.set_result(self.read_sync())
+
+    def cancel(self) -> None:
+        self.cancelled = True
+
+
+class FakeNative:
+    def __init__(
+        self, status: int = 200, headers: list[tuple[str, str]] | None = None, body: bytes = b"", stream=None
+    ) -> None:
+        self.status = status
+        self.version = "1.1"
+        self.headers = headers or []
+        self.stream = stream
+        self.tls = None
+        self.remote = ("127.0.0.1", 1)
+        self._body = body
+
+    def take_body(self) -> bytes:
+        return self._body
+
+    def has_header(self, name: str) -> bool:
+        return any(n.lower() == name for n, _ in self.headers)
+
+
+def fake_response(status=200, headers=None, body=b"", stream=None, bridge=None) -> Response:
+    req = Request("get", URL.parse("http://h/p"))
+    return Response(FakeNative(status, headers, body, stream), req, elapsed=0.25, bridge=bridge)
+
+
+@pytest.mark.parametrize(
+    ("status", "location", "flags"),
+    [
+        (101, False, {"is_informational", "ok"}),
+        (200, False, {"is_success", "ok"}),
+        (302, True, {"is_redirect", "ok"}),
+        (304, True, {"ok"}),  # not a redirect code
+        (307, False, {"ok"}),  # redirect code without Location
+        (404, False, {"is_client_error", "is_error"}),
+        (503, False, {"is_server_error", "is_error"}),
+    ],
+)
+def test_status_classification(status, location, flags):
+    r = fake_response(status, [("Location", "/x")] if location else [])
+    all_flags = {"is_informational", "is_success", "is_redirect", "is_client_error", "is_server_error", "is_error"}
+    assert {f for f in all_flags | {"ok"} if getattr(r, f)} == flags
+
+
+@pytest.mark.parametrize(
+    ("status", "kind"), [(400, "Client error"), (418, "Client error"), (500, "Server error"), (599, "Server error")]
+)
+def test_raise_for_status_message(status, kind):
+    r = fake_response(status)
+    with pytest.raises(HTTPStatusError) as info:
+        r.raise_for_status()
+    assert str(info.value).startswith(f"{kind} '{status} ")
+    assert str(info.value).endswith("for url 'http://h/p'")
+    assert info.value.response is r and info.value.request is r.request
+
+
+@pytest.mark.parametrize("status", [101, 200, 302, 399])
+def test_raise_for_status_passes_below_400(status):
+    r = fake_response(status)
+    assert r.raise_for_status() is r
+
+
+@pytest.mark.parametrize(
+    ("ctype", "encoding"),
+    [
+        ("", "utf-8"),
+        ("text/plain", "utf-8"),
+        ("text/plain; charset=ISO-8859-1", "iso8859-1"),
+        ('text/html; Charset="latin1"', "iso8859-1"),
+        ("text/plain; charset=no-such-codec", "utf-8"),
+        ("text/plain; charset=base64", "utf-8"),  # bytes-to-bytes codec refused
+        ("text/plain; charset=zlib", "utf-8"),
+    ],
+)
+def test_encoding_selection(ctype, encoding):
+    r = fake_response(headers=[("Content-Type", ctype)] if ctype else [])
+    assert r.encoding == encoding
+
+
+def test_metadata_and_repr():
+    r = fake_response(404, [("X-A", "1")])
+    assert r.headers is r.headers  # cached
+    assert r.headers["x-a"] == "1"
+    assert r.url == URL.parse("http://h/p") and r.request.method == "GET"
+    assert r.reason_phrase == "Not Found"
+    assert r.tls is None and r.tls is None
+    assert r.remote_address == ("127.0.0.1", 1)
+    assert r.elapsed.total_seconds() == 0.25
+    assert repr(r) == "<Response [404 Not Found] HTTP/1.1>"
+
+
+def test_buffered_body_iteration():
+    r = fake_response(body=b"one\ntwo\r\nthree")
+    assert r.is_stream_consumed
+    assert list(r.iter_bytes()) == [b"one\ntwo\r\nthree"]
+    assert list(r.iter_lines()) == ["one", "two", "three"]
+    assert r.read() == b"one\ntwo\r\nthree"
+    empty = fake_response(body=b"")
+    assert list(empty.iter_bytes()) == [] and list(empty.iter_text()) == []
+    assert fake_response(body=b"[1]").json() == [1]
+
+
+def test_streamed_body_sync_iteration():
+    r = fake_response(stream=FakeStream(STREAM_CHUNKS))
+    assert not r.is_stream_consumed
+    with pytest.raises(WirehawkError, match="call read"):
+        _ = r.content
+    assert list(r.iter_lines()) == ["alpha", "beta", "\u00e9t\u00e9", "tail"]
+    # the stream is exhausted (not buffered): iterating again yields nothing
+    assert list(r.iter_bytes()) == []
+
+
+def test_streamed_text_flushes_incomplete_tail():
+    r = fake_response(stream=FakeStream([b"ok\xc3"]))
+    assert list(r.iter_text()) == ["ok", "\ufffd"]
+
+
+def test_streamed_read_then_text():
+    r = fake_response(headers=[("Content-Type", "text/plain; charset=latin-1")], stream=FakeStream([b"caf", b"\xe9"]))
+    assert r.read() == b"caf\xe9"
+    assert r.text == "caf\u00e9"
+    assert r.read() == b"caf\xe9"
+
+
+def test_close_cancels_unfinished_stream():
+    stream = FakeStream(STREAM_CHUNKS)
+    with fake_response(stream=stream) as r:
+        assert next(r.iter_bytes()) == STREAM_CHUNKS[0]
+    assert stream.cancelled
+    assert list(r.iter_bytes()) == []
+    r.close()  # idempotent
+
+
+async def test_streamed_body_async_iteration():
+    bridge = SimpleNamespace(loop=asyncio.get_running_loop(), native=None)
+    r = fake_response(stream=FakeStream(STREAM_CHUNKS), bridge=bridge)
+    assert [line async for line in r.aiter_lines()] == ["alpha", "beta", "\u00e9t\u00e9", "tail"]
+    assert [c async for c in r.aiter_bytes()] == []
+
+    r = fake_response(stream=FakeStream([b"x\xc3"]), bridge=bridge)
+    assert [t async for t in r.aiter_text()] == ["x", "\ufffd"]
+
+    r = fake_response(stream=FakeStream([b"a", b"b"]), bridge=bridge)
+    assert await r.aread() == b"ab" and await r.aread() == b"ab"
+    assert [c async for c in r.aiter_bytes()] == [b"ab"]
+
+    stream = FakeStream([b"a"])
+    async with fake_response(stream=stream, bridge=bridge) as r:
+        pass
+    assert stream.cancelled
+    stream = FakeStream([b"a"])
+    await fake_response(stream=stream, bridge=bridge).aclose()
+    assert stream.cancelled
+
+
+async def test_async_iteration_needs_async_client_bridge():
+    r = fake_response(stream=FakeStream([b"a"]))
+    with pytest.raises(WirehawkError, match="not produced by an AsyncClient"):
+        await r.aread()
+    assert [c async for c in fake_response(body=b"").aiter_bytes()] == []
+
+
+# ======================================================= sync client (live)
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_sync_verb_helpers(srv, cfg, method):
+    with Client(cfg, base_url=srv.url()) as c:
+        r = getattr(c, method.lower())("/echo", params={"q": "1"})
+        assert r.status_code == 200 and r.headers["x-method"] == method
+        if method == "HEAD":
+            assert r.content == b""
+        else:
+            assert r.json()["method"] == method and r.json()["query"] == "q=1"
+
+
+def test_sync_response_against_server(srv, cfg):
+    with Client(cfg, base_url=srv.url()) as c:
+        r = c.get("/text/latin-1")
+        assert r.text == "caf\u00e9" and r.encoding == "iso8859-1"
+        assert r.http_version.startswith("HTTP/") and r.tls is None
+        assert r.remote_address[0] == "127.0.0.1"
+        assert c.get("/text/utf-8").text == "caf\ufffd"
+
+
+def test_sync_stream_iter_lines(srv, cfg):
+    with Client(cfg, base_url=srv.url()) as c:
+        with c.stream("GET", "/stream") as r:
+            assert r.status_code == 200 and not r.is_stream_consumed
+            assert list(r.iter_lines()) == ["alpha", "beta", "\u00e9t\u00e9", "tail"]
+        with c.stream("GET", "/stream") as r:
+            assert r.read() == b"".join(STREAM_CHUNKS)
+
+
+def test_sync_stream_closed_early(srv, cfg):
+    with Client(cfg, base_url=srv.url()) as c:
+        with c.stream("GET", "/stream") as r:
+            assert next(r.iter_bytes())
+        assert list(r.iter_bytes()) == []
+        assert c.get("/status/204").status_code == 204  # connection state is fine afterwards
+
+
+@pytest.mark.parametrize(
+    ("code", "method", "final_method", "body_kept"),
+    [
+        (301, "POST", "GET", False),
+        (302, "POST", "GET", False),
+        (303, "POST", "GET", False),
+        (307, "POST", "POST", True),
+        (308, "POST", "POST", True),
+        (302, "GET", "GET", True),  # method unchanged: body and headers kept
+    ],
+)
+def test_redirect_method_rewriting(srv, cfg, code, method, final_method, body_kept):
+    with Client(cfg, base_url=srv.url()) as c:
+        r = c.request(method, f"/redirect/{code}", content=b"payload", headers={"Content-Type": "text/x"})
+        seen = r.json()
+        assert [h.status_code for h in r.history] == [code]
+        assert seen["method"] == final_method
+        assert (seen["body"] == "payload") is body_kept
+        assert ("content-type" in seen["headers"]) is body_kept
+
+
+def test_redirect_chain_streamed_and_unfollowed(srv, cfg):
+    with Client(cfg, base_url=srv.url()) as c:
+        with c.stream("GET", "/redirect/302?to=/redirect/307") as r:
+            assert [h.status_code for h in r.history] == [302, 307]
+            assert b'"method":"GET"' in r.read()
+        r = c.get("/redirect/302", follow_redirects=False)
+        assert (r.status_code, r.headers["location"], r.history) == (302, "/echo", [])
+        r = c.get("/noloc")
+        assert r.status_code == 302 and not r.is_redirect and r.history == []
+
+
+def test_redirect_same_origin_recomputes_cookies(srv, cfg):
+    with Client(cfg, base_url=srv.url()) as c:
+        c.get("/set")
+        seen = c.get("/redirect/302").json()
+        assert seen["headers"]["cookie"] == "jar=1"
+
+
+def test_redirect_to_non_http_scheme_refused(srv, cfg):
+    with Client(cfg, base_url=srv.url()) as c, pytest.raises(InvalidRequestError, match="refusing redirect"):
+        c.get("/redirect/302?to=ftp://h/x")
+
+
+def test_auth_flow_with_redirect(srv, cfg):
+    # Auth generator path (not the NoAuth fast path): 302 -> /echo, auth only for the same origin.
+    with Client(cfg, base_url=srv.url(), auth=("u", "p")) as c:
+        r = c.get("/redirect/302")
+        assert r.json()["headers"]["authorization"] == "Basic dTpw"
+        assert len(r.history) == 1
+        r = c.get("/redirect/302", follow_redirects=False, auth=DigestAuth("u", "p"))
+        assert r.status_code == 302 and "authorization" not in r.request.headers
+
+
+def test_connect_retries_then_fails(cfg):
+    port = free_port()
+    with Client(cfg, retries=RetryConfig(connect_retries=2, backoff_factor=0.0)) as c:
+        with pytest.raises(ConnectError):
+            c.get(f"http://127.0.0.1:{port}/")
+
+
+def test_closed_client_refuses_requests(srv, cfg):
+    c = Client(cfg, base_url=srv.url())
+    assert c.get("/status/200").status_code == 200
+    c.close()
+    assert c.is_closed
+    with pytest.raises(RuntimeError, match="client is closed"):
+        c.get("/status/200")
+    with pytest.raises(RuntimeError, match="client is closed"):
+        c.websocket(srv.url() + "/ws")
+
+
+def test_failed_construction_and_gc_are_silent(srv, cfg):
+    # __del__ must swallow errors on half-initialised clients (pytest turns unraisables into errors).
+    with pytest.raises(TypeError):
+        Client(cfg, nonsense=True)
+    with pytest.raises(TypeError):
+        AsyncClient(cfg, nonsense=True)
+    c = Client(cfg, base_url=srv.url())
+    assert c.get("/status/200").status_code == 200
+    a = AsyncClient(cfg)
+    del c, a
+    gc.collect()
+
+
+def test_sync_websocket_headers_and_subprotocols(srv, cfg):
+    with Client(cfg) as c:
+        with c.websocket(srv.url() + "/ws", headers={"X-T": "1"}, subprotocols=["chat"], timeout=5) as ws:
+            assert ws.subprotocol == "chat"
+            ws.send_text("hi")
+            assert ws.receive_text() == "hi"
+
+
+def test_sync_websocket_rejects_unexpected_subprotocol(srv, cfg):
+    with Client(cfg) as c, pytest.raises(ConnectError, match="unexpected subprotocol 'rogue'"):
+        c.websocket(srv.url() + "/rogue-ws", subprotocols=["chat"])
+
+
+# ====================================================== async client (live)
+
+
+@pytest.mark.parametrize("method", METHODS)
+async def test_async_verb_helpers(srv, cfg, method):
+    async with AsyncClient(cfg, base_url=srv.url()) as c:
+        r = await getattr(c, method.lower())("/echo")
+        assert r.status_code == 200 and r.headers["x-method"] == method
+
+
+async def test_async_stream_and_redirect_chain(srv, cfg):
+    async with AsyncClient(cfg, base_url=srv.url()) as c:
+        async with c.stream("GET", "/stream") as r:
+            assert [line async for line in r.aiter_lines()] == ["alpha", "beta", "\u00e9t\u00e9", "tail"]
+        async with c.stream("GET", "/redirect/302?to=/redirect/308") as r:
+            assert [h.status_code for h in r.history] == [302, 308]
+            assert (await r.aread()).startswith(b"{")
+        r = await c.get("/redirect/301", follow_redirects=False)
+        assert r.status_code == 301 and r.history == []
+        r = await c.get("/noloc")
+        assert r.status_code == 302 and r.history == []
+        r = await c.get("/redirect/302", auth=("u", "p"))
+        assert r.json()["headers"]["authorization"] == "Basic dTpw"
+
+
+async def test_async_connect_retries_and_closed(cfg):
+    port = free_port()
+    c = AsyncClient(cfg, retries=RetryConfig(connect_retries=1, backoff_factor=0.0))
+    with pytest.raises(ConnectError):
+        await c.get(f"http://127.0.0.1:{port}/")
+    await c.aclose()
+    with pytest.raises(RuntimeError, match="client is closed"):
+        await c.get(f"http://127.0.0.1:{port}/")
+
+
+async def test_async_websocket_headers_and_rogue_subprotocol(srv, cfg):
+    async with AsyncClient(cfg) as c:
+        ws = await c.websocket(srv.url() + "/ws", headers={"X-T": "1"}, subprotocols=["chat"], timeout=5)
+        async with ws:
+            assert ws.subprotocol == "chat"
+            await ws.send_text("hi")
+            assert await ws.receive_text() == "hi"
+        with pytest.raises(ConnectError, match="unexpected subprotocol 'rogue'"):
+            await c.websocket(srv.url() + "/rogue-ws", subprotocols=["chat"])
+
+
+# ================================================================ module API
+
+
+@pytest.fixture
+def default_client(monkeypatch):
+    for name in ("http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.upper(), raising=False)
+    DefaultClient.close()
+    yield DefaultClient
+    DefaultClient.close()
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_module_level_verbs(srv, default_client, method):
+    fn = getattr(wirehawk.client, method.lower())
+    r = fn(srv.url() + "/echo")
+    assert r.status_code == 200 and r.headers["x-method"] == method
+
+
+def test_module_level_request_stream_and_websocket(srv, default_client):
+    assert wirehawk.client.request("PUT", srv.url() + "/echo", content=b"x").json()["body"] == "x"
+    with wirehawk.client.stream("GET", srv.url() + "/stream") as r:
+        assert r.read() == b"".join(STREAM_CHUNKS)
+    with wirehawk.client.websocket_connect(srv.url() + "/ws", subprotocols=["chat"]) as ws:
+        ws.send_text("m")
+        assert ws.receive_text() == "m"
+
+
+def test_default_client_is_shared_and_recreated(default_client):
+    a = default_client.get()
+    assert default_client.get() is a
+    a.close()
+    b = default_client.get()
+    assert b is not a and not b.is_closed
+    default_client.close()
+    assert b.is_closed
+    default_client.close()  # no client: no-op

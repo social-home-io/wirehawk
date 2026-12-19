@@ -1,6 +1,6 @@
 // HTTP/2 interop: wirehawk server against curl / nghttp / h2load / python-h2
 // (rapid reset, CONTINUATION flood, RFC 8441 WebSocket), and the wirehawk
-// client against hypercorn. External tools that are missing are skipped.
+// client against hypercorn. External tools that are missing are skipped (failures with WH_INTEROP_REQUIRED=1).
 //
 // Environment: WH_H2_PYTHON = python interpreter with `h2` (and `hypercorn`)
 // installed (default: python3).
@@ -193,9 +193,16 @@ async def app(scope, receive, send):
     await send({"type": "http.response.body", "body": out})
 )PY";
 
+// A missing external tool skips its section, unless WH_INTEROP_REQUIRED is
+// set (CI), where a skip counts as a failure so coverage cannot silently vanish.
+void skip_missing(const char* tool) {
+  std::fprintf(stderr, "  %s missing: skipped\n", tool);
+  if (std::getenv("WH_INTEROP_REQUIRED")) ++::wh::test::g_failures;
+}
+
 void test_curl(uint16_t h2c_port, uint16_t tls_port, const std::filesystem::path& dir) {
   if (!have("curl")) {
-    std::fprintf(stderr, "  curl missing: skipped\n");
+    skip_missing("curl");
     return;
   }
   int st = 0;
@@ -217,7 +224,7 @@ void test_curl(uint16_t h2c_port, uint16_t tls_port, const std::filesystem::path
 
 void test_nghttp(uint16_t h2c_port, uint16_t tls_port) {
   if (!have("nghttp")) {
-    std::fprintf(stderr, "  nghttp missing: skipped\n");
+    skip_missing("nghttp");
     return;
   }
   auto out = run_cmd("nghttp -nv http://127.0.0.1:" + std::to_string(h2c_port) + "/stream 2>&1");
@@ -235,7 +242,7 @@ void test_nghttp(uint16_t h2c_port, uint16_t tls_port) {
 
 void test_h2load(uint16_t h2c_port, uint16_t tls_port) {
   if (!have("h2load")) {
-    std::fprintf(stderr, "  h2load missing: skipped\n");
+    skip_missing("h2load");
     return;
   }
   auto out = run_cmd("h2load -n 20000 -c 10 -m 10 http://127.0.0.1:" + std::to_string(h2c_port) + "/hello 2>&1");
@@ -251,7 +258,7 @@ void test_h2load(uint16_t h2c_port, uint16_t tls_port) {
 
 void test_python(uint16_t h2c_port, const std::filesystem::path& dir) {
   if (std::system((g_py + " -c 'import h2' >/dev/null 2>&1").c_str()) != 0) {
-    std::fprintf(stderr, "  python h2 missing: skipped\n");
+    skip_missing("python h2");
     return;
   }
   auto port = std::to_string(h2c_port);
@@ -274,7 +281,7 @@ void test_python(uint16_t h2c_port, const std::filesystem::path& dir) {
 
 void test_client_vs_hypercorn(const TempCert& cert, const std::filesystem::path& dir) {
   if (std::system((g_py + " -c 'import hypercorn' >/dev/null 2>&1").c_str()) != 0) {
-    std::fprintf(stderr, "  hypercorn missing: skipped\n");
+    skip_missing("hypercorn");
     return;
   }
   // pick a free port

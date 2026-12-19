@@ -14,16 +14,30 @@ include(FetchContent)
 set(WH_DEPS_PREFIX "${CMAKE_BINARY_DIR}/deps" CACHE PATH "Install prefix for vendored deps")
 set(WH_DEPS_CACHE "$ENV{WIREHAWK_DEPS_CACHE}")
 
-function(wh_dep_url out name url)
-  if(WH_DEPS_CACHE AND EXISTS "${WH_DEPS_CACHE}/${name}")
-    set(${out} "${WH_DEPS_CACHE}/${name}" PARENT_SCOPE)
+function(wh_dep_url out name url sha256)
+  # With WIREHAWK_DEPS_CACHE set, archives are downloaded into the cache
+  # (hash-verified) on first use and read from it afterwards, so CI caches
+  # and per-Python wheel builds fetch each archive once.
+  if(WH_DEPS_CACHE)
+    set(_f "${WH_DEPS_CACHE}/${name}")
+    if(NOT EXISTS "${_f}")
+      file(MAKE_DIRECTORY "${WH_DEPS_CACHE}")
+      file(DOWNLOAD "${url}" "${_f}.part" EXPECTED_HASH SHA256=${sha256} TLS_VERIFY ON STATUS _st)
+      list(GET _st 0 _code)
+      if(NOT _code EQUAL 0)
+        file(REMOVE "${_f}.part")
+        message(FATAL_ERROR "download of ${url} failed: ${_st}")
+      endif()
+      file(RENAME "${_f}.part" "${_f}")
+    endif()
+    set(${out} "${_f}" PARENT_SCOPE)
   else()
     set(${out} "${url}" PARENT_SCOPE)
   endif()
 endfunction()
 
 # --------------------------------------------------------------------------
-# Versions + hashes (keep in sync with docs/dependencies.md)
+# Versions + hashes
 # --------------------------------------------------------------------------
 set(WH_AWSLC_VERSION   5.18.0)
 set(WH_AWSLC_SHA256    f42816a0882ad20bf6d510d5fbafc5976840aa1e6127736d2907ee41b0d06f13)
@@ -92,7 +106,7 @@ file(MAKE_DIRECTORY "${WH_DEPS_PREFIX}/include")
 
 # ---- AWS-LC (TLS + crypto, OpenSSL/BoringSSL compatible API) ---------------
 wh_dep_url(_u aws-lc-${WH_AWSLC_VERSION}.tar.gz
-  https://github.com/aws/aws-lc/archive/refs/tags/v${WH_AWSLC_VERSION}.tar.gz)
+  https://github.com/aws/aws-lc/archive/refs/tags/v${WH_AWSLC_VERSION}.tar.gz ${WH_AWSLC_SHA256})
 ExternalProject_Add(ep_awslc
   URL ${_u} URL_HASH SHA256=${WH_AWSLC_SHA256}
   DOWNLOAD_EXTRACT_TIMESTAMP ON
@@ -104,7 +118,7 @@ ExternalProject_Add(ep_awslc
 
 # ---- nghttp2 ---------------------------------------------------------------
 wh_dep_url(_u nghttp2-${WH_NGHTTP2_VERSION}.tar.gz
-  https://github.com/nghttp2/nghttp2/releases/download/v${WH_NGHTTP2_VERSION}/nghttp2-${WH_NGHTTP2_VERSION}.tar.gz)
+  https://github.com/nghttp2/nghttp2/releases/download/v${WH_NGHTTP2_VERSION}/nghttp2-${WH_NGHTTP2_VERSION}.tar.gz ${WH_NGHTTP2_SHA256})
 ExternalProject_Add(ep_nghttp2
   URL ${_u} URL_HASH SHA256=${WH_NGHTTP2_SHA256}
   DOWNLOAD_EXTRACT_TIMESTAMP ON
@@ -116,7 +130,7 @@ ExternalProject_Add(ep_nghttp2
 
 # ---- nghttp3 ---------------------------------------------------------------
 wh_dep_url(_u nghttp3-${WH_NGHTTP3_VERSION}.tar.gz
-  https://github.com/ngtcp2/nghttp3/releases/download/v${WH_NGHTTP3_VERSION}/nghttp3-${WH_NGHTTP3_VERSION}.tar.gz)
+  https://github.com/ngtcp2/nghttp3/releases/download/v${WH_NGHTTP3_VERSION}/nghttp3-${WH_NGHTTP3_VERSION}.tar.gz ${WH_NGHTTP3_SHA256})
 ExternalProject_Add(ep_nghttp3
   URL ${_u} URL_HASH SHA256=${WH_NGHTTP3_SHA256}
   DOWNLOAD_EXTRACT_TIMESTAMP ON
@@ -127,7 +141,7 @@ ExternalProject_Add(ep_nghttp3
 
 # ---- ngtcp2 (QUIC) with the BoringSSL crypto backend, backed by AWS-LC -----
 wh_dep_url(_u ngtcp2-${WH_NGTCP2_VERSION}.tar.gz
-  https://github.com/ngtcp2/ngtcp2/releases/download/v${WH_NGTCP2_VERSION}/ngtcp2-${WH_NGTCP2_VERSION}.tar.gz)
+  https://github.com/ngtcp2/ngtcp2/releases/download/v${WH_NGTCP2_VERSION}/ngtcp2-${WH_NGTCP2_VERSION}.tar.gz ${WH_NGTCP2_SHA256})
 ExternalProject_Add(ep_ngtcp2
   DEPENDS ep_awslc
   URL ${_u} URL_HASH SHA256=${WH_NGTCP2_SHA256}
@@ -144,7 +158,7 @@ ExternalProject_Add(ep_ngtcp2
 
 # ---- zlib-ng (native zng_ API, no symbol clash with system zlib) -----------
 wh_dep_url(_u zlib-ng-${WH_ZLIBNG_VERSION}.tar.gz
-  https://github.com/zlib-ng/zlib-ng/archive/refs/tags/${WH_ZLIBNG_VERSION}.tar.gz)
+  https://github.com/zlib-ng/zlib-ng/archive/refs/tags/${WH_ZLIBNG_VERSION}.tar.gz ${WH_ZLIBNG_SHA256})
 ExternalProject_Add(ep_zlibng
   URL ${_u} URL_HASH SHA256=${WH_ZLIBNG_SHA256}
   DOWNLOAD_EXTRACT_TIMESTAMP ON
@@ -156,7 +170,7 @@ ExternalProject_Add(ep_zlibng
 
 # ---- brotli ----------------------------------------------------------------
 wh_dep_url(_u brotli-${WH_BROTLI_VERSION}.tar.gz
-  https://github.com/google/brotli/archive/refs/tags/v${WH_BROTLI_VERSION}.tar.gz)
+  https://github.com/google/brotli/archive/refs/tags/v${WH_BROTLI_VERSION}.tar.gz ${WH_BROTLI_SHA256})
 ExternalProject_Add(ep_brotli
   URL ${_u} URL_HASH SHA256=${WH_BROTLI_SHA256}
   DOWNLOAD_EXTRACT_TIMESTAMP ON
@@ -167,7 +181,7 @@ ExternalProject_Add(ep_brotli
 
 # ---- zstd ------------------------------------------------------------------
 wh_dep_url(_u zstd-${WH_ZSTD_VERSION}.tar.gz
-  https://github.com/facebook/zstd/releases/download/v${WH_ZSTD_VERSION}/zstd-${WH_ZSTD_VERSION}.tar.gz)
+  https://github.com/facebook/zstd/releases/download/v${WH_ZSTD_VERSION}/zstd-${WH_ZSTD_VERSION}.tar.gz ${WH_ZSTD_SHA256})
 ExternalProject_Add(ep_zstd
   URL ${_u} URL_HASH SHA256=${WH_ZSTD_SHA256}
   DOWNLOAD_EXTRACT_TIMESTAMP ON
@@ -180,15 +194,15 @@ ExternalProject_Add(ep_zstd
 
 # ---- Source-only deps ------------------------------------------------------
 wh_dep_url(_u llhttp-${WH_LLHTTP_VERSION}.tar.gz
-  https://github.com/nodejs/llhttp/archive/refs/tags/release/v${WH_LLHTTP_VERSION}.tar.gz)
+  https://github.com/nodejs/llhttp/archive/refs/tags/release/v${WH_LLHTTP_VERSION}.tar.gz ${WH_LLHTTP_SHA256})
 FetchContent_Declare(llhttp_src URL ${_u} URL_HASH SHA256=${WH_LLHTTP_SHA256}
   DOWNLOAD_EXTRACT_TIMESTAMP ON)
 wh_dep_url(_u ada-${WH_ADA_VERSION}-singleheader.zip
-  https://github.com/ada-url/ada/releases/download/v${WH_ADA_VERSION}/singleheader.zip)
+  https://github.com/ada-url/ada/releases/download/v${WH_ADA_VERSION}/singleheader.zip ${WH_ADA_SHA256})
 FetchContent_Declare(ada_src URL ${_u} URL_HASH SHA256=${WH_ADA_SHA256}
   DOWNLOAD_EXTRACT_TIMESTAMP ON)
 wh_dep_url(_u asio-${WH_ASIO_VERSION}.tar.gz
-  https://github.com/chriskohlhoff/asio/archive/refs/tags/asio-1-39-0.tar.gz)
+  https://github.com/chriskohlhoff/asio/archive/refs/tags/asio-1-39-0.tar.gz ${WH_ASIO_SHA256})
 FetchContent_Declare(asio_src URL ${_u} URL_HASH SHA256=${WH_ASIO_SHA256}
   DOWNLOAD_EXTRACT_TIMESTAMP ON)
 FetchContent_Populate(llhttp_src)

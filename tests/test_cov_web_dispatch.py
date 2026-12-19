@@ -1,0 +1,452 @@
+"""Dispatch: route decorators, middlewares (async + threaded), lifecycle hooks, error handling, access log."""
+
+from __future__ import annotations
+
+import logging
+import socket
+import subprocess
+import sys
+import textwrap
+
+import pytest
+from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion
+from wirehawk.web import (
+    AccessLogConfig,
+    Application,
+    ExecutionMode,
+    HTTPForbidden,
+    Middleware,
+    Request,
+    Response,
+    SyncMiddleware,
+    SyncRequest,
+    WSMsgType,
+    json_response,
+)
+
+CFG = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_1_1)
+
+
+def method_app(sync: bool) -> Application:
+    app = Application()
+
+    def make(tag: str):
+        if sync:
+
+            def h(request: SyncRequest) -> Response:
+                return Response(text=f"{tag}:{request.method}:{request.read().decode()}")
+
+        else:
+
+            async def h(request: Request) -> Response:
+                return Response(text=f"{tag}:{request.method}:{(await request.read()).decode()}")
+
+        return h
+
+    app.get("/r")(make("get"))
+    app.post("/r")(make("post"))
+    app.put("/r")(make("put"))
+    app.patch("/r")(make("patch"))
+    app.delete("/r")(make("delete"))
+    app.route("OPTIONS", "/r")(make("options"))
+    app.route("*", "/any")(make("any"))
+    return app
+
+
+@pytest.mark.parametrize(
+    ("sync", "mode"),
+    [(False, ExecutionMode.AUTO), (True, ExecutionMode.AUTO), (True, ExecutionMode.THREADED)],
+    ids=["async", "sync-auto", "sync-threaded"],
+)
+def test_route_decorators_for_every_method(serve, sync, mode):
+    with serve(method_app(sync), mode=mode) as srv, Client(config=CFG, base_url=srv.url()) as c:
+        assert c.get("/r").text == "get:GET:"
+        assert c.post("/r", content=b"b").text == "post:POST:b"
+        assert c.put("/r", content=b"b").text == "put:PUT:b"
+        assert c.patch("/r", content=b"b").text == "patch:PATCH:b"
+        assert c.delete("/r").text == "delete:DELETE:"
+        assert c.options("/r").text == "options:OPTIONS:"
+        r = c.head("/r")  # HEAD falls back to the GET handler (body "get:HEAD:" is dropped)
+        assert (r.status_code, r.content, r.headers["content-length"]) == (200, b"", "9")
+        assert c.request("TRACE", "/any").text == "any:TRACE:"
+        r = c.request("TRACE", "/r")
+        assert r.status_code == 405
+        assert set(r.headers["allow"].split(", ")) == {"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
+        assert c.get("/missing").status_code == 404
+
+
+def test_websocket_decorator_registers_get_and_connect():
+    app = Application()
+
+    @app.websocket("/ws", name="ws")
+    async def ws(request: Request) -> None:
+        return None
+
+    assert sorted(r.method for r in app.router) == ["CONNECT", "GET"]
+    assert app.url_for("ws") == "/ws"
+
+
+def test_lifecycle_hooks_run_with_server(serve):
+    app = Application()
+    events: list[str] = []
+
+    async def startup(a: Application) -> None:
+        a["db"] = "connected"
+        events.append("startup")
+
+    app.on_startup.append(startup)
+    app.on_shutdown.append(lambda a: events.append("shutdown"))
+    app.on_cleanup.append(lambda a: events.append("cleanup"))
+
+    @app.get("/")
+    async def index(request: Request) -> Response:
+        return Response(text=request.app["db"])
+
+    with serve(app) as srv, Client(config=CFG, base_url=srv.url()) as c:
+        assert c.get("/").text == "connected"
+        assert events == ["startup"]
+    assert events == ["startup", "shutdown", "cleanup"]
+
+
+def test_lifecycle_hooks_threaded(serve):
+    app = Application()
+    events: list[str] = []
+    app.on_startup.append(lambda a: events.append("startup"))
+    app.on_shutdown.append(lambda a: events.append("shutdown"))
+    app.on_cleanup.append(lambda a: events.append("cleanup"))
+    app.get("/")(lambda request: Response(text="t"))
+    with serve(app, mode=ExecutionMode.THREADED) as srv, Client(config=CFG, base_url=srv.url()) as c:
+        assert c.get("/").text == "t"
+    assert events == ["startup", "shutdown", "cleanup"]
+
+
+# ------------------------------------------------------------------ middlewares
+async def test_async_middlewares_order_short_circuit_and_unmatched(serve):
+    order: list[str] = []
+
+    class Outer(Middleware):
+        async def __call__(self, request, handler):
+            order.append("outer>")
+            if request.path == "/deny":
+                raise HTTPForbidden(text="denied")
+            resp = await handler(request)
+            order.append("<outer")
+            resp.headers["X-Outer"] = "1"
+            return resp
+
+    async def inner(request, handler):
+        order.append("inner>")
+        request.state["user"] = "alice"
+        resp = await handler(request)
+        order.append("<inner")
+        return resp
+
+    app = Application(middlewares=[Outer(), inner])
+
+    @app.get("/a")
+    async def a(request: Request) -> Response:
+        order.append("handler")
+        return Response(text=request.state["user"])
+
+    @app.get("/s")
+    def s(request: SyncRequest) -> Response:
+        return Response(text="sync:" + request.state["user"])
+
+    @app.post("/only-post")
+    async def only_post(request: Request) -> Response:
+        return Response(text="p")
+
+    with serve(app) as srv:
+        async with AsyncClient(config=CFG, base_url=srv.url()) as c:
+            r = await c.get("/a")
+            assert (r.text, r.headers["x-outer"]) == ("alice", "1")
+            assert order == ["outer>", "inner>", "handler", "<inner", "<outer"]
+            assert (await c.get("/s")).text == "sync:alice"
+            r = await c.get("/deny")
+            assert (r.status_code, r.text) == (403, "denied")
+            r = await c.get("/only-post")  # unmatched inside the middleware chain -> 405
+            assert (r.status_code, r.headers["allow"]) == (405, "POST")
+            assert (await c.get("/nothing")).status_code == 404
+
+
+def test_threaded_sync_middlewares(serve):
+    seen: list[str] = []
+
+    class Tag(SyncMiddleware):
+        def __call__(self, request, handler):
+            seen.append(request.path)
+            resp = handler(request)
+            resp.headers["X-Tag"] = "t"
+            return resp
+
+    def timing(request, handler):
+        request.state["mw"] = "plain"
+        return handler(request)
+
+    app = Application(middlewares=[Tag(), timing])
+
+    @app.get("/")
+    def index(request: SyncRequest) -> Response:
+        return Response(text=request.state["mw"])
+
+    @app.post("/p")
+    def p(request: SyncRequest) -> Response:
+        return Response(text="p")
+
+    with serve(app, mode=ExecutionMode.THREADED) as srv, Client(config=CFG, base_url=srv.url()) as c:
+        r = c.get("/")
+        assert (r.text, r.headers["x-tag"]) == ("plain", "t")
+        assert c.get("/missing").status_code == 404
+        r = c.get("/p")
+        assert (r.status_code, r.headers["allow"]) == (405, "POST")
+    assert seen == ["/", "/missing", "/p"]
+
+
+@pytest.mark.parametrize(
+    ("mode", "mw", "message"),
+    [
+        (ExecutionMode.AUTO, lambda request, handler: handler(request), "async mode needs async middlewares"),
+        (ExecutionMode.THREADED, None, "threaded mode needs blocking middlewares"),
+    ],
+)
+def test_middleware_kind_must_match_mode(serve, mode, mw, message):
+    async def amw(request, handler):
+        return await handler(request)
+
+    app = Application(middlewares=[mw or amw])
+    app.get("/")(lambda request: Response())
+    with pytest.raises(TypeError, match=message), serve(app, mode=mode):
+        pass
+
+
+# ------------------------------------------------------------------ errors
+def error_app() -> Application:
+    app = Application()
+
+    @app.get("/a/none")
+    async def a_none(request: Request) -> None:
+        return None
+
+    @app.get("/a/str")
+    async def a_str(request: Request) -> str:
+        return "not a response"
+
+    @app.get("/a/boom")
+    async def a_boom(request: Request) -> Response:
+        raise ValueError("async secret")
+
+    @app.get("/s/none")
+    def s_none(request: SyncRequest) -> None:
+        return None
+
+    @app.get("/s/str")
+    def s_str(request: SyncRequest) -> dict:
+        return {"a": 1}
+
+    @app.get("/s/boom")
+    def s_boom(request: SyncRequest) -> Response:
+        raise ValueError("sync secret")
+
+    @app.get("/s/http")
+    def s_http(request: SyncRequest) -> Response:
+        raise HTTPForbidden(text="no", headers={"X-Why": "policy"})
+
+    return app
+
+
+@pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
+@pytest.mark.parametrize("debug", [False, True])
+def test_handler_errors_become_500(serve, caplog, mode, debug):
+    app = error_app()
+    sides = ["s"] if mode is ExecutionMode.THREADED else ["a", "s"]
+    if mode is ExecutionMode.THREADED:
+        app = Application()
+        for route in error_app().router:
+            if not route.is_async:
+                app.add_route(route.method, route.path, route.handler)
+    with caplog.at_level(logging.ERROR, logger="wirehawk.web"):
+        with serve(app, mode=mode, debug=debug) as srv, Client(config=CFG, base_url=srv.url()) as c:
+            for side in sides:
+                for path, detail in (("none", "returned None"), ("str", "expected a Response"), ("boom", "secret")):
+                    r = c.get(f"/{side}/{path}")
+                    assert r.status_code == 500, path
+                    if debug:
+                        assert "Traceback" in r.text and detail in r.text
+                    else:
+                        assert r.text == "500: Internal Server Error"
+            r = c.get("/s/http")
+            assert (r.status_code, r.text, r.headers["x-why"]) == (403, "no", "policy")
+    logged = [rec.getMessage() for rec in caplog.records if rec.name == "wirehawk.web"]
+    assert sum(m.startswith("Error handling GET /") for m in logged) == 3 * len(sides)
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="native Exchange.abort() (H1Exchange::abort -> H1ServerConn::abort_exchange/close_now, "
+    "core/src/native/http1/server_conn.cpp:662,965) crashes the process with "
+    "'pure virtual method called' (SIGABRT); _dispatch.py abort paths are unreachable in-process",
+)
+@pytest.mark.parametrize("scenario", ["async-midstream", "sync-midstream", "explicit-abort"])
+def test_abort_after_response_started_does_not_crash_process(scenario):
+    script = textwrap.dedent(
+        """
+        import asyncio, socket, sys
+        from wirehawk.web import Application, ListenConfig, Server, ServerConfig, StreamResponse
+
+        app = Application()
+        scenario = sys.argv[1]
+
+        @app.get("/a")
+        async def a(request):
+            if scenario == "explicit-abort":
+                request._channel.abort()
+                return None
+            resp = StreamResponse()
+            await resp.prepare(request)
+            await resp.write(b"partial")
+            raise RuntimeError("fail mid-stream")
+
+        @app.get("/s")
+        def s(request):
+            def body():
+                yield b"partial"
+                raise RuntimeError("fail mid-stream")
+            return StreamResponse(content=body())
+
+        async def main():
+            srv = Server(app, ServerConfig(listen=(ListenConfig(host="127.0.0.1", port=0),)))
+            await srv.start()
+            port = srv.addresses[0].port
+            path = "/s" if scenario == "sync-midstream" else "/a"
+
+            def fetch():
+                with socket.create_connection(("127.0.0.1", port), timeout=2) as s:
+                    s.sendall(f"GET {path} HTTP/1.1\\r\\nHost: x\\r\\nConnection: close\\r\\n\\r\\n".encode())
+                    out = b""
+                    while d := s.recv(65536):
+                        out += d
+                    return out
+
+            out = await asyncio.to_thread(fetch)
+            await srv.stop()
+            print("clean", len(out))
+
+        asyncio.run(main())
+        """
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script, scenario], check=False, capture_output=True, text=True, timeout=10
+    )
+    assert proc.returncode == 0, proc.stderr[-500:]
+    assert proc.stdout.startswith("clean")
+
+
+# ------------------------------------------------------------------ websocket handler failures / access log
+def ws_fail_app() -> Application:
+    app = Application()
+
+    @app.websocket("/a")
+    async def a(request: Request) -> None:
+        ws = await request.websocket()
+        await ws.send_text("hello")
+        raise RuntimeError("async ws handler failed")
+
+    @app.websocket("/s")
+    def s(request: SyncRequest) -> None:
+        ws = request.websocket()
+        ws.send_text("hello")
+        raise RuntimeError("sync ws handler failed")
+
+    @app.websocket("/ok")
+    async def ok(request: Request) -> None:
+        ws = await request.websocket()
+        await ws.close()
+
+    @app.get("/plain")
+    async def plain(request: Request) -> Response:
+        return json_response({"ok": True})
+
+    return app
+
+
+def test_websocket_handler_failure_is_logged_not_answered(serve, caplog):
+    with caplog.at_level(logging.ERROR, logger="wirehawk.web"):
+        with serve(ws_fail_app()) as srv, Client(config=ClientConfig(trust_env=False)) as c:
+            base = srv.url().replace("http", "ws")
+            for side in ("a", "s"):
+                ws = c.websocket(f"{base}/{side}")
+                assert ws.receive_text() == "hello"
+                ws.abort()
+    # Logged once per failure (the server stop above waits for the handlers to finish).
+    failures = [r for r in caplog.records if r.getMessage() == "WebSocket handler failed"]
+    assert sorted(str(r.exc_info[1]) for r in failures) == ["async ws handler failed", "sync ws handler failed"]
+    assert not any(r.getMessage().startswith("Error handling") for r in caplog.records)
+
+
+def _ws_handshake(port: int, path: str) -> socket.socket:
+    s = socket.create_connection(("127.0.0.1", port), timeout=2)
+    s.sendall(
+        f"GET {path} HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+        "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".encode()
+    )
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        buf += s.recv(4096)
+    assert buf.startswith(b"HTTP/1.1 101"), buf
+    return s
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="_dispatch.py:153-156 / 225-227 (and the normal-return path in finalize, _dispatch.py:59-60): "
+    "when a WebSocket handler raises or returns without closing, the server neither sends a close frame "
+    "(1011/1000) nor drops the connection; the peer waits forever (pings keep it alive)",
+)
+@pytest.mark.parametrize("path", ["/a", "/s", "/leak"])
+def test_websocket_closed_when_handler_exits(serve, path):
+    app = ws_fail_app()
+
+    @app.websocket("/leak")
+    async def leak(request: Request) -> None:
+        ws = await request.websocket()
+        await ws.send_text("hello")
+
+    with serve(app) as srv:
+        with _ws_handshake(srv.server.addresses[0].port, path) as s:
+            s.settimeout(0.5)  # bounded wait for the close frame / EOF that should follow "hello"
+            data = b""
+            try:
+                while len(data) < 9:  # 7-byte "hello" frame + at least a 2-byte close frame header
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+            except TimeoutError:
+                pass
+            assert data[:7] == b"\x81\x05hello"
+            assert len(data) > 7 or chunk == b"", "connection left open after the handler exited"
+
+
+def test_access_log(serve, caplog):
+    app = ws_fail_app()
+
+    @app.get("/sync")
+    def sync(request: SyncRequest) -> Response:
+        return Response(status=204)
+
+    with caplog.at_level(logging.INFO, logger="wirehawk.access"):
+        with (
+            serve(app, access_log=AccessLogConfig(enabled=True)) as srv,
+            Client(config=ClientConfig(trust_env=False)) as c,
+        ):
+            assert c.get(srv.url() + "/plain?q=1").status_code == 200
+            assert c.get(srv.url() + "/sync").status_code == 204
+            assert c.get(srv.url() + "/missing").status_code == 404  # no-route fast path: not logged
+            with c.websocket(srv.url().replace("http", "ws") + "/ok") as ws:
+                assert ws.receive().type is WSMsgType.CLOSE
+    lines = sorted(r.getMessage() for r in caplog.records if r.name == "wirehawk.access")
+    assert len(lines) == 3, lines
+    for line, (path, status) in zip(lines, [("/ok", 101), ("/plain", 200), ("/sync", 204)], strict=True):
+        assert line.startswith(f'127.0.0.1 "GET {path} HTTP/1.1" {status} '), line
+        assert line.endswith("ms")
+    assert all(r.levelno == logging.INFO for r in caplog.records if r.name == "wirehawk.access")
