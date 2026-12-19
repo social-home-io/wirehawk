@@ -175,7 +175,8 @@ class ServerThread:
 
     def __enter__(self) -> ServerThread:
         self._thread.start()
-        self._ready.wait(30)
+        if not self._ready.wait(30):
+            raise TimeoutError(f"test server did not start within 30 s ({self.config.execution.mode.value} mode)")
         if self._error:
             raise self._error
         return self

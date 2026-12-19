@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import socket
+import threading
 import time
 
 import pytest
@@ -31,19 +32,37 @@ async def test_read_timeout(serve):
                 await c.get(srv.url() + "/slow")
 
 
+def held_app(entered: threading.Event, release: threading.Event) -> Application:
+    """``/held`` answers once the test sets ``release`` (``entered`` tells it the request arrived)."""
+    app = Application()
+
+    @app.get("/held")
+    async def held(request: Request) -> Response:
+        entered.set()
+        await asyncio.to_thread(release.wait, 10)
+        return Response(text="late")
+
+    return app
+
+
 async def test_pool_timeout(serve):
+    entered, release = threading.Event(), threading.Event()
     cfg = ClientConfig(
         trust_env=False,
         # The wait for a connection is bounded by pool + connect.
         timeout=Timeout(connect=0.2, read=5, write=5, pool=0.2),
         limits=Limits(max_connections=1, max_connections_per_host=1),
     )
-    with serve(slow_app()) as srv:
+    with serve(held_app(entered, release)) as srv:
         async with AsyncClient(config=cfg) as c:
-            first = asyncio.ensure_future(c.get(srv.url() + "/slow"))
-            await asyncio.sleep(0.1)  # let the first request take the only connection
-            with pytest.raises(PoolTimeout):
-                await c.get(srv.url() + "/slow")
+            first = asyncio.ensure_future(c.get(srv.url() + "/held"))
+            # The first request holds the only connection until released: no timing guess.
+            assert await asyncio.to_thread(entered.wait, 10)
+            try:
+                with pytest.raises(PoolTimeout):
+                    await c.get(srv.url() + "/held")
+            finally:
+                release.set()
             assert (await first).text == "late"
 
 

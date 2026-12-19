@@ -15,6 +15,7 @@ from collections.abc import Callable
 from dataclasses import replace
 
 import pytest
+import wirehawk.web.server as server_module
 from wirehawk._runtime.bridge import LoopBridge
 from wirehawk.exceptions import WirehawkError
 from wirehawk.web import (
@@ -554,14 +555,15 @@ def test_run_async_in_thread_and_request_stop() -> None:
     assert calls == ["startup", "shutdown", "cleanup"]
 
 
-def test_run_threaded_in_thread_and_request_stop() -> None:
+def test_run_threaded_in_thread_and_request_stop(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(server_module, "_STOP_POLL", 0.02)
     app = sync_app()
     calls = hooks(app)
     server = Server(app, config(mode=ExecutionMode.THREADED))
     with RunThread(server) as rt:
         assert server.running, rt.error
         assert get(server.addresses[0].port) == (200, b"ok")
-        time.sleep(0.6)  # outlive one 0.5 s poll interval of the blocking wait loop
+        time.sleep(0.2)  # outlive several poll intervals of the blocking wait loop
         assert server.running
     assert not server.running
     assert calls == ["startup", "shutdown", "cleanup"]
@@ -985,12 +987,12 @@ def test_informational_status_is_rejected() -> None:
 def test_sync_handler_finishing_after_stop() -> None:
     """A plain handler still running when the server (and its engine) is gone fails cleanly."""
     app = Application()
-    started, finished = threading.Event(), threading.Event()
+    started, release, finished = threading.Event(), threading.Event(), threading.Event()
 
     @app.get("/slow")
     def slow(request: SyncRequest) -> Response:
         started.set()
-        time.sleep(0.8)
+        release.wait(DEADLINE)  # held until stop() closed the connection, however slow that is
         finished.set()
         return Response(text="late")  # answered after stop(): the exchange is closed
 
@@ -1002,6 +1004,8 @@ def test_sync_handler_finishing_after_stop() -> None:
             outcome.append(get(port, "/slow"))
         except OSError as exc:  # the connection was closed at the end of the grace period
             outcome.append(exc)
+        finally:
+            release.set()  # only now let the handler answer, against the released engine
 
     with RunThread(server):
         client = threading.Thread(target=call, args=(server.addresses[0].port,))
@@ -1009,7 +1013,6 @@ def test_sync_handler_finishing_after_stop() -> None:
         assert started.wait(DEADLINE)
     del server
     assert finished.wait(DEADLINE)
-    time.sleep(0.2)  # the late response ran against the released engine
     client.join(DEADLINE)
     assert len(outcome) == 1 and isinstance(outcome[0], OSError)
 

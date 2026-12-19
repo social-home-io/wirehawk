@@ -303,7 +303,7 @@ class Server:
             with _SignalHandlers(self.request_stop):
                 self.start_threaded()
                 try:
-                    while not event.wait(0.5):
+                    while not event.wait(_STOP_POLL):
                         pass
                 finally:
                     self.stop_threaded()
@@ -331,6 +331,8 @@ class Server:
 
 #: How long stop() waits for cancelled handler tasks to unwind.
 _CANCEL_WAIT = 5.0
+#: Wake-up interval of the blocking THREADED run loop (keeps it responsive to signals).
+_STOP_POLL = 0.5
 
 
 async def _undo_startup(*steps: Callable[[], Coroutine[Any, Any, None]]) -> None:
