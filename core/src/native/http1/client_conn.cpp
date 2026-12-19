@@ -134,11 +134,15 @@ H1ClientConn::~H1ClientConn() = default;
 
 void H1ClientConn::start() {
   // write_timeout bounds a stalled upload, not the whole request: every bit
-  // of progress re-arms it.
+  // of progress re-arms it, until the final response head arrived (an
+  // early answer): from then on the read timeout bounds the exchange.
   std::weak_ptr<ClientConn> weak = shared_from_this();
   t_->set_write_progress([weak] {
     auto s = std::static_pointer_cast<H1ClientConn>(weak.lock());
-    if (s && s->writing_ && s->cur_ && !s->cur_->done()) s->cur_->deadline.expire_after(s->cur_->req.write_timeout);
+    if (s && s->writing_ && !s->head_done_ && s->cur_ && !s->cur_->done()) {
+      s->cur_->deadline.expire_after(s->cur_->req.write_timeout);
+      s->write_deadline_ = true;
+    }
   });
   do_read();
 }
@@ -224,11 +228,12 @@ void H1ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
     auto s = std::static_pointer_cast<H1ClientConn>(weak.lock());
     auto p = wpr.lock();
     if (!s || !p || s->cur_ != p) return;
-    s->fail_current(s->writing_ ? Error::make(ErrorKind::timeout, "write timeout", ErrorDetail::write_timeout)
+    s->fail_current(s->write_deadline_ ? Error::make(ErrorKind::timeout, "write timeout", ErrorDetail::write_timeout)
                                : Error::make(ErrorKind::timeout, "read timeout", ErrorDetail::read_timeout),
                     true);
   });
   cur_->deadline.expire_after(cur_->req.write_timeout);
+  write_deadline_ = true;
   // Cancelled by the application: the response can no longer be skipped
   // reliably, so the connection goes (and frees its pool slot).
   cur_->set_abort([weak, wpr] {
@@ -245,15 +250,20 @@ void H1ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
   auto self = std::static_pointer_cast<H1ClientConn>(shared_from_this());
   auto pr_keep = cur_;
   t_->write(bufs, [self, pr_keep](const asio::error_code& ec, size_t) {
-    if (self->cur_ != pr_keep) return;
+    // Cleared first: the response may have completed (and the connection
+    // been closed) while this write was still in flight.
     self->writing_ = false;
+    if (self->cur_ != pr_keep) return;
     if (ec) {
       // The server may have answered early and closed; if a response is
       // already being parsed let the read side finish it.
       if (!self->got_bytes_) self->fail_current(Error::make(ErrorKind::closed, "write failed: " + ec.message()), true);
       return;
     }
-    if (!pr_keep->done()) pr_keep->deadline.expire_after(pr_keep->req.read_timeout);
+    if (!pr_keep->done()) {
+      pr_keep->deadline.expire_after(pr_keep->req.read_timeout);
+      self->write_deadline_ = false;
+    }
   });
   do_read();
 }
@@ -304,7 +314,11 @@ void H1ClientConn::on_read(const asio::error_code& ec, size_t n) {
     return;
   }
   got_bytes_ = true;
-  if (!cur_->done()) cur_->deadline.expire_after(cur_->req.read_timeout);
+  if (!cur_->done()) {
+    // The server answers, possibly before the upload finished.
+    cur_->deadline.expire_after(cur_->req.read_timeout);
+    write_deadline_ = false;
+  }
   llhttp_errno_t err = llhttp_execute(&parser_, rbuf_.get(), n);
   if (err == HPE_PAUSED) {
     const char* pos = llhttp_get_error_pos(&parser_);
@@ -334,6 +348,10 @@ void H1ClientConn::finish_response() {
   ++served_;
   idle_since = Clock::now();
   auto self = shared_from_this();
+  // The server answered before the request body was fully written (e.g. an
+  // early 401/413): the rest of the body is still going out on this socket,
+  // so it must not carry another request. Close it instead of pooling it.
+  if (writing_) keep_alive_ = false;
   if (!keep_alive_) {
     closed_ = true;
     t_->close();

@@ -29,7 +29,7 @@ class H1ClientConn final : public ClientConn {
   bool multiplexed() const noexcept override { return false; }
   size_t active() const noexcept override { return cur_ ? 1 : 0; }
   size_t capacity() const noexcept override { return 1; }
-  bool usable() const noexcept override { return !closed_ && !cur_ && keep_alive_; }
+  bool usable() const noexcept override { return !closed_ && !cur_ && !writing_ && keep_alive_; }
   void submit(std::shared_ptr<PendingRequest> pr) override;
   void close() override;
 
@@ -57,6 +57,7 @@ class H1ClientConn final : public ClientConn {
   bool paused_for_backpressure_ = false;
   bool head_done_ = false;
   bool writing_ = false;  // request bytes still being written (write vs read timeout)
+  bool write_deadline_ = false;  // the armed deadline is the write (not the read) timeout
   bool got_bytes_ = false;
   uint64_t served_ = 0;
 
