@@ -185,6 +185,13 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   domain (`Client(cookies={...})`, `client.cookies.set(name, value)`) belong
   to the host of `base_url` (or of the first request) and are only sent
   there; `cookie_jar=False` turns the jar off.
+* **URLs:** a backslash in the authority or path is refused (browsers read
+  it as `/`, so `http://a\@b/` would name another host than in a browser).
+  Non-ASCII host names are encoded with Python's `idna` codec, which
+  implements IDNA2003; hosts containing a character that IDNA2003 and
+  IDNA2008 map differently (`ß`, final `ς`, ZWJ, ZWNJ) are refused with
+  `InvalidRequestError` instead of reaching another server than a browser
+  would. Pass the `xn--` form for those names.
 
 ## Performance
 
