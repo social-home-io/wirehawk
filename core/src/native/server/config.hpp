@@ -1,0 +1,69 @@
+// wirehawk core: native server configuration. Mirrors the Python dataclasses
+// in wirehawk.web.config (the Python side is the source of truth for
+// defaults and validation; these defaults only matter for C++ tests).
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+namespace wh {
+
+struct ServerLimits {
+  size_t max_request_line = 8 * 1024;
+  size_t max_header_size = 16 * 1024;   // total request head bytes
+  size_t max_headers = 128;
+  uint64_t max_body_size = 64ull * 1024 * 1024;  // 0 = unlimited
+  size_t inline_body_limit = 256 * 1024;  // bodies up to this arrive with the request
+  size_t body_high_water = 1024 * 1024;   // stream backpressure threshold
+  size_t max_connections = 0;             // 0 = unlimited
+};
+
+struct ServerTimeouts {
+  double keepalive = 75.0;      // idle keep-alive connection
+  double request_header = 30.0; // first byte -> complete head (slowloris)
+  double body_read = 60.0;      // idle gap while receiving a request body
+  double write = 60.0;          // idle gap while sending a response
+  double tls_handshake = 10.0;
+};
+
+struct Http1Settings {
+  bool enabled = true;
+  bool keepalive = true;
+  size_t max_pipelined = 16;
+};
+
+struct Http2Settings {
+  bool enabled = true;
+  bool cleartext = true;  // h2c with prior knowledge on plaintext listeners
+  uint32_t max_concurrent_streams = 128;
+  uint32_t initial_window_size = 1024 * 1024;
+  uint32_t connection_window_size = 16 * 1024 * 1024;
+  uint32_t max_frame_size = 16 * 1024;
+  uint32_t max_header_list_size = 64 * 1024;
+  bool enable_connect_protocol = true;  // RFC 8441 (WebSocket over h2)
+  uint32_t max_rst_per_second = 100;    // rapid-reset mitigation
+};
+
+struct Http3Settings {
+  bool enabled = false;
+  uint64_t max_streams_bidi = 100;
+  double idle_timeout = 30.0;
+  uint64_t initial_max_data = 16 * 1024 * 1024;
+  uint64_t initial_max_stream_data = 1024 * 1024;
+  uint32_t alt_svc_max_age = 86400;
+  bool enable_connect_protocol = true;  // RFC 9220
+};
+
+struct ServerConfig {
+  ServerLimits limits;
+  ServerTimeouts timeouts;
+  Http1Settings http1;
+  Http2Settings http2;
+  Http3Settings http3;
+  std::string server_header = "wirehawk";  // empty: omit
+  bool date_header = true;
+  std::string alt_svc;  // computed when HTTP/3 listeners exist
+};
+
+}  // namespace wh

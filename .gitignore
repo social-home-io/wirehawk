@@ -1,0 +1,10 @@
+build/
+.venv/
+__pycache__/
+*.so
+*.pyd
+*.egg-info/
+dist/
+.pytest_cache/
+*.profraw
+fuzz/corpus/

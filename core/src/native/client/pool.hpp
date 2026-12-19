@@ -1,0 +1,120 @@
+// wirehawk core: client connection pool (per-origin, HTTP/1.1 + HTTP/2
+// multiplexing + HTTP/3 via Alt-Svc), proxies and connection setup.
+#pragma once
+
+#include <deque>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "base/io.hpp"
+#include "client/conn.hpp"
+#include "client/request.hpp"
+#include "net/transport.hpp"
+#include "websocket/websocket.hpp"
+
+namespace wh {
+
+struct ProxyOptions {
+  std::string scheme;  // "" (none) | "http" | "https" | "socks5" | "socks5h"
+  std::string host;
+  uint16_t port = 0;
+  std::string authorization;  // Proxy-Authorization header value (HTTP proxies)
+  std::string username;       // SOCKS5 user/pass auth
+  std::string password;
+  std::shared_ptr<TlsContext> tls;  // for https:// proxies
+};
+
+struct PoolOptions {
+  std::shared_ptr<TlsContext> tls;       // client TLS context (ALPN h2, http/1.1)
+  std::shared_ptr<TlsContext> tls_h1;    // same trust, ALPN http/1.1 (WebSocket, proxies)
+  std::shared_ptr<TlsContext> quic_tls;  // TLS 1.3 context for HTTP/3
+  size_t max_connections = 100;
+  size_t max_connections_per_host = 0;  // 0 = no per-host limit
+  double keepalive_expiry = 30.0;
+  bool http1 = true;
+  bool http2 = true;
+  bool http3 = false;  // use HTTP/3 when forced or advertised via Alt-Svc
+  double happy_eyeballs_delay = 0.25;
+  std::string local_address;
+  ProxyOptions proxy;
+  ClientConnLimits limits;
+};
+
+struct WsConnectResult {
+  std::shared_ptr<WebSocket> ws;
+  std::shared_ptr<ClientResponse> response;  // handshake response
+  std::string subprotocol;
+  std::string extensions;
+};
+using WsConnectCb = std::function<void(WsConnectResult, Error)>;
+
+class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
+ public:
+  static std::shared_ptr<Pool> create(std::shared_ptr<Engine> engine, PoolOptions opts);
+  ~Pool() override;
+
+  // Thread-safe. The callback runs on the pool's I/O thread.
+  void request(ClientRequest req, ResponseCb cb);
+  void websocket(ClientRequest handshake, WsOptions opts, WsConnectCb cb);
+  void close();
+
+  IoThread& io() noexcept { return io_; }
+  const PoolOptions& options() const noexcept { return opts_; }
+
+  // ConnOwner
+  void conn_available(ClientConn* c) override;
+  void conn_closed(ClientConn* c) override;
+  void alt_svc(const Origin& o, const std::string& value) override;
+
+  size_t connection_count() const noexcept { return total_conns_; }
+
+ private:
+  Pool(std::shared_ptr<Engine> engine, PoolOptions opts);
+
+  struct Host {
+    Origin origin;
+    std::vector<std::shared_ptr<ClientConn>> conns;
+    std::deque<std::shared_ptr<PendingRequest>> waiting;
+    size_t connecting = 0;
+    bool h2_known = false;  // previous ALPN said h2: don't open parallel conns
+  };
+  struct AltSvc {
+    uint16_t port = 0;
+    Clock::time_point expires;
+  };
+
+  void enqueue(std::shared_ptr<PendingRequest> pr);
+  void dispatch(Host& h);
+  void open_connection(Host& h, int version);
+  void on_connected(const std::string& key, std::shared_ptr<ClientConn> c, Error err, int version);
+  void reap_idle();
+  void fail_waiting(Host& h, const Error& e);
+  bool use_h3(const Host& h, int version) const;
+
+  std::shared_ptr<Engine> engine_;
+  IoThread& io_;
+  PoolOptions opts_;
+  std::unordered_map<std::string, Host> hosts_;
+  std::unordered_map<std::string, AltSvc> alt_svc_;
+  size_t total_conns_ = 0;
+  bool closed_ = false;
+  asio::steady_timer reaper_;
+  bool reaper_armed_ = false;
+};
+
+// ---- connection establishment (client/connect.cpp)
+struct ConnectSpec {
+  Origin origin;
+  double timeout = 10.0;
+  double happy_eyeballs_delay = 0.25;
+  std::string local_address;
+  const ProxyOptions* proxy = nullptr;
+  std::shared_ptr<TlsContext> tls;  // null: plaintext
+};
+using ConnectCb = std::function<void(std::shared_ptr<Transport>, std::shared_ptr<const TlsInfo>, Error)>;
+// TCP (+proxy) (+TLS) connect with Happy Eyeballs (RFC 8305).
+void connect_transport(IoThread& io, ConnectSpec spec, ConnectCb cb);
+
+}  // namespace wh

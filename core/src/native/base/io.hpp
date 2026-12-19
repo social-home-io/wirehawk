@@ -1,0 +1,123 @@
+// wirehawk core: I/O threads and the completion queue that hands work back
+// to the language runtime (Python) thread.
+#pragma once
+
+#include <asio.hpp>
+
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+namespace wh {
+
+// One event loop running on one OS thread. Every connection lives on exactly
+// one IoThread, so protocol state needs no locking.
+class IoThread {
+ public:
+  IoThread();
+  ~IoThread();
+  IoThread(const IoThread&) = delete;
+  IoThread& operator=(const IoThread&) = delete;
+
+  asio::io_context& context() noexcept { return ctx_; }
+  asio::any_io_executor executor() { return ctx_.get_executor(); }
+
+  // Thread-safe: run `fn` on this I/O thread. Submissions made while the
+  // thread is busy are coalesced into a single wakeup.
+  void submit(std::function<void()> fn);
+  bool in_thread() const noexcept { return std::this_thread::get_id() == thread_id_; }
+
+  void start();
+  void stop();
+
+ private:
+  void drain();
+
+  asio::io_context ctx_;
+  asio::executor_work_guard<asio::io_context::executor_type> guard_;
+  std::thread thread_;
+  std::thread::id thread_id_{};
+  std::mutex mu_;
+  std::vector<std::function<void()>> pending_;
+  std::vector<std::function<void()>> running_;
+  bool scheduled_ = false;
+};
+
+class Engine : public std::enable_shared_from_this<Engine> {
+ public:
+  explicit Engine(unsigned threads);
+  ~Engine();
+
+  IoThread& next() noexcept;
+  IoThread& at(size_t i) noexcept { return *threads_[i % threads_.size()]; }
+  size_t size() const noexcept { return threads_.size(); }
+  void stop();
+
+  // Process-wide default engine, created lazily.
+  static std::shared_ptr<Engine> default_engine();
+
+ private:
+  std::vector<std::unique_ptr<IoThread>> threads_;
+  std::atomic<size_t> rr_{0};
+  std::atomic<bool> stopped_{false};
+};
+
+// Multi-producer queue of callbacks that must run on the runtime thread.
+// Producers (I/O threads) push; the runtime is woken through a file
+// descriptor (POSIX) or a user-supplied signal function (Windows proactor).
+class CompletionQueue {
+ public:
+  using Fn = std::function<void()>;
+  CompletionQueue();
+  ~CompletionQueue();
+
+  void push(Fn fn);
+  // Swap out all pending callbacks. Clears the wakeup signal.
+  void take(std::vector<Fn>& out);
+  // Readable fd for the event loop, or -1 when using a signal function.
+  int fd() const noexcept { return read_fd_; }
+  void set_signal(std::function<void()> fn);
+  void close();
+
+ private:
+  void wake();
+  std::mutex mu_;
+  std::vector<Fn> q_;
+  bool signaled_ = false;
+  bool closed_ = false;
+  int read_fd_ = -1;
+  int write_fd_ = -1;
+  std::function<void()> signal_;
+};
+
+// A one-shot synchronous waiter used by blocking (sync) APIs.
+template <class T>
+class SyncSlot {
+ public:
+  void set(T v) {
+    {
+      std::lock_guard lk(mu_);
+      value_ = std::move(v);
+      done_ = true;
+    }
+    cv_.notify_all();
+  }
+  T wait() {
+    std::unique_lock lk(mu_);
+    cv_.wait(lk, [&] { return done_; });
+    return std::move(value_);
+  }
+
+ private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  bool done_ = false;
+  T value_{};
+};
+
+}  // namespace wh
