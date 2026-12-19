@@ -802,7 +802,10 @@ void H3ClientConn::notify_available() {
 }
 
 void H3ClientConn::close() {
-  if (in_lib_) {
+  // ngtcp2 is single-threaded (and asserts monotonic timestamps per
+  // connection): only ever drive it from this connection's I/O thread, and
+  // never re-enter it from one of its own callbacks.
+  if (in_lib_ || !io_.in_thread()) {
     auto s = self();
     post(io_, [s] { s->close(); });
     return;
