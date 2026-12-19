@@ -214,8 +214,10 @@ struct Server::TcpListener : std::enable_shared_from_this<TcpListener> {
         auto sock = std::make_shared<tcp::socket>(std::move(s));
         target->submit([self, target, sock] { self->core->serve_tcp(*target, std::move(*sock), self->tls); });
       }
-      if (ec == asio::error::no_descriptors || ec == asio::error::no_buffer_space) {
-        // EMFILE: back off briefly instead of spinning.
+      if (ec && ec != asio::error::connection_aborted) {
+        // EMFILE/ENFILE/ENOBUFS/ENOMEM and anything unexpected: back off
+        // briefly instead of spinning on a failing accept. A connection the
+        // peer reset while queued (ECONNABORTED) is harmless: accept again.
         auto timer = std::make_shared<asio::steady_timer>(self->io.context(), std::chrono::milliseconds(50));
         timer->async_wait([weak, timer](const asio::error_code&) {
           if (auto l = weak.lock()) l->accept();
