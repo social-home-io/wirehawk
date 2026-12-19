@@ -146,3 +146,17 @@ async def test_websocket_connect_cancel(serve):
             ws = await c.websocket(srv.url().replace("http", "ws") + "/ws")
             assert await ws.receive_text() == "one"
             await ws.close()
+
+
+def test_worker_pool_refuses_jobs_after_stop() -> None:
+    # The dispatcher relies on this to fail the exchange instead of
+    # dropping it (a silently dropped job leaves the client hanging).
+    from wirehawk import _core
+    from wirehawk.exceptions import ConnectionClosedError
+
+    pool = _core.WorkerPool(1)
+    ran: list[int] = []
+    pool.stop()
+    with pytest.raises(ConnectionClosedError, match="worker pool is stopped"):
+        pool.submit(ran.append, 1)
+    assert ran == []
