@@ -10,11 +10,11 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import format_datetime, parsedate_to_datetime
-from http.cookies import SimpleCookie
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 from wirehawk.http import Headers, HeadersInput, reason_phrase
+from wirehawk.http.cookies import SameSite, SetCookie
 from wirehawk.json import JSONCodec, default_codec
 
 from .exceptions import HTTPNotFound, HTTPRequestRangeNotSatisfiable
@@ -68,7 +68,8 @@ class StreamResponse:
         self.headers = Headers(headers)
         if content_type:
             self.headers["Content-Type"] = content_type
-        self._cookies: SimpleCookie | None = None
+        #: Cookies to set, by (name, domain, path): setting one again replaces it.
+        self._cookies: dict[tuple[str, str, str], SetCookie] | None = None
         self._content = content
         self._channel: Any = None
         self._prepared = False
@@ -98,25 +99,32 @@ class StreamResponse:
         domain: str | None = None,
         secure: bool = False,
         httponly: bool = False,
-        samesite: Literal["Strict", "Lax", "None"] | None = "Lax",
+        samesite: SameSite | None = "Lax",
+        partitioned: bool = False,
     ) -> None:
+        """Add a ``Set-Cookie`` header (RFC 6265 4.1).
+
+        Raises ``ValueError`` for a name that is not a token, a value outside
+        cookie-octets (no implicit quoting: encode such values first, e.g.
+        with base64url), ``SameSite=None`` or ``partitioned`` without
+        ``secure``, and invalid ``path`` / ``domain`` values.
+        """
+        cookie = SetCookie(
+            name=name,
+            value=value,
+            expires=expires,
+            max_age=max_age,
+            domain=domain or None,
+            path=path,
+            secure=secure,
+            http_only=httponly,
+            same_site=samesite,
+            partitioned=partitioned,
+        )
+        cookie.header_value()  # validate now, where the caller can see the error
         if self._cookies is None:
-            self._cookies = SimpleCookie()
-        self._cookies[name] = value
-        m = self._cookies[name]
-        m["path"] = path
-        if domain:
-            m["domain"] = domain
-        if max_age is not None:
-            m["max-age"] = str(max_age)
-        if expires is not None:
-            m["expires"] = format_datetime(expires.astimezone(UTC), usegmt=True)
-        if secure:
-            m["secure"] = True
-        if httponly:
-            m["httponly"] = True
-        if samesite:
-            m["samesite"] = samesite
+            self._cookies = {}
+        self._cookies[(name, domain or "", path)] = cookie
 
     def del_cookie(self, name: str, *, path: str = "/", domain: str | None = None) -> None:
         self.set_cookie(
@@ -129,7 +137,7 @@ class StreamResponse:
             # Custom HTTP/1 reason phrase; the core drops it for HTTP/2 and HTTP/3.
             items.append((":reason", self.reason))
         if self._cookies:
-            items.extend(("Set-Cookie", m.OutputString()) for m in self._cookies.values())
+            items.extend(("Set-Cookie", c.header_value()) for c in self._cookies.values())
         return items
 
     # ------------------------------------------------------------ manual streaming (async handlers)

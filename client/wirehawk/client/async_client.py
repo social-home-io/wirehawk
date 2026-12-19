@@ -65,7 +65,7 @@ class AsyncClient(BaseClient):
             pool = self._pool_for(request.url)
             args = self._native_call(request, stream)
         else:
-            self._wire_headers(request)
+            request = self._intercepted_request(request)
         backoff: Iterator[float] | None = None
         while True:
             start = time.perf_counter()

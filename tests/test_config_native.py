@@ -235,7 +235,7 @@ SPECS: list[ConfigSpec] = [
             "base_url": "request building",
             "headers": "request building",
             "user_agent": "request building",
-            "cookies": "cookie jar",
+            "cookie_jar": "cookie jar",
             "trust_env": "proxy selection",
             "redirects": "redirect flow",
             "retries": "connect retries",

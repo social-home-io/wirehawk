@@ -188,7 +188,10 @@ class ClientConfig:
     proxy: ProxyConfig | None = None
     trust_env: bool = True
     decompress: bool = True
-    cookies: bool = True
+    #: Keep a :class:`~wirehawk.client.CookieJar`: store ``Set-Cookie`` from
+    #: responses and send matching cookies. ``False``: neither (cookies passed
+    #: per request with ``cookies=`` are still sent).
+    cookie_jar: bool = True
     user_agent: str | None = "wirehawk"
     websocket: WebSocketConfig = field(default_factory=WebSocketConfig)
     json: JSONCodec = default_codec
