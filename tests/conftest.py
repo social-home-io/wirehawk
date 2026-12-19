@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import asyncio
-import functools
-import os
-import shutil
-import subprocess
+import datetime as dt
+import ipaddress
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from wirehawk.client import ClientConfig
 from wirehawk.tls import ClientAuth, TLSConfig
 from wirehawk.web import Application, ExecutionConfig, ExecutionMode, ListenConfig, Server, ServerConfig
@@ -42,107 +44,95 @@ class PKI:
         return TLSConfig(ca_file=self.ca, use_system_store=False, **extra)
 
 
-# macOS ships LibreSSL as `openssl`, whose certificates AWS-LC does not chain
-# to the test CA; prefer an OpenSSL 3 CLI (Homebrew's on the macOS runners).
-_OPENSSL_CANDIDATES = (
-    "/opt/homebrew/opt/openssl@3/bin/openssl",
-    "/usr/local/opt/openssl@3/bin/openssl",
-)
+# Test certificates are made with `cryptography` (installed with aioquic), not
+# the openssl CLI: its output depends on the installed version and default
+# config (OpenSSL 1.1 and LibreSSL duplicate basicConstraints, which AWS-LC
+# rightly rejects).
+SERVER_AUTH = ExtendedKeyUsageOID.SERVER_AUTH
+CLIENT_AUTH = ExtendedKeyUsageOID.CLIENT_AUTH
 
 
-@functools.cache
-def _openssl_cli() -> str:
-    explicit = os.environ.get("WIREHAWK_TEST_OPENSSL")
-    if explicit:
-        return explicit
-    found = shutil.which("openssl")
-    candidates = [*_OPENSSL_CANDIDATES, *([found] if found else [])]
-    for cli in candidates:
-        if not Path(cli).is_file():
-            continue
-        version = subprocess.run([cli, "version"], check=False, capture_output=True, text=True).stdout
-        if version.startswith("OpenSSL"):
-            return cli
-    raise RuntimeError(f"the test PKI needs an OpenSSL CLI (not LibreSSL); tried {candidates}")
+def _key() -> ec.EllipticCurvePrivateKey:
+    return ec.generate_private_key(ec.SECP256R1())
 
 
-def _openssl(*args: str, cwd: Path) -> None:
-    subprocess.run([_openssl_cli(), *args], cwd=cwd, check=True, capture_output=True)
+def _name(cn: str) -> x509.Name:
+    return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
+
+
+def _write(d: Path, stem: str, cert: x509.Certificate, key: ec.EllipticCurvePrivateKey) -> tuple[Path, Path]:
+    cert_path, key_path = d / f"{stem}.pem", d / f"{stem}.key"
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(
+        key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    )
+    return cert_path, key_path
+
+
+def _issue(
+    subject: str,
+    key: ec.EllipticCurvePrivateKey,
+    issuer: tuple[x509.Certificate, ec.EllipticCurvePrivateKey] | None,
+    *,
+    ca: bool = False,
+    san: list[x509.GeneralName] | None = None,
+    usage: x509.ObjectIdentifier | None = None,
+) -> x509.Certificate:
+    now = dt.datetime.now(dt.UTC)
+    issuer_name, signing_key = (issuer[0].subject, issuer[1]) if issuer else (_name(subject), key)
+    b = (
+        x509.CertificateBuilder()
+        .subject_name(_name(subject))
+        .issuer_name(issuer_name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - dt.timedelta(minutes=5))
+        .not_valid_after(now + dt.timedelta(days=2))
+        .add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True)
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+    )
+    if ca:
+        b = b.add_extension(
+            x509.KeyUsage(
+                digital_signature=False,
+                content_commitment=False,
+                key_encipherment=False,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=True,
+                crl_sign=True,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        )
+    if issuer:
+        b = b.add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(issuer[1].public_key()), critical=False)
+    if san:
+        b = b.add_extension(x509.SubjectAlternativeName(san), critical=False)
+    if usage:
+        b = b.add_extension(x509.ExtendedKeyUsage([usage]), critical=False)
+    return b.sign(signing_key, hashes.SHA256())
 
 
 @pytest.fixture(scope="session")
 def pki(tmp_path_factory: pytest.TempPathFactory) -> PKI:
     d = tmp_path_factory.mktemp("pki")
-    _openssl(
-        "req",
-        "-x509",
-        "-newkey",
-        "ec",
-        "-pkeyopt",
-        "ec_paramgen_curve:P-256",
-        "-nodes",
-        "-keyout",
-        "ca.key",
-        "-out",
-        "ca.pem",
-        "-days",
-        "2",
-        "-subj",
-        "/CN=wirehawk test CA",
-        "-addext",
-        "basicConstraints=critical,CA:TRUE",
-        "-addext",
-        "keyUsage=critical,keyCertSign",
-        cwd=d,
-    )
-    for name, ext in (
-        ("server", "subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth"),
-        ("client", "extendedKeyUsage=clientAuth"),
-        ("other", "subjectAltName=DNS:other.test\nextendedKeyUsage=serverAuth"),
-    ):
-        (d / f"{name}.ext").write_text(ext + "\n")
-        _openssl(
-            "req",
-            "-newkey",
-            "ec",
-            "-pkeyopt",
-            "ec_paramgen_curve:P-256",
-            "-nodes",
-            "-keyout",
-            f"{name}.key",
-            "-out",
-            f"{name}.csr",
-            "-subj",
-            f"/CN={name}",
-            cwd=d,
-        )
-        _openssl(
-            "x509",
-            "-req",
-            "-in",
-            f"{name}.csr",
-            "-CA",
-            "ca.pem",
-            "-CAkey",
-            "ca.key",
-            "-CAcreateserial",
-            "-out",
-            f"{name}.pem",
-            "-days",
-            "2",
-            "-extfile",
-            f"{name}.ext",
-            cwd=d,
-        )
-    return PKI(
-        d / "ca.pem",
-        d / "server.pem",
-        d / "server.key",
-        d / "client.pem",
-        d / "client.key",
-        d / "other.pem",
-        d / "other.key",
-    )
+    ca_key = _key()
+    ca_cert = _issue("wirehawk test CA", ca_key, None, ca=True)
+    ca_path, _ = _write(d, "ca", ca_cert, ca_key)
+    issuer = (ca_cert, ca_key)
+    local = [x509.DNSName("localhost"), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]
+    server, client, other = _key(), _key(), _key()
+    paths = {
+        "server": _write(d, "server", _issue("server", server, issuer, san=local, usage=SERVER_AUTH), server),
+        "client": _write(d, "client", _issue("client", client, issuer, usage=CLIENT_AUTH), client),
+        # A valid chain, but for another name only (hostname-mismatch tests).
+        "other": _write(
+            d, "other", _issue("other", other, issuer, san=[x509.DNSName("other.test")], usage=SERVER_AUTH), other
+        ),
+    }
+    return PKI(ca_path, *paths["server"], *paths["client"], *paths["other"])
 
 
 class ServerThread:

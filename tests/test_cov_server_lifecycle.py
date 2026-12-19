@@ -247,7 +247,7 @@ async def test_bind_failure_cleans_up_and_allows_retry() -> None:
     port = blocker.getsockname()[1]
     server = Server(async_app(), config(ListenConfig(host="127.0.0.1", port=port)))
     try:
-        with pytest.raises(WirehawkError, match="Address already in use"):
+        with pytest.raises(WirehawkError, match=r"Address (already )?in use"):  # glibc vs musl strerror
             await server.start()
         assert not server.running
         assert server.connection_count == 0
@@ -535,7 +535,7 @@ def test_threaded_bind_failure() -> None:
             sync_app(),
             config(ListenConfig(host="127.0.0.1", port=blocker.getsockname()[1]), mode=ExecutionMode.THREADED),
         )
-        with pytest.raises(WirehawkError, match="Address already in use"):
+        with pytest.raises(WirehawkError, match=r"Address (already )?in use"):  # glibc vs musl strerror
             server.start_threaded()
         assert not server.running
     finally:

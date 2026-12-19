@@ -79,9 +79,6 @@ test-command = [
 # Third-party archives are downloaded (hash-verified) once per container and
 # reused for every CPython; the libraries themselves are rebuilt per wheel.
 environment = { WIREHAWK_DEPS_CACHE = "/tmp/wirehawk-deps" }
-# tests/conftest.py generates its test PKI with the openssl CLI, which the
-# musllinux (Alpine) image lacks.
-before-test = "command -v openssl >/dev/null 2>&1 || apk add --no-cache openssl || dnf install -y openssl"
 
 [tool.cibuildwheel.macos]
 environment = { MACOSX_DEPLOYMENT_TARGET = "11.0" }

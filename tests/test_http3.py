@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import socket
 
+import pytest
 from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion
 from wirehawk.web import Application, Request, Response, json_response
 
@@ -49,3 +51,27 @@ def test_alt_svc_upgrade_to_http3(serve, pki):
         assert "h3=" in first.headers.get("alt-svc", "")
         versions = {c.get(base + "/").http_version for _ in range(5)}
         assert "HTTP/3" in versions
+
+
+def test_busy_udp_port_fails_with_a_clear_error(pki):
+    """A fixed port whose UDP side is taken fails clearly instead of serving TCP only.
+
+    (With port 0 the server retries another ephemeral port instead; that race
+    cannot be forced from a test.)
+    """
+    from wirehawk import WirehawkError
+    from wirehawk.web import ListenConfig, Server, ServerConfig
+
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp.bind(("127.0.0.1", 0))
+    port = udp.getsockname()[1]
+    try:
+        cfg = ServerConfig(listen=(ListenConfig(host="127.0.0.1", port=port, tls=pki.server_tls(), http3=True),))
+        server = Server(Application(), cfg)
+        # The TCP port of the same number may be taken too (it is not reserved
+        # here): either way start must fail and leave nothing running.
+        with pytest.raises(WirehawkError, match="bind"):
+            server.start_threaded()
+        assert not server.running
+    finally:
+        udp.close()

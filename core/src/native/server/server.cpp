@@ -230,39 +230,54 @@ Error Server::listen(const ListenSpec& spec, uint16_t& bound) {
     if (ec || res.empty()) return Error::make(ErrorKind::invalid, "cannot resolve listen host " + spec.host);
     addr = res.begin()->endpoint().address();
   }
-  tcp::endpoint ep(addr, spec.port);
-  auto& io = core_->engine->at(listeners_.size());
-  auto l = std::make_shared<TcpListener>(io, core_, spec.tls);
-  l->acceptor.open(ep.protocol(), ec);
-  if (ec) return Error::make(ErrorKind::invalid, "socket: " + ec.message());
-  l->acceptor.set_option(tcp::acceptor::reuse_address(true), ec);
+  // With port 0 and HTTP/3, the UDP socket must take the ephemeral port the
+  // kernel gave the TCP listener; if that UDP port is busy, try another one.
+  const int attempts = (spec.port == 0 && spec.http3) ? 16 : 1;
+  Error last;
+  for (int attempt = 0; attempt < attempts; ++attempt) {
+    tcp::endpoint ep(addr, spec.port);
+    auto& io = core_->engine->at(listeners_.size());
+    auto l = std::make_shared<TcpListener>(io, core_, spec.tls);
+    l->acceptor.open(ep.protocol(), ec);
+    if (ec) return Error::make(ErrorKind::invalid, "socket: " + ec.message());
+    l->acceptor.set_option(tcp::acceptor::reuse_address(true), ec);
 #if defined(SO_REUSEPORT) && !defined(_WIN32)
-  if (spec.reuse_port) {
-    int one = 1;
-    ::setsockopt(l->acceptor.native_handle(), SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
-  }
-#endif
-  if (addr.is_v6()) l->acceptor.set_option(asio::ip::v6_only(false), ec);
-  l->acceptor.bind(ep, ec);
-  if (ec) return Error::make(ErrorKind::invalid, "bind " + spec.host + ":" + std::to_string(spec.port) + ": " + ec.message());
-  l->acceptor.listen(spec.backlog > 0 ? spec.backlog : asio::socket_base::max_listen_connections, ec);
-  if (ec) return Error::make(ErrorKind::invalid, "listen: " + ec.message());
-  bound = l->acceptor.local_endpoint().port();
-  listeners_.push_back(l);
-
-  if (spec.http3) {
-    std::shared_ptr<Http3Listener> h3;
-    Error e = Http3Listener::create(core_, io, addr.to_string(), bound, spec.quic_tls, spec.reuse_port, h3);
-    if (e) return e;
-    h3_listeners_.push_back(h3);
-    // Advertise the first QUIC endpoint on h1/h2 responses (RFC 7838)
-    // unless the application configured its own Alt-Svc value.
-    if (core_->config.alt_svc.empty()) {
-      core_->config.alt_svc = "h3=\":" + std::to_string(bound) + "\"; ma=" +
-                              std::to_string(core_->config.http3.alt_svc_max_age);
+    if (spec.reuse_port) {
+      int one = 1;
+      ::setsockopt(l->acceptor.native_handle(), SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
     }
+#endif
+    if (addr.is_v6()) l->acceptor.set_option(asio::ip::v6_only(false), ec);
+    l->acceptor.bind(ep, ec);
+    if (ec)
+      return Error::make(ErrorKind::invalid, "bind " + spec.host + ":" + std::to_string(spec.port) + ": " + ec.message());
+    l->acceptor.listen(spec.backlog > 0 ? spec.backlog : asio::socket_base::max_listen_connections, ec);
+    if (ec) return Error::make(ErrorKind::invalid, "listen: " + ec.message());
+    uint16_t port = l->acceptor.local_endpoint().port();
+
+    std::shared_ptr<Http3Listener> h3;
+    if (spec.http3) {
+      last = Http3Listener::create(core_, io, addr.to_string(), port, spec.quic_tls, spec.reuse_port, h3);
+      if (last) {
+        asio::error_code ignored;
+        l->acceptor.close(ignored);  // not registered yet: nothing else refers to it
+        continue;
+      }
+    }
+    bound = port;
+    listeners_.push_back(l);
+    if (h3) {
+      h3_listeners_.push_back(h3);
+      // Advertise the first QUIC endpoint on h1/h2 responses (RFC 7838)
+      // unless the application configured its own Alt-Svc value.
+      if (core_->config.alt_svc.empty()) {
+        core_->config.alt_svc = "h3=\":" + std::to_string(bound) + "\"; ma=" +
+                                std::to_string(core_->config.http3.alt_svc_max_age);
+      }
+    }
+    return {};
   }
-  return {};
+  return last;
 }
 
 void Server::start() {
