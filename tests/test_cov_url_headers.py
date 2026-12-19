@@ -330,6 +330,55 @@ def test_url_for_request_takes_the_host_from_the_authority_only(authority, targe
     assert (u.scheme, u.host, u.port, u.path, u.query) == ("http", host, port, path, query)
 
 
+# B1: a URL without an authority must not serialise into one that has one.
+@pytest.mark.parametrize(
+    ("url", "serialised"),
+    [
+        (URL(path="//evil.example/x"), "/.//evil.example/x"),
+        (URL(path="/\\evil.example/x"), "/./\\evil.example/x"),
+        (URL(path="\\\\evil.example/x"), "/.\\\\evil.example/x"),
+        (URL(path="//evil.example/x", query="q", fragment="f"), "/.//evil.example/x?q#f"),
+        (URL(scheme="foo", path="//x"), "foo:/.//x"),
+        (URL(scheme="foo", path="/x"), "foo:/x"),
+        (URL(scheme="mailto", path="a@b"), "mailto:a@b"),
+    ],
+)
+def test_url_without_authority_never_serialises_one(url, serialised):
+    assert str(url) == serialised
+    assert URL._parse(serialised).host == ""
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "/a/..//evil.com/x",
+        "/.//evil.com/x",
+        "/x?y#z",
+        "?q=1",
+        "#f",
+        "foo:/.//x",
+        "foo:/a/..//x",
+        "foo:/x",
+        "mailto:a@b",
+        "//cdn.example/z",
+    ],
+)
+def test_url_relative_and_hostless_round_trip(raw):
+    u = URL._parse(raw)
+    assert URL._parse(str(u)) == u
+    base = URL.parse("http://h/a/b")
+    assert base.join(u) == base.join(raw)  # a URL object joins as its string does
+
+
+@pytest.mark.parametrize("target", ["//evil.example/x", "/\\evil.example/x", "/evil.example/x", "/"])
+def test_url_for_request_without_host_never_serialises_a_host_from_the_path(target):
+    """Special URLs cannot be written without a host; the path must not become one."""
+    u = URL._for_request("http", "", target)
+    assert u.host == ""
+    assert str(u).startswith("http:/./")
+    assert URL._parse(str(u)).host == "."  # not evil.example
+
+
 @pytest.mark.parametrize(
     ("authority", "target", "match"),
     [

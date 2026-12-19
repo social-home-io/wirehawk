@@ -28,6 +28,8 @@ _SAFE_QUERY = "/?:@!$&'()*+,;=-._~%"
 #: Placeholder base a relative URL is resolved against; its scheme and host are dropped again.
 _RELATIVE_BASE = "http://relative.invalid/"
 _SLASHES = ("/", "\\")
+#: WHATWG special schemes other than file: "\" is "/" and a host is required.
+_SPECIAL = frozenset(("http", "https", "ws", "wss", "ftp"))
 #: Longest (escaped) input quoted in an error message.
 _SHOWN_MAX = 200
 
@@ -232,6 +234,16 @@ class URL:
             out += f"//{netloc}"
             if path and path[0] != "/":
                 path = "/" + path
+        elif self.scheme in _SPECIAL:
+            # WHATWG cannot write a special URL without a host: whatever follows
+            # "http:" is read as the authority ("http:/evil/x" is host evil).
+            # "/." makes it read as host "." instead of a name from the path.
+            path = "/." + (path if path[:1] == "/" else "/" + path)
+        elif path[:2] == "//" or (not self.scheme and path[:1] in _SLASHES and path[1:2] in _SLASHES):
+            # As the WHATWG serialiser: without "/." the path would read as an
+            # authority ("//evil/x"); a relative reference may later be joined
+            # to an http(s) base, where "\" is "/" too.
+            path = "/." + path
         out += path
         if self.query:
             out += f"?{self.query}"

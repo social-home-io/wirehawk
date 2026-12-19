@@ -8,6 +8,7 @@ import socket
 
 import pytest
 from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion
+from wirehawk.http import URL
 from wirehawk.web import Application, Request, Response, SyncRequest, json_response
 
 CFG = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_1_1)
@@ -264,3 +265,30 @@ def test_request_url_host_comes_from_the_authority_only(serve, target, url):
         )
     assert head.startswith(b"HTTP/1.1 200"), head
     assert json.loads(body) == {"url": url, "host": "good.example", "port": 81}
+
+
+@pytest.mark.parametrize(
+    ("request_head", "url"),
+    [
+        ("GET //evil.example/x HTTP/1.0\r\n", "http:/.//evil.example/x"),
+        ("GET /a/..//evil.example/x HTTP/1.0\r\n", None),
+        ("GET //evil.example/x HTTP/1.1\r\nHost:\r\n", "http:/.//evil.example/x"),
+    ],
+)
+def test_request_url_without_host_does_not_serialise_a_host(serve, request_head, url):
+    """Without Host, request.url has no host, and str() must not invent one from the path."""
+    app = Application()
+
+    @app.get("/{rest:.*}")
+    async def echo(request: Request) -> Response:
+        u = request.url
+        return json_response({"url": str(u), "host": u.host})
+
+    with serve(app) as srv:
+        head, body = raw_request(srv, f"{request_head}Connection: close\r\n\r\n".encode())
+    assert head.split(b"\r\n")[0].endswith(b" 200 OK"), head
+    got = json.loads(body)
+    assert got["host"] == ""
+    if url is not None:
+        assert got["url"] == url
+    assert URL._parse(got["url"]).host != "evil.example"
