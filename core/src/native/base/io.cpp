@@ -1,0 +1,193 @@
+#include "base/io.hpp"
+
+#if defined(__linux__)
+#include <sys/eventfd.h>
+#include <unistd.h>
+#elif !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+#include <cerrno>
+
+namespace wh {
+
+// ---------------------------------------------------------------- IoThread
+IoThread::IoThread() : ctx_(1), guard_(asio::make_work_guard(ctx_)) {}
+
+IoThread::~IoThread() { stop(); }
+
+void IoThread::start() {
+  thread_ = std::thread([this] {
+    thread_id_ = std::this_thread::get_id();
+    for (;;) {
+      try {
+        ctx_.run();
+        break;
+      } catch (...) {
+        // A handler threw; keep the loop alive. Handlers are expected to
+        // catch their own errors, this is a last line of defence.
+      }
+    }
+  });
+}
+
+void IoThread::stop() {
+  guard_.reset();
+  ctx_.stop();
+  if (thread_.joinable()) {
+    if (std::this_thread::get_id() == thread_.get_id())
+      thread_.detach();
+    else
+      thread_.join();
+  }
+}
+
+void IoThread::submit(std::function<void()> fn) {
+  bool need_post = false;
+  {
+    std::lock_guard lk(mu_);
+    pending_.push_back(std::move(fn));
+    if (!scheduled_) {
+      scheduled_ = true;
+      need_post = true;
+    }
+  }
+  if (need_post) asio::post(ctx_, [this] { drain(); });
+}
+
+void IoThread::drain() {
+  {
+    std::lock_guard lk(mu_);
+    running_.swap(pending_);
+    scheduled_ = false;
+  }
+  for (auto& fn : running_) {
+    try {
+      fn();
+    } catch (...) {
+    }
+  }
+  running_.clear();
+}
+
+// ------------------------------------------------------------------ Engine
+Engine::Engine(unsigned threads) {
+  if (threads == 0) threads = 1;
+  threads_.reserve(threads);
+  for (unsigned i = 0; i < threads; ++i) {
+    threads_.push_back(std::make_unique<IoThread>());
+    threads_.back()->start();
+  }
+}
+
+Engine::~Engine() { stop(); }
+
+void Engine::stop() {
+  if (stopped_.exchange(true)) return;
+  for (auto& t : threads_) t->stop();
+}
+
+IoThread& Engine::next() noexcept {
+  return *threads_[rr_.fetch_add(1, std::memory_order_relaxed) % threads_.size()];
+}
+
+std::shared_ptr<Engine> Engine::default_engine() {
+  static std::mutex mu;
+  static std::weak_ptr<Engine> weak;
+  std::lock_guard lk(mu);
+  auto e = weak.lock();
+  if (!e) {
+    unsigned n = std::thread::hardware_concurrency();
+    n = n == 0 ? 1 : (n > 4 ? 4 : n);
+    e = std::make_shared<Engine>(n);
+    weak = e;
+  }
+  return e;
+}
+
+// --------------------------------------------------------- CompletionQueue
+CompletionQueue::CompletionQueue() {
+#if defined(__linux__)
+  read_fd_ = write_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+#elif !defined(_WIN32)
+  int fds[2];
+  if (::pipe(fds) == 0) {
+    for (int f : fds) {
+      ::fcntl(f, F_SETFL, ::fcntl(f, F_GETFL) | O_NONBLOCK);
+      ::fcntl(f, F_SETFD, FD_CLOEXEC);
+    }
+    read_fd_ = fds[0];
+    write_fd_ = fds[1];
+  }
+#endif
+}
+
+CompletionQueue::~CompletionQueue() { close(); }
+
+void CompletionQueue::close() {
+  std::lock_guard lk(mu_);
+  if (closed_) return;
+  closed_ = true;
+#if !defined(_WIN32)
+  if (read_fd_ >= 0) ::close(read_fd_);
+  if (write_fd_ >= 0 && write_fd_ != read_fd_) ::close(write_fd_);
+#endif
+  read_fd_ = write_fd_ = -1;
+}
+
+void CompletionQueue::set_signal(std::function<void()> fn) {
+  std::lock_guard lk(mu_);
+  signal_ = std::move(fn);
+}
+
+void CompletionQueue::push(Fn fn) {
+  bool do_wake = false;
+  {
+    std::lock_guard lk(mu_);
+    q_.push_back(std::move(fn));
+    if (!signaled_) {
+      signaled_ = true;
+      do_wake = true;
+    }
+  }
+  if (do_wake) wake();
+}
+
+void CompletionQueue::wake() {
+  std::function<void()> sig;
+  {
+    std::lock_guard lk(mu_);
+    if (signal_) sig = signal_;
+  }
+  if (sig) {
+    sig();
+    return;
+  }
+#if defined(__linux__)
+  uint64_t one = 1;
+  while (::write(write_fd_, &one, sizeof(one)) < 0 && errno == EINTR) {
+  }
+#elif !defined(_WIN32)
+  char b = 1;
+  while (::write(write_fd_, &b, 1) < 0 && errno == EINTR) {
+  }
+#endif
+}
+
+void CompletionQueue::take(std::vector<Fn>& out) {
+  std::lock_guard lk(mu_);
+  out.swap(q_);
+  signaled_ = false;
+#if defined(__linux__)
+  uint64_t v;
+  if (read_fd_ >= 0) (void)!::read(read_fd_, &v, sizeof(v));
+#elif !defined(_WIN32)
+  char buf[64];
+  if (read_fd_ >= 0)
+    while (::read(read_fd_, buf, sizeof(buf)) > 0) {
+    }
+#endif
+}
+
+}  // namespace wh

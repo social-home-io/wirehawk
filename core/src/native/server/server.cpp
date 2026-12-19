@@ -1,0 +1,297 @@
+#include "server/server.hpp"
+
+#include <cstring>
+
+#include "http1/server_conn.hpp"
+#include "http2/server_session.hpp"
+#include "http3/server.hpp"
+
+#if !defined(_WIN32)
+#include <sys/socket.h>
+#endif
+
+namespace wh {
+
+namespace {
+constexpr std::string_view kH2Preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+}
+
+// --------------------------------------------------------------- ServerCore
+void ServerCore::add(const std::shared_ptr<ServerConnection>& c) {
+  std::lock_guard lk(mu_);
+  c->id = next_id_.fetch_add(1, std::memory_order_relaxed);
+  conns_.emplace(c->id, c);
+}
+
+void ServerCore::remove(uint64_t id) {
+  std::function<void()> cb;
+  {
+    std::lock_guard lk(mu_);
+    if (conns_.erase(id) == 0) return;
+    if (conns_.empty() && draining.load()) cb = on_idle_;
+  }
+  if (cb) cb();
+}
+
+size_t ServerCore::connection_count() {
+  std::lock_guard lk(mu_);
+  return conns_.size();
+}
+
+void ServerCore::set_idle_callback(std::function<void()> cb) {
+  std::lock_guard lk(mu_);
+  on_idle_ = std::move(cb);
+}
+
+void ServerCore::broadcast(bool force) {
+  std::vector<std::shared_ptr<ServerConnection>> live;
+  {
+    std::lock_guard lk(mu_);
+    for (auto& [id, w] : conns_)
+      if (auto c = w.lock()) live.push_back(std::move(c));
+  }
+  for (auto& c : live) {
+    c->io->submit([c, force] {
+      if (force)
+        c->force_close();
+      else
+        c->graceful_shutdown();
+    });
+  }
+}
+
+void ServerCore::serve_tcp(IoThread& io, tcp::socket sock, std::shared_ptr<TlsContext> tls) {
+  asio::error_code ec;
+  sock.set_option(tcp::no_delay(true), ec);
+  if (config.limits.max_connections && connection_count() >= config.limits.max_connections) {
+    sock.close(ec);
+    return;
+  }
+  if (!tls) {
+    serve_plain(std::make_shared<TcpTransport>(io, std::move(sock)));
+    return;
+  }
+  auto t = std::make_shared<TlsTransport>(io, std::move(sock), std::move(tls));
+  auto timer = std::make_shared<asio::steady_timer>(io.context());
+  timer->expires_after(std::chrono::duration_cast<Clock::duration>(
+      std::chrono::duration<double>(config.timeouts.tls_handshake)));
+  timer->async_wait([t](const asio::error_code& e) {
+    if (!e) t->close();
+  });
+  auto self = shared_from_this();
+  t->handshake(asio::ssl::stream_base::server, [self, t, timer](const asio::error_code& e) {
+    timer->cancel();
+    if (e) {
+      t->close();
+      return;
+    }
+    auto info = std::make_shared<TlsInfo>(TlsContext::info(t->ssl()));
+    if (info->alpn == "h2" && self->config.http2.enabled)
+      self->start_h2(t, info, {});
+    else if (self->config.http1.enabled)
+      self->start_h1(t, info, {});
+    else
+      t->close();
+  });
+}
+
+void ServerCore::serve_plain(std::shared_ptr<Transport> t) {
+  if (!config.http2.enabled || !config.http2.cleartext) {
+    start_h1(std::move(t), nullptr, {});
+    return;
+  }
+  // Sniff for the HTTP/2 connection preface (h2c prior knowledge).
+  struct Sniff {
+    std::string buf;
+    char tmp[4096];
+  };
+  auto st = std::make_shared<Sniff>();
+  auto self = shared_from_this();
+  auto step = std::make_shared<std::function<void()>>();
+  *step = [self, t, st, step] {
+    t->read_some(asio::buffer(st->tmp), [self, t, st, step](const asio::error_code& ec, size_t n) {
+      if (ec) {
+        t->close();
+        *step = nullptr;
+        return;
+      }
+      st->buf.append(st->tmp, n);
+      size_t cmp = std::min(st->buf.size(), kH2Preface.size());
+      bool prefix_match = std::memcmp(st->buf.data(), kH2Preface.data(), cmp) == 0;
+      if (prefix_match && st->buf.size() < kH2Preface.size()) {
+        (*step)();
+        return;
+      }
+      auto s = *step;
+      *step = nullptr;
+      if (prefix_match)
+        self->start_h2(t, nullptr, std::move(st->buf));
+      else if (self->config.http1.enabled)
+        self->start_h1(t, nullptr, std::move(st->buf));
+      else
+        t->close();
+    });
+  };
+  (*step)();
+}
+
+void ServerCore::start_h1(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info,
+                          std::string initial) {
+  auto c = std::make_shared<H1ServerConn>(shared_from_this(), std::move(t), std::move(info));
+  add(c);
+  c->start(std::move(initial));
+}
+
+void ServerCore::start_h2(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info,
+                          std::string initial) {
+  auto c = std::make_shared<H2ServerSession>(shared_from_this(), std::move(t), std::move(info));
+  add(c);
+  c->start(std::move(initial));
+}
+
+// ---------------------------------------------------------------- listeners
+struct Server::TcpListener : std::enable_shared_from_this<TcpListener> {
+  TcpListener(IoThread& io, std::shared_ptr<ServerCore> core, std::shared_ptr<TlsContext> tls)
+      : io(io), acceptor(io.context()), core(std::move(core)), tls(std::move(tls)) {}
+
+  void accept() {
+    if (!acceptor.is_open()) return;
+    IoThread& target = core->engine->next();
+    auto self = shared_from_this();
+    acceptor.async_accept(target.context(), [self, &target](const asio::error_code& ec, tcp::socket s) {
+      if (ec == asio::error::operation_aborted || !self->acceptor.is_open()) return;
+      if (!ec && !self->core->draining.load()) {
+        auto sock = std::make_shared<tcp::socket>(std::move(s));
+        asio::post(target.context(), [self, &target, sock] {
+          self->core->serve_tcp(target, std::move(*sock), self->tls);
+        });
+      }
+      if (ec == asio::error::no_descriptors || ec == asio::error::no_buffer_space) {
+        // EMFILE: back off briefly instead of spinning.
+        auto timer = std::make_shared<asio::steady_timer>(self->io.context(), std::chrono::milliseconds(50));
+        timer->async_wait([self, timer](const asio::error_code&) { self->accept(); });
+        return;
+      }
+      self->accept();
+    });
+  }
+
+  IoThread& io;
+  tcp::acceptor acceptor;
+  std::shared_ptr<ServerCore> core;
+  std::shared_ptr<TlsContext> tls;
+};
+
+Server::Server(std::shared_ptr<Engine> engine, ServerConfig cfg, RequestHandler handler)
+    : core_(std::make_shared<ServerCore>(std::move(engine), std::move(cfg), std::move(handler))) {}
+
+Server::~Server() {
+  for (auto& l : listeners_) {
+    asio::error_code ec;
+    auto lp = l;
+    l->io.submit([lp] {
+      asio::error_code e;
+      lp->acceptor.close(e);
+    });
+  }
+}
+
+Error Server::listen(const ListenSpec& spec, uint16_t& bound) {
+  asio::error_code ec;
+  auto addr = asio::ip::make_address(spec.host.empty() ? "0.0.0.0" : spec.host, ec);
+  if (ec) {
+    // Resolve hostnames such as "localhost".
+    asio::io_context tmp;
+    tcp::resolver r(tmp);
+    auto res = r.resolve(spec.host, std::to_string(spec.port), ec);
+    if (ec || res.empty()) return Error::make(ErrorKind::invalid, "cannot resolve listen host " + spec.host);
+    addr = res.begin()->endpoint().address();
+  }
+  tcp::endpoint ep(addr, spec.port);
+  auto& io = core_->engine->at(listeners_.size());
+  auto l = std::make_shared<TcpListener>(io, core_, spec.tls);
+  l->acceptor.open(ep.protocol(), ec);
+  if (ec) return Error::make(ErrorKind::invalid, "socket: " + ec.message());
+  l->acceptor.set_option(tcp::acceptor::reuse_address(true), ec);
+#if defined(SO_REUSEPORT) && !defined(_WIN32)
+  if (spec.reuse_port) {
+    int one = 1;
+    ::setsockopt(l->acceptor.native_handle(), SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+  }
+#endif
+  if (addr.is_v6()) l->acceptor.set_option(asio::ip::v6_only(false), ec);
+  l->acceptor.bind(ep, ec);
+  if (ec) return Error::make(ErrorKind::invalid, "bind " + spec.host + ":" + std::to_string(spec.port) + ": " + ec.message());
+  l->acceptor.listen(spec.backlog > 0 ? spec.backlog : asio::socket_base::max_listen_connections, ec);
+  if (ec) return Error::make(ErrorKind::invalid, "listen: " + ec.message());
+  bound = l->acceptor.local_endpoint().port();
+  listeners_.push_back(l);
+
+  if (spec.http3) {
+    std::shared_ptr<Http3Listener> h3;
+    Error e = Http3Listener::create(core_, io, addr.to_string(), bound, spec.quic_tls, spec.reuse_port, h3);
+    if (e) return e;
+    h3_listeners_.push_back(h3);
+  }
+  return {};
+}
+
+void Server::start() {
+  for (auto& l : listeners_) {
+    auto lp = l;
+    l->io.submit([lp] { lp->accept(); });
+  }
+  for (auto& h : h3_listeners_) h->start();
+}
+
+void Server::stop(double grace, std::function<void()> done) {
+  if (stopped_.exchange(true)) {
+    if (done) done();
+    return;
+  }
+  core_->draining.store(true);
+  for (auto& l : listeners_) {
+    auto lp = l;
+    l->io.submit([lp] {
+      asio::error_code ec;
+      lp->acceptor.close(ec);
+    });
+  }
+  for (auto& h : h3_listeners_) h->stop();
+
+  struct StopState {
+    std::mutex mu;
+    bool fired = false;
+    std::function<void()> done;
+  };
+  auto st = std::make_shared<StopState>();
+  st->done = std::move(done);
+  auto fire = [st] {
+    std::function<void()> d;
+    {
+      std::lock_guard lk(st->mu);
+      if (st->fired) return;
+      st->fired = true;
+      d = std::move(st->done);
+    }
+    if (d) d();
+  };
+  core_->set_idle_callback(fire);
+  core_->broadcast(false);
+  if (core_->connection_count() == 0) {
+    fire();
+    return;
+  }
+  auto& io = core_->engine->at(0);
+  auto timer = std::make_shared<asio::steady_timer>(io.context());
+  timer->expires_after(std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(grace)));
+  auto core = core_;
+  timer->async_wait([timer, core, fire](const asio::error_code&) {
+    core->broadcast(true);
+    // Give force-closed connections a moment to unregister, then report.
+    auto t2 = std::make_shared<asio::steady_timer>(core->engine->at(0).context(), std::chrono::milliseconds(50));
+    t2->async_wait([t2, fire](const asio::error_code&) { fire(); });
+  });
+}
+
+}  // namespace wh

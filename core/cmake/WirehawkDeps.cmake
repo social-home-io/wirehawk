@@ -1,0 +1,232 @@
+# Third-party native dependencies for wirehawk-core.
+#
+# Every dependency is pinned to an exact release and verified by SHA-256.
+# Heavy libraries (TLS, HTTP/2, QUIC, compression) are built with
+# ExternalProject into a private prefix and linked statically; small
+# source-only libraries (llhttp, ada, asio) are compiled into the module.
+#
+# Set WIREHAWK_DEPS_CACHE to a directory holding the archives (same file
+# names as below) to build offline.
+
+include(ExternalProject)
+include(FetchContent)
+
+set(WH_DEPS_PREFIX "${CMAKE_BINARY_DIR}/deps" CACHE PATH "Install prefix for vendored deps")
+set(WH_DEPS_CACHE "$ENV{WIREHAWK_DEPS_CACHE}")
+
+function(wh_dep_url out name url)
+  if(WH_DEPS_CACHE AND EXISTS "${WH_DEPS_CACHE}/${name}")
+    set(${out} "${WH_DEPS_CACHE}/${name}" PARENT_SCOPE)
+  else()
+    set(${out} "${url}" PARENT_SCOPE)
+  endif()
+endfunction()
+
+# --------------------------------------------------------------------------
+# Versions + hashes (keep in sync with docs/dependencies.md)
+# --------------------------------------------------------------------------
+set(WH_AWSLC_VERSION   5.18.0)
+set(WH_AWSLC_SHA256    f42816a0882ad20bf6d510d5fbafc5976840aa1e6127736d2907ee41b0d06f13)
+set(WH_NGHTTP2_VERSION 1.71.0)
+set(WH_NGHTTP2_SHA256  0cdd35ecec77919b4b7b245f87fe8d2216e3d62da854eb0838c594ff058042fc)
+set(WH_NGHTTP3_VERSION 1.19.0)
+set(WH_NGHTTP3_SHA256  0dc9a55d38ca04c282524bfecdc5e31d393a4bb430200263dd06a87801a150af)
+set(WH_NGTCP2_VERSION  1.26.0)
+set(WH_NGTCP2_SHA256   85174d674e7f8fd911a827c6e483fd417b21b1f54d7853dac464cee446c8d35f)
+set(WH_LLHTTP_VERSION  9.5.0)
+set(WH_LLHTTP_SHA256   956d68fbe263eecd774aadc4e8880fdb380526f712745ab4ee1402d251a3b362)
+set(WH_ADA_VERSION     4.1.1)
+set(WH_ADA_SHA256      d87de673260243306f2a20d3a761de7cca8119b9491ac6b4ccdb3c88d731ef5c)
+set(WH_ASIO_VERSION    1.39.0)
+set(WH_ASIO_SHA256     cc27087fad4b6d85c6b8e4c896c57144b417cfc5a5eab9e204565f51adaec1de)
+set(WH_ZLIBNG_VERSION  2.3.3)
+set(WH_ZLIBNG_SHA256   f9c65aa9c852eb8255b636fd9f07ce1c406f061ec19a2e7d508b318ca0c907d1)
+set(WH_BROTLI_VERSION  1.2.1)
+set(WH_BROTLI_SHA256   98d35d11a78dc453aebb7d10c3748f3f73ff78c8267c0dc697b8631f67bf7e8f)
+set(WH_ZSTD_VERSION    1.6.0)
+set(WH_ZSTD_SHA256     2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8)
+
+set(WH_EP_COMMON_ARGS
+  -DCMAKE_BUILD_TYPE=Release
+  -DCMAKE_INSTALL_PREFIX=${WH_DEPS_PREFIX}
+  -DCMAKE_INSTALL_LIBDIR=lib
+  -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+  -DBUILD_SHARED_LIBS=OFF
+  -DBUILD_TESTING=OFF
+  -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
+  -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
+  -DCMAKE_C_FLAGS=${CMAKE_C_FLAGS}
+  -DCMAKE_CXX_FLAGS=${CMAKE_CXX_FLAGS}
+  -DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}
+  -DCMAKE_OSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}
+  -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded$<$<CONFIG:Debug>:Debug>DLL
+  -DCMAKE_POLICY_DEFAULT_CMP0091=NEW
+  -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+)
+
+macro(wh_lib var name)
+  set(${var} "${WH_DEPS_PREFIX}/lib/${CMAKE_STATIC_LIBRARY_PREFIX}${name}${CMAKE_STATIC_LIBRARY_SUFFIX}")
+endmacro()
+
+if(MSVC)
+  wh_lib(WH_LIB_SSL ssl)
+  wh_lib(WH_LIB_CRYPTO crypto)
+  wh_lib(WH_LIB_NGHTTP2 nghttp2)
+  wh_lib(WH_LIB_ZLIBNG zlibstatic-ng)
+  wh_lib(WH_LIB_ZSTD zstd_static)
+else()
+  wh_lib(WH_LIB_SSL ssl)
+  wh_lib(WH_LIB_CRYPTO crypto)
+  wh_lib(WH_LIB_NGHTTP2 nghttp2)
+  wh_lib(WH_LIB_ZLIBNG z-ng)
+  wh_lib(WH_LIB_ZSTD zstd)
+endif()
+wh_lib(WH_LIB_NGHTTP3 nghttp3)
+wh_lib(WH_LIB_NGTCP2 ngtcp2)
+wh_lib(WH_LIB_NGTCP2_CRYPTO ngtcp2_crypto_boringssl)
+wh_lib(WH_LIB_BROTLIENC brotlienc)
+wh_lib(WH_LIB_BROTLIDEC brotlidec)
+wh_lib(WH_LIB_BROTLICOMMON brotlicommon)
+
+file(MAKE_DIRECTORY "${WH_DEPS_PREFIX}/include")
+
+# ---- AWS-LC (TLS + crypto, OpenSSL/BoringSSL compatible API) ---------------
+wh_dep_url(_u aws-lc-${WH_AWSLC_VERSION}.tar.gz
+  https://github.com/aws/aws-lc/archive/refs/tags/v${WH_AWSLC_VERSION}.tar.gz)
+ExternalProject_Add(ep_awslc
+  URL ${_u} URL_HASH SHA256=${WH_AWSLC_SHA256}
+  DOWNLOAD_EXTRACT_TIMESTAMP ON
+  CMAKE_ARGS ${WH_EP_COMMON_ARGS}
+    -DBUILD_TOOL=OFF -DBUILD_LIBSSL=ON -DDISABLE_GO=ON -DDISABLE_PERL=ON
+    -DENABLE_DIST_PKG=OFF
+  BUILD_BYPRODUCTS ${WH_LIB_SSL} ${WH_LIB_CRYPTO}
+)
+
+# ---- nghttp2 ---------------------------------------------------------------
+wh_dep_url(_u nghttp2-${WH_NGHTTP2_VERSION}.tar.gz
+  https://github.com/nghttp2/nghttp2/releases/download/v${WH_NGHTTP2_VERSION}/nghttp2-${WH_NGHTTP2_VERSION}.tar.gz)
+ExternalProject_Add(ep_nghttp2
+  URL ${_u} URL_HASH SHA256=${WH_NGHTTP2_SHA256}
+  DOWNLOAD_EXTRACT_TIMESTAMP ON
+  CMAKE_ARGS ${WH_EP_COMMON_ARGS}
+    -DENABLE_LIB_ONLY=ON -DBUILD_STATIC_LIBS=ON -DENABLE_DOC=OFF
+    -DENABLE_FAILMALLOC=OFF -DWITH_LIBXML2=OFF -DWITH_JEMALLOC=OFF
+  BUILD_BYPRODUCTS ${WH_LIB_NGHTTP2}
+)
+
+# ---- nghttp3 ---------------------------------------------------------------
+wh_dep_url(_u nghttp3-${WH_NGHTTP3_VERSION}.tar.gz
+  https://github.com/ngtcp2/nghttp3/releases/download/v${WH_NGHTTP3_VERSION}/nghttp3-${WH_NGHTTP3_VERSION}.tar.gz)
+ExternalProject_Add(ep_nghttp3
+  URL ${_u} URL_HASH SHA256=${WH_NGHTTP3_SHA256}
+  DOWNLOAD_EXTRACT_TIMESTAMP ON
+  CMAKE_ARGS ${WH_EP_COMMON_ARGS}
+    -DENABLE_LIB_ONLY=ON -DENABLE_STATIC_LIB=ON -DENABLE_SHARED_LIB=OFF
+  BUILD_BYPRODUCTS ${WH_LIB_NGHTTP3}
+)
+
+# ---- ngtcp2 (QUIC) with the BoringSSL crypto backend, backed by AWS-LC -----
+wh_dep_url(_u ngtcp2-${WH_NGTCP2_VERSION}.tar.gz
+  https://github.com/ngtcp2/ngtcp2/releases/download/v${WH_NGTCP2_VERSION}/ngtcp2-${WH_NGTCP2_VERSION}.tar.gz)
+ExternalProject_Add(ep_ngtcp2
+  DEPENDS ep_awslc
+  URL ${_u} URL_HASH SHA256=${WH_NGTCP2_SHA256}
+  DOWNLOAD_EXTRACT_TIMESTAMP ON
+  LIST_SEPARATOR |
+  CMAKE_ARGS ${WH_EP_COMMON_ARGS}
+    -DENABLE_LIB_ONLY=ON -DENABLE_STATIC_LIB=ON -DENABLE_SHARED_LIB=OFF
+    -DENABLE_OPENSSL=OFF -DENABLE_GNUTLS=OFF -DENABLE_WOLFSSL=OFF
+    -DENABLE_PICOTLS=OFF -DENABLE_BORINGSSL=ON
+    -DBORINGSSL_INCLUDE_DIR=${WH_DEPS_PREFIX}/include
+    -DBORINGSSL_LIBRARIES=${WH_LIB_SSL}|${WH_LIB_CRYPTO}
+  BUILD_BYPRODUCTS ${WH_LIB_NGTCP2} ${WH_LIB_NGTCP2_CRYPTO}
+)
+
+# ---- zlib-ng (native zng_ API, no symbol clash with system zlib) -----------
+wh_dep_url(_u zlib-ng-${WH_ZLIBNG_VERSION}.tar.gz
+  https://github.com/zlib-ng/zlib-ng/archive/refs/tags/${WH_ZLIBNG_VERSION}.tar.gz)
+ExternalProject_Add(ep_zlibng
+  URL ${_u} URL_HASH SHA256=${WH_ZLIBNG_SHA256}
+  DOWNLOAD_EXTRACT_TIMESTAMP ON
+  CMAKE_ARGS ${WH_EP_COMMON_ARGS}
+    -DZLIB_COMPAT=OFF -DZLIB_ENABLE_TESTS=OFF -DZLIBNG_ENABLE_TESTS=OFF
+    -DWITH_GTEST=OFF -DWITH_GZFILEOP=OFF
+  BUILD_BYPRODUCTS ${WH_LIB_ZLIBNG}
+)
+
+# ---- brotli ----------------------------------------------------------------
+wh_dep_url(_u brotli-${WH_BROTLI_VERSION}.tar.gz
+  https://github.com/google/brotli/archive/refs/tags/v${WH_BROTLI_VERSION}.tar.gz)
+ExternalProject_Add(ep_brotli
+  URL ${_u} URL_HASH SHA256=${WH_BROTLI_SHA256}
+  DOWNLOAD_EXTRACT_TIMESTAMP ON
+  CMAKE_ARGS ${WH_EP_COMMON_ARGS}
+    -DBROTLI_DISABLE_TESTS=ON -DBROTLI_BUILD_TOOLS=OFF
+  BUILD_BYPRODUCTS ${WH_LIB_BROTLIENC} ${WH_LIB_BROTLIDEC} ${WH_LIB_BROTLICOMMON}
+)
+
+# ---- zstd ------------------------------------------------------------------
+wh_dep_url(_u zstd-${WH_ZSTD_VERSION}.tar.gz
+  https://github.com/facebook/zstd/releases/download/v${WH_ZSTD_VERSION}/zstd-${WH_ZSTD_VERSION}.tar.gz)
+ExternalProject_Add(ep_zstd
+  URL ${_u} URL_HASH SHA256=${WH_ZSTD_SHA256}
+  DOWNLOAD_EXTRACT_TIMESTAMP ON
+  SOURCE_SUBDIR build/cmake
+  CMAKE_ARGS ${WH_EP_COMMON_ARGS}
+    -DZSTD_BUILD_PROGRAMS=OFF -DZSTD_BUILD_SHARED=OFF -DZSTD_BUILD_STATIC=ON
+    -DZSTD_BUILD_TESTS=OFF -DZSTD_LEGACY_SUPPORT=OFF -DZSTD_MULTITHREAD_SUPPORT=OFF
+  BUILD_BYPRODUCTS ${WH_LIB_ZSTD}
+)
+
+# ---- Source-only deps ------------------------------------------------------
+wh_dep_url(_u llhttp-${WH_LLHTTP_VERSION}.tar.gz
+  https://github.com/nodejs/llhttp/archive/refs/tags/release/v${WH_LLHTTP_VERSION}.tar.gz)
+FetchContent_Declare(llhttp_src URL ${_u} URL_HASH SHA256=${WH_LLHTTP_SHA256}
+  DOWNLOAD_EXTRACT_TIMESTAMP ON)
+wh_dep_url(_u ada-${WH_ADA_VERSION}-singleheader.zip
+  https://github.com/ada-url/ada/releases/download/v${WH_ADA_VERSION}/singleheader.zip)
+FetchContent_Declare(ada_src URL ${_u} URL_HASH SHA256=${WH_ADA_SHA256}
+  DOWNLOAD_EXTRACT_TIMESTAMP ON)
+wh_dep_url(_u asio-${WH_ASIO_VERSION}.tar.gz
+  https://github.com/chriskohlhoff/asio/archive/refs/tags/asio-1-39-0.tar.gz)
+FetchContent_Declare(asio_src URL ${_u} URL_HASH SHA256=${WH_ASIO_SHA256}
+  DOWNLOAD_EXTRACT_TIMESTAMP ON)
+FetchContent_Populate(llhttp_src)
+FetchContent_Populate(ada_src)
+FetchContent_Populate(asio_src)
+FetchContent_GetProperties(llhttp_src SOURCE_DIR WH_LLHTTP_DIR)
+FetchContent_GetProperties(ada_src SOURCE_DIR WH_ADA_DIR)
+FetchContent_GetProperties(asio_src SOURCE_DIR WH_ASIO_DIR)
+
+add_library(wh_llhttp STATIC
+  ${WH_LLHTTP_DIR}/src/api.c ${WH_LLHTTP_DIR}/src/http.c ${WH_LLHTTP_DIR}/src/llhttp.c)
+target_include_directories(wh_llhttp PUBLIC ${WH_LLHTTP_DIR}/include)
+set_target_properties(wh_llhttp PROPERTIES POSITION_INDEPENDENT_CODE ON C_VISIBILITY_PRESET hidden)
+
+add_library(wh_ada STATIC ${WH_ADA_DIR}/ada.cpp)
+target_include_directories(wh_ada PUBLIC ${WH_ADA_DIR})
+target_compile_features(wh_ada PUBLIC cxx_std_20)
+set_target_properties(wh_ada PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden)
+
+add_library(wh_asio INTERFACE)
+target_include_directories(wh_asio SYSTEM INTERFACE ${WH_ASIO_DIR}/asio/include)
+target_compile_definitions(wh_asio INTERFACE ASIO_STANDALONE ASIO_NO_DEPRECATED
+  ASIO_NO_TYPEID ASIO_DISABLE_VISIBILITY)
+
+# ---- Imported targets for the ExternalProject libraries --------------------
+add_library(wh_deps INTERFACE)
+add_dependencies(wh_deps ep_awslc ep_nghttp2 ep_nghttp3 ep_ngtcp2 ep_zlibng ep_brotli ep_zstd)
+target_include_directories(wh_deps SYSTEM INTERFACE ${WH_DEPS_PREFIX}/include)
+target_compile_definitions(wh_deps INTERFACE NGHTTP2_STATICLIB NGHTTP3_STATICLIB
+  NGTCP2_STATICLIB ZSTD_STATIC_LINKING_ONLY)
+target_link_libraries(wh_deps INTERFACE
+  ${WH_LIB_NGTCP2_CRYPTO} ${WH_LIB_NGTCP2} ${WH_LIB_NGHTTP3} ${WH_LIB_NGHTTP2}
+  ${WH_LIB_SSL} ${WH_LIB_CRYPTO}
+  ${WH_LIB_BROTLIENC} ${WH_LIB_BROTLIDEC} ${WH_LIB_BROTLICOMMON}
+  ${WH_LIB_ZSTD} ${WH_LIB_ZLIBNG})
+if(WIN32)
+  target_link_libraries(wh_deps INTERFACE ws2_32 mswsock crypt32 advapi32 bcrypt)
+elseif(NOT APPLE)
+  find_package(Threads REQUIRED)
+  target_link_libraries(wh_deps INTERFACE Threads::Threads)
+endif()

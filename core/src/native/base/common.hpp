@@ -1,0 +1,86 @@
+// wirehawk core: shared types.
+#pragma once
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace wh {
+
+using Header = std::pair<std::string, std::string>;
+using Headers = std::vector<Header>;
+using Clock = std::chrono::steady_clock;
+
+// Error categories surfaced to Python (mapped to exception classes there).
+enum class ErrorKind : int {
+  none = 0,
+  connect = 1,      // DNS / TCP connect failures
+  timeout = 2,      // any deadline expiry
+  tls = 3,          // handshake / verification failures
+  protocol = 4,     // malformed peer data, smuggling attempts, h2/h3 errors
+  closed = 5,       // peer closed the connection unexpectedly
+  too_large = 6,    // configured size limits exceeded
+  cancelled = 7,    // operation cancelled locally
+  invalid = 8,      // invalid argument supplied by the caller
+  proxy = 9,        // proxy negotiation failure
+  internal = 10,
+};
+
+struct Error {
+  ErrorKind kind = ErrorKind::none;
+  std::string message;
+  explicit operator bool() const noexcept { return kind != ErrorKind::none; }
+  static Error make(ErrorKind k, std::string m) { return Error{k, std::move(m)}; }
+};
+
+// An immutable byte payload with shared ownership. `owner` keeps whatever
+// backs `data` alive (a std::string, a Python bytes object, ...).
+struct Payload {
+  std::shared_ptr<const void> owner;
+  const char* data = nullptr;
+  size_t size = 0;
+
+  Payload() = default;
+  static Payload from_string(std::string s) {
+    auto p = std::make_shared<const std::string>(std::move(s));
+    Payload out;
+    out.data = p->data();
+    out.size = p->size();
+    out.owner = std::move(p);
+    return out;
+  }
+  std::string_view view() const noexcept { return {data, size}; }
+  bool empty() const noexcept { return size == 0; }
+};
+
+// Case-insensitive ASCII comparison helpers (header names are ASCII).
+inline char ascii_lower(char c) noexcept {
+  return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c;
+}
+inline bool iequals(std::string_view a, std::string_view b) noexcept {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i)
+    if (ascii_lower(a[i]) != ascii_lower(b[i])) return false;
+  return true;
+}
+inline void to_lower_inplace(std::string& s) noexcept {
+  for (auto& c : s) c = ascii_lower(c);
+}
+
+// RFC 9110 token characters (header names, methods).
+bool is_token(std::string_view s) noexcept;
+// Field values must not contain CR, LF or NUL (response splitting).
+bool is_valid_field_value(std::string_view s) noexcept;
+
+// Cached IMF-fixdate for the Date header, refreshed at most once per second.
+std::string_view http_date_now();
+
+const char* reason_phrase(int status) noexcept;
+
+}  // namespace wh
