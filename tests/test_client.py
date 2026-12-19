@@ -110,10 +110,13 @@ def test_cross_origin_redirect_strips_credentials(serve, cfg):
     with serve(make_app(other)) as a, serve(make_app(other)) as b:
         other.append(b.url(host="localhost"))  # different origin (host differs)
         with Client(config=cfg, base_url=a.url()) as c:
-            r = c.get("/to-other", headers={"Authorization": "Bearer secret", "Cookie": "x=1"})
+            sent = {"Authorization": "Bearer secret", "Cookie": "x=1", "Host": "a.internal"}
+            r = c.get("/to-other", headers=sent)
             seen = r.json()
             assert r.status_code == 200 and len(r.history) == 1
             assert "authorization" not in seen and "cookie" not in seen
+            # An explicit Host names the original origin: the target gets its own.
+            assert seen["host"] == other[0].removeprefix("http://")
 
 
 def test_redirect_limit(serve, cfg):

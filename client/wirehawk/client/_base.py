@@ -139,7 +139,9 @@ class ClientOptions(TypedDict, total=False):
 
 
 _CONFIG_FIELDS = frozenset(f.name for f in fields(ClientConfig))
-_STRIP_ON_REDIRECT = ("authorization", "cookie", "proxy-authorization")
+#: Headers that belong to the original origin: dropped on any origin change
+#: (an explicit Host would otherwise send the old name to the new server).
+_STRIP_ON_REDIRECT = ("authorization", "cookie", "host", "proxy-authorization")
 
 
 def _coerce_auth(auth: AuthInput) -> Auth:
@@ -513,8 +515,8 @@ class BaseClient:
             for h in ("content-type", "content-length", "content-encoding", "transfer-encoding"):
                 headers.pop(h, None)
         if url.origin != request.url.origin:
-            # Explicit credentials and cookies belong to the original origin;
-            # jar cookies are matched against the new URL when it is sent.
+            # Explicit credentials, cookies and Host belong to the original
+            # origin; jar cookies are matched against the new URL when it is sent.
             for h in _STRIP_ON_REDIRECT:
                 headers.pop(h, None)
         return Request(method, url.without_fragment(), headers, content, request.timeout, request.http_version)
