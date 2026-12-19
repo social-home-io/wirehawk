@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import IntEnum
 from urllib.parse import unquote, urlsplit
@@ -22,6 +22,7 @@ __all__ = [
     "ProxyConfig",
     "RedirectConfig",
     "RetryConfig",
+    "TLSContextCache",
     "Timeout",
 ]
 
@@ -166,6 +167,32 @@ class ProxyConfig:
         return cls(url) if url else None
 
 
+class TLSContextCache:
+    """The native client TLS contexts of one :class:`TLSConfig`, each built once.
+
+    Building a context loads the CA store and key material, so a client
+    shares its contexts between all of its pools (one per proxy) instead of
+    building two or three per pool. Not thread-safe: the client fills it
+    while holding its pool lock.
+    """
+
+    __slots__ = ("_contexts", "tls")
+
+    def __init__(self, tls: TLSConfig) -> None:
+        self.tls = tls
+        self._contexts: dict[tuple[tuple[str, ...], bool], _core.TlsContext] = {}
+
+    def get(self, alpn: Sequence[str], *, quic: bool = False) -> _core.TlsContext:
+        key = (tuple(alpn), quic)
+        ctx = self._contexts.get(key)
+        if ctx is None:
+            ctx = self._contexts[key] = self.tls.build(server=False, alpn=alpn, quic=quic)
+        return ctx
+
+    def __len__(self) -> int:
+        return len(self._contexts)
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ClientConfig:
     """Everything a :class:`~wirehawk.client.Client` needs.
@@ -209,17 +236,20 @@ class ClientConfig:
             h["Accept-Encoding"] = "gzip, deflate, br, zstd"
         return h
 
-    def pool_options(self, proxy: ProxyConfig | None) -> _core.PoolOptions:
+    def pool_options(self, proxy: ProxyConfig | None, contexts: TLSContextCache | None = None) -> _core.PoolOptions:
+        """Native pool options; TLS contexts come from ``contexts`` (built on demand) when given."""
+        if contexts is None or contexts.tls is not self.tls:
+            contexts = TLSContextCache(self.tls)
         o = _core.PoolOptions()
         alpn: list[str] = []
         if self.http2:
             alpn.append("h2")
         if self.http1:
             alpn.append("http/1.1")
-        o.tls = self.tls.build(server=False, alpn=alpn or ["http/1.1"])
-        o.tls_h1 = self.tls.build(server=False, alpn=["http/1.1"])
+        o.tls = contexts.get(alpn or ["http/1.1"])
+        o.tls_h1 = contexts.get(["http/1.1"])  # the same context when HTTP/2 is off
         if self.http3 or self.http_version is HTTPVersion.HTTP_3:
-            o.quic_tls = self.tls.build(server=False, alpn=["h3"], quic=True)
+            o.quic_tls = contexts.get(["h3"], quic=True)
             o.http3 = self.http3
         o.http1 = self.http1
         o.http2 = self.http2

@@ -371,6 +371,41 @@ def test_multipart_layout_and_quoting():
     assert text.endswith(f"--{boundary}--\r\n")
 
 
+def test_multipart_keeps_bytes_like_inputs_without_copies():
+    payload = bytearray(b"0123456789")
+    view = memoryview(b"abcdef")[1:4]
+    assert FileField.from_input("f", payload).data is payload
+    assert FileField.from_input("f", view).data is view
+    body = ENC.encode(files={"a": ("a.bin", payload), "b": ("b.bin", view)})
+    assert isinstance(body.content, bytes)
+    assert b"\r\n\r\n0123456789\r\n" in body.content and b"\r\n\r\nbcd\r\n" in body.content
+
+
+def test_tls_contexts_are_built_once_per_client():
+    from wirehawk.client.config import TLSContextCache
+    from wirehawk.tls import TLSConfig
+
+    cfg = ClientConfig(trust_env=False)
+    cache = TLSContextCache(cfg.tls)
+    first = cfg.pool_options(None, cache)
+    second = cfg.pool_options(ProxyConfig("http://127.0.0.1:9"), cache)
+    assert len(cache) == 2  # h2+http/1.1 and http/1.1-only
+    assert cache.get(["h2", "http/1.1"]) is cache.get(("h2", "http/1.1"))
+    h1_only = ClientConfig(http2=False)
+    c2 = TLSContextCache(h1_only.tls)
+    h1_only.pool_options(None, c2)
+    assert len(c2) == 1  # tls and tls_h1 are the same context
+    assert first is not second
+    # a cache made for another TLSConfig object is ignored
+    other = TLSContextCache(TLSConfig())
+    cfg.pool_options(None, other)
+    assert len(other) == 0
+    with Client(cfg) as client:
+        client._pool_for(URL.parse("http://a.test/"))
+        client._pool_for(URL.parse("http://b.test/"))  # same pool group
+        assert len(client._tls_contexts) == 2
+
+
 # =================================================================== config
 
 
