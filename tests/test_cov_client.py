@@ -18,6 +18,7 @@ from wirehawk.client import (
     HTTPStatusError,
     Request,
     Response,
+    ResponseNotRead,
     RetryConfig,
     StreamClosed,
     StreamConsumed,
@@ -257,7 +258,7 @@ def test_buffered_body_iteration():
 def test_streamed_body_sync_iteration():
     r = fake_response(stream=FakeStream(STREAM_CHUNKS))
     assert not r.is_stream_consumed
-    with pytest.raises(WirehawkError, match="call read"):
+    with pytest.raises(ResponseNotRead, match="call read"):
         _ = r.content
     assert list(r.iter_lines()) == ["alpha", "beta", "\u00e9t\u00e9", "tail"]
     assert r.is_stream_consumed
@@ -266,6 +267,8 @@ def test_streamed_body_sync_iteration():
         list(r.iter_bytes())
     with pytest.raises(StreamConsumed, match="already streamed"):
         r.read()
+    with pytest.raises(StreamConsumed):
+        _ = r.content
 
 
 def test_read_after_partial_iteration_raises():
@@ -284,6 +287,8 @@ def test_read_after_close_raises_stream_closed():
         r.read()
     with pytest.raises(StreamClosed):
         list(r.iter_bytes())
+    with pytest.raises(StreamClosed):
+        _ = r.text
 
 
 def test_streamed_text_flushes_incomplete_tail():

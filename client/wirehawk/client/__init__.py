@@ -9,7 +9,15 @@ from .async_client import AsyncClient
 from .auth import Auth, BasicAuth, BearerAuth, DigestAuth, FunctionAuth
 from .config import ClientConfig, HTTPVersion, Limits, ProxyConfig, RedirectConfig, RetryConfig, Timeout
 from .cookies import Cookie, CookieJar
-from .models import HTTPStatusError, Request, Response, StreamClosed, StreamConsumed, TooManyRedirects
+from .models import (
+    HTTPStatusError,
+    Request,
+    Response,
+    ResponseNotRead,
+    StreamClosed,
+    StreamConsumed,
+    TooManyRedirects,
+)
 from .sync_client import Client
 
 __all__ = [
@@ -35,6 +43,7 @@ __all__ = [
     "Request",
     "RequestKwargs",
     "Response",
+    "ResponseNotRead",
     "RetryConfig",
     "StreamClosed",
     "StreamConsumed",

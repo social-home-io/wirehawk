@@ -22,7 +22,15 @@ if TYPE_CHECKING:
 
     from .interceptor import NativeResponseLike
 
-__all__ = ["HTTPStatusError", "Request", "Response", "StreamClosed", "StreamConsumed", "TooManyRedirects"]
+__all__ = [
+    "HTTPStatusError",
+    "Request",
+    "Response",
+    "ResponseNotRead",
+    "StreamClosed",
+    "StreamConsumed",
+    "TooManyRedirects",
+]
 
 _CHARSET_RE = re.compile(r"charset\s*=\s*\"?([\w.:-]+)\"?", re.IGNORECASE)
 
@@ -65,6 +73,10 @@ class StreamConsumed(WirehawkError):
 
 class StreamClosed(WirehawkError):
     """A streamed body was closed (``Response.close()``) before it was read."""
+
+
+class ResponseNotRead(WirehawkError):
+    """``content`` / ``text`` / ``json()`` of a streamed response before :meth:`Response.read`."""
 
 
 class Response:
@@ -192,7 +204,8 @@ class Response:
     @property
     def content(self) -> bytes:
         if self._content is None:
-            raise WirehawkError("streamed response: call read() / aread() first")
+            self._check_readable()  # StreamConsumed / StreamClosed when it can no longer be read
+            raise ResponseNotRead("streamed response: call read() / aread() first")
         return self._content
 
     @property
