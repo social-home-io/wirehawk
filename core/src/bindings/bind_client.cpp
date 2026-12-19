@@ -121,17 +121,20 @@ void init_client(nb::module_& m) {
   nb::class_<wh::PoolOptions>(m, "PoolOptions")
       .def(nb::init<>())
       .def_prop_rw("tls", [](const wh::PoolOptions& o) { return o.tls; },
-                   [](wh::PoolOptions& o, nb::handle v) {
-                     o.tls = v.is_none() ? nullptr : nb::cast<std::shared_ptr<wh::TlsContext>>(v);
-                   }, nb::arg("value").none())
+                   [](wh::PoolOptions& o, std::shared_ptr<wh::TlsContext> v) { o.tls = std::move(v); },
+                   nb::for_getter(nb::sig("def tls(self, /) -> TlsContext | None")),
+                   nb::for_setter(nb::arg("value").none()),
+                   nb::for_setter(nb::sig("def tls(self, value: TlsContext | None, /) -> None")))
       .def_prop_rw("tls_h1", [](const wh::PoolOptions& o) { return o.tls_h1; },
-                   [](wh::PoolOptions& o, nb::handle v) {
-                     o.tls_h1 = v.is_none() ? nullptr : nb::cast<std::shared_ptr<wh::TlsContext>>(v);
-                   }, nb::arg("value").none())
+                   [](wh::PoolOptions& o, std::shared_ptr<wh::TlsContext> v) { o.tls_h1 = std::move(v); },
+                   nb::for_getter(nb::sig("def tls_h1(self, /) -> TlsContext | None")),
+                   nb::for_setter(nb::arg("value").none()),
+                   nb::for_setter(nb::sig("def tls_h1(self, value: TlsContext | None, /) -> None")))
       .def_prop_rw("quic_tls", [](const wh::PoolOptions& o) { return o.quic_tls; },
-                   [](wh::PoolOptions& o, nb::handle v) {
-                     o.quic_tls = v.is_none() ? nullptr : nb::cast<std::shared_ptr<wh::TlsContext>>(v);
-                   }, nb::arg("value").none())
+                   [](wh::PoolOptions& o, std::shared_ptr<wh::TlsContext> v) { o.quic_tls = std::move(v); },
+                   nb::for_getter(nb::sig("def quic_tls(self, /) -> TlsContext | None")),
+                   nb::for_setter(nb::arg("value").none()),
+                   nb::for_setter(nb::sig("def quic_tls(self, value: TlsContext | None, /) -> None")))
       .def_rw("max_connections", &wh::PoolOptions::max_connections)
       .def_rw("max_connections_per_host", &wh::PoolOptions::max_connections_per_host)
       .def_rw("keepalive_expiry", &wh::PoolOptions::keepalive_expiry)
@@ -151,7 +154,8 @@ void init_client(nb::module_& m) {
             settle_error(fu, e, [&] { return eof ? nb::bytes("", 0) : nb::bytes(p.data, p.size); });
           });
         });
-      }, nb::arg("bridge"), nb::arg("future"))
+      }, nb::arg("bridge"), nb::arg("future"),
+         nb::sig("def read(self, bridge: Bridge, future: " WH_FUTURE("bytes") ") -> None"))
       .def("read_sync", [](std::shared_ptr<wh::ResponseBody> s) {
         struct R {
           wh::Payload p;
@@ -210,7 +214,10 @@ void init_client(nb::module_& m) {
           });
         });
       }, nb::arg("method"), nb::arg("scheme"), nb::arg("host"), nb::arg("port"), nb::arg("target"),
-         nb::arg("headers"), nb::arg("body").none(), nb::arg("options"), nb::arg("bridge"), nb::arg("future"))
+         nb::arg("headers"), nb::arg("body").none(), nb::arg("options"), nb::arg("bridge"), nb::arg("future"),
+         nb::sig("def request(self, method: str, scheme: str, host: str, port: int, target: str, headers: " WH_HEADERS
+                 ", body: " WH_BODY " | None, options: RequestOptions, bridge: Bridge, future: "
+                 WH_FUTURE("Response") ") -> RequestHandle"))
       .def("request_sync", [](PoolPtr pool, const std::string& method, const std::string& scheme,
                               const std::string& host, uint16_t port, const std::string& target, nb::handle headers,
                               nb::handle body, const RequestOptions& o) {
@@ -222,7 +229,9 @@ void init_client(nb::module_& m) {
         if (r.err) raise_error(r.err);
         return r.resp;
       }, nb::arg("method"), nb::arg("scheme"), nb::arg("host"), nb::arg("port"), nb::arg("target"),
-         nb::arg("headers"), nb::arg("body").none(), nb::arg("options"))
+         nb::arg("headers"), nb::arg("body").none(), nb::arg("options"),
+         nb::sig("def request_sync(self, method: str, scheme: str, host: str, port: int, target: str, headers: "
+                 WH_HEADERS ", body: " WH_BODY " | None, options: RequestOptions) -> Response"))
       .def("websocket", [](PoolPtr pool, const std::string& scheme, const std::string& host, uint16_t port,
                            const std::string& target, nb::handle headers, const RequestOptions& o,
                            wh::WsOptions ws, std::shared_ptr<Bridge> b, nb::handle fut) {
@@ -241,7 +250,10 @@ void init_client(nb::module_& m) {
           });
         });
       }, nb::arg("scheme"), nb::arg("host"), nb::arg("port"), nb::arg("target"), nb::arg("headers"),
-         nb::arg("options"), nb::arg("ws_options"), nb::arg("bridge"), nb::arg("future"))
+         nb::arg("options"), nb::arg("ws_options"), nb::arg("bridge"), nb::arg("future"),
+         nb::sig("def websocket(self, scheme: str, host: str, port: int, target: str, headers: " WH_HEADERS
+                 ", options: RequestOptions, ws_options: WsOptions, bridge: Bridge, future: "
+                 WH_FUTURE("tuple[WebSocket, Response, str, str]") ") -> RequestHandle"))
       .def("websocket_sync", [](PoolPtr pool, const std::string& scheme, const std::string& host, uint16_t port,
                                 const std::string& target, nb::handle headers, const RequestOptions& o,
                                 wh::WsOptions ws) {
@@ -256,7 +268,7 @@ void init_client(nb::module_& m) {
       }, nb::arg("scheme"), nb::arg("host"), nb::arg("port"), nb::arg("target"), nb::arg("headers"),
          nb::arg("options"), nb::arg("ws_options"),
          nb::sig("def websocket_sync(self, scheme: str, host: str, port: int, target: str, "
-                 "headers: list[tuple[str, str]], options: RequestOptions, ws_options: WsOptions) "
+                 "headers: " WH_HEADERS ", options: RequestOptions, ws_options: WsOptions) "
                  "-> tuple[WebSocket, Response, str, str]"))
       .def("close", [](PoolPtr pool) { pool->close(); })
       .def("close_sync", [](PoolPtr pool) {

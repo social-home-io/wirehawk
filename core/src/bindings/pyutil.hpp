@@ -17,6 +17,12 @@
 
 namespace nb = nanobind;
 
+// Python spellings used in nb::sig, so the generated stub is precise where a
+// binding takes an nb::handle (headers, bodies, futures).
+#define WH_HEADERS "collections.abc.Iterable[tuple[str | bytes, str | bytes]]"
+#define WH_BODY "collections.abc.Buffer | str"
+#define WH_FUTURE(T) "asyncio.Future[" T "]"
+
 namespace whpy {
 
 class WorkerPool;

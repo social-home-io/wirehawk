@@ -7,6 +7,7 @@ namespace whpy {
 
 void init_core(nb::module_& m) {
   m.def("set_error_factory", &set_error_factory, nb::arg("factory"),
+        nb::sig("def set_error_factory(factory: collections.abc.Callable[[int, str, int], BaseException]) -> None"),
         "Register factory(kind: int, message: str, detail: int) -> Exception used for native errors.");
 
   nb::class_<wh::Engine>(m, "Engine")
@@ -27,7 +28,8 @@ void init_core(nb::module_& m) {
       .def(nb::init<>())
       .def_prop_ro("fd", &Bridge::fd)
       .def("drain", &Bridge::drain)
-      .def("set_signal", &Bridge::set_signal, nb::arg("fn").none())
+      .def("set_signal", &Bridge::set_signal, nb::arg("fn").none(),
+           nb::sig("def set_signal(self, fn: collections.abc.Callable[[], object] | None) -> None"))
       .def("close", &Bridge::close);
 
   // ---- TLS
