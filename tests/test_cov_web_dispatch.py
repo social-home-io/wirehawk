@@ -413,7 +413,8 @@ def test_websocket_handler_failure_is_logged_not_answered(serve, caplog):
     assert not any(r.getMessage().startswith("Error handling") for r in caplog.records)
 
 
-def _ws_handshake(port: int, path: str) -> socket.socket:
+def _ws_handshake(port: int, path: str) -> tuple[socket.socket, bytes]:
+    """Upgrade a raw socket; returns it with any frame bytes read past the 101 head."""
     s = socket.create_connection(("127.0.0.1", port), timeout=2)
     s.sendall(
         f"GET {path} HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
@@ -422,8 +423,10 @@ def _ws_handshake(port: int, path: str) -> socket.socket:
     buf = b""
     while b"\r\n\r\n" not in buf:
         buf += s.recv(4096)
-    assert buf.startswith(b"HTTP/1.1 101"), buf
-    return s
+    head, _, rest = buf.partition(b"\r\n\r\n")
+    assert head.startswith(b"HTTP/1.1 101"), head
+    # The first frames can arrive in the same read as the 101 head: keep them.
+    return s, rest
 
 
 @pytest.mark.parametrize(("path", "code"), [("/a", 1011), ("/s", 1011), ("/leak", 1000)])
@@ -436,9 +439,10 @@ def test_websocket_closed_when_handler_exits(serve, path, code):
         await ws.send_text("hello")
 
     with serve(app) as srv:
-        with _ws_handshake(srv.server.addresses[0].port, path) as s:
+        s, data = _ws_handshake(srv.server.addresses[0].port, path)
+        with s:
             s.settimeout(0.5)  # bounded wait for the close frame / EOF that should follow "hello"
-            data = b""
+            chunk = b"?"
             try:
                 while len(data) < 9:  # 7-byte "hello" frame + at least a 2-byte close frame header
                     chunk = s.recv(4096)
@@ -461,11 +465,12 @@ def test_websocket_closed_when_handler_behind_middleware_exits(serve, path, code
         return await handler(request)
 
     app.middlewares.append(passthrough)
-    with serve(app) as srv, _ws_handshake(srv.server.addresses[0].port, path) as s:
-        s.settimeout(2)
-        data = b""
-        while len(data) < 11 and (chunk := s.recv(4096)):
-            data += chunk
+    with serve(app) as srv:
+        s, data = _ws_handshake(srv.server.addresses[0].port, path)
+        with s:
+            s.settimeout(2)
+            while len(data) < 11 and (chunk := s.recv(4096)):
+                data += chunk
         assert data[:11] == b"\x81\x05hello\x88\x02" + code.to_bytes(2, "big")
 
 
