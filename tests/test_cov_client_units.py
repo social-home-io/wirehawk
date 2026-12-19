@@ -69,6 +69,18 @@ def jar_with(url: str, *headers: str) -> CookieJar:
         ("https://a.example.com/", "__Host-k=v; Secure; Path=/", True),
         ("https://a.example.com/", "__Host-k=v; Secure; Path=/sub", False),
         ("https://a.example.com/", "__Host-k=v; Secure; Domain=example.com", False),
+        # RFC 6265bis: the prefixes match case-insensitively.
+        ("http://a.example.com/", "__secure-k=v", False),
+        ("https://a.example.com/", "__SECURE-k=v", False),
+        ("https://a.example.com/", "__host-k=v; Secure; Path=/sub", False),
+        ("https://a.example.com/", "__HoSt-k=v; Secure; Domain=example.com", False),
+        ("https://a.example.com/", "__host-k=v; Secure; Path=/", True),
+        # One trailing dot is not a label: "com." is a top-level domain.
+        ("http://a.example.com/", "k=v; Domain=com.", False),
+        ("http://a.example.co.uk/", "k=v; Domain=co.uk.", False),
+        ("http://a.example.com./", "k=v; Domain=com.", False),
+        ("http://a.example.com/", "k=v; Domain=example.com.", True),
+        ("http://a.example.com./", "k=v; Domain=example.com", True),
         ("http://a.example.com/", 'k="v\\073evil"', True),  # kept verbatim: no legacy unquoting
         ("http://a.example.com/", "k=v\x01x", False),  # control character
         ("http://localhost/", "k=v; Domain=localhost", True),  # public-suffix-like = host: host-only
@@ -112,6 +124,50 @@ def test_extract_attributes_and_expiry_forms():
 def test_default_path(url, default):
     (cookie,) = list(jar_with(url, "k=v"))
     assert cookie.path == default
+
+
+def test_trailing_dot_host_and_domain_match_the_plain_name():
+    jar = jar_with("http://a.example.com./", "k=v; Domain=example.com.", "h=1")
+    assert {(c.name, c.domain) for c in jar} == {("k", "example.com"), ("h", "a.example.com")}
+    assert jar.header_for(U("http://b.example.com/")) == "k=v"
+    assert jar.header_for(U("http://b.example.com./")) == "k=v"
+    assert jar.header_for(U("http://a.example.com/")) == "k=v; h=1"
+    jar.set("s", "1", domain=".Example.COM.")
+    assert jar.header_for(U("http://example.com/")) == "k=v; s=1"
+
+
+def test_lookup_and_store_touch_only_the_hosts_domains(monkeypatch):
+    jar = CookieJar()
+    for i in range(500):
+        jar.extract(U(f"http://h{i}.other{i}.test/"), ["a=1", f"b=2; Domain=other{i}.test"])
+    jar.extract(U("http://www.example.com/"), ["mine=1", "dom=2; Domain=example.com"])
+    jar.set("ip", "1", domain="10.0.0.1")
+    assert len(jar) == 1003
+    checked: list[str] = []
+    matches = Cookie.matches
+
+    def spy(self: Cookie, url: URL) -> bool:
+        checked.append(self.name)
+        return matches(self, url)
+
+    monkeypatch.setattr(Cookie, "matches", spy)
+    assert jar.header_for(U("http://www.example.com/")) == "mine=1; dom=2"
+    assert sorted(checked) == ["dom", "mine"]  # not the 1000 other cookies
+    checked.clear()
+    assert jar.header_for(U("http://10.0.0.1/")) == "ip=1"
+    assert checked == ["ip"]
+    assert jar.header_for(U("http://0.1/")) is None  # IP-like suffixes are not parent domains
+
+
+def test_expired_cookies_elsewhere_are_evicted_first():
+    jar = CookieJar(max_total=3)
+    jar.extract(U("http://a.test/"), ["old=1; Max-Age=1"])
+    jar.extract(U("http://b.test/"), ["b=1"])
+    jar.extract(U("http://c.test/"), ["c=1"])
+    (old,) = (c for c in jar if c.name == "old")
+    old.expires = time.time() - 1
+    jar.extract(U("http://d.test/"), ["d=1"])
+    assert sorted(c.name for c in jar) == ["b", "c", "d"]
 
 
 def test_expired_cookie_deletes_existing():
