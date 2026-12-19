@@ -277,7 +277,8 @@ def test_url_relative_and_target():
     [
         ("users/1", "", "users/1", "", "", "users/1"),
         ("a b/../c", None, None, None, None, None),  # whitespace: refused
-        ("../c?x=\u00fc", "", "c", "x=%C3%BC", "", "c?x=%C3%BC"),  # dot segments resolved as a browser does
+        ("../c?x=\u00fc", "", "../c", "x=%C3%BC", "", "../c?x=%C3%BC"),  # resolved by join, against its base
+        ("x/..//evil", "", "x/..//evil", "", "", "x/..//evil"),  # stays path-relative
         ("/x?y=1#f", "", "/x", "y=1", "f", "/x?y=1#f"),
         ("?q=1", "", "", "q=1", "", "?q=1"),
         ("#frag", "", "", "", "frag", "#frag"),
@@ -357,6 +358,25 @@ def test_url_join_is_not_cached():
 def test_url_for_request_takes_the_host_from_the_authority_only(authority, target, host, port, path, query):
     u = URL._for_request("http", authority, target)
     assert (u.scheme, u.host, u.port, u.path, u.query) == ("http", host, port, path, query)
+
+
+@pytest.mark.parametrize(
+    "ref",
+    ["../x", "../../x?q#f", "./x", ".", "..", "x/..//evil", "x/../../y", "%2e%2e/x", "a\\..\\b", "1:x", "?q", "#f"],
+)
+@pytest.mark.parametrize("base", ["http://h/a/b/c", "http://h/", "https://h/a/", "foo://h/a/b"])
+def test_url_relative_reference_joins_as_its_string(base, ref):
+    """L1: a parsed relative URL keeps what its base resolves (leading dot segments)."""
+    u = URL.parse(ref)
+    assert not u.is_absolute and u.host == ""
+    assert URL.parse(base).join(u) == URL.parse(base).join(ref)
+
+
+@pytest.mark.parametrize("raw", ["http:", "http:?q", "https:#f", "HTTP:", "ws:"])
+def test_url_scheme_without_host_is_not_a_relative_reference(raw):
+    """L2: a special scheme that does not parse is refused, not read against the placeholder base."""
+    with pytest.raises(InvalidRequestError, match="invalid URL"):
+        URL.parse(raw)
 
 
 # B1: a URL without an authority must not serialise into one that has one.

@@ -793,6 +793,14 @@ def test_build_request_merging():
         assert r.headers["content-type"] == "text/custom" and r.timeout is None
 
 
+@pytest.mark.parametrize(("ref", "expected"), [("../x", "/api/x"), ("x/..//evil", "/api/v1//evil"), ("./a?b", "/api/v1/a?b")])
+def test_build_request_relative_url_object_merges_as_its_string(ref, expected):
+    """A parsed relative URL keeps its dot segments, so base_url resolves it as the string."""
+    with Client(ClientConfig(trust_env=False), base_url="http://h/api/v1/") as c:
+        assert str(c.build_request("GET", URL.parse(ref)).url) == "http://h" + expected
+        assert str(c.build_request("GET", ref).url) == "http://h" + expected
+
+
 @pytest.mark.parametrize(
     ("kwargs", "url", "error"),
     [
