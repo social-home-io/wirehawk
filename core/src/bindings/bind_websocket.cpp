@@ -70,7 +70,8 @@ void init_websocket(nb::module_& m) {
     std::string resp;
     bool ok = wh::ws::negotiate_deflate_server(offer, opts, resp);
     return nb::make_tuple(ok, resp, opts);
-  }, nb::arg("offer"), nb::arg("options"));
+  }, nb::arg("offer"), nb::arg("options"),
+     nb::sig("def ws_negotiate_deflate(offer: str, options: WsOptions) -> tuple[bool, str, WsOptions]"));
   m.def("valid_utf8", [](nb::bytes b) { return wh::ws::valid_utf8(std::string_view(b.c_str(), b.size())); });
 
   nb::class_<wh::WebSocket>(m, "WebSocket")

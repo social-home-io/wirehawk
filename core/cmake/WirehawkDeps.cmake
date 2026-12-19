@@ -12,7 +12,7 @@ include(ExternalProject)
 include(FetchContent)
 
 set(WH_DEPS_PREFIX "${CMAKE_BINARY_DIR}/deps" CACHE PATH "Install prefix for vendored deps")
-set(WH_DEPS_CACHE "$ENV{WIREHAWK_DEPS_CACHE}")
+file(TO_CMAKE_PATH "$ENV{WIREHAWK_DEPS_CACHE}" WH_DEPS_CACHE)  # Windows: backslashes break URL parsing
 
 function(wh_dep_url out name url sha256)
   # With WIREHAWK_DEPS_CACHE set, archives are downloaded into the cache
