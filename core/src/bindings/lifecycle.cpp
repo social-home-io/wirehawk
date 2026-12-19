@@ -8,15 +8,13 @@
 // thread forever instead. The atexit hook below runs before the finalizing
 // flag is set and stops all live engines and pools, so no native thread is
 // left to touch Python afterwards.
-#if defined(_WIN32)
-#include <process.h>
-#else
+#include <pthread.h>
 #include <unistd.h>
-#endif
 
 #include <algorithm>
 #include <atomic>
 #include <mutex>
+#include <new>
 #include <vector>
 
 #include "pyutil.hpp"
@@ -32,13 +30,7 @@ namespace {
 constexpr auto kPoolGrace = std::chrono::milliseconds(3000);
 constexpr auto kDeferredGrace = std::chrono::milliseconds(1000);
 
-long current_pid() {
-#if defined(_WIN32)
-  return static_cast<long>(::_getpid());
-#else
-  return static_cast<long>(::getpid());
-#endif
-}
+long current_pid() { return static_cast<long>(::getpid()); }
 
 template <class T>
 struct Entry {
@@ -135,7 +127,20 @@ void register_pool(const std::shared_ptr<WorkerPool>& p) {
   add(registry().pools, p);
 }
 
+namespace {
+// pthread_atfork child handler: a parent thread may have held these locks.
+// Engines and pools created by the parent are left alone (see
+// Engine::inherited / WorkerPool::inherited); the Python layer drops its
+// references to them (wirehawk._runtime.engine).
+void after_fork_child() noexcept {
+  new (&registry().mu) std::mutex;  // the old one is leaked, never destroyed
+  wh::Engine::after_fork_child();
+}
+}  // namespace
+
 void install_exit_hook() {
+  static std::once_flag once;
+  std::call_once(once, [] { ::pthread_atfork(nullptr, nullptr, &after_fork_child); });
   // atexit callbacks run before Py_FinalizeEx sets the finalizing flag and
   // after non-daemon threads were joined.
   nb::module_::import_("atexit").attr("register")(nb::cpp_function(&quiesce_native));

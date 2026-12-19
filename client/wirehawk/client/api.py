@@ -12,6 +12,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from typing import ClassVar, Unpack
 
+from wirehawk._runtime import on_fork_child
 from wirehawk.http import URL, HeadersInput
 from wirehawk.websocket import SyncWebSocket, WebSocketConfig
 
@@ -52,11 +53,20 @@ class DefaultClient:
         return client
 
     @classmethod
+    def _after_fork(cls) -> None:
+        # The lock may have been held by a parent thread; the parent's client
+        # itself was reset by the client fork hook (it keeps working too).
+        cls._lock = threading.Lock()
+
+    @classmethod
     def close(cls) -> None:
         with cls._lock:
             if cls._client is not None:
                 cls._client.close()
                 cls._client = None
+
+
+on_fork_child(DefaultClient._after_fork)
 
 
 def request(method: str, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> Response:

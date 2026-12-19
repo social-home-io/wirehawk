@@ -4,6 +4,7 @@
 #include <atomic>
 #include <ctime>
 #include <mutex>
+#include <new>
 
 namespace wh {
 
@@ -61,6 +62,10 @@ struct DateCache {
 };
 DateCache g_date;
 }  // namespace
+
+void reset_date_cache_after_fork() noexcept {
+  new (&g_date.mu) std::mutex;  // the old one may be locked: leaked, never destroyed
+}
 
 std::string_view http_date_now() {
   std::time_t now = std::time(nullptr);
