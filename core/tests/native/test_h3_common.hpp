@@ -155,6 +155,15 @@ inline ConnResult connect(IoThread& io, uint16_t port, std::shared_ptr<TlsContex
   return p.get_future().get();
 }
 
+// Run `f` on `io` and return its result: connection state (usable(), ...)
+// belongs to the I/O thread, reading it elsewhere is a data race.
+template <class F>
+auto on_io(IoThread& io, F f) -> decltype(f()) {
+  std::promise<decltype(f())> p;
+  io.submit([&p, &f] { p.set_value(f()); });
+  return p.get_future().get();
+}
+
 struct Result {
   std::shared_ptr<ClientResponse> resp;
   Error err;

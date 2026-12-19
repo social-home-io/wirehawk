@@ -147,7 +147,7 @@ void basic_suite(IoThread& cio, uint16_t port, std::shared_ptr<TlsContext> ctls)
     CHECK_EQ(r.resp->tls != nullptr, tls);
     if (tls && r.resp->tls) CHECK_EQ(r.resp->tls->alpn, std::string("h2"));
   }
-  CHECK(conn->capacity() == 128);
+  CHECK(on_io(cio, [&] { return conn->capacity(); }) == 128);
   {
     std::lock_guard lk(owner->mu);
     CHECK(!owner->alt.empty() && owner->alt[0] == "h3=\":4433\"; ma=60");
@@ -234,7 +234,7 @@ void basic_suite(IoThread& cio, uint16_t port, std::shared_ptr<TlsContext> ctls)
   // still usable afterwards
   r = request_async(cio, conn, make_req(port, "GET", "/hello", tls)).get();
   CHECK(!r.err && r.resp && r.resp->status == 200);
-  CHECK(conn->usable());
+  CHECK(on_io(cio, [&] { return conn->usable(); }));
   cio.submit([conn] { conn->close(); });
   for (int i = 0; i < 100 && owner->closed.load() == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
   CHECK_EQ(owner->closed.load(), 1);
@@ -334,7 +334,7 @@ void test_graceful(std::shared_ptr<Engine> engine, IoThread& cio) {
   std::this_thread::sleep_for(std::chrono::milliseconds(2200));
   for (int i = 0; i < 200 && owner->closed.load() == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
   CHECK_EQ(owner->closed.load(), 1);
-  CHECK(!conn->usable());
+  CHECK(!on_io(cio, [&] { return conn->usable(); }));
   CHECK_EQ(srv.server->connection_count(), size_t(0));
 }
 

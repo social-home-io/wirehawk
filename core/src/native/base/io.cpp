@@ -23,7 +23,7 @@ IoThread::~IoThread() { stop(); }
 
 void IoThread::start() {
   thread_ = std::thread([this] {
-    thread_id_ = std::this_thread::get_id();
+    thread_id_.store(std::this_thread::get_id(), std::memory_order_relaxed);
     for (;;) {
       try {
         ctx_.run();
