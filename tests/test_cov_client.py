@@ -560,7 +560,7 @@ def test_module_level_request_stream_and_websocket(srv, default_client):
     assert wirehawk.client.request("PUT", srv.url() + "/echo", content=b"x").json()["body"] == "x"
     with wirehawk.client.stream("GET", srv.url() + "/stream") as r:
         assert r.read() == b"".join(STREAM_CHUNKS)
-    with wirehawk.client.websocket_connect(srv.url() + "/ws", subprotocols=["chat"]) as ws:
+    with wirehawk.client.websocket_connect(srv.url() + "/ws", subprotocols=["chat"], timeout=5.0) as ws:
         ws.send_text("m")
         assert ws.receive_text() == "m"
 
