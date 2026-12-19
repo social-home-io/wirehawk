@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import mimetypes
 import os
-from collections.abc import AsyncIterable, AsyncIterator, Iterable
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -409,23 +410,21 @@ class FileResponse(StreamResponse):
             ch.respond(plan.status, plan.headers, data)
             return
         await ch.start(plan.status, plan.headers)
-        f = await loop.run_in_executor(None, self._open, plan.offset)
+        file = _ExecutorFile(loop, self.path)
         try:
+            await file.open(plan.offset)
             remaining = plan.length
             while remaining > 0:
-                chunk = await loop.run_in_executor(None, f.read, min(self.chunk_size, remaining))
+                chunk = await file.read(min(self.chunk_size, remaining))
                 if not chunk:
                     break
                 remaining -= len(chunk)
                 await ch.write(chunk)
-        finally:
-            f.close()
+        except BaseException:
+            file.close_soon()  # cancelled or failed: never wait here
+            raise
+        await file.aclose()
         await ch.finish(None)
-
-    def _open(self, offset: int) -> BinaryIO:
-        f = self.path.open("rb")
-        f.seek(offset)
-        return f
 
     def send_sync(self, request: SyncRequest) -> None:
         plan = self._plan(request)
@@ -445,6 +444,74 @@ class FileResponse(StreamResponse):
                 remaining -= len(chunk)
                 ch.write(chunk)
         ch.finish(None)
+
+
+def _close_quietly(f: BinaryIO) -> None:
+    with contextlib.suppress(OSError):
+        f.close()
+
+
+class _ExecutorFile:
+    """A file read from the event loop, its I/O running in the default executor.
+
+    Operations run one at a time and are not abandoned when the awaiting task
+    is cancelled: the file is closed after the running open or read returned
+    (in the executor), so a cancelled open does not leak the file until
+    garbage collection and close never races a read.
+    """
+
+    __slots__ = ("_file", "_loop", "_path", "_pending")
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, path: Path) -> None:
+        self._loop = loop
+        self._path = path
+        self._file: BinaryIO | None = None
+        self._pending: asyncio.Future[Any] | None = None  # the operation running in the executor
+
+    def _open(self, offset: int) -> None:
+        # Runs in the executor: the file is recorded even if the awaiting task
+        # was cancelled meanwhile, so close_soon() still closes it.
+        f = self._file = self._path.open("rb")
+        f.seek(offset)
+
+    def _read(self, n: int) -> bytes:
+        assert self._file is not None
+        return self._file.read(n)
+
+    async def _run(self, fn: Callable[[int], Any], arg: int) -> Any:
+        fut = self._pending = self._loop.run_in_executor(None, fn, arg)
+        result = await asyncio.shield(fut)  # cancelling us must not detach the running operation
+        self._pending = None
+        return result
+
+    async def open(self, offset: int) -> None:
+        await self._run(self._open, offset)
+
+    async def read(self, n: int) -> bytes:
+        chunk: bytes = await self._run(self._read, n)
+        return chunk
+
+    async def aclose(self) -> None:
+        f, self._file = self._file, None
+        if f is not None:
+            await self._loop.run_in_executor(None, _close_quietly, f)
+
+    def close_soon(self) -> None:
+        """Close the file once no operation runs; never blocks the loop."""
+        pending = self._pending
+        if pending is not None and not pending.done():
+            pending.add_done_callback(self._close_after)
+        else:
+            self._close_after(None)
+
+    def _close_after(self, _done: asyncio.Future[Any] | None) -> None:
+        f, self._file = self._file, None
+        if f is None:
+            return
+        try:
+            self._loop.run_in_executor(None, _close_quietly, f)
+        except RuntimeError:  # the loop or its executor is shutting down
+            _close_quietly(f)
 
 
 #: Media types of compressed files (mimetypes' "encodings" of .gz, .bz2, ...).

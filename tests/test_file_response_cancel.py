@@ -1,0 +1,108 @@
+"""FileResponse.send_async cancelled during a file operation: the file is closed, after the operation."""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, BinaryIO
+
+import pytest
+from wirehawk.http import Headers
+from wirehawk.web import FileResponse
+
+SIZE = FileResponse.INLINE_LIMIT + 1  # streamed, not sent inline
+
+
+class TrackedFile:
+    """A real file whose open/read can be held, recording how it is closed."""
+
+    def __init__(self, f: BinaryIO, gate: Gate) -> None:
+        self._f = f
+        self._gate = gate
+        self.reading = False
+        self.closed_during_read = False
+
+    def seek(self, offset: int) -> int:
+        return self._f.seek(offset)
+
+    def read(self, n: int) -> bytes:
+        self.reading = True
+        try:
+            self._gate.hold("read")
+            return self._f.read(n)
+        finally:
+            self.reading = False
+
+    def close(self) -> None:
+        self.closed_during_read |= self.reading
+        self._f.close()
+
+    @property
+    def closed(self) -> bool:
+        return self._f.closed
+
+
+class Gate:
+    """Blocks one kind of operation in the executor until released."""
+
+    def __init__(self, op: str) -> None:
+        self.op = op
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def hold(self, op: str) -> None:
+        if op == self.op:
+            self.entered.set()
+            assert self.release.wait(10)
+
+
+class FakeChannel:
+    async def start(self, status: int, headers: Any) -> None:
+        pass
+
+    async def write(self, data: bytes) -> None:
+        pass
+
+    async def finish(self, trailers: Any) -> None:
+        pass
+
+
+@pytest.fixture
+def big_file(tmp_path: Path) -> Path:
+    path = tmp_path / "big.bin"
+    path.write_bytes(b"x" * SIZE)
+    return path
+
+
+@pytest.mark.parametrize("op", ["open", "read"])
+async def test_cancel_during_file_operation_closes_after_it(big_file, monkeypatch, op):
+    gate = Gate(op)
+    opened: list[TrackedFile] = []
+    real_open = Path.open
+
+    def tracked_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        f = real_open(self, *args, **kwargs)
+        if self != big_file:
+            return f
+        gate.hold("open")
+        tracked = TrackedFile(f, gate)
+        opened.append(tracked)
+        return tracked
+
+    monkeypatch.setattr(Path, "open", tracked_open)
+    request = SimpleNamespace(headers=Headers(), method="GET", _channel=FakeChannel())
+    task = asyncio.ensure_future(FileResponse(big_file).send_async(request))  # type: ignore[arg-type]
+    assert await asyncio.to_thread(gate.entered.wait, 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    gate.release.set()
+    for _ in range(200):  # the close runs in the executor once the operation returned
+        if opened and opened[0].closed:
+            break
+        await asyncio.sleep(0.01)
+    (f,) = opened
+    assert f.closed, "the file stays open until garbage collection"
+    assert not f.closed_during_read
