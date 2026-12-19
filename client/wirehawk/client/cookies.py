@@ -331,15 +331,27 @@ class CookieJar:
             self._count = 0
             self._pending.clear()
 
+    def _purge_expired_locked(self) -> None:
+        """Drop every expired cookie (lock held); requests purge only their host's domains."""
+        now = time.time()
+        expired = [c for bucket in self._domains.values() for c in bucket.values() if c.expired(now)]
+        for c in expired:
+            self._remove(c)
+
     def __iter__(self) -> Iterator[Cookie]:
+        """The stored cookies; expired ones are dropped first."""
         with self._lock:
+            self._purge_expired_locked()
             return iter([c for bucket in self._domains.values() for c in bucket.values()])
 
     def __len__(self) -> int:
-        return self._count + len(self._pending)
+        with self._lock:
+            self._purge_expired_locked()
+            return self._count + len(self._pending)
 
     def get(self, name: str, default: str | None = None) -> str | None:
         with self._lock:
+            self._purge_expired_locked()
             if name in self._pending:
                 return self._pending[name]
             for bucket in self._domains.values():
