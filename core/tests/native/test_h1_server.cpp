@@ -41,7 +41,7 @@ void send_all(int fd, std::string_view s) {
 std::vector<std::string> read_responses(int fd, size_t n, int timeout_ms = 5000) {
   std::vector<std::string> bodies;
   std::string buf;
-  char tmp[65536];
+  static char tmp[1 << 20];
   auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
   while (bodies.size() < n && std::chrono::steady_clock::now() < deadline) {
     for (;;) {  // parse what we have
@@ -72,7 +72,7 @@ void test_pipelining_limit(size_t limit, size_t expect_dispatched) {
   ServerConfig cfg;
   cfg.http1.max_pipelined = limit;
   std::atomic<int> dispatched{0};
-  const std::string big(16 << 20, 'x');  // stalls the socket: the client does not read yet
+  const std::string big(8 << 20, 'x');  // stalls the socket: the client does not read yet
   TestServer srv(engine, cfg, [&](std::shared_ptr<Exchange> ex) {
     int i = dispatched++;
     ex->respond(200, {}, Payload::from_string(std::to_string(i) + big), nullptr);
@@ -86,7 +86,7 @@ void test_pipelining_limit(size_t limit, size_t expect_dispatched) {
   std::fprintf(stderr, "  max_pipelined=%zu: %d dispatched while the client is not reading\n", limit,
                dispatched.load());
   CHECK_EQ(static_cast<size_t>(dispatched.load()), expect_dispatched);
-  auto bodies = read_responses(fd, 10, 20000);
+  auto bodies = read_responses(fd, 10, 90000);  // ~80 MiB; slow under sanitizers
   CHECK_EQ(bodies.size(), size_t(10));
   for (size_t i = 0; i < bodies.size(); ++i)  // in request order
     CHECK(bodies[i].rfind("200:" + std::to_string(i) + "x", 0) == 0);

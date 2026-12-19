@@ -63,7 +63,7 @@ jobs:
           - { os: ubuntu-latest, libc: musllinux }
           - { os: ubuntu-24.04-arm, libc: manylinux }
           - { os: ubuntu-24.04-arm, libc: musllinux }
-          - { os: macos-14 }
+          - { os: macos-15 }
           - { os: windows-latest }
           - { os: windows-11-arm }
     steps:
@@ -169,6 +169,28 @@ jobs:
           if [ -n "$bad" ]; then echo "::error::unexpected files: $bad"; exit 1; fi
           # 5 distributions: 4 pure wheels + 5 sdists + the core wheels.
           [ "$(find dist -name '*.tar.gz' | wc -l)" -eq 5 ]
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      # Upload in dependency order, in two groups. If a project's trusted
+      # publisher is missing (PyPI allows only 3 pending publishers per
+      # account, so a first release may need two rounds), the second group
+      # fails without blocking the first; add the publisher and re-run this
+      # job: skip-existing makes the re-run upload only what is missing.
+      - name: Split uploads
+        run: |
+          set -euo pipefail
+          mkdir -p upload/base upload/extras
+          mv dist/wirehawk_core-* dist/wirehawk_client-* dist/wirehawk-* upload/base/
+          mv dist/wirehawk_server-* dist/pytest_wirehawk-* upload/extras/
+          [ -z "$(ls -A dist)" ] || { echo "::error::unassigned files: $(ls dist)"; exit 1; }
+          ls -l upload/*
+      - name: Publish wirehawk-core, wirehawk-client, wirehawk
+        uses: pypa/gh-action-pypi-publish@release/v1
         with:
+          packages-dir: upload/base/
           attestations: true
+          skip-existing: true
+      - name: Publish wirehawk-server, pytest-wirehawk
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: upload/extras/
+          attestations: true
+          skip-existing: true

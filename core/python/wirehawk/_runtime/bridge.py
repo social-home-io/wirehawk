@@ -69,7 +69,7 @@ class LoopBridge:
         self.native = _core.Bridge()
         self._closed = False
         self._reader = False
-        self._finalizer: weakref.finalize[[_core.Bridge], None] | None = None
+        self._finalizer: weakref.finalize[[_core.Bridge], asyncio.AbstractEventLoop] | None = None
         fd = self.native.fd
         if fd >= 0:
             try:
