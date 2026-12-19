@@ -156,7 +156,18 @@ def test_lookup_and_store_touch_only_the_hosts_domains(monkeypatch):
     checked.clear()
     assert jar.header_for(U("http://10.0.0.1/")) == "ip=1"
     assert checked == ["ip"]
-    assert jar.header_for(U("http://0.1/")) is None  # IP-like suffixes are not parent domains
+    # IP-like suffixes are not parent domains (URL.parse refuses such a host).
+    assert jar.header_for(URL(scheme="http", host="0.1")) is None
+
+
+def test_empty_labels_do_not_hide_a_public_suffix():
+    # URL.parse refuses "evil.com.."; a jar fed such a URL still refuses "Domain=com..".
+    jar = CookieJar()
+    evil = URL(scheme="http", host="evil.com..")
+    jar.extract(evil, ["k=v; Domain=com..", "j=v; Domain=..com"])
+    jar.extract(URL(scheme="http", host="a.co.uk"), ["u=1; Domain=co..uk"])
+    assert len(jar) == 0
+    assert jar.header_for(U("http://other.com./")) is None
 
 
 def test_expired_cookies_elsewhere_are_evicted_first():

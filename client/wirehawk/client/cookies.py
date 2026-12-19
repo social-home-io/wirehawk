@@ -112,7 +112,7 @@ _REGISTRY_SLDS = frozenset({"co", "com", "net", "org", "gov", "edu", "ac", "or",
 
 
 def _is_public_suffix_like(domain: str) -> bool:
-    labels = domain.split(".")
+    labels = [label for label in domain.split(".") if label]  # "com.." is "com"
     if len(labels) < 2:
         return True
     return len(labels) == 2 and len(labels[1]) == 2 and labels[0] in _REGISTRY_SLDS

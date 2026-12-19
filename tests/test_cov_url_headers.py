@@ -56,6 +56,33 @@ def test_url_rejects_invalid_hosts(raw):
 
 
 @pytest.mark.parametrize(
+    ("host", "reason"),
+    [
+        ("evil.com..", "empty label"),
+        ("a..b.example", "empty label"),
+        (".a.example", "empty label"),
+        ("127.1", "dotted-quad"),  # browsers: 127.0.0.1
+        ("1.2.3", "dotted-quad"),
+        ("2130706433", "dotted-quad"),
+        ("0x7f.0.0.1", "dotted-quad"),
+        ("0177.0.0.1", "dotted-quad"),  # octal
+        ("01.2.3.4", "dotted-quad"),
+        ("127.0.0.1.", "dotted-quad"),
+        ("example.123", "dotted-quad"),
+        ("a.0x", "dotted-quad"),
+    ],
+)
+def test_url_rejects_empty_labels_and_legacy_ipv4(host, reason):
+    with pytest.raises(InvalidRequestError, match=f"invalid host name.*{reason}"):
+        URL.parse(f"http://{host}/")
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "example.com.", "a.0xg", "1e3.example", "a.b-1", "localhost"])
+def test_url_accepts_dotted_quad_and_names_ending_in_non_numbers(host):
+    assert URL.parse(f"http://{host}/").host == host
+
+
+@pytest.mark.parametrize(
     "raw",
     [
         "http://evil.example\\@good.example/",  # browsers: host evil.example
