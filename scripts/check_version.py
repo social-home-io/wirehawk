@@ -1,11 +1,11 @@
 """Fail if any version location disagrees with the root VERSION file.
 
     python scripts/check_version.py                              # CI lint job
-    python scripts/check_version.py --tag v2026.12.0 --release   # release workflow
+    python scripts/check_version.py --tag v2026.12.19 --release   # release workflow
 
 With ``--tag`` the tag must match VERSION. With ``--release`` the version must
 also be publishable: CalVer (final or beta, no .devN, not the 0.0.0.dev0
-placeholder), not in a future month, and newer than every other release tag.
+placeholder), not a future date, and newer than every other release tag.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from typing import Any
 
 from _versioning import (
     ALL_PYPROJECTS,
+    CALVER_FORMAT,
     CORE_PYPROJECT,
     INTERNAL_DISTS,
     PIN_RE,
@@ -29,6 +30,7 @@ from _versioning import (
     is_release,
     read_version,
     rel,
+    release_date,
     release_tags,
 )
 
@@ -44,11 +46,11 @@ def _requirements(project: dict[str, Any]) -> list[str]:
 
 def check_release(version: str, today: dt.date | None = None, tags: list[str] | None = None) -> list[str]:
     if not is_release(version):
-        return [f"{version!r} is not a releasable CalVer version (YYYY.M.PATCH or YYYY.M.PATCHbN)"]
+        return [f"{version!r} is not a releasable CalVer version ({CALVER_FORMAT}, a real date)"]
     errors = []
     today = today or dt.datetime.now(dt.UTC).date()
-    if calver_key(version)[:2] > (today.year, today.month):
-        errors.append(f"{version} is in a future month (today is {today.isoformat()})")
+    if release_date(version) > today:
+        errors.append(f"{version} names a future date (today is {today.isoformat()} UTC)")
     older = [t for t in (release_tags() if tags is None else tags) if t != version]
     if older and calver_key(version) <= calver_key(older[-1]):
         errors.append(f"{version} is not newer than the latest release tag v{older[-1]}")
@@ -99,7 +101,7 @@ def check(tag: str | None = None, release: bool = False) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.strip().splitlines()[0])
-    parser.add_argument("--tag", help="release tag that must match VERSION, e.g. v2026.12.0")
+    parser.add_argument("--tag", help="release tag that must match VERSION, e.g. v2026.12.19")
     parser.add_argument("--release", action="store_true", help="also require a publishable, newest CalVer")
     args = parser.parse_args()
     errors = check(args.tag, args.release)

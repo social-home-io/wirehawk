@@ -1,6 +1,6 @@
 """Set the version of every wirehawk distribution.
 
-    python scripts/bump_version.py 2026.12.0        # or v2026.12.0, 2026.12.1b1, 0.0.0.dev0
+    python scripts/bump_version.py 2026.12.19       # or v2026.12.19, 2026.12.19.1, 2026.12.19b1, 0.0.0.dev0
     python scripts/bump_version.py --next           # next CalVer from today's date and git tags
     python scripts/bump_version.py --next --print   # only print it (release-drafter workflow)
 
@@ -61,9 +61,9 @@ def apply(new: str) -> int:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
-        description="Set the version of every wirehawk distribution (CalVer YYYY.M.PATCH[bN])."
+        description="Set the version of every wirehawk distribution (CalVer YYYY.M.D[.PATCH][bN])."
     )
-    parser.add_argument("version", nargs="?", help=f"e.g. 2026.12.0, v2026.12.1b1 or {DEV_PLACEHOLDER}")
+    parser.add_argument("version", nargs="?", help=f"e.g. 2026.12.19, v2026.12.19.1, 2026.12.19b1 or {DEV_PLACEHOLDER}")
     parser.add_argument("--next", action="store_true", help="use the next CalVer (today's date + latest git tag)")
     parser.add_argument("--print", action="store_true", help="with --next: only print the version")
     parser.add_argument("--date", type=dt.date.fromisoformat, help="with --next: pretend today is YYYY-MM-DD")
@@ -79,7 +79,11 @@ def main(argv: list[str]) -> int:
     else:
         new = args.version.removeprefix("v")
         if not is_valid(new):
-            print(f"{new!r} is not CalVer YYYY.M.PATCH[bN] (e.g. 2026.12.0, 2026.12.1b1)", file=sys.stderr)
+            print(
+                f"{new!r} is not CalVer YYYY.M.D[.PATCH][bN] with a real date"
+                " (e.g. 2026.12.19, 2026.12.19.1, 2026.12.19b1)",
+                file=sys.stderr,
+            )
             return 2
 
     if apply(new):

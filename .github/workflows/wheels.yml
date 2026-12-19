@@ -2,7 +2,7 @@ name: Wheels
 
 # Release builds: publishing a GitHub release (normally the draft kept by
 # release-drafter.yml) runs this workflow; the version comes from the release
-# tag (vYYYY.M.PATCH[bN]), is written into every package in each build job
+# tag (vYYYY.M.D[.PATCH][bN]), is written into every package in each build job
 # (not committed) and the artefacts are uploaded to PyPI.
 # Manual runs build with the committed 0.0.0.dev0 placeholder and never publish.
 
@@ -41,7 +41,7 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" = release ]; then
             version="${TAG#v}"
             python scripts/bump_version.py "$version"
-            # CalVer, not .devN/placeholder, not a future month, newer than all other tags.
+            # CalVer YYYY.M.D[.PATCH], not .devN/placeholder, not a future date, newer than all other tags.
             python scripts/check_version.py --tag "$TAG" --release
           else
             version="$(cat VERSION)"
