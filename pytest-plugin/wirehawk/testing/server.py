@@ -18,9 +18,9 @@ import asyncio
 import threading
 from dataclasses import replace
 from types import TracebackType
-from typing import Any, ClassVar, Self
+from typing import Any, ClassVar, Self, Unpack
 
-from wirehawk.client import AsyncClient, Client
+from wirehawk.client import AsyncClient, Client, ClientOptions
 from wirehawk.http import URL
 from wirehawk.tls import TLSConfig
 
@@ -228,7 +228,7 @@ class TestServer:
         return f"<TestServer {where} mode={self.config.execution.mode.value}>"
 
 
-def _client_options(kwargs: dict[str, Any]) -> dict[str, Any]:
+def _client_options(kwargs: ClientOptions) -> ClientOptions:
     kwargs.setdefault("trust_env", False)  # never route test traffic through HTTP(S)_PROXY
     return kwargs
 
@@ -249,7 +249,7 @@ class TestClient(AsyncClient):
     #: Requests of test clients are never intercepted by ``wirehawk_mock``.
     _wirehawk_mock_bypass: ClassVar[bool] = True
 
-    def __init__(self, server: TestServer | Application, **kwargs: Any) -> None:
+    def __init__(self, server: TestServer | Application, **kwargs: Unpack[ClientOptions]) -> None:
         if isinstance(server, Application):
             server = TestServer(server)
         super().__init__(**_client_options(kwargs))
@@ -269,18 +269,23 @@ class TestClient(AsyncClient):
             self._owns_server = True
         self.base_url = URL.parse(self.server.base_url)
 
-    async def close(self) -> None:
+    async def aclose(self) -> None:
         """Close the client's connections, then stop the server if this client started it."""
-        await self.aclose()
+        await super().aclose()
         if self._owns_server:
+            self._owns_server = False
             await self.server.close()
+
+    async def close(self) -> None:
+        """Alias of :meth:`aclose`."""
+        await self.aclose()
 
     async def __aenter__(self) -> Self:
         await self.start()
         return self
 
     async def __aexit__(self, *exc: object) -> None:
-        await self.close()
+        await self.aclose()
 
     def __repr__(self) -> str:
         return f"<TestClient {self.server!r}>"
@@ -298,7 +303,7 @@ class SyncTestClient(Client):
     __test__ = False
     _wirehawk_mock_bypass: ClassVar[bool] = True
 
-    def __init__(self, server: TestServer | Application, **kwargs: Any) -> None:
+    def __init__(self, server: TestServer | Application, **kwargs: Unpack[ClientOptions]) -> None:
         if isinstance(server, Application):
             server = TestServer(server)
         super().__init__(**_client_options(kwargs))
@@ -322,6 +327,7 @@ class SyncTestClient(Client):
         """Close the client's connections, then stop the server if this client started it."""
         super().close()
         if self._owns_server:
+            self._owns_server = False
             self.server.close_sync()
 
     def __enter__(self) -> Self:

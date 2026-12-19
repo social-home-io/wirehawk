@@ -6,6 +6,8 @@
   ``wirehawk_unused_port``.
 * Client mocking: :class:`MockRouter` (the ``wirehawk_mock`` fixture),
   :class:`MockResponse`, :class:`MockRoute`, :class:`Call`.
+* Fixture types for annotations: :class:`WirehawkServerFactory`,
+  :class:`WirehawkClientFactory`, :class:`WirehawkSyncClientFactory`.
 
 The pytest fixtures are registered automatically (``pytest11`` entry point).
 """
@@ -14,6 +16,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from .factories import ServerOptions, WirehawkClientFactory, WirehawkServerFactory, WirehawkSyncClientFactory
 from .mock import UNSET, Call, MockResponse, MockRoute, MockRouter, UnmatchedRequestError
 
 if TYPE_CHECKING:
@@ -25,10 +28,14 @@ __all__ = [
     "MockResponse",
     "MockRouter",
     "MockRoute",
+    "ServerOptions",
     "SyncTestClient",
     "TestClient",
     "TestServer",
     "UnmatchedRequestError",
+    "WirehawkClientFactory",
+    "WirehawkServerFactory",
+    "WirehawkSyncClientFactory",
 ]
 
 _SERVER_NAMES = frozenset({"SyncTestClient", "TestClient", "TestServer"})

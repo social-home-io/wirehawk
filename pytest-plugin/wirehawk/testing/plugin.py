@@ -21,15 +21,17 @@ module/class via ``pytestmark``).
 from __future__ import annotations
 
 import socket
-from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Iterator
-from typing import TYPE_CHECKING, Any
+from collections.abc import AsyncIterator, Callable, Generator, Iterator
+from typing import TYPE_CHECKING, Any, Unpack
 
 import pytest
 import pytest_asyncio
 
+from .factories import ServerOptions, WirehawkClientFactory, WirehawkServerFactory, WirehawkSyncClientFactory
 from .mock import MockRouter
 
 if TYPE_CHECKING:
+    from wirehawk.client import ClientOptions
     from wirehawk.web import Application
 
     from .server import SyncTestClient, TestClient, TestServer
@@ -42,9 +44,6 @@ __all__ = [
     "wirehawk_unused_port",
 ]
 
-WirehawkServerFactory = Callable[..., Awaitable["TestServer"]]
-WirehawkClientFactory = Callable[..., Awaitable["TestClient"]]
-WirehawkSyncClientFactory = Callable[..., "SyncTestClient"]
 
 _REPORTS = pytest.StashKey[dict[str, pytest.TestReport]]()
 
@@ -93,7 +92,7 @@ async def wirehawk_server() -> AsyncIterator[WirehawkServerFactory]:
 
     servers: list[TestServer] = []
 
-    async def factory(app: Application, **kwargs: Any) -> TestServer:
+    async def factory(app: Application, **kwargs: Unpack[ServerOptions]) -> TestServer:
         server = TestServer(app, **kwargs)
         await server.start()
         servers.append(server)
@@ -117,7 +116,7 @@ async def wirehawk_client() -> AsyncIterator[WirehawkClientFactory]:
     clients: list[TestClient] = []
 
     async def factory(
-        app: Application | TestServer, *, server_kwargs: dict[str, Any] | None = None, **kwargs: Any
+        app: Application | TestServer, *, server_kwargs: ServerOptions | None = None, **kwargs: Unpack[ClientOptions]
     ) -> TestClient:
         if isinstance(app, TestServer):
             if server_kwargs:
@@ -148,7 +147,7 @@ def wirehawk_sync_client() -> Iterator[WirehawkSyncClientFactory]:
     clients: list[SyncTestClient] = []
 
     def factory(
-        app: Application | TestServer, *, server_kwargs: dict[str, Any] | None = None, **kwargs: Any
+        app: Application | TestServer, *, server_kwargs: ServerOptions | None = None, **kwargs: Unpack[ClientOptions]
     ) -> SyncTestClient:
         if isinstance(app, TestServer):
             if server_kwargs:
