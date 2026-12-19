@@ -28,6 +28,9 @@ _FORBIDDEN = re.compile(r"[\x00-\x20\x7f]")
 _SAFE_QUERY = "/?:@!$&'()*+,;=-._~%"
 #: Placeholder base a relative URL is resolved against; its scheme and host are dropped again.
 _RELATIVE_BASE = "http://relative.invalid/"
+#: Second placeholder for a scheme-relative URL: tells an explicit ":80" (the
+#: first placeholder's default port, dropped there) from no port.
+_RELATIVE_BASE_TLS = "https://relative.invalid/"
 _SLASHES = ("/", "\\")
 #: WHATWG special schemes other than file: "\" is "/" and a host is required.
 _SPECIAL = frozenset(("http", "https", "ws", "wss", "ftp"))
@@ -87,6 +90,21 @@ def _same_authority(authority: str, origin: URL) -> bool:
     if rest in ("", ":"):
         return same_host
     return same_host and rest[0] == ":" and rest[1:].isdigit() and int(rest[1:]) == origin.effective_port
+
+
+def _base_dependent(url: str, scheme: str) -> bool:
+    """Whether absolute ``url`` (with ``scheme``) resolves differently against a base of the same scheme.
+
+    WHATWG reads ``https:x``, ``https:/x`` or ``https:?q`` against an https base
+    as relative references; with two slashes (``/`` or ``\\``) after the
+    scheme the authority always follows. A non-special scheme is absolute.
+    """
+    if scheme == "file":
+        return True
+    if scheme not in _SPECIAL:
+        return False
+    n = len(scheme) + 1
+    return not (url[n : n + 1] in _SLASHES and url[n + 1 : n + 2] in _SLASHES)
 
 
 def _escape_target(part: str) -> str:
@@ -158,6 +176,10 @@ class URL:
     fragment: str = ""
     username: str = field(default="", repr=False)  # often a token: compared, never shown
     password: str = field(default="", repr=False)  # compared, never shown
+    #: The text a reference was parsed from when its resolution depends on the
+    #: base ("../x", "//h:80/x", "https:x"): join() resolves that text, as it
+    #: would the string. Not compared; a derived URL (replace, with_query) drops it.
+    _ref: str = field(default="", init=False, repr=False, compare=False)
 
     @classmethod
     def parse(cls, url: str | URL) -> URL:
@@ -174,7 +196,10 @@ class URL:
         _check(url)
         parts = _core.parse_url(url)
         if parts is not None:
-            return cls._from_parts(parts)
+            parsed = cls._from_parts(parts)
+            if _base_dependent(url, parsed.scheme):
+                object.__setattr__(parsed, "_ref", url)
+            return parsed
         # Not an absolute URL: a relative reference (base_url joins it later),
         # parsed with WHATWG rules against a placeholder base that is dropped again.
         # A scheme that did not parse ("http:", "http:?q") is no reference: the
@@ -184,13 +209,20 @@ class URL:
             raise InvalidRequestError(f"invalid URL: {_shown(url)}")
         if url[:1] in _SLASHES and url[1:2] in _SLASHES:
             # Scheme-relative ("//host/path"): keeps its host, has no scheme.
-            return cls._from_parts(("", *parts[1:]))
-        _, _, _, path, query, fragment, _, _ = parts
-        if url[:1] not in _SLASHES:
-            # Path-relative ("users/1", "../x", "?q=1"): the path is kept as
-            # written, as its dot segments depend on the base it is joined to.
-            path = _PATH_END.split(url, 1)[0]
-        return cls(path=path, query=query, fragment=fragment)
+            port = parts[2]
+            if port is None:  # no port, or the placeholder's default 80
+                tls = _core.parse_url(url, _RELATIVE_BASE_TLS)
+                port = tls[2] if tls is not None else None
+            parsed = cls._from_parts(("", parts[1], port, *parts[3:]))
+        else:
+            _, _, _, path, query, fragment, _, _ = parts
+            if url[:1] not in _SLASHES:
+                # Path-relative ("users/1", "../x", "?q=1"): the path is kept as
+                # written, as its dot segments depend on the base it is joined to.
+                path = _PATH_END.split(url, 1)[0]
+            parsed = cls(path=path, query=query, fragment=fragment)
+        object.__setattr__(parsed, "_ref", url)
+        return parsed
 
     @classmethod
     def _from_parts(cls, parts: tuple[str, str, int | None, str, str, str, str, str]) -> URL:
@@ -274,9 +306,13 @@ class URL:
     def join(self, other: str | URL) -> URL:
         """Resolve ``other`` against this URL as a browser does (WHATWG; redirects use this).
 
-        The result is not cached: ``other`` is typically a peer's ``Location``.
+        A URL parsed from text resolves as that text does (``URL.parse(s)``
+        joins as ``s``), also where the text depends on the base: ``"https:x"``
+        is relative against an https base, though ``URL.parse("https:x")`` on
+        its own is ``https://x/``. The result is not cached: ``other`` is
+        typically a peer's ``Location``.
         """
-        ref = str(other)
+        ref = (other._ref or str(other)) if isinstance(other, URL) else other
         _check(ref)
         parts = _core.parse_url(ref, str(self))
         if parts is None:
