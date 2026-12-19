@@ -21,7 +21,7 @@ from wirehawk.client import (
     TooManyRedirects,
 )
 from wirehawk.client.interceptor import active_interceptor
-from wirehawk.http import Address
+from wirehawk.http import URL, Address
 from wirehawk.testing import UNSET, Call, MockResponse, MockRouter, UnmatchedRequestError
 from wirehawk.testing.mock import _is_loopback
 from wirehawk.web import Application, Response, SyncRequest, json_response
@@ -450,7 +450,7 @@ def test_passthrough_options(client: Client) -> None:
             # test clients are never intercepted
             with SyncTestClient(server) as tc:
                 assert tc.get("/real").json() == {"real": True}
-            mock.add_passthrough(server.url("/re"))
+            mock.add_passthrough(server.url("/real"))
             assert client.get(server.url("/real")).status_code == 200
         with MockRouter(passthrough_loopback=False, passthrough=[re.compile(r"http://127\.0\.0\.1:\d+/")]):
             assert client.get(server.url("/real")).status_code == 200
@@ -472,6 +472,46 @@ def test_verb_helpers_and_catch_all(mock: MockRouter, client: Client) -> None:
     assert client.get("https://anything.test/x").status_code == 418
     assert catch_all.call_count == 2
     assert repr(UNSET) == "UNSET" and MockResponse(content="s").content == b"s"  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("url", "passes"),
+    [
+        ("https://api.example.com/", True),
+        ("https://API.example.com:443/v1/x", True),
+        ("https://api.example.com.other.test/", False),  # a plain string prefix matched this
+        ("https://api.example.com:8443/", False),
+        ("http://api.example.com/", False),
+        ("https://api.example.com@evil.test/", False),
+    ],
+)
+def test_passthrough_prefix_compares_the_origin(url: str, passes: bool) -> None:
+    router = MockRouter(passthrough_loopback=False, passthrough=["https://api.example.com"])
+    assert router._passes_through(Request("GET", URL.parse(url))) is passes
+
+
+@pytest.mark.parametrize(
+    ("prefix", "path", "passes"),
+    [
+        ("/v1", "/v1", True),
+        ("/v1", "/v1/users", True),
+        ("/v1", "/v10", False),
+        ("/v1", "/v1x/users", False),
+        ("/v1/", "/v1/users", True),
+        ("/v1/", "/v1", False),
+        ("/", "/anything", True),
+    ],
+)
+def test_passthrough_prefix_path_ends_at_a_segment(prefix: str, path: str, passes: bool) -> None:
+    router = MockRouter(passthrough_loopback=False)
+    router.add_passthrough("https://real.example" + prefix)
+    assert router._passes_through(Request("GET", URL.parse("https://real.example" + path))) is passes
+
+
+@pytest.mark.parametrize("prefix", ["/relative", "https://real.example/?q=1", "https://real.example/#f"])
+def test_passthrough_prefix_must_be_an_absolute_url(prefix: str) -> None:
+    with pytest.raises(ValueError, match="expected scheme://host"):
+        MockRouter(passthrough=[prefix])
 
 
 def test_passthrough_prefix_mismatch(client: Client) -> None:

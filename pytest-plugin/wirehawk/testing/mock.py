@@ -356,6 +356,33 @@ def _is_loopback(host: str) -> bool:
         return False
 
 
+@dataclass(frozen=True, slots=True)
+class _PassthroughPrefix:
+    """A ``passthrough`` URL prefix: same origin, path prefix on a segment boundary."""
+
+    origin: tuple[str, str, int]
+    path: str
+
+    @classmethod
+    def parse(cls, prefix: str) -> _PassthroughPrefix:
+        url = URL.parse(prefix)
+        if not url.is_absolute or url.query or url.fragment:
+            raise ValueError(f"passthrough prefix {prefix!r}: expected scheme://host[:port][/path]")
+        return cls(url.origin, url.path or "/")
+
+    def matches(self, url: URL) -> bool:
+        if (url.scheme, url.host.lower(), url.effective_port) != self.origin:
+            return False
+        path, prefix = url.path or "/", self.path
+        return path.startswith(prefix) and (
+            len(path) == len(prefix) or prefix.endswith("/") or path[len(prefix)] == "/"
+        )
+
+
+def _passthrough_rules(entries: Iterable[str | re.Pattern[str]]) -> list[_PassthroughPrefix | re.Pattern[str]]:
+    return [p if isinstance(p, re.Pattern) else _PassthroughPrefix.parse(p) for p in entries]
+
+
 class RouteKwargs(TypedDict, total=False):
     """Keyword arguments of :meth:`MockRouter.add` accepted by the verb helpers (``get()``, ...)."""
 
@@ -387,8 +414,11 @@ class MockRouter:
         unmatched. An :class:`UnmatchedRequestError` is raised in the code
         under test, which may swallow it (``except Exception``); this check
         still fails the test then.
-    :param passthrough: URL prefixes (``str``) or ``re.Pattern`` s whose
-        *unmatched* requests go to the real network.
+    :param passthrough: URL prefixes (``str``: same scheme, host and port,
+        and a path prefix ending at a ``/`` segment boundary, so
+        ``https://api.example/v1`` covers ``/v1/x`` but not ``/v10`` or
+        ``api.example.other``) or ``re.Pattern`` s (matched against the full
+        URL) whose *unmatched* requests go to the real network.
     :param passthrough_loopback: let unmatched requests to ``localhost`` /
         loopback addresses through (e.g. to a :class:`~wirehawk.testing.TestServer`).
 
@@ -407,7 +437,7 @@ class MockRouter:
         self.assert_all_called_on_exit = assert_all_called
         self.assert_all_matched_on_exit = assert_all_matched
         self.passthrough_loopback = passthrough_loopback
-        self._passthrough: list[str | re.Pattern[str]] = list(passthrough)
+        self._passthrough: list[_PassthroughPrefix | re.Pattern[str]] = _passthrough_rules(passthrough)
         self.routes: list[MockRoute] = []
         self.calls: list[Call] = []
         #: Requests that matched no route (an :class:`UnmatchedRequestError` was raised for each).
@@ -517,8 +547,9 @@ class MockRouter:
 
     def add_passthrough(self, *urls: str | re.Pattern[str]) -> None:
         """Let unmatched requests to these URL prefixes / patterns reach the network."""
+        rules = _passthrough_rules(urls)
         with self._lock:
-            self._passthrough.extend(urls)
+            self._passthrough.extend(rules)
 
     # ------------------------------------------------------------ inspection
     @property
@@ -606,13 +637,7 @@ class MockRouter:
         if not self._passthrough:
             return False
         text = str(url)
-        for p in self._passthrough:
-            if isinstance(p, re.Pattern):
-                if p.match(text):
-                    return True
-            elif text.startswith(p):
-                return True
-        return False
+        return any(p.match(text) if isinstance(p, re.Pattern) else p.matches(url) for p in self._passthrough)
 
     def _find(self, request: Request) -> MockRoute | None:
         for route in self.routes:

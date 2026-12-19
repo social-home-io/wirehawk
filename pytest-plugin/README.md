@@ -209,6 +209,11 @@ def test_x(wirehawk_mock):
     wirehawk_mock.add_passthrough(re.compile(r"https://.*\.internal/"))
 ```
 
+A string passthrough entry names an origin and an optional path prefix:
+`"https://real.example/v1"` lets through `https://real.example/v1/...` but
+not `/v10`, another port or `https://real.example.other.test/`. A regular
+expression is matched against the full URL.
+
 ### Unused routes and unmatched requests
 
 At teardown, `wirehawk_mock` fails the test if a route was never called, or
