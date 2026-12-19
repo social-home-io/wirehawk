@@ -24,17 +24,45 @@ Pool::Pool(std::shared_ptr<Engine> engine, PoolOptions opts)
 
 Pool::~Pool() = default;
 
-void Pool::request(ClientRequest req, ResponseCb user_cb) {
+void RequestHandle::cancel() {
+  auto pool = pool_.lock();
+  if (!pool) return;
+  pool->io_.submit([pool, h = shared_from_this()] { pool->cancel(*h); });
+}
+
+void Pool::cancel(RequestHandle& h) {
+  if (h.cancelled_) return;
+  h.cancelled_ = true;
+  if (auto t = h.transport_.lock()) t->close();  // WebSocket handshake: fails it
+  auto pr = h.pr_.lock();
+  if (!pr || pr->done()) return;
+  // Still queued for a connection: leave the queue (frees the slot it would
+  // have taken and keeps the connection math honest).
+  auto hit = hosts_.find(pr->req.origin.key());
+  if (hit != hosts_.end()) {
+    auto& w = hit->second.waiting;
+    w.erase(std::remove(w.begin(), w.end(), pr), w.end());
+  }
+  pr->cancel();
+}
+
+RequestHandlePtr Pool::request(ClientRequest req, ResponseCb user_cb) {
   auto self = shared_from_this();
+  auto handle = std::make_shared<RequestHandle>();
+  handle->pool_ = self;
   inflight_.fetch_add(1, std::memory_order_relaxed);
   // Counts requests until their response head (or error) is delivered.
   ResponseCb cb = [self, user_cb = std::move(user_cb)](std::shared_ptr<ClientResponse> r, Error e) {
     self->inflight_.fetch_sub(1, std::memory_order_relaxed);
     user_cb(std::move(r), std::move(e));
   };
-  io_.submit([self, req = std::move(req), cb = std::move(cb)]() mutable {
+  io_.submit([self, handle, req = std::move(req), cb = std::move(cb)]() mutable {
     if (self->closed_) {
       cb(nullptr, Error::make(ErrorKind::closed, "client is closed"));
+      return;
+    }
+    if (handle->cancelled_) {
+      cb(nullptr, Error::make(ErrorKind::cancelled, "request cancelled"));
       return;
     }
     if (req.origin.scheme != "http" && req.origin.scheme != "https") {
@@ -67,8 +95,10 @@ void Pool::request(ClientRequest req, ResponseCb user_cb) {
       return;
     }
     auto pr = std::make_shared<PendingRequest>(self->io_, std::move(req), std::move(cb));
+    handle->pr_ = pr;
     self->enqueue(std::move(pr));
   });
+  return handle;
 }
 
 void Pool::enqueue(std::shared_ptr<PendingRequest> pr) {
@@ -76,6 +106,7 @@ void Pool::enqueue(std::shared_ptr<PendingRequest> pr) {
   auto [it, inserted] = hosts_.try_emplace(key);
   Host& h = it->second;
   if (inserted) h.origin = pr->req.origin;
+  pr->set_abort(nullptr);  // re-queued: the previous connection's hook is stale
   // Pool timeout while waiting for a connection.
   std::weak_ptr<Pool> weak = shared_from_this();
   std::weak_ptr<PendingRequest> wpr = pr;
@@ -311,7 +342,11 @@ void Pool::conn_closed(ClientConn* c) {
 }
 
 bool Pool::retry(std::shared_ptr<PendingRequest> pr) {
-  if (closed_ || !idempotent(pr->req.method) || pr->retries > 0 || pr->head_delivered()) return false;
+  if (closed_ || pr->done() || pr->cancelled() || pr->head_delivered()) return false;
+  // Bytes may have reached the server: only idempotent methods, once.
+  // Never sent (or the peer guaranteed it did not process them): a few
+  // attempts whatever the method.
+  if (pr->sent_any ? (!idempotent(pr->req.method) || pr->retries > 0) : pr->retries >= 3) return false;
   ++pr->retries;
   pr->sent_any = false;
   io_.submit([self = shared_from_this(), pr] { self->enqueue(pr); });
@@ -449,11 +484,17 @@ void Pool::close(std::function<void()> done) {
     io_.submit(fn);
 }
 
-void Pool::websocket(ClientRequest req, WsOptions opts, WsConnectCb cb) {
+RequestHandlePtr Pool::websocket(ClientRequest req, WsOptions opts, WsConnectCb cb) {
   auto self = shared_from_this();
-  io_.submit([self, req = std::move(req), opts, cb = std::move(cb)]() mutable {
+  auto handle = std::make_shared<RequestHandle>();
+  handle->pool_ = self;
+  io_.submit([self, handle, req = std::move(req), opts, cb = std::move(cb)]() mutable {
     if (self->closed_) {
       cb({}, Error::make(ErrorKind::closed, "client is closed"));
+      return;
+    }
+    if (handle->cancelled_) {
+      cb({}, Error::make(ErrorKind::cancelled, "websocket connect cancelled"));
       return;
     }
     ConnectSpec spec;
@@ -479,16 +520,23 @@ void Pool::websocket(ClientRequest req, WsOptions opts, WsConnectCb cb) {
       spec.tls = self->opts_.tls_h1;
     }
     connect_transport(self->io_, std::move(spec),
-                      [self, pxp, req = std::move(req), opts, cb = std::move(cb)](
+                      [self, handle, pxp, req = std::move(req), opts, cb = std::move(cb)](
                           std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info, Error e) mutable {
                         if (e) {
                           cb({}, std::move(e));
                           return;
                         }
+                        if (handle->cancelled_) {
+                          t->close();
+                          cb({}, Error::make(ErrorKind::cancelled, "websocket connect cancelled"));
+                          return;
+                        }
+                        handle->transport_ = t;
                         h1_websocket_handshake(t, info, req, opts,
-                                               [cb = std::move(cb)](std::shared_ptr<WebSocket> ws,
+                                               [handle, cb = std::move(cb)](std::shared_ptr<WebSocket> ws,
                                                                     std::shared_ptr<ClientResponse> resp,
                                                                     std::string ext, Error err) {
+                                                 handle->transport_.reset();
                                                  WsConnectResult r;
                                                  r.ws = std::move(ws);
                                                  r.response = std::move(resp);
@@ -497,10 +545,24 @@ void Pool::websocket(ClientRequest req, WsOptions opts, WsConnectCb cb) {
                                                    for (auto& [k, v] : r.response->headers)
                                                      if (iequals(k, "sec-websocket-protocol")) r.subprotocol = v;
                                                  }
+                                                 // RFC 6455 4.1: the server selects one token.
+                                                 if (!err && !r.subprotocol.empty() && !is_token(r.subprotocol)) {
+                                                   if (r.ws) r.ws->abort();
+                                                   r.ws = nullptr;
+                                                   err = Error::make(ErrorKind::protocol,
+                                                                     "invalid Sec-WebSocket-Protocol in handshake response: " +
+                                                                         printable(r.subprotocol, 64));
+                                                 }
+                                                 if (!err && handle->cancelled_) {
+                                                   if (r.ws) r.ws->abort();
+                                                   r.ws = nullptr;
+                                                   err = Error::make(ErrorKind::cancelled, "websocket connect cancelled");
+                                                 }
                                                  cb(std::move(r), std::move(err));
                                                });
                       });
   });
+  return handle;
 }
 
 }  // namespace wh

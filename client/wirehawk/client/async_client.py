@@ -72,8 +72,12 @@ class AsyncClient(BaseClient):
             try:
                 if interceptor is None:
                     fut = bridge.loop.create_future()
-                    pool.request(*args, bridge.native, fut)
-                    native = await fut
+                    handle = pool.request(*args, bridge.native, fut)
+                    try:
+                        native = await fut
+                    except asyncio.CancelledError:
+                        handle.cancel()  # abandon it on the wire and free its pool slot
+                        raise
                 else:
                     native = await interceptor.send_async(self, request, stream)
                 break
@@ -170,8 +174,12 @@ class AsyncClient(BaseClient):
         handshake = self._websocket_open(url, headers, subprotocols, config, timeout)
         bridge = self._loop_bridge()
         fut = bridge.loop.create_future()
-        handshake.pool.websocket(*handshake.native_args, bridge.native, fut)
-        native_ws, _response, protocol, extensions = await fut
+        handle = handshake.pool.websocket(*handshake.native_args, bridge.native, fut)
+        try:
+            native_ws, _response, protocol, extensions = await fut
+        except asyncio.CancelledError:
+            handle.cancel()
+            raise
         handshake.check_subprotocol(native_ws, protocol)
         return AsyncWebSocket(native_ws, bridge, subprotocol=protocol, extensions=extensions, codec=self.config.json)
 

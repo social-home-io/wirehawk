@@ -22,8 +22,10 @@ class ConnOwner {
   virtual void conn_closed(ClientConn* c) = 0;
   // Alt-Svc advertisement seen on a response (for HTTP/3 discovery).
   virtual void alt_svc(const Origin& o, const std::string& value) = 0;
-  // A request failed on a reused connection before any response byte
-  // arrived (stale keep-alive). Returns true if the owner re-queued it.
+  // A request failed before any response byte arrived (stale keep-alive,
+  // refused stream, GOAWAY, connection lost before sending). Returns true if
+  // the owner re-queued it. A request whose bytes may have reached the
+  // server (pr->sent_any) is only retried when its method is idempotent.
   virtual bool retry(std::shared_ptr<PendingRequest> /*pr*/) { return false; }
 };
 
@@ -51,6 +53,19 @@ class ClientConn : public std::enable_shared_from_this<ClientConn> {
   virtual bool usable() const noexcept = 0;         // accepts new requests
   virtual void submit(std::shared_ptr<PendingRequest> pr) = 0;
   virtual void close() = 0;
+
+  // Hand `pr` back to the owner for another attempt when that is safe, else
+  // fail it with `err`. `unprocessed`: the peer guaranteed the request was
+  // not processed (HTTP/2 REFUSED_STREAM, GOAWAY above its stream, HTTP/3
+  // REQUEST_REJECTED) or it was never sent: any method may be retried.
+  void retry_or_fail(const std::shared_ptr<PendingRequest>& pr, Error err, bool unprocessed) {
+    if (pr->done()) return;
+    if (unprocessed) pr->sent_any = false;
+    if (!pr->head_delivered() && !pr->cancelled())
+      if (auto o = owner.lock())
+        if (o->retry(pr)) return;
+    pr->fail(std::move(err));
+  }
 
   Origin origin;
   Clock::time_point idle_since = Clock::now();

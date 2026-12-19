@@ -90,7 +90,7 @@ std::string describe_ccerr(const ngtcp2_ccerr& e) {
   out += buf;
   if (e.reasonlen) {
     out += ": ";
-    out.append(reinterpret_cast<const char*>(e.reason), e.reasonlen);
+    out += printable(std::string_view(reinterpret_cast<const char*>(e.reason), e.reasonlen), 128);
   }
   return out;
 }

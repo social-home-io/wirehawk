@@ -90,6 +90,7 @@ class H2ClientConn final : public ClientConn {
   void reset_stream(int32_t id, uint32_t code);
   void release(int32_t id);
   void on_timeout(int32_t id);
+  void cancel_stream(int32_t id);
   void notify_available();
   void notify_closed();
 
@@ -343,7 +344,13 @@ void H2ClientConn::close_now(Error why) {
     if (!s->pr) continue;
     auto pr = s->pr;
     Error e = why;
-    defer([pr, e]() mutable { pr->fail(std::move(e)); });
+    // Never sent (no HEADERS frame went out): another connection may take it.
+    defer([this, pr, e]() mutable {
+      if (pr->sent_any)
+        pr->fail(std::move(e));
+      else
+        retry_or_fail(pr, std::move(e), true);
+    });
   }
   t_->close();
   run_pending();
@@ -384,7 +391,7 @@ void H2ClientConn::reset_stream(int32_t id, uint32_t code) {
 // ================================================================= submit
 void H2ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
   if (!usable()) {
-    pr->fail(Error::make(ErrorKind::closed, "HTTP/2 connection is closing; retry"));
+    retry_or_fail(pr, Error::make(ErrorKind::closed, "HTTP/2 connection is closing"), true);
     return;
   }
   const ClientRequest& r = pr->req;
@@ -398,7 +405,7 @@ void H2ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
   for (auto& [k, v] : r.headers) {
     std::string name = k;
     if (!h2::normalize_field(name, v)) {
-      pr->fail(Error::make(ErrorKind::invalid, "invalid request header: " + k));
+      pr->fail(Error::make(ErrorKind::invalid, "invalid request header: " + printable(k, 64)));
       return;
     }
     if (h2::is_connection_specific(name) || name == "host") {
@@ -421,7 +428,7 @@ void H2ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
   if (with_body) s->out.push(r.body, nullptr);
   int32_t id = nghttp2_submit_request2(ng_, nullptr, nv.data(), nv.size(), with_body ? &prd : nullptr, nullptr);
   if (id < 0) {
-    pr->fail(Error::make(ErrorKind::closed, "http2 submit failed: " + h2::error_string(id) + "; retry"));
+    retry_or_fail(pr, Error::make(ErrorKind::closed, "http2 submit failed: " + h2::error_string(id)), true);
     return;
   }
   s->id = id;
@@ -433,7 +440,17 @@ void H2ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
     if (auto c = weak.lock()) c->on_timeout(id);
   });
   pr->deadline.expire_after(std::max(r.read_timeout, r.has_body ? r.write_timeout : 0.0));
+  pr->set_abort([weak, id] {
+    if (auto c = weak.lock()) c->cancel_stream(id);
+  });
   flush();
+}
+
+void H2ClientConn::cancel_stream(int32_t id) {
+  auto* s = find(id);
+  if (!s || !s->pr) return;
+  s->pr = nullptr;  // the caller fails the request
+  reset_stream(id, NGHTTP2_CANCEL);
 }
 
 void H2ClientConn::on_timeout(int32_t id) {
@@ -577,11 +594,11 @@ void H2ClientConn::on_stream_close(int32_t id, uint32_t code) {
   streams_.erase(it);
   if (s->held) nghttp2_session_consume(ng_, id, s->held);
   if (auto pr = s->pr) {
-    defer([pr, code] {
+    defer([this, pr, code] {
       if (pr->done()) return;
       if (code == NGHTTP2_REFUSED_STREAM) {
-        pr->sent_any = false;  // RFC 9113 8.7: not processed, safe to retry
-        pr->fail(Error::make(ErrorKind::closed, "stream refused by server; retry"));
+        // RFC 9113 8.7: not processed, safe to retry (any method).
+        retry_or_fail(pr, Error::make(ErrorKind::closed, "stream refused by server"), true);
       } else if (code != NGHTTP2_NO_ERROR) {
         pr->fail(Error::make(ErrorKind::protocol,
                              std::string("stream reset by server: ") + nghttp2_http2_strerror(code)));
@@ -600,10 +617,9 @@ void H2ClientConn::on_goaway(int32_t last_id, uint32_t code) {
     if (id <= last_id || !s->pr) continue;
     auto pr = s->pr;
     s->pr = nullptr;
-    defer([pr] {
-      if (pr->done()) return;
-      pr->sent_any = false;  // the server guarantees it was not processed
-      pr->fail(Error::make(ErrorKind::closed, "GOAWAY received; retry"));
+    defer([this, pr] {
+      // The server guarantees it was not processed.
+      retry_or_fail(pr, Error::make(ErrorKind::closed, "GOAWAY received before the request was processed"), true);
     });
   }
   (void)code;

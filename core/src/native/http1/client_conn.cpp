@@ -157,7 +157,7 @@ std::string H1ClientConn::serialize(const ClientRequest& r, Error& err) {
   bool has_host = false;
   for (auto& [k, v] : r.headers) {
     if (!is_token(k) || !is_valid_field_value(v)) {
-      err = Error::make(ErrorKind::invalid, "invalid header name or value: " + k);
+      err = Error::make(ErrorKind::invalid, "invalid header name or value: " + printable(k, 64));
       return {};
     }
     if (is_framing_header(k)) continue;
@@ -220,6 +220,13 @@ void H1ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
                     true);
   });
   cur_->deadline.expire_after(cur_->req.write_timeout);
+  // Cancelled by the application: the response can no longer be skipped
+  // reliably, so the connection goes (and frees its pool slot).
+  cur_->set_abort([weak, wpr] {
+    auto s = std::static_pointer_cast<H1ClientConn>(weak.lock());
+    auto p = wpr.lock();
+    if (s && p && s->cur_ == p) s->fail_current(Error::make(ErrorKind::cancelled, "request cancelled"), true);
+  });
 
   std::vector<asio::const_buffer> bufs;
   bufs.emplace_back(out_head_.data(), out_head_.size());
@@ -276,8 +283,7 @@ void H1ClientConn::on_read(const asio::error_code& ec, size_t n) {
       closed_ = true;
       t_->close();
       auto o = owner.lock();
-      if (!(o && pr->retries == 0 && o->retry(pr)))
-        pr->fail(Error::make(ErrorKind::closed, "connection closed before response"));
+      retry_or_fail(pr, Error::make(ErrorKind::closed, "connection closed before response"), false);
       if (o) o->conn_closed(this);
       return;
     }
@@ -413,7 +419,7 @@ void h1_websocket_handshake(std::shared_ptr<Transport> t, std::shared_ptr<const 
   bool has_host = false;
   for (auto& [k, v] : req.headers) {
     if (!is_token(k) || !is_valid_field_value(v)) {
-      hs->done(nullptr, nullptr, {}, Error::make(ErrorKind::invalid, "invalid header: " + k));
+      hs->done(nullptr, nullptr, {}, Error::make(ErrorKind::invalid, "invalid header: " + printable(k, 64)));
       return;
     }
     if (iequals(k, "host")) has_host = true;

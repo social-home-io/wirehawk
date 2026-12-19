@@ -57,6 +57,9 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   void start();
   // Thread-safe API; callbacks run on the I/O thread.
   void receive(RecvCb cb);
+  // Put a message taken by receive() back at the head of the inbox (its
+  // consumer went away before seeing it).
+  void unreceive(WsMessage m);
   void send(int opcode, Payload data, DoneCb done);
   void close(uint16_t code, std::string reason, DoneCb done);
   void abort();

@@ -187,7 +187,7 @@ std::unique_ptr<Single> make_single(std::string_view name, Error& err) {
   if (iequals(name, "deflate")) return std::make_unique<ZlibDec>(1);
   if (iequals(name, "br")) return std::make_unique<BrotliDec>();
   if (iequals(name, "zstd")) return std::make_unique<ZstdDec>();
-  err = Error::make(ErrorKind::protocol, "unsupported content-encoding: " + std::string(name), ErrorDetail::decoding);
+  err = Error::make(ErrorKind::protocol, "unsupported content-encoding: " + printable(name, 64), ErrorDetail::decoding);
   return nullptr;
 }
 

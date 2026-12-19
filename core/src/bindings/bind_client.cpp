@@ -56,8 +56,31 @@ struct WsResult {
   wh::Error err;
 };
 
+nb::str latin1(const std::string& s) {
+  return nb::steal<nb::str>(PyUnicode_DecodeLatin1(s.data(), static_cast<Py_ssize_t>(s.size()), nullptr));
+}
+
+// Handshake header values are peer bytes: Latin-1, like every other header.
+// A failed conversion aborts the session (nobody else would close it).
 nb::object ws_result_to_py(const wh::WsConnectResult& r) {
-  return nb::make_tuple(nb::cast(r.ws), nb::cast(r.response), r.subprotocol, r.extensions);
+  try {
+    return nb::make_tuple(nb::cast(r.ws), nb::cast(r.response), latin1(r.subprotocol), latin1(r.extensions));
+  } catch (...) {
+    if (r.ws) r.ws->abort();
+    throw;
+  }
+}
+
+// Wait for a sync result; if waiting is interrupted (Ctrl-C, interpreter
+// shutdown) the native operation is cancelled.
+template <class T>
+T wait_or_cancel(const std::shared_ptr<wh::SyncSlot<T>>& slot, const wh::RequestHandlePtr& h) {
+  try {
+    return wait_slot(slot);
+  } catch (...) {
+    h->cancel();
+    throw;
+  }
 }
 
 }  // namespace
@@ -124,11 +147,8 @@ void init_client(nb::module_& m) {
       .def("read", [](std::shared_ptr<wh::ResponseBody> s, std::shared_ptr<Bridge> b, nb::handle fut) {
         auto f = ref(fut);
         s->read([b, f](wh::Payload p, bool eof, wh::Error e) {
-          b->post([f, p = std::move(p), eof, e = std::move(e)] {
-            if (e)
-              reject(f->get(), e);
-            else
-              resolve(f->get(), eof ? nb::bytes("", 0) : nb::bytes(p.data, p.size));
+          post_settle(b, f, [p = std::move(p), eof, e = std::move(e)](nb::handle fu) {
+            settle_error(fu, e, [&] { return eof ? nb::bytes("", 0) : nb::bytes(p.data, p.size); });
           });
         });
       }, nb::arg("bridge"), nb::arg("future"))
@@ -145,6 +165,10 @@ void init_client(nb::module_& m) {
         return r.eof ? nb::bytes("", 0) : nb::bytes(r.p.data, r.p.size);
       })
       .def("cancel", [](std::shared_ptr<wh::ResponseBody> s) { s->cancel(); });
+
+  nb::class_<wh::RequestHandle>(m, "RequestHandle")
+      .def("cancel", [](std::shared_ptr<wh::RequestHandle> h) { h->cancel(); },
+           "Abandon the request or WebSocket connect (idempotent; any thread).");
 
   nb::class_<wh::ClientResponse>(m, "Response")
       .def_ro("status", &wh::ClientResponse::status)
@@ -180,12 +204,9 @@ void init_client(nb::module_& m) {
                          const RequestOptions& o, std::shared_ptr<Bridge> b, nb::handle fut) {
         auto req = build(method, scheme, host, port, target, headers, body, o);
         auto f = ref(fut);
-        pool->request(std::move(req), [b, f](RespPtr r, wh::Error e) {
-          b->post([f, r = std::move(r), e = std::move(e)] {
-            if (e)
-              reject(f->get(), e);
-            else
-              resolve(f->get(), nb::cast(r));
+        return pool->request(std::move(req), [b, f](RespPtr r, wh::Error e) {
+          post_settle(b, f, [r = std::move(r), e = std::move(e)](nb::handle fu) {
+            settle_error(fu, e, [&] { return nb::cast(r); });
           });
         });
       }, nb::arg("method"), nb::arg("scheme"), nb::arg("host"), nb::arg("port"), nb::arg("target"),
@@ -195,8 +216,9 @@ void init_client(nb::module_& m) {
                               nb::handle body, const RequestOptions& o) {
         auto req = build(method, scheme, host, port, target, headers, body, o);
         auto slot = std::make_shared<wh::SyncSlot<ReqResult>>();
-        pool->request(std::move(req), [slot](RespPtr r, wh::Error e) { slot->set(ReqResult{std::move(r), std::move(e)}); });
-        ReqResult r = wait_slot(slot);
+        auto h = pool->request(std::move(req),
+                               [slot](RespPtr r, wh::Error e) { slot->set(ReqResult{std::move(r), std::move(e)}); });
+        ReqResult r = wait_or_cancel(slot, h);
         if (r.err) raise_error(r.err);
         return r.resp;
       }, nb::arg("method"), nb::arg("scheme"), nb::arg("host"), nb::arg("port"), nb::arg("target"),
@@ -206,12 +228,16 @@ void init_client(nb::module_& m) {
                            wh::WsOptions ws, std::shared_ptr<Bridge> b, nb::handle fut) {
         auto req = build("GET", scheme, host, port, target, headers, nb::none(), o);
         auto f = ref(fut);
-        pool->websocket(std::move(req), ws, [b, f](wh::WsConnectResult r, wh::Error e) {
+        return pool->websocket(std::move(req), ws, [b, f](wh::WsConnectResult r, wh::Error e) {
           b->post([f, r = std::move(r), e = std::move(e)] {
-            if (e)
-              reject(f->get(), e);
-            else
-              resolve(f->get(), ws_result_to_py(r));
+            settle(f->get(), [&] {
+              // Nobody awaits a cancelled connect: close the session it produced.
+              if (!e && r.ws && future_is_done(f->get())) {
+                r.ws->abort();
+                return;
+              }
+              settle_error(f->get(), e, [&] { return ws_result_to_py(r); });
+            });
           });
         });
       }, nb::arg("scheme"), nb::arg("host"), nb::arg("port"), nb::arg("target"), nb::arg("headers"),
@@ -221,10 +247,10 @@ void init_client(nb::module_& m) {
                                 wh::WsOptions ws) {
         auto req = build("GET", scheme, host, port, target, headers, nb::none(), o);
         auto slot = std::make_shared<wh::SyncSlot<WsResult>>();
-        pool->websocket(std::move(req), ws, [slot](wh::WsConnectResult r, wh::Error e) {
+        auto h = pool->websocket(std::move(req), ws, [slot](wh::WsConnectResult r, wh::Error e) {
           slot->set(WsResult{std::move(r), std::move(e)});
         });
-        WsResult r = wait_slot(slot);
+        WsResult r = wait_or_cancel(slot, h);
         if (r.err) raise_error(r.err);
         return ws_result_to_py(r.r);
       }, nb::arg("scheme"), nb::arg("host"), nb::arg("port"), nb::arg("target"), nb::arg("headers"),

@@ -68,11 +68,41 @@ void set_error_factory(nb::object factory) {
 }
 
 nb::object make_exception(const wh::Error& e) {
+  // Messages may quote peer bytes: never fail on invalid UTF-8.
+  nb::object msg = nb::steal(
+      PyUnicode_DecodeUTF8(e.message.data(), static_cast<Py_ssize_t>(e.message.size()), "backslashreplace"));
+  if (!msg) throw nb::python_error();
   if (g_error_factory) {
     nb::handle f(g_error_factory);
-    return f(static_cast<int>(e.kind), e.message, static_cast<int>(e.detail));
+    return f(static_cast<int>(e.kind), msg, static_cast<int>(e.detail));
   }
-  return nb::steal(PyObject_CallFunction(PyExc_RuntimeError, "s", e.message.c_str()));
+  nb::object exc = nb::steal(PyObject_CallOneArg(PyExc_RuntimeError, msg.ptr()));
+  if (!exc) throw nb::python_error();
+  return exc;
+}
+
+void settle_failed(nb::handle fut) noexcept {
+  // From inside a catch handler (see settle()).
+  try {
+    try {
+      throw;
+    } catch (nb::python_error& e) {
+      try {
+        reject_obj(fut, e.value());
+      } catch (nb::python_error& e2) {
+        e2.discard_as_unraisable("wirehawk completion");
+        e.discard_as_unraisable("wirehawk completion");
+      }
+    } catch (const std::exception& e) {
+      nb::object exc = nb::steal(PyObject_CallFunction(PyExc_RuntimeError, "s", e.what()));
+      if (!exc) throw nb::python_error();
+      reject_obj(fut, exc);
+    }
+  } catch (nb::python_error& e) {
+    e.discard_as_unraisable("wirehawk completion");
+  } catch (...) {
+    PyErr_Clear();
+  }
 }
 
 void report_native_exception(const char* where) noexcept {
@@ -99,6 +129,8 @@ void raise_error(const wh::Error& e) {
   PyErr_SetObject(reinterpret_cast<PyObject*>(Py_TYPE(exc.ptr())), exc.ptr());
   throw nb::python_error();
 }
+
+bool future_is_done(nb::handle fut) { return future_done(fut); }
 
 void resolve(nb::handle fut, nb::handle value) {
   if (future_done(fut)) return;

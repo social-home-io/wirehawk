@@ -30,8 +30,9 @@ class WorkerPool {
   WorkerPool(const WorkerPool&) = delete;
   WorkerPool& operator=(const WorkerPool&) = delete;
 
-  // Thread-safe.
-  void push(Job job);
+  // Thread-safe. Returns false (and drops the job, which never runs) once
+  // the pool is stopped.
+  [[nodiscard]] bool push(Job job);
   // Joins the workers after the queue drained; call without the GIL.
   void stop();
 
