@@ -389,6 +389,14 @@ int H3ClientConn::cb_recv_stream_data(ngtcp2_conn* conn, uint32_t flags, int64_t
 int H3ClientConn::cb_acked_stream_data_offset(ngtcp2_conn*, int64_t sid, uint64_t, uint64_t datalen, void* ud, void*) {
   auto* c = C(ud);
   if (c->h3_ && nghttp3_conn_add_ack_offset(c->h3_, sid, datalen) != 0) return NGTCP2_ERR_CALLBACK_FAILURE;
+  // Upload progress: the write timeout bounds a stall, not the whole body.
+  if (auto it = c->streams_.find(sid); it != c->streams_.end()) {
+    auto& cs = *it->second;
+    if (!cs.finished && !cs.head_delivered && !cs.body.empty()) {
+      const auto& req = cs.pr->req;
+      if (req.read_timeout > 0) cs.pr->deadline.expire_after(req.read_timeout + req.write_timeout);
+    }
+  }
   return 0;
 }
 

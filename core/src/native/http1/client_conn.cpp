@@ -132,7 +132,16 @@ H1ClientConn::H1ClientConn(std::shared_ptr<Transport> t, std::shared_ptr<const T
 
 H1ClientConn::~H1ClientConn() = default;
 
-void H1ClientConn::start() { do_read(); }
+void H1ClientConn::start() {
+  // write_timeout bounds a stalled upload, not the whole request: every bit
+  // of progress re-arms it.
+  std::weak_ptr<ClientConn> weak = shared_from_this();
+  t_->set_write_progress([weak] {
+    auto s = std::static_pointer_cast<H1ClientConn>(weak.lock());
+    if (s && s->writing_ && s->cur_ && !s->cur_->done()) s->cur_->deadline.expire_after(s->cur_->req.write_timeout);
+  });
+  do_read();
+}
 
 std::string H1ClientConn::serialize(const ClientRequest& r, Error& err) {
   if (!is_token(r.method)) {
