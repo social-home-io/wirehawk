@@ -25,11 +25,13 @@ class PKI:
     server_key: Path
     client_cert: Path
     client_key: Path
+    other_cert: Path  # valid chain, but only for DNS:other.test
+    other_key: Path
 
-    def server_tls(self, *, client_auth: ClientAuth = ClientAuth.NONE) -> TLSConfig:
+    def server_tls(self, *, client_auth: ClientAuth = ClientAuth.NONE, other_host: bool = False) -> TLSConfig:
         return TLSConfig(
-            cert_file=self.server_cert,
-            key_file=self.server_key,
+            cert_file=self.other_cert if other_host else self.server_cert,
+            key_file=self.other_key if other_host else self.server_key,
             ca_file=self.ca,
             use_system_store=False,
             client_auth=client_auth,
@@ -96,6 +98,7 @@ def pki(tmp_path_factory: pytest.TempPathFactory) -> PKI:
     for name, ext in (
         ("server", "subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth"),
         ("client", "extendedKeyUsage=clientAuth"),
+        ("other", "subjectAltName=DNS:other.test\nextendedKeyUsage=serverAuth"),
     ):
         (d / f"{name}.ext").write_text(ext + "\n")
         _openssl(
@@ -131,7 +134,15 @@ def pki(tmp_path_factory: pytest.TempPathFactory) -> PKI:
             f"{name}.ext",
             cwd=d,
         )
-    return PKI(d / "ca.pem", d / "server.pem", d / "server.key", d / "client.pem", d / "client.key")
+    return PKI(
+        d / "ca.pem",
+        d / "server.pem",
+        d / "server.key",
+        d / "client.pem",
+        d / "client.key",
+        d / "other.pem",
+        d / "other.key",
+    )
 
 
 class ServerThread:
