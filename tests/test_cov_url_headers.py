@@ -315,3 +315,16 @@ def test_tls_config_pkcs12_data_reaches_native():
     native = cfg.to_native(server=False)
     assert native.pkcs12_password == "pw"
     assert native.server is False
+
+
+def test_url_cache_skips_credentials_and_long_urls():
+    from wirehawk.http import url as url_module
+
+    url_module._parse_cached.cache_clear()
+    URL.parse("http://user:secret@example.com/")
+    URL.parse("http://example.com/" + "a" * url_module._CACHE_MAX_LENGTH)
+    assert url_module._parse_cached.cache_info().currsize == 0
+    first = URL.parse("http://example.com/short")
+    assert URL.parse("http://example.com/short") is first
+    assert url_module._parse_cached.cache_info().currsize == 1
+    assert "encode_query" in url_module.__all__

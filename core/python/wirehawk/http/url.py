@@ -12,7 +12,7 @@ from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit, urlunspli
 
 from ..exceptions import InvalidRequestError
 
-__all__ = ["URL", "QueryParams"]
+__all__ = ["URL", "QueryParams", "encode_query"]
 
 QueryParams: TypeAlias = (
     "Mapping[str, str | int | float | bool | None | Iterable[str | int | float]]"
@@ -100,6 +100,9 @@ class URL:
     def parse(cls, url: str | URL) -> URL:
         if isinstance(url, URL):
             return url
+        if len(url) > _CACHE_MAX_LENGTH or "@" in url:
+            # Long URLs would pin memory in the cache, credentials must not linger there.
+            return cls._parse(url)
         return _parse_cached(cls, url)  # type: ignore[arg-type]  # a class object is hashable; mypy checks it as an instance
 
     @classmethod
@@ -185,6 +188,10 @@ class URL:
                 cred += ":" + quote(self.password, safe="")
             netloc = f"{cred}@{netloc}"
         return urlunsplit((self.scheme, netloc, self.path, self.query, self.fragment))
+
+
+#: URLs longer than this are parsed without the cache.
+_CACHE_MAX_LENGTH = 512
 
 
 @functools.lru_cache(maxsize=512)
