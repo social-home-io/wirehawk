@@ -10,9 +10,11 @@ from __future__ import annotations
 import asyncio
 import functools
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 from wirehawk import WebSocketError
+from wirehawk.http import Headers
 from wirehawk.web import (
     Application,
     CompressionConfig,
@@ -484,6 +486,36 @@ def test_response_constructor_variants():
     assert Response(status=599, reason="Custom").reason == "Custom"
     j = json_response({"a": 1}, status=201, headers={"X": "1"})
     assert (j.status, j.headers["x"], j.content_type) == (201, "1", "application/json")
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda **kw: Response(body=b"x", **kw),
+        StreamResponse,
+        lambda **kw: json_response({}, headers=kw["headers"]),
+    ],
+    ids=["Response", "StreamResponse", "json_response"],
+)
+def test_explicit_content_type_header_wins_everywhere(make):
+    r = make(headers={"Content-Type": "application/problem+json"}, content_type="text/plain")
+    assert r.content_type == "application/problem+json"
+    assert make(headers=None, content_type="text/plain").content_type in ("text/plain", "application/json")
+
+
+@pytest.mark.parametrize(
+    ("name", "ctype"),
+    [("a.tar.gz", "application/gzip"), ("b.bz2", "application/x-bzip2"), ("c.xz", "application/x-xz")],
+)
+def test_file_response_serves_compressed_files_as_archives(tmp_path, name, ctype):
+    from wirehawk.web.response import FileResponse
+
+    (tmp_path / name).write_bytes(b"x")
+    r = FileResponse(tmp_path / name)
+    request = SimpleNamespace(headers=Headers())
+    plan = r._plan(request)  # type: ignore[arg-type]
+    headers = dict(plan.headers)
+    assert headers["Content-Type"] == ctype and "Content-Encoding" not in headers
 
 
 def test_set_and_delete_cookie_attributes():
