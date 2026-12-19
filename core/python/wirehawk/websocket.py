@@ -80,8 +80,24 @@ class WSMessage:
 _ORIGIN = re.compile(r"null|[a-z][a-z0-9+.-]*://(\[[0-9a-f:.]+\]|[^/?#@:\[\]\s]+)(:[0-9]{1,5})?")
 
 
-def _normalize_origin(origin: str) -> str:
+#: Ports a serialized origin omits (browsers send ``https://a.example``, never ``:443``).
+_DEFAULT_PORT_SUFFIX = {"http": ":80", "ws": ":80", "https": ":443", "wss": ":443"}
+
+
+def _canonical_origin(origin: str) -> str:
+    """Lower-cased, without surrounding space or the scheme's default port."""
     value = origin.strip().lower()
+    scheme, sep, rest = value.partition("://")
+    suffix = _DEFAULT_PORT_SUFFIX.get(scheme)
+    if sep and suffix is not None and rest.endswith(suffix):
+        host = rest[: -len(suffix)]
+        if host.endswith("]") or ":" not in host:  # the port of host[:port], not of "host:1:443"
+            value = f"{scheme}://{host}"
+    return value
+
+
+def _normalize_origin(origin: str) -> str:
+    value = _canonical_origin(origin)
     if not _ORIGIN.fullmatch(value):
         raise ValueError(f"invalid origin {origin!r}: expected scheme://host[:port]")
     return value
@@ -109,7 +125,8 @@ class WebSocketConfig:
     server_no_context_takeover: bool = False
     client_no_context_takeover: bool = False
     #: Server only (the client ignores it): origins allowed to open a
-    #: WebSocket, e.g. ``{"https://app.example"}``. A handshake whose
+    #: WebSocket, e.g. ``{"https://app.example"}`` (default ports such as
+    #: ``:443`` for https are ignored on both sides). A handshake whose
     #: ``Origin`` header names another origin is refused with 403; requests
     #: without ``Origin`` (non-browser clients) are accepted. ``None`` (the
     #: default) does not check ``Origin``: browsers send cookies with
@@ -136,7 +153,7 @@ class WebSocketConfig:
         allowed = self.allowed_origins
         if allowed is None or origin is None:
             return True
-        return origin.strip().lower() in allowed
+        return _canonical_origin(origin) in allowed
 
     def to_native(self) -> _core.WsOptions:
         o = _core.WsOptions()

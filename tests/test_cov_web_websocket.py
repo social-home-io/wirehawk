@@ -106,13 +106,24 @@ def origin_app() -> Application:
         ("Origin: http://localhost:8080\r\n", b"101"),
         ("Origin: https://evil.example\r\n", b"403"),
         ("Origin: https://app.example:444\r\n", b"403"),
+        ("Origin: https://app.example:443\r\n", b"101"),  # the default port
+        ("Origin: https://other.example\r\n", b"101"),  # configured with :443
+        ("Origin: http://localhost:80\r\n", b"101"),  # configured without :80
+        ("Origin: http://localhost:8080:80\r\n", b"403"),
         ("Origin: http://app.example\r\n", b"403"),
         ("Origin: null\r\n", b"403"),
         ("Origin: https://app.example\r\nOrigin: https://evil.example\r\n", b"403"),
     ],
 )
 def test_handshake_allowed_origins(serve, extra, status):
-    config = WebSocketConfig(allowed_origins=["https://app.example", "http://LOCALHOST:8080"])
+    config = WebSocketConfig(
+        allowed_origins=[
+            "https://app.example",
+            "http://LOCALHOST:8080",
+            "https://other.example:443",
+            "http://localhost",
+        ]
+    )
     with serve(origin_app(), websocket=config) as srv:
         head = raw_request(srv.server.addresses[0].port, handshake("/ws", extra=extra))
     assert head.split(b" ")[1] == status, head
@@ -131,6 +142,13 @@ def test_allowed_origins_validation():
     assert cfg.allowed_origins == frozenset({"https://a.example", "null", "http://[::1]:8000"})
     assert cfg.origin_allowed(None) and cfg.origin_allowed("https://a.EXAMPLE")
     assert not cfg.origin_allowed("https://b.example")
+    ports = WebSocketConfig(allowed_origins=["https://a.example:443", "wss://w.example", "ws://w.example:80"])
+    assert ports.allowed_origins == frozenset({"https://a.example", "wss://w.example", "ws://w.example"})
+    assert ports.origin_allowed("https://a.example") and ports.origin_allowed("HTTPS://A.example:443")
+    assert ports.origin_allowed("wss://w.example:443") and ports.origin_allowed("ws://w.example:80")
+    assert not ports.origin_allowed("http://a.example:443") and not ports.origin_allowed("https://a.example:80")
+    v6 = WebSocketConfig(allowed_origins=["http://[::1]:80", "http://[::1]:8080"])
+    assert v6.allowed_origins == frozenset({"http://[::1]", "http://[::1]:8080"})
     assert WebSocketConfig().origin_allowed("https://anything.example")
     for bad in ("https://a.example/", "a.example", "https://a.example/path", "https://u@a.example", "*"):
         with pytest.raises(ValueError, match="invalid origin"):
