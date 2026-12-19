@@ -55,18 +55,34 @@ _core.set_error_factory(error_from_native)
 
 if TYPE_CHECKING:
     from .client import (  # noqa: F401 - re-exported lazily via __getattr__
+        USE_CLIENT_DEFAULT,
         AsyncClient,
+        AsyncWebSocket,
+        Auth,
+        AuthInput,
         BasicAuth,
         BearerAuth,
         Client,
         ClientConfig,
+        ClientOptions,
+        Cookie,
+        CookieJar,
         DigestAuth,
+        FunctionAuth,
         HTTPStatusError,
         HTTPVersion,
         Limits,
         ProxyConfig,
+        RedirectConfig,
+        Request,
+        RequestKwargs,
         Response,
+        RetryConfig,
+        StreamClosed,
+        StreamConsumed,
+        SyncWebSocket,
         Timeout,
+        TooManyRedirects,
         delete,
         get,
         head,
@@ -79,20 +95,38 @@ if TYPE_CHECKING:
         websocket_connect,
     )
 
+#: ``wirehawk.client.__all__`` minus the names this module defines itself
+#: (``TLSConfig``, ``WebSocketConfig``); imported on first access.
 _CLIENT_EXPORTS = frozenset(
     {
+        "USE_CLIENT_DEFAULT",
         "AsyncClient",
-        "Client",
-        "ClientConfig",
-        "HTTPStatusError",
-        "Limits",
-        "ProxyConfig",
-        "Response",
-        "Timeout",
+        "AsyncWebSocket",
+        "Auth",
+        "AuthInput",
         "BasicAuth",
         "BearerAuth",
+        "Client",
+        "ClientConfig",
+        "ClientOptions",
+        "Cookie",
+        "CookieJar",
         "DigestAuth",
+        "FunctionAuth",
+        "HTTPStatusError",
         "HTTPVersion",
+        "Limits",
+        "ProxyConfig",
+        "RedirectConfig",
+        "Request",
+        "RequestKwargs",
+        "Response",
+        "RetryConfig",
+        "StreamClosed",
+        "StreamConsumed",
+        "SyncWebSocket",
+        "Timeout",
+        "TooManyRedirects",
         "delete",
         "get",
         "head",
@@ -112,7 +146,9 @@ def __getattr__(name: str) -> Any:
         try:
             client = import_module(".client", __name__)
         except ImportError as exc:  # pragma: no cover - depends on install
-            raise AttributeError(f"wirehawk.{name} requires the client: pip install 'wirehawk[client]'") from exc
+            raise AttributeError(
+                f"wirehawk.{name} requires the client: pip install wirehawk (or wirehawk-client)"
+            ) from exc
         return getattr(client, name)
     raise AttributeError(f"module 'wirehawk' has no attribute {name!r}")
 

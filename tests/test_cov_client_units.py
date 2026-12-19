@@ -746,6 +746,10 @@ def test_type_checking_exports_match_lazy_client_exports():
                 if isinstance(stmt, ast.ImportFrom) and stmt.module == "client":
                     imported |= {alias.name for alias in stmt.names}
     assert imported == set(wirehawk._CLIENT_EXPORTS)
+    own = {"TLSConfig", "WebSocketConfig"}  # defined by wirehawk itself (the same objects)
+    assert set(wirehawk.client.__all__) == imported | own
+    for name in own:
+        assert getattr(wirehawk, name) is getattr(wirehawk.client, name)
     for name in sorted(imported):
         assert getattr(wirehawk, name) is getattr(wirehawk.client, name)
 
