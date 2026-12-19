@@ -258,7 +258,13 @@ class Response:
         stream = self._stream
         self._streamed = True
         while True:
-            chunk = stream.read_sync()
+            try:
+                chunk = stream.read_sync()
+            except BaseException:
+                # ReadTimeout, a reset, Ctrl-C: the body can never be resumed,
+                # abandon it natively (like aiter_bytes()).
+                self.close()
+                raise
             if not chunk:
                 self._stream = None
                 return

@@ -225,6 +225,11 @@ class SendFlow:
         except StopIteration as done:
             final: Response = done.value
             return final
+        except BaseException:
+            # TooManyRedirects, a refused redirect scheme, an auth flow error:
+            # nobody gets this (streamed) response, so free its pool slot now.
+            response.close()
+            raise
         response.close()  # superseded (redirect / auth retry): free its stream before the next send
         return None
 
