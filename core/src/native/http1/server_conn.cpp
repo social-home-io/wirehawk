@@ -304,6 +304,13 @@ void H1ServerConn::on_read(const asio::error_code& ec, size_t n) {
 }
 
 void H1ServerConn::parse() {
+  // Body callbacks may call read_body() inline, which lands in want_body();
+  // never re-enter llhttp_execute; the outer loop picks up where it left off.
+  if (in_parse_) return;
+  struct Guard {
+    bool& f;
+    ~Guard() { f = false; }
+  } guard{in_parse_ = true};
   while (rbeg_ < rend_ && !paused_ && phase_ != Phase::closed) {
     const char* start = rbuf_.get() + rbeg_;
     llhttp_errno_t err = llhttp_execute(&parser_, start, rend_ - rbeg_);
@@ -358,24 +365,34 @@ void H1ServerConn::dispatch() {
 }
 
 void H1ServerConn::notify_body_waiter() {
-  if (!cur_ || !cur_->waiter) return;
-  auto& ex = *cur_;
-  if (!ex.chunks.empty()) {
-    auto cb = std::move(ex.waiter);
-    ex.waiter = nullptr;
-    Payload p = std::move(ex.chunks.front());
-    ex.chunks.pop_front();
-    ex.queued -= p.size;
-    cb(std::move(p), false, {});
-  } else if (ex.body_error) {
-    auto cb = std::move(ex.waiter);
-    ex.waiter = nullptr;
-    cb({}, false, ex.body_error);
-  } else if (ex.eof) {
-    auto cb = std::move(ex.waiter);
-    ex.waiter = nullptr;
-    cb({}, true, {});
+  // A consumer usually asks for the next chunk from inside its callback; loop
+  // here instead of recursing once per queued chunk.
+  if (delivering_) return;
+  auto keep = weak_from_this().lock();  // callbacks may drop the last reference
+  delivering_ = true;
+  while (cur_ && cur_->waiter) {
+    auto ex = cur_;
+    H1Exchange::ChunkCb cb;
+    if (!ex->chunks.empty()) {
+      cb = std::move(ex->waiter);
+      ex->waiter = nullptr;
+      Payload p = std::move(ex->chunks.front());
+      ex->chunks.pop_front();
+      ex->queued -= p.size;
+      cb(std::move(p), false, {});
+    } else if (ex->body_error) {
+      cb = std::move(ex->waiter);
+      ex->waiter = nullptr;
+      cb({}, false, ex->body_error);
+    } else if (ex->eof) {
+      cb = std::move(ex->waiter);
+      ex->waiter = nullptr;
+      cb({}, true, {});
+    } else {
+      break;
+    }
   }
+  delivering_ = false;
 }
 
 void H1ServerConn::want_body(H1Exchange* ex) {
@@ -620,12 +637,7 @@ void H1ServerConn::after_response() {
   bool can_continue = keep_alive_ && message_done_ && !read_eof_ && !shutting_down_ &&
                       !core_->draining.load(std::memory_order_relaxed);
   if (cur_) {
-    cur_->detach();
-    if (cur_->waiter && !cur_->eof) {
-      auto cb = std::move(cur_->waiter);
-      cur_->waiter = nullptr;
-      cb({}, false, Error::make(ErrorKind::closed, "response finished before body was read"));
-    }
+    release_exchange(*cur_, "response finished before body was read");
   }
   cur_.reset();
   if (!can_continue) {
@@ -664,7 +676,7 @@ void H1ServerConn::fail_request(int status, const char* why) {
   keep_alive_ = false;
   paused_ = true;
   if (cur_) {
-    cur_->detach();
+    release_exchange(*cur_, why);
     cur_.reset();
   }
   char buf[512];
@@ -677,17 +689,26 @@ void H1ServerConn::fail_request(int status, const char* why) {
   queue_write(std::move(it));
 }
 
+// Detach the exchange from this connection and complete a pending body read:
+// the waiter usually captures the exchange itself, so leaving it set would
+// keep the exchange (and its buffers) alive forever.
+void H1ServerConn::release_exchange(H1Exchange& ex, const char* why) {
+  ex.detach();
+  if (!ex.waiter) return;
+  auto cb = std::move(ex.waiter);
+  ex.waiter = nullptr;
+  if (ex.eof && ex.chunks.empty())
+    cb({}, true, {});
+  else
+    cb({}, false, Error::make(ErrorKind::closed, why));
+}
+
 void H1ServerConn::close_now() {
   if (phase_ == Phase::closed) return;
   phase_ = Phase::closed;
   deadline_.cancel();
   if (cur_) {
-    if (cur_->waiter) {
-      auto cb = std::move(cur_->waiter);
-      cur_->waiter = nullptr;
-      cb({}, false, Error::make(ErrorKind::closed, "connection closed"));
-    }
-    cur_->detach();
+    release_exchange(*cur_, "connection closed");
     cur_.reset();
   }
   for (auto& it : outq_)
@@ -733,7 +754,7 @@ void H1ServerConn::upgrade_websocket(H1Exchange* ex, Headers headers, WsOptions 
   auto do_upgrade = [self, head_ptr, leftover = std::move(leftover), opts, cb = std::move(cb)](
                         const asio::error_code& ec, size_t) mutable {
     if (self->cur_) {
-      self->cur_->detach();
+      self->release_exchange(*self->cur_, "connection upgraded");
       self->cur_.reset();
     }
     if (ec) {

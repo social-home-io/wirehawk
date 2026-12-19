@@ -1,0 +1,51 @@
+"""HTTP/3 (QUIC) end to end through the Python client and server."""
+
+from __future__ import annotations
+
+import os
+
+from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion
+from wirehawk.web import Application, Request, Response, json_response
+
+
+def make_app() -> Application:
+    app = Application()
+
+    @app.get("/")
+    async def index(request: Request) -> Response:
+        return json_response({"version": request.version, "tls": request.tls.version if request.tls else None})
+
+    @app.post("/echo")
+    async def echo(request: Request) -> Response:
+        return Response(body=await request.read())
+
+    @app.get("/sync")
+    def sync(request) -> Response:
+        return Response(text=f"sync over {request.version}")
+
+    return app
+
+
+async def test_forced_http3(serve, pki):
+    cfg = ClientConfig(trust_env=False, tls=pki.client_tls(), http3=True, http_version=HTTPVersion.HTTP_3)
+    with serve(make_app(), tls=pki.server_tls(), http3=True) as srv:
+        base = srv.url(host="localhost")
+        async with AsyncClient(config=cfg) as c:
+            r = await c.get(base + "/")
+            assert r.http_version == "HTTP/3"
+            assert r.json() == {"version": "3", "tls": "TLSv1.3"}
+            payload = os.urandom(3 * 1024 * 1024)
+            r = await c.post(base + "/echo", content=payload)
+            assert r.content == payload
+            assert (await c.get(base + "/sync")).text == "sync over 3"
+
+
+def test_alt_svc_upgrade_to_http3(serve, pki):
+    cfg = ClientConfig(trust_env=False, tls=pki.client_tls(), http3=True)
+    with serve(make_app(), tls=pki.server_tls(), http3=True) as srv, Client(config=cfg) as c:
+        base = srv.url(host="localhost")
+        first = c.get(base + "/")
+        assert first.http_version in ("HTTP/2", "HTTP/1.1")
+        assert "h3=" in first.headers.get("alt-svc", "")
+        versions = {c.get(base + "/").http_version for _ in range(5)}
+        assert "HTTP/3" in versions

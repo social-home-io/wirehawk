@@ -30,7 +30,8 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   ServerCore(std::shared_ptr<Engine> e, ServerConfig c, RequestHandler h)
       : config(std::move(c)), handler(std::move(h)), engine(std::move(e)) {}
 
-  const ServerConfig config;
+  // Mutated only by Server::listen() before start(); read-only afterwards.
+  ServerConfig config;
   const RequestHandler handler;
   const std::shared_ptr<Engine> engine;
   std::atomic<bool> draining{false};

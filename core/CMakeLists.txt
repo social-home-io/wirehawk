@@ -17,6 +17,11 @@ if(WIREHAWK_SANITIZE)
   add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
   add_link_options(-fsanitize=address,undefined)
 endif()
+if(WIREHAWK_FUZZ)
+  # Coverage-instrument the engine itself (harnesses add -fsanitize=fuzzer).
+  add_compile_options(-fsanitize=fuzzer-no-link,address,undefined -fno-omit-frame-pointer)
+  add_link_options(-fsanitize=address,undefined)
+endif()
 
 include(cmake/WirehawkDeps.cmake)
 

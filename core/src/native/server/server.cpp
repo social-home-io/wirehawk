@@ -157,9 +157,12 @@ struct Server::TcpListener : std::enable_shared_from_this<TcpListener> {
   void accept() {
     if (!acceptor.is_open()) return;
     IoThread& target = core->engine->next();
-    auto self = shared_from_this();
-    acceptor.async_accept(target.context(), [self, &target](const asio::error_code& ec, tcp::socket s) {
-      if (ec == asio::error::operation_aborted || !self->acceptor.is_open()) return;
+    // Weak capture: a pending accept must not keep the listener (and through
+    // it the core and engine) alive; Server::listeners_ owns it.
+    std::weak_ptr<TcpListener> weak = shared_from_this();
+    acceptor.async_accept(target.context(), [weak, &target](const asio::error_code& ec, tcp::socket s) {
+      auto self = weak.lock();
+      if (!self || ec == asio::error::operation_aborted || !self->acceptor.is_open()) return;
       if (!ec && !self->core->draining.load()) {
         auto sock = std::make_shared<tcp::socket>(std::move(s));
         asio::post(target.context(), [self, &target, sock] {
@@ -169,7 +172,9 @@ struct Server::TcpListener : std::enable_shared_from_this<TcpListener> {
       if (ec == asio::error::no_descriptors || ec == asio::error::no_buffer_space) {
         // EMFILE: back off briefly instead of spinning.
         auto timer = std::make_shared<asio::steady_timer>(self->io.context(), std::chrono::milliseconds(50));
-        timer->async_wait([self, timer](const asio::error_code&) { self->accept(); });
+        timer->async_wait([weak, timer](const asio::error_code&) {
+          if (auto l = weak.lock()) l->accept();
+        });
         return;
       }
       self->accept();
@@ -232,6 +237,12 @@ Error Server::listen(const ListenSpec& spec, uint16_t& bound) {
     Error e = Http3Listener::create(core_, io, addr.to_string(), bound, spec.quic_tls, spec.reuse_port, h3);
     if (e) return e;
     h3_listeners_.push_back(h3);
+    // Advertise the first QUIC endpoint on h1/h2 responses (RFC 7838)
+    // unless the application configured its own Alt-Svc value.
+    if (core_->config.alt_svc.empty()) {
+      core_->config.alt_svc = "h3=\":" + std::to_string(bound) + "\"; ma=" +
+                              std::to_string(core_->config.http3.alt_svc_max_age);
+    }
   }
   return {};
 }

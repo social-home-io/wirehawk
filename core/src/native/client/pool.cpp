@@ -86,6 +86,14 @@ bool Pool::use_h3(const Host& h, int version) const {
 
 void Pool::dispatch(Host& h) {
   if (closed_) return;
+  // Alt-Svc advertised HTTP/3 while we already talk TCP to this origin: dial
+  // QUIC in the background and keep using the TCP connection meanwhile.
+  if (!h.h3_racing && !h.conns.empty() && !h.waiting.empty() && h.waiting.front()->req.version == 0 &&
+      use_h3(h, 0) &&
+      std::none_of(h.conns.begin(), h.conns.end(), [](auto& c) { return std::string_view(c->version()) == "3"; })) {
+    h.h3_racing = true;
+    open_connection(h, 0);
+  }
   while (!h.waiting.empty()) {
     auto pr = h.waiting.front();
     if (pr->done()) {
@@ -99,8 +107,12 @@ void Pool::dispatch(Host& h) {
       if (want == 1 && std::string_view(c->version()) != "1.1") continue;
       if (want == 2 && std::string_view(c->version()) != "2") continue;
       if (want == 3 && std::string_view(c->version()) != "3") continue;
-      if (!best || (c->multiplexed() && !best->multiplexed())) best = c.get();
-      if (best->multiplexed()) break;
+      // Preference: HTTP/3 > other multiplexed > HTTP/1.1.
+      auto rank = [](const ClientConn* x) {
+        return std::string_view(x->version()) == "3" ? 2 : x->multiplexed() ? 1 : 0;
+      };
+      if (!best || rank(c.get()) > rank(best)) best = c.get();
+      if (rank(best) == 2) break;
     }
     if (best) {
       h.waiting.pop_front();
@@ -214,6 +226,7 @@ void Pool::on_connected(const std::string& key, std::shared_ptr<ClientConn> c, E
   Host& h = it->second;
   if (h.connecting) --h.connecting;
   bool h3_auto = version == 13;  // HTTP/3 chosen through Alt-Svc
+  if (h3_auto) h.h3_racing = false;
   if (err || !c) {
     --total_conns_;
     if (closed_) return;
