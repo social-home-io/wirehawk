@@ -187,6 +187,10 @@ int H3ServerConn::cb_recv_stream_data(ngtcp2_conn* conn, uint32_t flags, int64_t
                                       const uint8_t* data, size_t len, void* ud, void*) {
   auto* c = S(ud);
   if (!c->setup_h3()) return NGTCP2_ERR_CALLBACK_FAILURE;
+  // A request stream counts from its first byte, not from its HEADERS
+  // frame: a peer sending only part of a frame is still bounded by the
+  // request_header timeout and keeps the connection from going idle.
+  if (ngtcp2_is_bidi_stream(sid) && !ngtcp2_conn_is_local_stream2(conn, sid)) c->open_request_stream(sid);
   auto n = nghttp3_conn_read_stream2(c->h3_, sid, data, len, (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0,
                                      ngtcp2_conn_get_timestamp(conn));
   if (n < 0) {
@@ -318,21 +322,36 @@ int H3ServerConn::h3_deferred_consume(nghttp3_conn*, int64_t sid, size_t n, void
 
 int H3ServerConn::h3_begin_headers(nghttp3_conn*, int64_t sid, void* ud, void*) {
   auto* c = S(ud);
-  if (c->streams_.count(sid)) return 0;
-  auto ex = std::make_shared<H3Exchange>(c->io_, c->shared_from_this(), sid);
-  ex->peer.address = c->remote_.ip();
-  ex->peer.port = c->remote_.port();
-  ex->peer.local_address = c->local_.ip();
-  ex->peer.tls = c->tls_info_;
+  H3Exchange* ex = c->open_request_stream(sid);
+  if (ex && !ex->aborted) nghttp3_conn_set_stream_user_data(c->h3_, sid, ex);
+  return 0;
+}
+
+// The exchange of a peer-opened request stream, created on its first byte.
+H3Exchange* H3ServerConn::open_request_stream(int64_t sid) {
+  if (auto it = streams_.find(sid); it != streams_.end()) return it->second.get();
+  auto ex = std::make_shared<H3Exchange>(io_, shared_from_this(), sid);
+  ex->peer.address = remote_.ip();
+  ex->peer.port = remote_.port();
+  ex->peer.local_address = local_.ip();
+  ex->peer.tls = tls_info_;
   ex->head.scheme = "https";
   ex->head.version_major = 3;
   ex->head.version_minor = 0;
-  ex->set_body_timeout(c->cfg_.timeouts.body_read);
-  c->streams_.emplace(sid, ex);
-  nghttp3_conn_set_stream_user_data(c->h3_, sid, ex.get());
-  c->idle_.clear();
-  c->arm_stream_timer();
-  return 0;
+  ex->set_body_timeout(cfg_.timeouts.body_read);
+  streams_.emplace(sid, ex);
+  idle_.clear();
+  arm_stream_timer();
+  return ex.get();
+}
+
+// A stream the application never saw that was aborted (e.g. its header
+// section timed out) waits only for the peer to acknowledge the reset; a
+// peer that never does must not keep the connection from going idle.
+bool H3ServerConn::has_live_streams() const {
+  for (auto& [sid, ex] : streams_)
+    if (ex->dispatched || !ex->aborted) return true;
+  return false;
 }
 
 int H3ServerConn::h3_recv_header(nghttp3_conn*, int64_t, int32_t, nghttp3_rcbuf* name, nghttp3_rcbuf* value,
@@ -518,16 +537,24 @@ void H3ServerConn::stop_reading(H3Exchange* ex) {
 }
 
 void H3ServerConn::on_stream_closed(int64_t sid, bool tx_error) {
+  std::weak_ptr<H3ServerConn> w = shared_from_this();
   auto it = streams_.find(sid);
-  if (it == streams_.end()) return;
+  if (it == streams_.end()) {
+    // Not a request we track (e.g. rejected by nghttp3): it may still have
+    // been what kept nghttp3 from being drained after the final GOAWAY.
+    if (shutdown_sent_)
+      post(io_, [w] {
+        if (auto c = w.lock()) c->check_drained();
+      });
+    return;
+  }
   auto ex = it->second;
   streams_.erase(it);
   ex->closed = true;
   release_body_credit(ex.get());  // unread request bytes must not keep connection credit
-  if (streams_.empty()) arm_idle();
+  if (!has_live_streams()) arm_idle();
   bool clean = !tx_error && ex->fin_read;
   Error err = clean ? Error{} : closed_error("stream closed before the response completed");
-  std::weak_ptr<H3ServerConn> w = shared_from_this();
   post(io_, [w, ex, clean, err] {
     finalize_stream(ex, clean, err);
     if (auto c = w.lock()) c->check_drained();
@@ -632,7 +659,7 @@ void H3ServerConn::arm_idle() {
 
 void H3ServerConn::on_idle() {
   // Like an idle HTTP/1.1 or HTTP/2 connection: GOAWAY, then close.
-  if (!streams_.empty() || !usable_state() || shutting_down_) return;
+  if (has_live_streams() || !usable_state() || shutting_down_) return;
   graceful_shutdown();
 }
 
@@ -677,6 +704,31 @@ void H3ServerConn::graceful_shutdown() {
     c->shutdown_sent_ = true;
     c->flush();
     c->check_drained();
+    if (c->usable_state()) c->arm_drain_deadline();
+  });
+}
+
+// After the final GOAWAY nghttp3 reports the connection drained once every
+// stream closed; a peer that never acknowledges a reset (or holds a stream
+// we do not track) would keep the connection forever. Live streams keep it
+// open: each is bounded by its own timeouts (request_header, body_read,
+// write) or is being served by the application. Otherwise it is closed
+// timeouts.request_header after the GOAWAY.
+void H3ServerConn::arm_drain_deadline() {
+  double secs = cfg_.timeouts.request_header > 0 ? cfg_.timeouts.request_header : 30.0;
+  goaway_timer_.expires_after(std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+      std::chrono::duration<double>(secs)));
+  std::weak_ptr<H3ServerConn> w = shared_from_this();
+  goaway_timer_.async_wait([w](const asio::error_code& ec) {
+    if (ec) return;
+    auto c = w.lock();
+    if (!c || !c->usable_state() || !c->h3_) return;
+    if (c->has_live_streams()) {
+      c->arm_drain_deadline();
+      return;
+    }
+    c->close_application(NGHTTP3_H3_NO_ERROR, "");
+    c->remove_from_core();
   });
 }
 
