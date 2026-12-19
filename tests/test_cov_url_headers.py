@@ -98,6 +98,11 @@ def test_url_error_message_escapes_and_caps_the_input():
         ("ws:u:secret@h:99999/", "'ws:***@h:99999/'"),
         ("//u:secret@h:99999/", "'//***@h:99999/'"),
         ("http://a@b:secret@h:99999/", "'http://***@h:99999/'"),  # the last "@" ends the userinfo
+        # an unencoded delimiter in the password broke the parse: still hidden
+        ("https://admin:pa#secret@db.example:99999/", "'https://***@db.example:99999/'"),
+        ("https://admin:pa/secret@db.example:99999/", "'https://***@db.example:99999/'"),
+        ("https://admin:pa?secret@db.example:99999/", "'https://***@db.example:99999/'"),
+        ("https://admin:pa\\secret@db.example:99999/", "'https://***@db.example:99999/'"),
     ],
 )
 def test_url_error_message_hides_the_userinfo(raw, shown):
@@ -112,7 +117,8 @@ def test_url_error_message_hides_the_userinfo(raw, shown):
 
 def test_url_repr_hides_the_password_but_equality_uses_it():
     u = URL.parse("http://user:secret@h/")
-    assert "secret" not in repr(u) and "user" in repr(u)
+    assert "secret" not in repr(u) and "user" not in repr(u)
+    assert u.username == "user"
     assert u.password == "secret"
     assert u != u.without_credentials() and u != URL.parse("http://user:other@h/")
     assert u == URL.parse("http://user:secret@h/")
@@ -415,7 +421,7 @@ def test_url_scheme_without_host_is_not_a_relative_reference(raw):
         URL.parse(raw)
 
 
-# B1: a URL without an authority must not serialise into one that has one.
+# A URL without an authority must not serialise into one that has one.
 @pytest.mark.parametrize(
     ("url", "serialised"),
     [
@@ -477,13 +483,14 @@ def test_url_for_request_without_host_never_serialises_a_host_from_the_path(targ
         ("h:99999", "/", "invalid URL"),
         ("a:b", "/", "invalid URL"),
         ("1.2.3.4.5", "/", "invalid URL"),
-        # M2: a Host the parser would rewrite names another host than the peer wrote
+        # a Host the parser would rewrite names another host than the peer wrote
         ("%65vil.example", "/", "not canonical"),
         ("0x7f.1", "/", "not canonical"),
         ("1", "/", "not canonical"),
         ("127.1:8080", "/", "not canonical"),
-        ("[0:0::1]", "/", "not canonical"),
-        ("h:080", "/", "not canonical"),
+        ("[0:0::1", "/", "invalid URL"),
+        ("\u212a.com", "/", "not canonical"),  # Kelvin sign: str.lower() maps it to "k"
+        ("h:81x", "/", "invalid URL"),
         ("b\u00fccher.de", "/", "not canonical"),
     ],
 )
@@ -698,3 +705,18 @@ def test_url_cache_skips_credentials_and_long_urls():
     assert URL.parse("http://example.com/short") is first
     assert url_module._parse_cached.cache_info().currsize == 1
     assert "encode_query" in url_module.__all__
+
+
+@pytest.mark.parametrize(
+    ("authority", "host", "port"),
+    [
+        ("[0:0::1]", "::1", None),
+        ("[::FFFF:1.2.3.4]:8080", "::ffff:102:304", 8080),
+        ("[0:0:0:0:0:0:0:1]:", "::1", None),
+        ("h:080", "h", None),
+        ("H:8080", "h", 8080),
+    ],
+)
+def test_url_for_request_accepts_equivalent_ipv6_and_port_spellings(authority, host, port):
+    u = URL._for_request("http", authority, "/x")
+    assert (u.host, u.port, u.path) == (host, port, "/x")

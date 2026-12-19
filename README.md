@@ -219,7 +219,9 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   `other.example:99`, whatever `Host` was sent. A `Host` that is not
   already canonical (`%65vil.example`, `0x7f.1`, `1`) or not a valid host
   makes `request.url` raise `HTTPBadRequest` (a 400), rather than naming
-  another host than the peer wrote. Path and query are taken as sent,
+  another host than the peer wrote; equivalent spellings of the same
+  endpoint (IPv6 literals such as `[0:0::1]`, ports such as `:080`) are
+  accepted. Path and query are taken as sent,
   without dot-segment or backslash normalisation, as routing sees them
   (`unquote(request.url.path) == request.path`; raw non-ASCII bytes are
   percent-encoded there and decoded as UTF-8 in `request.path`).
