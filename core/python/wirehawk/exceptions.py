@@ -22,6 +22,7 @@ __all__ = [
     "TransportError",
     "WebSocketClosed",
     "WebSocketError",
+    "WebSocketHandshakeError",
     "WirehawkError",
     "WriteTimeout",
 ]
@@ -120,6 +121,10 @@ class InvalidRequestError(WirehawkError, ValueError):
 
 class WebSocketError(WirehawkError):
     """WebSocket protocol error."""
+
+
+class WebSocketHandshakeError(WebSocketError, ProtocolError):
+    """The server's answer to a WebSocket opening handshake is not acceptable (e.g. a subprotocol not offered)."""
 
 
 class WebSocketClosed(WebSocketError):

@@ -181,6 +181,16 @@ def test_loose_cookies_sent_without_domain_cookies():
     assert CookieJar({"a": "1"}).header_for(U("http://h/")) == "a=1"
 
 
+def test_client_options_cover_every_config_field():
+    from dataclasses import fields
+
+    from wirehawk.client import ClientOptions
+
+    names = set(ClientOptions.__annotations__)
+    assert {f.name for f in fields(ClientConfig)} <= names
+    assert names - {f.name for f in fields(ClientConfig)} == {"verify", "cert", "follow_redirects", "max_redirects"}
+
+
 # ===================================================================== auth
 
 

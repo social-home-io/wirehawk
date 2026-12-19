@@ -13,19 +13,20 @@ import warnings
 import weakref
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, fields, replace
-from typing import TYPE_CHECKING, Any, Final, TypedDict
+from typing import TYPE_CHECKING, Any, Final, TypedDict, Unpack
 
 from wirehawk import _core
 from wirehawk._runtime import EngineProvider, abandon_after_fork, on_fork_child
-from wirehawk.exceptions import ConnectError, InvalidRequestError
+from wirehawk.exceptions import InvalidRequestError, WebSocketHandshakeError
 from wirehawk.http import URL, Headers, HeadersInput, QueryParams
 from wirehawk.http.cookies import iter_cookie_pairs
+from wirehawk.json import JSONCodec
 from wirehawk.tls import TLSConfig
 from wirehawk.websocket import WebSocketConfig
 
 from ._pool import PoolGroup
 from .auth import Auth, BasicAuth, FunctionAuth, NoAuth
-from .config import ClientConfig, HTTPVersion, ProxyConfig, RedirectConfig, Timeout
+from .config import ClientConfig, HTTPVersion, Limits, ProxyConfig, RedirectConfig, RetryConfig, Timeout
 from .cookies import CookieJar
 from .encoding import FilesInput, RequestBodyEncoder
 from .models import Request, Response, TooManyRedirects
@@ -38,6 +39,7 @@ __all__ = [
     "AuthArg",
     "AuthInput",
     "BaseClient",
+    "ClientOptions",
     "FollowArg",
     "RequestKwargs",
     "SendFlow",
@@ -91,6 +93,43 @@ class RequestKwargs(TypedDict, total=False):
     timeout: TimeoutArg
     follow_redirects: FollowArg
     http_version: HTTPVersion | None
+
+
+class ClientOptions(TypedDict, total=False):
+    """Keyword options of ``Client(...)`` / ``AsyncClient(...)``.
+
+    Every :class:`~wirehawk.client.ClientConfig` field (overriding the
+    ``config`` argument), plus requests-style shortcuts: ``verify`` (bool or
+    a CA file), ``cert`` (a file or ``(cert, key[, password])``), ``timeout``
+    as seconds, ``proxy`` as a URL, ``follow_redirects`` and ``max_redirects``.
+    """
+
+    base_url: str | None
+    headers: HeadersInput
+    timeout: Timeout | float | None
+    limits: Limits
+    tls: TLSConfig
+    http_version: HTTPVersion
+    http1: bool
+    http2: bool
+    http3: bool
+    redirects: RedirectConfig
+    retries: RetryConfig
+    proxy: ProxyConfig | str | None
+    trust_env: bool
+    decompress: bool
+    cookie_jar: bool
+    user_agent: str | None
+    websocket: WebSocketConfig
+    json: JSONCodec
+    local_address: str | None
+    happy_eyeballs_delay: float
+    io_threads: int | None
+    # shortcuts
+    verify: bool | str
+    cert: str | tuple[str, str] | tuple[str, str, str]
+    follow_redirects: bool
+    max_redirects: int
 
 
 _CONFIG_FIELDS = frozenset(f.name for f in fields(ClientConfig))
@@ -197,11 +236,11 @@ class WebSocketOpen:
         t = self.target
         return (t.scheme, t.host, t.effective_port, t.target, self.headers, self.options, self.ws_options)
 
-    def check_subprotocol(self, native_ws: Any, protocol: str | None) -> None:
+    def check_subprotocol(self, native_ws: _core.WebSocket, protocol: str | None) -> None:
         """Abort and raise when the server picked a subprotocol that was not offered."""
         if self.subprotocols and protocol and protocol not in self.subprotocols:
             native_ws.abort()
-            raise ConnectError(f"server selected unexpected subprotocol {protocol!r}")
+            raise WebSocketHandshakeError(f"server selected unexpected subprotocol {protocol!r}")
 
 
 #: Live clients, reset in a fork() child (see BaseClient._after_fork).
@@ -223,7 +262,7 @@ class BaseClient:
         *,
         auth: AuthInput = None,
         cookies: Mapping[str, str] | None = None,
-        **overrides: Any,
+        **overrides: Unpack[ClientOptions],
     ) -> None:
         self.config: ClientConfig = resolve_config(config, overrides)
         cfg = self.config
