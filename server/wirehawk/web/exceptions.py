@@ -52,6 +52,9 @@ class HTTPException(Exception):
     """Raise from a handler to send an HTTP error/redirect response.
 
     ``raise HTTPNotFound(text="no such user")``
+
+    A plain :class:`Exception`, deliberately not a
+    :class:`~wirehawk.WirehawkError`: it is control flow of the application.
     """
 
     status: ClassVar[int] = 500

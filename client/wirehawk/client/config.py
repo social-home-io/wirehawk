@@ -95,7 +95,14 @@ class RedirectConfig:
 
 @dataclass(frozen=True, slots=True)
 class RetryConfig:
-    """Retries for connection failures (not for HTTP error statuses)."""
+    """Retries for connection failures (not for HTTP error statuses).
+
+    ``connect_retries`` retries a :class:`~wirehawk.ConnectError` (refused,
+    unreachable, DNS failure), waiting ``backoff_factor`` seconds, doubled
+    each time. A :class:`~wirehawk.ConnectTimeout` is not retried: it is a
+    :class:`~wirehawk.TimeoutException`, and retrying it would multiply the
+    ``Timeout.connect`` deadline the caller chose.
+    """
 
     connect_retries: int = 0
     backoff_factor: float = 0.1
