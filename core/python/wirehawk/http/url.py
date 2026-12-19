@@ -178,14 +178,22 @@ class URL:
         Both are peer-controlled. The server engine has checked ``authority``
         (no ``/``, ``\\``, ``?``, ``#`` or ``@``); it is checked again here, as
         the host must never come from the target (``//evil/x``, ``\\evil``).
-        ``target`` is the request
+        ``authority`` must already be canonical (``%65vil``, ``0x7f.1`` or ``1``
+        would name another host than the peer wrote). ``target`` is the request
         target as the engine passes it (its bytes decoded as Latin-1); path and
         query are taken as sent, as routing sees them (no dot-segment or
         backslash normalisation), with non-ASCII bytes and ``#`` percent-encoded.
         """
         if any(c in authority for c in "/\\?#@"):
             raise InvalidRequestError(f"invalid request authority: {_shown(authority)}")
-        origin = cls._parse(f"{scheme}://{authority}/") if authority else cls(scheme=scheme)
+        if authority:
+            origin = cls._parse(f"{scheme}://{authority}/")
+            host = f"[{origin.host}]" if ":" in origin.host else origin.host
+            given = authority.lower()
+            if given != host and given not in (f"{host}:", f"{host}:{origin.effective_port}"):
+                raise InvalidRequestError(f"request authority is not canonical: {_shown(authority)}")
+        else:
+            origin = cls(scheme=scheme)
         if target == "*":  # asterisk-form (OPTIONS *)
             return replace(origin, path="*")
         if target[:1] != "/":
