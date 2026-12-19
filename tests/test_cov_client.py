@@ -649,6 +649,16 @@ def test_default_client_is_shared_and_recreated(default_client):
     default_client.close()  # no client: no-op
 
 
+def test_default_client_registers_atexit_once(default_client, monkeypatch):
+    registered: list[object] = []
+    monkeypatch.setattr("wirehawk.client.api.atexit.register", registered.append)
+    monkeypatch.setattr(DefaultClient, "_atexit_registered", False)
+    for _ in range(3):  # closed and recreated: still one hook
+        default_client.get()
+        default_client.close()
+    assert registered == [DefaultClient.close]
+
+
 def test_async_client_reused_across_event_loops(srv, cfg):
     """The client's cached LoopBridge must not keep a finished loop alive or break on the next one."""
     c = AsyncClient(cfg, base_url=srv.url())

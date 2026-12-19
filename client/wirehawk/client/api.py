@@ -40,6 +40,7 @@ class DefaultClient:
 
     _lock: ClassVar[threading.Lock] = threading.Lock()
     _client: ClassVar[Client | None] = None
+    _atexit_registered: ClassVar[bool] = False
 
     @classmethod
     def get(cls) -> Client:
@@ -48,7 +49,9 @@ class DefaultClient:
             with cls._lock:
                 if cls._client is None or cls._client.is_closed:
                     cls._client = Client()
-                    atexit.register(cls.close)
+                    if not cls._atexit_registered:  # once, however often the client is recreated
+                        cls._atexit_registered = True
+                        atexit.register(cls.close)
                 client = cls._client
         return client
 
