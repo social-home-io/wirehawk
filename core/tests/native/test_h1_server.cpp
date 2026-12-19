@@ -653,6 +653,34 @@ void test_short_content_length_closes() {
   }
 }
 
+// Content-Length beyond INT64_MAX must not wrap negative and slip past the
+// body limits into an uncapped inline buffer (with or without a limit).
+void test_huge_content_length() {
+  for (uint64_t max_body : {uint64_t(0), uint64_t(1000)}) {
+    auto engine = Engine::create(1);
+    ServerConfig cfg;
+    cfg.limits.max_body_size = max_body;
+    std::atomic<int> dispatched{0};
+    TestServer srv(engine, cfg, [&](std::shared_ptr<Exchange> ex) {
+      ++dispatched;
+      ex->respond(200, {}, Payload::from_string("ok"), nullptr);
+    });
+    for (const char* cl : {"9223372036854775808", "18446744073709551615"}) {
+      int fd = connect_to(srv.port);
+      CHECK(fd >= 0);
+      send_all(fd, std::string("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: ") + cl + "\r\n\r\n" +
+                       std::string(4096, 'a'));
+      bool eof = false;
+      std::string out = recv_to_eof(fd, 3000, &eof);
+      CHECK(out.rfind("HTTP/1.1 413", 0) == 0);
+      CHECK(eof);
+      ::close(fd);
+    }
+    srv.stop();
+    CHECK_EQ(dispatched.load(), 0);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -682,5 +710,7 @@ int main() {
   test_sniffing_connection_not_served_after_stop();
   std::fprintf(stderr, "[short Content-Length closes the connection]\n");
   test_short_content_length_closes();
+  std::fprintf(stderr, "[Content-Length beyond int64]\n");
+  test_huge_content_length();
   return finish_tests("test_h1_server");
 }
