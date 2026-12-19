@@ -115,13 +115,19 @@ class Headers(MutableMapping[str, str]):
         return default
 
     def update(self, other: HeadersInput = None, /, **kwargs: str) -> None:  # type: ignore[override]  # also accepts Headers / pairs
-        if other is not None:
-            src = (
-                other.multi_items()
-                if isinstance(other, Headers)
-                else (other.items() if isinstance(other, Mapping) else other)
-            )
-            for k, v in src:
+        """Replace fields by those of ``other`` (and ``kwargs``).
+
+        From a :class:`Headers` source every value is kept: its fields
+        replace those of the same name here, repeated ones (``Set-Cookie``)
+        included. Mappings and pairs set one value per name, like ``h[k] = v``.
+        """
+        if isinstance(other, Headers):
+            incoming = list(other._items)  # a copy: other may be self
+            replaced = {n.lower() for n, _ in incoming}
+            self._items = [(n, v) for n, v in self._items if n.lower() not in replaced]
+            self._items.extend(incoming)
+        elif other is not None:
+            for k, v in other.items() if isinstance(other, Mapping) else other:
                 self[k] = v
         for k, v in kwargs.items():
             self[k] = v
