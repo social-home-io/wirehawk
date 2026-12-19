@@ -793,6 +793,13 @@ def test_build_request_merging():
         assert r.headers["content-type"] == "text/custom" and r.timeout is None
 
 
+def test_build_request_password_only_userinfo_becomes_basic_auth():
+    with Client(ClientConfig(trust_env=False)) as c:
+        r = c.build_request("GET", "http://:pw@h/x")
+    assert r.headers["authorization"] == "Basic OnB3"  # ":pw"
+    assert (r.url.username, r.url.password, str(r.url)) == ("", "", "http://h/x")
+
+
 @pytest.mark.parametrize(
     ("ref", "expected"), [("../x", "/api/x"), ("x/..//evil", "/api/v1//evil"), ("./a?b", "/api/v1/a?b")]
 )
