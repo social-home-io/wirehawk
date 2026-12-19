@@ -128,7 +128,7 @@ def test_request_metadata(serve, prefix):
         head, body = raw_request(
             srv,
             f"GET {target} HTTP/1.1\r\nHost: example.test:81\r\n"
-            'Cookie: bad="1\tb"\r\n'  # rejected by SimpleCookie (control character): skipped
+            'Cookie: bad="1\tb"; ok=1\r\n'  # control character: that pair is skipped, the rest kept
             "Cookie: sid=abc; theme=dark\r\n"
             "Cookie: sid=second\r\n"  # first value wins
             "Content-Type: text/plain; charset=ISO-8859-1\r\n"
@@ -151,7 +151,7 @@ def test_request_metadata(serve, prefix):
         "charset": "ISO-8859-1",
         "content_length": None,
         "keep_alive": False,
-        "cookies": {"sid": "abc", "theme": "dark"},
+        "cookies": {"ok": "1", "sid": "abc", "theme": "dark"},
         "remote_ip": "127.0.0.1",
         "tls": None,
         "is_websocket": False,

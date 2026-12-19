@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
-from http.cookies import CookieError, SimpleCookie
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, unquote
 
@@ -12,6 +11,7 @@ from wirehawk.tls import TLSInfo
 from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocketConfig
 
 from ._channel import AsyncChannel, SyncChannel
+from ._cookies import parse_cookie_headers
 from .exceptions import HTTPBadRequest, HTTPUnsupportedMediaType
 from .forms import FormData, _parse_content_type
 from .routing import MatchInfo
@@ -136,16 +136,7 @@ class BaseRequest:
     @property
     def cookies(self) -> Mapping[str, str]:
         if self._cookies is None:
-            jar: dict[str, str] = {}
-            for value in self.headers.get_all("cookie"):
-                c = SimpleCookie()
-                try:
-                    c.load(value)
-                except CookieError:
-                    continue
-                for name, morsel in c.items():
-                    jar.setdefault(name, morsel.value)
-            self._cookies = jar
+            self._cookies = parse_cookie_headers(self.headers.get_all("cookie"))
         return self._cookies
 
     # ------------------------------------------------------------ connection

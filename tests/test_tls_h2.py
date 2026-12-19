@@ -69,11 +69,12 @@ def test_untrusted_certificate_rejected(serve, pki):
 def test_hostname_mismatch_rejected(serve, pki):
     cfg = ClientConfig(trust_env=False, tls=pki.client_tls())
     with serve(make_app(), tls=pki.server_tls()) as srv, Client(config=cfg) as c:
-        # Certificate covers localhost/127.0.0.1; connect by another name for the same address.
-        url = srv.url(host="localhost").replace("localhost", "127.0.0.1")
-        assert c.get(url + "/").status_code == 200  # IP SAN matches
-        with pytest.raises((TLSError, ConnectError)):
-            c.get(url.replace("127.0.0.1", "127.0.0.2") + "/")
+        # The certificate covers localhost/127.0.0.1: the IP SAN matches.
+        assert c.get(srv.url(host="localhost").replace("localhost", "127.0.0.1") + "/").status_code == 200
+    # A certificate from the trusted CA, but issued for another name only.
+    with serve(make_app(), tls=pki.server_tls(other_host=True)) as srv, Client(config=cfg) as c:
+        with pytest.raises(TLSError, match="mismatch"):
+            c.get(srv.url(host="localhost").replace("localhost", "127.0.0.1") + "/")
 
 
 def test_verify_false(serve, pki):
