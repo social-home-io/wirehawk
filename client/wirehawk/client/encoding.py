@@ -32,6 +32,12 @@ class FileField:
     data: bytes | bytearray | memoryview  # bytes-like inputs are kept as given (no copy)
     content_type: str
 
+    def __post_init__(self) -> None:
+        # The content type is written into the part header verbatim: a line
+        # break would inject headers or end the part header early.
+        if any(c in self.content_type for c in "\r\n\0"):
+            raise ValueError(f"invalid content type for file field {self.name!r}: {self.content_type!r}")
+
     @classmethod
     def from_input(cls, name: str, value: FileContent | FileTuple) -> FileField:
         filename: str | None
