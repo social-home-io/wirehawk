@@ -167,14 +167,16 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   never merge into request headers; Host / `:authority` syntax checked and
   `request.secure` taken from the transport; header, body-read, h2c-sniff,
   write and keep-alive timeouts; HTTP/2 rapid-reset, CONTINUATION and
-  SETTINGS flood limits; `max_connections` counts handshakes in progress.
+  SETTINGS flood limits; at most 10,000 connections per process by default
+  (`ServerLimits.max_connections`, counting handshakes in progress).
 * **WebSocket:** per-message and per-connection inbound byte caps
   (`max_message_size`, `max_queue_bytes`), optional `max_decompressed_ratio`,
   a `write_timeout`, and at most one pending pong.
 * **Client:** credentials and cookies never follow a redirect to another
   origin; request method, target and host are validated for every protocol;
-  decompressed bodies are capped by `Limits.max_decompressed_body`
-  (256 MiB by default). The cookie jar parses `Set-Cookie` per RFC 6265
+  buffered response bodies are capped by `Limits.max_response_body` and
+  decompressed bodies by `Limits.max_decompressed_body` (256 MiB each by
+  default; stream larger downloads). The cookie jar parses `Set-Cookie` per RFC 6265
   (unknown attributes ignored, lifetimes capped at 400 days), refuses
   single-label and `<registry>.<cc>` domains, `__Secure-` / `__Host-` misuse
   and insecure overwrites of `Secure` cookies, and holds at most 50 cookies

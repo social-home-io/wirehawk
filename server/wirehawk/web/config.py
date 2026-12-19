@@ -89,7 +89,10 @@ class ServerLimits:
     max_body_size: int = 64 * 1024 * 1024  # 0 = unlimited
     inline_body_limit: int = 256 * 1024  # bodies up to this size arrive with the request
     body_high_water: int = 1024 * 1024  # streamed-body backpressure threshold
-    max_connections: int = 0  # 0 = unlimited
+    #: Open connections (incl. TLS/QUIC handshakes in progress) per server
+    #: process; more are refused until some close. 0 = unlimited (then only
+    #: the file descriptor limit applies).
+    max_connections: int = 10_000
 
     def __post_init__(self) -> None:
         for name in ("max_request_line", "max_header_size", "max_headers", "body_high_water"):

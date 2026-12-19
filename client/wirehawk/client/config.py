@@ -69,7 +69,10 @@ class Limits:
     max_connections: int = 100
     max_connections_per_host: int = 0  # 0 = unlimited
     keepalive_expiry: float = 30.0
-    max_response_body: int = 0  # buffered responses; 0 = unlimited
+    #: Largest body of a buffered (not streamed) response, as received;
+    #: larger ones raise PayloadTooLargeError. Use ``stream()`` for bigger
+    #: downloads, or 0 for no limit.
+    max_response_body: int = 256 * 1024 * 1024
     #: Cap on decompressed response size (buffered and streamed); 0 = unlimited.
     max_decompressed_body: int = 256 * 1024 * 1024
     max_header_size: int = 64 * 1024

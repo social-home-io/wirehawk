@@ -327,6 +327,10 @@ SPECS: list[ConfigSpec] = [
 #: it is always copied over). Checked as non-strict xfails.
 DEFAULT_DIFFERENCES: dict[tuple[str, str], str] = {
     ("WebSocketConfig", "compression"): "native WsOptions.compress is off until permessage-deflate is negotiated",
+    # Safe Python defaults; the native structs keep 0 (= unlimited) until the
+    # C++ side is aligned. Python always sets these fields explicitly.
+    ("ServerLimits", "max_connections"): "Python caps connections at 10,000 per process; native default 0",
+    ("Limits", "max_response_body"): "Python caps buffered bodies at 256 MiB; native default 0",
 }
 
 
