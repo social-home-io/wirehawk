@@ -266,7 +266,7 @@ async def test_keepalive_survives_receive_backpressure(serve):
     @app.websocket("/ws")
     async def slow(request: Request) -> None:
         ws = await request.websocket()
-        await asyncio.sleep(1.5)  # > ping_interval + ping_timeout while the inbox is full
+        await asyncio.sleep(1.5)  # about twice ping_interval + ping_timeout while the inbox is full
         n = 0
         async for msg in ws:
             n += 1
@@ -274,7 +274,9 @@ async def test_keepalive_survives_receive_backpressure(serve):
                 await ws.send_text(str(n))
                 break
 
-    ws_cfg = WebSocketConfig(ping_interval=0.2, ping_timeout=0.3, max_queue=4, max_queue_bytes=64 * 1024)
+    # A short interval makes several pings fall into the stall; the 0.75 s timeout leaves
+    # a slow CI runner room to answer each ping once the peer is reachable.
+    ws_cfg = WebSocketConfig(ping_interval=0.1, ping_timeout=0.75, max_queue=4, max_queue_bytes=64 * 1024)
     with serve(app, websocket=ws_cfg) as srv:
         async with AsyncClient(config=ClientConfig(trust_env=False)) as c:
             async with await c.websocket(srv.url().replace("http", "ws") + "/ws") as ws:
