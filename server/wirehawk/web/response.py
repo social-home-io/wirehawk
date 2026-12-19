@@ -118,6 +118,9 @@ class StreamResponse:
 
     def wire_headers(self) -> list[tuple[str, str]]:
         items = self.headers.multi_items()
+        if self.reason != reason_phrase(self.status):
+            # Custom HTTP/1 reason phrase; the core drops it for HTTP/2 and HTTP/3.
+            items.append((":reason", self.reason))
         if self._cookies:
             items.extend(("Set-Cookie", m.OutputString()) for m in self._cookies.values())
         return items

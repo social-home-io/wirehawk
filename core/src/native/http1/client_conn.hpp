@@ -56,6 +56,7 @@ class H1ClientConn final : public ClientConn {
   bool keep_alive_ = true;
   bool paused_for_backpressure_ = false;
   bool head_done_ = false;
+  bool writing_ = false;  // request bytes still being written (write vs read timeout)
   bool got_bytes_ = false;
   uint64_t served_ = 0;
 

@@ -8,7 +8,7 @@ import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from typing import TypeAlias
-from urllib.parse import quote, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
 from ..exceptions import InvalidRequestError
 
@@ -82,7 +82,10 @@ def encode_query(params: QueryParams) -> str:
 
 @dataclass(frozen=True, slots=True)
 class URL:
-    """A parsed absolute (or relative) URL."""
+    """A parsed absolute (or relative) URL.
+
+    ``username`` and ``password`` hold the percent-decoded userinfo.
+    """
 
     scheme: str = ""
     host: str = ""
@@ -118,8 +121,9 @@ class URL:
             path=path,
             query=quote(parts.query, safe=_SAFE_QUERY),
             fragment=parts.fragment,
-            username=parts.username or "",
-            password=parts.password or "",
+            # Userinfo is stored decoded; __str__ re-encodes it.
+            username=unquote(parts.username or ""),
+            password=unquote(parts.password or ""),
         )
 
     # ------------------------------------------------------------ properties

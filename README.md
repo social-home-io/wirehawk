@@ -10,6 +10,7 @@ the Python layer is plain, typed, dataclass-configured OOP.
 pip install wirehawk            # client
 pip install "wirehawk[server]"  # client + server
 pip install wirehawk-server     # server only
+pip install pytest-wirehawk     # pytest fixtures and client mocking
 ```
 
 Python 3.12+ · Linux (x86_64, aarch64, glibc and musl), macOS (arm64), Windows (x64, arm64).
@@ -122,6 +123,34 @@ Also included: routing with `{param}` / `{param:regex}`, middlewares,
 files, Server-Sent Events, multipart forms, cookies, lifecycle hooks and
 graceful shutdown.
 
+Shared application state lives in `app.state` (a plain `dict`); `app["db"]`
+is a shortcut for `app.state["db"]`. `Application` is not a mapping:
+`app.get(path)` is always the GET route decorator.
+
+## Testing
+
+`pytest-wirehawk` is a pytest plugin (fixtures register automatically) for
+testing servers, like `pytest-aiohttp`, and for mocking the client without
+network, like `respx` / `pytest-httpx`. Install it with
+`pip install pytest-wirehawk` (or `"wirehawk[server,testing]"`); see
+[pytest-plugin/README.md](https://github.com/social-home-io/wirehawk/blob/main/pytest-plugin/README.md).
+
+```python
+async def test_hello(wirehawk_client):  # pytest-asyncio
+    client = await wirehawk_client(app)  # app on 127.0.0.1:<free port>
+    r = await client.get("/hello/hawk")
+    assert r.text == "hello hawk"
+
+
+def test_hello_sync(wirehawk_sync_client):
+    assert wirehawk_sync_client(app).get("/hello/hawk").status_code == 200
+
+
+def test_api_call(wirehawk_mock):
+    wirehawk_mock.get("https://api.example/users", json=[{"id": 1}])
+    assert wirehawk.get("https://api.example/users").json() == [{"id": 1}]
+```
+
 ## Safe defaults
 
 Defaults are chosen for internet-facing use; every limit is a config field.
@@ -169,12 +198,13 @@ HTTP/2 (native engine, h2load, 4 I/O threads): ~1.2M req/s.
 | `wirehawk-client` | `wirehawk.client` |
 | `wirehawk-server` | `wirehawk.web` |
 | `wirehawk` | core + client; `wirehawk[server]` adds the server |
+| `pytest-wirehawk` | `wirehawk.testing`: pytest fixtures, test server/client, client mocking |
 
 ## Development
 
 ```bash
 python -m venv .venv && . .venv/bin/activate
-pip install -e ./core -e ./client -e ./server pytest pytest-asyncio
+pip install -e ./core -e ./client -e ./server -e ./pytest-plugin pytest pytest-asyncio
 pytest
 ```
 

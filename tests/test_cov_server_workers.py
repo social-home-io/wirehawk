@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import http.client
+import itertools
 import logging
 import os
 import signal
@@ -216,6 +217,109 @@ def test_supervisor_stops_when_no_children_remain(monkeypatch: pytest.MonkeyPatc
     sup.run()
     assert fake.forked == [1001, 1002]
     assert sup.children == {1001: 0, 1002: 1}  # loop left via ChildProcessError
+
+
+class FakeClock:
+    """Manual monotonic clock; ``sleep`` advances it and records the delay."""
+
+    def __init__(self) -> None:
+        self.now = 100.0
+        self.slept: list[float] = []
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.now += seconds
+
+
+def _supervisor(server: Server, clock: FakeClock) -> WorkerSupervisor:
+    sup = WorkerSupervisor(server)
+    sup.clock = clock
+    sup.sleep = clock.sleep
+    return sup
+
+
+@main_thread_only
+def test_supervisor_backs_off_and_gives_up_on_a_crash_loop(
+    monkeypatch: pytest.MonkeyPatch, saved_signals: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    clock = FakeClock()
+
+    def crash_latest(fake: FakeOS) -> tuple[int, int]:
+        clock.now += 0.01  # dies right after starting
+        return fake.forked[-1], exited(1)
+
+    fake = FakeOS(monkeypatch, [crash_latest] * 10)
+    sup = _supervisor(make_server(processes=1), clock)
+    with caplog.at_level(logging.WARNING, logger="wirehawk.web"):
+        sup.run()
+    # 1 initial worker + 9 restarts; the 10th rapid failure gives the slot up
+    assert len(fake.forked) == 10
+    assert sup.children == {}
+    # per-restart backoff: 0.1 s doubling, capped at 5 s (sleeps are sliced into <= 0.1 s steps)
+    total = sum(clock.slept)
+    assert total == pytest.approx(0.1 + 0.2 + 0.4 + 0.8 + 1.6 + 3.2 + 5 + 5 + 5)
+    assert max(clock.slept) <= 0.1 + 1e-9
+    assert "worker slot 0 failed 10 times in a row; not restarting it" in caplog.text
+    assert any(r.levelno == logging.ERROR for r in caplog.records)
+
+
+@main_thread_only
+def test_supervisor_backoff_resets_after_a_long_lived_worker(
+    monkeypatch: pytest.MonkeyPatch, saved_signals: None
+) -> None:
+    clock = FakeClock()
+    slept_before_wait: list[float] = []
+
+    def crash(lifetime: float) -> Callable[[FakeOS], tuple[int, int]]:
+        def wait(fake: FakeOS) -> tuple[int, int]:
+            slept_before_wait.append(sum(clock.slept))
+            clock.now += lifetime
+            return fake.forked[-1], exited(1)
+
+        return wait
+
+    def stop(fake: FakeOS) -> tuple[int, int]:
+        slept_before_wait.append(sum(clock.slept))
+        fake.deliver(signal.SIGTERM)
+        return fake.forked[-1], exited(0)
+
+    fake = FakeOS(monkeypatch, [crash(0.01), crash(0.01), crash(60.0), stop])
+    sup = _supervisor(make_server(processes=1), clock)
+    sup.run()
+    assert len(fake.forked) == 4
+    # backoffs before each restart: 0.1, 0.2, then back to 0.1 after the worker lived 60 s
+    backoffs = [b - a for a, b in itertools.pairwise(slept_before_wait)]
+    assert backoffs == pytest.approx([0.1, 0.2, 0.1])
+
+
+@main_thread_only
+def test_supervisor_backoff_is_interrupted_by_stop_signal(monkeypatch: pytest.MonkeyPatch, saved_signals: None) -> None:
+    clock = FakeClock()
+
+    def crash(fake: FakeOS) -> tuple[int, int]:
+        return fake.forked[-1], exited(1)
+
+    fake = FakeOS(monkeypatch, [crash])
+    sup = _supervisor(make_server(processes=1), clock)
+
+    def sleep(seconds: float) -> None:
+        clock.sleep(seconds)
+        FakeOS.deliver(signal.SIGTERM)  # stop arrives during the backoff
+
+    sup.sleep = sleep
+    sup.run()
+    assert fake.forked == [1001]  # no restart once stopping
+    assert len(clock.slept) == 1
+
+
+def test_workers_config_validates_restart_policy() -> None:
+    with pytest.raises(ValueError, match="max_rapid_restarts"):
+        WorkersConfig(max_rapid_restarts=0)
+    with pytest.raises(ValueError, match="restart_backoff"):
+        WorkersConfig(restart_backoff=-1)
 
 
 # ---------------------------------------------------------------- child side

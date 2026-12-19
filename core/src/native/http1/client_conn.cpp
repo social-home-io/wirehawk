@@ -215,7 +215,9 @@ void H1ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
     auto s = std::static_pointer_cast<H1ClientConn>(weak.lock());
     auto p = wpr.lock();
     if (!s || !p || s->cur_ != p) return;
-    s->fail_current(Error::make(ErrorKind::timeout, "read timeout"), true);
+    s->fail_current(s->writing_ ? Error::make(ErrorKind::timeout, "write timeout", ErrorDetail::write_timeout)
+                               : Error::make(ErrorKind::timeout, "read timeout", ErrorDetail::read_timeout),
+                    true);
   });
   cur_->deadline.expire_after(cur_->req.write_timeout);
 
@@ -223,10 +225,12 @@ void H1ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
   bufs.emplace_back(out_head_.data(), out_head_.size());
   if (cur_->req.has_body && cur_->req.body.size) bufs.emplace_back(cur_->req.body.data, cur_->req.body.size);
   cur_->sent_any = true;
+  writing_ = true;
   auto self = std::static_pointer_cast<H1ClientConn>(shared_from_this());
   auto pr_keep = cur_;
   t_->write(bufs, [self, pr_keep](const asio::error_code& ec, size_t) {
     if (self->cur_ != pr_keep) return;
+    self->writing_ = false;
     if (ec) {
       // The server may have answered early and closed; if a response is
       // already being parsed let the read side finish it.

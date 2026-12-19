@@ -32,6 +32,23 @@ void IoThread::start() {
   });
 }
 
+void IoThread::halt() {
+  guard_.reset();
+  ctx_.stop();
+  if (thread_.joinable()) {
+    if (std::this_thread::get_id() == thread_.get_id())
+      thread_.detach();
+    else
+      thread_.join();
+  }
+}
+
+void IoThread::abandon() {
+  guard_.reset();
+  ctx_.stop();
+  if (thread_.joinable()) thread_.detach();
+}
+
 void IoThread::stop() {
   guard_.reset();
   ctx_.stop();
@@ -91,12 +108,37 @@ Engine::Engine(unsigned threads) {
 
 Engine::~Engine() { stop(); }
 
+namespace {
+std::atomic<bool (*)()> g_abandon{nullptr};
+std::atomic<void (*)(void (*)(void*), void*)> g_blocking{nullptr};
+}  // namespace
+
+void Engine::set_teardown_hooks(TeardownHooks hooks) noexcept {
+  g_abandon.store(hooks.abandon);
+  g_blocking.store(hooks.blocking);
+}
+
 std::shared_ptr<Engine> Engine::create(unsigned threads) {
   return std::shared_ptr<Engine>(new Engine(threads), [](Engine* e) {
-    if (e->on_engine_thread())
+    if (e->on_engine_thread()) {
       std::thread([e] { delete e; }).detach();
-    else
-      delete e;
+      return;
+    }
+    if (auto abandon = g_abandon.load(); abandon && abandon()) {
+      // The host runtime is exiting: an I/O thread may be blocked forever
+      // waiting for its lock, so never join. The engine is leaked.
+      e->stopped_.store(true);
+      for (auto& t : e->threads_) t->abandon();
+      return;
+    }
+    if (auto blocking = g_blocking.load()) {
+      // Join with the runtime lock released; queued tasks are dropped by
+      // the delete below, with the lock held again.
+      blocking([](void* p) {
+        for (auto& t : static_cast<Engine*>(p)->threads_) t->halt();
+      }, e);
+    }
+    delete e;
   });
 }
 
@@ -181,21 +223,25 @@ void CompletionQueue::wake() {
   std::function<void()> sig;
   {
     std::lock_guard lk(mu_);
-    if (signal_) sig = signal_;
-  }
-  if (sig) {
-    sig();
-    return;
-  }
+    if (signal_) {
+      sig = signal_;
+    } else {
+      // Write under the lock so close() cannot close (and the process reuse)
+      // the descriptor in between. The fd is non-blocking: this never waits.
+      if (closed_ || write_fd_ < 0) return;
 #if defined(__linux__)
-  uint64_t one = 1;
-  while (::write(write_fd_, &one, sizeof(one)) < 0 && errno == EINTR) {
-  }
+      uint64_t one = 1;
+      while (::write(write_fd_, &one, sizeof(one)) < 0 && errno == EINTR) {
+      }
 #elif !defined(_WIN32)
-  char b = 1;
-  while (::write(write_fd_, &b, 1) < 0 && errno == EINTR) {
-  }
+      char b = 1;
+      while (::write(write_fd_, &b, 1) < 0 && errno == EINTR) {
+      }
 #endif
+      return;
+    }
+  }
+  sig();  // outside the lock: it may call back into the queue
 }
 
 void CompletionQueue::take(std::vector<Fn>& out) {

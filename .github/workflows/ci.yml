@@ -25,11 +25,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"
-      - run: pip install ruff mypy nbjson
+      - run: pip install ruff mypy nbjson pytest pytest-asyncio
       - run: ruff check .
       - run: ruff format --check .
       - name: mypy
-        run: mypy -p wirehawk.client -p wirehawk.web -p wirehawk.http -p wirehawk.tls -p wirehawk.websocket
+        run: mypy -p wirehawk.client -p wirehawk.web -p wirehawk.http -p wirehawk.tls -p wirehawk.websocket -p wirehawk.testing
 
   test:
     name: test (${{ matrix.os }}, py${{ matrix.python }})
@@ -50,7 +50,7 @@ jobs:
           path: .deps-cache
           key: deps-${{ hashFiles('core/cmake/WirehawkDeps.cmake') }}
       - name: Build and install packages
-        run: pip install -v ./core ./client ./server
+        run: pip install -v ./core ./client ./server ./pytest-plugin
       - run: pip install pytest pytest-asyncio pytest-timeout pytest-cov aioquic
       - name: Test
         if: ${{ !(matrix.os == 'ubuntu-latest' && matrix.python == '3.14') }}
@@ -98,7 +98,7 @@ jobs:
           PYTHONMALLOC: malloc
         run: |
           ln -sf "$PWD"/core/build/asan/_core*.so core/python/wirehawk/
-          export PYTHONPATH="$PWD/core/python:$PWD/client:$PWD/server"
+          export PYTHONPATH="$PWD/core/python:$PWD/client:$PWD/server:$PWD/pytest-plugin"
           export LD_PRELOAD="$(gcc -print-file-name=libasan.so) $(gcc -print-file-name=libubsan.so)"
           python -m pytest -q --timeout=600
 

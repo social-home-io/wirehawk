@@ -60,7 +60,7 @@ void QuicConnBase::handle_error(int rv) {
       terminate(terminal_error_ ? terminal_error_ : Error::make(ErrorKind::closed, "idle timeout"));
       return;
     case NGTCP2_ERR_HANDSHAKE_TIMEOUT:
-      terminate(Error::make(ErrorKind::timeout, "QUIC handshake timed out"));
+      terminate(Error::make(ErrorKind::timeout, "QUIC handshake timed out", ErrorDetail::connect_timeout));
       return;
     case NGTCP2_ERR_CRYPTO:
       if (!last_error_.error_code)

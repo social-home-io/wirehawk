@@ -49,7 +49,7 @@ class ZlibDec final : public Single {
         return feed(in, out, limit);
       }
       if (rc != Z_OK && rc != Z_STREAM_END && rc != Z_BUF_ERROR)
-        return Error::make(ErrorKind::protocol, "invalid compressed response body");
+        return Error::make(ErrorKind::protocol, "invalid compressed response body", ErrorDetail::decoding);
       size_t produced = sizeof(buf) - s_.avail_out;
       if (limit && out.size() + produced > limit) return too_large();
       out.append(buf, produced);
@@ -87,7 +87,7 @@ class BrotliDec final : public Single {
       if (limit && out.size() + produced > limit) return too_large();
       out.append(reinterpret_cast<char*>(buf), produced);
       if (rc == BROTLI_DECODER_RESULT_ERROR)
-        return Error::make(ErrorKind::protocol, "invalid brotli response body");
+        return Error::make(ErrorKind::protocol, "invalid brotli response body", ErrorDetail::decoding);
       if (rc == BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT) continue;
       return {};
     }
@@ -112,7 +112,7 @@ class ZstdDec final : public Single {
     while (ib.pos < ib.size) {
       ZSTD_outBuffer ob{buf, sizeof(buf), 0};
       size_t rc = ZSTD_decompressStream(st_, &ob, &ib);
-      if (ZSTD_isError(rc)) return Error::make(ErrorKind::protocol, "invalid zstd response body");
+      if (ZSTD_isError(rc)) return Error::make(ErrorKind::protocol, "invalid zstd response body", ErrorDetail::decoding);
       if (limit && out.size() + ob.pos > limit) return too_large();
       out.append(buf, ob.pos);
     }
@@ -121,7 +121,7 @@ class ZstdDec final : public Single {
       ZSTD_outBuffer ob{buf, sizeof(buf), 0};
       ZSTD_inBuffer empty{nullptr, 0, 0};
       size_t rc = ZSTD_decompressStream(st_, &ob, &empty);
-      if (ZSTD_isError(rc)) return Error::make(ErrorKind::protocol, "invalid zstd response body");
+      if (ZSTD_isError(rc)) return Error::make(ErrorKind::protocol, "invalid zstd response body", ErrorDetail::decoding);
       if (limit && out.size() + ob.pos > limit) return too_large();
       out.append(buf, ob.pos);
       if (ob.pos < sizeof(buf)) break;
@@ -187,7 +187,7 @@ std::unique_ptr<Single> make_single(std::string_view name, Error& err) {
   if (iequals(name, "deflate")) return std::make_unique<ZlibDec>(1);
   if (iequals(name, "br")) return std::make_unique<BrotliDec>();
   if (iequals(name, "zstd")) return std::make_unique<ZstdDec>();
-  err = Error::make(ErrorKind::protocol, "unsupported content-encoding: " + std::string(name));
+  err = Error::make(ErrorKind::protocol, "unsupported content-encoding: " + std::string(name), ErrorDetail::decoding);
   return nullptr;
 }
 
@@ -210,7 +210,7 @@ std::unique_ptr<ContentDecoder> ContentDecoder::create(std::string_view ce, uint
   }
   if (names.empty()) return nullptr;
   if (names.size() > 2) {  // stacked codings only multiply a bomb's ratio
-    err = Error::make(ErrorKind::protocol, "too many content codings");
+    err = Error::make(ErrorKind::protocol, "too many content codings", ErrorDetail::decoding);
     return nullptr;
   }
   if (names.size() == 1) {

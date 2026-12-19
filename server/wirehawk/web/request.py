@@ -236,14 +236,15 @@ class Request(BaseRequest):
         """Accept a WebSocket upgrade (HTTP/1.1 Upgrade, or extended CONNECT on HTTP/2 and HTTP/3)."""
         hs = WebSocketHandshake.negotiate(self, protocols, config or self.app.config.websocket, headers)
         native = await self._channel.accept_websocket(hs.response_headers, hs.options)
-        self.state["_websocket"] = True
-        return AsyncWebSocket(
+        ws = AsyncWebSocket(
             native,
             self._channel._bridge,
             subprotocol=hs.subprotocol,
             extensions=hs.extensions,
             codec=self.app.config.json,
         )
+        self.state["_websocket"] = ws  # the dispatcher closes it when the handler exits
+        return ws
 
 
 class SyncRequest(BaseRequest):
@@ -298,5 +299,6 @@ class SyncRequest(BaseRequest):
     ) -> SyncWebSocket:
         hs = WebSocketHandshake.negotiate(self, protocols, config or self.app.config.websocket, headers)
         native = self._channel.accept_websocket(hs.response_headers, hs.options)
-        self.state["_websocket"] = True
-        return SyncWebSocket(native, subprotocol=hs.subprotocol, extensions=hs.extensions, codec=self.app.config.json)
+        ws = SyncWebSocket(native, subprotocol=hs.subprotocol, extensions=hs.extensions, codec=self.app.config.json)
+        self.state["_websocket"] = ws  # the dispatcher closes it when the handler exits
+        return ws

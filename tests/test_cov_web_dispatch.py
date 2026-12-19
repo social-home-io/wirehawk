@@ -280,12 +280,6 @@ def test_handler_errors_become_500(serve, caplog, mode, debug):
     assert sum(m.startswith("Error handling GET /") for m in logged) == 3 * len(sides)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="native Exchange.abort() (H1Exchange::abort -> H1ServerConn::abort_exchange/close_now, "
-    "core/src/native/http1/server_conn.cpp:662,965) crashes the process with "
-    "'pure virtual method called' (SIGABRT); _dispatch.py abort paths are unreachable in-process",
-)
 @pytest.mark.parametrize("scenario", ["async-midstream", "sync-midstream", "explicit-abort"])
 def test_abort_after_response_started_does_not_crash_process(scenario):
     script = textwrap.dedent(
@@ -396,14 +390,8 @@ def _ws_handshake(port: int, path: str) -> socket.socket:
     return s
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="_dispatch.py:153-156 / 225-227 (and the normal-return path in finalize, _dispatch.py:59-60): "
-    "when a WebSocket handler raises or returns without closing, the server neither sends a close frame "
-    "(1011/1000) nor drops the connection; the peer waits forever (pings keep it alive)",
-)
-@pytest.mark.parametrize("path", ["/a", "/s", "/leak"])
-def test_websocket_closed_when_handler_exits(serve, path):
+@pytest.mark.parametrize(("path", "code"), [("/a", 1011), ("/s", 1011), ("/leak", 1000)])
+def test_websocket_closed_when_handler_exits(serve, path, code):
     app = ws_fail_app()
 
     @app.websocket("/leak")
@@ -425,6 +413,24 @@ def test_websocket_closed_when_handler_exits(serve, path):
                 pass
             assert data[:7] == b"\x81\x05hello"
             assert len(data) > 7 or chunk == b"", "connection left open after the handler exited"
+            # close frame: 1011 when the handler raised, 1000 when it returned without closing
+            assert data[7:11] == b"\x88\x02" + code.to_bytes(2, "big")
+
+
+@pytest.mark.parametrize(("path", "code"), [("/a", 1011), ("/s", 1011)])
+def test_websocket_closed_when_handler_behind_middleware_exits(serve, path, code):
+    app = ws_fail_app()
+
+    async def passthrough(request, handler):
+        return await handler(request)
+
+    app.middlewares.append(passthrough)
+    with serve(app) as srv, _ws_handshake(srv.server.addresses[0].port, path) as s:
+        s.settimeout(2)
+        data = b""
+        while len(data) < 11 and (chunk := s.recv(4096)):
+            data += chunk
+        assert data[:11] == b"\x81\x05hello\x88\x02" + code.to_bytes(2, "big")
 
 
 def test_access_log(serve, caplog):

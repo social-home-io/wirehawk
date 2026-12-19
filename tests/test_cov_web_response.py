@@ -216,11 +216,6 @@ def test_file_head_sends_metadata_without_body(serve, files, side):
         assert r.headers["accept-ranges"] == "bytes"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="response.py:370-371/394-395 respond(..., None) for HEAD; the native layer then rewrites "
-    "Content-Length to 0 instead of the file size a GET would return (RFC 9110 9.3.2)",
-)
 def test_file_head_content_length_matches_get(serve, files, side):
     with serve(file_app(files)) as srv, Client(config=CFG, base_url=srv.url()) as c:
         assert c.head(f"/{side}/small.txt").headers["content-length"] == "100"
@@ -309,11 +304,6 @@ def test_json_response_from_sync_and_async(serve):
         assert (r.status_code, r.text, r.headers["content-type"]) == (203, "ok", "text/plain; charset=utf-8")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="response.py:219/133: the reason= argument is never passed to the channel; "
-    "HTTP/1.1 status lines always carry the standard phrase",
-)
 def test_custom_reason_phrase_on_the_wire(serve):
     app = Application()
 

@@ -441,7 +441,7 @@ void H2ClientConn::on_timeout(int32_t id) {
   if (!s || !s->pr || s->pr->done()) return;
   auto pr = s->pr;
   s->pr = nullptr;
-  pr->fail(Error::make(ErrorKind::timeout, "read timeout"));
+  pr->fail(Error::make(ErrorKind::timeout, "read timeout", ErrorDetail::read_timeout));
   reset_stream(id, NGHTTP2_CANCEL);
 }
 

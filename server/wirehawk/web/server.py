@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import signal
 import sys
 import threading
+import time
 from collections.abc import Callable, Coroutine
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from wirehawk import _core
@@ -67,6 +69,9 @@ class Server:
         self._workers: _core.WorkerPool | None = None
         self._dispatcher: AsyncDispatcher | ThreadedDispatcher | None = None
         self._stop_event: asyncio.Event | threading.Event | None = None
+        # Set by request_stop() even before serve_forever()/run() has created
+        # its stop event (e.g. SIGTERM while startup hooks run).
+        self._stop_requested = False
 
     @property
     def mode(self) -> ExecutionMode:
@@ -122,44 +127,71 @@ class Server:
         self._check_app()
         self.app.freeze()
         await self.app.startup()
-        loop = asyncio.get_running_loop()
-        self._bridge = LoopBridge.for_loop(loop)
-        self._executor = ThreadPoolExecutor(
-            self.config.execution.resolved_handler_threads, thread_name_prefix="wirehawk-handler"
-        )
-        self._workers = _core.WorkerPool(self.config.execution.resolved_handler_threads)
-        self._dispatcher = AsyncDispatcher(self.app, self._bridge, self._executor, self._workers)
-        native = _core.Server(self._engine(), self.config.to_native(), self._dispatcher, self._bridge.native)
+        executor: ThreadPoolExecutor | None = None
+        workers: _core.WorkerPool | None = None
         try:
+            loop = asyncio.get_running_loop()
+            self._bridge = LoopBridge.for_loop(loop)
+            threads = self.config.execution.resolved_handler_threads
+            executor = self._executor = ThreadPoolExecutor(threads, thread_name_prefix="wirehawk-handler")
+            workers = self._workers = _core.WorkerPool(threads)
+            self._dispatcher = AsyncDispatcher(self.app, self._bridge, executor, workers)
+            native = _core.Server(self._engine(), self.config.to_native(), self._dispatcher, self._bridge.native)
             self._listen(native)
+            native.start()
         except BaseException:
-            self._executor.shutdown(wait=False)
-            self._workers.stop()
+            if executor is not None:
+                executor.shutdown(wait=False)
+            if workers is not None:
+                workers.stop()
+            # Startup hooks ran: give the app its shutdown/cleanup hooks too.
+            await _undo_startup(self.app.shutdown, self.app.cleanup)
             raise
-        native.start()
         self._native = native
         for addr in self.addresses:
             log.info("listening on %s%s", addr.url, " (+HTTP/3)" if addr.http3 else "")
 
     async def stop(self) -> None:
-        """Stop accepting, let in-flight requests finish (``shutdown_grace``), run shutdown hooks."""
+        """Shut down gracefully.
+
+        1. stop accepting: the listeners are closed;
+        2. run the ``on_shutdown`` hooks;
+        3. wait up to ``shutdown_grace`` seconds (counted from step 1) for
+           in-flight requests and handlers; connections still open then are
+           closed;
+        4. cancel the handler tasks still running and wait for them to finish
+           (sync handlers already running in worker threads cannot be
+           cancelled and are waited for);
+        5. run the ``on_cleanup`` hooks.
+
+        The native server is always stopped and the cleanup hooks always run,
+        even if a shutdown hook raises.
+        """
         native, self._native = self._native, None
         if native is None:
             return
         assert self._bridge is not None
+        loop = self._bridge.loop
         grace = self.config.timeouts.shutdown_grace
-        await self.app.shutdown()
-        fut = self._bridge.loop.create_future()
-        native.stop(grace, self._bridge.native, fut)
-        await fut
-        if isinstance(self._dispatcher, AsyncDispatcher):
-            await self._dispatcher.drain(1.0)
-        if self._executor is not None:
-            self._executor.shutdown(wait=False, cancel_futures=True)
-        if self._workers is not None:
-            # Let queued/in-flight sync handlers finish (they hold exchanges).
-            await asyncio.to_thread(self._workers.stop)
-        await self.app.cleanup()
+        deadline = loop.time() + grace
+        fut = loop.create_future()
+        native.stop(grace, self._bridge.native, fut)  # closes the listeners now
+        try:
+            try:
+                await self.app.shutdown()
+            finally:
+                await fut  # connections done, or force-closed after the grace period
+                if isinstance(self._dispatcher, AsyncDispatcher):
+                    await self._dispatcher.drain(max(0.0, deadline - loop.time()))
+                    await self._dispatcher.cancel_all(_CANCEL_WAIT)
+                if self._executor is not None:
+                    self._executor.shutdown(wait=False, cancel_futures=True)
+                if self._workers is not None:
+                    # Let queued/in-flight sync handlers finish (they hold exchanges).
+                    await asyncio.to_thread(self._workers.stop)
+        finally:
+            self._stop_requested = False
+            await self.app.cleanup()
 
     async def serve_forever(self) -> None:
         """Start (if needed) and serve until :meth:`request_stop` or cancellation."""
@@ -167,16 +199,26 @@ class Server:
             await self.start()
         event = asyncio.Event()
         self._stop_event = event
+        if self._stop_requested:  # requested before the event existed
+            event.set()
         try:
             await event.wait()
         finally:
+            self._stop_event = None
             await self.stop()
 
     def request_stop(self) -> None:
-        """Ask a running :meth:`serve_forever` / :meth:`run` to stop (thread- and signal-safe)."""
+        """Ask a running :meth:`serve_forever` / :meth:`run` to stop (thread- and signal-safe).
+
+        A request made while the server is still starting (or before
+        :meth:`serve_forever` is called) is remembered and honoured as soon as
+        it starts serving; :meth:`stop` and :meth:`run` reset it.
+        """
+        self._stop_requested = True
         event = self._stop_event
         if isinstance(event, asyncio.Event) and self._bridge is not None:
-            self._bridge.loop.call_soon_threadsafe(event.set)
+            with contextlib.suppress(RuntimeError):  # loop closed or gone: nothing left to stop
+                self._bridge.loop.call_soon_threadsafe(event.set)
         elif isinstance(event, threading.Event):
             event.set()
 
@@ -187,27 +229,42 @@ class Server:
         self._check_app()
         self.app.freeze()
         _run_hooks(self.app.startup)
-        self._dispatcher = ThreadedDispatcher(self.app)
-        native = _core.Server(
-            self._engine(),
-            self.config.to_native(),
-            self._dispatcher,
-            None,
-            self.config.execution.resolved_handler_threads,
-        )
-        self._listen(native)
-        native.start()
+        try:
+            self._dispatcher = ThreadedDispatcher(self.app)
+            native = _core.Server(
+                self._engine(),
+                self.config.to_native(),
+                self._dispatcher,
+                None,
+                self.config.execution.resolved_handler_threads,
+            )
+            self._listen(native)
+            native.start()
+        except BaseException:
+            # Startup hooks ran: give the app its shutdown/cleanup hooks too.
+            _run_hooks(lambda: _undo_startup(self.app.shutdown, self.app.cleanup))
+            raise
         self._native = native
         for addr in self.addresses:
             log.info("listening on %s (threaded)", addr.url)
 
     def stop_threaded(self) -> None:
+        """Run shutdown hooks, stop (waiting up to ``shutdown_grace``), run cleanup hooks.
+
+        The native server is always stopped and the cleanup hooks always run,
+        even if a shutdown hook raises.
+        """
         native, self._native = self._native, None
         if native is None:
             return
-        _run_hooks(self.app.shutdown)
-        native.stop_sync(self.config.timeouts.shutdown_grace)
-        _run_hooks(self.app.cleanup)
+        try:
+            try:
+                _run_hooks(self.app.shutdown)
+            finally:
+                native.stop_sync(self.config.timeouts.shutdown_grace)
+        finally:
+            self._stop_requested = False
+            _run_hooks(self.app.cleanup)
 
     # ------------------------------------------------------------ blocking entry point
     def run(self) -> None:
@@ -218,10 +275,13 @@ class Server:
         self.run_single()
 
     def run_single(self) -> None:
+        self._stop_requested = False  # a fresh blocking run: forget requests made before it
         if self.mode is ExecutionMode.THREADED:
             event = threading.Event()
             self._stop_event = event
-            with _SignalHandlers(event.set):
+            if self._stop_requested:
+                event.set()
+            with _SignalHandlers(self.request_stop):
                 self.start_threaded()
                 try:
                     while not event.wait(0.5):
@@ -248,6 +308,19 @@ class Server:
         finally:
             for sig in installed:
                 loop.remove_signal_handler(sig)
+
+
+#: How long stop() waits for cancelled handler tasks to unwind.
+_CANCEL_WAIT = 5.0
+
+
+async def _undo_startup(*steps: Callable[[], Coroutine[Any, Any, None]]) -> None:
+    """Run shutdown/cleanup hooks after a failed start; errors are logged, not raised."""
+    for step in steps:
+        try:
+            await step()
+        except Exception:
+            log.exception("error in lifecycle hooks after a failed server start")
 
 
 def _run_hooks(hooks: Callable[[], Coroutine[Any, Any, None]]) -> None:
@@ -279,18 +352,38 @@ class _SignalHandlers:
             signal.signal(sig, handler)  # type: ignore[arg-type]
 
 
-class WorkerSupervisor:
-    """Forks ``processes`` workers that share the listening ports via SO_REUSEPORT."""
+@dataclass(slots=True)
+class _SlotState:
+    """Restart bookkeeping for one worker slot."""
 
-    def __init__(self, server: Server) -> None:
+    started: float = 0.0  # monotonic time the current worker was forked
+    failures: int = 0  # consecutive exits of short-lived workers
+
+
+@dataclass(slots=True)
+class WorkerSupervisor:
+    """Forks ``processes`` workers that share the listening ports via SO_REUSEPORT.
+
+    Exited workers are restarted with exponential backoff (see
+    :class:`~wirehawk.web.WorkersConfig`); a slot whose workers keep failing
+    quickly is given up after ``max_rapid_restarts`` attempts.
+    """
+
+    server: Server
+    config: ServerConfig = field(init=False)
+    children: dict[int, int] = field(init=False, default_factory=dict)  # pid -> slot
+    stopping: bool = field(init=False, default=False)
+    slots: dict[int, _SlotState] = field(init=False, default_factory=dict)
+    #: Injectable for tests.
+    clock: Callable[[], float] = field(init=False, default=time.monotonic)
+    sleep: Callable[[float], None] = field(init=False, default=time.sleep)
+
+    def __post_init__(self) -> None:
         if not hasattr(os, "fork"):
             raise RuntimeError("worker processes need os.fork()")
-        self.server = server
-        cfg = server.config
+        cfg = self.server.config
         listen = tuple(replace(spec, reuse_port=True) for spec in cfg.listen)
         self.config = replace(cfg, listen=listen, workers=replace(cfg.workers, processes=1))
-        self.children: dict[int, int] = {}  # pid -> slot
-        self.stopping = False
 
     def _spawn(self, slot: int) -> None:
         pid = os.fork()
@@ -308,6 +401,24 @@ class WorkerSupervisor:
                 sys.stderr.flush()
                 os._exit(code)
         self.children[pid] = slot
+        self.slots.setdefault(slot, _SlotState()).started = self.clock()
+
+    def _restart_delay(self, slot: int) -> float | None:
+        """Backoff before restarting ``slot``'s worker, or ``None`` to give the slot up."""
+        policy = self.server.config.workers
+        state = self.slots.setdefault(slot, _SlotState())
+        if self.clock() - state.started > policy.restart_reset_after:
+            state.failures = 0  # it ran long enough: not a crash loop
+        state.failures += 1
+        if state.failures >= policy.max_rapid_restarts:
+            return None
+        return min(policy.restart_backoff * 2 ** (state.failures - 1), policy.restart_backoff_max)
+
+    def _backoff(self, delay: float) -> None:
+        """Sleep ``delay`` seconds, waking early once a stop signal arrives."""
+        end = self.clock() + delay
+        while not self.stopping and (left := end - self.clock()) > 0:
+            self.sleep(min(left, 0.1))
 
     def _signal_children(self, sig: int) -> None:
         for pid in list(self.children):
@@ -339,7 +450,18 @@ class WorkerSupervisor:
                     continue
                 code = os.waitstatus_to_exitcode(status)
                 log.warning("worker %d exited with %d", pid, code)
-                if self.server.config.workers.restart_on_crash:
+                if not self.server.config.workers.restart_on_crash:
+                    continue
+                delay = self._restart_delay(slot)
+                if delay is None:
+                    log.error(
+                        "worker slot %d failed %d times in a row; not restarting it",
+                        slot,
+                        self.slots[slot].failures,
+                    )
+                    continue
+                self._backoff(delay)
+                if not self.stopping:
                     self._spawn(slot)
         finally:
             for s, h in prev.items():

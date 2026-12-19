@@ -67,11 +67,6 @@ def test_bridge_on_a_closed_loop() -> None:
         LoopBridge.for_loop(loop)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG: LoopBridge._registry is a WeakKeyDictionary whose values (bridges) hold a strong "
-    "reference to their key (bridge.loop): every loop that used a bridge, and its eventfd, is leaked",
-)
 def test_registry_does_not_keep_closed_loops_alive() -> None:
     loop = asyncio.new_event_loop()
     LoopBridge.for_loop(loop)
@@ -80,6 +75,17 @@ def test_registry_does_not_keep_closed_loops_alive() -> None:
     del loop
     gc.collect()
     assert ref() is None
+
+
+def test_close_releases_fd() -> None:
+    loop = asyncio.new_event_loop()
+    try:
+        b = LoopBridge.for_loop(loop)
+        assert b.native.fd >= 0
+        b.close()
+        assert b.native.fd == -1
+    finally:
+        loop.close()
 
 
 # ---------------------------------------------------------------- fake native bridge
@@ -97,6 +103,9 @@ class FakeNative:
 
     def set_signal(self, fn: Callable[[], None]) -> None:
         self.signal = fn
+
+    def close(self) -> None:
+        pass
 
 
 class FakeNativeWithFd(FakeNative):
@@ -173,14 +182,14 @@ def test_for_loop_with_unweakrefable_loop(fake_core: type[FakeNative]) -> None:
     try:
         b = LoopBridge.for_loop(loop)  # type: ignore[arg-type]
         assert LoopBridge.for_loop(loop) is b  # type: ignore[arg-type]
-        assert LoopBridge._fallback[id(loop)] == (loop, b)
+        assert LoopBridge._fallback[id(loop)] is b
         b.native.signal()
         assert loop.calls == [b.native.drain]
         # closed bridges are replaced in the fallback table too
         b.close()
         b2 = LoopBridge.for_loop(loop)  # type: ignore[arg-type]
         assert b2 is not b
-        assert LoopBridge._fallback[id(loop)] == (loop, b2)
+        assert LoopBridge._fallback[id(loop)] is b2
         loop._closed = True
         b2.native.signal()  # RuntimeError from the closed loop is swallowed
         assert len(loop.calls) == 1
@@ -193,7 +202,7 @@ def test_for_loop_fallback_ignores_stale_id(fake_core: type[FakeNative]) -> None
     other = Unweakrefable()
     try:
         # a stale entry for a different object that happened to have the same id
-        LoopBridge._fallback[id(loop)] = (other, LoopBridge(other))  # type: ignore[arg-type]
+        LoopBridge._fallback[id(loop)] = LoopBridge(other)  # type: ignore[arg-type]
         b = LoopBridge.for_loop(loop)  # type: ignore[arg-type]
         assert b.loop is loop
     finally:
@@ -215,6 +224,26 @@ def test_close_tolerates_remove_reader_errors(monkeypatch: pytest.MonkeyPatch) -
     finally:
         monkeypatch.undo()
         loop.close()
+
+
+@pytest.mark.parametrize("factory", [asyncio.SelectorEventLoop, NoReaderLoop], ids=["reader", "signal"])
+def test_bridge_held_elsewhere_does_not_keep_loop_alive(factory: Callable[[], asyncio.AbstractEventLoop]) -> None:
+    loop = factory()
+    bridge = LoopBridge.for_loop(loop)  # e.g. cached by a client or server
+    fd = bridge.native.fd
+    ref = weakref.ref(loop)
+    loop.close()
+    del loop
+    gc.collect()
+    assert ref() is None
+    assert bridge.closed
+    assert bridge.native.fd == -1  # the wakeup fd was released with the loop
+    if fd >= 0:
+        with pytest.raises(OSError):
+            os.fstat(fd)
+    with pytest.raises(RuntimeError, match="garbage-collected"):
+        _ = bridge.loop
+    bridge.close()  # still safe
 
 
 # ---------------------------------------------------------------- real completions through the bridge

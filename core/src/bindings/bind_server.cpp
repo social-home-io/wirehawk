@@ -16,7 +16,7 @@ using ExPtr = std::shared_ptr<wh::Exchange>;
 wh::Headers response_headers(nb::handle seq) {
   wh::Headers h = to_headers(seq);
   for (auto& [k, v] : h) {
-    if (!wh::is_token(k)) throw nb::value_error(("invalid header name: " + k).c_str());
+    if (k != wh::kReasonField && !wh::is_token(k)) throw nb::value_error(("invalid header name: " + k).c_str());
     if (!wh::is_valid_field_value(v))
       throw nb::value_error(("header value contains CR, LF or NUL: " + k).c_str());
   }

@@ -14,5 +14,6 @@ ignore = [
 
 [lint.per-file-ignores]
 "tests/**" = ["PLR", "N", "B011", "SIM117"]
+"pytest-plugin/tests/**" = ["PLR", "N", "B011", "SIM117"]
 "**/__init__.py" = ["PLE0604"]
 "benchmarks/**" = ["PLR", "E402"]

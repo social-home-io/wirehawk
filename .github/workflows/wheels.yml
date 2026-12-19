@@ -62,12 +62,12 @@ jobs:
           path: dist/*.tar.gz
 
   pure:
-    name: client / server / meta
+    name: client / server / pytest-plugin / meta
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: |
-          for p in client server meta; do pipx run build "$p" --outdir dist; done
+          for p in client server pytest-plugin meta; do pipx run build "$p" --outdir dist; done
       - uses: actions/upload-artifact@v4
         with:
           name: pure

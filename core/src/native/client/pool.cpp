@@ -88,7 +88,7 @@ void Pool::enqueue(std::shared_ptr<PendingRequest> pr) {
       auto& w = hit->second.waiting;
       w.erase(std::remove(w.begin(), w.end(), p), w.end());
     }
-    p->fail(Error::make(ErrorKind::timeout, "timed out waiting for a connection (pool timeout)"));
+    p->fail(Error::make(ErrorKind::timeout, "timed out waiting for a connection (pool timeout)", ErrorDetail::pool_timeout));
   });
   // Connect + pool waiting time are bounded by pool_timeout + connect_timeout.
   pr->deadline.expire_after(pr->req.pool_timeout + pr->req.connect_timeout);
