@@ -18,6 +18,8 @@ classifiers = [
   "Development Status :: 3 - Alpha",
   "Framework :: AsyncIO",
   "Intended Audience :: Developers",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
   "Programming Language :: C++",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3 :: Only",
@@ -54,7 +56,7 @@ build = ["cp312-*", "cp313-*", "cp314-*"]
 skip = ["*t-*"]
 # Each runner builds its native architecture (no QEMU). Together the CI
 # matrix covers what nbjson (our JSON dependency) ships wheels for:
-# Linux x86_64/aarch64 (glibc and musl), macOS arm64, Windows x64/arm64.
+# Linux x86_64/aarch64 (glibc and musl), macOS arm64. Windows is not ported yet.
 archs = ["native"]
 manylinux-x86_64-image = "manylinux_2_28"
 manylinux-aarch64-image = "manylinux_2_28"

@@ -64,8 +64,7 @@ jobs:
           - { os: ubuntu-24.04-arm, libc: manylinux }
           - { os: ubuntu-24.04-arm, libc: musllinux }
           - { os: macos-15 }
-          - { os: windows-latest }
-          - { os: windows-11-arm }
+          # Windows is not ported yet (no wheels until it builds and passes).
     steps:
       - uses: actions/checkout@v4
       # Must run before cibuildwheel: wirehawk-core's version is read from
@@ -73,28 +72,6 @@ jobs:
       - uses: ./.github/actions/set-version
         with:
           version: ${{ needs.version.outputs.version }}
-      # cibuildwheel runs the pytest suite against every wheel (test-command in
-      # core/pyproject.toml); tests/conftest.py needs the openssl CLI. Windows
-      # tests run on the host, so make sure one is on PATH without exposing the
-      # rest of Git's usr/bin (its link.exe would shadow MSVC's).
-      - name: Ensure an openssl CLI (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          if (Get-Command openssl -ErrorAction SilentlyContinue) { openssl version; exit 0 }
-          $git = Split-Path (Split-Path (Get-Command git).Source)
-          foreach ($sub in 'clangarm64\bin', 'mingw64\bin', 'usr\bin') {
-            $dir = Join-Path $git $sub
-            if (Test-Path (Join-Path $dir 'openssl.exe')) {
-              $dest = Join-Path $env:RUNNER_TEMP 'openssl-bin'
-              New-Item -ItemType Directory -Force $dest | Out-Null
-              Copy-Item (Join-Path $dir 'openssl.exe'), (Join-Path $dir '*.dll') $dest
-              Add-Content $env:GITHUB_PATH $dest
-              & (Join-Path $dest 'openssl.exe') version
-              exit 0
-            }
-          }
-          Write-Error 'no openssl CLI found; the wheel tests need one'
       - name: Build (Linux, ${{ matrix.libc }})
         if: matrix.libc
         uses: pypa/cibuildwheel@v3.3

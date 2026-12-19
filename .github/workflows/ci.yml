@@ -41,7 +41,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, windows-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15]  # Windows: not ported yet
         python: ["3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@v4
