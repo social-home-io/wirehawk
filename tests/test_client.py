@@ -119,6 +119,29 @@ def test_cross_origin_redirect_strips_credentials(serve, cfg):
             assert seen["host"] == other[0].removeprefix("http://")
 
 
+@pytest.mark.parametrize("prefix", ["\\\\", "/\\", "//", "\\/"])
+@pytest.mark.parametrize("auth", [None, BasicAuth(USER, PASSWORD)])
+def test_scheme_relative_redirect_spellings_strip_credentials(serve, cfg, prefix, auth):
+    """Location "\\\\h/x", "/\\h/x" and "//h/x" all name another origin (as in a browser): nothing secret follows."""
+    location: list[str] = []
+    app = make_app([""])
+
+    @app.get("/to-scheme-relative")
+    async def to_scheme_relative(request: Request) -> Response:
+        raise HTTPFound(location[0])
+
+    with serve(app) as a, serve(make_app([""])) as b:
+        location.append(prefix + b.url(host="localhost").removeprefix("http://") + "/headers")
+        with Client(config=cfg, base_url=a.url()) as c:
+            c.get("/set")  # jar cookies for the first origin
+            sent = {"Cookie": "x=1"} if auth else {"Authorization": "Bearer secret", "Cookie": "x=1"}
+            r = c.get("/to-scheme-relative", headers=sent, auth=auth)
+            assert r.status_code == 200 and len(r.history) == 1
+            assert str(r.url) == b.url(host="localhost") + "/headers"
+            seen = r.json()
+            assert "authorization" not in seen and "cookie" not in seen, seen
+
+
 def test_redirect_limit(serve, cfg):
     with serve(make_app([""])) as srv, Client(config=cfg, base_url=srv.url(), max_redirects=3) as c:
         with pytest.raises(TooManyRedirects):
