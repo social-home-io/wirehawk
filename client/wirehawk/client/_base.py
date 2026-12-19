@@ -370,7 +370,7 @@ class BaseClient:
             extra = "; ".join(f"{k}={v}" for k, v in cookies.items())
             existing = merged.get("cookie")
             merged["Cookie"] = f"{existing}; {extra}" if existing else extra
-        if target.username and "authorization" not in merged:
+        if (target.username or target.password) and "authorization" not in merged:
             merged["Authorization"] = BasicAuth(target.username, target.password).header
             target = target.without_credentials()
         return Request(
