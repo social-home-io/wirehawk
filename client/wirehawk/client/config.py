@@ -39,7 +39,14 @@ class HTTPVersion(IntEnum):
 
 @dataclass(frozen=True, slots=True)
 class Timeout:
-    """Timeouts in seconds. ``None`` disables a timeout."""
+    """Timeouts in seconds. ``None`` disables a timeout.
+
+    ``read`` bounds each gap between response bytes and ``write`` each stall
+    of the request upload; neither bounds the whole request. When an HTTP/1.1
+    server sends its response head before it consumed the request body, upload
+    progress also extends the read deadline (by ``max(read, write)``), so a
+    server that is still reading the body is not timed out for its silence.
+    """
 
     connect: float | None = 10.0
     read: float | None = 30.0

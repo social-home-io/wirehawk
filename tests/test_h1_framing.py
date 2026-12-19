@@ -56,8 +56,11 @@ class _EarlyResponder:
     answers anything else with 200. Records every request line with its
     connection number."""
 
-    def __init__(self, post_reply: bytes = b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n") -> None:
+    def __init__(
+        self, post_reply: bytes = b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n", *, drain: bool = True
+    ) -> None:
         self.post_reply = post_reply
+        self.drain = drain  # keep reading the upload after the early reply
         self.lsock = socket.create_server(("127.0.0.1", 0))
         self.port = self.lsock.getsockname()[1]
         self.lines: list[tuple[int, bytes]] = []
@@ -98,7 +101,7 @@ class _EarlyResponder:
                     # Drain slowly so the client's upload stays in flight.
                     c.settimeout(5)
                     try:
-                        while not self._stop and c.recv(16 * 1024):
+                        while not self._stop and (not self.drain or c.recv(16 * 1024)):
                             time.sleep(0.01)
                     except (TimeoutError, ConnectionError):
                         pass
@@ -144,18 +147,66 @@ async def test_early_response_does_not_reuse_connection_mid_upload() -> None:
 
 
 async def test_read_deadline_during_upload_is_a_read_timeout() -> None:
-    """The server started answering mid-upload and then stalled: the read
-    timeout fired, so it is reported as one (not as a write timeout because
-    the body was still being written)."""
-    srv = _EarlyResponder(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nab")
+    """The server started answering mid-upload and then stalled, reading
+    nothing more either: the deadline is a read deadline once the response
+    started, so it is reported as a read timeout (not as a write timeout
+    because the body was still being written)."""
+    srv = _EarlyResponder(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nab", drain=False)
     cfg = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_1_1)
     try:
         async with AsyncClient(config=cfg) as client:
+            start = time.monotonic()
             with pytest.raises(ReadTimeout):
                 await client.post(
                     f"http://127.0.0.1:{srv.port}/upload",
                     content=b"\0" * (48 * 1024 * 1024),
-                    timeout=Timeout(read=0.5, write=30),
+                    timeout=Timeout(read=0.5, write=1),
                 )
+            assert time.monotonic() - start < 5
     finally:
         srv.close()
+
+
+async def test_early_head_then_silence_while_the_upload_progresses() -> None:
+    """The server sent its response head at once and its body only after
+    consuming the whole (paced) upload: no read timeout while the upload
+    still makes progress (it used to fire `read` seconds after the head)."""
+    upload = 16 * 1024 * 1024
+    paced = 10 * 1024 * 1024  # read at 8 MiB/s (>= 1.25 s), then the rest at full speed
+    lsock = socket.create_server(("127.0.0.1", 0))
+    port = lsock.getsockname()[1]
+
+    def serve() -> None:
+        c, _ = lsock.accept()
+        with c:
+            c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 64 * 1024)
+            c.settimeout(10)
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                buf += c.recv(4096)
+            c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n")
+            got = len(buf.split(b"\r\n\r\n", 1)[1])
+            start = time.monotonic()
+            while got < upload:
+                n = len(c.recv(256 * 1024))
+                if not n:
+                    return
+                got += n
+                if got < paced:
+                    time.sleep(max(0.0, start + got / (8 * 1024 * 1024) - time.monotonic()))
+            c.sendall(b"ok")
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    cfg = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_1_1)
+    try:
+        async with AsyncClient(config=cfg) as client:
+            start = time.monotonic()
+            r = await client.post(
+                f"http://127.0.0.1:{port}/upload", content=b"\0" * upload, timeout=Timeout(read=0.5, write=1)
+            )
+            assert (r.status_code, r.text) == (200, "ok")
+            assert time.monotonic() - start >= paced / (8 * 1024 * 1024) - 0.1  # outlived the read timeout
+    finally:
+        lsock.close()
+        t.join(10)
