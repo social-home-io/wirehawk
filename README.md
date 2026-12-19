@@ -204,10 +204,25 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   (`http://a\@b/` is host `a`), legacy IPv4 forms are canonical (`127.1` is
   `127.0.0.1`), non-ASCII host names go through IDNA UTS 46 as browsers
   apply it (`straße.example` is `xn--strae-oqa.example`), and redirects are
-  resolved with the same rules. Unlike a browser, whitespace and control
-  characters anywhere in a URL are refused with `InvalidRequestError`
-  rather than silently dropped. On the server, `request.url` takes its host
-  from the `Host` / `:authority` only, never from the request target.
+  resolved with the same rules. Dot segments are resolved on the client
+  too, also against `base_url` (`base_url="https://h/api/"` plus `"../x"`
+  or `"%2e%2e/x"` requests `https://h/x`). Unlike a browser, whitespace and
+  control characters anywhere in a URL are refused with
+  `InvalidRequestError` rather than silently dropped, and so are IPv6 zone
+  ids (`[fe80::1%25eth0]`) and the host characters `"`, `` ` ``, `{` and
+  `}`, which WHATWG allows but RFC 3986 does not.
+* **Server URLs:** `request.url` takes its host and port from the `Host`
+  header (HTTP/1) or `:authority` (HTTP/2, HTTP/3), never from an
+  origin-form target such as `//evil/x` or `/\evil`. For an absolute-form
+  target (`GET http://other.example:99/p`, RFC 9112 3.2.2) the target's
+  authority replaces `Host`, so `request.host` and `request.url` say
+  `other.example:99`, whatever `Host` was sent. A `Host` that is not
+  already canonical (`%65vil.example`, `0x7f.1`, `1`) or not a valid host
+  makes `request.url` raise `HTTPBadRequest` (a 400), rather than naming
+  another host than the peer wrote. Path and query are taken as sent,
+  without dot-segment or backslash normalisation, as routing sees them
+  (`unquote(request.url.path) == request.path`; raw non-ASCII bytes are
+  percent-encoded there and decoded as UTF-8 in `request.path`).
 
 ## Performance
 

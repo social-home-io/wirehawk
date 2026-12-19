@@ -414,3 +414,24 @@ def test_request_url_path_is_the_path_routing_sees_h2(serve, path, url_path, req
     assert unquote(got["url"]) == got["path"]
     if got["route"] == "echo":
         assert got["query"] == query
+
+
+def test_absolute_form_target_authority_replaces_host(serve):
+    """As documented: for an absolute-form target, request.host and request.url use its authority (RFC 9112 3.2.2)."""
+    app = Application()
+
+    @app.get("/{rest:.*}")
+    async def echo(request: Request) -> Response:
+        u = request.url
+        return json_response({"host": request.host, "header": request.headers["host"], "url": str(u)})
+
+    with serve(app) as srv:
+        head, body = raw_request(
+            srv, b"GET http://other.example:99/p/../q?x HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"
+        )
+    assert head.startswith(b"HTTP/1.1 200"), head
+    assert json.loads(body) == {
+        "host": "other.example:99",
+        "header": "other.example:99",
+        "url": "http://other.example:99/p/../q?x",
+    }
