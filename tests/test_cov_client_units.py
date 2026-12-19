@@ -335,20 +335,55 @@ def test_digest_unsupported_challenge_returns_the_401(challenge):
         flow.send(_challenge(challenge))
 
 
-def test_digest_picks_first_supported_challenge():
-    request = _req()
-    flow = DigestAuth("u", "pw").auth_flow(request)
+def _answer(*challenges: str) -> dict[str, str]:
+    flow = DigestAuth("u", "pw").auth_flow(_req())
     next(flow)
-    headers = Headers(
-        [
-            ("WWW-Authenticate", 'Digest realm="r", nonce="a", algorithm=SHA-1'),
-            ("WWW-Authenticate", 'Basic realm="b"'),
-            ("WWW-Authenticate", 'Digest realm="r", nonce="b", algorithm=SHA-256, qop="auth"'),
-        ]
-    )
+    headers = Headers([("WWW-Authenticate", c) for c in challenges])
     retry = flow.send(SimpleNamespace(status_code=401, headers=headers))
-    p = _params(retry.headers["authorization"])
+    return _params(retry.headers["authorization"])
+
+
+def test_digest_skips_unsupported_challenges():
+    p = _answer(
+        'Digest realm="r", nonce="a", algorithm=SHA-1',
+        'Basic realm="b"',
+        'Digest realm="r", nonce="b", algorithm=SHA-256, qop="auth"',
+    )
     assert (p["nonce"], p["algorithm"]) == ("b", "SHA-256")
+
+
+@pytest.mark.parametrize(
+    ("challenges", "nonce", "algorithm"),
+    [
+        (("MD5", "SHA-256", "SHA-512-256"), "2", "SHA-512-256"),
+        (("SHA-512-256", "SHA-256", "MD5"), "0", "SHA-512-256"),
+        (("MD5", "SHA-256-sess", "MD5-sess"), "1", "SHA-256-SESS"),
+        (("MD5", "MD5-sess"), "0", "MD5"),  # equal strength: the first
+        (("SHA-256", "SHA-1"), "0", "SHA-256"),
+    ],
+)
+def test_digest_answers_the_strongest_challenge(challenges, nonce, algorithm):
+    # RFC 7616 3.7: servers list several algorithms; clients use the strongest.
+    p = _answer(*(f'Digest realm="r", nonce="{i}", qop="auth", algorithm={a}' for i, a in enumerate(challenges)))
+    assert (p["nonce"], p["algorithm"]) == (nonce, algorithm)
+
+
+def test_digest_quoted_strings_are_unescaped_and_escaped():
+    flow = DigestAuth('a"b\\c', "pw").auth_flow(_req())
+    next(flow)
+    challenge = 'Digest realm="r\\"x", nonce="n\\\\1", opaque="o\\"p", qop="auth"'
+    retry = flow.send(_challenge(challenge))
+    header = retry.headers["authorization"]
+    assert 'username="a\\"b\\\\c"' in header
+    assert 'realm="r\\"x"' in header and 'nonce="n\\\\1"' in header and 'opaque="o\\"p"' in header
+    # The hash uses the unescaped values.
+    cnonce = re.search(r'cnonce="([^"]*)"', header)
+    nc = re.search(r"nc=(\w+)", header)
+    response = re.search(r'response="([^"]*)"', header)
+    assert cnonce and nc and response
+    ha1 = _md5('a"b\\c:r"x:pw')
+    ha2 = _md5("GET:/dir/index?x=1")
+    assert response.group(1) == _md5(f"{ha1}:n\\1:{nc.group(1)}:{cnonce.group(1)}:auth:{ha2}")
 
 
 @pytest.mark.parametrize(

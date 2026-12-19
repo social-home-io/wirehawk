@@ -74,11 +74,33 @@ class FunctionAuth(Auth):
 
 
 _DIGEST_PARAM = re.compile(r'(\w+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^\s,]+))')
+_QUOTED_PAIR = re.compile(r"\\(.)", re.DOTALL)
+_QUOTE_SPECIALS = re.compile(r'(["\\])')
+#: Supported algorithms, weakest first (RFC 7616 3.7: prefer the strongest).
 _ALGORITHMS: dict[str, Callable[[bytes], str]] = {
     "MD5": lambda b: hashlib.md5(b, usedforsecurity=False).hexdigest(),
     "SHA-256": lambda b: hashlib.sha256(b).hexdigest(),
     "SHA-512-256": lambda b: hashlib.new("sha512_256", b).hexdigest(),
 }
+_STRENGTH = {name: rank for rank, name in enumerate(_ALGORITHMS)}
+
+
+def _base_algorithm(challenge: dict[str, str]) -> str:
+    return challenge.get("algorithm", "MD5").upper().removesuffix("-SESS")
+
+
+def _parse_challenge(value: str) -> dict[str, str]:
+    """The auth-params of one ``Digest`` challenge, quoted-strings unescaped."""
+    params: dict[str, str] = {}
+    for m in _DIGEST_PARAM.finditer(value):
+        quoted = m.group(2)
+        params[m.group(1).lower()] = _QUOTED_PAIR.sub(r"\1", quoted) if quoted is not None else m.group(3)
+    return params
+
+
+def _quote(value: str) -> str:
+    """``value`` as a quoted-string (RFC 9110 5.6.4): ``"`` and ``\\`` escaped."""
+    return '"' + _QUOTE_SPECIALS.sub(r"\\\1", value) + '"'
 
 
 def _qops(challenge: dict[str, str]) -> list[str]:
@@ -87,7 +109,7 @@ def _qops(challenge: dict[str, str]) -> list[str]:
 
 def _supported(challenge: dict[str, str]) -> bool:
     """Whether :class:`DigestAuth` can answer ``challenge`` (algorithm known; qop absent or offering auth)."""
-    if challenge.get("algorithm", "MD5").upper().removesuffix("-SESS") not in _ALGORITHMS:
+    if _base_algorithm(challenge) not in _ALGORITHMS:
         return False
     qops = _qops(challenge)
     return not qops or "auth" in qops
@@ -96,9 +118,11 @@ def _supported(challenge: dict[str, str]) -> bool:
 class DigestAuth(Auth):
     """RFC 7616 HTTP Digest authentication (MD5, SHA-256, SHA-512-256, their ``-sess`` variants; qop=auth).
 
-    The first ``Digest`` challenge this class supports is answered. When there
-    is none (an unknown algorithm, only ``qop=auth-int``), the 401 response is
-    returned to the caller unchanged, as for a server without a Digest challenge.
+    Of the ``Digest`` challenges this class supports, the one with the
+    strongest algorithm is answered (SHA-512-256, then SHA-256, then MD5; the
+    first on a tie; RFC 7616 3.7). When there is none (an unknown algorithm,
+    only ``qop=auth-int``), the 401 response is returned to the caller
+    unchanged, as for a server without a Digest challenge.
     """
 
     __slots__ = ("_last_nonce", "_nonce_count", "password", "username")
@@ -116,17 +140,18 @@ class DigestAuth(Auth):
         response = yield request
         if response.status_code != 401:
             return
+        best: dict[str, str] | None = None
         for value in response.headers.get_all("www-authenticate"):
             if not value.lower().startswith("digest "):
                 continue
-            params = {
-                m.group(1).lower(): (m.group(2) if m.group(2) is not None else m.group(3))
-                for m in _DIGEST_PARAM.finditer(value[7:])
-            }
-            if _supported(params):
-                request.headers["Authorization"] = self._authorization(request, params)
-                yield request
-                return
+            params = _parse_challenge(value[7:])
+            if _supported(params) and (
+                best is None or _STRENGTH[_base_algorithm(params)] > _STRENGTH[_base_algorithm(best)]
+            ):
+                best = params
+        if best is not None:
+            request.headers["Authorization"] = self._authorization(request, best)
+            yield request
 
     def _authorization(self, request: Request, ch: dict[str, str]) -> str:
         realm = ch.get("realm", "")
@@ -152,15 +177,15 @@ class DigestAuth(Auth):
         else:  # no qop (RFC 2069 compatibility)
             resp = h(f"{ha1}:{nonce}:{ha2}".encode())
         parts = [
-            f'username="{self.username}"',
-            f'realm="{realm}"',
-            f'nonce="{nonce}"',
-            f'uri="{uri}"',
+            f"username={_quote(self.username)}",
+            f"realm={_quote(realm)}",
+            f"nonce={_quote(nonce)}",
+            f"uri={_quote(uri)}",
             f'response="{resp}"',
             f"algorithm={algorithm}",
         ]
         if "opaque" in ch:
-            parts.append(f'opaque="{ch["opaque"]}"')
+            parts.append(f"opaque={_quote(ch['opaque'])}")
         if "auth" in qops:
             parts += ["qop=auth", f"nc={nc}", f'cnonce="{cnonce}"']
         return "Digest " + ", ".join(parts)
