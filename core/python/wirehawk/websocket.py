@@ -206,10 +206,19 @@ class AsyncWebSocket(_WebSocketBase):
         self._waiting = True
         try:
             raw = await asyncio.shield(fut)
+        except asyncio.CancelledError:
+            # The caller was cancelled. The native receive may have completed
+            # in the same loop iteration: its message was not delivered to
+            # anyone, so it stays pending for the next receive().
+            if fut.cancelled():
+                self._pending = None
+            raise
+        except BaseException:
+            self._pending = None  # the receive's error reached this caller
+            raise
         finally:
             self._waiting = False
-            if fut.done():
-                self._pending = None
+        self._pending = None
         return self._note(WSMessage._from_native(raw))
 
     async def receive_text(self) -> str:
