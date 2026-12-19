@@ -56,7 +56,11 @@ class ErrorDetail(IntEnum):
 
 
 class WirehawkError(Exception):
-    """Base class for every wirehawk error."""
+    """Base class of the client, transport, TLS and WebSocket errors.
+
+    :class:`wirehawk.web.HTTPException` is not one: it is raised by handlers
+    to send a response, not reported by wirehawk.
+    """
 
 
 class TransportError(WirehawkError):
