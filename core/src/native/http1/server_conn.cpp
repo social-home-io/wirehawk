@@ -8,7 +8,10 @@
 namespace wh {
 
 namespace {
-constexpr size_t kReadBuf = 64 * 1024;
+// Read buffer: small while idle (memory per keep-alive connection), grown
+// on demand for large heads/uploads, shrunk again between requests.
+constexpr size_t kInitialReadBuf = 4 * 1024;
+constexpr size_t kMaxReadBuf = 64 * 1024;
 
 const char* kBadRequest =
     "HTTP/1.1 %d %s\r\nContent-Type: text/plain\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s";
@@ -202,11 +205,23 @@ H1ServerConn::H1ServerConn(std::shared_ptr<ServerCore> core, std::shared_ptr<Tra
   io = &t_->io();
   llhttp_init(&parser_, HTTP_REQUEST, &H1Callbacks::settings());
   parser_.data = this;
-  rcap_ = kReadBuf;
+  rcap_ = kInitialReadBuf;
   rbuf_ = std::make_unique<char[]>(rcap_);
 }
 
 H1ServerConn::~H1ServerConn() = default;
+
+void H1ServerConn::resize_buffer(size_t cap) {
+  // Only called while no read is pending (the buffer is not in use by asio).
+  size_t used = rend_ - rbeg_;
+  if (cap < used) cap = used;
+  auto nb = std::make_unique<char[]>(cap);
+  if (used) std::memcpy(nb.get(), rbuf_.get() + rbeg_, used);
+  rbuf_ = std::move(nb);
+  rcap_ = cap;
+  rend_ = used;
+  rbeg_ = 0;
+}
 
 void H1ServerConn::start(std::string initial) {
   std::weak_ptr<H1ServerConn> weak = shared_from_this();
@@ -215,6 +230,7 @@ void H1ServerConn::start(std::string initial) {
   });
   set_deadline(cfg_.timeouts.keepalive);
   if (!initial.empty()) {
+    while (rcap_ < initial.size() && rcap_ < kMaxReadBuf) resize_buffer(rcap_ * 2);
     std::memcpy(rbuf_.get(), initial.data(), std::min(initial.size(), rcap_));
     rend_ = std::min(initial.size(), rcap_);
     parse();
@@ -240,12 +256,18 @@ void H1ServerConn::on_deadline() {
 
 void H1ServerConn::do_read() {
   if (reading_ || phase_ == Phase::closed || phase_ == Phase::upgraded || read_eof_) return;
-  if (rbeg_ == rend_) rbeg_ = rend_ = 0;
+  if (rbeg_ == rend_) {
+    rbeg_ = rend_ = 0;
+    // Between requests: give back a buffer that grew for a large message.
+    if (rcap_ > kInitialReadBuf && (phase_ == Phase::idle || phase_ == Phase::head)) resize_buffer(kInitialReadBuf);
+  }
   if (rend_ == rcap_) {
     if (rbeg_ > 0) {
       std::memmove(rbuf_.get(), rbuf_.get() + rbeg_, rend_ - rbeg_);
       rend_ -= rbeg_;
       rbeg_ = 0;
+    } else if (rcap_ < kMaxReadBuf) {
+      resize_buffer(rcap_ * 2);
     } else {
       fail_request(431, "request head too large");
       return;
@@ -276,6 +298,8 @@ void H1ServerConn::on_read(const asio::error_code& ec, size_t n) {
     return;
   }
   rend_ += n;
+  // A read that filled the buffer suggests more is queued: read bigger next time.
+  if (rend_ == rcap_ && rcap_ < kMaxReadBuf) resize_buffer(rcap_ * 2);
   parse();
 }
 

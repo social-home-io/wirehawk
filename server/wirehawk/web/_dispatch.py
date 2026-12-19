@@ -77,11 +77,13 @@ class _DispatchBase:
 class AsyncDispatcher(_DispatchBase):
     """Runs on the event loop. ``async`` handlers run as eager tasks; plain handlers in a thread pool."""
 
-    def __init__(self, app: Application, bridge: LoopBridge, executor: Executor) -> None:
+    def __init__(self, app: Application, bridge: LoopBridge, executor: Executor,
+                 workers: _core.WorkerPool) -> None:
         super().__init__(app)
         self.bridge = bridge
         self.loop = bridge.loop
-        self.executor = executor
+        self.executor = executor  # sync handlers behind async middlewares (need a result future)
+        self.workers = workers  # native pool: sync handlers that send their own response
         self.tasks: set[asyncio.Task[None]] = set()
         self.chain = self._build_chain()
 
@@ -117,7 +119,7 @@ class AsyncDispatcher(_DispatchBase):
             return
         request.match_info = MatchInfo(route, match.params, match.allowed)
         if self.chain is None and not route.is_async:  # type: ignore[union-attr]
-            self.loop.run_in_executor(self.executor, self._run_sync, request, route)
+            self.workers.submit(self._run_sync, request, route)
             return
         task = asyncio.Task(self._run(request, route), loop=self.loop, eager_start=True)
         if not task.done():

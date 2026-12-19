@@ -24,8 +24,14 @@ Pool::Pool(std::shared_ptr<Engine> engine, PoolOptions opts)
 
 Pool::~Pool() = default;
 
-void Pool::request(ClientRequest req, ResponseCb cb) {
+void Pool::request(ClientRequest req, ResponseCb user_cb) {
   auto self = shared_from_this();
+  inflight_.fetch_add(1, std::memory_order_relaxed);
+  // Counts requests until their response head (or error) is delivered.
+  ResponseCb cb = [self, user_cb = std::move(user_cb)](std::shared_ptr<ClientResponse> r, Error e) {
+    self->inflight_.fetch_sub(1, std::memory_order_relaxed);
+    user_cb(std::move(r), std::move(e));
+  };
   io_.submit([self, req = std::move(req), cb = std::move(cb)]() mutable {
     if (self->closed_) {
       cb(nullptr, Error::make(ErrorKind::closed, "client is closed"));

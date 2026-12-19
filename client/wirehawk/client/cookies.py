@@ -136,6 +136,8 @@ class CookieJar:
 
     def header_for(self, url: URL) -> str | None:
         """The Cookie header value for a request to ``url``."""
+        if not self._cookies:
+            return None
         now = time.time()
         with self._lock:
             for key in [k for k, c in self._cookies.items() if c.expired(now)]:

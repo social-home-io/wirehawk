@@ -70,6 +70,7 @@ class H1ServerConn final : public ServerConnection,
   Deadline deadline_;
 
   llhttp_t parser_{};
+  void resize_buffer(size_t cap);
   std::unique_ptr<char[]> rbuf_;
   size_t rcap_ = 0, rbeg_ = 0, rend_ = 0;
   bool reading_ = false;

@@ -147,6 +147,12 @@ void init_client(nb::module_& m) {
       .def_ro("status", &wh::ClientResponse::status)
       .def_ro("version", &wh::ClientResponse::version)
       .def_prop_ro("headers", [](const wh::ClientResponse& r) { return headers_to_list(r.headers); })
+      .def("has_header", [](const wh::ClientResponse& r, const std::string& name) {
+        // Cheap presence check (no header list materialised in Python).
+        for (auto& [k, v] : r.headers)
+          if (wh::iequals(k, name)) return true;
+        return false;
+      }, nb::arg("name"))
       .def("take_body", [](wh::ClientResponse& r) {
         nb::bytes b(r.body.data(), r.body.size());
         std::string().swap(r.body);
@@ -223,7 +229,8 @@ void init_client(nb::module_& m) {
         nb::gil_scoped_release r;
         slot->wait_for(std::chrono::seconds(5));
       })
-      .def_prop_ro("connection_count", &wh::Pool::connection_count);
+      .def_prop_ro("connection_count", &wh::Pool::connection_count)
+      .def_prop_ro("inflight", &wh::Pool::inflight);
 }
 
 }  // namespace whpy

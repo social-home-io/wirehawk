@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import ipaddress
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
@@ -85,6 +86,10 @@ class URL:
     def parse(cls, url: str | URL) -> URL:
         if isinstance(url, URL):
             return url
+        return _parse_cached(cls, url)
+
+    @classmethod
+    def _parse(cls, url: str) -> URL:
         if any(c in _FORBIDDEN for c in url.strip()):
             raise InvalidRequestError("URL contains whitespace or control characters")
         url = url.strip()
@@ -150,10 +155,12 @@ class URL:
         return replace(self, query=query)
 
     def without_credentials(self) -> URL:
+        if not (self.username or self.password):
+            return self
         return replace(self, username="", password="")
 
     def without_fragment(self) -> URL:
-        return replace(self, fragment="")
+        return replace(self, fragment="") if self.fragment else self
 
     def __str__(self) -> str:
         netloc = self.netloc
@@ -163,3 +170,9 @@ class URL:
                 cred += ":" + quote(self.password, safe="")
             netloc = f"{cred}@{netloc}"
         return urlunsplit((self.scheme, netloc, self.path, self.query, self.fragment))
+
+
+@functools.lru_cache(maxsize=512)
+def _parse_cached(cls: type[URL], url: str) -> URL:
+    """URLs are immutable, so repeated requests to the same URL reuse one parse."""
+    return cls._parse(url)

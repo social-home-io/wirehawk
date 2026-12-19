@@ -21,11 +21,14 @@ from wirehawk.tls import TLSConfig
 from .auth import Auth, BasicAuth, FunctionAuth, NoAuth
 from .config import ClientConfig, HTTPVersion, ProxyConfig, RedirectConfig, Timeout
 from .cookies import CookieJar
+from ._pool import PoolGroup
 from .encoding import FilesInput, RequestBodyEncoder
 from .models import Request, Response, TooManyRedirects
 
 __all__ = ["USE_CLIENT_DEFAULT", "AuthInput", "BaseClient", "UseClientDefault"]
 
+
+_REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
 
 class UseClientDefault:
     """Sentinel: fall back to the client's configured value."""
@@ -115,10 +118,13 @@ class BaseClient:
         self._engine = (
             EngineProvider.dedicated(cfg.io_threads) if cfg.io_threads else EngineProvider.shared()
         )
-        self._pools: dict[str | None, _core.Pool] = {}
+        self._pools: dict[str | None, PoolGroup] = {}
         self._pool_lock = threading.Lock()
         self._options_cache: dict[tuple[Any, ...], _core.RequestOptions] = {}
         self._closed = False
+        self._env_proxies: dict[tuple[str, str], ProxyConfig | None] = {}
+        self._bridge: LoopBridge | None = None  # last event loop bridge (async client)
+        self._default_options: list[_core.RequestOptions | None] = [None, None]  # [stream=False, True]
 
     # ---------------------------------------------------------- properties
     @property
@@ -187,23 +193,31 @@ class BaseClient:
         if self.config.proxy is not None:
             return self.config.proxy
         if self.config.trust_env:
-            return ProxyConfig.from_environment(url.scheme, url.host)
+            # Environment proxies are resolved once per (scheme, host) per client.
+            key = (url.scheme, url.host)
+            try:
+                return self._env_proxies[key]
+            except KeyError:
+                proxy = ProxyConfig.from_environment(url.scheme, url.host)
+                if len(self._env_proxies) < 256:
+                    self._env_proxies[key] = proxy
+                return proxy
         return None
 
     def _pool_for(self, url: URL) -> _core.Pool:
         proxy = self._proxy_for(url)
         key = proxy.url if proxy else None
-        pool = self._pools.get(key)
-        if pool is not None:
-            return pool
-        with self._pool_lock:
-            if self._closed:
-                raise RuntimeError("client is closed")
-            pool = self._pools.get(key)
-            if pool is None:
-                pool = _core.Pool.create(self._engine, self.config.pool_options(proxy))
-                self._pools[key] = pool
-            return pool
+        group = self._pools.get(key)
+        if group is None:
+            with self._pool_lock:
+                if self._closed:
+                    raise RuntimeError("client is closed")
+                group = self._pools.get(key)
+                if group is None:
+                    shards = self.config.limits.pool_shards or self._engine.threads
+                    group = PoolGroup(self._engine, self.config.pool_options(proxy), shards)
+                    self._pools[key] = group
+        return group.pick()
 
     def _wire_headers(self, request: Request) -> list[tuple[str, str]]:
         if self.config.cookies and "cookie" not in request.headers:
@@ -213,6 +227,15 @@ class BaseClient:
         return request.headers.raw()
 
     def _options(self, request: Request, stream: bool) -> _core.RequestOptions:
+        if request.timeout is None and request.http_version is None:
+            opts = self._default_options[stream]
+            if opts is not None:
+                return opts
+            opts = self._default_options[stream] = self._build_options(request, stream)
+            return opts
+        return self._build_options(request, stream)
+
+    def _build_options(self, request: Request, stream: bool) -> _core.RequestOptions:
         timeout = request.timeout or self.config.timeout
         version = request.http_version if request.http_version is not None else self.config.http_version
         key = (timeout, stream, int(version), self.config.decompress, self.config.limits.max_response_body)
@@ -242,7 +265,7 @@ class BaseClient:
         )
 
     def _store_cookies(self, response: Response) -> None:
-        if self.config.cookies:
+        if self.config.cookies and response._native.has_header("set-cookie"):
             set_cookie = response.headers.get_all("set-cookie")
             if set_cookie:
                 self.cookies.extract(response.request.url, set_cookie)
@@ -280,15 +303,19 @@ class BaseClient:
               ) -> Generator[Request, Response, Response]:
         """Sans-I/O driver: yields requests to send, receives responses."""
         history: list[Response] = []
+        no_auth = type(auth) is NoAuth
         while True:
-            auth_gen = auth.auth_flow(request)
-            outgoing = next(auth_gen)
-            while True:
-                response = yield outgoing
-                try:
-                    outgoing = auth_gen.send(response)
-                except StopIteration:
-                    break
+            if no_auth:  # fast path: no auth generator
+                response = yield request
+            else:
+                auth_gen = auth.auth_flow(request)
+                outgoing = next(auth_gen)
+                while True:
+                    response = yield outgoing
+                    try:
+                        outgoing = auth_gen.send(response)
+                    except StopIteration:
+                        break
             if not redirects.follow or not response.is_redirect:
                 response.history = history
                 return response
