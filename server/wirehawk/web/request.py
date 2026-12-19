@@ -57,7 +57,13 @@ class BaseRequest:
         raw_path, sep, qs = target.partition("?")
         self._raw_path = raw_path
         self._query_string = qs if sep else ""
-        self._path = unquote(raw_path) if "%" in raw_path else raw_path
+        if not raw_path.isascii():
+            # The engine passes the target's bytes as Latin-1: decode them as
+            # UTF-8, like percent-encoded bytes (request.url.path holds them
+            # percent-encoded, so unquote(request.url.path) == request.path).
+            self._path = unquote(raw_path.encode("latin-1"))
+        else:
+            self._path = unquote(raw_path) if "%" in raw_path else raw_path
 
     # ------------------------------------------------------------ request line
     @property
@@ -97,8 +103,11 @@ class BaseRequest:
 
     @property
     def url(self) -> URL:
-        # Peer-controlled: parsed without the process-wide client URL cache,
-        # host and port from the authority only (never from the target).
+        """The request's URL: host and port from ``Host`` / ``:authority`` only, path and query as sent.
+
+        ``unquote(request.url.path) == request.path``.
+        """
+        # Peer-controlled: parsed without the process-wide client URL cache.
         return URL._for_request(self.scheme, self.host, self._channel.exchange.target)
 
     @property

@@ -33,6 +33,13 @@ _SPECIAL = frozenset(("http", "https", "ws", "wss", "ftp"))
 #: A URL's scheme (RFC 3986 / WHATWG): an input starting with one is no relative reference.
 _SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
 _PATH_END = re.compile(r"[?#]")
+#: Scheme and authority of an absolute-form request target.
+_ABSOLUTE_FORM = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^/?#]*")
+#: Request-target characters a URL does not hold as they are: non-ASCII (bytes
+#: the engine decoded as Latin-1), controls and "#" (it would start a fragment).
+_TARGET_ESCAPE = re.compile(r"[^\x21-\x22\x24-\x7e]")
+#: Printable ASCII except "#": left as sent in a request target.
+_TARGET_SAFE = "".join(chr(c) for c in range(0x21, 0x7F) if c != 0x23)
 #: Longest (escaped) input quoted in an error message.
 _SHOWN_MAX = 200
 
@@ -47,6 +54,17 @@ def _shown(url: str) -> str:
         url = _USERINFO.sub(r"\1\2***@", url, count=1)
     shown = repr(url[: _SHOWN_MAX + 1])
     return shown if len(shown) <= _SHOWN_MAX else shown[:_SHOWN_MAX] + "..."
+
+
+def _escape_target(part: str) -> str:
+    """A request target's path or query as sent, with the bytes a URL does not hold percent-encoded."""
+    if not _TARGET_ESCAPE.search(part):
+        return part
+    try:
+        raw = part.encode("latin-1")  # the bytes on the wire
+    except UnicodeEncodeError as exc:
+        raise InvalidRequestError(f"invalid request target: {_shown(part)}") from exc
+    return quote(raw, safe=_TARGET_SAFE)
 
 
 def _check(url: str) -> None:
@@ -160,20 +178,27 @@ class URL:
         Both are peer-controlled. The server engine has checked ``authority``
         (no ``/``, ``\\``, ``?``, ``#`` or ``@``); it is checked again here, as
         the host must never come from the target (``//evil/x``, ``\\evil``).
+        ``target`` is the request
+        target as the engine passes it (its bytes decoded as Latin-1); path and
+        query are taken as sent, as routing sees them (no dot-segment or
+        backslash normalisation), with non-ASCII bytes and ``#`` percent-encoded.
         """
         if any(c in authority for c in "/\\?#@"):
             raise InvalidRequestError(f"invalid request authority: {_shown(authority)}")
-        if authority and target[:1] == "/":
-            # The authority ends where the target's leading "/" starts: one parse.
-            return cls._parse(f"{scheme}://{authority}{target}")
         origin = cls._parse(f"{scheme}://{authority}/") if authority else cls(scheme=scheme)
         if target == "*":  # asterisk-form (OPTIONS *)
             return replace(origin, path="*")
-        # Origin-form without a Host, or absolute-form: only its path and query count.
-        ref = cls._parse(f"{scheme}://h{target}" if target[:1] == "/" else target)
-        if not ref.scheme:
-            raise InvalidRequestError(f"invalid request target: {_shown(target)}")
-        return replace(origin, path=ref.path, query=ref.query)
+        if target[:1] != "/":
+            # Absolute-form (RFC 9112 3.2.2): the engine has moved its authority
+            # to ``authority``; only the path and query that follow count.
+            m = _ABSOLUTE_FORM.match(target)
+            if m is None:
+                raise InvalidRequestError(f"invalid request target: {_shown(target)}")
+            target = target[m.end() :]
+            target = target if target[:1] == "/" else "/" + target
+        _check(target)
+        path, sep, query = target.partition("?")
+        return replace(origin, path=_escape_target(path), query=_escape_target(query) if sep else "")
 
     # ------------------------------------------------------------ properties
     @property
