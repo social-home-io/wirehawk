@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import ipaddress
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -147,8 +148,15 @@ class ProxyConfig:
         return o
 
     @classmethod
-    def from_environment(cls, scheme: str, host: str) -> ProxyConfig | None:
-        """``HTTPS_PROXY`` / ``HTTP_PROXY`` / ``ALL_PROXY`` honouring ``NO_PROXY``."""
+    def from_environment(cls, scheme: str, host: str, port: int | None = None) -> ProxyConfig | None:
+        """``HTTPS_PROXY`` / ``HTTP_PROXY`` / ``ALL_PROXY`` honouring ``NO_PROXY``.
+
+        ``NO_PROXY`` is a comma-separated list of ``*`` (everything), domain
+        names (``example.com`` / ``.example.com`` also match subdomains),
+        IP addresses and CIDR networks (``10.0.0.0/8``, ``::1``, ``[::1]``),
+        each optionally with ``:port`` (then only requests to that port bypass
+        the proxy).
+        """
         env = {k.lower(): v for k, v in os.environ.items()}
         if "REQUEST_METHOD" in os.environ:
             # CGI (httpoxy): HTTP_PROXY may come from a request's "Proxy:"
@@ -159,10 +167,8 @@ class ProxyConfig:
         no_proxy = env.get("no_proxy", "")
         if no_proxy == "*":
             return None
-        for raw in filter(None, (e.strip().lower() for e in no_proxy.split(","))):
-            entry = raw.lstrip(".")
-            if host == entry or host.endswith("." + entry):
-                return None
+        if any(_no_proxy_matches(e, host, port) for e in no_proxy.split(",")):
+            return None
         url = env.get(f"{scheme}_proxy") or env.get("all_proxy")
         return cls(url) if url else None
 
@@ -191,6 +197,35 @@ class TLSContextCache:
 
     def __len__(self) -> int:
         return len(self._contexts)
+
+
+def _no_proxy_matches(entry: str, host: str, port: int | None) -> bool:
+    """Whether one ``NO_PROXY`` entry covers ``host`` (and ``port``, when the entry names one)."""
+    entry = entry.strip().lower()
+    if not entry:
+        return False
+    entry_port: int | None = None
+    if entry.startswith("["):  # [v6] or [v6]:port
+        address, _, rest = entry[1:].partition("]")
+        if rest.startswith(":") and rest[1:].isdigit():
+            entry_port = int(rest[1:])
+        entry = address
+    elif entry.count(":") == 1:  # host:port / v4:port (a bare IPv6 address has more colons)
+        name, _, digits = entry.partition(":")
+        if digits.isdigit():
+            entry, entry_port = name, int(digits)
+    if entry_port is not None and entry_port != port:
+        return False
+    host = host.lower().strip("[]")
+    try:
+        network = ipaddress.ip_network(entry, strict=False)
+    except ValueError:
+        name = entry.removeprefix("*").lstrip(".")
+        return bool(name) and (host == name or host.endswith("." + name))
+    try:
+        return ipaddress.ip_address(host) in network
+    except ValueError:
+        return False  # a host name never matches an IP entry (no DNS lookups here)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
