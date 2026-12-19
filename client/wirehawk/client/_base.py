@@ -604,10 +604,10 @@ class BaseClient:
     # ------------------------------------------------------------ websocket
     def _ws_target(self, url: str | URL) -> URL:
         """``ws://`` / ``wss://`` as given; http(s) and relative URLs are mapped (``_merge_url`` checks them)."""
-        raw = str(url)
-        if raw.startswith(("ws://", "wss://")):
-            return URL.parse(raw)
-        parsed = self._merge_url(url)
+        parsed = URL.parse(url)
+        if parsed.scheme in ("ws", "wss") and parsed.is_absolute:
+            return parsed
+        parsed = self._merge_url(parsed if parsed.is_absolute else url)
         return replace(parsed, scheme="wss" if parsed.scheme == "https" else "ws")
 
     def _websocket_open(

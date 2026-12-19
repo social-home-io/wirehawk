@@ -156,14 +156,30 @@ def test_lookup_and_store_touch_only_the_hosts_domains(monkeypatch):
     checked.clear()
     assert jar.header_for(U("http://10.0.0.1/")) == "ip=1"
     assert checked == ["ip"]
-    # IP-like suffixes are not parent domains (URL.parse refuses such a host).
+    # IP-like suffixes are not parent domains (URL.parse reads "0.1" as 0.0.0.1, as browsers do).
     assert jar.header_for(URL(scheme="http", host="0.1")) is None
+    assert U("http://0.1/").host == "0.0.0.1"
+
+
+@pytest.mark.parametrize("legacy", ["127.1", "2130706433", "0x7f.0.0.1", "0177.0.0.1"])
+def test_ip_cookies_follow_the_canonical_address_and_stay_host_only(legacy):
+    # Every spelling of an IPv4 address is one host (as in browsers): a cookie
+    # set through one is sent to the others, never to another address.
+    jar = CookieJar()
+    jar.extract(U(f"http://{legacy}/"), ["a=1", "b=2; Domain=127.0.0.1", "c=3; Domain=0.0.1"])
+    assert jar.header_for(U("http://127.0.0.1/")) == "a=1; b=2"
+    assert jar.header_for(U("http://127.0.0.2/")) is None
+    assert jar.header_for(U("http://1.127.0.0.1.example/")) is None
+    v6 = CookieJar()
+    v6.extract(U("http://[0:0::1]/"), ["k=v"])
+    assert v6.header_for(U("http://[::1]/")) == "k=v"
 
 
 def test_empty_labels_do_not_hide_a_public_suffix():
-    # URL.parse refuses "evil.com.."; a jar fed such a URL still refuses "Domain=com..".
+    # WHATWG keeps empty labels ("evil.com.."); the jar still refuses "Domain=com..".
     jar = CookieJar()
-    evil = URL(scheme="http", host="evil.com..")
+    evil = U("http://evil.com../")
+    assert evil.host == "evil.com.."
     jar.extract(evil, ["k=v; Domain=com..", "j=v; Domain=..com"])
     jar.extract(URL(scheme="http", host="a.co.uk"), ["u=1; Domain=co..uk"])
     assert len(jar) == 0

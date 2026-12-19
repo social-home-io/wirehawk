@@ -286,3 +286,28 @@ async def test_keepalive_survives_receive_backpressure(serve):
                     await ws.send_bytes(b"x" * 8192)
                 await ws.send_bytes(b"end")
                 assert await asyncio.wait_for(ws.receive_text(), 10) == "65"
+
+
+@pytest.mark.parametrize(
+    ("spelling", "path"),
+    [
+        ("127.1:{port}", "/x"),  # legacy IPv4 form: a browser connects to 127.0.0.1
+        ("0x7f.0.0.1:{port}", "/x"),
+        ("127.0.0.1:{port}\\@evil.example", "/@evil.example/x"),  # backslash ends the authority
+    ],
+)
+def test_client_connects_to_the_host_it_parsed(serve, spelling, path):
+    """No host confusion: the host the client connects to and sends is the one URL.parse (and a browser) reads."""
+    app = Application()
+
+    @app.get("/{rest:.*}")
+    async def echo(request: Request) -> Response:
+        return Response(body=f"{request.host} {request.path}".encode())
+
+    with serve(app) as srv, Client(config=ClientConfig(trust_env=False)) as c:
+        port = srv.server.addresses[0].port
+        url = "http://" + spelling.format(port=port) + "/x"
+        assert URL.parse(url).host == "127.0.0.1"
+        r = c.get(url)
+        assert r.text == f"127.0.0.1:{port} {path}"
+        assert str(r.request.url) == f"http://127.0.0.1:{port}{path}"

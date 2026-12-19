@@ -3,7 +3,7 @@
 Fast HTTP for Python: an aiohttp-style **server** and a requests-style
 **client**, both with sync *and* async APIs, over **HTTP/1.1, HTTP/2 and
 HTTP/3**, with **WebSockets** and **mutual TLS**. The protocol engine is
-C++20 (Asio, AWS-LC, llhttp, nghttp2, ngtcp2/nghttp3) bound with nanobind;
+C++20 (Asio, AWS-LC, llhttp, nghttp2, ngtcp2/nghttp3, ada) bound with nanobind;
 the Python layer is plain, typed, dataclass-configured OOP.
 
 ```bash
@@ -198,13 +198,16 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   domain (`Client(cookies={...})`, `client.cookies.set(name, value)`) belong
   to the host of `base_url` (or of the first request) and are only sent
   there; `cookie_jar=False` turns the jar off.
-* **URLs:** a backslash in the authority or path is refused (browsers read
-  it as `/`, so `http://a\@b/` would name another host than in a browser).
-  Non-ASCII host names are encoded with Python's `idna` codec, which
-  implements IDNA2003; hosts containing a character that IDNA2003 and
-  IDNA2008 map differently (`ß`, final `ς`, ZWJ, ZWNJ) are refused with
-  `InvalidRequestError` instead of reaching another server than a browser
-  would. Pass the `xn--` form for those names.
+* **URLs** are parsed as browsers parse them (the WHATWG URL Standard, with
+  the bundled [ada](https://github.com/ada-url/ada) parser), so a URL reaches
+  the host a browser would: `\` reads as `/` in http(s) URLs
+  (`http://a\@b/` is host `a`), legacy IPv4 forms are canonical (`127.1` is
+  `127.0.0.1`), non-ASCII host names go through IDNA UTS 46 as browsers
+  apply it (`straße.example` is `xn--strae-oqa.example`), and redirects are
+  resolved with the same rules. Unlike a browser, whitespace and control
+  characters anywhere in a URL are refused with `InvalidRequestError`
+  rather than silently dropped. On the server, `request.url` takes its host
+  from the `Host` / `:authority` only, never from the request target.
 
 ## Performance
 
