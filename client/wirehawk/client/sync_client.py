@@ -37,8 +37,14 @@ class Client(BaseClient):
     """
 
     # ------------------------------------------------------------- sending
-    def send(self, request: Request, *, stream: bool = False, auth: AuthArg = USE_CLIENT_DEFAULT,
-             follow_redirects: FollowArg = USE_CLIENT_DEFAULT) -> Response:
+    def send(
+        self,
+        request: Request,
+        *,
+        stream: bool = False,
+        auth: AuthArg = USE_CLIENT_DEFAULT,
+        follow_redirects: FollowArg = USE_CLIENT_DEFAULT,
+    ) -> Response:
         """Send a prepared request, following redirects and auth challenges."""
         auth_obj = self._effective_auth(auth)
         flow = self._flow(request, auth_obj, self._resolve_redirects(follow_redirects))
@@ -106,8 +112,17 @@ class Client(BaseClient):
         http_version: HTTPVersion | None = None,
     ) -> Response:
         request = self.build_request(
-            method, url, params=params, headers=headers, content=content, data=data, files=files,
-            json=json, cookies=cookies, timeout=timeout, http_version=http_version,
+            method,
+            url,
+            params=params,
+            headers=headers,
+            content=content,
+            data=data,
+            files=files,
+            json=json,
+            cookies=cookies,
+            timeout=timeout,
+            http_version=http_version,
         )
         return self.send(request, auth=auth, follow_redirects=follow_redirects)
 
@@ -151,8 +166,15 @@ class Client(BaseClient):
         return self.request("PATCH", url, **kwargs)
 
     # ------------------------------------------------------------ websocket
-    def websocket(self, url: str | URL, *, headers: HeadersInput = None, subprotocols: Sequence[str] = (),
-                  config: WebSocketConfig | None = None, timeout: TimeoutArg = USE_CLIENT_DEFAULT) -> SyncWebSocket:
+    def websocket(
+        self,
+        url: str | URL,
+        *,
+        headers: HeadersInput = None,
+        subprotocols: Sequence[str] = (),
+        config: WebSocketConfig | None = None,
+        timeout: TimeoutArg = USE_CLIENT_DEFAULT,
+    ) -> SyncWebSocket:
         """Open a WebSocket (``ws://`` / ``wss://``, or an http(s) URL)."""
         target = self._ws_target(url)
         hdrs = Headers(self.headers)
@@ -163,12 +185,18 @@ class Client(BaseClient):
         if subprotocols:
             hdrs["Sec-WebSocket-Protocol"] = ", ".join(subprotocols)
         http_url = URL.parse(str(target).replace("ws", "http", 1))
-        req = Request("GET", http_url, hdrs, timeout=None if isinstance(timeout, UseClientDefault) else Timeout.of(timeout))
+        req_timeout = None if isinstance(timeout, UseClientDefault) else Timeout.of(timeout)
+        req = Request("GET", http_url, hdrs, timeout=req_timeout)
         pool = self._pool_for(http_url)
         ws_cfg = config or self.config.websocket
-        native_ws, response, protocol, extensions = pool.websocket_sync(
-            target.scheme, target.host, target.effective_port, target.target,
-            self._wire_headers(req), self._options(req, False), ws_cfg.to_native(),
+        native_ws, _response, protocol, extensions = pool.websocket_sync(
+            target.scheme,
+            target.host,
+            target.effective_port,
+            target.target,
+            self._wire_headers(req),
+            self._options(req, False),
+            ws_cfg.to_native(),
         )
         if subprotocols and protocol and protocol not in subprotocols:
             native_ws.abort()
@@ -189,5 +217,5 @@ class Client(BaseClient):
         try:
             if not self._closed:
                 self._close_pools()
-        except Exception:  # noqa: BLE001 - interpreter shutdown
+        except Exception:
             pass

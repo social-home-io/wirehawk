@@ -36,8 +36,14 @@ class AsyncClient(BaseClient):
     ...     r = await client.get("https://example.com")
     """
 
-    async def send(self, request: Request, *, stream: bool = False, auth: AuthArg = USE_CLIENT_DEFAULT,
-                   follow_redirects: FollowArg = USE_CLIENT_DEFAULT) -> Response:
+    async def send(
+        self,
+        request: Request,
+        *,
+        stream: bool = False,
+        auth: AuthArg = USE_CLIENT_DEFAULT,
+        follow_redirects: FollowArg = USE_CLIENT_DEFAULT,
+    ) -> Response:
         auth_obj = self._effective_auth(auth)
         flow = self._flow(request, auth_obj, self._resolve_redirects(follow_redirects))
         outgoing = next(flow)
@@ -87,8 +93,7 @@ class AsyncClient(BaseClient):
                 attempts -= 1
                 await asyncio.sleep(delay)
                 delay *= 2
-        response = Response(native, request, elapsed=time.perf_counter() - start, codec=self.config.json,
-                            bridge=bridge)
+        response = Response(native, request, elapsed=time.perf_counter() - start, codec=self.config.json, bridge=bridge)
         self._store_cookies(response)
         return response
 
@@ -110,8 +115,17 @@ class AsyncClient(BaseClient):
         http_version: HTTPVersion | None = None,
     ) -> Response:
         request = self.build_request(
-            method, url, params=params, headers=headers, content=content, data=data, files=files,
-            json=json, cookies=cookies, timeout=timeout, http_version=http_version,
+            method,
+            url,
+            params=params,
+            headers=headers,
+            content=content,
+            data=data,
+            files=files,
+            json=json,
+            cookies=cookies,
+            timeout=timeout,
+            http_version=http_version,
         )
         return await self.send(request, auth=auth, follow_redirects=follow_redirects)
 
@@ -147,9 +161,15 @@ class AsyncClient(BaseClient):
     async def patch(self, url: str | URL, **kwargs: Any) -> Response:
         return await self.request("PATCH", url, **kwargs)
 
-    async def websocket(self, url: str | URL, *, headers: HeadersInput = None, subprotocols: Sequence[str] = (),
-                        config: WebSocketConfig | None = None,
-                        timeout: TimeoutArg = USE_CLIENT_DEFAULT) -> AsyncWebSocket:
+    async def websocket(
+        self,
+        url: str | URL,
+        *,
+        headers: HeadersInput = None,
+        subprotocols: Sequence[str] = (),
+        config: WebSocketConfig | None = None,
+        timeout: TimeoutArg = USE_CLIENT_DEFAULT,
+    ) -> AsyncWebSocket:
         target = self._ws_target(url)
         hdrs = Headers(self.headers)
         for name in ("accept-encoding", "accept"):
@@ -159,21 +179,30 @@ class AsyncClient(BaseClient):
         if subprotocols:
             hdrs["Sec-WebSocket-Protocol"] = ", ".join(subprotocols)
         http_url = URL.parse(str(target).replace("ws", "http", 1))
-        req = Request("GET", http_url, hdrs, timeout=None if isinstance(timeout, UseClientDefault) else Timeout.of(timeout))
+        req_timeout = None if isinstance(timeout, UseClientDefault) else Timeout.of(timeout)
+        req = Request("GET", http_url, hdrs, timeout=req_timeout)
         pool = self._pool_for(http_url)
         bridge = self._bridge
         if bridge is None or bridge.loop is not asyncio.get_running_loop() or bridge.closed:
             bridge = self._bridge = LoopBridge.current()
         ws_cfg = config or self.config.websocket
         fut = bridge.loop.create_future()
-        pool.websocket(target.scheme, target.host, target.effective_port, target.target,
-                       self._wire_headers(req), self._options(req, False), ws_cfg.to_native(), bridge.native, fut)
-        native_ws, response, protocol, extensions = await fut
+        pool.websocket(
+            target.scheme,
+            target.host,
+            target.effective_port,
+            target.target,
+            self._wire_headers(req),
+            self._options(req, False),
+            ws_cfg.to_native(),
+            bridge.native,
+            fut,
+        )
+        native_ws, _response, protocol, extensions = await fut
         if subprotocols and protocol and protocol not in subprotocols:
             native_ws.abort()
             raise ConnectError(f"server selected unexpected subprotocol {protocol!r}")
-        return AsyncWebSocket(native_ws, bridge, subprotocol=protocol, extensions=extensions,
-                              codec=self.config.json)
+        return AsyncWebSocket(native_ws, bridge, subprotocol=protocol, extensions=extensions, codec=self.config.json)
 
     async def aclose(self) -> None:
         self._close_pools()
@@ -188,5 +217,5 @@ class AsyncClient(BaseClient):
         try:
             if not self._closed:
                 self._close_pools()
-        except Exception:  # noqa: BLE001 - interpreter shutdown
+        except Exception:
             pass

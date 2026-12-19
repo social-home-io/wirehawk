@@ -25,13 +25,11 @@ class PyHandle {
   explicit PyHandle(nb::handle h) : obj_(h.ptr()) { Py_XINCREF(obj_); }
   ~PyHandle() {
     if (!obj_ || !Py_IsInitialized()) return;
-    if (PyGILState_Check()) {
-      Py_DECREF(obj_);
-    } else {
-      PyGILState_STATE st = PyGILState_Ensure();
-      Py_DECREF(obj_);
-      PyGILState_Release(st);
-    }
+    // PyGILState_Ensure is re-entrant (cheap when this thread already holds
+    // the GIL) and, unlike PyGILState_Check, part of the stable ABI.
+    PyGILState_STATE st = PyGILState_Ensure();
+    Py_DECREF(obj_);
+    PyGILState_Release(st);
   }
   PyHandle(const PyHandle&) = delete;
   PyHandle& operator=(const PyHandle&) = delete;

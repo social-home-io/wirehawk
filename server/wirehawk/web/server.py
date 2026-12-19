@@ -8,8 +8,8 @@ import os
 import signal
 import sys
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Callable, Coroutine
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -98,8 +98,15 @@ class Server:
         self.addresses.clear()
         for spec in self.config.listen:
             tls, quic = self.config.build_tls(spec)
-            port = native.listen(spec.host, spec.port, tls, reuse_port=spec.reuse_port, backlog=spec.backlog,
-                                 http3=spec.http3, quic_tls=quic)
+            port = native.listen(
+                spec.host,
+                spec.port,
+                tls,
+                reuse_port=spec.reuse_port,
+                backlog=spec.backlog,
+                http3=spec.http3,
+                quic_tls=quic,
+            )
             self.addresses.append(BoundAddress(spec.scheme, spec.host, port, spec.http3))
 
     def _engine(self) -> _core.Engine:
@@ -117,8 +124,9 @@ class Server:
         await self.app.startup()
         loop = asyncio.get_running_loop()
         self._bridge = LoopBridge.for_loop(loop)
-        self._executor = ThreadPoolExecutor(self.config.execution.resolved_handler_threads,
-                                            thread_name_prefix="wirehawk-handler")
+        self._executor = ThreadPoolExecutor(
+            self.config.execution.resolved_handler_threads, thread_name_prefix="wirehawk-handler"
+        )
         self._workers = _core.WorkerPool(self.config.execution.resolved_handler_threads)
         self._dispatcher = AsyncDispatcher(self.app, self._bridge, self._executor, self._workers)
         native = _core.Server(self._engine(), self.config.to_native(), self._dispatcher, self._bridge.native)
@@ -180,8 +188,13 @@ class Server:
         self.app.freeze()
         _run_hooks(self.app.startup)
         self._dispatcher = ThreadedDispatcher(self.app)
-        native = _core.Server(self._engine(), self.config.to_native(), self._dispatcher, None,
-                              self.config.execution.resolved_handler_threads)
+        native = _core.Server(
+            self._engine(),
+            self.config.to_native(),
+            self._dispatcher,
+            None,
+            self.config.execution.resolved_handler_threads,
+        )
         self._listen(native)
         native.start()
         self._native = native
@@ -287,7 +300,7 @@ class WorkerSupervisor:
                 signal.signal(signal.SIGINT, signal.SIG_DFL)
                 signal.signal(signal.SIGTERM, signal.SIG_DFL)
                 Server(self.server.app, self.config).run_single()
-            except BaseException:  # noqa: BLE001
+            except BaseException:
                 log.exception("worker %d crashed", os.getpid())
                 code = 1
             finally:
@@ -331,8 +344,7 @@ class WorkerSupervisor:
                 signal.signal(s, h)  # type: ignore[arg-type]
 
 
-def run_app(app: Application, *, host: str = "127.0.0.1", port: int = 8080,
-            config: ServerConfig | None = None) -> None:
+def run_app(app: Application, *, host: str = "127.0.0.1", port: int = 8080, config: ServerConfig | None = None) -> None:
     """Serve ``app`` (convenience wrapper; pass ``config`` for full control)."""
     if config is None:
         config = replace(app.config, listen=(ListenConfig(host=host, port=port),))

@@ -25,7 +25,7 @@ from .forms import FormData, UploadedFile
 from .middleware import Middleware, SyncMiddleware
 from .request import BaseRequest, Request, SyncRequest
 from .response import EventSourceResponse, FileResponse, Response, ServerSentEvent, StreamResponse, json_response
-from .routing import MatchInfo, Route, RouteTableDef, Router
+from .routing import MatchInfo, Route, Router, RouteTableDef
 from .server import BoundAddress, Server, run_app
 from .static import StaticFiles
 

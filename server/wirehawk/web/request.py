@@ -23,13 +23,21 @@ if TYPE_CHECKING:
 __all__ = ["BaseRequest", "Request", "SyncRequest"]
 
 
-
 class BaseRequest:
     """Request metadata shared by the async and blocking request types."""
 
     __slots__ = (
-        "_body", "_channel", "_cookies", "_headers", "_path", "_query", "_query_string", "_raw_path",
-        "app", "match_info", "state",
+        "_body",
+        "_channel",
+        "_cookies",
+        "_headers",
+        "_path",
+        "_query",
+        "_query_string",
+        "_raw_path",
+        "app",
+        "match_info",
+        "state",
     )
 
     def __init__(self, channel: AsyncChannel | SyncChannel, app: Application, match_info: MatchInfo) -> None:
@@ -218,14 +226,24 @@ class Request(BaseRequest):
         while chunk := await self._channel.read():
             yield chunk
 
-    async def websocket(self, *, protocols: Sequence[str] = (), config: WebSocketConfig | None = None,
-                        headers: Mapping[str, str] | None = None) -> AsyncWebSocket:
+    async def websocket(
+        self,
+        *,
+        protocols: Sequence[str] = (),
+        config: WebSocketConfig | None = None,
+        headers: Mapping[str, str] | None = None,
+    ) -> AsyncWebSocket:
         """Accept a WebSocket upgrade (HTTP/1.1 Upgrade, or extended CONNECT on HTTP/2 and HTTP/3)."""
         hs = WebSocketHandshake.negotiate(self, protocols, config or self.app.config.websocket, headers)
         native = await self._channel.accept_websocket(hs.response_headers, hs.options)
         self.state["_websocket"] = True
-        return AsyncWebSocket(native, self._channel._bridge, subprotocol=hs.subprotocol,
-                              extensions=hs.extensions, codec=self.app.config.json)
+        return AsyncWebSocket(
+            native,
+            self._channel._bridge,
+            subprotocol=hs.subprotocol,
+            extensions=hs.extensions,
+            codec=self.app.config.json,
+        )
 
 
 class SyncRequest(BaseRequest):
@@ -271,12 +289,14 @@ class SyncRequest(BaseRequest):
         while chunk := self._channel.read():
             yield chunk
 
-    def websocket(self, *, protocols: Sequence[str] = (), config: WebSocketConfig | None = None,
-                  headers: Mapping[str, str] | None = None) -> SyncWebSocket:
+    def websocket(
+        self,
+        *,
+        protocols: Sequence[str] = (),
+        config: WebSocketConfig | None = None,
+        headers: Mapping[str, str] | None = None,
+    ) -> SyncWebSocket:
         hs = WebSocketHandshake.negotiate(self, protocols, config or self.app.config.websocket, headers)
         native = self._channel.accept_websocket(hs.response_headers, hs.options)
         self.state["_websocket"] = True
-        return SyncWebSocket(native, subprotocol=hs.subprotocol, extensions=hs.extensions,
-                             codec=self.app.config.json)
-
-
+        return SyncWebSocket(native, subprotocol=hs.subprotocol, extensions=hs.extensions, codec=self.app.config.json)

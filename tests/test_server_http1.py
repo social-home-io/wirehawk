@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 
 import pytest
-
 from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion
 from wirehawk.web import (
     Application,
@@ -120,6 +119,7 @@ async def sse(request: Request) -> EventSourceResponse:
         for i in range(3):
             yield f"event {i}"
             await asyncio.sleep(0)
+
     return EventSourceResponse(events())
 
 
@@ -147,6 +147,7 @@ def make_app(tmp: Path | None = None, **config) -> Application:
         @app.get("/file")
         async def file(request: Request) -> FileResponse:
             return FileResponse(tmp / "big.bin")
+
     return app
 
 
@@ -245,8 +246,13 @@ async def test_files_and_static(serve, cfg, tmp_path):
             assert (r.status_code, r.content, r.headers["content-range"]) == (206, b"2345", "bytes 2-5/100")
             r = await c.get("/static/hello.txt", headers={"Range": "bytes=500-"})
             assert r.status_code == 416
-            for path in ("/static/../secret.txt", "/static/%2e%2e/secret.txt", "/static/..%2fsecret.txt",
-                         "/static/.hidden", "/static/nope"):
+            for path in (
+                "/static/../secret.txt",
+                "/static/%2e%2e/secret.txt",
+                "/static/..%2fsecret.txt",
+                "/static/.hidden",
+                "/static/nope",
+            ):
                 r = await c.get(path)
                 assert r.status_code in (403, 404), path
                 assert b"secret" not in r.content
@@ -295,9 +301,8 @@ def test_threaded_mode(serve, cfg):
 
 def test_threaded_mode_rejects_async_handlers(serve):
     app = make_app()
-    with pytest.raises(TypeError, match="threaded mode"):
-        with serve(app, mode=ExecutionMode.THREADED):
-            pass
+    with pytest.raises(TypeError, match="threaded mode"), serve(app, mode=ExecutionMode.THREADED):
+        pass
 
 
 async def test_middleware(serve, cfg):

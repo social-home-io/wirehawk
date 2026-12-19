@@ -29,7 +29,7 @@ __all__ = [
 class HTTPVersion(IntEnum):
     """Protocol selection for requests."""
 
-    AUTO = 0      # HTTP/2 when ALPN agrees, HTTP/3 via Alt-Svc when enabled
+    AUTO = 0  # HTTP/2 when ALPN agrees, HTTP/3 via Alt-Svc when enabled
     HTTP_1_1 = 1
     HTTP_2 = 2
     HTTP_3 = 3
@@ -132,8 +132,8 @@ class ProxyConfig:
         no_proxy = env.get("no_proxy", "")
         if no_proxy == "*":
             return None
-        for entry in filter(None, (e.strip().lower() for e in no_proxy.split(","))):
-            entry = entry.lstrip(".")
+        for raw in filter(None, (e.strip().lower() for e in no_proxy.split(","))):
+            entry = raw.lstrip(".")
             if host == entry or host.endswith("." + entry):
                 return None
         url = env.get(f"{scheme}_proxy") or env.get("all_proxy")

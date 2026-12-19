@@ -10,7 +10,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Generator, Mapping
 from dataclasses import fields, replace
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 from wirehawk import _core
 from wirehawk._runtime import EngineProvider
@@ -18,17 +18,21 @@ from wirehawk.exceptions import InvalidRequestError
 from wirehawk.http import URL, Headers, HeadersInput, QueryParams
 from wirehawk.tls import TLSConfig
 
+from ._pool import PoolGroup
 from .auth import Auth, BasicAuth, FunctionAuth, NoAuth
 from .config import ClientConfig, HTTPVersion, ProxyConfig, RedirectConfig, Timeout
 from .cookies import CookieJar
-from ._pool import PoolGroup
 from .encoding import FilesInput, RequestBodyEncoder
 from .models import Request, Response, TooManyRedirects
+
+if TYPE_CHECKING:
+    from wirehawk._runtime.bridge import LoopBridge
 
 __all__ = ["USE_CLIENT_DEFAULT", "AuthInput", "BaseClient", "UseClientDefault"]
 
 
 _REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
+
 
 class UseClientDefault:
     """Sentinel: fall back to the client's configured value."""
@@ -106,8 +110,14 @@ def resolve_config(config: ClientConfig | None, overrides: Mapping[str, Any]) ->
 class BaseClient:
     """State and request-building shared by the sync and async clients."""
 
-    def __init__(self, config: ClientConfig | None = None, *, auth: AuthInput = None,
-                 cookies: Mapping[str, str] | None = None, **overrides: Any) -> None:
+    def __init__(
+        self,
+        config: ClientConfig | None = None,
+        *,
+        auth: AuthInput = None,
+        cookies: Mapping[str, str] | None = None,
+        **overrides: Any,
+    ) -> None:
         self.config: ClientConfig = resolve_config(config, overrides)
         cfg = self.config
         self.auth: Auth = _coerce_auth(auth)
@@ -115,9 +125,7 @@ class BaseClient:
         self.base_url: URL | None = URL.parse(cfg.base_url) if cfg.base_url else None
         self.headers: Headers = cfg.default_headers()
         self._encoder = RequestBodyEncoder(cfg.json)
-        self._engine = (
-            EngineProvider.dedicated(cfg.io_threads) if cfg.io_threads else EngineProvider.shared()
-        )
+        self._engine = EngineProvider.dedicated(cfg.io_threads) if cfg.io_threads else EngineProvider.shared()
         self._pools: dict[str | None, PoolGroup] = {}
         self._pool_lock = threading.Lock()
         self._options_cache: dict[tuple[Any, ...], _core.RequestOptions] = {}
@@ -168,8 +176,9 @@ class BaseClient:
         merged = self.headers.copy()
         if headers is not None:
             merged.update(headers)
-        body = self._encoder.encode(content=content, data=data, json=json, files=files,
-                                    json_given=json_given or json is not None)
+        body = self._encoder.encode(
+            content=content, data=data, json=json, files=files, json_given=json_given or json is not None
+        )
         if body.content_type and "content-type" not in merged:
             merged["Content-Type"] = body.content_type
         if cookies:
@@ -299,8 +308,7 @@ class BaseClient:
             headers.pop("cookie", None)  # recomputed from the jar
         return Request(method, url.without_fragment(), headers, content, request.timeout, request.http_version)
 
-    def _flow(self, request: Request, auth: Auth, redirects: RedirectConfig
-              ) -> Generator[Request, Response, Response]:
+    def _flow(self, request: Request, auth: Auth, redirects: RedirectConfig) -> Generator[Request, Response, Response]:
         """Sans-I/O driver: yields requests to send, receives responses."""
         history: list[Response] = []
         no_auth = type(auth) is NoAuth

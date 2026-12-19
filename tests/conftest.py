@@ -10,7 +10,6 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
-
 from wirehawk.client import ClientConfig
 from wirehawk.tls import ClientAuth, TLSConfig
 from wirehawk.web import Application, ExecutionConfig, ExecutionMode, ListenConfig, Server, ServerConfig
@@ -25,8 +24,13 @@ class PKI:
     client_key: Path
 
     def server_tls(self, *, client_auth: ClientAuth = ClientAuth.NONE) -> TLSConfig:
-        return TLSConfig(cert_file=self.server_cert, key_file=self.server_key, ca_file=self.ca,
-                         use_system_store=False, client_auth=client_auth)
+        return TLSConfig(
+            cert_file=self.server_cert,
+            key_file=self.server_key,
+            ca_file=self.ca,
+            use_system_store=False,
+            client_auth=client_auth,
+        )
 
     def client_tls(self, *, with_cert: bool = False) -> TLSConfig:
         extra = {"cert_file": self.client_cert, "key_file": self.client_key} if with_cert else {}
@@ -40,16 +44,66 @@ def _openssl(*args: str, cwd: Path) -> None:
 @pytest.fixture(scope="session")
 def pki(tmp_path_factory: pytest.TempPathFactory) -> PKI:
     d = tmp_path_factory.mktemp("pki")
-    _openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
-             "-keyout", "ca.key", "-out", "ca.pem", "-days", "2", "-subj", "/CN=wirehawk test CA",
-             "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign", cwd=d)
-    for name, ext in (("server", "subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth"),
-                      ("client", "extendedKeyUsage=clientAuth")):
+    _openssl(
+        "req",
+        "-x509",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:P-256",
+        "-nodes",
+        "-keyout",
+        "ca.key",
+        "-out",
+        "ca.pem",
+        "-days",
+        "2",
+        "-subj",
+        "/CN=wirehawk test CA",
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+        "-addext",
+        "keyUsage=critical,keyCertSign",
+        cwd=d,
+    )
+    for name, ext in (
+        ("server", "subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth"),
+        ("client", "extendedKeyUsage=clientAuth"),
+    ):
         (d / f"{name}.ext").write_text(ext + "\n")
-        _openssl("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
-                 "-keyout", f"{name}.key", "-out", f"{name}.csr", "-subj", f"/CN={name}", cwd=d)
-        _openssl("x509", "-req", "-in", f"{name}.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
-                 "-CAcreateserial", "-out", f"{name}.pem", "-days", "2", "-extfile", f"{name}.ext", cwd=d)
+        _openssl(
+            "req",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-256",
+            "-nodes",
+            "-keyout",
+            f"{name}.key",
+            "-out",
+            f"{name}.csr",
+            "-subj",
+            f"/CN={name}",
+            cwd=d,
+        )
+        _openssl(
+            "x509",
+            "-req",
+            "-in",
+            f"{name}.csr",
+            "-CA",
+            "ca.pem",
+            "-CAkey",
+            "ca.key",
+            "-CAcreateserial",
+            "-out",
+            f"{name}.pem",
+            "-days",
+            "2",
+            "-extfile",
+            f"{name}.ext",
+            cwd=d,
+        )
     return PKI(d / "ca.pem", d / "server.pem", d / "server.key", d / "client.pem", d / "client.key")
 
 
@@ -70,7 +124,7 @@ class ServerThread:
             try:
                 self.server = Server(self.app, self.config)
                 self.server.start_threaded()
-            except BaseException as exc:  # noqa: BLE001
+            except BaseException as exc:
                 self._error = exc
             self._ready.set()
             return
@@ -83,7 +137,7 @@ class ServerThread:
 
         try:
             loop.run_until_complete(start())
-        except BaseException as exc:  # noqa: BLE001
+        except BaseException as exc:
             self._error = exc
             self._ready.set()
             return
@@ -122,10 +176,20 @@ def serve() -> Iterator[ServeFn]:
     """``with serve(app, tls=..., mode=...) as srv: srv.url()``"""
     started: list[ServerThread] = []
 
-    def make(app: Application, *, tls: TLSConfig | None = None, http3: bool = False,
-             mode: ExecutionMode = ExecutionMode.AUTO, **config: object) -> ServerThread:
-        base = replace(app.config, listen=(ListenConfig(host="127.0.0.1", port=0, tls=tls, http3=http3),),
-                       execution=ExecutionConfig(mode=mode), **config)
+    def make(
+        app: Application,
+        *,
+        tls: TLSConfig | None = None,
+        http3: bool = False,
+        mode: ExecutionMode = ExecutionMode.AUTO,
+        **config: object,
+    ) -> ServerThread:
+        base = replace(
+            app.config,
+            listen=(ListenConfig(host="127.0.0.1", port=0, tls=tls, http3=http3),),
+            execution=ExecutionConfig(mode=mode),
+            **config,
+        )
         st = ServerThread(app, base)
         started.append(st)
         return st

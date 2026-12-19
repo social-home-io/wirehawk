@@ -6,7 +6,6 @@ import os
 from dataclasses import replace
 
 import pytest
-
 from wirehawk import ConnectError, TLSError
 from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion
 from wirehawk.tls import ClientAuth
@@ -19,12 +18,14 @@ def make_app() -> Application:
     @app.get("/")
     async def index(request: Request) -> Response:
         tls = request.tls
-        return json_response({
-            "version": request.version,
-            "scheme": request.scheme,
-            "tls": tls.version if tls else None,
-            "client_cert": bool(tls and tls.peer_certificate),
-        })
+        return json_response(
+            {
+                "version": request.version,
+                "scheme": request.scheme,
+                "tls": tls.version if tls else None,
+                "client_cert": bool(tls and tls.peer_certificate),
+            }
+        )
 
     @app.post("/echo")
     async def echo(request: Request) -> Response:
@@ -76,7 +77,8 @@ def test_hostname_mismatch_rejected(serve, pki):
 
 
 def test_verify_false(serve, pki):
-    with serve(make_app(), tls=pki.server_tls()) as srv, Client(config=ClientConfig(trust_env=False), verify=False) as c:
+    cfg = ClientConfig(trust_env=False)
+    with serve(make_app(), tls=pki.server_tls()) as srv, Client(config=cfg, verify=False) as c:
         assert c.get(srv.url() + "/").status_code == 200
 
 
@@ -96,8 +98,9 @@ def test_mutual_tls(serve, pki, version):
 
 def test_requests_style_cert_argument(serve, pki):
     with serve(make_app(), tls=pki.server_tls(client_auth=ClientAuth.REQUIRED)) as srv:
-        with Client(config=ClientConfig(trust_env=False), verify=str(pki.ca),
-                    cert=(str(pki.client_cert), str(pki.client_key))) as c:
+        with Client(
+            config=ClientConfig(trust_env=False), verify=str(pki.ca), cert=(str(pki.client_cert), str(pki.client_key))
+        ) as c:
             assert c.get(srv.url(host="localhost") + "/").json()["client_cert"] is True
 
 

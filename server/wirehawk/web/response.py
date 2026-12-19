@@ -47,8 +47,15 @@ class StreamResponse:
 
     __slots__ = ("_channel", "_content", "_cookies", "_eof", "_prepared", "headers", "reason", "status")
 
-    def __init__(self, *, status: int = 200, reason: str | None = None, headers: HeadersInput = None,
-                 content_type: str | None = None, content: BodyChunks | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        status: int = 200,
+        reason: str | None = None,
+        headers: HeadersInput = None,
+        content_type: str | None = None,
+        content: BodyChunks | None = None,
+    ) -> None:
         self.status = status
         self.reason = reason or reason_phrase(status)
         self.headers = Headers(headers)
@@ -73,9 +80,19 @@ class StreamResponse:
     def prepared(self) -> bool:
         return self._prepared
 
-    def set_cookie(self, name: str, value: str, *, max_age: int | None = None, expires: datetime | None = None,
-                   path: str = "/", domain: str | None = None, secure: bool = False, httponly: bool = False,
-                   samesite: Literal["Strict", "Lax", "None"] | None = "Lax") -> None:
+    def set_cookie(
+        self,
+        name: str,
+        value: str,
+        *,
+        max_age: int | None = None,
+        expires: datetime | None = None,
+        path: str = "/",
+        domain: str | None = None,
+        secure: bool = False,
+        httponly: bool = False,
+        samesite: Literal["Strict", "Lax", "None"] | None = "Lax",
+    ) -> None:
         if self._cookies is None:
             self._cookies = SimpleCookie()
         self._cookies[name] = value
@@ -95,8 +112,9 @@ class StreamResponse:
             m["samesite"] = samesite
 
     def del_cookie(self, name: str, *, path: str = "/", domain: str | None = None) -> None:
-        self.set_cookie(name, "", max_age=0, path=path, domain=domain,
-                        expires=datetime(1970, 1, 1, tzinfo=UTC), samesite=None)
+        self.set_cookie(
+            name, "", max_age=0, path=path, domain=domain, expires=datetime(1970, 1, 1, tzinfo=UTC), samesite=None
+        )
 
     def wire_headers(self) -> list[tuple[str, str]]:
         items = self.headers.multi_items()
@@ -168,9 +186,17 @@ class Response(StreamResponse):
 
     __slots__ = ("body",)
 
-    def __init__(self, *, body: bytes | bytearray | memoryview | None = None, text: str | None = None,
-                 status: int = 200, reason: str | None = None, headers: HeadersInput = None,
-                 content_type: str | None = None, charset: str | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        body: bytes | bytearray | memoryview | None = None,
+        text: str | None = None,
+        status: int = 200,
+        reason: str | None = None,
+        headers: HeadersInput = None,
+        content_type: str | None = None,
+        charset: str | None = None,
+    ) -> None:
         if body is not None and text is not None:
             raise ValueError("pass either body or text, not both")
         super().__init__(status=status, reason=reason, headers=headers)
@@ -199,8 +225,9 @@ class Response(StreamResponse):
         self._respond(request)
 
 
-def json_response(data: Any, *, status: int = 200, headers: HeadersInput = None,
-                  codec: JSONCodec = default_codec) -> Response:
+def json_response(
+    data: Any, *, status: int = 200, headers: HeadersInput = None, codec: JSONCodec = default_codec
+) -> Response:
     """``Response`` with a JSON body (serialised by nbjson)."""
     return Response(body=codec.dumps(data), status=status, headers=headers, content_type="application/json")
 
@@ -230,10 +257,14 @@ class EventSourceResponse(StreamResponse):
 
     __slots__ = ()
 
-    def __init__(self, events: Iterable[ServerSentEvent | str] | AsyncIterable[ServerSentEvent | str], *,
-                 status: int = 200, headers: HeadersInput = None) -> None:
-        super().__init__(status=status, headers=headers, content_type="text/event-stream",
-                         content=self._encode(events))
+    def __init__(
+        self,
+        events: Iterable[ServerSentEvent | str] | AsyncIterable[ServerSentEvent | str],
+        *,
+        status: int = 200,
+        headers: HeadersInput = None,
+    ) -> None:
+        super().__init__(status=status, headers=headers, content_type="text/event-stream", content=self._encode(events))
         self.headers.setdefault("Cache-Control", "no-cache")
 
     @staticmethod
@@ -242,9 +273,11 @@ class EventSourceResponse(StreamResponse):
             return (ev if isinstance(ev, ServerSentEvent) else ServerSentEvent(str(ev))).encode()
 
         if isinstance(events, AsyncIterable):
+
             async def agen():
                 async for ev in events:
                     yield one(ev)
+
             return agen()
         return (one(ev) for ev in events)
 
@@ -266,8 +299,15 @@ class FileResponse(StreamResponse):
 
     INLINE_LIMIT = 256 * 1024  # smaller files are sent in a single respond()
 
-    def __init__(self, path: str | os.PathLike[str], *, chunk_size: int = 256 * 1024, status: int = 200,
-                 headers: HeadersInput = None, content_type: str | None = None) -> None:
+    def __init__(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        chunk_size: int = 256 * 1024,
+        status: int = 200,
+        headers: HeadersInput = None,
+        content_type: str | None = None,
+    ) -> None:
         super().__init__(status=status, headers=headers, content_type=content_type)
         self.path = Path(path)
         self.chunk_size = chunk_size

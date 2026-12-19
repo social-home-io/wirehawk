@@ -34,8 +34,13 @@ class WebSocketHandshake:
         return ex.upgrade and request.headers.get("upgrade", "").lower() == "websocket"
 
     @classmethod
-    def negotiate(cls, request: BaseRequest, protocols: Sequence[str], config: WebSocketConfig,
-                  extra_headers: Mapping[str, str] | None) -> WebSocketHandshake:
+    def negotiate(
+        cls,
+        request: BaseRequest,
+        protocols: Sequence[str],
+        config: WebSocketConfig,
+        extra_headers: Mapping[str, str] | None,
+    ) -> WebSocketHandshake:
         ex = request._channel.exchange
         h = request.headers
         out: list[tuple[str, str]] = []

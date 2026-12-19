@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from .config import ServerConfig
 from .middleware import MiddlewareFunc
-from .routing import Handler, Route, RouteTableDef, Router
+from .routing import Handler, Route, Router, RouteTableDef
 from .static import StaticFiles
 
 if TYPE_CHECKING:
@@ -74,6 +74,7 @@ class Application(MutableMapping[str, Any]):
         def decorator(handler: Handler) -> Handler:
             self.add_route(method, path, handler, name=name)
             return handler
+
         return decorator
 
     def get(self, path: str, **kw: Any) -> Callable[[Handler], Handler]:
@@ -93,10 +94,12 @@ class Application(MutableMapping[str, Any]):
 
     def websocket(self, path: str, **kw: Any) -> Callable[[Handler], Handler]:
         """Route for WebSocket handlers (GET upgrades and HTTP/2-3 extended CONNECT)."""
+
         def decorator(handler: Handler) -> Handler:
             self.add_route("GET", path, handler, **kw)
             self.add_route("CONNECT", path, handler)
             return handler
+
         return decorator
 
     def add_static(self, prefix: str, directory: str | Path, *, name: str | None = None, **options: Any) -> Route:

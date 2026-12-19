@@ -1,0 +1,28 @@
+name: Benchmarks
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * 0"
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - run: sudo apt-get update && sudo apt-get install -y wrk
+      - run: pip install ./core ./client ./server aiohttp httpx requests uvloop
+      - name: Server benchmark
+        run: PY=python benchmarks/run_server_bench.sh 10s 256 | tee server.txt
+      - name: Client benchmark
+        run: |
+          WH_PROCS=2 python benchmarks/servers.py wirehawk-async 18091 &
+          sleep 3
+          python benchmarks/client_bench.py http://127.0.0.1:18091/ 20000 64 | tee client.txt
+      - run: cat server.txt client.txt >> "$GITHUB_STEP_SUMMARY"

@@ -248,7 +248,11 @@ class CompressionConfig:
     codings: Sequence[str] = ("br", "zstd", "gzip")  # server preference order
     level: int = -1  # codec default
     content_types: Sequence[str] = (
-        "text/", "application/json", "application/javascript", "application/xml", "image/svg+xml",
+        "text/",
+        "application/json",
+        "application/javascript",
+        "application/xml",
+        "image/svg+xml",
     )
 
     def __post_init__(self) -> None:

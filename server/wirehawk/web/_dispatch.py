@@ -69,16 +69,22 @@ class _DispatchBase:
         if self.access_log is None:
             return
         status = response.status if response is not None else 101
-        self.access_log.log(self.config.access_log.level, '%s "%s %s HTTP/%s" %d %.3fms',
-                            request.remote[0], request.method, request.raw_path, request.version, status,
-                            (time.perf_counter() - start) * 1000)
+        self.access_log.log(
+            self.config.access_log.level,
+            '%s "%s %s HTTP/%s" %d %.3fms',
+            request.remote[0],
+            request.method,
+            request.raw_path,
+            request.version,
+            status,
+            (time.perf_counter() - start) * 1000,
+        )
 
 
 class AsyncDispatcher(_DispatchBase):
     """Runs on the event loop. ``async`` handlers run as eager tasks; plain handlers in a thread pool."""
 
-    def __init__(self, app: Application, bridge: LoopBridge, executor: Executor,
-                 workers: _core.WorkerPool) -> None:
+    def __init__(self, app: Application, bridge: LoopBridge, executor: Executor, workers: _core.WorkerPool) -> None:
         super().__init__(app)
         self.bridge = bridge
         self.loop = bridge.loop
@@ -140,7 +146,7 @@ class AsyncDispatcher(_DispatchBase):
         except asyncio.CancelledError:
             request._channel.abort()
             raise
-        except BaseException as exc:  # noqa: BLE001 - report every handler failure
+        except BaseException as exc:
             response = await self._fail(request, exc)
         self.log_access(request, response, start)
 
@@ -154,7 +160,7 @@ class AsyncDispatcher(_DispatchBase):
             return response
         try:
             await response.send_async(request)
-        except Exception:  # noqa: BLE001
+        except Exception:
             request._channel.abort()
         return response
 
@@ -167,7 +173,7 @@ class AsyncDispatcher(_DispatchBase):
             response = self.finalize(sreq, route.handler(sreq))
             if response is not None:
                 response.send_sync(sreq)
-        except BaseException as exc:  # noqa: BLE001
+        except BaseException as exc:
             response = _send_error_sync(self, sreq, exc)
         self.log_access(sreq, response, start)
 
@@ -203,7 +209,7 @@ class ThreadedDispatcher(_DispatchBase):
             response = self.finalize(request, self.chain(request))
             if response is not None:
                 response.send_sync(request)
-        except BaseException as exc:  # noqa: BLE001
+        except BaseException as exc:
             response = _send_error_sync(self, request, exc)
         self.log_access(request, response, start)
 
@@ -225,6 +231,6 @@ def _send_error_sync(d: _DispatchBase, request: SyncRequest, exc: BaseException)
         return response
     try:
         response.send_sync(request)
-    except Exception:  # noqa: BLE001
+    except Exception:
         request._channel.abort()
     return response

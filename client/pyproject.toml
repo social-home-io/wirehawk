@@ -24,4 +24,4 @@ classifiers = [
 Homepage = "https://github.com/social-home-io/wirehawk"
 
 [tool.hatch.build.targets.wheel]
-packages = ["wirehawk/client"]
+only-include = ["wirehawk/client"]

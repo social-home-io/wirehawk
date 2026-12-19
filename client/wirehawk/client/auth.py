@@ -84,7 +84,7 @@ _ALGORITHMS: dict[str, Callable[[bytes], str]] = {
 class DigestAuth(Auth):
     """RFC 7616 HTTP Digest authentication (MD5, SHA-256, qop=auth)."""
 
-    __slots__ = ("_nonce_count", "_last_nonce", "password", "username")
+    __slots__ = ("_last_nonce", "_nonce_count", "password", "username")
 
     def __init__(self, username: str, password: str) -> None:
         self.username = username
@@ -104,8 +104,10 @@ class DigestAuth(Auth):
         )
         if challenge is None:
             return
-        params = {m.group(1).lower(): (m.group(2) if m.group(2) is not None else m.group(3))
-                  for m in _DIGEST_PARAM.finditer(challenge[7:])}
+        params = {
+            m.group(1).lower(): (m.group(2) if m.group(2) is not None else m.group(3))
+            for m in _DIGEST_PARAM.finditer(challenge[7:])
+        }
         request.headers["Authorization"] = self._authorization(request, params)
         yield request
 

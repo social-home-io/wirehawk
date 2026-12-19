@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import pytest
-
 from wirehawk import WebSocketClosed
 from wirehawk.client import AsyncClient, Client, ClientConfig
 from wirehawk.web import Application, Request, SyncRequest, WebSocketConfig, WSMsgType

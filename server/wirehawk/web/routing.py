@@ -22,8 +22,9 @@ class MatchInfo(dict[str, str]):
 
     __slots__ = ("allowed", "route")
 
-    def __init__(self, route: Route | None = None, params: Mapping[str, str] | None = None,
-                 allowed: frozenset[str] = frozenset()) -> None:
+    def __init__(
+        self, route: Route | None = None, params: Mapping[str, str] | None = None, allowed: frozenset[str] = frozenset()
+    ) -> None:
         super().__init__(params or {})
         self.route = route
         self.allowed = allowed  # methods valid for the path when no route matched (405)
@@ -68,7 +69,7 @@ class Route:
         if self.prefix:
             base = self.path.rstrip("/")
             if path == base or path.startswith(base + "/"):
-                return {"tail": path[len(base) + 1:]}
+                return {"tail": path[len(base) + 1 :]}
             return None
         if self.regex is None:
             return {} if path == self.path else None
@@ -83,6 +84,7 @@ class Route:
         def sub(m: re.Match[str]) -> str:
             value = params[m.group("name")]
             return quote(str(value), safe="")
+
         return _PARAM.sub(sub, self.path)
 
 
@@ -100,7 +102,7 @@ def _compile(path: str) -> re.Pattern[str]:
     pos = 0
     names: set[str] = set()
     for m in _PARAM.finditer(path):
-        parts.append(re.escape(path[pos:m.start()]))
+        parts.append(re.escape(path[pos : m.start()]))
         name, rx = m.group("name"), m.group("regex")
         if name in names:
             raise ValueError(f"duplicate route parameter {name!r} in {path!r}")
@@ -202,6 +204,7 @@ class RouteTableDef:
         def decorator(handler: Handler) -> Handler:
             self.routes.append(RouteDef(method, path, handler, name))
             return handler
+
         return decorator
 
     def get(self, path: str, **kw: Any) -> Callable[[Handler], Handler]:

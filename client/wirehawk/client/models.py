@@ -71,13 +71,20 @@ class Response:
         "_tls",
         "elapsed",
         "history",
+        "http_version",
         "request",
         "status_code",
-        "http_version",
     )
 
-    def __init__(self, native: _core.Response, request: Request, *, elapsed: float,
-                 codec: JSONCodec = default_codec, bridge: LoopBridge | None = None) -> None:
+    def __init__(
+        self,
+        native: _core.Response,
+        request: Request,
+        *,
+        elapsed: float,
+        codec: JSONCodec = default_codec,
+        bridge: LoopBridge | None = None,
+    ) -> None:
         self._native = native
         self.request = request
         self.status_code: int = native.status
