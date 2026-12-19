@@ -67,7 +67,23 @@ async def test_pool_timeout(serve):
 
 
 # ------------------------------------------------- write timeouts bound stalls
+# Both sides of a transfer are paced by bytes, not by sleeps per recv()/chunk:
+# how much one call moves depends on kernel buffer sizes, so per-call sleeps
+# made the duration (the tests' precondition) vary between machines. Paced,
+# a transfer lasts at least size / rate, however slow or fast the runner.
 BIG = 24 * 1024 * 1024
+UPLOAD = 16 * 1024 * 1024
+# Rates: slow enough that the transfers last several write timeouts, fast
+# enough that a writer blocked on a full socket buffer (Linux and macOS
+# auto-tune them to a few MiB, and the kernel wakes the writer only when much
+# of it drained) still sees progress well within the timeout.
+DOWNLOAD_RATE = 16 * 1024 * 1024  # bytes/s: 24 MiB take >= 1.5 s, write timeout 0.5 s
+UPLOAD_RATE = 8 * 1024 * 1024  # bytes/s: 16 MiB take >= 2 s, write timeout 1 s
+
+
+def _pace(start: float, done: int, rate: int) -> float:
+    """Seconds to wait so that ``done`` bytes took at least ``done / rate`` since ``start``."""
+    return max(0.0, start + done / rate - time.monotonic())
 
 
 def big_app() -> Application:
@@ -80,9 +96,10 @@ def big_app() -> Application:
     @app.post("/sink")
     async def sink(request: Request) -> Response:
         n = 0
+        start = time.monotonic()
         async for chunk in request.iter_chunks():
             n += len(chunk)
-            await asyncio.sleep(0.02)  # a slow consumer: the upload makes steady progress
+            await asyncio.sleep(_pace(start, n, UPLOAD_RATE))  # a slow, steady consumer
         return Response(text=str(n))
 
     return app
@@ -90,7 +107,7 @@ def big_app() -> Application:
 
 def test_server_write_timeout_is_progress_based(serve):
     """A slow but steady reader outlives the write timeout (it bounds stalls only)."""
-    with serve(big_app(), timeouts=ServerTimeouts(write=0.4)) as srv:
+    with serve(big_app(), timeouts=ServerTimeouts(write=0.5)) as srv:
         port = srv.server.addresses[0].port
         with socket.socket() as s:
             s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 64 * 1024)
@@ -104,20 +121,20 @@ def test_server_write_timeout_is_progress_based(serve):
                 if not data:
                     break
                 got += len(data)
-                time.sleep(0.002)
+                time.sleep(_pace(start, got, DOWNLOAD_RATE))
             elapsed = time.monotonic() - start
         assert got > BIG, f"connection closed after {got} bytes ({elapsed:.2f}s)"
-        assert elapsed > 0.4  # the transfer really took longer than the timeout
+        assert elapsed >= BIG / DOWNLOAD_RATE - 0.1  # paced: it outlived the 0.5 s timeout
 
 
 async def test_client_write_timeout_is_progress_based(serve):
-    # The kernel wakes a blocked writer only once much of its (auto-tuned, MBs)
-    # send buffer drained, so even steady progress arrives in bursts of a few
-    # hundred ms at this consumer's ~3 MB/s: the timeout leaves room for that.
-    cfg = ClientConfig(trust_env=False, timeout=Timeout(connect=5, read=5, write=1.0, pool=5))
+    cfg = ClientConfig(trust_env=False, timeout=Timeout(connect=5, read=10, write=1.0, pool=5))
     with serve(big_app()) as srv:
         async with AsyncClient(config=cfg) as c:
             start = time.monotonic()
-            r = await c.post(srv.url() + "/sink", content=b"y" * (8 * 1024 * 1024))
-            assert r.text == str(8 * 1024 * 1024)
-            assert time.monotonic() - start > 1.0  # the upload outlived the write timeout
+            r = await c.post(srv.url() + "/sink", content=b"y" * UPLOAD)
+            assert r.text == str(UPLOAD)
+            # Paced: the upload outlived the 1 s write timeout. It is larger
+            # than the client's send plus the server's receive buffer, so the
+            # client's writes really blocked.
+            assert time.monotonic() - start >= UPLOAD / UPLOAD_RATE - 0.1
