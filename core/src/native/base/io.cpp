@@ -36,10 +36,18 @@ void IoThread::stop() {
   guard_.reset();
   ctx_.stop();
   if (thread_.joinable()) {
-    if (std::this_thread::get_id() == thread_.get_id())
+    if (std::this_thread::get_id() == thread_.get_id()) {
       thread_.detach();
-    else
-      thread_.join();
+      return;
+    }
+    thread_.join();
+  }
+  // Tasks submitted after the loop stopped will never run; drop them now so
+  // objects they capture (which may own this Engine) are released.
+  std::vector<std::function<void()>> dropped;
+  {
+    std::lock_guard lk(mu_);
+    dropped.swap(pending_);
   }
 }
 
@@ -83,6 +91,21 @@ Engine::Engine(unsigned threads) {
 
 Engine::~Engine() { stop(); }
 
+std::shared_ptr<Engine> Engine::create(unsigned threads) {
+  return std::shared_ptr<Engine>(new Engine(threads), [](Engine* e) {
+    if (e->on_engine_thread())
+      std::thread([e] { delete e; }).detach();
+    else
+      delete e;
+  });
+}
+
+bool Engine::on_engine_thread() const noexcept {
+  for (auto& t : threads_)
+    if (t->in_thread()) return true;
+  return false;
+}
+
 void Engine::stop() {
   if (stopped_.exchange(true)) return;
   for (auto& t : threads_) t->stop();
@@ -100,7 +123,7 @@ std::shared_ptr<Engine> Engine::default_engine() {
   if (!e) {
     unsigned n = std::thread::hardware_concurrency();
     n = n == 0 ? 1 : (n > 4 ? 4 : n);
-    e = std::make_shared<Engine>(n);
+    e = Engine::create(n);
     weak = e;
   }
   return e;

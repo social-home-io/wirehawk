@@ -1,0 +1,327 @@
+"""Server configuration.
+
+Every knob is a frozen dataclass; :class:`ServerConfig` composes them and
+translates to the native structs with :meth:`ServerConfig.to_native`.
+
+>>> ServerConfig(
+...     listen=[ListenConfig(port=8443, tls=TLSConfig(cert_file="c.pem", key_file="k.pem"), http3=True)],
+...     limits=LimitsConfig(max_body_size=16 * 1024 * 1024),
+...     execution=ExecutionConfig(mode=ExecutionMode.ASYNC),
+... )
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from enum import Enum
+
+from wirehawk import _core
+from wirehawk.json import JSONCodec, default_codec
+from wirehawk.tls import TLSConfig
+from wirehawk.websocket import WebSocketConfig
+
+__all__ = [
+    "AccessLogConfig",
+    "CompressionConfig",
+    "ExecutionConfig",
+    "ExecutionMode",
+    "HTTP1Config",
+    "HTTP2Config",
+    "HTTP3Config",
+    "LimitsConfig",
+    "ListenConfig",
+    "ServerConfig",
+    "TimeoutsConfig",
+    "WorkersConfig",
+]
+
+
+def _positive(name: str, value: float, *, allow_zero: bool = False) -> None:
+    if value < 0 or (value == 0 and not allow_zero):
+        raise ValueError(f"{name} must be {'>= 0' if allow_zero else '> 0'}, got {value!r}")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ListenConfig:
+    """One listening address. TLS enables HTTPS (h2 via ALPN); ``http3`` adds a QUIC listener on the same port."""
+
+    host: str = "127.0.0.1"
+    port: int = 8080
+    tls: TLSConfig | None = None
+    http3: bool = False
+    reuse_port: bool = False
+    backlog: int = 1024
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.port <= 65535:
+            raise ValueError(f"port out of range: {self.port}")
+        if self.http3 and self.tls is None:
+            raise ValueError("HTTP/3 requires TLS (set ListenConfig.tls)")
+        if self.tls is not None and not self.tls.has_identity:
+            raise ValueError("server TLS needs a certificate (cert_file/key_file or pkcs12)")
+
+    @property
+    def scheme(self) -> str:
+        return "https" if self.tls else "http"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LimitsConfig:
+    """Request size and connection limits (protect against abuse)."""
+
+    max_request_line: int = 8 * 1024
+    max_header_size: int = 16 * 1024
+    max_headers: int = 128
+    max_body_size: int = 64 * 1024 * 1024  # 0 = unlimited
+    inline_body_limit: int = 256 * 1024  # bodies up to this size arrive with the request
+    body_high_water: int = 1024 * 1024  # streamed-body backpressure threshold
+    max_connections: int = 0  # 0 = unlimited
+
+    def __post_init__(self) -> None:
+        for name in ("max_request_line", "max_header_size", "max_headers", "body_high_water"):
+            _positive(name, getattr(self, name))
+        for name in ("max_body_size", "inline_body_limit", "max_connections"):
+            _positive(name, getattr(self, name), allow_zero=True)
+
+    def to_native(self) -> _core.ServerLimits:
+        n = _core.ServerLimits()
+        n.max_request_line = self.max_request_line
+        n.max_header_size = self.max_header_size
+        n.max_headers = self.max_headers
+        n.max_body_size = self.max_body_size
+        n.inline_body_limit = self.inline_body_limit
+        n.body_high_water = self.body_high_water
+        n.max_connections = self.max_connections
+        return n
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class TimeoutsConfig:
+    """Connection timeouts in seconds."""
+
+    keepalive: float = 75.0
+    request_header: float = 30.0
+    body_read: float = 60.0
+    write: float = 60.0
+    tls_handshake: float = 10.0
+    shutdown_grace: float = 10.0  # time in-flight requests get on shutdown
+
+    def __post_init__(self) -> None:
+        for name in ("keepalive", "request_header", "body_read", "write", "tls_handshake"):
+            _positive(name, getattr(self, name))
+        _positive("shutdown_grace", self.shutdown_grace, allow_zero=True)
+
+    def to_native(self) -> _core.ServerTimeouts:
+        n = _core.ServerTimeouts()
+        n.keepalive = self.keepalive
+        n.request_header = self.request_header
+        n.body_read = self.body_read
+        n.write = self.write
+        n.tls_handshake = self.tls_handshake
+        return n
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class HTTP1Config:
+    enabled: bool = True
+    keepalive: bool = True
+    max_pipelined: int = 16
+
+    def to_native(self) -> _core.Http1Settings:
+        n = _core.Http1Settings()
+        n.enabled = self.enabled
+        n.keepalive = self.keepalive
+        n.max_pipelined = self.max_pipelined
+        return n
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class HTTP2Config:
+    enabled: bool = True
+    cleartext: bool = True  # h2c (prior knowledge) on plaintext listeners
+    max_concurrent_streams: int = 128
+    initial_window_size: int = 1024 * 1024
+    connection_window_size: int = 16 * 1024 * 1024
+    max_frame_size: int = 16 * 1024
+    max_header_list_size: int = 64 * 1024
+    enable_connect_protocol: bool = True  # RFC 8441 WebSockets over HTTP/2
+    max_rst_per_second: int = 100  # rapid-reset (CVE-2023-44487) mitigation
+
+    def __post_init__(self) -> None:
+        if not 16384 <= self.max_frame_size <= 16777215:
+            raise ValueError("max_frame_size must be in [16384, 16777215]")
+        if self.initial_window_size > 2**31 - 1 or self.connection_window_size > 2**31 - 1:
+            raise ValueError("HTTP/2 window sizes must be < 2**31")
+
+    def to_native(self) -> _core.Http2Settings:
+        n = _core.Http2Settings()
+        n.enabled = self.enabled
+        n.cleartext = self.cleartext
+        n.max_concurrent_streams = self.max_concurrent_streams
+        n.initial_window_size = self.initial_window_size
+        n.connection_window_size = self.connection_window_size
+        n.max_frame_size = self.max_frame_size
+        n.max_header_list_size = self.max_header_list_size
+        n.enable_connect_protocol = self.enable_connect_protocol
+        n.max_rst_per_second = self.max_rst_per_second
+        return n
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class HTTP3Config:
+    """QUIC/HTTP/3 settings (used by listeners with ``http3=True``)."""
+
+    max_streams_bidi: int = 100
+    idle_timeout: float = 30.0
+    initial_max_data: int = 16 * 1024 * 1024
+    initial_max_stream_data: int = 1024 * 1024
+    alt_svc_max_age: int = 86400
+    enable_connect_protocol: bool = True  # RFC 9220 WebSockets over HTTP/3
+
+    def to_native(self, enabled: bool) -> _core.Http3Settings:
+        n = _core.Http3Settings()
+        n.enabled = enabled
+        n.max_streams_bidi = self.max_streams_bidi
+        n.idle_timeout = self.idle_timeout
+        n.initial_max_data = self.initial_max_data
+        n.initial_max_stream_data = self.initial_max_stream_data
+        n.alt_svc_max_age = self.alt_svc_max_age
+        n.enable_connect_protocol = self.enable_connect_protocol
+        return n
+
+
+class ExecutionMode(str, Enum):
+    """How handlers run.
+
+    * ``AUTO``: asyncio loop; ``async def`` handlers run on the loop, plain
+      ``def`` handlers in a thread pool. Supports everything.
+    * ``ASYNC``: same as AUTO (explicit).
+    * ``THREADED``: no event loop; native worker threads call plain ``def``
+      handlers directly (lowest overhead for blocking code). ``async def``
+      handlers are rejected at startup.
+    """
+
+    AUTO = "auto"
+    ASYNC = "async"
+    THREADED = "threaded"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ExecutionConfig:
+    mode: ExecutionMode = ExecutionMode.AUTO
+    io_threads: int = 0  # native I/O threads; 0 = min(4, cpu count)
+    handler_threads: int = 0  # sync-handler threads; 0 = min(32, cpu + 4)
+    loop_factory: Callable[[], asyncio.AbstractEventLoop] | None = None  # e.g. uvloop.new_event_loop
+
+    @property
+    def resolved_io_threads(self) -> int:
+        return self.io_threads or max(1, min(4, os.cpu_count() or 1))
+
+    @property
+    def resolved_handler_threads(self) -> int:
+        return self.handler_threads or min(32, (os.cpu_count() or 1) + 4)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class WorkersConfig:
+    """Multi-process serving: ``processes`` > 1 forks workers sharing the ports via SO_REUSEPORT."""
+
+    processes: int = 1
+    restart_on_crash: bool = True
+
+    def __post_init__(self) -> None:
+        _positive("processes", self.processes)
+        if self.processes > 1 and os.name == "nt":
+            raise ValueError("multiple worker processes are not supported on Windows")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CompressionConfig:
+    """Automatic response compression (applies to complete, non-streamed bodies)."""
+
+    enabled: bool = False
+    min_size: int = 1024
+    codings: Sequence[str] = ("br", "zstd", "gzip")  # server preference order
+    level: int = -1  # codec default
+    content_types: Sequence[str] = (
+        "text/", "application/json", "application/javascript", "application/xml", "image/svg+xml",
+    )
+
+    def __post_init__(self) -> None:
+        bad = set(self.codings) - {"br", "zstd", "gzip", "deflate"}
+        if bad:
+            raise ValueError(f"unsupported codings: {sorted(bad)}")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class AccessLogConfig:
+    enabled: bool = False
+    logger: str = "wirehawk.access"
+    level: int = logging.INFO
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ServerConfig:
+    """Complete server configuration."""
+
+    listen: Sequence[ListenConfig] = (ListenConfig(),)
+    limits: LimitsConfig = field(default_factory=LimitsConfig)
+    timeouts: TimeoutsConfig = field(default_factory=TimeoutsConfig)
+    http1: HTTP1Config = field(default_factory=HTTP1Config)
+    http2: HTTP2Config = field(default_factory=HTTP2Config)
+    http3: HTTP3Config = field(default_factory=HTTP3Config)
+    execution: ExecutionConfig = field(default_factory=ExecutionConfig)
+    workers: WorkersConfig = field(default_factory=WorkersConfig)
+    compression: CompressionConfig = field(default_factory=CompressionConfig)
+    access_log: AccessLogConfig = field(default_factory=AccessLogConfig)
+    websocket: WebSocketConfig = field(default_factory=WebSocketConfig)
+    json: JSONCodec = default_codec
+    server_header: str = "wirehawk"  # "" omits the Server header
+    date_header: bool = True
+    debug: bool = False  # include tracebacks in 500 responses
+
+    def __post_init__(self) -> None:
+        if not self.listen:
+            raise ValueError("at least one ListenConfig is required")
+        if not (self.http1.enabled or self.http2.enabled or self.uses_http3):
+            raise ValueError("all HTTP versions are disabled")
+        if self.workers.processes > 1:
+            for spec in self.listen:
+                if spec.port == 0:
+                    raise ValueError("multi-process workers need fixed ports (port=0 given)")
+
+    @property
+    def uses_http3(self) -> bool:
+        return any(spec.http3 for spec in self.listen)
+
+    def to_native(self) -> _core.ServerConfig:
+        n = _core.ServerConfig()
+        n.limits = self.limits.to_native()
+        n.timeouts = self.timeouts.to_native()
+        n.http1 = self.http1.to_native()
+        n.http2 = self.http2.to_native()
+        n.http3 = self.http3.to_native(self.uses_http3)
+        n.server_header = self.server_header
+        n.date_header = self.date_header
+        return n
+
+    def alpn(self) -> list[str]:
+        protos: list[str] = []
+        if self.http2.enabled:
+            protos.append("h2")
+        if self.http1.enabled:
+            protos.append("http/1.1")
+        return protos
+
+    def build_tls(self, spec: ListenConfig) -> tuple[_core.TlsContext | None, _core.TlsContext | None]:
+        """Native (TCP, QUIC) TLS contexts for one listener."""
+        if spec.tls is None:
+            return None, None
+        tcp = spec.tls.build(server=True, alpn=self.alpn())
+        # The native side forces TLS 1.3 for QUIC contexts.
+        quic = spec.tls.build(server=True, alpn=["h3"], quic=True) if spec.http3 else None
+        return tcp, quic

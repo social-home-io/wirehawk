@@ -121,9 +121,17 @@ bool load_system_store(SSL_CTX* ctx) {
 #endif
 }
 
+// Private ex_data slot for the owning TlsContext. Must not be app_data
+// (index 0): asio::ssl::context, which wraps our SSL_CTX in TlsTransport,
+// treats app_data as its own verify-callback object and deletes it.
+int ctx_index() {
+  static const int idx = SSL_CTX_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
+  return idx;
+}
+
 std::mutex g_keylog_mu;
 void keylog_cb(const SSL* ssl, const char* line) {
-  auto* tc = static_cast<const TlsContext*>(SSL_CTX_get_app_data(SSL_get_SSL_CTX(ssl)));
+  auto* tc = static_cast<const TlsContext*>(SSL_CTX_get_ex_data(SSL_get_SSL_CTX(ssl), ctx_index()));
   if (!tc || tc->options().keylog_file.empty()) return;
   std::lock_guard lk(g_keylog_mu);
   if (FILE* f = std::fopen(tc->options().keylog_file.c_str(), "a")) {
@@ -252,7 +260,7 @@ std::shared_ptr<TlsContext> TlsContext::create(const TlsOptions& o, Error& err) 
   SSL_CTX* ctx = SSL_CTX_new(TLS_method());
   if (!ctx) { err = tls_err("SSL_CTX_new failed"); return nullptr; }
   tc->ctx_ = ctx;
-  SSL_CTX_set_app_data(ctx, tc.get());
+  SSL_CTX_set_ex_data(ctx, ctx_index(), tc.get());
 
   int minv = o.quic ? TLS1_3_VERSION : (o.min_version ? o.min_version : TLS1_2_VERSION);
   if (minv < TLS1_2_VERSION) minv = TLS1_2_VERSION;  // never below TLS 1.2

@@ -1,0 +1,113 @@
+// WebSocket sessions (shared by the server and the client).
+#include "bind_common.hpp"
+#include "websocket/websocket.hpp"
+
+namespace whpy {
+
+nb::object ws_message_to_py(const wh::WsMessage& m) {
+  nb::object data;
+  if (m.type == wh::WsMessage::text) {
+    PyObject* s = PyUnicode_DecodeUTF8(m.data.data(), static_cast<Py_ssize_t>(m.data.size()), "strict");
+    if (!s) throw nb::python_error();
+    data = nb::steal(s);
+  } else if (m.type == wh::WsMessage::binary || m.type == wh::WsMessage::ping || m.type == wh::WsMessage::pong) {
+    data = to_bytes(m.data);
+  } else {
+    data = nb::none();
+  }
+  return nb::make_tuple(static_cast<int>(m.type), data, m.close_code,
+                        nb::str(m.reason.data(), m.reason.size()));
+}
+
+namespace {
+using WsPtr = std::shared_ptr<wh::WebSocket>;
+
+void done_to_future(std::shared_ptr<Bridge> b, nb::handle fut, std::function<void(wh::WebSocket::DoneCb)> op) {
+  if (fut.is_none()) {
+    op(nullptr);
+    return;
+  }
+  auto f = ref(fut);
+  op([b, f](wh::Error e) {
+    b->post([f, e = std::move(e)] {
+      if (e)
+        reject(f->get(), e);
+      else
+        resolve(f->get(), nb::none());
+    });
+  });
+}
+
+void done_sync(std::function<void(wh::WebSocket::DoneCb)> op) {
+  auto slot = std::make_shared<wh::SyncSlot<wh::Error>>();
+  op([slot](wh::Error e) { slot->set(std::move(e)); });
+  wh::Error e = wait_slot(slot);
+  if (e) raise_error(e);
+}
+}  // namespace
+
+void init_websocket(nb::module_& m) {
+  nb::class_<wh::WsOptions>(m, "WsOptions")
+      .def(nb::init<>())
+      .def_rw("max_message_size", &wh::WsOptions::max_message_size)
+      .def_rw("max_queue", &wh::WsOptions::max_queue)
+      .def_rw("ping_interval", &wh::WsOptions::ping_interval)
+      .def_rw("ping_timeout", &wh::WsOptions::ping_timeout)
+      .def_rw("close_timeout", &wh::WsOptions::close_timeout)
+      .def_rw("compress", &wh::WsOptions::compress)
+      .def_rw("server_max_window_bits", &wh::WsOptions::server_max_window_bits)
+      .def_rw("client_max_window_bits", &wh::WsOptions::client_max_window_bits)
+      .def_rw("server_no_context_takeover", &wh::WsOptions::server_no_context_takeover)
+      .def_rw("client_no_context_takeover", &wh::WsOptions::client_no_context_takeover)
+      .def_rw("compress_threshold", &wh::WsOptions::compress_threshold);
+
+  m.def("ws_accept_key", [](const std::string& key) { return wh::ws::accept_key(key); });
+  m.def("ws_valid_key", [](const std::string& key) { return wh::ws::valid_key(key); });
+  m.def("ws_negotiate_deflate", [](const std::string& offer, wh::WsOptions opts) {
+    std::string resp;
+    bool ok = wh::ws::negotiate_deflate_server(offer, opts, resp);
+    return nb::make_tuple(ok, resp, opts);
+  }, nb::arg("offer"), nb::arg("options"));
+  m.def("valid_utf8", [](nb::bytes b) { return wh::ws::valid_utf8(std::string_view(b.c_str(), b.size())); });
+
+  nb::class_<wh::WebSocket>(m, "WebSocket")
+      .def_prop_ro("closed", &wh::WebSocket::closed)
+      .def_prop_ro("close_code", &wh::WebSocket::close_code)
+      .def("receive", [](WsPtr ws, std::shared_ptr<Bridge> b, nb::handle fut) {
+        auto f = ref(fut);
+        ws->receive([b, f](wh::WsMessage msg) {
+          b->post([f, msg = std::move(msg)] {
+            nb::object v;
+            try {
+              v = ws_message_to_py(msg);
+            } catch (nb::python_error& e) {
+              reject_obj(f->get(), e.value());
+              return;
+            }
+            resolve(f->get(), v);
+          });
+        });
+      }, nb::arg("bridge"), nb::arg("future"))
+      .def("receive_sync", [](WsPtr ws) {
+        auto slot = std::make_shared<wh::SyncSlot<wh::WsMessage>>();
+        ws->receive([slot](wh::WsMessage msg) { slot->set(std::move(msg)); });
+        return ws_message_to_py(wait_slot(slot));
+      })
+      .def("send", [](WsPtr ws, int opcode, nb::handle data, std::shared_ptr<Bridge> b, nb::handle fut) {
+        wh::Payload p = to_payload(data);
+        done_to_future(b, fut, [&](wh::WebSocket::DoneCb cb) { ws->send(opcode, std::move(p), std::move(cb)); });
+      }, nb::arg("opcode"), nb::arg("data"), nb::arg("bridge"), nb::arg("future").none())
+      .def("send_sync", [](WsPtr ws, int opcode, nb::handle data) {
+        wh::Payload p = to_payload(data);
+        done_sync([&](wh::WebSocket::DoneCb cb) { ws->send(opcode, std::move(p), std::move(cb)); });
+      })
+      .def("close", [](WsPtr ws, uint16_t code, std::string reason, std::shared_ptr<Bridge> b, nb::handle fut) {
+        done_to_future(b, fut, [&](wh::WebSocket::DoneCb cb) { ws->close(code, std::move(reason), std::move(cb)); });
+      }, nb::arg("code"), nb::arg("reason"), nb::arg("bridge"), nb::arg("future").none())
+      .def("close_sync", [](WsPtr ws, uint16_t code, std::string reason) {
+        done_sync([&](wh::WebSocket::DoneCb cb) { ws->close(code, std::move(reason), std::move(cb)); });
+      })
+      .def("abort", [](WsPtr ws) { ws->abort(); });
+}
+
+}  // namespace whpy

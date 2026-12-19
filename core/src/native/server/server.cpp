@@ -263,17 +263,27 @@ void Server::stop(double grace, std::function<void()> done) {
     std::mutex mu;
     bool fired = false;
     std::function<void()> done;
+    std::shared_ptr<asio::steady_timer> timer;
   };
   auto st = std::make_shared<StopState>();
   st->done = std::move(done);
-  auto fire = [st] {
+  auto& io = core_->engine->at(0);
+  std::weak_ptr<ServerCore> weak_core = core_;
+  // Runs once: when the last connection leaves or the grace period ends.
+  // Cancels the grace timer and clears the idle callback so nothing keeps
+  // the ServerCore (and through it the Engine) alive afterwards.
+  auto fire = [st, weak_core, &io] {
     std::function<void()> d;
+    std::shared_ptr<asio::steady_timer> timer;
     {
       std::lock_guard lk(st->mu);
       if (st->fired) return;
       st->fired = true;
       d = std::move(st->done);
+      timer = std::move(st->timer);
     }
+    if (timer) io.submit([timer] { timer->cancel(); });
+    if (auto core = weak_core.lock()) core->set_idle_callback(nullptr);
     if (d) d();
   };
   core_->set_idle_callback(fire);
@@ -282,15 +292,26 @@ void Server::stop(double grace, std::function<void()> done) {
     fire();
     return;
   }
-  auto& io = core_->engine->at(0);
   auto timer = std::make_shared<asio::steady_timer>(io.context());
+  {
+    std::lock_guard lk(st->mu);
+    if (st->fired) return;  // went idle in the meantime
+    st->timer = timer;
+  }
   timer->expires_after(std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(grace)));
-  auto core = core_;
-  timer->async_wait([timer, core, fire](const asio::error_code&) {
-    core->broadcast(true);
-    // Give force-closed connections a moment to unregister, then report.
-    auto t2 = std::make_shared<asio::steady_timer>(core->engine->at(0).context(), std::chrono::milliseconds(50));
-    t2->async_wait([t2, fire](const asio::error_code&) { fire(); });
+  io.submit([timer, weak_core, fire] {
+    timer->async_wait([weak_core, fire](const asio::error_code& e) {
+      if (e == asio::error::operation_aborted) return;
+      auto core = weak_core.lock();
+      if (!core) {
+        fire();
+        return;
+      }
+      core->broadcast(true);
+      // Give force-closed connections a moment to unregister, then report.
+      auto t2 = std::make_shared<asio::steady_timer>(core->engine->at(0).context(), std::chrono::milliseconds(50));
+      t2->async_wait([t2, fire](const asio::error_code&) { fire(); });
+    });
   });
 }
 

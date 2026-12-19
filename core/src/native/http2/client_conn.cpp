@@ -1,0 +1,630 @@
+// wirehawk core: HTTP/2 client connection on nghttp2.
+//
+// Same I/O model as the server session (see server_session.cpp): one read
+// buffer into nghttp2_session_mem_recv2(), one gathered write at a time out
+// of nghttp2_session_mem_send2() with zero-copy request bodies, and no
+// PendingRequest / owner callback ever invoked from inside nghttp2 (they are
+// queued and run, in order, after nghttp2 returns).
+#include "http2/client_conn.hpp"
+
+#include <nghttp2/nghttp2.h>
+
+#include <algorithm>
+#include <charconv>
+#include <unordered_map>
+
+#include "http2/h2_util.hpp"
+
+namespace wh {
+
+namespace {
+constexpr size_t kReadBuf = 64 * 1024;
+constexpr size_t kBatchCap = 512 * 1024;
+constexpr size_t kDefaultCapacity = 100;
+}  // namespace
+
+class H2ClientConn final : public ClientConn {
+ public:
+  H2ClientConn(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> tls, ClientConnLimits limits)
+      : t_(std::move(t)), tls_(std::move(tls)), limits_(limits), rbuf_(std::make_unique<uint8_t[]>(kReadBuf)) {}
+  ~H2ClientConn() override {
+    if (ng_) nghttp2_session_del(ng_);
+  }
+
+  void start();
+  const char* version() const noexcept override { return "2"; }
+  bool multiplexed() const noexcept override { return true; }
+  size_t active() const noexcept override { return streams_.size(); }
+  size_t capacity() const noexcept override {
+    if (!peer_settings_ || !ng_) return kDefaultCapacity;
+    uint32_t v = nghttp2_session_get_remote_settings(ng_, NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS);
+    return std::min<size_t>(v, 1u << 20);
+  }
+  bool usable() const noexcept override { return ng_ && !closed_ && !goaway_ && !terminating_; }
+  void submit(std::shared_ptr<PendingRequest> pr) override;
+  void close() override;
+
+  // ---- nghttp2 glue (public for the C callbacks)
+  struct CStream {
+    int32_t id = 0;
+    std::shared_ptr<PendingRequest> pr;
+    int status = 0;
+    Headers headers;
+    size_t hdr_bytes = 0;
+    size_t hdr_count = 0;
+    bool too_large = false;
+    bool final_seen = false;  // final (non-1xx) response head received
+    size_t held = 0;          // received but not yet returned to the peer
+    h2::OutQueue out;         // request body
+    bool out_eof = true;
+  };
+  CStream* find(int32_t id) {
+    auto it = streams_.find(id);
+    return it == streams_.end() ? nullptr : it->second.get();
+  }
+  void defer(std::function<void()> fn) { pending_.push_back(std::move(fn)); }
+  void on_begin_headers(CStream* s);
+  int on_header(CStream* s, std::string_view name, std::string_view value);
+  void on_headers_done(CStream* s, bool end_stream);
+  void on_data(int32_t id, const uint8_t* data, size_t len);
+  void on_end_stream(CStream* s);
+  void on_stream_close(int32_t id, uint32_t code);
+  void on_goaway(int32_t last_id, uint32_t code);
+  void on_settings();
+  void on_frame_send(const nghttp2_frame* f);
+
+  nghttp2_session* ng_ = nullptr;
+  h2::OutBatch batch_;
+
+ private:
+  std::shared_ptr<H2ClientConn> self() {
+    return std::static_pointer_cast<H2ClientConn>(shared_from_this());
+  }
+  void do_read();
+  void on_read(const asio::error_code& ec, size_t n);
+  void flush();
+  void on_written(const asio::error_code& ec);
+  void run_pending();
+  void maybe_finish();
+  void close_now(Error why);
+  void reset_stream(int32_t id, uint32_t code);
+  void release(int32_t id);
+  void on_timeout(int32_t id);
+  void notify_available();
+  void notify_closed();
+
+  std::shared_ptr<Transport> t_;
+  std::shared_ptr<const TlsInfo> tls_;
+  ClientConnLimits limits_;
+  std::unique_ptr<uint8_t[]> rbuf_;
+  std::string remote_addr_;
+  uint16_t remote_port_ = 0;
+
+  std::unordered_map<int32_t, std::unique_ptr<CStream>> streams_;
+  std::vector<std::function<void()>> pending_;
+  bool running_pending_ = false;
+  bool reading_ = false, writing_ = false, in_ng_ = false;
+  bool closed_ = false, goaway_ = false, terminating_ = false, peer_settings_ = false;
+  bool closed_notified_ = false;
+};
+
+// ============================================================ nghttp2 glue
+namespace {
+H2ClientConn* C(void* ud) { return static_cast<H2ClientConn*>(ud); }
+
+int cb_begin_headers(nghttp2_session*, const nghttp2_frame* f, void* ud) {
+  if (f->hd.type != NGHTTP2_HEADERS) return 0;
+  auto* c = C(ud);
+  if (auto* s = c->find(f->hd.stream_id)) c->on_begin_headers(s);
+  return 0;
+}
+
+int cb_header(nghttp2_session*, const nghttp2_frame* f, const uint8_t* name, size_t namelen,
+              const uint8_t* value, size_t valuelen, uint8_t, void* ud) {
+  if (f->hd.type != NGHTTP2_HEADERS) return 0;
+  auto* c = C(ud);
+  auto* s = c->find(f->hd.stream_id);
+  if (!s) return 0;
+  return c->on_header(s, {reinterpret_cast<const char*>(name), namelen},
+                      {reinterpret_cast<const char*>(value), valuelen});
+}
+
+int cb_frame_recv(nghttp2_session*, const nghttp2_frame* f, void* ud) {
+  auto* c = C(ud);
+  switch (f->hd.type) {
+    case NGHTTP2_HEADERS:
+      if (auto* s = c->find(f->hd.stream_id))
+        c->on_headers_done(s, (f->hd.flags & NGHTTP2_FLAG_END_STREAM) != 0);
+      break;
+    case NGHTTP2_DATA:
+      if (f->hd.flags & NGHTTP2_FLAG_END_STREAM)
+        if (auto* s = c->find(f->hd.stream_id)) c->on_end_stream(s);
+      break;
+    case NGHTTP2_GOAWAY:
+      c->on_goaway(f->goaway.last_stream_id, f->goaway.error_code);
+      break;
+    case NGHTTP2_SETTINGS:
+      if (!(f->hd.flags & NGHTTP2_FLAG_ACK)) c->on_settings();
+      break;
+    default:
+      break;
+  }
+  return 0;
+}
+
+int cb_data_chunk(nghttp2_session*, uint8_t, int32_t id, const uint8_t* data, size_t len, void* ud) {
+  C(ud)->on_data(id, data, len);
+  return 0;
+}
+
+int cb_stream_close(nghttp2_session*, int32_t id, uint32_t code, void* ud) {
+  C(ud)->on_stream_close(id, code);
+  return 0;
+}
+
+int cb_frame_send(nghttp2_session*, const nghttp2_frame* f, void* ud) {
+  C(ud)->on_frame_send(f);
+  return 0;
+}
+
+int cb_send_data(nghttp2_session*, nghttp2_frame* f, const uint8_t* framehd, size_t length,
+                 nghttp2_data_source*, void* ud) {
+  auto* c = C(ud);
+  auto* s = c->find(f->hd.stream_id);
+  if (!s || s->out.bytes < length) return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+  c->batch_.append(framehd, 9);
+  size_t padlen = f->data.padlen;
+  if (padlen > 0) {
+    uint8_t b = static_cast<uint8_t>(padlen - 1);
+    c->batch_.append(&b, 1);
+  }
+  s->out.emit(length, c->batch_);
+  if (padlen > 1) {
+    static const uint8_t zeros[256] = {};
+    c->batch_.append(zeros, padlen - 1);
+  }
+  return 0;
+}
+
+nghttp2_ssize cb_read(nghttp2_session*, int32_t id, uint8_t*, size_t length, uint32_t* flags,
+                      nghttp2_data_source*, void* ud) {
+  auto* s = C(ud)->find(id);
+  if (!s) return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+  size_t n = std::min(length, s->out.bytes);
+  if (n > 0) *flags |= NGHTTP2_DATA_FLAG_NO_COPY;
+  if (n == s->out.bytes) *flags |= NGHTTP2_DATA_FLAG_EOF;
+  return static_cast<nghttp2_ssize>(n);
+}
+
+nghttp2_session_callbacks* client_callbacks() {
+  static nghttp2_session_callbacks* cbs = [] {
+    nghttp2_session_callbacks* c = nullptr;
+    nghttp2_session_callbacks_new(&c);
+    nghttp2_session_callbacks_set_on_begin_headers_callback(c, cb_begin_headers);
+    nghttp2_session_callbacks_set_on_header_callback(c, cb_header);
+    nghttp2_session_callbacks_set_on_frame_recv_callback(c, cb_frame_recv);
+    nghttp2_session_callbacks_set_on_data_chunk_recv_callback(c, cb_data_chunk);
+    nghttp2_session_callbacks_set_on_stream_close_callback(c, cb_stream_close);
+    nghttp2_session_callbacks_set_on_frame_send_callback(c, cb_frame_send);
+    nghttp2_session_callbacks_set_send_data_callback(c, cb_send_data);
+    return c;
+  }();
+  return cbs;
+}
+}  // namespace
+
+// =============================================================== lifecycle
+void H2ClientConn::start() {
+  remote_addr_ = t_->remote_address();
+  remote_port_ = t_->remote_port();
+  nghttp2_option* opt = nullptr;
+  nghttp2_option_new(&opt);
+  nghttp2_option_set_no_auto_window_update(opt, 1);
+  nghttp2_option_set_no_closed_streams(opt, 1);
+  nghttp2_option_set_max_continuations(opt, 8);
+  nghttp2_option_set_peer_max_concurrent_streams(opt, kDefaultCapacity);
+  nghttp2_option_set_max_deflate_dynamic_table_size(opt, 4096);
+  int rv = nghttp2_session_client_new2(&ng_, client_callbacks(), this, opt);
+  nghttp2_option_del(opt);
+  if (rv != 0) {
+    ng_ = nullptr;
+    close_now(Error::make(ErrorKind::internal, "nghttp2_session_client_new2 failed"));
+    return;
+  }
+  nghttp2_settings_entry iv[] = {
+      {NGHTTP2_SETTINGS_ENABLE_PUSH, 0},
+      {NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, 100},
+      {NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, std::min<uint32_t>(limits_.h2_initial_window_size, NGHTTP2_MAX_WINDOW_SIZE)},
+      {NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE, limits_.h2_max_header_list_size},
+  };
+  nghttp2_submit_settings(ng_, NGHTTP2_FLAG_NONE, iv, sizeof(iv) / sizeof(iv[0]));
+  if (limits_.h2_connection_window_size > NGHTTP2_INITIAL_CONNECTION_WINDOW_SIZE)
+    nghttp2_session_set_local_window_size(
+        ng_, NGHTTP2_FLAG_NONE, 0, std::min<uint32_t>(limits_.h2_connection_window_size, NGHTTP2_MAX_WINDOW_SIZE));
+  flush();
+  do_read();
+}
+
+void H2ClientConn::do_read() {
+  if (reading_ || closed_) return;
+  reading_ = true;
+  auto keep = self();
+  t_->read_some(asio::buffer(rbuf_.get(), kReadBuf),
+                [this, keep](const asio::error_code& ec, size_t n) { on_read(ec, n); });
+}
+
+void H2ClientConn::on_read(const asio::error_code& ec, size_t n) {
+  reading_ = false;
+  if (closed_) return;
+  if (ec) {
+    close_now(Error::make(ErrorKind::closed, "connection closed by peer: " + ec.message()));
+    return;
+  }
+  in_ng_ = true;
+  nghttp2_ssize rv = nghttp2_session_mem_recv2(ng_, rbuf_.get(), n);
+  in_ng_ = false;
+  if (rv < 0) {
+    run_pending();
+    close_now(Error::make(ErrorKind::protocol, "http2: " + h2::error_string(static_cast<int>(rv))));
+    return;
+  }
+  run_pending();
+  flush();
+  maybe_finish();
+  if (!closed_) do_read();
+}
+
+void H2ClientConn::flush() {
+  if (closed_ || !ng_ || writing_ || in_ng_) return;
+  in_ng_ = true;
+  for (;;) {
+    if (batch_.bytes() >= kBatchCap) break;
+    const uint8_t* p = nullptr;
+    nghttp2_ssize n = nghttp2_session_mem_send2(ng_, &p);
+    if (n < 0) {
+      in_ng_ = false;
+      close_now(Error::make(ErrorKind::protocol, "http2: " + h2::error_string(static_cast<int>(n))));
+      return;
+    }
+    if (n == 0) break;
+    batch_.append(p, static_cast<size_t>(n));
+  }
+  in_ng_ = false;
+  if (!batch_.empty()) {
+    writing_ = true;
+    auto keep = self();
+    t_->write(batch_.buffers(), [this, keep](const asio::error_code& ec, size_t) { on_written(ec); });
+  }
+  run_pending();
+}
+
+void H2ClientConn::on_written(const asio::error_code& ec) {
+  writing_ = false;
+  auto dones = batch_.take_dones();
+  batch_.clear();
+  for (auto& d : dones) d(ec ? Error::make(ErrorKind::closed, ec.message()) : Error{});
+  if (closed_) return;
+  if (ec) {
+    close_now(Error::make(ErrorKind::closed, "write failed: " + ec.message()));
+    return;
+  }
+  run_pending();
+  flush();
+  maybe_finish();
+}
+
+void H2ClientConn::run_pending() {
+  if (running_pending_) return;
+  running_pending_ = true;
+  while (!pending_.empty()) {
+    auto work = std::move(pending_);
+    pending_.clear();
+    for (auto& fn : work) fn();
+  }
+  running_pending_ = false;
+}
+
+void H2ClientConn::maybe_finish() {
+  if (closed_ || writing_ || in_ng_ || !ng_) return;
+  if ((goaway_ || terminating_) && streams_.empty()) {
+    close_now(Error::make(ErrorKind::closed, "connection closed (GOAWAY)"));
+    return;
+  }
+  if (!nghttp2_session_want_read(ng_) && !nghttp2_session_want_write(ng_))
+    close_now(Error::make(ErrorKind::closed, "connection closed"));
+}
+
+void H2ClientConn::close_now(Error why) {
+  if (closed_) return;
+  closed_ = true;
+  auto ss = std::move(streams_);
+  streams_.clear();
+  for (auto& [id, s] : ss) {
+    if (!s->pr) continue;
+    auto pr = s->pr;
+    Error e = why;
+    defer([pr, e]() mutable { pr->fail(std::move(e)); });
+  }
+  t_->close();
+  run_pending();
+  notify_closed();
+}
+
+void H2ClientConn::notify_closed() {
+  if (closed_notified_) return;
+  closed_notified_ = true;
+  auto keep = self();
+  // Always asynchronous: the pool may be iterating its connection list.
+  asio::post(t_->io().context(), [keep] {
+    if (auto o = keep->owner.lock()) o->conn_closed(keep.get());
+  });
+}
+
+void H2ClientConn::notify_available() {
+  if (!usable()) return;
+  if (auto o = owner.lock()) o->conn_available(this);
+}
+
+void H2ClientConn::close() {
+  if (closed_) return;
+  if (ng_ && !terminating_) {
+    terminating_ = true;
+    nghttp2_session_terminate_session(ng_, NGHTTP2_NO_ERROR);
+    flush();
+  }
+  close_now(Error::make(ErrorKind::cancelled, "connection closed locally"));
+}
+
+void H2ClientConn::reset_stream(int32_t id, uint32_t code) {
+  if (closed_ || !ng_) return;
+  nghttp2_submit_rst_stream(ng_, NGHTTP2_FLAG_NONE, id, code);
+  flush();
+}
+
+// ================================================================= submit
+void H2ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
+  if (!usable()) {
+    pr->fail(Error::make(ErrorKind::closed, "HTTP/2 connection is closing; retry"));
+    return;
+  }
+  const ClientRequest& r = pr->req;
+  h2::NvList nv;
+  nv.add(":method", r.method);
+  nv.add(":scheme", r.origin.scheme.empty() ? (origin.secure() ? "https" : "http")
+                                            : (r.origin.secure() ? "https" : "http"));
+  nv.add(":authority", r.origin.host.empty() ? origin.authority() : r.origin.authority());
+  nv.add(":path", r.target.empty() ? "/" : r.target);
+  bool has_cl = false;
+  for (auto& [k, v] : r.headers) {
+    std::string name = k;
+    if (!h2::normalize_field(name, v)) {
+      pr->fail(Error::make(ErrorKind::invalid, "invalid request header: " + k));
+      return;
+    }
+    if (h2::is_connection_specific(name) || name == "host") {
+      if (name == "te" && iequals(v, "trailers")) nv.add("te", "trailers");
+      continue;
+    }
+    if (name == "content-length") {
+      if (!r.has_body) continue;
+      has_cl = true;
+    }
+    nv.add(std::move(name), v);
+  }
+  if (r.has_body && !has_cl) nv.add("content-length", std::to_string(r.body.size));
+
+  auto s = std::make_unique<CStream>();
+  s->pr = pr;
+  nghttp2_data_provider2 prd{};
+  prd.read_callback = cb_read;
+  bool with_body = r.has_body && r.body.size > 0;
+  if (with_body) s->out.push(r.body, nullptr);
+  int32_t id = nghttp2_submit_request2(ng_, nullptr, nv.data(), nv.size(), with_body ? &prd : nullptr, nullptr);
+  if (id < 0) {
+    pr->fail(Error::make(ErrorKind::closed, "http2 submit failed: " + h2::error_string(id) + "; retry"));
+    return;
+  }
+  s->id = id;
+  streams_.emplace(id, std::move(s));
+  idle_since = Clock::now();
+
+  std::weak_ptr<H2ClientConn> weak = self();
+  pr->deadline.on_expire([weak, id] {
+    if (auto c = weak.lock()) c->on_timeout(id);
+  });
+  pr->deadline.expire_after(std::max(r.read_timeout, r.has_body ? r.write_timeout : 0.0));
+  flush();
+}
+
+void H2ClientConn::on_timeout(int32_t id) {
+  auto* s = find(id);
+  if (!s || !s->pr || s->pr->done()) return;
+  auto pr = s->pr;
+  s->pr = nullptr;
+  pr->fail(Error::make(ErrorKind::timeout, "read timeout"));
+  reset_stream(id, NGHTTP2_CANCEL);
+}
+
+// =========================================================== stream events
+void H2ClientConn::on_frame_send(const nghttp2_frame* f) {
+  if (f->hd.type != NGHTTP2_HEADERS && f->hd.type != NGHTTP2_DATA) return;
+  auto* s = find(f->hd.stream_id);
+  if (!s || !s->pr) return;
+  if (f->hd.type == NGHTTP2_HEADERS) s->pr->sent_any = true;
+  if (f->hd.type == NGHTTP2_DATA && !s->pr->done())
+    s->pr->deadline.expire_after(std::max(s->pr->req.read_timeout, s->pr->req.write_timeout));
+}
+
+void H2ClientConn::on_begin_headers(CStream* s) {
+  s->status = 0;
+  s->headers.clear();
+  s->hdr_bytes = 0;
+  s->hdr_count = 0;
+  if (s->pr && !s->pr->done()) s->pr->deadline.expire_after(s->pr->req.read_timeout);
+}
+
+int H2ClientConn::on_header(CStream* s, std::string_view name, std::string_view value) {
+  if (s->final_seen) return 0;  // trailers: ignored
+  s->hdr_bytes += name.size() + value.size();
+  if (s->hdr_bytes > limits_.max_header_size * 4 + 65536) return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+  if (s->too_large) return 0;
+  if (name == ":status") {
+    int st = 0;
+    auto r = std::from_chars(value.data(), value.data() + value.size(), st);
+    if (r.ec == std::errc()) s->status = st;
+    return 0;
+  }
+  if (!name.empty() && name[0] == ':') return 0;
+  if (s->hdr_bytes > limits_.max_header_size || ++s->hdr_count > limits_.max_headers) {
+    s->too_large = true;
+    return 0;
+  }
+  s->headers.emplace_back(std::string(name), std::string(value));
+  return 0;
+}
+
+void H2ClientConn::on_headers_done(CStream* s, bool end_stream) {
+  auto pr = s->pr;
+  if (!pr) return;
+  int32_t id = s->id;
+  if (s->final_seen) {  // trailers
+    if (end_stream) on_end_stream(s);
+    return;
+  }
+  if (s->too_large) {
+    s->pr = nullptr;
+    defer([this, pr, id] {
+      reset_stream(id, NGHTTP2_CANCEL);
+      pr->fail(Error::make(ErrorKind::too_large, "response header too large"));
+    });
+    return;
+  }
+  if (s->status >= 100 && s->status < 200) {  // interim response: skip
+    s->headers.clear();
+    return;
+  }
+  s->final_seen = true;
+  Headers hs = std::move(s->headers);
+  s->headers.clear();
+  int status = s->status;
+  defer([this, pr, id, status, hs = std::move(hs)]() mutable {
+    if (pr->done()) return;
+    if (auto o = owner.lock()) {
+      for (auto& [k, v] : hs)
+        if (k == "alt-svc") o->alt_svc(origin, v);
+    }
+    if (!pr->deliver_head(status, std::move(hs), "2", tls_, remote_addr_, remote_port_)) {
+      reset_stream(id, NGHTTP2_CANCEL);
+      return;
+    }
+    if (pr->req.stream) {
+      std::weak_ptr<H2ClientConn> weak = self();
+      pr->set_on_drain([weak, id] {
+        if (auto c = weak.lock()) c->release(id);
+      });
+      pr->set_on_cancel([weak, id] {
+        if (auto c = weak.lock()) c->reset_stream(id, NGHTTP2_CANCEL);
+      });
+    }
+  });
+  if (end_stream) on_end_stream(s);
+}
+
+void H2ClientConn::on_data(int32_t id, const uint8_t* data, size_t len) {
+  auto* s = find(id);
+  if (!s || !s->pr) {
+    nghttp2_session_consume(ng_, id, len);
+    return;
+  }
+  s->held += len;
+  auto pr = s->pr;
+  defer([this, pr, id, len, buf = std::string(reinterpret_cast<const char*>(data), len)] {
+    if (pr->done()) {
+      release(id);
+      return;
+    }
+    pr->deadline.expire_after(pr->req.read_timeout);
+    if (!pr->deliver_data(buf.data(), buf.size())) {
+      reset_stream(id, NGHTTP2_CANCEL);
+      release(id);
+      return;
+    }
+    if (pr->wants_more()) release(id);
+  });
+}
+
+void H2ClientConn::release(int32_t id) {
+  if (closed_ || !ng_) return;
+  auto* s = find(id);
+  if (!s || s->held == 0) return;
+  nghttp2_session_consume(ng_, id, s->held);
+  s->held = 0;
+  flush();
+}
+
+void H2ClientConn::on_end_stream(CStream* s) {
+  auto pr = s->pr;
+  if (!pr) return;
+  defer([pr] {
+    if (!pr->done()) pr->deliver_end({});
+  });
+}
+
+void H2ClientConn::on_stream_close(int32_t id, uint32_t code) {
+  auto it = streams_.find(id);
+  if (it == streams_.end()) return;
+  auto s = std::move(it->second);
+  streams_.erase(it);
+  if (s->held) nghttp2_session_consume(ng_, id, s->held);
+  if (auto pr = s->pr) {
+    defer([pr, code] {
+      if (pr->done()) return;
+      if (code == NGHTTP2_REFUSED_STREAM) {
+        pr->sent_any = false;  // RFC 9113 8.7: not processed, safe to retry
+        pr->fail(Error::make(ErrorKind::closed, "stream refused by server; retry"));
+      } else if (code != NGHTTP2_NO_ERROR) {
+        pr->fail(Error::make(ErrorKind::protocol,
+                             std::string("stream reset by server: ") + nghttp2_http2_strerror(code)));
+      } else {
+        pr->fail(Error::make(ErrorKind::closed, "stream closed before response completed"));
+      }
+    });
+  }
+  if (streams_.empty()) idle_since = Clock::now();
+  defer([this] { notify_available(); });
+}
+
+void H2ClientConn::on_goaway(int32_t last_id, uint32_t code) {
+  goaway_ = true;
+  for (auto& [id, s] : streams_) {
+    if (id <= last_id || !s->pr) continue;
+    auto pr = s->pr;
+    s->pr = nullptr;
+    defer([pr] {
+      if (pr->done()) return;
+      pr->sent_any = false;  // the server guarantees it was not processed
+      pr->fail(Error::make(ErrorKind::closed, "GOAWAY received; retry"));
+    });
+  }
+  (void)code;
+}
+
+void H2ClientConn::on_settings() {
+  bool first = !peer_settings_;
+  peer_settings_ = true;
+  if (first) defer([this] { notify_available(); });
+}
+
+// ================================================================ factory
+std::shared_ptr<ClientConn> make_h2_client_conn(std::shared_ptr<Transport> t,
+                                                std::shared_ptr<const TlsInfo> tls,
+                                                const Origin& origin, const ClientConnLimits& limits,
+                                                std::weak_ptr<ConnOwner> owner) {
+  auto c = std::make_shared<H2ClientConn>(std::move(t), std::move(tls), limits);
+  c->origin = origin;
+  c->owner = std::move(owner);
+  c->start();
+  return c;
+}
+
+}  // namespace wh

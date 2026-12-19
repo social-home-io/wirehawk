@@ -1,0 +1,54 @@
+"""Automatic response compression driven by :class:`~wirehawk.web.config.CompressionConfig`."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from wirehawk import _core
+
+from .config import CompressionConfig
+from .response import Response
+
+__all__ = ["ResponseCompressor"]
+
+
+@dataclass(frozen=True, slots=True)
+class ResponseCompressor:
+    config: CompressionConfig
+
+    def choose(self, accept_encoding: str) -> str | None:
+        """Pick the server-preferred coding the client accepts (q > 0)."""
+        accepted: dict[str, float] = {}
+        for item in accept_encoding.split(","):
+            name, _, params = item.strip().partition(";")
+            q = 1.0
+            params = params.strip()
+            if params.startswith("q="):
+                try:
+                    q = float(params[2:])
+                except ValueError:
+                    q = 0.0
+            accepted[name.strip().lower()] = q
+        star = accepted.get("*", 0.0)
+        for coding in self.config.codings:
+            if accepted.get(coding, star) > 0:
+                return coding
+        return None
+
+    def apply(self, response: Response, accept_encoding: str | None) -> None:
+        """Compress ``response.body`` in place when worthwhile."""
+        if not accept_encoding or len(response.body) < self.config.min_size or response.status in (204, 206, 304):
+            return
+        h = response.headers
+        if "content-encoding" in h:
+            return
+        ctype = h.get("content-type", "")
+        if not any(ctype.startswith(t) for t in self.config.content_types):
+            return
+        coding = self.choose(accept_encoding)
+        if coding is None:
+            return
+        response.body = _core.encode(coding, bytes(response.body), self.config.level)
+        h["Content-Encoding"] = coding
+        vary = h.get("vary")
+        h["Vary"] = f"{vary}, Accept-Encoding" if vary else "Accept-Encoding"

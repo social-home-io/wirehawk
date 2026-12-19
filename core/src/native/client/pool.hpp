@@ -58,7 +58,9 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   // Thread-safe. The callback runs on the pool's I/O thread.
   void request(ClientRequest req, ResponseCb cb);
   void websocket(ClientRequest handshake, WsOptions opts, WsConnectCb cb);
-  void close();
+  // Fails waiters and closes all connections; `done` runs (on the I/O thread)
+  // once that has happened.
+  void close(std::function<void()> done = {});
 
   IoThread& io() noexcept { return io_; }
   const PoolOptions& options() const noexcept { return opts_; }
@@ -67,6 +69,7 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   void conn_available(ClientConn* c) override;
   void conn_closed(ClientConn* c) override;
   void alt_svc(const Origin& o, const std::string& value) override;
+  bool retry(std::shared_ptr<PendingRequest> pr) override;
 
   size_t connection_count() const noexcept { return total_conns_; }
 
@@ -111,6 +114,7 @@ struct ConnectSpec {
   double happy_eyeballs_delay = 0.25;
   std::string local_address;
   const ProxyOptions* proxy = nullptr;
+  bool force_tunnel = false;  // CONNECT even for plaintext origins (WebSocket)
   std::shared_ptr<TlsContext> tls;  // null: plaintext
 };
 using ConnectCb = std::function<void(std::shared_ptr<Transport>, std::shared_ptr<const TlsInfo>, Error)>;

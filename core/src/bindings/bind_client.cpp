@@ -1,0 +1,229 @@
+// Native client: connection pool, responses, response streams, WebSocket connect.
+#include "bind_common.hpp"
+#include "client/pool.hpp"
+
+namespace whpy {
+
+namespace {
+
+struct RequestOptions {
+  double connect_timeout = 10.0;
+  double read_timeout = 30.0;
+  double write_timeout = 30.0;
+  double pool_timeout = 30.0;
+  bool stream = false;
+  bool decompress = true;
+  uint64_t max_body_size = 0;
+  int version = 0;
+};
+
+using RespPtr = std::shared_ptr<wh::ClientResponse>;
+using PoolPtr = std::shared_ptr<wh::Pool>;
+
+wh::ClientRequest build(const std::string& method, const std::string& scheme, const std::string& host, uint16_t port,
+                        const std::string& target, nb::handle headers, nb::handle body, const RequestOptions& o) {
+  wh::ClientRequest r;
+  r.method = method;
+  r.origin.scheme = scheme;
+  r.origin.host = host;
+  r.origin.port = port;
+  r.target = target;
+  r.headers = to_headers(headers);
+  if (!body.is_none()) {
+    r.body = to_payload(body);
+    r.has_body = true;
+  }
+  r.connect_timeout = o.connect_timeout;
+  r.read_timeout = o.read_timeout;
+  r.write_timeout = o.write_timeout;
+  r.pool_timeout = o.pool_timeout;
+  r.stream = o.stream;
+  r.decompress = o.decompress;
+  r.max_body_size = o.max_body_size;
+  r.version = o.version;
+  return r;
+}
+
+struct ReqResult {
+  RespPtr resp;
+  wh::Error err;
+};
+
+struct WsResult {
+  wh::WsConnectResult r;
+  wh::Error err;
+};
+
+nb::object ws_result_to_py(const wh::WsConnectResult& r) {
+  return nb::make_tuple(nb::cast(r.ws), nb::cast(r.response), r.subprotocol, r.extensions);
+}
+
+}  // namespace
+
+void init_client(nb::module_& m) {
+  nb::class_<RequestOptions>(m, "RequestOptions")
+      .def(nb::init<>())
+      .def_rw("connect_timeout", &RequestOptions::connect_timeout)
+      .def_rw("read_timeout", &RequestOptions::read_timeout)
+      .def_rw("write_timeout", &RequestOptions::write_timeout)
+      .def_rw("pool_timeout", &RequestOptions::pool_timeout)
+      .def_rw("stream", &RequestOptions::stream)
+      .def_rw("decompress", &RequestOptions::decompress)
+      .def_rw("max_body_size", &RequestOptions::max_body_size)
+      .def_rw("version", &RequestOptions::version);
+
+  nb::class_<wh::ProxyOptions>(m, "ProxyOptions")
+      .def(nb::init<>())
+      .def_rw("scheme", &wh::ProxyOptions::scheme)
+      .def_rw("host", &wh::ProxyOptions::host)
+      .def_rw("port", &wh::ProxyOptions::port)
+      .def_rw("authorization", &wh::ProxyOptions::authorization)
+      .def_rw("username", &wh::ProxyOptions::username)
+      .def_rw("password", &wh::ProxyOptions::password);
+
+  nb::class_<wh::ClientConnLimits>(m, "ClientConnLimits")
+      .def(nb::init<>())
+      .def_rw("max_header_size", &wh::ClientConnLimits::max_header_size)
+      .def_rw("max_headers", &wh::ClientConnLimits::max_headers)
+      .def_rw("h2_initial_window_size", &wh::ClientConnLimits::h2_initial_window_size)
+      .def_rw("h2_connection_window_size", &wh::ClientConnLimits::h2_connection_window_size)
+      .def_rw("h2_max_header_list_size", &wh::ClientConnLimits::h2_max_header_list_size)
+      .def_rw("h3_initial_max_data", &wh::ClientConnLimits::h3_initial_max_data)
+      .def_rw("h3_initial_max_stream_data", &wh::ClientConnLimits::h3_initial_max_stream_data)
+      .def_rw("h3_idle_timeout", &wh::ClientConnLimits::h3_idle_timeout);
+
+  nb::class_<wh::PoolOptions>(m, "PoolOptions")
+      .def(nb::init<>())
+      .def_prop_rw("tls", [](const wh::PoolOptions& o) { return o.tls; },
+                   [](wh::PoolOptions& o, nb::handle v) {
+                     o.tls = v.is_none() ? nullptr : nb::cast<std::shared_ptr<wh::TlsContext>>(v);
+                   }, nb::arg("value").none())
+      .def_prop_rw("tls_h1", [](const wh::PoolOptions& o) { return o.tls_h1; },
+                   [](wh::PoolOptions& o, nb::handle v) {
+                     o.tls_h1 = v.is_none() ? nullptr : nb::cast<std::shared_ptr<wh::TlsContext>>(v);
+                   }, nb::arg("value").none())
+      .def_prop_rw("quic_tls", [](const wh::PoolOptions& o) { return o.quic_tls; },
+                   [](wh::PoolOptions& o, nb::handle v) {
+                     o.quic_tls = v.is_none() ? nullptr : nb::cast<std::shared_ptr<wh::TlsContext>>(v);
+                   }, nb::arg("value").none())
+      .def_rw("max_connections", &wh::PoolOptions::max_connections)
+      .def_rw("max_connections_per_host", &wh::PoolOptions::max_connections_per_host)
+      .def_rw("keepalive_expiry", &wh::PoolOptions::keepalive_expiry)
+      .def_rw("http1", &wh::PoolOptions::http1)
+      .def_rw("http2", &wh::PoolOptions::http2)
+      .def_rw("http3", &wh::PoolOptions::http3)
+      .def_rw("happy_eyeballs_delay", &wh::PoolOptions::happy_eyeballs_delay)
+      .def_rw("local_address", &wh::PoolOptions::local_address)
+      .def_rw("proxy", &wh::PoolOptions::proxy)
+      .def_rw("limits", &wh::PoolOptions::limits);
+
+  nb::class_<wh::ResponseBody>(m, "ResponseStream")
+      .def("read", [](std::shared_ptr<wh::ResponseBody> s, std::shared_ptr<Bridge> b, nb::handle fut) {
+        auto f = ref(fut);
+        s->read([b, f](wh::Payload p, bool eof, wh::Error e) {
+          b->post([f, p = std::move(p), eof, e = std::move(e)] {
+            if (e)
+              reject(f->get(), e);
+            else
+              resolve(f->get(), eof ? nb::bytes("", 0) : nb::bytes(p.data, p.size));
+          });
+        });
+      }, nb::arg("bridge"), nb::arg("future"))
+      .def("read_sync", [](std::shared_ptr<wh::ResponseBody> s) {
+        struct R {
+          wh::Payload p;
+          bool eof = false;
+          wh::Error e;
+        };
+        auto slot = std::make_shared<wh::SyncSlot<R>>();
+        s->read([slot](wh::Payload p, bool eof, wh::Error e) { slot->set(R{std::move(p), eof, std::move(e)}); });
+        R r = wait_slot(slot);
+        if (r.e) raise_error(r.e);
+        return r.eof ? nb::bytes("", 0) : nb::bytes(r.p.data, r.p.size);
+      })
+      .def("cancel", [](std::shared_ptr<wh::ResponseBody> s) { s->cancel(); });
+
+  nb::class_<wh::ClientResponse>(m, "Response")
+      .def_ro("status", &wh::ClientResponse::status)
+      .def_ro("version", &wh::ClientResponse::version)
+      .def_prop_ro("headers", [](const wh::ClientResponse& r) { return headers_to_list(r.headers); })
+      .def("take_body", [](wh::ClientResponse& r) {
+        nb::bytes b(r.body.data(), r.body.size());
+        std::string().swap(r.body);
+        return b;
+      })
+      .def_prop_ro("stream", [](const wh::ClientResponse& r) { return r.stream; })
+      .def_prop_ro("remote", [](const wh::ClientResponse& r) { return nb::make_tuple(r.remote_address, r.remote_port); })
+      .def_prop_ro("tls", [](const wh::ClientResponse& r) -> nb::object {
+        if (!r.tls) return nb::none();
+        return nb::cast(*r.tls);
+      });
+
+  nb::class_<wh::Pool>(m, "Pool")
+      .def_static("create", [](std::shared_ptr<wh::Engine> e, const wh::PoolOptions& o) {
+        return wh::Pool::create(std::move(e), o);
+      }, nb::arg("engine"), nb::arg("options"))
+      .def("request", [](PoolPtr pool, const std::string& method, const std::string& scheme, const std::string& host,
+                         uint16_t port, const std::string& target, nb::handle headers, nb::handle body,
+                         const RequestOptions& o, std::shared_ptr<Bridge> b, nb::handle fut) {
+        auto req = build(method, scheme, host, port, target, headers, body, o);
+        auto f = ref(fut);
+        pool->request(std::move(req), [b, f](RespPtr r, wh::Error e) {
+          b->post([f, r = std::move(r), e = std::move(e)] {
+            if (e)
+              reject(f->get(), e);
+            else
+              resolve(f->get(), nb::cast(r));
+          });
+        });
+      }, nb::arg("method"), nb::arg("scheme"), nb::arg("host"), nb::arg("port"), nb::arg("target"),
+         nb::arg("headers"), nb::arg("body").none(), nb::arg("options"), nb::arg("bridge"), nb::arg("future"))
+      .def("request_sync", [](PoolPtr pool, const std::string& method, const std::string& scheme,
+                              const std::string& host, uint16_t port, const std::string& target, nb::handle headers,
+                              nb::handle body, const RequestOptions& o) {
+        auto req = build(method, scheme, host, port, target, headers, body, o);
+        auto slot = std::make_shared<wh::SyncSlot<ReqResult>>();
+        pool->request(std::move(req), [slot](RespPtr r, wh::Error e) { slot->set(ReqResult{std::move(r), std::move(e)}); });
+        ReqResult r = wait_slot(slot);
+        if (r.err) raise_error(r.err);
+        return r.resp;
+      }, nb::arg("method"), nb::arg("scheme"), nb::arg("host"), nb::arg("port"), nb::arg("target"),
+         nb::arg("headers"), nb::arg("body").none(), nb::arg("options"))
+      .def("websocket", [](PoolPtr pool, const std::string& scheme, const std::string& host, uint16_t port,
+                           const std::string& target, nb::handle headers, const RequestOptions& o,
+                           wh::WsOptions ws, std::shared_ptr<Bridge> b, nb::handle fut) {
+        auto req = build("GET", scheme, host, port, target, headers, nb::none(), o);
+        auto f = ref(fut);
+        pool->websocket(std::move(req), ws, [b, f](wh::WsConnectResult r, wh::Error e) {
+          b->post([f, r = std::move(r), e = std::move(e)] {
+            if (e)
+              reject(f->get(), e);
+            else
+              resolve(f->get(), ws_result_to_py(r));
+          });
+        });
+      })
+      .def("websocket_sync", [](PoolPtr pool, const std::string& scheme, const std::string& host, uint16_t port,
+                                const std::string& target, nb::handle headers, const RequestOptions& o,
+                                wh::WsOptions ws) {
+        auto req = build("GET", scheme, host, port, target, headers, nb::none(), o);
+        auto slot = std::make_shared<wh::SyncSlot<WsResult>>();
+        pool->websocket(std::move(req), ws, [slot](wh::WsConnectResult r, wh::Error e) {
+          slot->set(WsResult{std::move(r), std::move(e)});
+        });
+        WsResult r = wait_slot(slot);
+        if (r.err) raise_error(r.err);
+        return ws_result_to_py(r.r);
+      })
+      .def("close", [](PoolPtr pool) { pool->close(); })
+      .def("close_sync", [](PoolPtr pool) {
+        // Waits until every connection was told to close (bounded wait).
+        auto slot = std::make_shared<wh::SyncSlot<bool>>();
+        pool->close([slot] { slot->set(true); });
+        nb::gil_scoped_release r;
+        slot->wait_for(std::chrono::seconds(5));
+      })
+      .def_prop_ro("connection_count", &wh::Pool::connection_count);
+}
+
+}  // namespace whpy

@@ -1,0 +1,282 @@
+"""Incoming requests: :class:`Request` (async handlers) and :class:`SyncRequest` (blocking handlers)."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from http.cookies import CookieError, SimpleCookie
+from typing import TYPE_CHECKING, Any
+from urllib.parse import parse_qsl, unquote
+
+from wirehawk.http import URL, Headers
+from wirehawk.tls import TLSInfo
+from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocketConfig
+
+from ._channel import AsyncChannel, SyncChannel
+from .exceptions import HTTPBadRequest, HTTPUnsupportedMediaType
+from .forms import FormData, _parse_content_type
+from .routing import MatchInfo
+from .websocket import WebSocketHandshake
+
+if TYPE_CHECKING:
+    from .app import Application
+
+__all__ = ["BaseRequest", "Request", "SyncRequest"]
+
+
+
+class BaseRequest:
+    """Request metadata shared by the async and blocking request types."""
+
+    __slots__ = (
+        "_body", "_channel", "_cookies", "_headers", "_path", "_query", "_query_string", "_raw_path",
+        "app", "match_info", "state",
+    )
+
+    def __init__(self, channel: AsyncChannel | SyncChannel, app: Application, match_info: MatchInfo) -> None:
+        self._channel = channel
+        self.app = app
+        self.match_info = match_info
+        self.state: dict[str, Any] = {}  # per-request storage for middlewares
+        self._headers: Headers | None = None
+        self._cookies: dict[str, str] | None = None
+        self._query: dict[str, str] | None = None
+        self._body: bytes | None = None
+        target = channel.exchange.target
+        raw_path, sep, qs = target.partition("?")
+        self._raw_path = raw_path
+        self._query_string = qs if sep else ""
+        self._path = unquote(raw_path) if "%" in raw_path else raw_path
+
+    # ------------------------------------------------------------ request line
+    @property
+    def method(self) -> str:
+        return self._channel.exchange.method
+
+    @property
+    def path(self) -> str:
+        """Percent-decoded path."""
+        return self._path
+
+    @property
+    def raw_path(self) -> str:
+        return self._raw_path
+
+    @property
+    def query_string(self) -> str:
+        return self._query_string
+
+    @property
+    def query(self) -> dict[str, str]:
+        """Query parameters (first value wins; use :meth:`query_all` for repeats)."""
+        if self._query is None:
+            self._query = dict(reversed(parse_qsl(self._query_string, keep_blank_values=True)))
+        return self._query
+
+    def query_all(self, name: str) -> list[str]:
+        return [v for k, v in parse_qsl(self._query_string, keep_blank_values=True) if k == name]
+
+    @property
+    def scheme(self) -> str:
+        return self._channel.exchange.scheme
+
+    @property
+    def host(self) -> str:
+        return self._channel.exchange.authority
+
+    @property
+    def url(self) -> URL:
+        return URL.parse(f"{self.scheme}://{self.host}{self._channel.exchange.target}")
+
+    @property
+    def version(self) -> str:
+        """``"1.0"``, ``"1.1"``, ``"2"`` or ``"3"``."""
+        return self._channel.exchange.version
+
+    @property
+    def secure(self) -> bool:
+        return self.scheme == "https"
+
+    # ------------------------------------------------------------ headers
+    @property
+    def headers(self) -> Headers:
+        if self._headers is None:
+            self._headers = Headers._from_list(self._channel.exchange.headers)
+        return self._headers
+
+    @property
+    def content_type(self) -> str:
+        ct = self.headers.get("content-type")
+        return _parse_content_type(ct)[0] if ct else ""
+
+    @property
+    def charset(self) -> str | None:
+        ct = self.headers.get("content-type")
+        return _parse_content_type(ct)[1].get("charset") if ct else None
+
+    @property
+    def content_length(self) -> int | None:
+        n = self._channel.exchange.content_length
+        return n if n >= 0 else None
+
+    @property
+    def keep_alive(self) -> bool:
+        return self._channel.exchange.keep_alive
+
+    @property
+    def cookies(self) -> Mapping[str, str]:
+        if self._cookies is None:
+            jar: dict[str, str] = {}
+            for value in self.headers.get_all("cookie"):
+                c = SimpleCookie()
+                try:
+                    c.load(value)
+                except CookieError:
+                    continue
+                for name, morsel in c.items():
+                    jar.setdefault(name, morsel.value)
+            self._cookies = jar
+        return self._cookies
+
+    # ------------------------------------------------------------ connection
+    @property
+    def remote(self) -> tuple[str, int]:
+        """Peer (address, port)."""
+        return self._channel.exchange.remote
+
+    @property
+    def tls(self) -> TLSInfo | None:
+        """TLS session details, including the verified client certificate for mTLS."""
+        return TLSInfo.from_native(self._channel.exchange.tls)
+
+    @property
+    def is_websocket(self) -> bool:
+        return WebSocketHandshake.is_request(self)
+
+    def _form(self, body: bytes) -> FormData:
+        ct = self.headers.get("content-type", "")
+        try:
+            return FormData.parse(body, ct, charset=self.charset or "utf-8")
+        except ValueError as exc:
+            if not ct:
+                raise HTTPUnsupportedMediaType(text="expected a form body") from exc
+            raise HTTPBadRequest(text=str(exc)) from exc
+
+    def _json(self, body: bytes) -> Any:
+        try:
+            return self.app.config.json.loads(body)
+        except ValueError as exc:
+            raise HTTPBadRequest(text="invalid JSON body") from exc
+
+    def __repr__(self) -> str:
+        return f"<{type(self).__name__} {self.method} {self._channel.exchange.target}>"
+
+
+class Request(BaseRequest):
+    """Request passed to ``async def`` handlers."""
+
+    __slots__ = ()
+    _channel: AsyncChannel
+
+    async def read(self) -> bytes:
+        """The complete body (bounded by ``LimitsConfig.max_body_size``)."""
+        if self._body is None:
+            ex = self._channel.exchange
+            if ex.body_complete:
+                self._body = ex.take_body()
+            else:
+                parts = [ex.take_body()]
+                async for chunk in self._stream():
+                    parts.append(chunk)
+                self._body = b"".join(parts)
+        return self._body
+
+    async def text(self) -> str:
+        return (await self.read()).decode(self.charset or "utf-8", errors="replace")
+
+    async def json(self) -> Any:
+        return self._json(await self.read())
+
+    async def post(self) -> FormData:
+        return self._form(await self.read())
+
+    async def iter_chunks(self) -> AsyncIterator[bytes]:
+        """Stream the body as it arrives (do not combine with :meth:`read`)."""
+        if self._body is not None:
+            if self._body:
+                yield self._body
+            return
+        ex = self._channel.exchange
+        first = ex.take_body()
+        if first:
+            yield first
+        if not ex.body_complete:
+            async for chunk in self._stream():
+                yield chunk
+        self._body = b""
+
+    async def _stream(self) -> AsyncIterator[bytes]:
+        while chunk := await self._channel.read():
+            yield chunk
+
+    async def websocket(self, *, protocols: Sequence[str] = (), config: WebSocketConfig | None = None,
+                        headers: Mapping[str, str] | None = None) -> AsyncWebSocket:
+        """Accept a WebSocket upgrade (HTTP/1.1 Upgrade, or extended CONNECT on HTTP/2 and HTTP/3)."""
+        hs = WebSocketHandshake.negotiate(self, protocols, config or self.app.config.websocket, headers)
+        native = await self._channel.accept_websocket(hs.response_headers, hs.options)
+        self.state["_websocket"] = True
+        return AsyncWebSocket(native, self._channel._bridge, subprotocol=hs.subprotocol,
+                              extensions=hs.extensions, codec=self.app.config.json)
+
+
+class SyncRequest(BaseRequest):
+    """Request passed to plain ``def`` handlers; all I/O blocks the calling thread."""
+
+    __slots__ = ()
+    _channel: SyncChannel
+
+    def read(self) -> bytes:
+        if self._body is None:
+            ex = self._channel.exchange
+            if ex.body_complete:
+                self._body = ex.take_body()
+            else:
+                parts = [ex.take_body()]
+                parts.extend(self._stream())
+                self._body = b"".join(parts)
+        return self._body
+
+    def text(self) -> str:
+        return self.read().decode(self.charset or "utf-8", errors="replace")
+
+    def json(self) -> Any:
+        return self._json(self.read())
+
+    def post(self) -> FormData:
+        return self._form(self.read())
+
+    def iter_chunks(self) -> Iterator[bytes]:
+        if self._body is not None:
+            if self._body:
+                yield self._body
+            return
+        ex = self._channel.exchange
+        first = ex.take_body()
+        if first:
+            yield first
+        if not ex.body_complete:
+            yield from self._stream()
+        self._body = b""
+
+    def _stream(self) -> Iterator[bytes]:
+        while chunk := self._channel.read():
+            yield chunk
+
+    def websocket(self, *, protocols: Sequence[str] = (), config: WebSocketConfig | None = None,
+                  headers: Mapping[str, str] | None = None) -> SyncWebSocket:
+        hs = WebSocketHandshake.negotiate(self, protocols, config or self.app.config.websocket, headers)
+        native = self._channel.accept_websocket(hs.response_headers, hs.options)
+        self.state["_websocket"] = True
+        return SyncWebSocket(native, subprotocol=hs.subprotocol, extensions=hs.extensions,
+                             codec=self.app.config.json)
+
+

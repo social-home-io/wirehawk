@@ -1,0 +1,294 @@
+"""Client request and response models."""
+
+from __future__ import annotations
+
+import codecs
+import re
+from collections.abc import AsyncIterator, Iterator
+from dataclasses import dataclass, field
+from datetime import timedelta
+from typing import TYPE_CHECKING, Any
+
+from wirehawk.exceptions import WirehawkError
+from wirehawk.http import URL, Headers, reason_phrase
+from wirehawk.json import JSONCodec, default_codec
+from wirehawk.tls import TLSInfo
+
+from .config import HTTPVersion, Timeout
+
+if TYPE_CHECKING:
+    from wirehawk import _core
+    from wirehawk._runtime import LoopBridge
+
+__all__ = ["HTTPStatusError", "Request", "Response", "TooManyRedirects"]
+
+_CHARSET_RE = re.compile(r"charset\s*=\s*\"?([\w.:-]+)\"?", re.IGNORECASE)
+
+
+@dataclass(slots=True)
+class Request:
+    """A request about to be sent (mutable until it is sent)."""
+
+    method: str
+    url: URL
+    headers: Headers = field(default_factory=Headers)
+    content: bytes | None = None
+    timeout: Timeout | None = None
+    http_version: HTTPVersion | None = None
+
+    def __post_init__(self) -> None:
+        self.method = self.method.upper()
+
+
+class HTTPStatusError(WirehawkError):
+    """Raised by :meth:`Response.raise_for_status` for 4xx/5xx responses."""
+
+    def __init__(self, message: str, *, request: Request, response: Response) -> None:
+        super().__init__(message)
+        self.request = request
+        self.response = response
+
+
+class TooManyRedirects(WirehawkError):
+    """The redirect limit was exceeded."""
+
+
+class Response:
+    """An HTTP response.
+
+    For regular requests the body is already fully received (natively) and
+    available through :attr:`content`, :attr:`text` and :meth:`json`. For
+    streamed requests read it with :meth:`iter_bytes` / :meth:`aiter_bytes`.
+    """
+
+    __slots__ = (
+        "_bridge",
+        "_codec",
+        "_content",
+        "_headers",
+        "_native",
+        "_stream",
+        "_tls",
+        "elapsed",
+        "history",
+        "request",
+        "status_code",
+        "http_version",
+    )
+
+    def __init__(self, native: _core.Response, request: Request, *, elapsed: float,
+                 codec: JSONCodec = default_codec, bridge: LoopBridge | None = None) -> None:
+        self._native = native
+        self.request = request
+        self.status_code: int = native.status
+        self.http_version: str = "HTTP/" + native.version
+        self.elapsed = timedelta(seconds=elapsed)
+        self.history: list[Response] = []
+        self._codec = codec
+        self._headers: Headers | None = None
+        self._tls: TLSInfo | None | bool = False
+        self._stream = native.stream
+        self._content: bytes | None = None if self._stream is not None else native.take_body()
+        self._bridge = bridge
+
+    # ------------------------------------------------------------- metadata
+    @property
+    def headers(self) -> Headers:
+        if self._headers is None:
+            self._headers = Headers._from_list(self._native.headers)
+        return self._headers
+
+    @property
+    def url(self) -> URL:
+        return self.request.url
+
+    @property
+    def reason_phrase(self) -> str:
+        return reason_phrase(self.status_code)
+
+    @property
+    def tls(self) -> TLSInfo | None:
+        if self._tls is False:
+            self._tls = TLSInfo.from_native(self._native.tls)
+        return self._tls  # type: ignore[return-value]
+
+    @property
+    def remote_address(self) -> tuple[str, int]:
+        return self._native.remote
+
+    @property
+    def is_informational(self) -> bool:
+        return 100 <= self.status_code < 200
+
+    @property
+    def is_success(self) -> bool:
+        return 200 <= self.status_code < 300
+
+    @property
+    def is_redirect(self) -> bool:
+        return self.status_code in (301, 302, 303, 307, 308) and "location" in self.headers
+
+    @property
+    def is_client_error(self) -> bool:
+        return 400 <= self.status_code < 500
+
+    @property
+    def is_server_error(self) -> bool:
+        return 500 <= self.status_code < 600
+
+    @property
+    def is_error(self) -> bool:
+        return self.status_code >= 400
+
+    @property
+    def ok(self) -> bool:
+        """requests-compatible alias: status below 400."""
+        return self.status_code < 400
+
+    def raise_for_status(self) -> Response:
+        if self.status_code >= 400:
+            kind = "Client error" if self.status_code < 500 else "Server error"
+            raise HTTPStatusError(
+                f"{kind} '{self.status_code} {self.reason_phrase}' for url '{self.url}'",
+                request=self.request,
+                response=self,
+            )
+        return self
+
+    # ------------------------------------------------------------------ body
+    @property
+    def is_stream_consumed(self) -> bool:
+        return self._content is not None
+
+    @property
+    def content(self) -> bytes:
+        if self._content is None:
+            raise WirehawkError("streamed response: call read() / aread() first")
+        return self._content
+
+    @property
+    def encoding(self) -> str:
+        ctype = self.headers.get("content-type", "")
+        m = _CHARSET_RE.search(ctype)
+        if m:
+            try:
+                return codecs.lookup(m.group(1)).name
+            except LookupError:
+                pass
+        return "utf-8"
+
+    @property
+    def text(self) -> str:
+        return self.content.decode(self.encoding, errors="replace")
+
+    def json(self, **kwargs: Any) -> Any:
+        return self._codec.loads(self.content)
+
+    def read(self) -> bytes:
+        if self._content is None:
+            self._content = b"".join(self.iter_bytes())
+        return self._content
+
+    async def aread(self) -> bytes:
+        if self._content is None:
+            self._content = b"".join([chunk async for chunk in self.aiter_bytes()])
+        return self._content
+
+    def iter_bytes(self) -> Iterator[bytes]:
+        if self._content is not None:
+            if self._content:
+                yield self._content
+            return
+        stream = self._stream
+        if stream is None:
+            return
+        while True:
+            chunk = stream.read_sync()
+            if not chunk:
+                self._stream = None
+                return
+            yield chunk
+
+    async def aiter_bytes(self) -> AsyncIterator[bytes]:
+        if self._content is not None:
+            if self._content:
+                yield self._content
+            return
+        stream = self._stream
+        if stream is None:
+            return
+        if self._bridge is None:
+            raise WirehawkError("response was not produced by an AsyncClient")
+        bridge = self._bridge
+        while True:
+            fut = bridge.loop.create_future()
+            stream.read(bridge.native, fut)
+            chunk = await fut
+            if not chunk:
+                self._stream = None
+                return
+            yield chunk
+
+    def iter_text(self) -> Iterator[str]:
+        decoder = codecs.getincrementaldecoder(self.encoding)(errors="replace")
+        for chunk in self.iter_bytes():
+            text = decoder.decode(chunk)
+            if text:
+                yield text
+        tail = decoder.decode(b"", final=True)
+        if tail:
+            yield tail
+
+    async def aiter_text(self) -> AsyncIterator[str]:
+        decoder = codecs.getincrementaldecoder(self.encoding)(errors="replace")
+        async for chunk in self.aiter_bytes():
+            text = decoder.decode(chunk)
+            if text:
+                yield text
+        tail = decoder.decode(b"", final=True)
+        if tail:
+            yield tail
+
+    def iter_lines(self) -> Iterator[str]:
+        pending = ""
+        for text in self.iter_text():
+            pending += text
+            *lines, pending = pending.split("\n")
+            for line in lines:
+                yield line.rstrip("\r")
+        if pending:
+            yield pending
+
+    async def aiter_lines(self) -> AsyncIterator[str]:
+        pending = ""
+        async for text in self.aiter_text():
+            pending += text
+            *lines, pending = pending.split("\n")
+            for line in lines:
+                yield line.rstrip("\r")
+        if pending:
+            yield pending
+
+    def close(self) -> None:
+        """Abort an unfinished streamed body (frees the connection/stream)."""
+        if self._stream is not None:
+            self._stream.cancel()
+            self._stream = None
+
+    async def aclose(self) -> None:
+        self.close()
+
+    def __enter__(self) -> Response:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    async def __aenter__(self) -> Response:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        self.close()
+
+    def __repr__(self) -> str:
+        return f"<Response [{self.status_code} {self.reason_phrase}] {self.http_version}>"

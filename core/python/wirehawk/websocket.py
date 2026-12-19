@@ -1,0 +1,307 @@
+"""WebSocket sessions shared by the client and the server (sync and async)."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator, Iterator
+from dataclasses import dataclass
+from enum import IntEnum
+from typing import TYPE_CHECKING, Any
+
+from . import _core
+from .exceptions import WebSocketClosed, WebSocketError
+from .json import JSONCodec, default_codec
+
+if TYPE_CHECKING:
+    from ._runtime import LoopBridge
+
+__all__ = [
+    "AsyncWebSocket",
+    "CloseCode",
+    "SyncWebSocket",
+    "WSMessage",
+    "WSMsgType",
+    "WebSocketConfig",
+]
+
+
+class WSMsgType(IntEnum):
+    TEXT = 1
+    BINARY = 2
+    CLOSE = 8
+    PING = 9
+    PONG = 10
+    ERROR = -1
+
+
+class CloseCode(IntEnum):
+    NORMAL = 1000
+    GOING_AWAY = 1001
+    PROTOCOL_ERROR = 1002
+    UNSUPPORTED_DATA = 1003
+    NO_STATUS = 1005
+    ABNORMAL = 1006
+    INVALID_PAYLOAD = 1007
+    POLICY_VIOLATION = 1008
+    MESSAGE_TOO_BIG = 1009
+    MANDATORY_EXTENSION = 1010
+    INTERNAL_ERROR = 1011
+    SERVICE_RESTART = 1012
+    TRY_AGAIN_LATER = 1013
+
+
+@dataclass(frozen=True, slots=True)
+class WSMessage:
+    """One received message (text, binary or close)."""
+
+    type: WSMsgType
+    data: str | bytes | None
+    close_code: int | None = None
+    reason: str = ""
+
+    def json(self, codec: JSONCodec = default_codec) -> Any:
+        if self.data is None:
+            raise WebSocketError("message has no payload")
+        return codec.loads(self.data)
+
+    @classmethod
+    def _from_native(cls, raw: tuple[int, Any, int, str]) -> WSMessage:
+        kind, data, code, reason = raw
+        t = WSMsgType(kind)
+        if t is WSMsgType.CLOSE:
+            return cls(t, None, code, reason)
+        if t is WSMsgType.ERROR:
+            return cls(t, None, None, reason)
+        return cls(t, data)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class WebSocketConfig:
+    """Limits, keepalive and compression for WebSocket sessions."""
+
+    max_message_size: int = 4 * 1024 * 1024
+    max_queue: int = 32
+    ping_interval: float | None = 20.0
+    ping_timeout: float = 20.0
+    close_timeout: float = 5.0
+    compression: bool = True
+    compression_threshold: int = 128
+    server_max_window_bits: int = 15
+    client_max_window_bits: int = 15
+    server_no_context_takeover: bool = False
+    client_no_context_takeover: bool = False
+
+    def __post_init__(self) -> None:
+        for name in ("server_max_window_bits", "client_max_window_bits"):
+            if not 9 <= getattr(self, name) <= 15:
+                raise ValueError(f"{name} must be within 9..15")
+        if self.max_message_size < 0 or self.max_queue < 1:
+            raise ValueError("invalid max_message_size / max_queue")
+
+    def to_native(self) -> _core.WsOptions:
+        o = _core.WsOptions()
+        o.max_message_size = self.max_message_size
+        o.max_queue = self.max_queue
+        o.ping_interval = self.ping_interval or 0.0
+        o.ping_timeout = self.ping_timeout
+        o.close_timeout = self.close_timeout
+        o.compress = self.compression
+        o.server_max_window_bits = self.server_max_window_bits
+        o.client_max_window_bits = self.client_max_window_bits
+        o.server_no_context_takeover = self.server_no_context_takeover
+        o.client_no_context_takeover = self.client_no_context_takeover
+        o.compress_threshold = self.compression_threshold
+        return o
+
+
+class _WebSocketBase:
+    __slots__ = ("_closed_msg", "_codec", "_native", "extensions", "subprotocol")
+
+    def __init__(self, native: _core.WebSocket, *, subprotocol: str | None = None,
+                 extensions: str = "", codec: JSONCodec = default_codec) -> None:
+        self._native = native
+        self._codec = codec
+        self._closed_msg: WSMessage | None = None
+        self.subprotocol = subprotocol or None
+        self.extensions = extensions
+
+    @property
+    def closed(self) -> bool:
+        return self._closed_msg is not None or self._native.closed
+
+    @property
+    def close_code(self) -> int | None:
+        if self._closed_msg is not None:
+            return self._closed_msg.close_code
+        return self._native.close_code or None
+
+    def _check_open(self) -> None:
+        if self._closed_msg is not None:
+            raise WebSocketClosed(self._closed_msg.close_code or 1006, self._closed_msg.reason)
+
+    def _note(self, msg: WSMessage) -> WSMessage:
+        if msg.type is WSMsgType.CLOSE:
+            self._closed_msg = msg
+        return msg
+
+    @staticmethod
+    def _expect(msg: WSMessage, kind: WSMsgType) -> Any:
+        if msg.type is WSMsgType.CLOSE:
+            raise WebSocketClosed(msg.close_code or 1006, msg.reason)
+        if msg.type is WSMsgType.ERROR:
+            raise WebSocketError(msg.reason)
+        if msg.type is not kind:
+            raise WebSocketError(f"expected {kind.name} message, got {msg.type.name}")
+        return msg.data
+
+
+class AsyncWebSocket(_WebSocketBase):
+    """An open WebSocket used from asyncio code."""
+
+    __slots__ = ("_bridge",)
+
+    def __init__(self, native: _core.WebSocket, bridge: LoopBridge, **kw: Any) -> None:
+        super().__init__(native, **kw)
+        self._bridge = bridge
+
+    def _future(self) -> asyncio.Future[Any]:
+        return self._bridge.loop.create_future()
+
+    async def receive(self) -> WSMessage:
+        """Next message; a CLOSE message once the session ends."""
+        if self._closed_msg is not None:
+            return self._closed_msg
+        fut = self._future()
+        self._native.receive(self._bridge.native, fut)
+        return self._note(WSMessage._from_native(await fut))
+
+    async def receive_text(self) -> str:
+        return self._expect(await self.receive(), WSMsgType.TEXT)
+
+    async def receive_bytes(self) -> bytes:
+        return self._expect(await self.receive(), WSMsgType.BINARY)
+
+    async def receive_json(self) -> Any:
+        msg = await self.receive()
+        if msg.type not in (WSMsgType.TEXT, WSMsgType.BINARY):
+            self._expect(msg, WSMsgType.TEXT)
+        return self._codec.loads(msg.data)  # type: ignore[arg-type]
+
+    async def _send(self, opcode: int, data: str | bytes) -> None:
+        self._check_open()
+        fut = self._future()
+        self._native.send(opcode, data, self._bridge.native, fut)
+        await fut
+
+    async def send_text(self, data: str) -> None:
+        await self._send(WSMsgType.TEXT, data)
+
+    async def send_bytes(self, data: bytes | bytearray | memoryview) -> None:
+        await self._send(WSMsgType.BINARY, bytes(data) if not isinstance(data, bytes) else data)
+
+    async def send_json(self, obj: Any, *, binary: bool = False) -> None:
+        payload = self._codec.dumps(obj)
+        if binary:
+            await self._send(WSMsgType.BINARY, payload)
+        else:
+            await self._send(WSMsgType.TEXT, payload.decode("utf-8"))
+
+    async def ping(self, payload: bytes = b"") -> None:
+        await self._send(WSMsgType.PING, payload)
+
+    async def close(self, code: int = CloseCode.NORMAL, reason: str = "") -> None:
+        if self._native.closed:
+            return
+        fut = self._future()
+        self._native.close(int(code), reason, self._bridge.native, fut)
+        await fut
+        # Drain until the peer's close frame (bounded natively by close_timeout).
+        while self._closed_msg is None:
+            msg = await self.receive()
+            if msg.type is WSMsgType.ERROR:
+                break
+
+    def abort(self) -> None:
+        self._native.abort()
+
+    def __aiter__(self) -> AsyncIterator[WSMessage]:
+        return self._iterate()
+
+    async def _iterate(self) -> AsyncIterator[WSMessage]:
+        while True:
+            msg = await self.receive()
+            if msg.type in (WSMsgType.CLOSE, WSMsgType.ERROR):
+                return
+            yield msg
+
+    async def __aenter__(self) -> AsyncWebSocket:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.close()
+
+
+class SyncWebSocket(_WebSocketBase):
+    """An open WebSocket used from blocking code (any thread)."""
+
+    __slots__ = ()
+
+    def receive(self) -> WSMessage:
+        if self._closed_msg is not None:
+            return self._closed_msg
+        return self._note(WSMessage._from_native(self._native.receive_sync()))
+
+    def receive_text(self) -> str:
+        return self._expect(self.receive(), WSMsgType.TEXT)
+
+    def receive_bytes(self) -> bytes:
+        return self._expect(self.receive(), WSMsgType.BINARY)
+
+    def receive_json(self) -> Any:
+        msg = self.receive()
+        if msg.type not in (WSMsgType.TEXT, WSMsgType.BINARY):
+            self._expect(msg, WSMsgType.TEXT)
+        return self._codec.loads(msg.data)  # type: ignore[arg-type]
+
+    def _send(self, opcode: int, data: str | bytes) -> None:
+        self._check_open()
+        self._native.send_sync(opcode, data)
+
+    def send_text(self, data: str) -> None:
+        self._send(WSMsgType.TEXT, data)
+
+    def send_bytes(self, data: bytes | bytearray | memoryview) -> None:
+        self._send(WSMsgType.BINARY, bytes(data) if not isinstance(data, bytes) else data)
+
+    def send_json(self, obj: Any, *, binary: bool = False) -> None:
+        payload = self._codec.dumps(obj)
+        self._send(WSMsgType.BINARY if binary else WSMsgType.TEXT,
+                   payload if binary else payload.decode("utf-8"))
+
+    def ping(self, payload: bytes = b"") -> None:
+        self._send(WSMsgType.PING, payload)
+
+    def close(self, code: int = CloseCode.NORMAL, reason: str = "") -> None:
+        if self._native.closed:
+            return
+        self._native.close_sync(int(code), reason)
+        while self._closed_msg is None:
+            msg = self.receive()
+            if msg.type is WSMsgType.ERROR:
+                break
+
+    def abort(self) -> None:
+        self._native.abort()
+
+    def __iter__(self) -> Iterator[WSMessage]:
+        while True:
+            msg = self.receive()
+            if msg.type in (WSMsgType.CLOSE, WSMsgType.ERROR):
+                return
+            yield msg
+
+    def __enter__(self) -> SyncWebSocket:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()

@@ -114,6 +114,7 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   void set_on_cancel(std::function<void()> fn);
   // Connection-level: was any byte of this request written? (retry safety)
   bool sent_any = false;
+  int retries = 0;
   // Read deadline management
   Deadline deadline;
 

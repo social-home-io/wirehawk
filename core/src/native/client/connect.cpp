@@ -1,0 +1,342 @@
+// TCP connect with Happy Eyeballs (RFC 8305), HTTP CONNECT / SOCKS5 proxy
+// tunnels and the TLS handshake.
+#include <charconv>
+#include <cstring>
+
+#include "client/pool.hpp"
+
+namespace wh {
+
+namespace {
+
+using Endpoints = std::vector<tcp::endpoint>;
+
+// Interleave address families, starting with the first returned (RFC 8305 4).
+Endpoints interleave(const tcp::resolver::results_type& res) {
+  Endpoints v6, v4, out;
+  for (auto& e : res) (e.endpoint().address().is_v6() ? v6 : v4).push_back(e.endpoint());
+  bool six_first = !res.empty() && res.begin()->endpoint().address().is_v6();
+  auto& a = six_first ? v6 : v4;
+  auto& b = six_first ? v4 : v6;
+  for (size_t i = 0; i < std::max(a.size(), b.size()); ++i) {
+    if (i < a.size()) out.push_back(a[i]);
+    if (i < b.size()) out.push_back(b[i]);
+  }
+  return out;
+}
+
+struct Connector : std::enable_shared_from_this<Connector> {
+  IoThread& io;
+  ConnectSpec spec;
+  ConnectCb cb;
+  tcp::resolver resolver;
+  asio::steady_timer deadline;
+  asio::steady_timer stagger;
+  Endpoints eps;
+  size_t next = 0;
+  size_t inflight = 0;
+  std::vector<std::shared_ptr<tcp::socket>> attempts;
+  bool done = false;
+  std::string last_error;
+  std::string connect_host;
+  uint16_t connect_port = 0;
+  bool via_proxy = false;
+  bool tunnel = false;
+
+  Connector(IoThread& i, ConnectSpec s, ConnectCb c)
+      : io(i), spec(std::move(s)), cb(std::move(c)), resolver(i.context()), deadline(i.context()),
+        stagger(i.context()) {}
+
+  void finish(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info, Error e) {
+    if (done) return;
+    done = true;
+    deadline.cancel();
+    stagger.cancel();
+    asio::error_code ec;
+    resolver.cancel();
+    for (auto& s : attempts)
+      if (s) s->close(ec);
+    attempts.clear();
+    auto c = std::move(cb);
+    c(std::move(t), std::move(info), std::move(e));
+  }
+
+  void start() {
+    auto self = shared_from_this();
+    deadline.expires_after(std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(spec.timeout)));
+    deadline.async_wait([self](const asio::error_code& ec) {
+      if (!ec) self->finish(nullptr, nullptr, Error::make(ErrorKind::timeout, "connect timeout"));
+    });
+    const ProxyOptions* px = spec.proxy;
+    if (px && !px->scheme.empty()) {
+      via_proxy = true;
+      connect_host = px->host;
+      connect_port = px->port;
+      tunnel = px->scheme.rfind("socks", 0) == 0 || spec.origin.secure() || spec.force_tunnel;
+      if (px->scheme == "https") {
+        finish(nullptr, nullptr, Error::make(ErrorKind::proxy, "https:// proxies are not supported; use http:// or socks5://"));
+        return;
+      }
+    } else {
+      connect_host = spec.origin.host;
+      connect_port = spec.origin.port;
+    }
+    resolver.async_resolve(connect_host, std::to_string(connect_port),
+                           [self](const asio::error_code& ec, tcp::resolver::results_type res) {
+                             if (self->done) return;
+                             if (ec || res.empty()) {
+                               self->finish(nullptr, nullptr,
+                                            Error::make(ErrorKind::connect, "cannot resolve " + self->connect_host + ": " +
+                                                                                (ec ? ec.message() : "no addresses")));
+                               return;
+                             }
+                             self->eps = interleave(res);
+                             self->attempt();
+                           });
+  }
+
+  void attempt() {
+    if (done) return;
+    if (next >= eps.size()) {
+      if (inflight == 0)
+        finish(nullptr, nullptr,
+               Error::make(ErrorKind::connect, "cannot connect to " + connect_host + ":" + std::to_string(connect_port) +
+                                                   (last_error.empty() ? "" : ": " + last_error)));
+      return;
+    }
+    auto ep = eps[next++];
+    auto sock = std::make_shared<tcp::socket>(io.context());
+    asio::error_code ec;
+    sock->open(ep.protocol(), ec);
+    if (!ec && !spec.local_address.empty()) {
+      auto la = asio::ip::make_address(spec.local_address, ec);
+      if (!ec) sock->bind(tcp::endpoint(la, 0), ec);
+    }
+    if (ec) {
+      last_error = ec.message();
+      attempt();
+      return;
+    }
+    sock->set_option(tcp::no_delay(true), ec);
+    attempts.push_back(sock);
+    ++inflight;
+    auto self = shared_from_this();
+    sock->async_connect(ep, [self, sock](const asio::error_code& e) {
+      --self->inflight;
+      if (self->done) return;
+      if (e) {
+        self->last_error = e.message();
+        // Failure: start the next attempt immediately (RFC 8305 5).
+        self->stagger.cancel();
+        self->attempt();
+        return;
+      }
+      // Winner: detach it from the attempt list, close the rest.
+      for (auto& s : self->attempts)
+        if (s == sock) s.reset();
+      self->stagger.cancel();
+      asio::error_code ec2;
+      for (auto& s : self->attempts)
+        if (s) s->close(ec2);
+      self->attempts.clear();
+      self->connected(std::move(*sock));
+    });
+    if (next < eps.size()) {
+      stagger.expires_after(std::chrono::duration_cast<Clock::duration>(
+          std::chrono::duration<double>(spec.happy_eyeballs_delay)));
+      stagger.async_wait([self](const asio::error_code& e) {
+        if (!e && !self->done) self->attempt();
+      });
+    }
+  }
+
+  void connected(tcp::socket sock) {
+    if (via_proxy && tunnel) {
+      if (spec.proxy->scheme == "http")
+        http_connect(std::move(sock));
+      else
+        socks5(std::move(sock));
+      return;
+    }
+    secure(std::move(sock));
+  }
+
+  // ---- HTTP CONNECT tunnel
+  void http_connect(tcp::socket s) {
+    auto sock = std::make_shared<tcp::socket>(std::move(s));
+    auto req = std::make_shared<std::string>();
+    std::string target = spec.origin.host.find(':') != std::string::npos ? "[" + spec.origin.host + "]" : spec.origin.host;
+    target += ":" + std::to_string(spec.origin.port);
+    *req = "CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n";
+    if (!spec.proxy->authorization.empty()) {
+      if (!is_valid_field_value(spec.proxy->authorization)) {
+        finish(nullptr, nullptr, Error::make(ErrorKind::invalid, "invalid proxy authorization"));
+        return;
+      }
+      *req += "Proxy-Authorization: " + spec.proxy->authorization + "\r\n";
+    }
+    *req += "\r\n";
+    auto self = shared_from_this();
+    asio::async_write(*sock, asio::buffer(*req), [self, sock, req](const asio::error_code& ec, size_t) {
+      if (self->done) return;
+      if (ec) {
+        self->finish(nullptr, nullptr, Error::make(ErrorKind::proxy, "proxy write failed: " + ec.message()));
+        return;
+      }
+      auto buf = std::make_shared<asio::streambuf>(16 * 1024);
+      asio::async_read_until(*sock, *buf, "\r\n\r\n", [self, sock, buf](const asio::error_code& e, size_t n) {
+        if (self->done) return;
+        if (e) {
+          self->finish(nullptr, nullptr, Error::make(ErrorKind::proxy, "proxy CONNECT failed: " + e.message()));
+          return;
+        }
+        std::string head(asio::buffers_begin(buf->data()), asio::buffers_begin(buf->data()) + static_cast<long>(n));
+        // "HTTP/1.x 200 ..."
+        int status = 0;
+        if (head.size() > 12 && head.rfind("HTTP/1.", 0) == 0)
+          std::from_chars(head.data() + 9, head.data() + 12, status);
+        if (status < 200 || status >= 300) {
+          self->finish(nullptr, nullptr,
+                       Error::make(ErrorKind::proxy, "proxy CONNECT rejected: " + head.substr(0, head.find("\r\n"))));
+          return;
+        }
+        if (buf->size() > n) {
+          self->finish(nullptr, nullptr, Error::make(ErrorKind::proxy, "proxy sent data after CONNECT response"));
+          return;
+        }
+        self->secure(std::move(*sock));
+      });
+    });
+  }
+
+  // ---- SOCKS5 (RFC 1928 / RFC 1929)
+  void socks5(tcp::socket s) {
+    auto sock = std::make_shared<tcp::socket>(std::move(s));
+    bool auth = !spec.proxy->username.empty();
+    auto greet = std::make_shared<std::string>();
+    if (auth)
+      *greet = std::string("\x05\x02\x00\x02", 4);
+    else
+      *greet = std::string("\x05\x01\x00", 3);
+    auto self = shared_from_this();
+    auto buf = std::make_shared<std::array<uint8_t, 512>>();
+    auto fail = [self](const std::string& m) { self->finish(nullptr, nullptr, Error::make(ErrorKind::proxy, "SOCKS5: " + m)); };
+    asio::async_write(*sock, asio::buffer(*greet), [=](const asio::error_code& ec, size_t) {
+      if (self->done) return;
+      if (ec) return fail("write failed");
+      asio::async_read(*sock, asio::buffer(*buf, 2), [=](const asio::error_code& e, size_t) {
+        if (self->done) return;
+        if (e || (*buf)[0] != 5) return fail("bad greeting reply");
+        uint8_t method = (*buf)[1];
+        auto send_connect = [=] {
+          auto req = std::make_shared<std::string>(std::string("\x05\x01\x00", 3));
+          asio::error_code aec;
+          auto ip = asio::ip::make_address(self->spec.origin.host, aec);
+          if (!aec && ip.is_v4()) {
+            req->push_back('\x01');
+            auto b = ip.to_v4().to_bytes();
+            req->append(reinterpret_cast<const char*>(b.data()), b.size());
+          } else if (!aec && ip.is_v6()) {
+            req->push_back('\x04');
+            auto b = ip.to_v6().to_bytes();
+            req->append(reinterpret_cast<const char*>(b.data()), b.size());
+          } else {
+            const auto& h = self->spec.origin.host;
+            if (h.size() > 255) return fail("hostname too long");
+            req->push_back('\x03');
+            req->push_back(static_cast<char>(h.size()));
+            req->append(h);
+          }
+          req->push_back(static_cast<char>(self->spec.origin.port >> 8));
+          req->push_back(static_cast<char>(self->spec.origin.port & 0xff));
+          asio::async_write(*sock, asio::buffer(*req), [=](const asio::error_code& e2, size_t) {
+            if (self->done) return;
+            if (e2) return fail("connect write failed");
+            asio::async_read(*sock, asio::buffer(*buf, 5), [=](const asio::error_code& e3, size_t) {
+              if (self->done) return;
+              if (e3 || (*buf)[0] != 5) return fail("bad connect reply");
+              if ((*buf)[1] != 0) return fail("connect refused (code " + std::to_string((*buf)[1]) + ")");
+              size_t rest = 0;
+              switch ((*buf)[3]) {
+                case 1: rest = 4 - 1 + 2; break;
+                case 4: rest = 16 - 1 + 2; break;
+                case 3: rest = static_cast<size_t>((*buf)[4]) + 2; break;
+                default: return fail("bad address type");
+              }
+              asio::async_read(*sock, asio::buffer(buf->data(), rest), [=](const asio::error_code& e4, size_t) {
+                if (self->done) return;
+                if (e4) return fail("short connect reply");
+                self->secure(std::move(*sock));
+              });
+            });
+          });
+        };
+        if (method == 0) {
+          send_connect();
+        } else if (method == 2 && auth) {
+          const auto& u = self->spec.proxy->username;
+          const auto& p = self->spec.proxy->password;
+          if (u.size() > 255 || p.size() > 255) return fail("credentials too long");
+          auto a = std::make_shared<std::string>();
+          a->push_back('\x01');
+          a->push_back(static_cast<char>(u.size()));
+          a->append(u);
+          a->push_back(static_cast<char>(p.size()));
+          a->append(p);
+          asio::async_write(*sock, asio::buffer(*a), [=](const asio::error_code& e2, size_t) {
+            if (self->done) return;
+            if (e2) return fail("auth write failed");
+            asio::async_read(*sock, asio::buffer(*buf, 2), [=](const asio::error_code& e3, size_t) {
+              if (self->done) return;
+              if (e3 || (*buf)[1] != 0) return fail("authentication failed");
+              send_connect();
+            });
+          });
+        } else {
+          fail("no acceptable authentication method");
+        }
+      });
+    });
+  }
+
+  // ---- TLS (or plaintext)
+  void secure(tcp::socket sock) {
+    if (!spec.tls) {
+      finish(std::make_shared<TcpTransport>(io, std::move(sock)), nullptr, {});
+      return;
+    }
+    auto t = std::make_shared<TlsTransport>(io, std::move(sock), spec.tls);
+    Error err;
+    if (!spec.tls->prepare_client(t->ssl(), spec.origin.host, err)) {
+      finish(nullptr, nullptr, err);
+      return;
+    }
+    auto self = shared_from_this();
+    t->handshake(asio::ssl::stream_base::client, [self, t](const asio::error_code& ec) {
+      if (self->done) return;
+      if (ec) {
+        std::string detail = ec.message();
+        long vr = SSL_get_verify_result(t->ssl());
+        if (vr != X509_V_OK) detail = std::string("certificate verify failed: ") + X509_verify_cert_error_string(vr);
+        self->finish(nullptr, nullptr, Error::make(ErrorKind::tls, "TLS handshake failed: " + detail));
+        return;
+      }
+      Error perr;
+      if (!self->spec.tls->verify_peer(t->ssl(), perr)) {
+        self->finish(nullptr, nullptr, perr);
+        return;
+      }
+      auto info = std::make_shared<TlsInfo>(TlsContext::info(t->ssl()));
+      self->finish(t, info, {});
+    });
+  }
+};
+
+}  // namespace
+
+void connect_transport(IoThread& io, ConnectSpec spec, ConnectCb cb) {
+  auto c = std::make_shared<Connector>(io, std::move(spec), std::move(cb));
+  c->start();
+}
+
+}  // namespace wh

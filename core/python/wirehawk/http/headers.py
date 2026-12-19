@@ -1,0 +1,139 @@
+"""Case-insensitive, order-preserving HTTP header multi-map."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Iterator, Mapping, MutableMapping
+from typing import TypeAlias, overload
+
+__all__ = ["Headers", "HeadersInput"]
+
+HeadersInput: TypeAlias = (
+    "Headers | Mapping[str, str] | Iterable[tuple[str, str]] | None"
+)
+
+
+class Headers(MutableMapping[str, str]):
+    """An ordered multi-map of header fields with case-insensitive names.
+
+    ``headers["Name"]`` returns the first value (all values joined with
+    ``", "`` would change semantics for ``Set-Cookie``; use :meth:`get_all`).
+    Original name casing is preserved for HTTP/1.1 output.
+    """
+
+    __slots__ = ("_items",)
+
+    def __init__(self, headers: HeadersInput = None) -> None:
+        self._items: list[tuple[str, str]] = []
+        if headers is None:
+            return
+        if isinstance(headers, Headers):
+            self._items = list(headers._items)
+        elif isinstance(headers, Mapping):
+            self._items = [(str(k), str(v)) for k, v in headers.items()]
+        else:
+            self._items = [(str(k), str(v)) for k, v in headers]
+
+    @classmethod
+    def _from_list(cls, items: list[tuple[str, str]]) -> Headers:
+        """Adopt a list of pairs without copying (native fast path)."""
+        h = cls.__new__(cls)
+        h._items = items
+        return h
+
+    # ------------------------------------------------------------ mapping API
+    def __getitem__(self, key: str) -> str:
+        k = key.lower()
+        for name, value in self._items:
+            if name.lower() == k:
+                return value
+        raise KeyError(key)
+
+    def __setitem__(self, key: str, value: str) -> None:
+        k = key.lower()
+        self._items = [(n, v) for n, v in self._items if n.lower() != k]
+        self._items.append((key, str(value)))
+
+    def __delitem__(self, key: str) -> None:
+        k = key.lower()
+        before = len(self._items)
+        self._items = [(n, v) for n, v in self._items if n.lower() != k]
+        if len(self._items) == before:
+            raise KeyError(key)
+
+    def __contains__(self, key: object) -> bool:
+        if not isinstance(key, str):
+            return False
+        k = key.lower()
+        return any(n.lower() == k for n, _ in self._items)
+
+    def __iter__(self) -> Iterator[str]:
+        seen: set[str] = set()
+        for name, _ in self._items:
+            low = name.lower()
+            if low not in seen:
+                seen.add(low)
+                yield name
+
+    def __len__(self) -> int:
+        return len({n.lower() for n, _ in self._items})
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, Headers):
+            return sorted((n.lower(), v) for n, v in self._items) == sorted(
+                (n.lower(), v) for n, v in other._items
+            )
+        if isinstance(other, Mapping):
+            return self == Headers(other)
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        return f"Headers({self._items!r})"
+
+    @overload
+    def get(self, key: str) -> str | None: ...
+    @overload
+    def get(self, key: str, default: str) -> str: ...
+    def get(self, key: str, default: str | None = None) -> str | None:  # type: ignore[override]
+        k = key.lower()
+        for name, value in self._items:
+            if name.lower() == k:
+                return value
+        return default
+
+    # ------------------------------------------------------- multi-value API
+    def get_all(self, key: str) -> list[str]:
+        """Every value for ``key`` in order of appearance."""
+        k = key.lower()
+        return [v for n, v in self._items if n.lower() == k]
+
+    def add(self, key: str, value: str) -> None:
+        """Append a field without removing existing ones."""
+        self._items.append((key, str(value)))
+
+    def setdefault(self, key: str, default: str = "") -> str:  # type: ignore[override]
+        existing = self.get(key)
+        if existing is not None:
+            return existing
+        self._items.append((key, default))
+        return default
+
+    def update(self, other: HeadersInput = None, /, **kwargs: str) -> None:  # type: ignore[override]
+        if other is not None:
+            src = other.multi_items() if isinstance(other, Headers) else (
+                other.items() if isinstance(other, Mapping) else other
+            )
+            for k, v in src:
+                self[k] = v
+        for k, v in kwargs.items():
+            self[k] = v
+
+    def multi_items(self) -> list[tuple[str, str]]:
+        """All (name, value) pairs, duplicates included."""
+        return list(self._items)
+
+    def raw(self) -> list[tuple[str, str]]:
+        """The underlying pair list (no copy; for the native layer)."""
+        return self._items
+
+    def copy(self) -> Headers:
+        return Headers._from_list(list(self._items))

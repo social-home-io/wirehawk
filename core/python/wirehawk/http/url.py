@@ -1,0 +1,165 @@
+"""Immutable URL model used by the client (and for redirects)."""
+
+from __future__ import annotations
+
+import ipaddress
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, replace
+from typing import TypeAlias
+from urllib.parse import quote, urlencode, urljoin, urlsplit, urlunsplit
+
+from ..exceptions import InvalidRequestError
+
+__all__ = ["URL", "QueryParams"]
+
+QueryParams: TypeAlias = (
+    "Mapping[str, str | int | float | bool | None | Iterable[str | int | float]]"
+    " | Iterable[tuple[str, str | int | float]] | str | None"
+)
+
+DEFAULT_PORTS: dict[str, int] = {"http": 80, "https": 443, "ws": 80, "wss": 443}
+_FORBIDDEN = frozenset("\r\n\t\0 ")
+# Characters left unescaped in paths/queries we normalise (RFC 3986 pchar + "/?")
+_SAFE_PATH = "/:@!$&'()*+,;=-._~%"
+_SAFE_QUERY = "/?:@!$&'()*+,;=-._~%"
+
+
+def _encode_host(host: str) -> str:
+    if not host:
+        return host
+    try:
+        ipaddress.ip_address(host)
+        return host
+    except ValueError:
+        pass
+    try:
+        host.encode("ascii")
+        return host.lower()
+    except UnicodeEncodeError:
+        try:
+            return host.encode("idna").decode("ascii").lower()
+        except UnicodeError as exc:
+            raise InvalidRequestError(f"invalid host name: {host!r}") from exc
+
+
+def _stringify(v: object) -> str:
+    if v is True:
+        return "true"
+    if v is False:
+        return "false"
+    if v is None:
+        return ""
+    return str(v)
+
+
+def encode_query(params: QueryParams) -> str:
+    """Encode query parameters (mappings, pair lists or a raw string)."""
+    if params is None:
+        return ""
+    if isinstance(params, str):
+        return params.lstrip("?")
+    pairs: list[tuple[str, str]] = []
+    items = params.items() if isinstance(params, Mapping) else params
+    for key, value in items:
+        if isinstance(value, (list, tuple, set, frozenset)):
+            pairs.extend((str(key), _stringify(v)) for v in value)
+        elif value is not None:
+            pairs.append((str(key), _stringify(value)))
+    return urlencode(pairs)
+
+
+@dataclass(frozen=True, slots=True)
+class URL:
+    """A parsed absolute (or relative) URL."""
+
+    scheme: str = ""
+    host: str = ""
+    port: int | None = None
+    path: str = "/"
+    query: str = ""
+    fragment: str = ""
+    username: str = ""
+    password: str = ""
+
+    @classmethod
+    def parse(cls, url: str | URL) -> URL:
+        if isinstance(url, URL):
+            return url
+        if any(c in _FORBIDDEN for c in url.strip()):
+            raise InvalidRequestError("URL contains whitespace or control characters")
+        url = url.strip()
+        try:
+            parts = urlsplit(url)
+            port = parts.port
+        except ValueError as exc:
+            raise InvalidRequestError(f"invalid URL {url!r}: {exc}") from exc
+        scheme = parts.scheme.lower()
+        path = quote(parts.path, safe=_SAFE_PATH) if parts.path else ("/" if parts.netloc else "")
+        return cls(
+            scheme=scheme,
+            host=_encode_host(parts.hostname or ""),
+            port=port,
+            path=path,
+            query=quote(parts.query, safe=_SAFE_QUERY),
+            fragment=parts.fragment,
+            username=parts.username or "",
+            password=parts.password or "",
+        )
+
+    # ------------------------------------------------------------ properties
+    @property
+    def is_absolute(self) -> bool:
+        return bool(self.scheme and self.host)
+
+    @property
+    def effective_port(self) -> int:
+        if self.port is not None:
+            return self.port
+        try:
+            return DEFAULT_PORTS[self.scheme]
+        except KeyError as exc:
+            raise InvalidRequestError(f"unknown default port for scheme {self.scheme!r}") from exc
+
+    @property
+    def target(self) -> str:
+        """Origin-form request target: path plus query."""
+        p = self.path or "/"
+        return f"{p}?{self.query}" if self.query else p
+
+    @property
+    def netloc(self) -> str:
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        if self.port is not None and self.port != DEFAULT_PORTS.get(self.scheme):
+            host = f"{host}:{self.port}"
+        return host
+
+    @property
+    def origin(self) -> tuple[str, str, int]:
+        return (self.scheme, self.host, self.effective_port)
+
+    # ------------------------------------------------------------ operations
+    def join(self, other: str | URL) -> URL:
+        """Resolve ``other`` against this URL (RFC 3986 section 5)."""
+        return URL.parse(urljoin(str(self), str(other)))
+
+    def with_query(self, params: QueryParams, *, merge: bool = True) -> URL:
+        extra = encode_query(params)
+        if not extra:
+            return self
+        query = f"{self.query}&{extra}" if merge and self.query else extra
+        return replace(self, query=query)
+
+    def without_credentials(self) -> URL:
+        return replace(self, username="", password="")
+
+    def without_fragment(self) -> URL:
+        return replace(self, fragment="")
+
+    def __str__(self) -> str:
+        netloc = self.netloc
+        if self.username:
+            cred = quote(self.username, safe="")
+            if self.password:
+                cred += ":" + quote(self.password, safe="")
+            netloc = f"{cred}@{netloc}"
+        return urlunsplit((self.scheme, netloc, self.path, self.query, self.fragment))

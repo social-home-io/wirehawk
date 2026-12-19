@@ -22,6 +22,9 @@ class ConnOwner {
   virtual void conn_closed(ClientConn* c) = 0;
   // Alt-Svc advertisement seen on a response (for HTTP/3 discovery).
   virtual void alt_svc(const Origin& o, const std::string& value) = 0;
+  // A request failed on a reused connection before any response byte
+  // arrived (stale keep-alive). Returns true if the owner re-queued it.
+  virtual bool retry(std::shared_ptr<PendingRequest> /*pr*/) { return false; }
 };
 
 struct ClientConnLimits {

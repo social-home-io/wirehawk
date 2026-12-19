@@ -1,0 +1,404 @@
+"""Outgoing responses."""
+
+from __future__ import annotations
+
+import asyncio
+import mimetypes
+import os
+from collections.abc import AsyncIterable, Iterable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from email.utils import format_datetime, parsedate_to_datetime
+from http.cookies import SimpleCookie
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
+
+from wirehawk.http import Headers, HeadersInput, reason_phrase
+from wirehawk.json import JSONCodec, default_codec
+
+from .exceptions import HTTPNotFound, HTTPRequestRangeNotSatisfiable
+
+if TYPE_CHECKING:
+    from .request import BaseRequest, Request, SyncRequest
+
+__all__ = [
+    "EventSourceResponse",
+    "FileResponse",
+    "Response",
+    "ServerSentEvent",
+    "StreamResponse",
+    "json_response",
+]
+
+BodyChunks = Iterable[bytes | str] | AsyncIterable[bytes | str]
+
+
+class StreamResponse:
+    """A response whose body is sent in pieces.
+
+    Either pass ``content`` (an iterable or async iterable of chunks, usable
+    from sync and async handlers) or, in async handlers, drive it manually::
+
+        resp = StreamResponse()
+        await resp.prepare(request)
+        await resp.write(b"...")
+        await resp.write_eof()
+    """
+
+    __slots__ = ("_channel", "_content", "_cookies", "_eof", "_prepared", "headers", "reason", "status")
+
+    def __init__(self, *, status: int = 200, reason: str | None = None, headers: HeadersInput = None,
+                 content_type: str | None = None, content: BodyChunks | None = None) -> None:
+        self.status = status
+        self.reason = reason or reason_phrase(status)
+        self.headers = Headers(headers)
+        if content_type:
+            self.headers["Content-Type"] = content_type
+        self._cookies: SimpleCookie | None = None
+        self._content = content
+        self._channel: Any = None
+        self._prepared = False
+        self._eof = False
+
+    # ------------------------------------------------------------ metadata
+    @property
+    def content_type(self) -> str | None:
+        return self.headers.get("content-type")
+
+    @content_type.setter
+    def content_type(self, value: str) -> None:
+        self.headers["Content-Type"] = value
+
+    @property
+    def prepared(self) -> bool:
+        return self._prepared
+
+    def set_cookie(self, name: str, value: str, *, max_age: int | None = None, expires: datetime | None = None,
+                   path: str = "/", domain: str | None = None, secure: bool = False, httponly: bool = False,
+                   samesite: Literal["Strict", "Lax", "None"] | None = "Lax") -> None:
+        if self._cookies is None:
+            self._cookies = SimpleCookie()
+        self._cookies[name] = value
+        m = self._cookies[name]
+        m["path"] = path
+        if domain:
+            m["domain"] = domain
+        if max_age is not None:
+            m["max-age"] = str(max_age)
+        if expires is not None:
+            m["expires"] = format_datetime(expires.astimezone(UTC), usegmt=True)
+        if secure:
+            m["secure"] = True
+        if httponly:
+            m["httponly"] = True
+        if samesite:
+            m["samesite"] = samesite
+
+    def del_cookie(self, name: str, *, path: str = "/", domain: str | None = None) -> None:
+        self.set_cookie(name, "", max_age=0, path=path, domain=domain,
+                        expires=datetime(1970, 1, 1, tzinfo=UTC), samesite=None)
+
+    def wire_headers(self) -> list[tuple[str, str]]:
+        items = self.headers.multi_items()
+        if self._cookies:
+            items.extend(("Set-Cookie", m.OutputString()) for m in self._cookies.values())
+        return items
+
+    # ------------------------------------------------------------ manual streaming (async handlers)
+    async def prepare(self, request: Request) -> None:
+        if self._prepared:
+            return
+        if not request._channel.is_async:
+            raise TypeError("StreamResponse.prepare() needs an async Request; pass content= in sync handlers")
+        self._channel = request._channel
+        self._prepared = True
+        await self._channel.start(self.status, self.wire_headers())
+
+    async def write(self, data: bytes | str) -> None:
+        if not self._prepared:
+            raise RuntimeError("call prepare() before write()")
+        if self._eof:
+            raise RuntimeError("response already finished")
+        if data:
+            await self._channel.write(data.encode() if isinstance(data, str) else data)
+
+    async def write_eof(self, trailers: HeadersInput = None) -> None:
+        if self._eof:
+            return
+        if not self._prepared:
+            raise RuntimeError("call prepare() before write_eof()")
+        self._eof = True
+        await self._channel.finish(Headers(trailers).multi_items() if trailers else None)
+
+    # ------------------------------------------------------------ dispatcher hooks
+    async def send_async(self, request: Request) -> None:
+        if self._eof:
+            return
+        await self.prepare(request)
+        content = self._content
+        if isinstance(content, AsyncIterable):
+            async for chunk in content:
+                await self.write(chunk)
+        elif content is not None:
+            for chunk in content:
+                await self.write(chunk)
+        await self.write_eof()
+
+    def send_sync(self, request: SyncRequest) -> None:
+        if self._eof:
+            return
+        content = self._content
+        if isinstance(content, AsyncIterable):
+            raise TypeError("async iterable content needs an async handler")
+        ch = request._channel
+        self._prepared = True
+        ch.start(self.status, self.wire_headers())
+        for chunk in content or ():
+            if chunk:
+                ch.write(chunk.encode() if isinstance(chunk, str) else chunk)
+        self._eof = True
+        ch.finish(None)
+
+    def __repr__(self) -> str:
+        return f"<{type(self).__name__} {self.status} {self.reason}>"
+
+
+class Response(StreamResponse):
+    """A response with a complete body."""
+
+    __slots__ = ("body",)
+
+    def __init__(self, *, body: bytes | bytearray | memoryview | None = None, text: str | None = None,
+                 status: int = 200, reason: str | None = None, headers: HeadersInput = None,
+                 content_type: str | None = None, charset: str | None = None) -> None:
+        if body is not None and text is not None:
+            raise ValueError("pass either body or text, not both")
+        super().__init__(status=status, reason=reason, headers=headers)
+        if text is not None:
+            charset = charset or "utf-8"
+            body = text.encode(charset)
+            content_type = content_type or "text/plain"
+        if content_type and "content-type" not in self.headers:
+            if charset and "charset=" not in content_type:
+                content_type = f"{content_type}; charset={charset}"
+            self.headers["Content-Type"] = content_type
+        self.body: bytes | bytearray | memoryview = body if body is not None else b""
+
+    @property
+    def text(self) -> str:
+        return bytes(self.body).decode("utf-8", errors="replace")
+
+    def _respond(self, request: BaseRequest) -> None:
+        self._prepared = self._eof = True
+        request._channel.respond(self.status, self.wire_headers(), self.body)
+
+    async def send_async(self, request: Request) -> None:
+        self._respond(request)
+
+    def send_sync(self, request: SyncRequest) -> None:
+        self._respond(request)
+
+
+def json_response(data: Any, *, status: int = 200, headers: HeadersInput = None,
+                  codec: JSONCodec = default_codec) -> Response:
+    """``Response`` with a JSON body (serialised by nbjson)."""
+    return Response(body=codec.dumps(data), status=status, headers=headers, content_type="application/json")
+
+
+@dataclass(frozen=True, slots=True)
+class ServerSentEvent:
+    data: str
+    event: str | None = None
+    id: str | None = None
+    retry: int | None = None
+
+    def encode(self) -> bytes:
+        lines: list[str] = []
+        for name, value in (("event", self.event), ("id", self.id)):
+            if value is not None:
+                if any(c in value for c in "\r\n\0"):
+                    raise ValueError(f"SSE {name} must not contain newlines")
+                lines.append(f"{name}: {value}")
+        if self.retry is not None:
+            lines.append(f"retry: {int(self.retry)}")
+        lines.extend(f"data: {line}" for line in self.data.splitlines() or [""])
+        return ("\n".join(lines) + "\n\n").encode()
+
+
+class EventSourceResponse(StreamResponse):
+    """Server-Sent Events (``text/event-stream``) from an iterable of events or strings."""
+
+    __slots__ = ()
+
+    def __init__(self, events: Iterable[ServerSentEvent | str] | AsyncIterable[ServerSentEvent | str], *,
+                 status: int = 200, headers: HeadersInput = None) -> None:
+        super().__init__(status=status, headers=headers, content_type="text/event-stream",
+                         content=self._encode(events))
+        self.headers.setdefault("Cache-Control", "no-cache")
+
+    @staticmethod
+    def _encode(events: Any) -> BodyChunks:
+        def one(ev: ServerSentEvent | str) -> bytes:
+            return (ev if isinstance(ev, ServerSentEvent) else ServerSentEvent(str(ev))).encode()
+
+        if isinstance(events, AsyncIterable):
+            async def agen():
+                async for ev in events:
+                    yield one(ev)
+            return agen()
+        return (one(ev) for ev in events)
+
+
+@dataclass(frozen=True, slots=True)
+class _FilePlan:
+    """What to send for a file request after conditional/range evaluation."""
+
+    status: int
+    headers: list[tuple[str, str]]
+    offset: int = 0
+    length: int = 0
+
+
+class FileResponse(StreamResponse):
+    """Send a file with Last-Modified/ETag validation and single-range support."""
+
+    __slots__ = ("chunk_size", "path")
+
+    INLINE_LIMIT = 256 * 1024  # smaller files are sent in a single respond()
+
+    def __init__(self, path: str | os.PathLike[str], *, chunk_size: int = 256 * 1024, status: int = 200,
+                 headers: HeadersInput = None, content_type: str | None = None) -> None:
+        super().__init__(status=status, headers=headers, content_type=content_type)
+        self.path = Path(path)
+        self.chunk_size = chunk_size
+
+    def _plan(self, request: BaseRequest) -> _FilePlan:
+        try:
+            st = self.path.stat()
+        except OSError as exc:
+            raise HTTPNotFound() from exc
+        if not self.path.is_file():
+            raise HTTPNotFound()
+        size = st.st_size
+        mtime = datetime.fromtimestamp(int(st.st_mtime), UTC)
+        etag = f'"{st.st_mtime_ns:x}-{size:x}"'
+        if "content-type" not in self.headers:
+            ctype, enc = mimetypes.guess_type(self.path.name)
+            self.headers["Content-Type"] = ctype or "application/octet-stream"
+            if enc and "content-encoding" not in self.headers:
+                self.headers["Content-Encoding"] = enc
+        self.headers.setdefault("Last-Modified", format_datetime(mtime, usegmt=True))
+        self.headers.setdefault("ETag", etag)
+        self.headers.setdefault("Accept-Ranges", "bytes")
+
+        rh = request.headers
+        inm = rh.get("if-none-match")
+        if inm is not None:
+            if inm.strip() == "*" or etag in (t.strip().removeprefix("W/") for t in inm.split(",")):
+                return _FilePlan(304, self.wire_headers())
+        elif (ims := rh.get("if-modified-since")) is not None:
+            try:
+                if mtime <= parsedate_to_datetime(ims):
+                    return _FilePlan(304, self.wire_headers())
+            except (TypeError, ValueError):
+                pass
+
+        rng = rh.get("range")
+        if rng and self.status == 200 and _if_range_ok(rh.get("if-range"), etag, mtime):
+            start, end = _parse_range(rng, size)
+            if start < 0:
+                self.headers["Content-Range"] = f"bytes */{size}"
+                raise HTTPRequestRangeNotSatisfiable(headers=self.wire_headers())
+            if end >= start:
+                self.headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+                return self._sized(206, start, end - start + 1)
+        return self._sized(self.status, 0, size)
+
+    def _sized(self, status: int, offset: int, length: int) -> _FilePlan:
+        self.headers["Content-Length"] = str(length)
+        return _FilePlan(status, self.wire_headers(), offset, length)
+
+    def _read(self, offset: int, length: int) -> bytes:
+        with self.path.open("rb") as f:
+            f.seek(offset)
+            return f.read(length)
+
+    async def send_async(self, request: Request) -> None:
+        plan = self._plan(request)
+        ch = request._channel
+        self._prepared = self._eof = True
+        if plan.status == 304 or request.method == "HEAD":
+            ch.respond(plan.status, plan.headers, None)
+            return
+        loop = asyncio.get_running_loop()
+        if plan.length <= self.INLINE_LIMIT:
+            data = await loop.run_in_executor(None, self._read, plan.offset, plan.length)
+            ch.respond(plan.status, plan.headers, data)
+            return
+        await ch.start(plan.status, plan.headers)
+        with self.path.open("rb") as f:
+            f.seek(plan.offset)
+            remaining = plan.length
+            while remaining > 0:
+                chunk = await loop.run_in_executor(None, f.read, min(self.chunk_size, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                await ch.write(chunk)
+        await ch.finish(None)
+
+    def send_sync(self, request: SyncRequest) -> None:
+        plan = self._plan(request)
+        ch = request._channel
+        self._prepared = self._eof = True
+        if plan.status == 304 or request.method == "HEAD":
+            ch.respond(plan.status, plan.headers, None)
+            return
+        if plan.length <= self.INLINE_LIMIT:
+            ch.respond(plan.status, plan.headers, self._read(plan.offset, plan.length))
+            return
+        ch.start(plan.status, plan.headers)
+        with self.path.open("rb") as f:
+            f.seek(plan.offset)
+            remaining = plan.length
+            while remaining > 0 and (chunk := f.read(min(self.chunk_size, remaining))):
+                remaining -= len(chunk)
+                ch.write(chunk)
+        ch.finish(None)
+
+
+def _if_range_ok(value: str | None, etag: str, mtime: datetime) -> bool:
+    if value is None:
+        return True
+    value = value.strip()
+    if value.startswith('"'):
+        return value == etag
+    try:
+        return parsedate_to_datetime(value) >= mtime
+    except (TypeError, ValueError):
+        return False
+
+
+def _parse_range(value: str, size: int) -> tuple[int, int]:
+    """Single byte range -> (start, end) inclusive; (-1, -1) unsatisfiable; (0, -1) ignore header."""
+    unit, _, spec = value.partition("=")
+    if unit.strip().lower() != "bytes" or "," in spec:
+        return 0, -1  # unsupported/multi-range: send the full file
+    first, sep, last = spec.strip().partition("-")
+    if not sep:
+        return 0, -1
+    try:
+        if first == "":
+            n = int(last)
+            if n <= 0:
+                return -1, -1
+            return max(0, size - n), size - 1
+        start = int(first)
+        end = int(last) if last else size - 1
+    except ValueError:
+        return 0, -1
+    if start >= size or start < 0:
+        return -1, -1
+    if end < start:
+        return 0, -1
+    return start, min(end, size - 1)

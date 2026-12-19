@@ -1,0 +1,43 @@
+[build-system]
+requires = ["scikit-build-core>=0.10", "nanobind>=2.4"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "wirehawk-core"
+version = "0.1.0"
+description = "wirehawk native engine: C++ HTTP/1.1, HTTP/2, HTTP/3 and WebSocket transport for Python"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+authors = [{ name = "Social Home" }]
+dependencies = ["nbjson>=2026.12.12"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Framework :: AsyncIO",
+  "Intended Audience :: Developers",
+  "Programming Language :: C++",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: Free Threading :: 2 - Beta",
+  "Topic :: Internet :: WWW/HTTP",
+  "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://github.com/social-home-io/wirehawk"
+Issues = "https://github.com/social-home-io/wirehawk/issues"
+
+[tool.scikit-build]
+minimum-version = "build-system.requires"
+build-dir = "build/{wheel_tag}"
+wheel.packages = ["python/wirehawk"]
+wheel.py-api = "cp312"
+cmake.build-type = "Release"
+sdist.exclude = ["build/", "tests/native/"]
+
+[tool.scikit-build.cmake.define]
+WIREHAWK_PYTHON = "ON"

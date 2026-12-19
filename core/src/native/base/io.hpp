@@ -5,6 +5,7 @@
 #include <asio.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -52,6 +53,13 @@ class Engine : public std::enable_shared_from_this<Engine> {
  public:
   explicit Engine(unsigned threads);
   ~Engine();
+
+  // Preferred factory. The returned pointer's deleter never destroys the
+  // engine on one of its own I/O threads (which would free the io_context
+  // the thread is still running): if the last reference is dropped there,
+  // destruction is handed to a short-lived helper thread.
+  static std::shared_ptr<Engine> create(unsigned threads);
+  bool on_engine_thread() const noexcept;
 
   IoThread& next() noexcept;
   IoThread& at(size_t i) noexcept { return *threads_[i % threads_.size()]; }
@@ -110,6 +118,15 @@ class SyncSlot {
   T wait() {
     std::unique_lock lk(mu_);
     cv_.wait(lk, [&] { return done_; });
+    return std::move(value_);
+  }
+  template <class Rep, class Per>
+  bool wait_for(std::chrono::duration<Rep, Per> d) {
+    std::unique_lock lk(mu_);
+    return cv_.wait_for(lk, d, [&] { return done_; });
+  }
+  T take() {
+    std::lock_guard lk(mu_);
     return std::move(value_);
   }
 
