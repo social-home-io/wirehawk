@@ -10,6 +10,7 @@ void init_core(nb::module_& m);
 void init_websocket(nb::module_& m);
 void init_server(nb::module_& m);
 void init_client(nb::module_& m);
+void init_url(nb::module_& m);
 }  // namespace whpy
 
 namespace {
@@ -46,4 +47,5 @@ NB_MODULE(_core, m) {
   whpy::init_websocket(m);
   whpy::init_server(m);
   whpy::init_client(m);
+  whpy::init_url(m);
 }
