@@ -70,6 +70,10 @@ void ServerCore::broadcast(bool force) {
 
 void ServerCore::serve_tcp(IoThread& io, tcp::socket sock, std::shared_ptr<TlsContext> tls) {
   asio::error_code ec;
+  if (draining.load()) {  // stop() ran since the accept
+    sock.close(ec);
+    return;
+  }
   sock.set_option(tcp::no_delay(true), ec);
   if (config.limits.max_connections &&
       connection_count() + pending_.load(std::memory_order_relaxed) >= config.limits.max_connections) {
@@ -91,7 +95,8 @@ void ServerCore::serve_tcp(IoThread& io, tcp::socket sock, std::shared_ptr<TlsCo
   auto self = shared_from_this();
   t->handshake(asio::ssl::stream_base::server, [self, t, timer, slot](const asio::error_code& e) {
     timer->cancel();
-    if (e) {
+    // stop() may have run during the handshake: it never saw this socket.
+    if (e || self->draining.load()) {
       t->close();
       return;
     }
@@ -118,41 +123,50 @@ void ServerCore::serve_plain(std::shared_ptr<Transport> t, std::shared_ptr<Pendi
   timer->async_wait([t](const asio::error_code& e) {
     if (!e) t->close();
   });
-  // Sniff for the HTTP/2 connection preface (h2c prior knowledge).
-  struct Sniff {
+  // Sniff for the HTTP/2 connection preface (h2c prior knowledge). Only the
+  // pending read handler owns the sniffer (no self-reference): if the
+  // io_context stops with the read pending, everything is released.
+  struct Sniff : std::enable_shared_from_this<Sniff> {
+    std::shared_ptr<ServerCore> core;
+    std::shared_ptr<Transport> t;
+    std::shared_ptr<asio::steady_timer> timer;
+    std::shared_ptr<PendingSlot> slot;
     std::string buf;
     char tmp[4096];
-  };
-  auto st = std::make_shared<Sniff>();
-  auto self = shared_from_this();
-  auto step = std::make_shared<std::function<void()>>();
-  *step = [self, t, st, step, timer, slot] {
-    t->read_some(asio::buffer(st->tmp), [self, t, st, step, timer](const asio::error_code& ec, size_t n) {
-      if (ec) {
+
+    void read() {
+      auto self = shared_from_this();
+      t->read_some(asio::buffer(tmp), [self](const asio::error_code& ec, size_t n) { self->on_read(ec, n); });
+    }
+    void on_read(const asio::error_code& ec, size_t n) {
+      // stop() may have run during the sniff: it never saw this socket.
+      if (ec || core->draining.load()) {
         timer->cancel();
         t->close();
-        *step = nullptr;
         return;
       }
-      st->buf.append(st->tmp, n);
-      size_t cmp = std::min(st->buf.size(), kH2Preface.size());
-      bool prefix_match = std::memcmp(st->buf.data(), kH2Preface.data(), cmp) == 0;
-      if (prefix_match && st->buf.size() < kH2Preface.size()) {
-        (*step)();
+      buf.append(tmp, n);
+      size_t cmp = std::min(buf.size(), kH2Preface.size());
+      bool prefix_match = std::memcmp(buf.data(), kH2Preface.data(), cmp) == 0;
+      if (prefix_match && buf.size() < kH2Preface.size()) {
+        read();
         return;
       }
-      auto s = *step;
-      *step = nullptr;
       timer->cancel();
       if (prefix_match)
-        self->start_h2(t, nullptr, std::move(st->buf));
-      else if (self->config.http1.enabled)
-        self->start_h1(t, nullptr, std::move(st->buf));
+        core->start_h2(t, nullptr, std::move(buf));
+      else if (core->config.http1.enabled)
+        core->start_h1(t, nullptr, std::move(buf));
       else
         t->close();
-    });
+    }
   };
-  (*step)();
+  auto st = std::make_shared<Sniff>();
+  st->core = shared_from_this();
+  st->t = std::move(t);
+  st->timer = std::move(timer);
+  st->slot = std::move(slot);
+  st->read();
 }
 
 void ServerCore::start_h1(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info,

@@ -586,6 +586,73 @@ void test_objects_outlive_engine() {
   CHECK(wait_for([&] { return weak_engine.expired(); }, 3000));
 }
 
+// A connection still sniffing for the h2c preface when stop() runs is never
+// served afterwards (stop() could not see it: it is not registered yet).
+void test_sniffing_connection_not_served_after_stop() {
+  auto engine = Engine::create(1);
+  ServerConfig cfg;  // h2c cleartext sniffing is on by default
+  std::atomic<int> dispatched{0};
+  TestServer srv(engine, cfg, [&dispatched](std::shared_ptr<Exchange> ex) {
+    ++dispatched;
+    ex->respond(200, {}, Payload::from_string("late"), nullptr);
+  });
+  int fd = connect_to(srv.port);
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));  // accepted, sniff pending
+  srv.stop(1.0);
+  send_all(fd, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+  bool eof = false;
+  std::string out = recv_to_eof(fd, 3000, &eof);
+  CHECK(eof);
+  CHECK(out.find("late") == std::string::npos);
+  CHECK_EQ(dispatched.load(), 0);
+  ::close(fd);
+}
+
+// A streamed response finishing short of its Content-Length closes the
+// connection: the pipelined next request is not answered on it.
+void test_short_content_length_closes() {
+  auto engine = Engine::create(1);
+  std::mutex mu;
+  std::vector<Error> errors;
+  TestServer srv(engine, ServerConfig{}, [&](std::shared_ptr<Exchange> ex) {
+    if (ex->head.target == "/next") {
+      ex->respond(200, {}, Payload::from_string("next"), nullptr);
+      return;
+    }
+    ex->start_response(200, {{"Content-Length", "10"}}, [&, ex](Error) {
+      ex->write(Payload::from_string("0123456789-overrun"), [&, ex](Error e1) {
+        {
+          std::lock_guard lk(mu);
+          errors.push_back(e1);
+        }
+        ex->write(Payload::from_string("01234"), [&, ex](Error) {
+          ex->finish({}, [&](Error e2) {
+            std::lock_guard lk(mu);
+            errors.push_back(e2);
+          });
+        });
+      });
+    });
+  });
+  int fd = connect_to(srv.port);
+  send_all(fd, "GET /short HTTP/1.1\r\nHost: x\r\n\r\nGET /next HTTP/1.1\r\nHost: x\r\n\r\n");
+  bool eof = false;
+  std::string out = recv_to_eof(fd, 3000, &eof);
+  CHECK(eof);
+  CHECK(out.find("Content-Length: 10\r\n") != std::string::npos);
+  CHECK(out.size() >= 5 && out.compare(out.size() - 5, 5, "01234") == 0);
+  CHECK(out.find("overrun") == std::string::npos);
+  CHECK(out.find("next") == std::string::npos);
+  ::close(fd);
+  srv.stop();
+  std::lock_guard lk(mu);
+  CHECK_EQ(errors.size(), size_t(2));
+  if (errors.size() == 2) {
+    CHECK(errors[0].kind == ErrorKind::invalid);  // overrun refused
+    CHECK(errors[1].kind == ErrorKind::invalid);  // finished short
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -611,5 +678,9 @@ int main() {
   test_websocket_shutdown();
   std::fprintf(stderr, "[exchange / websocket outlive the engine]\n");
   test_objects_outlive_engine();
+  std::fprintf(stderr, "[sniffing connection not served after stop]\n");
+  test_sniffing_connection_not_served_after_stop();
+  std::fprintf(stderr, "[short Content-Length closes the connection]\n");
+  test_short_content_length_closes();
   return finish_tests("test_h1_server");
 }
