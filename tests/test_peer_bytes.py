@@ -30,16 +30,24 @@ def raw_server(reply: bytes) -> Iterator[int]:
     conns: list[socket.socket] = []
     stop = threading.Event()
 
+    lsock.settimeout(0.1)  # closing a socket does not wake a blocked accept()
+
     def run() -> None:
         while not stop.is_set():
             try:
                 conn, _ = lsock.accept()
+            except TimeoutError:
+                continue
             except OSError:
                 return
             conns.append(conn)
+            conn.settimeout(5)
             buf = b""
             while b"\r\n\r\n" not in buf:
-                data = conn.recv(65536)
+                try:
+                    data = conn.recv(65536)
+                except OSError:
+                    break
                 if not data:
                     break
                 buf += data
@@ -123,6 +131,47 @@ async def test_latin1_header_name(serve, pki, version):
                 await asyncio.wait_for(c.get(srv.url(host="localhost") + "/", headers={"X-\xdc": "v"}), 10)
         with Client(config=cfg) as sc, pytest.raises((InvalidRequestError, ValueError)):
             sc.get(srv.url(host="localhost") + "/", headers={"X-\xdc": "v"})
+
+
+# ------------------------------------------------- truncated content codings
+def _compressed(coding: str) -> bytes:
+    from wirehawk import _core
+
+    return _core.encode(coding, b"hello world " * 2000)
+
+
+@pytest.mark.parametrize("coding", ["gzip", "deflate", "br", "zstd"])
+@pytest.mark.parametrize("stream", [False, True])
+def test_truncated_compressed_body_is_an_error(coding, stream):
+    body = _compressed(coding)
+    cut = body[: len(body) // 2]
+    reply = b"HTTP/1.1 200 OK\r\nContent-Encoding: %s\r\nContent-Length: %d\r\n\r\n%s" % (
+        coding.encode(),
+        len(cut),
+        cut,
+    )
+    with raw_server(reply) as port, Client(config=CFG) as c:
+        with pytest.raises(DecodingError, match="truncated"):
+            if stream:
+                with c.stream("GET", f"http://127.0.0.1:{port}/") as r:
+                    r.read()
+            else:
+                c.get(f"http://127.0.0.1:{port}/")
+
+
+@pytest.mark.parametrize("coding", ["gzip", "br", "zstd"])
+def test_complete_and_empty_compressed_bodies_decode(coding):
+    body = _compressed(coding)
+    full = b"HTTP/1.1 200 OK\r\nContent-Encoding: %s\r\nContent-Length: %d\r\n\r\n%s" % (
+        coding.encode(),
+        len(body),
+        body,
+    )
+    with raw_server(full) as port, Client(config=CFG) as c:
+        assert c.get(f"http://127.0.0.1:{port}/").content == b"hello world " * 2000
+    empty = b"HTTP/1.1 200 OK\r\nContent-Encoding: %s\r\nContent-Length: 0\r\n\r\n" % coding.encode()
+    with raw_server(empty) as port, Client(config=CFG) as c:
+        assert c.get(f"http://127.0.0.1:{port}/").content == b""
 
 
 # ------------------------------------------------------------------ HTTP/3
