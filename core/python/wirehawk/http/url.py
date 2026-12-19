@@ -5,7 +5,7 @@ from __future__ import annotations
 import functools
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TypeAlias
 from urllib.parse import quote, unquote, urlencode
 
@@ -34,8 +34,14 @@ _SPECIAL = frozenset(("http", "https", "ws", "wss", "ftp"))
 _SHOWN_MAX = 200
 
 
+#: Scheme, slashes and userinfo (up to the authority's last "@"); the userinfo is not shown.
+_USERINFO = re.compile(r"\A([A-Za-z][A-Za-z0-9+.-]*:)?([/\\]*)[^/\\?#]*@")
+
+
 def _shown(url: str) -> str:
-    """``url`` for an error message: escaped (repr) and capped."""
+    """``url`` for an error message: userinfo redacted, escaped (repr) and capped."""
+    if "@" in url:
+        url = _USERINFO.sub(r"\1\2***@", url, count=1)
     shown = repr(url[: _SHOWN_MAX + 1])
     return shown if len(shown) <= _SHOWN_MAX else shown[:_SHOWN_MAX] + "..."
 
@@ -97,7 +103,7 @@ class URL:
     query: str = ""
     fragment: str = ""
     username: str = ""
-    password: str = ""
+    password: str = field(default="", repr=False)  # compared, never shown
 
     @classmethod
     def parse(cls, url: str | URL) -> URL:

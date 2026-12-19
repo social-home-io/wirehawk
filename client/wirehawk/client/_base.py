@@ -20,6 +20,7 @@ from wirehawk._runtime import EngineProvider, abandon_after_fork, on_fork_child
 from wirehawk.exceptions import InvalidRequestError, WebSocketHandshakeError
 from wirehawk.http import URL, Headers, HeadersInput, QueryParams
 from wirehawk.http.cookies import iter_cookie_pairs
+from wirehawk.http.url import _shown
 from wirehawk.json import JSONCodec
 from wirehawk.tls import TLSConfig
 from wirehawk.websocket import WebSocketConfig
@@ -328,7 +329,7 @@ class BaseClient:
         parsed = URL.parse(url)
         if not parsed.is_absolute:
             if self.base_url is None:
-                raise InvalidRequestError(f"relative URL {str(url)!r} without base_url")
+                raise InvalidRequestError(f"relative URL {_shown(str(url))} without base_url")
             # base_url acts as a prefix: base "/api" + "users" -> "/api/users"
             base = self.base_url
             joined = base.path.rstrip("/") + "/" + str(url).lstrip("/")

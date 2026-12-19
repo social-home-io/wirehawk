@@ -806,6 +806,13 @@ def test_build_request_rejects(kwargs, url, error):
         c.build_request("GET", url)
 
 
+@pytest.mark.parametrize("url", ["//user:secret@h/x", URL.parse("//user:secret@h/x")])
+def test_build_request_relative_url_error_hides_the_password(url):
+    with Client(ClientConfig(trust_env=False)) as c, pytest.raises(InvalidRequestError) as exc:
+        c.build_request("GET", url)
+    assert "secret" not in str(exc.value) and "***@h/x" in str(exc.value)
+
+
 @pytest.mark.parametrize(
     ("base_url", "url", "expected"),
     [
