@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Iterator
+import re
+from collections.abc import AsyncIterator, Collection, Iterator
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any
@@ -75,6 +76,17 @@ class WSMessage:
         return cls(t, data)
 
 
+#: A serialized origin (RFC 6454 6.2): ``scheme://host[:port]``, or ``null``.
+_ORIGIN = re.compile(r"null|[a-z][a-z0-9+.-]*://(\[[0-9a-f:.]+\]|[^/?#@:\[\]\s]+)(:[0-9]{1,5})?")
+
+
+def _normalize_origin(origin: str) -> str:
+    value = origin.strip().lower()
+    if not _ORIGIN.fullmatch(value):
+        raise ValueError(f"invalid origin {origin!r}: expected scheme://host[:port]")
+    return value
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class WebSocketConfig:
     """Limits, keepalive and compression for WebSocket sessions."""
@@ -96,8 +108,21 @@ class WebSocketConfig:
     client_max_window_bits: int = 15
     server_no_context_takeover: bool = False
     client_no_context_takeover: bool = False
+    #: Server only (the client ignores it): origins allowed to open a
+    #: WebSocket, e.g. ``{"https://app.example"}``. A handshake whose
+    #: ``Origin`` header names another origin is refused with 403; requests
+    #: without ``Origin`` (non-browser clients) are accepted. ``None`` (the
+    #: default) does not check ``Origin``: browsers send cookies with
+    #: cross-site WebSocket handshakes, so cookie-authenticated endpoints
+    #: must set this or check ``request.headers["Origin"]`` themselves.
+    allowed_origins: Collection[str] | None = None
 
     def __post_init__(self) -> None:
+        if self.allowed_origins is not None:
+            if isinstance(self.allowed_origins, str):
+                raise TypeError("allowed_origins must be a collection of origins, not a string")
+            origins = frozenset(_normalize_origin(o) for o in self.allowed_origins)
+            object.__setattr__(self, "allowed_origins", origins)
         for name in ("server_max_window_bits", "client_max_window_bits"):
             if not 9 <= getattr(self, name) <= 15:
                 raise ValueError(f"{name} must be within 9..15")
@@ -105,6 +130,13 @@ class WebSocketConfig:
             raise ValueError("invalid max_message_size / max_queue / max_queue_bytes")
         if self.max_decompressed_ratio < 0:
             raise ValueError("max_decompressed_ratio must be >= 0")
+
+    def origin_allowed(self, origin: str | None) -> bool:
+        """Whether a handshake with this ``Origin`` header value may proceed."""
+        allowed = self.allowed_origins
+        if allowed is None or origin is None:
+            return True
+        return origin.strip().lower() in allowed
 
     def to_native(self) -> _core.WsOptions:
         o = _core.WsOptions()

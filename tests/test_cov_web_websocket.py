@@ -86,6 +86,59 @@ def test_handshake_validation(serve, request_bytes, status, needle):
     assert needle in head, head
 
 
+def origin_app() -> Application:
+    app = Application()
+
+    @app.websocket("/ws")
+    async def ws(request: Request) -> None:
+        sock = await request.websocket()
+        await sock.close()
+
+    return app
+
+
+@pytest.mark.parametrize(
+    ("extra", "status"),
+    [
+        ("", b"101"),  # no Origin: a non-browser client
+        ("Origin: https://app.example\r\n", b"101"),
+        ("Origin: HTTPS://App.Example\r\n", b"101"),  # case-insensitive
+        ("Origin: http://localhost:8080\r\n", b"101"),
+        ("Origin: https://evil.example\r\n", b"403"),
+        ("Origin: https://app.example:444\r\n", b"403"),
+        ("Origin: http://app.example\r\n", b"403"),
+        ("Origin: null\r\n", b"403"),
+        ("Origin: https://app.example\r\nOrigin: https://evil.example\r\n", b"403"),
+    ],
+)
+def test_handshake_allowed_origins(serve, extra, status):
+    config = WebSocketConfig(allowed_origins=["https://app.example", "http://LOCALHOST:8080"])
+    with serve(origin_app(), websocket=config) as srv:
+        head = raw_request(srv.server.addresses[0].port, handshake("/ws", extra=extra))
+    assert head.split(b" ")[1] == status, head
+    if status == b"403":
+        assert b"Sec-WebSocket-Accept" not in head
+
+
+def test_handshake_origin_not_checked_by_default(serve):
+    with serve(origin_app()) as srv:
+        head = raw_request(srv.server.addresses[0].port, handshake("/ws", extra="Origin: https://evil.example\r\n"))
+    assert head.startswith(b"HTTP/1.1 101")
+
+
+def test_allowed_origins_validation():
+    cfg = WebSocketConfig(allowed_origins=(" https://A.example ", "null", "http://[::1]:8000"))
+    assert cfg.allowed_origins == frozenset({"https://a.example", "null", "http://[::1]:8000"})
+    assert cfg.origin_allowed(None) and cfg.origin_allowed("https://a.EXAMPLE")
+    assert not cfg.origin_allowed("https://b.example")
+    assert WebSocketConfig().origin_allowed("https://anything.example")
+    for bad in ("https://a.example/", "a.example", "https://a.example/path", "https://u@a.example", "*"):
+        with pytest.raises(ValueError, match="invalid origin"):
+            WebSocketConfig(allowed_origins=[bad])
+    with pytest.raises(TypeError, match="not a string"):
+        WebSocketConfig(allowed_origins="https://a.example")
+
+
 def test_handshake_without_connection_upgrade(serve):
     with serve(hs_app()) as srv:
         port = srv.server.addresses[0].port

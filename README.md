@@ -57,6 +57,13 @@ and sent from one buffer: there is no streaming upload yet, so a large file
 needs its size in RAM once (file objects are read completely). Response
 bodies can be streamed with `stream()`.
 
+`fork()`: clients (and the module-level `wirehawk.get()` & co.) keep
+working in a forked child; their connections are rebuilt there. Objects that
+were open in the parent at the time of the fork (a streamed response whose
+body was not read yet, a WebSocket, a running server) belong to the parent's
+I/O threads and are unusable in the child: do not touch them there; close
+them in the parent.
+
 ## Server
 
 ```python
@@ -171,7 +178,12 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   (`ServerLimits.max_connections`, counting handshakes in progress).
 * **WebSocket:** per-message and per-connection inbound byte caps
   (`max_message_size`, `max_queue_bytes`), optional `max_decompressed_ratio`,
-  a `write_timeout`, and at most one pending pong.
+  a `write_timeout`, and at most one pending pong. The server does **not**
+  check the `Origin` header by default. Browsers send cookies with
+  cross-site WebSocket handshakes, so cookie-authenticated endpoints must set
+  `WebSocketConfig(allowed_origins={"https://app.example"})` (a handshake
+  with another `Origin` gets 403; one without `Origin`, from a non-browser
+  client, is accepted) or check `request.headers["Origin"]` themselves.
 * **Client:** credentials and cookies never follow a redirect to another
   origin; request method, target and host are validated for every protocol;
   buffered response bodies are capped by `Limits.max_response_body` and
@@ -319,7 +331,8 @@ draft release and labels pull requests, and `labels.yml` syncs
 dependencies.
 
 Native options (CMake, `core/`): `WIREHAWK_SANITIZE` (ASan/UBSan),
-`WIREHAWK_NATIVE_TESTS`, `WIREHAWK_FUZZ`. Set `WIREHAWK_DEPS_CACHE` to a
+`WIREHAWK_NATIVE_TESTS`, `WIREHAWK_FUZZ`, `WIREHAWK_WERROR` (warnings in
+wirehawk's own code are errors; on in the CI sanitizer build). Set `WIREHAWK_DEPS_CACHE` to a
 directory to keep downloaded dependency archives between builds.
 
 ## License
