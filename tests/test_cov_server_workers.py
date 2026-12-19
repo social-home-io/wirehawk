@@ -420,7 +420,10 @@ def test_real_workers_share_port_restart_and_stop_on_sigterm() -> None:
     )
     workers: set[int] = set()
     try:
-        first = _wait_for_pids(port, lambda s: len(s) >= 2, workers)
+        # Only Linux SO_REUSEPORT spreads connections over the workers; on
+        # macOS/BSD the most recently bound socket receives all of them.
+        spread = 2 if sys.platform.startswith("linux") else 1
+        first = _wait_for_pids(port, lambda s: len(s) >= spread, workers)
         assert proc.pid not in first  # requests are served by forked workers
         first = set(first)
         assert _get(port, "/crash") is None  # the worker dies mid-request

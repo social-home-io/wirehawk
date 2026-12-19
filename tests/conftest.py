@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import functools
+import os
+import shutil
 import subprocess
 import threading
 from collections.abc import Callable
@@ -37,8 +40,32 @@ class PKI:
         return TLSConfig(ca_file=self.ca, use_system_store=False, **extra)
 
 
+# macOS ships LibreSSL as `openssl`, whose certificates AWS-LC does not chain
+# to the test CA; prefer an OpenSSL 3 CLI (Homebrew's on the macOS runners).
+_OPENSSL_CANDIDATES = (
+    "/opt/homebrew/opt/openssl@3/bin/openssl",
+    "/usr/local/opt/openssl@3/bin/openssl",
+)
+
+
+@functools.cache
+def _openssl_cli() -> str:
+    explicit = os.environ.get("WIREHAWK_TEST_OPENSSL")
+    if explicit:
+        return explicit
+    found = shutil.which("openssl")
+    candidates = [*_OPENSSL_CANDIDATES, *([found] if found else [])]
+    for cli in candidates:
+        if not Path(cli).is_file():
+            continue
+        version = subprocess.run([cli, "version"], check=False, capture_output=True, text=True).stdout
+        if version.startswith("OpenSSL"):
+            return cli
+    raise RuntimeError(f"the test PKI needs an OpenSSL CLI (not LibreSSL); tried {candidates}")
+
+
 def _openssl(*args: str, cwd: Path) -> None:
-    subprocess.run(["openssl", *args], cwd=cwd, check=True, capture_output=True)
+    subprocess.run([_openssl_cli(), *args], cwd=cwd, check=True, capture_output=True)
 
 
 @pytest.fixture(scope="session")
@@ -181,12 +208,13 @@ def serve() -> ServeFn:
         tls: TLSConfig | None = None,
         http3: bool = False,
         mode: ExecutionMode = ExecutionMode.AUTO,
+        handler_threads: int = 0,
         **config: object,
     ) -> ServerThread:
         base = replace(
             app.config,
             listen=(ListenConfig(host="127.0.0.1", port=0, tls=tls, http3=http3),),
-            execution=ExecutionConfig(mode=mode),
+            execution=ExecutionConfig(mode=mode, handler_threads=handler_threads),
             **config,
         )
         return ServerThread(app, base)
