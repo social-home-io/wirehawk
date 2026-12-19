@@ -33,6 +33,14 @@ async def websocket_handler(request: Request) -> None:
     await request.websocket()
 
 
+@routes.websocket("/echo")
+async def ws(request: Request) -> None:  # the README's echo example
+    sock = await request.websocket(subprotocols=["chat"])
+    async for msg in sock:
+        if isinstance(msg.data, str):  # TEXT; BINARY messages carry bytes
+            await sock.send_text(msg.data)
+
+
 @app.view("/any")
 async def base_request_handler(request: BaseRequest) -> StreamResponse:
     return Response()

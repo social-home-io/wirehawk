@@ -86,7 +86,8 @@ def report(request: SyncRequest) -> Response:  # blocking handler: runs on worke
 async def ws(request: Request) -> None:  # HTTP/1.1 upgrade or HTTP/2 extended CONNECT
     sock = await request.websocket(subprotocols=["chat"])
     async for msg in sock:
-        await sock.send_text(msg.data)
+        if isinstance(msg.data, str):  # TEXT; BINARY messages carry bytes
+            await sock.send_text(msg.data)
 
 
 app.run()
@@ -298,7 +299,7 @@ python scripts/check_version.py               # every location agrees with VERSI
 ## Development
 
 Test and tool dependencies are defined once, in `requirements-test.txt`
-(pytest, pytest-asyncio, pytest-timeout, pytest-cov, aioquic) and
+(pytest, pytest-asyncio, pytest-timeout, pytest-cov, cryptography, aioquic, h2) and
 `requirements-dev.txt` (adds ruff, mypy, build tools, h2/hypercorn interop
 peers); CI and the wheel builds install the same files.
 
