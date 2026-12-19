@@ -227,7 +227,9 @@ void H3Listener::accept(const RxPacket& p) {
   conns.emplace(c.get(), c);
   c->counted_handshake = true;
   ++handshaking;
-  core->add(c);
+  // Registered even if stop() just began: H3Listener::stop(), queued on this
+  // thread, shuts it down like every other connection in `conns`.
+  (void)core->add(c, true);
   c->on_datagram(p);
   mark_dirty(c);
 }

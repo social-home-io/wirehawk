@@ -36,7 +36,11 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   const std::shared_ptr<Engine> engine;
   std::atomic<bool> draining{false};
 
-  void add(const std::shared_ptr<ServerConnection>& c);
+  // Registers `c`. Returns false (and does not register it) once stop() has
+  // begun draining: checked under the registry lock, so a connection is
+  // either in stop()'s shutdown broadcast or refused here. `always` registers
+  // it regardless (HTTP/3: the listener's own stop shuts it down).
+  [[nodiscard]] bool add(const std::shared_ptr<ServerConnection>& c, bool always = false);
   void remove(uint64_t id);
   // Let `c` answer for the registered connection `id` (an HTTP/1.1
   // connection that became a WebSocket). No-op if `id` is gone.

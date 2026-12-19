@@ -17,10 +17,14 @@ constexpr std::string_view kH2Preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 }
 
 // --------------------------------------------------------------- ServerCore
-void ServerCore::add(const std::shared_ptr<ServerConnection>& c) {
+bool ServerCore::add(const std::shared_ptr<ServerConnection>& c, bool always) {
   std::lock_guard lk(mu_);
+  // stop() sets `draining` before broadcast() takes this lock for its
+  // snapshot: seeing it false here means the snapshot will include `c`.
+  if (draining.load() && !always) return false;
   c->id = next_id_.fetch_add(1, std::memory_order_relaxed);
   conns_.emplace(c->id, c);
+  return true;
 }
 
 void ServerCore::replace(uint64_t id, const std::shared_ptr<ServerConnection>& c) {
@@ -171,15 +175,23 @@ void ServerCore::serve_plain(std::shared_ptr<Transport> t, std::shared_ptr<Pendi
 
 void ServerCore::start_h1(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info,
                           std::string initial) {
+  auto keep = t;
   auto c = std::make_shared<H1ServerConn>(shared_from_this(), std::move(t), std::move(info));
-  add(c);
+  if (!add(c)) {  // stop() began after this socket was accepted
+    keep->close();
+    return;
+  }
   c->start(std::move(initial));
 }
 
 void ServerCore::start_h2(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info,
                           std::string initial) {
+  auto keep = t;
   auto c = std::make_shared<H2ServerSession>(shared_from_this(), std::move(t), std::move(info));
-  add(c);
+  if (!add(c)) {  // stop() began after this socket was accepted
+    keep->close();
+    return;
+  }
   c->start(std::move(initial));
 }
 
