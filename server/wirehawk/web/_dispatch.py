@@ -6,6 +6,7 @@ import asyncio
 import contextvars
 import functools
 import logging
+import re
 import time
 import traceback
 from collections.abc import Awaitable, Callable
@@ -31,6 +32,28 @@ __all__ = ["AsyncDispatcher", "ThreadedDispatcher"]
 
 log = logging.getLogger("wirehawk.web")
 
+#: Request-line parts are client-chosen: in log lines, quotes, backslashes and
+#: non-printable characters (C0, DEL, C1, line/paragraph separators, ...) are
+#: escaped so a request cannot forge log entries or terminal control sequences.
+_LOG_UNSAFE = re.compile(r'["\\]|[^\x20-\x7e]')
+
+
+def _escape_char(m: re.Match[str]) -> str:
+    c = m.group()
+    if c in '"\\':
+        return "\\" + c
+    if c.isprintable():  # e.g. a letter outside ASCII
+        return c
+    n = ord(c)
+    return f"\\x{n:02x}" if n < 0x100 else f"\\u{n:04x}" if n < 0x10000 else f"\\U{n:08x}"
+
+
+def log_safe(text: str) -> str:
+    """``text`` with quotes, backslashes and non-printable characters escaped."""
+    if text.isascii() and text.isprintable() and '"' not in text and "\\" not in text:
+        return text  # the common case: a plain ASCII path
+    return _LOG_UNSAFE.sub(_escape_char, text)
+
 
 class _DispatchBase:
     """Shared error handling, compression and access logging."""
@@ -47,7 +70,7 @@ class _DispatchBase:
     def error_response(self, request: BaseRequest, exc: BaseException) -> Response:
         if isinstance(exc, HTTPException):
             return exc.to_response()
-        log.error("Error handling %s %s", request.method, request.raw_path, exc_info=exc)
+        log.error("Error handling %s %s", request.method, log_safe(request.raw_path), exc_info=exc)
         if self.config.debug:
             text = "".join(traceback.format_exception(exc))
             return Response(status=500, text=text)
@@ -79,7 +102,7 @@ class _DispatchBase:
             '%s "%s %s %s" %d %.3fms',
             request.remote_address.host,
             request.method,
-            request.raw_path,
+            log_safe(request.raw_path),
             request.http_version,
             status,
             (time.perf_counter() - start) * 1000,
