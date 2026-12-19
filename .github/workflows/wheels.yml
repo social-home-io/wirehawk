@@ -1,0 +1,75 @@
+name: Wheels
+
+on:
+  push:
+    tags: ["v*"]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  WIREHAWK_DEPS_CACHE: /tmp/wirehawk-deps
+
+jobs:
+  core-wheels:
+    name: wirehawk-core (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # macOS x86_64 is intentionally absent: nbjson ships no wheels for it.
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-14, windows-latest, windows-11-arm]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pypa/cibuildwheel@v3.3
+        with:
+          package-dir: core
+          output-dir: dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: core-${{ matrix.os }}
+          path: dist/*.whl
+
+  core-sdist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: pipx run build --sdist core --outdir dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: core-sdist
+          path: dist/*.tar.gz
+
+  pure:
+    name: client / server / meta
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          for p in client server meta; do pipx run build "$p" --outdir dist; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pure
+          path: dist/*
+
+  publish:
+    if: github.event_name == 'release'
+    needs: [core-wheels, core-sdist, pure]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/wirehawk/
+    permissions:
+      id-token: write     # PyPI trusted publishing
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          attestations: true

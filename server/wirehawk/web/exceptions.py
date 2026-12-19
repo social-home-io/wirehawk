@@ -35,7 +35,7 @@ __all__ = [
 ]
 
 
-class HTTPException(Exception):  # noqa: N818 - aiohttp-compatible naming
+class HTTPException(Exception):
     """Raise from a handler to send an HTTP error/redirect response.
 
     ``raise HTTPNotFound(text="no such user")``
@@ -43,8 +43,15 @@ class HTTPException(Exception):  # noqa: N818 - aiohttp-compatible naming
 
     status: ClassVar[int] = 500
 
-    def __init__(self, *, text: str | None = None, body: bytes | None = None,
-                 headers: HeadersInput = None, content_type: str | None = None, reason: str | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        text: str | None = None,
+        body: bytes | None = None,
+        headers: HeadersInput = None,
+        content_type: str | None = None,
+        reason: str | None = None,
+    ) -> None:
         self.reason = reason or reason_phrase(self.status)
         self.headers = Headers(headers)
         if body is None and text is None and self.status >= 400:

@@ -16,12 +16,12 @@ from pkgutil import extend_path
 
 __path__ = extend_path(__path__, __name__)
 
-from importlib import import_module  # noqa: E402
-from typing import TYPE_CHECKING, Any  # noqa: E402
+from importlib import import_module
+from typing import TYPE_CHECKING, Any
 
-from . import _core  # noqa: E402
-from ._version import __version__  # noqa: E402
-from .exceptions import (  # noqa: E402
+from . import _core
+from ._version import __version__
+from .exceptions import (
     ConnectError,
     ConnectionClosedError,
     ConnectTimeout,
@@ -42,14 +42,14 @@ from .exceptions import (  # noqa: E402
     WriteTimeout,
     error_from_native,
 )
-from .http import URL, Headers  # noqa: E402
-from .tls import ClientAuth, TLSConfig, TLSInfo, TLSVersion  # noqa: E402
-from .websocket import WebSocketConfig, WSMessage, WSMsgType  # noqa: E402
+from .http import URL, Headers
+from .tls import ClientAuth, TLSConfig, TLSInfo, TLSVersion
+from .websocket import WebSocketConfig, WSMessage, WSMsgType
 
 _core.set_error_factory(error_from_native)
 
 if TYPE_CHECKING:
-    from .client import (
+    from .client import (  # noqa: F401 - re-exported lazily via __getattr__
         AsyncClient,
         Client,
         ClientConfig,
@@ -70,12 +70,32 @@ if TYPE_CHECKING:
         websocket_connect,
     )
 
-_CLIENT_EXPORTS = frozenset({
-    "AsyncClient", "Client", "ClientConfig", "HTTPStatusError", "Limits", "ProxyConfig",
-    "Response", "Timeout", "BasicAuth", "BearerAuth", "DigestAuth", "HTTPVersion",
-    "delete", "get", "head", "options", "patch", "post", "put", "request", "stream",
-    "websocket_connect",
-})
+_CLIENT_EXPORTS = frozenset(
+    {
+        "AsyncClient",
+        "Client",
+        "ClientConfig",
+        "HTTPStatusError",
+        "Limits",
+        "ProxyConfig",
+        "Response",
+        "Timeout",
+        "BasicAuth",
+        "BearerAuth",
+        "DigestAuth",
+        "HTTPVersion",
+        "delete",
+        "get",
+        "head",
+        "options",
+        "patch",
+        "post",
+        "put",
+        "request",
+        "stream",
+        "websocket_connect",
+    }
+)
 
 
 def __getattr__(name: str) -> Any:
@@ -83,9 +103,7 @@ def __getattr__(name: str) -> Any:
         try:
             client = import_module(".client", __name__)
         except ImportError as exc:  # pragma: no cover - depends on install
-            raise AttributeError(
-                f"wirehawk.{name} requires the client: pip install 'wirehawk[client]'"
-            ) from exc
+            raise AttributeError(f"wirehawk.{name} requires the client: pip install 'wirehawk[client]'") from exc
         return getattr(client, name)
     raise AttributeError(f"module 'wirehawk' has no attribute {name!r}")
 

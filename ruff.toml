@@ -1,0 +1,18 @@
+line-length = 120
+target-version = "py312"
+extend-exclude = ["core/build", "fuzz/corpus"]
+
+[lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "PL", "N"]
+ignore = [
+  "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR2004",  # complexity/magic numbers: judged in review
+  "PLC0415",  # local imports break import cycles on purpose
+  "RUF022",   # __all__ grouped by topic
+  "N818",     # aiohttp/httpx-compatible exception names (HTTPNotFound, TimeoutException)
+  "UP040", "UP042", "RUF036",  # TypeAlias / str+Enum kept for readability
+]
+
+[lint.per-file-ignores]
+"tests/**" = ["PLR", "N", "B011", "SIM117"]
+"**/__init__.py" = ["PLE0604"]
+"benchmarks/**" = ["PLR", "E402"]

@@ -7,7 +7,6 @@ import threading
 import time
 
 import pytest
-
 from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion
 from wirehawk.web import Application, ExecutionMode, Response, SyncRequest
 

@@ -22,7 +22,6 @@ classifiers = [
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
-  "Programming Language :: Python :: Free Threading :: 2 - Beta",
   "Topic :: Internet :: WWW/HTTP",
   "Typing :: Typed",
 ]
@@ -41,3 +40,13 @@ sdist.exclude = ["build/", "tests/native/"]
 
 [tool.scikit-build.cmake.define]
 WIREHAWK_PYTHON = "ON"
+
+[tool.cibuildwheel]
+# One stable-ABI (abi3) wheel per platform covers CPython 3.12+.
+build = "cp312-*"
+skip = ["*-win32", "*_i686", "*-musllinux_ppc64le", "*-musllinux_s390x"]
+build-verbosity = 1
+test-command = 'python -c "import wirehawk, wirehawk._core as c; print(c.tls_library)"'
+
+[tool.cibuildwheel.macos]
+environment = { MACOSX_DEPLOYMENT_TARGET = "11.0" }

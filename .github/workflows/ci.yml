@@ -1,0 +1,116 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  WIREHAWK_DEPS_CACHE: ${{ github.workspace }}/.deps-cache
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - run: pip install ruff
+      - run: ruff check .
+      - run: ruff format --check .
+
+  test:
+    name: test (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-14, windows-latest]
+        python: ["3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Cache dependency archives
+        uses: actions/cache@v4
+        with:
+          path: .deps-cache
+          key: deps-${{ hashFiles('core/cmake/WirehawkDeps.cmake') }}
+      - name: Build and install packages
+        run: pip install -v ./core ./client ./server
+      - run: pip install pytest pytest-asyncio pytest-timeout
+      - name: Test
+        run: python -m pytest -q --timeout=300
+
+  sanitizers:
+    name: ASan/UBSan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - uses: actions/cache@v4
+        with:
+          path: .deps-cache
+          key: deps-${{ hashFiles('core/cmake/WirehawkDeps.cmake') }}
+      - run: pip install nanobind scikit-build-core nbjson pytest pytest-asyncio pytest-timeout ninja
+      - name: Configure
+        run: >
+          cmake -S core -B core/build/asan -G Ninja -DCMAKE_BUILD_TYPE=Debug
+          -DWIREHAWK_SANITIZE=ON -DWIREHAWK_NATIVE_TESTS=ON
+          -DPython_EXECUTABLE=$(which python)
+          -Dnanobind_DIR=$(python -m nanobind --cmake_dir)
+      - name: Build
+        run: cmake --build core/build/asan -j4
+      - name: Native tests
+        run: |
+          set -e
+          for t in core/build/asan/test_*; do
+            [ -x "$t" ] || continue
+            case "$t" in *bench*) continue ;; esac
+            echo "::group::$t"; "$t"; echo "::endgroup::"
+          done
+      - name: Python tests under ASan
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+          PYTHONMALLOC: malloc
+        run: |
+          ln -sf "$PWD"/core/build/asan/_core*.so core/python/wirehawk/
+          export PYTHONPATH="$PWD/core/python:$PWD/client:$PWD/server"
+          export LD_PRELOAD="$(gcc -print-file-name=libasan.so) $(gcc -print-file-name=libubsan.so)"
+          python -m pytest -q --timeout=600
+
+  fuzz-smoke:
+    name: fuzz smoke
+    runs-on: ubuntu-latest
+    if: ${{ hashFiles('fuzz/CMakeLists.txt') != '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: .deps-cache
+          key: deps-${{ hashFiles('core/cmake/WirehawkDeps.cmake') }}
+      - run: sudo apt-get update && sudo apt-get install -y clang ninja-build
+      - run: >
+          CC=clang CXX=clang++ cmake -S core -B core/build/fuzz -G Ninja
+          -DWIREHAWK_FUZZ=ON -DWIREHAWK_PYTHON=OFF
+      - run: cmake --build core/build/fuzz -j4
+      - name: Run each harness for 60s
+        run: |
+          set -e
+          for f in core/build/fuzz/fuzz_*; do
+            [ -x "$f" ] || continue
+            "$f" -max_total_time=60 -rss_limit_mb=2048 fuzz/corpus/$(basename "$f") || exit 1
+          done

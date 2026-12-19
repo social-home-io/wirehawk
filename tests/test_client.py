@@ -9,7 +9,6 @@ import re
 import socket
 
 import pytest
-
 import wirehawk
 from wirehawk import ConnectError, ReadTimeout
 from wirehawk.client import (
@@ -28,7 +27,7 @@ REALM, NONCE, USER, PASSWORD = "test", "abc123nonce", "alice", "s3cret"
 
 
 def _h(s: str) -> str:
-    return hashlib.md5(s.encode()).hexdigest()  # noqa: S324 - RFC 7616 test vector algorithm
+    return hashlib.md5(s.encode()).hexdigest()
 
 
 def make_app(other_origin: list[str]) -> Application:

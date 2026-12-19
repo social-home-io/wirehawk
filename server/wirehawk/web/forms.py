@@ -100,9 +100,9 @@ class MultipartParser:
         pos = start + len(delim)
         count = 0
         while True:
-            if body[pos:pos + 2] == b"--":
+            if body[pos : pos + 2] == b"--":
                 return
-            if body[pos:pos + 2] != b"\r\n":
+            if body[pos : pos + 2] != b"\r\n":
                 raise ValueError("malformed multipart delimiter")
             pos += 2
             end = body.find(b"\r\n" + delim, pos)
@@ -123,7 +123,7 @@ class MultipartParser:
             if ":" in line:
                 k, v = line.split(":", 1)
                 msg[k.strip()] = v.strip()
-        data = raw[sep + 4:]
+        data = raw[sep + 4 :]
         disp = msg.get("content-disposition", "")
         if not disp.lower().startswith("form-data"):
             raise ValueError("multipart part is not form-data")

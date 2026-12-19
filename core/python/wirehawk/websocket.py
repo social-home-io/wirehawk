@@ -117,8 +117,14 @@ class WebSocketConfig:
 class _WebSocketBase:
     __slots__ = ("_closed_msg", "_codec", "_native", "extensions", "subprotocol")
 
-    def __init__(self, native: _core.WebSocket, *, subprotocol: str | None = None,
-                 extensions: str = "", codec: JSONCodec = default_codec) -> None:
+    def __init__(
+        self,
+        native: _core.WebSocket,
+        *,
+        subprotocol: str | None = None,
+        extensions: str = "",
+        codec: JSONCodec = default_codec,
+    ) -> None:
         self._native = native
         self._codec = codec
         self._closed_msg: WSMessage | None = None
@@ -275,8 +281,7 @@ class SyncWebSocket(_WebSocketBase):
 
     def send_json(self, obj: Any, *, binary: bool = False) -> None:
         payload = self._codec.dumps(obj)
-        self._send(WSMsgType.BINARY if binary else WSMsgType.TEXT,
-                   payload if binary else payload.decode("utf-8"))
+        self._send(WSMsgType.BINARY if binary else WSMsgType.TEXT, payload if binary else payload.decode("utf-8"))
 
     def ping(self, payload: bytes = b"") -> None:
         self._send(WSMsgType.PING, payload)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import threading
 import weakref
 from typing import ClassVar
@@ -21,9 +22,7 @@ class LoopBridge:
     Completions are processed in batches, one Python call per wakeup.
     """
 
-    _registry: ClassVar[weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, LoopBridge]] = (
-        weakref.WeakKeyDictionary()
-    )
+    _registry: ClassVar[weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, LoopBridge]] = weakref.WeakKeyDictionary()
     _fallback: ClassVar[dict[int, tuple[asyncio.AbstractEventLoop, LoopBridge]]] = {}
     _lock: ClassVar[threading.Lock] = threading.Lock()
 
@@ -46,9 +45,9 @@ class LoopBridge:
             call = loop.call_soon_threadsafe
 
             def signal() -> None:
-                try:
+                try:  # noqa: SIM105
                     call(drain)
-                except RuntimeError:  # loop closed
+                except RuntimeError:  # loop closed (hot path: no contextlib)
                     pass
 
             self.native.set_signal(signal)
@@ -84,8 +83,6 @@ class LoopBridge:
             return
         self._closed = True
         if self._reader and not self.loop.is_closed():
-            try:
+            with contextlib.suppress(RuntimeError, ValueError):
                 self.loop.remove_reader(self.native.fd)
-            except (RuntimeError, ValueError):
-                pass
         self.native.drain()

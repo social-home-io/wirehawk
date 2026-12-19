@@ -7,9 +7,7 @@ from typing import TypeAlias, overload
 
 __all__ = ["Headers", "HeadersInput"]
 
-HeadersInput: TypeAlias = (
-    "Headers | Mapping[str, str] | Iterable[tuple[str, str]] | None"
-)
+HeadersInput: TypeAlias = "Headers | Mapping[str, str] | Iterable[tuple[str, str]] | None"
 
 
 class Headers(MutableMapping[str, str]):
@@ -21,6 +19,7 @@ class Headers(MutableMapping[str, str]):
     """
 
     __slots__ = ("_items",)
+    __hash__ = None  # type: ignore[assignment]  # mutable mapping
 
     def __init__(self, headers: HeadersInput = None) -> None:
         self._items: list[tuple[str, str]] = []
@@ -79,9 +78,7 @@ class Headers(MutableMapping[str, str]):
 
     def __eq__(self, other: object) -> bool:
         if isinstance(other, Headers):
-            return sorted((n.lower(), v) for n, v in self._items) == sorted(
-                (n.lower(), v) for n, v in other._items
-            )
+            return sorted((n.lower(), v) for n, v in self._items) == sorted((n.lower(), v) for n, v in other._items)
         if isinstance(other, Mapping):
             return self == Headers(other)
         return NotImplemented
@@ -119,8 +116,10 @@ class Headers(MutableMapping[str, str]):
 
     def update(self, other: HeadersInput = None, /, **kwargs: str) -> None:  # type: ignore[override]
         if other is not None:
-            src = other.multi_items() if isinstance(other, Headers) else (
-                other.items() if isinstance(other, Mapping) else other
+            src = (
+                other.multi_items()
+                if isinstance(other, Headers)
+                else (other.items() if isinstance(other, Mapping) else other)
             )
             for k, v in src:
                 self[k] = v

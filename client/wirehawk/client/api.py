@@ -18,8 +18,19 @@ from wirehawk.websocket import SyncWebSocket, WebSocketConfig
 from .models import Response
 from .sync_client import Client
 
-__all__ = ["DefaultClient", "delete", "get", "head", "options", "patch", "post", "put", "request", "stream",
-           "websocket_connect"]
+__all__ = [
+    "DefaultClient",
+    "delete",
+    "get",
+    "head",
+    "options",
+    "patch",
+    "post",
+    "put",
+    "request",
+    "stream",
+    "websocket_connect",
+]
 
 
 class DefaultClient:
@@ -85,6 +96,11 @@ def patch(url: str | URL, **kwargs: Any) -> Response:
     return request("PATCH", url, **kwargs)
 
 
-def websocket_connect(url: str | URL, *, headers: HeadersInput = None, subprotocols: Sequence[str] = (),
-                      config: WebSocketConfig | None = None) -> SyncWebSocket:
+def websocket_connect(
+    url: str | URL,
+    *,
+    headers: HeadersInput = None,
+    subprotocols: Sequence[str] = (),
+    config: WebSocketConfig | None = None,
+) -> SyncWebSocket:
     return DefaultClient.get().websocket(url, headers=headers, subprotocols=subprotocols, config=config)

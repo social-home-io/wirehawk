@@ -73,8 +73,15 @@ class RequestBodyEncoder:
     def __init__(self, json_codec: JSONCodec) -> None:
         self._json = json_codec
 
-    def encode(self, *, content: bytes | str | None = None, data: Mapping[str, Any] | None = None,
-               json: Any = None, files: FilesInput | None = None, json_given: bool = False) -> EncodedBody:
+    def encode(
+        self,
+        *,
+        content: bytes | str | None = None,
+        data: Mapping[str, Any] | None = None,
+        json: Any = None,
+        files: FilesInput | None = None,
+        json_given: bool = False,
+    ) -> EncodedBody:
         if content is None and data is None and files is None and not json_given:
             return _NO_BODY
         given = sum(x is not None for x in (content, data if not files else None)) + int(json_given)
@@ -95,7 +102,7 @@ class RequestBodyEncoder:
         boundary = secrets.token_hex(16)
         out = bytearray()
         for name, value in _form_pairs(data):
-            out += f"--{boundary}\r\nContent-Disposition: form-data; name=\"{_quote(name)}\"\r\n\r\n".encode()
+            out += f'--{boundary}\r\nContent-Disposition: form-data; name="{_quote(name)}"\r\n\r\n'.encode()
             out += value.encode("utf-8") + b"\r\n"
         items = files.items() if isinstance(files, Mapping) else files
         for name, value in items:
