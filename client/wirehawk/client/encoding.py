@@ -62,6 +62,9 @@ def _quote(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', "%22").replace("\r", "%0D").replace("\n", "%0A")
 
 
+_NO_BODY: EncodedBody  # defined after EncodedBody
+
+
 class RequestBodyEncoder:
     """Turns the ``content`` / ``data`` / ``json`` / ``files`` arguments into bytes."""
 
@@ -72,6 +75,8 @@ class RequestBodyEncoder:
 
     def encode(self, *, content: bytes | str | None = None, data: Mapping[str, Any] | None = None,
                json: Any = None, files: FilesInput | None = None, json_given: bool = False) -> EncodedBody:
+        if content is None and data is None and files is None and not json_given:
+            return _NO_BODY
         given = sum(x is not None for x in (content, data if not files else None)) + int(json_given)
         if given > 1:
             raise ValueError("pass only one of content=, data=, json=")
@@ -112,3 +117,6 @@ def _form_pairs(data: Mapping[str, Any]) -> list[tuple[str, str]]:
         elif v is not None:
             pairs.append((str(k), "true" if v is True else "false" if v is False else str(v)))
     return pairs
+
+
+_NO_BODY = EncodedBody(None, None)

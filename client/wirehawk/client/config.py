@@ -75,6 +75,7 @@ class Limits:
     h3_initial_max_data: int = 16 * 1024 * 1024
     h3_initial_max_stream_data: int = 4 * 1024 * 1024
     h3_idle_timeout: float = 30.0
+    pool_shards: int = 0  # native pools (one per I/O thread); 0 = one per engine thread
 
 
 @dataclass(frozen=True, slots=True)

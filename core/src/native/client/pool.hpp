@@ -2,6 +2,8 @@
 // multiplexing + HTTP/3 via Alt-Svc), proxies and connection setup.
 #pragma once
 
+#include <atomic>
+
 #include <deque>
 #include <memory>
 #include <string>
@@ -63,6 +65,8 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   void close(std::function<void()> done = {});
 
   IoThread& io() noexcept { return io_; }
+  // Requests submitted whose response head has not arrived yet (any thread).
+  uint32_t inflight() const noexcept { return inflight_.load(std::memory_order_relaxed); }
   const PoolOptions& options() const noexcept { return opts_; }
 
   // ConnOwner
@@ -97,6 +101,8 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   bool use_h3(const Host& h, int version) const;
 
   std::shared_ptr<Engine> engine_;
+
+  std::atomic<uint32_t> inflight_{0};
   IoThread& io_;
   PoolOptions opts_;
   std::unordered_map<std::string, Host> hosts_;

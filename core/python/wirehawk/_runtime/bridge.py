@@ -53,6 +53,10 @@ class LoopBridge:
 
             self.native.set_signal(signal)
 
+    @property
+    def closed(self) -> bool:
+        return self._closed or self.loop.is_closed()
+
     @classmethod
     def current(cls) -> LoopBridge:
         """The bridge for the running loop (created on first use)."""

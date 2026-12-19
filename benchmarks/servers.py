@@ -1,0 +1,87 @@
+"""Hello-world servers for load testing: ``python servers.py <impl> <port>``.
+
+impl: wirehawk-async | wirehawk-sync | wirehawk-threaded | aiohttp
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+
+
+def wirehawk(port: int, mode: str) -> None:
+    from wirehawk.web import (
+        AccessLogConfig, Application, ExecutionConfig, ExecutionMode, ListenConfig, Response, ServerConfig,
+        WorkersConfig, json_response,
+    )
+
+    exec_mode = ExecutionMode.THREADED if mode == "threaded" else ExecutionMode.AUTO
+    loop_factory = None
+    try:
+        import uvloop
+        loop_factory = uvloop.new_event_loop
+    except ImportError:
+        pass
+    app = Application(config=ServerConfig(
+        listen=[ListenConfig(host="127.0.0.1", port=port)],
+        execution=ExecutionConfig(mode=exec_mode, loop_factory=loop_factory, handler_threads=int(os.environ.get("WH_THREADS", "0")), io_threads=int(os.environ.get("WH_IO", "0"))),
+        access_log=AccessLogConfig(enabled=False),
+        workers=WorkersConfig(processes=int(os.environ.get("WH_PROCS", "1"))),
+    ))
+    if mode == "async":
+        @app.get("/")
+        async def hello(request):
+            return Response(text="Hello, World!")
+
+        @app.get("/json")
+        async def js(request):
+            return json_response({"message": "Hello, World!"})
+
+        @app.post("/echo")
+        async def echo(request):
+            return Response(body=await request.read())
+    else:
+        @app.get("/")
+        def hello(request):
+            return Response(text="Hello, World!")
+
+        @app.get("/json")
+        def js(request):
+            return json_response({"message": "Hello, World!"})
+
+        @app.post("/echo")
+        def echo(request):
+            return Response(body=request.read())
+    app.run()
+
+
+def aiohttp_server(port: int) -> None:
+    import asyncio
+
+    import uvloop
+    from aiohttp import web
+
+    async def hello(request):
+        return web.Response(text="Hello, World!")
+
+    async def js(request):
+        return web.json_response({"message": "Hello, World!"})
+
+    async def echo(request):
+        return web.Response(body=await request.read())
+
+    app = web.Application()
+    app.router.add_get("/", hello)
+    app.router.add_get("/json", js)
+    app.router.add_post("/echo", echo)
+    asyncio.set_event_loop_policy(uvloop.EventLoopPolicy()) if sys.version_info < (3, 14) else None
+    web.run_app(app, host="127.0.0.1", port=port, access_log=None, print=None,
+                **({"loop": uvloop.new_event_loop()} if sys.version_info >= (3, 14) else {}))
+
+
+if __name__ == "__main__":
+    impl, port = sys.argv[1], int(sys.argv[2])
+    if impl == "aiohttp":
+        aiohttp_server(port)
+    else:
+        wirehawk(port, impl.removeprefix("wirehawk-"))

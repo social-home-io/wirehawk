@@ -11,7 +11,8 @@ from wirehawk.exceptions import ConnectError
 from wirehawk.http import URL, Headers, HeadersInput, QueryParams
 from wirehawk.websocket import SyncWebSocket, WebSocketConfig
 
-from ._base import USE_CLIENT_DEFAULT, AuthInput, BaseClient, UseClientDefault
+from ._base import _REDIRECT_CODES, USE_CLIENT_DEFAULT, AuthInput, BaseClient, UseClientDefault
+from .auth import NoAuth
 from .config import HTTPVersion, Timeout
 from .encoding import FilesInput
 from .models import Request, Response
@@ -39,9 +40,22 @@ class Client(BaseClient):
     def send(self, request: Request, *, stream: bool = False, auth: AuthArg = USE_CLIENT_DEFAULT,
              follow_redirects: FollowArg = USE_CLIENT_DEFAULT) -> Response:
         """Send a prepared request, following redirects and auth challenges."""
-        flow = self._flow(request, self._effective_auth(auth), self._resolve_redirects(follow_redirects))
+        auth_obj = self._effective_auth(auth)
+        flow = self._flow(request, auth_obj, self._resolve_redirects(follow_redirects))
         outgoing = next(flow)
         previous: Response | None = None
+        if type(auth_obj) is NoAuth:
+            # Fast path: one exchange unless the response is a redirect.
+            response = self._send_single(outgoing, stream)
+            if response.status_code not in _REDIRECT_CODES:
+                flow.close()
+                response.history = []
+                return response
+            try:
+                outgoing = flow.send(response)
+            except StopIteration as done:
+                return done.value  # type: ignore[no-any-return]
+            previous = response
         while True:
             if previous is not None:
                 previous.close()

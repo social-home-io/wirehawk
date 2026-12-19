@@ -13,7 +13,8 @@ from wirehawk.exceptions import ConnectError
 from wirehawk.http import URL, Headers, HeadersInput, QueryParams
 from wirehawk.websocket import AsyncWebSocket, WebSocketConfig
 
-from ._base import USE_CLIENT_DEFAULT, AuthInput, BaseClient, UseClientDefault
+from ._base import _REDIRECT_CODES, USE_CLIENT_DEFAULT, AuthInput, BaseClient, UseClientDefault
+from .auth import NoAuth
 from .config import HTTPVersion, Timeout
 from .encoding import FilesInput
 from .models import Request, Response
@@ -37,9 +38,22 @@ class AsyncClient(BaseClient):
 
     async def send(self, request: Request, *, stream: bool = False, auth: AuthArg = USE_CLIENT_DEFAULT,
                    follow_redirects: FollowArg = USE_CLIENT_DEFAULT) -> Response:
-        flow = self._flow(request, self._effective_auth(auth), self._resolve_redirects(follow_redirects))
+        auth_obj = self._effective_auth(auth)
+        flow = self._flow(request, auth_obj, self._resolve_redirects(follow_redirects))
         outgoing = next(flow)
         previous: Response | None = None
+        if type(auth_obj) is NoAuth:
+            # Fast path: one exchange unless the response is a redirect.
+            response = await self._send_single(outgoing, stream)
+            if response.status_code not in _REDIRECT_CODES:
+                flow.close()
+                response.history = []
+                return response
+            try:
+                outgoing = flow.send(response)
+            except StopIteration as done:
+                return done.value  # type: ignore[no-any-return]
+            previous = response
         while True:
             if previous is not None:
                 previous.close()
@@ -53,7 +67,9 @@ class AsyncClient(BaseClient):
     async def _send_single(self, request: Request, stream: bool) -> Response:
         if self._closed:
             raise RuntimeError("client is closed")
-        bridge = LoopBridge.current()
+        bridge = self._bridge
+        if bridge is None or bridge.loop is not asyncio.get_running_loop() or bridge.closed:
+            bridge = self._bridge = LoopBridge.current()
         pool = self._pool_for(request.url)
         args = self._native_call(request, stream)
         attempts = self.config.retries.connect_retries
@@ -145,7 +161,9 @@ class AsyncClient(BaseClient):
         http_url = URL.parse(str(target).replace("ws", "http", 1))
         req = Request("GET", http_url, hdrs, timeout=None if isinstance(timeout, UseClientDefault) else Timeout.of(timeout))
         pool = self._pool_for(http_url)
-        bridge = LoopBridge.current()
+        bridge = self._bridge
+        if bridge is None or bridge.loop is not asyncio.get_running_loop() or bridge.closed:
+            bridge = self._bridge = LoopBridge.current()
         ws_cfg = config or self.config.websocket
         fut = bridge.loop.create_future()
         pool.websocket(target.scheme, target.host, target.effective_port, target.target,

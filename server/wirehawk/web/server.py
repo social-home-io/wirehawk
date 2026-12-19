@@ -9,8 +9,9 @@ import signal
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from wirehawk import _core
 from wirehawk._runtime.bridge import LoopBridge
@@ -63,6 +64,7 @@ class Server:
         self._native: _core.Server | None = None
         self._bridge: LoopBridge | None = None
         self._executor: ThreadPoolExecutor | None = None
+        self._workers: _core.WorkerPool | None = None
         self._dispatcher: AsyncDispatcher | ThreadedDispatcher | None = None
         self._stop_event: asyncio.Event | threading.Event | None = None
 
@@ -117,12 +119,14 @@ class Server:
         self._bridge = LoopBridge.for_loop(loop)
         self._executor = ThreadPoolExecutor(self.config.execution.resolved_handler_threads,
                                             thread_name_prefix="wirehawk-handler")
-        self._dispatcher = AsyncDispatcher(self.app, self._bridge, self._executor)
+        self._workers = _core.WorkerPool(self.config.execution.resolved_handler_threads)
+        self._dispatcher = AsyncDispatcher(self.app, self._bridge, self._executor, self._workers)
         native = _core.Server(self._engine(), self.config.to_native(), self._dispatcher, self._bridge.native)
         try:
             self._listen(native)
         except BaseException:
             self._executor.shutdown(wait=False)
+            self._workers.stop()
             raise
         native.start()
         self._native = native
@@ -144,6 +148,9 @@ class Server:
             await self._dispatcher.drain(1.0)
         if self._executor is not None:
             self._executor.shutdown(wait=False, cancel_futures=True)
+        if self._workers is not None:
+            # Let queued/in-flight sync handlers finish (they hold exchanges).
+            await asyncio.to_thread(self._workers.stop)
         await self.app.cleanup()
 
     async def serve_forever(self) -> None:
@@ -171,7 +178,7 @@ class Server:
             raise RuntimeError("server already started")
         self._check_app()
         self.app.freeze()
-        asyncio.run(self.app.startup())
+        _run_hooks(self.app.startup)
         self._dispatcher = ThreadedDispatcher(self.app)
         native = _core.Server(self._engine(), self.config.to_native(), self._dispatcher, None,
                               self.config.execution.resolved_handler_threads)
@@ -185,9 +192,9 @@ class Server:
         native, self._native = self._native, None
         if native is None:
             return
-        asyncio.run(self.app.shutdown())
+        _run_hooks(self.app.shutdown)
         native.stop_sync(self.config.timeouts.shutdown_grace)
-        asyncio.run(self.app.cleanup())
+        _run_hooks(self.app.cleanup)
 
     # ------------------------------------------------------------ blocking entry point
     def run(self) -> None:
@@ -228,6 +235,17 @@ class Server:
         finally:
             for sig in installed:
                 loop.remove_signal_handler(sig)
+
+
+def _run_hooks(hooks: Callable[[], Coroutine[Any, Any, None]]) -> None:
+    """Run async lifecycle hooks from blocking code (even if this thread has a running loop)."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        asyncio.run(hooks())
+        return
+    with ThreadPoolExecutor(1) as pool:
+        pool.submit(lambda: asyncio.run(hooks())).result()
 
 
 class _SignalHandlers:
