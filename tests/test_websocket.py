@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
+import os
+import socket
+import time
+
 import pytest
-from wirehawk import WebSocketClosed
+from wirehawk import WebSocketClosed, WirehawkError
 from wirehawk.client import AsyncClient, Client, ClientConfig
 from wirehawk.web import Application, Request, SyncRequest, WebSocketConfig, WSMsgType
 
@@ -76,3 +82,41 @@ def test_websocket_without_compression(serve):
 def test_plain_get_to_websocket_route(serve):
     with serve(make_app()) as srv, Client(config=ClientConfig(trust_env=False)) as c:
         assert c.get(srv.url() + "/plain").status_code == 400
+
+
+async def test_failed_session_closes_although_peer_stopped_reading(serve):
+    """fail() queues a close frame; with write_timeout disabled it must still end (close_timeout)."""
+    state: dict[str, object] = {}
+    app = Application()
+    cfg = WebSocketConfig(write_timeout=None, close_timeout=0.3, ping_interval=0, compression=False)
+
+    @app.websocket("/flood")
+    async def flood(request: Request) -> None:
+        ws = await request.websocket(config=cfg)
+        start = time.monotonic()
+        try:
+            while True:
+                await ws.send_bytes(b"x" * 65536)
+        except WirehawkError as exc:
+            state["error"] = exc
+        state["elapsed"] = time.monotonic() - start
+
+    with serve(app) as srv:
+        port = srv.server.addresses[0].port
+        with socket.socket() as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16 * 1024)
+            s.connect(("127.0.0.1", port))
+            key = base64.b64encode(os.urandom(16)).decode()
+            s.sendall(
+                (
+                    "GET /flood HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                    f"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n"
+                ).encode()
+            )
+            await asyncio.sleep(0.5)  # the server fills our (unread) receive buffer
+            s.sendall(b"\x81\x02hi")  # unmasked client frame: protocol error -> fail(1002)
+            for _ in range(100):
+                if "error" in state:
+                    break
+                await asyncio.sleep(0.05)
+        assert "error" in state, "the failed session never closed"
