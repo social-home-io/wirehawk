@@ -26,6 +26,7 @@ from wirehawk.web import (
     WSMsgType,
     json_response,
 )
+from wirehawk.web._dispatch import log_safe
 
 CFG = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_1_1)
 
@@ -491,6 +492,40 @@ def test_access_log(serve, caplog):
         assert line.startswith(f'127.0.0.1 "GET {path} HTTP/1.1" {status} '), line
         assert line.endswith("ms")
     assert all(r.levelno == logging.INFO for r in caplog.records if r.name == "wirehawk.access")
+
+
+@pytest.mark.parametrize(
+    ("raw", "logged"),
+    [
+        ("/plain/path?q=1", "/plain/path?q=1"),
+        ('/a"b\\c', '/a\\"b\\\\c'),
+        ("/a\x1b[31mred", "/a\\x1b[31mred"),
+        ("/a\r\nforged 200", "/a\\x0d\\x0aforged 200"),
+        ("/del\x7f/c1\x85\x9b", "/del\\x7f/c1\\x85\\x9b"),
+        ("/caf\u00e9/\u2028\u00a0", "/caf\u00e9/\\u2028\\xa0"),
+        ("/bad\udcff/\U000e0001", "/bad\\udcff/\\U000e0001"),
+    ],
+)
+def test_log_safe_escapes_request_paths(raw, logged):
+    assert log_safe(raw) == logged
+
+
+def test_access_and_error_logs_escape_the_path(serve, caplog):
+    app = Application()
+
+    @app.get("/{tail:.*}")
+    async def boom(request: Request) -> Response:
+        raise RuntimeError("boom")
+
+    with caplog.at_level(logging.INFO), serve(app, access_log=AccessLogConfig(enabled=True)) as srv:
+        with socket.create_connection(("127.0.0.1", srv.server.addresses[0].port)) as s:
+            s.settimeout(5)
+            s.sendall(b'GET /x"y\\z HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n')
+            while s.recv(4096):
+                pass
+    messages = [r.getMessage() for r in caplog.records if r.name in ("wirehawk.access", "wirehawk.web")]
+    assert any(m.startswith('127.0.0.1 "GET /x\\"y\\\\z HTTP/1.1" 500 ') for m in messages), messages
+    assert 'Error handling GET /x\\"y\\\\z' in messages
 
 
 class _Point:
