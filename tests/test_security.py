@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import gzip
 import os
 import socket
@@ -9,12 +10,12 @@ import time
 from pathlib import Path
 
 import pytest
-from wirehawk.client import Client, ClientConfig, Limits
+from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion, Limits, ProxyConfig
 from wirehawk.client.cookies import CookieJar
 from wirehawk.exceptions import WirehawkError
 from wirehawk.http import URL
 from wirehawk.http.url import encode_query
-from wirehawk.web import Application, HTTPFound, Request, Response
+from wirehawk.web import Application, HTTPFound, Request, Response, WebSocketConfig
 
 
 def raw(port: int, *chunks: bytes, timeout: float = 2.0) -> bytes:
@@ -53,7 +54,7 @@ def make_app() -> Application:
 
     @app.get("/where")
     async def where(request: Request) -> Response:
-        return Response(text=f"{request.host}|{request.path}|{request.secure}")
+        return Response(text=f"{request.host}|{request.path}|{request.secure}|{request.headers.get('host')}")
 
     @app.websocket("/ws")
     async def ws(request: Request) -> None:
@@ -128,7 +129,8 @@ def test_absolute_form_target(serve):
             port_of(srv), b"GET http://example.test:8080/where HTTP/1.1\r\nHost: other\r\nConnection: close\r\n\r\n"
         )
         assert r.startswith(b"HTTP/1.1 200")
-        assert r.endswith(b"example.test:8080|/where|False")
+        # The Host header is rewritten too, so nothing can route on the stale value.
+        assert r.endswith(b"example.test:8080|/where|False|example.test:8080")
 
 
 def test_tiny_chunks_are_coalesced(serve):
@@ -244,3 +246,38 @@ def test_static_index_symlink_outside_root(tmp_path: Path):
         with pytest.raises(HTTPNotFound):
             s.resolve(tail)
     assert s.resolve("a.txt").name == "a.txt"
+
+
+# ----------------------------------------------------------------- client
+def test_forced_http3_through_proxy_is_refused():
+    cfg = ClientConfig(
+        trust_env=False, http3=True, http_version=HTTPVersion.HTTP_3, proxy=ProxyConfig("http://127.0.0.1:9")
+    )
+    with Client(config=cfg) as c, pytest.raises(WirehawkError, match="proxy"):
+        c.get("https://localhost:9/")
+
+
+# -------------------------------------------------------------- websocket
+async def test_keepalive_survives_receive_backpressure(serve):
+    """Unread pongs behind a full inbox must not count as a dead peer."""
+    app = Application()
+
+    @app.websocket("/ws")
+    async def slow(request: Request) -> None:
+        ws = await request.websocket()
+        await asyncio.sleep(1.5)  # > ping_interval + ping_timeout while the inbox is full
+        n = 0
+        async for msg in ws:
+            n += 1
+            if msg.data == b"end":
+                await ws.send_text(str(n))
+                break
+
+    ws_cfg = WebSocketConfig(ping_interval=0.2, ping_timeout=0.3, max_queue=4, max_queue_bytes=64 * 1024)
+    with serve(app, websocket=ws_cfg) as srv:
+        async with AsyncClient(config=ClientConfig(trust_env=False)) as c:
+            async with await c.websocket(srv.url().replace("http", "ws") + "/ws") as ws:
+                for _ in range(64):
+                    await ws.send_bytes(b"x" * 8192)
+                await ws.send_bytes(b"end")
+                assert await asyncio.wait_for(ws.receive_text(), 10) == "65"

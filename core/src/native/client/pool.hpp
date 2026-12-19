@@ -95,8 +95,11 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
 
   void enqueue(std::shared_ptr<PendingRequest> pr);
   void dispatch(Host& h);
-  void open_connection(Host& h, int version);
-  void on_connected(const std::string& key, std::shared_ptr<ClientConn> c, Error err, int version);
+  // auto: HTTP/3 when forced or advertised, else TCP; race: background
+  // Alt-Svc dial next to TCP (not counted in Host::connecting); tcp: never QUIC.
+  enum class Dial { auto_, race, tcp };
+  void open_connection(Host& h, int version, Dial mode = Dial::auto_);
+  void on_connected(const std::string& key, std::shared_ptr<ClientConn> c, Error err, int version, bool race);
   void reap_idle();
   void fail_waiting(Host& h, const Error& e);
   bool use_h3(const Host& h, int version) const;
@@ -108,6 +111,8 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   PoolOptions opts_;
   std::unordered_map<std::string, Host> hosts_;
   std::unordered_map<std::string, AltSvc> alt_svc_;
+  // Origins whose advertised HTTP/3 endpoint failed: ignore Alt-Svc until then.
+  std::unordered_map<std::string, Clock::time_point> alt_svc_broken_;
   size_t total_conns_ = 0;
   bool closed_ = false;
   asio::steady_timer reaper_;

@@ -493,6 +493,10 @@ int H3ClientConn::h3_end_headers(nghttp3_conn*, int64_t sid, int, void* ud, void
   cs->head_delivered = true;
   auto& pr = cs->pr;
   if (pr->req.read_timeout > 0) pr->deadline.expire_after(pr->req.read_timeout);
+  // Alt-Svc on an HTTP/3 response refreshes (or `clear`s) the alternative.
+  if (auto o = c->owner.lock())
+    for (auto& [k, v] : cs->headers)
+      if (k == "alt-svc") o->alt_svc(c->origin, v);
   if (!pr->deliver_head(cs->status, std::move(cs->headers), "3", c->tls_info_, c->remote_ip_, c->remote_port_)) {
     cs->finished = true;
     auto s = c->self();
