@@ -105,8 +105,8 @@ class RequestBodyEncoder:
             out += f'--{boundary}\r\nContent-Disposition: form-data; name="{_quote(name)}"\r\n\r\n'.encode()
             out += value.encode("utf-8") + b"\r\n"
         items = files.items() if isinstance(files, Mapping) else files
-        for name, value in items:
-            f = FileField.from_input(name, value)
+        for field_name, field_value in items:
+            f = FileField.from_input(field_name, field_value)
             disp = f'form-data; name="{_quote(f.name)}"'
             if f.filename is not None:
                 disp += f'; filename="{_quote(f.filename)}"'

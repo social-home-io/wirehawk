@@ -65,6 +65,22 @@ def _path_match(req_path: str, cookie_path: str) -> bool:
     return False
 
 
+# Without a bundled Public Suffix List, refuse the common "<sld>.<cc>"
+# registry suffixes (co.uk, com.au, ac.jp, ...) as cookie domains.
+_REGISTRY_SLDS = frozenset({"co", "com", "net", "org", "gov", "edu", "ac", "or", "ne", "go", "ltd", "plc", "nic"})
+
+
+def _is_public_suffix_like(domain: str) -> bool:
+    labels = domain.split(".")
+    if len(labels) < 2:
+        return True
+    return len(labels) == 2 and len(labels[1]) == 2 and labels[0] in _REGISTRY_SLDS
+
+
+def _bad_value(value: str) -> bool:
+    return any(c == ";" or ord(c) < 0x20 or ord(c) == 0x7F for c in value)
+
+
 def _default_path(url: URL) -> str:
     p = url.path or "/"
     if not p.startswith("/") or p.count("/") <= 1:
@@ -96,13 +112,28 @@ class CookieJar:
                 parsed.load(header)
             except CookieError:
                 continue
+            secure_origin = url.scheme in ("https", "wss")
             for morsel in parsed.values():
+                # SimpleCookie decodes \ooo escapes: never let a value smuggle
+                # a separator or control character into our Cookie header.
+                if _bad_value(morsel.value) or _bad_value(morsel.key):
+                    continue
                 domain = morsel["domain"].lower().lstrip(".")
                 host_only = not domain
                 if host_only:
                     domain = url.host
-                elif not _domain_match(url.host, domain) or "." not in domain:
-                    continue  # foreign or top-level domain: reject
+                elif not _domain_match(url.host, domain) or _is_public_suffix_like(domain):
+                    continue  # foreign, top-level or registry domain: reject
+                secure = bool(morsel["secure"])
+                if secure and not secure_origin:
+                    continue  # RFC 6265bis: only secure origins set Secure cookies
+                name = morsel.key
+                if name.startswith("__Secure-") and not (secure and secure_origin):
+                    continue
+                if name.startswith("__Host-") and not (
+                    secure and secure_origin and host_only and morsel["path"] in ("", "/")
+                ):
+                    continue
                 path = morsel["path"] if morsel["path"].startswith("/") else _default_path(url)
                 expires: float | None = None
                 if morsel["max-age"]:
@@ -115,7 +146,6 @@ class CookieJar:
                         expires = parsedate_to_datetime(morsel["expires"]).timestamp()
                     except (TypeError, ValueError):
                         expires = None
-                secure = bool(morsel["secure"])
                 cookie = Cookie(
                     name=morsel.key,
                     value=morsel.value,
@@ -129,10 +159,23 @@ class CookieJar:
                 )
                 key = (domain, path, cookie.name)
                 with self._lock:
+                    if not secure_origin and self._shadows_secure(cookie):
+                        continue  # an insecure origin may not overwrite a Secure cookie
                     if cookie.expired(now):
                         self._cookies.pop(key, None)
                     else:
                         self._cookies[key] = cookie
+
+    def _shadows_secure(self, new: Cookie) -> bool:
+        for c in self._cookies.values():
+            if (
+                c.secure
+                and c.name == new.name
+                and (_domain_match(c.domain, new.domain) or _domain_match(new.domain, c.domain))
+                and _path_match(new.path, c.path)
+            ):
+                return True
+        return False
 
     def header_for(self, url: URL) -> str | None:
         """The Cookie header value for a request to ``url``."""

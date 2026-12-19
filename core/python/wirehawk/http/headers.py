@@ -86,11 +86,11 @@ class Headers(MutableMapping[str, str]):
     def __repr__(self) -> str:
         return f"Headers({self._items!r})"
 
-    @overload
+    @overload  # type: ignore[override]
     def get(self, key: str) -> str | None: ...
     @overload
     def get(self, key: str, default: str) -> str: ...
-    def get(self, key: str, default: str | None = None) -> str | None:  # type: ignore[override]
+    def get(self, key: str, default: str | None = None) -> str | None:
         k = key.lower()
         for name, value in self._items:
             if name.lower() == k:

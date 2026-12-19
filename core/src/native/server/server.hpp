@@ -48,11 +48,23 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   void serve_tcp(IoThread& io, tcp::socket sock, std::shared_ptr<TlsContext> tls);
 
  private:
-  void serve_plain(std::shared_ptr<Transport> t);
+  struct PendingSlot;
+  void serve_plain(std::shared_ptr<Transport> t, std::shared_ptr<PendingSlot> slot);
   void start_h1(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info,
                 std::string initial);
   void start_h2(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info,
                 std::string initial);
+
+  // Sockets still in the TLS handshake or h2c preface sniff: they count
+  // against max_connections before a ServerConnection exists.
+  struct PendingSlot {
+    explicit PendingSlot(std::shared_ptr<ServerCore> c) : core(std::move(c)) {
+      core->pending_.fetch_add(1, std::memory_order_relaxed);
+    }
+    ~PendingSlot() { core->pending_.fetch_sub(1, std::memory_order_relaxed); }
+    std::shared_ptr<ServerCore> core;
+  };
+  std::atomic<size_t> pending_{0};
 
   std::mutex mu_;
   std::unordered_map<uint64_t, std::weak_ptr<ServerConnection>> conns_;

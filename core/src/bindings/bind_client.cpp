@@ -14,6 +14,7 @@ struct RequestOptions {
   bool stream = false;
   bool decompress = true;
   uint64_t max_body_size = 0;
+  uint64_t max_decoded_size = 0;
   int version = 0;
 };
 
@@ -40,6 +41,7 @@ wh::ClientRequest build(const std::string& method, const std::string& scheme, co
   r.stream = o.stream;
   r.decompress = o.decompress;
   r.max_body_size = o.max_body_size;
+  r.max_decoded_size = o.max_decoded_size;
   r.version = o.version;
   return r;
 }
@@ -70,6 +72,7 @@ void init_client(nb::module_& m) {
       .def_rw("stream", &RequestOptions::stream)
       .def_rw("decompress", &RequestOptions::decompress)
       .def_rw("max_body_size", &RequestOptions::max_body_size)
+      .def_rw("max_decoded_size", &RequestOptions::max_decoded_size)
       .def_rw("version", &RequestOptions::version);
 
   nb::class_<wh::ProxyOptions>(m, "ProxyOptions")

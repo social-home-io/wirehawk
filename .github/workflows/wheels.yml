@@ -15,22 +15,40 @@ env:
 
 jobs:
   core-wheels:
-    name: wirehawk-core (${{ matrix.os }})
+    name: wirehawk-core (${{ matrix.os }}${{ matrix.libc && format(', {0}', matrix.libc) || '' }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        # One wheel per CPython (3.12, 3.13, 3.14) and platform; no abi3.
         # macOS x86_64 is intentionally absent: nbjson ships no wheels for it.
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-14, windows-latest, windows-11-arm]
+        include:
+          - { os: ubuntu-latest, libc: manylinux }
+          - { os: ubuntu-latest, libc: musllinux }
+          - { os: ubuntu-24.04-arm, libc: manylinux }
+          - { os: ubuntu-24.04-arm, libc: musllinux }
+          - { os: macos-14 }
+          - { os: windows-latest }
+          - { os: windows-11-arm }
     steps:
       - uses: actions/checkout@v4
-      - uses: pypa/cibuildwheel@v3.3
+      - name: Build (Linux, ${{ matrix.libc }})
+        if: matrix.libc
+        uses: pypa/cibuildwheel@v3.3
+        with:
+          package-dir: core
+          output-dir: dist
+        env:
+          CIBW_BUILD: cp312-${{ matrix.libc }}* cp313-${{ matrix.libc }}* cp314-${{ matrix.libc }}*
+      - name: Build
+        if: ${{ !matrix.libc }}
+        uses: pypa/cibuildwheel@v3.3
         with:
           package-dir: core
           output-dir: dist
       - uses: actions/upload-artifact@v4
         with:
-          name: core-${{ matrix.os }}
+          name: core-${{ matrix.os }}-${{ matrix.libc || 'native' }}
           path: dist/*.whl
 
   core-sdist:

@@ -62,6 +62,8 @@ class H1ServerConn final : public ServerConnection,
   void set_deadline(double seconds);
   void on_deadline();
   void notify_body_waiter();
+  void flush_body();
+  void parse_once();
   void release_exchange(H1Exchange& ex, const char* why);
 
   std::shared_ptr<ServerCore> core_;
@@ -76,6 +78,7 @@ class H1ServerConn final : public ServerConnection,
   size_t rcap_ = 0, rbeg_ = 0, rend_ = 0;
   bool reading_ = false;
   bool in_parse_ = false;
+  bool reparse_ = false;
   bool delivering_ = false;
   bool read_eof_ = false;
   bool paused_ = false;
@@ -86,6 +89,9 @@ class H1ServerConn final : public ServerConnection,
   size_t head_bytes_ = 0;
   bool streaming_ = false;
   bool message_done_ = false;
+  bool headers_done_ = false;      // later header callbacks are chunked trailers
+  size_t trailer_count_ = 0;
+  std::string body_acc_;           // streamed body bytes not yet handed to cur_
   bool continue_sent_ = false;
   uint64_t total_streamed_ = 0;
   std::shared_ptr<H1Exchange> cur_;

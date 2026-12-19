@@ -78,6 +78,18 @@ struct H1Callbacks {
   }
   static int on_header_value_complete(llhttp_t* p) {
     auto* c = self(p);
+    if (c->headers_done_) {
+      // Chunked trailer field: never merge into the request headers (a front
+      // proxy only sanitises the header section). Count it against the
+      // limits and drop it.
+      c->field_.clear();
+      c->value_.clear();
+      if (++c->trailer_count_ > c->cfg_.limits.max_headers) {
+        c->fail_request(431, "too many trailer fields");
+        return -1;
+      }
+      return 0;
+    }
     auto& hs = c->cur_->head.headers;
     if (hs.size() >= c->cfg_.limits.max_headers) {
       c->fail_request(431, "too many request headers");
@@ -90,6 +102,7 @@ struct H1Callbacks {
   }
   static int on_headers_complete(llhttp_t* p) {
     auto* c = self(p);
+    c->headers_done_ = true;
     auto& ex = *c->cur_;
     auto& h = ex.head;
     h.method = llhttp_method_name(static_cast<llhttp_method_t>(p->method));
@@ -100,7 +113,11 @@ struct H1Callbacks {
     h.keep_alive = llhttp_should_keep_alive(p) != 0;
     h.upgrade = p->upgrade != 0;
 
-    int host_count = 0;
+    if (h.version_major != 1) {  // HTTP/0.9 ("GET /x") or e.g. "HTTP/2.0" on a request line
+      c->fail_request(505, "HTTP version not supported");
+      return -1;
+    }
+    int host_count = 0, te_count = 0;
     bool chunked = (p->flags & F_CHUNKED) != 0;
     for (auto& [k, v] : h.headers) {
       if (iequals(k, "host")) {
@@ -108,11 +125,43 @@ struct H1Callbacks {
         h.authority = v;
       } else if (iequals(k, "expect")) {
         if (iequals(v, "100-continue")) h.expect_continue = true;
+      } else if (iequals(k, "transfer-encoding")) {
+        // Only "chunked" is implemented; anything else (gzip, chunked) would
+        // hand the application a still-encoded body.
+        std::string_view tv = v;
+        while (!tv.empty() && (tv.front() == ' ' || tv.front() == '\t')) tv.remove_prefix(1);
+        while (!tv.empty() && (tv.back() == ' ' || tv.back() == '\t')) tv.remove_suffix(1);
+        if (++te_count > 1 || !iequals(tv, "chunked")) {
+          c->fail_request(501, "unsupported transfer coding");
+          return -1;
+        }
       }
+    }
+    if (te_count && h.version_minor == 0) {  // RFC 9112 6.1: faulty framing
+      c->fail_request(400, "transfer-encoding in an HTTP/1.0 request");
+      return -1;
+    }
+    // RFC 9112 3.2.2: absolute-form target; its authority replaces Host.
+    if (h.target.size() > 7 && (h.target.compare(0, 7, "http://") == 0 || h.target.compare(0, 8, "https://") == 0)) {
+      size_t start = h.target.find("://") + 3;
+      size_t slash = h.target.find_first_of("/?", start);
+      std::string auth = h.target.substr(start, slash == std::string::npos ? std::string::npos : slash - start);
+      if (auth.empty() || auth.find('@') != std::string::npos) {
+        c->fail_request(400, "invalid absolute-form target");
+        return -1;
+      }
+      std::string rest = slash == std::string::npos ? "/" : h.target.substr(slash);
+      if (rest.front() == '?') rest.insert(rest.begin(), '/');
+      h.target = std::move(rest);
+      h.authority = std::move(auth);
     }
     // RFC 9112 3.2: exactly one Host header for HTTP/1.1
     if ((h.version_major == 1 && h.version_minor >= 1 && host_count != 1) || host_count > 1) {
       c->fail_request(400, "missing or duplicate Host header");
+      return -1;
+    }
+    if (!valid_authority(h.authority)) {
+      c->fail_request(400, "invalid Host header");
       return -1;
     }
     if (h.method == "CONNECT") {
@@ -126,6 +175,11 @@ struct H1Callbacks {
       return -1;
     }
     bool has_body = chunked || h.content_length > 0;
+    if (h.upgrade && has_body) {
+      // The body would be interleaved with the upgraded protocol's bytes.
+      c->fail_request(400, "upgrade request with a body");
+      return -1;
+    }
     if (!has_body) {
       ex.body_complete = true;
       c->streaming_ = false;
@@ -155,24 +209,23 @@ struct H1Callbacks {
       return 0;
     }
     uint64_t max_body = c->cfg_.limits.max_body_size;
-    ex.queued += n;
-    ex.chunks.push_back(Payload::from_string(std::string(at, n)));
     c->total_streamed_ += n;
     if (max_body && c->total_streamed_ > max_body) {
       ex.body_error = Error::make(ErrorKind::too_large, "request body too large");
-      c->notify_body_waiter();
       c->keep_alive_ = false;
-      return -1;
+      return -1;  // parse() reports it to the waiter
     }
-    c->notify_body_waiter();
+    // Coalesce: tiny chunks become one payload per parser pass, delivered by
+    // parse() once llhttp_execute has returned.
+    ex.queued += n;
+    c->body_acc_.append(at, n);
     return 0;
   }
   static int on_message_complete(llhttp_t* p) {
     auto* c = self(p);
     c->message_done_ = true;
     if (c->streaming_) {
-      c->cur_->eof = true;
-      c->notify_body_waiter();
+      c->cur_->eof = true;  // delivered by parse() after llhttp_execute returns
     } else {
       c->cur_->body_complete = true;
     }
@@ -304,23 +357,39 @@ void H1ServerConn::on_read(const asio::error_code& ec, size_t n) {
 }
 
 void H1ServerConn::parse() {
-  // Body callbacks may call read_body() inline, which lands in want_body();
-  // never re-enter llhttp_execute; the outer loop picks up where it left off.
-  if (in_parse_) return;
-  struct Guard {
-    bool& f;
-    ~Guard() { f = false; }
-  } guard{in_parse_ = true};
+  // Handlers may respond or ask for more body inline, which lands back here
+  // (after_response / want_body). Never re-enter llhttp_execute: note the
+  // request and let the outermost call run another pass.
+  if (in_parse_) {
+    reparse_ = true;
+    return;
+  }
+  auto keep = weak_from_this().lock();
+  in_parse_ = true;
+  do {
+    reparse_ = false;
+    parse_once();
+  } while (reparse_ && phase_ != Phase::closed);
+  in_parse_ = false;
+}
+
+void H1ServerConn::parse_once() {
   while (rbeg_ < rend_ && !paused_ && phase_ != Phase::closed) {
     const char* start = rbuf_.get() + rbeg_;
     llhttp_errno_t err = llhttp_execute(&parser_, start, rend_ - rbeg_);
     if (err == HPE_OK) {
       rbeg_ = rend_;
+      if (streaming_) notify_body_waiter();
       break;
     }
     if (err == HPE_PAUSED || err == HPE_PAUSED_UPGRADE) {
       const char* pos = llhttp_get_error_pos(&parser_);
       rbeg_ += static_cast<size_t>(pos - start);
+      if (!cur_) {
+        // Only reachable if the parser state and ours diverged; fail closed.
+        close_now();
+        return;
+      }
       if (err == HPE_PAUSED_UPGRADE) {
         // The request was an Upgrade; everything after it belongs to the
         // new protocol. Dispatch and stop parsing HTTP/1.
@@ -333,7 +402,10 @@ void H1ServerConn::parse() {
       if (message_done_) {
         // full request available (or streaming body finished)
         paused_ = true;
-        if (!streaming_) dispatch();
+        if (!streaming_)
+          dispatch();
+        else
+          notify_body_waiter();  // remaining body + EOF
         return;
       }
       // paused at headers_complete in streaming mode
@@ -342,6 +414,7 @@ void H1ServerConn::parse() {
       continue;
     }
     if (phase_ == Phase::closed) return;
+    if (streaming_ && cur_ && cur_->body_error) notify_body_waiter();
     // Parse error: 400 unless a more specific failure was already sent.
     if (!response_started_) {
       const char* reason = llhttp_get_error_reason(&parser_);
@@ -367,6 +440,7 @@ void H1ServerConn::dispatch() {
 void H1ServerConn::notify_body_waiter() {
   // A consumer usually asks for the next chunk from inside its callback; loop
   // here instead of recursing once per queued chunk.
+  flush_body();
   if (delivering_) return;
   auto keep = weak_from_this().lock();  // callbacks may drop the last reference
   delivering_ = true;
@@ -634,8 +708,10 @@ void H1ServerConn::on_written(const asio::error_code& ec) {
 
 void H1ServerConn::after_response() {
   if (phase_ == Phase::upgraded) return;
+  // A refused Upgrade leaves llhttp in upgrade mode and the peer may already
+  // be speaking the new protocol: never parse further bytes as HTTP/1.
   bool can_continue = keep_alive_ && message_done_ && !read_eof_ && !shutting_down_ &&
-                      !core_->draining.load(std::memory_order_relaxed);
+                      !(cur_ && cur_->head.upgrade) && !core_->draining.load(std::memory_order_relaxed);
   if (cur_) {
     release_exchange(*cur_, "response finished before body was read");
   }
@@ -665,6 +741,9 @@ void H1ServerConn::reset_message() {
   head_bytes_ = 0;
   streaming_ = false;
   message_done_ = false;
+  headers_done_ = false;
+  trailer_count_ = 0;
+  body_acc_.clear();
   continue_sent_ = false;
   total_streamed_ = 0;
   response_started_ = response_done_ = response_chunked_ = response_head_only_ = false;
@@ -687,6 +766,12 @@ void H1ServerConn::fail_request(int status, const char* why) {
   it.head.assign(buf, static_cast<size_t>(std::max(0, std::min(n, static_cast<int>(sizeof(buf) - 1)))));
   closing_ = true;
   queue_write(std::move(it));
+}
+
+void H1ServerConn::flush_body() {
+  if (body_acc_.empty() || !cur_) return;
+  cur_->chunks.push_back(Payload::from_string(std::move(body_acc_)));
+  body_acc_ = std::string();
 }
 
 // Detach the exchange from this connection and complete a pending body read:

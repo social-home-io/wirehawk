@@ -7,7 +7,7 @@ import inspect
 import re
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, NoReturn
 
 __all__ = ["Handler", "MatchInfo", "Route", "RouteDef", "RouteTableDef", "Router", "RouteMatch"]
 
@@ -29,7 +29,7 @@ class MatchInfo(dict[str, str]):
         self.route = route
         self.allowed = allowed  # methods valid for the path when no route matched (405)
 
-    def raise_unmatched(self, method: str) -> None:
+    def raise_unmatched(self, method: str) -> NoReturn:
         """Raise 404/405 for a request without a matching route."""
         from .exceptions import HTTPMethodNotAllowed, HTTPNotFound
 

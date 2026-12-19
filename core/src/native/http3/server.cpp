@@ -966,9 +966,13 @@ void H3ServerConn::on_req_headers_end(H3Exchange* ex, bool fin) {
   auto sp = it->second;
   auto& h = ex->head;
   if (fin) ex->req_fin = true;
+  h.scheme = "https";  // QUIC is always TLS; ignore what the peer claims
   if (!ex->reject) {
     uint64_t max_body = cfg_.limits.max_body_size;
-    if (h.method == "CONNECT" && h.protocol.empty()) {
+    if (!valid_authority(h.authority)) {
+      ex->reject = 400;
+      ex->reject_why = "invalid authority";
+    } else if (h.method == "CONNECT" && h.protocol.empty()) {
       ex->reject = 405;
       ex->reject_why = "CONNECT is not supported";
     } else if (max_body && h.content_length > 0 && static_cast<uint64_t>(h.content_length) > max_body) {

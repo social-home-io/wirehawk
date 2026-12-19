@@ -41,18 +41,27 @@ class StaticFiles:
         for p in parts:
             if p == ".." or (p.startswith(".") and not self.show_hidden):
                 raise HTTPForbidden() if p == ".." else HTTPNotFound()
+        target = self._check(parts)
+        if target.is_dir():
+            if self.index is None:
+                raise HTTPNotFound()
+            # The index file goes through the same symlink / containment
+            # checks as any other path component.
+            parts = [*parts, self.index]
+            target = self._check(parts)
+        elif tail.endswith("/"):
+            raise HTTPNotFound()  # "/a.txt/" is not a directory
+        if not target.is_file():
+            raise HTTPNotFound()
+        return target
+
+    def _check(self, parts: list[str]) -> Path:
         candidate = self.directory.joinpath(*parts)
         target = candidate.resolve() if self.follow_symlinks else Path(os.path.abspath(candidate))
         if not self.follow_symlinks and _has_symlink(self.directory, parts):
             raise HTTPNotFound()
         if target != self.directory and not target.is_relative_to(self.directory):
             raise HTTPForbidden()
-        if target.is_dir():
-            if self.index is None:
-                raise HTTPNotFound()
-            target = target / self.index
-        if not target.is_file():
-            raise HTTPNotFound()
         return target
 
     def __call__(self, request: BaseRequest) -> FileResponse:

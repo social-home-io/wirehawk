@@ -63,12 +63,14 @@ void ServerCore::broadcast(bool force) {
 void ServerCore::serve_tcp(IoThread& io, tcp::socket sock, std::shared_ptr<TlsContext> tls) {
   asio::error_code ec;
   sock.set_option(tcp::no_delay(true), ec);
-  if (config.limits.max_connections && connection_count() >= config.limits.max_connections) {
+  if (config.limits.max_connections &&
+      connection_count() + pending_.load(std::memory_order_relaxed) >= config.limits.max_connections) {
     sock.close(ec);
     return;
   }
+  auto slot = std::make_shared<PendingSlot>(shared_from_this());
   if (!tls) {
-    serve_plain(std::make_shared<TcpTransport>(io, std::move(sock)));
+    serve_plain(std::make_shared<TcpTransport>(io, std::move(sock)), std::move(slot));
     return;
   }
   auto t = std::make_shared<TlsTransport>(io, std::move(sock), std::move(tls));
@@ -79,7 +81,7 @@ void ServerCore::serve_tcp(IoThread& io, tcp::socket sock, std::shared_ptr<TlsCo
     if (!e) t->close();
   });
   auto self = shared_from_this();
-  t->handshake(asio::ssl::stream_base::server, [self, t, timer](const asio::error_code& e) {
+  t->handshake(asio::ssl::stream_base::server, [self, t, timer, slot](const asio::error_code& e) {
     timer->cancel();
     if (e) {
       t->close();
@@ -95,11 +97,19 @@ void ServerCore::serve_tcp(IoThread& io, tcp::socket sock, std::shared_ptr<TlsCo
   });
 }
 
-void ServerCore::serve_plain(std::shared_ptr<Transport> t) {
+void ServerCore::serve_plain(std::shared_ptr<Transport> t, std::shared_ptr<PendingSlot> slot) {
   if (!config.http2.enabled || !config.http2.cleartext) {
     start_h1(std::move(t), nullptr, {});
     return;
   }
+  // The sniff is bounded by the request-header timeout, like a partial
+  // HTTP/1 head would be.
+  auto timer = std::make_shared<asio::steady_timer>(t->io().context());
+  timer->expires_after(std::chrono::duration_cast<Clock::duration>(
+      std::chrono::duration<double>(config.timeouts.request_header > 0 ? config.timeouts.request_header : 10.0)));
+  timer->async_wait([t](const asio::error_code& e) {
+    if (!e) t->close();
+  });
   // Sniff for the HTTP/2 connection preface (h2c prior knowledge).
   struct Sniff {
     std::string buf;
@@ -108,9 +118,10 @@ void ServerCore::serve_plain(std::shared_ptr<Transport> t) {
   auto st = std::make_shared<Sniff>();
   auto self = shared_from_this();
   auto step = std::make_shared<std::function<void()>>();
-  *step = [self, t, st, step] {
-    t->read_some(asio::buffer(st->tmp), [self, t, st, step](const asio::error_code& ec, size_t n) {
+  *step = [self, t, st, step, timer, slot] {
+    t->read_some(asio::buffer(st->tmp), [self, t, st, step, timer](const asio::error_code& ec, size_t n) {
       if (ec) {
+        timer->cancel();
         t->close();
         *step = nullptr;
         return;
@@ -124,6 +135,7 @@ void ServerCore::serve_plain(std::shared_ptr<Transport> t) {
       }
       auto s = *step;
       *step = nullptr;
+      timer->cancel();
       if (prefix_match)
         self->start_h2(t, nullptr, std::move(st->buf));
       else if (self->config.http1.enabled)

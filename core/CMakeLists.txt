@@ -43,7 +43,7 @@ if(WIREHAWK_PYTHON)
     OUTPUT_STRIP_TRAILING_WHITESPACE OUTPUT_VARIABLE nanobind_ROOT)
   find_package(nanobind CONFIG REQUIRED)
   file(GLOB WH_BIND_SOURCES CONFIGURE_DEPENDS src/bindings/*.cpp)
-  nanobind_add_module(_core NB_STATIC STABLE_ABI FREE_THREADED LTO ${WH_BIND_SOURCES})
+  nanobind_add_module(_core NB_STATIC LTO ${WH_BIND_SOURCES})
   target_link_libraries(_core PRIVATE wh_core)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # Keep AWS-LC & friends private so they never clash with the OpenSSL

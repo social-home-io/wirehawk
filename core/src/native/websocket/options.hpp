@@ -10,6 +10,8 @@ struct WsOptions {
   bool is_client = false;
   uint64_t max_message_size = 4ull * 1024 * 1024;
   size_t max_queue = 32;          // buffered inbound messages before backpressure
+  uint64_t max_queue_bytes = 4ull * 1024 * 1024;   // buffered inbound bytes before backpressure
+  double write_timeout = 30.0;    // a single write may stall this long (0: unbounded)
   double ping_interval = 20.0;    // 0 disables keepalive pings
   double ping_timeout = 20.0;
   double close_timeout = 5.0;

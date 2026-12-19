@@ -122,7 +122,11 @@ bool PendingRequest::deliver_head(int status, Headers headers, const char* versi
     for (auto& [k, v] : resp_->headers) {
       if (iequals(k, "content-encoding")) {
         Error err;
-        decoder_ = ContentDecoder::create(v, req.stream ? 0 : req.max_body_size, err);
+        // Bound the decoded size in both modes: a few hundred compressed
+        // bytes can expand to gigabytes.
+        uint64_t lim = req.stream ? 0 : req.max_body_size;
+        if (req.max_decoded_size && (!lim || req.max_decoded_size < lim)) lim = req.max_decoded_size;
+        decoder_ = ContentDecoder::create(v, lim, err);
         if (err) {
           fail(err);
           return false;

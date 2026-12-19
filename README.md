@@ -17,6 +17,8 @@ extras can only *add* packages, they install everything like plain
 `wirehawk`. Use `wirehawk-client` / `wirehawk-server` for a minimal install.
 
 Python 3.12+ · Linux (x86_64, aarch64, glibc and musl), macOS (arm64), Windows (x64, arm64).
+Wheels are built per CPython version (3.12, 3.13, 3.14); free-threaded
+builds are not shipped yet.
 
 ## Client
 
@@ -58,19 +60,23 @@ from wirehawk.web import Application, Request, Response, SyncRequest, json_respo
 
 app = Application()
 
+
 @app.get("/hello/{name}")
-async def hello(request: Request) -> Response:          # async handler
+async def hello(request: Request) -> Response:  # async handler
     return Response(text=f"hello {request.match_info['name']}")
 
+
 @app.post("/report")
-def report(request: SyncRequest) -> Response:            # blocking handler: runs on worker threads
+def report(request: SyncRequest) -> Response:  # blocking handler: runs on worker threads
     return json_response({"bytes": len(request.read())})
 
+
 @app.websocket("/ws")
-async def ws(request: Request) -> None:                   # HTTP/1.1 upgrade or HTTP/2 extended CONNECT
+async def ws(request: Request) -> None:  # HTTP/1.1 upgrade or HTTP/2 extended CONNECT
     sock = await request.websocket(protocols=["chat"])
     async for msg in sock:
         await sock.send_text(msg.data)
+
 
 app.run()
 ```
@@ -78,17 +84,34 @@ app.run()
 Everything is configurable through dataclasses:
 
 ```python
-from wirehawk.web import (ClientAuth, CompressionConfig, ExecutionConfig, ExecutionMode, LimitsConfig,
-                          ListenConfig, ServerConfig, TimeoutsConfig, TLSConfig, WorkersConfig)
+from wirehawk.web import (
+    ClientAuth,
+    CompressionConfig,
+    ExecutionConfig,
+    ExecutionMode,
+    LimitsConfig,
+    ListenConfig,
+    ServerConfig,
+    TimeoutsConfig,
+    TLSConfig,
+    WorkersConfig,
+)
 
 config = ServerConfig(
-    listen=[ListenConfig(host="0.0.0.0", port=8443, http3=True,
-                         tls=TLSConfig(cert_file="server.pem", key_file="server.key",
-                                       ca_file="clients.pem", client_auth=ClientAuth.REQUIRED))],
+    listen=[
+        ListenConfig(
+            host="0.0.0.0",
+            port=8443,
+            http3=True,
+            tls=TLSConfig(
+                cert_file="server.pem", key_file="server.key", ca_file="clients.pem", client_auth=ClientAuth.REQUIRED
+            ),
+        )
+    ],
     limits=LimitsConfig(max_body_size=16 * 1024 * 1024, max_connections=10_000),
     timeouts=TimeoutsConfig(keepalive=30, request_header=10),
     execution=ExecutionConfig(mode=ExecutionMode.AUTO, handler_threads=32),
-    workers=WorkersConfig(processes=4),               # SO_REUSEPORT worker processes
+    workers=WorkersConfig(processes=4),  # SO_REUSEPORT worker processes
     compression=CompressionConfig(enabled=True),
 )
 Application(config=config).run()
@@ -102,6 +125,25 @@ Also included: routing with `{param}` / `{param:regex}`, middlewares,
 `StreamResponse`, `FileResponse` (ETag, Last-Modified, Range), safe static
 files, Server-Sent Events, multipart forms, cookies, lifecycle hooks and
 graceful shutdown.
+
+## Safe defaults
+
+Defaults are chosen for internet-facing use; every limit is a config field.
+
+* **Server:** request smuggling defences (no CL+TE, obs-fold, bare CR/LF,
+  non-`chunked` transfer codings, HTTP/0.9, `Upgrade` with a body); trailers
+  never merge into request headers; Host / `:authority` syntax checked and
+  `request.secure` taken from the transport; header, body-read, h2c-sniff,
+  write and keep-alive timeouts; HTTP/2 rapid-reset, CONTINUATION and
+  SETTINGS flood limits; `max_connections` counts handshakes in progress.
+* **WebSocket:** per-message and per-connection inbound byte caps
+  (`max_message_size`, `max_queue_bytes`), optional `max_decompressed_ratio`,
+  a `write_timeout`, and at most one pending pong.
+* **Client:** credentials and cookies never follow a redirect to another
+  origin; request method, target and host are validated for every protocol;
+  decompressed bodies are capped by `Limits.max_decompressed_body`
+  (256 MiB by default); the cookie jar refuses registry domains, `__Secure-` /
+  `__Host-` misuse and insecure overwrites of `Secure` cookies.
 
 ## Performance
 

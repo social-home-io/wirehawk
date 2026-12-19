@@ -68,6 +68,8 @@ class Limits:
     max_connections_per_host: int = 0  # 0 = unlimited
     keepalive_expiry: float = 30.0
     max_response_body: int = 0  # buffered responses; 0 = unlimited
+    #: Cap on decompressed response size (buffered and streamed); 0 = unlimited.
+    max_decompressed_body: int = 256 * 1024 * 1024
     max_header_size: int = 64 * 1024
     max_headers: int = 256
     h2_initial_window_size: int = 4 * 1024 * 1024
@@ -129,6 +131,12 @@ class ProxyConfig:
     def from_environment(cls, scheme: str, host: str) -> ProxyConfig | None:
         """``HTTPS_PROXY`` / ``HTTP_PROXY`` / ``ALL_PROXY`` honouring ``NO_PROXY``."""
         env = {k.lower(): v for k, v in os.environ.items()}
+        if "REQUEST_METHOD" in os.environ:
+            # CGI (httpoxy): HTTP_PROXY may come from a request's "Proxy:"
+            # header, so only the lowercase variable is trusted there.
+            env.pop("http_proxy", None)
+            if "http_proxy" in os.environ:
+                env["http_proxy"] = os.environ["http_proxy"]
         no_proxy = env.get("no_proxy", "")
         if no_proxy == "*":
             return None
