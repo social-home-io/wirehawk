@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
 import threading
 
@@ -30,7 +31,8 @@ API = "https://api.test"
 
 @pytest.fixture
 def mock() -> MockRouter:
-    with MockRouter(assert_all_called=False) as router:
+    # These tests provoke unmatched requests on purpose (and catch the error).
+    with MockRouter(assert_all_called=False, assert_all_matched=False) as router:
         yield router
 
 
@@ -170,8 +172,18 @@ def test_unmatched_error_lists_routes(mock: MockRouter, client: Client) -> None:
     assert "POST https://api.test/x (json={'a': 1}) called 0x of 2" in message
     assert isinstance(info.value, AssertionError)
     assert mock.unmatched == [info.value.request]
-    with MockRouter(assert_all_called=False), pytest.raises(UnmatchedRequestError, match="no routes registered"):
+    with pytest.raises(AssertionError, match=f"matched no wirehawk mock route:\n  - GET {API}/nope"):
+        mock.assert_all_matched()
+    quiet = MockRouter(assert_all_called=False, assert_all_matched=False)
+    with quiet, pytest.raises(UnmatchedRequestError, match="no routes registered"):
         client.get(f"{API}/nope")
+
+
+def test_swallowed_unmatched_request_fails_on_exit(client: Client) -> None:
+    with pytest.raises(AssertionError, match="matched no wirehawk mock route"), MockRouter() as router:
+        with contextlib.suppress(Exception):  # the code under test hides the error ...
+            client.get(f"{API}/nope")
+        assert router.unmatched  # ... but the router remembers it
 
 
 # ---------------------------------------------------------------- side effects
@@ -432,7 +444,7 @@ def test_passthrough_options(client: Client) -> None:
     from wirehawk.testing import SyncTestClient, TestServer
 
     with TestServer(_server_app()) as server:
-        with MockRouter(passthrough_loopback=False) as mock:
+        with MockRouter(passthrough_loopback=False, assert_all_matched=False) as mock:
             with pytest.raises(UnmatchedRequestError):
                 client.get(server.url("/real"))
             # test clients are never intercepted
@@ -463,6 +475,6 @@ def test_verb_helpers_and_catch_all(mock: MockRouter, client: Client) -> None:
 
 
 def test_passthrough_prefix_mismatch(client: Client) -> None:
-    with MockRouter(assert_all_called=False, passthrough=["https://elsewhere.test/"]):
+    with MockRouter(assert_all_called=False, assert_all_matched=False, passthrough=["https://elsewhere.test/"]):
         with pytest.raises(UnmatchedRequestError):
             client.get(f"{API}/x")

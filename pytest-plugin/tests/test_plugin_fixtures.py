@@ -167,6 +167,32 @@ def test_bad_marker(wirehawk_mock):
     assert "ERROR at teardown of test_unmatched_request" not in out
 
 
+def test_swallowed_unmatched_request_fails_at_teardown(run) -> None:
+    result = run(
+        """
+import pytest
+import wirehawk
+
+def swallow(url):
+    try:
+        wirehawk.get(url)
+    except Exception:
+        pass
+
+def test_swallowed(wirehawk_mock):
+    swallow("https://api.test/hidden")
+
+@pytest.mark.wirehawk_mock(assert_all_matched=False)
+def test_opted_out(wirehawk_mock):
+    swallow("https://api.test/hidden")
+"""
+    )
+    result.assert_outcomes(passed=2, errors=1)
+    result.stdout.fnmatch_lines(
+        ["*ERROR at teardown of test_swallowed*", "*matched no wirehawk mock route*", "*GET https://api.test/hidden*"]
+    )
+
+
 def test_marker_passthrough_options(run) -> None:
     result = run(
         """
@@ -175,7 +201,7 @@ from wirehawk.client import Client
 from wirehawk.testing import UnmatchedRequestError
 from myapp import app
 
-@pytest.mark.wirehawk_mock(passthrough_loopback=False)
+@pytest.mark.wirehawk_mock(passthrough_loopback=False, assert_all_matched=False)
 def test_loopback_intercepted(wirehawk_mock, wirehawk_sync_client):
     tc = wirehawk_sync_client(app)
     assert tc.get("/sync").status_code == 200  # the test client bypasses the mock
