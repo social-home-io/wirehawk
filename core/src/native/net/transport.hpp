@@ -32,8 +32,35 @@ class Transport : public ByteStream, public std::enable_shared_from_this<Transpo
   uint16_t remote_port();
   std::string local_address();
 
+  // Called on the I/O thread whenever a write in flight moves bytes, so a
+  // write timeout can bound a stall rather than the whole write.
+  void set_write_progress(std::function<void()> fn) {
+    progress_ = fn ? std::make_shared<std::function<void()>>(std::move(fn)) : nullptr;
+  }
+
  protected:
+  // asio completion condition: transfer_all, reporting progress.
+  struct ProgressCondition {
+    std::shared_ptr<std::function<void()>> fn;
+    size_t seen = 0;
+    size_t operator()(const asio::error_code& ec, size_t n) {
+      if (n != seen) {
+        seen = n;
+        (*fn)();
+      }
+      return ec ? 0 : 65536;  // asio::transfer_all()'s chunk limit
+    }
+  };
+  template <class Stream>
+  void write_on(Stream& s, const std::vector<asio::const_buffer>& bufs, IoCallback cb) {
+    if (progress_)
+      asio::async_write(s, bufs, ProgressCondition{progress_}, std::move(cb));
+    else
+      asio::async_write(s, bufs, std::move(cb));
+  }
+
   IoThread& io_;
+  std::shared_ptr<std::function<void()>> progress_;
 };
 
 class TcpTransport final : public Transport {
@@ -43,7 +70,7 @@ class TcpTransport final : public Transport {
     sock_.async_read_some(buf, std::move(cb));
   }
   void write(const std::vector<asio::const_buffer>& bufs, IoCallback cb) override {
-    asio::async_write(sock_, bufs, std::move(cb));
+    write_on(sock_, bufs, std::move(cb));
   }
   void close() override {
     asio::error_code ec;
@@ -71,7 +98,7 @@ class TlsTransport final : public Transport {
     stream_.async_read_some(buf, std::move(cb));
   }
   void write(const std::vector<asio::const_buffer>& bufs, IoCallback cb) override {
-    asio::async_write(stream_, bufs, std::move(cb));
+    write_on(stream_, bufs, std::move(cb));
   }
   void close() override {
     asio::error_code ec;

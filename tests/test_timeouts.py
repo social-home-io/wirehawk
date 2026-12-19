@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import socket
+import time
 
 import pytest
 from wirehawk.client import AsyncClient, ClientConfig, Limits, Timeout
 from wirehawk.exceptions import PoolTimeout, ReadTimeout
-from wirehawk.web import Application, Request, Response
+from wirehawk.web import Application, Request, Response, ServerTimeouts
 
 
 def slow_app() -> Application:
@@ -43,3 +45,57 @@ async def test_pool_timeout(serve):
             with pytest.raises(PoolTimeout):
                 await c.get(srv.url() + "/slow")
             assert (await first).text == "late"
+
+
+# ------------------------------------------------- write timeouts bound stalls
+BIG = 24 * 1024 * 1024
+
+
+def big_app() -> Application:
+    app = Application()
+
+    @app.get("/big")
+    async def big(request: Request) -> Response:
+        return Response(body=b"x" * BIG)  # one gathered write
+
+    @app.post("/sink")
+    async def sink(request: Request) -> Response:
+        n = 0
+        async for chunk in request.iter_chunks():
+            n += len(chunk)
+            await asyncio.sleep(0.02)  # a slow consumer: the upload makes steady progress
+        return Response(text=str(n))
+
+    return app
+
+
+def test_server_write_timeout_is_progress_based(serve):
+    """A slow but steady reader outlives the write timeout (it bounds stalls only)."""
+    with serve(big_app(), timeouts=ServerTimeouts(write=0.4)) as srv:
+        port = srv.server.addresses[0].port
+        with socket.socket() as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 64 * 1024)
+            s.connect(("127.0.0.1", port))
+            s.sendall(b"GET /big HTTP/1.1\r\nHost: x\r\n\r\n")
+            s.settimeout(5)
+            got = 0
+            start = time.monotonic()
+            while got < BIG:
+                data = s.recv(256 * 1024)
+                if not data:
+                    break
+                got += len(data)
+                time.sleep(0.002)
+            elapsed = time.monotonic() - start
+        assert got > BIG, f"connection closed after {got} bytes ({elapsed:.2f}s)"
+        assert elapsed > 0.4  # the transfer really took longer than the timeout
+
+
+async def test_client_write_timeout_is_progress_based(serve):
+    cfg = ClientConfig(trust_env=False, timeout=Timeout(connect=5, read=5, write=0.4, pool=5))
+    with serve(big_app()) as srv:
+        async with AsyncClient(config=cfg) as c:
+            start = time.monotonic()
+            r = await c.post(srv.url() + "/sink", content=b"y" * (8 * 1024 * 1024))
+            assert r.text == str(8 * 1024 * 1024)
+            assert time.monotonic() - start > 0.4

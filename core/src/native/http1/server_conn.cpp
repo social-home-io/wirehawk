@@ -291,6 +291,12 @@ void H1ServerConn::start(std::string initial) {
   write_deadline_.on_expire([weak] {
     if (auto s = weak.lock()) s->on_write_deadline();
   });
+  // The write timeout bounds a stall, not a whole (possibly huge) gathered
+  // write: every bit of progress re-arms it.
+  t_->set_write_progress([weak] {
+    auto s = weak.lock();
+    if (s && s->writing_ && s->phase_ != Phase::upgraded) s->write_deadline_.expire_after(s->cfg_.timeouts.write);
+  });
   set_deadline(cfg_.timeouts.keepalive);
   if (!initial.empty()) {
     while (rcap_ < initial.size() && rcap_ < kMaxReadBuf) resize_buffer(rcap_ * 2);
@@ -899,6 +905,7 @@ void H1ServerConn::upgrade_websocket(H1Exchange* ex, Headers headers, WsOptions 
   phase_ = Phase::upgraded;
   deadline_.cancel();
   write_deadline_.cancel();
+  t_->set_write_progress(nullptr);  // the WebSocket keeps its own write timeout
   std::string leftover(rbuf_.get() + rbeg_, rend_ - rbeg_);
   rbeg_ = rend_ = 0;
   auto head_ptr = std::make_shared<std::string>(std::move(head));
