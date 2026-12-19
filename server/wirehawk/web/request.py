@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, unquote
 
+from wirehawk.exceptions import InvalidRequestError
 from wirehawk.http import URL, Address, Headers, http_version_label
 from wirehawk.http.charset import text_codec
 from wirehawk.http.cookies import parse_cookie_headers
@@ -105,10 +106,15 @@ class BaseRequest:
     def url(self) -> URL:
         """The request's URL: host and port from ``Host`` / ``:authority`` only, path and query as sent.
 
-        ``unquote(request.url.path) == request.path``.
+        ``unquote(request.url.path) == request.path``. A ``Host`` that is not a
+        canonical host name or address (``%65vil``, ``0x7f.1``, ``a:b``) raises
+        :class:`HTTPBadRequest` (the peer gets a 400).
         """
         # Peer-controlled: parsed without the process-wide client URL cache.
-        return URL._for_request(self.scheme, self.host, self._channel.exchange.target)
+        try:
+            return URL._for_request(self.scheme, self.host, self._channel.exchange.target)
+        except InvalidRequestError as exc:
+            raise HTTPBadRequest(text="invalid Host or request target") from exc
 
     @property
     def http_version(self) -> str:

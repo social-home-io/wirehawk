@@ -452,6 +452,16 @@ def test_url_for_request_without_host_never_serialises_a_host_from_the_path(targ
         ("h", "/a b", "whitespace"),
         ("h", "/\u0100", "request target"),  # not a byte: the engine passes Latin-1
         ("h:99999", "/", "invalid URL"),
+        ("a:b", "/", "invalid URL"),
+        ("1.2.3.4.5", "/", "invalid URL"),
+        # M2: a Host the parser would rewrite names another host than the peer wrote
+        ("%65vil.example", "/", "not canonical"),
+        ("0x7f.1", "/", "not canonical"),
+        ("1", "/", "not canonical"),
+        ("127.1:8080", "/", "not canonical"),
+        ("[0:0::1]", "/", "not canonical"),
+        ("h:080", "/", "not canonical"),
+        ("b\u00fccher.de", "/", "not canonical"),
     ],
 )
 def test_url_for_request_refuses_bad_authorities_and_targets(authority, target, match):

@@ -331,6 +331,24 @@ def test_request_url_path_is_the_path_routing_sees(serve, target, route, path, u
     assert unquote(got["url"]) == got["path"]
 
 
+@pytest.mark.parametrize(
+    "request_head",
+    [
+        b"GET / HTTP/1.1\r\nHost: %65vil.example\r\n",  # would read as evil.example
+        b"GET / HTTP/1.1\r\nHost: 0x7f.1\r\n",  # would read as 127.0.0.1
+        b"GET / HTTP/1.1\r\nHost: 1\r\n",  # would read as 0.0.0.1
+        b"GET / HTTP/1.1\r\nHost: a:b\r\n",
+        b"GET / HTTP/1.1\r\nHost: 1.2.3.4.5\r\n",
+        b"GET http://[/ HTTP/1.1\r\nHost: h\r\n",
+    ],
+)
+def test_request_url_answers_400_for_a_host_it_cannot_take_as_sent_h1(serve, request_head):
+    with serve(_url_echo_app()) as srv:
+        head, body = raw_request(srv, request_head + b"Connection: close\r\n\r\n")
+    assert head.startswith(b"HTTP/1.1 400"), head
+    assert body == b"invalid Host or request target"
+
+
 def _h2c_get(port: int, authority: bytes, path: bytes = b"/") -> tuple[int, bytes]:
     """One GET over h2c (prior knowledge, raw frames); return the response :status and body."""
     fields = ((b":method", b"GET"), (b":scheme", b"http"), (b":path", path), (b":authority", authority))
@@ -360,6 +378,22 @@ def _h2c_get(port: int, authority: bytes, path: bytes = b"/") -> tuple[int, byte
                 if ftype in (0, 1) and flags & 0x1:  # END_STREAM
                     return status, body
     raise AssertionError("no response")
+
+
+@pytest.mark.parametrize(
+    ("authority", "status"),
+    [
+        (b"h", 200),
+        (b"%65vil.example", 400),
+        (b"0x7f.1", 400),
+        (b"1", 400),
+        (b"a:b", 400),
+        (b"1.2.3.4.5", 400),
+    ],
+)
+def test_request_url_answers_400_for_a_host_it_cannot_take_as_sent_h2(serve, authority, status):
+    with serve(_url_echo_app()) as srv:
+        assert _h2c_get(srv.server.addresses[0].port, authority)[0] == status
 
 
 @pytest.mark.parametrize(
