@@ -376,6 +376,25 @@ def test_digest_skips_unsupported_challenges():
 
 
 @pytest.mark.parametrize(
+    ("field", "nonce", "algorithm"),
+    [
+        ('Basic realm="b", Digest realm="r", nonce="d", qop="auth"', "d", "MD5"),
+        ('Digest realm="r", nonce="1", Digest realm="r", nonce="2", algorithm=SHA-256', "2", "SHA-256"),
+        ('Digest realm="r", nonce="1", algorithm=SHA-256, Digest realm="r", nonce="2"', "1", "SHA-256"),
+        ('Negotiate abc==, Digest realm="a,b", nonce="t"', "t", "MD5"),
+        ('Newauth realm="apps", title="Login to \\"apps\\"", Digest realm="r", nonce="n"', "n", "MD5"),
+        ('Digest realm="r", nonce="n", ', "n", "MD5"),  # trailing comma
+        ('Digest realm="r", nonce="n", @bad, Digest nonce="x"', "n", "MD5"),  # parsing stops at "@"
+    ],
+)
+def test_digest_challenges_sharing_one_field(field, nonce, algorithm):
+    """RFC 9110 11.6.1: one WWW-Authenticate field may carry several challenges."""
+    p = _answer(field)
+    assert (p["nonce"], p["algorithm"]) == (nonce, algorithm)
+    assert p["realm"] in ("r", "a,b")
+
+
+@pytest.mark.parametrize(
     ("challenges", "nonce", "algorithm"),
     [
         (("MD5", "SHA-256", "SHA-512-256"), "2", "SHA-512-256"),

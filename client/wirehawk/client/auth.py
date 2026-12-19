@@ -73,7 +73,12 @@ class FunctionAuth(Auth):
         yield self.func(request)
 
 
-_DIGEST_PARAM = re.compile(r'(\w+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^\s,]+))')
+_TOKEN = r"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
+#: RFC 9110 11.6.1, scanned left to right: an auth-param (``token = (token /
+#: quoted-string)``), else a token68 after a scheme, else an auth-scheme.
+_AUTH_PARAM = re.compile(rf'[\s,]*({_TOKEN})[ \t]*=[ \t]*(?:"((?:[^"\\]|\\.)*)"|({_TOKEN}))[ \t]*(?=,|$)')
+_TOKEN68 = re.compile(r"[ \t]*[A-Za-z0-9._~+/-]+=*[ \t]*(?=,|$)")
+_AUTH_SCHEME = re.compile(rf"[\s,]*({_TOKEN})")
 _QUOTED_PAIR = re.compile(r"\\(.)", re.DOTALL)
 _QUOTE_SPECIALS = re.compile(r'(["\\])')
 #: Supported algorithms, weakest first (RFC 7616 3.7: prefer the strongest).
@@ -89,13 +94,33 @@ def _base_algorithm(challenge: dict[str, str]) -> str:
     return challenge.get("algorithm", "MD5").upper().removesuffix("-SESS")
 
 
-def _parse_challenge(value: str) -> dict[str, str]:
-    """The auth-params of one ``Digest`` challenge, quoted-strings unescaped."""
-    params: dict[str, str] = {}
-    for m in _DIGEST_PARAM.finditer(value):
-        quoted = m.group(2)
-        params[m.group(1).lower()] = _QUOTED_PAIR.sub(r"\1", quoted) if quoted is not None else m.group(3)
-    return params
+def _parse_challenges(value: str) -> list[tuple[str, dict[str, str]]]:
+    """The challenges of one ``WWW-Authenticate`` field value (RFC 9110 11.6.1).
+
+    One field may hold several challenges (``Basic realm="a", Digest
+    realm="b", nonce="n"``): each is ``(scheme lower-cased, auth-params with
+    lower-cased names and quoted-strings unescaped)``; a token68 is skipped.
+    Parsing stops at the first malformed element.
+    """
+    challenges: list[tuple[str, dict[str, str]]] = []
+    pos, end = 0, len(value)
+    while pos < end:
+        if challenges and (m := _AUTH_PARAM.match(value, pos)):
+            quoted = m.group(2)
+            challenges[-1][1][m.group(1).lower()] = (
+                _QUOTED_PAIR.sub(r"\1", quoted) if quoted is not None else m.group(3)
+            )
+            pos = m.end()
+        elif m := _AUTH_SCHEME.match(value, pos):
+            challenges.append((m.group(1).lower(), {}))
+            pos = m.end()
+            if t68 := _TOKEN68.match(value, pos):
+                pos = t68.end()
+        elif value[pos:].strip(" \t,"):
+            break  # malformed
+        else:
+            pos = end
+    return challenges
 
 
 def _quote(value: str) -> str:
@@ -142,13 +167,13 @@ class DigestAuth(Auth):
             return
         best: dict[str, str] | None = None
         for value in response.headers.get_all("www-authenticate"):
-            if not value.lower().startswith("digest "):
-                continue
-            params = _parse_challenge(value[7:])
-            if _supported(params) and (
-                best is None or _STRENGTH[_base_algorithm(params)] > _STRENGTH[_base_algorithm(best)]
-            ):
-                best = params
+            for scheme, params in _parse_challenges(value):
+                if (
+                    scheme == "digest"
+                    and _supported(params)
+                    and (best is None or _STRENGTH[_base_algorithm(params)] > _STRENGTH[_base_algorithm(best)])
+                ):
+                    best = params
         if best is not None:
             request.headers["Authorization"] = self._authorization(request, best)
             yield request
