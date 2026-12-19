@@ -346,13 +346,26 @@ def test_url_join_is_not_cached():
     ("authority", "target", "host", "port", "path", "query"),
     [
         ("h:8080", "//evil/x", "h", 8080, "//evil/x", ""),
-        ("h", "/\\evil/x", "h", None, "//evil/x", ""),
-        ("h:80", "/a/./b/../c?d=\u00fc", "h", None, "/a/c", "d=%C3%BC"),
+        # path and query as sent (routing sees them so): no dot-segment or backslash normalisation
+        ("h", "/\\evil/x", "h", None, "/\\evil/x", ""),
+        ("h:80", "/a/./b/../c?d=%C3%BC", "h", None, "/a/./b/../c", "d=%C3%BC"),
+        ("h", "/admin/%2e%2e/public", "h", None, "/admin/%2e%2e/public", ""),
+        ("h", "/admin\\..\\public", "h", None, "/admin\\..\\public", ""),
+        ("h", "/\u00c3\u00a9?\u00c3\u00a9", "h", None, "/%C3%A9", "%C3%A9"),  # UTF-8 bytes (as Latin-1): encoded once
+        ("h", "/\u00e9", "h", None, "/%E9", ""),  # a byte that is no UTF-8
+        ("h", "/a#b?c#d", "h", None, "/a%23b", "c%23d"),  # "#" is no fragment in a target
+        ("h", "/?", "h", None, "/", ""),
         ("h", "*", "h", None, "*", ""),  # asterisk-form
         ("h", "http://evil/z?q", "h", None, "/z", "q"),  # absolute-form: only path and query count
+        ("h", "https://evil?q", "h", None, "/", "q"),
+        ("h", "http://evil/a/../b", "h", None, "/a/../b", ""),
         ("", "/x?y", "", None, "/x", "y"),  # HTTP/1.0 without Host
         ("XN--BCHER-KVA.de", "/", "xn--bcher-kva.de", None, "/", ""),
         ("[::1]:81", "/", "::1", 81, "/", ""),
+        ("h:", "/", "h", None, "/", ""),  # empty port
+        ("h:80", "/", "h", None, "/", ""),  # default port
+        ("example.com.", "/", "example.com.", None, "/", ""),
+        ("127.0.0.1:8080", "/", "127.0.0.1", 8080, "/", ""),
     ],
 )
 def test_url_for_request_takes_the_host_from_the_authority_only(authority, target, host, port, path, query):
@@ -437,6 +450,7 @@ def test_url_for_request_without_host_never_serialises_a_host_from_the_path(targ
         ("h", "\\\\evil/x", "request target"),
         ("h", "evil/x", "request target"),
         ("h", "/a b", "whitespace"),
+        ("h", "/\u0100", "request target"),  # not a byte: the engine passes Latin-1
         ("h:99999", "/", "invalid URL"),
     ],
 )

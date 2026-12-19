@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+from urllib.parse import unquote
 
 import pytest
 from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion
@@ -245,9 +246,9 @@ async def test_async_client_streamed_sync_read(serve):
     ("target", "url"),
     [
         ("//evil.example/x", "http://good.example:81//evil.example/x"),
-        ("/\\evil.example/x", "http://good.example:81//evil.example/x"),
+        ("/\\evil.example/x", "http://good.example:81/\\evil.example/x"),
         ("/@evil.example/x", "http://good.example:81/@evil.example/x"),
-        ("/a/../b?q=1", "http://good.example:81/b?q=1"),
+        ("/a/../b?q=1", "http://good.example:81/a/../b?q=1"),
     ],
 )
 def test_request_url_host_comes_from_the_authority_only(serve, target, url):
@@ -292,3 +293,90 @@ def test_request_url_without_host_does_not_serialise_a_host(serve, request_head,
     if url is not None:
         assert got["url"] == url
     assert URL._parse(got["url"]).host != "evil.example"
+
+
+def _url_echo_app() -> Application:
+    app = Application()
+
+    @app.get("/admin/{a}/{b}")
+    async def admin(request: Request) -> Response:
+        u = request.url
+        return json_response({"route": "admin", "match": dict(request.match_info), "path": request.path, "url": u.path})
+
+    @app.get("/{rest:.*}")
+    async def echo(request: Request) -> Response:
+        u = request.url
+        return json_response({"route": "echo", "path": request.path, "url": u.path, "query": u.query, "host": u.host})
+
+    return app
+
+
+@pytest.mark.parametrize(
+    ("target", "route", "path", "url_path"),
+    [
+        (b"/admin/%2e%2e/public", "admin", "/admin/../public", "/admin/%2e%2e/public"),
+        (b"/admin/%2E%2E/public", "admin", "/admin/../public", "/admin/%2E%2E/public"),
+        (b"/admin\\..\\public", "echo", "/admin\\..\\public", "/admin\\..\\public"),
+        (b"/admin/./x/../public", "echo", "/admin/./x/../public", "/admin/./x/../public"),
+        (b"/%C3%A9", "echo", "/\u00e9", "/%C3%A9"),
+    ],
+)
+def test_request_url_path_is_the_path_routing_sees(serve, target, route, path, url_path):
+    """request.url.path is the target's path as sent: unquote(url.path) == request.path, which routing uses."""
+    with serve(_url_echo_app()) as srv:
+        head, body = raw_request(srv, b"GET " + target + b" HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n")
+    assert head.startswith(b"HTTP/1.1 200"), head
+    got = json.loads(body)
+    assert (got["route"], got["path"], got["url"]) == (route, path, url_path)
+    assert unquote(got["url"]) == got["path"]
+
+
+def _h2c_get(port: int, authority: bytes, path: bytes = b"/") -> tuple[int, bytes]:
+    """One GET over h2c (prior knowledge, raw frames); return the response :status and body."""
+    fields = ((b":method", b"GET"), (b":scheme", b"http"), (b":path", path), (b":authority", authority))
+    # Literal header fields without indexing, new name, no Huffman (RFC 7541 6.2.2).
+    block = b"".join(b"\x00" + bytes([len(k)]) + k + bytes([len(v)]) + v for k, v in fields)
+
+    def frame(ftype: int, flags: int, stream: int, payload: bytes = b"") -> bytes:
+        return len(payload).to_bytes(3, "big") + bytes([ftype, flags]) + stream.to_bytes(4, "big") + payload
+
+    preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+    with socket.create_connection(("127.0.0.1", port), timeout=2) as s:
+        s.sendall(preface + frame(4, 0, 0) + frame(1, 0x5, 1, block))  # SETTINGS, HEADERS(END_STREAM|END_HEADERS)
+        buf = body = b""
+        status = 0
+        while chunk := s.recv(65536):
+            buf += chunk
+            while len(buf) >= 9 and len(buf) >= 9 + int.from_bytes(buf[:3], "big"):
+                length = int.from_bytes(buf[:3], "big")
+                ftype, flags, stream = buf[3], buf[4], int.from_bytes(buf[5:9], "big") & 0x7FFFFFFF
+                payload, buf = buf[9 : 9 + length], buf[9 + length :]
+                if stream != 1:
+                    continue
+                if ftype == 1:  # HPACK static table: 0x88 :status 200, 0x8c 400, 0x8e 500
+                    status = {0x88: 200, 0x8C: 400, 0x8E: 500}[payload[0]]
+                elif ftype == 0:
+                    body += payload
+                if ftype in (0, 1) and flags & 0x1:  # END_STREAM
+                    return status, body
+    raise AssertionError("no response")
+
+
+@pytest.mark.parametrize(
+    ("path", "url_path", "request_path", "query"),
+    [
+        (b"/\xc3\xa9?\xc3\xa9", "/%C3%A9", "/\u00e9", "%C3%A9"),  # raw UTF-8: encoded once, decoded as UTF-8
+        (b"/\xff", "/%FF", "/\ufffd", ""),  # no UTF-8: replaced, as a %FF would be
+        (b"/a#b", "/a%23b", "/a#b", ""),
+        (b"/admin/%2e%2e/public", "/admin/%2e%2e/public", "/admin/../public", ""),
+    ],
+)
+def test_request_url_path_is_the_path_routing_sees_h2(serve, path, url_path, request_path, query):
+    with serve(_url_echo_app()) as srv:
+        status, body = _h2c_get(srv.server.addresses[0].port, b"h", path)
+    assert status == 200, body
+    got = json.loads(body)
+    assert (got["url"], got["path"]) == (url_path, request_path)
+    assert unquote(got["url"]) == got["path"]
+    if got["route"] == "echo":
+        assert got["query"] == query
