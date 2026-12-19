@@ -54,11 +54,20 @@ class AsyncChannel:
         # chunk the native read delivers; the next read() picks it up.
         self._reading = True
         try:
-            return await asyncio.shield(fut)
+            chunk = await asyncio.shield(fut)
+        except asyncio.CancelledError:
+            # The caller was cancelled; a chunk delivered in the same loop
+            # iteration reached no one, so it stays for the next read().
+            if fut.cancelled():
+                self._pending_read = None
+            raise
+        except BaseException:
+            self._pending_read = None  # the read's error reached this caller
+            raise
         finally:
             self._reading = False
-            if fut.done():
-                self._pending_read = None
+        self._pending_read = None
+        return chunk
 
     async def start(self, status: int, headers: HeaderList) -> None:
         self.started = True
