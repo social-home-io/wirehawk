@@ -1,6 +1,7 @@
 // Engine, Bridge, TLS contexts, codecs.
+#include "pyutil.hpp"  // first: includes Python.h
+
 #include "codec/decoder.hpp"
-#include "pyutil.hpp"
 #include "tls/tls.hpp"
 
 namespace whpy {

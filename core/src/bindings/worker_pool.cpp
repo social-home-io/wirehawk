@@ -1,9 +1,8 @@
-#include "worker_pool.hpp"
+#include "pyutil.hpp"  // first: includes Python.h
 
-#include <nanobind/nanobind.h>
 #include <unistd.h>
 
-#include "pyutil.hpp"
+#include "worker_pool.hpp"
 
 namespace nb = nanobind;
 

@@ -1,8 +1,9 @@
 // wirehawk._core: native engine module.
+#include "pyutil.hpp"  // first: includes Python.h
+
 #include <openssl/crypto.h>
 
 #include "base/io.hpp"
-#include "pyutil.hpp"
 
 namespace whpy {
 void init_core(nb::module_& m);
