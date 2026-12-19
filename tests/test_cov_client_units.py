@@ -511,6 +511,37 @@ def test_proxy_from_environment(clean_env, env, scheme, host, expected):
     assert (got.url if got else None) == expected
 
 
+@pytest.mark.parametrize(
+    ("no_proxy", "host", "port", "bypass"),
+    [
+        ("example.com:8080", "example.com", 8080, True),
+        ("example.com:8080", "api.example.com", 8080, True),
+        ("example.com:8080", "example.com", 80, False),  # another port: proxied
+        ("*.example.com", "api.example.com", 80, True),
+        ("10.0.0.0/8", "10.1.2.3", 80, True),
+        ("10.0.0.0/8", "11.0.0.1", 80, False),
+        ("10.0.0.0/8", "ten.example", 80, False),  # names are not resolved
+        ("192.168.1.5", "192.168.1.5", 443, True),
+        ("192.168.1.5:443", "192.168.1.5", 443, True),
+        ("192.168.1.5:443", "192.168.1.5", 80, False),
+        ("::1", "::1", 80, True),
+        ("[::1]", "::1", 80, True),
+        ("[::1]:8443", "::1", 8443, True),
+        ("[::1]:8443", "::1", 80, False),
+        ("fd00::/8", "fd12::1", 80, True),
+        ("fd00::/8", "fe80::1", 80, False),
+        (" , ,", "h", 80, False),
+        ("host:notaport", "host", 80, False),
+        (".", "h", 80, False),
+    ],
+)
+def test_no_proxy_ports_and_networks(clean_env, no_proxy, host, port, bypass):
+    clean_env.setenv("HTTP_PROXY", "http://p:1")
+    clean_env.setenv("NO_PROXY", no_proxy)
+    got = ProxyConfig.from_environment("http", host, port)
+    assert (got is None) is bypass
+
+
 def test_client_resolves_env_proxy_once_per_origin(clean_env):
     clean_env.setenv("HTTP_PROXY", "http://p:1")
     clean_env.setenv("NO_PROXY", "direct.test")

@@ -294,7 +294,7 @@ class BaseClient:
         self._pool_lock = threading.Lock()
         self._options_cache: dict[tuple[Any, ...], _core.RequestOptions] = {}
         self._closed = False
-        self._env_proxies: dict[tuple[str, str], ProxyConfig | None] = {}
+        self._env_proxies: dict[tuple[str, str, int], ProxyConfig | None] = {}
         self._bridge: LoopBridge | None = None  # last event loop bridge (async client)
         self._default_options: list[_core.RequestOptions | None] = [None, None]  # [stream=False, True]
         _clients.add(self)
@@ -380,12 +380,12 @@ class BaseClient:
         if self.config.proxy is not None:
             return self.config.proxy
         if self.config.trust_env:
-            # Environment proxies are resolved once per (scheme, host) per client.
-            key = (url.scheme, url.host)
+            # Environment proxies are resolved once per (scheme, host, port) per client.
+            key = (url.scheme, url.host, url.effective_port)
             try:
                 return self._env_proxies[key]
             except KeyError:
-                proxy = ProxyConfig.from_environment(url.scheme, url.host)
+                proxy = ProxyConfig.from_environment(url.scheme, url.host, url.effective_port)
                 if len(self._env_proxies) < 256:
                     self._env_proxies[key] = proxy
                 return proxy
