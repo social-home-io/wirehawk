@@ -16,7 +16,7 @@ from wirehawk._runtime import on_fork_child
 from wirehawk.http import URL, HeadersInput
 from wirehawk.websocket import SyncWebSocket, WebSocketConfig
 
-from ._base import RequestKwargs
+from ._base import USE_CLIENT_DEFAULT, RequestKwargs, TimeoutArg
 from .models import Response
 from .sync_client import Client
 
@@ -113,5 +113,12 @@ def websocket_connect(
     headers: HeadersInput = None,
     subprotocols: Sequence[str] = (),
     config: WebSocketConfig | None = None,
+    timeout: TimeoutArg = USE_CLIENT_DEFAULT,
 ) -> SyncWebSocket:
-    return DefaultClient.get().websocket(url, headers=headers, subprotocols=subprotocols, config=config)
+    """:meth:`Client.websocket` on the shared client (same arguments).
+
+    Not called ``websocket``: :mod:`wirehawk.websocket` is a module.
+    """
+    return DefaultClient.get().websocket(
+        url, headers=headers, subprotocols=subprotocols, config=config, timeout=timeout
+    )
