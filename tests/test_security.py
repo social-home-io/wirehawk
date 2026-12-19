@@ -226,7 +226,8 @@ def test_cookie_jar_scoping():
     jar.extract(URL.parse("http://evil.co.uk/"), ["__Secure-z=1; Secure"])
     jar.extract(URL.parse("https://bank.example/"), ["sid=good; Secure; Path=/"])
     jar.extract(URL.parse("http://bank.example/"), ["sid=evil; Path=/"])
-    assert jar.header_for(URL.parse("https://evil.co.uk/")) == "ok=1"
+    # The octal escape is kept verbatim (RFC 6265, no legacy decoding): it cannot become a ';'.
+    assert jar.header_for(URL.parse("https://evil.co.uk/")) == 'ok=1; oct="a\\073 injected=1"'
     assert jar.header_for(URL.parse("https://victim.co.uk/")) is None
     assert jar.header_for(URL.parse("https://bank.example/")) == "sid=good"
 
