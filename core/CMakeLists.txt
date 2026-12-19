@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.26)
 project(wirehawk_core LANGUAGES C CXX)
 
+if(WIN32)
+  message(FATAL_ERROR "wirehawk does not support Windows yet (Linux and macOS only); "
+                      "see https://github.com/social-home-io/wirehawk")
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
