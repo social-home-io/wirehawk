@@ -2,8 +2,10 @@
 
 Shared by bump_version.py and check_version.py.
 
-Versions are CalVer, ``YYYY.M.PATCH`` (no zero padding, PEP 440 valid), e.g.
-``2026.12.0``: PATCH restarts at 0 every month. Betas are ``YYYY.M.PATCHbN``.
+Versions are CalVer, ``YYYY.M.D`` (the UTC release date, no zero padding,
+PEP 440 valid), e.g. ``2026.12.19``. A further release on the same day adds a
+fourth number: ``2026.12.19.1``, ``2026.12.19.2``... Betas append ``bN``
+(``2026.12.19b1``, ``2026.12.19.1b1``).
 The committed version is the placeholder ``0.0.0.dev0``; the real version is
 set from the release tag by the release workflow (never committed back).
 
@@ -39,54 +41,93 @@ INTERNAL_DISTS = ("wirehawk-core", "wirehawk-client", "wirehawk-server", "pytest
 
 # The committed development placeholder: valid PEP 440, never a release.
 DEV_PLACEHOLDER = "0.0.0.dev0"
-# CalVer YYYY.M.PATCH, optional beta bN, optional .devN (local/dev builds only).
-CALVER_RE = re.compile(r"^(20\d\d)\.([1-9]|1[0-2])\.(0|[1-9]\d*)(?:b(0|[1-9]\d*))?(?:\.dev(0|[1-9]\d*))?$")
+# CalVer YYYY.M.D, optional .PATCH (>= 1, further releases that day), optional
+# beta bN, optional .devN (local/dev builds only).
+CALVER_RE = re.compile(
+    r"^(20\d\d)\.([1-9]|1[0-2])\.([1-9]|[12]\d|3[01])(?:\.([1-9]\d*))?"
+    r"(?:b(0|[1-9]\d*))?(?:\.dev(0|[1-9]\d*))?$"
+)
+CALVER_FORMAT = "YYYY.M.D[.PATCH][bN]"
 VERSION_PY_RE = re.compile(r'^__version__ = "([^"]*)"$', re.MULTILINE)
 PROJECT_VERSION_RE = re.compile(r'^version = "([^"]*)"', re.MULTILINE)
 PIN_RE = re.compile(r"\b(" + "|".join(re.escape(d) for d in INTERNAL_DISTS) + r')==([^"\s;,\]]+)')
 
 
+def _match(version: str) -> re.Match[str] | None:
+    """The CalVer match, only if its date exists (no 2026.2.30)."""
+    m = CALVER_RE.match(version)
+    if m is None:
+        return None
+    try:
+        dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None
+    return m
+
+
 def is_valid(version: str) -> bool:
-    return version == DEV_PLACEHOLDER or CALVER_RE.match(version) is not None
+    return version == DEV_PLACEHOLDER or _match(version) is not None
 
 
 def is_release(version: str) -> bool:
     """A version that may be published: CalVer final or beta, no .devN."""
-    m = CALVER_RE.match(version)
-    return m is not None and m.group(5) is None
+    m = _match(version)
+    return m is not None and m.group(6) is None
 
 
-def calver_key(version: str) -> tuple[int, int, int, int, int]:
-    """Sort key: year, month, patch, then betas before the final release."""
-    m = CALVER_RE.match(version)
+def release_date(version: str) -> dt.date:
+    """The date a CalVer version names."""
+    m = _match(version)
     if not m:
-        raise ValueError(f"{version!r} is not CalVer YYYY.M.PATCH[bN]")
-    year, month, patch, beta, dev = m.groups()
-    return (int(year), int(month), int(patch), int(beta) if beta else 1 << 30, int(dev) if dev else 1 << 30)
+        raise ValueError(f"{version!r} is not CalVer {CALVER_FORMAT}")
+    return dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def calver_key(version: str) -> tuple[int, int, int, int, int, int]:
+    """Sort key: date, same-day patch, then betas before the final release."""
+    m = _match(version)
+    if not m:
+        raise ValueError(f"{version!r} is not CalVer {CALVER_FORMAT}")
+    year, month, day, patch, beta, dev = m.groups()
+    last = 1 << 30
+    return (
+        int(year),
+        int(month),
+        int(day),
+        int(patch) if patch else 0,
+        int(beta) if beta else last,
+        int(dev) if dev else last,
+    )
 
 
 def release_tags(cwd: Path = ROOT) -> list[str]:
-    """CalVer versions of the git tags (``vYYYY.M.PATCH[bN]``), oldest first."""
+    """CalVer versions of the git tags (``vYYYY.M.D[.PATCH][bN]``), oldest first."""
     out = subprocess.run(["git", "tag", "--list"], cwd=cwd, capture_output=True, text=True, check=True).stdout
     versions = [t.removeprefix("v") for t in out.split()]
     return sorted((v for v in versions if is_release(v)), key=calver_key)
 
 
+def format_calver(day: dt.date, patch: int = 0) -> str:
+    """``YYYY.M.D`` for the first release of a day, ``YYYY.M.D.PATCH`` after it."""
+    base = f"{day.year}.{day.month}.{day.day}"
+    return f"{base}.{patch}" if patch else base
+
+
 def next_calver(today: dt.date, tags: list[str]) -> str:
-    """Next final release: PATCH+1 within the latest final release's month, else YYYY.M.0."""
+    """Next final release: today's date, or the next same-day PATCH if today was released."""
     finals = [v for v in tags if is_release(v) and "b" not in v]
-    candidate = (today.year, today.month, 0)
     if finals:
-        y, m, p = calver_key(max(finals, key=calver_key))[:3]
-        if (y, m) >= (today.year, today.month):
-            candidate = (y, m, p + 1)
-    return "{}.{}.{}".format(*candidate)
+        latest = max(finals, key=calver_key)
+        day = release_date(latest)
+        if day >= today:
+            return format_calver(day, calver_key(latest)[3] + 1)
+    return format_calver(today)
 
 
 def read_version() -> str:
     version = VERSION_FILE.read_text(encoding="utf-8").strip()
     if not is_valid(version):
-        raise SystemExit(f"{rel(VERSION_FILE)}: {version!r} is neither CalVer YYYY.M.PATCH[bN] nor {DEV_PLACEHOLDER}")
+        raise SystemExit(f"{rel(VERSION_FILE)}: {version!r} is neither CalVer {CALVER_FORMAT} nor {DEV_PLACEHOLDER}")
     return version
 
 

@@ -1,5 +1,5 @@
 # Config for .github/workflows/release-drafter.yml (release-drafter/release-drafter@v6).
-# The version is CalVer (YYYY.M.PATCH) and is computed by
+# The version is CalVer (YYYY.M.D, .PATCH for further same-day releases) and is computed by
 # `scripts/bump_version.py --next --print`, then passed as the action's
 # version/tag/name inputs; the templates below are the fallback.
 # Labels used here are defined in .github/labels.yml.
