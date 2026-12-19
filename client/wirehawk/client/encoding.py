@@ -29,13 +29,14 @@ class EncodedBody:
 class FileField:
     name: str
     filename: str | None
-    data: bytes
+    data: bytes | bytearray | memoryview  # bytes-like inputs are kept as given (no copy)
     content_type: str
 
     @classmethod
     def from_input(cls, name: str, value: FileContent | FileTuple) -> FileField:
         filename: str | None
         ctype: str | None = None
+        data: bytes | bytearray | memoryview
         if isinstance(value, tuple):
             filename, content = value[0], value[1]
             if len(value) > 2:
@@ -47,11 +48,10 @@ class FileField:
         if isinstance(content, str):
             data = content.encode("utf-8")
         elif isinstance(content, (bytes, bytearray, memoryview)):
-            data = bytes(content)
+            data = content
         else:
-            data = content.read()
-            if isinstance(data, str):
-                data = data.encode("utf-8")
+            read = content.read()
+            data = read.encode("utf-8") if isinstance(read, str) else read
         if ctype is None:
             ctype = (mimetypes.guess_type(filename)[0] if filename else None) or "application/octet-stream"
         return cls(name, filename, data, ctype)
@@ -60,9 +60,6 @@ class FileField:
 def _quote(value: str) -> str:
     # RFC 7578 4.2: percent-encode quotes and line breaks in names.
     return value.replace("\\", "\\\\").replace('"', "%22").replace("\r", "%0D").replace("\n", "%0A")
-
-
-_NO_BODY: EncodedBody  # defined after EncodedBody
 
 
 class RequestBodyEncoder:
@@ -99,21 +96,30 @@ class RequestBodyEncoder:
 
     @staticmethod
     def multipart(data: Mapping[str, Any], files: FilesInput) -> EncodedBody:
+        """Encode a multipart/form-data body.
+
+        The pieces are joined once at the end: file contents given as bytes
+        are copied exactly once (into the body), never into intermediate buffers.
+        """
         boundary = secrets.token_hex(16)
-        out = bytearray()
+        parts: list[bytes | bytearray | memoryview] = []
         for name, value in _form_pairs(data):
-            out += f'--{boundary}\r\nContent-Disposition: form-data; name="{_quote(name)}"\r\n\r\n'.encode()
-            out += value.encode("utf-8") + b"\r\n"
+            parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{_quote(name)}"\r\n\r\n'.encode())
+            parts.append(value.encode("utf-8"))
+            parts.append(b"\r\n")
         items = files.items() if isinstance(files, Mapping) else files
         for field_name, field_value in items:
             f = FileField.from_input(field_name, field_value)
             disp = f'form-data; name="{_quote(f.name)}"'
             if f.filename is not None:
                 disp += f'; filename="{_quote(f.filename)}"'
-            out += f"--{boundary}\r\nContent-Disposition: {disp}\r\nContent-Type: {f.content_type}\r\n\r\n".encode()
-            out += f.data + b"\r\n"
-        out += f"--{boundary}--\r\n".encode()
-        return EncodedBody(bytes(out), f"multipart/form-data; boundary={boundary}")
+            parts.append(
+                f"--{boundary}\r\nContent-Disposition: {disp}\r\nContent-Type: {f.content_type}\r\n\r\n".encode()
+            )
+            parts.append(f.data)
+            parts.append(b"\r\n")
+        parts.append(f"--{boundary}--\r\n".encode())
+        return EncodedBody(b"".join(parts), f"multipart/form-data; boundary={boundary}")
 
 
 def _form_pairs(data: Mapping[str, Any]) -> list[tuple[str, str]]:

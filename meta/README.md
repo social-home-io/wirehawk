@@ -52,6 +52,11 @@ HTTP CONNECT and SOCKS5 proxies (`HTTP(S)_PROXY`/`NO_PROXY`), Basic/Bearer/Diges
 auth, cookie jar, redirects that drop credentials across origins, gzip/deflate/br/zstd
 decoding with size limits, multipart uploads, timeouts and retries.
 
+Request bodies (`content=`, `data=`, `json=`, `files=`) are built in memory
+and sent from one buffer: there is no streaming upload yet, so a large file
+needs its size in RAM once (file objects are read completely). Response
+bodies can be streamed with `stream()`.
+
 ## Server
 
 ```python

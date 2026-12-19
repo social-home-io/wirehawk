@@ -26,7 +26,16 @@ from wirehawk.websocket import WebSocketConfig
 
 from ._pool import PoolGroup
 from .auth import Auth, BasicAuth, FunctionAuth, NoAuth
-from .config import ClientConfig, HTTPVersion, Limits, ProxyConfig, RedirectConfig, RetryConfig, Timeout
+from .config import (
+    ClientConfig,
+    HTTPVersion,
+    Limits,
+    ProxyConfig,
+    RedirectConfig,
+    RetryConfig,
+    Timeout,
+    TLSContextCache,
+)
 from .cookies import CookieJar
 from .encoding import FilesInput, RequestBodyEncoder
 from .models import Request, Response, TooManyRedirects
@@ -281,6 +290,7 @@ class BaseClient:
             EngineProvider.dedicated(cfg.io_threads) if cfg.io_threads else EngineProvider.shared()
         )
         self._pools: dict[str | None, PoolGroup] = {}
+        self._tls_contexts = TLSContextCache(cfg.tls)  # shared by every pool group
         self._pool_lock = threading.Lock()
         self._options_cache: dict[tuple[Any, ...], _core.RequestOptions] = {}
         self._closed = False
@@ -396,7 +406,7 @@ class BaseClient:
                         io = self.config.io_threads
                         engine = self._engine = EngineProvider.dedicated(io) if io else EngineProvider.shared()
                     shards = self.config.limits.pool_shards or engine.threads
-                    group = PoolGroup(engine, self.config.pool_options(proxy), shards)
+                    group = PoolGroup(engine, self.config.pool_options(proxy, self._tls_contexts), shards)
                     self._pools[key] = group
         return group.pick()
 
