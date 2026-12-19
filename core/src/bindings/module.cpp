@@ -15,8 +15,9 @@ namespace {
 // Engine teardown joins I/O threads that may be waiting for the GIL (to
 // release a Python object, resolve a future...). Join with the GIL released;
 // while the interpreter is finalizing such a thread can never get the GIL
-// again, so the engine is abandoned instead of joined.
-bool engine_abandon() { return Py_IsFinalizing() != 0; }
+// again, so the engine is abandoned instead of joined. (The atexit hook,
+// see lifecycle.cpp, has normally joined every I/O thread by then.)
+bool engine_abandon() { return whpy::py_finalizing(); }
 
 void engine_blocking(void (*fn)(void*), void* arg) {
   if (!Py_IsInitialized() || !PyGILState_Check()) {
@@ -39,6 +40,7 @@ NB_MODULE(_core, m) {
   nb::set_leak_warnings(false);
 #endif
   wh::Engine::set_teardown_hooks({&engine_abandon, &engine_blocking});
+  whpy::install_exit_hook();
   whpy::init_core(m);
   whpy::init_websocket(m);
   whpy::init_server(m);

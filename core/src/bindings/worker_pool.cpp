@@ -10,8 +10,32 @@ namespace whpy {
 
 WorkerPool::WorkerPool(unsigned n) {
   if (n == 0) n = 1;
-  for (unsigned i = 0; i < n; ++i) threads_.emplace_back([this] { run(); });
-  if (n > 1) supervisor_ = std::thread([this] { supervise(); });
+  threads_.resize(n);
+  for (auto& t : threads_) spawn(&WorkerPool::run, t);
+  if (n > 1) spawn(&WorkerPool::supervise, supervisor_);
+}
+
+void WorkerPool::spawn(void (WorkerPool::*fn)(), std::thread& slot) {
+  {
+    std::lock_guard lk(mu_);
+    ++live_;
+  }
+  try {
+    // A forced unwind (pthread_exit while taking the GIL during interpreter
+    // finalization) skips the bookkeeping below; the process is exiting.
+    slot = std::thread([this, fn] {
+      (this->*fn)();
+      {
+        std::lock_guard lk(mu_);
+        --live_;
+      }
+      exit_cv_.notify_all();
+    });
+  } catch (...) {
+    std::lock_guard lk(mu_);
+    --live_;
+    throw;
+  }
 }
 
 void WorkerPool::push(Job job) {
@@ -34,10 +58,45 @@ void WorkerPool::stop() {
   }
   cv_.notify_all();
   sup_cv_.notify_all();
+  std::lock_guard jl(join_mu_);
   auto self = std::this_thread::get_id();
   for (auto& t : threads_)
     if (t.joinable() && t.get_id() != self) t.join();
   if (supervisor_.joinable() && supervisor_.get_id() != self) supervisor_.join();
+}
+
+std::vector<WorkerPool::Job> WorkerPool::cancel() {
+  std::vector<Job> jobs;
+  {
+    std::lock_guard lk(mu_);
+    stopped_ = true;
+    jobs.reserve(q_.size());
+    for (auto& e : q_) jobs.push_back(std::move(e.job));
+    q_.clear();
+  }
+  cv_.notify_all();
+  sup_cv_.notify_all();
+  return jobs;
+}
+
+bool WorkerPool::join_for(std::chrono::milliseconds timeout) {
+  bool done;
+  {
+    std::unique_lock lk(mu_);
+    done = exit_cv_.wait_for(lk, timeout, [this] { return live_ == 0; });
+  }
+  std::lock_guard jl(join_mu_);
+  auto self = std::this_thread::get_id();
+  auto finish = [&](std::thread& t) {
+    if (!t.joinable() || t.get_id() == self) return;
+    if (done)
+      t.join();  // returned already: immediate
+    else
+      t.detach();
+  };
+  for (auto& t : threads_) finish(t);
+  finish(supervisor_);
+  return done;
 }
 
 void WorkerPool::run() {
@@ -49,9 +108,9 @@ void WorkerPool::run() {
     if (q_.empty()) return;  // stopped and drained
     ++draining_;
     lk.unlock();
-    if (!Py_IsInitialized()) return;
-    {
-      nb::gil_scoped_acquire g;
+    // with_gil, not nb::gil_scoped_acquire: its noexcept constructor would
+    // turn a forced unwind out of PyGILState_Ensure into std::terminate.
+    bool ran = with_gil([this] {
       for (;;) {
         Job job;
         {
@@ -62,15 +121,21 @@ void WorkerPool::run() {
         }
         try {
           job();  // destroyed under the GIL at the end of this scope
-        } catch (...) {
+        }
+        WH_RETHROW_FORCED_UNWIND
+        catch (...) {
           // Jobs catch their own errors; this only keeps an unexpected C++
           // exception from terminating the process.
           report_native_exception("wirehawk worker");
         }
       }
-    }
+    });
     lk.lock();
     --draining_;
+    // The interpreter is finalizing: queued jobs can never run. They stay
+    // queued; PyHandle leaks their references if they are destroyed
+    // without the GIL while finalizing.
+    if (!ran) return;
   }
 }
 

@@ -29,13 +29,15 @@ void Bridge::set_signal(nb::object fn) {
     return;
   }
   auto h = ref(fn);
+  // Called on I/O threads (not noexcept: see with_gil).
   q_.set_signal([h] {
-    nb::gil_scoped_acquire g;
-    try {
-      h->get()();
-    } catch (nb::python_error& e) {
-      e.discard_as_unraisable("wirehawk bridge signal");
-    }
+    with_gil([&] {
+      try {
+        h->get()();
+      } catch (nb::python_error& e) {
+        e.discard_as_unraisable("wirehawk bridge signal");
+      }
+    });
   });
 }
 
@@ -74,6 +76,8 @@ nb::object make_exception(const wh::Error& e) {
 }
 
 void report_native_exception(const char* where) noexcept {
+  // Callers rethrow abi::__forced_unwind before reaching their catch (...),
+  // so the exception in flight here is never a thread cancellation.
   try {
     std::string what = "unknown C++ exception";
     try {

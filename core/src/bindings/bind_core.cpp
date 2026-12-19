@@ -16,8 +16,12 @@ void init_core(nb::module_& m) {
         e.stop();
       });
   // Engines are shared between servers/pools via shared_ptr.
-  m.def("new_engine", [](unsigned threads) { return wh::Engine::create(threads); },
-        nb::arg("threads"));
+  m.def("new_engine", [](unsigned threads) {
+    check_running();  // after the exit hook, new threads could outlive it
+    auto e = wh::Engine::create(threads);
+    register_engine(e);
+    return e;
+  }, nb::arg("threads"));
 
   nb::class_<Bridge>(m, "Bridge")
       .def(nb::init<>())
@@ -79,7 +83,7 @@ void init_core(nb::module_& m) {
         nb::list l;
         for (auto& c : i.peer_chain_der) l.append(to_bytes(c));
         return l;
-      });
+      }, nb::for_getter(nb::sig("def peer_chain_der(self, /) -> list[bytes]")));
 
   // ---- content codings
   m.def("encode", [](const std::string& enc, nb::bytes data, int level) {

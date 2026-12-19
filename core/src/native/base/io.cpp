@@ -1,5 +1,7 @@
 #include "base/io.hpp"
 
+#include "base/unwind.hpp"
+
 #if defined(__linux__)
 #include <sys/eventfd.h>
 #include <unistd.h>
@@ -24,7 +26,10 @@ void IoThread::start() {
       try {
         ctx_.run();
         break;
-      } catch (...) {
+      }
+      // The thread is being cancelled/exited (pthread_exit): let it unwind.
+      WH_RETHROW_FORCED_UNWIND
+      catch (...) {
         // A handler threw; keep the loop alive. Handlers are expected to
         // catch their own errors, this is a last line of defence.
       }
@@ -90,7 +95,9 @@ void IoThread::drain() {
   for (auto& fn : running_) {
     try {
       fn();
-    } catch (...) {
+    }
+    WH_RETHROW_FORCED_UNWIND
+    catch (...) {
     }
   }
   running_.clear();
@@ -111,7 +118,27 @@ Engine::~Engine() { stop(); }
 namespace {
 std::atomic<bool (*)()> g_abandon{nullptr};
 std::atomic<void (*)(void (*)(void*), void*)> g_blocking{nullptr};
+
+// Engines whose last reference was dropped on one of their own I/O threads
+// are destroyed on a detached helper thread; this counts those in flight so
+// process teardown can wait for them. Heap-allocated and never freed: a
+// helper may still run while static destructors do.
+struct DeferredDeletes {
+  std::mutex mu;
+  std::condition_variable cv;
+  size_t pending = 0;
+};
+DeferredDeletes& deferred() {
+  static auto* d = new DeferredDeletes;
+  return *d;
+}
 }  // namespace
+
+bool Engine::wait_deferred_deletes(std::chrono::milliseconds timeout) {
+  auto& d = deferred();
+  std::unique_lock lk(d.mu);
+  return d.cv.wait_for(lk, timeout, [&] { return d.pending == 0; });
+}
 
 void Engine::set_teardown_hooks(TeardownHooks hooks) noexcept {
   g_abandon.store(hooks.abandon);
@@ -121,7 +148,19 @@ void Engine::set_teardown_hooks(TeardownHooks hooks) noexcept {
 std::shared_ptr<Engine> Engine::create(unsigned threads) {
   return std::shared_ptr<Engine>(new Engine(threads), [](Engine* e) {
     if (e->on_engine_thread()) {
-      std::thread([e] { delete e; }).detach();
+      auto& d = deferred();
+      {
+        std::lock_guard lk(d.mu);
+        ++d.pending;
+      }
+      std::thread([e, &d] {
+        delete e;
+        {
+          std::lock_guard lk(d.mu);
+          --d.pending;
+        }
+        d.cv.notify_all();
+      }).detach();
       return;
     }
     if (auto abandon = g_abandon.load(); abandon && abandon()) {
@@ -134,9 +173,7 @@ std::shared_ptr<Engine> Engine::create(unsigned threads) {
     if (auto blocking = g_blocking.load()) {
       // Join with the runtime lock released; queued tasks are dropped by
       // the delete below, with the lock held again.
-      blocking([](void* p) {
-        for (auto& t : static_cast<Engine*>(p)->threads_) t->halt();
-      }, e);
+      blocking([](void* p) { static_cast<Engine*>(p)->halt(); }, e);
     }
     delete e;
   });
@@ -149,8 +186,14 @@ bool Engine::on_engine_thread() const noexcept {
 }
 
 void Engine::stop() {
+  std::lock_guard lk(teardown_mu_);
   if (stopped_.exchange(true)) return;
   for (auto& t : threads_) t->stop();
+}
+
+void Engine::halt() {
+  std::lock_guard lk(teardown_mu_);
+  for (auto& t : threads_) t->halt();
 }
 
 IoThread& Engine::next() noexcept {
