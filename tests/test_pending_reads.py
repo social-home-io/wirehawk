@@ -7,6 +7,7 @@ Python wrappers with fake natives so the interleavings are deterministic.
 from __future__ import annotations
 
 import asyncio
+import gc
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -121,3 +122,35 @@ async def test_cancelled_native_future_is_dropped(make: Any) -> None:
     await asyncio.sleep(0)
     assert len(native.futs) == 2
     nxt.cancel()
+
+
+@KINDS
+@pytest.mark.parametrize("ticks", [0, 1], ids=["same-tick", "outer-done"])
+@pytest.mark.parametrize("call_again", [False, True], ids=["no-further-call", "next-call"])
+async def test_error_and_cancel_in_same_tick_is_not_logged(make: Any, ticks: int, call_again: bool) -> None:
+    """An error the cancelled caller never saw is not reported as "never retrieved";
+    a further call still gets it."""
+    loop = asyncio.get_running_loop()
+    logged: list[dict[str, Any]] = []
+    loop.set_exception_handler(lambda _loop, context: logged.append(context))
+    try:
+        native = FakeNative()
+        read, _raw, _expected = make(native)
+        task = asyncio.ensure_future(read())
+        await asyncio.sleep(0)
+        native.futs[0].set_exception(OSError("reset"))
+        for _ in range(ticks):
+            await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        if call_again:
+            with pytest.raises(OSError, match="reset"):
+                await asyncio.wait_for(read(), 1)
+            assert len(native.futs) == 1
+        del task, read, native
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(None)
+    assert [c["message"] for c in logged] == []

@@ -60,6 +60,10 @@ class AsyncChannel:
             # iteration reached no one, so it stays for the next read().
             if fut.cancelled():
                 self._pending_read = None
+            elif fut.done():
+                # Kept for the next call, which re-raises a failure; mark it
+                # retrieved so asyncio does not log it if no call follows.
+                fut.exception()
             raise
         except BaseException:
             self._pending_read = None  # the read's error reached this caller

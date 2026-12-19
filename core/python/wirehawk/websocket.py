@@ -244,6 +244,10 @@ class AsyncWebSocket(_WebSocketBase):
             # anyone, so it stays pending for the next receive().
             if fut.cancelled():
                 self._pending = None
+            elif fut.done():
+                # Kept for the next call, which re-raises a failure; mark it
+                # retrieved so asyncio does not log it if no call follows.
+                fut.exception()
             raise
         except BaseException:
             self._pending = None  # the receive's error reached this caller
