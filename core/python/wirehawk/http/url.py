@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import ipaddress
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
@@ -47,8 +48,10 @@ _TARGET_SAFE = "".join(chr(c) for c in range(0x21, 0x7F) if c != 0x23)
 _SHOWN_MAX = 200
 
 
-#: Scheme, slashes and userinfo (up to the authority's last "@"); the userinfo is not shown.
-_USERINFO = re.compile(r"\A([A-Za-z][A-Za-z0-9+.-]*:)?([/\\]*)[^/\\?#]*@")
+#: Scheme, slashes and everything up to the input's last "@": the userinfo is
+#: not shown even when an unencoded "/", "?", "#" or "\\" in a password broke the
+#: parse (a later "@" in a path or query is over-redacted, fine in an error).
+_USERINFO = re.compile(r"\A([A-Za-z][A-Za-z0-9+.-]*:)?([/\\]*).*@", re.DOTALL)
 
 
 def _shown(url: str) -> str:
@@ -57,6 +60,35 @@ def _shown(url: str) -> str:
         url = _USERINFO.sub(r"\1\2***@", url, count=1)
     shown = repr(url[: _SHOWN_MAX + 1])
     return shown if len(shown) <= _SHOWN_MAX else shown[:_SHOWN_MAX] + "..."
+
+
+def _same_authority(authority: str, origin: URL) -> bool:
+    """Whether ``authority`` names exactly ``origin``'s host and port as written.
+
+    Host names must already be canonical (lower case aside): a spelling the
+    parser rewrites (``%65vil``, ``0x7f.1``, IDNA) names another host than the
+    peer wrote. IPv6 literals compare by value and ports as numbers, since
+    ``[::ffff:1.2.3.4]`` or ``h:080`` name the same endpoint.
+    """
+    if not authority.isascii():
+        return False
+    given = authority.lower()
+    if given.startswith("["):
+        end = given.find("]")
+        if end < 0 or ":" not in origin.host:
+            return False
+        try:
+            same_host = ipaddress.IPv6Address(given[1:end]) == ipaddress.IPv6Address(origin.host)
+        except ValueError:
+            return False
+        rest = given[end + 1 :]
+    else:
+        name, colon, port = given.partition(":")
+        same_host = name == origin.host
+        rest = colon + port
+    if rest in ("", ":"):
+        return same_host
+    return same_host and rest[0] == ":" and rest[1:].isdigit() and int(rest[1:]) == origin.effective_port
 
 
 def _escape_target(part: str) -> str:
@@ -126,7 +158,7 @@ class URL:
     path: str = "/"
     query: str = ""
     fragment: str = ""
-    username: str = ""
+    username: str = field(default="", repr=False)  # often a token: compared, never shown
     password: str = field(default="", repr=False)  # compared, never shown
 
     @classmethod
@@ -194,9 +226,7 @@ class URL:
             raise InvalidRequestError(f"invalid request authority: {_shown(authority)}")
         if authority:
             origin = cls._parse(f"{scheme}://{authority}/")
-            host = f"[{origin.host}]" if ":" in origin.host else origin.host
-            given = authority.lower()
-            if given != host and given not in (f"{host}:", f"{host}:{origin.effective_port}"):
+            if not _same_authority(authority, origin):
                 raise InvalidRequestError(f"request authority is not canonical: {_shown(authority)}")
         else:
             origin = cls(scheme=scheme)
