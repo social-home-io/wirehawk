@@ -210,7 +210,11 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   control characters anywhere in a URL are refused with
   `InvalidRequestError` rather than silently dropped, and so are IPv6 zone
   ids (`[fe80::1%25eth0]`) and the host characters `"`, `` ` ``, `{` and
-  `}`, which WHATWG allows but RFC 3986 does not.
+  `}`, which WHATWG allows but RFC 3986 does not. A `URL` parsed from text
+  joins as that text does: `base.join(URL.parse(s)) == base.join(s)`, also
+  for references that depend on the base (`"https:x"` is relative to an
+  https base, though `URL.parse("https:x")` alone is `https://x/`), and a
+  scheme-relative `//h:80/x` keeps its port.
 * **Server URLs:** `request.url` takes its host and port from the `Host`
   header (HTTP/1) or `:authority` (HTTP/2, HTTP/3), never from an
   origin-form target such as `//evil/x` or `/\evil`. For an absolute-form

@@ -723,6 +723,66 @@ def test_url_for_request_accepts_equivalent_ipv6_and_port_spellings(authority, h
     assert (u.host, u.port, u.path) == (host, port, "/x")
 
 
+_JOIN_REFS = [
+    *("//h2:80/x", "//h2:443/x", "//h2:0080/x", "//h2/x", "//h2:8080/x?q#f", "//[::1]:80/x", "//u:p@h2:80/x"),
+    *("\\\\h2:80\\x", "/\\h2:80/x", "\\/h2:80/x", "//h2:80", "//h2:80?q"),
+    *("https:x", "https:/x", "https:\\x", "https:x?q#f", "HTTPS:x", "http:x", "http:/x", "http:\\x", "Http:x"),
+    *("https://x", "https:/\\x", "https:\\\\x", "http://x:80/y", "https://x:443/y", "ws:x", "wss:/x", "ftp:x"),
+    *("file:x", "file:/x", "file:///x", "foo:x", "foo://x/y", "mailto:a@b"),
+    *("x", "./x", "../x", "../../x?q#f", ".", "..", "", "?q", "#f", "/x", "/x/../y", "%2e%2e/x", "a\\..\\b", "1:x"),
+]
+_JOIN_BASES = [
+    "https://h/api/v1/",
+    "http://h/api/v1/",
+    "https://h:8443/a/b?q#f",
+    "http://h:8080/a/b",
+    "http://h:443/a",
+    "https://h:80/a",
+    "http://u:p@[::1]/a/",
+]
+
+
+@pytest.mark.parametrize("ref", _JOIN_REFS)
+def test_url_object_joins_as_its_text(ref):
+    """URL.parse(s) joins as s does against every base, also where s depends on the base."""
+    parsed = URL.parse(ref)
+    for base in map(URL.parse, _JOIN_BASES):
+        want = base.join(ref)
+        got = base.join(parsed)
+        assert (str(got), got) == (str(want), want), (str(base), ref)
+        assert base.join(URL._parse(ref)) == want  # uncached parse too
+
+
+@pytest.mark.parametrize(
+    ("ref", "serialised", "port"),
+    [
+        ("//h2:80/x", "//h2:80/x", 80),
+        ("//h2:0080/x", "//h2:80/x", 80),
+        ("//h2:443/x", "//h2:443/x", 443),
+        ("//h2/x", "//h2/x", None),
+        ("\\\\h2:80\\x", "//h2:80/x", 80),
+    ],
+)
+def test_url_scheme_relative_keeps_an_explicit_port(ref, serialised, port):
+    """No scheme, so no default port: ":80" is not dropped (an https base keeps it)."""
+    u = URL.parse(ref)
+    assert (str(u), u.port) == (serialised, port)
+    derived = u.with_query("a=1")  # a derived URL joins as its str(), which keeps the port
+    for base in (URL.parse("https://h/"), URL.parse("http://h/")):
+        assert str(base.join(derived)) == str(base.join(serialised + "?a=1"))
+    assert str(URL.parse("https://h/").join(derived)).startswith("https://h2:80/" if port == 80 else "https://h2/")
+
+
+def test_url_parsed_from_base_dependent_text_is_still_absolute():
+    """On its own, "https:x" is https://x/ (WHATWG); only a join reads it against the base."""
+    u = URL.parse("https:x")
+    assert (u.is_absolute, str(u)) == (True, "https://x/")
+    assert u == URL.parse("https://x/")
+    assert str(URL.parse("https://h/api/").join(u)) == "https://h/api/x"
+    assert str(URL.parse("http://h/api/").join(u)) == "https://x/"  # another scheme: absolute
+    assert str(URL.parse("https://h/api/").join(u.with_query("a"))) == "https://x/?a"  # derived: as str()
+
+
 @pytest.mark.parametrize(
     ("authority", "serialised"),
     [("h", "http://h"), ("h:81", "http://h:81"), ("[::1]", "http://[::1]"), ("", "http:/./")],
