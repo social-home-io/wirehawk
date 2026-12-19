@@ -204,6 +204,20 @@ def test_body_helpers(serve, side):
         assert (r.status_code, r.text) == (400, "not a form content type: application/json")
         r = c.post(f"/{side}/form", content=b"garbage", headers={"Content-Type": "multipart/form-data; boundary=zz"})
         assert (r.status_code, r.text) == (400, "multipart boundary not found")
+        # Unknown or non-text charsets: 415 for the body, 400 inside a multipart part; never a 500.
+        for charset in ("bogus", "undefined", "base64"):
+            ctype = f"text/plain; charset={charset}"
+            r = c.post(f"/{side}/text", content=b"x", headers={"Content-Type": ctype})
+            assert (r.status_code, r.text) == (415, f"unsupported charset: {charset!r}")
+            ctype = f"application/x-www-form-urlencoded; charset={charset}"
+            r = c.post(f"/{side}/form", content=b"a=1", headers={"Content-Type": ctype})
+            assert r.status_code == 415
+        part = (
+            b'--zz\r\nContent-Disposition: form-data; name="a"\r\n'
+            b"Content-Type: text/plain; charset=nope\r\n\r\nx\r\n--zz--"
+        )
+        r = c.post(f"/{side}/form", content=part, headers={"Content-Type": "multipart/form-data; boundary=zz"})
+        assert (r.status_code, r.text) == (400, "unsupported charset: 'nope'")
 
 
 @pytest.mark.parametrize("side", ["a", "s"])

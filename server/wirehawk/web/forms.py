@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from email.message import Message
 from urllib.parse import parse_qsl
 
+from wirehawk.http.charset import text_codec
+
 __all__ = ["FormData", "MultipartParser", "UploadedFile"]
 
 
@@ -63,7 +65,9 @@ class FormData:
 
     @classmethod
     def parse(cls, body: bytes, content_type: str, *, charset: str = "utf-8", max_fields: int = 1000) -> FormData:
+        """Parse a form body; ``ValueError`` for malformed bodies and unknown charsets."""
         media, params = _parse_content_type(content_type)
+        charset = _checked_charset(charset)
         if media == "application/x-www-form-urlencoded":
             text = body.decode(charset, errors="replace")
             pairs = parse_qsl(
@@ -78,6 +82,13 @@ class FormData:
         raise ValueError(f"not a form content type: {media or '(none)'}")
 
 
+def _checked_charset(label: str) -> str:
+    codec = text_codec(label)
+    if codec is None:
+        raise ValueError(f"unsupported charset: {label[:40]!r}")
+    return codec
+
+
 def _parse_content_type(value: str) -> tuple[str, dict[str, str]]:
     msg = Message()
     msg["content-type"] = value
@@ -87,7 +98,12 @@ def _parse_content_type(value: str) -> tuple[str, dict[str, str]]:
 
 @dataclass(frozen=True, slots=True)
 class MultipartParser:
-    """Parses a complete multipart/form-data body (RFC 7578)."""
+    """Parses a complete multipart/form-data body (RFC 7578).
+
+    Parts are located in place (``bytes.find`` with bounds): each file part's
+    data is the only copy made, so a parse needs about the body's size once
+    more instead of three times.
+    """
 
     boundary: str
     charset: str = "utf-8"
@@ -114,19 +130,19 @@ class MultipartParser:
             count += 1
             if count > self.max_parts:
                 raise ValueError("too many multipart parts")
-            yield self._part(body[pos:end])
+            yield self._part(body, pos, end)
             pos = end + 2 + len(delim)
 
-    def _part(self, raw: bytes) -> tuple[str, FormValue]:
-        sep = raw.find(b"\r\n\r\n")
+    def _part(self, body: bytes, start: int, end: int) -> tuple[str, FormValue]:
+        sep = body.find(b"\r\n\r\n", start, end)
         if sep < 0:
             raise ValueError("multipart part without header terminator")
         msg = Message()
-        for line in raw[:sep].decode("utf-8", errors="replace").split("\r\n"):
+        for line in body[start:sep].decode("utf-8", errors="replace").split("\r\n"):
             if ":" in line:
                 k, v = line.split(":", 1)
                 msg[k.strip()] = v.strip()
-        data = raw[sep + 4 :]
+        data_start = sep + 4
         disp = msg.get("content-disposition", "")
         if not disp.lower().startswith("form-data"):
             raise ValueError("multipart part is not form-data")
@@ -136,6 +152,7 @@ class MultipartParser:
         filename = msg.get_param("filename", header="content-disposition")
         if isinstance(filename, str):
             ctype = msg.get("content-type", "application/octet-stream")
-            return name, UploadedFile(name, filename, ctype, data)
+            return name, UploadedFile(name, filename, ctype, body[data_start:end])
         _, params = _parse_content_type(msg.get("content-type", "text/plain"))
-        return name, data.decode(params.get("charset", self.charset), errors="replace")
+        charset = _checked_charset(params.get("charset", self.charset))
+        return name, str(memoryview(body)[data_start:end], charset, "replace")

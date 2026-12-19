@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from wirehawk.exceptions import WirehawkError
 from wirehawk.http import URL, Address, Headers, http_version_label, reason_phrase
+from wirehawk.http.charset import text_codec
 from wirehawk.json import JSONCodec, default_codec
 from wirehawk.tls import TLSInfo
 
@@ -196,18 +197,14 @@ class Response:
 
     @property
     def encoding(self) -> str:
-        ctype = self.headers.get("content-type", "")
-        m = _CHARSET_RE.search(ctype)
-        if m:
-            try:
-                info = codecs.lookup(m.group(1))
-            except LookupError:
-                return "utf-8"
-            # Server-chosen: only real text encodings, never bytes-to-bytes
-            # codecs such as bz2 / zlib / base64.
-            if getattr(info, "_is_text_encoding", True):
-                return info.name
-        return "utf-8"
+        """The codec :attr:`text` uses: the ``Content-Type`` charset, or UTF-8.
+
+        The charset is chosen by the server, so only real text encodings are
+        used; an unknown or unusable one (``undefined``, ``base64``, ...)
+        falls back to UTF-8, and undecodable bytes become U+FFFD.
+        """
+        m = _CHARSET_RE.search(self.headers.get("content-type", ""))
+        return (text_codec(m.group(1)) if m else None) or "utf-8"
 
     @property
     def text(self) -> str:

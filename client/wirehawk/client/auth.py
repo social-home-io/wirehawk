@@ -81,8 +81,25 @@ _ALGORITHMS: dict[str, Callable[[bytes], str]] = {
 }
 
 
+def _qops(challenge: dict[str, str]) -> list[str]:
+    return [q.strip() for q in challenge.get("qop", "").split(",") if q.strip()]
+
+
+def _supported(challenge: dict[str, str]) -> bool:
+    """Whether :class:`DigestAuth` can answer ``challenge`` (algorithm known; qop absent or offering auth)."""
+    if challenge.get("algorithm", "MD5").upper().removesuffix("-SESS") not in _ALGORITHMS:
+        return False
+    qops = _qops(challenge)
+    return not qops or "auth" in qops
+
+
 class DigestAuth(Auth):
-    """RFC 7616 HTTP Digest authentication (MD5, SHA-256, qop=auth)."""
+    """RFC 7616 HTTP Digest authentication (MD5, SHA-256, SHA-512-256, their ``-sess`` variants; qop=auth).
+
+    The first ``Digest`` challenge this class supports is answered. When there
+    is none (an unknown algorithm, only ``qop=auth-int``), the 401 response is
+    returned to the caller unchanged, as for a server without a Digest challenge.
+    """
 
     __slots__ = ("_last_nonce", "_nonce_count", "password", "username")
 
@@ -99,28 +116,25 @@ class DigestAuth(Auth):
         response = yield request
         if response.status_code != 401:
             return
-        challenge = next(
-            (v for v in response.headers.get_all("www-authenticate") if v.lower().startswith("digest ")), None
-        )
-        if challenge is None:
-            return
-        params = {
-            m.group(1).lower(): (m.group(2) if m.group(2) is not None else m.group(3))
-            for m in _DIGEST_PARAM.finditer(challenge[7:])
-        }
-        request.headers["Authorization"] = self._authorization(request, params)
-        yield request
+        for value in response.headers.get_all("www-authenticate"):
+            if not value.lower().startswith("digest "):
+                continue
+            params = {
+                m.group(1).lower(): (m.group(2) if m.group(2) is not None else m.group(3))
+                for m in _DIGEST_PARAM.finditer(value[7:])
+            }
+            if _supported(params):
+                request.headers["Authorization"] = self._authorization(request, params)
+                yield request
+                return
 
     def _authorization(self, request: Request, ch: dict[str, str]) -> str:
         realm = ch.get("realm", "")
         nonce = ch.get("nonce", "")
         algorithm = ch.get("algorithm", "MD5").upper()
+        h = _ALGORITHMS[algorithm.removesuffix("-SESS")]
         session = algorithm.endswith("-SESS")
-        base_alg = algorithm[:-5] if session else algorithm
-        h = _ALGORITHMS.get(base_alg)
-        if h is None:
-            raise ValueError(f"unsupported digest algorithm: {algorithm}")
-        qops = [q.strip() for q in ch.get("qop", "").split(",") if q.strip()]
+        qops = _qops(ch)
         if nonce == self._last_nonce:
             self._nonce_count += 1
         else:
@@ -135,10 +149,8 @@ class DigestAuth(Auth):
         ha2 = h(f"{request.method}:{uri}".encode())
         if "auth" in qops:
             resp = h(f"{ha1}:{nonce}:{nc}:{cnonce}:auth:{ha2}".encode())
-        elif not qops:
+        else:  # no qop (RFC 2069 compatibility)
             resp = h(f"{ha1}:{nonce}:{ha2}".encode())
-        else:
-            raise ValueError("digest qop=auth-int is not supported")
         parts = [
             f'username="{self.username}"',
             f'realm="{realm}"',

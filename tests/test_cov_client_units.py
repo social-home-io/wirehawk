@@ -254,17 +254,35 @@ def test_digest_without_qop_and_sess_algorithm():
 
 
 @pytest.mark.parametrize(
-    ("challenge", "error"),
+    "challenge",
     [
-        ('Digest realm="r", nonce="n", algorithm=SHA-1', "unsupported digest algorithm"),
-        ('Digest realm="r", nonce="n", qop="auth-int"', "auth-int is not supported"),
+        'Digest realm="r", nonce="n", algorithm=SHA-1',
+        'Digest realm="r", nonce="n", algorithm=bogus-sess',
+        'Digest realm="r", nonce="n", qop="auth-int"',
     ],
 )
-def test_digest_unsupported_challenges(challenge, error):
+def test_digest_unsupported_challenge_returns_the_401(challenge):
+    # Skipped like a missing challenge: the 401 reaches the caller, no ValueError.
     flow = DigestAuth("u", "p").auth_flow(_req())
     next(flow)
-    with pytest.raises(ValueError, match=error):
+    with pytest.raises(StopIteration):
         flow.send(_challenge(challenge))
+
+
+def test_digest_picks_first_supported_challenge():
+    request = _req()
+    flow = DigestAuth("u", "pw").auth_flow(request)
+    next(flow)
+    headers = Headers(
+        [
+            ("WWW-Authenticate", 'Digest realm="r", nonce="a", algorithm=SHA-1'),
+            ("WWW-Authenticate", 'Basic realm="b"'),
+            ("WWW-Authenticate", 'Digest realm="r", nonce="b", algorithm=SHA-256, qop="auth"'),
+        ]
+    )
+    retry = flow.send(SimpleNamespace(status_code=401, headers=headers))
+    p = _params(retry.headers["authorization"])
+    assert (p["nonce"], p["algorithm"]) == ("b", "SHA-256")
 
 
 @pytest.mark.parametrize(
