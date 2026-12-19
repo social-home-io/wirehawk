@@ -28,8 +28,21 @@ _SAFE_QUERY = "/?:@!$&'()*+,;=-._~%"
 
 _HOST_RE = re.compile(r"[a-z0-9._~!$&'()*+,;=-]+")
 
+#: Characters IDNA2003 (Python's ``idna`` codec) maps differently from
+#: IDNA2008/UTS 46 as browsers apply it: ß -> "ss" (browsers: xn--...),
+#: final sigma -> sigma, ZWNJ/ZWJ dropped. A host containing one would reach
+#: another server than in a browser, so it is refused.
+_IDNA_DEVIATIONS = {"\u00df": "sharp s", "\u03c2": "final sigma", "\u200c": "ZWNJ", "\u200d": "ZWJ"}
+
 
 def _encode_host(host: str) -> str:
+    """The ASCII (lower-case, IDNA2003-encoded) form of ``host``.
+
+    Non-ASCII names are encoded with Python's ``idna`` codec (IDNA2003; no
+    extra dependency). Names containing an IDNA2003/2008 deviation character
+    are refused rather than resolved differently from browsers; pass the
+    ``xn--`` form for those.
+    """
     if not host:
         return host
     try:
@@ -41,6 +54,12 @@ def _encode_host(host: str) -> str:
         host.encode("ascii")
         out = host.lower()
     except UnicodeEncodeError:
+        for ch, label in _IDNA_DEVIATIONS.items():
+            if ch in host.lower():
+                raise InvalidRequestError(
+                    f"host name {host!r} contains {label} (U+{ord(ch):04X}), which IDNA2003 and IDNA2008"
+                    " encode differently; use the xn-- (punycode) form of the name"
+                ) from None
         try:
             out = host.encode("idna").decode("ascii").lower()
         except UnicodeError as exc:
@@ -110,6 +129,10 @@ class URL:
         if any(c in _FORBIDDEN for c in url.strip()):
             raise InvalidRequestError("URL contains whitespace or control characters")
         url = url.strip()
+        if "\\" in url.partition("#")[0].partition("?")[0]:
+            # Browsers (WHATWG) read a backslash as "/" in http(s) URLs,
+            # urlsplit does not: http://a<backslash>@b/ names host b here and a there.
+            raise InvalidRequestError(f"invalid URL {url!r}: backslash in authority or path")
         try:
             parts = urlsplit(url)
             port = parts.port

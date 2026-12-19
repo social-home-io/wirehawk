@@ -55,6 +55,50 @@ def test_url_rejects_invalid_hosts(raw):
         URL.parse(raw)
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "http://evil.example\\@good.example/",  # browsers: host evil.example
+        "http://good.example\\evil.example/",
+        "https://h.example/a\\b",
+        "/\\evil.example/path",  # a browser resolves this protocol-relative
+    ],
+)
+def test_url_rejects_backslash_in_authority_or_path(raw):
+    with pytest.raises(InvalidRequestError, match="backslash"):
+        URL.parse(raw)
+
+
+def test_url_backslash_allowed_in_query_and_fragment():
+    u = URL.parse("http://h.example/p?q=a\\b#f\\g")
+    assert u.host == "h.example" and u.query == "q=a%5Cb" and u.fragment == "f\\g"
+
+
+def test_redirect_location_with_backslash_is_refused():
+    with pytest.raises(InvalidRequestError, match="backslash"):
+        URL.parse("http://h.example/a").join("/\\evil.example/")
+
+
+@pytest.mark.parametrize(
+    ("host", "label"),
+    [
+        ("stra\u00dfe.example", "sharp s"),
+        ("STRA\u1e9eE.example", "sharp s"),  # capital sharp s lower-cases to U+00DF
+        ("\u03c3\u03bf\u03c6\u03bf\u03c2.example", "final sigma"),
+        ("a\u200cb\u00fc.example", "ZWNJ"),
+        ("a\u200db\u00fc.example", "ZWJ"),
+    ],
+)
+def test_url_rejects_idna_deviation_characters(host, label):
+    with pytest.raises(InvalidRequestError, match=f"contains {label}.*xn--"):
+        URL.parse(f"http://{host}/")
+
+
+def test_url_punycode_form_of_deviation_host_is_accepted():
+    # The IDNA2008 form of "straße.example", as a browser sends it.
+    assert URL.parse("http://xn--strae-oqa.example/").host == "xn--strae-oqa.example"
+
+
 def test_url_rejects_bad_port():
     with pytest.raises(InvalidRequestError, match="invalid URL"):
         URL.parse("http://example.com:99999/")
