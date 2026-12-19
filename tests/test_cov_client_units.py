@@ -1,0 +1,558 @@
+"""Sans-I/O client pieces: cookie jar, auth flows, body encoding, config and option resolution."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import re
+import time
+from email.utils import formatdate
+from types import SimpleNamespace
+
+import pytest
+from wirehawk.client import (
+    USE_CLIENT_DEFAULT,
+    BasicAuth,
+    Client,
+    ClientConfig,
+    Cookie,
+    CookieJar,
+    DigestAuth,
+    FunctionAuth,
+    ProxyConfig,
+    Request,
+    Timeout,
+)
+from wirehawk.client._base import resolve_config
+from wirehawk.client.auth import Auth, NoAuth
+from wirehawk.client.encoding import FileField, RequestBodyEncoder
+from wirehawk.exceptions import InvalidRequestError
+from wirehawk.http import URL, Headers
+from wirehawk.json import default_codec
+
+# ================================================================== cookies
+
+
+def U(s: str) -> URL:
+    return URL.parse(s)
+
+
+def jar_with(url: str, *headers: str) -> CookieJar:
+    jar = CookieJar()
+    jar.extract(U(url), list(headers))
+    return jar
+
+
+@pytest.mark.parametrize(
+    ("origin", "header", "stored"),
+    [
+        ("http://a.example.com/", "k=v", True),
+        ("http://a.example.com/", "k=v; Domain=example.com", True),
+        ("http://a.example.com/", "k=v; Domain=.EXAMPLE.com", True),
+        ("http://a.example.com/", "k=v; Domain=other.com", False),  # foreign domain
+        ("http://a.example.com/", "k=v; Domain=com", False),  # top-level
+        ("http://a.example.co.uk/", "k=v; Domain=co.uk", False),  # registry suffix
+        ("http://a.example.co.uk/", "k=v; Domain=example.co.uk", True),
+        ("http://a.example.com/", "k=v; Secure", False),  # Secure from insecure origin
+        ("https://a.example.com/", "k=v; Secure", True),
+        ("https://a.example.com/", "__Secure-k=v", False),
+        ("https://a.example.com/", "__Secure-k=v; Secure", True),
+        ("https://a.example.com/", "__Host-k=v; Secure; Path=/", True),
+        ("https://a.example.com/", "__Host-k=v; Secure; Path=/sub", False),
+        ("https://a.example.com/", "__Host-k=v; Secure; Domain=example.com", False),
+        ("http://a.example.com/", 'k="v\\073evil"', False),  # quoted octal escape decodes to ';'
+        ("http://a.example.com/", 'k="v\\012x"', False),  # ... or to a control char (stdlib refuses)
+        ("http://a.example.com/", "k=v; Max-Age=0", False),  # immediately expired
+        ("http://a.example.com/", "this is not a cookie", False),  # CookieError ignored
+    ],
+)
+def test_extract_policy(origin, header, stored):
+    jar = jar_with(origin, header)
+    assert (len(jar) == 1) is stored
+
+
+def test_extract_attributes_and_expiry_forms():
+    now = time.time()
+    future = formatdate(now + 3600, usegmt=True)
+    jar = jar_with(
+        "https://h.example.com/a/b/page",
+        "m=1; Max-Age=60; HttpOnly; SameSite=Lax",
+        f"e=2; Expires={future}",
+        "badage=3; Max-Age=soon",
+        "baddate=4; Expires=notadate",
+        "rel=5; Path=relative",
+    )
+    by_name = {c.name: c for c in jar}
+    assert set(by_name) == {"m", "e", "badage", "baddate", "rel"}
+    m = by_name["m"]
+    assert m.http_only and m.same_site == "Lax" and m.host_only
+    assert m.domain == "h.example.com"
+    assert now + 50 < m.expires < now + 70
+    assert abs(by_name["e"].expires - (now + 3600)) < 5
+    assert by_name["badage"].expires is None  # unparsable Max-Age: session cookie
+    assert by_name["baddate"].expires is None
+    assert by_name["rel"].path == "/a/b"  # non-absolute Path -> default path
+
+
+@pytest.mark.parametrize(
+    ("url", "default"),
+    [("http://h/", "/"), ("http://h/x", "/"), ("http://h/a/b", "/a"), ("http://h/a/b/", "/a/b")],
+)
+def test_default_path(url, default):
+    (cookie,) = list(jar_with(url, "k=v"))
+    assert cookie.path == default
+
+
+def test_expired_cookie_deletes_existing():
+    jar = jar_with("http://h.example.com/", "k=v")
+    assert jar.get("k") == "v"
+    jar.extract(U("http://h.example.com/"), ["k=gone; Max-Age=0"])
+    assert jar.get("k") is None and len(jar) == 0
+
+
+def test_insecure_origin_cannot_shadow_secure_cookie():
+    jar = jar_with("https://h.example.com/", "sid=secret; Secure")
+    jar.extract(U("http://h.example.com/"), ["sid=evil"])
+    assert jar.get("sid") == "secret"
+    # unrelated names are fine
+    jar.extract(U("http://h.example.com/"), ["other=1"])
+    assert jar.get("other") == "1"
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://h.example.com/app/x", "deep=2; root=1; dom=3; sec=4"),
+        ("http://h.example.com/app/x", "deep=2; root=1; dom=3"),  # Secure needs https
+        ("http://h.example.com/application", "root=1; dom=3"),  # /app is not a prefix of /application
+        ("http://h.example.com/app", "deep=2; root=1; dom=3"),
+        ("http://sub.h.example.com/", "dom=3"),  # only the domain cookie reaches subdomains
+        ("http://example.com/", None),
+    ],
+)
+def test_header_for_matching_and_order(url, expected):
+    jar = CookieJar()
+    origin = U("https://h.example.com/")
+    jar.extract(origin, ["root=1; Path=/", "deep=2; Path=/app", "dom=3; Domain=h.example.com", "sec=4; Secure"])
+    assert jar.header_for(U(url)) == expected
+
+
+def test_domain_cookie_never_matches_ip_suffix():
+    c = Cookie("k", "v", "0.0.1", host_only=False)
+    assert not c.matches(U("http://10.0.0.1/"))
+    assert Cookie("k", "v", "10.0.0.1").matches(U("http://10.0.0.1/"))
+
+
+def test_header_for_drops_expired():
+    jar = CookieJar()
+    jar.set("k", "v", domain="h")
+    (c,) = list(jar)
+    c.expires = time.time() - 1
+    assert c.expired()
+    assert jar.header_for(U("http://h/")) is None
+    assert len(jar) == 0
+
+
+def test_jar_set_get_clear_and_loose_cookies():
+    jar = CookieJar({"loose": "1"})
+    jar.set("dom", "2", domain=".example.com", path="/p")
+    (c,) = list(jar)
+    assert (c.domain, c.path, c.host_only) == ("example.com", "/p", False)
+    jar.set("loose2", "3")
+    assert len(jar) == 3
+    assert jar.get("loose") == "1" and jar.get("dom") == "2" and jar.get("nope", "d") == "d"
+    assert jar.header_for(U("http://www.example.com/p/q")) == "dom=2; loose=1; loose2=3"
+    jar.clear()
+    assert len(jar) == 0 and jar.header_for(U("http://www.example.com/")) is None
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="BUG cookies.py:CookieJar.header_for returns None early when there are no domain cookies, "
+    "so cookies given as CookieJar(cookies=...) / Client(cookies=...) / jar.set(name, value) are never sent alone",
+)
+def test_loose_cookies_sent_without_domain_cookies():
+    assert CookieJar({"a": "1"}).header_for(U("http://h/")) == "a=1"
+
+
+# ===================================================================== auth
+
+
+def _req(url: str = "http://h/dir/index?x=1", method: str = "GET") -> Request:
+    return Request(method, U(url))
+
+
+def _challenge(value: str | None, status: int = 401) -> SimpleNamespace:
+    headers = Headers([("WWW-Authenticate", value)] if value else [])
+    return SimpleNamespace(status_code=status, headers=headers)
+
+
+def _md5(s: str) -> str:
+    return hashlib.md5(s.encode()).hexdigest()
+
+
+def _params(header: str) -> dict[str, str]:
+    assert header.startswith("Digest ")
+    return {k: (q if q else b) for k, q, b in re.findall(r'(\w+)=(?:"([^"]*)"|([^,\s]+))', header[7:])}
+
+
+def test_simple_auth_flows():
+    r = next(BasicAuth("u", "p").auth_flow(_req()))
+    assert r.headers["authorization"] == "Basic dTpw"
+    assert "p" not in repr(BasicAuth("u", "p"))
+    assert next(NoAuth().auth_flow(_req())).headers.get("authorization") is None
+
+    def sign(req: Request) -> Request:
+        req.headers["X-Sig"] = req.method + req.url.path
+        return req
+
+    assert next(FunctionAuth(sign).auth_flow(_req())).headers["x-sig"] == "GET/dir/index"
+    with pytest.raises(TypeError):
+        Auth()  # type: ignore[abstract]
+
+
+def run_digest(auth: DigestAuth, challenge: str, request: Request | None = None) -> dict[str, str]:
+    request = request or _req()
+    flow = auth.auth_flow(request)
+    first = next(flow)
+    assert "authorization" not in first.headers
+    retry = flow.send(_challenge(challenge))
+    with pytest.raises(StopIteration):
+        flow.send(_challenge(None, 200))
+    return _params(retry.headers["authorization"])
+
+
+def test_digest_qop_auth_md5_and_nonce_count():
+    auth = DigestAuth("alice", "pw")
+    assert repr(auth) == "DigestAuth(username='alice')"
+    ch = 'Digest realm="r", nonce="n1", qop="auth,auth-int", opaque="op"'
+    p = run_digest(auth, ch)
+    ha1, ha2 = _md5("alice:r:pw"), _md5("GET:/dir/index?x=1")
+    assert p["uri"] == "/dir/index?x=1" and p["opaque"] == "op" and p["algorithm"] == "MD5"
+    assert p["nc"] == "00000001"
+    assert p["response"] == _md5(f"{ha1}:n1:{p['nc']}:{p['cnonce']}:auth:{ha2}")
+    assert run_digest(auth, ch)["nc"] == "00000002"  # same nonce: count increments
+    assert run_digest(auth, ch.replace("n1", "n2"))["nc"] == "00000001"
+
+
+def test_digest_without_qop_and_sess_algorithm():
+    p = run_digest(DigestAuth("u", "pw"), 'Digest realm="r", nonce="n"')
+    assert "qop" not in p and "nc" not in p
+    assert p["response"] == _md5(f"{_md5('u:r:pw')}:n:{_md5('GET:/dir/index?x=1')}")
+
+    p = run_digest(DigestAuth("u", "pw"), 'Digest realm="r", nonce="n", qop="auth", algorithm=SHA-256-sess')
+    sha = lambda s: hashlib.sha256(s.encode()).hexdigest()  # noqa: E731
+    ha1 = sha(f"{sha('u:r:pw')}:n:{p['cnonce']}")
+    expected = sha(f"{ha1}:n:{p['nc']}:{p['cnonce']}:auth:{sha('GET:/dir/index?x=1')}")
+    assert p["algorithm"] == "SHA-256-SESS" and p["response"] == expected
+
+
+@pytest.mark.parametrize(
+    ("challenge", "error"),
+    [
+        ('Digest realm="r", nonce="n", algorithm=SHA-1', "unsupported digest algorithm"),
+        ('Digest realm="r", nonce="n", qop="auth-int"', "auth-int is not supported"),
+    ],
+)
+def test_digest_unsupported_challenges(challenge, error):
+    flow = DigestAuth("u", "p").auth_flow(_req())
+    next(flow)
+    with pytest.raises(ValueError, match=error):
+        flow.send(_challenge(challenge))
+
+
+@pytest.mark.parametrize(
+    "response", [_challenge(None, 200), _challenge('Basic realm="x"'), _challenge(None)], ids=["ok", "basic", "none"]
+)
+def test_digest_gives_up_without_digest_challenge(response):
+    flow = DigestAuth("u", "p").auth_flow(_req())
+    next(flow)
+    with pytest.raises(StopIteration):
+        flow.send(response)
+
+
+# ================================================================= encoding
+
+
+ENC = RequestBodyEncoder(default_codec)
+
+
+def test_encode_variants():
+    assert ENC.encode() == ENC.encode(content=None)
+    assert ENC.encode().content is None
+    assert ENC.encode(content="h\u00e9").content == "h\u00e9".encode()
+    assert ENC.encode(content=bytearray(b"ab")).content == b"ab"
+    j = ENC.encode(json=None, json_given=True)
+    assert (j.content, j.content_type) == (b"null", "application/json")
+    form = ENC.encode(data={"a": [1, 2], "b": True, "c": False, "d": None, "e": "x y"})
+    assert form.content == b"a=1&a=2&b=true&c=false&e=x+y"
+    assert form.content_type == "application/x-www-form-urlencoded"
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"content": b"x", "data": {"a": 1}},
+        {"content": b"x", "json": 1, "json_given": True},
+        {"data": {"a": 1}, "json": 1, "json_given": True},
+    ],
+)
+def test_encode_rejects_multiple_bodies(kwargs):
+    with pytest.raises(ValueError, match="only one of"):
+        ENC.encode(**kwargs)
+
+
+@pytest.mark.parametrize(
+    ("value", "filename", "data", "ctype"),
+    [
+        (b"raw", "f", b"raw", "application/octet-stream"),
+        ("text", "f", b"text", "application/octet-stream"),
+        (("a.txt", b"x"), "a.txt", b"x", "text/plain"),
+        (("a.bin", "x", "application/x-custom"), "a.bin", b"x", "application/x-custom"),
+        ((None, b"x"), None, b"x", "application/octet-stream"),
+        (io.StringIO("str io"), "f", b"str io", "application/octet-stream"),
+    ],
+)
+def test_file_field_inputs(value, filename, data, ctype):
+    f = FileField.from_input("f", value)
+    assert (f.filename, f.data, f.content_type) == (filename, data, ctype)
+
+
+def test_file_field_uses_basename_of_file_objects(tmp_path):
+    p = tmp_path / "report.json"
+    p.write_bytes(b"{}")
+    with p.open("rb") as fh:
+        f = FileField.from_input("upload", fh)
+    assert (f.filename, f.data, f.content_type) == ("report.json", b"{}", "application/json")
+
+
+def test_multipart_layout_and_quoting():
+    body = ENC.encode(data={"a": ["1", "2"]}, files=[('we"ird\r\nname', ("f\u00e9.txt", b"DATA"))])
+    boundary = body.content_type.split("boundary=")[1]
+    text = body.content.decode()
+    assert body.content_type.startswith("multipart/form-data; ")
+    assert text.count('name="a"') == 2
+    assert 'name="we%22ird%0D%0Aname"; filename="f\u00e9.txt"' in text
+    assert "Content-Type: text/plain\r\n\r\nDATA\r\n" in text
+    assert text.endswith(f"--{boundary}--\r\n")
+
+
+# =================================================================== config
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, Timeout(None, None, None, None)),
+        (2, Timeout(2.0, 2.0, 2.0, 2.0)),
+        (Timeout(connect=1.0), Timeout(connect=1.0)),
+    ],
+)
+def test_timeout_of(value, expected):
+    assert Timeout.of(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("url", "scheme", "host", "port", "username", "password", "authorization"),
+    [
+        ("http://proxy:3128", "http", "proxy", 3128, "", "", ""),
+        ("http://proxy", "http", "proxy", 80, "", "", ""),
+        ("https://proxy", "https", "proxy", 443, "", "", ""),
+        ("socks5://proxy", "socks5", "proxy", 1080, "", "", ""),
+        ("socks5h://u%40x:p%3A@proxy:9050", "socks5h", "proxy", 9050, "u@x", "p:", ""),
+        ("HTTP://u%40x:p%3A@proxy:8080", "http", "proxy", 8080, "", "", "Basic dUB4OnA6"),
+    ],
+)
+def test_proxy_to_native(url, scheme, host, port, username, password, authorization):
+    o = ProxyConfig(url).to_native()
+    assert (o.scheme, o.host, o.port, o.username, o.password, o.authorization) == (
+        scheme,
+        host,
+        port,
+        username,
+        password,
+        authorization,
+    )
+
+
+def test_proxy_headers_override_authorization_and_parsed():
+    cfg = ProxyConfig("http://u:p@proxy:1", headers={"Proxy-Authorization": "Bearer t"})
+    assert cfg.to_native().authorization == "Bearer t"
+    assert cfg.parsed.host == "proxy" and cfg.parsed.port == 1
+
+
+def test_proxy_rejects_unknown_scheme():
+    with pytest.raises(ValueError, match="unsupported proxy scheme: ftp"):
+        ProxyConfig("ftp://proxy").to_native()
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="BUG config.py:ProxyConfig.to_native: schemeless proxy URLs ('host:port', common in *_PROXY "
+    "variables) are mis-parsed by urlsplit - 'proxy.local:3128' becomes scheme 'proxy.local'",
+)
+def test_proxy_schemeless_url_defaults_to_http():
+    o = ProxyConfig("proxy.local:3128").to_native()
+    assert (o.scheme, o.host, o.port) == ("http", "proxy.local", 3128)
+
+
+PROXY_VARS = ("http_proxy", "https_proxy", "all_proxy", "no_proxy", "REQUEST_METHOD")
+
+
+@pytest.fixture
+def clean_env(monkeypatch):
+    for name in PROXY_VARS:
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.upper(), raising=False)
+    return monkeypatch
+
+
+@pytest.mark.parametrize(
+    ("env", "scheme", "host", "expected"),
+    [
+        ({}, "http", "h", None),
+        ({"HTTP_PROXY": "http://p:1"}, "http", "h", "http://p:1"),
+        ({"https_proxy": "http://s:1"}, "https", "h", "http://s:1"),
+        ({"HTTPS_PROXY": "http://s:1"}, "http", "h", None),  # scheme-specific
+        ({"ALL_PROXY": "socks5://a:1"}, "https", "h", "socks5://a:1"),
+        ({"HTTP_PROXY": "http://p:1", "NO_PROXY": "*"}, "http", "h", None),
+        ({"HTTP_PROXY": "http://p:1", "NO_PROXY": "x, .example.com"}, "http", "api.example.com", None),
+        ({"HTTP_PROXY": "http://p:1", "NO_PROXY": "example.com"}, "http", "example.com", None),
+        ({"HTTP_PROXY": "http://p:1", "NO_PROXY": "example.com"}, "http", "badexample.com", "http://p:1"),
+        # httpoxy: under CGI only the lowercase variable is trusted
+        ({"REQUEST_METHOD": "GET", "HTTP_PROXY": "http://evil:1"}, "http", "h", None),
+        ({"REQUEST_METHOD": "GET", "http_proxy": "http://good:1"}, "http", "h", "http://good:1"),
+    ],
+)
+def test_proxy_from_environment(clean_env, env, scheme, host, expected):
+    for k, v in env.items():
+        clean_env.setenv(k, v)
+    got = ProxyConfig.from_environment(scheme, host)
+    assert (got.url if got else None) == expected
+
+
+def test_client_resolves_env_proxy_once_per_origin(clean_env):
+    clean_env.setenv("HTTP_PROXY", "http://p:1")
+    clean_env.setenv("NO_PROXY", "direct.test")
+    c = Client(ClientConfig(trust_env=True))
+    try:
+        assert c._proxy_for(U("http://x.test/")).url == "http://p:1"
+        assert c._proxy_for(U("http://direct.test/")) is None
+        clean_env.setenv("HTTP_PROXY", "http://changed:1")
+        assert c._proxy_for(U("http://x.test/")).url == "http://p:1"  # cached
+        assert Client(ClientConfig(trust_env=False))._proxy_for(U("http://x.test/")) is None
+        explicit = Client(ClientConfig(trust_env=True), proxy="http://explicit:2")
+        assert explicit._proxy_for(U("http://x.test/")).url == "http://explicit:2"
+    finally:
+        c.close()
+
+
+# =========================================================== option merging
+
+
+def test_resolve_config_shortcuts(tmp_path):
+    base = ClientConfig(trust_env=False)
+    assert resolve_config(base, {}) is base
+    cfg = resolve_config(
+        base,
+        {
+            "verify": False,
+            "cert": ("c.pem", "k.pem", "pw"),
+            "timeout": 3,
+            "proxy": "http://p:1",
+            "follow_redirects": False,
+            "max_redirects": 4,
+            "http2": False,
+        },
+    )
+    assert cfg.tls.verify is False
+    assert (cfg.tls.cert_file, cfg.tls.key_file, cfg.tls.key_password) == ("c.pem", "k.pem", "pw")
+    assert cfg.timeout == Timeout(3.0, 3.0, 3.0, 3.0)
+    assert cfg.proxy == ProxyConfig("http://p:1")
+    assert (cfg.redirects.follow, cfg.redirects.max_redirects) == (False, 4)
+    assert cfg.http2 is False and cfg.trust_env is False
+
+    cfg = resolve_config(None, {"verify": str(tmp_path / "ca.pem"), "cert": "both.pem", "proxy": None})
+    assert cfg.tls.ca_file == str(tmp_path / "ca.pem")
+    assert (cfg.tls.cert_file, cfg.tls.key_file) == ("both.pem", None)
+    assert cfg.proxy is None
+    assert resolve_config(None, {"cert": ("c.pem",)}).tls.key_file is None
+
+    with pytest.raises(TypeError, match="unexpected client option: 'bogus'"):
+        resolve_config(None, {"bogus": 1})
+
+
+def test_client_auth_coercion():
+    calls = []
+
+    def hook(req: Request) -> Request:
+        calls.append(req)
+        return req
+
+    cfg = ClientConfig(trust_env=False)
+    assert isinstance(Client(cfg, auth=hook).auth, FunctionAuth)
+    assert Client(cfg, auth=("u", "p")).auth == BasicAuth("u", "p")
+    assert isinstance(Client(cfg).auth, NoAuth)
+    with pytest.raises(TypeError, match="auth must be"):
+        Client(cfg, auth=42)  # type: ignore[arg-type]
+    assert repr(USE_CLIENT_DEFAULT) == "USE_CLIENT_DEFAULT"
+
+
+def test_build_request_merging():
+    with Client(ClientConfig(trust_env=False), base_url="http://h:8080/api/", headers={"X-A": "1"}) as c:
+        r = c.build_request(
+            "post",
+            "users#frag",
+            params={"q": "a b"},
+            headers={"Cookie": "pre=0"},
+            cookies={"a": "1", "b": "2"},
+            json={"k": 1},
+            timeout=5,
+        )
+        assert r.method == "POST"
+        assert str(r.url) == "http://h:8080/api/users?q=a+b"
+        assert r.headers["cookie"] == "pre=0; a=1; b=2"
+        assert r.headers["content-type"] == "application/json" and r.content == b'{"k":1}'
+        assert r.headers["x-a"] == "1" and r.timeout == Timeout(5.0, 5.0, 5.0, 5.0)
+
+        r = c.build_request("GET", "http://u:p@other/x", cookies={"only": "1"}, data={"f": 1})
+        assert r.headers["authorization"] == "Basic dTpw"
+        assert (r.url.username, r.url.password) == ("", "")
+        assert r.headers["cookie"] == "only=1"
+        r = c.build_request("GET", "http://u:p@other/x", headers={"Authorization": "Bearer keep"})
+        assert r.headers["authorization"] == "Bearer keep"
+        r = c.build_request("POST", "/x", content=b"raw", headers={"Content-Type": "text/custom"})
+        assert r.headers["content-type"] == "text/custom" and r.timeout is None
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "url", "error"),
+    [
+        ({}, "/relative", "without base_url"),
+        ({}, "ftp://h/x", "unsupported URL scheme"),
+        ({"base_url": "ftp://h/"}, "x", "unsupported URL scheme"),
+    ],
+)
+def test_build_request_rejects(kwargs, url, error):
+    with Client(ClientConfig(trust_env=False), **kwargs) as c, pytest.raises(InvalidRequestError, match=error):
+        c.build_request("GET", url)
+
+
+@pytest.mark.parametrize(
+    ("base_url", "url", "expected"),
+    [
+        (None, "ws://h/s", "ws://h/s"),
+        (None, "wss://h/s", "wss://h/s"),
+        (None, "http://h/s", "ws://h/s"),
+        (None, "https://h:8443/s", "wss://h:8443/s"),
+        ("https://h/api", "s", "wss://h/api/s"),
+    ],
+)
+def test_ws_target(base_url, url, expected):
+    with Client(ClientConfig(trust_env=False), base_url=base_url) as c:
+        assert str(c._ws_target(url)) == expected
+
+
+def test_ws_target_rejects_other_schemes():
+    with Client(ClientConfig(trust_env=False)) as c, pytest.raises(InvalidRequestError):
+        c._ws_target("ftp://h/")

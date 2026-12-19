@@ -1,0 +1,494 @@
+"""WebSockets: server handshake validation and the shared Async/Sync WebSocket session API."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import os
+import socket
+import struct
+import threading
+
+import pytest
+from wirehawk import WebSocketClosed, WebSocketError
+from wirehawk.client import AsyncClient, Client, ClientConfig
+from wirehawk.web import Application, Request, SyncRequest, WebSocketConfig, WSMsgType
+
+CFG = ClientConfig(trust_env=False)
+KEY = "dGhlIHNhbXBsZSBub25jZQ=="  # RFC 6455 sample key
+ACCEPT = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+
+
+def raw_request(port: int, data: bytes) -> bytes:
+    """Send ``data`` and return the response head (up to the blank line)."""
+    with socket.create_connection(("127.0.0.1", port), timeout=2) as s:
+        s.sendall(data)
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+    return buf
+
+
+def handshake(path: str = "/hs", *, extra: str = "", key: str | None = KEY, version: str = "13", method="GET") -> bytes:
+    lines = [f"{method} {path} HTTP/1.1", "Host: x", "Upgrade: websocket", "Connection: Upgrade"]
+    if key is not None:
+        lines.append(f"Sec-WebSocket-Key: {key}")
+    if version:
+        lines.append(f"Sec-WebSocket-Version: {version}")
+    return ("\r\n".join(lines) + "\r\n" + extra + "\r\n").encode()
+
+
+def hs_app() -> Application:
+    app = Application()
+
+    @app.websocket("/hs")
+    async def hs(request: Request) -> None:
+        cfg = WebSocketConfig(compression=request.query.get("deflate") == "1")
+        ws = await request.websocket(protocols=["v2", "v1"], config=cfg, headers={"X-Extra": "yes"})
+        await ws.close()
+
+    @app.route("*", "/any-ws")
+    async def any_ws(request: Request) -> None:
+        await request.websocket()
+
+    @app.get("/sync-hs")
+    def sync_hs(request: SyncRequest) -> None:
+        ws = request.websocket(protocols=["only"])
+        ws.close()
+
+    return app
+
+
+# ------------------------------------------------------------------ handshake
+@pytest.mark.parametrize(
+    ("request_bytes", "status", "needle"),
+    [
+        (handshake(), b"101", f"Sec-WebSocket-Accept: {ACCEPT}".encode()),
+        (handshake(extra="Sec-WebSocket-Protocol: v0, v1\r\n"), b"101", b"Sec-WebSocket-Protocol: v1"),
+        (handshake(extra="Sec-WebSocket-Protocol: v1\r\nSec-WebSocket-Protocol: v2\r\n"), b"101", b"Protocol: v2"),
+        (handshake(), b"101", b"X-Extra: yes"),
+        (handshake(key="short"), b"400", b"invalid Sec-WebSocket-Key"),
+        (handshake(key=None), b"400", b"invalid Sec-WebSocket-Key"),
+        (handshake(extra=f"Sec-WebSocket-Key: {KEY}\r\n"), b"400", b"invalid Sec-WebSocket-Key"),  # duplicated
+        (handshake(version="8"), b"400", b"Sec-WebSocket-Version: 13"),
+        (handshake(version=""), b"400", b"unsupported WebSocket version"),
+        (handshake("/any-ws", method="POST"), b"400", b"not a WebSocket upgrade request"),
+    ],
+)
+def test_handshake_validation(serve, request_bytes, status, needle):
+    with serve(hs_app()) as srv:
+        head = raw_request(srv.server.addresses[0].port, request_bytes)
+    assert head.startswith(b"HTTP/1.1 " + status), head
+    assert needle in head, head
+
+
+def test_handshake_without_connection_upgrade(serve):
+    with serve(hs_app()) as srv:
+        port = srv.server.addresses[0].port
+        req = handshake().replace(b"Connection: Upgrade", b"Connection: keep-alive, Upgrade-ish")
+        head = raw_request(port, req)
+    # Without "Connection: upgrade" the request is a plain GET as far as HTTP/1.1 goes.
+    assert head.startswith(b"HTTP/1.1 400"), head
+
+
+def test_handshake_subprotocol_absent_when_no_overlap(serve):
+    with serve(hs_app()) as srv:
+        head = raw_request(srv.server.addresses[0].port, handshake(extra="Sec-WebSocket-Protocol: v9\r\n"))
+    assert head.startswith(b"HTTP/1.1 101") and b"Sec-WebSocket-Protocol" not in head
+
+
+@pytest.mark.parametrize(("query", "negotiated"), [("?deflate=1", True), ("", False)])
+def test_handshake_deflate_follows_handler_config(serve, query, negotiated):
+    ext = "Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n"
+    with serve(hs_app()) as srv:
+        head = raw_request(srv.server.addresses[0].port, handshake("/hs" + query, extra=ext))
+    assert head.startswith(b"HTTP/1.1 101")
+    assert (b"permessage-deflate" in head) is negotiated
+
+
+def test_sync_handler_handshake_and_is_websocket(serve):
+    app = hs_app()
+    seen: list[bool] = []
+
+    @app.get("/probe")
+    def probe(request: SyncRequest) -> None:
+        seen.append(request.is_websocket)
+        request.websocket().close()
+
+    with serve(app) as srv, Client(config=CFG) as c:
+        base = srv.url().replace("http", "ws")
+        with c.websocket(base + "/sync-hs", subprotocols=["x", "only"]) as ws:
+            assert ws.subprotocol == "only"
+            assert ws.receive().type is WSMsgType.CLOSE
+        with c.websocket(base + "/probe") as ws:
+            assert ws.receive().close_code == 1000
+    assert seen == [True]
+
+
+# ------------------------------------------------------------------ session API
+def session_app(events: list) -> Application:
+    app = Application()
+
+    @app.websocket("/a")
+    async def a(request: Request) -> None:
+        async with await request.websocket() as ws:
+            obj = await ws.receive_json()  # text JSON
+            await ws.send_json(obj)
+            await ws.send_json(obj, binary=True)
+            events.append(("a-bin-json", await ws.receive_json()))  # binary JSON
+            await ws.send_bytes(bytearray(b"ba"))
+            await ws.send_bytes(memoryview(b"mv"))
+            try:
+                await ws.receive_text()  # a binary frame arrives
+            except WebSocketError as exc:
+                await ws.send_text(str(exc))
+            try:
+                await ws.receive_bytes()  # a text frame arrives
+            except WebSocketError as exc:
+                await ws.send_text(str(exc))
+            await ws.ping(b"p")
+            async for msg in ws:  # iterate until the client's close frame
+                await ws.send_text(f"echo:{msg.data}")
+            events.append(("a-closed", ws.closed, ws.close_code))
+            again = await ws.receive()  # cached close message
+            events.append(("a-again", again.type, again.close_code, again.reason))
+            try:
+                await ws.send_text("late")
+            except WebSocketClosed as exc:
+                events.append(("a-late", exc.code))
+            try:
+                await ws.receive_json()
+            except WebSocketClosed as exc:
+                events.append(("a-json-after-close", exc.code))
+        # __aexit__ -> close() on an already closed socket is a no-op
+
+    @app.websocket("/s")
+    def s(request: SyncRequest) -> None:
+        with request.websocket() as ws:
+            obj = ws.receive_json()
+            ws.send_json(obj)
+            ws.send_json(obj, binary=True)
+            events.append(("s-bin-json", ws.receive_json()))
+            ws.send_bytes(bytearray(b"ba"))
+            ws.send_bytes(memoryview(b"mv"))
+            try:
+                ws.receive_text()
+            except WebSocketError as exc:
+                ws.send_text(str(exc))
+            try:
+                ws.receive_bytes()
+            except WebSocketError as exc:
+                ws.send_text(str(exc))
+            ws.ping(b"p")
+            for msg in ws:
+                ws.send_text(f"echo:{msg.data}")
+            events.append(("s-closed", ws.closed, ws.close_code))
+            again = ws.receive()
+            events.append(("s-again", again.type, again.close_code, again.reason))
+            try:
+                ws.send_text("late")
+            except WebSocketClosed as exc:
+                events.append(("s-late", exc.code))
+            try:
+                ws.receive_json()
+            except WebSocketClosed as exc:
+                events.append(("s-json-after-close", exc.code))
+
+    return app
+
+
+def _expected_events(side: str) -> list:
+    return [
+        (f"{side}-bin-json", [1, 2]),
+        (f"{side}-closed", True, 4001),
+        (f"{side}-again", WSMsgType.CLOSE, 4001, "done"),
+        (f"{side}-late", 4001),
+        (f"{side}-json-after-close", 4001),
+    ]
+
+
+@pytest.mark.parametrize("side", ["a", "s"])
+def test_session_api_sync_client(serve, side):
+    events: list = []
+    with serve(session_app(events)) as srv, Client(config=CFG) as c:
+        ws = c.websocket(srv.url().replace("http", "ws") + f"/{side}")
+        with ws:
+            assert not ws.closed and ws.close_code is None
+            ws.send_json({"k": "v"})
+            assert ws.receive_json() == {"k": "v"}
+            msg = ws.receive()
+            assert msg.type is WSMsgType.BINARY and msg.json() == {"k": "v"}
+            ws.send_json([1, 2], binary=True)
+            assert ws.receive_bytes() == b"ba"
+            assert ws.receive_bytes() == b"mv"
+            ws.send_bytes(b"\x00")
+            assert ws.receive_text() == "expected TEXT message, got BINARY"
+            ws.send_text("t")
+            assert ws.receive_text() == "expected BINARY message, got TEXT"
+            ws.ping()
+            ws.send_text("it")
+            assert ws.receive_text() == "echo:it"
+            ws.close(4001, "done")
+            assert ws.closed
+            ws.close()  # already closed: no-op
+            with pytest.raises(WebSocketClosed):
+                ws.send_text("late")
+    assert events == _expected_events(side)
+
+
+@pytest.mark.parametrize("side", ["a", "s"])
+async def test_session_api_async_client(serve, side):
+    events: list = []
+    with serve(session_app(events)) as srv:
+        async with AsyncClient(config=CFG) as c:
+            async with await c.websocket(srv.url().replace("http", "ws") + f"/{side}") as ws:
+                await ws.send_json({"k": "v"})
+                assert await ws.receive_json() == {"k": "v"}
+                assert await ws.receive_json() == {"k": "v"}  # binary JSON is accepted too
+                await ws.send_json([1, 2], binary=True)
+                assert await ws.receive_bytes() == b"ba"
+                assert await ws.receive_bytes() == b"mv"
+                await ws.send_bytes(bytearray(b"\x00"))
+                assert await ws.receive_text() == "expected TEXT message, got BINARY"
+                await ws.send_text("t")
+                assert await ws.receive_text() == "expected BINARY message, got TEXT"
+                await ws.ping(b"x")
+                await ws.send_text("it")
+                assert await ws.receive_text() == "echo:it"
+                await ws.close(4001, "done")
+                assert ws.closed and ws.close_code == 4001
+                await ws.close()  # no-op
+                assert (await ws.receive()).type is WSMsgType.CLOSE
+                with pytest.raises(WebSocketClosed) as info:
+                    await ws.send_bytes(b"late")
+                assert info.value.code == 4001
+    assert events == _expected_events(side)
+
+
+def server_close_app() -> Application:
+    app = Application()
+
+    @app.websocket("/close")
+    async def close(request: Request) -> None:
+        ws = await request.websocket()
+        await ws.receive()
+        await ws.close(4002, "server bye")
+
+    return app
+
+
+async def test_receive_helpers_raise_on_server_close(serve):
+    with serve(server_close_app()) as srv:
+        url = srv.url().replace("http", "ws") + "/close"
+        async with AsyncClient(config=CFG) as c:
+            for helper in ("receive_text", "receive_bytes", "receive_json"):
+                ws = await c.websocket(url)
+                await ws.send_text("go")
+                with pytest.raises(WebSocketClosed) as info:
+                    await getattr(ws, helper)()
+                assert (info.value.code, ws.close_code) == (4002, 4002)
+                await ws.close()
+        with Client(config=CFG) as sc:
+            ws = sc.websocket(url)
+            ws.send_text("go")
+            with pytest.raises(WebSocketClosed):
+                ws.receive_json()
+            assert [m.type for m in ws] == []  # iteration ends immediately once closed
+            ws.close()
+
+
+def abort_app() -> Application:
+    app = Application()
+
+    @app.websocket("/abort")
+    async def abort(request: Request) -> None:
+        ws = await request.websocket()
+        await ws.receive()
+        ws.abort()
+
+    @app.websocket("/sync-abort")
+    def sync_abort(request: SyncRequest) -> None:
+        ws = request.websocket()
+        ws.receive()
+        ws.abort()
+
+    return app
+
+
+@pytest.mark.parametrize("path", ["/abort", "/sync-abort"])
+async def test_peer_abort_surfaces_as_error(serve, path):
+    with serve(abort_app()) as srv:
+        url = srv.url().replace("http", "ws") + path
+        async with AsyncClient(config=CFG) as c:
+            ws = await c.websocket(url)
+            await ws.send_text("go")
+            msg = await ws.receive()
+            assert msg.type in (WSMsgType.ERROR, WSMsgType.CLOSE)
+            if msg.type is WSMsgType.ERROR:
+                with pytest.raises(WebSocketError):
+                    ws._expect(msg, WSMsgType.TEXT)
+            assert [m async for m in ws] == []
+            await ws.close()  # returns promptly on a dead connection
+        with Client(config=CFG) as sc:
+            ws = sc.websocket(url)
+            ws.send_text("go")
+            assert list(ws) == []
+            ws.close()
+
+
+def test_client_abort(serve):
+    with serve(server_close_app()) as srv, Client(config=CFG) as c:
+        ws = c.websocket(srv.url().replace("http", "ws") + "/close")
+        ws.abort()
+        assert ws.receive().type in (WSMsgType.ERROR, WSMsgType.CLOSE)  # the local abort ends the session
+        assert ws.closed
+
+
+def test_large_compressed_echo_roundtrip(serve):
+    app = Application()
+
+    @app.websocket("/echo")
+    def echo(request: SyncRequest) -> None:
+        with request.websocket() as ws:
+            for msg in ws:
+                ws.send_bytes(msg.data if isinstance(msg.data, bytes) else msg.data.encode())
+
+    payload = base64.b64encode(os.urandom(64 * 1024))
+    with serve(app) as srv, Client(config=CFG) as c:
+        with c.websocket(srv.url().replace("http", "ws") + "/echo") as ws:
+            assert "permessage-deflate" in ws.extensions
+            ws.send_bytes(payload)
+            assert ws.receive_bytes() == payload
+
+
+# ------------------------------------------------------------------ RFC 8441 extended CONNECT (h2c, raw frames)
+def _h2_frame(ftype: int, flags: int, stream: int, payload: bytes = b"") -> bytes:
+    return struct.pack(">I", len(payload))[1:] + bytes([ftype, flags]) + struct.pack(">I", stream) + payload
+
+
+def _hpack_literal(name: str, value: str) -> bytes:
+    """Literal header field without indexing, new name, no Huffman (RFC 7541 6.2.2)."""
+    n, v = name.encode(), value.encode()
+    assert len(n) < 127 and len(v) < 127
+    return b"\x00" + bytes([len(n)]) + n + bytes([len(v)]) + v
+
+
+def _h2_connect(port: int, protocol: str) -> tuple[bytes, bytes]:
+    """Send an extended CONNECT on stream 1; return (response header block, first DATA payload)."""
+    block = b"".join(
+        _hpack_literal(k, v)
+        for k, v in (
+            (":method", "CONNECT"),
+            (":protocol", protocol),
+            (":scheme", "http"),
+            (":path", "/h2ws"),
+            (":authority", "x"),
+            ("sec-websocket-version", "13"),
+        )
+    )
+    preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+    headers = data = None
+    with socket.create_connection(("127.0.0.1", port), timeout=2) as s:
+        s.sendall(preface + _h2_frame(4, 0, 0) + _h2_frame(1, 0x4, 1, block))  # SETTINGS, HEADERS(END_HEADERS)
+        buf = b""
+        while data is None:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+            while len(buf) >= 9 and len(buf) >= 9 + int.from_bytes(buf[:3], "big"):
+                length = int.from_bytes(buf[:3], "big")
+                ftype, stream, payload = buf[3], int.from_bytes(buf[5:9], "big") & 0x7FFFFFFF, buf[9 : 9 + length]
+                buf = buf[9 + length :]
+                if stream == 1 and ftype == 1:
+                    headers = payload
+                elif stream == 1 and ftype == 0 and data is None:
+                    data = payload
+    assert headers is not None and data is not None
+    return headers, data
+
+
+def test_extended_connect_websocket_over_h2c(serve):
+    app = Application()
+    seen: list[tuple] = []
+
+    @app.websocket("/h2ws")
+    async def h2ws(request: Request) -> None:
+        seen.append((request.method, request.version, request.is_websocket))
+        ws = await request.websocket(headers={"x-extra": "1"})
+        await ws.send_text("hi")
+        await ws.close()
+
+    with serve(app) as srv:
+        port = srv.server.addresses[0].port
+        headers, data = _h2_connect(port, "websocket")
+        assert headers[0] == 0x88  # HPACK static index 8 -> ":status: 200" (no 101, no accept key)
+        assert data == b"\x81\x02hi"  # unmasked server text frame inside the DATA frame
+        headers, data = _h2_connect(port, "chat")
+        assert headers[0] == 0x8C  # HPACK static index 12 -> ":status: 400"
+        assert data == b"not a WebSocket CONNECT request"
+    assert seen == [("CONNECT", "2", True), ("CONNECT", "2", False)]
+
+
+# ------------------------------------------------ concurrent receive() (the only native ERROR message)
+class SilentPeer:
+    """A raw WebSocket 'server' that completes the handshake and then never sends anything."""
+
+    def __init__(self) -> None:
+        self.sock = socket.create_server(("127.0.0.1", 0))
+        self.port = self.sock.getsockname()[1]
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self) -> None:
+        conn, _ = self.sock.accept()
+        with conn:
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                buf += conn.recv(4096)
+            key = next(
+                line.split(b":", 1)[1].strip()
+                for line in buf.split(b"\r\n")
+                if line.lower().startswith(b"sec-websocket-key")
+            )
+            accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+            conn.sendall(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n"
+            )
+            try:
+                while conn.recv(4096):
+                    pass
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        self.sock.close()
+        self.thread.join(2)
+
+
+async def test_concurrent_receive_is_an_error_and_close_stops_draining():
+    peer = SilentPeer()
+    cfg = ClientConfig(trust_env=False, websocket=WebSocketConfig(compression=False))
+    try:
+        async with AsyncClient(config=cfg) as c:
+            ws = await c.websocket(f"ws://127.0.0.1:{peer.port}/")
+            loop = asyncio.get_running_loop()
+            # eager_start runs each call up to its native receive() before the next one starts.
+            first = asyncio.Task(ws.receive_text(), loop=loop, eager_start=True)
+            second = asyncio.Task(ws.receive_text(), loop=loop, eager_start=True)
+            with pytest.raises(WebSocketError, match="concurrent receive"):
+                await second
+            # close(): the drain receive() collides with the pending one -> ERROR -> stop draining.
+            await ws.close(1000)
+            assert not first.done()
+            ws.abort()
+            with pytest.raises(WebSocketClosed) as info:
+                await first
+            assert info.value.code == 1000  # the code this side sent in its close frame
+    finally:
+        peer.close()

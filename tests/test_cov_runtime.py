@@ -1,0 +1,320 @@
+"""The native-completion bridge (LoopBridge) and engine provider."""
+
+from __future__ import annotations
+
+import asyncio
+import gc
+import http.client
+import os
+import threading
+import weakref
+from collections.abc import Callable
+from typing import Any
+
+import pytest
+from wirehawk import _core
+from wirehawk._runtime import bridge as bridge_mod
+from wirehawk._runtime.bridge import LoopBridge
+from wirehawk._runtime.engine import EngineProvider
+from wirehawk.web import Application, ExecutionConfig, ListenConfig, Request, Response, Server, ServerConfig
+
+DEADLINE = 4.0
+
+
+# ---------------------------------------------------------------- engine
+def test_dedicated_engine_needs_a_thread() -> None:
+    with pytest.raises(ValueError, match="at least one I/O thread"):
+        EngineProvider.dedicated(0)
+    assert EngineProvider.dedicated(1) is not None
+
+
+def test_shared_engine_is_cached_per_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    a = EngineProvider.shared()
+    assert EngineProvider.shared() is a
+    assert 1 <= EngineProvider.default_threads() <= 4
+    # after a fork (different pid) a fresh engine is created
+    monkeypatch.setattr(EngineProvider, "_pid", -1)
+    b = EngineProvider.shared()
+    assert b is not a
+    assert EngineProvider._pid == os.getpid()
+
+
+# ---------------------------------------------------------------- registry / close
+async def test_for_loop_caches_per_loop_and_close_is_idempotent() -> None:
+    loop = asyncio.get_running_loop()
+    b = LoopBridge.current()
+    assert LoopBridge.for_loop(loop) is b
+    assert b.loop is loop and not b.closed
+    assert b.native.fd >= 0
+    b.close()
+    assert b.closed
+    b.close()  # idempotent
+    # a closed bridge is replaced by a fresh one
+    b2 = LoopBridge.current()
+    assert b2 is not b and not b2.closed
+    b2.close()
+
+
+def test_bridge_on_a_closed_loop() -> None:
+    loop = asyncio.new_event_loop()
+    b = LoopBridge.for_loop(loop)
+    loop.close()
+    assert b.closed  # loop closed => bridge reports closed
+    b.close()  # must not try to touch the closed loop's reader
+    assert b._closed
+    # a closed loop gets a fresh bridge on request (it cannot add a reader any more)
+    with pytest.raises(RuntimeError):
+        LoopBridge.for_loop(loop)
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="BUG: LoopBridge._registry is a WeakKeyDictionary whose values (bridges) hold a strong "
+    "reference to their key (bridge.loop): every loop that used a bridge, and its eventfd, is leaked",
+)
+def test_registry_does_not_keep_closed_loops_alive() -> None:
+    loop = asyncio.new_event_loop()
+    LoopBridge.for_loop(loop)
+    ref = weakref.ref(loop)
+    loop.close()
+    del loop
+    gc.collect()
+    assert ref() is None
+
+
+# ---------------------------------------------------------------- fake native bridge
+class FakeNative:
+    """Stands in for _core.Bridge to drive the fallback paths deterministically."""
+
+    fd = -1
+
+    def __init__(self) -> None:
+        self.drained = 0
+        self.signal: Callable[[], None] | None = None
+
+    def drain(self) -> None:
+        self.drained += 1
+
+    def set_signal(self, fn: Callable[[], None]) -> None:
+        self.signal = fn
+
+
+class FakeNativeWithFd(FakeNative):
+    fd = 1234
+
+
+class NoReaderLoop(asyncio.SelectorEventLoop):
+    """A loop without add_reader support (like the Windows proactor loop)."""
+
+    def add_reader(self, *args: Any, **kw: Any) -> None:
+        raise NotImplementedError
+
+
+class Unweakrefable:
+    """A loop-like object without weakref support."""
+
+    __slots__ = ("_closed", "calls")
+
+    def __init__(self) -> None:
+        self._closed = False
+        self.calls: list[Callable[[], None]] = []
+
+    def is_closed(self) -> bool:
+        return self._closed
+
+    def add_reader(self, fd: int, cb: Callable[[], None]) -> None:
+        raise NotImplementedError
+
+    def call_soon_threadsafe(self, cb: Callable[[], None]) -> None:
+        if self._closed:
+            raise RuntimeError("Event loop is closed")
+        self.calls.append(cb)
+
+
+@pytest.fixture
+def fake_core(monkeypatch: pytest.MonkeyPatch) -> type[FakeNative]:
+    monkeypatch.setattr(bridge_mod._core, "Bridge", FakeNative)
+    return FakeNative
+
+
+def test_fallback_signal_without_fd(fake_core: type[FakeNative]) -> None:
+    loop = asyncio.new_event_loop()
+    try:
+        b = LoopBridge(loop)
+        native = b.native
+        assert isinstance(native, FakeNative)
+        assert native.signal is not None and not b._reader
+        # the signal schedules a drain on the loop thread
+        native.signal()
+        loop.run_until_complete(asyncio.sleep(0))
+        assert native.drained == 1
+    finally:
+        loop.close()
+    # after the loop closed, a late completion signal is swallowed
+    native.signal()
+    assert native.drained == 1
+    b.close()  # no reader: nothing to remove; drains once more
+    assert native.drained == 2
+
+
+def test_fallback_signal_when_add_reader_unsupported(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(bridge_mod._core, "Bridge", FakeNativeWithFd)
+    loop = NoReaderLoop()
+    try:
+        b = LoopBridge(loop)
+        assert not b._reader and b.native.signal is not None
+        b.close()  # no reader registered => remove_reader is not called
+    finally:
+        loop.close()
+
+
+def test_for_loop_with_unweakrefable_loop(fake_core: type[FakeNative]) -> None:
+    loop = Unweakrefable()
+    try:
+        b = LoopBridge.for_loop(loop)  # type: ignore[arg-type]
+        assert LoopBridge.for_loop(loop) is b  # type: ignore[arg-type]
+        assert LoopBridge._fallback[id(loop)] == (loop, b)
+        b.native.signal()
+        assert loop.calls == [b.native.drain]
+        # closed bridges are replaced in the fallback table too
+        b.close()
+        b2 = LoopBridge.for_loop(loop)  # type: ignore[arg-type]
+        assert b2 is not b
+        assert LoopBridge._fallback[id(loop)] == (loop, b2)
+        loop._closed = True
+        b2.native.signal()  # RuntimeError from the closed loop is swallowed
+        assert len(loop.calls) == 1
+    finally:
+        LoopBridge._fallback.pop(id(loop), None)
+
+
+def test_for_loop_fallback_ignores_stale_id(fake_core: type[FakeNative]) -> None:
+    loop = Unweakrefable()
+    other = Unweakrefable()
+    try:
+        # a stale entry for a different object that happened to have the same id
+        LoopBridge._fallback[id(loop)] = (other, LoopBridge(other))  # type: ignore[arg-type]
+        b = LoopBridge.for_loop(loop)  # type: ignore[arg-type]
+        assert b.loop is loop
+    finally:
+        LoopBridge._fallback.pop(id(loop), None)
+
+
+def test_close_tolerates_remove_reader_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    loop = asyncio.new_event_loop()
+    try:
+        b = LoopBridge(loop)
+        assert b._reader
+
+        def boom(fd: int) -> bool:
+            raise ValueError("bad fd")
+
+        monkeypatch.setattr(loop, "remove_reader", boom)
+        b.close()
+        assert b.closed
+    finally:
+        monkeypatch.undo()
+        loop.close()
+
+
+# ---------------------------------------------------------------- real completions through the bridge
+def _app() -> Application:
+    app = Application()
+
+    @app.get("/")
+    async def index(request: Request) -> Response:
+        return Response(text="ok")
+
+    @app.post("/echo")
+    async def echo(request: Request) -> Response:
+        return Response(body=await request.read())
+
+    @app.get("/sync")
+    def sync(request: Any) -> Response:
+        return Response(text="sync")
+
+    return app
+
+
+def _serve_on(loop_factory: Callable[[], asyncio.AbstractEventLoop], body: Callable[[int], Any]) -> list[Any]:
+    """Run a server on a fresh loop made by ``loop_factory`` and call ``body(port)`` from a thread."""
+    results: list[Any] = []
+    cfg = ServerConfig(
+        listen=(ListenConfig(host="127.0.0.1", port=0),),
+        execution=ExecutionConfig(io_threads=2, handler_threads=4),
+    )
+
+    async def main() -> None:
+        server = Server(_app(), cfg)
+        await server.start()
+        try:
+            assert server._bridge is not None
+            results.append(server._bridge)
+            results.append(await asyncio.wait_for(asyncio.to_thread(body, server.addresses[0].port), DEADLINE))
+        finally:
+            await server.stop()
+
+    with asyncio.Runner(loop_factory=loop_factory) as runner:
+        runner.run(main())
+    return results
+
+
+def _requests(port: int, n: int = 20, size: int = 64 * 1024) -> list[tuple[int, int]]:
+    payload = os.urandom(size)
+    out: list[tuple[int, int]] = []
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=DEADLINE)
+    try:
+        for i in range(n):
+            path, method, data = [("/", "GET", None), ("/echo", "POST", payload), ("/sync", "GET", None)][i % 3]
+            conn.request(method, path, body=data)
+            r = conn.getresponse()
+            got = r.read()
+            assert got == (payload if data else (b"ok" if path == "/" else b"sync"))
+            out.append((r.status, len(got)))
+    finally:
+        conn.close()
+    return out
+
+
+def test_completions_via_fd_reader() -> None:
+    bridge, results = _serve_on(asyncio.SelectorEventLoop, _requests)
+    assert bridge._reader
+    assert all(status == 200 for status, _ in results)
+
+
+def test_completions_via_threadsafe_signal_without_add_reader() -> None:
+    bridge, results = _serve_on(NoReaderLoop, _requests)
+    assert not bridge._reader  # completions arrived through call_soon_threadsafe
+    assert all(status == 200 for status, _ in results)
+
+
+def _concurrent(port: int, workers: int = 16, per_worker: int = 5) -> int:
+    errors: list[BaseException] = []
+    done = []
+
+    def run() -> None:
+        try:
+            done.append(len(_requests(port, per_worker, 8 * 1024)))
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run) for _ in range(workers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(DEADLINE)
+    assert not errors, errors[0]
+    return sum(done)
+
+
+@pytest.mark.parametrize("factory", [asyncio.SelectorEventLoop, NoReaderLoop], ids=["reader", "signal"])
+def test_batch_draining_under_concurrency(factory: Callable[[], asyncio.AbstractEventLoop]) -> None:
+    _, total = _serve_on(factory, _concurrent)
+    assert total == 16 * 5
+
+
+def test_bridge_native_type() -> None:
+    b = _core.Bridge()
+    assert isinstance(b.fd, int)
+    b.drain()  # nothing pending: no-op
+    b.close()

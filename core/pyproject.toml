@@ -58,7 +58,8 @@ build-verbosity = 1
 test-command = 'python -c "import wirehawk, wirehawk._core as c; print(c.tls_library)"'
 
 [tool.cibuildwheel.linux]
-# Third-party sources are built once per container and reused per CPython.
+# Third-party archives are downloaded (hash-verified) once per container and
+# reused for every CPython; the libraries themselves are rebuilt per wheel.
 environment = { WIREHAWK_DEPS_CACHE = "/tmp/wirehawk-deps" }
 
 [tool.cibuildwheel.macos]

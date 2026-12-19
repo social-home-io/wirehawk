@@ -1,0 +1,693 @@
+"""Server lifecycle: async/threaded start and stop, blocking run(), signals, graceful shutdown, bind errors."""
+
+from __future__ import annotations
+
+import asyncio
+import http.client
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import replace
+
+import pytest
+from wirehawk._runtime.bridge import LoopBridge
+from wirehawk.exceptions import WirehawkError
+from wirehawk.web import (
+    Application,
+    BoundAddress,
+    ExecutionConfig,
+    ExecutionMode,
+    ListenConfig,
+    Request,
+    Response,
+    Server,
+    ServerConfig,
+    SyncRequest,
+    TimeoutsConfig,
+    run_app,
+)
+from wirehawk.web._channel import AsyncChannel, SyncChannel
+
+DEADLINE = 4.0
+
+
+# ---------------------------------------------------------------- helpers
+def wait_for(cond: Callable[[], bool], timeout: float = DEADLINE, what: str = "condition") -> None:
+    end = time.monotonic() + timeout
+    while not cond():
+        if time.monotonic() > end:
+            raise AssertionError(f"timed out waiting for {what}")
+        time.sleep(0.01)
+
+
+def get(port: int, path: str = "/", host: str = "127.0.0.1", timeout: float = DEADLINE) -> tuple[int, bytes]:
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        return resp.status, resp.read()
+    finally:
+        conn.close()
+
+
+def config(
+    *listen: ListenConfig,
+    mode: ExecutionMode = ExecutionMode.AUTO,
+    loop_factory: Callable[[], asyncio.AbstractEventLoop] | None = None,
+    **kw: object,
+) -> ServerConfig:
+    return ServerConfig(
+        listen=listen or (ListenConfig(host="127.0.0.1", port=0),),
+        execution=ExecutionConfig(mode=mode, io_threads=1, handler_threads=2, loop_factory=loop_factory),
+        **kw,  # type: ignore[arg-type]
+    )
+
+
+def async_app() -> Application:
+    app = Application()
+
+    @app.get("/")
+    async def index(request: Request) -> Response:
+        return Response(text="ok")
+
+    return app
+
+
+def sync_app() -> Application:
+    app = Application()
+
+    @app.get("/")
+    def index(request: SyncRequest) -> Response:
+        return Response(text="ok")
+
+    return app
+
+
+def hooks(app: Application) -> list[str]:
+    calls: list[str] = []
+    app.on_startup.append(lambda _app: calls.append("startup"))
+    app.on_shutdown.append(lambda _app: calls.append("shutdown"))
+    app.on_cleanup.append(lambda _app: calls.append("cleanup"))
+    return calls
+
+
+def occupied_port() -> socket.socket:
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    s.listen()
+    return s
+
+
+class RunThread:
+    """Runs the blocking ``Server.run()`` in a background thread."""
+
+    def __init__(self, server: Server, target: Callable[[], None] | None = None) -> None:
+        self.server = server
+        self.error: BaseException | None = None
+        self._target = target or server.run
+        self.thread = threading.Thread(target=self._main, daemon=True)
+
+    def _main(self) -> None:
+        try:
+            self._target()
+        except BaseException as exc:
+            self.error = exc
+
+    def __enter__(self) -> RunThread:
+        self.thread.start()
+        wait_for(lambda: self.server.running or not self.thread.is_alive(), what="server start")
+        return self
+
+    def stop(self, timeout: float = DEADLINE) -> bool:
+        # request_stop() is a no-op until serve_forever() has created its stop event: retry.
+        end = time.monotonic() + timeout
+        while self.thread.is_alive() and time.monotonic() < end:
+            self.server.request_stop()
+            self.thread.join(0.05)
+        return not self.thread.is_alive()
+
+    def __exit__(self, *exc: object) -> None:
+        assert self.stop(), "server thread did not stop"
+        if self.error is not None and exc[0] is None:
+            raise self.error
+
+
+# ---------------------------------------------------------------- properties / validation
+def test_bound_address_url() -> None:
+    assert BoundAddress("http", "127.0.0.1", 80, False).url == "http://127.0.0.1:80"
+    assert BoundAddress("https", "::1", 443, True).url == "https://[::1]:443"
+
+
+def test_initial_state_and_config_override() -> None:
+    app = async_app()
+    cfg = config()
+    server = Server(app, cfg)
+    assert app.config is cfg
+    assert not server.running
+    assert server.connection_count == 0
+    assert server.addresses == []
+    assert server.mode is ExecutionMode.ASYNC
+    assert Server(app, config(mode=ExecutionMode.THREADED)).mode is ExecutionMode.THREADED
+    # without explicit config the app's config is used
+    assert Server(app).config is app.config
+    server.request_stop()  # nothing running: no-op
+
+
+async def test_validation_errors() -> None:
+    app = sync_app()
+
+    async def amw(request, handler):
+        return await handler(request)
+
+    def smw(request, handler):
+        return handler(request)
+
+    app.middlewares.append(amw)
+    with pytest.raises(TypeError, match="blocking middlewares"):
+        Server(app, config(mode=ExecutionMode.THREADED)).start_threaded()
+
+    app2 = async_app()
+    app2.middlewares.append(smw)
+    with pytest.raises(TypeError, match="async middlewares"):
+        await Server(app2, config()).start()
+
+    with pytest.raises(RuntimeError, match="start_threaded"):
+        await Server(async_app(), config(mode=ExecutionMode.THREADED)).start()
+
+
+async def test_start_without_routes_warns(caplog: pytest.LogCaptureFixture) -> None:
+    server = Server(Application(), config())
+    with caplog.at_level("WARNING", logger="wirehawk.web"):
+        await server.start()
+    try:
+        assert "without routes" in caplog.text
+        status, _ = await asyncio.to_thread(get, server.addresses[0].port)
+        assert status == 404
+    finally:
+        await server.stop()
+
+
+# ---------------------------------------------------------------- async lifecycle
+async def test_async_start_stop_multiple_addresses() -> None:
+    app = async_app()
+    calls = hooks(app)
+    server = Server(
+        app,
+        config(ListenConfig(host="127.0.0.1", port=0), ListenConfig(host="::1", port=0)),
+    )
+    await server.start()
+    try:
+        assert server.running
+        assert calls == ["startup"]
+        assert [a.host for a in server.addresses] == ["127.0.0.1", "::1"]
+        assert all(a.port > 0 and a.scheme == "http" and not a.http3 for a in server.addresses)
+        assert server.addresses[1].url == f"http://[::1]:{server.addresses[1].port}"
+        for addr in server.addresses:
+            assert await asyncio.to_thread(get, addr.port, "/", addr.host) == (200, b"ok")
+        with pytest.raises(RuntimeError, match="already started"):
+            await server.start()
+    finally:
+        await server.stop()
+    assert not server.running
+    assert calls == ["startup", "shutdown", "cleanup"]
+    await server.stop()  # second stop is a no-op
+    assert calls == ["startup", "shutdown", "cleanup"]
+
+
+async def test_connection_count_tracks_open_connections() -> None:
+    server = Server(async_app(), config())
+    await server.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", server.addresses[0].port, timeout=DEADLINE)
+
+        def one() -> int:
+            conn.request("GET", "/")
+            r = conn.getresponse()
+            r.read()
+            return r.status
+
+        assert await asyncio.to_thread(one) == 200
+        deadline = time.monotonic() + DEADLINE
+        while server.connection_count < 1 and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert server.connection_count >= 1
+        conn.close()
+    finally:
+        await server.stop()
+    assert server.connection_count == 0
+
+
+async def test_bind_failure_cleans_up_and_allows_retry() -> None:
+    blocker = occupied_port()
+    port = blocker.getsockname()[1]
+    server = Server(async_app(), config(ListenConfig(host="127.0.0.1", port=port)))
+    try:
+        with pytest.raises(WirehawkError, match="Address already in use"):
+            await server.start()
+        assert not server.running
+        assert server.connection_count == 0
+    finally:
+        blocker.close()
+    await server.stop()  # never started: no-op
+
+
+async def test_bind_failure_on_second_address() -> None:
+    blocker = occupied_port()
+    port = blocker.getsockname()[1]
+    server = Server(
+        async_app(),
+        config(ListenConfig(host="127.0.0.1", port=0), ListenConfig(host="127.0.0.1", port=port)),
+    )
+    try:
+        with pytest.raises(WirehawkError):
+            await server.start()
+        assert not server.running
+        assert len(server.addresses) == 1  # the first listener was bound before the failure
+    finally:
+        blocker.close()
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="BUG: Server.start() runs on_startup hooks but never runs on_shutdown/on_cleanup when binding fails",
+)
+async def test_bind_failure_runs_cleanup_hooks() -> None:
+    app = async_app()
+    calls = hooks(app)
+    blocker = occupied_port()
+    try:
+        with pytest.raises(WirehawkError):
+            await Server(app, config(ListenConfig(host="127.0.0.1", port=blocker.getsockname()[1]))).start()
+    finally:
+        blocker.close()
+    assert calls == ["startup", "shutdown", "cleanup"]
+
+
+async def test_serve_forever_and_request_stop() -> None:
+    app = async_app()
+    calls = hooks(app)
+    server = Server(app, config())
+    task = asyncio.create_task(server.serve_forever())
+    deadline = time.monotonic() + DEADLINE
+    while server._stop_event is None and time.monotonic() < deadline:
+        await asyncio.sleep(0.01)
+    assert server.running
+    assert await asyncio.to_thread(get, server.addresses[0].port) == (200, b"ok")
+    # thread-safe stop request from another thread
+    await asyncio.to_thread(server.request_stop)
+    await asyncio.wait_for(task, DEADLINE)
+    assert not server.running
+    assert calls == ["startup", "shutdown", "cleanup"]
+
+
+async def test_serve_forever_cancellation_stops_server() -> None:
+    server = Server(async_app(), config())
+    await server.start()  # serve_forever() reuses an already started server
+    task = asyncio.create_task(server.serve_forever())
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, DEADLINE)
+    assert not server.running
+
+
+# ---------------------------------------------------------------- graceful shutdown
+def _slow_app(entered: threading.Event, release: float) -> Application:
+    app = Application()
+
+    @app.get("/slow")
+    async def slow(request: Request) -> Response:
+        entered.set()
+        await asyncio.sleep(release)
+        return Response(text="done")
+
+    @app.get("/slow-sync")
+    def slow_sync(request: SyncRequest) -> Response:
+        entered.set()
+        time.sleep(release)
+        return Response(text="done-sync")
+
+    return app
+
+
+@pytest.mark.parametrize(("path", "body"), [("/slow", b"done"), ("/slow-sync", b"done-sync")])
+async def test_graceful_shutdown_lets_inflight_requests_finish(path: str, body: bytes) -> None:
+    entered = threading.Event()
+    server = Server(_slow_app(entered, 0.3), config(timeouts=TimeoutsConfig(shutdown_grace=3.0)))
+    await server.start()
+    port = server.addresses[0].port
+    req = asyncio.create_task(asyncio.to_thread(get, port, path))
+    try:
+        assert await asyncio.to_thread(entered.wait, DEADLINE)
+    finally:
+        await server.stop()
+    assert await asyncio.wait_for(req, DEADLINE) == (200, body)
+    # the listener is closed after stop()
+    with pytest.raises(OSError):
+        await asyncio.to_thread(get, port, "/", "127.0.0.1", 1.0)
+
+
+async def test_zero_shutdown_grace_drops_inflight_requests() -> None:
+    entered = threading.Event()
+    server = Server(_slow_app(entered, 1.0), config(timeouts=TimeoutsConfig(shutdown_grace=0)))
+    await server.start()
+    req = asyncio.create_task(asyncio.to_thread(get, server.addresses[0].port, "/slow"))
+    try:
+        assert await asyncio.to_thread(entered.wait, DEADLINE)
+    finally:
+        t0 = time.monotonic()
+        await server.stop()
+    # stop() still waits for the dispatcher to drain (up to 1 s), but does not wait the full grace
+    assert time.monotonic() - t0 < 3.0
+    with pytest.raises((OSError, http.client.HTTPException)):
+        await asyncio.wait_for(req, DEADLINE)
+
+
+# ---------------------------------------------------------------- threaded lifecycle
+def test_threaded_start_stop() -> None:
+    app = sync_app()
+    calls = hooks(app)
+    server = Server(app, config(mode=ExecutionMode.THREADED))
+    server.start_threaded()
+    try:
+        assert server.running
+        assert get(server.addresses[0].port) == (200, b"ok")
+        with pytest.raises(RuntimeError, match="already started"):
+            server.start_threaded()
+    finally:
+        server.stop_threaded()
+    assert not server.running
+    assert calls == ["startup", "shutdown", "cleanup"]
+    server.stop_threaded()  # no-op
+    assert calls == ["startup", "shutdown", "cleanup"]
+
+
+async def test_threaded_lifecycle_from_inside_a_running_loop() -> None:
+    # hooks are run in a helper thread when the calling thread already runs a loop
+    app = sync_app()
+    calls = hooks(app)
+    server = Server(app, config(mode=ExecutionMode.THREADED))
+    server.start_threaded()
+    try:
+        assert await asyncio.to_thread(get, server.addresses[0].port) == (200, b"ok")
+    finally:
+        server.stop_threaded()
+    assert calls == ["startup", "shutdown", "cleanup"]
+
+
+def test_threaded_bind_failure() -> None:
+    blocker = occupied_port()
+    try:
+        server = Server(
+            sync_app(),
+            config(ListenConfig(host="127.0.0.1", port=blocker.getsockname()[1]), mode=ExecutionMode.THREADED),
+        )
+        with pytest.raises(WirehawkError, match="Address already in use"):
+            server.start_threaded()
+        assert not server.running
+    finally:
+        blocker.close()
+
+
+# ---------------------------------------------------------------- blocking run() in a thread
+def test_run_async_in_thread_and_request_stop() -> None:
+    app = async_app()
+    calls = hooks(app)
+    server = Server(app, config())
+    with RunThread(server) as rt:
+        assert server.running, rt.error
+        assert get(server.addresses[0].port) == (200, b"ok")
+    assert not server.running
+    assert calls == ["startup", "shutdown", "cleanup"]
+
+
+def test_run_threaded_in_thread_and_request_stop() -> None:
+    app = sync_app()
+    calls = hooks(app)
+    server = Server(app, config(mode=ExecutionMode.THREADED))
+    with RunThread(server) as rt:
+        assert server.running, rt.error
+        assert get(server.addresses[0].port) == (200, b"ok")
+        time.sleep(0.6)  # outlive one 0.5 s poll interval of the blocking wait loop
+        assert server.running
+    assert not server.running
+    assert calls == ["startup", "shutdown", "cleanup"]
+
+
+def test_run_with_loop_factory() -> None:
+    created: list[asyncio.AbstractEventLoop] = []
+
+    def factory() -> asyncio.AbstractEventLoop:
+        loop = asyncio.SelectorEventLoop()
+        created.append(loop)
+        return loop
+
+    app = Application()
+    seen: list[asyncio.AbstractEventLoop] = []
+
+    @app.get("/")
+    async def index(request: Request) -> Response:
+        seen.append(asyncio.get_running_loop())
+        return Response(text="ok")
+
+    server = Server(app, config(loop_factory=factory))
+    with RunThread(server):
+        assert get(server.addresses[0].port) == (200, b"ok")
+    assert len(created) == 1
+    assert seen == created
+    assert created[0].is_closed()
+
+
+def test_run_propagates_bind_failure() -> None:
+    blocker = occupied_port()
+    try:
+        server = Server(async_app(), config(ListenConfig(host="127.0.0.1", port=blocker.getsockname()[1])))
+        rt = RunThread(server)
+        rt.thread.start()
+        rt.thread.join(DEADLINE)
+        assert not rt.thread.is_alive()
+        assert isinstance(rt.error, WirehawkError)
+        assert not server.running
+    finally:
+        blocker.close()
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="BUG: request_stop() before serve_forever() creates its stop event is silently lost "
+    "(e.g. SIGTERM during startup)",
+)
+def test_request_stop_during_startup_is_honoured() -> None:
+    app = async_app()
+    server = Server(app, config())
+    app.on_startup.append(lambda _app: server.request_stop())
+    rt = RunThread(server)
+    rt.thread.start()
+    try:
+        rt.thread.join(2.0)
+        hung = rt.thread.is_alive()
+    finally:
+        assert rt.stop()
+    assert not hung, "run() kept serving after a stop was requested during startup"
+
+
+# ---------------------------------------------------------------- blocking run() in the main thread with signals
+def _kill_when_running(server: Server, sig: int, errors: list[BaseException]) -> threading.Thread:
+    def main() -> None:
+        try:
+            wait_for(lambda: server.running, what="server start")
+            assert get(server.addresses[0].port) == (200, b"ok")
+        except BaseException as exc:
+            errors.append(exc)
+            server.request_stop()
+            return
+        os.kill(os.getpid(), sig)
+
+    t = threading.Thread(target=main, daemon=True)
+    t.start()
+    return t
+
+
+@pytest.mark.skipif(threading.current_thread() is not threading.main_thread(), reason="needs the main thread")
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+@pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
+def test_run_stops_on_signal_in_main_thread(sig: int, mode: ExecutionMode) -> None:
+    app = sync_app() if mode is ExecutionMode.THREADED else async_app()
+    calls = hooks(app)
+    before = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
+    server = Server(app, config(mode=mode))
+    errors: list[BaseException] = []
+    helper = _kill_when_running(server, sig, errors)
+    server.run()
+    helper.join(DEADLINE)
+    assert not errors
+    assert not server.running
+    assert calls == ["startup", "shutdown", "cleanup"]
+    # handlers are restored afterwards
+    assert {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)} == before
+
+
+@pytest.mark.skipif(threading.current_thread() is not threading.main_thread(), reason="needs the main thread")
+def test_run_app_convenience_wrapper() -> None:
+    app = async_app()
+    calls = hooks(app)
+    seen: list[Server] = []
+    orig_init = Server.__init__
+
+    def spy(self: Server, *a: object, **kw: object) -> None:
+        orig_init(self, *a, **kw)  # type: ignore[arg-type]
+        seen.append(self)
+
+    mp = pytest.MonkeyPatch()
+    mp.setattr(Server, "__init__", spy)
+    errors: list[BaseException] = []
+    try:
+        app.config = replace(app.config, execution=ExecutionConfig(io_threads=1, handler_threads=2))
+
+        def killer() -> None:
+            try:
+                wait_for(lambda: bool(seen) and seen[0].running, what="run_app start")
+                srv = seen[0]
+                assert srv.config.listen[0].host == "127.0.0.1"
+                assert srv.config.listen[0].port == 0
+                assert get(srv.addresses[0].port) == (200, b"ok")
+            except BaseException as exc:
+                errors.append(exc)
+                if seen:
+                    seen[0].request_stop()
+                return
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        t = threading.Thread(target=killer, daemon=True)
+        t.start()
+        run_app(app, host="127.0.0.1", port=0)
+        t.join(DEADLINE)
+    finally:
+        mp.undo()
+    assert not errors
+    assert calls == ["startup", "shutdown", "cleanup"]
+
+
+def test_run_app_with_explicit_config() -> None:
+    app = async_app()
+    cfg = config()
+    seen: list[Server] = []
+    orig_run = Server.run
+
+    def run(self: Server) -> None:
+        seen.append(self)
+        orig_run(self)
+
+    mp = pytest.MonkeyPatch()
+    mp.setattr(Server, "run", run)
+    try:
+        rt = RunThread(Server(app, cfg), target=lambda: run_app(app, config=cfg))
+        rt.thread.start()
+        wait_for(lambda: bool(seen) and seen[0].running, what="run_app start")
+        rt.server = seen[0]
+        assert seen[0].config is cfg
+        assert get(seen[0].addresses[0].port) == (200, b"ok")
+        assert rt.stop()
+    finally:
+        mp.undo()
+    assert rt.error is None
+
+
+def test_app_run_uses_make_server() -> None:
+    app = async_app()
+    server = app.make_server(config())
+    assert isinstance(server, Server)
+    assert server.app is app
+
+
+# ---------------------------------------------------------------- channel aborts (response already started)
+_ABORT_SCRIPT = r"""
+import socket, sys
+from wirehawk.web import (Application, ExecutionConfig, ExecutionMode, ListenConfig, Server, ServerConfig,
+                          StreamResponse)
+
+mode = ExecutionMode(sys.argv[1])
+app = Application()
+
+def gen():
+    yield b"partial"
+    raise RuntimeError("boom in body")
+
+@app.get("/sync-fail")
+def sync_fail(request):
+    return StreamResponse(content=gen())
+
+cfg = ServerConfig(listen=(ListenConfig(host="127.0.0.1", port=0),),
+                   execution=ExecutionConfig(mode=mode, io_threads=1, handler_threads=2))
+server = Server(app, cfg)
+
+def fetch():
+    with socket.create_connection(("127.0.0.1", server.addresses[0].port), timeout=4) as s:
+        s.sendall(b"GET /sync-fail HTTP/1.1\r\nHost: x\r\n\r\n")
+        data = b""
+        while True:
+            try:
+                chunk = s.recv(65536)
+            except ConnectionResetError:
+                break
+            if not chunk:
+                break
+            data += chunk
+    assert data.startswith(b"HTTP/1.1 200"), data
+    assert not data.endswith(b"0\r\n\r\n"), data
+
+if mode is ExecutionMode.THREADED:
+    server.start_threaded()
+    fetch()
+    server.stop_threaded()
+else:
+    import asyncio
+
+    async def main():
+        await server.start()
+        await asyncio.to_thread(fetch)
+        await server.stop()
+
+    asyncio.run(main())
+print("OK")
+"""
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="BUG: Exchange.abort() after the response head was sent kills the process "
+    "('pure virtual method called' -> std::terminate) in H1ServerConn::abort_exchange/close_now",
+)
+@pytest.mark.parametrize("mode", ["threaded", "async"])
+def test_handler_error_after_head_drops_connection(mode: str) -> None:
+    proc = subprocess.run(
+        [sys.executable, "-c", _ABORT_SCRIPT, mode], check=False, capture_output=True, text=True, timeout=DEADLINE + 6
+    )
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    assert proc.stdout.strip() == "OK"
+
+
+class _FakeExchange:
+    def __init__(self) -> None:
+        self.aborted = 0
+
+    def abort(self) -> None:
+        self.aborted += 1
+
+
+async def test_channels_forward_abort_to_the_exchange() -> None:
+    # Unit-level check of the channel wrappers (the end-to-end path above currently crashes natively).
+    ex = _FakeExchange()
+    bridge = LoopBridge.current()
+    ach = AsyncChannel(ex, bridge)  # type: ignore[arg-type]
+    assert ach.exchange is ex and not ach.started and ach.is_async
+    ach.abort()
+    sch = SyncChannel(ex)  # type: ignore[arg-type]
+    assert sch.exchange is ex and not sch.started and not sch.is_async
+    sch.abort()
+    assert ex.aborted == 2
