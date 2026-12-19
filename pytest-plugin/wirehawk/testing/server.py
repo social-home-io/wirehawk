@@ -16,11 +16,12 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from collections.abc import Mapping
 from dataclasses import replace
 from types import TracebackType
 from typing import Any, ClassVar, Self, Unpack
 
-from wirehawk.client import AsyncClient, Client, ClientOptions
+from wirehawk.client import AsyncClient, AuthInput, Client, ClientConfig, ClientOptions
 from wirehawk.http import URL
 from wirehawk.tls import TLSConfig
 
@@ -249,10 +250,18 @@ class TestClient(AsyncClient):
     #: Requests of test clients are never intercepted by ``wirehawk_mock``.
     _wirehawk_mock_bypass: ClassVar[bool] = True
 
-    def __init__(self, server: TestServer | Application, **kwargs: Unpack[ClientOptions]) -> None:
+    def __init__(
+        self,
+        server: TestServer | Application,
+        *,
+        config: ClientConfig | None = None,
+        auth: AuthInput = None,
+        cookies: Mapping[str, str] | None = None,
+        **kwargs: Unpack[ClientOptions],
+    ) -> None:
         if isinstance(server, Application):
             server = TestServer(server)
-        super().__init__(**_client_options(kwargs))
+        super().__init__(config, auth=auth, cookies=cookies, **_client_options(kwargs))
         self.server = server
         self._owns_server = False
 
@@ -303,10 +312,18 @@ class SyncTestClient(Client):
     __test__ = False
     _wirehawk_mock_bypass: ClassVar[bool] = True
 
-    def __init__(self, server: TestServer | Application, **kwargs: Unpack[ClientOptions]) -> None:
+    def __init__(
+        self,
+        server: TestServer | Application,
+        *,
+        config: ClientConfig | None = None,
+        auth: AuthInput = None,
+        cookies: Mapping[str, str] | None = None,
+        **kwargs: Unpack[ClientOptions],
+    ) -> None:
         if isinstance(server, Application):
             server = TestServer(server)
-        super().__init__(**_client_options(kwargs))
+        super().__init__(config, auth=auth, cookies=cookies, **_client_options(kwargs))
         self.server = server
         self._owns_server = False
 

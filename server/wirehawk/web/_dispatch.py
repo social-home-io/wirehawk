@@ -11,7 +11,7 @@ import time
 import traceback
 from collections.abc import Awaitable, Callable
 from concurrent.futures import Executor
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from wirehawk import _core
 from wirehawk._runtime.bridge import LoopBridge
@@ -23,7 +23,7 @@ from .compression import ResponseCompressor
 from .exceptions import HTTPException, HTTPMethodNotAllowed, HTTPNotFound
 from .request import BaseRequest, Request, SyncRequest
 from .response import Response, StreamResponse, request_json_codec
-from .routing import MatchInfo, Route
+from .routing import AsyncRouteHandler, MatchInfo, Route, SyncRouteHandler
 
 if TYPE_CHECKING:
     from .app import Application
@@ -131,12 +131,13 @@ class AsyncDispatcher(_DispatchBase):
             if route is None:
                 request.match_info.raise_unmatched(request.method)
             if route.is_async:
-                return await route.handler(request)
+                return await cast("AsyncRouteHandler", route.handler)(request)
             sreq = _sync_view(request)
             # copy_context(): the handler sees the request's context variables (JSON codec, user vars).
             ctx = contextvars.copy_context()
+            sync_handler = cast("SyncRouteHandler", route.handler)
             try:
-                return await self.loop.run_in_executor(self.executor, ctx.run, route.handler, sreq)
+                return await self.loop.run_in_executor(self.executor, ctx.run, sync_handler, sreq)
             finally:
                 request._channel.started |= sreq._channel.started
                 if sreq._websocket is not None:
@@ -144,8 +145,11 @@ class AsyncDispatcher(_DispatchBase):
 
         handler: Callable[[Request], Awaitable[Any]] = call_route
         for mw in reversed(self.app.middlewares):
-            # MiddlewareFunc is Callable[[Any, Any], Any]: mypy cannot see the `handler` parameter name.
-            handler = functools.partial(mw, handler=handler)  # type: ignore[call-arg]
+            # Async mode: every middleware is async (the Server checks it), so the
+            # partial is the async rest of the chain. A Callable type cannot name
+            # its parameters: mypy does not know about `handler=`.
+            chained = functools.partial(mw, handler=handler)  # type: ignore[call-arg]
+            handler = cast("Callable[[Request], Awaitable[Any]]", chained)
         return handler
 
     # Called by the native bridge, on the loop thread, once per request.
@@ -162,7 +166,7 @@ class AsyncDispatcher(_DispatchBase):
             if not route.is_async:
                 self.workers.submit(self._run_sync, request, route)
                 return
-            handler = route.handler
+            handler = cast("AsyncRouteHandler", route.handler)
         else:
             request.match_info = MatchInfo(route, match.params, match.allowed)
         task = asyncio.Task(self._run(request, handler), loop=self.loop, eager_start=True)
@@ -229,7 +233,7 @@ class AsyncDispatcher(_DispatchBase):
         response: StreamResponse | None = None
         token = request_json_codec.set(self.codec) if self.codec is not None else None
         try:
-            response = self.finalize(sreq, route.handler(sreq))
+            response = self.finalize(sreq, cast("SyncRouteHandler", route.handler)(sreq))
             if response is not None:
                 response.send_sync(sreq)
             else:
@@ -268,8 +272,10 @@ class ThreadedDispatcher(_DispatchBase):
         super().__init__(app)
         handler: Callable[[SyncRequest], Any] = self._call_route
         for mw in reversed(app.middlewares):
-            # MiddlewareFunc is Callable[[Any, Any], Any]: mypy cannot see the `handler` parameter name.
-            handler = functools.partial(mw, handler=handler)  # type: ignore[call-arg]
+            # Threaded mode: every middleware is blocking (the Server checks it).
+            # A Callable type cannot name its parameters: mypy does not know about `handler=`.
+            chained = functools.partial(mw, handler=handler)  # type: ignore[call-arg]
+            handler = cast("Callable[[SyncRequest], Any]", chained)
         self.chain = handler
 
     @staticmethod
@@ -277,7 +283,7 @@ class ThreadedDispatcher(_DispatchBase):
         route = request.match_info.route
         if route is None:
             request.match_info.raise_unmatched(request.method)
-        return route.handler(request)
+        return cast("SyncRouteHandler", route.handler)(request)
 
     def __call__(self, ex: _core.Exchange) -> None:
         request = SyncRequest(SyncChannel(ex), self.app, MatchInfo())

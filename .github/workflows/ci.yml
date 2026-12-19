@@ -34,6 +34,8 @@ jobs:
       - run: ruff format --check .
       - name: mypy
         run: mypy -p wirehawk.client -p wirehawk.web -p wirehawk.http -p wirehawk.tls -p wirehawk.websocket -p wirehawk.testing
+      - name: mypy (typing checks of the public API)
+        run: mypy tests/typing
 
   test:
     name: test (${{ matrix.os }}, py${{ matrix.python }})

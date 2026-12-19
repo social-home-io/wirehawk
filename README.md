@@ -314,6 +314,7 @@ Before pushing, run what the CI lint job runs:
 ```bash
 ruff check . && ruff format --check .
 mypy -p wirehawk.client -p wirehawk.web -p wirehawk.http -p wirehawk.tls -p wirehawk.websocket -p wirehawk.testing
+mypy tests/typing                       # typing checks of the public API (expected errors are type: ignore'd)
 python scripts/check_version.py
 python scripts/sync_readme.py --check   # meta/README.md is generated: edit README.md, then run it without --check
 ```

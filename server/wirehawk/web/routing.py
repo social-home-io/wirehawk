@@ -6,15 +6,36 @@ import functools
 import inspect
 import re
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, NoReturn, TypeAlias
 
-__all__ = ["Handler", "MatchInfo", "Route", "RouteDecorators", "RouteDef", "RouteTableDef", "Router", "RouteMatch"]
+if TYPE_CHECKING:
+    from .request import Request, SyncRequest
+    from .response import StreamResponse
 
-#: A request handler: ``async def h(request: Request) -> StreamResponse | None``
-#: or ``def h(request: SyncRequest) -> StreamResponse | None`` (or a callable object).
-Handler = Callable[..., Any]
+__all__ = [
+    "AsyncRouteHandler",
+    "Handler",
+    "MatchInfo",
+    "Route",
+    "RouteDecorators",
+    "RouteDef",
+    "RouteMatch",
+    "RouteTableDef",
+    "Router",
+    "SyncRouteHandler",
+]
+
+#: ``async def h(request: Request) -> StreamResponse | None`` (``None``: a
+#: WebSocket handler), or an object with such an ``async def __call__``.
+AsyncRouteHandler: TypeAlias = "Callable[[Request], Awaitable[StreamResponse | None]]"
+#: ``def h(request: SyncRequest) -> StreamResponse | None``: runs on a worker thread.
+SyncRouteHandler: TypeAlias = "Callable[[SyncRequest], StreamResponse | None]"
+#: A request handler. Which kind it is is decided at registration
+#: (:attr:`Route.is_async`): coroutine functions get a :class:`Request`,
+#: anything else a :class:`SyncRequest`.
+Handler: TypeAlias = "AsyncRouteHandler | SyncRouteHandler"
 
 _PARAM = re.compile(r"\{(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?::(?P<regex>[^{}]*(?:\{[^{}]*\}[^{}]*)*))?\}")
 _METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE"})

@@ -31,7 +31,9 @@ from .factories import ServerOptions, WirehawkClientFactory, WirehawkServerFacto
 from .mock import MockRouter
 
 if TYPE_CHECKING:
-    from wirehawk.client import ClientOptions
+    from collections.abc import Mapping
+
+    from wirehawk.client import AuthInput, ClientConfig, ClientOptions
     from wirehawk.web import Application
 
     from .server import SyncTestClient, TestClient, TestServer
@@ -116,7 +118,13 @@ async def wirehawk_client() -> AsyncIterator[WirehawkClientFactory]:
     clients: list[TestClient] = []
 
     async def factory(
-        app: Application | TestServer, *, server_kwargs: ServerOptions | None = None, **kwargs: Unpack[ClientOptions]
+        app: Application | TestServer,
+        *,
+        server_kwargs: ServerOptions | None = None,
+        config: ClientConfig | None = None,
+        auth: AuthInput = None,
+        cookies: Mapping[str, str] | None = None,
+        **kwargs: Unpack[ClientOptions],
     ) -> TestClient:
         if isinstance(app, TestServer):
             if server_kwargs:
@@ -124,7 +132,7 @@ async def wirehawk_client() -> AsyncIterator[WirehawkClientFactory]:
             server = app
         else:
             server = TestServer(app, **(server_kwargs or {}))
-        client = TestClient(server, **kwargs)
+        client = TestClient(server, config=config, auth=auth, cookies=cookies, **kwargs)
         await client.start()
         clients.append(client)
         return client
@@ -147,7 +155,13 @@ def wirehawk_sync_client() -> Iterator[WirehawkSyncClientFactory]:
     clients: list[SyncTestClient] = []
 
     def factory(
-        app: Application | TestServer, *, server_kwargs: ServerOptions | None = None, **kwargs: Unpack[ClientOptions]
+        app: Application | TestServer,
+        *,
+        server_kwargs: ServerOptions | None = None,
+        config: ClientConfig | None = None,
+        auth: AuthInput = None,
+        cookies: Mapping[str, str] | None = None,
+        **kwargs: Unpack[ClientOptions],
     ) -> SyncTestClient:
         if isinstance(app, TestServer):
             if server_kwargs:
@@ -155,7 +169,7 @@ def wirehawk_sync_client() -> Iterator[WirehawkSyncClientFactory]:
             server = app
         else:
             server = TestServer(app, **(server_kwargs or {}))
-        client = SyncTestClient(server, **kwargs)
+        client = SyncTestClient(server, config=config, auth=auth, cookies=cookies, **kwargs)
         client.start()
         clients.append(client)
         return client
