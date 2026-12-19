@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import Any
+from urllib.parse import unquote
 
 import pytest
 
@@ -368,3 +370,88 @@ async def test_partial_frame_stream_does_not_hold_the_connection(serve, pki, ack
             assert p.terminated is not None, "the connection was held open by a stream without HEADERS"
             assert p._s(sid)["reset"] is not None or not ack_reset
         assert srv.server is not None and srv.server.connection_count == 0
+
+
+def _url_app() -> Application:
+    async def unmatched(request: Request, handler: Any) -> Response:
+        if request.match_info.route is not None:
+            return await handler(request)
+        if request.path != "*":  # request.url would answer 400 for a target that is not origin-form
+            return Response(text="no route", status=404)
+        return Response(text="no route " + str(request.url), status=404)
+
+    app = Application(middlewares=[unmatched])
+
+    @app.get("/admin/{a}/{b}")
+    async def admin(request: Request) -> Response:
+        return Response(text=json.dumps({"route": "admin", "path": request.path, "url_path": request.url.path}))
+
+    @app.get("/{rest:.*}")
+    async def echo(request: Request) -> Response:
+        u = request.url
+        return Response(
+            text=json.dumps(
+                {
+                    "route": "echo",
+                    "path": request.path,
+                    "url_path": u.path,
+                    "url": str(u),
+                    "query_string": request.query_string,
+                    "url_query": u.query,
+                    "query": request.query,
+                }
+            )
+        )
+
+    return app
+
+
+def _send_raw(p: Peer, fields: dict[bytes, bytes]) -> int:
+    """A request with these pseudo-header values as bytes (Peer.request only takes text)."""
+    sid = p._quic.get_next_available_stream_id()
+    hs = {b":method": b"GET", b":scheme": b"https", b":authority": b"localhost", **fields}
+    p.h3.send_headers(sid, list(hs.items()), end_stream=True)
+    p.transmit()
+    return sid
+
+
+@pytest.mark.parametrize(
+    ("path", "route", "url_path", "request_path"),
+    [
+        (b"/admin/%2e%2e/public", "admin", "/admin/%2e%2e/public", "/admin/../public"),  # as sent, as routing sees it
+        (b"/admin\\..\\public", "echo", "/admin\\..\\public", "/admin\\..\\public"),
+        (b"//evil.example/x", "echo", "//evil.example/x", "//evil.example/x"),
+        (b"/\xc3\xa9", "echo", "/%C3%A9", "/\u00e9"),  # raw UTF-8: encoded once, decoded as UTF-8
+        (b"/\xff", "echo", "/%FF", "/\ufffd"),
+        (b"/a#b", "echo", "/a%23b", "/a#b"),
+    ],
+)
+async def test_request_url_path_is_the_path_routing_sees_h3(serve, pki, path, route, url_path, request_path):
+    with serve(_url_app(), tls=pki.server_tls(), http3=True) as srv:
+        async with peer(h3_port(srv), str(pki.ca)) as p:
+            r = await p.wait(_send_raw(p, {b":path": path}))
+    assert r["headers"][":status"] == "200", r
+    got = json.loads(r["data"])
+    assert (got["route"], got["url_path"], got["path"]) == (route, url_path, request_path)
+    assert unquote(got["url_path"]) == got["path"]
+    if route == "echo":
+        assert got["url"] == "https://localhost" + url_path  # host from :authority, never from the path
+
+
+@pytest.mark.parametrize(
+    ("authority", "status"),
+    [
+        (b"localhost", "200"),
+        (b"LocalHost:443", "200"),  # same endpoint, other spelling
+        (b"%65vil.example", "400"),  # would read as evil.example
+        (b"0x7f.1", "400"),  # would read as 127.0.0.1
+        (b"1", "400"),  # would read as 0.0.0.1
+        (b"a:b", "400"),
+        (b"1.2.3.4.5", "400"),
+    ],
+)
+async def test_request_url_answers_400_for_a_host_it_cannot_take_as_sent_h3(serve, pki, authority, status):
+    with serve(_url_app(), tls=pki.server_tls(), http3=True) as srv:
+        async with peer(h3_port(srv), str(pki.ca)) as p:
+            r = await p.wait(_send_raw(p, {b":authority": authority, b":path": b"/x"}))
+    assert r["headers"][":status"] == status, r
