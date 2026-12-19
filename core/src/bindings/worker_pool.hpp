@@ -27,6 +27,10 @@ class WorkerPool {
 
   explicit WorkerPool(unsigned n);
   ~WorkerPool() { stop(); }
+  // Preferred factory: in a fork() child the parent's pool is leaked, never
+  // destroyed (its workers do not exist there, and destroying a condition
+  // variable that phantom waiters still reference blocks forever).
+  static std::shared_ptr<WorkerPool> create(unsigned n);
   WorkerPool(const WorkerPool&) = delete;
   WorkerPool& operator=(const WorkerPool&) = delete;
 
@@ -51,6 +55,8 @@ class WorkerPool {
     Clock::time_point queued;
   };
 
+  // fork() child of the creating process: the workers do not exist here.
+  bool inherited() const noexcept;
   void run();
   void supervise();
   void spawn(void (WorkerPool::*fn)(), std::thread& slot);
@@ -67,6 +73,7 @@ class WorkerPool {
   size_t idle_ = 0;
   size_t live_ = 0;  // started threads that have not returned yet
   bool stopped_ = false;
+  const long pid_;
 };
 
 }  // namespace whpy

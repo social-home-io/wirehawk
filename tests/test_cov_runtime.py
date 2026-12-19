@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 from wirehawk import _core
 from wirehawk._runtime import bridge as bridge_mod
+from wirehawk._runtime import engine as engine_mod
 from wirehawk._runtime.bridge import LoopBridge
 from wirehawk._runtime.engine import EngineProvider
 from wirehawk.web import Application, ExecutionConfig, ListenConfig, Request, Response, Server, ServerConfig
@@ -32,11 +33,14 @@ def test_shared_engine_is_cached_per_process(monkeypatch: pytest.MonkeyPatch) ->
     a = EngineProvider.shared()
     assert EngineProvider.shared() is a
     assert 1 <= EngineProvider.default_threads() <= 4
-    # after a fork (different pid) a fresh engine is created
-    monkeypatch.setattr(EngineProvider, "_pid", -1)
+    # In a fork() child the parent's engine is abandoned (kept, never
+    # stopped) and a fresh one is created on first use.
+    monkeypatch.setattr(engine_mod, "_fork_hooks", [])
+    monkeypatch.setattr(engine_mod, "_abandoned", [])
+    EngineProvider._after_fork_in_child()
+    assert engine_mod._abandoned == [a]
     b = EngineProvider.shared()
     assert b is not a
-    assert EngineProvider._pid == os.getpid()
 
 
 # ---------------------------------------------------------------- registry / close

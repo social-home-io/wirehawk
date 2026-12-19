@@ -9,12 +9,13 @@ The sync and async clients only differ in how they wait for the native pool.
 from __future__ import annotations
 
 import threading
+import weakref
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, fields, replace
 from typing import TYPE_CHECKING, Any, Final, TypedDict
 
 from wirehawk import _core
-from wirehawk._runtime import EngineProvider
+from wirehawk._runtime import EngineProvider, abandon_after_fork, on_fork_child
 from wirehawk.exceptions import ConnectError, InvalidRequestError
 from wirehawk.http import URL, Headers, HeadersInput, QueryParams
 from wirehawk.tls import TLSConfig
@@ -201,6 +202,16 @@ class WebSocketOpen:
             raise ConnectError(f"server selected unexpected subprotocol {protocol!r}")
 
 
+#: Live clients, reset in a fork() child (see BaseClient._after_fork).
+_clients: weakref.WeakSet[BaseClient] = weakref.WeakSet()
+
+
+@on_fork_child
+def _reset_clients_after_fork() -> None:
+    for client in list(_clients):
+        client._after_fork()
+
+
 class BaseClient:
     """State and request-building shared by the sync and async clients."""
 
@@ -219,7 +230,9 @@ class BaseClient:
         self.base_url: URL | None = URL.parse(cfg.base_url) if cfg.base_url else None
         self.headers: Headers = cfg.default_headers()
         self._encoder = RequestBodyEncoder(cfg.json)
-        self._engine = EngineProvider.dedicated(cfg.io_threads) if cfg.io_threads else EngineProvider.shared()
+        self._engine: _core.Engine | None = (
+            EngineProvider.dedicated(cfg.io_threads) if cfg.io_threads else EngineProvider.shared()
+        )
         self._pools: dict[str | None, PoolGroup] = {}
         self._pool_lock = threading.Lock()
         self._options_cache: dict[tuple[Any, ...], _core.RequestOptions] = {}
@@ -227,6 +240,20 @@ class BaseClient:
         self._env_proxies: dict[tuple[str, str], ProxyConfig | None] = {}
         self._bridge: LoopBridge | None = None  # last event loop bridge (async client)
         self._default_options: list[_core.RequestOptions | None] = [None, None]  # [stream=False, True]
+        _clients.add(self)
+
+    def _after_fork(self) -> None:
+        """In a fork() child: the parent's connections and I/O threads are gone.
+
+        Their native objects are abandoned (kept alive, never closed: that
+        would wait for threads that do not exist); pools and the engine are
+        recreated on first use, so the client keeps working in the child.
+        """
+        abandon_after_fork(self._pools, self._engine, self._bridge)
+        self._pools = {}
+        self._pool_lock = threading.Lock()
+        self._bridge = None
+        self._engine = None
 
     # ---------------------------------------------------------- properties
     @property
@@ -317,8 +344,12 @@ class BaseClient:
                     raise RuntimeError("client is closed")
                 group = self._pools.get(key)
                 if group is None:
-                    shards = self.config.limits.pool_shards or self._engine.threads
-                    group = PoolGroup(self._engine, self.config.pool_options(proxy), shards)
+                    engine = self._engine
+                    if engine is None:  # first use in a fork() child
+                        io = self.config.io_threads
+                        engine = self._engine = EngineProvider.dedicated(io) if io else EngineProvider.shared()
+                    shards = self.config.limits.pool_shards or engine.threads
+                    group = PoolGroup(engine, self.config.pool_options(proxy), shards)
                     self._pools[key] = group
         return group.pick()
 

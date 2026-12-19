@@ -97,7 +97,7 @@ class PyServer {
       };
     } else {
       check_running();
-      pool_ = std::make_shared<WorkerPool>(workers ? workers : 1);
+      pool_ = WorkerPool::create(workers ? workers : 1);
       register_pool(pool_);
       auto p = pool_;
       native = [p, h](ExPtr ex) {
@@ -239,7 +239,7 @@ void init_server(nb::module_& m) {
   nb::class_<WorkerPool>(m, "WorkerPool")
       .def(nb::new_([](unsigned threads) {
         check_running();
-        auto p = std::make_shared<WorkerPool>(threads);
+        auto p = WorkerPool::create(threads);
         register_pool(p);
         return p;
       }), nb::arg("threads"))

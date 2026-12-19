@@ -89,8 +89,18 @@ class Engine : public std::enable_shared_from_this<Engine> {
   };
   static void set_teardown_hooks(TeardownHooks hooks) noexcept;
 
+  // True in a child of fork() when the engine was created by the parent:
+  // its I/O threads do not exist here. Such an engine is never stopped,
+  // joined or destroyed (stop()/halt() are no-ops, the last reference
+  // leaks it): its locks may have been held by a parent thread.
+  bool inherited() const noexcept;
+  // Call in the child right after fork(): re-initialises process-wide
+  // native state whose locks a parent thread may have held.
+  static void after_fork_child() noexcept;
+
  private:
   std::vector<std::unique_ptr<IoThread>> threads_;
+  const long pid_;
   std::atomic<size_t> rr_{0};
   std::atomic<bool> stopped_{false};
   std::mutex teardown_mu_;  // serializes stop() / halt() (never taken on I/O threads)

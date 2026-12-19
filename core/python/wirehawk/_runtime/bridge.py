@@ -10,6 +10,7 @@ from collections.abc import Callable
 from typing import ClassVar
 
 from .. import _core
+from .engine import abandon_after_fork, on_fork_child
 
 __all__ = ["LoopBridge"]
 
@@ -174,3 +175,14 @@ class LoopBridge:
                     key = id(loop)
                     if self._fallback.get(key) is self:
                         del self._fallback[key]
+
+
+def _reset_bridges_after_fork() -> None:
+    """fork() child: completions of the parent's operations never arrive; start over."""
+    abandon_after_fork(dict(LoopBridge._registry), LoopBridge._fallback)
+    LoopBridge._registry = weakref.WeakKeyDictionary()
+    LoopBridge._fallback = {}
+    LoopBridge._lock = threading.Lock()
+
+
+on_fork_child(_reset_bridges_after_fork)

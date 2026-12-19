@@ -1,6 +1,7 @@
 #include "worker_pool.hpp"
 
 #include <nanobind/nanobind.h>
+#include <unistd.h>
 
 #include "pyutil.hpp"
 
@@ -8,12 +9,21 @@ namespace nb = nanobind;
 
 namespace whpy {
 
-WorkerPool::WorkerPool(unsigned n) {
+WorkerPool::WorkerPool(unsigned n) : pid_(static_cast<long>(::getpid())) {
   if (n == 0) n = 1;
   threads_.resize(n);
   for (auto& t : threads_) spawn(&WorkerPool::run, t);
   if (n > 1) spawn(&WorkerPool::supervise, supervisor_);
 }
+
+std::shared_ptr<WorkerPool> WorkerPool::create(unsigned n) {
+  return std::shared_ptr<WorkerPool>(new WorkerPool(n), [](WorkerPool* p) {
+    if (p->inherited()) return;  // fork() child: leaked
+    delete p;
+  });
+}
+
+bool WorkerPool::inherited() const noexcept { return static_cast<long>(::getpid()) != pid_; }
 
 void WorkerPool::spawn(void (WorkerPool::*fn)(), std::thread& slot) {
   {
@@ -39,6 +49,7 @@ void WorkerPool::spawn(void (WorkerPool::*fn)(), std::thread& slot) {
 }
 
 bool WorkerPool::push(Job job) {
+  if (inherited()) return false;  // fork() child: no worker would run it
   bool wake, was_empty;
   {
     std::lock_guard lk(mu_);
@@ -53,6 +64,7 @@ bool WorkerPool::push(Job job) {
 }
 
 void WorkerPool::stop() {
+  if (inherited()) return;
   {
     std::lock_guard lk(mu_);
     if (stopped_) return;
@@ -69,6 +81,7 @@ void WorkerPool::stop() {
 
 std::vector<WorkerPool::Job> WorkerPool::cancel() {
   std::vector<Job> jobs;
+  if (inherited()) return jobs;
   {
     std::lock_guard lk(mu_);
     stopped_ = true;
@@ -82,6 +95,7 @@ std::vector<WorkerPool::Job> WorkerPool::cancel() {
 }
 
 bool WorkerPool::join_for(std::chrono::milliseconds timeout) {
+  if (inherited()) return true;
   bool done;
   {
     std::unique_lock lk(mu_);

@@ -1,5 +1,6 @@
 #include "base/io.hpp"
 
+#include "base/common.hpp"
 #include "base/unwind.hpp"
 
 #if defined(__linux__)
@@ -11,6 +12,7 @@
 #endif
 
 #include <cerrno>
+#include <new>
 
 namespace wh {
 
@@ -104,7 +106,7 @@ void IoThread::drain() {
 }
 
 // ------------------------------------------------------------------ Engine
-Engine::Engine(unsigned threads) {
+Engine::Engine(unsigned threads) : pid_(static_cast<long>(::getpid())) {
   if (threads == 0) threads = 1;
   threads_.reserve(threads);
   for (unsigned i = 0; i < threads; ++i) {
@@ -114,6 +116,8 @@ Engine::Engine(unsigned threads) {
 }
 
 Engine::~Engine() { stop(); }
+
+bool Engine::inherited() const noexcept { return static_cast<long>(::getpid()) != pid_; }
 
 namespace {
 std::atomic<bool (*)()> g_abandon{nullptr};
@@ -145,8 +149,19 @@ void Engine::set_teardown_hooks(TeardownHooks hooks) noexcept {
   g_blocking.store(hooks.blocking);
 }
 
+void Engine::after_fork_child() noexcept {
+  // A parent thread may have held these at fork(): start over (leaking the
+  // old ones; destroying a locked mutex is undefined).
+  auto& d = deferred();
+  new (&d.mu) std::mutex;
+  new (&d.cv) std::condition_variable;
+  d.pending = 0;
+  reset_date_cache_after_fork();
+}
+
 std::shared_ptr<Engine> Engine::create(unsigned threads) {
   return std::shared_ptr<Engine>(new Engine(threads), [](Engine* e) {
+    if (e->inherited()) return;  // fork() child: leaked, see inherited()
     if (e->on_engine_thread()) {
       auto& d = deferred();
       {
@@ -186,12 +201,14 @@ bool Engine::on_engine_thread() const noexcept {
 }
 
 void Engine::stop() {
+  if (inherited()) return;
   std::lock_guard lk(teardown_mu_);
   if (stopped_.exchange(true)) return;
   for (auto& t : threads_) t->stop();
 }
 
 void Engine::halt() {
+  if (inherited()) return;
   std::lock_guard lk(teardown_mu_);
   for (auto& t : threads_) t->halt();
 }

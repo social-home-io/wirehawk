@@ -123,6 +123,8 @@ std::string printable(std::string_view s, size_t max = 128);
 
 // Cached IMF-fixdate for the Date header, refreshed at most once per second.
 std::string_view http_date_now();
+// fork() child: the Date cache lock may have been held by a parent thread.
+void reset_date_cache_after_fork() noexcept;
 
 const char* reason_phrase(int status) noexcept;
 
