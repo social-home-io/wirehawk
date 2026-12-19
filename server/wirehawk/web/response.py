@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import format_datetime, parsedate_to_datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, BinaryIO
 
 from wirehawk.http import Headers, HeadersInput, reason_phrase
 from wirehawk.http.cookies import SameSite, SetCookie
@@ -43,6 +43,9 @@ request_json_codec: ContextVar[JSONCodec] = ContextVar("wirehawk_request_json_co
 class StreamResponse:
     """A response whose body is sent in pieces.
 
+    ``content_type`` (in every response class) sets ``Content-Type`` unless
+    ``headers`` already has one: an explicit header wins.
+
     Either pass ``content`` (an iterable or async iterable of chunks, usable
     from sync and async handlers) or, in async handlers, drive it manually::
 
@@ -66,7 +69,7 @@ class StreamResponse:
         self.status = status
         self.reason = reason or reason_phrase(status)
         self.headers = Headers(headers)
-        if content_type:
+        if content_type and "content-type" not in self.headers:
             self.headers["Content-Type"] = content_type
         #: Cookies to set, by (name, domain, path): setting one again replaces it.
         self._cookies: dict[tuple[str, str, str], SetCookie] | None = None
@@ -348,9 +351,12 @@ class FileResponse(StreamResponse):
         etag = f'"{st.st_mtime_ns:x}-{size:x}"'
         if "content-type" not in self.headers:
             ctype, enc = mimetypes.guess_type(self.path.name)
-            self.headers["Content-Type"] = ctype or "application/octet-stream"
-            if enc and "content-encoding" not in self.headers:
-                self.headers["Content-Encoding"] = enc
+            # A compressed file (foo.json.gz) is served as the archive it is:
+            # with Content-Encoding the client would transparently unpack it
+            # and save / interpret the content under the .gz name.
+            self.headers["Content-Type"] = (
+                _ARCHIVE_TYPES.get(enc, "application/octet-stream") if enc else ctype or "application/octet-stream"
+            )
         self.headers.setdefault("Last-Modified", format_datetime(mtime, usegmt=True))
         self.headers.setdefault("ETag", etag)
         self.headers.setdefault("Accept-Ranges", "bytes")
@@ -389,20 +395,22 @@ class FileResponse(StreamResponse):
             return f.read(length)
 
     async def send_async(self, request: Request) -> None:
-        plan = self._plan(request)
+        # File system calls (stat, open, read) run in the default executor:
+        # on a slow or network file system they would stall the event loop.
+        loop = asyncio.get_running_loop()
+        plan = await loop.run_in_executor(None, self._plan, request)
         ch = request._channel
         self._prepared = self._eof = True
         if plan.status == 304 or request.method == "HEAD":
             ch.respond(plan.status, plan.headers, None)
             return
-        loop = asyncio.get_running_loop()
         if plan.length <= self.INLINE_LIMIT:
             data = await loop.run_in_executor(None, self._read, plan.offset, plan.length)
             ch.respond(plan.status, plan.headers, data)
             return
         await ch.start(plan.status, plan.headers)
-        with self.path.open("rb") as f:
-            f.seek(plan.offset)
+        f = await loop.run_in_executor(None, self._open, plan.offset)
+        try:
             remaining = plan.length
             while remaining > 0:
                 chunk = await loop.run_in_executor(None, f.read, min(self.chunk_size, remaining))
@@ -410,7 +418,14 @@ class FileResponse(StreamResponse):
                     break
                 remaining -= len(chunk)
                 await ch.write(chunk)
+        finally:
+            f.close()
         await ch.finish(None)
+
+    def _open(self, offset: int) -> BinaryIO:
+        f = self.path.open("rb")
+        f.seek(offset)
+        return f
 
     def send_sync(self, request: SyncRequest) -> None:
         plan = self._plan(request)
@@ -430,6 +445,16 @@ class FileResponse(StreamResponse):
                 remaining -= len(chunk)
                 ch.write(chunk)
         ch.finish(None)
+
+
+#: Media types of compressed files (mimetypes' "encodings" of .gz, .bz2, ...).
+_ARCHIVE_TYPES = {
+    "gzip": "application/gzip",
+    "bzip2": "application/x-bzip2",
+    "xz": "application/x-xz",
+    "br": "application/x-brotli",
+    "compress": "application/x-compress",
+}
 
 
 def _if_range_ok(value: str | None, etag: str, mtime: datetime) -> bool:

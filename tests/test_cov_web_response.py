@@ -193,9 +193,10 @@ def test_file_basic_metadata(serve, files, side):
         assert r.headers["last-modified"] == format_datetime(mtime, usegmt=True)
         assert r.headers["etag"].startswith('"') and r.headers["etag"].endswith('-64"')
 
-        r = c.get(f"/{side}/doc.json.gz")
-        assert r.headers["content-type"] == "application/json"
-        assert r.headers["content-encoding"] == "gzip"
+        r = c.get(f"/{side}/doc.json.gz")  # served as the gzip file it is, never as Content-Encoding
+        assert r.headers["content-type"] == "application/gzip"
+        assert "content-encoding" not in r.headers
+        assert gzip.decompress(r.content) == b"{}"
 
         r = c.get(f"/{side}/blob.zzunknown")
         assert r.headers["content-type"] == "application/octet-stream"
