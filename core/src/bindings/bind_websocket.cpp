@@ -67,7 +67,6 @@ void init_websocket(nb::module_& m) {
     return nb::make_tuple(ok, resp, opts);
   }, nb::arg("offer"), nb::arg("options"),
      nb::sig("def ws_negotiate_deflate(offer: str, options: WsOptions) -> tuple[bool, str, WsOptions]"));
-  m.def("valid_utf8", [](nb::bytes b) { return wh::ws::valid_utf8(std::string_view(b.c_str(), b.size())); });
 
   nb::class_<wh::WebSocket>(m, "WebSocket")
       .def_prop_ro("closed", &wh::WebSocket::closed)
@@ -87,7 +86,9 @@ void init_websocket(nb::module_& m) {
             });
           });
         });
-      }, nb::arg("bridge"), nb::arg("future"))
+      }, nb::arg("bridge"), nb::arg("future"),
+         nb::sig("def receive(self, bridge: Bridge, future: " WH_FUTURE("tuple[int, str | bytes | None, int, str]")
+                 ") -> None"))
       .def("receive_sync", [](WsPtr ws) {
         auto slot = std::make_shared<wh::SyncSlot<wh::WsMessage>>();
         ws->receive([slot](wh::WsMessage msg) { slot->set(std::move(msg)); });
@@ -96,17 +97,21 @@ void init_websocket(nb::module_& m) {
       .def("send", [](WsPtr ws, int opcode, nb::handle data, std::shared_ptr<Bridge> b, nb::handle fut) {
         wh::Payload p = to_payload(data);
         done_to_future(b, fut, [&](wh::WebSocket::DoneCb cb) { ws->send(opcode, std::move(p), std::move(cb)); });
-      }, nb::arg("opcode"), nb::arg("data"), nb::arg("bridge"), nb::arg("future").none())
+      }, nb::arg("opcode"), nb::arg("data"), nb::arg("bridge"), nb::arg("future").none(),
+         nb::sig("def send(self, opcode: int, data: " WH_BODY ", bridge: Bridge, future: " WH_FUTURE("None")
+                 " | None) -> None"))
       .def("send_sync", [](WsPtr ws, int opcode, nb::handle data) {
         wh::Payload p = to_payload(data);
         done_sync([&](wh::WebSocket::DoneCb cb) { ws->send(opcode, std::move(p), std::move(cb)); });
-      })
+      }, nb::arg("opcode"), nb::arg("data"), nb::sig("def send_sync(self, opcode: int, data: " WH_BODY ") -> None"))
       .def("close", [](WsPtr ws, uint16_t code, std::string reason, std::shared_ptr<Bridge> b, nb::handle fut) {
         done_to_future(b, fut, [&](wh::WebSocket::DoneCb cb) { ws->close(code, std::move(reason), std::move(cb)); });
-      }, nb::arg("code"), nb::arg("reason"), nb::arg("bridge"), nb::arg("future").none())
+      }, nb::arg("code"), nb::arg("reason"), nb::arg("bridge"), nb::arg("future").none(),
+         nb::sig("def close(self, code: int, reason: str, bridge: Bridge, future: " WH_FUTURE("None")
+                 " | None) -> None"))
       .def("close_sync", [](WsPtr ws, uint16_t code, std::string reason) {
         done_sync([&](wh::WebSocket::DoneCb cb) { ws->close(code, std::move(reason), std::move(cb)); });
-      })
+      }, nb::arg("code"), nb::arg("reason"))
       .def("abort", [](WsPtr ws) { ws->abort(); });
 }
 

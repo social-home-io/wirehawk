@@ -232,8 +232,7 @@ void init_server(nb::module_& m) {
       .def_rw("http2", &wh::ServerConfig::http2)
       .def_rw("http3", &wh::ServerConfig::http3)
       .def_rw("server_header", &wh::ServerConfig::server_header)
-      .def_rw("date_header", &wh::ServerConfig::date_header)
-      .def_rw("alt_svc", &wh::ServerConfig::alt_svc);
+      .def_rw("date_header", &wh::ServerConfig::date_header);
 
   // Held by shared_ptr so the exit hook can reach (and outlive) live pools.
   nb::class_<WorkerPool>(m, "WorkerPool")
@@ -270,12 +269,16 @@ void init_server(nb::module_& m) {
   nb::class_<PyServer>(m, "Server")
       .def(nb::init<std::shared_ptr<wh::Engine>, wh::ServerConfig, nb::object, std::shared_ptr<Bridge>, unsigned>(),
            nb::arg("engine"), nb::arg("config"), nb::arg("handler"), nb::arg("bridge").none(),
-           nb::arg("workers") = 0)
+           nb::arg("workers") = 0,
+           nb::sig("def __init__(self, engine: Engine, config: ServerConfig, "
+                   "handler: collections.abc.Callable[[Exchange], object], bridge: Bridge | None, "
+                   "workers: int = 0) -> None"))
       .def("listen", &PyServer::listen, nb::arg("host"), nb::arg("port"), nb::arg("tls").none(),
            nb::arg("reuse_port") = false, nb::arg("backlog") = 1024, nb::arg("http3") = false,
            nb::arg("quic_tls").none() = nb::none())
       .def("start", &PyServer::start)
-      .def("stop", &PyServer::stop, nb::arg("grace"), nb::arg("bridge"), nb::arg("future"))
+      .def("stop", &PyServer::stop, nb::arg("grace"), nb::arg("bridge"), nb::arg("future"),
+           nb::sig("def stop(self, grace: float, bridge: Bridge, future: " WH_FUTURE("None") ") -> None"))
       .def("stop_sync", &PyServer::stop_sync, nb::arg("grace"))
       .def_prop_ro("connection_count", &PyServer::connection_count);
 
@@ -318,39 +321,40 @@ void init_server(nb::module_& m) {
         wh::Headers h = response_headers(headers);
         wh::Payload p = to_payload(body);
         ex->respond(status, std::move(h), std::move(p), nullptr);
-      }, nb::arg("status"), nb::arg("headers"), nb::arg("body").none())
-      .def("respond_sync", [](ExPtr ex, int status, nb::handle headers, nb::handle body) {
-        check_status(status);
-        wh::Headers h = response_headers(headers);
-        wh::Payload p = to_payload(body);
-        op_sync([&](wh::Exchange::DoneCb cb) { ex->respond(status, std::move(h), std::move(p), std::move(cb)); });
-      })
+      }, nb::arg("status"), nb::arg("headers"), nb::arg("body").none(),
+         nb::sig("def respond(self, status: int, headers: " WH_HEADERS ", body: " WH_BODY " | None) -> None"))
       .def("start_response", [](ExPtr ex, int status, nb::handle headers, std::shared_ptr<Bridge> b, nb::handle fut) {
         check_status(status);
         wh::Headers h = response_headers(headers);
         op_async(b, fut, [&](wh::Exchange::DoneCb cb) { ex->start_response(status, std::move(h), std::move(cb)); });
-      }, nb::arg("status"), nb::arg("headers"), nb::arg("bridge"), nb::arg("future").none())
+      }, nb::arg("status"), nb::arg("headers"), nb::arg("bridge"), nb::arg("future").none(),
+         nb::sig("def start_response(self, status: int, headers: " WH_HEADERS ", bridge: Bridge, future: "
+                 WH_FUTURE("None") " | None) -> None"))
       .def("start_response_sync", [](ExPtr ex, int status, nb::handle headers) {
         check_status(status);
         wh::Headers h = response_headers(headers);
         op_sync([&](wh::Exchange::DoneCb cb) { ex->start_response(status, std::move(h), std::move(cb)); });
-      })
+      }, nb::arg("status"), nb::arg("headers"),
+         nb::sig("def start_response_sync(self, status: int, headers: " WH_HEADERS ") -> None"))
       .def("write", [](ExPtr ex, nb::handle data, std::shared_ptr<Bridge> b, nb::handle fut) {
         wh::Payload p = to_payload(data);
         op_async(b, fut, [&](wh::Exchange::DoneCb cb) { ex->write(std::move(p), std::move(cb)); });
-      }, nb::arg("data"), nb::arg("bridge"), nb::arg("future").none())
+      }, nb::arg("data"), nb::arg("bridge"), nb::arg("future").none(),
+         nb::sig("def write(self, data: " WH_BODY ", bridge: Bridge, future: " WH_FUTURE("None") " | None) -> None"))
       .def("write_sync", [](ExPtr ex, nb::handle data) {
         wh::Payload p = to_payload(data);
         op_sync([&](wh::Exchange::DoneCb cb) { ex->write(std::move(p), std::move(cb)); });
-      })
+      }, nb::arg("data"), nb::sig("def write_sync(self, data: " WH_BODY ") -> None"))
       .def("finish", [](ExPtr ex, nb::handle trailers, std::shared_ptr<Bridge> b, nb::handle fut) {
         wh::Headers t = response_headers(trailers);
         op_async(b, fut, [&](wh::Exchange::DoneCb cb) { ex->finish(std::move(t), std::move(cb)); });
-      }, nb::arg("trailers").none(), nb::arg("bridge"), nb::arg("future").none())
+      }, nb::arg("trailers").none(), nb::arg("bridge"), nb::arg("future").none(),
+         nb::sig("def finish(self, trailers: " WH_HEADERS " | None, bridge: Bridge, future: " WH_FUTURE("None")
+                 " | None) -> None"))
       .def("finish_sync", [](ExPtr ex, nb::handle trailers) {
         wh::Headers t = response_headers(trailers);
         op_sync([&](wh::Exchange::DoneCb cb) { ex->finish(std::move(t), std::move(cb)); });
-      }, nb::arg("trailers").none())
+      }, nb::arg("trailers").none(), nb::sig("def finish_sync(self, trailers: " WH_HEADERS " | None) -> None"))
       .def("read", [](ExPtr ex, std::shared_ptr<Bridge> b, nb::handle fut) {
         auto f = ref(fut);
         ex->read_body([b, f](wh::Payload p, bool eof, wh::Error e) {
@@ -358,7 +362,8 @@ void init_server(nb::module_& m) {
             settle_error(fu, e, [&] { return chunk_to_py(p, eof); });
           });
         });
-      }, nb::arg("bridge"), nb::arg("future"))
+      }, nb::arg("bridge"), nb::arg("future"),
+         nb::sig("def read(self, bridge: Bridge, future: " WH_FUTURE("bytes") ") -> None"))
       .def("read_sync", [](ExPtr ex) {
         struct R {
           wh::Payload p;
@@ -387,7 +392,9 @@ void init_server(nb::module_& m) {
             });
           });
         });
-      }, nb::arg("headers"), nb::arg("options"), nb::arg("bridge"), nb::arg("future"))
+      }, nb::arg("headers"), nb::arg("options"), nb::arg("bridge"), nb::arg("future"),
+         nb::sig("def accept_websocket(self, headers: " WH_HEADERS ", options: WsOptions, bridge: Bridge, future: "
+                 WH_FUTURE("WebSocket") ") -> None"))
       .def("accept_websocket_sync", [](ExPtr ex, nb::handle headers, wh::WsOptions opts) {
         wh::Headers h = response_headers(headers);
         struct R {
@@ -400,7 +407,8 @@ void init_server(nb::module_& m) {
         R r = wait_slot(slot);
         if (r.e) raise_error(r.e);
         return r.ws;
-      }, nb::arg("headers"), nb::arg("options"))
+      }, nb::arg("headers"), nb::arg("options"),
+         nb::sig("def accept_websocket_sync(self, headers: " WH_HEADERS ", options: WsOptions) -> WebSocket"))
       .def("abort", [](ExPtr ex) { ex->abort(); });
 }
 
