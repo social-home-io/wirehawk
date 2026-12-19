@@ -7,11 +7,11 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, unquote
 
 from wirehawk.http import URL, Address, Headers, http_version_label
+from wirehawk.http.cookies import parse_cookie_headers
 from wirehawk.tls import TLSInfo
 from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocketConfig
 
 from ._channel import AsyncChannel, SyncChannel
-from ._cookies import parse_cookie_headers
 from .exceptions import HTTPBadRequest, HTTPUnsupportedMediaType
 from .forms import FormData, _parse_content_type
 from .routing import MatchInfo

@@ -18,6 +18,7 @@ from wirehawk import _core
 from wirehawk._runtime import EngineProvider, abandon_after_fork, on_fork_child
 from wirehawk.exceptions import ConnectError, InvalidRequestError
 from wirehawk.http import URL, Headers, HeadersInput, QueryParams
+from wirehawk.http.cookies import iter_cookie_pairs
 from wirehawk.tls import TLSConfig
 from wirehawk.websocket import WebSocketConfig
 
@@ -226,8 +227,14 @@ class BaseClient:
         self.config: ClientConfig = resolve_config(config, overrides)
         cfg = self.config
         self.auth: Auth = _coerce_auth(auth)
+        if isinstance(cookies, bool):
+            raise TypeError("cookies= takes the initial cookies (a mapping); use cookie_jar=False to disable the jar")
+        if cookies and not cfg.cookie_jar:
+            raise ValueError("cookies= needs the cookie jar: it cannot be combined with cookie_jar=False")
         self.cookies = CookieJar(cookies)
         self.base_url: URL | None = URL.parse(cfg.base_url) if cfg.base_url else None
+        if self.base_url is not None:
+            self.cookies.bind(self.base_url)  # domain-less cookies belong to base_url's origin
         self.headers: Headers = cfg.default_headers()
         self._encoder = RequestBodyEncoder(cfg.json)
         self._engine: _core.Engine | None = (
@@ -354,11 +361,32 @@ class BaseClient:
         return group.pick()
 
     def _wire_headers(self, request: Request) -> list[tuple[str, str]]:
-        if self.config.cookies and "cookie" not in request.headers:
-            cookie = self.cookies.header_for(request.url)
-            if cookie:
-                request.headers["Cookie"] = cookie
-        return request.headers.raw()
+        """The header list to send: ``request.headers`` plus the jar's cookies (``request`` is not modified).
+
+        Cookies given explicitly (``cookies=`` / a ``Cookie`` header) come
+        first and win over jar cookies of the same name.
+        """
+        raw = request.headers.raw()
+        if not self.config.cookie_jar:
+            return raw
+        jar = self.cookies.cookies_for(request.url)
+        if not jar:
+            return raw
+        explicit = request.headers.get_all("cookie")
+        if not explicit:
+            return [*raw, ("Cookie", "; ".join(f"{c.name}={c.value}" for c in jar))]
+        given = "; ".join(explicit)
+        names = {name for name, _ in iter_cookie_pairs(given)}
+        extra = "; ".join(f"{c.name}={c.value}" for c in jar if c.name not in names)
+        merged = f"{given}; {extra}" if extra else given
+        return [(n, v) for n, v in raw if n.lower() != "cookie"] + [("Cookie", merged)]
+
+    def _intercepted_request(self, request: Request) -> Request:
+        """``request`` as it goes on the wire (jar cookies included), for an interceptor."""
+        wire = self._wire_headers(request)
+        if wire is request.headers.raw():
+            return request
+        return replace(request, headers=Headers._from_list(wire))
 
     def _options(self, request: Request, stream: bool) -> _core.RequestOptions:
         if request.timeout is None and request.http_version is None:
@@ -410,7 +438,7 @@ class BaseClient:
         )
 
     def _store_cookies(self, response: Response) -> None:
-        if self.config.cookies and response._native.has_header("set-cookie"):
+        if self.config.cookie_jar and response._native.has_header("set-cookie"):
             set_cookie = response.headers.get_all("set-cookie")
             if set_cookie:
                 self.cookies.extract(response.request.url, set_cookie)
@@ -438,10 +466,10 @@ class BaseClient:
             for h in ("content-type", "content-length", "content-encoding", "transfer-encoding"):
                 headers.pop(h, None)
         if url.origin != request.url.origin:
+            # Explicit credentials and cookies belong to the original origin;
+            # jar cookies are matched against the new URL when it is sent.
             for h in _STRIP_ON_REDIRECT:
                 headers.pop(h, None)
-        else:
-            headers.pop("cookie", None)  # recomputed from the jar
         return Request(method, url.without_fragment(), headers, content, request.timeout, request.http_version)
 
     def _flow(self, request: Request, auth: Auth, redirects: RedirectConfig) -> Generator[Request, Response, Response]:

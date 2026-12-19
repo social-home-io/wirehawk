@@ -509,7 +509,7 @@ def test_set_and_delete_cookie_attributes():
         "Path=/p",
         "Domain=example.test",
         "Max-Age=10",
-        "expires=Wed, 02 Jan 2030 03:04:05 GMT",
+        "Expires=Wed, 02 Jan 2030 03:04:05 GMT",
         "Secure",
         "HttpOnly",
         "SameSite=Strict",
@@ -517,7 +517,7 @@ def test_set_and_delete_cookie_attributes():
         assert part in a, part
     assert "SameSite" not in cookies["b"]
     c = cookies["c"]
-    assert 'c=""' in c and "Max-Age=0" in c and "1970" in c and "Domain=d.test" in c and "Path=/x" in c
+    assert c.startswith("c=;") and "Max-Age=0" in c and "1970" in c and "Domain=d.test" in c and "Path=/x" in c
 
 
 _UNSATISFIABLE = object()

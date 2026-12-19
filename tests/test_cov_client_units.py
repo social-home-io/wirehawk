@@ -69,10 +69,12 @@ def jar_with(url: str, *headers: str) -> CookieJar:
         ("https://a.example.com/", "__Host-k=v; Secure; Path=/", True),
         ("https://a.example.com/", "__Host-k=v; Secure; Path=/sub", False),
         ("https://a.example.com/", "__Host-k=v; Secure; Domain=example.com", False),
-        ("http://a.example.com/", 'k="v\\073evil"', False),  # quoted octal escape decodes to ';'
-        ("http://a.example.com/", 'k="v\\012x"', False),  # ... or to a control char (stdlib refuses)
+        ("http://a.example.com/", 'k="v\\073evil"', True),  # kept verbatim: no legacy unquoting
+        ("http://a.example.com/", "k=v\x01x", False),  # control character
+        ("http://localhost/", "k=v; Domain=localhost", True),  # public-suffix-like = host: host-only
+        ("http://a.localhost/", "k=v; Domain=localhost", False),
         ("http://a.example.com/", "k=v; Max-Age=0", False),  # immediately expired
-        ("http://a.example.com/", "this is not a cookie", False),  # CookieError ignored
+        ("http://a.example.com/", "this is not a cookie", False),  # no '=': ignored
     ],
 )
 def test_extract_policy(origin, header, stored):

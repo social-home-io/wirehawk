@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from wirehawk.web._cookies import iter_cookie_pairs, parse_cookie_headers
+from wirehawk.http.cookies import iter_cookie_pairs, parse_cookie_headers
 
 
 @pytest.mark.parametrize(
