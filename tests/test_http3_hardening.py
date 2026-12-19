@@ -336,3 +336,35 @@ async def test_idle_connection_is_closed(serve, pki):
                 await asyncio.sleep(0.1)
             assert p.terminated is not None
             assert srv.server is not None and srv.server.connection_count == 0
+
+
+@pytest.mark.parametrize("ack_reset", [True, False], ids=["peer-acks-reset", "peer-ignores-stop-sending"])
+async def test_partial_frame_stream_does_not_hold_the_connection(serve, pki, ack_reset):
+    """A request stream with only part of a frame (no HEADERS yet), kept alive
+    with PINGs: the request_header timeout covers it from its first byte, and
+    the connection still goes idle, sends GOAWAY and closes (it used to stay
+    open indefinitely: the stream was unknown, so no timer and no drain)."""
+    app = make_app({})
+    timeouts = ServerTimeouts(keepalive=0.5, request_header=1.0)
+    with h3_server(serve, app, pki, HTTP3Config(idle_timeout=60), timeouts=timeouts) as srv:
+        async with peer(h3_port(srv), str(pki.ca)) as p:
+            if not ack_reset:
+                # A peer that never answers STOP_SENDING with RESET_STREAM.
+                handlers = p._quic._QuicConnection__frame_handlers  # type: ignore[attr-defined]
+
+                def ignore_stop_sending(context: Any, frame_type: int, buf: Any) -> None:
+                    buf.pull_uint_var()  # stream id
+                    buf.pull_uint_var()  # error code
+
+                handlers[0x05] = (ignore_stop_sending, handlers[0x05][1])
+            sid = p._quic.get_next_available_stream_id()
+            p._quic.send_stream_data(sid, b"\x01")  # a HEADERS frame type, no length yet
+            p.transmit()
+            deadline = time.monotonic() + 15  # hang guard
+            while not p.terminated and time.monotonic() < deadline:
+                p._quic.send_ping(0)  # transport keep-alive must not keep it open
+                p.transmit()
+                await asyncio.sleep(0.1)
+            assert p.terminated is not None, "the connection was held open by a stream without HEADERS"
+            assert p._s(sid)["reset"] is not None or not ack_reset
+        assert srv.server is not None and srv.server.connection_count == 0

@@ -221,6 +221,9 @@ class H3ServerConn final : public QuicConnBase,
   void on_req_data(H3Exchange* ex, const uint8_t* data, size_t len);
   void on_req_end(H3Exchange* ex);
   void on_stream_closed(int64_t sid, bool tx_error);
+  H3Exchange* open_request_stream(int64_t sid);
+  bool has_live_streams() const;
+  void arm_drain_deadline();
   void dispatch(const std::shared_ptr<H3Exchange>& ex);
   void post_pump(const std::shared_ptr<H3Exchange>& ex);
   static void finalize_stream(const std::shared_ptr<H3Exchange>& ex, bool clean, const Error& err);
