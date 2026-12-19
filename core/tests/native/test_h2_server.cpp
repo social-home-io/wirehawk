@@ -108,6 +108,8 @@ void handler(std::shared_ptr<Exchange> ex) {
     });
   } else if (path == "/204") {
     ex->respond(204, {{"content-length", "10"}}, Payload::from_string("ignored"), [](Error) {});
+  } else if (path == "/1xx") {
+    ex->respond(150, {}, Payload::from_string("x"), nullptr);  // cannot be built, nobody to tell
   } else if (path == "/early") {
     // Respond without reading the (large) request body.
     ex->respond(200, {}, Payload::from_string("early"), [](Error) {});
@@ -378,6 +380,96 @@ void test_idle_timeout(std::shared_ptr<Engine> engine, IoThread& cio) {
   srv.stop();
 }
 
+// Streamed request bodies the application has not read yet are bounded per
+// connection by the connection window (not max_concurrent_streams x
+// (body_high_water + initial_window_size)), and draining them still works.
+void test_connection_buffer_cap(std::shared_ptr<Engine> engine, IoThread& cio) {
+  ServerConfig cfg;
+  cfg.limits.inline_body_limit = 1024;
+  cfg.limits.body_high_water = 1 << 20;
+  cfg.http2.initial_window_size = 256 * 1024;
+  cfg.http2.connection_window_size = 512 * 1024;
+  std::mutex mu;
+  std::vector<std::shared_ptr<Exchange>> parked;
+  TestServer srv(engine, cfg, [&](std::shared_ptr<Exchange> ex) {
+    std::lock_guard lk(mu);
+    parked.push_back(ex);
+  });
+  auto owner = std::make_shared<Owner>();
+  auto conn = connect_h2(cio, srv.port, owner);
+  constexpr int kStreams = 8;
+  const std::string body = pattern(1 << 20);
+  std::vector<std::future<Result>> fs;
+  for (int i = 0; i < kStreams; ++i) {
+    auto req = make_req(srv.port, "POST", "/park");
+    req.body = Payload::from_string(body);
+    req.has_body = true;
+    req.read_timeout = 30;
+    req.write_timeout = 30;
+    fs.push_back(request_async(cio, conn, req));
+  }
+  for (int i = 0; i < 300; ++i) {
+    {
+      std::lock_guard lk(mu);
+      if (parked.size() == kStreams) break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));  // let the peer send what it may
+  std::vector<std::shared_ptr<Exchange>> exs;
+  {
+    std::lock_guard lk(mu);
+    exs = parked;
+  }
+  CHECK_EQ(exs.size(), size_t(kStreams));
+  size_t total = 0;
+  for (auto& ex : exs) {
+    std::promise<size_t> q;
+    ex->io().submit([ex, &q] { q.set_value(ex->body_queued()); });
+    total += q.get_future().get();
+  }
+  std::fprintf(stderr, "  %d unread 1 MiB uploads: %zu KiB buffered (connection window 512 KiB)\n", kStreams,
+               total / 1024);
+  CHECK(total <= 600 * 1024);
+  CHECK(total > 0);
+  // Reading the bodies returns the credit: every upload completes.
+  for (auto& ex : exs)
+    read_all(ex, [ex](std::string b, Error e) {
+      ex->respond(e ? 500 : 200, {}, Payload::from_string(e ? e.message : std::to_string(b.size()) + ":" +
+                                                                         std::to_string(checksum(b))),
+                  nullptr);
+    });
+  int ok = 0;
+  for (auto& f : fs) {
+    auto r = f.get();
+    if (!r.err && r.resp && r.resp->status == 200 &&
+        r.resp->body == std::to_string(body.size()) + ":" + std::to_string(checksum(body)))
+      ++ok;
+  }
+  CHECK_EQ(ok, kStreams);
+  cio.submit([conn] { conn->close(); });
+  srv.stop();
+}
+
+// A response head that cannot be built, with no callback to report to:
+// the stream is reset instead of left open until the client gives up.
+void test_unbuildable_head(std::shared_ptr<Engine> engine, IoThread& cio) {
+  TestServer srv(engine, make_config(), handler);
+  auto owner = std::make_shared<Owner>();
+  auto conn = connect_h2(cio, srv.port, owner);
+  auto req = make_req(srv.port, "GET", "/1xx");
+  req.read_timeout = 5;
+  auto t0 = Clock::now();
+  auto r = request_async(cio, conn, req).get();
+  double secs = std::chrono::duration<double>(Clock::now() - t0).count();
+  CHECK(r.err && r.err.kind != ErrorKind::timeout && !r.resp);
+  CHECK(secs < 2.0);
+  r = request_async(cio, conn, make_req(srv.port, "GET", "/hello")).get();  // connection survives
+  CHECK(!r.err && r.resp && r.resp->status == 200);
+  cio.submit([conn] { conn->close(); });
+  srv.stop();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -401,6 +493,10 @@ int main(int argc, char** argv) {
   }
   std::fprintf(stderr, "[backpressure]\n");
   test_backpressure(engine, cio);
+  std::fprintf(stderr, "[connection buffer cap]\n");
+  test_connection_buffer_cap(engine, cio);
+  std::fprintf(stderr, "[unbuildable head]\n");
+  test_unbuildable_head(engine, cio);
   std::fprintf(stderr, "[limits]\n");
   test_limits(engine, cio);
   std::fprintf(stderr, "[timeout/reset]\n");

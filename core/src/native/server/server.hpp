@@ -38,6 +38,9 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
 
   void add(const std::shared_ptr<ServerConnection>& c);
   void remove(uint64_t id);
+  // Let `c` answer for the registered connection `id` (an HTTP/1.1
+  // connection that became a WebSocket). No-op if `id` is gone.
+  void replace(uint64_t id, const std::shared_ptr<ServerConnection>& c);
   size_t connection_count();
   void broadcast(bool force);
 

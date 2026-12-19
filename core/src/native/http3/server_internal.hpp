@@ -21,9 +21,14 @@
 // * Request bodies: small bodies with a known Content-Length (<=
 //   inline_body_limit) are collected before dispatch (body_complete). All
 //   others are dispatched at the end of the header section and streamed
-//   through the Exchange body queue; QUIC flow-control credit for a stream
-//   is only returned as the application consumes chunks, so a slow consumer
-//   stalls the peer instead of growing buffers.
+//   through the Exchange body queue; QUIC flow-control credit (stream and
+//   connection) for queued bytes is only returned as the application
+//   consumes chunks, so a slow consumer stalls the peer instead of growing
+//   buffers. Credit for queued bytes nobody will read (the body failed, the
+//   stream closed) is returned at once: initial_max_data bounds what is
+//   buffered per connection and must not leak away with unread bodies.
+// * Connections without requests close after timeouts.keepalive (QUIC
+//   PINGs keep the transport's idle timer alive, not this one).
 // * Response DoneCb semantics: start_response() completes once the header
 //   section is queued; write() completes when its chunk has been handed to
 //   QUIC for transmission while the stream has < 1 MiB unacknowledged data,
@@ -44,6 +49,7 @@
 #include "http3/h3_fields.hpp"
 #include "http3/quic_conn.hpp"
 #include "http3/server.hpp"
+#include "net/deadline.hpp"
 #include "server/request_head.hpp"
 #include "server/response_head.hpp"
 
@@ -97,8 +103,10 @@ class H3Exchange final : public Exchange {
   bool dispatched = false;
   bool inline_body = false;
   bool req_fin = false;
+  bool tunnel = false;  // extended CONNECT: the body is the tunnel, never size-limited
   uint64_t received = 0;
-  size_t credit_owed = 0;
+  size_t uncredited = 0;   // queued bytes whose flow-control credit was not returned yet
+  size_t credit_owed = 0;  // of those, consumed by the application (<= uncredited)
   // response
   bool resp_started = false;
   bool head_only = false;
@@ -145,6 +153,7 @@ class H3ServerConn final : public QuicConnBase,
 
   void graceful_shutdown() override;
   void force_close() override;
+  std::weak_ptr<Engine> core_engine() const { return core_->engine; }
 
   // ---- exchange operations (I/O thread; server_exchange.cpp)
   void ex_respond(H3Exchange* ex, int status, Headers headers, Payload body, Exchange::DoneCb done);
@@ -158,6 +167,8 @@ class H3ServerConn final : public QuicConnBase,
   void stop_reading(H3Exchange* ex);
   // An exchange that held back its stream credit was released.
   void return_stream_credit();
+  // Nobody will read the queued request bytes: return their credit.
+  void release_body_credit(H3Exchange* ex);
 
   std::vector<std::string> cids;  // registered in the listener
   bool counted_handshake = false;
@@ -215,6 +226,8 @@ class H3ServerConn final : public QuicConnBase,
   void remove_from_core();
   void arm_stream_timer();
   void on_stream_timer();
+  void arm_idle();
+  void on_idle();
   void stream_timeout(H3Exchange* ex, const char* why);
   bool on_peer_reset();
   // response side (server_exchange.cpp)
@@ -238,6 +251,8 @@ class H3ServerConn final : public QuicConnBase,
   asio::steady_timer goaway_timer_;
   asio::steady_timer stream_timer_;
   bool stream_timer_armed_ = false;
+  Deadline idle_;  // no request streams for timeouts.keepalive
+  bool idle_bound_ = false;
   Clock::time_point rst_window_{};
   uint32_t rst_count_ = 0;
   bool shutting_down_ = false;

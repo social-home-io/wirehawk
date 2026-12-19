@@ -60,6 +60,9 @@ class Bridge {
 void set_error_factory(nb::object factory);
 nb::object make_exception(const wh::Error& e);
 [[noreturn]] void raise_error(const wh::Error& e);
+// From inside a catch handler, GIL held: report the exception being handled
+// as an unraisable RuntimeError (sys.unraisablehook). Never throws.
+void report_native_exception(const char* where) noexcept;
 
 // ---- future helpers (GIL held)
 void resolve(nb::handle fut, nb::handle value);

@@ -2,6 +2,8 @@
 
 #include <nanobind/nanobind.h>
 
+#include "pyutil.hpp"
+
 namespace nb = nanobind;
 
 namespace whpy {
@@ -58,7 +60,13 @@ void WorkerPool::run() {
           job = std::move(q_.front().job);
           q_.pop_front();
         }
-        job();  // destroyed under the GIL at the end of this scope
+        try {
+          job();  // destroyed under the GIL at the end of this scope
+        } catch (...) {
+          // Jobs catch their own errors; this only keeps an unexpected C++
+          // exception from terminating the process.
+          report_native_exception("wirehawk worker");
+        }
       }
     }
     lk.lock();

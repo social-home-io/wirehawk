@@ -10,20 +10,27 @@ namespace wh::h3::srv {
 
 // ================================================================ exchange
 H3Exchange::H3Exchange(IoThread& io, std::shared_ptr<H3ServerConn> c, int64_t stream_id)
-    : Exchange(io), conn(std::move(c)), sid(stream_id) {
+    : Exchange(io, c->core_engine()), conn(std::move(c)), sid(stream_id) {
   credit_conn = conn;
 }
 
 H3Exchange::~H3Exchange() {
   if (!owes_credit) return;
-  // May run on any thread (the application drops the last reference). A
-  // live connection keeps its I/O thread alive, so submitting is safe.
-  if (auto c = credit_conn.lock()) {
-    std::weak_ptr<H3ServerConn> w = c;
-    c->thread().submit([w] {
-      if (auto cc = w.lock()) cc->return_stream_credit();
-    });
-  }
+  // May run on any thread (the application drops the last reference). Never
+  // lock the connection here: if it went away meanwhile, this thread would
+  // drop its last reference and run ~H3ServerConn (asio timers, ngtcp2)
+  // outside its I/O thread. The Engine reference keeps io_ alive while
+  // submitting; the connection is only locked on its own thread.
+  std::weak_ptr<H3ServerConn> w = credit_conn;
+  auto give_back = [w] {
+    if (auto c = w.lock()) c->return_stream_credit();
+  };
+  auto engine = engine_.lock();
+  if (!engine) return;  // the connection went with its engine
+  if (io_.in_thread())
+    give_back();
+  else
+    io_.submit(give_back);
 }
 
 // The connection may close the stream (resetting `conn`) during a call:
@@ -93,7 +100,10 @@ void H3ServerConn::ex_respond(H3Exchange* ex, int status, Headers headers, Paylo
   FieldList nv;
   ResponseFraming f;
   if (!build_response(ex->head.method, status, headers, static_cast<int64_t>(body.size), nv, f)) {
-    if (done) done(Error::make(ErrorKind::invalid, "invalid status or header (CR/LF/NUL or bad name)"));
+    if (done)
+      done(Error::make(ErrorKind::invalid, "invalid status or header (CR/LF/NUL or bad name)"));
+    else
+      ex_abort(ex, NGHTTP3_H3_INTERNAL_ERROR);  // nobody to tell: don't leave the stream hanging
     return;
   }
   ex->resp_started = true;
@@ -150,7 +160,10 @@ Error H3ServerConn::submit_head(H3Exchange* ex, int status, const Headers& heade
 
 void H3ServerConn::ex_start(H3Exchange* ex, int status, Headers headers, Exchange::DoneCb done) {
   Error e = submit_head(ex, status, headers);
-  if (done) done(std::move(e));
+  if (done)
+    done(std::move(e));
+  else if (e && !ex->resp_started && !ex->closed)  // the head could not be built
+    ex_abort(ex, NGHTTP3_H3_INTERNAL_ERROR);
 }
 
 void H3ServerConn::ex_write(H3Exchange* ex, Payload chunk, Exchange::DoneCb done) {
@@ -262,6 +275,7 @@ void H3ServerConn::ex_abort(H3Exchange* ex, uint64_t code) {
     ex->body_fail(closed_error("stream aborted"));
     ex->pump();
   }
+  release_body_credit(ex);
   schedule_flush();
 }
 
@@ -303,6 +317,7 @@ void H3ServerConn::ex_websocket(const std::shared_ptr<H3Exchange>& ex, Headers h
   }
   opts.is_client = false;
   auto ws = WebSocket::create(std::make_shared<ExchangeStream>(ex), opts, std::string());
+  ws->set_keepalive(core_->engine);  // the application may hold it past the server's shutdown
   cb(ws, {});
   ws->start();
 }

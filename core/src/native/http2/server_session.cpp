@@ -402,7 +402,9 @@ void Impl::on_timer() {
     return;
   }
   tick_armed = false;
-  std::vector<SStream*> expired_body, expired_write;
+  // Ids, not pointers: a timeout resets its stream, which may run
+  // on_stream_close (erasing streams) before the next one is handled.
+  std::vector<int32_t> expired_body, expired_write;
   for (auto& [id, sp] : streams) {
     SStream* s = sp.get();
     if (!s->headers_done) {
@@ -417,13 +419,19 @@ void Impl::on_timer() {
     // body timeout.)
     if (!s->dispatched && !s->dispatch_queued && !s->in_eof && !s->discard && cfg.timeouts.body_read > 0 &&
              since(s->last_in, now) > cfg.timeouts.body_read)
-      expired_body.push_back(s);  // inline body that stopped arriving before dispatch
+      expired_body.push_back(s->id);  // inline body that stopped arriving before dispatch
     else if (s->resp_started && !s->end_sent && s->out.bytes > 0 && cfg.timeouts.write > 0 &&
              since(s->last_out, now) > cfg.timeouts.write)
-      expired_write.push_back(s);
+      expired_write.push_back(s->id);
   }
-  for (auto* s : expired_body) stream_timeout(s, "request body read timeout");
-  for (auto* s : expired_write) stream_timeout(s, "response write timeout");
+  for (int32_t id : expired_body) {
+    if (closed) return;
+    if (SStream* s = find(id)) stream_timeout(s, "request body read timeout");
+  }
+  for (int32_t id : expired_write) {
+    if (closed) return;
+    if (SStream* s = find(id)) stream_timeout(s, "response write timeout");
+  }
   run_pending();
   update_timer();
   flush();
@@ -435,6 +443,7 @@ void Impl::stream_timeout(SStream* s, const char* why) {
     defer_pump(s->ex);
   }
   s->discard = true;
+  settle(s);
   reset_stream(s->id, NGHTTP2_CANCEL);
 }
 
@@ -449,7 +458,7 @@ void Impl::on_begin_request(int32_t id) {
   auto s = std::make_unique<SStream>();
   s->id = id;
   s->begin_at = s->last_in = s->last_out = Clock::now();
-  s->ex = std::make_shared<H2Exchange>(t->io(), self(), this, id);
+  s->ex = std::make_shared<H2Exchange>(t->io(), core->engine, self(), this, id);
   auto& ex = *s->ex;
   ex.peer.address = peer_addr;
   ex.peer.port = peer_port;
@@ -521,6 +530,7 @@ void Impl::on_data(SStream* s, int32_t id, const uint8_t* data, size_t len) {
     } else {
       defer_pump(s->ex);
       s->discard = true;
+      settle(s);
       if (!s->resp_started) {
         direct_response(s, 413, "request body too large");
       } else {
@@ -537,16 +547,27 @@ void Impl::on_data(SStream* s, int32_t id, const uint8_t* data, size_t len) {
   }
   ex.body_append(reinterpret_cast<const char*>(data), len);  // coalesced into chunks
   s->unconsumed += len;
+  s->conn_owed += len;
   settle(s);
   if (s->dispatched && ex.body_waiting()) defer_pump(s->ex);
 }
 
 void Impl::settle(SStream* s) {
+  bool abandoned = !s->ex || s->discard;
+  if (abandoned) consume_connection(s, s->conn_owed);  // nobody will take the queued bytes
   if (s->unconsumed == 0) return;
-  bool open = !s->ex || s->discard || s->ex->body_queued() <= cfg.limits.body_high_water;
-  if (!open) return;
-  nghttp2_session_consume(ng, s->id, s->unconsumed);
+  if (!abandoned && s->ex->body_queued() > cfg.limits.body_high_water) return;
+  nghttp2_session_consume_stream(ng, s->id, s->unconsumed);
   s->unconsumed = 0;
+}
+
+// Return connection-level credit for up to `n` queued bytes of `s` (taken
+// by the application or discarded).
+void Impl::consume_connection(SStream* s, size_t n) {
+  n = std::min(n, s->conn_owed);
+  if (n == 0) return;
+  s->conn_owed -= n;
+  nghttp2_session_consume_connection(ng, n);
 }
 
 void Impl::on_end_stream(SStream* s) {
@@ -577,7 +598,9 @@ void Impl::on_stream_close(int32_t id, uint32_t code) {
   if (it == streams.end()) return;
   std::unique_ptr<SStream> s = std::move(it->second);
   streams.erase(it);
-  if (s->unconsumed) nghttp2_session_consume(ng, id, s->unconsumed);  // connection window
+  // The stream is gone: its queued bytes no longer hold connection credit
+  // (the application may still read them from the detached exchange).
+  if (s->conn_owed) nghttp2_session_consume_connection(ng, s->conn_owed);
   std::vector<h2::DoneFn> dones;
   s->out.fail_all(dones);
   if (s->head_done) dones.push_back(std::move(s->head_done));
@@ -613,6 +636,7 @@ void Impl::dispatch(int32_t id) {
       ex->body_queued() <= cfg.limits.inline_body_limit && !s->tunnel) {
     // Whole body arrived together with the headers: deliver it inline.
     ex->body_to_inline();
+    consume_connection(s, s->conn_owed);  // handed over with the request
     settle(s);
     flush();
   }

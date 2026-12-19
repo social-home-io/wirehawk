@@ -15,7 +15,8 @@ H3ServerConn::H3ServerConn(std::shared_ptr<H3Listener> l, std::shared_ptr<Server
       core_(std::move(core)),
       cfg_(core_->config),
       goaway_timer_(iot.context()),
-      stream_timer_(iot.context()) {
+      stream_timer_(iot.context()),
+      idle_(iot) {
   ServerConnection::io = &iot;
 }
 
@@ -173,6 +174,7 @@ int H3ServerConn::cb_handshake_completed(ngtcp2_conn*, void* ud) {
   c->state_ = State::active;
   c->tls_info_ = std::make_shared<TlsInfo>(TlsContext::info(c->ssl_));
   if (auto l = c->listener_.lock()) l->handshake_done(c);
+  if (c->streams_.empty()) c->arm_idle();
   return 0;
 }
 
@@ -248,6 +250,7 @@ int H3ServerConn::cb_stream_reset(ngtcp2_conn*, int64_t sid, uint64_t, uint64_t,
       ex->body_fail(Error::make(ErrorKind::closed, "client reset the request stream"));
       c->post_pump(ex);
     }
+    c->release_body_credit(ex.get());
   }
   return 0;
 }
@@ -327,6 +330,7 @@ int H3ServerConn::h3_begin_headers(nghttp3_conn*, int64_t sid, void* ud, void*) 
   ex->set_body_timeout(c->cfg_.timeouts.body_read);
   c->streams_.emplace(sid, ex);
   nghttp3_conn_set_stream_user_data(c->h3_, sid, ex.get());
+  c->idle_.clear();
   c->arm_stream_timer();
   return 0;
 }
@@ -395,6 +399,7 @@ void H3ServerConn::on_req_headers_end(H3Exchange* ex, bool fin) {
     });
     return;
   }
+  ex->tunnel = h.method == "CONNECT";  // extended CONNECT (plain CONNECT was rejected)
   if (fin) {
     ex->body_complete = true;
     dispatch(sp);
@@ -431,9 +436,10 @@ void H3ServerConn::on_req_data(H3Exchange* ex, const uint8_t* data, size_t len) 
     return;
   }
   uint64_t max_body = cfg_.limits.max_body_size;
-  if (max_body && ex->received > max_body) {
+  if (!ex->tunnel && max_body && ex->received > max_body) {
     ex->body_fail(Error::make(ErrorKind::too_large, "request body too large"));
     consume(ex->sid, len);
+    release_body_credit(ex);
     auto it = streams_.find(ex->sid);
     if (it != streams_.end()) {
       auto sp = it->second;
@@ -446,6 +452,7 @@ void H3ServerConn::on_req_data(H3Exchange* ex, const uint8_t* data, size_t len) 
     return;
   }
   ex->body_append(reinterpret_cast<const char*>(data), len);  // coalesced into chunks
+  ex->uncredited += len;
   if (ex->body_waiting()) {
     auto it = streams_.find(ex->sid);
     if (it != streams_.end()) post_pump(it->second);
@@ -480,16 +487,31 @@ void H3ServerConn::on_req_end(H3Exchange* ex) {
 }
 
 void H3ServerConn::ex_body_consumed(H3Exchange* ex, size_t n) {
-  ex->credit_owed += n;
+  // Bytes whose credit was already released (release_body_credit) owe nothing.
+  ex->credit_owed = std::min(ex->credit_owed + n, ex->uncredited);
   if (ex->body_queued() < cfg_.limits.body_high_water && ex->credit_owed && !ex->closed) {
     consume(ex->sid, ex->credit_owed);
+    ex->uncredited -= ex->credit_owed;
     ex->credit_owed = 0;
     schedule_flush();
   }
 }
 
+void H3ServerConn::release_body_credit(H3Exchange* ex) {
+  size_t n = ex->uncredited;
+  ex->uncredited = ex->credit_owed = 0;
+  if (n == 0 || !conn_ || !usable_state()) return;
+  if (ex->closed)  // the stream is gone: only the connection window matters
+    ngtcp2_conn_extend_max_offset(conn_, n);
+  else
+    consume(ex->sid, n);
+  schedule_flush();
+}
+
 void H3ServerConn::stop_reading(H3Exchange* ex) {
-  if (ex->closed || ex->stop_reading_sent || ex->req_fin || !conn_ || !usable_state()) return;
+  if (ex->closed || ex->stop_reading_sent || !conn_ || !usable_state()) return;
+  release_body_credit(ex);  // the rest of the body is not wanted
+  if (ex->req_fin) return;
   ex->stop_reading_sent = true;
   ngtcp2_conn_shutdown_stream_read(conn_, 0, ex->sid, NGHTTP3_H3_NO_ERROR);
   schedule_flush();
@@ -500,6 +522,9 @@ void H3ServerConn::on_stream_closed(int64_t sid, bool tx_error) {
   if (it == streams_.end()) return;
   auto ex = it->second;
   streams_.erase(it);
+  ex->closed = true;
+  release_body_credit(ex.get());  // unread request bytes must not keep connection credit
+  if (streams_.empty()) arm_idle();
   bool clean = !tx_error && ex->fin_read;
   Error err = clean ? Error{} : closed_error("stream closed before the response completed");
   std::weak_ptr<H3ServerConn> w = shared_from_this();
@@ -594,6 +619,23 @@ void H3ServerConn::on_stream_timer() {
   arm_stream_timer();
 }
 
+void H3ServerConn::arm_idle() {
+  if (!idle_bound_) {
+    idle_bound_ = true;
+    std::weak_ptr<H3ServerConn> w = weak_from_this();
+    idle_.on_expire([w] {
+      if (auto c = w.lock()) c->on_idle();
+    });
+  }
+  idle_.expire_after(cfg_.timeouts.keepalive);  // <= 0: disabled
+}
+
+void H3ServerConn::on_idle() {
+  // Like an idle HTTP/1.1 or HTTP/2 connection: GOAWAY, then close.
+  if (!streams_.empty() || !usable_state() || shutting_down_) return;
+  graceful_shutdown();
+}
+
 void H3ServerConn::stream_timeout(H3Exchange* ex, const char* why) {
   ex->body_fail(Error::make(ErrorKind::timeout, why));
   ex_abort(ex, NGHTTP3_H3_REQUEST_CANCELLED);
@@ -652,6 +694,7 @@ void H3ServerConn::on_closed(const Error& err) {
   goaway_timer_.cancel();
   stream_timer_.cancel();
   stream_timer_armed_ = false;
+  idle_.cancel();
   auto streams = std::move(streams_);
   streams_.clear();
   for (auto& [sid, ex] : streams) finalize_stream(ex, false, err ? err : closed_error());
