@@ -9,3 +9,5 @@ pytest-cov>=5.0
 cryptography>=43
 # Raw HTTP/3 peer for tests/test_http3_hardening.py (skipped if missing, so keep it here).
 aioquic>=1.2
+# Raw HTTP/2 peer for tests/test_h2_retry.py (skipped if missing).
+h2>=4.1
