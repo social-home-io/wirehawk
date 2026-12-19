@@ -220,6 +220,18 @@ def test_header_for_drops_expired():
     assert len(jar) == 0
 
 
+def test_whole_jar_accessors_skip_expired_cookies():
+    jar = jar_with("http://a.example.com/", "old=1; Max-Age=60", "live=2")
+    jar.extract(U("http://b.example.com/"), ["old=3; Max-Age=60"])
+    for c in jar:
+        if c.name == "old":
+            c.expires = time.time() - 1  # expired since it was stored; no request purged it
+    assert jar.get("old") is None
+    assert len(jar) == 1
+    assert [c.name for c in jar] == ["live"]
+    assert jar._count == 1  # purged, not just hidden
+
+
 def test_jar_set_get_clear_and_loose_cookies():
     jar = CookieJar({"loose": "1"})
     jar.set("dom", "2", domain=".example.com", path="/p")
