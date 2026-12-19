@@ -255,7 +255,8 @@ WebSocket::WebSocket(std::shared_ptr<ByteStream> s, WsOptions opts, std::string 
       opts_(opts),
       rbuf_(std::move(leftover)),
       ping_timer_(stream_->io().context()),
-      close_timer_(stream_->io().context()) {
+      close_timer_(stream_->io().context()),
+      write_timer_(stream_->io().context()) {
   readchunk_.resize(kReadChunk);
   if (opts_.compress) {
     bool client = opts_.is_client;
@@ -300,7 +301,7 @@ void WebSocket::arm_ping() {
 
 void WebSocket::do_read() {
   if (reading_ || state_ == State::closed) return;
-  if (inbox_.size() >= opts_.max_queue) return;  // backpressure until receive()
+  if (inbox_full()) return;  // backpressure until receive()
   reading_ = true;
   auto self = shared_from_this();
   stream_->read_some(asio::buffer(readchunk_),
@@ -334,6 +335,9 @@ void WebSocket::on_read(const asio::error_code& ec, size_t n) {
 bool WebSocket::process() {
   for (;;) {
     if (state_ == State::closed) return false;
+    // One read can carry many (compressed) messages: stop expanding them once
+    // the application is behind; receive() resumes from rbuf_.
+    if (inbox_full()) break;
     size_t avail = rbuf_.size() - rpos_;
     if (avail < 2) break;
     const auto* p = reinterpret_cast<const uint8_t*>(rbuf_.data() + rpos_);
@@ -398,7 +402,17 @@ bool WebSocket::process() {
 bool WebSocket::handle_frame(int opcode, bool fin, bool rsv1, std::string_view pl) {
   switch (opcode) {
     case WsMessage::ping:
-      if (state_ == State::open) queue_frame(WsMessage::pong, pl, {}, false, nullptr);
+      if (state_ == State::open) {
+        // RFC 6455 5.5.3: answering only the most recent ping is allowed.
+        // Keeps a peer that pings but never reads from growing outq_.
+        for (auto it = outq_.begin(); it != outq_.end(); ++it) {
+          if (it->opcode == WsMessage::pong && !it->done) {
+            outq_.erase(it);
+            break;
+          }
+        }
+        queue_frame(WsMessage::pong, pl, {}, false, nullptr);
+      }
       return true;
     case WsMessage::pong:
       awaiting_pong_ = false;
@@ -464,7 +478,12 @@ bool WebSocket::handle_frame(int opcode, bool fin, bool rsv1, std::string_view p
   WsMessage m;
   m.type = static_cast<WsMessage::Type>(frag_opcode_);
   if (frag_compressed_) {
-    Error e = inflater_->decompress(frag_, m.data, opts_.max_message_size);
+    uint64_t cap = opts_.max_message_size;
+    if (opts_.max_decompressed_ratio) {
+      uint64_t by_ratio = std::max<uint64_t>(frag_.size(), 1) * opts_.max_decompressed_ratio;
+      if (!cap || by_ratio < cap) cap = std::max<uint64_t>(by_ratio, 4096);
+    }
+    Error e = inflater_->decompress(frag_, m.data, cap);
     if (e) {
       fail(e.kind == ErrorKind::too_large ? 1009 : 1007, e.message);
       return false;
@@ -490,6 +509,7 @@ void WebSocket::deliver(WsMessage m) {
     cb(std::move(m));
     return;
   }
+  inbox_bytes_ += m.data.size();
   inbox_.push_back(std::move(m));
 }
 
@@ -499,7 +519,10 @@ void WebSocket::receive(RecvCb cb) {
     if (!self->inbox_.empty()) {
       WsMessage m = std::move(self->inbox_.front());
       self->inbox_.pop_front();
+      self->inbox_bytes_ -= m.data.size();
       cb(std::move(m));
+      // Frames left in rbuf_ while the inbox was full come first.
+      if (!self->reading_ && self->rpos_ < self->rbuf_.size() && !self->process()) return;
       self->do_read();
       return;
     }
@@ -584,6 +607,7 @@ void WebSocket::queue_frame(int opcode, std::string_view payload, Payload keep, 
     o.body = std::move(keep);
   }
   o.head.assign(reinterpret_cast<char*>(h), hl);
+  o.opcode = opcode;
   o.done = std::move(done);
   outq_.push_back(std::move(o));
   if (!writing_) flush();
@@ -604,8 +628,18 @@ void WebSocket::flush() {
     if (o.body.size) wbufs_.emplace_back(o.body.data, o.body.size);
   }
   auto self = shared_from_this();
+  if (opts_.write_timeout > 0) {
+    write_timer_.expires_after(std::chrono::duration_cast<Clock::duration>(
+        std::chrono::duration<double>(opts_.write_timeout)));
+    std::weak_ptr<WebSocket> w = self;
+    write_timer_.async_wait([w](const asio::error_code& ec) {
+      if (ec) return;
+      if (auto s = w.lock(); s && s->writing_) s->abort();  // peer stopped reading
+    });
+  }
   stream_->write(wbufs_, [self](const asio::error_code& ec, size_t) {
     self->writing_ = false;
+    self->write_timer_.cancel();
     auto items = std::move(self->inflight_);
     self->inflight_.clear();
     Error err = ec ? Error::make(ErrorKind::closed, "websocket write failed") : Error{};
@@ -681,6 +715,7 @@ void WebSocket::finish_close() {
   state_ = State::closed;
   ping_timer_.cancel();
   close_timer_.cancel();
+  write_timer_.cancel();
   if (close_code_ == 0) close_code_ = 1006;
   for (auto& o : outq_)
     if (o.done) o.done(Error::make(ErrorKind::closed, "websocket closed"));

@@ -235,7 +235,7 @@ class Server:
 
     async def _serve_with_signals(self) -> None:
         loop = asyncio.get_running_loop()
-        installed: list[int] = []
+        installed: list[signal.Signals] = []
         for sig in (signal.SIGINT, signal.SIGTERM):
             try:
                 loop.add_signal_handler(sig, self.request_stop)
@@ -332,8 +332,10 @@ class WorkerSupervisor:
                     break
                 except InterruptedError:
                     continue
-                slot = self.children.pop(pid, None)
-                if slot is None or self.stopping:
+                if pid not in self.children:
+                    continue
+                slot = self.children.pop(pid)
+                if self.stopping:
                     continue
                 code = os.waitstatus_to_exitcode(status)
                 log.warning("worker %d exited with %d", pid, code)

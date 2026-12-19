@@ -93,7 +93,7 @@ class AsyncDispatcher(_DispatchBase):
         self.tasks: set[asyncio.Task[None]] = set()
         self.chain = self._build_chain()
 
-    def _build_chain(self) -> Callable[[Request, Route], Any] | None:
+    def _build_chain(self) -> Callable[[Request, Route | None], Any] | None:
         """Compose middlewares around the route handler; ``None`` when there are none (fast path)."""
         if not self.app.middlewares:
             return None
@@ -112,7 +112,7 @@ class AsyncDispatcher(_DispatchBase):
 
         handler: Callable[[Request], Any] = call_route
         for mw in reversed(self.app.middlewares):
-            handler = functools.partial(mw, handler=handler)
+            handler = functools.partial(mw, handler=handler)  # type: ignore[call-arg]
         return lambda request, _route: handler(request)
 
     # Called by the native bridge, on the loop thread, once per request.
@@ -189,7 +189,7 @@ class ThreadedDispatcher(_DispatchBase):
         super().__init__(app)
         handler: Callable[[SyncRequest], Any] = self._call_route
         for mw in reversed(app.middlewares):
-            handler = functools.partial(mw, handler=handler)
+            handler = functools.partial(mw, handler=handler)  # type: ignore[call-arg]
         self.chain = handler
 
     @staticmethod

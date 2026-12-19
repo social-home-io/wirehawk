@@ -25,9 +25,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"
-      - run: pip install ruff
+      - run: pip install ruff mypy nbjson
       - run: ruff check .
       - run: ruff format --check .
+      - name: mypy
+        run: mypy -p wirehawk.client -p wirehawk.web -p wirehawk.http -p wirehawk.tls -p wirehawk.websocket
 
   test:
     name: test (${{ matrix.os }}, py${{ matrix.python }})

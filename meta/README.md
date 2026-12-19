@@ -58,19 +58,23 @@ from wirehawk.web import Application, Request, Response, SyncRequest, json_respo
 
 app = Application()
 
+
 @app.get("/hello/{name}")
-async def hello(request: Request) -> Response:          # async handler
+async def hello(request: Request) -> Response:  # async handler
     return Response(text=f"hello {request.match_info['name']}")
 
+
 @app.post("/report")
-def report(request: SyncRequest) -> Response:            # blocking handler: runs on worker threads
+def report(request: SyncRequest) -> Response:  # blocking handler: runs on worker threads
     return json_response({"bytes": len(request.read())})
 
+
 @app.websocket("/ws")
-async def ws(request: Request) -> None:                   # HTTP/1.1 upgrade or HTTP/2 extended CONNECT
+async def ws(request: Request) -> None:  # HTTP/1.1 upgrade or HTTP/2 extended CONNECT
     sock = await request.websocket(protocols=["chat"])
     async for msg in sock:
         await sock.send_text(msg.data)
+
 
 app.run()
 ```
@@ -78,17 +82,34 @@ app.run()
 Everything is configurable through dataclasses:
 
 ```python
-from wirehawk.web import (ClientAuth, CompressionConfig, ExecutionConfig, ExecutionMode, LimitsConfig,
-                          ListenConfig, ServerConfig, TimeoutsConfig, TLSConfig, WorkersConfig)
+from wirehawk.web import (
+    ClientAuth,
+    CompressionConfig,
+    ExecutionConfig,
+    ExecutionMode,
+    LimitsConfig,
+    ListenConfig,
+    ServerConfig,
+    TimeoutsConfig,
+    TLSConfig,
+    WorkersConfig,
+)
 
 config = ServerConfig(
-    listen=[ListenConfig(host="0.0.0.0", port=8443, http3=True,
-                         tls=TLSConfig(cert_file="server.pem", key_file="server.key",
-                                       ca_file="clients.pem", client_auth=ClientAuth.REQUIRED))],
+    listen=[
+        ListenConfig(
+            host="0.0.0.0",
+            port=8443,
+            http3=True,
+            tls=TLSConfig(
+                cert_file="server.pem", key_file="server.key", ca_file="clients.pem", client_auth=ClientAuth.REQUIRED
+            ),
+        )
+    ],
     limits=LimitsConfig(max_body_size=16 * 1024 * 1024, max_connections=10_000),
     timeouts=TimeoutsConfig(keepalive=30, request_header=10),
     execution=ExecutionConfig(mode=ExecutionMode.AUTO, handler_threads=32),
-    workers=WorkersConfig(processes=4),               # SO_REUSEPORT worker processes
+    workers=WorkersConfig(processes=4),  # SO_REUSEPORT worker processes
     compression=CompressionConfig(enabled=True),
 )
 Application(config=config).run()

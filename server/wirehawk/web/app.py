@@ -77,7 +77,7 @@ class Application(MutableMapping[str, Any]):
 
         return decorator
 
-    def get(self, path: str, **kw: Any) -> Callable[[Handler], Handler]:
+    def get(self, path: str, **kw: Any) -> Callable[[Handler], Handler]:  # type: ignore[override]
         return self.route("GET", path, **kw)
 
     def post(self, path: str, **kw: Any) -> Callable[[Handler], Handler]:

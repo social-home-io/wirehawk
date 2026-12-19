@@ -34,7 +34,6 @@ Issues = "https://github.com/social-home-io/wirehawk/issues"
 minimum-version = "build-system.requires"
 build-dir = "build/{wheel_tag}"
 wheel.packages = ["python/wirehawk"]
-wheel.py-api = "cp312"
 cmake.build-type = "Release"
 sdist.exclude = ["build/", "tests/native/"]
 
@@ -42,11 +41,25 @@ sdist.exclude = ["build/", "tests/native/"]
 WIREHAWK_PYTHON = "ON"
 
 [tool.cibuildwheel]
-# One stable-ABI (abi3) wheel per platform covers CPython 3.12+.
-build = "cp312-*"
-skip = ["*-win32", "*_i686", "*-musllinux_ppc64le", "*-musllinux_s390x"]
+# One wheel per CPython version (no stable ABI: the full C API is faster
+# and lets nanobind use its non-limited fast paths). Free-threaded builds are
+# not shipped yet: the bindings still rely on the GIL.
+build = ["cp312-*", "cp313-*", "cp314-*"]
+skip = ["*t-*"]
+# Each runner builds its native architecture (no QEMU). Together the CI
+# matrix covers what nbjson (our JSON dependency) ships wheels for:
+# Linux x86_64/aarch64 (glibc and musl), macOS arm64, Windows x64/arm64.
+archs = ["native"]
+manylinux-x86_64-image = "manylinux_2_28"
+manylinux-aarch64-image = "manylinux_2_28"
+musllinux-x86_64-image = "musllinux_1_2"
+musllinux-aarch64-image = "musllinux_1_2"
 build-verbosity = 1
 test-command = 'python -c "import wirehawk, wirehawk._core as c; print(c.tls_library)"'
+
+[tool.cibuildwheel.linux]
+# Third-party sources are built once per container and reused per CPython.
+environment = { WIREHAWK_DEPS_CACHE = "/tmp/wirehawk-deps" }
 
 [tool.cibuildwheel.macos]
 environment = { MACOSX_DEPLOYMENT_TARGET = "11.0" }

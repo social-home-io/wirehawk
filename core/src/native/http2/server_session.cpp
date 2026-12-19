@@ -101,6 +101,12 @@ class H2Exchange final : public Exchange {
   void pump();  // deliver buffered body to a waiting reader
 
   std::deque<Payload> chunks;
+  std::string acc;  // DATA bytes not yet sealed into a chunk (coalesces tiny frames)
+  void seal() {
+    if (acc.empty()) return;
+    chunks.push_back(Payload::from_string(std::move(acc)));
+    acc = std::string();
+  }
   size_t queued = 0;
   bool eof = false;
   Error body_error;
@@ -640,6 +646,9 @@ void Impl::on_timer() {
     if (s->ex && s->ex->waiter && !s->in_eof && cfg.timeouts.body_read > 0 &&
         since(std::max(s->last_in, s->ex->wait_since), now) > cfg.timeouts.body_read)
       expired_body.push_back(s);
+    else if (!s->dispatched && !s->dispatch_queued && !s->in_eof && !s->discard && cfg.timeouts.body_read > 0 &&
+             since(s->last_in, now) > cfg.timeouts.body_read)
+      expired_body.push_back(s);  // inline body that stopped arriving before dispatch
     else if (s->resp_started && !s->end_sent && s->out.bytes > 0 && cfg.timeouts.write > 0 &&
              since(s->last_out, now) > cfg.timeouts.write)
       expired_write.push_back(s);
@@ -740,13 +749,25 @@ void Impl::on_request_headers(SStream* s, bool end_stream) {
   }
   for (auto& [k, v] : h.headers) {
     if (k == "host") {
-      if (h.authority.empty()) h.authority = v;
+      // RFC 9113 8.3.1: Host must identify the same origin as :authority.
+      if (h.authority.empty()) {
+        h.authority = v;
+      } else if (!iequals(h.authority, v)) {
+        direct_response(s, 400, "host does not match :authority");
+        return;
+      }
     } else if (k == "content-length") {
       int64_t n = -1;
       auto r = std::from_chars(v.data(), v.data() + v.size(), n);
       if (r.ec == std::errc() && r.ptr == v.data() + v.size()) h.content_length = n;
     }
   }
+  if (!valid_authority(h.authority)) {
+    direct_response(s, 400, "invalid authority");
+    return;
+  }
+  // request.secure must reflect this connection, not what the peer claims.
+  h.scheme = tls ? "https" : "http";
   if (h.method == "CONNECT") {
     if (h.protocol.empty()) {
       direct_response(s, 405, "CONNECT is not supported");
@@ -807,7 +828,11 @@ void Impl::on_data(SStream* s, int32_t id, const uint8_t* data, size_t len) {
     nghttp2_session_consume(ng, id, len);
     return;
   }
-  ex.chunks.push_back(Payload::from_string(std::string(reinterpret_cast<const char*>(data), len)));
+  // Many tiny DATA frames must not become many heap payloads and many
+  // handler round trips: append to one buffer, sealed when delivered or
+  // once it is big enough to hand out on its own.
+  ex.acc.append(reinterpret_cast<const char*>(data), len);
+  if (ex.acc.size() >= 64 * 1024) ex.seal();
   ex.queued += len;
   s->unconsumed += len;
   settle(s);
@@ -890,6 +915,7 @@ void Impl::dispatch(int32_t id) {
   auto ex = s->ex;
   if (!ex->body_complete && s->in_eof && ex->queued <= cfg.limits.inline_body_limit && !s->tunnel) {
     // Whole body arrived together with the headers: deliver it inline.
+    ex->seal();
     ex->body.reserve(ex->queued);
     for (auto& c : ex->chunks) ex->body.append(c.data, c.size);
     ex->chunks.clear();
@@ -1098,6 +1124,7 @@ void Impl::accept_websocket(const std::shared_ptr<H2Exchange>& ex, Headers heade
 
 // ================================================================ exchange
 void H2Exchange::pump() {
+  seal();
   if (tunnel_cb) {
     auto& ctx = io_.context();
     if (!chunks.empty()) {

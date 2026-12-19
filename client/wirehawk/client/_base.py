@@ -247,14 +247,23 @@ class BaseClient:
     def _build_options(self, request: Request, stream: bool) -> _core.RequestOptions:
         timeout = request.timeout or self.config.timeout
         version = request.http_version if request.http_version is not None else self.config.http_version
-        key = (timeout, stream, int(version), self.config.decompress, self.config.limits.max_response_body)
+        limits = self.config.limits
+        key = (
+            timeout,
+            stream,
+            int(version),
+            self.config.decompress,
+            limits.max_response_body,
+            limits.max_decompressed_body,
+        )
         opts = self._options_cache.get(key)
         if opts is None:
             opts = _core.RequestOptions()
             timeout.apply(opts)
             opts.stream = stream
             opts.decompress = self.config.decompress
-            opts.max_body_size = self.config.limits.max_response_body
+            opts.max_body_size = limits.max_response_body
+            opts.max_decoded_size = limits.max_decompressed_body
             opts.version = int(version)
             if len(self._options_cache) < 64:
                 self._options_cache[key] = opts
@@ -312,7 +321,12 @@ class BaseClient:
         """Sans-I/O driver: yields requests to send, receives responses."""
         history: list[Response] = []
         no_auth = type(auth) is NoAuth
+        auth_origin = request.url.origin
         while True:
+            # Credentials belong to the origin they were given for: never run
+            # the auth flow for a redirect target on another scheme/host/port.
+            if not no_auth and request.url.origin != auth_origin:
+                no_auth = True
             if no_auth:  # fast path: no auth generator
                 response = yield request
             else:

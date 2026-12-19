@@ -209,7 +209,7 @@ std::unique_ptr<ContentDecoder> ContentDecoder::create(std::string_view ce, uint
     names.push_back(n);
   }
   if (names.empty()) return nullptr;
-  if (names.size() > 4) {
+  if (names.size() > 2) {  // stacked codings only multiply a bomb's ratio
     err = Error::make(ErrorKind::protocol, "too many content codings");
     return nullptr;
   }

@@ -81,6 +81,12 @@ class WebSocketConfig:
 
     max_message_size: int = 4 * 1024 * 1024
     max_queue: int = 32
+    #: Inbound bytes buffered ahead of ``receive()`` before reading pauses.
+    max_queue_bytes: int = 4 * 1024 * 1024
+    #: Abort the connection when one write stalls this long (peer not reading).
+    write_timeout: float | None = 30.0
+    #: Cap on inflated / compressed size per message (0 disables).
+    max_decompressed_ratio: int = 0
     ping_interval: float | None = 20.0
     ping_timeout: float = 20.0
     close_timeout: float = 5.0
@@ -95,13 +101,18 @@ class WebSocketConfig:
         for name in ("server_max_window_bits", "client_max_window_bits"):
             if not 9 <= getattr(self, name) <= 15:
                 raise ValueError(f"{name} must be within 9..15")
-        if self.max_message_size < 0 or self.max_queue < 1:
-            raise ValueError("invalid max_message_size / max_queue")
+        if self.max_message_size < 0 or self.max_queue < 1 or self.max_queue_bytes < 0:
+            raise ValueError("invalid max_message_size / max_queue / max_queue_bytes")
+        if self.max_decompressed_ratio < 0:
+            raise ValueError("max_decompressed_ratio must be >= 0")
 
     def to_native(self) -> _core.WsOptions:
         o = _core.WsOptions()
         o.max_message_size = self.max_message_size
         o.max_queue = self.max_queue
+        o.max_queue_bytes = self.max_queue_bytes
+        o.write_timeout = self.write_timeout or 0.0
+        o.max_decompressed_ratio = self.max_decompressed_ratio
         o.ping_interval = self.ping_interval or 0.0
         o.ping_timeout = self.ping_timeout
         o.close_timeout = self.close_timeout

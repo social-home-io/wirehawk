@@ -108,9 +108,14 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   std::string frag_;
 
   std::deque<WsMessage> inbox_;
+  uint64_t inbox_bytes_ = 0;
+  bool inbox_full() const noexcept {
+    return inbox_.size() >= opts_.max_queue || (opts_.max_queue_bytes && inbox_bytes_ >= opts_.max_queue_bytes);
+  }
   RecvCb waiter_;
 
   struct Out {
+    int opcode = 0;
     std::string head;
     Payload body;
     std::string owned;  // masked / compressed copy
@@ -126,6 +131,7 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
 
   asio::steady_timer ping_timer_;
   asio::steady_timer close_timer_;
+  asio::steady_timer write_timer_;
   bool awaiting_pong_ = false;
   std::function<void()> on_close_;
 };

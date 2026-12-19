@@ -59,6 +59,24 @@ struct Payload {
   bool empty() const noexcept { return size == 0; }
 };
 
+// Host / :authority syntax (RFC 3986 authority without userinfo): reg-name
+// or IP literal plus optional port. Rejects '/', '?', '#', '@', whitespace
+// and controls so the value cannot reshape a URL built from it.
+inline bool valid_authority(std::string_view v) noexcept {
+  for (char ch : v) {
+    unsigned char c = static_cast<unsigned char>(ch);
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) continue;
+    switch (c) {
+      case '-': case '.': case '_': case '~': case '%': case ':': case '[': case ']':
+      case '!': case '$': case '&': case '\'': case '(': case ')': case '*': case '+': case ',': case ';': case '=':
+        continue;
+      default:
+        return false;
+    }
+  }
+  return true;
+}
+
 // Case-insensitive ASCII comparison helpers (header names are ASCII).
 inline char ascii_lower(char c) noexcept {
   return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c;

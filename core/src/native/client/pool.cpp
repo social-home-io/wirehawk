@@ -41,6 +41,23 @@ void Pool::request(ClientRequest req, ResponseCb user_cb) {
       cb(nullptr, Error::make(ErrorKind::invalid, "unsupported URL scheme: " + req.origin.scheme));
       return;
     }
+    // Protocol-independent request-line checks: HTTP/2 and HTTP/3 carry these
+    // in pseudo-headers, and an intermediary downgrading to HTTP/1 would
+    // otherwise split the request on CR/LF/space.
+    if (!is_token(req.method)) {
+      cb(nullptr, Error::make(ErrorKind::invalid, "invalid HTTP method"));
+      return;
+    }
+    if (req.target.empty() || (req.target.front() != '/' && req.target != "*") ||
+        std::any_of(req.target.begin(), req.target.end(),
+                    [](char c) { return static_cast<unsigned char>(c) <= 0x20 || c == 0x7f; })) {
+      cb(nullptr, Error::make(ErrorKind::invalid, "invalid request target (whitespace or control characters)"));
+      return;
+    }
+    if (req.origin.host.empty() || !valid_authority(req.origin.host)) {
+      cb(nullptr, Error::make(ErrorKind::invalid, "invalid host"));
+      return;
+    }
     if (req.origin.secure() && !self->opts_.tls) {
       cb(nullptr, Error::make(ErrorKind::invalid, "no TLS context configured"));
       return;

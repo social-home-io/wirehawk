@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import ipaddress
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from typing import TypeAlias
@@ -25,6 +26,9 @@ _SAFE_PATH = "/:@!$&'()*+,;=-._~%"
 _SAFE_QUERY = "/?:@!$&'()*+,;=-._~%"
 
 
+_HOST_RE = re.compile(r"[a-z0-9._~!$&'()*+,;=-]+")
+
+
 def _encode_host(host: str) -> str:
     if not host:
         return host
@@ -35,12 +39,17 @@ def _encode_host(host: str) -> str:
         pass
     try:
         host.encode("ascii")
-        return host.lower()
+        out = host.lower()
     except UnicodeEncodeError:
         try:
-            return host.encode("idna").decode("ascii").lower()
+            out = host.encode("idna").decode("ascii").lower()
         except UnicodeError as exc:
             raise InvalidRequestError(f"invalid host name: {host!r}") from exc
+    # RFC 3986 reg-name only: no whitespace, controls or delimiters that
+    # would reshape the request line / Host header.
+    if not _HOST_RE.fullmatch(out):
+        raise InvalidRequestError(f"invalid host name: {host!r}")
+    return out
 
 
 def _stringify(v: object) -> str:
@@ -58,7 +67,9 @@ def encode_query(params: QueryParams) -> str:
     if params is None:
         return ""
     if isinstance(params, str):
-        return params.lstrip("?")
+        # Raw query strings keep their structure (&, =, %XX) but anything that
+        # is not a legal query character (space, CR, LF, ...) is escaped.
+        return quote(params.lstrip("?"), safe=_SAFE_QUERY)
     pairs: list[tuple[str, str]] = []
     items = params.items() if isinstance(params, Mapping) else params
     for key, value in items:
@@ -86,7 +97,7 @@ class URL:
     def parse(cls, url: str | URL) -> URL:
         if isinstance(url, URL):
             return url
-        return _parse_cached(cls, url)
+        return _parse_cached(cls, url)  # type: ignore[arg-type]
 
     @classmethod
     def _parse(cls, url: str) -> URL:
