@@ -257,6 +257,10 @@ class ExecutionConfig:
 class WorkersConfig:
     """Multi-process serving: ``processes`` > 1 forks workers sharing the ports via SO_REUSEPORT.
 
+    Connections are spread over the workers by the kernel on Linux only; on
+    macOS and other BSDs one worker receives all new connections, so extra
+    processes add restart resilience there but not throughput.
+
     A worker that exits is restarted (``restart_on_crash``) after an
     exponential backoff: ``restart_backoff`` seconds, doubling per consecutive
     failure of the same slot up to ``restart_backoff_max``. A worker that ran

@@ -27,7 +27,8 @@ async def test_blocking_handlers_overlap(serve, mode):
         return Response(text="ok")
 
     cfg = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_1_1)
-    with serve(app, mode=mode) as srv:
+    # Size the pool for the largest burst: the default (cpu + 4) is 7 on a 3-core runner.
+    with serve(app, mode=mode, handler_threads=8) as srv:
         async with AsyncClient(config=cfg, base_url=srv.url()) as c:
             for n in (1, 2, 8):  # small bursts are the hard case for wake heuristics
                 barrier = threading.Barrier(n)

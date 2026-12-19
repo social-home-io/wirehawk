@@ -110,7 +110,7 @@ config = ServerConfig(
     limits=ServerLimits(max_body_size=16 * 1024 * 1024, max_connections=10_000),
     timeouts=ServerTimeouts(keepalive=30, request_header=10),
     execution=ExecutionConfig(mode=ExecutionMode.AUTO, handler_threads=32),
-    workers=WorkersConfig(processes=4),  # SO_REUSEPORT worker processes
+    workers=WorkersConfig(processes=4),  # SO_REUSEPORT workers (load-balanced on Linux)
     compression=CompressionConfig(enabled=True),
 )
 Application(config=config).run()
