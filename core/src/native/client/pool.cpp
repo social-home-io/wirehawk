@@ -292,7 +292,15 @@ void Pool::on_connected(const std::string& key, std::shared_ptr<ClientConn> c, E
       // Alt-Svc endpoint unreachable: forget it, and ignore re-advertisements
       // for a while so every response does not restart a doomed dial.
       alt_svc_.erase(key);
-      alt_svc_broken_[key] = Clock::now() + std::chrono::minutes(5);
+      // Bounded like alt_svc_: expired marks go first; if the map is still
+      // full of live ones, an arbitrary one makes room (worst case: one more
+      // doomed dial for that origin).
+      const auto now = Clock::now();
+      if (alt_svc_broken_.size() >= 1024)
+        std::erase_if(alt_svc_broken_, [&](auto& kv) { return kv.second <= now; });
+      if (alt_svc_broken_.size() >= 4096 && !alt_svc_broken_.count(key))
+        alt_svc_broken_.erase(alt_svc_broken_.begin());
+      alt_svc_broken_[key] = now + std::chrono::minutes(5);
       dispatch(h);
       return;
     }
