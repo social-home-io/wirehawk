@@ -14,8 +14,10 @@ pip install pytest-wirehawk     # pytest fixtures and client mocking
 ```
 
 Python 3.12+ · Linux (x86_64, aarch64, glibc and musl), macOS (arm64), Windows (x64, arm64).
-Wheels are built per CPython version (3.12, 3.13, 3.14); free-threaded
-builds are not shipped yet.
+`wirehawk-core` ships one binary wheel per CPython version (3.12, 3.13, 3.14)
+and platform (manylinux_2_28, musllinux_1_2, macOS 11+, Windows); there is no
+abi3 wheel, and free-threaded builds are not shipped yet. The other packages
+are pure Python. All five are released together with the same version.
 
 ## Client
 
@@ -70,7 +72,7 @@ def report(request: SyncRequest) -> Response:  # blocking handler: runs on worke
 
 @app.websocket("/ws")
 async def ws(request: Request) -> None:  # HTTP/1.1 upgrade or HTTP/2 extended CONNECT
-    sock = await request.websocket(protocols=["chat"])
+    sock = await request.websocket(subprotocols=["chat"])
     async for msg in sock:
         await sock.send_text(msg.data)
 
@@ -86,10 +88,10 @@ from wirehawk.web import (
     CompressionConfig,
     ExecutionConfig,
     ExecutionMode,
-    LimitsConfig,
     ListenConfig,
     ServerConfig,
-    TimeoutsConfig,
+    ServerLimits,
+    ServerTimeouts,
     TLSConfig,
     WorkersConfig,
 )
@@ -105,8 +107,8 @@ config = ServerConfig(
             ),
         )
     ],
-    limits=LimitsConfig(max_body_size=16 * 1024 * 1024, max_connections=10_000),
-    timeouts=TimeoutsConfig(keepalive=30, request_header=10),
+    limits=ServerLimits(max_body_size=16 * 1024 * 1024, max_connections=10_000),
+    timeouts=ServerTimeouts(keepalive=30, request_header=10),
     execution=ExecutionConfig(mode=ExecutionMode.AUTO, handler_threads=32),
     workers=WorkersConfig(processes=4),  # SO_REUSEPORT worker processes
     compression=CompressionConfig(enabled=True),
@@ -172,14 +174,27 @@ Defaults are chosen for internet-facing use; every limit is a config field.
 
 ## Performance
 
-Measured on one 16-core Linux machine, CPython 3.14 with uvloop, hello-world
-handlers over HTTP/1.1 keep-alive. Reproduce with `benchmarks/`.
+Server numbers as of commit `4295275` (a C++ refactor is in progress; they
+will be re-measured afterwards), from
 
-| Server (1 process, wrk, 1000 connections) | req/s | idle RSS | peak RSS |
-|---|---|---|---|
-| aiohttp | 34–41k | 45 MiB | 52 MiB |
-| wirehawk, `async def` handler | 150–200k | 30 MiB | 39 MiB |
-| wirehawk, `def` handler (threaded mode) | 150–190k | 29 MiB | ~40 MiB |
+```bash
+bash benchmarks/run_server_bench.sh 10s 1000   # 10 s per run, 1000 connections
+```
+
+on a quiet 16-core Linux machine: CPython 3.14 with uvloop, one server
+process, hello-world handlers on the `/` route, `wrk -t4` over HTTP/1.1 keep-alive. Note that
+the script defaults to 128 connections when run without arguments.
+
+| Server (1 process, wrk, 1000 connections) | req/s | peak RSS |
+|---|---|---|
+| aiohttp | 45k | 54 MiB |
+| wirehawk, `async def` handler | 198k | 39 MiB |
+| wirehawk, `def` handler (default `AUTO` execution mode) | 158k | 43 MiB |
+| wirehawk, `def` handler (threaded mode) | 192k | 40 MiB |
+
+The client numbers below were not re-measured with the server numbers
+above; reproduce them with `benchmarks/client_bench.py <url> [requests]
+[concurrency]` against a `benchmarks/servers.py` server.
 
 | Client (64 concurrent / sequential) | async req/s | sync req/s | peak RSS |
 |---|---|---|---|
@@ -200,13 +215,88 @@ HTTP/2 (native engine, h2load, 4 I/O threads): ~1.2M req/s.
 | `wirehawk` | core + client; `wirehawk[server]` adds the server |
 | `pytest-wirehawk` | `wirehawk.testing`: pytest fixtures, test server/client, client mocking |
 
+## Versioning and releases
+
+All five distributions are released together with one
+[CalVer](https://calver.org/) version, `YYYY.M.PATCH` without zero padding
+(as Home Assistant does), e.g. `2026.12.0`: `PATCH` restarts at 0 every month
+and counts further releases in that month (`2026.12.1`, ...). Betas are
+`YYYY.M.PATCHbN` (`2026.12.1b1`). All of these are valid PEP 440 versions and
+sort correctly on PyPI. The distributions pin each other exactly
+(`wirehawk-client` requires `wirehawk-core==` the same version, and so on).
+
+The version committed to the repository is the placeholder `0.0.0.dev0`:
+the real version only ever comes from the release tag. The root `VERSION` file
+is the single source; `scripts/bump_version.py` writes it into
+`core/python/wirehawk/_version.py` (read by scikit-build-core at build time),
+the pure-Python `pyproject.toml` files and the exact pins, and
+`scripts/check_version.py` (run in CI) fails if any location disagrees.
+
+Cutting a release:
+
+1. Merge pull requests with a label per kind of change (`breaking`,
+   `feature`/`enhancement`, `bugfix`, `security`, `performance`,
+   `dependencies`, `documentation`, `ci`/`maintenance`; `skip-changelog` to
+   leave one out). Most labels are set automatically from the branch name
+   (`feat/...`, `fix/...`, `perf/...`), a Conventional Commits title
+   (`feat: ...`, `fix!: ...`) and the changed paths; see
+   `.github/release-drafter.yml` and `.github/labels.yml`.
+2. On every push to `main`, release-drafter updates a draft GitHub release
+   with notes grouped by label, named and tagged `vYYYY.M.PATCH`: the next
+   version for the current month (`scripts/bump_version.py --next`).
+3. Review the draft and publish it (tick "pre-release" and change the tag to
+   e.g. `v2026.12.1b1` for a beta).
+4. Publishing runs `.github/workflows/wheels.yml`: it takes the version from
+   the tag, rejects it unless it is CalVer, not in a future month and newer
+   than every earlier release tag, writes it into every package in each build
+   job (not committed), builds the `wirehawk-core` wheels with cibuildwheel
+   (running the test suite against each), the sdists and pure-Python wheels,
+   and uploads them to PyPI with trusted publishing (environment `pypi`).
+   Manual runs of that workflow build `0.0.0.dev0` artefacts and never upload.
+
+Setting a version by hand (local builds; not to be committed):
+
+```bash
+python scripts/bump_version.py 2026.12.0      # or v2026.12.0, 2026.12.1b1
+python scripts/bump_version.py --next --print # next CalVer from today's date and git tags
+python scripts/bump_version.py 0.0.0.dev0     # back to the committed placeholder
+python scripts/check_version.py               # every location agrees with VERSION
+```
+
 ## Development
+
+Test and tool dependencies are defined once, in `requirements-test.txt`
+(pytest, pytest-asyncio, pytest-timeout, pytest-cov, aioquic) and
+`requirements-dev.txt` (adds ruff, mypy, build tools, h2/hypercorn interop
+peers); CI and the wheel builds install the same files.
 
 ```bash
 python -m venv .venv && . .venv/bin/activate
-pip install -e ./core -e ./client -e ./server -e ./pytest-plugin pytest pytest-asyncio
+pip install -r requirements-dev.txt
+pip install -e ./core -e ./client -e ./server -e ./pytest-plugin
 pytest
 ```
+
+Before pushing, run what the CI lint job runs:
+
+```bash
+ruff check . && ruff format --check .
+mypy -p wirehawk.client -p wirehawk.web -p wirehawk.http -p wirehawk.tls -p wirehawk.websocket -p wirehawk.testing
+python scripts/check_version.py
+python scripts/sync_readme.py --check   # meta/README.md is generated: edit README.md, then run it without --check
+```
+
+CI (`.github/workflows/`): `ci.yml` runs lint, the test suite on Linux
+x86_64/aarch64, macOS and Windows for CPython 3.12–3.14 (with a 90% coverage
+gate), ASan/UBSan and fuzz smoke tests; `wheels.yml` builds the release
+artefacts (see above) with cibuildwheel and runs the full pytest suite against every
+`wirehawk-core` wheel, including musllinux and Windows arm64;
+`native-deps.yml` checks the C/C++ libraries pinned in
+`core/cmake/WirehawkDeps.cmake` weekly (`python scripts/check_native_deps.py`)
+and keeps one issue listing outdated ones; `release-drafter.yml` keeps the
+draft release and labels pull requests, and `labels.yml` syncs
+`.github/labels.yml`. Dependabot covers GitHub Actions and Python
+dependencies.
 
 Native options (CMake, `core/`): `WIREHAWK_SANITIZE` (ASan/UBSan),
 `WIREHAWK_NATIVE_TESTS`, `WIREHAWK_FUZZ`. Set `WIREHAWK_DEPS_CACHE` to a

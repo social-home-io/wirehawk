@@ -333,7 +333,6 @@ void H3ClientConn::fire_connect(Error err) {
   if (!connect_cb_) return;
   auto cb = std::move(connect_cb_);
   connect_cb_ = nullptr;
-  asio::error_code ec;
   connect_timer_.cancel();
   if (err) {
     cb(nullptr, std::move(err));
@@ -850,7 +849,6 @@ void H3ClientConn::on_closing() {
 
 void H3ClientConn::on_closed(const Error& err) {
   auto s = self();
-  asio::error_code ec;
   connect_timer_.cancel();
   fail_everything(err);
   sock_.close();

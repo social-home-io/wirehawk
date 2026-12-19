@@ -25,7 +25,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"
-      - run: pip install ruff mypy nbjson pytest pytest-asyncio
+      - run: pip install -r requirements-dev.txt
+      - name: Version locations agree with VERSION
+        run: python scripts/check_version.py
+      - name: meta/README.md is in sync with README.md
+        run: python scripts/sync_readme.py --check
       - run: ruff check .
       - run: ruff format --check .
       - name: mypy
@@ -51,13 +55,18 @@ jobs:
           key: deps-${{ hashFiles('core/cmake/WirehawkDeps.cmake') }}
       - name: Build and install packages
         run: pip install -v ./core ./client ./server ./pytest-plugin
-      - run: pip install pytest pytest-asyncio pytest-timeout pytest-cov aioquic
+      - run: pip install -r requirements-test.txt
       - name: Test
         if: ${{ !(matrix.os == 'ubuntu-latest' && matrix.python == '3.14') }}
         run: python -m pytest -q --timeout=300
       - name: Test with coverage (gate at 90%)
         if: ${{ matrix.os == 'ubuntu-latest' && matrix.python == '3.14' }}
         run: python -m pytest -q --timeout=300 --cov=wirehawk --cov-report=term-missing:skip-covered --cov-fail-under=90
+      - name: _core.pyi matches the built extension
+        if: ${{ matrix.os == 'ubuntu-latest' && matrix.python == '3.14' }}
+        run: |
+          pip install "$(grep -oE '^nanobind[^ #]*' requirements-dev.txt)"
+          python scripts/gen_core_stubs.py --check
 
   sanitizers:
     name: ASan/UBSan
@@ -71,7 +80,7 @@ jobs:
         with:
           path: .deps-cache
           key: deps-${{ hashFiles('core/cmake/WirehawkDeps.cmake') }}
-      - run: pip install nanobind scikit-build-core nbjson pytest pytest-asyncio pytest-timeout ninja aioquic h2 hypercorn
+      - run: pip install -r requirements-dev.txt
       - name: Interop tools
         run: sudo apt-get update && sudo apt-get install -y nghttp2-client curl
       - name: Configure

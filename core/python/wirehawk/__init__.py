@@ -5,7 +5,11 @@ Distributions:
 * ``wirehawk-core``   native engine + shared types (this package root)
 * ``wirehawk-client`` :mod:`wirehawk.client` (requests-like sync/async client)
 * ``wirehawk-server`` :mod:`wirehawk.web` (aiohttp-like sync/async server)
-* ``wirehawk``        everything
+* ``wirehawk``        core + client (``pip install wirehawk``); the server is
+  the ``wirehawk[server]`` extra
+
+The client API is re-exported here lazily (``wirehawk.get(...)``,
+``wirehawk.Client``); the server lives in :mod:`wirehawk.web`.
 """
 
 from __future__ import annotations
@@ -19,7 +23,7 @@ __path__ = extend_path(__path__, __name__)
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
-from . import _core
+from . import _core as _core  # explicit re-export: sub-packages use `from wirehawk import _core`
 from ._version import __version__
 from .exceptions import (
     ConnectError,
@@ -51,9 +55,13 @@ _core.set_error_factory(error_from_native)
 if TYPE_CHECKING:
     from .client import (  # noqa: F401 - re-exported lazily via __getattr__
         AsyncClient,
+        BasicAuth,
+        BearerAuth,
         Client,
         ClientConfig,
+        DigestAuth,
         HTTPStatusError,
+        HTTPVersion,
         Limits,
         ProxyConfig,
         Response,

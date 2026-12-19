@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from .config import ServerConfig
 from .middleware import MiddlewareFunc
-from .routing import Handler, Route, Router, RouteTableDef
+from .routing import Handler, Route, RouteDef, Router
 from .static import StaticFiles
 
 if TYPE_CHECKING:
@@ -69,7 +69,7 @@ class Application:
     def add_route(self, method: str, path: str, handler: Handler, *, name: str | None = None) -> Route:
         return self.router.add_route(method, path, handler, name=name)
 
-    def add_routes(self, routes: RouteTableDef | Iterable[Any]) -> None:
+    def add_routes(self, routes: Iterable[RouteDef]) -> None:
         for r in routes:
             self.add_route(r.method, r.path, r.handler, name=r.name)
 
@@ -80,34 +80,50 @@ class Application:
 
         return decorator
 
-    def get(self, path: str, **kw: Any) -> Callable[[Handler], Handler]:
-        return self.route("GET", path, **kw)
+    def get(self, path: str, *, name: str | None = None) -> Callable[[Handler], Handler]:
+        return self.route("GET", path, name=name)
 
-    def post(self, path: str, **kw: Any) -> Callable[[Handler], Handler]:
-        return self.route("POST", path, **kw)
+    def post(self, path: str, *, name: str | None = None) -> Callable[[Handler], Handler]:
+        return self.route("POST", path, name=name)
 
-    def put(self, path: str, **kw: Any) -> Callable[[Handler], Handler]:
-        return self.route("PUT", path, **kw)
+    def put(self, path: str, *, name: str | None = None) -> Callable[[Handler], Handler]:
+        return self.route("PUT", path, name=name)
 
-    def patch(self, path: str, **kw: Any) -> Callable[[Handler], Handler]:
-        return self.route("PATCH", path, **kw)
+    def patch(self, path: str, *, name: str | None = None) -> Callable[[Handler], Handler]:
+        return self.route("PATCH", path, name=name)
 
-    def delete(self, path: str, **kw: Any) -> Callable[[Handler], Handler]:
-        return self.route("DELETE", path, **kw)
+    def delete(self, path: str, *, name: str | None = None) -> Callable[[Handler], Handler]:
+        return self.route("DELETE", path, name=name)
 
-    def websocket(self, path: str, **kw: Any) -> Callable[[Handler], Handler]:
+    def websocket(self, path: str, *, name: str | None = None) -> Callable[[Handler], Handler]:
         """Route for WebSocket handlers (GET upgrades and HTTP/2-3 extended CONNECT)."""
 
         def decorator(handler: Handler) -> Handler:
-            self.add_route("GET", path, handler, **kw)
+            self.add_route("GET", path, handler, name=name)
             self.add_route("CONNECT", path, handler)
             return handler
 
         return decorator
 
-    def add_static(self, prefix: str, directory: str | Path, *, name: str | None = None, **options: Any) -> Route:
-        """Serve files below ``directory`` at ``prefix/...`` (see :class:`StaticFiles`)."""
-        files = StaticFiles(Path(directory), **options)
+    def add_static(
+        self,
+        prefix: str,
+        directory: str | Path,
+        *,
+        name: str | None = None,
+        show_hidden: bool = False,
+        follow_symlinks: bool = False,
+        index: str | None = "index.html",
+        chunk_size: int = 256 * 1024,
+    ) -> Route:
+        """Serve files below ``directory`` at ``prefix/...`` (options: see :class:`StaticFiles`)."""
+        files = StaticFiles(
+            Path(directory),
+            show_hidden=show_hidden,
+            follow_symlinks=follow_symlinks,
+            index=index,
+            chunk_size=chunk_size,
+        )
         return self.router.add(Route("GET", "/" + prefix.strip("/"), files, name, prefix=True))
 
     def url_for(self, name: str, **params: str) -> str:

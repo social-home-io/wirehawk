@@ -20,16 +20,12 @@ using tcp = asio::ip::tcp;
 class Transport : public ByteStream, public std::enable_shared_from_this<Transport> {
  public:
   explicit Transport(IoThread& io) : io_(io) {}
-  virtual ~Transport() = default;
+  ~Transport() override = default;
 
-  virtual void read_some(asio::mutable_buffer buf, IoCallback cb) = 0;
-  virtual void write(const std::vector<asio::const_buffer>& bufs, IoCallback cb) = 0;
-  virtual void close() = 0;
-  // Graceful close (TLS close_notify, then TCP shutdown), bounded in time.
-  virtual void shutdown(std::function<void()> done) = 0;
+  // shutdown(): graceful close (TLS close_notify, then TCP shutdown),
+  // bounded in time.
   virtual tcp::socket& socket() = 0;
   virtual SSL* ssl() { return nullptr; }
-  virtual bool is_open() = 0;
 
   IoThread& io() noexcept override { return io_; }
   std::string remote_address();

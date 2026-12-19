@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 from wirehawk import _core
 from wirehawk._runtime.bridge import LoopBridge
 from wirehawk._runtime.engine import EngineProvider
+from wirehawk.http import Address
 
 from ._dispatch import AsyncDispatcher, ThreadedDispatcher
 from .config import ExecutionMode, ListenConfig, ServerConfig
@@ -31,17 +32,16 @@ __all__ = ["BoundAddress", "Server", "run_app"]
 log = logging.getLogger("wirehawk.web")
 
 
-@dataclass(frozen=True, slots=True)
-class BoundAddress:
+@dataclass(frozen=True, slots=True, kw_only=True)
+class BoundAddress(Address):
+    """A listening address of a running server (the actual port when 0 was configured)."""
+
     scheme: str
-    host: str
-    port: int
-    http3: bool
+    http3: bool = False
 
     @property
     def url(self) -> str:
-        host = f"[{self.host}]" if ":" in self.host else self.host
-        return f"{self.scheme}://{host}:{self.port}"
+        return f"{self.scheme}://{self}"
 
 
 class Server:
@@ -75,8 +75,7 @@ class Server:
 
     @property
     def mode(self) -> ExecutionMode:
-        mode = self.config.execution.mode
-        return ExecutionMode.ASYNC if mode is ExecutionMode.AUTO else mode
+        return self.config.execution.mode
 
     @property
     def running(self) -> bool:
@@ -102,17 +101,17 @@ class Server:
     def _listen(self, native: _core.Server) -> None:
         self.addresses.clear()
         for spec in self.config.listen:
-            tls, quic = self.config.build_tls(spec)
+            tls = self.config.build_tls(spec)
             port = native.listen(
                 spec.host,
                 spec.port,
-                tls,
+                tls.tcp,
                 reuse_port=spec.reuse_port,
                 backlog=spec.backlog,
                 http3=spec.http3,
-                quic_tls=quic,
+                quic_tls=tls.quic,
             )
-            self.addresses.append(BoundAddress(spec.scheme, spec.host, port, spec.http3))
+            self.addresses.append(BoundAddress(spec.host, port, scheme=spec.scheme, http3=spec.http3))
 
     def _engine(self) -> _core.Engine:
         return EngineProvider.dedicated(self.config.execution.resolved_io_threads)
@@ -337,9 +336,9 @@ def _run_hooks(hooks: Callable[[], Coroutine[Any, Any, None]]) -> None:
 class _SignalHandlers:
     """Installs SIGINT/SIGTERM handlers in the main thread for blocking servers."""
 
-    def __init__(self, callback) -> None:
+    def __init__(self, callback: Callable[[], None]) -> None:
         self._callback = callback
-        self._previous: dict[int, object] = {}
+        self._previous: dict[int, signal._HANDLER] = {}
 
     def __enter__(self) -> _SignalHandlers:
         if threading.current_thread() is threading.main_thread():
@@ -349,7 +348,7 @@ class _SignalHandlers:
 
     def __exit__(self, *exc: object) -> None:
         for sig, handler in self._previous.items():
-            signal.signal(sig, handler)  # type: ignore[arg-type]
+            signal.signal(sig, handler)
 
 
 @dataclass(slots=True)
@@ -465,7 +464,7 @@ class WorkerSupervisor:
                     self._spawn(slot)
         finally:
             for s, h in prev.items():
-                signal.signal(s, h)  # type: ignore[arg-type]
+                signal.signal(s, h)
 
 
 def run_app(app: Application, *, host: str = "127.0.0.1", port: int = 8080, config: ServerConfig | None = None) -> None:

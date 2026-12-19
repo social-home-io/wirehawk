@@ -18,8 +18,8 @@ from wirehawk.web import (
     Request,
     Response,
     ServerConfig,
+    ServerTimeouts,
     SyncRequest,
-    TimeoutsConfig,
     json_response,
 )
 
@@ -122,7 +122,7 @@ async def test_failed_start_resets_the_server() -> None:
 
 
 async def test_config_is_kept_but_listen_replaced() -> None:
-    config = ServerConfig(timeouts=TimeoutsConfig(shutdown_grace=0.5), server_header="test-server")
+    config = ServerConfig(timeouts=ServerTimeouts(shutdown_grace=0.5), server_header="test-server")
     server = TestServer(make_app(), config=config, host="127.0.0.1", port=0)
     assert server.config.timeouts.shutdown_grace == 0.5
     assert [(spec.host, spec.port) for spec in server.config.listen] == [("127.0.0.1", 0)]

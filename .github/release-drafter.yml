@@ -1,0 +1,91 @@
+# Config for .github/workflows/release-drafter.yml (release-drafter/release-drafter@v6).
+# The version is CalVer (YYYY.M.PATCH) and is computed by
+# `scripts/bump_version.py --next --print`, then passed as the action's
+# version/tag/name inputs; the templates below are the fallback.
+# Labels used here are defined in .github/labels.yml.
+name-template: "v$RESOLVED_VERSION"
+tag-template: "v$RESOLVED_VERSION"
+change-template: "- $TITLE (#$NUMBER) @$AUTHOR"
+change-title-escapes: '\<*_&'  # keep #, @ and ` intact
+no-changes-template: "- No user-facing changes"
+exclude-labels:
+  - skip-changelog
+categories:
+  - title: "⚠️ Breaking changes"
+    labels: [breaking]
+  - title: "🔒 Security"
+    labels: [security]
+  - title: "✨ Features and enhancements"
+    labels: [feature, enhancement]
+  - title: "🐛 Bug fixes"
+    labels: [bugfix]
+  - title: "⚡ Performance"
+    labels: [performance]
+  - title: "📦 Dependencies"
+    collapse-after: 5
+    labels: [dependencies]
+  - title: "📚 Documentation"
+    labels: [documentation]
+  - title: "🔧 CI and maintenance"
+    labels: [ci, maintenance]
+template: |
+  ## Changes
+
+  $CHANGES
+
+  ## Install
+
+  ```bash
+  pip install "wirehawk==$RESOLVED_VERSION"            # client
+  pip install "wirehawk[server]==$RESOLVED_VERSION"    # client + server
+  ```
+
+  **Full changelog:** https://github.com/$OWNER/$REPOSITORY/compare/$PREVIOUS_TAG...v$RESOLVED_VERSION
+
+autolabeler:
+  # Kind of change: from the branch prefix (feat/..., fix/...) or a
+  # Conventional Commits PR title (feat: ..., fix!: ...).
+  - label: breaking
+    branch: ['/^breaking\/.+/']
+    title: ['/^[a-z]+(\(.+\))?!:/']
+  - label: feature
+    branch: ['/^feat(ure)?\/.+/']
+    title: ['/^feat(\(.+\))?!?:/']
+  - label: bugfix
+    branch: ['/^(fix|bugfix|hotfix)\/.+/']
+    title: ['/^fix(\(.+\))?!?:/']
+  - label: security
+    branch: ['/^security\/.+/']
+    title: ['/^security(\(.+\))?!?:/']
+  - label: performance
+    branch: ['/^perf\/.+/']
+    title: ['/^perf(\(.+\))?!?:/']
+  - label: dependencies
+    branch: ['/^(dependabot|deps)\/.+/']
+    files:
+      - "requirements-*.txt"
+      - "core/cmake/WirehawkDeps.cmake"
+  - label: documentation
+    branch: ['/^docs?\/.+/']
+    files:
+      - "*.md"
+      - "**/*.md"
+      - "docs/**"
+  - label: ci
+    branch: ['/^(ci|chore)\/.+/']
+    files:
+      - ".github/**"
+      - "scripts/**"
+  # Area of the code base (not release-note categories).
+  - label: native
+    files:
+      - "core/src/**"
+      - "core/cmake/**"
+      - "core/CMakeLists.txt"
+      - "fuzz/**"
+  - label: client
+    files: ["client/**"]
+  - label: server
+    files: ["server/**"]
+  - label: testing
+    files: ["pytest-plugin/**"]

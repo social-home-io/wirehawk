@@ -18,6 +18,8 @@ jobs:
           python-version: "3.14"
       - run: sudo apt-get update && sudo apt-get install -y wrk
       - run: pip install ./core ./client ./server aiohttp httpx requests uvloop
+      # Trend check on a shared GitHub runner (256 connections); not comparable
+      # with the README numbers (`run_server_bench.sh 10s 1000` on a quiet 16-core machine).
       - name: Server benchmark
         run: PY=python benchmarks/run_server_bench.sh 10s 256 | tee server.txt
       - name: Client benchmark

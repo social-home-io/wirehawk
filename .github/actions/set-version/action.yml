@@ -1,0 +1,20 @@
+name: Set version
+description: >
+  Rewrite every version location (scripts/bump_version.py) to the version
+  computed by the wheels workflow's version job, so the build in the same job
+  (cibuildwheel, build) sees it. Not committed.
+inputs:
+  version:
+    description: Version to build, e.g. 2026.12.0 (or the 0.0.0.dev0 placeholder)
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.14"
+    - name: Set version ${{ inputs.version }}
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: python scripts/bump_version.py "$VERSION"

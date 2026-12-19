@@ -175,7 +175,6 @@ void QuicConnBase::terminate(Error err) {
   if (state_ == State::closed) return;
   state_ = State::closed;
   ++timer_gen_;
-  asio::error_code ec;
   timer_.cancel();
   blocked_ = false;
   pending_.clear();

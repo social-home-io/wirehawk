@@ -171,7 +171,7 @@ returns a `Route` (`route.called`, `route.call_count`, `route.calls`).
   `match_content=b"..."`, `match=lambda request: ...`.
 * **Response**: `status=`, `headers=`, and one of `content=`, `text=`,
   `json=`, `chunks=[b"..", b".."]` (for `client.stream(...)`),
-  `http_version="1.1" | "2" | "3"`; or `callback=fn(request) -> MockResponse`
+  `http_version="HTTP/1.1" | "HTTP/2" | "HTTP/3"`; or `callback=fn(request) -> MockResponse`
   (sync or `async def`; blocking clients need a sync callback); or
   `exc=SomeError(...)`; or `responses=[...]`, a sequence of any of these.
 * **Repetition**: a route answers any number of requests; a `responses`

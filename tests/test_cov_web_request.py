@@ -36,14 +36,14 @@ def _info(request) -> dict:
         "scheme": request.scheme,
         "host": request.host,
         "url": str(request.url),
-        "version": request.version,
+        "version": request.http_version,
         "secure": request.secure,
         "content_type": request.content_type,
         "charset": request.charset,
         "content_length": request.content_length,
         "keep_alive": request.keep_alive,
         "cookies": dict(request.cookies),
-        "remote_ip": request.remote[0],
+        "remote_ip": request.remote_address.host,
         "tls": None if tls is None else {"alpn": tls.alpn, "version": tls.version},
         "is_websocket": request.is_websocket,
         "repr": repr(request),
@@ -145,7 +145,7 @@ def test_request_metadata(serve, prefix):
         "scheme": "http",
         "host": "example.test:81",
         "url": f"http://example.test:81{target}",
-        "version": "1.1",
+        "version": "HTTP/1.1",
         "secure": False,
         "content_type": "text/plain",
         "charset": "ISO-8859-1",
@@ -164,7 +164,7 @@ def test_request_metadata_over_tls_and_without_query(serve, pki):
     cfg = ClientConfig(trust_env=False, tls=pki.client_tls(), http_version=HTTPVersion.HTTP_2)
     with serve(make_app(), tls=pki.server_tls()) as srv, Client(config=cfg) as c:
         info = c.get(srv.url(host="localhost") + "/info/x").json()
-    assert info["secure"] is True and info["scheme"] == "https" and info["version"] == "2"
+    assert info["secure"] is True and info["scheme"] == "https" and info["version"] == "HTTP/2"
     assert info["tls"]["alpn"] == "h2" and info["tls"]["version"].startswith("TLS")
     assert info["query_string"] == "" and info["query"] == {} and info["cookies"] == {}
     assert info["content_type"] == "" and info["charset"] is None

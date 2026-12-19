@@ -4,7 +4,9 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "wirehawk-core"
-version = "0.1.0"
+# Read from python/wirehawk/_version.py (see [tool.scikit-build.metadata.version]);
+# the root VERSION file is the source of truth: scripts/bump_version.py.
+dynamic = ["version"]
 description = "wirehawk native engine: C++ HTTP/1.1, HTTP/2, HTTP/3 and WebSocket transport for Python"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -37,6 +39,10 @@ wheel.packages = ["python/wirehawk"]
 cmake.build-type = "Release"
 sdist.exclude = ["build/", "tests/native/"]
 
+[tool.scikit-build.metadata.version]
+provider = "scikit_build_core.metadata.regex"
+input = "python/wirehawk/_version.py"
+
 [tool.scikit-build.cmake.define]
 WIREHAWK_PYTHON = "ON"
 
@@ -55,12 +61,25 @@ manylinux-aarch64-image = "manylinux_2_28"
 musllinux-x86_64-image = "musllinux_1_2"
 musllinux-aarch64-image = "musllinux_1_2"
 build-verbosity = 1
-test-command = 'python -c "import wirehawk, wirehawk._core as c; print(c.tls_library)"'
+# Every wheel runs the full pytest suite. cibuildwheel is invoked from the repo
+# root with package-dir = core (.github/workflows/wheels.yml), so {project} is
+# the repo root. After the wheel is installed, the pure-Python distributions are
+# installed from the checkout; their exact wirehawk-core pins resolve to the
+# wheel under test, which also checks that the versions agree. Tests run from a
+# temporary directory, so nothing is imported from the source tree.
+test-command = [
+  'python -c "import wirehawk, wirehawk._core as c; print(wirehawk.__version__, c.tls_library)"',
+  "python -m pip install {project}/client {project}/server {project}/pytest-plugin -r {project}/requirements-test.txt",
+  "python -m pytest {project}/tests {project}/pytest-plugin/tests -c {project}/pytest.ini --rootdir {project} -p no:cacheprovider -q -x --timeout 300",
+]
 
 [tool.cibuildwheel.linux]
 # Third-party archives are downloaded (hash-verified) once per container and
 # reused for every CPython; the libraries themselves are rebuilt per wheel.
 environment = { WIREHAWK_DEPS_CACHE = "/tmp/wirehawk-deps" }
+# tests/conftest.py generates its test PKI with the openssl CLI, which the
+# musllinux (Alpine) image lacks.
+before-test = "command -v openssl >/dev/null 2>&1 || apk add --no-cache openssl || dnf install -y openssl"
 
 [tool.cibuildwheel.macos]
 environment = { MACOSX_DEPLOYMENT_TARGET = "11.0" }

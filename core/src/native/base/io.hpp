@@ -82,9 +82,6 @@ class Engine : public std::enable_shared_from_this<Engine> {
   };
   static void set_teardown_hooks(TeardownHooks hooks) noexcept;
 
-  // Process-wide default engine, created lazily.
-  static std::shared_ptr<Engine> default_engine();
-
  private:
   std::vector<std::unique_ptr<IoThread>> threads_;
   std::atomic<size_t> rr_{0};

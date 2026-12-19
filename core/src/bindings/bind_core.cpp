@@ -7,7 +7,7 @@ namespace whpy {
 
 void init_core(nb::module_& m) {
   m.def("set_error_factory", &set_error_factory, nb::arg("factory"),
-        "Register factory(kind: int, message: str) -> Exception used for native errors.");
+        "Register factory(kind: int, message: str, detail: int) -> Exception used for native errors.");
 
   nb::class_<wh::Engine>(m, "Engine")
       .def_prop_ro("threads", &wh::Engine::size)
@@ -16,7 +16,6 @@ void init_core(nb::module_& m) {
         e.stop();
       });
   // Engines are shared between servers/pools via shared_ptr.
-  m.def("default_engine", [] { return wh::Engine::default_engine(); });
   m.def("new_engine", [](unsigned threads) { return wh::Engine::create(threads); },
         nb::arg("threads"));
 
@@ -75,7 +74,7 @@ void init_core(nb::module_& m) {
       .def_prop_ro("peer_cert_der", [](const wh::TlsInfo& i) -> nb::object {
         if (i.peer_cert_der.empty()) return nb::none();
         return to_bytes(i.peer_cert_der);
-      })
+      }, nb::for_getter(nb::sig("def peer_cert_der(self, /) -> bytes | None")))
       .def_prop_ro("peer_chain_der", [](const wh::TlsInfo& i) {
         nb::list l;
         for (auto& c : i.peer_chain_der) l.append(to_bytes(c));
@@ -94,19 +93,6 @@ void init_core(nb::module_& m) {
     if (e) raise_error(e);
     return to_bytes(out);
   }, nb::arg("encoding"), nb::arg("data"), nb::arg("level") = -1);
-  m.def("decode", [](const std::string& enc, nb::bytes data, uint64_t limit) {
-    std::string out;
-    wh::Error e;
-    {
-      std::string_view in(data.c_str(), data.size());
-      nb::gil_scoped_release r;
-      e = wh::codec::decode(enc, in, out, limit);
-    }
-    if (e) raise_error(e);
-    return to_bytes(out);
-  }, nb::arg("encoding"), nb::arg("data"), nb::arg("limit") = 0);
-
-  m.def("http_date", [] { return std::string(wh::http_date_now()); });
 }
 
 }  // namespace whpy

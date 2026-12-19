@@ -20,7 +20,7 @@ def make_app() -> Application:
         tls = request.tls
         return json_response(
             {
-                "version": request.version,
+                "version": request.http_version,
                 "scheme": request.scheme,
                 "tls": tls.version if tls else None,
                 "client_cert": bool(tls and tls.peer_certificate),
@@ -33,7 +33,7 @@ def make_app() -> Application:
 
     @app.get("/sync")
     def sync(request) -> Response:
-        return Response(text=f"sync over {request.version}")
+        return Response(text=f"sync over {request.http_version}")
 
     return app
 
@@ -44,12 +44,12 @@ async def test_https_h2_by_default(serve, pki):
         async with AsyncClient(config=cfg) as c:
             r = await c.get(srv.url(host="localhost") + "/")
             assert r.http_version == "HTTP/2"
-            assert r.json() == {"version": "2", "scheme": "https", "tls": "TLSv1.3", "client_cert": False}
+            assert r.json() == {"version": "HTTP/2", "scheme": "https", "tls": "TLSv1.3", "client_cert": False}
             assert r.tls is not None and r.tls.alpn == "h2"
             payload = os.urandom(4 * 1024 * 1024)
             r = await c.post(srv.url(host="localhost") + "/echo", content=payload)
             assert r.content == payload
-            assert (await c.get(srv.url(host="localhost") + "/sync")).text == "sync over 2"
+            assert (await c.get(srv.url(host="localhost") + "/sync")).text == "sync over HTTP/2"
 
 
 async def test_https_forced_http1(serve, pki):
@@ -57,7 +57,7 @@ async def test_https_forced_http1(serve, pki):
     with serve(make_app(), tls=pki.server_tls()) as srv:
         async with AsyncClient(config=cfg) as c:
             r = await c.get(srv.url(host="localhost") + "/")
-            assert r.http_version == "HTTP/1.1" and r.json()["version"] == "1.1"
+            assert r.http_version == "HTTP/1.1" and r.json()["version"] == "HTTP/1.1"
 
 
 def test_untrusted_certificate_rejected(serve, pki):
@@ -109,4 +109,4 @@ async def test_h2c_prior_knowledge(serve):
     with serve(make_app()) as srv:
         async with AsyncClient(config=cfg) as c:
             r = await c.get(srv.url() + "/")
-            assert r.http_version == "HTTP/2" and r.json()["version"] == "2"
+            assert r.http_version == "HTTP/2" and r.json()["version"] == "HTTP/2"

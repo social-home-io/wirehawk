@@ -9,6 +9,7 @@
 
 #include "net/deadline.hpp"
 #include "net/transport.hpp"
+#include "server/response_head.hpp"
 #include "server/server.hpp"
 
 namespace wh {
@@ -31,7 +32,8 @@ class H1ServerConn final : public ServerConnection,
   void send_head(H1Exchange* ex, int status, Headers headers, Exchange::DoneCb done);
   void send_chunk(H1Exchange* ex, Payload chunk, Exchange::DoneCb done);
   void send_end(H1Exchange* ex, Headers trailers, Exchange::DoneCb done);
-  void want_body(H1Exchange* ex);
+  void body_wanted(H1Exchange* ex);
+  void body_timed_out(H1Exchange* ex);
   void abort_exchange(H1Exchange* ex);
   void upgrade_websocket(H1Exchange* ex, Headers headers, WsOptions opts, Exchange::WsCb cb);
 
@@ -42,29 +44,30 @@ class H1ServerConn final : public ServerConnection,
   void do_read();
   void on_read(const asio::error_code& ec, size_t n);
   void parse();
+  void parse_once();
   void dispatch();
   void reset_message();
-  void after_response();
+  void response_queued();
+  void advance();
   void fail_request(int status, const char* why);
-  std::string build_head(int status, Headers& headers, int64_t content_length, bool chunked,
-                         bool& keep_alive, bool head_only);
+  bool build_head(int status, const Headers& headers, int64_t body_size, bool& keep_alive, std::string& out,
+                  ResponseFraming& framing, bool& chunked);
   struct OutItem {
     std::string head;
     Payload body;
     std::string tail;
     Exchange::DoneCb done;
-    bool last = false;  // completes the response
+    bool last = false;  // completes a response
   };
   void queue_write(OutItem item);
   void flush();
   void on_written(const asio::error_code& ec);
   void close_now();
+  void close_after_output(bool graceful = false);
   void set_deadline(double seconds);
   void on_deadline();
-  void notify_body_waiter();
-  void flush_body();
-  void parse_once();
   void release_exchange(H1Exchange& ex, const char* why);
+  size_t max_pipelined() const noexcept { return cfg_.http1.max_pipelined ? cfg_.http1.max_pipelined : 1; }
 
   std::shared_ptr<ServerCore> core_;
   std::shared_ptr<Transport> t_;
@@ -79,7 +82,6 @@ class H1ServerConn final : public ServerConnection,
   bool reading_ = false;
   bool in_parse_ = false;
   bool reparse_ = false;
-  bool delivering_ = false;
   bool read_eof_ = false;
   bool paused_ = false;
 
@@ -91,20 +93,25 @@ class H1ServerConn final : public ServerConnection,
   bool message_done_ = false;
   bool headers_done_ = false;      // later header callbacks are chunked trailers
   size_t trailer_count_ = 0;
-  std::string body_acc_;           // streamed body bytes not yet handed to cur_
   bool continue_sent_ = false;
   uint64_t total_streamed_ = 0;
   std::shared_ptr<H1Exchange> cur_;
 
-  // response state
+  // response state (current message)
   bool response_started_ = false;
-  bool response_done_ = false;
   bool response_ending_ = false;  // the final write is queued
   bool response_chunked_ = false;
   bool response_head_only_ = false;
   bool keep_alive_ = true;
-  bool closing_ = false;
+  bool closing_ = false;  // close once the output queue is flushed
+  bool graceful_close_ = false;
   bool shutting_down_ = false;
+
+  // Pipelining: responses fully queued but not yet written. The next request
+  // is parsed while fewer than max_pipelined() are outstanding; otherwise
+  // parsing waits (advance_waiting_) until writes complete.
+  size_t pending_responses_ = 0;
+  bool advance_waiting_ = false;
 
   std::deque<OutItem> outq_;
   std::vector<OutItem> inflight_;
@@ -116,24 +123,45 @@ class H1Exchange final : public Exchange {
  public:
   H1Exchange(IoThread& io, std::shared_ptr<H1ServerConn> conn) : Exchange(io), conn_(std::move(conn)) {}
 
-  void respond(int status, Headers headers, Payload body, DoneCb done) override;
-  void start_response(int status, Headers headers, DoneCb done) override;
-  void write(Payload chunk, DoneCb done) override;
-  void finish(Headers trailers, DoneCb done) override;
-  void read_body(ChunkCb cb) override;
-  void abort() override;
-  void accept_websocket(Headers headers, WsOptions opts, WsCb cb) override;
-  const char* http_version() const noexcept override {
-    return head.version_minor == 0 ? "1.0" : "1.1";
-  }
-
-  // body streaming state (I/O thread only)
-  std::deque<Payload> chunks;
-  size_t queued = 0;
-  bool eof = false;
-  Error body_error;
-  ChunkCb waiter;
+  const char* http_version() const noexcept override { return head.version_minor == 0 ? "1.0" : "1.1"; }
+  bool attached() const noexcept override { return conn_ != nullptr; }
   void detach() { conn_.reset(); }
+
+ protected:
+  // The connection may release this exchange (and its last owner) while a
+  // call runs: each hook keeps its own reference.
+  void do_respond(int status, Headers headers, Payload body, DoneCb done) override {
+    auto c = conn_;
+    c->send_full(this, status, std::move(headers), std::move(body), std::move(done));
+  }
+  void do_start_response(int status, Headers headers, DoneCb done) override {
+    auto c = conn_;
+    c->send_head(this, status, std::move(headers), std::move(done));
+  }
+  void do_write(Payload chunk, DoneCb done) override {
+    auto c = conn_;
+    c->send_chunk(this, std::move(chunk), std::move(done));
+  }
+  void do_finish(Headers trailers, DoneCb done) override {
+    auto c = conn_;
+    c->send_end(this, std::move(trailers), std::move(done));
+  }
+  void do_abort() override {
+    auto c = conn_;
+    c->abort_exchange(this);
+  }
+  void do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) override {
+    auto c = conn_;
+    c->upgrade_websocket(this, std::move(headers), opts, std::move(cb));
+  }
+  void on_body_read() override {
+    auto c = conn_;
+    c->body_wanted(this);
+  }
+  void on_body_timeout() override {
+    auto c = conn_;
+    c->body_timed_out(this);
+  }
 
  private:
   std::shared_ptr<H1ServerConn> conn_;

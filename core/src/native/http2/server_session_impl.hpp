@@ -1,0 +1,216 @@
+// wirehawk core: HTTP/2 server session internals shared by
+// server_session.cpp (session lifecycle, nghttp2 glue, request side) and
+// server_exchange.cpp (exchanges, response side). Private to http2/.
+//
+// Design notes
+//  * Everything runs on the connection's IoThread; no locking.
+//  * Input: one read buffer fed to nghttp2_session_mem_recv2().
+//  * Output: nghttp2_session_mem_send2() drained into one OutBatch (frame
+//    bytes copied, DATA payloads referenced zero-copy through
+//    NGHTTP2_DATA_FLAG_NO_COPY) and written with a single gathered write. A
+//    new batch is only produced after the previous write completed.
+//  * No application callback ever runs inside an nghttp2 callback: such work
+//    is queued in `pending` and executed after nghttp2 returned.
+//  * Request bodies use manual flow control: bytes are returned to the peer
+//    (nghttp2_session_consume) only while the per-stream buffer is below
+//    body_high_water, i.e. as fast as the application consumes them.
+#pragma once
+
+#include <nghttp2/nghttp2.h>
+
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "http2/h2_util.hpp"
+#include "http2/server_session.hpp"
+#include "net/deadline.hpp"
+#include "server/request_head.hpp"
+#include "server/response_head.hpp"
+
+namespace wh {
+
+class H2Exchange;
+using Impl = H2ServerSession::Impl;
+
+inline Error h2_closed_error(const char* why = "stream closed") { return Error::make(ErrorKind::closed, why); }
+
+// ----------------------------------------------------------------- stream
+struct SStream {
+  int32_t id = 0;
+  std::shared_ptr<H2Exchange> ex;
+
+  // request head
+  FieldSection fields;
+  RequestReject reject;  // answered by the session (direct_response)
+  bool headers_done = false;
+  bool dispatched = false;
+  bool dispatch_queued = false;
+  bool inline_body = false;
+  bool tunnel = false;   // extended CONNECT
+  bool discard = false;  // drop further request data
+
+  // request body
+  bool in_eof = false;
+  uint64_t received = 0;
+  size_t unconsumed = 0;
+
+  // response
+  bool resp_started = false;
+  bool end_sent = false;
+  bool deferred = false;
+  bool head_only = false;
+  bool out_eof = false;
+  h2::OutQueue out;
+  Headers trailers;
+  h2::DoneFn head_done, finish_done;
+
+  Clock::time_point begin_at, last_in, last_out;
+};
+
+// --------------------------------------------------------------- exchange
+class H2Exchange final : public Exchange {
+ public:
+  H2Exchange(IoThread& io, std::shared_ptr<H2ServerSession> owner, Impl* impl, int32_t id)
+      : Exchange(io), owner_(std::move(owner)), impl_(impl), id_(id) {}
+
+  const char* http_version() const noexcept override { return "2"; }
+  bool attached() const noexcept override { return impl_ != nullptr; }
+  void detach() {
+    owner_.reset();
+    impl_ = nullptr;
+  }
+  int32_t id() const noexcept { return id_; }
+
+ protected:
+  void do_respond(int status, Headers headers, Payload body, DoneCb done) override;
+  void do_start_response(int status, Headers headers, DoneCb done) override;
+  void do_write(Payload chunk, DoneCb done) override;
+  void do_finish(Headers trailers, DoneCb done) override;
+  void do_abort() override;
+  void do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) override;
+  void on_body_consumed(size_t n) override;
+  void on_body_timeout() override;
+
+ private:
+  std::shared_ptr<H2ServerSession> owner_;
+  Impl* impl_;
+  int32_t id_;
+};
+
+// -------------------------------------------------------------------- Impl
+struct H2ServerSession::Impl {
+  static constexpr size_t kReadBuf = 64 * 1024;
+  static constexpr size_t kBatchCap = 512 * 1024;  // bytes per gathered write
+
+  Impl(H2ServerSession* o, std::shared_ptr<ServerCore> c, std::shared_ptr<Transport> tr,
+       std::shared_ptr<const TlsInfo> ti)
+      : owner(o), core(std::move(c)), t(std::move(tr)), tls(std::move(ti)), cfg(core->config),
+        timer(t->io()), rbuf(std::make_unique<uint8_t[]>(kReadBuf)) {}
+  ~Impl() {
+    if (ng) nghttp2_session_del(ng);
+  }
+
+  H2ServerSession* owner;
+  std::shared_ptr<ServerCore> core;
+  std::shared_ptr<Transport> t;
+  std::shared_ptr<const TlsInfo> tls;
+  const ServerConfig& cfg;
+  nghttp2_session* ng = nullptr;
+  Deadline timer;
+  std::unique_ptr<uint8_t[]> rbuf;
+  std::string peer_addr, local_addr;
+  uint16_t peer_port = 0;
+
+  std::unordered_map<int32_t, std::unique_ptr<SStream>> streams;
+  std::vector<std::function<void()>> pending;
+  bool running_pending = false;
+
+  h2::OutBatch batch;
+  bool reading = false, writing = false, in_ng = false, dirty = false;
+  bool closed = false, removed = false, shutting = false, terminating = false;
+  bool tick_armed = false;
+  Clock::time_point write_started;
+  Clock::time_point rst_window{};
+  uint32_t rst_count = 0;
+
+  std::shared_ptr<H2ServerSession> self() { return owner->shared_from_this(); }
+  SStream* find(int32_t id) {
+    auto it = streams.find(id);
+    return it == streams.end() ? nullptr : it->second.get();
+  }
+  void defer(std::function<void()> fn) { pending.push_back(std::move(fn)); }
+  // Deliver body state to the application after nghttp2 returned.
+  void defer_pump(const std::shared_ptr<H2Exchange>& ex) {
+    defer([ex] { ex->pump(); });
+  }
+
+  // ---- lifecycle (server_session.cpp)
+  void start(std::string initial);
+  void do_read();
+  void on_read(const asio::error_code& ec, size_t n);
+  void feed(const uint8_t* data, size_t n);
+  void flush();
+  void on_written(const asio::error_code& ec);
+  void run_pending();
+  void maybe_finish();
+  void close_now(Error why);
+  void close_graceful();
+  void finish_streams(Error why);
+  void graceful_shutdown();
+  void remove_once() {
+    if (removed) return;
+    removed = true;
+    core->remove(owner->id);
+  }
+  void update_timer();
+  void on_timer();
+  void terminate(uint32_t code) {
+    if (!ng || closed) return;
+    nghttp2_session_terminate_session(ng, code);
+    terminating = true;
+  }
+
+  // ---- stream events (server_session.cpp)
+  void on_begin_request(int32_t id);
+  int on_header(SStream* s, const nghttp2_frame* frame, std::string_view name, std::string_view value);
+  void on_request_headers(SStream* s, bool end_stream);
+  void on_data(SStream* s, int32_t id, const uint8_t* data, size_t len);
+  void on_end_stream(SStream* s);
+  void on_stream_close(int32_t id, uint32_t code);
+  void on_rst_received();
+  void schedule_dispatch(SStream* s);
+  void dispatch(int32_t id);
+  void settle(SStream* s);
+  void reset_stream(int32_t id, uint32_t code);
+  void stream_timeout(SStream* s, const char* why);
+
+  // ---- response side (server_exchange.cpp; I/O thread, never inside nghttp2)
+  bool build_head(const std::string& method, int status, const Headers& headers, int64_t body_size,
+                  h2::NvList& nv, ResponseFraming& framing);
+  void direct_response(SStream* s, int status, const char* msg);
+  void respond(int32_t id, int status, Headers headers, Payload body, h2::DoneFn done);
+  void start_response(int32_t id, int status, Headers headers, h2::DoneFn done);
+  void write(int32_t id, Payload chunk, h2::DoneFn done);
+  void finish(int32_t id, Headers trailers, h2::DoneFn done);
+  void body_taken(int32_t id);
+  void body_timeout(int32_t id);
+  void accept_websocket(const std::shared_ptr<H2Exchange>& ex, Headers headers, WsOptions opts,
+                        Exchange::WsCb cb);
+  void resume(SStream* s) {
+    if (s->deferred) {
+      s->deferred = false;
+      nghttp2_session_resume_data(ng, s->id);
+    }
+    flush();
+  }
+  int submit(SStream* s, h2::NvList& nv, bool with_body);
+
+  // ---- nghttp2 glue (server_session.cpp)
+  static nghttp2_session_callbacks* callbacks();
+  static nghttp2_ssize read_cb(nghttp2_session*, int32_t id, uint8_t*, size_t length, uint32_t* flags,
+                               nghttp2_data_source*, void* ud);
+};
+
+}  // namespace wh

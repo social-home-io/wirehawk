@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import subprocess
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -172,9 +172,8 @@ ServeFn = Callable[..., ServerThread]
 
 
 @pytest.fixture
-def serve() -> Iterator[ServeFn]:
+def serve() -> ServeFn:
     """``with serve(app, tls=..., mode=...) as srv: srv.url()``"""
-    started: list[ServerThread] = []
 
     def make(
         app: Application,
@@ -190,11 +189,9 @@ def serve() -> Iterator[ServeFn]:
             execution=ExecutionConfig(mode=mode),
             **config,
         )
-        st = ServerThread(app, base)
-        started.append(st)
-        return st
+        return ServerThread(app, base)
 
-    yield make
+    return make
 
 
 @pytest.fixture

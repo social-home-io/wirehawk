@@ -538,7 +538,7 @@ void H2ClientConn::on_data(int32_t id, const uint8_t* data, size_t len) {
   }
   s->held += len;
   auto pr = s->pr;
-  defer([this, pr, id, len, buf = std::string(reinterpret_cast<const char*>(data), len)] {
+  defer([this, pr, id, buf = std::string(reinterpret_cast<const char*>(data), len)] {
     if (pr->done()) {
       release(id);
       return;

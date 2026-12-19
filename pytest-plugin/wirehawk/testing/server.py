@@ -25,7 +25,7 @@ from wirehawk.http import URL
 from wirehawk.tls import TLSConfig
 
 try:
-    from wirehawk.web import Application, ExecutionMode, ListenConfig, Server, ServerConfig
+    from wirehawk.web import Application, BoundAddress, ExecutionMode, ListenConfig, Server, ServerConfig
 except ImportError as exc:  # pragma: no cover - exercised only without wirehawk-server
     raise ImportError(
         "wirehawk.testing server helpers (TestServer, TestClient, SyncTestClient and the "
@@ -83,27 +83,29 @@ class TestServer:
     def threaded(self) -> bool:
         return self.config.execution.mode is ExecutionMode.THREADED
 
-    def _address(self) -> Any:
+    @property
+    def address(self) -> BoundAddress:
+        """The bound listener (``host``, actual ``port``, ``scheme``, ``url``)."""
         if self.server is None or not self.server.addresses:
             raise RuntimeError("TestServer is not started")
         return self.server.addresses[0]
 
     @property
     def host(self) -> str:
-        return str(self._address().host)
+        return self.address.host
 
     @property
     def port(self) -> int:
-        return int(self._address().port)
+        return self.address.port
 
     @property
     def scheme(self) -> str:
-        return str(self._address().scheme)
+        return self.address.scheme
 
     @property
     def base_url(self) -> str:
         """``scheme://host:port`` of the running server."""
-        return str(self._address().url)
+        return self.address.url
 
     def url(self, path: str = "") -> str:
         """Absolute URL for ``path`` on this server (``server.url("/users?page=2")``)."""

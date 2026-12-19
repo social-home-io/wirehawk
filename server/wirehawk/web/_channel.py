@@ -2,15 +2,61 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Protocol
 
 from wirehawk import _core
 from wirehawk._runtime.bridge import LoopBridge
 
-__all__ = ["AsyncChannel", "SyncChannel"]
+__all__ = ["AsyncChannel", "NativeExchange", "SyncChannel"]
 
 HeaderList = Sequence[tuple[str, str]]
+
+
+class NativeExchange(Protocol):
+    """Typed view of the native ``_core.Exchange`` (one request/response on a connection)."""
+
+    @property
+    def method(self) -> str: ...
+    @property
+    def target(self) -> str: ...
+    @property
+    def scheme(self) -> str: ...
+    @property
+    def authority(self) -> str: ...
+    @property
+    def version(self) -> str: ...  # "1.0", "1.1", "2" or "3"
+    @property
+    def headers(self) -> list[tuple[str, str]]: ...
+    @property
+    def content_length(self) -> int: ...  # -1: unknown
+    @property
+    def keep_alive(self) -> bool: ...
+    @property
+    def remote(self) -> tuple[str, int]: ...
+    @property
+    def tls(self) -> Any: ...
+    @property
+    def upgrade(self) -> bool: ...
+    @property
+    def protocol(self) -> str: ...  # :protocol of an extended CONNECT
+    @property
+    def body_complete(self) -> bool: ...
+
+    def take_body(self) -> bytes: ...
+    def respond(self, status: int, headers: HeaderList, body: Any) -> None: ...
+    def read(self, bridge: Any, future: asyncio.Future[bytes]) -> None: ...
+    def read_sync(self) -> bytes: ...
+    def start_response(self, status: int, headers: HeaderList, bridge: Any, future: asyncio.Future[None]) -> None: ...
+    def start_response_sync(self, status: int, headers: HeaderList) -> None: ...
+    def write(self, data: bytes, bridge: Any, future: asyncio.Future[None]) -> None: ...
+    def write_sync(self, data: bytes) -> None: ...
+    def finish(self, trailers: HeaderList, bridge: Any, future: asyncio.Future[None]) -> None: ...
+    def finish_sync(self, trailers: HeaderList) -> None: ...
+    def accept_websocket(self, headers: HeaderList, options: Any, bridge: Any, future: asyncio.Future[Any]) -> None: ...
+    def accept_websocket_sync(self, headers: HeaderList, options: _core.WsOptions) -> _core.WebSocket: ...
+    def abort(self) -> None: ...
 
 
 class AsyncChannel:
@@ -20,7 +66,7 @@ class AsyncChannel:
 
     is_async = True
 
-    def __init__(self, ex: _core.Exchange, bridge: LoopBridge) -> None:
+    def __init__(self, ex: NativeExchange, bridge: LoopBridge) -> None:
         self._ex = ex
         self._bridge = bridge
         self._native = bridge.native
@@ -28,7 +74,7 @@ class AsyncChannel:
         self.started = False  # a response head was (or is being) sent
 
     @property
-    def exchange(self) -> _core.Exchange:
+    def exchange(self) -> NativeExchange:
         return self._ex
 
     def respond(self, status: int, headers: HeaderList, body: Any) -> None:
@@ -37,29 +83,29 @@ class AsyncChannel:
         self._ex.respond(status, headers, body)
 
     async def read(self) -> bytes:
-        fut = self._loop.create_future()
+        fut: asyncio.Future[bytes] = self._loop.create_future()
         self._ex.read(self._native, fut)
         return await fut
 
     async def start(self, status: int, headers: HeaderList) -> None:
         self.started = True
-        fut = self._loop.create_future()
+        fut: asyncio.Future[None] = self._loop.create_future()
         self._ex.start_response(status, headers, self._native, fut)
         await fut
 
     async def write(self, data: bytes) -> None:
-        fut = self._loop.create_future()
+        fut: asyncio.Future[None] = self._loop.create_future()
         self._ex.write(data, self._native, fut)
         await fut
 
     async def finish(self, trailers: HeaderList | None = None) -> None:
-        fut = self._loop.create_future()
+        fut: asyncio.Future[None] = self._loop.create_future()
         self._ex.finish(trailers or [], self._native, fut)
         await fut
 
     async def accept_websocket(self, headers: HeaderList, options: _core.WsOptions) -> _core.WebSocket:
         self.started = True
-        fut = self._loop.create_future()
+        fut: asyncio.Future[_core.WebSocket] = self._loop.create_future()
         self._ex.accept_websocket(headers, options, self._native, fut)
         return await fut
 
@@ -74,12 +120,12 @@ class SyncChannel:
 
     is_async = False
 
-    def __init__(self, ex: _core.Exchange) -> None:
+    def __init__(self, ex: NativeExchange) -> None:
         self._ex = ex
         self.started = False
 
     @property
-    def exchange(self) -> _core.Exchange:
+    def exchange(self) -> NativeExchange:
         return self._ex
 
     def respond(self, status: int, headers: HeaderList, body: Any) -> None:

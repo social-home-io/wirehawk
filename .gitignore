@@ -11,3 +11,6 @@ fuzz/corpus/
 .coverage
 .coverage.*
 htmlcov/
+wheelhouse/
+.mypy_cache/
+.ruff_cache/

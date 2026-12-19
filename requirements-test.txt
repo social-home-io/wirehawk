@@ -1,0 +1,9 @@
+# Everything needed to run the pytest suite against installed wirehawk packages.
+# Used by CI (ci.yml test jobs), by cibuildwheel's wheel tests (core/pyproject.toml)
+# and, through requirements-dev.txt, by local development.
+pytest>=8.0
+pytest-asyncio>=0.24
+pytest-timeout>=2.3
+pytest-cov>=5.0
+# Raw HTTP/3 peer for tests/test_http3_hardening.py (skipped if missing, so keep it here).
+aioquic>=1.2

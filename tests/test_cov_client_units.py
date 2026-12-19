@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import inspect
 import io
 import re
+import threading
 import time
 from email.utils import formatdate
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import wirehawk
+import wirehawk.client
 from wirehawk.client import (
     USE_CLIENT_DEFAULT,
+    AsyncClient,
     BasicAuth,
     Client,
     ClientConfig,
@@ -21,13 +28,15 @@ from wirehawk.client import (
     FunctionAuth,
     ProxyConfig,
     Request,
+    RequestKwargs,
     Timeout,
 )
 from wirehawk.client._base import resolve_config
+from wirehawk.client._pool import PoolGroup
 from wirehawk.client.auth import Auth, NoAuth
 from wirehawk.client.encoding import FileField, RequestBodyEncoder
 from wirehawk.exceptions import InvalidRequestError
-from wirehawk.http import URL, Headers
+from wirehawk.http import URL, Address, Headers, http_version_label
 from wirehawk.json import default_codec
 
 # ================================================================== cookies
@@ -369,10 +378,17 @@ def test_proxy_to_native(url, scheme, host, port, username, password, authorizat
     )
 
 
-def test_proxy_headers_override_authorization_and_parsed():
+def test_proxy_headers_override_authorization():
     cfg = ProxyConfig("http://u:p@proxy:1", headers={"Proxy-Authorization": "Bearer t"})
     assert cfg.to_native().authorization == "Bearer t"
-    assert cfg.parsed.host == "proxy" and cfg.parsed.port == 1
+    assert ProxyConfig("http://proxy:1", headers={"proxy-authorization": "Basic x"}).to_native().authorization == (
+        "Basic x"
+    )
+
+
+def test_proxy_rejects_headers_it_cannot_send():
+    with pytest.raises(ValueError, match="only supports Proxy-Authorization; unsupported: X-A, X-B"):
+        ProxyConfig("http://proxy:1", headers={"X-B": "1", "Proxy-Authorization": "t", "X-A": "2"})
 
 
 def test_proxy_rejects_unknown_scheme():
@@ -387,7 +403,7 @@ def test_proxy_schemeless_url_defaults_to_http():
     assert (o.scheme, o.host, o.port) == ("http", "127.0.0.1", 3128)
     o = ProxyConfig("u:p@[::1]:8080").to_native()
     assert (o.scheme, o.host, o.port, o.authorization) == ("http", "::1", 8080, "Basic dTpw")
-    assert ProxyConfig("proxy.local:3128").parsed.host == "proxy.local"
+    assert ProxyConfig("proxy.local:3128").normalized_url == "http://proxy.local:3128"
 
 
 def test_proxy_rejects_https_scheme():
@@ -557,3 +573,98 @@ def test_ws_target(base_url, url, expected):
 def test_ws_target_rejects_other_schemes():
     with Client(ClientConfig(trust_env=False)) as c, pytest.raises(InvalidRequestError):
         c._ws_target("ftp://h/")
+
+
+# ================================================================== lifecycle
+
+
+class _SlowPool:
+    """Stands in for a native pool shard whose close_sync() blocks."""
+
+    def __init__(self, barrier: threading.Barrier, loop_ran: threading.Event) -> None:
+        self.barrier = barrier
+        self.loop_ran = loop_ran
+        self.closed = False
+
+    def close_sync(self) -> None:
+        # Every shard must be closing at the same time, and the event loop must
+        # keep running meanwhile (it sets loop_ran); otherwise this times out.
+        self.barrier.wait(timeout=30)
+        assert self.loop_ran.wait(30)
+        self.closed = True
+
+
+async def test_aclose_closes_shards_concurrently_off_the_loop():
+    loop_ran = threading.Event()
+    barrier = threading.Barrier(4)
+    pools = [_SlowPool(barrier, loop_ran) for _ in range(4)]
+    client = AsyncClient(trust_env=False)
+    real = client._pools
+    for key, shard in ((None, pools[:3]), ("http://proxy:1", pools[3:])):
+        group = object.__new__(PoolGroup)
+        group.pools = shard
+        client._pools[key] = group
+
+    async def tick() -> None:
+        await asyncio.sleep(0)
+        loop_ran.set()
+
+    ticker = asyncio.create_task(tick())
+    await client.aclose()
+    await ticker
+    assert all(p.closed for p in pools) and client.is_closed and not real
+    await client.aclose()  # idempotent
+
+
+def test_closed_client_refuses_requests():
+    c = Client(trust_env=False)
+    c.close()
+    with pytest.raises(RuntimeError, match="client is closed"):
+        c.get("http://127.0.0.1:9/")
+
+
+def test_callable_auth_is_wrapped():
+    def sign(request: Request) -> Request:
+        request.headers["X-Sig"] = "1"
+        return request
+
+    c = Client(trust_env=False, auth=sign)
+    try:
+        assert isinstance(c.auth, FunctionAuth) and c.auth.func is sign
+    finally:
+        c.close()
+
+
+# ================================================================== exports
+
+
+def test_type_checking_exports_match_lazy_client_exports():
+    """``wirehawk/__init__.py``: the TYPE_CHECKING import lists exactly the lazily re-exported names."""
+    import ast
+
+    tree = ast.parse(Path(wirehawk.__file__).read_text())
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING":
+            for stmt in node.body:
+                if isinstance(stmt, ast.ImportFrom) and stmt.module == "client":
+                    imported |= {alias.name for alias in stmt.names}
+    assert imported == set(wirehawk._CLIENT_EXPORTS)
+    for name in sorted(imported):
+        assert getattr(wirehawk, name) is getattr(wirehawk.client, name)
+
+
+def test_address_str_and_native_conversion():
+    assert str(Address("127.0.0.1", 80)) == "127.0.0.1:80"
+    assert str(Address("::1", 443)) == "[::1]:443"
+    assert Address.from_native(("h", 1)) == Address("h", 1)
+    assert http_version_label("1.1") == "HTTP/1.1" and http_version_label("2") == "HTTP/2"
+    assert http_version_label("9") == "HTTP/9"
+
+
+@pytest.mark.parametrize("cls", [Client, AsyncClient])
+def test_request_kwargs_mirror_request_parameters(cls):
+    """The verb helpers' ``Unpack[RequestKwargs]`` stays in sync with ``request()``'s keyword arguments."""
+    params = inspect.signature(cls.request).parameters.values()
+    keyword_only = {p.name for p in params if p.kind is inspect.Parameter.KEYWORD_ONLY}
+    assert keyword_only == set(RequestKwargs.__annotations__)

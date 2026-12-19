@@ -10,6 +10,7 @@ import textwrap
 
 import pytest
 from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion
+from wirehawk.json import JSONCodec, JSONEncodeError
 from wirehawk.web import (
     AccessLogConfig,
     Application,
@@ -18,6 +19,7 @@ from wirehawk.web import (
     Middleware,
     Request,
     Response,
+    ServerConfig,
     SyncMiddleware,
     SyncRequest,
     WSMsgType,
@@ -456,3 +458,60 @@ def test_access_log(serve, caplog):
         assert line.startswith(f'127.0.0.1 "GET {path} HTTP/1.1" {status} '), line
         assert line.endswith("ms")
     assert all(r.levelno == logging.INFO for r in caplog.records if r.name == "wirehawk.access")
+
+
+class _Point:
+    def __init__(self, x: int) -> None:
+        self.x = x
+
+
+def _codec_app() -> Application:
+    """``json_response`` without ``codec=`` must use ``ServerConfig.json`` (it can encode _Point)."""
+    app = Application(config=ServerConfig(json=JSONCodec(default=lambda o: {"x": o.x})))
+
+    @app.get("/async")
+    async def handle_async(request: Request) -> Response:
+        return json_response(_Point(1))
+
+    @app.get("/sync")
+    def handle_sync(request: SyncRequest) -> Response:
+        return json_response(_Point(2))
+
+    @app.get("/explicit")
+    async def explicit(request: Request) -> Response:
+        return json_response([3], codec=JSONCodec())
+
+    return app
+
+
+@pytest.mark.parametrize(
+    ("mode", "middleware", "paths"),
+    [
+        (ExecutionMode.AUTO, False, ["/async", "/sync", "/explicit"]),
+        (ExecutionMode.AUTO, True, ["/async", "/sync", "/explicit"]),
+        (ExecutionMode.THREADED, False, ["/sync"]),
+    ],
+    ids=["auto", "auto-middleware", "threaded"],
+)
+def test_json_response_uses_the_app_codec(serve, mode, middleware, paths):
+    app = _codec_app()
+    if middleware:
+
+        async def passthrough(request, handler):
+            return await handler(request)
+
+        app.middlewares.append(passthrough)
+    if mode is ExecutionMode.THREADED:
+        app = Application(config=app.config)
+        app.get("/sync")(lambda request: json_response(_Point(2)))
+    expected = {"/async": {"x": 1}, "/sync": {"x": 2}, "/explicit": [3]}
+    with serve(app, mode=mode) as srv, Client(CFG, base_url=srv.url()) as c:
+        for path in paths:
+            r = c.get(path)
+            assert (r.status_code, r.json()) == (200, expected[path]), path
+
+
+def test_json_response_outside_a_request_uses_the_default_codec():
+    assert json_response({"a": 1}).body == b'{"a":1}'
+    with pytest.raises(JSONEncodeError):
+        json_response(_Point(1))

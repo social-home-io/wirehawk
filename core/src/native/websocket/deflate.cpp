@@ -35,9 +35,11 @@ bool Deflater::compress(std::string_view in, std::string& out) {
     s_.next_out = reinterpret_cast<uint8_t*>(out.data()) + used;
     s_.avail_out = static_cast<uint32_t>(out.size() - used);
   }
-  out.resize(out.size() - s_.avail_out);
+  // Shrinking only: erase() (unlike resize()) has no growth path for the
+  // compiler to warn about.
+  out.erase(out.size() - s_.avail_out);
   if (out.size() >= 4 && std::memcmp(out.data() + out.size() - 4, "\x00\x00\xff\xff", 4) == 0)
-    out.resize(out.size() - 4);
+    out.erase(out.size() - 4);
   if (reset_) zng_deflateReset(&s_);
   return true;
 }

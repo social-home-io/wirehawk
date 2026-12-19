@@ -16,10 +16,12 @@ from wirehawk import WebSocketError
 from wirehawk.web import (
     Application,
     CompressionConfig,
+    ExecutionMode,
     FormData,
+    HTTP1Config,
     HTTP2Config,
+    HTTP3Config,
     HTTPFound,
-    LimitsConfig,
     ListenConfig,
     Middleware,
     Response,
@@ -27,10 +29,11 @@ from wirehawk.web import (
     Router,
     RouteTableDef,
     ServerConfig,
+    ServerLimits,
     ServerSentEvent,
+    ServerTimeouts,
     StreamResponse,
     SyncMiddleware,
-    TimeoutsConfig,
     UploadedFile,
     WebSocketConfig,
     WorkersConfig,
@@ -39,9 +42,10 @@ from wirehawk.web import (
     json_response,
 )
 from wirehawk.web.compression import ResponseCompressor
+from wirehawk.web.config import ListenerTLS
 from wirehawk.web.forms import MultipartParser
 from wirehawk.web.middleware import is_async_middleware
-from wirehawk.web.response import _if_range_ok, _parse_range
+from wirehawk.web.response import ByteRange, RangeNotSatisfiableError, _if_range_ok
 from wirehawk.web.routing import MatchInfo
 from wirehawk.web.server import Server
 from wirehawk.web.static import StaticFiles
@@ -320,14 +324,22 @@ def test_add_static_validates_directory(tmp_path):
         (lambda: ListenConfig(port=70000), "port out of range"),
         (lambda: ListenConfig(port=-1), "port out of range"),
         (lambda: ListenConfig(http3=True), "HTTP/3 requires TLS"),
-        (lambda: LimitsConfig(max_headers=0), "max_headers must be > 0"),
-        (lambda: LimitsConfig(max_body_size=-1), "max_body_size must be >= 0"),
-        (lambda: TimeoutsConfig(keepalive=-1.0), "keepalive must be > 0"),
-        (lambda: TimeoutsConfig(shutdown_grace=-1), "shutdown_grace must be >= 0"),
+        (lambda: ServerLimits(max_headers=0), "max_headers must be > 0"),
+        (lambda: ServerLimits(max_body_size=-1), "max_body_size must be >= 0"),
+        (lambda: ServerTimeouts(keepalive=-1.0), "keepalive must be > 0"),
+        (lambda: ServerTimeouts(shutdown_grace=-1), "shutdown_grace must be >= 0"),
         (lambda: WorkersConfig(processes=0), "processes must be > 0"),
         (lambda: HTTP2Config(max_frame_size=1024), "max_frame_size"),
         (lambda: HTTP2Config(initial_window_size=2**31), "window sizes"),
         (lambda: HTTP2Config(connection_window_size=2**31), "window sizes"),
+        (lambda: HTTP1Config(max_pipelined=0), "max_pipelined must be > 0"),
+        (lambda: HTTP3Config(max_streams_bidi=0), "max_streams_bidi must be > 0"),
+        (lambda: HTTP3Config(idle_timeout=0.0), "idle_timeout must be > 0"),
+        (lambda: HTTP3Config(initial_max_data=-1), "initial_max_data must be > 0"),
+        (lambda: HTTP3Config(initial_max_stream_data=0), "initial_max_stream_data must be > 0"),
+        (lambda: HTTP3Config(alt_svc_max_age=-1), "alt_svc_max_age must be >= 0"),
+        (lambda: HTTP3Config(initial_max_data=2**62), r"initial_max_data must be < 2\*\*62"),
+        (lambda: HTTP3Config(alt_svc_max_age=2**32), r"alt_svc_max_age must be < 2\*\*32"),
         (lambda: CompressionConfig(codings=("gzip", "lz4")), r"unsupported codings: \['lz4'\]"),
         (lambda: ServerConfig(listen=()), "at least one ListenConfig"),
         (
@@ -339,6 +351,23 @@ def test_add_static_validates_directory(tmp_path):
 def test_config_validation_errors(factory, message):
     with pytest.raises(ValueError, match=message):
         factory()
+
+
+def test_config_validation_accepts_edge_values():
+    assert HTTP1Config(max_pipelined=1).max_pipelined == 1
+    assert HTTP3Config(alt_svc_max_age=0, initial_max_data=2**62 - 1).alt_svc_max_age == 0
+
+
+def test_execution_mode_has_no_async_alias():
+    assert [m.value for m in ExecutionMode] == ["auto", "threaded"]
+
+
+def test_build_tls_returns_listener_contexts(pki):
+    cfg = ServerConfig()
+    assert cfg.build_tls(ListenConfig()) == ListenerTLS()
+    tls = cfg.build_tls(ListenConfig(tls=pki.server_tls(), http3=True))
+    assert tls.tcp is not None and tls.quic is not None
+    assert cfg.build_tls(ListenConfig(tls=pki.server_tls())).quic is None
 
 
 def test_server_config_all_versions_disabled():
@@ -491,26 +520,39 @@ def test_set_and_delete_cookie_attributes():
     assert 'c=""' in c and "Max-Age=0" in c and "1970" in c and "Domain=d.test" in c and "Path=/x" in c
 
 
+_UNSATISFIABLE = object()
+
+
 @pytest.mark.parametrize(
     ("value", "size", "expected"),
     [
-        ("bytes=0-4", 10, (0, 4)),
-        ("bytes=5-", 10, (5, 9)),
-        ("bytes=5-100", 10, (5, 9)),
-        ("bytes=-3", 10, (7, 9)),
-        ("bytes=-30", 10, (0, 9)),
-        ("bytes=-0", 10, (-1, -1)),
-        ("bytes=10-", 10, (-1, -1)),
-        ("bytes=5-2", 10, (0, -1)),
-        ("bytes=a-b", 10, (0, -1)),
-        ("bytes=5", 10, (0, -1)),
-        ("items=0-1", 10, (0, -1)),
-        ("bytes=0-1,3-4", 10, (0, -1)),
-        (" Bytes =1-1", 10, (1, 1)),
+        ("bytes=0-4", 10, ByteRange(0, 4)),
+        ("bytes=5-", 10, ByteRange(5, 9)),
+        ("bytes=5-100", 10, ByteRange(5, 9)),
+        ("bytes=-3", 10, ByteRange(7, 9)),
+        ("bytes=-30", 10, ByteRange(0, 9)),
+        ("bytes=-0", 10, _UNSATISFIABLE),
+        ("bytes=10-", 10, _UNSATISFIABLE),
+        ("bytes=-3", 0, None),
+        ("bytes=-", 10, None),
+        ("bytes=5-2", 10, None),
+        ("bytes=a-b", 10, None),
+        ("bytes=5", 10, None),
+        ("items=0-1", 10, None),
+        ("bytes=0-1,3-4", 10, None),
+        (" Bytes =1-1", 10, ByteRange(1, 1)),
     ],
 )
 def test_parse_range(value, size, expected):
-    assert _parse_range(value, size) == expected
+    if expected is _UNSATISFIABLE:
+        with pytest.raises(RangeNotSatisfiableError):
+            ByteRange.parse(value, size)
+    else:
+        assert ByteRange.parse(value, size) == expected
+
+
+def test_byte_range_length():
+    assert ByteRange(2, 5).length == 4
 
 
 def test_if_range():

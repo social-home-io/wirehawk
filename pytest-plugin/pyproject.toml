@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pytest-wirehawk"
-version = "0.1.0"
+version = "0.0.0.dev0"  # = VERSION; set with scripts/bump_version.py
 description = "pytest plugin for wirehawk: test servers and clients, and mocking of wirehawk.client requests"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -13,7 +13,7 @@ authors = [{ name = "Social Home" }]
 # The server helpers (TestServer, TestClient, wirehawk_server, ...) also need
 # wirehawk-server; it is imported lazily, so mocking works with the client alone.
 dependencies = [
-  "wirehawk-client==0.1.0",
+  "wirehawk-client==0.0.0.dev0",
   "pytest>=8.0",
   "pytest-asyncio>=0.24",
 ]
@@ -30,7 +30,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-server = ["wirehawk-server==0.1.0"]
+server = ["wirehawk-server==0.0.0.dev0"]
 
 [project.entry-points.pytest11]
 wirehawk = "wirehawk.testing.plugin"

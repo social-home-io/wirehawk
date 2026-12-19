@@ -14,7 +14,7 @@ struct RequestOptions {
   bool stream = false;
   bool decompress = true;
   uint64_t max_body_size = 0;
-  uint64_t max_decoded_size = 0;
+  uint64_t max_decoded_size = 256ull * 1024 * 1024;
   int version = 0;
 };
 
@@ -149,7 +149,8 @@ void init_client(nb::module_& m) {
   nb::class_<wh::ClientResponse>(m, "Response")
       .def_ro("status", &wh::ClientResponse::status)
       .def_ro("version", &wh::ClientResponse::version)
-      .def_prop_ro("headers", [](const wh::ClientResponse& r) { return headers_to_list(r.headers); })
+      .def_prop_ro("headers", [](const wh::ClientResponse& r) { return headers_to_list(r.headers); },
+                   nb::for_getter(nb::sig("def headers(self, /) -> list[tuple[str, str]]")))
       .def("has_header", [](const wh::ClientResponse& r, const std::string& name) {
         // Cheap presence check (no header list materialised in Python).
         for (auto& [k, v] : r.headers)
@@ -161,12 +162,14 @@ void init_client(nb::module_& m) {
         std::string().swap(r.body);
         return b;
       })
-      .def_prop_ro("stream", [](const wh::ClientResponse& r) { return r.stream; })
-      .def_prop_ro("remote", [](const wh::ClientResponse& r) { return nb::make_tuple(r.remote_address, r.remote_port); })
+      .def_prop_ro("stream", [](const wh::ClientResponse& r) { return r.stream; },
+                   nb::for_getter(nb::sig("def stream(self, /) -> ResponseStream | None")))
+      .def_prop_ro("remote", [](const wh::ClientResponse& r) { return nb::make_tuple(r.remote_address, r.remote_port); },
+                   nb::for_getter(nb::sig("def remote(self, /) -> tuple[str, int]")))
       .def_prop_ro("tls", [](const wh::ClientResponse& r) -> nb::object {
         if (!r.tls) return nb::none();
         return nb::cast(*r.tls);
-      });
+      }, nb::for_getter(nb::sig("def tls(self, /) -> TlsInfo | None")));
 
   nb::class_<wh::Pool>(m, "Pool")
       .def_static("create", [](std::shared_ptr<wh::Engine> e, const wh::PoolOptions& o) {
@@ -211,7 +214,8 @@ void init_client(nb::module_& m) {
               resolve(f->get(), ws_result_to_py(r));
           });
         });
-      })
+      }, nb::arg("scheme"), nb::arg("host"), nb::arg("port"), nb::arg("target"), nb::arg("headers"),
+         nb::arg("options"), nb::arg("ws_options"), nb::arg("bridge"), nb::arg("future"))
       .def("websocket_sync", [](PoolPtr pool, const std::string& scheme, const std::string& host, uint16_t port,
                                 const std::string& target, nb::handle headers, const RequestOptions& o,
                                 wh::WsOptions ws) {
@@ -223,7 +227,11 @@ void init_client(nb::module_& m) {
         WsResult r = wait_slot(slot);
         if (r.err) raise_error(r.err);
         return ws_result_to_py(r.r);
-      })
+      }, nb::arg("scheme"), nb::arg("host"), nb::arg("port"), nb::arg("target"), nb::arg("headers"),
+         nb::arg("options"), nb::arg("ws_options"),
+         nb::sig("def websocket_sync(self, scheme: str, host: str, port: int, target: str, "
+                 "headers: list[tuple[str, str]], options: RequestOptions, ws_options: WsOptions) "
+                 "-> tuple[WebSocket, Response, str, str]"))
       .def("close", [](PoolPtr pool) { pool->close(); })
       .def("close_sync", [](PoolPtr pool) {
         // Waits until every connection was told to close (bounded wait).

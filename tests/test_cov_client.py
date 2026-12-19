@@ -19,10 +19,13 @@ from wirehawk.client import (
     Request,
     Response,
     RetryConfig,
+    StreamClosed,
+    StreamConsumed,
 )
 from wirehawk.client.api import DefaultClient
+from wirehawk.client.interceptor import install_interceptor
 from wirehawk.exceptions import InvalidRequestError
-from wirehawk.http import URL
+from wirehawk.http import URL, Address
 from wirehawk.web import Application, StreamResponse, json_response
 from wirehawk.web import Request as ServerRequest
 from wirehawk.web import Response as ServerResponse
@@ -87,7 +90,7 @@ def make_app() -> Application:
 
     @app.websocket("/ws")
     async def ws(request: ServerRequest) -> None:
-        sock = await request.websocket(protocols=["chat"])
+        sock = await request.websocket(subprotocols=["chat"])
         async for msg in sock:
             await sock.send_text(msg.data)
 
@@ -224,7 +227,7 @@ def test_metadata_and_repr():
     assert r.url == URL.parse("http://h/p") and r.request.method == "GET"
     assert r.reason_phrase == "Not Found"
     assert r.tls is None and r.tls is None
-    assert r.remote_address == ("127.0.0.1", 1)
+    assert r.remote_address == Address("127.0.0.1", 1)
     assert r.elapsed.total_seconds() == 0.25
     assert repr(r) == "<Response [404 Not Found] HTTP/1.1>"
 
@@ -246,8 +249,30 @@ def test_streamed_body_sync_iteration():
     with pytest.raises(WirehawkError, match="call read"):
         _ = r.content
     assert list(r.iter_lines()) == ["alpha", "beta", "\u00e9t\u00e9", "tail"]
-    # the stream is exhausted (not buffered): iterating again yields nothing
-    assert list(r.iter_bytes()) == []
+    assert r.is_stream_consumed
+    # the stream is exhausted (not buffered): iterating or reading again is an error
+    with pytest.raises(StreamConsumed):
+        list(r.iter_bytes())
+    with pytest.raises(StreamConsumed, match="already streamed"):
+        r.read()
+
+
+def test_read_after_partial_iteration_raises():
+    r = fake_response(stream=FakeStream(STREAM_CHUNKS))
+    assert next(r.iter_bytes()) == STREAM_CHUNKS[0]
+    with pytest.raises(StreamConsumed):
+        r.read()
+
+
+def test_read_after_close_raises_stream_closed():
+    stream = FakeStream(STREAM_CHUNKS)
+    r = fake_response(stream=stream)
+    r.close()
+    assert stream.cancelled
+    with pytest.raises(StreamClosed, match="closed before its body was read"):
+        r.read()
+    with pytest.raises(StreamClosed):
+        list(r.iter_bytes())
 
 
 def test_streamed_text_flushes_incomplete_tail():
@@ -267,7 +292,8 @@ def test_close_cancels_unfinished_stream():
     with fake_response(stream=stream) as r:
         assert next(r.iter_bytes()) == STREAM_CHUNKS[0]
     assert stream.cancelled
-    assert list(r.iter_bytes()) == []
+    with pytest.raises(StreamConsumed):
+        list(r.iter_bytes())
     r.close()  # idempotent
 
 
@@ -275,7 +301,10 @@ async def test_streamed_body_async_iteration():
     bridge = SimpleNamespace(loop=asyncio.get_running_loop(), native=None)
     r = fake_response(stream=FakeStream(STREAM_CHUNKS), bridge=bridge)
     assert [line async for line in r.aiter_lines()] == ["alpha", "beta", "\u00e9t\u00e9", "tail"]
-    assert [c async for c in r.aiter_bytes()] == []
+    with pytest.raises(StreamConsumed):
+        [c async for c in r.aiter_bytes()]
+    with pytest.raises(StreamConsumed):
+        await r.aread()
 
     r = fake_response(stream=FakeStream([b"x\xc3"]), bridge=bridge)
     assert [t async for t in r.aiter_text()] == ["x", "\ufffd"]
@@ -319,7 +348,7 @@ def test_sync_response_against_server(srv, cfg):
         r = c.get("/text/latin-1")
         assert r.text == "caf\u00e9" and r.encoding == "iso8859-1"
         assert r.http_version.startswith("HTTP/") and r.tls is None
-        assert r.remote_address[0] == "127.0.0.1"
+        assert r.remote_address.host == "127.0.0.1"
         assert c.get("/text/utf-8").text == "caf\ufffd"
 
 
@@ -336,7 +365,8 @@ def test_sync_stream_closed_early(srv, cfg):
     with Client(cfg, base_url=srv.url()) as c:
         with c.stream("GET", "/stream") as r:
             assert next(r.iter_bytes())
-        assert list(r.iter_bytes()) == []
+        with pytest.raises(StreamConsumed):
+            r.read()
         assert c.get("/status/204").status_code == 204  # connection state is fine afterwards
 
 
@@ -542,3 +572,30 @@ def test_async_client_reused_across_event_loops(srv, cfg):
             await c.aclose()
 
     assert asyncio.run(last()) == 200
+
+
+class _Declining:
+    """An installed interceptor that lets every request through to the network."""
+
+    def __init__(self) -> None:
+        self.seen: list[str] = []
+
+    def intercepts(self, client: object, request: Request) -> bool:
+        self.seen.append(str(request.url))
+        return False
+
+    def send_sync(self, client: object, request: Request, stream: bool) -> object:
+        raise AssertionError("not intercepted")
+
+    async def send_async(self, client: object, request: Request, stream: bool) -> object:
+        raise AssertionError("not intercepted")
+
+
+async def test_declining_interceptor_passes_requests_to_the_network(srv, cfg):
+    interceptor = _Declining()
+    with install_interceptor(interceptor):
+        async with AsyncClient(cfg, base_url=srv.url()) as ac:
+            assert (await ac.get("/status/204")).status_code == 204
+        with Client(cfg, base_url=srv.url()) as c:
+            assert c.get("/status/204").status_code == 204
+    assert len(interceptor.seen) == 2

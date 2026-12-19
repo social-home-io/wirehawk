@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import mimetypes
 import os
-from collections.abc import AsyncIterable, Iterable
+from collections.abc import AsyncIterable, AsyncIterator, Iterable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import format_datetime, parsedate_to_datetime
@@ -22,15 +23,21 @@ if TYPE_CHECKING:
     from .request import BaseRequest, Request, SyncRequest
 
 __all__ = [
+    "ByteRange",
     "EventSourceResponse",
     "FileResponse",
     "Response",
     "ServerSentEvent",
     "StreamResponse",
+    "RangeNotSatisfiableError",
     "json_response",
 ]
 
 BodyChunks = Iterable[bytes | str] | AsyncIterable[bytes | str]
+
+#: The JSON codec of the application handling the current request
+#: (``ServerConfig.json``); set by the dispatcher, read by :func:`json_response`.
+request_json_codec: ContextVar[JSONCodec] = ContextVar("wirehawk_request_json_codec", default=default_codec)
 
 
 class StreamResponse:
@@ -229,10 +236,15 @@ class Response(StreamResponse):
 
 
 def json_response(
-    data: Any, *, status: int = 200, headers: HeadersInput = None, codec: JSONCodec = default_codec
+    data: Any, *, status: int = 200, headers: HeadersInput = None, codec: JSONCodec | None = None
 ) -> Response:
-    """``Response`` with a JSON body (serialised by nbjson)."""
-    return Response(body=codec.dumps(data), status=status, headers=headers, content_type="application/json")
+    """``Response`` with a JSON body.
+
+    ``codec`` defaults to the application's ``ServerConfig.json`` when called
+    while a request is handled, otherwise to the default (nbjson) codec.
+    """
+    body = (codec or request_json_codec.get()).dumps(data)
+    return Response(body=body, status=status, headers=headers, content_type="application/json")
 
 
 @dataclass(frozen=True, slots=True)
@@ -271,14 +283,15 @@ class EventSourceResponse(StreamResponse):
         self.headers.setdefault("Cache-Control", "no-cache")
 
     @staticmethod
-    def _encode(events: Any) -> BodyChunks:
+    def _encode(events: Iterable[ServerSentEvent | str] | AsyncIterable[ServerSentEvent | str]) -> BodyChunks:
         def one(ev: ServerSentEvent | str) -> bytes:
             return (ev if isinstance(ev, ServerSentEvent) else ServerSentEvent(str(ev))).encode()
 
         if isinstance(events, AsyncIterable):
+            source = events
 
-            async def agen():
-                async for ev in events:
+            async def agen() -> AsyncIterator[bytes]:
+                async for ev in source:
                     yield one(ev)
 
             return agen()
@@ -348,13 +361,14 @@ class FileResponse(StreamResponse):
 
         rng = rh.get("range")
         if rng and self.status == 200 and _if_range_ok(rh.get("if-range"), etag, mtime):
-            start, end = _parse_range(rng, size)
-            if start < 0:
+            try:
+                byte_range = ByteRange.parse(rng, size)
+            except RangeNotSatisfiableError:
                 self.headers["Content-Range"] = f"bytes */{size}"
-                raise HTTPRequestRangeNotSatisfiable(headers=self.wire_headers())
-            if end >= start:
-                self.headers["Content-Range"] = f"bytes {start}-{end}/{size}"
-                return self._sized(206, start, end - start + 1)
+                raise HTTPRequestRangeNotSatisfiable(headers=self.wire_headers()) from None
+            if byte_range is not None:
+                self.headers["Content-Range"] = f"bytes {byte_range.start}-{byte_range.end}/{size}"
+                return self._sized(206, byte_range.start, byte_range.length)
         return self._sized(self.status, 0, size)
 
     def _sized(self, status: int, offset: int, length: int) -> _FilePlan:
@@ -422,26 +436,52 @@ def _if_range_ok(value: str | None, etag: str, mtime: datetime) -> bool:
         return False
 
 
-def _parse_range(value: str, size: int) -> tuple[int, int]:
-    """Single byte range -> (start, end) inclusive; (-1, -1) unsatisfiable; (0, -1) ignore header."""
-    unit, _, spec = value.partition("=")
-    if unit.strip().lower() != "bytes" or "," in spec:
-        return 0, -1  # unsupported/multi-range: send the full file
-    first, sep, last = spec.strip().partition("-")
-    if not sep:
-        return 0, -1
-    try:
-        if first == "":
-            n = int(last)
-            if n <= 0:
-                return -1, -1
-            return max(0, size - n), size - 1
-        start = int(first)
-        end = int(last) if last else size - 1
-    except ValueError:
-        return 0, -1
-    if start >= size or start < 0:
-        return -1, -1
-    if end < start:
-        return 0, -1
-    return start, min(end, size - 1)
+class RangeNotSatisfiableError(ValueError):
+    """A ``Range`` header that no byte of the file satisfies (answered with 416)."""
+
+
+@dataclass(frozen=True, slots=True)
+class ByteRange:
+    """One inclusive byte range of a representation (``Range: bytes=start-end``)."""
+
+    start: int
+    end: int  # inclusive
+
+    @property
+    def length(self) -> int:
+        return self.end - self.start + 1
+
+    @classmethod
+    def parse(cls, value: str, size: int) -> ByteRange | None:
+        """The single range ``value`` selects from ``size`` bytes.
+
+        ``None`` means "ignore the header and send everything" (other units,
+        multiple ranges, malformed specs); raises :class:`RangeNotSatisfiableError`
+        when the range lies outside the content.
+        """
+        unit, _, spec = value.partition("=")
+        if unit.strip().lower() != "bytes" or "," in spec:
+            return None  # unsupported/multi-range: send the full file
+        first, sep, last = spec.strip().partition("-")
+        if not sep:
+            return None
+        try:
+            start = int(first) if first else None
+            end = int(last) if last else None
+        except ValueError:
+            return None
+        if start is None:  # suffix range: the last `end` bytes
+            if end is None:
+                return None  # "bytes=-": malformed
+            if end <= 0:
+                raise RangeNotSatisfiableError(value)
+            if size == 0:
+                return None  # nothing to slice: send the (empty) full body
+            return cls(max(0, size - end), size - 1)
+        if start >= size or start < 0:
+            raise RangeNotSatisfiableError(value)
+        if end is None:
+            end = size - 1
+        if end < start:
+            return None
+        return cls(start, min(end, size - 1))

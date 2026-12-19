@@ -24,7 +24,7 @@ import threading
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import InitVar, dataclass, field
 from types import TracebackType
-from typing import Any, Final, Self
+from typing import Any, Final, Self, TypedDict, Unpack
 from urllib.parse import parse_qsl
 
 from wirehawk.client import Request
@@ -37,6 +37,7 @@ __all__ = [
     "MockResponse",
     "MockRouter",
     "Route",
+    "RouteKwargs",
     "UnmatchedRequestError",
 ]
 
@@ -54,7 +55,7 @@ HeadersArg = Mapping[str, str] | Sequence[tuple[str, str]]
 Callback = Callable[[Request], "MockResponse | Awaitable[MockResponse]"]
 UrlPattern = str | re.Pattern[str] | None
 
-_VERSIONS: Final = {"1.0": "1.0", "1.1": "1.1", "2": "2", "2.0": "2", "3": "3", "3.0": "3"}
+_HTTP_VERSIONS: Final = frozenset({"HTTP/1.0", "HTTP/1.1", "HTTP/2", "HTTP/3"})
 
 
 class UnmatchedRequestError(AssertionError):
@@ -74,7 +75,8 @@ class MockResponse:
     ``text`` and ``json`` set a ``Content-Type`` unless ``headers`` has one.
     ``chunks`` is what a streamed request (``client.stream(...)``) receives
     chunk by chunk; non-streamed requests get the chunks joined.
-    ``http_version`` is ``"1.1"``, ``"2"`` or ``"3"``.
+    ``http_version`` is ``"HTTP/1.1"``, ``"HTTP/2"`` or ``"HTTP/3"`` (the
+    format of :attr:`wirehawk.client.Response.http_version`).
 
     >>> MockResponse(201, json={"id": 7}, headers={"Location": "/items/7"})
     """
@@ -82,7 +84,7 @@ class MockResponse:
     status: int = 200
     content: bytes = b""
     headers: HeadersArg = ()
-    http_version: str = "1.1"
+    http_version: str = "HTTP/1.1"
     chunks: Sequence[bytes] | None = None
     text: InitVar[str | None] = None
     json: InitVar[Any] = UNSET
@@ -93,10 +95,8 @@ class MockResponse:
             raise ValueError("pass only one of content, text, json and chunks")
         if not 100 <= self.status <= 999:
             raise ValueError(f"invalid HTTP status {self.status}")
-        version = _VERSIONS.get(self.http_version.removeprefix("HTTP/"))
-        if version is None:
-            raise ValueError(f"http_version must be '1.1', '2' or '3', got {self.http_version!r}")
-        self.http_version = version
+        if self.http_version not in _HTTP_VERSIONS:
+            raise ValueError(f"http_version must be 'HTTP/1.1', 'HTTP/2' or 'HTTP/3', got {self.http_version!r}")
         pairs = list(self.headers.items() if isinstance(self.headers, Mapping) else self.headers)
         names = {name.lower() for name, _ in pairs}
         if json is not UNSET:
@@ -121,10 +121,11 @@ class MockResponse:
     @property
     def header_list(self) -> list[tuple[str, str]]:
         """Headers as sent: ``content-length`` is added unless given (or streamed in chunks)."""
-        pairs = list(self.headers)  # normalized to pairs in __post_init__
+        headers = self.headers  # normalized to pairs in __post_init__; Mapping only for the type checker
+        pairs = list(headers.items() if isinstance(headers, Mapping) else headers)
         if self.chunks is None and not any(n.lower() in ("content-length", "transfer-encoding") for n, _ in pairs):
             pairs.append(("Content-Length", str(len(self.content))))
-        return pairs  # type: ignore[return-value]
+        return pairs
 
     @property
     def text_body(self) -> str:
@@ -163,7 +164,7 @@ class _MockNative:
 
     def __init__(self, spec: MockResponse, request: Request, stream: bool) -> None:
         self.status = spec.status
-        self.version = spec.http_version
+        self.version = spec.http_version.removeprefix("HTTP/")  # native format: "1.1", "2", "3"
         self.headers = spec.header_list
         self.tls: object = None
         url = request.url
@@ -355,6 +356,28 @@ def _is_loopback(host: str) -> bool:
         return False
 
 
+class RouteKwargs(TypedDict, total=False):
+    """Keyword arguments of :meth:`MockRouter.add` accepted by the verb helpers (``get()``, ...)."""
+
+    status: int
+    headers: HeadersArg | None
+    content: bytes | str | None
+    text: str | None
+    json: Any
+    chunks: Sequence[bytes] | None
+    http_version: str
+    callback: Callback | None
+    exc: BaseException | type[BaseException] | None
+    responses: Sequence[Any] | None
+    times: int | None
+    match_params: QueryParams
+    match_headers: Mapping[str, str] | None
+    match_json: Any
+    match_content: bytes | str | None
+    match: Callable[[Request], bool] | None
+    name: str | None
+
+
 class MockRouter:
     """Routes for mocked requests; install it with ``with router:`` (or the ``wirehawk_mock`` fixture).
 
@@ -398,7 +421,7 @@ class MockRouter:
         text: str | None = None,
         json: Any = UNSET,
         chunks: Sequence[bytes] | None = None,
-        http_version: str = "1.1",
+        http_version: str = "HTTP/1.1",
         callback: Callback | None = None,
         exc: BaseException | type[BaseException] | None = None,
         responses: Sequence[Any] | None = None,
@@ -465,25 +488,25 @@ class MockRouter:
             self.routes.append(route)
         return route
 
-    def get(self, url: UrlPattern = None, **kwargs: Any) -> Route:
+    def get(self, url: UrlPattern = None, **kwargs: Unpack[RouteKwargs]) -> Route:
         return self.add("GET", url, **kwargs)
 
-    def post(self, url: UrlPattern = None, **kwargs: Any) -> Route:
+    def post(self, url: UrlPattern = None, **kwargs: Unpack[RouteKwargs]) -> Route:
         return self.add("POST", url, **kwargs)
 
-    def put(self, url: UrlPattern = None, **kwargs: Any) -> Route:
+    def put(self, url: UrlPattern = None, **kwargs: Unpack[RouteKwargs]) -> Route:
         return self.add("PUT", url, **kwargs)
 
-    def patch(self, url: UrlPattern = None, **kwargs: Any) -> Route:
+    def patch(self, url: UrlPattern = None, **kwargs: Unpack[RouteKwargs]) -> Route:
         return self.add("PATCH", url, **kwargs)
 
-    def delete(self, url: UrlPattern = None, **kwargs: Any) -> Route:
+    def delete(self, url: UrlPattern = None, **kwargs: Unpack[RouteKwargs]) -> Route:
         return self.add("DELETE", url, **kwargs)
 
-    def head(self, url: UrlPattern = None, **kwargs: Any) -> Route:
+    def head(self, url: UrlPattern = None, **kwargs: Unpack[RouteKwargs]) -> Route:
         return self.add("HEAD", url, **kwargs)
 
-    def options(self, url: UrlPattern = None, **kwargs: Any) -> Route:
+    def options(self, url: UrlPattern = None, **kwargs: Unpack[RouteKwargs]) -> Route:
         return self.add("OPTIONS", url, **kwargs)
 
     def add_passthrough(self, *urls: str | re.Pattern[str]) -> None:
