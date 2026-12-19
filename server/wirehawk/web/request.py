@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, unquote
 
 from wirehawk.http import URL, Address, Headers, http_version_label
+from wirehawk.http.charset import text_codec
 from wirehawk.http.cookies import parse_cookie_headers
 from wirehawk.tls import TLSInfo
 from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocketConfig
@@ -121,8 +122,19 @@ class BaseRequest:
 
     @property
     def charset(self) -> str | None:
+        """The ``charset`` parameter of ``Content-Type`` as sent (not validated)."""
         ct = self.headers.get("content-type")
         return _parse_content_type(ct)[1].get("charset") if ct else None
+
+    def _text_codec(self) -> str:
+        """The codec for decoding the body: the declared charset (415 if unusable) or UTF-8."""
+        label = self.charset
+        if label is None:
+            return "utf-8"
+        codec = text_codec(label)
+        if codec is None:
+            raise HTTPUnsupportedMediaType(text=f"unsupported charset: {label[:40]!r}")
+        return codec
 
     @property
     def content_length(self) -> int | None:
@@ -157,7 +169,7 @@ class BaseRequest:
     def _form(self, body: bytes) -> FormData:
         ct = self.headers.get("content-type", "")
         try:
-            return FormData.parse(body, ct, charset=self.charset or "utf-8")
+            return FormData.parse(body, ct, charset=self._text_codec())
         except ValueError as exc:
             if not ct:
                 raise HTTPUnsupportedMediaType(text="expected a form body") from exc
@@ -193,7 +205,7 @@ class Request(BaseRequest):
         return self._body
 
     async def text(self) -> str:
-        return (await self.read()).decode(self.charset or "utf-8", errors="replace")
+        return (await self.read()).decode(self._text_codec(), errors="replace")
 
     async def json(self) -> Any:
         return self._json(await self.read())
@@ -263,7 +275,7 @@ class SyncRequest(BaseRequest):
         return self._body
 
     def text(self) -> str:
-        return self.read().decode(self.charset or "utf-8", errors="replace")
+        return self.read().decode(self._text_codec(), errors="replace")
 
     def json(self) -> Any:
         return self._json(self.read())

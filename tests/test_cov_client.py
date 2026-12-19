@@ -213,11 +213,22 @@ def test_raise_for_status_passes_below_400(status):
         ("text/plain; charset=no-such-codec", "utf-8"),
         ("text/plain; charset=base64", "utf-8"),  # bytes-to-bytes codec refused
         ("text/plain; charset=zlib", "utf-8"),
+        ("text/plain; charset=undefined", "utf-8"),  # a codec that raises on every input
+        ("text/plain; charset=unicode_escape", "utf-8"),
+        ("text/plain; charset=idna", "utf-8"),
+        ("text/plain; charset=" + "x" * 100, "utf-8"),
     ],
 )
 def test_encoding_selection(ctype, encoding):
     r = fake_response(headers=[("Content-Type", ctype)] if ctype else [])
     assert r.encoding == encoding
+
+
+def test_text_with_unusable_charset_falls_back_to_utf8():
+    r = fake_response(headers=[("Content-Type", "text/plain; charset=undefined")])
+    r._content = "caf\u00e9 \\x41".encode() + b"\xff"
+    assert r.text == "caf\u00e9 \\x41\ufffd"
+    assert "".join(r.iter_text()) == r.text
 
 
 def test_metadata_and_repr():
