@@ -89,6 +89,35 @@ def test_url_error_message_escapes_and_caps_the_input():
     assert len(message) < 300 and message.endswith("...")
 
 
+@pytest.mark.parametrize(
+    ("raw", "shown"),
+    [
+        ("http://user:secret@host:99999/", "'http://***@host:99999/'"),
+        ("http://user:secret@[::1/", "'http://***@[::1/'"),
+        ("https:\\\\u:secret@h:0x/", "'https:\\\\\\\\***@h:0x/'"),
+        ("ws:u:secret@h:99999/", "'ws:***@h:99999/'"),
+        ("//u:secret@h:99999/", "'//***@h:99999/'"),
+        ("http://a@b:secret@h:99999/", "'http://***@h:99999/'"),  # the last "@" ends the userinfo
+    ],
+)
+def test_url_error_message_hides_the_userinfo(raw, shown):
+    with pytest.raises(InvalidRequestError) as exc:
+        URL.parse(raw)
+    assert str(exc.value) == f"invalid URL: {shown}"
+    assert "secret" not in str(exc.value)
+    with pytest.raises(InvalidRequestError) as exc:
+        URL.parse("http://h/").join(raw)
+    assert "secret" not in str(exc.value)
+
+
+def test_url_repr_hides_the_password_but_equality_uses_it():
+    u = URL.parse("http://user:secret@h/")
+    assert "secret" not in repr(u) and "user" in repr(u)
+    assert u.password == "secret"
+    assert u != u.without_credentials() and u != URL.parse("http://user:other@h/")
+    assert u == URL.parse("http://user:secret@h/")
+
+
 # WHATWG URL Standard expectations (web-platform-tests style): what a browser's
 # URL object holds for the input. Columns: input, host, port, path, query, fragment.
 WHATWG_CASES = [
