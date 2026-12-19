@@ -13,6 +13,13 @@ RequestReject check_request(const RequestHead& h, const ServerLimits& lim) {
   } else if (!h.protocol.empty()) {
     return {400, ":protocol without CONNECT"};
   }
+  // Origin-form, or asterisk-form for OPTIONS (RFC 9112 3.2). The HTTP/1
+  // server has already rewritten an http(s) absolute-form target to origin-form;
+  // anything else (ftp://h/x, or a :path of x://h/x with :scheme ftp, which the
+  // HTTP/2 and HTTP/3 libraries let through) would reach routing as a path no
+  // URL can hold.
+  if (h.target.empty() || (h.target[0] != '/' && !(h.target == "*" && h.method == "OPTIONS")))
+    return {400, "invalid request target"};
   uint64_t max_body = lim.max_body_size;
   if (max_body && h.content_length > 0 && static_cast<uint64_t>(h.content_length) > max_body)
     return {413, "request body too large"};

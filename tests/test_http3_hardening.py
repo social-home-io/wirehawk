@@ -455,3 +455,17 @@ async def test_request_url_answers_400_for_a_host_it_cannot_take_as_sent_h3(serv
         async with peer(h3_port(srv), str(pki.ca)) as p:
             r = await p.wait(_send_raw(p, {b":authority": authority, b":path": b"/x"}))
     assert r["headers"][":status"] == status, r
+
+
+@pytest.mark.parametrize(
+    ("scheme", "path", "method"),
+    [(b"ftp", b"x://evil.example/admin/a/b", b"GET"), (b"ftp", b"evil/x", b"GET"), (b"ftp", b"*", b"GET")],
+)
+async def test_request_target_that_is_no_origin_form_is_400_h3(serve, pki, scheme, path, method):
+    """nghttp3 lets these through with a non-http(s) :scheme; the server refuses them before routing."""
+    with serve(_url_app(), tls=pki.server_tls(), http3=True) as srv:
+        async with peer(h3_port(srv), str(pki.ca)) as p:
+            bad = await p.wait(_send_raw(p, {b":scheme": scheme, b":path": path, b":method": method}))
+            ok = await p.wait(_send_raw(p, {b":scheme": scheme, b":path": b"/admin/a/b"}))
+    assert bad["headers"][":status"] == "400", bad
+    assert ok["headers"][":status"] == "200", ok

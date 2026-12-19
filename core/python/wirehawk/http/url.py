@@ -37,8 +37,6 @@ _PATH_END = re.compile(r"[?#]")
 #: Host characters WHATWG allows but an RFC 3986 reg-name does not (the native
 #: pool's check: wh::valid_authority); refused so URL.parse and the pool agree.
 _HOST_REFUSED = re.compile(r'["`{}]')
-#: Scheme and authority of an absolute-form request target.
-_ABSOLUTE_FORM = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^/?#]*")
 #: Request-target characters a URL does not hold as they are: non-ASCII (bytes
 #: the engine decoded as Latin-1), controls and "#" (it would start a fragment).
 _TARGET_ESCAPE = re.compile(r"[^\x21-\x22\x24-\x7e]")
@@ -218,9 +216,10 @@ class URL:
         the host must never come from the target (``//evil/x``, ``\\evil``).
         ``authority`` must already be canonical (``%65vil``, ``0x7f.1`` or ``1``
         would name another host than the peer wrote). ``target`` is the request
-        target as the engine passes it (its bytes decoded as Latin-1); path and
-        query are taken as sent, as routing sees them (no dot-segment or
-        backslash normalisation), with non-ASCII bytes and ``#`` percent-encoded.
+        target as the engine passes it: origin-form or ``*`` (its bytes decoded
+        as Latin-1). Path and query are taken as sent, as routing sees them (no
+        dot-segment or backslash normalisation), with non-ASCII bytes and ``#``
+        percent-encoded.
         """
         if any(c in authority for c in "/\\?#@"):
             raise InvalidRequestError(f"invalid request authority: {_shown(authority)}")
@@ -233,13 +232,9 @@ class URL:
         if target == "*":  # asterisk-form (OPTIONS *)
             return replace(origin, path="*")
         if target[:1] != "/":
-            # Absolute-form (RFC 9112 3.2.2): the engine has moved its authority
-            # to ``authority``; only the path and query that follow count.
-            m = _ABSOLUTE_FORM.match(target)
-            if m is None:
-                raise InvalidRequestError(f"invalid request target: {_shown(target)}")
-            target = target[m.end() :]
-            target = target if target[:1] == "/" else "/" + target
+            # The engine answers 400 to any other form (wh::check_request), and
+            # has rewritten an http(s) absolute-form target to origin-form.
+            raise InvalidRequestError(f"invalid request target: {_shown(target)}")
         _check(target)
         path, sep, query = target.partition("?")
         return replace(origin, path=_escape_target(path), query=_escape_target(query) if sep else "")

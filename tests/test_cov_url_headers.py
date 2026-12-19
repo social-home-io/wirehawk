@@ -385,9 +385,6 @@ def test_url_join_is_not_cached():
         ("h", "/a#b?c#d", "h", None, "/a%23b", "c%23d"),  # "#" is no fragment in a target
         ("h", "/?", "h", None, "/", ""),
         ("h", "*", "h", None, "*", ""),  # asterisk-form
-        ("h", "http://evil/z?q", "h", None, "/z", "q"),  # absolute-form: only path and query count
-        ("h", "https://evil?q", "h", None, "/", "q"),
-        ("h", "http://evil/a/../b", "h", None, "/a/../b", ""),
         ("", "/x?y", "", None, "/x", "y"),  # HTTP/1.0 without Host
         ("XN--BCHER-KVA.de", "/", "xn--bcher-kva.de", None, "/", ""),
         ("[::1]:81", "/", "::1", 81, "/", ""),
@@ -478,6 +475,10 @@ def test_url_for_request_without_host_never_serialises_a_host_from_the_path(targ
         ("h\\x", "/", "authority"),
         ("h", "\\\\evil/x", "request target"),
         ("h", "evil/x", "request target"),
+        # the engine rewrites http(s) absolute-form and refuses any other form
+        ("h", "http://evil/z?q", "request target"),
+        ("h", "x://evil.example/admin/a/b", "request target"),
+        ("h", "", "request target"),
         ("h", "/a b", "whitespace"),
         ("h", "/\u0100", "request target"),  # not a byte: the engine passes Latin-1
         ("h:99999", "/", "invalid URL"),

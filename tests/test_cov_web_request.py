@@ -349,9 +349,11 @@ def test_request_url_answers_400_for_a_host_it_cannot_take_as_sent_h1(serve, req
     assert body == b"invalid Host or request target"
 
 
-def _h2c_get(port: int, authority: bytes, path: bytes = b"/") -> tuple[int, bytes]:
-    """One GET over h2c (prior knowledge, raw frames); return the response :status and body."""
-    fields = ((b":method", b"GET"), (b":scheme", b"http"), (b":path", path), (b":authority", authority))
+def _h2c_get(
+    port: int, authority: bytes, path: bytes = b"/", *, scheme: bytes = b"http", method: bytes = b"GET"
+) -> tuple[int, bytes]:
+    """One request over h2c (prior knowledge, raw frames); return the response :status and body."""
+    fields = ((b":method", method), (b":scheme", scheme), (b":path", path), (b":authority", authority))
     # Literal header fields without indexing, new name, no Huffman (RFC 7541 6.2.2).
     block = b"".join(b"\x00" + bytes([len(k)]) + k + bytes([len(v)]) + v for k, v in fields)
 
@@ -371,8 +373,8 @@ def _h2c_get(port: int, authority: bytes, path: bytes = b"/") -> tuple[int, byte
                 payload, buf = buf[9 : 9 + length], buf[9 + length :]
                 if stream != 1:
                     continue
-                if ftype == 1:  # HPACK static table: 0x88 :status 200, 0x8c 400, 0x8e 500
-                    status = {0x88: 200, 0x8C: 400, 0x8E: 500}[payload[0]]
+                if ftype == 1:  # HPACK static table: 0x88 :status 200, 0x8c 400, 0x8d 404, 0x8e 500
+                    status = {0x88: 200, 0x8C: 400, 0x8D: 404, 0x8E: 500}[payload[0]]
                 elif ftype == 0:
                     body += payload
                 if ftype in (0, 1) and flags & 0x1:  # END_STREAM
@@ -435,3 +437,31 @@ def test_absolute_form_target_authority_replaces_host(serve):
         "header": "other.example:99",
         "url": "http://other.example:99/p/../q?x",
     }
+
+
+@pytest.mark.parametrize(
+    "request_line",
+    [
+        b"GET ftp://evil.example/x HTTP/1.1",
+        b"GET x://evil.example/admin/a/b HTTP/1.1",
+        b"GET evil.example/x HTTP/1.1",
+        b"GET * HTTP/1.1",  # asterisk-form is for OPTIONS only (RFC 9112 3.2.4)
+    ],
+)
+def test_request_target_that_is_no_origin_form_is_400_h1(serve, request_line):
+    """Only http(s) absolute-form is rewritten; another form would route as a path request.url cannot hold."""
+    with serve(_url_echo_app()) as srv:
+        head, _ = raw_request(srv, request_line + b"\r\nHost: h\r\nConnection: close\r\n\r\n")
+    assert head.startswith(b"HTTP/1.1 400"), head
+
+
+@pytest.mark.parametrize(
+    ("scheme", "path", "method"),
+    [(b"ftp", b"x://evil.example/admin/a/b", b"GET"), (b"ftp", b"evil/x", b"GET"), (b"ftp", b"*", b"GET")],
+)
+def test_request_target_that_is_no_origin_form_is_400_h2(serve, scheme, path, method):
+    """nghttp2 checks :path only for http(s) :scheme; the server refuses it for any scheme."""
+    with serve(_url_echo_app()) as srv:
+        port = srv.server.addresses[0].port
+        assert _h2c_get(port, b"h", path, scheme=scheme, method=method)[0] == 400
+        assert _h2c_get(port, b"h", b"/admin/a/b", scheme=scheme)[0] == 200

@@ -5,6 +5,7 @@
 #include <poll.h>
 #include <sys/socket.h>
 
+#include "server/request_head.hpp"
 #include "test_h2_common.hpp"
 #include "websocket/websocket.hpp"
 
@@ -681,6 +682,67 @@ void test_huge_content_length() {
   }
 }
 
+// A request target is origin-form, or "*" for OPTIONS (RFC 9112 3.2): the
+// shared check_request() refuses anything else for every protocol (an HTTP/2
+// or HTTP/3 :path of x://h/x with a non-http :scheme passes the libraries).
+void test_check_request_target() {
+  ServerLimits lim;
+  auto status = [&](std::string method, std::string target) {
+    RequestHead h;
+    h.method = std::move(method);
+    h.target = std::move(target);
+    h.authority = "h";
+    return check_request(h, lim).status;
+  };
+  CHECK_EQ(status("GET", "/"), 0);
+  CHECK_EQ(status("GET", "/a?b"), 0);
+  CHECK_EQ(status("GET", "//evil/x"), 0);  // origin-form: the path is "//evil/x"
+  CHECK_EQ(status("OPTIONS", "*"), 0);
+  CHECK_EQ(status("GET", "*"), 400);
+  CHECK_EQ(status("OPTIONS", "*x"), 400);
+  CHECK_EQ(status("GET", ""), 400);
+  CHECK_EQ(status("GET", "x://evil.example/admin/a/b"), 400);
+  CHECK_EQ(status("GET", "ftp://evil.example/x"), 400);
+  CHECK_EQ(status("GET", "x"), 400);
+  CHECK_EQ(status("GET", "?q"), 400);
+  CHECK_EQ(status("CONNECT", "h:443"), 405);  // plain CONNECT: not served, whatever its target
+}
+
+// Over HTTP/1: an http(s) absolute-form target is still served (rewritten to
+// origin-form first); any other absolute-form or a bare name is a 400.
+void test_h1_request_target_forms() {
+  auto engine = Engine::create(1);
+  std::mutex mu;
+  std::vector<std::string> seen;
+  TestServer srv(engine, ServerConfig{}, [&](std::shared_ptr<Exchange> ex) {
+    {
+      std::lock_guard lk(mu);
+      seen.push_back(ex->head.method + " " + ex->head.target);
+    }
+    ex->respond(200, {}, Payload::from_string("ok"), nullptr);
+  });
+  struct Case {
+    const char* line;
+    const char* status;
+  };
+  for (Case c : {Case{"GET /p?q HTTP/1.1", "200"}, Case{"GET http://h/p?q HTTP/1.1", "200"},
+                 Case{"GET HTTPS://h?q HTTP/1.1", "200"}, Case{"OPTIONS * HTTP/1.1", "200"},
+                 Case{"GET ftp://evil.example/x HTTP/1.1", "400"}, Case{"GET x://evil.example/x HTTP/1.1", "400"},
+                 Case{"GET * HTTP/1.1", "400"}}) {
+    int fd = connect_to(srv.port);
+    CHECK(fd >= 0);
+    send_all(fd, std::string(c.line) + "\r\nHost: h\r\nConnection: close\r\n\r\n");
+    bool eof = false;
+    std::string out = recv_to_eof(fd, 3000, &eof);
+    if (out.compare(9, 3, c.status) != 0) std::fprintf(stderr, "  %s -> %s\n", c.line, out.substr(0, 12).c_str());
+    CHECK(out.compare(0, 12, std::string("HTTP/1.1 ") + c.status) == 0);
+    ::close(fd);
+  }
+  srv.stop();
+  std::lock_guard lk(mu);
+  CHECK(seen == (std::vector<std::string>{"GET /p?q", "GET /p?q", "GET /?q", "OPTIONS *"}));
+}
+
 }  // namespace
 
 int main() {
@@ -712,5 +774,8 @@ int main() {
   test_short_content_length_closes();
   std::fprintf(stderr, "[Content-Length beyond int64]\n");
   test_huge_content_length();
+  std::fprintf(stderr, "[request-target forms]\n");
+  test_check_request_target();
+  test_h1_request_target_forms();
   return finish_tests("test_h1_server");
 }

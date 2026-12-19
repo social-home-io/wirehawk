@@ -225,6 +225,10 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   without dot-segment or backslash normalisation, as routing sees them
   (`unquote(request.url.path) == request.path`; raw non-ASCII bytes are
   percent-encoded there and decoded as UTF-8 in `request.path`).
+  A request target must be origin-form (`/p?q`) or, for `OPTIONS` only,
+  `*`: any other target (`GET ftp://h/x`, `GET * HTTP/1.1`, an HTTP/2 or
+  HTTP/3 `:path` such as `x://h/x` sent with a non-http `:scheme`) is
+  answered 400 before routing.
 
 ## Performance
 

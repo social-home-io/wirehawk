@@ -21,7 +21,8 @@ struct RequestReject {
 inline bool target_too_long(size_t n, const ServerLimits& lim) noexcept { return n > lim.max_request_line; }
 
 // Checks common to all versions once the request head is complete:
-// authority syntax, CONNECT / :protocol, declared body size.
+// authority syntax, CONNECT / :protocol, request-target form (origin-form,
+// or "*" for OPTIONS), declared body size.
 RequestReject check_request(const RequestHead& h, const ServerLimits& lim);
 
 // Accumulates one HTTP/2 or HTTP/3 request field section into a RequestHead.
