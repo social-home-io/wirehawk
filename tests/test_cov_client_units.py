@@ -851,6 +851,27 @@ def test_type_checking_exports_match_lazy_client_exports():
         assert getattr(wirehawk, name) is getattr(wirehawk.client, name)
 
 
+def test_toplevel_all_is_a_literal_listing_the_lazy_exports():
+    """``wirehawk.__all__`` is a literal mypy can read (it then treats the
+    TYPE_CHECKING imports as explicit re-exports under ``--strict``)."""
+    import ast
+
+    tree = ast.parse(Path(wirehawk.__file__).read_text())
+    (value,) = [
+        node.value
+        for node in tree.body
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets)
+    ]
+    assert isinstance(value, ast.List)
+    assert all(isinstance(elt, ast.Constant) and isinstance(elt.value, str) for elt in value.elts)
+    assert set(wirehawk._CLIENT_EXPORTS) <= set(wirehawk.__all__)
+    assert len(wirehawk.__all__) == len(set(wirehawk.__all__))
+    for name in wirehawk.__all__:
+        assert getattr(wirehawk, name) is not None
+    with pytest.raises(AttributeError, match="no attribute 'nonexistent'"):
+        wirehawk.nonexistent  # noqa: B018
+
+
 def test_address_str_and_native_conversion():
     assert str(Address("127.0.0.1", 80)) == "127.0.0.1:80"
     assert str(Address("::1", 443)) == "[::1]:443"

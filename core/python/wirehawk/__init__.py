@@ -54,7 +54,7 @@ from .websocket import WebSocketConfig, WSMessage, WSMsgType
 _core.set_error_factory(error_from_native)
 
 if TYPE_CHECKING:
-    from .client import (  # noqa: F401 - re-exported lazily via __getattr__
+    from .client import (  # re-exported lazily via __getattr__ (listed in __all__)
         USE_CLIENT_DEFAULT,
         AsyncClient,
         AsyncWebSocket,
@@ -143,18 +143,22 @@ _CLIENT_EXPORTS = frozenset(
 )
 
 
-def __getattr__(name: str) -> Any:
-    if name in _CLIENT_EXPORTS:
-        try:
-            client = import_module(".client", __name__)
-        except ImportError as exc:  # pragma: no cover - depends on install
-            raise AttributeError(
-                f"wirehawk.{name} requires the client: pip install wirehawk (or wirehawk-client)"
-            ) from exc
-        return getattr(client, name)
-    raise AttributeError(f"module 'wirehawk' has no attribute {name!r}")
+if not TYPE_CHECKING:
+    # Hidden from type checkers: they see the explicit imports above, so a
+    # misspelt ``wirehawk.<name>`` is an error instead of ``Any``.
+    def __getattr__(name: str) -> Any:
+        if name in _CLIENT_EXPORTS:
+            try:
+                client = import_module(".client", __name__)
+            except ImportError as exc:  # pragma: no cover - depends on install
+                raise AttributeError(
+                    f"wirehawk.{name} requires the client: pip install wirehawk (or wirehawk-client)"
+                ) from exc
+            return getattr(client, name)
+        raise AttributeError(f"module 'wirehawk' has no attribute {name!r}")
 
 
+# A literal list (no ``*sorted(_CLIENT_EXPORTS)``) so type checkers can read it.
 __all__ = [
     "URL",
     "ClientAuth",
@@ -185,5 +189,43 @@ __all__ = [
     "WirehawkError",
     "WriteTimeout",
     "__version__",
-    *sorted(_CLIENT_EXPORTS),
+    "USE_CLIENT_DEFAULT",
+    "AsyncClient",
+    "AsyncWebSocket",
+    "Auth",
+    "AuthInput",
+    "BasicAuth",
+    "BearerAuth",
+    "Client",
+    "ClientConfig",
+    "ClientOptions",
+    "Cookie",
+    "CookieJar",
+    "DigestAuth",
+    "FunctionAuth",
+    "HTTPStatusError",
+    "HTTPVersion",
+    "Limits",
+    "ProxyConfig",
+    "RedirectConfig",
+    "Request",
+    "RequestKwargs",
+    "Response",
+    "ResponseNotRead",
+    "RetryConfig",
+    "StreamClosed",
+    "StreamConsumed",
+    "SyncWebSocket",
+    "Timeout",
+    "TooManyRedirects",
+    "delete",
+    "get",
+    "head",
+    "options",
+    "patch",
+    "post",
+    "put",
+    "request",
+    "stream",
+    "websocket_connect",
 ]

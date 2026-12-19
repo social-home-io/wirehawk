@@ -1,0 +1,41 @@
+"""Static typing checks for the top-level ``wirehawk`` API (mypy --strict, not pytest).
+
+The client is re-exported lazily from ``wirehawk``; these lines follow the
+README's top-level examples so a user's ``mypy --strict`` accepts them.
+"""
+
+from __future__ import annotations
+
+import wirehawk
+from wirehawk import URL, AsyncClient, Client, ClientConfig, HTTPStatusError, Response, Timeout
+
+r: Response = wirehawk.get("https://example.com/api", params={"q": "hawk"})
+r.raise_for_status()
+print(r.http_version, r.json())
+
+wirehawk.post("https://example.com/items", json={"name": "x"})
+wirehawk.request("PUT", "https://example.com/items/1", content=b"x")
+with wirehawk.stream("GET", "https://example.com/big") as streamed:
+    for chunk in streamed.iter_bytes():
+        print(len(chunk))
+
+with wirehawk.Client(base_url="https://internal.example", timeout=wirehawk.Timeout(5)) as c:
+    c.post("/items", json={"name": "x"})
+
+client: Client = Client(config=ClientConfig(http3=False), timeout=Timeout(1.0))
+url: URL = wirehawk.URL("https://example.com")
+version: str = wirehawk.__version__
+
+
+async def main() -> None:
+    async with AsyncClient() as ac:
+        resp = await ac.get("https://example.com")
+        try:
+            resp.raise_for_status()
+        except HTTPStatusError as exc:
+            print(exc.response.status_code)
+        except wirehawk.TransportError:
+            pass
+
+
+typo = wirehawk.nonexistent  # type: ignore[attr-defined]  # no module __getattr__ for type checkers
