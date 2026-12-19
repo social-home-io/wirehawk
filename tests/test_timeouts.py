@@ -92,10 +92,13 @@ def test_server_write_timeout_is_progress_based(serve):
 
 
 async def test_client_write_timeout_is_progress_based(serve):
-    cfg = ClientConfig(trust_env=False, timeout=Timeout(connect=5, read=5, write=0.4, pool=5))
+    # The kernel wakes a blocked writer only once much of its (auto-tuned, MBs)
+    # send buffer drained, so even steady progress arrives in bursts of a few
+    # hundred ms at this consumer's ~3 MB/s: the timeout leaves room for that.
+    cfg = ClientConfig(trust_env=False, timeout=Timeout(connect=5, read=5, write=1.0, pool=5))
     with serve(big_app()) as srv:
         async with AsyncClient(config=cfg) as c:
             start = time.monotonic()
             r = await c.post(srv.url() + "/sink", content=b"y" * (8 * 1024 * 1024))
             assert r.text == str(8 * 1024 * 1024)
-            assert time.monotonic() - start > 0.4
+            assert time.monotonic() - start > 1.0  # the upload outlived the write timeout
