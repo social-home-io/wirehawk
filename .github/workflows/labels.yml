@@ -19,8 +19,8 @@ jobs:
       contents: read
       issues: write  # labels are managed through the issues API
     steps:
-      - uses: actions/checkout@v4
-      - uses: crazy-max/ghaction-github-labeler@v5
+      - uses: actions/checkout@v7
+      - uses: crazy-max/ghaction-github-labeler@v7
         with:
           yaml-file: .github/labels.yml
           skip-delete: true

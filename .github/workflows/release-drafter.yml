@@ -28,17 +28,17 @@ jobs:
     permissions:
       contents: write  # create/update the draft release
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0  # tags, for the next CalVer
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
       # release-drafter's version-resolver only does SemVer bumps.
       - name: Next CalVer
         id: next
         run: echo "version=$(python scripts/bump_version.py --next --print)" >> "$GITHUB_OUTPUT"
-      - uses: release-drafter/release-drafter@v6
+      - uses: release-drafter/release-drafter@v8
         with:
           version: ${{ steps.next.outputs.version }}
           tag: v${{ steps.next.outputs.version }}
@@ -56,7 +56,7 @@ jobs:
     steps:
       # No checkout (required for pull_request_target safety): release-drafter
       # reads its config from the base branch through the GitHub API.
-      - uses: release-drafter/release-drafter@v6
+      - uses: release-drafter/release-drafter@v8
         with:
           disable-releaser: true
         env:

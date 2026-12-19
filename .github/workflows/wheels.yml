@@ -24,10 +24,10 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0  # all tags: a release must be newer than every earlier one
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
       - name: Committed version locations agree
@@ -67,7 +67,7 @@ jobs:
           - { os: windows-latest }
           - { os: windows-11-arm }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Must run before cibuildwheel: wirehawk-core's version is read from
       # core/python/wirehawk/_version.py at build time.
       - uses: ./.github/actions/set-version
@@ -97,7 +97,7 @@ jobs:
           Write-Error 'no openssl CLI found; the wheel tests need one'
       - name: Build (Linux, ${{ matrix.libc }})
         if: matrix.libc
-        uses: pypa/cibuildwheel@v3.3
+        uses: pypa/cibuildwheel@v4.4
         with:
           package-dir: core
           output-dir: dist
@@ -105,11 +105,11 @@ jobs:
           CIBW_BUILD: cp312-${{ matrix.libc }}* cp313-${{ matrix.libc }}* cp314-${{ matrix.libc }}*
       - name: Build
         if: ${{ !matrix.libc }}
-        uses: pypa/cibuildwheel@v3.3
+        uses: pypa/cibuildwheel@v4.4
         with:
           package-dir: core
           output-dir: dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: core-${{ matrix.os }}-${{ matrix.libc || 'native' }}
           path: dist/*.whl
@@ -118,12 +118,12 @@ jobs:
     needs: version
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/set-version
         with:
           version: ${{ needs.version.outputs.version }}
       - run: pipx run build --sdist core --outdir dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: core-sdist
           path: dist/*.tar.gz
@@ -133,13 +133,13 @@ jobs:
     needs: version
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/set-version
         with:
           version: ${{ needs.version.outputs.version }}
       - run: |
           for p in client server pytest-plugin meta; do pipx run build "$p" --outdir dist; done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: pure
           path: dist/*
@@ -154,7 +154,7 @@ jobs:
     permissions:
       id-token: write     # PyPI trusted publishing (and its attestations)
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
