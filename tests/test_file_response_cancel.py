@@ -106,3 +106,32 @@ async def test_cancel_during_file_operation_closes_after_it(big_file, monkeypatc
     (f,) = opened
     assert f.closed, "the file stays open until garbage collection"
     assert not f.closed_during_read
+
+
+async def test_cancel_while_close_is_queued_still_closes(big_file):
+    """The final ``aclose()`` waits in the executor queue; cancelling it there must not leak the file."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from wirehawk.web.response import _ExecutorFile
+
+    loop = asyncio.get_running_loop()
+    file = _ExecutorFile(loop, big_file)
+    await file.open(0)
+    f = file._file
+    assert f is not None
+    busy = threading.Event()
+    with ThreadPoolExecutor(1) as executor:
+        loop.set_default_executor(executor)
+        blocker = loop.run_in_executor(None, busy.wait, 5)  # occupies the only worker
+        closing = asyncio.ensure_future(file.aclose())
+        await asyncio.sleep(0.01)  # aclose() is queued behind the blocker
+        closing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await closing
+        busy.set()
+        await blocker
+        for _ in range(200):
+            if f.closed:
+                break
+            await asyncio.sleep(0.01)
+    assert f.closed, "the file stays open until garbage collection"

@@ -494,7 +494,9 @@ class _ExecutorFile:
     async def aclose(self) -> None:
         f, self._file = self._file, None
         if f is not None:
-            await self._loop.run_in_executor(None, _close_quietly, f)
+            # Shielded: cancelling the caller while the close waits in the
+            # executor queue must not drop it (the file would leak until GC).
+            await asyncio.shield(self._loop.run_in_executor(None, _close_quietly, f))
 
     def close_soon(self) -> None:
         """Close the file once no operation runs; never blocks the loop."""
