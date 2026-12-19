@@ -17,6 +17,7 @@ option(WIREHAWK_SANITIZE "Build with ASan/UBSan" OFF)
 option(WIREHAWK_FUZZ "Build libFuzzer harnesses" OFF)
 option(WIREHAWK_PYTHON "Build the Python extension" ON)
 option(WIREHAWK_NATIVE_TESTS "Build native C++ test programs (tests/native/*.cpp)" OFF)
+option(WIREHAWK_WERROR "Treat warnings in wirehawk's own code as errors" OFF)
 
 if(WIREHAWK_SANITIZE)
   add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
@@ -32,10 +33,9 @@ include(cmake/WirehawkDeps.cmake)
 
 # Warnings for our own code (third-party headers come in as SYSTEM includes).
 function(wh_warnings target)
-  if(MSVC)
-    target_compile_options(${target} PRIVATE /W4)
-  else()
-    target_compile_options(${target} PRIVATE -Wall -Wextra)
+  target_compile_options(${target} PRIVATE -Wall -Wextra)
+  if(WIREHAWK_WERROR)
+    target_compile_options(${target} PRIVATE -Werror)
   endif()
 endfunction()
 
@@ -45,10 +45,6 @@ target_include_directories(wh_core PUBLIC src/native)
 target_link_libraries(wh_core PUBLIC wh_deps wh_llhttp wh_ada wh_asio)
 set_target_properties(wh_core PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 wh_warnings(wh_core)
-if(MSVC)
-  target_compile_options(wh_core PRIVATE /permissive- /Zc:__cplusplus)
-  target_compile_definitions(wh_core PUBLIC _WIN32_WINNT=0x0A00 NOMINMAX WIN32_LEAN_AND_MEAN)
-endif()
 
 if(WIREHAWK_PYTHON)
   # One extension per CPython version (full C API, no stable ABI / abi3).

@@ -86,7 +86,7 @@ jobs:
       - name: Configure
         run: >
           cmake -S core -B core/build/asan -G Ninja -DCMAKE_BUILD_TYPE=Debug
-          -DWIREHAWK_SANITIZE=ON -DWIREHAWK_NATIVE_TESTS=ON
+          -DWIREHAWK_SANITIZE=ON -DWIREHAWK_NATIVE_TESTS=ON -DWIREHAWK_WERROR=ON
           -DPython_EXECUTABLE=$(which python)
           -Dnanobind_DIR=$(python -m nanobind --cmake_dir)
       - name: Build
