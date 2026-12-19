@@ -313,6 +313,41 @@ def test_url_join_is_not_cached():
 
 
 @pytest.mark.parametrize(
+    ("authority", "target", "host", "port", "path", "query"),
+    [
+        ("h:8080", "//evil/x", "h", 8080, "//evil/x", ""),
+        ("h", "/\\evil/x", "h", None, "//evil/x", ""),
+        ("h:80", "/a/./b/../c?d=\u00fc", "h", None, "/a/c", "d=%C3%BC"),
+        ("h", "*", "h", None, "*", ""),  # asterisk-form
+        ("h", "http://evil/z?q", "h", None, "/z", "q"),  # absolute-form: only path and query count
+        ("", "/x?y", "", None, "/x", "y"),  # HTTP/1.0 without Host
+        ("XN--BCHER-KVA.de", "/", "xn--bcher-kva.de", None, "/", ""),
+        ("[::1]:81", "/", "::1", 81, "/", ""),
+    ],
+)
+def test_url_for_request_takes_the_host_from_the_authority_only(authority, target, host, port, path, query):
+    u = URL._for_request("http", authority, target)
+    assert (u.scheme, u.host, u.port, u.path, u.query) == ("http", host, port, path, query)
+
+
+@pytest.mark.parametrize(
+    ("authority", "target", "match"),
+    [
+        ("evil@h", "/", "authority"),
+        ("h/x", "/", "authority"),
+        ("h\\x", "/", "authority"),
+        ("h", "\\\\evil/x", "request target"),
+        ("h", "evil/x", "request target"),
+        ("h", "/a b", "whitespace"),
+        ("h:99999", "/", "invalid URL"),
+    ],
+)
+def test_url_for_request_refuses_bad_authorities_and_targets(authority, target, match):
+    with pytest.raises(InvalidRequestError, match=match):
+        URL._for_request("http", authority, target)
+
+
+@pytest.mark.parametrize(
     ("params", "expected"),
     [
         (None, ""),
