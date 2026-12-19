@@ -179,6 +179,15 @@ struct Result {
   Error err;
 };
 
+// Run `f` on `io` and return its result: connection state (usable(), ...)
+// belongs to the I/O thread, reading it elsewhere is a data race.
+template <class F>
+auto on_io(IoThread& io, F f) -> decltype(f()) {
+  std::promise<decltype(f())> p;
+  io.submit([&p, &f] { p.set_value(f()); });
+  return p.get_future().get();
+}
+
 // Issue one request over `conn` and wait for the (buffered) response.
 inline std::future<Result> request_async(IoThread& io, std::shared_ptr<ClientConn> conn, ClientRequest req) {
   auto p = std::make_shared<std::promise<Result>>();

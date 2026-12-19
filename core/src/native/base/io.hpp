@@ -31,7 +31,9 @@ class IoThread {
   // Thread-safe: run `fn` on this I/O thread. Submissions made while the
   // thread is busy are coalesced into a single wakeup.
   void submit(std::function<void()> fn);
-  bool in_thread() const noexcept { return std::this_thread::get_id() == thread_id_; }
+  // Relaxed is enough: only the I/O thread itself can observe its own id
+  // (any other thread sees the default id or the I/O thread's, never its own).
+  bool in_thread() const noexcept { return std::this_thread::get_id() == thread_id_.load(std::memory_order_relaxed); }
 
   void start();
   void stop();
@@ -47,7 +49,8 @@ class IoThread {
   asio::io_context ctx_;
   asio::executor_work_guard<asio::io_context::executor_type> guard_;
   std::thread thread_;
-  std::thread::id thread_id_{};
+  // Written by the I/O thread when it starts, read from any thread.
+  std::atomic<std::thread::id> thread_id_{};
   std::mutex mu_;
   std::vector<std::function<void()>> pending_;
   std::vector<std::function<void()>> running_;

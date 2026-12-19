@@ -141,8 +141,8 @@ int main(int argc, char** argv) {
   if (!cr.conn) return finish("test_h3_e2e");
   auto conn = cr.conn;
   H3CHECK(std::string(conn->version()) == "3");
-  H3CHECK(conn->usable());
-  H3CHECK(conn->capacity() == 100);
+  H3CHECK(on_io(cio, [&] { return conn->usable(); }));
+  H3CHECK(on_io(cio, [&] { return conn->capacity(); }) == 100);
 
   // ---- simple GET
   {
@@ -401,7 +401,7 @@ int main(int argc, char** argv) {
     H3CHECK(!r.err && r.resp && r.resp->body == "slow");
     H3CHECK(secs < 3.0);
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    H3CHECK(!conn->usable());
+    H3CHECK(!on_io(cio, [&] { return conn->usable(); }));
     H3CHECK(owner->closed.load() == 1);
     // the listener socket is closed: a new connection must fail
     auto cr2 = connect(cio, port, ctls, std::make_shared<Owner>(), "127.0.0.1", 1.0);
