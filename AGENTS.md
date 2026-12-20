@@ -26,18 +26,20 @@ streaming and context-manager behaviour.
   response.read()`, `async for chunk in response.iter_bytes()`, `async with`), the sync
   class blocks. Parameters, defaults, return values (the matching class of the same
   form), exceptions and behaviour are the same as well.
-- Class names carry the form explicitly on both sides: the async class has the `Async`
-  prefix, the sync class the `Sync` prefix (`AsyncClient` / `SyncClient`, `AsyncRequest` /
+- Names carry the form explicitly on both sides: the async class has the `Async`
+  prefix, the sync class the `Sync` prefix. Factory functions, protocols, fixture factories
+  and fixtures follow the same rule (`AsyncClient` / `SyncClient`, `AsyncRequest` /
   `SyncRequest`, `AsyncWebSocket` / `SyncWebSocket`). This holds for the client, the server,
-  WebSockets and the testing helpers alike, and for pytest fixtures
-  (`wirehawk_async_client` / `wirehawk_sync_client`).
+  WebSockets and the testing helpers alike (pytest fixtures: `wirehawk_async_client` /
+  `wirehawk_sync_client`, `wirehawk_async_server` / `wirehawk_sync_server`).
 - The common base of a pair has the plain name, and both forms inherit from it: `Client`
   is the base of `AsyncClient` and `SyncClient`, `Request` of `AsyncRequest` and
   `SyncRequest`, `StreamResponse` of `AsyncStreamResponse` and `SyncStreamResponse`. The
   base holds everything that doesn't depend on the form (attributes, properties,
   configuration, pure helpers) and is the type to use in annotations that accept either
   form. It declares no blocking or awaitable methods; those live only in the two
-  subclasses. Never make one form a subclass of the other: an async override of a sync
+  subclasses. Instantiating a base that only makes sense in one form (such as `Client()`)
+  raises a `TypeError` that names both forms, so old code fails at once. Never make one form a subclass of the other: an async override of a sync
   method (or the reverse) breaks typing.
 - Classes without form-dependent methods are not split and keep plain names:
   configuration dataclasses, `Application`, `Router`, `MockRouter`, exceptions,
@@ -74,15 +76,18 @@ streaming and context-manager behaviour.
   documents both, or says once that a feature works the same in both.
 - If a feature genuinely cannot work in one form, document the reason in `docs/` and the
   pull request. Make it fail as early as it can be detected: at application or server start
-  where possible (as `Server` does for handlers and middlewares that don't fit the dispatch
+  where possible (as the server does for handlers and middlewares that don't fit the dispatch
   mode), otherwise at the first call, with a `TypeError` that names the alternative.
 
 Known gaps (close them in their own pull requests; don't copy them):
 
 - APIs that don't follow the naming above yet (they move to the pairs above):
-  - Form-specific classes and helpers with a plain name: `Client`, `Request`, `View`,
-    `Middleware`, `StreamResponse`, `TestClient`, `BodyReader`, `MultipartReader`,
-    `BodyPartReader`, `make_mocked_request`, the `wirehawk_client` fixture.
+  - Form-specific classes and helpers with a plain name: `wirehawk.client.Client`,
+    `wirehawk.web.Request`, `View`, `Middleware`, `StreamResponse`, `TestClient`,
+    `BodyReader`, `MultipartReader`, `BodyPartReader`, `make_mocked_request`,
+    `WirehawkClientFactory`, `WirehawkServerFactory`, the `wirehawk_client` and
+    `wirehawk_server` fixtures. The shared data class `wirehawk.client.Request` keeps its
+    name.
   - Bases with another name: `BaseClient`, `BaseRequest`, `_ViewBase`, `_WebSocketBase`.
   - Classes that serve both forms: the client `Response` (`aread()`, `aiter_*()`,
     `aclose()`), `Server` (`start()` / `stop()` / `serve_forever()` versus
@@ -97,7 +102,8 @@ Known gaps (close them in their own pull requests; don't copy them):
 - `StreamResponse.prepare()` / `write()` exist only for async handlers. Sync handlers can
   only stream by returning an iterable `content=`.
 - The module-level helpers in `wirehawk.client.api` (`wirehawk.get()` & co.) are sync only.
-- The `wirehawk_server` fixture is async only.
+- The `wirehawk_server` fixture is async only (it becomes `wirehawk_async_server`, with a
+  `wirehawk_sync_server` sibling).
 
 ## Documentation
 
