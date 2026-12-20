@@ -21,7 +21,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
@@ -31,6 +30,7 @@ from wirehawk.json import JSONCodec, default_codec
 from wirehawk.tls import TLSConfig
 from wirehawk.websocket import WebSocketConfig
 
+from ._fields import is_token, valid_field_value
 from .access_log import AccessLogFormatter
 
 __all__ = [
@@ -52,13 +52,14 @@ __all__ = [
 
 _QUIC_VARINT_MAX = 2**62 - 1
 
-_TOKEN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
-_BAD_VALUE = re.compile(r"[\r\n\0]")
-#: Fields the native error responses set themselves or that frame the message.
+#: Fields the native error responses set themselves, that frame the message
+#: or that describe a body they do not have.
 _ERROR_HEADERS_RESERVED = frozenset(
     {
         "content-length",
         "content-type",
+        "content-encoding",
+        "content-range",
         "transfer-encoding",
         "connection",
         "keep-alive",
@@ -68,23 +69,31 @@ _ERROR_HEADERS_RESERVED = frozenset(
         "trailer",
     }
 )
-_ERROR_HEADERS_MAX = 8 * 1024  # bytes, names and values together
+_ERROR_HEADERS_MAX_FIELDS = 64
+_ERROR_HEADERS_MAX_NAME = 256
+#: Bytes on the wire: "name: value\r\n" per field (HTTP/2 and HTTP/3 count 32 per field more).
+_ERROR_HEADERS_MAX = 8 * 1024
 
 
 def _error_headers(value: Mapping[str, str] | Sequence[tuple[str, str]]) -> tuple[tuple[str, str], ...]:
     items = tuple(value.items()) if isinstance(value, Mapping) else tuple(value)
+    if len(items) > _ERROR_HEADERS_MAX_FIELDS:
+        raise ValueError(f"error_headers: {len(items)} fields, at most {_ERROR_HEADERS_MAX_FIELDS}")
     size = 0
     for item in items:
         if not isinstance(item, tuple) or len(item) != 2:
             raise TypeError(f"error_headers: expected (name, value) pairs, got {item!r}")
         name, val = item
-        if not isinstance(name, str) or not _TOKEN.fullmatch(name):
-            raise ValueError(f"error_headers: invalid header name {name!r}")
+        if not is_token(name) or len(name) > _ERROR_HEADERS_MAX_NAME:
+            raise ValueError(f"error_headers: invalid header name {name!r} (a token, at most 256 characters)")
         if name.lower() in _ERROR_HEADERS_RESERVED:
             raise ValueError(f"error_headers: {name!r} is set by the server itself")
-        if not isinstance(val, str) or _BAD_VALUE.search(val) or not val.isascii():
-            raise ValueError(f"error_headers: invalid value for {name!r} (ASCII without CR/LF/NUL)")
-        size += len(name) + len(val)
+        if not valid_field_value(val, ascii_only=True):
+            raise ValueError(
+                f"error_headers: invalid value for {name!r} "
+                "(visible ASCII, spaces only between characters, no control characters)"
+            )
+        size += len(name) + len(val) + 4
     if size > _ERROR_HEADERS_MAX:
         raise ValueError(f"error_headers: {size} bytes, at most {_ERROR_HEADERS_MAX}")
     return items
