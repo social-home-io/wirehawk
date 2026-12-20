@@ -23,7 +23,7 @@ streaming and context-manager behaviour.
   `ExecutionMode`. For handlers, views and middleware it is how they are written (`def` or
   `async def`). Both classes of a pair support every mode unless the docs say otherwise;
   middleware is the documented exception (`SyncMiddleware` only in threaded mode,
-  `Middleware` only outside it).
+  `AsyncMiddleware` only outside it).
 - Method names are identical within a pair. The async class awaits them (`await
   response.read()`, `async for chunk in response.iter_bytes()`, `async with`), the sync
   class blocks. Parameters, defaults, return values (the matching class of the same
