@@ -13,6 +13,7 @@ from wirehawk.web import (
     AccessLogConfig,
     AccessLogFormatter,
     Application,
+    BodyReader,
     HTTPBadGateway,
     HTTPBadRequest,
     HTTPClientError,
@@ -25,6 +26,7 @@ from wirehawk.web import (
     Route,
     RouteTableDef,
     StreamResponse,
+    SyncBodyReader,
     SyncRequest,
     SyncView,
     View,
@@ -268,3 +270,22 @@ app.on_response_prepare.append(lambda request, response: None)
 app.on_response_prepare += [async_prepare_hook, sync_prepare_hook]  # the README example
 app.on_response_prepare.append(wrong_prepare_hook)  # type: ignore[arg-type]
 assert_type(app.on_response_prepare, list[ResponsePrepareHook])
+
+
+# ------------------------------------------------------------------ body streams
+async def body_streams(request: Request) -> None:
+    assert_type(request.content, BodyReader)
+    assert_type(await request.content.readexactly(4), bytes)
+    assert_type(await request.content.readany(), bytes)
+    assert_type(await request.content.read(10), bytes)
+    async for chunk in request.content.iter_chunked(64 * 1024):
+        assert_type(chunk, bytes)
+    assert_type(request.can_read_body, bool)
+    assert_type(request.body_exists, bool)
+
+
+def sync_body_streams(request: SyncRequest) -> None:
+    assert_type(request.content, SyncBodyReader)
+    assert_type(request.content.readexactly(4), bytes)
+    for chunk in request.content.iter_chunked(1024):
+        assert_type(chunk, bytes)

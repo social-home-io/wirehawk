@@ -31,6 +31,7 @@ from .response import EventSourceResponse, FileResponse, Response, ServerSentEve
 from .routing import MatchInfo, Route, Router, RouteTableDef
 from .server import BoundAddress, Server, run_app
 from .static import StaticFiles
+from .streams import BodyReader, SyncBodyReader
 from .view import SyncView, View
 
 __all__ = [
@@ -40,6 +41,7 @@ __all__ = [
     "Application",
     "AsyncWebSocket",
     "BaseRequest",
+    "BodyReader",
     "BoundAddress",
     "ClientAuth",
     "CompressionConfig",
@@ -70,6 +72,7 @@ __all__ = [
     "ServerTimeouts",
     "StaticFiles",
     "StreamResponse",
+    "SyncBodyReader",
     "SyncMiddleware",
     "SyncRequest",
     "SyncView",

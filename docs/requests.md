@@ -41,6 +41,39 @@ requests keep the server-wide cap; a handler that never reads the body is
 not affected by it. A server runs one `Application`, so the application-wide
 default is its `ServerLimits.max_body_size`.
 
+## Streaming request bodies
+
+`await request.read()` / `text()` / `json()` / `post()` buffer the whole body
+(capped by `request.max_body_size`). The same cap applies to streaming reads.
+To stream the body, use `request.content`,
+an aiohttp-style reader shared with `read()` and `iter_chunks()` (each one
+continues where the others stopped):
+
+```python
+import asyncio
+
+from wirehawk.web import Application, HTTPBadRequest, Request, Response
+
+app = Application()
+
+
+@app.post("/ingest")
+async def ingest(request: Request) -> Response:
+    if not request.can_read_body:  # no body, or already read; see also request.body_exists
+        raise HTTPBadRequest(text="body required")
+    try:
+        magic = await request.content.readexactly(4)  # read(n), readany(), iter_any() too
+    except asyncio.IncompleteReadError as exc:  # the body ended first; exc.partial holds it
+        raise HTTPBadRequest(text="short body") from exc
+    async for chunk in request.content.iter_chunked(64 * 1024):  # 64 KiB chunks, the last may be shorter
+        ...
+    return Response(text="ok")
+```
+
+Reads are cancel-safe: `await asyncio.wait_for(request.content.readany(), 10)`
+(a slow-sender guard) that times out loses no data, and bytes a cancelled
+`readexactly()` had collected are returned by the next read.
+
 ## Typed state keys
 
 Shared application state lives in `app.state` (a `dict`) and per-request
