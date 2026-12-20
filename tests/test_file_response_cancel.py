@@ -1,4 +1,4 @@
-"""FileResponse.send_async cancelled during a file operation: the file is closed, after the operation."""
+"""FileResponse._send_async cancelled during a file operation: the file is closed, after the operation."""
 
 from __future__ import annotations
 
@@ -95,7 +95,7 @@ async def test_cancel_during_file_operation_closes_after_it(big_file, monkeypatc
     request = SimpleNamespace(
         headers=Headers(), method="GET", _channel=FakeChannel(), app=SimpleNamespace(_response_prepare=None)
     )
-    task = asyncio.ensure_future(FileResponse(big_file).send_async(request))  # type: ignore[arg-type]
+    task = asyncio.ensure_future(FileResponse(big_file)._send_async(request))  # type: ignore[arg-type]
     assert await asyncio.to_thread(gate.entered.wait, 5)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):

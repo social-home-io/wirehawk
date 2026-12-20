@@ -1,6 +1,6 @@
-"""Manual response streaming in both forms: ``prepare()`` / ``write()`` / ``write_eof()`` in
-``async def`` handlers and ``prepare_sync()`` / ``write_sync()`` / ``write_eof_sync()`` in
-plain ``def`` handlers.
+"""Manual response streaming in both forms: ``StreamResponse`` in ``async def`` handlers and
+``SyncStreamResponse`` in plain ``def`` handlers, with the same methods (``prepare()`` /
+``write()`` / ``write_eof()``), awaited or blocking.
 
 Each scenario is written once per form and runs through an async handler and a sync one, in
 both execution modes and with or without middlewares, so the two forms stay identical.
@@ -25,12 +25,14 @@ from wirehawk.exceptions import ConnectionClosedError, WirehawkError
 from wirehawk.web import (
     AccessLogConfig,
     Application,
+    AsyncStreamResponse,
     BaseRequest,
     ExecutionMode,
     Request,
     Response,
     StreamResponse,
     SyncRequest,
+    SyncStreamResponse,
 )
 
 PARTIAL = b"x" * 10
@@ -74,32 +76,32 @@ async def async_handler(request: Request) -> StreamResponse | None:
     seen: Seen = request.app.state["seen"]
     case = request.match_info["case"]
     if case == "chunked":
-        resp = StreamResponse(content_type="text/plain")
+        resp = AsyncStreamResponse(content_type="text/plain")
         await resp.prepare(request)
         await resp.write(b"ab")
         await resp.write("cd")
         await resp.write_eof()
         return resp
     if case == "length":
-        resp = StreamResponse(headers={"Content-Length": "6"})
+        resp = AsyncStreamResponse(headers={"Content-Length": "6"})
         await resp.prepare(request)
         await resp.write(b"abc")
         await resp.write(b"def")
         await resp.write_eof()
         return resp
     if case == "trailers":
-        resp = StreamResponse(headers={"Trailer": "X-Checksum"})
+        resp = AsyncStreamResponse(headers={"Trailer": "X-Checksum"})
         await resp.prepare(request)
         await resp.write(b"data")
         await resp.write_eof(trailers={"X-Checksum": "abc"})
         return resp
     if case == "unfinished":  # returned unfinished: the dispatcher writes content= and finishes it
-        resp = StreamResponse(content=[b"-", "tail"])
+        resp = AsyncStreamResponse(content=[b"-", "tail"])
         await resp.prepare(request)
         await resp.write(b"head")
         return resp
     if case == "repeat":
-        resp = StreamResponse()
+        resp = AsyncStreamResponse()
         errors = []
         for op in (resp.write(b"x"), resp.write_eof()):
             try:
@@ -120,12 +122,12 @@ async def async_handler(request: Request) -> StreamResponse | None:
             seen.add_error(str(exc))
         return resp
     if case == "late-error":
-        resp = StreamResponse(headers={"Content-Length": str(DECLARED)})
+        resp = AsyncStreamResponse(headers={"Content-Length": str(DECLARED)})
         await resp.prepare(request)
         await resp.write(PARTIAL)
         raise RuntimeError("failed after prepare")
     if case == "abort-mid":
-        resp = StreamResponse(headers={"Content-Length": str(DECLARED)})
+        resp = AsyncStreamResponse(headers={"Content-Length": str(DECLARED)})
         await resp.prepare(request)
         await resp.write(PARTIAL)
         request.abort()
@@ -133,12 +135,12 @@ async def async_handler(request: Request) -> StreamResponse | None:
     if case == "abort-before":
         request.abort()
         try:
-            await StreamResponse().prepare(request)
+            await AsyncStreamResponse().prepare(request)
         except ConnectionClosedError:
             seen.add_error("closed")
         return None
     if case == "abort-late":
-        resp = StreamResponse(headers={"Content-Length": "2"})
+        resp = AsyncStreamResponse(headers={"Content-Length": "2"})
         await resp.prepare(request)
         await resp.write(b"ok")
         await resp.write_eof()
@@ -147,17 +149,19 @@ async def async_handler(request: Request) -> StreamResponse | None:
         return resp
     if case == "wrong-form":
         try:
-            StreamResponse().prepare_sync(request)  # type: ignore[arg-type]
+            SyncStreamResponse().prepare(request)  # type: ignore[arg-type]
         except TypeError as exc:
             return Response(text=str(exc))
         return Response(text="unexpected")
     if case == "big":
-        resp = StreamResponse(headers={"Content-Length": str(BIG)})
+        resp = AsyncStreamResponse(headers={"Content-Length": str(BIG)})
         await resp.prepare(request)
         for _ in range(BIG // CHUNK):
             await resp.write(b"b" * CHUNK)
         await resp.write_eof()
         return resp
+    if case == "other-class":
+        return SyncStreamResponse(content=[b"other", "-class"])
     return Response(text="ok")
 
 
@@ -165,90 +169,92 @@ def sync_handler(request: SyncRequest) -> StreamResponse | None:
     seen: Seen = request.app.state["seen"]
     case = request.match_info["case"]
     if case == "chunked":
-        resp = StreamResponse(content_type="text/plain")
-        resp.prepare_sync(request)
-        resp.write_sync(b"ab")
-        resp.write_sync("cd")
-        resp.write_eof_sync()
+        resp = SyncStreamResponse(content_type="text/plain")
+        resp.prepare(request)
+        resp.write(b"ab")
+        resp.write("cd")
+        resp.write_eof()
         return resp
     if case == "length":
-        resp = StreamResponse(headers={"Content-Length": "6"})
-        resp.prepare_sync(request)
-        resp.write_sync(b"abc")
-        resp.write_sync(b"def")
-        resp.write_eof_sync()
+        resp = SyncStreamResponse(headers={"Content-Length": "6"})
+        resp.prepare(request)
+        resp.write(b"abc")
+        resp.write(b"def")
+        resp.write_eof()
         return resp
     if case == "trailers":
-        resp = StreamResponse(headers={"Trailer": "X-Checksum"})
-        resp.prepare_sync(request)
-        resp.write_sync(b"data")
-        resp.write_eof_sync(trailers={"X-Checksum": "abc"})
+        resp = SyncStreamResponse(headers={"Trailer": "X-Checksum"})
+        resp.prepare(request)
+        resp.write(b"data")
+        resp.write_eof(trailers={"X-Checksum": "abc"})
         return resp
     if case == "unfinished":
-        resp = StreamResponse(content=[b"-", "tail"])
-        resp.prepare_sync(request)
-        resp.write_sync(b"head")
+        resp = SyncStreamResponse(content=[b"-", "tail"])
+        resp.prepare(request)
+        resp.write(b"head")
         return resp
     if case == "repeat":
-        resp = StreamResponse()
+        resp = SyncStreamResponse()
         errors = []
-        for op in (lambda: resp.write_sync(b"x"), resp.write_eof_sync):
+        for op in (lambda: resp.write(b"x"), resp.write_eof):
             try:
                 op()
             except RuntimeError as exc:
                 errors.append(str(exc))
         assert not resp.prepared
-        resp.prepare_sync(request)
-        resp.prepare_sync(request)
+        resp.prepare(request)
+        resp.prepare(request)
         assert resp.prepared
-        resp.write_sync("")
-        resp.write_sync("|".join(errors))
-        resp.write_eof_sync()
-        resp.write_eof_sync()
+        resp.write("")
+        resp.write("|".join(errors))
+        resp.write_eof()
+        resp.write_eof()
         try:
-            resp.write_sync(b"late")
+            resp.write(b"late")
         except RuntimeError as exc:
             seen.add_error(str(exc))
         return resp
     if case == "late-error":
-        resp = StreamResponse(headers={"Content-Length": str(DECLARED)})
-        resp.prepare_sync(request)
-        resp.write_sync(PARTIAL)
+        resp = SyncStreamResponse(headers={"Content-Length": str(DECLARED)})
+        resp.prepare(request)
+        resp.write(PARTIAL)
         raise RuntimeError("failed after prepare")
     if case == "abort-mid":
-        resp = StreamResponse(headers={"Content-Length": str(DECLARED)})
-        resp.prepare_sync(request)
-        resp.write_sync(PARTIAL)
+        resp = SyncStreamResponse(headers={"Content-Length": str(DECLARED)})
+        resp.prepare(request)
+        resp.write(PARTIAL)
         request.abort()
         return resp
     if case == "abort-before":
         request.abort()
         try:
-            StreamResponse().prepare_sync(request)
+            SyncStreamResponse().prepare(request)
         except ConnectionClosedError:
             seen.add_error("closed")
         return None
     if case == "abort-late":
-        resp = StreamResponse(headers={"Content-Length": "2"})
-        resp.prepare_sync(request)
-        resp.write_sync(b"ok")
-        resp.write_eof_sync()
+        resp = SyncStreamResponse(headers={"Content-Length": "2"})
+        resp.prepare(request)
+        resp.write(b"ok")
+        resp.write_eof()
         request.abort()
         assert not request.aborted
         return resp
     if case == "wrong-form":
         try:
-            asyncio.run(StreamResponse().prepare(request))  # type: ignore[arg-type]
+            asyncio.run(AsyncStreamResponse().prepare(request))  # type: ignore[arg-type]
         except TypeError as exc:
             return Response(text=str(exc))
         return Response(text="unexpected")
     if case == "big":
-        resp = StreamResponse(headers={"Content-Length": str(BIG)})
-        resp.prepare_sync(request)
+        resp = SyncStreamResponse(headers={"Content-Length": str(BIG)})
+        resp.prepare(request)
         for _ in range(BIG // CHUNK):
-            resp.write_sync(b"b" * CHUNK)
-        resp.write_eof_sync()
+            resp.write(b"b" * CHUNK)
+        resp.write_eof()
         return resp
+    if case == "other-class":  # an unprepared response of the other form: the server sends content=
+        return StreamResponse(content=[b"other", "-class"])
     return Response(text="ok")
 
 
@@ -348,8 +354,7 @@ def test_manual_streaming_scenarios(serve, caplog, kind, mode, middleware):
         assert dechunk(out.partition(b"\r\n\r\n")[2]) == (b"head-tail", b"")
 
         _, out = http1(port, "/repeat")
-        names = ("prepare_sync", "write_sync", "write_eof_sync") if sync else ("prepare", "write", "write_eof")
-        expected = f"call {names[0]}() before {names[1]}()|call {names[0]}() before {names[2]}()"
+        expected = "call prepare() before write()|call prepare() before write_eof()"  # the same in both forms
         assert dechunk(out.partition(b"\r\n\r\n")[2]) == (expected.encode(), b"")
 
         # An error after prepare: too late for an error page, the connection is dropped.
@@ -368,22 +373,35 @@ def test_manual_streaming_scenarios(serve, caplog, kind, mode, middleware):
 
         _, out = http1(port, "/wrong-form")
         if sync:
-            text = "StreamResponse.prepare() needs an async Request; use prepare_sync() in sync handlers"
+            text = "AsyncStreamResponse.prepare() needs an async Request; use SyncStreamResponse in sync handlers"
         else:
-            text = "StreamResponse.prepare_sync() needs a SyncRequest; use await prepare() in async handlers"
+            text = "SyncStreamResponse.prepare() needs a SyncRequest; use AsyncStreamResponse in async handlers"
         assert out.endswith(b"\r\n\r\n" + text.encode())
 
-        wait_for(lambda: len(access_lines(caplog)) >= 10)
+        # The other form's class works when it is only returned: the server sends content=.
+        _, out = http1(port, "/other-class")
+        assert dechunk(out.partition(b"\r\n\r\n")[2]) == (b"other-class", b"")
+
+        wait_for(lambda: len(access_lines(caplog)) >= 11)
 
     started = ["/chunked", "/length", "/trailers", "/unfinished", "/repeat", "/late-error", "/abort-mid"]
-    started += ["/abort-late", "/wrong-form"]
+    started += ["/abort-late", "/wrong-form", "/other-class"]
     # Every started response ran each hook exactly once; the aborted one before prepare none.
     assert sorted(seen.hooks) == sorted([(k, p) for p in started for k in ("sync", "async")])
     assert sorted(seen.errors) == ["closed", "response already finished"]
     lines = access_lines(caplog)
     for path in ("/late-error", "/abort-mid", "/abort-before"):
         assert any(f'"GET {path} HTTP/1.1" aborted ' in line for line in lines), (path, lines)
-    for path in ("/chunked", "/length", "/trailers", "/unfinished", "/repeat", "/abort-late", "/wrong-form"):
+    for path in (
+        "/chunked",
+        "/length",
+        "/trailers",
+        "/unfinished",
+        "/repeat",
+        "/abort-late",
+        "/wrong-form",
+        "/other-class",
+    ):
         assert any(f'"GET {path} HTTP/1.1" 200 ' in line for line in lines), (path, lines)
     errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
     assert [r.getMessage() for r in errors] == ["Error handling GET /late-error"]
@@ -497,24 +515,25 @@ def test_sync_stream_behind_async_middleware_shares_the_exchange_state(serve, ca
 
     async def mw(request: Request, handler: Callable[[Request], Awaitable[object]]) -> object:
         response = await handler(request)
-        observed[request.path] = (request.aborted, isinstance(response, StreamResponse) and response.prepared)
+        observed[request.path] = (request.aborted, isinstance(response, SyncStreamResponse) and response.prepared)
         if request.path == "/finished-then-abort":
             request.abort()  # the sync handler finished the response: nothing left to drop
         elif request.path == "/started-then-abort":
             request.abort()
         elif request.path == "/started-then-fail":
             raise RuntimeError("middleware failed after the handler started the response")
-        elif request.path == "/continue":
-            assert isinstance(response, StreamResponse)
-            await response.write(b"+mw")  # the async form continues the sync handler's stream
-        return response
+        return response  # /unfinished: the server finishes the sync stream on the loop
 
-    def handler(request: SyncRequest) -> StreamResponse:
-        resp = StreamResponse(headers={"Content-Length": str(DECLARED)} if "started" in request.path else None)
-        resp.prepare_sync(request)
-        resp.write_sync(PARTIAL if "started" in request.path else b"sync")
+    def handler(request: SyncRequest) -> SyncStreamResponse:
+        started = "started" in request.path
+        resp = SyncStreamResponse(
+            headers={"Content-Length": str(DECLARED)} if started else None,
+            content=[b"-tail"] if request.path == "/unfinished" else None,
+        )
+        resp.prepare(request)
+        resp.write(PARTIAL if started else b"sync")
         if request.path == "/finished-then-abort":
-            resp.write_eof_sync()
+            resp.write_eof()
         if request.path == "/aborted":
             request.abort()
         return resp
@@ -529,8 +548,8 @@ def test_sync_stream_behind_async_middleware_shares_the_exchange_state(serve, ca
             out = http1(port, path, close=False)[1]
             head, _, body = out.partition(b"\r\n\r\n")
             assert head.startswith(b"HTTP/1.1 200") and body == PARTIAL, path
-        out = http1(port, "/continue")[1]
-        assert dechunk(out.partition(b"\r\n\r\n")[2]) == (b"sync+mw", b"")
+        out = http1(port, "/unfinished")[1]
+        assert dechunk(out.partition(b"\r\n\r\n")[2]) == (b"sync-tail", b"")
         out = http1(port, "/aborted", close=False)[1]
         assert out.partition(b"\r\n\r\n")[2] == b"4\r\nsync\r\n"  # never completed
         wait_for(lambda: len(access_lines(caplog)) >= 5)
@@ -538,47 +557,64 @@ def test_sync_stream_behind_async_middleware_shares_the_exchange_state(serve, ca
         "/finished-then-abort": (False, True),
         "/started-then-abort": (False, True),
         "/started-then-fail": (False, True),
-        "/continue": (False, True),
+        "/unfinished": (False, True),
         "/aborted": (True, True),
     }
     lines = access_lines(caplog)
     assert any('"GET /finished-then-abort HTTP/1.1" 200 ' in line for line in lines)
-    assert any('"GET /continue HTTP/1.1" 200 ' in line for line in lines)
+    assert any('"GET /unfinished HTTP/1.1" 200 ' in line for line in lines)
     for path in ("/started-then-abort", "/started-then-fail", "/aborted"):
         assert any(f'"GET {path} HTTP/1.1" aborted ' in line for line in lines), (path, lines)
     errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
     assert errors == ["Error handling GET /started-then-fail"]
 
 
-@pytest.mark.parametrize(("mode", "middleware"), [(ExecutionMode.THREADED, False), (ExecutionMode.AUTO, True)])
-def test_async_form_on_a_sync_stream_outside_the_request_loop(serve, mode, middleware):
-    """Only the request's own event loop can continue a sync stream in the async form.
+# ------------------------------------------------------------------ a failed prepare hook
+@pytest.mark.parametrize(("kind", "mode", "middleware"), CASES, ids=IDS)
+def test_a_failed_prepare_hook_is_not_retried(serve, kind, mode, middleware):
+    """A response whose hook failed is never sent, even if the handler catches the error and returns it.
 
-    THREADED mode has no async request at all; behind async middlewares the
-    worker thread is not on the server's loop (``asyncio.run()`` starts another).
+    With a sync handler behind async middlewares the hook failed on the sync
+    view and the server sends from the async request: both must see the failure.
     """
-    messages: list[str] = []
+    calls: list[str] = []
+    lock = threading.Lock()
 
-    async def mw(request: Request, handler: Callable[[Request], Awaitable[object]]) -> object:
-        return await handler(request)
+    def hook(request: BaseRequest, response: StreamResponse) -> None:
+        with lock:
+            calls.append(type(request).__name__)
+            n = len(calls)
+        response.headers.add("X-Hook", str(n))
+        if n == 1:
+            raise RuntimeError("hook failed once")
 
-    def handler(request: SyncRequest) -> StreamResponse:
-        resp = StreamResponse()
-        resp.prepare_sync(request)
-        for op in (resp.write(b"x"), resp.write_eof()):
-            try:
-                asyncio.run(op)
-            except TypeError as exc:
-                messages.append(str(exc))
-        resp.write_sync(b"ok")
+    async def handler(request: Request) -> StreamResponse:
+        resp = AsyncStreamResponse()
+        with pytest.raises(RuntimeError, match="hook failed once"):
+            await resp.prepare(request)
         return resp
 
-    app = Application(middlewares=[mw] if middleware else [])
-    app.get("/")(handler)
+    def sync_handler(request: SyncRequest) -> SyncStreamResponse:
+        resp = SyncStreamResponse()
+        with pytest.raises(RuntimeError, match="hook failed once"):
+            resp.prepare(request)
+        return resp
+
+    async def async_mw(request: Request, handler: Callable[[Request], Awaitable[object]]) -> object:
+        return await handler(request)
+
+    def sync_mw(request: SyncRequest, handler: Callable[[SyncRequest], object]) -> object:
+        return handler(request)
+
+    app = Application()
+    if middleware:
+        app.middlewares.append(sync_mw if mode is ExecutionMode.THREADED else async_mw)
+    app.on_response_prepare.append(hook)
+    app.get("/")(handler if kind == "async" else sync_handler)
     with serve(app, mode=mode) as srv:
         out = http1(srv.server.addresses[0].port, "/")[1]
-    assert dechunk(out.partition(b"\r\n\r\n")[2]) == (b"ok", b"")
-    assert messages == [
-        "StreamResponse.write() on a response prepared with prepare_sync(); use write_sync()",
-        "StreamResponse.write_eof() on a response prepared with prepare_sync(); use write_eof_sync()",
-    ]
+    head = out.partition(b"\r\n\r\n")[0].lower()
+    assert head.startswith(b"http/1.1 500")
+    # Only the error page's own hook run reached the wire.
+    assert [line for line in head.split(b"\r\n") if line.startswith(b"x-hook")] == [b"x-hook: 2"]
+    assert len(calls) == 2

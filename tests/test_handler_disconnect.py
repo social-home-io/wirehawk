@@ -20,7 +20,16 @@ import h2.config
 import h2.connection
 import pytest
 from wirehawk import ConnectionClosedError, WirehawkError
-from wirehawk.web import Application, EventSourceResponse, ExecutionMode, Request, Response, StreamResponse, SyncRequest
+from wirehawk.web import (
+    Application,
+    AsyncStreamResponse,
+    EventSourceResponse,
+    ExecutionMode,
+    Request,
+    Response,
+    StreamResponse,
+    SyncRequest,
+)
 
 HOLD = 0.5  # how long the handler keeps working after the client left
 
@@ -62,7 +71,7 @@ def make_app(probe: Probe, mode: ExecutionMode = ExecutionMode.AUTO) -> Applicat
         return Response(text="done")
 
     async def async_stream(request: Request) -> StreamResponse:
-        resp = StreamResponse()
+        resp = AsyncStreamResponse()
         await resp.prepare(request)
         probe.entered.set()
         await asyncio.sleep(HOLD)

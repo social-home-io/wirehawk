@@ -14,6 +14,7 @@ import pytest
 from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion
 from wirehawk.web import (
     Application,
+    AsyncStreamResponse,
     EventSourceResponse,
     FileResponse,
     Request,
@@ -44,7 +45,7 @@ def streaming_app() -> Application:
 
     @app.get("/misuse")
     async def misuse(request: Request) -> StreamResponse:
-        resp = StreamResponse(content_type="text/plain")
+        resp = AsyncStreamResponse(content_type="text/plain")
         errors = []
         for op in (resp.write(b"x"), resp.write_eof()):
             try:
@@ -67,7 +68,7 @@ def streaming_app() -> Application:
 
     @app.get("/trailers")
     async def trailers(request: Request) -> StreamResponse:
-        resp = StreamResponse(headers={"Trailer": "X-Checksum"})
+        resp = AsyncStreamResponse(headers={"Trailer": "X-Checksum"})
         await resp.prepare(request)
         await resp.write(b"data")
         await resp.write_eof(trailers={"X-Checksum": "abc"})
@@ -94,7 +95,7 @@ def streaming_app() -> Application:
 
     @app.get("/sync-prepare")
     def sync_prepare(request: SyncRequest) -> Response:
-        resp = StreamResponse()
+        resp = AsyncStreamResponse()
         try:
             asyncio.run(resp.prepare(request))  # type: ignore[arg-type]
         except TypeError as exc:
@@ -135,7 +136,7 @@ def test_iterable_bodies_and_sse(serve):
         r = c.get("/sync-async-iter")
         assert r.status_code == 500
         r = c.get("/sync-prepare")
-        assert r.text == "StreamResponse.prepare() needs an async Request; use prepare_sync() in sync handlers"
+        assert r.text == "AsyncStreamResponse.prepare() needs an async Request; use SyncStreamResponse in sync handlers"
         r = c.get("/sse-sync")
         assert r.headers["content-type"] == "text/event-stream"
         assert r.headers["cache-control"] == "x"  # caller's header kept

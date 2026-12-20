@@ -10,6 +10,7 @@ import pytest
 from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion
 from wirehawk.web import (
     Application,
+    AsyncStreamResponse,
     CompressionConfig,
     EventSourceResponse,
     ExecutionMode,
@@ -100,7 +101,7 @@ async def boom(request: Request) -> Response:
 
 @routes.get("/stream")
 async def stream(request: Request) -> StreamResponse:
-    resp = StreamResponse(content_type="text/plain")
+    resp = AsyncStreamResponse(content_type="text/plain")
     await resp.prepare(request)
     for i in range(5):
         await resp.write(f"chunk{i};")

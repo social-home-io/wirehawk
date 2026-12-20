@@ -250,7 +250,7 @@ class AsyncDispatcher(_DispatchBase):
             if not request._channel.aborted:  # aborted: the result is ignored
                 response = self.finalize(request, result)
                 if response is not None:
-                    await response.send_async(request)
+                    await response._send_async(request)
                 else:  # WebSocket handler returned: end the session if it did not
                     await self._close_websocket(request, CloseCode.NORMAL)
         except asyncio.CancelledError:
@@ -293,7 +293,7 @@ class AsyncDispatcher(_DispatchBase):
             request.abort()
             return response
         try:
-            await response.send_async(request)
+            await response._send_async(request)
         except Exception as exc2:
             _log_error_page_failure(request, response, exc2)
             request.abort()
@@ -310,7 +310,7 @@ class AsyncDispatcher(_DispatchBase):
             if not sreq._channel.aborted:
                 response = self.finalize(sreq, result)
                 if response is not None:
-                    response.send_sync(sreq)
+                    response._send_sync(sreq)
                 else:
                     _close_websocket_sync(sreq, CloseCode.NORMAL)
         except Exception as exc:
@@ -376,7 +376,7 @@ class ThreadedDispatcher(_DispatchBase):
             if not request._channel.aborted:
                 response = self.finalize(request, result)
                 if response is not None:
-                    response.send_sync(request)
+                    response._send_sync(request)
                 else:
                     _close_websocket_sync(request, CloseCode.NORMAL)
         except Exception as exc:
@@ -427,7 +427,7 @@ def _send_error_sync(d: _DispatchBase, request: SyncRequest, exc: Exception) -> 
         request.abort()
         return response
     try:
-        response.send_sync(request)
+        response._send_sync(request)
     except Exception as exc2:
         _log_error_page_failure(request, response, exc2)
         request.abort()

@@ -8,7 +8,7 @@ import time
 
 import pytest
 from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, Limits
-from wirehawk.web import Application, Request, Response, StreamResponse
+from wirehawk.web import Application, AsyncStreamResponse, Request, Response, StreamResponse
 
 
 def make_app() -> Application:
@@ -25,7 +25,7 @@ def make_app() -> Application:
 
     @app.get("/trickle")
     async def trickle(request: Request) -> StreamResponse:
-        resp = StreamResponse()
+        resp = AsyncStreamResponse()
         await resp.prepare(request)
         for i in range(3):
             await asyncio.sleep(0.3)
@@ -126,7 +126,7 @@ async def test_cancelled_stream_read_releases_connection(serve):
 
     @app.get("/held-body")
     async def held_body(request: Request) -> StreamResponse:
-        resp = StreamResponse()
+        resp = AsyncStreamResponse()
         await resp.prepare(request)
         await asyncio.to_thread(release.wait, 30)  # no body until the test is done
         await resp.write(b"late")

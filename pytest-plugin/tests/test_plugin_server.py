@@ -25,8 +25,8 @@ from wirehawk.web import (
     Response,
     ServerConfig,
     ServerTimeouts,
-    StreamResponse,
     SyncRequest,
+    SyncStreamResponse,
     json_response,
 )
 
@@ -46,12 +46,12 @@ def make_app(*, with_async: bool = True) -> Application:
         return Response(body=request.read(), content_type="application/octet-stream")
 
     @app.get("/stream")
-    def stream(request: SyncRequest) -> StreamResponse:
-        resp = StreamResponse(content_type="text/plain")
-        resp.prepare_sync(request)
+    def stream(request: SyncRequest) -> SyncStreamResponse:
+        resp = SyncStreamResponse(content_type="text/plain")
+        resp.prepare(request)
         for i in range(3):
-            resp.write_sync(f"chunk{i};")
-        resp.write_eof_sync()
+            resp.write(f"chunk{i};")
+        resp.write_eof()
         return resp
 
     if with_async:

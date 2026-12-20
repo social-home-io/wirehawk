@@ -689,3 +689,14 @@ def test_ws_message_json_and_native_conversion():
     assert WSMessage._from_native((8, b"ignored", 1001, "bye")) == WSMessage(WSMsgType.CLOSE, None, 1001, "bye")
     assert WSMessage._from_native((-1, None, 0, "boom")) == WSMessage(WSMsgType.ERROR, None, None, "boom")
     assert WSMessage._from_native((1, "t", 0, "")) == WSMessage(WSMsgType.TEXT, "t")
+
+
+def test_running_loop_helper_outside_and_inside_a_loop():
+    from wirehawk.web._prepare import _running_loop
+
+    assert _running_loop() is None
+
+    async def inside() -> bool:
+        return _running_loop() is asyncio.get_running_loop()
+
+    assert asyncio.run(inside())

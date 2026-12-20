@@ -14,6 +14,7 @@ import pytest
 from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion
 from wirehawk.web import (
     Application,
+    AsyncStreamResponse,
     ExecutionMode,
     Request,
     Response,
@@ -82,7 +83,7 @@ def make_app(events: list[str] | None = None) -> Application:
 
     @app.post("/started", max_body_size=10)
     async def started(request: Request) -> StreamResponse:
-        resp = StreamResponse()
+        resp = AsyncStreamResponse()
         await resp.prepare(request)
         await resp.write(b"started\n")
         try:
