@@ -40,6 +40,14 @@ class HTTPVersion(IntEnum):
     HTTP_3 = 3
 
 
+#: The longest timeout sent to the native layer; ``None`` (no timeout) means this too.
+NO_TIMEOUT = 365 * 24 * 3600.0
+
+
+def _phase(seconds: float | None) -> float:
+    return NO_TIMEOUT if seconds is None else min(seconds, NO_TIMEOUT)
+
+
 @dataclass(frozen=True, slots=True)
 class Timeout:
     """Timeouts in seconds. ``None`` disables a timeout.
@@ -49,12 +57,32 @@ class Timeout:
     server sends its response head before it consumed the request body, upload
     progress also extends the read deadline (by ``max(read, write)``), so a
     server that is still reading the body is not timed out for its silence.
+
+    ``total`` (off by default, like aiohttp's ``ClientTimeout(total=)``) is one
+    deadline for the whole request: waiting for a connection, connecting,
+    connect retries and their backoff, redirects and auth round trips, the
+    upload and the response body, also when it is streamed (a ``stream()``
+    body that has not fully arrived by the deadline raises when read). It raises
+    :class:`~wirehawk.TotalTimeout`. It does not apply to WebSocket handshakes.
+    Any timeout longer than a year counts as no timeout.
+    ``Timeout.of(seconds)`` leaves it off.
     """
 
     connect: float | None = 10.0
     read: float | None = 30.0
     write: float | None = 30.0
     pool: float | None = 30.0
+    total: float | None = None
+
+    def __post_init__(self) -> None:
+        total = self.total
+        if total is None:
+            return
+        if isinstance(total, bool) or not isinstance(total, int | float):
+            raise TypeError("Timeout.total must be a number of seconds or None")
+        if not math.isfinite(total) or total <= 0:
+            raise ValueError("Timeout.total must be a positive, finite number of seconds (or None)")
+        object.__setattr__(self, "total", float(total))
 
     @classmethod
     def of(cls, value: Timeout | float | None) -> Timeout:
@@ -65,11 +93,11 @@ class Timeout:
         return cls(float(value), float(value), float(value), float(value))
 
     def apply(self, o: _core.RequestOptions) -> None:
-        big = 365 * 24 * 3600.0
-        o.connect_timeout = self.connect if self.connect is not None else big
-        o.read_timeout = self.read if self.read is not None else big
-        o.write_timeout = self.write if self.write is not None else big
-        o.pool_timeout = self.pool if self.pool is not None else big
+        # None, and anything longer than a year, is "no timeout": a year.
+        o.connect_timeout = _phase(self.connect)
+        o.read_timeout = _phase(self.read)
+        o.write_timeout = _phase(self.write)
+        o.pool_timeout = _phase(self.pool)
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,7 +106,14 @@ class Limits:
 
     max_connections: int = 100
     max_connections_per_host: int = 0  # 0 = unlimited
+    #: Seconds an idle pooled connection is kept; 0 keeps idle connections
+    #: until the server closes them (it does *not* turn keep-alive off).
     keepalive_expiry: float = 30.0
+    #: ``False``: no keep-alive (aiohttp's ``TCPConnector(force_close=True)``).
+    #: Every request gets a new connection, which is closed once its response
+    #: ended; HTTP/1.1 requests carry ``Connection: close``, HTTP/2 and HTTP/3
+    #: connections carry one request each.
+    keepalive: bool = True
     #: Largest body of a buffered (not streamed) response, as received;
     #: larger ones raise PayloadTooLargeError. Use ``stream()`` for bigger
     #: downloads, or 0 for no limit.
@@ -343,6 +378,7 @@ class ClientConfig:
         o.max_connections = self.limits.max_connections
         o.max_connections_per_host = self.limits.max_connections_per_host
         o.keepalive_expiry = self.limits.keepalive_expiry
+        o.force_close = not self.limits.keepalive
         o.happy_eyeballs_delay = self.happy_eyeballs_delay
         o.local_address = self.local_address or ""
         if proxy is not None:

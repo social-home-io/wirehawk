@@ -197,6 +197,7 @@ std::string H1ClientConn::serialize(const ClientRequest& r, Error& err) {
     out += v;
     out += "\r\n";
   }
+  if (opts_.force_close) out += "Connection: close\r\n";
   if (opts_.absolute_form && !opts_.proxy_authorization.empty()) {
     out += "Proxy-Authorization: ";
     out += opts_.proxy_authorization;
@@ -225,6 +226,7 @@ void H1ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
   }
   Error err;
   out_head_ = serialize(pr->req, err);
+  if (opts_.force_close) keep_alive_ = false;  // closed once this response ended
   if (err) {
     pr->fail(err);
     if (auto o = owner.lock()) o->conn_available(this);
@@ -516,8 +518,7 @@ void h1_websocket_handshake(std::shared_ptr<Transport> t, std::shared_ptr<const 
   hs->parser.data = hs.get();
 
   hs->timer = std::make_shared<asio::steady_timer>(hs->t->io().context());
-  hs->timer->expires_after(std::chrono::duration_cast<Clock::duration>(
-      std::chrono::duration<double>(req.read_timeout > 0 ? req.read_timeout : 30.0)));
+  hs->timer->expires_after(timer_duration(req.read_timeout > 0 ? req.read_timeout : 30.0));
   hs->timer->async_wait([hs](const asio::error_code& ec) {
     if (!ec) hs->done(nullptr, nullptr, {}, Error::make(ErrorKind::timeout, "websocket handshake timeout"));
   });

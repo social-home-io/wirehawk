@@ -11,6 +11,7 @@ struct RequestOptions {
   double read_timeout = 30.0;
   double write_timeout = 30.0;
   double pool_timeout = 30.0;
+  double total_timeout = 0.0;  // 0 = none
   bool stream = false;
   bool decompress = true;
   uint64_t max_body_size = 0;
@@ -41,6 +42,7 @@ wh::ClientRequest build(const std::string& method, const std::string& scheme, co
   r.read_timeout = o.read_timeout;
   r.write_timeout = o.write_timeout;
   r.pool_timeout = o.pool_timeout;
+  r.total_timeout = o.total_timeout;
   r.stream = o.stream;
   r.decompress = o.decompress;
   r.max_body_size = o.max_body_size;
@@ -91,10 +93,12 @@ T wait_or_cancel(const std::shared_ptr<wh::SyncSlot<T>>& slot, const wh::Request
 void init_client(nb::module_& m) {
   nb::class_<RequestOptions>(m, "RequestOptions")
       .def(nb::init<>())
+      .def("copy", [](const RequestOptions& o) { return o; }, "A copy with every field.")
       .def_rw("connect_timeout", &RequestOptions::connect_timeout)
       .def_rw("read_timeout", &RequestOptions::read_timeout)
       .def_rw("write_timeout", &RequestOptions::write_timeout)
       .def_rw("pool_timeout", &RequestOptions::pool_timeout)
+      .def_rw("total_timeout", &RequestOptions::total_timeout)
       .def_rw("stream", &RequestOptions::stream)
       .def_rw("decompress", &RequestOptions::decompress)
       .def_rw("max_body_size", &RequestOptions::max_body_size)
@@ -141,6 +145,7 @@ void init_client(nb::module_& m) {
       .def_rw("max_connections", &wh::PoolOptions::max_connections)
       .def_rw("max_connections_per_host", &wh::PoolOptions::max_connections_per_host)
       .def_rw("keepalive_expiry", &wh::PoolOptions::keepalive_expiry)
+      .def_rw("force_close", &wh::PoolOptions::force_close)
       .def_rw("http1", &wh::PoolOptions::http1)
       .def_rw("http2", &wh::PoolOptions::http2)
       .def_rw("http3", &wh::PoolOptions::http3)

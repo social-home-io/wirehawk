@@ -193,6 +193,10 @@ SPECS: list[ConfigSpec] = [
         _timeout_native,
         _core.RequestOptions,
         {"connect": "connect_timeout", "read": "read_timeout", "write": "write_timeout", "pool": "pool_timeout"},
+        python_only={
+            "total": "a deadline per send(): the client sets RequestOptions.total_timeout to the time left "
+            "for each exchange (tests/test_total_timeout.py)"
+        },
     ),
     ConfigSpec(
         Limits,
@@ -205,6 +209,7 @@ SPECS: list[ConfigSpec] = [
             "max_connections": "0.max_connections",
             "max_connections_per_host": "0.max_connections_per_host",
             "keepalive_expiry": "0.keepalive_expiry",
+            "keepalive": "0.force_close",
             "max_header_size": "0.limits.max_header_size",
             "max_headers": "0.limits.max_headers",
             "h2_initial_window_size": "0.limits.h2_initial_window_size",
@@ -217,6 +222,7 @@ SPECS: list[ConfigSpec] = [
             "max_decompressed_body": "1.max_decoded_size",
         },
         python_only={"pool_shards": "number of native pools (PoolGroup)"},
+        convert={"keepalive": lambda v: not v},
     ),
     ConfigSpec(
         ClientConfig,

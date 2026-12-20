@@ -13,6 +13,12 @@ from wirehawk.web import (
     AccessLogConfig,
     AccessLogFormatter,
     Application,
+    HTTPBadGateway,
+    HTTPBadRequest,
+    HTTPClientError,
+    HTTPGatewayTimeout,
+    HTTPRequestEntityTooLarge,
+    HTTPServerError,
     Request,
     Response,
     Route,
@@ -141,6 +147,21 @@ async def decorated_handlers_keep_their_signatures(request: Request, sync_reques
     assert_type(await async_handler(request), Response)
     assert_type(sync_handler(sync_request), Response)
     sync_handler(request)  # type: ignore[arg-type]
+
+
+# ------------------------------------------------------------------ errors
+@app.get("/errors")
+async def raises_errors(request: Request) -> Response:
+    too_large = HTTPRequestEntityTooLarge(1024, 4096, headers={"X-A": "1"})
+    assert_type(too_large.max_size, float | None)
+    HTTPRequestEntityTooLarge(1024.0, 2048.5)
+    assert isinstance(HTTPBadRequest(), HTTPClientError)
+    assert isinstance(HTTPBadGateway(), HTTPServerError)
+    HTTPRequestEntityTooLarge(text="too big")
+    HTTPRequestEntityTooLarge("1", 2)  # type: ignore[arg-type]
+    if request.query.get("slow"):
+        raise HTTPGatewayTimeout(text="upstream timed out")
+    raise HTTPBadGateway(reason="Upstream Failed")
 
 
 @app.get("/wrong-request")  # type: ignore[type-var]  # async handlers get a Request

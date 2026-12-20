@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Unpack
 
 from wirehawk import _core
-from wirehawk.exceptions import AddressBlockedError, ConnectError, ConnectTimeout
+from wirehawk.exceptions import AddressBlockedError, ConnectError, ConnectTimeout, TotalTimeout
 from wirehawk.http import URL, HeadersInput, QueryParams
 from wirehawk.websocket import SyncWebSocket, WebSocketConfig
 
@@ -50,13 +50,20 @@ class Client(BaseClient):
         follow_redirects: FollowArg = USE_CLIENT_DEFAULT,
     ) -> Response:
         """Send a prepared request, following redirects and auth challenges."""
+        deadline = self._deadline(request)
         flow = self._begin_send(request, auth, follow_redirects)
-        while (response := flow.advance(self._send_single(flow.outgoing, stream))) is None:
+        while (response := flow.advance(self._send_single(flow.outgoing, stream, deadline))) is None:
             pass
         return response
 
-    def _send_single(self, request: Request, stream: bool) -> Response:
-        """One exchange on the network (or with the installed interceptor), with connect retries."""
+    def _send_single(self, request: Request, stream: bool, deadline: float | None = None) -> Response:
+        """One exchange on the network (or with the installed interceptor), with connect retries.
+
+        ``deadline`` (``Timeout.total``, as ``time.monotonic()``) bounds the
+        exchange natively, and the retries and their backoff here. A blocking
+        interceptor (a mock) cannot be interrupted: past the deadline its
+        answer is replaced by :class:`~wirehawk.TotalTimeout` once it returns.
+        """
         if self._closed:
             raise RuntimeError("client is closed")
         interceptor = _state.active
@@ -69,30 +76,47 @@ class Client(BaseClient):
             request = self._intercepted_request(request)
         backoff: Iterator[float] | None = None
         native: NativeResponseLike
+        last: ConnectError | None = None  # kept as the cause when the deadline ends the retries
         while True:
             start = time.perf_counter()
             try:
+                if deadline is not None:
+                    remaining = self._remaining(deadline, last)
                 if interceptor is None:
                     if self._pinning:
-                        pin, opts = self._connect_to(request.url, args[-1])
-                        native = pool.request_sync(*args[:-1], opts, connect_to=pin)
+                        pin, opts = self._connect_to(request.url, args[-1], deadline)
+                        call = (*args[:-1], opts)
+                        if deadline is not None:
+                            call = self._with_total(call, self._remaining(deadline))
+                        native = pool.request_sync(*call, connect_to=pin)
                     else:
-                        native = pool.request_sync(*args)
+                        native = pool.request_sync(*(args if deadline is None else self._with_total(args, remaining)))
                 else:
                     native = interceptor.send_sync(self, request, stream)
+                    if deadline is not None:
+                        self._remaining(deadline)
                 break
+            except TotalTimeout as exc:
+                if last is not None and exc.__cause__ is None:
+                    raise exc from last
+                raise
             except AddressBlockedError:
                 raise  # a policy decision: retrying cannot change it
-            except ConnectError:
+            except ConnectError as exc:
+                last = exc
                 if backoff is None:
                     backoff = self._connect_backoff()
                 delay = next(backoff, None)
                 if delay is None:
                     raise
+                if deadline is not None:
+                    delay = min(delay, max(0.0, deadline - time.monotonic()))
                 time.sleep(delay)
         return self._response(native, request, time.perf_counter() - start)
 
-    def _connect_to(self, url: URL, options: _core.RequestOptions) -> tuple[list[str], _core.RequestOptions]:
+    def _connect_to(
+        self, url: URL, options: _core.RequestOptions, deadline: float | None = None
+    ) -> tuple[list[str], _core.RequestOptions]:
         """Resolve ``url``'s host and vet the answer: the addresses to pin the connect to.
 
         Returns them with ``options`` charged for the lookup time. Mirrors
@@ -102,15 +126,16 @@ class Client(BaseClient):
         if pinned is not None:
             return pinned, options
         resolver = self.config.resolver
-        timeout = options.connect_timeout
         started = time.monotonic()
+        connect_deadline = started + options.connect_timeout
+        end = connect_deadline if deadline is None else min(deadline, connect_deadline)
         try:
             if resolver is None:
                 cache = self._dns_cache
                 answer: object = cache.get(url.host)
                 if answer is None:
                     claim = system_resolver.lookup(url.host)
-                    fresh = claim.wait(timeout)
+                    fresh = claim.wait(max(0.0, end - time.monotonic()))
                     cache.put(url.host, fresh, claim.started_ns)
                     answer = fresh
             else:
@@ -120,10 +145,12 @@ class Client(BaseClient):
                         answer.close()
                     raise TypeError("an async resolver needs AsyncClient; Client calls it synchronously")
         except TimeoutError as exc:  # before OSError: TimeoutError is one
+            self._check_lookup_deadline(url, deadline, connect_deadline)
             raise ConnectTimeout(f"timed out resolving {url.host}") from exc
         except OSError as exc:
             raise self._resolver_error(url, exc) from exc
         pin = self._pin_vet(url, answer)
+        self._check_lookup_deadline(url, deadline, connect_deadline)
         return pin, self._charge_lookup(url, options, time.monotonic() - started)
 
     def request(

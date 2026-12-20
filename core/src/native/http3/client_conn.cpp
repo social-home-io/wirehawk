@@ -143,7 +143,7 @@ void H3ClientConn::connect(const asio::ip::udp::endpoint& ep, double timeout, H3
   connect_cb_ = std::move(cb);
   auto s = self();
   if (timeout > 0) {
-    connect_timer_.expires_after(std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(timeout)));
+    connect_timer_.expires_after(timer_duration(timeout));
     std::weak_ptr<H3ClientConn> w = s;
     connect_timer_.async_wait([w](const asio::error_code& ec) {
       if (ec) return;
@@ -877,7 +877,7 @@ struct H3Dialer : std::enable_shared_from_this<H3Dialer> {
       : io(io_), origin(std::move(o)), port(p), tls(std::move(t)), limits(l), owner(std::move(ow)),
         cb(std::move(c)), resolver(io_.context()), timer(io_.context()) {
     if (timeout > 0)
-      deadline = Clock::now() + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(timeout));
+      deadline = Clock::now() + timer_duration(timeout);
   }
 
   static constexpr double kAttemptNoDeadline = 5.0;  // per non-final attempt without a caller timeout

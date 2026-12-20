@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import inspect
 import threading
+import time
 import warnings
 import weakref
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
@@ -19,7 +20,7 @@ from urllib.parse import urlsplit
 
 from wirehawk import _core
 from wirehawk._runtime import EngineProvider, abandon_after_fork, on_fork_child
-from wirehawk.exceptions import ConnectError, ConnectTimeout, InvalidRequestError, WebSocketHandshakeError
+from wirehawk.exceptions import ConnectError, ConnectTimeout, InvalidRequestError, TotalTimeout, WebSocketHandshakeError
 from wirehawk.http import URL, Headers, HeadersInput, QueryParams
 from wirehawk.http.cookies import iter_cookie_pairs
 from wirehawk.http.url import _shown
@@ -32,6 +33,7 @@ from ._pool import PoolGroup
 from .addresses import AddressFilter, Resolver, check_resolver_result, literal_address, vet
 from .auth import Auth, BasicAuth, FunctionAuth, NoAuth
 from .config import (
+    NO_TIMEOUT,
     ClientConfig,
     HTTPVersion,
     Limits,
@@ -149,17 +151,6 @@ class ClientOptions(TypedDict, total=False):
 
 
 _CONFIG_FIELDS = frozenset(f.name for f in fields(ClientConfig))
-_REQUEST_OPTION_FIELDS = (
-    "connect_timeout",
-    "read_timeout",
-    "write_timeout",
-    "pool_timeout",
-    "stream",
-    "decompress",
-    "max_body_size",
-    "max_decoded_size",
-    "version",
-)
 #: Headers that belong to the original origin: dropped on any origin change
 #: (an explicit Host would otherwise send the old name to the new server).
 _STRIP_ON_REDIRECT = ("authorization", "cookie", "host", "proxy-authorization")
@@ -563,6 +554,12 @@ class BaseClient:
         return vet(url.host, url.effective_port, check_resolver_result(url.host, result), self.config.address_filter)
 
     @staticmethod
+    def _check_lookup_deadline(url: URL, deadline: float | None, connect_deadline: float) -> None:
+        """A blocking resolver may return after both deadlines. The earlier one wins."""
+        if deadline is not None and deadline < connect_deadline and time.monotonic() >= deadline:
+            raise TotalTimeout("total timeout") from ConnectTimeout(f"timed out resolving {url.host}")
+
+    @staticmethod
     def _charge_lookup(url: URL, options: _core.RequestOptions, elapsed: float) -> _core.RequestOptions:
         """``options`` with the time spent resolving taken off the connect budget."""
         if elapsed < 0.001:
@@ -570,15 +567,45 @@ class BaseClient:
         remaining = options.connect_timeout - elapsed
         if remaining <= 0:
             raise ConnectTimeout(f"timed out resolving {url.host}")
-        charged = _core.RequestOptions()
-        for name in _REQUEST_OPTION_FIELDS:
-            setattr(charged, name, getattr(options, name))
+        charged = options.copy()
         charged.connect_timeout = remaining
         return charged
 
     @staticmethod
     def _resolver_error(url: URL, exc: OSError) -> ConnectError:
         return ConnectError(f"cannot resolve {url.host}: {exc.strerror or exc}")
+
+    # -------------------------------------------------------- total timeout
+    def _deadline(self, request: Request) -> float | None:
+        """The ``time.monotonic()`` by which the whole ``send()`` must finish (``Timeout.total``)."""
+        total = (request.timeout or self.config.timeout).total
+        return None if total is None else time.monotonic() + min(total, NO_TIMEOUT)
+
+    @staticmethod
+    def _remaining(deadline: float, cause: BaseException | None = None) -> float:
+        """Seconds left until ``deadline``; raises :class:`TotalTimeout` once it passed.
+
+        ``cause``: the last failure of a retry loop the deadline ends (a
+        :class:`~wirehawk.ConnectError`), kept as ``__cause__``.
+        """
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TotalTimeout("total timeout") from cause
+        return remaining
+
+    @staticmethod
+    def _with_total(
+        args: tuple[str, str, str, int, str, list[tuple[str, str]], bytes | None, _core.RequestOptions],
+        remaining: float,
+    ) -> tuple[str, str, str, int, str, list[tuple[str, str]], bytes | None, _core.RequestOptions]:
+        """``args`` of :meth:`_native_call` with the native deadline set to ``remaining`` seconds.
+
+        The options are copied (natively, every field): the cached ones are
+        shared by other requests.
+        """
+        options = args[7].copy()
+        options.total_timeout = remaining
+        return (*args[:7], options)
 
     def _store_cookies(self, response: Response) -> None:
         if self.config.cookie_jar and response._native.has_header("set-cookie"):

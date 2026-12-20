@@ -664,6 +664,9 @@ class Exchange:
 class RequestOptions:
     def __init__(self) -> None: ...
 
+    def copy(self) -> RequestOptions:
+        """A copy with every field."""
+
     @property
     def connect_timeout(self) -> float: ...
 
@@ -687,6 +690,12 @@ class RequestOptions:
 
     @pool_timeout.setter
     def pool_timeout(self, arg: float, /) -> None: ...
+
+    @property
+    def total_timeout(self) -> float: ...
+
+    @total_timeout.setter
+    def total_timeout(self, arg: float, /) -> None: ...
 
     @property
     def stream(self) -> bool: ...
@@ -846,6 +855,12 @@ class PoolOptions:
 
     @keepalive_expiry.setter
     def keepalive_expiry(self, arg: float, /) -> None: ...
+
+    @property
+    def force_close(self) -> bool: ...
+
+    @force_close.setter
+    def force_close(self, arg: bool, /) -> None: ...
 
     @property
     def http1(self) -> bool: ...

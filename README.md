@@ -53,6 +53,36 @@ auth, cookie jar, redirects that drop credentials across origins, gzip/deflate/b
 decoding with size limits, multipart uploads, timeouts and retries, and an
 outbound address filter with DNS pinning (below).
 
+Timeouts: `Timeout(connect=10, read=30, write=30, pool=30)` bound each phase
+(`read` is the longest gap between response bytes, not the whole download);
+`None` turns a phase off, and so does anything over a year. `total`
+(off by default) is one deadline for the whole request: waiting for a
+connection, connecting, connect retries, redirects and auth round trips, the
+upload and the response body, streamed bodies included (a `stream()` body
+that has not fully arrived by the deadline raises when read). It raises
+`TotalTimeout`, a `TimeoutException`, in the sync and the async client alike,
+also for a mocked (intercepted) request: the async client cancels a slow mock,
+the sync client cannot interrupt one and raises once it returns. It does not
+apply to WebSocket handshakes. `timeout=5` sets every phase to 5 s and leaves
+`total` off.
+
+If the total deadline expires during the first native connection attempt,
+`TotalTimeout.__cause__` is `None`. If it expires during a native retry
+or its backoff, the last `ConnectError` is available as `__cause__`.
+
+Migrating from aiohttp: `ClientTimeout(total=N)` leaves every other phase
+unlimited, while `Timeout(total=N)` keeps the phase defaults above (a server
+silent for 30 s fails with `ReadTimeout` first). For the same behaviour, turn
+the phases off: `ClientTimeout(total=600, sock_connect=15)` becomes
+`Timeout(total=600, connect=15, read=None, write=None, pool=None)`.
+
+Connections are pooled and kept alive; idle ones close after
+`Limits(keepalive_expiry=30)` seconds (`0` keeps them until the server closes
+them). `Limits(keepalive=False)` turns keep-alive off, like aiohttp's
+`TCPConnector(force_close=True)`: every request opens a new connection, which
+is closed once its response ended (HTTP/1.1 requests say `Connection: close`;
+HTTP/2 and HTTP/3 connections carry one request each).
+
 Request bodies (`content=`, `data=`, `json=`, `files=`) are built in memory
 and sent from one buffer: there is no streaming upload yet, so a large file
 needs its size in RAM once (file objects are read completely). Response
@@ -124,17 +154,19 @@ the waiting requests may not use are closed to make room.
   from a lookup that was already running is used but not cached.
 * Resolving counts against the connect timeout: what the lookup took is
   taken off the connect's budget, so lookup plus connect stay within
-  `Timeout.connect`.
+  `Timeout.connect`. If `Timeout.total` expires first during lookup or
+  connect, the request raises `TotalTimeout`. Each retry resolves and
+  vets the addresses again within the same total deadline.
 * `resolver(host, port) -> addresses` replaces the system resolver
   (strings or `ipaddress` objects in preference order; raise `OSError` for
   "no such name"). It is called on every request and not cached: cache in
   the resolver if needed. A static answer pins a host to an address of your
   choice: `resolver=lambda host, port: ["203.0.113.7"]`. Both clients call
-  a plain function directly: the connect timeout cannot interrupt it (an
-  overrun is a `ConnectTimeout` once it returns), and under `AsyncClient`
+  a plain function directly: neither timeout can interrupt it (an
+  overrun is reported once it returns), and under `AsyncClient`
   it runs on, and blocks, the event loop: keep it fast or make it `async`.
   Only `AsyncClient` takes a coroutine function (awaited, cancelled at the
-  connect timeout); `Client` refuses one with `TypeError` at construction.
+  earlier deadline); `Client` refuses one with `TypeError` at construction.
   A `TimeoutError` from a resolver becomes `ConnectTimeout`, any other
   `OSError` a `ConnectError`, in both clients.
 * A pinned request ignores an Alt-Svc HTTP/3 endpoint on another port than
@@ -440,6 +472,26 @@ with its traceback, at most once a minute (with a count of the suppressed
 failures); the response is never affected. With the access log disabled (the
 default) the formatter is never called, nor while the logger filters the
 configured `level` out.
+
+Handlers raise `HTTPException` subclasses named as in aiohttp
+(`HTTPNotFound`, `HTTPBadGateway`, `HTTPGatewayTimeout`, ... for the common
+4xx/5xx statuses under `HTTPClientError` / `HTTPServerError`, plus the
+redirects); keyword arguments are `text=`, `body=`,
+`headers=`, `content_type=` and `reason=`. As in aiohttp,
+`HTTPRequestEntityTooLarge(max_size, actual_size)` answers
+`Maximum request body size {max_size} exceeded, actual body size {actual_size}`
+(both sizes, int or float, are optional).
+
+A client that disconnects does not cancel its handler (aiohttp's
+`handler_cancellation=False`): when an HTTP/1.1 or HTTP/2 connection closes
+or an HTTP/2 stream is reset, an `async def` handler keeps running (it gets
+no `CancelledError`) and a `def` handler is not interrupted. Both run to
+completion and their response is discarded; only server shutdown cancels
+handlers. There is no disconnect event: a handler notices when writing a
+streamed response (`StreamResponse.write()`) or reading the request body
+raises `ConnectionClosedError`. A generator or async generator passed as
+`StreamResponse(content=...)` stops at the first failed write and is closed
+right away, so its `finally` blocks run.
 
 Shared application state lives in `app.state` (a plain `dict`); `app["db"]`
 is a shortcut for `app.state["db"]`. `Application` is not a mapping:

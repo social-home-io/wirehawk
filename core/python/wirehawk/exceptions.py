@@ -21,6 +21,7 @@ __all__ = [
     "RequestCancelledError",
     "TimeoutException",
     "TLSError",
+    "TotalTimeout",
     "TransportError",
     "WebSocketClosed",
     "WebSocketError",
@@ -55,6 +56,7 @@ class ErrorDetail(IntEnum):
     READ_TIMEOUT = 3
     WRITE_TIMEOUT = 4
     DECODING = 5
+    TOTAL_TIMEOUT = 6
 
 
 class WirehawkError(Exception):
@@ -111,6 +113,10 @@ class WriteTimeout(TimeoutException):
 
 class PoolTimeout(TimeoutException):
     """No connection became available within the pool timeout."""
+
+
+class TotalTimeout(TimeoutException):
+    """The whole request (redirects, retries and body included) took longer than ``Timeout.total``."""
 
 
 class TLSError(TransportError):
@@ -179,6 +185,7 @@ _BY_DETAIL: dict[ErrorDetail, type[WirehawkError]] = {
     ErrorDetail.POOL_TIMEOUT: PoolTimeout,
     ErrorDetail.READ_TIMEOUT: ReadTimeout,
     ErrorDetail.WRITE_TIMEOUT: WriteTimeout,
+    ErrorDetail.TOTAL_TIMEOUT: TotalTimeout,
     ErrorDetail.DECODING: DecodingError,
 }
 
