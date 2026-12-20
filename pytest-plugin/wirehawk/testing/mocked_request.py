@@ -17,6 +17,7 @@ import re
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final, cast
 
+from wirehawk.exceptions import ConnectionClosedError, PayloadTooLargeError
 from wirehawk.http import Address, Headers, HeadersInput
 from wirehawk.web import Application, Request, SyncRequest
 from wirehawk.web._channel import AsyncChannel, HeaderList, SyncChannel
@@ -48,11 +49,13 @@ class _MockExchange:
 
     __slots__ = (
         "_body",
+        "_body_read",
         "authority",
         "body_complete",
         "content_length",
         "headers",
         "keep_alive",
+        "max_body_size",
         "method",
         "protocol",
         "remote",
@@ -94,13 +97,31 @@ class _MockExchange:
         self.tls = None
         self.body_complete = True  # the whole body is inline: read() / iter_chunks() take it
         self._body = body
+        self._body_read = False
+        self.max_body_size = 0
+
+    def set_max_body_size(self, size: int) -> bool:
+        if self._body_read:
+            return False
+        self.max_body_size = size
+        return True
 
     def take_body(self) -> bytes:
+        self._body_read = True
+        # Mirror the native inline body check, including the tunnel exemption.
+        if self.method != "CONNECT" and 0 < self.max_body_size < max(self.content_length, len(self._body)):
+            raise PayloadTooLargeError("request body too large")
         body, self._body = self._body, b""
         return body
 
     def abort(self, connection: bool = False) -> None:
         pass
+
+
+def _check_open(channel: AsyncChannel | SyncChannel) -> None:
+    """Like a served exchange: once aborted, response writes fail as closed."""
+    if channel.aborted:
+        raise ConnectionClosedError("connection closed")
 
 
 class _MockAsyncChannel(AsyncChannel):
@@ -127,12 +148,14 @@ class _MockAsyncChannel(AsyncChannel):
         return b""  # the body is inline (taken by the request): EOF
 
     async def start(self, status: int, headers: HeaderList) -> None:
+        _check_open(self)
         self.started = True
 
     async def write(self, data: bytes) -> None:
-        pass
+        _check_open(self)
 
     async def finish(self, trailers: HeaderList | None = None) -> None:
+        _check_open(self)
         self.finished = True
 
     async def accept_websocket(self, headers: HeaderList, options: _core.WsOptions) -> _core.WebSocket:
@@ -157,12 +180,14 @@ class _MockSyncChannel(SyncChannel):
         return b""
 
     def start(self, status: int, headers: HeaderList) -> None:
+        _check_open(self)
         self.started = True
 
     def write(self, data: bytes) -> None:
-        pass
+        _check_open(self)
 
     def finish(self, trailers: HeaderList | None = None) -> None:
+        _check_open(self)
         self.finished = True
 
     def accept_websocket(self, headers: HeaderList, options: _core.WsOptions) -> _core.WebSocket:
@@ -206,13 +231,17 @@ def make_mocked_request(
       is ``None``).
 
     A response can be prepared and written: its output is discarded.
-    ``request.abort()`` only sets ``request.aborted``; ``request.websocket()``
+    ``request.abort()`` sets ``request.aborted``, and later response writes
+    raise :class:`~wirehawk.exceptions.ConnectionClosedError` as on a served
+    request; ``request.websocket()``
     raises :class:`RuntimeError` (test WebSockets through a ``TestClient``).
     Arguments no server would deliver (a target with spaces or control
     characters, CR/LF in a header, ...) raise :class:`ValueError`.
     """
+    app = app or Application()
     ex = _exchange(method, path, headers, remote=remote, body=body, http_version=http_version, scheme=scheme)
-    return Request(_MockAsyncChannel(ex), app or Application(), MatchInfo(None, match_info))
+    ex.max_body_size = app.config.limits.max_body_size
+    return Request(_MockAsyncChannel(ex), app, MatchInfo(None, match_info))
 
 
 def make_mocked_sync_request(
@@ -231,8 +260,10 @@ def make_mocked_sync_request(
 
     Same arguments and behaviour; the body methods are the blocking ones.
     """
+    app = app or Application()
     ex = _exchange(method, path, headers, remote=remote, body=body, http_version=http_version, scheme=scheme)
-    return SyncRequest(_MockSyncChannel(ex), app or Application(), MatchInfo(None, match_info))
+    ex.max_body_size = app.config.limits.max_body_size
+    return SyncRequest(_MockSyncChannel(ex), app, MatchInfo(None, match_info))
 
 
 def _exchange(

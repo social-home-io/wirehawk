@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 
 import pytest
+from wirehawk.exceptions import ConnectionClosedError
 from wirehawk.http import Address
 from wirehawk.json import JSONCodec
 from wirehawk.testing import WirehawkClientFactory, make_mocked_request, make_mocked_sync_request
@@ -16,9 +17,11 @@ from wirehawk.web import (
     Request,
     Response,
     ServerConfig,
+    ServerLimits,
     StreamResponse,
     SyncRequest,
 )
+from wirehawk.web.exceptions import HTTPRequestEntityTooLarge
 
 
 # ------------------------------------------------------------------ metadata (both kinds)
@@ -204,6 +207,23 @@ def test_sync_middleware_unit_test() -> None:
     assert peer_mw(make_mocked_sync_request("GET", "/", remote="10.0.0.66"), handler).status == 429
 
 
+@pytest.mark.parametrize("make", [make_mocked_request, make_mocked_sync_request])
+@pytest.mark.parametrize(("body", "headers"), [(b"abc", {}), (b"", {"Content-Length": "3"})])
+async def test_mocked_body_cap(make, body, headers) -> None:
+    app = Application(config=ServerConfig(limits=ServerLimits(max_body_size=4)))
+    req = make("POST", "/", headers, app=app, body=body)
+    assert req.max_body_size == 4
+    req.set_max_body_size(2)
+    for _ in range(2):
+        with pytest.raises(HTTPRequestEntityTooLarge):
+            if isinstance(req, Request):
+                await req.read()
+            else:
+                req.read()
+    with pytest.raises(RuntimeError):
+        req.set_max_body_size(0)
+
+
 async def test_mocked_requests_use_active_app_prepare_hooks(wirehawk_client: WirehawkClientFactory) -> None:
     app = Application()
     prepared: list[str] = []
@@ -265,3 +285,30 @@ def test_unmatched_match_info_raises_like_the_router() -> None:
     req = make_mocked_sync_request("GET", "/")
     with pytest.raises(HTTPNotFound):
         req.match_info.raise_unmatched(req.method)
+
+
+async def test_async_writes_after_abort_fail_as_closed() -> None:
+    req = make_mocked_request("GET", "/")
+    resp = StreamResponse()
+    await resp.prepare(req)
+    req.abort()
+    with pytest.raises(ConnectionClosedError):
+        await resp.write(b"more")
+    with pytest.raises(ConnectionClosedError):
+        await resp.write_eof()
+    assert req.aborted and not req._channel.finished
+    with pytest.raises(ConnectionClosedError):
+        await StreamResponse().prepare(req)
+
+
+def test_sync_writes_after_abort_fail_as_closed() -> None:
+    req = make_mocked_sync_request("GET", "/")
+
+    def body() -> Iterator[bytes]:
+        yield b"part"
+        req.abort()
+        yield b"more"
+
+    with pytest.raises(ConnectionClosedError):
+        StreamResponse(content=body()).send_sync(req)
+    assert req.aborted and not req._channel.finished

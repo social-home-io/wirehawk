@@ -328,8 +328,12 @@ class BaseRequest:
         not escalate a stream reset. Once the complete response was handed
         over (``Response`` sent, ``write_eof()`` returned) there is nothing
         left to drop: ``abort()`` does nothing and :attr:`aborted` stays
-        ``False``. On HTTP/1.1 with pipelining, an earlier response still
-        queued for writing is lost with the connection.
+        ``False``. An abort racing the completion (from another thread while
+        ``write_eof()`` runs) is best effort: it may be reported as aborted
+        although the client got the whole response. On HTTP/1.x with
+        pipelining, an earlier response still queued for writing (or, when
+        the connection is reset, still in the socket's send buffer) is lost
+        with the connection.
         """
         channel = self._channel
         if channel.aborted or channel.finished:

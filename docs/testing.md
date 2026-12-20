@@ -166,6 +166,8 @@ def test_sync_view() -> None:
 
 Headers are passed as given (`Host` sets `request.host`, default `localhost`;
 `request.content_length` comes from a `Content-Length` header only).
+Both helpers use the application’s body limit. You can change it with
+`request.set_max_body_size()` before the first read.
 A response can be prepared and written (the output is discarded),
 `request.abort()` sets `request.aborted` (later response writes raise
 `ConnectionClosedError`, as on a served request), and `request.websocket()` raises
