@@ -20,27 +20,33 @@ streaming and context-manager behaviour.
   `def` or `async def` callable, or an iterable or async iterable, as an argument is fine
   and does not make a class form-dependent (route handlers, hooks, `content=`).
 - The form is how the caller drives an object (blocking or `await`), not the server's
-  `ExecutionMode`. Both classes of a pair support every mode unless the docs say
-  otherwise.
+  `ExecutionMode`. For handlers, views and middleware it is how they are written (`def` or
+  `async def`). Both classes of a pair support every mode unless the docs say otherwise;
+  middleware is the documented exception (`SyncMiddleware` only in threaded mode,
+  `Middleware` only outside it).
 - Method names are identical within a pair. The async class awaits them (`await
   response.read()`, `async for chunk in response.iter_bytes()`, `async with`), the sync
   class blocks. Parameters, defaults, return values (the matching class of the same
   form), exceptions and behaviour are the same as well.
-- Names carry the form explicitly on both sides: the async class has the `Async`
-  prefix, the sync class the `Sync` prefix. Factory functions, protocols, fixture factories
-  and fixtures follow the same rule (`AsyncClient` / `SyncClient`, `AsyncRequest` /
+- Names carry the form explicitly on both sides: the async class has the `Async` prefix,
+  the sync class the `Sync` prefix (`AsyncClient` / `SyncClient`, `AsyncRequest` /
   `SyncRequest`, `AsyncWebSocket` / `SyncWebSocket`). This holds for the client, the server,
-  WebSockets and the testing helpers alike (pytest fixtures: `wirehawk_async_client` /
-  `wirehawk_sync_client`, `wirehawk_async_server` / `wirehawk_sync_server`).
+  WebSockets and the testing helpers alike. Factory functions, protocols, fixture factories
+  and fixtures follow the same rule where the form matters (`make_mocked_async_request` /
+  `make_mocked_sync_request`, `wirehawk_async_client` / `wirehawk_sync_client`,
+  `wirehawk_async_server` / `wirehawk_sync_server`).
 - The common base of a pair has the plain name, and both forms inherit from it: `Client`
   is the base of `AsyncClient` and `SyncClient`, `Request` of `AsyncRequest` and
   `SyncRequest`, `StreamResponse` of `AsyncStreamResponse` and `SyncStreamResponse`. The
   base holds everything that doesn't depend on the form (attributes, properties,
   configuration, pure helpers) and is the type to use in annotations that accept either
   form. It declares no blocking or awaitable methods; those live only in the two
-  subclasses. Instantiating a base that only makes sense in one form (such as `Client()`)
-  raises a `TypeError` that names both forms, so old code fails at once. Never make one form a subclass of the other: an async override of a sync
-  method (or the reverse) breaks typing.
+  subclasses. A base that is unusable without its form-specific methods (`Client`,
+  `Server`, `TestClient`, `WebSocket`) raises a `TypeError` that names both forms when it
+  is instantiated, so old code fails at once. `StreamResponse(content=...)` stays
+  instantiable: with `content=` it is a complete response for both forms. Never make one
+  form a subclass of the other: an async override of a sync method (or the reverse)
+  breaks typing.
 - Classes without form-dependent methods are not split and keep plain names:
   configuration dataclasses, `Application`, `Router`, `MockRouter`, exceptions,
   `WSMessage`, and the complete responses that server handlers return
@@ -48,9 +54,8 @@ streaming and context-manager behaviour.
   them). Those responses derive from the `StreamResponse` base, never from
   `AsyncStreamResponse` or `SyncStreamResponse`. A class that works with both forms gets a
   descriptive name; use the prefixes only to mark the form.
-- Functions follow the same rule where the form matters (`make_mocked_async_request` /
-  `make_mocked_sync_request`). Methods that exist only for the dispatcher or an
-  interceptor are private (leading underscore), so they never count as public API.
+- Methods that exist only for the dispatcher or an interceptor are private (leading
+  underscore), so they never count as public API.
 - Callbacks (lifecycle hooks, event hooks, `on_response_prepare` and the like) accept
   `async def` in the async form and plain `def` in the sync form.
 - Pairs:
@@ -88,7 +93,9 @@ Known gaps (close them in their own pull requests; don't copy them):
     `WirehawkClientFactory`, `WirehawkServerFactory`, the `wirehawk_client` and
     `wirehawk_server` fixtures. The shared data class `wirehawk.client.Request` keeps its
     name.
-  - Bases with another name: `BaseClient`, `BaseRequest`, `_ViewBase`, `_WebSocketBase`.
+  - Bases with another name: `BaseClient`, `BaseRequest`, `_ViewBase`, `_WebSocketBase`,
+    `_BodyBuffer`, `_PartInfo`. The middleware, multipart-reader and test-client pairs
+    have no common base yet.
   - Classes that serve both forms: the client `Response` (`aread()`, `aiter_*()`,
     `aclose()`), `Server` (`start()` / `stop()` / `serve_forever()` versus
     `start_threaded()` / `stop_threaded()` / `run()` / `run_single()`; `start()` refuses
