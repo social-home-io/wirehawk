@@ -267,7 +267,9 @@ void Pool::open_connection(Host& h, int version, Dial mode) {
                       } else {
                         H1ClientOptions o;
                         o.limits = self->opts_.limits;
-                        if (!self->opts_.proxy.scheme.empty() && self->opts_.proxy.scheme == "http" && !origin.secure()) {
+                        // (A pinned origin is tunnelled: see connect_transport.)
+                        if (!self->opts_.proxy.scheme.empty() && self->opts_.proxy.scheme == "http" && !origin.secure() &&
+                            origin.pin.empty()) {
                           o.absolute_form = true;
                           o.proxy_authorization = self->opts_.proxy.authorization;
                         }
@@ -495,6 +497,62 @@ void Pool::close(std::function<void()> done) {
     fn();
   else
     io_.submit(fn);
+}
+
+void Pool::resolve(std::string host, uint16_t port, double timeout, ResolveCb cb) {
+  struct Lookup {
+    explicit Lookup(IoThread& io) : resolver(io.context()), timer(io.context()) {}
+    tcp::resolver resolver;
+    asio::steady_timer timer;
+    ResolveCb cb;
+    std::string host;
+    void finish(std::vector<std::string> out, Error e) {
+      if (!cb) return;
+      auto f = std::move(cb);
+      cb = nullptr;
+      timer.cancel();
+      resolver.cancel();
+      f(std::move(out), std::move(e));
+    }
+  };
+  auto self = shared_from_this();
+  io_.submit([self, host = std::move(host), port, timeout, cb = std::move(cb)]() mutable {
+    auto l = std::make_shared<Lookup>(self->io_);
+    l->cb = std::move(cb);
+    l->host = std::move(host);
+    if (self->closed_) {
+      l->finish({}, Error::make(ErrorKind::closed, "client is closed"));
+      return;
+    }
+    if (l->host.empty() || !valid_authority(l->host)) {
+      l->finish({}, Error::make(ErrorKind::invalid, "invalid host"));
+      return;
+    }
+    l->timer.expires_after(std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(timeout)));
+    l->timer.async_wait([l](const asio::error_code& ec) {
+      if (!ec)
+        l->finish({}, Error::make(ErrorKind::timeout, "timed out resolving " + l->host, ErrorDetail::connect_timeout));
+    });
+    l->resolver.async_resolve(l->host, std::to_string(port),
+                              [l](const asio::error_code& ec, tcp::resolver::results_type res) {
+                                if (ec || res.empty()) {
+                                  l->finish({}, Error::make(ErrorKind::connect,
+                                                            "cannot resolve " + l->host + ": " +
+                                                                (ec ? ec.message() : "no addresses")));
+                                  return;
+                                }
+                                std::vector<std::string> out;
+                                for (auto& e : res) {
+                                  auto a = e.endpoint().address();
+                                  if (a.is_v6() && a.to_v6().is_v4_mapped())
+                                    a = asio::ip::make_address_v4(asio::ip::v4_mapped, a.to_v6());
+                                  auto s = a.to_string();
+                                  if (std::find(out.begin(), out.end(), s) == out.end()) out.push_back(std::move(s));
+                                  if (out.size() >= kMaxPinnedAddresses) break;
+                                }
+                                l->finish(std::move(out), {});
+                              });
+  });
 }
 
 RequestHandlePtr Pool::websocket(ClientRequest req, WsOptions opts, WsConnectCb cb) {

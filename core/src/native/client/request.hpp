@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "base/common.hpp"
 #include "base/io.hpp"
@@ -19,11 +20,34 @@ struct Origin {
   std::string scheme;  // "http" | "https"
   std::string host;    // no brackets for IPv6
   uint16_t port = 0;
-  std::string key() const { return scheme + "://" + host + ":" + std::to_string(port); }
+  // Pinned connect addresses (numeric, canonical, in dial order; see
+  // set_pin). Non-empty: the connection goes to exactly these addresses
+  // without a DNS lookup, while TLS SNI, certificate verification and the
+  // Host header keep using `host`. Through a proxy, the tunnel (CONNECT or
+  // SOCKS5) is opened to pin[0] instead of the name.
+  std::vector<std::string> pin;
+  std::string pin_key;  // sorted pin: part of key(), so connections are only shared within one pin set
+  std::string key() const {
+    std::string k = scheme + "://" + host + ":" + std::to_string(port);
+    if (!pin_key.empty()) k += "#" + pin_key;
+    return k;
+  }
   bool secure() const { return scheme == "https" || scheme == "wss"; }
   // Host header / :authority value (brackets IPv6, omits default port)
   std::string authority() const;
 };
+
+// Most pinned addresses per request (more are refused).
+inline constexpr size_t kMaxPinnedAddresses = 64;
+
+// Set `o.pin` from numeric addresses (IPv4, IPv6, IPv6 with a scope id;
+// no brackets, no port): each is parsed, IPv4-mapped IPv6 becomes IPv4,
+// duplicates are dropped and the order is kept. Anything else (a name, an
+// empty string, too many entries) is ErrorKind::invalid. No DNS lookup.
+Error set_pin(Origin& o, const std::vector<std::string>& addresses);
+// Parse one pinned address (as stored by set_pin). Fails closed: callers
+// must not dial anything when `ec` is set.
+asio::ip::address pinned_address(const std::string& a, asio::error_code& ec);
 
 struct ClientRequest {
   std::string method = "GET";

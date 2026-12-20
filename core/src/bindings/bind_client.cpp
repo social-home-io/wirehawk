@@ -22,12 +22,15 @@ using RespPtr = std::shared_ptr<wh::ClientResponse>;
 using PoolPtr = std::shared_ptr<wh::Pool>;
 
 wh::ClientRequest build(const std::string& method, const std::string& scheme, const std::string& host, uint16_t port,
-                        const std::string& target, nb::handle headers, nb::handle body, const RequestOptions& o) {
+                        const std::string& target, nb::handle headers, nb::handle body, const RequestOptions& o,
+                        const std::vector<std::string>& connect_to) {
   wh::ClientRequest r;
   r.method = method;
   r.origin.scheme = scheme;
   r.origin.host = host;
   r.origin.port = port;
+  if (!connect_to.empty())
+    if (wh::Error e = wh::set_pin(r.origin, connect_to)) raise_error(e);
   r.target = target;
   r.headers = to_headers(headers);
   if (!body.is_none()) {
@@ -205,8 +208,9 @@ void init_client(nb::module_& m) {
       }, nb::arg("engine"), nb::arg("options"))
       .def("request", [](PoolPtr pool, const std::string& method, const std::string& scheme, const std::string& host,
                          uint16_t port, const std::string& target, nb::handle headers, nb::handle body,
-                         const RequestOptions& o, std::shared_ptr<Bridge> b, nb::handle fut) {
-        auto req = build(method, scheme, host, port, target, headers, body, o);
+                         const RequestOptions& o, std::shared_ptr<Bridge> b, nb::handle fut,
+                         const std::vector<std::string>& connect_to) {
+        auto req = build(method, scheme, host, port, target, headers, body, o, connect_to);
         auto f = ref(fut);
         return pool->request(std::move(req), [b, f](RespPtr r, wh::Error e) {
           post_settle(b, f, [r = std::move(r), e = std::move(e)](nb::handle fu) {
@@ -215,13 +219,14 @@ void init_client(nb::module_& m) {
         });
       }, nb::arg("method"), nb::arg("scheme"), nb::arg("host"), nb::arg("port"), nb::arg("target"),
          nb::arg("headers"), nb::arg("body").none(), nb::arg("options"), nb::arg("bridge"), nb::arg("future"),
+         nb::arg("connect_to") = std::vector<std::string>(),
          nb::sig("def request(self, method: str, scheme: str, host: str, port: int, target: str, headers: " WH_HEADERS
                  ", body: " WH_BODY " | None, options: RequestOptions, bridge: Bridge, future: "
-                 WH_FUTURE("Response") ") -> RequestHandle"))
+                 WH_FUTURE("Response") ", connect_to: collections.abc.Sequence[str] = ...) -> RequestHandle"))
       .def("request_sync", [](PoolPtr pool, const std::string& method, const std::string& scheme,
                               const std::string& host, uint16_t port, const std::string& target, nb::handle headers,
-                              nb::handle body, const RequestOptions& o) {
-        auto req = build(method, scheme, host, port, target, headers, body, o);
+                              nb::handle body, const RequestOptions& o, const std::vector<std::string>& connect_to) {
+        auto req = build(method, scheme, host, port, target, headers, body, o, connect_to);
         auto slot = std::make_shared<wh::SyncSlot<ReqResult>>();
         auto h = pool->request(std::move(req),
                                [slot](RespPtr r, wh::Error e) { slot->set(ReqResult{std::move(r), std::move(e)}); });
@@ -230,12 +235,15 @@ void init_client(nb::module_& m) {
         return r.resp;
       }, nb::arg("method"), nb::arg("scheme"), nb::arg("host"), nb::arg("port"), nb::arg("target"),
          nb::arg("headers"), nb::arg("body").none(), nb::arg("options"),
+         nb::arg("connect_to") = std::vector<std::string>(),
          nb::sig("def request_sync(self, method: str, scheme: str, host: str, port: int, target: str, headers: "
-                 WH_HEADERS ", body: " WH_BODY " | None, options: RequestOptions) -> Response"))
+                 WH_HEADERS ", body: " WH_BODY " | None, options: RequestOptions, connect_to: collections.abc.Sequence[str] = ...) "
+                 "-> Response"))
       .def("websocket", [](PoolPtr pool, const std::string& scheme, const std::string& host, uint16_t port,
                            const std::string& target, nb::handle headers, const RequestOptions& o,
-                           wh::WsOptions ws, std::shared_ptr<Bridge> b, nb::handle fut) {
-        auto req = build("GET", scheme, host, port, target, headers, nb::none(), o);
+                           wh::WsOptions ws, std::shared_ptr<Bridge> b, nb::handle fut,
+                           const std::vector<std::string>& connect_to) {
+        auto req = build("GET", scheme, host, port, target, headers, nb::none(), o, connect_to);
         auto f = ref(fut);
         return pool->websocket(std::move(req), ws, [b, f](wh::WsConnectResult r, wh::Error e) {
           b->post([f, r = std::move(r), e = std::move(e)] {
@@ -251,13 +259,15 @@ void init_client(nb::module_& m) {
         });
       }, nb::arg("scheme"), nb::arg("host"), nb::arg("port"), nb::arg("target"), nb::arg("headers"),
          nb::arg("options"), nb::arg("ws_options"), nb::arg("bridge"), nb::arg("future"),
+         nb::arg("connect_to") = std::vector<std::string>(),
          nb::sig("def websocket(self, scheme: str, host: str, port: int, target: str, headers: " WH_HEADERS
                  ", options: RequestOptions, ws_options: WsOptions, bridge: Bridge, future: "
-                 WH_FUTURE("tuple[WebSocket, Response, str, str]") ") -> RequestHandle"))
+                 WH_FUTURE("tuple[WebSocket, Response, str, str]") ", connect_to: collections.abc.Sequence[str] = ...) "
+                 "-> RequestHandle"))
       .def("websocket_sync", [](PoolPtr pool, const std::string& scheme, const std::string& host, uint16_t port,
                                 const std::string& target, nb::handle headers, const RequestOptions& o,
-                                wh::WsOptions ws) {
-        auto req = build("GET", scheme, host, port, target, headers, nb::none(), o);
+                                wh::WsOptions ws, const std::vector<std::string>& connect_to) {
+        auto req = build("GET", scheme, host, port, target, headers, nb::none(), o, connect_to);
         auto slot = std::make_shared<wh::SyncSlot<WsResult>>();
         auto h = pool->websocket(std::move(req), ws, [slot](wh::WsConnectResult r, wh::Error e) {
           slot->set(WsResult{std::move(r), std::move(e)});
@@ -266,10 +276,34 @@ void init_client(nb::module_& m) {
         if (r.err) raise_error(r.err);
         return ws_result_to_py(r.r);
       }, nb::arg("scheme"), nb::arg("host"), nb::arg("port"), nb::arg("target"), nb::arg("headers"),
-         nb::arg("options"), nb::arg("ws_options"),
+         nb::arg("options"), nb::arg("ws_options"), nb::arg("connect_to") = std::vector<std::string>(),
          nb::sig("def websocket_sync(self, scheme: str, host: str, port: int, target: str, "
-                 "headers: " WH_HEADERS ", options: RequestOptions, ws_options: WsOptions) "
-                 "-> tuple[WebSocket, Response, str, str]"))
+                 "headers: " WH_HEADERS ", options: RequestOptions, ws_options: WsOptions, "
+                 "connect_to: collections.abc.Sequence[str] = ...) -> tuple[WebSocket, Response, str, str]"))
+      .def("resolve", [](PoolPtr pool, const std::string& host, uint16_t port, double timeout,
+                         std::shared_ptr<Bridge> b, nb::handle fut) {
+        auto f = ref(fut);
+        pool->resolve(host, port, timeout, [b, f](std::vector<std::string> addrs, wh::Error e) {
+          post_settle(b, f, [addrs = std::move(addrs), e = std::move(e)](nb::handle fu) {
+            settle_error(fu, e, [&] { return nb::cast(addrs); });
+          });
+        });
+      }, nb::arg("host"), nb::arg("port"), nb::arg("timeout"), nb::arg("bridge"), nb::arg("future"),
+         nb::sig("def resolve(self, host: str, port: int, timeout: float, bridge: Bridge, future: "
+                 WH_FUTURE("list[str]") ") -> None"),
+         "Look ``host`` up like a connect would: canonical numeric addresses, IPv4-mapped IPv6 as IPv4.")
+      .def("resolve_sync", [](PoolPtr pool, const std::string& host, uint16_t port, double timeout) {
+        struct R {
+          std::vector<std::string> addrs;
+          wh::Error err;
+        };
+        auto slot = std::make_shared<wh::SyncSlot<R>>();
+        pool->resolve(host, port, timeout,
+                      [slot](std::vector<std::string> a, wh::Error e) { slot->set(R{std::move(a), std::move(e)}); });
+        R r = wait_slot(slot);
+        if (r.err) raise_error(r.err);
+        return r.addrs;
+      }, nb::arg("host"), nb::arg("port"), nb::arg("timeout"))
       .def("close", [](PoolPtr pool) { pool->close(); })
       .def("close_sync", [](PoolPtr pool) {
         // Waits until every connection was told to close (bounded wait).
