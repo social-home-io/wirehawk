@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import builtins
+import ipaddress
 from enum import IntEnum
 
 __all__ = [
+    "AddressBlockedError",
     "ConnectError",
     "ConnectionClosedError",
     "ConnectTimeout",
@@ -69,6 +71,26 @@ class TransportError(WirehawkError):
 
 class ConnectError(TransportError):
     """Name resolution or TCP/QUIC connection failure."""
+
+
+class AddressBlockedError(ConnectError):
+    """Every address of the host was refused by the client's ``address_filter``; nothing was connected to.
+
+    ``host`` and ``port`` are the request's (after redirects: the hop that
+    was refused), ``addresses`` the refused addresses, in resolver order.
+    Never retried by :class:`~wirehawk.client.RetryConfig`. When the filter
+    itself raised, that exception is the ``__cause__``.
+    """
+
+    def __init__(
+        self, host: str, port: int, addresses: tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, ...]
+    ) -> None:
+        shown = ", ".join(str(a) for a in addresses[:8]) + (", ..." if len(addresses) > 8 else "")
+        where = f"[{host}]" if ":" in host else host
+        super().__init__(f"connection to {where}:{port} refused by address_filter ({shown})")
+        self.host = host
+        self.port = port
+        self.addresses = addresses
 
 
 class TimeoutException(TransportError, builtins.TimeoutError):

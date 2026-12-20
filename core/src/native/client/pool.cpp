@@ -110,7 +110,10 @@ void Pool::enqueue(std::shared_ptr<PendingRequest> pr) {
   const std::string key = pr->req.origin.key();
   auto [it, inserted] = hosts_.try_emplace(key);
   Host& h = it->second;
-  if (inserted) h.origin = pr->req.origin;
+  if (inserted) {
+    h.origin = pr->req.origin;
+    h.origin.pin.clear();  // per request: each dial uses the front request's pin
+  }
   pr->set_abort(nullptr);  // re-queued: the previous connection's hook is stale
   // Pool timeout while waiting for a connection.
   std::weak_ptr<Pool> weak = shared_from_this();
@@ -132,13 +135,31 @@ void Pool::enqueue(std::shared_ptr<PendingRequest> pr) {
   dispatch(h);
 }
 
-bool Pool::use_h3(const Host& h, int version) const {
+bool Pool::use_h3(const Host& h, int version, bool pinned) const {
   if (!h.origin.secure() || !opts_.quic_tls) return false;
   if (version == 3) return true;
   if (version != 0 || !opts_.http3) return false;
   if (!opts_.proxy.scheme.empty()) return false;
   auto it = alt_svc_.find(h.origin.key());
-  return it != alt_svc_.end() && it->second.expires > Clock::now();
+  if (it == alt_svc_.end() || it->second.expires <= Clock::now()) return false;
+  // Pinned: the address filter vetted (address, origin port); an Alt-Svc
+  // endpoint on another port was never put through it.
+  return !pinned || it->second.port == h.origin.port;
+}
+
+template <class Pred>
+std::shared_ptr<ClientConn> Pool::detach_idle(Host& h, Pred pred) {
+  auto victim = h.conns.end();
+  for (auto it = h.conns.begin(); it != h.conns.end(); ++it)
+    if ((*it)->active() == 0 && pred(**it) && (victim == h.conns.end() || (*it)->idle_since < (*victim)->idle_since))
+      victim = it;
+  if (victim == h.conns.end()) return nullptr;
+  auto c = *victim;
+  // Out of the pool before close(): conn_closed() then finds nothing to do
+  // (no double count, no re-entrant dispatch of `h`).
+  h.conns.erase(victim);
+  --total_conns_;
+  return c;
 }
 
 void Pool::dispatch(Host& h) {
@@ -146,24 +167,37 @@ void Pool::dispatch(Host& h) {
   // Alt-Svc advertised HTTP/3 while we already talk TCP to this origin: dial
   // QUIC in the background and keep using the TCP connection meanwhile.
   if (!h.h3_racing && !h.conns.empty() && !h.waiting.empty() && h.waiting.front()->req.version == 0 &&
-      use_h3(h, 0) &&
+      use_h3(h, 0, !h.waiting.front()->req.origin.pin.empty()) &&
       std::none_of(h.conns.begin(), h.conns.end(), [](auto& c) { return std::string_view(c->version()) == "3"; })) {
     h.h3_racing = true;
-    open_connection(h, 0, Dial::race);
+    const auto& front = h.waiting.front()->req;
+    open_connection(h, front.origin, front.connect_timeout, 0, Dial::race);
   }
-  while (!h.waiting.empty()) {
-    auto pr = h.waiting.front();
+  // Hand out connections in queue order. A request no connection can take
+  // now (all busy, or none to one of its vetted addresses) stays queued;
+  // later ones (another pin, another version) may still be served.
+  // Index-based: submit() may run callbacks that touch the queue.
+  std::vector<std::pair<int, const std::string*>> stuck;  // (version, pin) no connection can take
+  for (size_t i = 0; i < h.waiting.size();) {
+    auto pr = h.waiting[i];
     if (pr->done()) {
-      h.waiting.pop_front();
+      h.waiting.erase(h.waiting.begin() + static_cast<std::ptrdiff_t>(i));
       continue;
     }
     int want = pr->req.version;
+    const std::string* pid = &pr->req.origin.pin_id;
+    if (std::any_of(stuck.begin(), stuck.end(), [&](auto& s) { return s.first == want && *s.second == *pid; })) {
+      ++i;  // same needs as one already found unservable
+      continue;
+    }
     ClientConn* best = nullptr;
     for (auto& c : h.conns) {
       if (!c->usable() || c->active() >= c->capacity()) continue;
       if (want == 1 && std::string_view(c->version()) != "1.1") continue;
       if (want == 2 && std::string_view(c->version()) != "2") continue;
       if (want == 3 && std::string_view(c->version()) != "3") continue;
+      // Pinned: only a connection to one of the request's vetted addresses.
+      if (!pr->req.origin.allows_peer(c->peer)) continue;
       // Preference: HTTP/3 > other multiplexed > HTTP/1.1.
       auto rank = [](const ClientConn* x) {
         return std::string_view(x->version()) == "3" ? 2 : x->multiplexed() ? 1 : 0;
@@ -171,89 +205,143 @@ void Pool::dispatch(Host& h) {
       if (!best || rank(c.get()) > rank(best)) best = c.get();
       if (rank(best) == 2) break;
     }
-    if (best) {
-      h.waiting.pop_front();
-      best->submit(std::move(pr));
+    if (!best) {
+      stuck.emplace_back(want, pid);
+      ++i;
       continue;
     }
-    break;
+    h.waiting.erase(h.waiting.begin() + static_cast<std::ptrdiff_t>(i));
+    stuck.clear();  // the queue may have changed under submit(): re-check from here
+    best->submit(std::move(pr));
   }
   if (h.waiting.empty()) return;
 
-  // Need more connections.
-  // While HTTP/3 is only being raced in the background, size the TCP side as
-  // if it did not exist: requests must not queue behind a QUIC dial.
-  const int front_version = h.waiting.front()->req.version;
-  const Dial mode = h.h3_racing && front_version != 3 ? Dial::tcp : Dial::auto_;
-  size_t want_new;
-  if (h.h2_known || (mode == Dial::auto_ && use_h3(h, front_version)))
-    want_new = h.connecting == 0 ? 1 : 0;  // one multiplexed connection is enough
-  else
-    want_new = h.waiting.size() > h.connecting ? h.waiting.size() - h.connecting : 0;
-  while (want_new-- > 0) {
-    size_t host_total = h.conns.size() + h.connecting;
-    if (opts_.max_connections_per_host && host_total >= opts_.max_connections_per_host) break;
-    if (opts_.max_connections && total_conns_ >= opts_.max_connections) {
-      // Evict an idle connection of another host, if any.
-      std::shared_ptr<ClientConn> victim;
-      for (auto& [k, other] : hosts_) {
-        if (&other == &h) continue;
-        for (auto& c : other.conns)
-          if (c->active() == 0 && (!victim || c->idle_since < victim->idle_since)) victim = c;
+  // Need more connections: sized per pin, since a connection dialled for one
+  // pin can only serve requests that vetted its address. Groups in order of
+  // their oldest waiter.
+  struct Group {
+    std::string pin;
+    std::shared_ptr<PendingRequest> front;
+    size_t waiting = 0;
+  };
+  std::vector<Group> groups;
+  for (auto& pr : h.waiting) {
+    const std::string& k = pr->req.origin.pin_id;
+    auto g = std::find_if(groups.begin(), groups.end(), [&](const Group& x) { return x.pin == k; });
+    if (g == groups.end()) groups.push_back(Group{k, pr, 1});
+    else ++g->waiting;
+  }
+  for (auto& g : groups) {
+    const auto& front = g.front->req;
+    // While HTTP/3 is only being raced in the background, size the TCP side
+    // as if it did not exist: requests must not queue behind a QUIC dial.
+    const Dial mode = h.h3_racing && front.version != 3 ? Dial::tcp : Dial::auto_;
+    const bool pinned = !front.origin.pin.empty();
+    auto cit = h.connecting_by_pin.find(g.pin);
+    const size_t connecting = cit == h.connecting_by_pin.end() ? 0 : cit->second;
+    size_t want_new;
+    if (h.h2_known || (mode == Dial::auto_ && use_h3(h, front.version, pinned)))
+      want_new = connecting == 0 ? 1 : 0;  // one multiplexed connection is enough
+    else
+      want_new = g.waiting > connecting ? g.waiting - connecting : 0;
+    // An idle connection this group cannot use (its peer is not among the
+    // group's vetted addresses, e.g. after the name moved) gives way to it.
+    auto unusable = [&front](const ClientConn& c) { return !front.origin.allows_peer(c.peer); };
+    while (want_new-- > 0) {
+      // Detached from the pool but not closed yet: close them on every way out.
+      std::vector<std::shared_ptr<ClientConn>> evicted;
+      auto close_evicted = [&evicted] {
+        for (auto& v : evicted) v->close();
+        evicted.clear();
+      };
+      if (opts_.max_connections_per_host && h.conns.size() + h.connecting >= opts_.max_connections_per_host) {
+        auto v = detach_idle(h, unusable);
+        // The limit holds for this group: wait for a connection to free up.
+        // A later group (another pin) may still have one it can evict.
+        if (!v) break;
+        evicted.push_back(std::move(v));
       }
-      if (!victim) break;
-      victim->close();
-      if (opts_.max_connections && total_conns_ >= opts_.max_connections) break;
+      if (opts_.max_connections && total_conns_ >= opts_.max_connections) {
+        // Evict an idle connection: first one of this host this group cannot use, else another host's.
+        if (auto v = detach_idle(h, unusable)) {
+          evicted.push_back(std::move(v));
+        } else {
+          std::shared_ptr<ClientConn> victim;
+          for (auto& [k, other] : hosts_) {
+            if (&other == &h) continue;
+            for (auto& c : other.conns)
+              if (c->active() == 0 && (!victim || c->idle_since < victim->idle_since)) victim = c;
+          }
+          if (!victim) {
+            close_evicted();
+            return;
+          }
+          victim->close();
+          if (opts_.max_connections && total_conns_ >= opts_.max_connections) {
+            close_evicted();
+            return;
+          }
+        }
+      }
+      close_evicted();
+      open_connection(h, front.origin, front.connect_timeout, front.version, mode);
     }
-    open_connection(h, front_version, mode);
   }
 }
 
-void Pool::open_connection(Host& h, int version, Dial mode) {
+void Pool::open_connection(Host& h, const Origin& dial, double timeout, int version, Dial mode) {
   const bool race = mode == Dial::race;
-  if (!race) ++h.connecting;
+  if (!race) {
+    ++h.connecting;
+    ++h.connecting_by_pin[dial.pin_id];
+  }
   ++total_conns_;
   std::string key = h.origin.key();
   auto self = shared_from_this();
   std::weak_ptr<ConnOwner> owner = std::static_pointer_cast<ConnOwner>(self);
-  double timeout = h.waiting.empty() ? 10.0 : h.waiting.front()->req.connect_timeout;
+  const std::string dial_pin = dial.pin_id;
 
-  if (mode != Dial::tcp && use_h3(h, version)) {
+  if (mode != Dial::tcp && use_h3(h, version, !dial.pin.empty())) {
     uint16_t port = h.origin.port;
     auto it = alt_svc_.find(key);
     if (version != 3 && it != alt_svc_.end()) port = it->second.port;
-    connect_h3(io_, h.origin, port, opts_.quic_tls, opts_.limits, timeout, owner,
-               [self, key, version, race](std::shared_ptr<ClientConn> c, Error e) {
+    connect_h3(io_, dial, port, opts_.quic_tls, opts_.limits, timeout, owner,
+               [self, key, dial_pin, version, race](std::shared_ptr<ClientConn> c, Error e) {
                  // 3 = HTTP/3 forced by the request, 13 = chosen via Alt-Svc
-                 self->on_connected(key, std::move(c), std::move(e), version == 3 ? 3 : 13, race);
+                 self->on_connected(key, dial_pin, std::move(c), std::move(e), version == 3 ? 3 : 13, race);
                });
     return;
   }
 
   ConnectSpec spec;
-  spec.origin = h.origin;
+  spec.origin = dial;
   spec.timeout = timeout;
   spec.happy_eyeballs_delay = opts_.happy_eyeballs_delay;
   spec.local_address = opts_.local_address;
   spec.proxy = opts_.proxy.scheme.empty() ? nullptr : &opts_.proxy;
   if (h.origin.secure()) spec.tls = (version == 1 || !opts_.http2) ? opts_.tls_h1 : opts_.tls;
+  const bool via_proxy = spec.proxy != nullptr;
+  const bool pinned = !dial.pin.empty();
+  // Through a proxy the peer that matters is the tunnel target (pinned: pin[0]).
+  std::string tunnel_peer = via_proxy && pinned ? dial.pin.front() : std::string();
   connect_transport(io_, std::move(spec),
-                    [self, key, version, owner](std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info, Error e) {
+                    [self, key, dial_pin, version, owner, via_proxy, pinned, tunnel_peer](
+                        std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info, Error e) {
                       if (e) {
-                        self->on_connected(key, nullptr, std::move(e), version, false);
+                        self->on_connected(key, dial_pin, nullptr, std::move(e), version, false);
                         return;
                       }
                       auto hit = self->hosts_.find(key);
                       if (hit == self->hosts_.end() || self->closed_) {
                         t->close();
-                        self->on_connected(key, nullptr, Error::make(ErrorKind::cancelled, "pool closed"), version, false);
+                        self->on_connected(key, dial_pin, nullptr, Error::make(ErrorKind::cancelled, "pool closed"), version, false);
                         return;
                       }
                       const Origin& origin = hit->second.origin;
                       bool h2 = (info && info->alpn == "h2") || (!info && version == 2);
                       if (version == 2 && !h2) {
                         t->close();
-                        self->on_connected(key, nullptr, Error::make(ErrorKind::protocol, "server does not support HTTP/2"), version, false);
+                        self->on_connected(key, dial_pin, nullptr, Error::make(ErrorKind::protocol, "server does not support HTTP/2"), version, false);
                         return;
                       }
                       std::shared_ptr<ClientConn> conn;
@@ -261,13 +349,15 @@ void Pool::open_connection(Host& h, int version, Dial mode) {
                         conn = make_h2_client_conn(t, info, origin, self->opts_.limits, owner);
                         if (!conn) {
                           t->close();
-                          self->on_connected(key, nullptr, Error::make(ErrorKind::internal, "HTTP/2 unavailable"), version, false);
+                          self->on_connected(key, dial_pin, nullptr, Error::make(ErrorKind::internal, "HTTP/2 unavailable"), version, false);
                           return;
                         }
                       } else {
                         H1ClientOptions o;
                         o.limits = self->opts_.limits;
-                        if (!self->opts_.proxy.scheme.empty() && self->opts_.proxy.scheme == "http" && !origin.secure()) {
+                        // (A pinned origin is tunnelled: see connect_transport.)
+                        if (!self->opts_.proxy.scheme.empty() && self->opts_.proxy.scheme == "http" && !origin.secure() &&
+                            !pinned) {
                           o.absolute_form = true;
                           o.proxy_authorization = self->opts_.proxy.authorization;
                         }
@@ -275,19 +365,30 @@ void Pool::open_connection(Host& h, int version, Dial mode) {
                         c1->start();
                         conn = c1;
                       }
-                      self->on_connected(key, std::move(conn), {}, version, false);
+                      if (via_proxy) {
+                        conn->peer = tunnel_peer;
+                      } else {
+                        asio::error_code aec;
+                        auto peer = asio::ip::make_address(t->remote_address(), aec);
+                        if (!aec) conn->peer = canonical_address(peer);
+                      }
+                      self->on_connected(key, dial_pin, std::move(conn), {}, version, false);
                     });
 }
 
-void Pool::on_connected(const std::string& key, std::shared_ptr<ClientConn> c, Error err, int version,
-                        bool race) {
+void Pool::on_connected(const std::string& key, const std::string& dial_pin, std::shared_ptr<ClientConn> c,
+                        Error err, int version, bool race) {
   auto it = hosts_.find(key);
   if (it == hosts_.end()) {
     if (c) c->close();
     return;
   }
   Host& h = it->second;
-  if (!race && h.connecting) --h.connecting;
+  if (!race) {
+    if (h.connecting) --h.connecting;
+    auto cp = h.connecting_by_pin.find(dial_pin);
+    if (cp != h.connecting_by_pin.end() && --cp->second == 0) h.connecting_by_pin.erase(cp);
+  }
   bool h3_auto = version == 13;  // HTTP/3 chosen through Alt-Svc
   if (h3_auto) h.h3_racing = false;
   if (err || !c) {
@@ -309,11 +410,19 @@ void Pool::on_connected(const std::string& key, std::shared_ptr<ClientConn> c, E
       dispatch(h);
       return;
     }
-    // Fail the oldest waiting request that has not started yet.
-    while (!h.waiting.empty()) {
-      auto pr = h.waiting.front();
-      h.waiting.pop_front();
-      if (pr->done()) continue;
+    // Fail the oldest waiting request this dial was for (same pin): a
+    // request pinned elsewhere does not pay for an address it never vetted.
+    for (auto it = h.waiting.begin(); it != h.waiting.end();) {
+      auto pr = *it;
+      if (pr->done()) {
+        it = h.waiting.erase(it);
+        continue;
+      }
+      if (pr->req.origin.pin_id != dial_pin) {
+        ++it;
+        continue;
+      }
+      h.waiting.erase(it);
       pr->fail(err ? err : Error::make(ErrorKind::connect, "connection failed"));
       break;
     }

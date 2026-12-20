@@ -12,10 +12,10 @@ namespace {
 using Endpoints = std::vector<tcp::endpoint>;
 
 // Interleave address families, starting with the first returned (RFC 8305 4).
-Endpoints interleave(const tcp::resolver::results_type& res) {
+Endpoints interleave(const Endpoints& in) {
   Endpoints v6, v4, out;
-  for (auto& e : res) (e.endpoint().address().is_v6() ? v6 : v4).push_back(e.endpoint());
-  bool six_first = !res.empty() && res.begin()->endpoint().address().is_v6();
+  for (auto& e : in) (e.address().is_v6() ? v6 : v4).push_back(e);
+  bool six_first = !in.empty() && in.front().address().is_v6();
   auto& a = six_first ? v6 : v4;
   auto& b = six_first ? v4 : v6;
   for (size_t i = 0; i < std::max(a.size(), b.size()); ++i) {
@@ -72,7 +72,10 @@ struct Connector : std::enable_shared_from_this<Connector> {
       via_proxy = true;
       connect_host = px->host;
       connect_port = px->port;
-      tunnel = px->scheme.rfind("socks", 0) == 0 || spec.origin.secure() || spec.force_tunnel;
+      // A pinned origin is always tunnelled: a forwarding proxy would look
+      // the name up itself.
+      tunnel = px->scheme.rfind("socks", 0) == 0 || spec.origin.secure() || spec.force_tunnel ||
+               !spec.origin.pin.empty();
       if (px->scheme == "https") {
         finish(nullptr, nullptr, Error::make(ErrorKind::proxy, "https:// proxies are not supported; use http:// or socks5://"));
         return;
@@ -80,6 +83,26 @@ struct Connector : std::enable_shared_from_this<Connector> {
     } else {
       connect_host = spec.origin.host;
       connect_port = spec.origin.port;
+      if (!spec.origin.pin.empty()) {
+        // Pinned: dial exactly the vetted addresses, no DNS lookup.
+        Endpoints pinned;
+        for (const auto& a : spec.origin.pin) {
+          asio::error_code ec;
+          auto addr = pinned_address(a, ec);
+          if (ec) {
+            finish(nullptr, nullptr, Error::make(ErrorKind::invalid, "invalid pinned address: " + printable(a, 64)));
+            return;
+          }
+          pinned.emplace_back(addr, connect_port);
+        }
+        eps = interleave(pinned);
+        // Asynchronously, like a lookup: the caller never sees its callback
+        // run from inside connect_transport().
+        asio::post(io.context(), [self] {
+          if (!self->done) self->attempt();
+        });
+        return;
+      }
     }
     resolver.async_resolve(connect_host, std::to_string(connect_port),
                            [self](const asio::error_code& ec, tcp::resolver::results_type res) {
@@ -90,7 +113,9 @@ struct Connector : std::enable_shared_from_this<Connector> {
                                                                                 (ec ? ec.message() : "no addresses")));
                                return;
                              }
-                             self->eps = interleave(res);
+                             Endpoints all;
+                             for (auto& e : res) all.push_back(e.endpoint());
+                             self->eps = interleave(all);
                              self->attempt();
                            });
   }
@@ -165,7 +190,9 @@ struct Connector : std::enable_shared_from_this<Connector> {
   void http_connect(tcp::socket s) {
     auto sock = std::make_shared<tcp::socket>(std::move(s));
     auto req = std::make_shared<std::string>();
-    std::string target = spec.origin.host.find(':') != std::string::npos ? "[" + spec.origin.host + "]" : spec.origin.host;
+    // Pinned: ask the proxy for the vetted address, not the name.
+    const std::string& host = spec.origin.pin.empty() ? spec.origin.host : spec.origin.pin.front();
+    std::string target = host.find(':') != std::string::npos ? "[" + host + "]" : host;
     target += ":" + std::to_string(spec.origin.port);
     *req = "CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n";
     if (!spec.proxy->authorization.empty()) {
@@ -231,7 +258,9 @@ struct Connector : std::enable_shared_from_this<Connector> {
         auto send_connect = [=] {
           auto req = std::make_shared<std::string>(std::string("\x05\x01\x00", 3));
           asio::error_code aec;
-          auto ip = asio::ip::make_address(self->spec.origin.host, aec);
+          const auto& pin = self->spec.origin.pin;
+          auto ip = pin.empty() ? asio::ip::make_address(self->spec.origin.host, aec) : pinned_address(pin.front(), aec);
+          if (aec && !pin.empty()) return fail("invalid pinned address");
           if (!aec && ip.is_v4()) {
             req->push_back('\x01');
             auto b = ip.to_v4().to_bytes();

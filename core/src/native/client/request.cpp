@@ -1,6 +1,49 @@
 #include "client/request.hpp"
 
+#include <algorithm>
+
 namespace wh {
+
+Error set_pin(Origin& o, const std::vector<std::string>& addresses) {
+  if (addresses.size() > kMaxPinnedAddresses)
+    return Error::make(ErrorKind::invalid, "too many pinned addresses (at most " +
+                                               std::to_string(kMaxPinnedAddresses) + ")");
+  std::vector<std::string> pin;
+  for (const auto& s : addresses) {
+    // make_address accepts numeric forms only (inet_pton; a scope id after
+    // '%' for IPv6): never a name, so this cannot trigger a lookup.
+    asio::error_code ec;
+    asio::ip::address a;
+    if (!s.empty() && s.size() <= 64) a = asio::ip::make_address(s, ec);
+    if (s.empty() || s.size() > 64 || ec)
+      return Error::make(ErrorKind::invalid, "invalid pinned address: " + printable(s, 64));
+    std::string canon = canonical_address(a);
+    if (std::find(pin.begin(), pin.end(), canon) == pin.end()) pin.push_back(std::move(canon));
+  }
+  std::string id;
+  for (const auto& a : pin) {
+    if (!id.empty()) id += ',';
+    id += a;
+  }
+  o.pin = std::move(pin);
+  o.pin_id = std::move(id);
+  return {};
+}
+
+bool Origin::allows_peer(const std::string& peer) const {
+  if (pin.empty()) return true;
+  return !peer.empty() && std::find(pin.begin(), pin.end(), peer) != pin.end();
+}
+
+std::string canonical_address(const asio::ip::address& a) {
+  if (a.is_v6() && a.to_v6().is_v4_mapped())
+    return asio::ip::make_address_v4(asio::ip::v4_mapped, a.to_v6()).to_string();
+  return a.to_string();
+}
+
+asio::ip::address pinned_address(const std::string& a, asio::error_code& ec) {
+  return asio::ip::make_address(a, ec);
+}
 
 std::string Origin::authority() const {
   std::string h = host.find(':') != std::string::npos ? "[" + host + "]" : host;

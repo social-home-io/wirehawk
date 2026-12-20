@@ -8,16 +8,18 @@ The sync and async clients only differ in how they wait for the native pool.
 
 from __future__ import annotations
 
+import inspect
 import threading
 import warnings
 import weakref
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, fields, replace
-from typing import TYPE_CHECKING, Any, Final, TypedDict, Unpack
+from typing import TYPE_CHECKING, Any, ClassVar, Final, TypedDict, Unpack
+from urllib.parse import urlsplit
 
 from wirehawk import _core
 from wirehawk._runtime import EngineProvider, abandon_after_fork, on_fork_child
-from wirehawk.exceptions import InvalidRequestError, WebSocketHandshakeError
+from wirehawk.exceptions import ConnectError, ConnectTimeout, InvalidRequestError, WebSocketHandshakeError
 from wirehawk.http import URL, Headers, HeadersInput, QueryParams
 from wirehawk.http.cookies import iter_cookie_pairs
 from wirehawk.http.url import _shown
@@ -25,7 +27,9 @@ from wirehawk.json import JSONCodec
 from wirehawk.tls import TLSConfig
 from wirehawk.websocket import WebSocketConfig
 
+from ._dns import DNSCache
 from ._pool import PoolGroup
+from .addresses import AddressFilter, Resolver, check_resolver_result, literal_address, vet
 from .auth import Auth, BasicAuth, FunctionAuth, NoAuth
 from .config import (
     ClientConfig,
@@ -134,6 +138,9 @@ class ClientOptions(TypedDict, total=False):
     local_address: str | None
     happy_eyeballs_delay: float
     io_threads: int | None
+    address_filter: AddressFilter | None
+    resolver: Resolver | None
+    dns_cache_ttl: float | None
     # shortcuts
     verify: bool | str
     cert: str | tuple[str, str] | tuple[str, str, str]
@@ -142,9 +149,25 @@ class ClientOptions(TypedDict, total=False):
 
 
 _CONFIG_FIELDS = frozenset(f.name for f in fields(ClientConfig))
+_REQUEST_OPTION_FIELDS = (
+    "connect_timeout",
+    "read_timeout",
+    "write_timeout",
+    "pool_timeout",
+    "stream",
+    "decompress",
+    "max_body_size",
+    "max_decoded_size",
+    "version",
+)
 #: Headers that belong to the original origin: dropped on any origin change
 #: (an explicit Host would otherwise send the old name to the new server).
 _STRIP_ON_REDIRECT = ("authorization", "cookie", "host", "proxy-authorization")
+
+
+def _is_async_callable(fn: object) -> bool:
+    call = type(fn).__call__ if callable(fn) and not inspect.isfunction(fn) else None
+    return inspect.iscoroutinefunction(fn) or (call is not None and inspect.iscoroutinefunction(call))
 
 
 def _coerce_auth(auth: AuthInput) -> Auth:
@@ -241,6 +264,8 @@ class WebSocketOpen:
 
     pool: _core.Pool
     target: URL
+    #: ``target`` as http(s): what the pool and the address vetting see.
+    url: URL
     headers: list[tuple[str, str]]
     options: _core.RequestOptions
     ws_options: _core.WsOptions
@@ -251,6 +276,13 @@ class WebSocketOpen:
         """Positional arguments of the native ``Pool.websocket[_sync]`` call."""
         t = self.target
         return (t.scheme, t.host, t.effective_port, t.target, self.headers, self.options, self.ws_options)
+
+    def with_options(
+        self, options: _core.RequestOptions
+    ) -> tuple[str, str, int, str, list[tuple[str, str]], _core.RequestOptions, _core.WsOptions]:
+        """:attr:`native_args` with other request options (the connect budget after a lookup)."""
+        t = self.target
+        return (t.scheme, t.host, t.effective_port, t.target, self.headers, options, self.ws_options)
 
     def check_subprotocol(self, native_ws: _core.WebSocket, protocol: str | None) -> None:
         """Abort and raise when the server picked a subprotocol that was not offered."""
@@ -272,6 +304,9 @@ def _reset_clients_after_fork() -> None:
 class BaseClient:
     """State and request-building shared by the sync and async clients."""
 
+    #: Whether ``ClientConfig.resolver`` may be a coroutine function (only the async client awaits it).
+    _awaits_resolver: ClassVar[bool] = True
+
     def __init__(
         self,
         config: ClientConfig | None = None,
@@ -282,6 +317,8 @@ class BaseClient:
     ) -> None:
         self.config: ClientConfig = resolve_config(config, overrides)
         cfg = self.config
+        if cfg.resolver is not None and not self._awaits_resolver and _is_async_callable(cfg.resolver):
+            raise TypeError(f"an async resolver needs AsyncClient; {type(self).__name__} calls it synchronously")
         self.auth: Auth = _coerce_auth(auth)
         if isinstance(cookies, bool):
             raise TypeError("cookies= takes the initial cookies (a mapping); use cookie_jar=False to disable the jar")
@@ -304,6 +341,9 @@ class BaseClient:
         self._env_proxies: dict[tuple[str, str, int], ProxyConfig | None] = {}
         self._bridge: LoopBridge | None = None  # last event loop bridge (async client)
         self._default_options: list[_core.RequestOptions | None] = [None, None]  # [stream=False, True]
+        #: Resolve and vet in Python, then pin the native connect (see addresses.py).
+        self._pinning = cfg.address_filter is not None or cfg.resolver is not None
+        self._dns_cache = DNSCache(cfg.dns_cache_ttl)
         _clients.add(self)
 
     def _after_fork(self) -> None:
@@ -494,6 +534,52 @@ class BaseClient:
             self._options(request, stream),
         )
 
+    # ------------------------------------------- address vetting / pinning
+    def clear_dns_cache(self, host: str | None = None) -> None:
+        """Forget this client's cached answer for ``host`` (as in URLs, e.g. ``"example.com"``), or all of them.
+
+        Only this client's cache (``ClientConfig.dns_cache_ttl``); other
+        clients keep theirs. Lookups running now are not stored afterwards.
+        """
+        self._dns_cache.clear(host)
+
+    def _pin_literal(self, url: URL) -> list[str] | None:
+        """The vetted pin of an IP-literal host (no lookup); ``None`` when the host is a name to resolve."""
+        literal = literal_address(url.host)
+        if literal is not None:
+            return vet(url.host, url.effective_port, [literal], self.config.address_filter)
+        proxy = self._proxy_for(url)
+        if proxy is not None and urlsplit(proxy.normalized_url).scheme.lower() == "socks5h":
+            # The proxy would resolve the name itself: nothing local could vet
+            # (or pin) the address it connects to. (An IP literal is fine.)
+            raise InvalidRequestError(
+                "a socks5h:// proxy resolves host names remotely, so address_filter / resolver cannot vet them; "
+                "use socks5:// (resolved and pinned locally)"
+            )
+        return None
+
+    def _pin_vet(self, url: URL, result: object) -> list[str]:
+        """Vet resolver output for ``url``: the addresses to pin the connect to."""
+        return vet(url.host, url.effective_port, check_resolver_result(url.host, result), self.config.address_filter)
+
+    @staticmethod
+    def _charge_lookup(url: URL, options: _core.RequestOptions, elapsed: float) -> _core.RequestOptions:
+        """``options`` with the time spent resolving taken off the connect budget."""
+        if elapsed < 0.001:
+            return options  # cached answer or IP literal: keep the shared options object
+        remaining = options.connect_timeout - elapsed
+        if remaining <= 0:
+            raise ConnectTimeout(f"timed out resolving {url.host}")
+        charged = _core.RequestOptions()
+        for name in _REQUEST_OPTION_FIELDS:
+            setattr(charged, name, getattr(options, name))
+        charged.connect_timeout = remaining
+        return charged
+
+    @staticmethod
+    def _resolver_error(url: URL, exc: OSError) -> ConnectError:
+        return ConnectError(f"cannot resolve {url.host}: {exc.strerror or exc}")
+
     def _store_cookies(self, response: Response) -> None:
         if self.config.cookie_jar and response._native.has_header("set-cookie"):
             set_cookie = response.headers.get_all("set-cookie")
@@ -635,6 +721,7 @@ class BaseClient:
         return WebSocketOpen(
             pool=pool,
             target=target,
+            url=http_url,
             headers=self._wire_headers(req),
             options=self._options(req, False),
             ws_options=(config or self.config.websocket).to_native(),

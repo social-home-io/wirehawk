@@ -918,6 +918,21 @@ struct H3Dialer : std::enable_shared_from_this<H3Dialer> {
         self->finish(nullptr, Error::make(ErrorKind::timeout, "HTTP/3 connect timed out", ErrorDetail::connect_timeout));
       });
     }
+    if (!origin.pin.empty()) {
+      // Pinned: exactly the vetted addresses, no DNS lookup.
+      for (const auto& a : origin.pin) {
+        asio::error_code ec;
+        auto addr = pinned_address(a, ec);
+        if (ec) {
+          finish(nullptr, Error::make(ErrorKind::invalid, "invalid pinned address: " + printable(a, 64)));
+          return;
+        }
+        eps.emplace_back(addr, port);
+      }
+      timer.cancel();
+      asio::post(io.context(), [self] { self->attempt(); });
+      return;
+    }
     resolver.async_resolve(origin.host, std::to_string(port),
                            [self](const asio::error_code& ec, asio::ip::udp::resolver::results_type res) {
                              if (!self->cb) return;
@@ -950,6 +965,7 @@ struct H3Dialer : std::enable_shared_from_this<H3Dialer> {
     auto c = std::make_shared<h3::H3ClientConn>(io, tls, limits);
     c->bind_self(std::static_pointer_cast<void>(c));
     c->origin = origin;
+    c->peer = canonical_address(ep.address());
     c->owner = owner;
     auto self = shared_from_this();
     c->connect(ep, budget, [self](std::shared_ptr<ClientConn> conn, Error e) {

@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import Any, Unpack
 
+from wirehawk import _core
 from wirehawk._runtime import LoopBridge
-from wirehawk.exceptions import ConnectError
+from wirehawk.exceptions import AddressBlockedError, ConnectError, ConnectTimeout
 from wirehawk.http import URL, HeadersInput, QueryParams
 from wirehawk.websocket import AsyncWebSocket, WebSocketConfig
 
 from ._base import USE_CLIENT_DEFAULT, AuthArg, BaseClient, FollowArg, RequestKwargs, TimeoutArg
+from ._dns import system_resolver
 from .config import HTTPVersion
 from .encoding import FilesInput
 from .interceptor import _state
@@ -71,8 +74,13 @@ class AsyncClient(BaseClient):
             start = time.perf_counter()
             try:
                 if interceptor is None:
-                    fut = bridge.loop.create_future()
-                    handle = pool.request(*args, bridge.native, fut)
+                    if self._pinning:
+                        pin, opts = await self._connect_to(request.url, args[-1])
+                        fut = bridge.loop.create_future()
+                        handle = pool.request(*args[:-1], opts, bridge.native, fut, connect_to=pin)
+                    else:
+                        fut = bridge.loop.create_future()
+                        handle = pool.request(*args, bridge.native, fut)
                     try:
                         native = await fut
                     except asyncio.CancelledError:
@@ -81,6 +89,8 @@ class AsyncClient(BaseClient):
                 else:
                     native = await interceptor.send_async(self, request, stream)
                 break
+            except AddressBlockedError:
+                raise  # a policy decision: retrying cannot change it
             except ConnectError:
                 if backoff is None:
                     backoff = self._connect_backoff()
@@ -89,6 +99,39 @@ class AsyncClient(BaseClient):
                     raise
                 await asyncio.sleep(delay)
         return self._response(native, request, time.perf_counter() - start, bridge)
+
+    async def _connect_to(self, url: URL, options: _core.RequestOptions) -> tuple[list[str], _core.RequestOptions]:
+        """Resolve ``url``'s host and vet the answer: the addresses to pin the connect to.
+
+        Returns them with ``options`` charged for the lookup time. Mirrors
+        ``Client._connect_to``; only the waiting differs.
+        """
+        pinned = self._pin_literal(url)
+        if pinned is not None:
+            return pinned, options
+        resolver = self.config.resolver
+        timeout = options.connect_timeout
+        started = time.monotonic()
+        try:
+            if resolver is None:
+                cache = self._dns_cache
+                answer: object = cache.get(url.host)
+                if answer is None:
+                    claim = system_resolver.lookup(url.host)
+                    fresh = await claim.wait_async(timeout)
+                    cache.put(url.host, fresh, claim.started_ns)
+                    answer = fresh
+            else:
+                answer = resolver(url.host, url.effective_port)
+                if inspect.isawaitable(answer):
+                    async with asyncio.timeout(timeout):
+                        answer = await answer
+        except TimeoutError as exc:  # before OSError: TimeoutError is one
+            raise ConnectTimeout(f"timed out resolving {url.host}") from exc
+        except OSError as exc:
+            raise self._resolver_error(url, exc) from exc
+        pin = self._pin_vet(url, answer)
+        return pin, self._charge_lookup(url, options, time.monotonic() - started)
 
     async def request(
         self,
@@ -173,8 +216,13 @@ class AsyncClient(BaseClient):
         """Open a WebSocket (``ws://`` / ``wss://``, or an http(s) URL)."""
         handshake = self._websocket_open(url, headers, subprotocols, config, timeout)
         bridge = self._loop_bridge()
-        fut = bridge.loop.create_future()
-        handle = handshake.pool.websocket(*handshake.native_args, bridge.native, fut)
+        if self._pinning:
+            pin, opts = await self._connect_to(handshake.url, handshake.options)
+            fut = bridge.loop.create_future()
+            handle = handshake.pool.websocket(*handshake.with_options(opts), bridge.native, fut, connect_to=pin)
+        else:
+            fut = bridge.loop.create_future()
+            handle = handshake.pool.websocket(*handshake.native_args, bridge.native, fut)
         try:
             native_ws, _response, protocol, extensions = await fut
         except asyncio.CancelledError:

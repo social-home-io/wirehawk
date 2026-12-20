@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import inspect
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Unpack
 
-from wirehawk.exceptions import ConnectError
+from wirehawk import _core
+from wirehawk.exceptions import AddressBlockedError, ConnectError, ConnectTimeout
 from wirehawk.http import URL, HeadersInput, QueryParams
 from wirehawk.websocket import SyncWebSocket, WebSocketConfig
 
 from ._base import USE_CLIENT_DEFAULT, AuthArg, BaseClient, FollowArg, RequestKwargs, TimeoutArg
+from ._dns import system_resolver
 from .config import HTTPVersion
 from .encoding import FilesInput
 from .interceptor import _state
@@ -34,6 +37,8 @@ class Client(BaseClient):
     ...     r.raise_for_status()
     ...     users = r.json()
     """
+
+    _awaits_resolver = False
 
     # ------------------------------------------------------------- sending
     def send(
@@ -68,10 +73,16 @@ class Client(BaseClient):
             start = time.perf_counter()
             try:
                 if interceptor is None:
-                    native = pool.request_sync(*args)
+                    if self._pinning:
+                        pin, opts = self._connect_to(request.url, args[-1])
+                        native = pool.request_sync(*args[:-1], opts, connect_to=pin)
+                    else:
+                        native = pool.request_sync(*args)
                 else:
                     native = interceptor.send_sync(self, request, stream)
                 break
+            except AddressBlockedError:
+                raise  # a policy decision: retrying cannot change it
             except ConnectError:
                 if backoff is None:
                     backoff = self._connect_backoff()
@@ -80,6 +91,40 @@ class Client(BaseClient):
                     raise
                 time.sleep(delay)
         return self._response(native, request, time.perf_counter() - start)
+
+    def _connect_to(self, url: URL, options: _core.RequestOptions) -> tuple[list[str], _core.RequestOptions]:
+        """Resolve ``url``'s host and vet the answer: the addresses to pin the connect to.
+
+        Returns them with ``options`` charged for the lookup time. Mirrors
+        ``AsyncClient._connect_to``; only the waiting differs.
+        """
+        pinned = self._pin_literal(url)
+        if pinned is not None:
+            return pinned, options
+        resolver = self.config.resolver
+        timeout = options.connect_timeout
+        started = time.monotonic()
+        try:
+            if resolver is None:
+                cache = self._dns_cache
+                answer: object = cache.get(url.host)
+                if answer is None:
+                    claim = system_resolver.lookup(url.host)
+                    fresh = claim.wait(timeout)
+                    cache.put(url.host, fresh, claim.started_ns)
+                    answer = fresh
+            else:
+                answer = resolver(url.host, url.effective_port)
+                if inspect.isawaitable(answer):  # refused at construction for coroutine functions
+                    if inspect.iscoroutine(answer):
+                        answer.close()
+                    raise TypeError("an async resolver needs AsyncClient; Client calls it synchronously")
+        except TimeoutError as exc:  # before OSError: TimeoutError is one
+            raise ConnectTimeout(f"timed out resolving {url.host}") from exc
+        except OSError as exc:
+            raise self._resolver_error(url, exc) from exc
+        pin = self._pin_vet(url, answer)
+        return pin, self._charge_lookup(url, options, time.monotonic() - started)
 
     def request(
         self,
@@ -168,7 +213,12 @@ class Client(BaseClient):
     ) -> SyncWebSocket:
         """Open a WebSocket (``ws://`` / ``wss://``, or an http(s) URL)."""
         handshake = self._websocket_open(url, headers, subprotocols, config, timeout)
-        native_ws, _response, protocol, extensions = handshake.pool.websocket_sync(*handshake.native_args)
+        if self._pinning:
+            pin, opts = self._connect_to(handshake.url, handshake.options)
+            result = handshake.pool.websocket_sync(*handshake.with_options(opts), connect_to=pin)
+        else:
+            result = handshake.pool.websocket_sync(*handshake.native_args)
+        native_ws, _response, protocol, extensions = result
         handshake.check_subprotocol(native_ws, protocol)
         return SyncWebSocket(native_ws, subprotocol=protocol, extensions=extensions, codec=self.config.json)
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import ipaddress
+import math
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -15,6 +16,8 @@ from wirehawk.http import Headers, HeadersInput
 from wirehawk.json import JSONCodec, default_codec
 from wirehawk.tls import TLSConfig
 from wirehawk.websocket import WebSocketConfig
+
+from .addresses import AddressFilter, Resolver
 
 __all__ = [
     "ClientConfig",
@@ -277,6 +280,38 @@ class ClientConfig:
     local_address: str | None = None
     happy_eyeballs_delay: float = 0.25
     io_threads: int | None = None  # None: share the process-wide engine
+    #: SSRF guard: ``address_filter(host, address, port)`` is called for every
+    #: address a request's host resolves to (an IP-literal host included),
+    #: on the calling thread, before anything is connected; only addresses it
+    #: returns ``True`` for are dialled, and the connection is pinned to them
+    #: (no second DNS lookup). Applies to every redirect hop, retry,
+    #: WebSocket and HTTP/3 connect. None allowed: :class:`~wirehawk.AddressBlockedError`.
+    #: See :func:`~wirehawk.client.public_address_only` and the README.
+    address_filter: AddressFilter | None = None
+    #: ``resolver(host, port) -> addresses``: replaces the (cached) system
+    #: resolver and pins requests to its answer (then filtered by
+    #: ``address_filter``); called on every request. A plain function is
+    #: called directly by both clients (blocking the event loop under
+    #: :class:`~wirehawk.client.AsyncClient`) and is not interrupted by the
+    #: connect timeout (an overrun raises ``ConnectTimeout`` once it
+    #: returns); a coroutine function is only accepted by ``AsyncClient``
+    #: (``Client`` raises ``TypeError``), which cancels it at the timeout.
+    #: Lookup time is taken off the connect timeout.
+    #: TLS and the ``Host`` header still use the host name.
+    resolver: Resolver | None = None
+    #: Seconds this client reuses a system-resolver answer for a host name
+    #: (used when ``address_filter`` / ``resolver`` makes the client resolve
+    #: names itself; a custom ``resolver`` is not cached). ``None`` or ``0``:
+    #: no caching. Per client: see ``clear_dns_cache()``. ``address_filter``
+    #: still runs on every request, cached answer or not.
+    dns_cache_ttl: float | None = 10.0
+
+    def __post_init__(self) -> None:
+        ttl = self.dns_cache_ttl
+        if ttl is not None and (
+            isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not math.isfinite(ttl) or ttl < 0
+        ):
+            raise ValueError(f"dns_cache_ttl must be None or a finite number >= 0, not {ttl!r}")
 
     def default_headers(self) -> Headers:
         h = Headers(self.headers)
