@@ -392,16 +392,24 @@ def post_oversized_raw(port: int, path: str, size: int = 5000) -> tuple[str, byt
         return "closed", out
 
 
+@pytest.mark.parametrize("middleware", [False, True])
 @pytest.mark.parametrize("how", ["bug", "abort"])
 @pytest.mark.parametrize("handler", ["async", "sync"])
 @pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
-def test_rejected_body_after_the_response_started_drops_the_connection(serve, caplog, mode, handler, how):
+def test_rejected_body_after_the_response_started_drops_the_connection(serve, caplog, mode, handler, how, middleware):
     # Regression: once a response has started, the protocol cannot send its 413 any more,
     # so an abort (explicit, or the dispatcher's after an error) must still drop the
-    # exchange instead of hanging the connection or completing a truncated 200.
+    # exchange instead of hanging the connection or completing a truncated 200. With an
+    # async middleware the sync handler's view must see the start on the async request.
     if mode is ExecutionMode.THREADED and handler == "async":
         pytest.skip("threaded mode runs sync handlers only")
-    app = Application()
+    if mode is ExecutionMode.THREADED and middleware:
+        pytest.skip("threaded mode takes SyncMiddleware, which shares the request")
+
+    async def passthrough(request: Request, handler: Callable[[Request], Awaitable[object]]) -> object:
+        return await handler(request)
+
+    app = Application(middlewares=[passthrough] if middleware else [])
 
     async def upload(request: Request) -> StreamResponse:
         resp = StreamResponse()

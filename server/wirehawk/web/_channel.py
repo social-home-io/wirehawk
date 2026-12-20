@@ -120,16 +120,16 @@ class AsyncChannel:
 class SyncChannel:
     """Blocking exchange operations (any thread; the GIL is released while waiting)."""
 
-    __slots__ = ("_aborted", "_ex", "_finished", "_parent", "prepare_state", "started")
+    __slots__ = ("_aborted", "_ex", "_finished", "_parent", "_started", "prepare_state")
 
     is_async = False
 
     def __init__(self, ex: _core.Exchange, parent: AsyncChannel | None = None) -> None:
         self._ex = ex
         #: The async channel of the same exchange (a sync handler behind async
-        #: middlewares): its abort and completion state is shared with it.
+        #: middlewares): its start, abort and completion state is shared with it.
         self._parent = parent
-        self.started = False
+        self._started = False
         self._aborted = False
         self._finished = False
         #: (response, state) of the on_response_prepare step (see response.py).
@@ -138,6 +138,17 @@ class SyncChannel:
     @property
     def exchange(self) -> _core.Exchange:
         return self._ex
+
+    @property
+    def started(self) -> bool:
+        """A response head was (or is being) sent, through this view or the async request it belongs to."""
+        return self._started or (self._parent is not None and self._parent.started)
+
+    @started.setter
+    def started(self, value: bool) -> None:
+        self._started = value
+        if value and self._parent is not None:
+            self._parent.started = True
 
     @property
     def aborted(self) -> bool:
