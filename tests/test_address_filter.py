@@ -422,6 +422,7 @@ async def test_resolver_errors(kind: str) -> None:
         (static_resolver({}), ConnectError, "resolve"),
         (lambda h, p: [], ConnectError, "no addresses"),
         (lambda h, p: ["not an ip"], ConnectError, "invalid"),
+        (lambda h, p: ["127.0.0.1", 42], ConnectError, r"invalid address \(int\)"),
         (lambda h, p: "127.0.0.1", TypeError, "iterable"),
         (times_out, ConnectTimeout, "resolving"),
     ]
@@ -1284,3 +1285,58 @@ def test_native_pin_validation() -> None:
         for bad in (["not-an-ip"], ["127.0.0.1:80"], ["[::1]"], [""], ["127.0.0.1"] * 65):
             with pytest.raises(InvalidRequestError):
                 pool.request_sync("GET", "http", "a.test", 80, "/", [], None, opts, connect_to=bad)
+
+
+def test_system_lookup_limits_unique_valid_addresses(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    def info(address: str) -> tuple[int, int, int, str, tuple[str, int]]:
+        return (socket.AF_INET, socket.SOCK_STREAM, 0, "", (address, 0))
+
+    monkeypatch.setattr(_dns, "MAX_ADDRESSES", 2)
+    results = Mock(return_value=[info(a) for a in ["bad", "192.0.2.1", "192.0.2.1", "192.0.2.2", "192.0.2.3"]])
+    monkeypatch.setattr(socket, "getaddrinfo", results)
+    assert _dns._getaddrinfo("svc.test") == (ip("192.0.2.1"), ip("192.0.2.2"))
+
+    results.return_value = [info("bad")]
+    with pytest.raises(socket.gaierror) as exc:
+        _dns._getaddrinfo("svc.test")
+    assert exc.value.errno == socket.EAI_NONAME
+
+
+def test_custom_resolver_limits_addresses(monkeypatch: pytest.MonkeyPatch) -> None:
+    from wirehawk.client import addresses
+
+    monkeypatch.setattr(addresses, "MAX_ADDRESSES", 2)
+    result = addresses.check_resolver_result("svc.test", ["192.0.2.1", "::1", "192.0.2.3"])
+    assert result == [ip("192.0.2.1"), ip("::1")]
+
+
+def test_dns_cache_reclaims_expired_entries_before_evicting_live_ones(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    clock = Mock()
+    monkeypatch.setattr(_dns, "time", clock)
+    monkeypatch.setattr(_dns, "MAX_ENTRIES", 3)
+    cache = _dns.DNSCache(10)
+    answer = (ip("192.0.2.1"),)
+    clock.monotonic.return_value = 0
+    for host in ("first", "second"):
+        cache.put(host, answer, 1)
+    # Refresh the oldest entry while there is still room.
+    clock.monotonic.return_value = 5
+    cache.put("first", answer, 2)
+    cache.put("third", answer, 2)
+    clock.monotonic.return_value = 10
+    cache.put("fourth", answer, 3)
+    assert len(cache) == 3
+    assert cache.get("first") == cache.get("third") == cache.get("fourth") == answer
+
+
+async def test_async_wait_after_lookup_finished() -> None:
+    answer = (ip("192.0.2.1"),)
+    resolver = _dns.SystemResolver(lambda host: answer)
+    claim = resolver.lookup("svc.test")
+    assert await asyncio.to_thread(claim._lookup.done.wait, 2)
+    assert await claim.wait_async(0) == answer
+    assert claim._lookup.waiters == 0

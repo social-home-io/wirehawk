@@ -1172,3 +1172,75 @@ async def test_async_dispatch_reraises_fatal_exceptions(exc: BaseException) -> N
             dispatcher._run_sync(sreq, next(iter(sync_app_.router)))
         assert sync_ex.aborted == 1 and sync_ex.responses == []
     workers.stop()
+
+
+class _DisconnectedExchange(_ScriptedExchange):
+    def respond(self, status: int, headers: object, body: object) -> None:
+        super().respond(status, headers, body)
+        raise BrokenPipeError
+
+
+@pytest.mark.parametrize("sync", [True, False])
+async def test_dispatch_aborts_if_error_page_cannot_be_sent(sync: bool) -> None:
+    from unittest.mock import Mock
+
+    from wirehawk.web._dispatch import AsyncDispatcher, ThreadedDispatcher
+    from wirehawk.web.routing import MatchInfo
+
+    app = _raising_app(ValueError("bug"), sync=sync)
+    ex = _DisconnectedExchange()
+    if sync:
+        ThreadedDispatcher(app)(ex)  # type: ignore[arg-type]
+    else:
+        bridge = LoopBridge.current()
+        dispatcher = AsyncDispatcher(app, bridge, Mock(), Mock())
+        request = Request(AsyncChannel(ex, bridge), app, MatchInfo())  # type: ignore[arg-type]
+        await dispatcher._run(request, next(iter(app.router)).handler)
+    assert ex.responses == [500]
+    assert ex.aborted == 1
+
+
+@pytest.mark.parametrize("sync", [True, False])
+@pytest.mark.parametrize("failure", [BrokenPipeError, asyncio.CancelledError, SystemExit])
+async def test_dispatch_aborts_websocket_on_failure(sync: bool, failure: type[BaseException]) -> None:
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    from wirehawk.web._dispatch import AsyncDispatcher, ThreadedDispatcher
+    from wirehawk.web.routing import MatchInfo
+    from wirehawk.websocket import AsyncWebSocket, CloseCode, SyncWebSocket
+
+    app = Application()
+    ex = _ScriptedExchange()
+    ws = Mock(spec=SyncWebSocket if sync else AsyncWebSocket, closed=False)
+    ws.close.side_effect = failure
+
+    def accept(request: Request | SyncRequest) -> None:
+        request._websocket = ws
+        if failure is SystemExit:
+            raise SystemExit
+
+    expected = nullcontext() if failure is BrokenPipeError else pytest.raises(failure)
+    if sync:
+        app.get("/")(accept)
+        dispatcher = ThreadedDispatcher(app)
+        with expected:
+            dispatcher(ex)  # type: ignore[arg-type]
+    else:
+
+        async def handler(request: Request) -> None:
+            accept(request)
+
+        bridge = LoopBridge.current()
+        request = Request(AsyncChannel(ex, bridge), app, MatchInfo())  # type: ignore[arg-type]
+        dispatch = AsyncDispatcher(app, bridge, Mock(), Mock())
+        with expected:
+            await dispatch._run(request, handler)
+
+    if failure is SystemExit:
+        ws.close.assert_not_called()
+    else:
+        ws.close.assert_called_once_with(CloseCode.NORMAL)
+    ws.abort.assert_called_once_with()
+    assert ex.responses == []
+    assert ex.aborted == int(failure is not BrokenPipeError)
