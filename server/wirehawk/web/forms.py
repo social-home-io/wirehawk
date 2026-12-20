@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from email.message import Message
 from urllib.parse import parse_qsl
 
+from wirehawk.http import Headers
 from wirehawk.http.charset import text_codec
+
+from .multipart import MultipartError, _End, _MultipartCore, _parse_content_type, parse_content_disposition
 
 __all__ = ["FormData", "MultipartParser", "UploadedFile"]
 
@@ -89,20 +91,13 @@ def _checked_charset(label: str) -> str:
     return codec
 
 
-def _parse_content_type(value: str) -> tuple[str, dict[str, str]]:
-    msg = Message()
-    msg["content-type"] = value
-    params = {k.lower(): v for k, v in msg.get_params(failobj=[])[1:]}
-    return msg.get_content_type(), params
-
-
 @dataclass(frozen=True, slots=True)
 class MultipartParser:
     """Parses a complete multipart/form-data body (RFC 7578).
 
-    Parts are located in place (``bytes.find`` with bounds): each file part's
-    data is the only copy made, so a parse needs about the body's size once
-    more instead of three times.
+    The streaming parser of :class:`~wirehawk.web.MultipartReader` run over
+    the whole body: parts are sliced out of it, so each part's data is the
+    only copy made.
     """
 
     boundary: str
@@ -110,49 +105,29 @@ class MultipartParser:
     max_parts: int = 1000
 
     def parse(self, body: bytes) -> Iterator[tuple[str, FormValue]]:
-        if not 1 <= len(self.boundary) <= 70:
-            raise ValueError("invalid multipart boundary")
-        delim = b"--" + self.boundary.encode("latin-1")
-        start = body.find(delim)
-        if start < 0:
-            raise ValueError("multipart boundary not found")
-        pos = start + len(delim)
-        count = 0
-        while True:
-            if body[pos : pos + 2] == b"--":
-                return
-            if body[pos : pos + 2] != b"\r\n":
-                raise ValueError("malformed multipart delimiter")
-            pos += 2
-            end = body.find(b"\r\n" + delim, pos)
-            if end < 0:
-                raise ValueError("unterminated multipart part")
-            count += 1
-            if count > self.max_parts:
-                raise ValueError("too many multipart parts")
-            yield self._part(body, pos, end)
-            pos = end + 2 + len(delim)
+        core = _MultipartCore(self.boundary, max_parts=self.max_parts)
+        core.feed(body)
+        core.feed_eof()
+        while not isinstance(headers := core.next_headers(), _End):
+            assert headers is not None  # the whole body was fed: never "need more"
+            pieces = []
+            while piece := core.read(-1):  # one piece, unless the part is unterminated (raises)
+                pieces.append(piece)
+            yield self._part(headers, pieces[0] if len(pieces) == 1 else b"".join(pieces))
 
-    def _part(self, body: bytes, start: int, end: int) -> tuple[str, FormValue]:
-        sep = body.find(b"\r\n\r\n", start, end)
-        if sep < 0:
-            raise ValueError("multipart part without header terminator")
-        msg = Message()
-        for line in body[start:sep].decode("utf-8", errors="replace").split("\r\n"):
-            if ":" in line:
-                k, v = line.split(":", 1)
-                msg[k.strip()] = v.strip()
-        data_start = sep + 4
-        disp = msg.get("content-disposition", "")
-        if not disp.lower().startswith("form-data"):
-            raise ValueError("multipart part is not form-data")
-        name = msg.get_param("name", header="content-disposition")
-        if not isinstance(name, str):
-            raise ValueError("multipart part without name")
-        filename = msg.get_param("filename", header="content-disposition")
-        if isinstance(filename, str):
-            ctype = msg.get("content-type", "application/octet-stream")
-            return name, UploadedFile(name, filename, ctype, body[data_start:end])
-        _, params = _parse_content_type(msg.get("content-type", "text/plain"))
-        charset = _checked_charset(params.get("charset", self.charset))
-        return name, str(memoryview(body)[data_start:end], charset, "replace")
+    def _part(self, headers: list[tuple[str, str]], data: bytes) -> tuple[str, FormValue]:
+        h = Headers._from_list(headers)
+        disp = h.get("content-disposition", "")
+        dtype, params = parse_content_disposition(disp) if disp else ("", {})
+        if dtype != "form-data":
+            raise MultipartError("multipart part is not form-data")
+        name = params.get("name")
+        if name is None:
+            raise MultipartError("multipart part without name")
+        filename = params.get("filename")
+        if filename is not None:
+            ctype = h.get("content-type", "application/octet-stream")
+            return name, UploadedFile(name, filename, ctype, data)
+        _, ct_params = _parse_content_type(h.get("content-type", "text/plain"))
+        charset = _checked_charset(ct_params.get("charset", self.charset))
+        return name, data.decode(charset, "replace")

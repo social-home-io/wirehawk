@@ -5,8 +5,10 @@ from __future__ import annotations
 import contextlib
 import socket
 import ssl
+import threading
 import time
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion
@@ -22,8 +24,10 @@ from wirehawk.web import (
     SyncView,
     View,
 )
+from wirehawk.web._channel import AsyncChannel, SyncChannel
 from wirehawk.web.exceptions import HTTPRequestEntityTooLarge
 from wirehawk.web.middleware import AsyncHandler, SyncHandler
+from wirehawk.web.streams import _BodyBuffer
 
 LIMITS = ServerLimits(max_body_size=1000, inline_body_limit=512)
 
@@ -851,3 +855,163 @@ async def test_set_max_body_size_validation(serve) -> None:
         async with AsyncClient(config=ClientConfig(trust_env=False)) as c:
             assert (await c.post(srv.url() + "/", content=b"x" * 2000)).status_code == 413
     assert seen == ["ValueError", "ValueError", "TypeError", "TypeError", "413"]
+
+
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+@pytest.mark.parametrize("multipart", [False, True], ids=["stream", "multipart"])
+@pytest.mark.parametrize(
+    ("chunked", "route_cap", "override", "status"),
+    [(True, 699, None, 413), (True, 800, 699, 413), (False, 800, 300, 413), (True, 600, 700, 200)],
+)
+def test_stream_body_caps(
+    serve, sync: bool, multipart: bool, chunked: bool, route_cap: int, override: int | None, status: int
+) -> None:
+    """Count the whole upload including multipart framing. A rejected read stays rejected."""
+    app = Application()
+    errors: list[int] = []
+
+    async def upload(request: Request) -> Response:
+        if override is not None:
+            request.set_max_body_size(override)
+        try:
+            if multipart:
+                reader = await request.multipart()
+                async for part in reader:
+                    await part.read()
+            else:
+                await request.content.read()
+        except HTTPRequestEntityTooLarge:
+            errors.append(413)
+            try:
+                await request.content.readany()
+            except HTTPRequestEntityTooLarge:
+                errors.append(413)
+        return Response(text="done")
+
+    def sync_upload(request: SyncRequest) -> Response:
+        if override is not None:
+            request.set_max_body_size(override)
+        try:
+            if multipart:
+                for part in request.multipart():
+                    part.read()
+            else:
+                request.content.read()
+        except HTTPRequestEntityTooLarge:
+            errors.append(413)
+            try:
+                request.content.readany()
+            except HTTPRequestEntityTooLarge:
+                errors.append(413)
+        return Response(text="done")
+
+    app.post("/", max_body_size=route_cap)(sync_upload if sync else upload)
+    body = b"--b\r\n\r\n" + b"x" * 684 + b"\r\n--b--\r\n"
+    assert len(body) == 700
+    head = b"POST / HTTP/1.1\r\nHost: x\r\nContent-Type: multipart/form-data; boundary=b\r\n"
+    head += b"Transfer-Encoding: chunked\r\n\r\n" if chunked else b"Content-Length: 700\r\n\r\n"
+    with serve(app, limits=LIMITS) as srv, socket.create_connection(("127.0.0.1", _port(srv))) as sock:
+        sock.sendall(head + (_chunked(body) if chunked else body))
+        out = _recv_response(sock)
+        assert out.startswith(f"HTTP/1.1 {status} ".encode()), out[:200]
+    assert errors == ([413, 413] if status == 413 else [])
+
+
+@pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
+def test_inspect_before_raising_cap(serve, mode: ExecutionMode) -> None:
+    def inspect(request: Request | SyncRequest) -> None:
+        assert request.can_read_body and request.body_exists and not request.content.at_eof()
+        request.set_max_body_size(2000)
+
+    async def cap(request: Request, handler: AsyncHandler) -> Any:
+        inspect(request)
+        return await handler(request)
+
+    def sync_cap(request: SyncRequest, handler: SyncHandler) -> Any:
+        inspect(request)
+        return handler(request)
+
+    async def echo(request: Request) -> Response:
+        return Response(body=await request.read())
+
+    def sync_echo(request: SyncRequest) -> Response:
+        return Response(body=request.read())
+
+    threaded = mode is ExecutionMode.THREADED
+    app = Application(middlewares=[sync_cap if threaded else cap])
+    app.post("/", max_body_size=100)(sync_echo if threaded else echo)
+    with serve(app, limits=LIMITS, mode=mode) as srv, Client(config=ClientConfig(trust_env=False)) as client:
+        for size in (200, 1500):  # inline, then held above the server cap
+            body = b"x" * size
+            response = client.post(srv.url() + "/", content=body)
+            assert response.status_code == 200 and response.content == body
+
+
+@pytest.mark.parametrize(
+    ("sync", "mode"), [(False, ExecutionMode.AUTO), (True, ExecutionMode.AUTO), (True, ExecutionMode.THREADED)]
+)
+@pytest.mark.parametrize("exact", [False, True], ids=["read", "readexactly"])
+def test_partial_read_then_413(serve, monkeypatch, sync: bool, mode: ExecutionMode, exact: bool) -> None:
+    """Reject mid-collection. Later reads must neither replay the prefix nor retry the transport."""
+    collected = threading.Event()
+    done = threading.Event()
+    prefix = bytearray()
+    take = _BodyBuffer._take
+
+    def observe(reader: _BodyBuffer, n: int) -> bytes:
+        data = take(reader, n)
+        prefix.extend(data)
+        if len(prefix) == 500:
+            collected.set()
+        return data
+
+    monkeypatch.setattr(_BodyBuffer, "_take", observe)
+    errors: list[int] = []
+    state: list[tuple[int, bool, int]] = []
+
+    async def upload(request: Request) -> Response:
+        stream = request.content
+        try:
+            await (stream.readexactly(5000) if exact else stream.read())
+        except HTTPRequestEntityTooLarge:
+            errors.append(413)
+        with patch.object(AsyncChannel, "read", return_value=b"") as retry:
+            for read in (stream.readany, stream.read, request.read):
+                try:
+                    await read()
+                except HTTPRequestEntityTooLarge:
+                    errors.append(413)
+        state.append((stream._available(), request.can_read_body, retry.call_count))
+        done.set()
+        return Response(text="done")
+
+    def sync_upload(request: SyncRequest) -> Response:
+        stream = request.content
+        try:
+            if exact:
+                stream.readexactly(5000)
+            else:
+                stream.read()
+        except HTTPRequestEntityTooLarge:
+            errors.append(413)
+        with patch.object(SyncChannel, "read", return_value=b"") as retry:
+            for read in (stream.readany, stream.read, request.read):
+                try:
+                    read()
+                except HTTPRequestEntityTooLarge:
+                    errors.append(413)
+        state.append((stream._available(), request.can_read_body, retry.call_count))
+        done.set()
+        return Response(text="done")
+
+    app = Application()
+    app.post("/")(sync_upload if sync else upload)
+    with serve(app, limits=LIMITS, mode=mode) as srv, socket.create_connection(("127.0.0.1", _port(srv))) as sock:
+        sock.sendall(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n1f4\r\n" + b"a" * 500 + b"\r\n")
+        assert collected.wait(5)
+        assert prefix == b"a" * 500
+        sock.sendall(_chunked(b"b" * 1000))
+        assert _recv_response(sock).startswith(b"HTTP/1.1 413 ")
+        assert done.wait(5)
+    assert errors == [413] * 4
+    assert state == [(0, False, 0)]

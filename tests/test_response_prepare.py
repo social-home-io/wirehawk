@@ -1081,3 +1081,73 @@ def test_native_body_rejection_in_sync_handler_behind_async_middleware(serve):
     assert response.status_code == 413
     assert response.headers["x-e"] == "1"
     assert rec.seen == []
+
+
+@pytest.mark.parametrize(
+    ("mode", "sync"),
+    [(ExecutionMode.AUTO, False), (ExecutionMode.AUTO, True), (ExecutionMode.THREADED, True)],
+)
+@pytest.mark.parametrize("operation", ["content", "multipart", "retry", "upstream"])
+def test_streaming_413_prepare_hooks(serve, mode: ExecutionMode, sync: bool, operation: str) -> None:
+    """Only the incoming stream's own rejection suppresses Python's response."""
+    app = Application(config=ServerConfig(error_headers={"X-E": "1"}))
+    rec = hooked(app)
+
+    async def upload(request: Request) -> Response:
+        if operation == "multipart":
+            reader = await request.multipart()
+            async for part in reader:
+                await part.read()
+        elif operation == "retry":
+            with pytest.raises(HTTPRequestEntityTooLarge):
+                await request.content.read()
+            await request.content.readany()
+        else:
+            await request.content.readexactly(1 if operation == "upstream" else 11)
+            if operation == "upstream":
+                raise HTTPRequestEntityTooLarge() from PayloadTooLargeError("upstream response too large")
+        return Response(text="unexpected")
+
+    def sync_upload(request: SyncRequest) -> Response:
+        if operation == "multipart":
+            for part in request.multipart():
+                part.read()
+        elif operation == "retry":
+            with pytest.raises(HTTPRequestEntityTooLarge):
+                request.content.read()
+            request.content.readany()
+        else:
+            request.content.readexactly(1 if operation == "upstream" else 11)
+            if operation == "upstream":
+                raise HTTPRequestEntityTooLarge() from PayloadTooLargeError("upstream response too large")
+        return Response(text="unexpected")
+
+    app.post("/", max_body_size=10)(sync_upload if sync else upload)
+    if sync and mode is ExecutionMode.AUTO:
+
+        async def passthrough(request, handler):
+            return await handler(request)
+
+        app.middlewares.append(passthrough)
+
+    with serve(app, mode=mode) as srv:
+        if operation == "upstream":
+            with Client(config=CFG) as client:
+                response = client.post(srv.url(), content=b"x", timeout=2)
+            assert response.status_code == 413
+            assert response.headers["x-async-hook"] == "413"
+            assert "x-sync-hook" in response.headers
+            assert [kind for kind, *_ in rec.seen] == ["async", "sync"]
+            return
+        body = b"--b\r\n\r\n01234567890\r\n--b--\r\n"
+        out = raw_request(
+            srv.server.addresses[0].port,
+            b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n"
+            b"Content-Type: multipart/form-data; boundary=b\r\n\r\n"
+            + f"{len(body):x}\r\n".encode()
+            + body
+            + b"\r\n0\r\n\r\n",
+        )
+    assert out.startswith(b"HTTP/1.1 413 ")
+    assert b"X-E: 1" in out.partition(b"\r\n\r\n")[0].split(b"\r\n")
+    assert rec.seen == []

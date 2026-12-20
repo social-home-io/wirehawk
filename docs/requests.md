@@ -41,6 +41,109 @@ requests keep the server-wide cap; a handler that never reads the body is
 not affected by it. A server runs one `Application`, so the application-wide
 default is its `ServerLimits.max_body_size`.
 
+## Streaming request bodies
+
+`await request.read()` / `text()` / `json()` / `post()` buffer the whole body
+(capped by `request.max_body_size`). The same cap applies to streaming reads.
+If a read through `request.content` or `request.multipart()` exceeds the cap,
+the protocol sends the [413 response](server.md)
+without running response preparation hooks. A handler that raises a 413
+for an unrelated error still runs those hooks once.
+
+To stream the body, use `request.content`,
+an aiohttp-style reader shared with `read()` and `iter_chunks()` (each one
+continues where the others stopped):
+
+```python
+import asyncio
+
+from wirehawk.web import Application, HTTPBadRequest, Request, Response
+
+app = Application()
+
+
+@app.post("/ingest")
+async def ingest(request: Request) -> Response:
+    if not request.can_read_body:  # no body, or already read; see also request.body_exists
+        raise HTTPBadRequest(text="body required")
+    try:
+        magic = await request.content.readexactly(4)  # read(n), readany(), iter_any() too
+    except asyncio.IncompleteReadError as exc:  # the body ended first; exc.partial holds it
+        raise HTTPBadRequest(text="short body") from exc
+    async for chunk in request.content.iter_chunked(64 * 1024):  # 64 KiB chunks, the last may be shorter
+        ...
+    return Response(text="ok")
+```
+
+Reads are cancel-safe: `await asyncio.wait_for(request.content.readany(), 10)`
+(a slow-sender guard) that times out loses no data, and bytes a cancelled
+`readexactly()` had collected are returned by the next read.
+`request.can_read_body` turns `False` once `Content-Length` bytes were read
+(for a chunked body, once a read returned `b""`) or after a 413.
+Checking `request.body_exists`, `request.can_read_body` or
+`request.content.at_eof()` leaves the body untouched, so middleware can
+still call `request.set_max_body_size()` before the first read.
+
+## Multipart uploads
+
+`request.multipart()` streams a `multipart/*` body part by part, so an upload
+never has to fit in memory. The request cap includes multipart headers and
+boundaries. Enforce any additional per-part limits while reading:
+
+```python
+from wirehawk.web import Application, HTTPRequestEntityTooLarge, Request, Response
+
+app = Application()
+MAX_UPLOAD = 10 * 1024 * 1024  # 10 MiB per file
+
+
+@app.post("/upload")
+async def upload(request: Request) -> Response:
+    reader = await request.multipart()  # max_parts=1000, max_part_headers=32, max_part_header_size=8 KiB
+    while (part := await reader.next()) is not None:  # or: async for part in reader
+        if part.name != "file":
+            continue  # reader.next() skips any unread data
+        total = 0
+        while chunk := await part.read_chunk(64 * 1024):
+            total += len(chunk)
+            if total > MAX_UPLOAD:
+                raise HTTPRequestEntityTooLarge()
+            ...  # write chunk somewhere
+    return Response(text="stored")
+```
+
+Parts have `name`, `filename`, `headers`, `read_chunk(n)`, `read()`,
+`text()` and `release()`; only `read_chunk()` is cancel-safe, so use it under
+timeouts. `filename` (from `filename*` when given, RFC 8187; `name*` is
+ignored, as RFC 7578 forbids it) is exactly what the client sent: it may contain `../`, `C:\` or any other
+characters, so never use it as a path. A malformed body (bad boundary,
+missing final boundary, oversized or invalid part headers, malformed
+`Content-Disposition`) raises `MultipartError`, a `ValueError` that answers
+400 when not caught. Blocking handlers get the same API without `await`
+(`request.content` is a `SyncBodyReader`, `request.multipart()` a
+`SyncMultipartReader`). `request.post()` parses forms with the same parser.
+
+A blocking handler can iterate over the same parts and chunks using
+ordinary `for` and `while` loops. This example uses the same per-file limit.
+
+```python
+from wirehawk.web import SyncRequest
+
+
+@app.post("/upload-sync")
+def upload_sync(request: SyncRequest) -> Response:
+    for part in request.multipart():
+        if part.name != "file":
+            continue
+        total = 0
+        while chunk := part.read_chunk(64 * 1024):
+            total += len(chunk)
+            if total > MAX_UPLOAD:
+                raise HTTPRequestEntityTooLarge()
+            ...  # write chunk somewhere
+    return Response(text="stored")
+```
+
 ## Typed state keys
 
 Shared application state lives in `app.state` (a `dict`) and per-request

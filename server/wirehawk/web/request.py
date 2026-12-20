@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, TypeVar, cast, overload
 from urllib.parse import parse_qsl, unquote
 
-from wirehawk.exceptions import InvalidRequestError, PayloadTooLargeError
+from wirehawk.exceptions import InvalidRequestError
 from wirehawk.http import URL, Address, Headers, http_version_label
 from wirehawk.http.charset import text_codec
 from wirehawk.http.cookies import parse_cookie_headers
@@ -15,10 +15,20 @@ from wirehawk.tls import TLSInfo
 from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocketConfig
 
 from ._channel import AsyncChannel, SyncChannel
-from .exceptions import HTTPBadRequest, HTTPRequestEntityTooLarge, HTTPUnsupportedMediaType
-from .forms import FormData, _parse_content_type
+from .exceptions import HTTPBadRequest, HTTPUnsupportedMediaType
+from .forms import FormData
 from .keys import RequestKey, RequestState
+from .multipart import (
+    DEFAULT_MAX_PART_HEADER_SIZE,
+    DEFAULT_MAX_PART_HEADERS,
+    DEFAULT_MAX_PARTS,
+    MultipartError,
+    MultipartReader,
+    SyncMultipartReader,
+    _parse_content_type,
+)
 from .routing import MatchInfo, _check_body_size
+from .streams import BodyReader, SyncBodyReader, _BodyBuffer
 from .websocket import WebSocketHandshake
 
 if TYPE_CHECKING:
@@ -35,10 +45,11 @@ class BaseRequest:
 
     __slots__ = (
         "_body",
-        "_body_rejected",
         "_channel",
+        "_content",
         "_cookies",
         "_headers",
+        "_other_view_rejected",
         "_path",
         "_query",
         "_query_string",
@@ -58,8 +69,9 @@ class BaseRequest:
         self._headers: Headers | None = None
         self._cookies: dict[str, str] | None = None
         self._query: dict[str, str] | None = None
-        self._body: bytes | None = None
-        self._body_rejected = False  # the protocol handles the 413 on a failed body read
+        self._body: bytes | None = None  # request.read()'s result
+        self._other_view_rejected = False
+        self._content: BodyReader | SyncBodyReader | None = None
         #: The accepted WebSocket; the dispatcher closes it when the handler exits.
         self._websocket: AsyncWebSocket | SyncWebSocket | None = None
         target = channel.exchange.target
@@ -259,19 +271,17 @@ class BaseRequest:
         if not self._channel.exchange.set_max_body_size(_check_body_size(size)):
             raise RuntimeError("the body cap cannot change once the request body was read")
 
+    @property
+    def _body_rejected(self) -> bool:
+        """The protocol handled a 413 on this reader or the other request view."""
+        # All body APIs share this latch, including retries after a failed read.
+        return self._other_view_rejected or (self._content is not None and self._content._rejected)
+
     def _body_too_large(self) -> bool:
         """The declared ``Content-Length`` exceeds the body cap."""
         ex = self._channel.exchange
         limit = ex.max_body_size
         return 0 < limit < ex.content_length
-
-    def _take_body(self) -> bytes:
-        """The inline body (empty for a streamed one); commits the body cap."""
-        try:
-            return self._channel.exchange.take_body()
-        except PayloadTooLargeError as exc:
-            self._body_rejected = True
-            raise HTTPRequestEntityTooLarge() from exc
 
     @property
     def cookies(self) -> Mapping[str, str]:
@@ -293,6 +303,34 @@ class BaseRequest:
     @property
     def is_websocket(self) -> bool:
         return WebSocketHandshake.is_request(self)
+
+    # ------------------------------------------------------------ body
+    def _reader(self) -> _BodyBuffer:
+        raise NotImplementedError
+
+    @property
+    def body_exists(self) -> bool:
+        """The request has a body (``Content-Length`` > 0, or a chunked / HTTP/2 / HTTP/3 body).
+
+        As in aiohttp, also ``True`` for a streamed body that turns out
+        empty; still ``True`` once the body was read.
+        """
+        return self._reader().body_exists
+
+    @property
+    def can_read_body(self) -> bool:
+        """Body bytes remain to be read (``False`` without a body or once it was read)."""
+        return not self._reader().at_eof()
+
+    def _multipart_boundary(self) -> str:
+        ct = self.headers.get("content-type", "")
+        media, params = _parse_content_type(ct)
+        if not media.startswith("multipart/"):
+            raise MultipartError(f"not a multipart content type: {media[:60] if ct else '(none)'}")
+        boundary = params.get("boundary")
+        if not boundary:
+            raise MultipartError(f"{media[:60]} without boundary")
+        return boundary
 
     def _form(self, body: bytes) -> FormData:
         ct = self.headers.get("content-type", "")
@@ -318,17 +356,32 @@ class Request(BaseRequest):
 
     __slots__ = ()
     _channel: AsyncChannel
+    _content: BodyReader | None
+
+    @property
+    def content(self) -> BodyReader:
+        """The body as a cancel-safe stream: ``read(n)``, ``readexactly(n)``, ``readany()``, ``iter_chunked(n)``.
+
+        Shared with :meth:`read`, :meth:`iter_chunks` and :meth:`multipart`:
+        each continues where the others stopped (``read()`` returns the rest
+        of the body and keeps it; the stream is then at its end).
+        """
+        if self._content is None:
+            self._content = BodyReader(self._channel)
+        return self._content
+
+    def _reader(self) -> _BodyBuffer:
+        return self.content
 
     async def read(self) -> bytes:
-        """The complete body (bounded by :attr:`max_body_size`: :class:`HTTPRequestEntityTooLarge` beyond it)."""
+        """The complete body (bounded by :attr:`max_body_size`, raising :class:`HTTPRequestEntityTooLarge` beyond it).
+
+        Kept: later calls, :meth:`text`, :meth:`json`, :meth:`post`,
+        :meth:`iter_chunks` and :meth:`multipart` reuse it. After reads from
+        :attr:`content`, the bytes not read yet.
+        """
         if self._body is None:
-            if self._channel.exchange.body_complete:
-                self._body = self._take_body()
-            else:
-                parts = [self._take_body()]
-                async for chunk in self._stream():
-                    parts.append(chunk)
-                self._body = b"".join(parts)
+            self._body = await self.content.read()
         return self._body
 
     async def text(self) -> str:
@@ -341,26 +394,38 @@ class Request(BaseRequest):
         return self._form(await self.read())
 
     async def iter_chunks(self) -> AsyncIterator[bytes]:
-        """Stream the body as it arrives (do not combine with :meth:`read`)."""
+        """Stream the body as it arrives (consumes it, unless :meth:`read` kept it already)."""
         if self._body is not None:
             if self._body:
                 yield self._body
             return
-        first = self._take_body()
-        if first:
-            yield first
-        if not self._channel.exchange.body_complete:
-            async for chunk in self._stream():
-                yield chunk
-        self._body = b""
+        content = self.content
+        while chunk := await content.readany():
+            yield chunk
 
-    async def _stream(self) -> AsyncIterator[bytes]:
-        try:
-            while chunk := await self._channel.read():
-                yield chunk
-        except PayloadTooLargeError as exc:  # the protocol already answered 413
-            self._body_rejected = True
-            raise HTTPRequestEntityTooLarge() from exc
+    async def multipart(
+        self,
+        *,
+        max_parts: int = DEFAULT_MAX_PARTS,
+        max_part_headers: int = DEFAULT_MAX_PART_HEADERS,
+        max_part_header_size: int = DEFAULT_MAX_PART_HEADER_SIZE,
+    ) -> MultipartReader:
+        """A streaming reader of a ``multipart/*`` body (``reader.next()`` → parts).
+
+        :class:`MultipartError` (a 400 :class:`HTTPBadRequest`) for another
+        content type, a missing or invalid boundary and, while reading, a
+        malformed body or more than ``max_parts`` parts, ``max_part_headers``
+        headers or ``max_part_header_size`` header bytes in a part.
+        """
+        boundary = self._multipart_boundary()
+        stream = BodyReader._buffered(self._body) if self._body is not None else self.content
+        return MultipartReader(
+            stream,
+            boundary,
+            max_parts=max_parts,
+            max_part_headers=max_part_headers,
+            max_part_header_size=max_part_header_size,
+        )
 
     async def websocket(
         self,
@@ -392,15 +457,21 @@ class SyncRequest(BaseRequest):
 
     __slots__ = ()
     _channel: SyncChannel
+    _content: SyncBodyReader | None
+
+    @property
+    def content(self) -> SyncBodyReader:
+        """The body as a blocking stream (see :attr:`Request.content`)."""
+        if self._content is None:
+            self._content = SyncBodyReader(self._channel)
+        return self._content
+
+    def _reader(self) -> _BodyBuffer:
+        return self.content
 
     def read(self) -> bytes:
         if self._body is None:
-            if self._channel.exchange.body_complete:
-                self._body = self._take_body()
-            else:
-                parts = [self._take_body()]
-                parts.extend(self._stream())
-                self._body = b"".join(parts)
+            self._body = self.content.read()
         return self._body
 
     def text(self) -> str:
@@ -417,20 +488,25 @@ class SyncRequest(BaseRequest):
             if self._body:
                 yield self._body
             return
-        first = self._take_body()
-        if first:
-            yield first
-        if not self._channel.exchange.body_complete:
-            yield from self._stream()
-        self._body = b""
+        yield from self.content.iter_any()
 
-    def _stream(self) -> Iterator[bytes]:
-        try:
-            while chunk := self._channel.read():
-                yield chunk
-        except PayloadTooLargeError as exc:  # the protocol already answered 413
-            self._body_rejected = True
-            raise HTTPRequestEntityTooLarge() from exc
+    def multipart(
+        self,
+        *,
+        max_parts: int = DEFAULT_MAX_PARTS,
+        max_part_headers: int = DEFAULT_MAX_PART_HEADERS,
+        max_part_header_size: int = DEFAULT_MAX_PART_HEADER_SIZE,
+    ) -> SyncMultipartReader:
+        """A blocking streaming reader of a ``multipart/*`` body (see :meth:`Request.multipart`)."""
+        boundary = self._multipart_boundary()
+        stream = SyncBodyReader._buffered(self._body) if self._body is not None else self.content
+        return SyncMultipartReader(
+            stream,
+            boundary,
+            max_parts=max_parts,
+            max_part_headers=max_part_headers,
+            max_part_header_size=max_part_header_size,
+        )
 
     def websocket(
         self,

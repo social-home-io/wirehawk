@@ -13,18 +13,24 @@ from wirehawk.web import (
     AccessLogConfig,
     AccessLogFormatter,
     Application,
+    BodyPartReader,
+    BodyReader,
     HTTPBadGateway,
     HTTPBadRequest,
     HTTPClientError,
     HTTPGatewayTimeout,
     HTTPRequestEntityTooLarge,
     HTTPServerError,
+    MultipartReader,
     Request,
     Response,
     ResponsePrepareHook,
     Route,
     RouteTableDef,
     StreamResponse,
+    SyncBodyPartReader,
+    SyncBodyReader,
+    SyncMultipartReader,
     SyncRequest,
     SyncView,
     View,
@@ -268,3 +274,40 @@ app.on_response_prepare.append(lambda request, response: None)
 app.on_response_prepare += [async_prepare_hook, sync_prepare_hook]  # the README example
 app.on_response_prepare.append(wrong_prepare_hook)  # type: ignore[arg-type]
 assert_type(app.on_response_prepare, list[ResponsePrepareHook])
+
+
+# ------------------------------------------------------------------ body streams and multipart
+async def body_streams(request: Request) -> None:
+    assert_type(request.content, BodyReader)
+    assert_type(await request.content.readexactly(4), bytes)
+    assert_type(await request.content.readany(), bytes)
+    assert_type(await request.content.read(10), bytes)
+    async for chunk in request.content.iter_chunked(64 * 1024):
+        assert_type(chunk, bytes)
+    assert_type(request.can_read_body, bool)
+    assert_type(request.body_exists, bool)
+    reader = await request.multipart(max_parts=10)
+    assert_type(reader, MultipartReader)
+    part = await reader.next()
+    if part is not None:
+        assert_type(part, BodyPartReader)
+        assert_type(part.name, str | None)
+        assert_type(part.filename, str | None)
+        assert_type(part.headers.get("Content-Type"), str | None)
+        assert_type(await part.read_chunk(1024), bytes)
+        assert_type(await part.text(), str)
+    async for p in reader:
+        assert_type(p, BodyPartReader)
+    reader.next()  # type: ignore[unused-coroutine]
+
+
+def sync_body_streams(request: SyncRequest) -> None:
+    assert_type(request.content, SyncBodyReader)
+    assert_type(request.content.readexactly(4), bytes)
+    for chunk in request.content.iter_chunked(1024):
+        assert_type(chunk, bytes)
+    reader = request.multipart()
+    assert_type(reader, SyncMultipartReader)
+    for part in reader:
+        assert_type(part, SyncBodyPartReader)
+        assert_type(part.read_chunk(), bytes)
