@@ -41,6 +41,18 @@ Known gaps (close them in their own pull requests; don't copy them):
 - The module-level helpers in `wirehawk.client.api` (`wirehawk.get()` & co.) are sync only.
 - The `wirehawk_server` fixture is async only.
 
+## Tests
+
+- Every change comes with tests: new features, behaviour changes and refactors that touch
+  behaviour. A pull request without tests needs a stated reason (documentation only, CI only).
+- Every bug fix comes with a regression test that fails before the fix and passes after it,
+  so the bug cannot come back unnoticed. If a test is genuinely impossible (a race that
+  can't be triggered reliably, a platform the CI doesn't run), say so in the pull request and
+  cover as much of it as you can.
+- Write the tests first, watch them fail, then make the change.
+- Test the risky paths, not only the happy path: error handling, limits, malformed input,
+  cancellation and concurrency, and both the sync and the async form (see above).
+
 ## Setup
 
 ```bash
@@ -77,7 +89,6 @@ Native changes (`core/src`, bindings):
   as `Client` and `Application` deliberately don't, so don't add `__slots__` to them.
 - Everything is fully typed: `mypy.ini` has `strict = True`.
 - Names stay close to aiohttp (server) and requests/httpx (client) where that fits.
-- Write the tests first, then the change.
 - Name branches by kind (`feat/`, `fix/`, `docs/`, `perf/`, `security/`, `ci/`, `chore/`,
   `deps/`, `breaking/`) so release-drafter labels the pull request; see
   `.github/release-drafter.yml`.
