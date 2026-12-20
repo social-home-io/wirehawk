@@ -7,7 +7,7 @@ import contextlib
 import inspect
 import mimetypes
 import os
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -317,15 +317,31 @@ class EventSourceResponse(StreamResponse):
         def one(ev: ServerSentEvent | str) -> bytes:
             return (ev if isinstance(ev, ServerSentEvent) else ServerSentEvent(str(ev))).encode()
 
+        # The wrappers close a generator source when they are closed (the
+        # client went away and the write failed), so its cleanup runs now
+        # even if the application still holds a reference to it.
         if isinstance(events, AsyncIterable):
             source = events
 
             async def agen() -> AsyncIterator[bytes]:
-                async for ev in source:
-                    yield one(ev)
+                try:
+                    async for ev in source:
+                        yield one(ev)
+                finally:
+                    await _close_iterable(source)
 
             return agen()
-        return (one(ev) for ev in events)
+        sync_source = events
+
+        def gen() -> Iterator[bytes]:
+            try:
+                for ev in sync_source:
+                    yield one(ev)
+            finally:
+                if inspect.isgenerator(sync_source):
+                    sync_source.close()
+
+        return gen()
 
 
 @dataclass(frozen=True, slots=True)

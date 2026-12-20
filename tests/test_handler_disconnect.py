@@ -20,7 +20,7 @@ import h2.config
 import h2.connection
 import pytest
 from wirehawk import ConnectionClosedError, WirehawkError
-from wirehawk.web import Application, ExecutionMode, Request, Response, StreamResponse, SyncRequest
+from wirehawk.web import Application, EventSourceResponse, ExecutionMode, Request, Response, StreamResponse, SyncRequest
 
 HOLD = 0.5  # how long the handler keeps working after the client left
 
@@ -34,6 +34,9 @@ class Probe:
         self.cancelled = threading.Event()
         self.write_error: BaseException | None = None
         self.chunks_left: int | None = None  # 0: a sync body was iterated to the end
+        #: Body sources the application still references: only an explicit
+        #: close (not garbage collection) can run their cleanup.
+        self.sources: list[object] = []
 
 
 def make_app(probe: Probe, mode: ExecutionMode = ExecutionMode.AUTO) -> Application:
@@ -124,7 +127,59 @@ def make_app(probe: Probe, mode: ExecutionMode = ExecutionMode.AUTO) -> Applicat
         probe.finished.set()
         return Response(text="done")
 
+    def sync_events() -> Iterator[str]:
+        probe.entered.set()
+        time.sleep(HOLD)
+        try:
+            for i in range(5000):
+                yield "x" * 1000 + str(i)
+            probe.chunks_left = 0
+        finally:
+            probe.finished.set()
+
+    async def async_events() -> AsyncIterator[str]:
+        probe.entered.set()
+        await asyncio.sleep(HOLD)
+        try:
+            for i in range(5000):
+                yield "x" * 1000 + str(i)
+                if i % 64 == 0:
+                    await asyncio.sleep(0)
+            probe.chunks_left = 0
+        finally:
+            probe.finished.set()
+
+    def sync_body() -> Iterator[bytes]:
+        probe.entered.set()
+        time.sleep(HOLD)  # blocks the loop briefly: fine for a test
+        try:
+            for _ in range(50):
+                yield b"x" * 65536
+            probe.chunks_left = 0
+        finally:
+            probe.finished.set()
+
+    @app.get("/sync-sse")
+    def sync_sse(request: SyncRequest) -> StreamResponse:
+        probe.sources.append(source := sync_events())
+        return EventSourceResponse(source)
+
+    async def async_sse(request: Request) -> StreamResponse:
+        probe.sources.append(source := async_events())
+        return EventSourceResponse(source)
+
+    async def async_sse_sync_source(request: Request) -> StreamResponse:
+        probe.sources.append(source := sync_events())
+        return EventSourceResponse(source)
+
+    async def async_sync_gen_stream(request: Request) -> StreamResponse:
+        probe.sources.append(source := sync_body())
+        return StreamResponse(content=source)
+
     if not threaded:
+        app.add_route("GET", "/async-sse", async_sse)
+        app.add_route("GET", "/async-sse-sync-source", async_sse_sync_source)
+        app.add_route("GET", "/async-sync-gen-stream", async_sync_gen_stream)
         app.add_route("POST", "/async-read", async_read)
         app.add_route("GET", "/async", async_handler)
         app.add_route("GET", "/async-stream", async_stream)
@@ -214,8 +269,22 @@ def test_async_streamed_write_after_disconnect_raises(serve, client):
         ("/sync-stream", ExecutionMode.AUTO),
         ("/sync-stream", ExecutionMode.THREADED),
         ("/async-gen-stream", ExecutionMode.AUTO),
+        ("/async-sync-gen-stream", ExecutionMode.AUTO),
+        ("/sync-sse", ExecutionMode.AUTO),
+        ("/sync-sse", ExecutionMode.THREADED),
+        ("/async-sse", ExecutionMode.AUTO),
+        ("/async-sse-sync-source", ExecutionMode.AUTO),
     ],
-    ids=["sync", "sync-threaded", "async"],
+    ids=[
+        "sync",
+        "sync-threaded",
+        "async",
+        "async-handler-sync-gen",
+        "sse-sync",
+        "sse-sync-threaded",
+        "sse-async",
+        "sse-async-handler-sync-source",
+    ],
 )
 @pytest.mark.parametrize("client", CLIENTS)
 def test_streamed_body_generator_closed_after_disconnect(serve, client, path, mode):
