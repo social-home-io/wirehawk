@@ -230,12 +230,14 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   (`unquote(request.url.path) == request.path`; raw non-ASCII bytes are
   percent-encoded there and decoded as UTF-8 in `request.path`).
   The query views agree with it: `request.query_string` is
-  `request.url.query` (raw non-ASCII bytes and `#`, which HTTP/2 and HTTP/3
-  peers can send, percent-encoded) and `request.query` decodes values as
+  `request.url.query` (a `#`, which any peer can send, and raw non-ASCII
+  bytes, which HTTP/2 and HTTP/3 peers can send, percent-encoded) and `request.query` decodes values as
   UTF-8. A request target must be origin-form (`/p?q`) or, for `OPTIONS`
   only, `*`: any other target (`GET ftp://h/x`, `GET * HTTP/1.1`, an HTTP/2
   or HTTP/3 `:path` such as `x://h/x` sent with a non-http `:scheme`) is
-  answered 400 before routing. For `OPTIONS *`, `request.path` and
+  answered 400 before routing; plain `CONNECT` is answered 405. (An HTTP/2
+  `GET *` with an http(s) `:scheme` is reset by nghttp2 before it gets that
+  far.) For `OPTIONS *`, `request.path` and
   `request.url.path` are `*` and `str(request.url)` is the origin
   (`http://h`, the target URI of RFC 9112 3.3), not `http://h/*`.
 

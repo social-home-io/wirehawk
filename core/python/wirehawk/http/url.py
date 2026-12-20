@@ -178,7 +178,10 @@ class URL:
     password: str = field(default="", repr=False)  # compared, never shown
     #: The text a reference was parsed from when its resolution depends on the
     #: base ("../x", "//h:80/x", "https:x"): join() resolves that text, as it
-    #: would the string. Not compared; a derived URL (replace, with_query) drops it.
+    #: would the string. Not compared and not part of the public API; it shows
+    #: in dataclasses.asdict()/astuple() and may hold userinfo, so redact
+    #: those as you would str(url). Only a URL straight from URL.parse()
+    #: carries it: a derived URL (replace, with_query, ...) joins as str().
     _ref: str = field(default="", init=False, repr=False, compare=False)
 
     @classmethod
@@ -309,8 +312,10 @@ class URL:
         A URL parsed from text resolves as that text does (``URL.parse(s)``
         joins as ``s``), also where the text depends on the base: ``"https:x"``
         is relative against an https base, though ``URL.parse("https:x")`` on
-        its own is ``https://x/``. The result is not cached: ``other`` is
-        typically a peer's ``Location``.
+        its own is ``https://x/``. Only a URL straight from ``URL.parse``
+        does: one derived from it (``replace``, ``with_query``, ...) joins as
+        its ``str()``. The result is not cached: ``other`` is typically a
+        peer's ``Location``.
         """
         ref = (other._ref or str(other)) if isinstance(other, URL) else other
         _check(ref)

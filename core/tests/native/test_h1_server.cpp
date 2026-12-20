@@ -687,11 +687,12 @@ void test_huge_content_length() {
 // or HTTP/3 :path of x://h/x with a non-http :scheme passes the libraries).
 void test_check_request_target() {
   ServerLimits lim;
-  auto status = [&](std::string method, std::string target) {
+  auto status = [&](std::string method, std::string target, std::string protocol = "") {
     RequestHead h;
     h.method = std::move(method);
     h.target = std::move(target);
     h.authority = "h";
+    h.protocol = std::move(protocol);
     return check_request(h, lim).status;
   };
   CHECK_EQ(status("GET", "/"), 0);
@@ -706,6 +707,9 @@ void test_check_request_target() {
   CHECK_EQ(status("GET", "x"), 400);
   CHECK_EQ(status("GET", "?q"), 400);
   CHECK_EQ(status("CONNECT", "h:443"), 405);  // plain CONNECT: not served, whatever its target
+  CHECK_EQ(status("CONNECT", "/chat", "websocket"), 0);  // extended CONNECT (RFC 8441)
+  CHECK_EQ(status("CONNECT", "*", "websocket"), 400);
+  CHECK_EQ(status("GET", "/chat", "websocket"), 400);  // :protocol without CONNECT
 }
 
 // Over HTTP/1: an http(s) absolute-form target is still served (rewritten to
