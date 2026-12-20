@@ -115,6 +115,13 @@ class H2Exchange final : public Exchange {
 struct H2ServerSession::Impl {
   static constexpr size_t kReadBuf = 64 * 1024;
   static constexpr size_t kBatchCap = 512 * 1024;  // bytes per gathered write
+  // Lingering close (plain TCP): after the final frames (GOAWAY) and the
+  // FIN, input is drained and discarded for at most this long / this many
+  // bytes before the socket is closed. Closing with unread input sends a
+  // RST, and some stacks (macOS) then drop data the client has received
+  // but not yet read: the GOAWAY would be lost.
+  static constexpr double kLingerSeconds = 2.0;
+  static constexpr size_t kLingerBytes = 256 * 1024;
 
   Impl(H2ServerSession* o, std::shared_ptr<ServerCore> c, std::shared_ptr<Transport> tr,
        std::shared_ptr<const TlsInfo> ti)
@@ -143,6 +150,8 @@ struct H2ServerSession::Impl {
   bool reading = false, writing = false, in_ng = false, dirty = false;
   bool closed = false, removed = false, shutting = false, terminating = false;
   bool tick_armed = false;
+  bool lingering = false;
+  size_t linger_left = 0;
   Clock::time_point write_started;
   Clock::time_point rst_window{};
   uint32_t rst_count = 0;
@@ -169,6 +178,9 @@ struct H2ServerSession::Impl {
   void maybe_finish();
   void close_now(Error why);
   void close_graceful();
+  void linger_read();
+  void on_linger_read(const asio::error_code& ec, size_t n);
+  void finish_linger();
   void finish_streams(Error why);
   void graceful_shutdown();
   void remove_once() {

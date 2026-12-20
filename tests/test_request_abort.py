@@ -13,6 +13,7 @@ import h2.config
 import h2.connection
 import h2.errors
 import h2.events
+import h2.settings
 import pytest
 from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion
 from wirehawk.exceptions import WirehawkError
@@ -202,8 +203,12 @@ def access_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
 class H2Conn:
     """A raw h2c (prior knowledge) connection that records stream resets and GOAWAY."""
 
-    def __init__(self, port: int) -> None:
-        self.sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+    def __init__(self, port: int, *, rcvbuf: int = 0) -> None:
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        if rcvbuf:  # before connecting: the advertised TCP window follows it
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+        self.sock.settimeout(5)
+        self.sock.connect(("127.0.0.1", port))
         self.conn = h2.connection.H2Connection(config=h2.config.H2Configuration(client_side=True))
         self.conn.initiate_connection()
         self.sock.sendall(self.conn.data_to_send())
@@ -398,6 +403,14 @@ def edge_app(seen: list[object]) -> Application:
     async def connection(request: Request) -> None:
         request.abort(connection=True)
 
+    @app.get("/endless")
+    async def endless(request: Request) -> StreamResponse:
+        resp = StreamResponse()
+        await resp.prepare(request)
+        chunk = b"z" * 65536
+        while True:  # until the connection is gone (the write then fails)
+            await resp.write(chunk)
+
     @app.get("/ok")
     async def ok(request: Request) -> Response:
         return Response(text="ok")
@@ -492,3 +505,39 @@ def wait_for(cond: Callable[[], bool], timeout: float = 5) -> None:
     deadline = time.monotonic() + timeout
     while not cond() and time.monotonic() < deadline:
         time.sleep(0.01)
+
+
+def unknown_frames(total: int) -> bytes:
+    """HTTP/2 frames of an unknown type: a peer must ignore them (RFC 9113 4.1)."""
+    payload = b"\0" * 16384
+    frame = len(payload).to_bytes(3, "big") + b"\xfa\x00" + b"\0\0\0\0" + payload
+    return frame * (total // len(frame) + 1)
+
+
+def test_http2_connection_abort_with_unread_input_still_delivers_goaway(serve):
+    """Closing with unread input sends a RST, which may discard the GOAWAY at the client (macOS).
+
+    The server's response writes are held up (the client does not read), so
+    the GOAWAY goes out late, after the client sent more bytes than the
+    server reads once it is terminating. The connection must still end with
+    the GOAWAY and a clean FIN (lingering close), never with a reset.
+    """
+    with serve(edge_app([])) as srv:
+        c = H2Conn(srv.server.addresses[0].port, rcvbuf=4096)
+        try:
+            c.conn.update_settings({h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: 2**31 - 1})
+            c.conn.increment_flow_control_window(2**30)
+            c.sock.sendall(c.conn.data_to_send())
+            c.get("/endless")
+            time.sleep(0.3)  # the server's writes stall: the client is not reading
+            sid = c.get("/connection")
+            time.sleep(0.1)
+            for _ in range(2):  # the second burst is never read by the terminating server
+                c.sock.sendall(unknown_frames(32 * 1024))
+                time.sleep(0.1)
+            c.until(lambda: c.closed)  # raises ConnectionResetError if the server reset the connection
+            goaway = c.goaway()
+            assert goaway is not None and goaway.error_code == h2.errors.ErrorCodes.INTERNAL_ERROR
+            assert not c.ended(sid)
+        finally:
+            c.close()

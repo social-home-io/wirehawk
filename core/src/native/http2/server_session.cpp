@@ -220,6 +220,10 @@ void Impl::do_read() {
 
 void Impl::on_read(const asio::error_code& ec, size_t n) {
   reading = false;
+  if (lingering) {  // a read issued before the close: its bytes are drained input
+    on_linger_read(ec, n);
+    return;
+  }
   if (closed) return;
   if (ec) {
     close_now(h2_closed_error("connection closed by peer"));
@@ -332,6 +336,10 @@ void Impl::finish_streams(Error why) {
 }
 
 void Impl::close_now(Error why) {
+  if (lingering) {  // force_close() during the drain
+    finish_linger();
+    return;
+  }
   if (closed) return;
   closed = true;
   timer.cancel();
@@ -348,7 +356,52 @@ void Impl::close_graceful() {
   finish_streams(h2_closed_error("connection closed"));
   run_pending();
   auto keep = self();
-  t->shutdown([this, keep] { remove_once(); });
+  if (t->ssl()) {
+    // TLS: close_notify, then (bounded) wait for the peer's before closing.
+    t->shutdown([this, keep] { remove_once(); });
+    return;
+  }
+  // Plain TCP: half-close (FIN after the queued frames), then drain input
+  // until the client closes, bounded by kLingerSeconds / kLingerBytes. A
+  // close with unread input (a WINDOW_UPDATE, a request racing the GOAWAY)
+  // would send a RST that can discard the GOAWAY at the client.
+  asio::error_code ec;
+  t->socket().shutdown(tcp::socket::shutdown_send, ec);
+  if (ec) {
+    t->close();
+    remove_once();
+    return;
+  }
+  lingering = true;
+  linger_left = kLingerBytes;
+  timer.expire_after(kLingerSeconds);  // on_timer() ends the drain
+  if (!reading) linger_read();  // else the read in flight is the first drain read
+}
+
+void Impl::linger_read() {
+  reading = true;
+  auto keep = self();
+  t->read_some(asio::buffer(rbuf.get(), kReadBuf),
+               [this, keep](const asio::error_code& ec, size_t n) { on_read(ec, n); });
+}
+
+void Impl::on_linger_read(const asio::error_code& ec, size_t n) {
+  if (!lingering) return;
+  if (ec || n >= linger_left) {  // EOF (the client closed), an error, or enough
+    finish_linger();
+    return;
+  }
+  linger_left -= n;
+  linger_read();
+}
+
+void Impl::finish_linger() {
+  if (!lingering) return;
+  lingering = false;
+  auto keep = self();
+  timer.cancel();
+  t->close();
+  remove_once();
 }
 
 void Impl::graceful_shutdown() {
@@ -376,6 +429,10 @@ void Impl::update_timer() {
 }
 
 void Impl::on_timer() {
+  if (lingering) {  // the drain took too long: close (a late RST is the client's doing)
+    finish_linger();
+    return;
+  }
   if (closed) return;
   auto now = Clock::now();
   if (writing && cfg.timeouts.write > 0 && since(write_started, now) > cfg.timeouts.write) {
