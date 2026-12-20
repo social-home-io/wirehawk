@@ -467,7 +467,7 @@ void H3ServerConn::on_req_data(H3Exchange* ex, const uint8_t* data, size_t len) 
       auto sp = it->second;
       std::weak_ptr<H3ServerConn> w = shared_from_this();
       post(io_, [w, sp] {
-        if (auto c = w.lock()) c->stop_reading(sp.get());
+        if (auto c = w.lock()) c->ex_body_rejected(sp);
         sp->pump();
       });
     }

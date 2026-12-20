@@ -990,3 +990,51 @@ def test_unmatched_body_cap_runs_prepare_once(serve, mode):
     assert response.status_code == 413
     assert response.headers["x-async-hook"] == "413"
     assert len(rec.seen) == 1
+
+
+def capped_upload_app(sync: bool) -> Application:
+    app = Application(config=ServerConfig(error_headers={"X-E": "1"}))
+    if sync:
+
+        @app.post("/", max_body_size=10)
+        def upload_sync(request: SyncRequest) -> Response:
+            return Response(body=request.read())
+
+    else:
+
+        @app.post("/", max_body_size=10)
+        async def upload(request: Request) -> Response:
+            return Response(body=await request.read())
+
+    return app
+
+
+@pytest.mark.parametrize("sync", [False, True])
+@pytest.mark.parametrize("version", [HTTPVersion.HTTP_2, HTTPVersion.HTTP_3])
+def test_native_body_rejection_during_upload(serve, pki, sync, version):
+    """Incoming data can cross the cap before the I/O thread processes the reader's rejection."""
+    app = capped_upload_app(sync)
+    rec = hooked(app)
+    cfg = ClientConfig(trust_env=False, tls=pki.client_tls(), http3=True, http_version=version)
+    with serve(app, tls=pki.server_tls(), http3=True, limits=ServerLimits(inline_body_limit=512)) as srv:
+        for _ in range(25):
+            with Client(config=cfg) as c:
+                r = c.post(srv.url(host="localhost"), content=b"x" * 300_000)
+            assert r.http_version == ("HTTP/3" if version is HTTPVersion.HTTP_3 else "HTTP/2")
+            assert r.status_code == 413
+            assert r.headers.get("x-e") == "1"
+    assert rec.seen == []
+
+
+@pytest.mark.parametrize("sync", [False, True])
+def test_native_chunked_body_rejection_skips_hooks(serve, sync):
+    app = capped_upload_app(sync)
+    rec = hooked(app)
+    with serve(app) as srv:
+        out = raw_request(
+            srv.server.addresses[0].port,
+            b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nb\r\n01234567890\r\n0\r\n\r\n",
+        )
+    assert out.startswith(b"HTTP/1.1 413 ")
+    assert b"X-E: 1" in out.partition(b"\r\n\r\n")[0].split(b"\r\n")
+    assert rec.seen == []

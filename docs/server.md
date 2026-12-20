@@ -132,10 +132,11 @@ app.on_response_prepare += [security_headers, nosniff]
   response when there are no hooks and no compression.
 - Hooks skip WebSocket handshakes (101) and native errors (HTTP/1 400,
   408, 413, 414, 431, 501, 505; HTTP/2 and HTTP/3 400, 413, 431, 500).
-  These include errors sent before Python sees a request and the 413 the
-  protocol sends when a body read exceeds the cap. A 413 raised in Python
-  before reading the body goes through the hooks. For native errors, use
-  static headers such as
+  The protocol sends a 413 when a body read exceeds the cap, with or
+  without a declared length. No hooks run for that response. A 413 raised
+  in Python before reading the body, including a server-cap rejection on
+  an unmatched route, runs each hook once. For native errors, use static
+  headers such as
   `ServerConfig(error_headers={"X-Frame-Options": "DENY"})`: at most 64
   fields of 8 KiB together, token names up to 256 characters, visible-ASCII
   values without leading/trailing whitespace, no fields the server sets or

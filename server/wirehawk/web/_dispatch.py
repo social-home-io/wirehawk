@@ -83,7 +83,12 @@ class _DispatchBase:
         self.access_formatter = access.formatter
         self.formatter_errors = _ErrorRateLimit(_FORMATTER_ERROR_INTERVAL)
 
-    def error_response(self, request: BaseRequest, exc: BaseException) -> Response:
+    def error_response(self, request: BaseRequest, exc: BaseException) -> Response | None:
+        """None when the protocol already handles the 413 from a failed body read."""
+        if isinstance(exc, HTTPRequestEntityTooLarge) and isinstance(exc.__cause__, PayloadTooLargeError):
+            if request._channel.started:
+                request._channel.abort()
+            return None
         if isinstance(exc, HTTPException):
             return exc.to_response()
         log.error("Error handling %s %s", request.method, log_safe(request.raw_path), exc_info=exc)
@@ -262,14 +267,13 @@ class AsyncDispatcher(_DispatchBase):
             await self._close_websocket(request, CloseCode.INTERNAL_ERROR)
             return None
         response = self.error_response(request, exc)
+        if response is None:
+            return Response(status=413)  # status for the access log only
         if request._channel.started:  # too late for an error page: drop the connection
             request._channel.abort()
             return response
         try:
-            if _native_body_rejection(request, exc):
-                response._respond(request)
-            else:
-                await response.send_async(request)
+            await response.send_async(request)
         except Exception as exc2:
             _log_error_page_failure(request, response, exc2)
             request._channel.abort()
@@ -362,18 +366,6 @@ class ThreadedDispatcher(_DispatchBase):
         self.log_access(request, response, start)
 
 
-def _native_body_rejection(request: BaseRequest, exc: Exception) -> bool:
-    """A declared oversize body triggers a native 413 on read. Keep the plain response
-    fallback for HTTP/3 when incoming data races the rejection, without running hooks
-    on a head the protocol may already have sent.
-    """
-    return (
-        isinstance(exc, HTTPRequestEntityTooLarge)
-        and isinstance(exc.__cause__, PayloadTooLargeError)
-        and request._body_too_large()
-    )
-
-
 def _raise_unmatched(request: BaseRequest) -> NoReturn:
     """404/405 for a request without a route; 413 first if its declared body is over the server's cap."""
     if request._body_too_large():
@@ -401,14 +393,13 @@ def _send_error_sync(d: _DispatchBase, request: SyncRequest, exc: Exception) -> 
         _close_websocket_sync(request, CloseCode.INTERNAL_ERROR)
         return None
     response = d.error_response(request, exc)
+    if response is None:
+        return Response(status=413)  # status for the access log only
     if request._channel.started:
         request._channel.abort()
         return response
     try:
-        if _native_body_rejection(request, exc):
-            response._respond(request)
-        else:
-            response.send_sync(request)
+        response.send_sync(request)
     except Exception as exc2:
         _log_error_page_failure(request, response, exc2)
         request._channel.abort()
