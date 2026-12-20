@@ -14,7 +14,7 @@ from .response import StreamResponse
 __all__ = ["DEFAULT_ACCESS_LOG_FORMAT", "AccessLogFormatter", "format_access_log", "log_safe"]
 
 #: ``formatter(request, response, duration) -> line``: ``response`` is ``None``
-#: for a WebSocket session (the exchange was upgraded, 101), ``duration`` is in
+#: for a WebSocket session or an aborted request (check ``request.aborted``). Duration is in
 #: seconds; returning ``None`` skips the line. See ``AccessLogConfig.formatter``.
 AccessLogFormatter: TypeAlias = Callable[[BaseRequest, StreamResponse | None, float], str | None]
 
@@ -51,16 +51,18 @@ def log_safe(text: str) -> str:
 
 def access_log_args(
     request: BaseRequest, response: StreamResponse | None, duration: float
-) -> tuple[str, str, str, str, int, float]:
-    """The values of :data:`DEFAULT_ACCESS_LOG_FORMAT` (path escaped)."""
-    return (
+) -> tuple[str, tuple[object, ...]]:
+    """The built-in format string and its arguments (path escaped)."""
+    fields = (
         request.remote_address.host,
         request.method,
         log_safe(request.raw_path),
         request.http_version,
-        response.status if response is not None else 101,
-        duration * 1000,
     )
+    if request.aborted:
+        return '%s "%s %s %s" aborted %.3fms', (*fields, duration * 1000)
+    status = response.status if response is not None else 101
+    return DEFAULT_ACCESS_LOG_FORMAT, (*fields, status, duration * 1000)
 
 
 def format_access_log(request: BaseRequest, response: StreamResponse | None, duration: float) -> str:
@@ -72,4 +74,5 @@ def format_access_log(request: BaseRequest, response: StreamResponse | None, dur
     Byte-identical to the line logged without a formatter; wrap it to
     post-process the default (e.g. redact tokens in the path).
     """
-    return DEFAULT_ACCESS_LOG_FORMAT % access_log_args(request, response, duration)
+    fmt, args = access_log_args(request, response, duration)
+    return fmt % args

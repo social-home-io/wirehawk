@@ -172,6 +172,8 @@ def test_format_access_log_matches_the_default_line(serve, caplog, sync, mode):
     seen: list[tuple[str, str]] = []
 
     def wrap(request: BaseRequest, response: StreamResponse | None, duration: float) -> str:
+        if request.raw_path == "/ws":
+            assert response is None and request.aborted is False
         line = format_access_log(request, response, duration)
         seen.append((line, f"{duration * 1000:.3f}ms"))
         return line
@@ -182,6 +184,7 @@ def test_format_access_log_matches_the_default_line(serve, caplog, sync, mode):
     ):
         _exercise(srv)
     lines = [r.getMessage() for r in caplog.records if r.name == "wirehawk.access"]
+    assert len(seen) == len(EXPECTED)
     assert lines == [line for line, _ in seen]
     for line, ms in seen:
         assert DEFAULT_LINE.match(line), line
@@ -190,6 +193,7 @@ def test_format_access_log_matches_the_default_line(serve, caplog, sync, mode):
 
 def test_format_access_log_escapes_the_path():
     class FakeRequest:
+        aborted = False
         method = "GET"
         raw_path = '/a"\r\nforged'
         http_version = "HTTP/1.1"

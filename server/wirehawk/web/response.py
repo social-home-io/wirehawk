@@ -187,12 +187,12 @@ class StreamResponse:
         return True
 
     async def _prepare_async(self, prep: ResponsePrepare, request: Request) -> None:
-        if self._enter_hooks(request):
+        if not request._channel.aborted and self._enter_hooks(request):
             await prep.run_async(request, self)
             request._channel.prepare_state = (self, _HOOKS_DONE)
 
     def _prepare_sync(self, prep: ResponsePrepare, request: SyncRequest) -> None:
-        if self._enter_hooks(request):
+        if not request._channel.aborted and self._enter_hooks(request):
             prep.run_sync(request, self)
             request._channel.prepare_state = (self, _HOOKS_DONE)
 

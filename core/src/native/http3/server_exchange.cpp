@@ -55,9 +55,10 @@ void H3Exchange::do_finish(Headers trailers, DoneCb done) {
   c->ex_finish(this, std::move(trailers), std::move(done));
 }
 
-void H3Exchange::do_abort() {
+void H3Exchange::do_abort(bool connection) {
   auto c = conn;
   c->ex_abort(this, NGHTTP3_H3_INTERNAL_ERROR);
+  if (connection) c->abort_connection();
 }
 
 void H3Exchange::do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) {
@@ -302,6 +303,11 @@ void H3ServerConn::ex_abort(H3Exchange* ex, uint64_t code) {
   release_body_credit(ex);
   schedule_flush();
   if (!has_live_streams()) arm_idle();  // see has_live_streams()
+}
+
+void H3ServerConn::abort_connection() {
+  if (closed() || !usable_state()) return;
+  close_application(NGHTTP3_H3_INTERNAL_ERROR, "aborted");
 }
 
 nghttp3_ssize H3ServerConn::h3_read_data(nghttp3_conn*, int64_t, nghttp3_vec* vec, size_t veccnt,

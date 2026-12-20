@@ -144,6 +144,53 @@ def upload_sync(request: SyncRequest) -> Response:
     return Response(text="stored")
 ```
 
+## Aborting a request
+
+`request.abort()` (on `Request` and `SyncRequest`, from handlers or
+middlewares, before or after `prepare()`, from any thread) drops the exchange
+without sending (or finishing) a response, e.g. for a reader that stalls
+mid-body. HTTP/1.x closes the connection (FIN; unsent bytes are discarded,
+like aiohttp's `request.transport.close()`; a body delimited only by the
+connection closing, as on HTTP/1.0 without `Content-Length`, ends with a RST
+instead so it never reads as complete; with pipelining, an earlier response
+not yet written, or after a RST one still in the socket's send buffer, is
+lost too), HTTP/2 resets the stream (`RST_STREAM`
+`INTERNAL_ERROR`) and HTTP/3 resets and stops it (`H3_INTERNAL_ERROR`); other
+requests on an HTTP/2 or HTTP/3 connection go on unless you pass
+`connection=True` (`GOAWAY` / `CONNECTION_CLOSE`). The first call counts (a
+later `connection=True` does not escalate), and once the complete response was
+handed over (`write_eof()` returned) `abort()` does nothing; an abort racing
+that completion from another thread is best effort (it may be reported as
+aborted although the client got the whole response).
+
+An abort before response preparation skips `on_response_prepare` hooks, even
+if the handler then tries to send a response. Once the protocol has rejected
+an oversized body before any response started, `abort()` does nothing and the
+access log keeps the 413; if the handler had already started a response, the
+413 can no longer be sent and `abort()` drops the exchange as usual.
+
+After an abort the handler's return value is ignored and `request.aborted` is
+true. The access log line has the word `aborted` where the numeric status
+would be (`10.0.0.1 "GET /blob HTTP/2" aborted 12.345ms`); exchanges the
+server drops itself, such as a handler failing after its response started,
+are logged the same way.
+
+```python
+@app.get("/blob")
+async def blob(request: Request) -> StreamResponse:
+    resp = StreamResponse(headers={"Content-Length": str(size)})
+    await resp.prepare(request)
+    try:
+        async with asyncio.timeout(30):
+            async for chunk in source():
+                await resp.write(chunk)
+    except TimeoutError:
+        request.abort()  # the client sees a truncated body, never a complete one
+        return resp
+    await resp.write_eof()
+    return resp
+```
+
 ## Typed state keys
 
 Shared application state lives in `app.state` (a `dict`) and per-request

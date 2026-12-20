@@ -300,6 +300,56 @@ class BaseRequest:
         """TLS session details, including the verified client certificate for mTLS."""
         return TLSInfo.from_native(self._channel.exchange.tls)
 
+    def abort(self, *, connection: bool = False) -> None:
+        """Drop the exchange without sending (or finishing) a response.
+
+        For a client that must not get a response at all, or not the rest of
+        one already started (a stalled reader, a body that turned out to be
+        wrong mid-stream). Callable from handlers and middlewares, before or
+        after the response was prepared; it does not block. The handler's
+        return value (or the error it raises) is then ignored, and the access
+        log shows ``aborted`` in place of a status.
+
+        * HTTP/1.x: the connection is closed at once; response bytes not yet
+          written are discarded and the client sees the connection end (TCP
+          FIN, or RST if request bytes were still unread), like aiohttp's
+          ``request.transport.close()``.
+        * HTTP/2: the stream is reset (``RST_STREAM`` ``INTERNAL_ERROR``);
+          other requests on the connection go on.
+        * HTTP/3: the request stream is reset and reading from it stopped
+          (``H3_INTERNAL_ERROR``); other requests go on.
+
+        ``connection=True`` drops the whole connection on HTTP/2 (``GOAWAY``)
+        and HTTP/3 (``CONNECTION_CLOSE``) as well, failing the other requests
+        on it (e.g. for an abusive client). An accepted WebSocket is aborted
+        too.
+
+        Only the first call counts: a later ``abort(connection=True)`` does
+        not escalate a stream reset. Once the complete response was handed
+        over (``Response`` sent, ``write_eof()`` returned), or the protocol has
+        rejected the body with a 413 before any response started, there is
+        nothing left to drop: ``abort()`` does nothing and :attr:`aborted`
+        stays ``False``. An abort racing the completion (from another thread while
+        ``write_eof()`` runs) is best effort: it may be reported as aborted
+        although the client got the whole response. On HTTP/1.x with
+        pipelining, an earlier response still queued for writing (or, when
+        the connection is reset, still in the socket's send buffer) is lost
+        with the connection.
+        """
+        channel = self._channel
+        if channel.aborted or channel.finished:
+            return
+        if self._body_rejected and not channel.started:
+            return  # the protocol sends (or sent) its 413; a started response still needs the abort
+        if self._websocket is not None:
+            self._websocket.abort()
+        channel.abort(connection)
+
+    @property
+    def aborted(self) -> bool:
+        """Whether :meth:`abort` dropped this exchange (also when the server did, mid-response)."""
+        return self._channel.aborted
+
     @property
     def is_websocket(self) -> bool:
         return WebSocketHandshake.is_request(self)

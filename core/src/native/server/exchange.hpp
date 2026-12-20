@@ -128,7 +128,12 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   void write(Payload chunk, DoneCb done);
   void finish(Headers trailers, DoneCb done);
   void read_body(ChunkCb cb);
-  void abort();
+  // Drop the exchange without (finishing) its response: HTTP/1.x closes the
+  // connection, HTTP/2 resets the stream (RST_STREAM INTERNAL_ERROR), HTTP/3
+  // resets and stops the request stream (H3_INTERNAL_ERROR). With
+  // `connection`, HTTP/2 and HTTP/3 also end the whole connection (GOAWAY /
+  // CONNECTION_CLOSE with INTERNAL_ERROR), failing its other exchanges.
+  void abort(bool connection = false);
   void accept_websocket(Headers headers, WsOptions opts, WsCb cb);
   virtual const char* http_version() const noexcept = 0;
   // False once the connection/stream carrying the exchange is gone (I/O thread).
@@ -179,7 +184,7 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   virtual void do_start_response(int status, Headers headers, DoneCb done) = 0;
   virtual void do_write(Payload chunk, DoneCb done) = 0;
   virtual void do_finish(Headers trailers, DoneCb done) = 0;
-  virtual void do_abort() = 0;
+  virtual void do_abort(bool connection) = 0;
   virtual void do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) = 0;
   // A reader registered (after queued data was offered): e.g. send
   // 100-continue, resume reading the socket.

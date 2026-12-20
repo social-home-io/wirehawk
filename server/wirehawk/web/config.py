@@ -372,7 +372,8 @@ class AccessLogConfig:
 
     ``formatter(request, response, duration)`` replaces the built-in line
     (:func:`~wirehawk.web.format_access_log`): ``response`` is ``None`` for a
-    WebSocket session, ``duration`` is in seconds, a ``None`` result skips the
+    WebSocket session or an aborted request (check ``request.aborted``).
+    Duration is in seconds. A ``None`` result skips the
     line. It runs on the thread that finished the exchange (event loop or
     handler thread), so it must be quick and thread-safe. It must escape
     client-controlled text itself (:func:`~wirehawk.web.log_safe`). If it
