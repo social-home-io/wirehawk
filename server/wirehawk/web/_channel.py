@@ -17,7 +17,7 @@ HeaderList = Sequence[tuple[str, str]]
 class AsyncChannel:
     """Exchange operations completing on the event loop."""
 
-    __slots__ = ("_bridge", "_ex", "_loop", "_native", "_pending_read", "_reading", "started")
+    __slots__ = ("_bridge", "_ex", "_loop", "_native", "_pending_read", "_reading", "prepare_state", "started")
 
     is_async = True
 
@@ -30,6 +30,8 @@ class AsyncChannel:
         #: A native body read whose caller was cancelled: the next read() takes its chunk.
         self._pending_read: asyncio.Future[bytes] | None = None
         self._reading = False  # a caller is awaiting ``_pending_read``
+        #: (response, state) of the on_response_prepare step (see response.py).
+        self.prepare_state: tuple[Any, int] | None = None
 
     @property
     def exchange(self) -> _core.Exchange:
@@ -102,13 +104,15 @@ class AsyncChannel:
 class SyncChannel:
     """Blocking exchange operations (any thread; the GIL is released while waiting)."""
 
-    __slots__ = ("_ex", "started")
+    __slots__ = ("_ex", "prepare_state", "started")
 
     is_async = False
 
     def __init__(self, ex: _core.Exchange) -> None:
         self._ex = ex
         self.started = False
+        #: (response, state) of the on_response_prepare step (see response.py).
+        self.prepare_state: tuple[Any, int] | None = None
 
     @property
     def exchange(self) -> _core.Exchange:

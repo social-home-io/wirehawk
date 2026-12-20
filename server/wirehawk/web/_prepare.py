@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import contextvars
 import inspect
-import re
 from collections.abc import Awaitable, Callable, Coroutine
 from typing import TYPE_CHECKING, Any, TypeAlias
 
+from ._fields import is_token, valid_field_value, valid_reason
 from .compression import ResponseCompressor
 from .response import Response
 
@@ -22,19 +24,24 @@ __all__ = ["ResponsePrepare", "ResponsePrepareHook"]
 #: :attr:`Application.on_response_prepare <wirehawk.web.Application.on_response_prepare>`).
 ResponsePrepareHook: TypeAlias = "Callable[[BaseRequest, StreamResponse], Awaitable[None] | None]"
 
-#: RFC 9110 5.1 token (a field name) and 5.5 field value: no CR, LF or NUL.
-_TOKEN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
-_BAD_VALUE = re.compile(r"[\r\n\0]")
 
+def _validate(response: StreamResponse, before: set[tuple[str, str]], reason_before: str) -> None:
+    """Refuse a head the hooks left invalid: never send it half-mutated.
 
-def _validate(response: StreamResponse) -> None:
-    """Refuse a head the hooks left invalid (CR/LF/NUL, bad names): never send it half-mutated."""
-    for name, value in response.headers.multi_items():
-        if not isinstance(name, str) or not _TOKEN.fullmatch(name):
+    Only fields the hooks added or changed are checked (``before``: the
+    fields as the handler left them), so registering a hook does not change
+    what a handler may send.
+    """
+    for item in response.headers.multi_items():
+        if item in before:
+            continue
+        name, value = item
+        if not is_token(name):
             raise ValueError(f"on_response_prepare hook set an invalid header name: {name!r}")
-        if not isinstance(value, str) or _BAD_VALUE.search(value):
+        if not valid_field_value(value):
             raise ValueError(f"on_response_prepare hook set an invalid value for header {name!r}")
-    if not isinstance(response.reason, str) or _BAD_VALUE.search(response.reason):
+    reason = response.reason
+    if reason != reason_before and not valid_reason(reason):
         raise ValueError("on_response_prepare hook set an invalid reason phrase")
     if not isinstance(response.status, int) or not 200 <= response.status <= 999:
         raise ValueError(f"on_response_prepare hook set an invalid status: {response.status!r}")
@@ -48,29 +55,46 @@ class ResponsePrepare:
     applications pay nothing per response.
     """
 
-    __slots__ = ("compressor", "hooks", "loop")
+    __slots__ = ("compressor", "hooks", "loop", "stopping", "tasks")
 
     def __init__(
         self,
         hooks: tuple[ResponsePrepareHook, ...],
         compressor: ResponseCompressor | None,
         loop: asyncio.AbstractEventLoop | None,
+        tasks: set[asyncio.Task[None]],
     ) -> None:
         self.hooks = hooks
         self.compressor = compressor
         #: Where async hooks of responses sent from worker threads run: the
         #: server's loop (async mode) or the lifecycle hook loop (threaded mode).
         self.loop = loop
+        #: The server's handler tasks: async hooks run for worker threads are
+        #: tracked there, so shutdown waits for them (grace period) and then cancels them.
+        self.tasks = tasks
+        #: Set once shutdown cancels hook tasks: worker threads get an error instead of a new task.
+        self.stopping = False
 
     @classmethod
-    def install(cls, app: Application, loop: asyncio.AbstractEventLoop | None) -> ResponsePrepare | None:
-        """Snapshot ``app.on_response_prepare`` (and the compression config) onto ``app``."""
+    def install(
+        cls, app: Application, loop: asyncio.AbstractEventLoop | None, tasks: set[asyncio.Task[None]]
+    ) -> ResponsePrepare | None:
+        """Snapshot ``app.on_response_prepare`` (and the compression config) onto ``app``.
+
+        The snapshot belongs to the server being started; :meth:`uninstall`
+        removes it when that server stopped (one running server per application).
+        """
         config = app.config.compression
         compressor = ResponseCompressor(config) if config.enabled else None
         hooks = tuple(app.on_response_prepare)
-        prep = cls(hooks, compressor, loop) if hooks or compressor is not None else None
+        prep = cls(hooks, compressor, loop, tasks) if hooks or compressor is not None else None
         app._response_prepare = prep
         return prep
+
+    @staticmethod
+    def uninstall(app: Application, prep: ResponsePrepare | None) -> None:
+        if app._response_prepare is prep:
+            app._response_prepare = None
 
     def _compress(self, request: BaseRequest, response: StreamResponse) -> None:
         if self.compressor is not None and type(response) is Response:
@@ -79,30 +103,49 @@ class ResponsePrepare:
     async def run_async(self, request: Request, response: StreamResponse) -> None:
         """Run the hooks on the event loop (plain hooks are called directly), then compress."""
         if self.hooks:
+            before, reason_before = set(response.headers.multi_items()), response.reason
             for hook in self.hooks:
                 result = hook(request, response)
                 if result is not None and inspect.isawaitable(result):
                     await result
-            _validate(response)
+            _validate(response, before, reason_before)
         self._compress(request, response)
 
     def run_sync(self, request: SyncRequest, response: StreamResponse) -> None:
         """Run the hooks in a worker thread; async hooks run on :attr:`loop` while it waits."""
         if self.hooks:
+            before, reason_before = set(response.headers.multi_items()), response.reason
             for hook in self.hooks:
                 result = hook(request, response)
                 if result is not None and inspect.isawaitable(result):
                     self._wait(result)
-            _validate(response)
+            _validate(response, before, reason_before)
         self._compress(request, response)
 
     def _wait(self, awaitable: Awaitable[Any]) -> None:
         coro: Coroutine[Any, Any, Any] = awaitable if inspect.iscoroutine(awaitable) else _await(awaitable)
         loop = self.loop
-        if loop is None or not loop.is_running():  # stopped (shutdown past the grace period): never block forever
+        if loop is None or self.stopping or not loop.is_running():  # shutdown past the grace period: never block
             coro.close()
-            raise RuntimeError("no running event loop for an async on_response_prepare hook")
-        asyncio.run_coroutine_threadsafe(coro, loop).result()
+            raise RuntimeError(
+                "async on_response_prepare hook refused: the server is stopping (or its loop is not running)"
+            )
+        # The hook sees the worker's context variables (JSON codec, the handler's own vars).
+        ctx = contextvars.copy_context()
+        try:
+            asyncio.run_coroutine_threadsafe(self._tracked(coro, ctx), loop).result()
+        except concurrent.futures.CancelledError:
+            raise RuntimeError("async on_response_prepare hook cancelled by the server shutdown") from None
+
+    async def _tracked(self, coro: Coroutine[Any, Any, Any], ctx: contextvars.Context) -> None:
+        """Runs on the loop: a handler task the server waits for and cancels at shutdown."""
+        task = asyncio.current_task()
+        assert task is not None
+        self.tasks.add(task)
+        try:
+            await asyncio.get_running_loop().create_task(coro, context=ctx)
+        finally:
+            self.tasks.discard(task)
 
 
 async def _await(awaitable: Awaitable[Any]) -> Any:

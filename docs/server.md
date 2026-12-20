@@ -108,22 +108,39 @@ app.on_response_prepare += [security_headers, nosniff]
 - Async and plain hooks work in both execution modes and with sync and
   async handlers. `request` is the `Request` or `SyncRequest` of the
   handler. Async hooks of responses sent from a worker thread run on the
-  event loop (`THREADED`: the lifecycle hook loop) while the thread waits;
-  plain hooks run in the sending thread, so they must not block the loop.
-- Automatic compression runs after the hooks: they see the uncompressed
-  body, and a hook-set `Vary: Origin` becomes `Vary: Origin, Accept-Encoding`.
+  event loop (`THREADED`: the lifecycle hook loop) in the thread's context
+  variables while the thread waits; shutdown waits for them up to
+  `shutdown_grace`, then cancels them. Plain hooks run in the sending
+  thread, so they must not block the loop. In `THREADED` mode prefer plain
+  hooks: async ones all funnel through that single loop thread.
+- Automatic compression runs in the same step, after the hooks: they see
+  the uncompressed body, and a hook-set `Vary: Origin` becomes
+  `Vary: Origin, Accept-Encoding`. It applies to every `Response`,
+  including `HTTPException` bodies and the debug 500 page.
+- Changing `status` updates the reason phrase unless one was set explicitly
+  (`reason=`). A `Response` object may be shared between requests: the hooks
+  run once per request that sends it (but they mutate the shared object).
 - A hook that raises discards the response: none of its changes are sent.
   The client gets a 500 (or the hook's `HTTPException`), which itself
   goes through the hooks; if they fail on it too, the connection is closed.
-  A failed `prepare()` cannot be retried. Header names must be tokens and
-  values free of CR/LF/NUL after the hooks (else: 500).
-- Hooks are read when the server starts (after `on_startup`). Nothing runs
-  per response when there are none.
-- Not covered: WebSocket handshakes (101) and the errors the server sends
-  before Python sees a request (HTTP/1 400, 408, 413, 414, 431, 501, 505;
-  HTTP/2 and HTTP/3 400, 413, 431, 500). For those, give static headers:
-  `ServerConfig(error_headers={"X-Frame-Options": "DENY"})` (token names,
-  ASCII values, no framing fields such as Content-Length or Connection).
+  A failed `prepare()` cannot be retried. Fields a hook adds or changes must
+  have token names and RFC 9110 values (no control characters, no leading
+  or trailing whitespace; HTTP/2 and HTTP/3 would drop them silently), else
+  the client gets a 500.
+- Hooks are read when the server starts (after `on_startup`) and dropped
+  when it stops; one running server per application. Nothing runs per
+  response when there are no hooks and no compression.
+- Hooks skip WebSocket handshakes (101) and native errors (HTTP/1 400,
+  408, 413, 414, 431, 501, 505; HTTP/2 and HTTP/3 400, 413, 431, 500).
+  These include errors sent before Python sees a request and the 413 the
+  protocol sends when a body read exceeds the cap. A 413 raised in Python
+  before reading the body goes through the hooks. For native errors, use
+  static headers such as
+  `ServerConfig(error_headers={"X-Frame-Options": "DENY"})`: at most 64
+  fields of 8 KiB together, token names up to 256 characters, visible-ASCII
+  values without leading/trailing whitespace, no fields the server sets or
+  that describe a body (Content-Length/-Type/-Encoding/-Range, Connection,
+  Transfer-Encoding, ...).
 
 ## HTTP exceptions
 

@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import gzip
 import logging
 import socket
 import threading
+import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -26,6 +29,7 @@ from wirehawk.web import (
     StreamResponse,
     SyncRequest,
 )
+from wirehawk.web.exceptions import HTTPRequestEntityTooLarge
 
 CFG = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_1_1)
 BIG = 300 * 1024 + 7  # above FileResponse.INLINE_LIMIT: streamed in chunks
@@ -490,7 +494,17 @@ def test_hook_failing_on_the_error_response_drops_the_connection(serve, caplog, 
 
 @pytest.mark.parametrize(
     ("name", "value"),
-    [("X-Bad", "a\r\nInjected: 1"), ("X-Bad", "nul\0"), ("Bad Name", "v"), ("X-Bad", "lf\n")],
+    [
+        ("X-Bad", "a\r\nInjected: 1"),
+        ("X-Bad", "nul\0"),
+        ("Bad Name", "v"),
+        ("X-Bad", "lf\n"),
+        ("X-Bad", "ctl\x01"),
+        ("X-Bad", "del\x7f"),
+        ("X-Bad", "c1\x85"),
+        ("X-Frame-Options", " DENY"),  # HTTP/2 and HTTP/3 would drop it silently
+        ("X-Bad", "trailing\t"),
+    ],
 )
 @pytest.mark.parametrize("sync", [False, True])
 async def test_hook_set_headers_are_validated(serve, name, value, sync):
@@ -658,7 +672,7 @@ def test_native_http1_errors_carry_error_headers(serve, raw, status):
     assert b"X-Frame-Options: DENY" in lines and b"X-Content-Type-Options: nosniff" in lines
     assert b"Content-Type: text/plain" in lines and b"Connection: close" in lines
     assert int(next(v for k, _, v in (ln.partition(b": ") for ln in lines) if k == b"Content-Length")) == len(body)
-    assert calls == []  # the application never saw the request: the Python hook cannot run
+    assert calls == []  # the protocol already sent the error, even when a body read triggered it
 
 
 async def test_native_http2_errors_carry_error_headers(serve):
@@ -710,3 +724,269 @@ def test_error_headers_validation():
     ):
         with pytest.raises(err):
             ServerConfig(error_headers=bad)  # type: ignore[arg-type]
+
+
+# ------------------------------------------------------------------ review fixes
+def status_line(port: int, target: str = "/", extra: bytes = b"") -> bytes:
+    out = raw_request(
+        port, b"GET " + target.encode() + b" HTTP/1.1\r\nHost: x\r\nConnection: close\r\n" + extra + b"\r\n"
+    )
+    return out.split(b"\r\n", 1)[0]
+
+
+@pytest.mark.parametrize("with_hook", [False, True])
+def test_reason_phrase_follows_the_status(serve, files, with_hook):
+    app = route_app(files)
+
+    @app.get("/to-404")
+    async def to_404(request: Request) -> Response:
+        return Response(text="x")
+
+    @app.get("/custom")
+    async def custom(request: Request) -> Response:
+        return Response(text="x", reason="Fine Indeed")
+
+    @app.get("/http-exc")
+    async def http_exc(request: Request) -> Response:
+        raise HTTPForbidden()
+
+    def hook(request: BaseRequest, response: StreamResponse) -> None:
+        if request.path in ("/to-404", "/custom", "/http-exc"):
+            response.status = 404
+
+    if with_hook:
+        app.on_response_prepare.append(hook)
+    with serve(app) as srv:
+        port = srv.server.addresses[0].port
+        etag = raw_request(port, b"GET /file/small.html HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        etag_value = next(ln.split(b": ", 1)[1] for ln in etag.split(b"\r\n") if ln.lower().startswith(b"etag:"))
+        assert status_line(port, "/file/big.bin", b"Range: bytes=0-9\r\n") == b"HTTP/1.1 206 Partial Content"
+        assert status_line(port, "/sync-file/big.bin", b"Range: bytes=0-9\r\n") == b"HTTP/1.1 206 Partial Content"
+        assert status_line(port, "/file/small.html", b"If-None-Match: " + etag_value + b"\r\n") == (
+            b"HTTP/1.1 304 Not Modified"
+        )
+        if with_hook:
+            assert status_line(port, "/to-404") == b"HTTP/1.1 404 Not Found"
+            assert status_line(port, "/custom") == b"HTTP/1.1 404 Fine Indeed"  # explicit phrase kept
+            assert status_line(port, "/http-exc") == b"HTTP/1.1 404 Not Found"
+
+
+def test_reason_property():
+    r = Response(status=200)
+    assert r.reason == "OK"
+    r.status = 404
+    assert r.reason == "Not Found" and all(k != ":reason" for k, _ in r.wire_headers())
+    r.reason = "Gone Fishing"
+    assert r.reason == "Gone Fishing" and (":reason", "Gone Fishing") in r.wire_headers()
+    r.reason = None  # type: ignore[assignment]
+    assert r.reason == "Not Found"
+
+
+@pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
+def test_shared_response_object_runs_the_hooks_per_request(serve, mode):
+    app = Application()
+    shared = Response(text="shared")
+
+    @app.get("/")
+    def index(request: SyncRequest) -> Response:
+        return shared
+
+    counter = {"n": 0}
+    lock = threading.Lock()
+
+    def hook(request: BaseRequest, response: StreamResponse) -> None:
+        with lock:
+            counter["n"] += 1
+        response.headers["X-Hooked"] = "1"
+
+    app.on_response_prepare.append(hook)
+    with serve(app, mode=mode, handler_threads=8) as srv:
+        port = srv.server.addresses[0].port
+        results: list[bytes] = []
+
+        def one() -> None:
+            out = raw_request(port, b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            results.append(out)
+
+        threads = [threading.Thread(target=one) for _ in range(32)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        results.append(raw_request(port, b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
+    assert all(r.startswith(b"HTTP/1.1 200 ") and b"X-Hooked: 1" in r for r in results), results
+    assert counter["n"] == 33
+
+
+def test_hook_does_not_tighten_handler_headers(serve):
+    """Only fields a hook adds or changes are validated: registering a hook changes nothing else."""
+    app = Application()
+
+    @app.get("/")
+    async def index(request: Request) -> Response:
+        return Response(text="ok", headers={"X-Handler": "trailing "})
+
+    app.on_response_prepare.append(lambda request, response: None)
+    with serve(app) as srv:
+        assert status_line(srv.server.addresses[0].port).startswith(b"HTTP/1.1 200 ")
+
+
+REQUEST_VAR: contextvars.ContextVar[str] = contextvars.ContextVar("REQUEST_VAR", default="unset")
+
+
+@pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
+def test_async_hook_for_a_worker_thread_sees_its_context(serve, mode):
+    app = Application()
+
+    @app.get("/")
+    def index(request: SyncRequest) -> Response:
+        REQUEST_VAR.set(request.query.get("v", "none"))
+        return Response(text="ok")
+
+    async def hook(request: BaseRequest, response: StreamResponse) -> None:
+        response.headers["X-Var"] = REQUEST_VAR.get()
+
+    app.on_response_prepare.append(hook)
+    with serve(app, mode=mode) as srv, Client(config=CFG) as c:
+        assert c.get(srv.url() + "/?v=abc").headers["x-var"] == "abc"
+
+
+@pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
+def test_shutdown_cancels_a_hanging_async_hook_after_the_grace_period(serve, mode):
+    app = Application()
+
+    @app.get("/")
+    def index(request: SyncRequest) -> Response:
+        return Response(text="ok")
+
+    started = threading.Event()
+    cancelled = threading.Event()
+
+    async def hook(request: BaseRequest, response: StreamResponse) -> None:
+        if response.status != 200:
+            return
+        started.set()
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    app.on_response_prepare.append(hook)
+    timeouts = replace(app.config.timeouts, shutdown_grace=0.5)
+    srv = serve(app, mode=mode, timeouts=timeouts)
+    srv.__enter__()
+    sock = socket.create_connection(("127.0.0.1", srv.server.addresses[0].port), timeout=5)
+    try:
+        sock.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        assert started.wait(5)
+        t0 = time.monotonic()
+        srv.__exit__(None, None, None)
+        assert time.monotonic() - t0 < 10
+    finally:
+        sock.close()
+    assert cancelled.is_set()
+
+
+def test_compression_only_keeps_the_unmatched_fast_path_and_stop_clears_the_snapshot(serve):
+    app = Application()
+
+    @app.get("/")
+    async def index(request: Request) -> Response:
+        return Response(text="ok")
+
+    with serve(app, compression=CompressionConfig(enabled=True)) as srv, Client(config=CFG) as c:
+        dispatcher = srv.server._dispatcher
+        assert dispatcher is not None and not dispatcher.hooked and app._response_prepare is not None
+        assert c.get(srv.url() + "/missing").status_code == 404
+    assert app._response_prepare is None  # cleared when the server stopped
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        [("a", "")] * 65,  # too many fields
+        [("x" * 257, "v")],  # name too long
+        [(f"h{i}", "v" * 200) for i in range(50)],  # > 8 KiB on the wire
+        {"X-Frame-Options": " DENY"},
+        {"X": "DENY "},
+        {"X": "ctl\x01"},
+        {"X": "del\x7f"},
+        {"Content-Encoding": "gzip"},
+        {"Content-Range": "bytes */1"},
+    ],
+)
+def test_error_headers_bounds_and_strict_values(bad):
+    with pytest.raises(ValueError):
+        ServerConfig(error_headers=bad)
+
+
+MAX_ERROR_HEADERS = [(f"X-Sec-{i:02d}", "v" * 100) for i in range(64)]  # 64 fields, just under 8 KiB
+
+
+@pytest.mark.parametrize("version", ["1.1", "2", "3"])
+async def test_largest_allowed_error_headers_work_on_every_protocol(serve, pki, version):
+    assert ServerConfig(error_headers=MAX_ERROR_HEADERS)
+    app = Application(config=ServerConfig(error_headers=MAX_ERROR_HEADERS))
+
+    @app.post("/")
+    async def index(request: Request) -> Response:
+        return Response(body=await request.read())
+
+    http_version = {"1.1": HTTPVersion.HTTP_1_1, "2": HTTPVersion.HTTP_2, "3": HTTPVersion.HTTP_3}[version]
+    cfg = ClientConfig(trust_env=False, tls=pki.client_tls(), http3=version == "3", http_version=http_version)
+    with serve(app, tls=pki.server_tls(), http3=version == "3", limits=ServerLimits(max_body_size=1024)) as srv:
+        async with AsyncClient(config=cfg) as c:
+            r = await c.post(srv.url(host="localhost"), content=b"x" * 4096)
+    assert r.status_code == 413
+    assert r.headers["x-sec-63"] == "v" * 100
+
+
+@pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
+@pytest.mark.parametrize("size", [11, 4096])
+@pytest.mark.parametrize("precheck", [True, False])
+def test_route_body_cap_prepare(serve, mode, size, precheck):
+    """A Python rejection runs hooks once. A read commits the native 413 before it raises."""
+    app = Application()
+
+    def check(request: BaseRequest) -> None:
+        if precheck and (request.content_length or 0) > request.max_body_size:
+            raise HTTPRequestEntityTooLarge()
+
+    if mode is ExecutionMode.AUTO:
+
+        @app.post("/", max_body_size=10)
+        async def upload(request: Request) -> Response:
+            check(request)
+            return Response(body=await request.read())
+
+    else:
+
+        @app.post("/", max_body_size=10)
+        def upload_sync(request: SyncRequest) -> Response:
+            check(request)
+            return Response(body=request.read())
+
+    rec = Recorder()
+    app.on_response_prepare.append(rec.async_hook)
+    with serve(app, mode=mode, limits=ServerLimits(inline_body_limit=512)) as srv, Client(config=CFG) as c:
+        response = c.post(srv.url(), content=b"x" * size)
+    assert response.status_code == 413
+    if precheck:
+        assert response.headers["x-async-hook"] == "413"
+        assert rec.seen == [("async", "Request" if mode is ExecutionMode.AUTO else "SyncRequest", 413, "/")]
+    else:
+        assert "x-async-hook" not in response.headers
+        assert rec.seen == []
+
+
+@pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
+def test_unmatched_body_cap_runs_prepare_once(serve, mode):
+    app = Application()
+    rec = Recorder()
+    app.on_response_prepare.append(rec.async_hook)
+    with serve(app, mode=mode, limits=ServerLimits(max_body_size=10)) as srv, Client(config=CFG) as c:
+        response = c.post(srv.url(), content=b"x" * 11)
+    assert response.status_code == 413
+    assert response.headers["x-async-hook"] == "413"
+    assert len(rec.seen) == 1

@@ -107,7 +107,9 @@ class HTTPException(Exception):
     def to_response(self) -> Response:
         from .response import Response  # import cycle: response.py raises HTTP exceptions
 
-        return Response(body=self.body, status=self.status, headers=self.headers, reason=self.reason)
+        # Only a custom phrase is kept: a hook changing the status gets the standard phrase of the new one.
+        custom = self.reason if self.reason != reason_phrase(self.status) else None
+        return Response(body=self.body, status=self.status, headers=self.headers, reason=custom)
 
 
 class HTTPRedirection(HTTPException):

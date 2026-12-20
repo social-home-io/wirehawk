@@ -42,8 +42,9 @@ BodyChunks = Iterable[bytes | str] | AsyncIterable[bytes | str]
 #: (``ServerConfig.json``); set by the dispatcher, read by :func:`json_response`.
 request_json_codec: ContextVar[JSONCodec] = ContextVar("wirehawk_request_json_codec", default=default_codec)
 
-# StreamResponse._hooks: where the on_response_prepare step is.
-_HOOKS_PENDING = 0
+# Where the on_response_prepare step of a response is, per exchange (the
+# channel's ``prepare_state``): a Response object may be shared and sent by
+# many requests, each running the hooks once.
 _HOOKS_RUNNING = 1  # running, or failed: the response must not be sent
 _HOOKS_DONE = 2
 
@@ -71,7 +72,7 @@ class StreamResponse:
         await resp.write_eof()
     """
 
-    __slots__ = ("_channel", "_content", "_cookies", "_eof", "_hooks", "_prepared", "headers", "reason", "status")
+    __slots__ = ("_channel", "_content", "_cookies", "_eof", "_prepared", "_reason", "headers", "status")
 
     def __init__(
         self,
@@ -83,7 +84,8 @@ class StreamResponse:
         content: BodyChunks | None = None,
     ) -> None:
         self.status = status
-        self.reason = reason or reason_phrase(status)
+        #: An explicit reason phrase; ``None``: the standard phrase of the current status.
+        self._reason = reason or None
         self.headers = Headers(headers)
         if content_type and "content-type" not in self.headers:
             self.headers["Content-Type"] = content_type
@@ -93,7 +95,6 @@ class StreamResponse:
         self._channel: Any = None
         self._prepared = False
         self._eof = False
-        self._hooks = _HOOKS_PENDING
 
     # ------------------------------------------------------------ metadata
     @property
@@ -103,6 +104,15 @@ class StreamResponse:
     @content_type.setter
     def content_type(self, value: str) -> None:
         self.headers["Content-Type"] = value
+
+    @property
+    def reason(self) -> str:
+        """The reason phrase: as set, else the standard phrase of :attr:`status` (follows status changes)."""
+        return self._reason if self._reason is not None else reason_phrase(self.status)
+
+    @reason.setter
+    def reason(self, value: str | None) -> None:
+        self._reason = value or None
 
     @property
     def prepared(self) -> bool:
@@ -153,36 +163,38 @@ class StreamResponse:
 
     def wire_headers(self) -> list[tuple[str, str]]:
         items = self.headers.multi_items()
-        if self.reason != reason_phrase(self.status):
+        if self._reason is not None and self._reason != reason_phrase(self.status):
             # Custom HTTP/1 reason phrase; the core drops it for HTTP/2 and HTTP/3.
-            items.append((":reason", self.reason))
+            items.append((":reason", self._reason))
         if self._cookies:
             items.extend(("Set-Cookie", c.header_value()) for c in self._cookies.values())
         return items
 
     # ------------------------------------------------------------ on_response_prepare
-    @property
-    def _hooks_failed(self) -> bool:
-        return self._hooks == _HOOKS_RUNNING
+    def _hooks_failed(self, request: BaseRequest) -> bool:
+        """Whether this request's on_response_prepare step failed on this response."""
+        return request._channel.prepare_state == (self, _HOOKS_RUNNING)
 
-    def _enter_hooks(self) -> bool:
-        """Whether the prepare step still has to run (raises if it failed or is running)."""
-        if self._hooks == _HOOKS_DONE:
-            return False
-        if self._hooks == _HOOKS_RUNNING:
+    def _enter_hooks(self, request: BaseRequest) -> bool:
+        """Whether the prepare step still has to run for this request (raises if it failed or is running)."""
+        ch = request._channel
+        state = ch.prepare_state
+        if state is not None and state[0] is self:
+            if state[1] == _HOOKS_DONE:
+                return False
             raise RuntimeError("response not sendable: an on_response_prepare hook failed or is still running")
-        self._hooks = _HOOKS_RUNNING  # stays so if a hook raises
+        ch.prepare_state = (self, _HOOKS_RUNNING)  # stays so if a hook raises
         return True
 
     async def _prepare_async(self, prep: ResponsePrepare, request: Request) -> None:
-        if self._enter_hooks():
+        if self._enter_hooks(request):
             await prep.run_async(request, self)
-            self._hooks = _HOOKS_DONE
+            request._channel.prepare_state = (self, _HOOKS_DONE)
 
     def _prepare_sync(self, prep: ResponsePrepare, request: SyncRequest) -> None:
-        if self._enter_hooks():
+        if self._enter_hooks(request):
             prep.run_sync(request, self)
-            self._hooks = _HOOKS_DONE
+            request._channel.prepare_state = (self, _HOOKS_DONE)
 
     # ------------------------------------------------------------ manual streaming (async handlers)
     async def prepare(self, request: Request) -> None:

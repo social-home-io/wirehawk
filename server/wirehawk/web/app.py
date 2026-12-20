@@ -54,11 +54,12 @@ class Application(RouteDecorators):
         self.on_cleanup: list[LifecycleHook] = []
         #: Called with ``(request, response)`` right before every response's
         #: status line and headers are sent; may change headers, cookies,
-        #: status and (``Response``) body. ``async def`` or plain ``def``
-        #: (threaded mode: plain only). Read when the server starts, after
-        #: the ``on_startup`` hooks ran.
+        #: status and (``Response``) body. ``async def`` or plain ``def``, in
+        #: both execution modes. Read when the server starts, after the
+        #: ``on_startup`` hooks ran; one running server per application.
         self.on_response_prepare: list[ResponsePrepareHook] = []
-        #: Set by the running server: the hooks and compression applied before each head.
+        #: Set by the running server (cleared when it stops): the hooks and
+        #: compression applied before each head.
         self._response_prepare: ResponsePrepare | None = None
         self._state: dict[Any, Any] = AppState()
         self._frozen = False
