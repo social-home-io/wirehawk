@@ -26,6 +26,7 @@ classifiers = [
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
   "Topic :: Internet :: WWW/HTTP",
   "Typing :: Typed",
 ]
@@ -52,7 +53,7 @@ WIREHAWK_PYTHON = "ON"
 # One wheel per CPython version (no stable ABI: the full C API is faster
 # and lets nanobind use its non-limited fast paths). Free-threaded builds are
 # not shipped yet: the bindings still rely on the GIL.
-build = ["cp312-*", "cp313-*", "cp314-*"]
+build = ["cp312-*", "cp313-*", "cp314-*", "cp315-*"]
 skip = ["*t-*"]
 # Each runner builds its native architecture (no QEMU). Together the CI
 # matrix covers what nbjson (our JSON dependency) ships wheels for:

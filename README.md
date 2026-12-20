@@ -14,7 +14,7 @@ pip install pytest-wirehawk     # pytest fixtures and client mocking
 ```
 
 Python 3.12+ · Linux (x86_64, aarch64, glibc and musl), macOS (arm64). Windows is not supported yet.
-`wirehawk-core` ships one binary wheel per CPython version (3.12, 3.13, 3.14)
+`wirehawk-core` ships one binary wheel per CPython version (3.12–3.15)
 and platform (manylinux_2_28, musllinux_1_2, macOS 11+); there is no
 abi3 wheel, and free-threaded builds are not shipped yet. The other packages
 are pure Python. All five are released together with the same version.
@@ -357,7 +357,7 @@ python scripts/sync_readme.py --check   # meta/README.md is generated: edit READ
 ```
 
 CI (`.github/workflows/`): `ci.yml` runs lint, the test suite on Linux
-x86_64/aarch64 and macOS for CPython 3.12–3.14 (with a 90% coverage
+x86_64/aarch64 and macOS for CPython 3.12–3.15 (with a 90% coverage
 gate), ASan/UBSan and fuzz smoke tests; `wheels.yml` builds the release
 artefacts (see above) with cibuildwheel and runs the full pytest suite against every
 `wirehawk-core` wheel, including musllinux;

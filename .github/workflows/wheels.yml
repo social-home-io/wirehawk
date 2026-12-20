@@ -56,7 +56,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # One wheel per CPython (3.12, 3.13, 3.14) and platform; no abi3.
+        # One wheel per CPython (3.12, 3.13, 3.14, 3.15) and platform; no abi3.
         # macOS x86_64 is intentionally absent: nbjson ships no wheels for it.
         include:
           - { os: ubuntu-latest, libc: manylinux }
@@ -74,15 +74,15 @@ jobs:
           version: ${{ needs.version.outputs.version }}
       - name: Build (Linux, ${{ matrix.libc }})
         if: matrix.libc
-        uses: pypa/cibuildwheel@298ed2fb2c105540f5ed055e8a6ad78d82dd3a7e  # v3.3.1
+        uses: pypa/cibuildwheel@62ecaa994dad20320be4efba7e56e2dd5ff45123  # v4.4.0
         with:
           package-dir: core
           output-dir: dist
         env:
-          CIBW_BUILD: cp312-${{ matrix.libc }}* cp313-${{ matrix.libc }}* cp314-${{ matrix.libc }}*
+          CIBW_BUILD: cp312-${{ matrix.libc }}* cp313-${{ matrix.libc }}* cp314-${{ matrix.libc }}* cp315-${{ matrix.libc }}*
       - name: Build
         if: ${{ !matrix.libc }}
-        uses: pypa/cibuildwheel@298ed2fb2c105540f5ed055e8a6ad78d82dd3a7e  # v3.3.1
+        uses: pypa/cibuildwheel@62ecaa994dad20320be4efba7e56e2dd5ff45123  # v4.4.0
         with:
           package-dir: core
           output-dir: dist
