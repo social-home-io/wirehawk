@@ -616,6 +616,14 @@ class Exchange:
     def take_body(self) -> bytes: ...
 
     @property
+    def max_body_size(self) -> int: ...
+
+    def set_max_body_size(self, size: int) -> bool:
+        """
+        Change the body cap (0 = unlimited); False once the body was taken or read.
+        """
+
+    @property
     def remote(self, /) -> tuple[str, int]: ...
 
     @property

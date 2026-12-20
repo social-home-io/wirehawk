@@ -20,9 +20,10 @@ RequestReject check_request(const RequestHead& h, const ServerLimits& lim) {
   // URL can hold.
   if (h.target.empty() || (h.target[0] != '/' && !(h.target == "*" && h.method == "OPTIONS")))
     return {400, "invalid request target"};
-  uint64_t max_body = lim.max_body_size;
-  if (max_body && h.content_length > 0 && static_cast<uint64_t>(h.content_length) > max_body)
-    return {413, "request body too large"};
+  // The body cap is the exchange's (Exchange::body_limit): the application
+  // may raise it per route or request, so the declared length is checked
+  // when the body is first read, not here.
+  static_cast<void>(lim);
   return {};
 }
 

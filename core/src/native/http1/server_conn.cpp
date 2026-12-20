@@ -62,6 +62,7 @@ struct H1Callbacks {
     c->cur_->peer.tls = c->tls_;
     c->cur_->head.scheme = c->tls_ ? "https" : "http";
     c->cur_->set_body_timeout(c->cfg_.timeouts.body_read);
+    c->cur_->init_body_limit(c->cfg_.limits.max_body_size);
     return 0;
   }
   static int on_url(llhttp_t* p, const char* at, size_t n) {
@@ -182,15 +183,20 @@ struct H1Callbacks {
       c->fail_request(400, "missing or duplicate Host header");
       return -1;
     }
+    bool held = false;
     if (p->flags & F_CONTENT_LENGTH) {
       // llhttp accepts any uint64 length; one beyond int64 would turn
       // negative below and bypass every body limit.
-      uint64_t max_body = c->cfg_.limits.max_body_size;
-      if (p->content_length > static_cast<uint64_t>(INT64_MAX) || (max_body && p->content_length > max_body)) {
+      if (p->content_length > static_cast<uint64_t>(INT64_MAX)) {
         c->fail_request(413, "request body too large");
         return -1;
       }
       h.content_length = static_cast<int64_t>(p->content_length);
+      // Over the server-wide cap: the route or a middleware may still
+      // raise it. Dispatch without reading a byte of the body; the first
+      // read decides (413 and close, or the body flows).
+      uint64_t max_body = c->cfg_.limits.max_body_size;
+      held = max_body && p->content_length > max_body;
     }
     if (RequestReject r = check_request(h, c->cfg_.limits)) {
       c->fail_request(r.status, r.reason);
@@ -207,20 +213,19 @@ struct H1Callbacks {
       c->streaming_ = false;
       return 0;
     }
-    if (chunked || static_cast<uint64_t>(h.content_length) > c->cfg_.limits.inline_body_limit) {
+    // Expect: 100-continue: the client waits for the go-ahead, which the
+    // first read gives once the application's cap admits the declared
+    // length (otherwise: 413 without a byte of the body sent).
+    held = held || h.expect_continue;
+    if (held || chunked || static_cast<uint64_t>(h.content_length) > c->cfg_.limits.inline_body_limit) {
       c->streaming_ = true;
+      c->held_ = held;
       return HPE_PAUSED;  // dispatch now, body streams afterwards
     }
     c->streaming_ = false;
     c->phase_ = H1ServerConn::Phase::body_inline;
     c->set_deadline(c->cfg_.timeouts.body_read);
     ex.body.reserve(static_cast<size_t>(h.content_length));
-    if (h.expect_continue && !c->continue_sent_) {
-      c->continue_sent_ = true;
-      H1ServerConn::OutItem it;
-      it.head = "HTTP/1.1 100 Continue\r\n\r\n";
-      c->queue_write(std::move(it));
-    }
     return 0;
   }
   static int on_body(llhttp_t* p, const char* at, size_t n) {
@@ -238,7 +243,9 @@ struct H1Callbacks {
       ex.body.append(at, n);
       return 0;
     }
-    uint64_t max_body = c->cfg_.limits.max_body_size;
+    // The cap applies once the application committed it (first read);
+    // until then, backpressure bounds what is buffered.
+    uint64_t max_body = ex.body_limit_committed() ? ex.body_limit() : 0;
     c->total_streamed_ += n;
     if (max_body && c->total_streamed_ > max_body) {
       ex.body_fail(Error::make(ErrorKind::too_large, "request body too large"));
@@ -465,6 +472,10 @@ void H1ServerConn::parse_once() {
       // paused at headers_complete in streaming mode
       llhttp_resume(&parser_);
       dispatch();
+      if (held_ && phase_ != Phase::closed) {
+        paused_ = true;  // not a byte of the body until a read admits it (body_wanted)
+        return;
+      }
       continue;
     }
     if (phase_ == Phase::closed) return;
@@ -513,6 +524,10 @@ void H1ServerConn::dispatch() {
 
 void H1ServerConn::body_wanted(H1Exchange* ex) {
   if (ex != cur_.get()) return;
+  if (held_) {  // the read committed a cap the declared length fits in
+    held_ = false;
+    paused_ = false;
+  }
   if (ex->head.expect_continue && !continue_sent_ && !response_started_) {
     continue_sent_ = true;
     OutItem it;
@@ -525,6 +540,12 @@ void H1ServerConn::body_wanted(H1Exchange* ex) {
     else
       do_read();
   }
+}
+
+void H1ServerConn::body_rejected(H1Exchange* ex) {
+  // Over the committed cap: 413 and close, as for the server-wide limit
+  // (the rest of the body is never read).
+  if (ex == cur_.get()) fail_request(413, "request body too large");
 }
 
 void H1ServerConn::body_timed_out(H1Exchange* ex) {
@@ -800,6 +821,7 @@ void H1ServerConn::reset_message() {
   trailer_count_ = 0;
   continue_sent_ = false;
   total_streamed_ = 0;
+  held_ = false;
   response_started_ = response_ending_ = response_chunked_ = response_head_only_ = false;
   response_remaining_ = -1;
 }

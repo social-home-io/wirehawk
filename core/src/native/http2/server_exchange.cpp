@@ -52,6 +52,11 @@ void H2Exchange::on_body_timeout() {
   impl_->body_timeout(id_);
 }
 
+void H2Exchange::on_body_rejected() {
+  auto keep = owner_;
+  impl_->body_rejected(id_);
+}
+
 // ========================================================= response side
 bool Impl::build_head(const std::string& method, int status, const Headers& headers, int64_t body_size,
                       h2::NvList& nv, ResponseFraming& f) {
@@ -227,6 +232,19 @@ void Impl::body_timeout(int32_t id) {
   s->discard = true;
   settle(s);
   reset_stream(id, NGHTTP2_CANCEL);
+}
+
+void Impl::body_rejected(int32_t id) {
+  // Over the committed cap: as for a body that grows past it (on_data).
+  SStream* s = find(id);
+  if (!s || closed) return;
+  s->discard = true;
+  settle(s);
+  if (!s->resp_started)
+    direct_response(s, 413, "request body too large");
+  else
+    reset_stream(id, NGHTTP2_CANCEL);
+  flush();
 }
 
 void Impl::accept_websocket(const std::shared_ptr<H2Exchange>& ex, Headers headers, WsOptions opts,

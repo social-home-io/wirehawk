@@ -304,12 +304,21 @@ void init_server(nb::module_& m) {
       .def_prop_ro("headers", [](const wh::Exchange& e) { return headers_to_list(e.head.headers); },
                    nb::for_getter(nb::sig("def headers(self, /) -> list[tuple[str, str]]")))
       .def_prop_ro("body_complete", [](const wh::Exchange& e) { return e.body_complete; })
-      .def("take_body", [](wh::Exchange& e) {
+      .def("take_body", [](ExPtr ex) {
+        // The first body access commits the cap: a declared length or inline
+        // body over it is answered 413 by the protocol and raises here.
+        if (ex->commit_body_limit()) {
+          ex->reject_body();
+          raise_error(wh::Error::make(wh::ErrorKind::too_large, "request body too large"));
+        }
         // The inline body, handed out once (avoids keeping two copies).
-        nb::bytes b(e.body.data(), e.body.size());
-        std::string().swap(e.body);
+        nb::bytes b(ex->body.data(), ex->body.size());
+        std::string().swap(ex->body);
         return b;
       })
+      .def_prop_ro("max_body_size", [](const wh::Exchange& e) { return e.body_limit(); })
+      .def("set_max_body_size", [](wh::Exchange& e, uint64_t n) { return e.set_body_limit(n); }, nb::arg("size"),
+           "Change the body cap (0 = unlimited); False once the body was taken or read.")
       .def_prop_ro("remote", [](const wh::Exchange& e) { return nb::make_tuple(e.peer.address, e.peer.port); },
                    nb::for_getter(nb::sig("def remote(self, /) -> tuple[str, int]")))
       .def_prop_ro("tls", [](const wh::Exchange& e) -> nb::object {

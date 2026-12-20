@@ -2,6 +2,7 @@
 // the HTTP version that carries it.
 #pragma once
 
+#include <atomic>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -62,6 +63,17 @@ struct PeerInfo {
 // error reported after EOF is ignored). A reader that waits longer than the
 // body timeout without data fails with ErrorKind::timeout. Protocol hooks
 // return flow-control credit as chunks are consumed.
+//
+// Body cap: every exchange starts with ServerLimits::max_body_size as its
+// cap; the application may change it (per route, per request) until it
+// first takes or reads the body, which commits the cap. The protocols
+// enforce it on received bytes from then on (before the commit, bytes are
+// only buffered up to body_high_water / the flow-control window). A commit
+// that finds the body already over the cap (declared Content-Length, inline
+// body, or bytes received so far) fails the read with ErrorKind::too_large
+// and lets the protocol answer 413 (on_body_rejected), as for a body that
+// grows past the cap while streaming. Extended CONNECT tunnels are never
+// capped.
 class Exchange : public std::enable_shared_from_this<Exchange> {
   // A copyable task that runs f(true) once, or f(false) when the last copy is
   // destroyed without having run (IoThread::stop drops queued tasks).
@@ -140,6 +152,20 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   // Idle limit for a waiting reader; <= 0 disables (tunnels, WebSockets).
   void set_body_timeout(double seconds) noexcept { body_timeout_ = seconds; }
 
+  // ---- body cap (see above); thread-safe
+  // False (and no change) once the cap is committed.
+  bool set_body_limit(uint64_t n) noexcept;
+  uint64_t body_limit() const noexcept { return body_limit_.load(std::memory_order_relaxed); }
+  bool body_limit_committed() const noexcept { return limit_committed_.load(std::memory_order_acquire); }
+  // Commit the cap; true if the declared length or the inline body exceeds
+  // it (the caller then rejects the body: reject_body()).
+  bool commit_body_limit() noexcept;
+  // Fail the body with ErrorKind::too_large and let the protocol answer 413
+  // (or stop the upload once a response started).
+  void reject_body();
+  // Protocol side, before dispatch: the server-wide default cap.
+  void init_body_limit(uint64_t n) noexcept { body_limit_.store(n, std::memory_order_relaxed); }
+
   size_t body_queued() const noexcept { return queued_; }
   bool body_eof() const noexcept { return eof_; }
   bool body_failed() const noexcept { return static_cast<bool>(error_); }
@@ -163,6 +189,9 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   // A reader waited the body timeout without data (the error is already
   // set): stop receiving the body.
   virtual void on_body_timeout() {}
+  // The body is over the cap (the error is already set): answer 413 like a
+  // body that grows past it, or stop the upload once a response started.
+  virtual void on_body_rejected() {}
 
   // Run f(live) on the I/O thread: live == true. When the Engine owning
   // that thread is gone, or the task is dropped unrun because the Engine is
@@ -188,10 +217,17 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   void seal();
   void arm_body_deadline();
   void drop_deadline();
+  // The declared length or the inline body exceeds the cap (any thread).
+  bool declared_over_limit() const noexcept;
+  // I/O thread: fail the body with too_large; true if this set the error.
+  bool fail_too_large();
 
   std::deque<Payload> chunks_;
   std::string acc_;  // received bytes not yet sealed into chunks_
   size_t queued_ = 0;
+  uint64_t received_ = 0;  // bytes appended to the queue, in total
+  std::atomic<uint64_t> body_limit_{0};
+  std::atomic<bool> limit_committed_{false};
   bool eof_ = false;
   bool pumping_ = false;
   Error error_;

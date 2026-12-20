@@ -22,7 +22,8 @@ inline bool target_too_long(size_t n, const ServerLimits& lim) noexcept { return
 
 // Checks common to all versions once the request head is complete:
 // authority syntax, CONNECT / :protocol, request-target form (origin-form,
-// or "*" for OPTIONS), declared body size.
+// or "*" for OPTIONS). The declared body size is not checked here: it is
+// held against the exchange's own cap when the body is first read.
 RequestReject check_request(const RequestHead& h, const ServerLimits& lim);
 
 // Accumulates one HTTP/2 or HTTP/3 request field section into a RequestHead.

@@ -34,6 +34,7 @@ class H1ServerConn final : public ServerConnection,
   void send_end(H1Exchange* ex, Headers trailers, Exchange::DoneCb done);
   void body_wanted(H1Exchange* ex);
   void body_timed_out(H1Exchange* ex);
+  void body_rejected(H1Exchange* ex);
   void abort_exchange(H1Exchange* ex);
   void upgrade_websocket(H1Exchange* ex, Headers headers, WsOptions opts, Exchange::WsCb cb);
 
@@ -100,6 +101,10 @@ class H1ServerConn final : public ServerConnection,
   bool headers_done_ = false;      // later header callbacks are chunked trailers
   size_t trailer_count_ = 0;
   bool continue_sent_ = false;
+  // The declared length is over the server-wide cap: the body stays unread
+  // (no parsing, no socket reads) until a read admits it under the
+  // exchange's committed cap.
+  bool held_ = false;
   uint64_t total_streamed_ = 0;
   std::shared_ptr<H1Exchange> cur_;
 
@@ -172,6 +177,10 @@ class H1Exchange final : public Exchange {
   void on_body_timeout() override {
     auto c = conn_;
     c->body_timed_out(this);
+  }
+  void on_body_rejected() override {
+    auto c = conn_;
+    c->body_rejected(this);
   }
 
  private:

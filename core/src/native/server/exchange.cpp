@@ -72,6 +72,11 @@ void Exchange::accept_websocket(Headers headers, WsOptions opts, WsCb cb) {
 void Exchange::read_body(ChunkCb cb) {
   on_io([self = shared_from_this(), cb = std::move(cb)](bool live) mutable {
     if (self->body_complete) {
+      if (self->commit_body_limit()) {  // arrived whole, but over the cap
+        if (live && self->attached()) self->on_body_rejected();
+        cb({}, false, Error::make(ErrorKind::too_large, "request body too large"));
+        return;
+      }
       // Delivered inline: hand it out once, then EOF.
       if (!self->body.empty()) {
         Payload p = Payload::from_string(std::move(self->body));
@@ -91,10 +96,66 @@ void Exchange::read_body(ChunkCb cb) {
       return;
     }
     self->waiter_ = std::move(cb);
-    if (!self->attached()) self->body_fail(closed_error());
+    bool rejected = false;
+    if (!self->attached()) {
+      self->body_fail(closed_error());
+    } else {
+      self->limit_committed_.store(true, std::memory_order_release);
+      // Bytes buffered before the commit may already be over the cap.
+      uint64_t lim = self->body_limit();
+      bool over = self->declared_over_limit() || (lim && self->head.method != "CONNECT" && self->received_ > lim);
+      if (over && self->fail_too_large()) {
+        rejected = true;
+        self->on_body_rejected();  // queues the 413 before the reader learns why
+      }
+    }
     self->pump();
-    if (self->attached()) self->on_body_read();
+    if (!rejected && self->attached()) self->on_body_read();
     if (self->waiter_ && !self->body_finished()) self->arm_body_deadline();
+  });
+}
+
+// ---------------------------------------------------------------- body cap
+bool Exchange::set_body_limit(uint64_t n) noexcept {
+  if (body_limit_committed()) return false;
+  body_limit_.store(n, std::memory_order_relaxed);
+  return true;
+}
+
+bool Exchange::commit_body_limit() noexcept {
+  limit_committed_.store(true, std::memory_order_release);
+  return declared_over_limit();
+}
+
+bool Exchange::declared_over_limit() const noexcept {
+  uint64_t lim = body_limit();
+  if (!lim || head.method == "CONNECT") return false;  // tunnels are never capped
+  if (head.content_length > 0 && static_cast<uint64_t>(head.content_length) > lim) return true;
+  return body_complete && body.size() > lim;
+}
+
+bool Exchange::fail_too_large() {
+  if (error_) return false;
+  // Wins over EOF, unlike body_fail(): a body that arrived completely before
+  // the commit is still refused, and nothing of it is handed out.
+  error_ = Error::make(ErrorKind::too_large, "request body too large");
+  chunks_.clear();
+  acc_ = std::string();
+  queued_ = 0;
+  return true;
+}
+
+void Exchange::reject_body() {
+  on_io([self = shared_from_this()](bool live) {
+    if (!live) return;
+    self->limit_committed_.store(true, std::memory_order_release);
+    if (self->body_complete) {
+      if (self->attached()) self->on_body_rejected();
+      return;
+    }
+    if (!self->fail_too_large()) return;
+    if (self->attached()) self->on_body_rejected();
+    self->pump();
   });
 }
 
@@ -103,6 +164,7 @@ void Exchange::body_append(const char* data, size_t n) {
   if (n == 0) return;
   acc_.append(data, n);
   queued_ += n;
+  received_ += n;
   if (acc_.size() >= kBodyCoalesce) seal();
 }
 
