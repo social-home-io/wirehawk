@@ -23,19 +23,34 @@ __all__ = [
     "WSMessage",
     "WSMsgType",
     "WebSocketConfig",
+    "validate_close",
 ]
 
 
 class WSMsgType(IntEnum):
+    """Type of a :class:`WSMessage` (aiohttp-compatible names and values where they exist)."""
+
     TEXT = 1
     BINARY = 2
+    #: The closing handshake ended the session (first terminal message).
     CLOSE = 8
     PING = 9
     PONG = 10
+    #: ``close()`` started elsewhere (another task or thread) while this receive waited.
+    CLOSING = 0x100
+    #: Any receive after the session's CLOSE was delivered.
+    CLOSED = 0x101
+    #: A misuse such as two concurrent ``receive()`` calls; see ``exception()``.
     ERROR = -1
 
 
+#: Message types that end ``async for`` / ``for`` iteration.
+_TERMINAL = frozenset({WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED, WSMsgType.ERROR})
+
+
 class CloseCode(IntEnum):
+    """Registered close codes (RFC 6455 7.4.1). Applications may also send 3000-4999."""
+
     NORMAL = 1000
     GOING_AWAY = 1001
     PROTOCOL_ERROR = 1002
@@ -49,6 +64,40 @@ class CloseCode(IntEnum):
     INTERNAL_ERROR = 1011
     SERVICE_RESTART = 1012
     TRY_AGAIN_LATER = 1013
+    BAD_GATEWAY = 1014
+
+
+#: Codes an endpoint may put in a close frame (RFC 6455 7.4): 1004, 1005,
+#: 1006 and 1015 are reserved and never sent.
+_SENDABLE_CODES = frozenset({1000, 1001, 1002, 1003, 1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014})
+
+
+def validate_close(code: int, reason: str | bytes = "") -> str:
+    """Check a close code and reason (RFC 6455 5.5.1, 7.4); return the reason as text.
+
+    Raises ``ValueError`` for a reserved or out-of-range code (only the codes
+    above and 3000-4999 may be sent) and for a reason that is not UTF-8 or
+    longer than 123 bytes once encoded.
+    """
+    if isinstance(code, bool) or not isinstance(code, int):
+        raise TypeError("close code must be an int")
+    if code not in _SENDABLE_CODES and not 3000 <= code <= 4999:
+        raise ValueError(f"invalid WebSocket close code {code}: use 1000-1003, 1007-1014 or 3000-4999")
+    if isinstance(reason, bytes | bytearray | memoryview):
+        raw = bytes(reason)
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError("close reason must be valid UTF-8") from None
+    else:
+        text = reason
+        try:
+            raw = text.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError("close reason must be valid UTF-8") from None
+    if len(raw) > 123:
+        raise ValueError(f"close reason is {len(raw)} bytes of UTF-8; at most 123 are allowed")
+    return text
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,7 +122,12 @@ class WSMessage:
             return cls(t, None, code, reason)
         if t is WSMsgType.ERROR:
             return cls(t, None, None, reason)
+        if t is WSMsgType.CLOSING:
+            return _CLOSING
         return cls(t, data)
+
+
+_CLOSING = WSMessage(WSMsgType.CLOSING, None)
 
 
 #: A serialized origin (RFC 6454 6.2): ``scheme://host[:port]``, or ``null``.
@@ -115,7 +169,11 @@ class WebSocketConfig:
     write_timeout: float | None = 30.0
     #: Cap on inflated / compressed size per message (0 disables).
     max_decompressed_ratio: int = 0
+    #: Send a ping this often (seconds; ``None`` or 0 disables keepalive)...
     ping_interval: float | None = 20.0
+    #: ...and fail the session with close code 1011 when no pong follows
+    #: within this many seconds (a dead peer). aiohttp's ``heartbeat=30``
+    #: is ``ping_interval=30, ping_timeout=15``.
     ping_timeout: float = 20.0
     close_timeout: float = 5.0
     compression: bool = True
@@ -147,6 +205,8 @@ class WebSocketConfig:
             raise ValueError("invalid max_message_size / max_queue / max_queue_bytes")
         if self.max_decompressed_ratio < 0:
             raise ValueError("max_decompressed_ratio must be >= 0")
+        if (self.ping_interval or 0) < 0 or self.ping_timeout <= 0 or self.close_timeout < 0:
+            raise ValueError("invalid ping_interval / ping_timeout / close_timeout")
 
     def origin_allowed(self, origin: str | None) -> bool:
         """Whether a handshake with this ``Origin`` header value may proceed."""
@@ -175,7 +235,7 @@ class WebSocketConfig:
 
 
 class _WebSocketBase:
-    __slots__ = ("_closed_msg", "_codec", "_native", "extensions", "subprotocol")
+    __slots__ = ("_closed_msg", "_closing", "_codec", "_exception", "_native", "extensions", "subprotocol")
 
     def __init__(
         self,
@@ -187,60 +247,123 @@ class _WebSocketBase:
     ) -> None:
         self._native = native
         self._codec = codec
+        #: The CLOSE message once delivered; later receives answer CLOSED.
         self._closed_msg: WSMessage | None = None
+        self._closing = False  # close() started on this side
+        self._exception: BaseException | None = None
         self.subprotocol = subprotocol or None
         self.extensions = extensions
 
     @property
     def closed(self) -> bool:
-        return self._closed_msg is not None or self._native.closed
+        """True once ``close()`` started, the peer closed, or the connection ended."""
+        return self._closing or self._closed_msg is not None or self._native.closed
 
     @property
     def close_code(self) -> int | None:
+        """The close code (the peer's once its close frame arrived); ``None`` while open."""
         if self._closed_msg is not None:
             return self._closed_msg.close_code
         return self._native.close_code or None
+
+    @property
+    def close_reason(self) -> str | None:
+        """The close reason matching ``close_code`` (the peer's, ours, or the failure); ``None`` while open."""
+        if self._closed_msg is not None:
+            return self._closed_msg.reason
+        return self._native.close_reason
+
+    def exception(self) -> BaseException | None:
+        """The error that ended or disturbed the session, or ``None``.
+
+        A protocol violation, an oversized message (1009), a missed pong
+        (1011) or a dropped connection (1006) ends the session with a CLOSE
+        message; this then returns a ``WebSocketError`` naming the cause.
+        ``abort()`` and orderly closes from either side are not errors.
+        """
+        if self._exception is None:
+            failure = self._native.failure
+            if failure is not None:
+                self._exception = WebSocketError(failure)
+        return self._exception
 
     def _check_open(self) -> None:
         if self._closed_msg is not None:
             raise WebSocketClosed(self._closed_msg.close_code or 1006, self._closed_msg.reason)
 
+    def _after_close(self) -> WSMessage | None:
+        """What receive() answers without reading: CLOSED after CLOSE, CLOSING during our close()."""
+        msg = self._closed_msg
+        if msg is not None:
+            return WSMessage(WSMsgType.CLOSED, None, msg.close_code, msg.reason)
+        if self._closing:
+            return _CLOSING
+        return None
+
     def _note(self, msg: WSMessage) -> WSMessage:
         if msg.type is WSMsgType.CLOSE:
             self._closed_msg = msg
+        elif msg.type is WSMsgType.ERROR:
+            self._exception = WebSocketError(msg.reason)
         return msg
 
     @staticmethod
+    def _check_timeout(timeout: float | None) -> None:
+        if timeout is not None and timeout < 0:
+            raise ValueError("timeout must be >= 0 or None")
+
+    @staticmethod
     def _expect(msg: WSMessage, kind: WSMsgType) -> Any:
-        if msg.type is WSMsgType.CLOSE:
+        if msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSED):
             raise WebSocketClosed(msg.close_code or 1006, msg.reason)
+        if msg.type is WSMsgType.CLOSING:
+            raise WebSocketClosed(1000, "closing")
         if msg.type is WSMsgType.ERROR:
             raise WebSocketError(msg.reason)
         if msg.type is not kind:
             raise WebSocketError(f"expected {kind.name} message, got {msg.type.name}")
         return msg.data
 
+    def _json(self, msg: WSMessage) -> Any:
+        if msg.type not in (WSMsgType.TEXT, WSMsgType.BINARY):
+            self._expect(msg, WSMsgType.TEXT)
+        return msg.json(self._codec)
+
 
 class AsyncWebSocket(_WebSocketBase):
-    """An open WebSocket used from asyncio code."""
+    """An open WebSocket used from asyncio code.
+
+    Any number of tasks may call the ``send_*`` methods concurrently: each
+    message is queued whole on the connection's I/O thread and written as one
+    frame, so messages never interleave, and the messages of one sender keep
+    their order. One task at a time receives.
+    """
 
     __slots__ = ("_bridge", "_pending", "_waiting")
 
     def __init__(self, native: _core.WebSocket, bridge: LoopBridge, **kw: Any) -> None:
         super().__init__(native, **kw)
         self._bridge = bridge
-        #: A native receive whose caller was cancelled (e.g. ``wait_for``):
-        #: the next ``receive()`` takes its message, so none is lost.
+        #: A native receive whose caller gave up (timeout, ``wait_for``,
+        #: cancellation): the next ``receive()`` takes its message, so none is lost.
         self._pending: asyncio.Future[Any] | None = None
         self._waiting = False  # a caller is awaiting ``_pending``
 
     def _future(self) -> asyncio.Future[Any]:
         return self._bridge.loop.create_future()
 
-    async def receive(self) -> WSMessage:
-        """Next message; a CLOSE message once the session ends."""
-        if self._closed_msg is not None:
-            return self._closed_msg
+    async def receive(self, timeout: float | None = None) -> WSMessage:
+        """Next message: TEXT/BINARY, then CLOSE once the session ends, then CLOSED.
+
+        ``timeout`` (seconds) raises ``TimeoutError`` (``asyncio.TimeoutError``)
+        if nothing arrives in time; the socket stays usable and a message
+        arriving at that moment is kept for the next call. Returns CLOSING if
+        ``close()`` runs in another task meanwhile.
+        """
+        self._check_timeout(timeout)
+        done = self._after_close()
+        if done is not None:
+            return done
         if self._waiting:
             # A concurrent receive: the native side reports the error.
             other = self._future()
@@ -254,11 +377,15 @@ class AsyncWebSocket(_WebSocketBase):
         # whose message would otherwise be lost (it stays for the next call).
         self._waiting = True
         try:
-            raw = await asyncio.shield(fut)
-        except asyncio.CancelledError:
-            # The caller was cancelled. The native receive may have completed
-            # in the same loop iteration: its message was not delivered to
-            # anyone, so it stays pending for the next receive().
+            if timeout is None:
+                raw = await asyncio.shield(fut)
+            else:
+                async with asyncio.timeout(timeout):
+                    raw = await asyncio.shield(fut)
+        except (asyncio.CancelledError, TimeoutError):
+            # The caller was cancelled or timed out. The native receive may
+            # have completed in the same loop iteration: its message was not
+            # delivered to anyone, so it stays pending for the next receive().
             if fut.cancelled():
                 self._pending = None
             elif fut.done():
@@ -274,19 +401,16 @@ class AsyncWebSocket(_WebSocketBase):
         self._pending = None
         return self._note(WSMessage._from_native(raw))
 
-    async def receive_text(self) -> str:
-        text: str = self._expect(await self.receive(), WSMsgType.TEXT)
+    async def receive_text(self, timeout: float | None = None) -> str:
+        text: str = self._expect(await self.receive(timeout), WSMsgType.TEXT)
         return text
 
-    async def receive_bytes(self) -> bytes:
-        data: bytes = self._expect(await self.receive(), WSMsgType.BINARY)
+    async def receive_bytes(self, timeout: float | None = None) -> bytes:
+        data: bytes = self._expect(await self.receive(timeout), WSMsgType.BINARY)
         return data
 
-    async def receive_json(self) -> Any:
-        msg = await self.receive()
-        if msg.type not in (WSMsgType.TEXT, WSMsgType.BINARY):
-            self._expect(msg, WSMsgType.TEXT)
-        return msg.json(self._codec)
+    async def receive_json(self, timeout: float | None = None) -> Any:
+        return self._json(await self.receive(timeout))
 
     async def _send(self, opcode: int, data: str | bytes) -> None:
         self._check_open()
@@ -310,19 +434,36 @@ class AsyncWebSocket(_WebSocketBase):
     async def ping(self, payload: bytes = b"") -> None:
         await self._send(WSMsgType.PING, payload)
 
-    async def close(self, code: int = CloseCode.NORMAL, reason: str = "") -> None:
-        if self._native.closed:
+    async def close(self, code: int = CloseCode.NORMAL, reason: str | bytes = "") -> None:
+        """Send a close frame and wait for the peer's (bounded by ``close_timeout``).
+
+        ``code`` is 1000-1003, 1007-1014 or an application code 3000-4999;
+        ``reason`` at most 123 bytes of UTF-8 (``ValueError`` otherwise, even
+        when already closed). A ``receive()`` waiting in another task returns
+        CLOSING. No-op once closed or closing.
+        """
+        text = validate_close(int(code), reason)
+        if self._closing or self._native.closed:
             return
+        self._closing = True
+        # Wake a receive() waiting in another task first (I/O-thread order):
+        # it answers CLOSING, and the peer's close frame comes to the drain below.
+        self._native.interrupt_receive()
         fut = self._future()
-        self._native.close(int(code), reason, self._bridge.native, fut)
+        self._native.close(int(code), text, self._bridge.native, fut)
         await fut
         # Drain until the peer's close frame (bounded natively by close_timeout).
         while self._closed_msg is None:
-            msg = await self.receive()
-            if msg.type is WSMsgType.ERROR:
+            drain = self._future()
+            self._native.receive(self._bridge.native, drain)
+            msg = WSMessage._from_native(await drain)
+            if msg.type is WSMsgType.CLOSE:
+                self._closed_msg = msg
+            elif msg.type is WSMsgType.ERROR:
                 break
 
     def abort(self) -> None:
+        """Drop the connection at once (no closing handshake)."""
         self._native.abort()
 
     def __aiter__(self) -> AsyncIterator[WSMessage]:
@@ -331,7 +472,7 @@ class AsyncWebSocket(_WebSocketBase):
     async def _iterate(self) -> AsyncIterator[WSMessage]:
         while True:
             msg = await self.receive()
-            if msg.type in (WSMsgType.CLOSE, WSMsgType.ERROR):
+            if msg.type in _TERMINAL:
                 return
             yield msg
 
@@ -343,28 +484,43 @@ class AsyncWebSocket(_WebSocketBase):
 
 
 class SyncWebSocket(_WebSocketBase):
-    """An open WebSocket used from blocking code (any thread)."""
+    """An open WebSocket used from blocking code (any thread).
+
+    Any number of threads may call the ``send_*`` methods concurrently: each
+    message is queued whole on the connection's I/O thread and written as one
+    frame, so messages never interleave, and the messages of one sender keep
+    their order. One thread at a time receives.
+    """
 
     __slots__ = ()
 
-    def receive(self) -> WSMessage:
-        if self._closed_msg is not None:
-            return self._closed_msg
-        return self._note(WSMessage._from_native(self._native.receive_sync()))
+    def receive(self, timeout: float | None = None) -> WSMessage:
+        """Next message: TEXT/BINARY, then CLOSE once the session ends, then CLOSED.
 
-    def receive_text(self) -> str:
-        text: str = self._expect(self.receive(), WSMsgType.TEXT)
+        ``timeout`` (seconds) raises ``TimeoutError`` if nothing arrives in
+        time; the socket stays usable and a message arriving at that moment is
+        kept for the next call. Returns CLOSING if ``close()`` runs in another
+        thread meanwhile.
+        """
+        self._check_timeout(timeout)
+        done = self._after_close()
+        if done is not None:
+            return done
+        raw = self._native.receive_sync(timeout)
+        if raw is None:
+            raise TimeoutError(f"no WebSocket message within {timeout} s")
+        return self._note(WSMessage._from_native(raw))
+
+    def receive_text(self, timeout: float | None = None) -> str:
+        text: str = self._expect(self.receive(timeout), WSMsgType.TEXT)
         return text
 
-    def receive_bytes(self) -> bytes:
-        data: bytes = self._expect(self.receive(), WSMsgType.BINARY)
+    def receive_bytes(self, timeout: float | None = None) -> bytes:
+        data: bytes = self._expect(self.receive(timeout), WSMsgType.BINARY)
         return data
 
-    def receive_json(self) -> Any:
-        msg = self.receive()
-        if msg.type not in (WSMsgType.TEXT, WSMsgType.BINARY):
-            self._expect(msg, WSMsgType.TEXT)
-        return msg.json(self._codec)
+    def receive_json(self, timeout: float | None = None) -> Any:
+        return self._json(self.receive(timeout))
 
     def _send(self, opcode: int, data: str | bytes) -> None:
         self._check_open()
@@ -383,22 +539,39 @@ class SyncWebSocket(_WebSocketBase):
     def ping(self, payload: bytes = b"") -> None:
         self._send(WSMsgType.PING, payload)
 
-    def close(self, code: int = CloseCode.NORMAL, reason: str = "") -> None:
-        if self._native.closed:
+    def close(self, code: int = CloseCode.NORMAL, reason: str | bytes = "") -> None:
+        """Send a close frame and wait for the peer's (bounded by ``close_timeout``).
+
+        ``code`` is 1000-1003, 1007-1014 or an application code 3000-4999;
+        ``reason`` at most 123 bytes of UTF-8 (``ValueError`` otherwise, even
+        when already closed). A ``receive()`` waiting in another thread
+        returns CLOSING. No-op once closed or closing.
+        """
+        text = validate_close(int(code), reason)
+        if self._closing or self._native.closed:
             return
-        self._native.close_sync(int(code), reason)
+        self._closing = True
+        # Wake a receive() waiting in another thread first (I/O-thread order):
+        # it answers CLOSING, and the peer's close frame comes to the drain below.
+        self._native.interrupt_receive()
+        self._native.close_sync(int(code), text)
         while self._closed_msg is None:
-            msg = self.receive()
-            if msg.type is WSMsgType.ERROR:
+            raw = self._native.receive_sync(None)
+            assert raw is not None
+            msg = WSMessage._from_native(raw)
+            if msg.type is WSMsgType.CLOSE:
+                self._closed_msg = msg
+            elif msg.type is WSMsgType.ERROR:
                 break
 
     def abort(self) -> None:
+        """Drop the connection at once (no closing handshake)."""
         self._native.abort()
 
     def __iter__(self) -> Iterator[WSMessage]:
         while True:
             msg = self.receive()
-            if msg.type in (WSMsgType.CLOSE, WSMsgType.ERROR):
+            if msg.type in _TERMINAL:
                 return
             yield msg
 
