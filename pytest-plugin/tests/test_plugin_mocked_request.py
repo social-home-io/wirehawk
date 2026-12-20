@@ -25,7 +25,7 @@ from wirehawk.web import (
 @pytest.mark.parametrize("make", [make_mocked_request, make_mocked_sync_request])
 def test_request_line_headers_and_query(make) -> None:
     req = make(
-        "post",
+        "POST",
         "/api/x%20y?a=1&b=2&a=3&empty=",
         [("X-Multi", "one"), ("x-multi", "two"), ("Host", "example.test:8080"), ("Cookie", "s=abc")],
     )
@@ -83,6 +83,15 @@ def test_invalid_content_length_header_is_kept_for_the_code_under_test(make) -> 
     # lets a middleware's own parsing be tested.
     req = make("POST", "/", {"Content-Length": "abc"})
     assert req.headers["content-length"] == "abc" and req.content_length is None
+    assert make("POST", "/", {"Content-Length": " 12\t"}).content_length == 12
+    assert make("POST", "/", {"Content-Length": "9" * 5000}).content_length is None  # no int() blow-up
+    assert make("POST", "/", {"Content-Length": "-1"}).content_length is None
+
+
+@pytest.mark.parametrize("make", [make_mocked_request, make_mocked_sync_request])
+def test_method_and_header_values_are_kept_as_given(make) -> None:
+    assert make("get", "/").method == "get"  # methods are case-sensitive (RFC 9110 9.1)
+    assert make("GET", "/", {"X": "a\tb \u00e9"}).headers["x"] == "a\tb \u00e9"
 
 
 @pytest.mark.parametrize("make", [make_mocked_request, make_mocked_sync_request])
@@ -100,6 +109,12 @@ def test_non_ascii_path(make) -> None:
         (("GET", "/a\r\nX: y"), {}),
         (("GET", "relative"), {}),
         (("G T", "/"), {}),
+        (("GET", "/", {"X": "a\x01b"}), {}),
+        (("GET", "/", {"X": "a\x7fb"}), {}),
+        (("GET", "/", {"X": "\u20ac"}), {}),
+        (("GET", "/"), {"remote": "example.test"}),
+        (("GET", "/"), {"remote": ("1.2.3.4", True)}),
+        (("GET", "/"), {"remote": ("::1", 1, 0, 0)}),
         (("GET", "/", {"X": "a\r\nb"}), {}),
         (("GET", "/", {"Bad Name": "v"}), {}),
         (("GET", "/"), {"http_version": "HTTP/9"}),
@@ -210,8 +225,10 @@ async def test_async_streaming_response_and_abort() -> None:
     await resp.write(b"data")
     await resp.write_eof()
     assert resp.prepared
-    req = make_mocked_request("GET", "/")
     assert not req.aborted
+    req.abort()  # the response is complete: nothing left to drop
+    assert not req.aborted
+    req = make_mocked_request("GET", "/")
     req.abort()
     assert req.aborted
 
@@ -221,6 +238,10 @@ def test_sync_abort() -> None:
     assert not req.aborted
     req.abort(connection=True)
     assert req.aborted
+    req = make_mocked_sync_request("GET", "/")
+    Response(text="x").send_sync(req)
+    req.abort()
+    assert not req.aborted
 
 
 async def test_websocket_upgrade_is_refused() -> None:

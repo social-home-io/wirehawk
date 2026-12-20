@@ -12,6 +12,7 @@ the native exchange underneath is replaced by an in-memory stand-in.
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final, cast
@@ -22,7 +23,10 @@ from wirehawk.web._channel import AsyncChannel, HeaderList, SyncChannel
 from wirehawk.web.routing import MatchInfo
 
 if TYPE_CHECKING:
+    import asyncio
+
     from wirehawk import _core
+    from wirehawk._runtime.bridge import LoopBridge
 
 __all__ = ["make_mocked_request", "make_mocked_sync_request"]
 
@@ -30,7 +34,10 @@ _VERSIONS: Final = {"HTTP/1.0": "1.0", "HTTP/1.1": "1.1", "HTTP/2": "2", "HTTP/3
 _TOKEN: Final = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 #: A request-target in origin form ("/..."), or "*"; no whitespace or control characters.
 _TARGET: Final = re.compile(r"(?:/[^\x00-\x20\x7f]*|\*)")
-_BAD_VALUE: Final = re.compile(r"[\r\n\x00]")
+#: Control characters other than HTAB, and anything outside Latin-1 (the engine's header bytes).
+_BAD_VALUE: Final = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]|[^\x00-\xff]")
+#: Longer Content-Length values do not fit the engine's 64-bit length.
+_MAX_LENGTH_DIGITS: Final = 18
 _WEBSOCKET_REFUSED: Final = "a mocked request has no connection to accept a WebSocket on; use TestClient"
 
 RemoteInput = Address | tuple[str, int] | str | None
@@ -80,8 +87,9 @@ class _MockExchange:
             "keep-alive" in connection if version == "1.0" else version != "1.1" or "close" not in connection
         )
         self.upgrade = version in ("1.0", "1.1") and "upgrade" in connection and "upgrade" in h
-        cl = h.get("content-length", "")
-        self.content_length = int(cl) if cl.isascii() and cl.isdigit() else -1
+        cl = h.get("content-length", "").strip(" \t")  # optional whitespace, as the parser drops it
+        valid = cl.isascii() and cl.isdigit() and len(cl) <= _MAX_LENGTH_DIGITS
+        self.content_length = int(cl) if valid else -1
         self.remote = remote
         self.tls = None
         self.body_complete = True  # the whole body is inline: read() / iter_chunks() take it
@@ -100,14 +108,20 @@ class _MockAsyncChannel(AsyncChannel):
 
     __slots__ = ()
 
-    def __init__(self, ex: _MockExchange) -> None:  # no native bridge
+    def __init__(self, ex: _MockExchange) -> None:  # no native bridge, no event loop
         self._ex = cast("_core.Exchange", ex)
+        self._bridge = cast("LoopBridge", None)
+        self._native = cast("_core.Bridge", None)
+        self._loop = cast("asyncio.AbstractEventLoop", None)
+        self._pending_read = None
+        self._reading = False
         self.prepare_state = None
         self.started = False
         self.aborted = False
+        self.finished = False
 
     def respond(self, status: int, headers: HeaderList, body: Any) -> None:
-        self.started = True
+        self.started = self.finished = True
 
     async def read(self) -> bytes:
         return b""  # the body is inline (taken by the request): EOF
@@ -119,7 +133,7 @@ class _MockAsyncChannel(AsyncChannel):
         pass
 
     async def finish(self, trailers: HeaderList | None = None) -> None:
-        pass
+        self.finished = True
 
     async def accept_websocket(self, headers: HeaderList, options: _core.WsOptions) -> _core.WebSocket:
         raise RuntimeError(_WEBSOCKET_REFUSED)
@@ -137,7 +151,7 @@ class _MockSyncChannel(SyncChannel):
         super().__init__(cast("_core.Exchange", ex))
 
     def respond(self, status: int, headers: HeaderList, body: Any) -> None:
-        self.started = True
+        self.started = self.finished = True
 
     def read(self) -> bytes:
         return b""
@@ -149,7 +163,7 @@ class _MockSyncChannel(SyncChannel):
         pass
 
     def finish(self, trailers: HeaderList | None = None) -> None:
-        pass
+        self.finished = True
 
     def accept_websocket(self, headers: HeaderList, options: _core.WsOptions) -> _core.WebSocket:
         raise RuntimeError(_WEBSOCKET_REFUSED)
@@ -245,13 +259,16 @@ def _exchange(
         if not _TOKEN.fullmatch(name):
             raise ValueError(f"invalid header name: {name!r}")
         if _BAD_VALUE.search(value):
-            raise ValueError(f"invalid header value for {name!r}: CR, LF and NUL are not allowed")
+            raise ValueError(
+                f"invalid header value for {name!r}: control characters (other than tab) and "
+                "characters outside Latin-1 are not allowed"
+            )
     if not isinstance(body, (bytes, bytearray, memoryview)):
         raise TypeError(f"body must be bytes, not {type(body).__name__}")
     # The engine hands the target's bytes over as Latin-1 (non-ASCII bytes are UTF-8 on the wire).
     target = path if path.isascii() else path.encode("utf-8").decode("latin-1")
     return _MockExchange(
-        method.upper(),
+        method,
         target,
         items,
         scheme=scheme,
@@ -262,14 +279,21 @@ def _exchange(
 
 
 def _remote(remote: RemoteInput) -> tuple[str, int]:
+    """``(host, port)`` as the engine reports a peer: a numeric IP address and a port."""
     if remote is None:
         return ("127.0.0.1", 0)
     if isinstance(remote, str):
         host, port = remote, 0
     elif isinstance(remote, Address):
         host, port = remote.host, remote.port
-    else:
+    elif isinstance(remote, tuple) and len(remote) == 2:
         host, port = remote
-    if not isinstance(port, int) or not 0 <= port <= 65535:
+    else:
+        raise ValueError(f"remote must be an Address, a (host, port) pair or a host: {remote!r}")
+    if isinstance(port, bool) or not isinstance(port, int) or not 0 <= port <= 65535:
         raise ValueError(f"invalid remote port: {port!r}")
-    return (str(host), port)
+    try:
+        ipaddress.ip_address(host)  # validation only: the host is kept as given
+    except (TypeError, ValueError):
+        raise ValueError(f"remote host must be an IP address (a peer has no name): {host!r}") from None
+    return (host, port)
