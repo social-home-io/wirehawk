@@ -6,7 +6,6 @@ import asyncio
 import contextvars
 import functools
 import logging
-import re
 import time
 import traceback
 from collections.abc import Awaitable, Callable
@@ -19,6 +18,7 @@ from wirehawk.json import default_codec
 from wirehawk.websocket import AsyncWebSocket, CloseCode, SyncWebSocket
 
 from ._channel import AsyncChannel, SyncChannel
+from .access_log import DEFAULT_ACCESS_LOG_FORMAT, access_log_args, log_safe
 from .compression import ResponseCompressor
 from .exceptions import HTTPException, HTTPMethodNotAllowed, HTTPNotFound
 from .request import BaseRequest, Request, SyncRequest
@@ -32,27 +32,31 @@ __all__ = ["AsyncDispatcher", "ThreadedDispatcher"]
 
 log = logging.getLogger("wirehawk.web")
 
-#: Request-line parts are client-chosen: in log lines, quotes, backslashes and
-#: non-printable characters (C0, DEL, C1, line/paragraph separators, ...) are
-#: escaped so a request cannot forge log entries or terminal control sequences.
-_LOG_UNSAFE = re.compile(r'["\\]|[^\x20-\x7e]')
+#: At most one "access log formatter failed" error per this many seconds.
+_FORMATTER_ERROR_INTERVAL = 60.0
 
 
-def _escape_char(m: re.Match[str]) -> str:
-    c = m.group()
-    if c in '"\\':
-        return "\\" + c
-    if c.isprintable():  # e.g. a letter outside ASCII
-        return c
-    n = ord(c)
-    return f"\\x{n:02x}" if n < 0x100 else f"\\u{n:04x}" if n < 0x10000 else f"\\U{n:08x}"
+class _ErrorRateLimit:
+    """Logs a failure with its traceback at most once per ``interval``, counting the rest."""
 
+    __slots__ = ("clock", "interval", "next_report", "suppressed")
 
-def log_safe(text: str) -> str:
-    """``text`` with quotes, backslashes and non-printable characters escaped."""
-    if text.isascii() and text.isprintable() and '"' not in text and "\\" not in text:
-        return text  # the common case: a plain ASCII path
-    return _LOG_UNSAFE.sub(_escape_char, text)
+    def __init__(self, interval: float, clock: Callable[[], float] = time.monotonic) -> None:
+        self.clock = clock
+        self.interval = interval
+        self.next_report = float("-inf")
+        self.suppressed = 0
+
+    def report(self, exc: Exception) -> None:
+        # Unlocked: racing handler threads can at worst log one extra report or miscount.
+        now = self.clock()
+        if now < self.next_report:
+            self.suppressed += 1
+            return
+        self.next_report = now + self.interval
+        suppressed, self.suppressed = self.suppressed, 0
+        more = f" ({suppressed} more failure(s) suppressed)" if suppressed else ""
+        log.error("Error in the access log formatter, line dropped%s", more, exc_info=exc)
 
 
 class _DispatchBase:
@@ -65,7 +69,12 @@ class _DispatchBase:
         #: ServerConfig.json for json_response(); None for the default codec (nothing to set per request).
         self.codec = self.config.json if self.config.json is not default_codec else None
         self.compressor = ResponseCompressor(self.config.compression) if self.config.compression.enabled else None
-        self.access_log = logging.getLogger(self.config.access_log.logger) if self.config.access_log.enabled else None
+        access = self.config.access_log
+        #: None when the access log is disabled: log_access() is then a single check.
+        self.access_log = logging.getLogger(access.logger) if access.enabled else None
+        self.access_level = access.level
+        self.access_formatter = access.formatter
+        self.formatter_errors = _ErrorRateLimit(_FORMATTER_ERROR_INTERVAL)
 
     def error_response(self, request: BaseRequest, exc: BaseException) -> Response:
         if isinstance(exc, HTTPException):
@@ -94,19 +103,26 @@ class _DispatchBase:
         return response
 
     def log_access(self, request: BaseRequest, response: StreamResponse | None, start: float) -> None:
-        if self.access_log is None:
+        logger = self.access_log
+        if logger is None:
             return
-        status = response.status if response is not None else 101
-        self.access_log.log(
-            self.config.access_log.level,
-            '%s "%s %s %s" %d %.3fms',
-            request.remote_address.host,
-            request.method,
-            log_safe(request.raw_path),
-            request.http_version,
-            status,
-            (time.perf_counter() - start) * 1000,
-        )
+        duration = time.perf_counter() - start
+        if not logger.isEnabledFor(self.access_level):
+            return
+        formatter = self.access_formatter
+        if formatter is None:  # lazy %-args: the line is built only if a handler takes the record
+            logger.log(self.access_level, DEFAULT_ACCESS_LOG_FORMAT, *access_log_args(request, response, duration))
+            return
+        try:
+            line = formatter(request, response, duration)
+            if line is None:
+                return
+            if not isinstance(line, str):
+                raise TypeError(f"access log formatter returned {type(line).__name__}, expected str or None")
+        except Exception as exc:  # a formatter bug must not fail the exchange (it is already answered)
+            self.formatter_errors.report(exc)
+            return
+        logger.log(self.access_level, "%s", line)
 
 
 class AsyncDispatcher(_DispatchBase):
@@ -160,7 +176,10 @@ class AsyncDispatcher(_DispatchBase):
         handler = self.chain
         if handler is None:  # no middlewares: answer unmatched requests and sync handlers right here
             if route is None:
-                self.no_route(request, match.allowed)._respond(request)
+                start = time.perf_counter() if self.access_log is not None else 0.0
+                response = self.no_route(request, match.allowed)
+                response._respond(request)
+                self.log_access(request, response, start)
                 return
             request.match_info = MatchInfo(route, match.params, match.allowed)
             if not route.is_async:

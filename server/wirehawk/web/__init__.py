@@ -4,6 +4,7 @@ from wirehawk.http import Headers, HTTPStatus
 from wirehawk.tls import ClientAuth, TLSConfig, TLSVersion
 from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocketConfig, WSMessage, WSMsgType
 
+from .access_log import AccessLogFormatter, format_access_log, log_safe
 from .app import Application
 from .config import (
     AccessLogConfig,
@@ -33,6 +34,7 @@ from .view import SyncView, View
 
 __all__ = [
     "AccessLogConfig",
+    "AccessLogFormatter",
     "AppKey",
     "Application",
     "AsyncWebSocket",
@@ -78,7 +80,9 @@ __all__ = [
     "WSMsgType",
     "WebSocketConfig",
     "WorkersConfig",
+    "format_access_log",
     "json_response",
+    "log_safe",
     "run_app",
     *_exceptions_all,
 ]

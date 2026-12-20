@@ -261,6 +261,46 @@ Middlewares see view routes like any other
 is not a `View` or `SyncView` fails at registration, as does a view under a
 method it does not implement (`app.post(path)(ViewWithoutPost)`).
 
+Access log: `AccessLogConfig(enabled=True)` logs one line per exchange on
+the `wirehawk.access` logger, e.g. `127.0.0.1 "GET /items HTTP/1.1" 200
+0.153ms` (the query string is not logged; WebSocket sessions show 101).
+`formatter=` replaces the line: a callable `(request, response, duration)`
+returning the text, or `None` to skip it. `response` is `None` for a WebSocket
+session and `duration` is in seconds. `format_access_log` is the built-in line,
+so it can be wrapped (e.g. to redact tokens carried in the path):
+
+```python
+from wirehawk.web import AccessLogConfig, BaseRequest, ServerConfig, StreamResponse, format_access_log, log_safe
+
+
+def with_agent(request: BaseRequest, response: StreamResponse | None, duration: float) -> str | None:
+    if request.path == "/health":
+        return None  # not logged
+    agent = log_safe(request.headers.get("user-agent", "-"))  # client-controlled: escape it
+    return f'{format_access_log(request, response, duration)} "{agent}"'
+
+
+config = ServerConfig(access_log=AccessLogConfig(enabled=True, formatter=with_agent))
+```
+
+The formatter runs on the event loop or a handler thread, after the response
+was sent: keep it fast, thread-safe and non-blocking. It is responsible for
+escaping what the client controls (path, headers, query): pass such values
+through `log_safe()`, which escapes quotes, backslashes, CR/LF and other control
+characters so a request cannot forge log lines (`format_access_log` already
+does it for the path). To redact secrets, decide from the decoded request, not
+the raw path: `request.raw_path` is the path as the client sent it, so
+`GET /%6Aoin/SECRET` routes to `/join/{token}` but slips past a regex for
+`/join/` on the raw path. Use `request.match_info` (route and decoded
+parameters, e.g. log `match_info.route.path` with `{token}` replaced) or
+`request.path` (decoded). `match_info.route` is `None` for 404/405, so
+redact or omit the path there too if near-miss URLs can carry secrets. If the formatter raises or returns something other than
+`str` / `None`, that line is dropped and the error is logged on `wirehawk.web`
+with its traceback, at most once a minute (with a count of the suppressed
+failures); the response is never affected. With the access log disabled (the
+default) the formatter is never called, nor while the logger filters the
+configured `level` out.
+
 Shared application state lives in `app.state` (a plain `dict`); `app["db"]`
 is a shortcut for `app.state["db"]`. `Application` is not a mapping:
 `app.get(path)` is always the GET route decorator.
