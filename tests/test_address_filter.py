@@ -15,6 +15,7 @@ import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager, suppress
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -601,22 +602,42 @@ async def test_custom_resolver_is_not_cached(serve, kind: str) -> None:
 def test_dns_cache_unit() -> None:
     cache = _dns.DNSCache(60)
     answer = (ip("127.0.0.1"),)
-    gen = cache.generation
-    cache.put("A.test", answer, gen)
+    cache.put("A.test", answer, time.monotonic_ns())
     assert cache.get("a.test") == answer
-    stale = cache.generation
+    stale = time.monotonic_ns()
     cache.clear("other.test")
     cache.put("b.test", answer, stale)  # a lookup that started before a clear is not stored
     assert cache.get("b.test") is None and cache.get("a.test") == answer
-    cache.put("[::1]", answer, cache.generation)
+    cache.put("[::1]", answer, time.monotonic_ns())
     assert cache.get("::1") == answer
+
+
+async def test_lookup_joined_after_clear_is_not_cached(serve, kind: str, fake_dns) -> None:
+    # A request made right after clear_dns_cache() may join a lookup that
+    # started before the clear: it uses that answer, but must not cache it.
+    dns = fake_dns({"svc.test": ["127.0.0.1"]}, slow={"svc.test": 0.4})
+    with serve(make_app()) as srv:
+        url = f"http://svc.test:{port_of(srv.url())}/"
+        async with driver(kind, address_filter=lambda h, a, p: True) as c:
+            early = asyncio.ensure_future(c.get(url))
+            await asyncio.sleep(0.15)  # the lookup is running
+            assert dns.calls == ["svc.test"]
+            c.client.clear_dns_cache()
+            joined = asyncio.ensure_future(c.get(url))
+            await asyncio.sleep(0.05)
+            assert (await early).status_code == 200 and (await joined).status_code == 200
+            assert dns.calls == ["svc.test"]  # joined, not a second lookup
+            assert (await c.get(url)).status_code == 200
+            assert dns.calls == ["svc.test", "svc.test"]  # the pre-clear answer was not cached
+            assert (await c.get(url)).status_code == 200
+            assert dns.calls == ["svc.test", "svc.test"]  # a post-clear lookup is cached
 
 
 def test_dns_cache_is_bounded(monkeypatch) -> None:
     monkeypatch.setattr(_dns, "MAX_ENTRIES", 4)
     cache = _dns.DNSCache(60)
     for i in range(10):
-        cache.put(f"h{i}.test", (ip("127.0.0.1"),), cache.generation)
+        cache.put(f"h{i}.test", (ip("127.0.0.1"),), time.monotonic_ns())
     assert len(cache) == 4
     assert cache.get("h9.test") is not None and cache.get("h0.test") is None
 
@@ -850,6 +871,32 @@ async def test_disjoint_rotation_with_one_connection_per_host(kind: str) -> None
                 r = await c.get(f"http://rot.test:{port}/")
                 assert r.text == expected
                 assert c.connections() == 1
+
+
+async def test_blocked_pin_group_does_not_stop_later_groups(serve, pki, kind: str) -> None:
+    """Under max_connections_per_host, a request that can neither use nor evict the idle connection
+    (HTTP/1.1 forced, the idle one is HTTP/2 to its own address) must not keep a request with
+    another pin from evicting it; once that one is done, the first gets its turn."""
+    proto = serve(make_app(), tls=pki.server_tls(other_host=True))
+    listen = replace(proto.config.listen[0], host="0.0.0.0")
+    answers = {"other.test": ["127.0.0.1"]}
+    limits = Limits(max_connections_per_host=1, pool_shards=1)
+    with type(proto)(proto.app, replace(proto.config, listen=(listen,))) as srv:
+        url = f"https://other.test:{port_of(srv.url())}/"
+        async with driver(
+            kind, tls=pki.client_tls(), resolver=static_resolver(answers), limits=limits, timeout=Timeout(pool=5)
+        ) as c:
+            r = await c.get(url)  # an idle HTTP/2 connection to 127.0.0.1
+            assert r.http_version == "HTTP/2" and r.remote_address.host == "127.0.0.1"
+            first = asyncio.ensure_future(c.get(url, http_version=HTTPVersion.HTTP_1_1))
+            await asyncio.sleep(0.2)  # queued first, can neither use nor evict it
+            answers["other.test"] = ["127.0.0.2"]
+            start = time.monotonic()
+            second = await c.get(url)
+            assert second.remote_address.host == "127.0.0.2" and time.monotonic() - start < 2
+            r1 = await first
+            assert r1.http_version == "HTTP/1.1" and r1.remote_address.host == "127.0.0.1"
+            assert c.connections() == 1
 
 
 async def test_failed_dial_fails_only_requests_with_that_pin(kind: str) -> None:

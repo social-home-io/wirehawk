@@ -109,14 +109,19 @@ the waiting requests may not use are closed to make room.
   lookups of one name share one call. A lookup whose callers all gave up
   (timeout, cancellation) is dropped before it starts, and at most 256
   lookups wait for a thread: beyond that a new name fails at once with
-  `ConnectError`. A lookup that never returns keeps one thread.
+  `ConnectError`. A lookup that never returns keeps one thread:
+  `getaddrinfo` cannot be interrupted, so a deployment that fetches URLs
+  from untrusted input (whose names may be made to resolve slowly) should
+  consider an async `resolver=` with `AsyncClient`, e.g. one built on
+  aiodns, which is cancelled at the connect timeout.
 * Each client caches those answers per host name for `dns_cache_ttl`
   seconds (default 10, like aiohttp's `ttl_dns_cache`; `None` or `0`
   disables the cache; at most 1024 names). Only the answer is cached:
   `address_filter` still runs, and the request is still pinned, on every
   request. The cache belongs to the client: its TTL and
   `client.clear_dns_cache(host=None)` (one host, or every host; on `Client`
-  and `AsyncClient`) never affect another client.
+  and `AsyncClient`) never affect another client. After a clear, an answer
+  from a lookup that was already running is used but not cached.
 * Resolving counts against the connect timeout: what the lookup took is
   taken off the connect's budget, so lookup plus connect stay within
   `Timeout.connect`.

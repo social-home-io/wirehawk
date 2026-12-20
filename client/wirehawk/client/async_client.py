@@ -117,10 +117,9 @@ class AsyncClient(BaseClient):
                 cache = self._dns_cache
                 answer: object = cache.get(url.host)
                 if answer is None:
-                    generation = cache.generation
                     claim = system_resolver.lookup(url.host)
                     fresh = await claim.wait_async(timeout)
-                    cache.put(url.host, fresh, generation)
+                    cache.put(url.host, fresh, claim.started_ns)
                     answer = fresh
             else:
                 answer = resolver(url.host, url.effective_port)

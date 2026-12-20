@@ -81,12 +81,14 @@ def _getaddrinfo(host: str) -> Answer:
 class _Lookup:
     """One name being resolved (shared by its waiters). Mutable fields under the resolver lock."""
 
-    __slots__ = ("answer", "callbacks", "done", "error", "key", "started", "waiters")
+    __slots__ = ("answer", "callbacks", "done", "error", "key", "started", "started_ns", "waiters")
 
     def __init__(self, key: str) -> None:
         self.key = key
         self.waiters = 0
         self.started = False
+        #: ``time.monotonic_ns()`` when ``getaddrinfo`` was called (0 until then).
+        self.started_ns = 0
         self.done = threading.Event()
         self.answer: Answer | None = None
         self.error: BaseException | None = None
@@ -107,6 +109,11 @@ class Pending:
     def __init__(self, resolver: SystemResolver, lookup: _Lookup) -> None:
         self._resolver = resolver
         self._lookup = lookup
+
+    @property
+    def started_ns(self) -> int:
+        """``time.monotonic_ns()`` when the (possibly joined) lookup started: pass it to :meth:`DNSCache.put`."""
+        return self._lookup.started_ns
 
     def wait(self, timeout: float) -> Answer:
         """Block for the answer; ``TimeoutError`` after ``timeout`` seconds."""
@@ -210,6 +217,7 @@ class SystemResolver:
                         return
                 lk = self._pending.popleft()
                 lk.started = True
+                lk.started_ns = time.monotonic_ns()
                 self._busy += 1
             answer: Answer | None = None
             error: BaseException | None = None
@@ -235,22 +243,17 @@ class SystemResolver:
 class DNSCache:
     """One client's answers of the system resolver: ``ttl`` seconds each (``None`` / 0: no caching). Thread-safe."""
 
-    __slots__ = ("_entries", "_generation", "_lock", "ttl")
+    __slots__ = ("_cleared_ns", "_entries", "_lock", "ttl")
 
     def __init__(self, ttl: float | None) -> None:
         self.ttl = ttl or 0.0
         self._lock = threading.Lock()
         self._entries: dict[str, tuple[float, Answer]] = {}
-        self._generation = 0
+        self._cleared_ns = 0
 
     @staticmethod
     def key(host: str) -> str:
         return host.strip("[]").lower()
-
-    @property
-    def generation(self) -> int:
-        """Changes on every :meth:`clear`: pass it to :meth:`put` so a lookup older than a clear is not stored."""
-        return self._generation
 
     def get(self, host: str) -> Answer | None:
         if self.ttl <= 0:
@@ -265,12 +268,18 @@ class DNSCache:
             del self._entries[key]
             return None
 
-    def put(self, host: str, answer: Answer, generation: int) -> None:
+    def put(self, host: str, answer: Answer, started_ns: int) -> None:
+        """Cache ``answer`` from a lookup started at ``started_ns`` (``time.monotonic_ns()``).
+
+        An answer from a lookup that started at or before the last :meth:`clear`
+        (of any host) is not stored, even when this caller only joined it after
+        the clear: a clear means "resolve again".
+        """
         if self.ttl <= 0:
             return
         with self._lock:
-            if generation != self._generation:
-                return  # cleared while this lookup ran
+            if started_ns <= self._cleared_ns:
+                return
             entries = self._entries
             if len(entries) >= MAX_ENTRIES:
                 now = time.monotonic()
@@ -283,7 +292,7 @@ class DNSCache:
     def clear(self, host: str | None = None) -> None:
         """Forget ``host``'s answer, or every answer."""
         with self._lock:
-            self._generation += 1
+            self._cleared_ns = time.monotonic_ns()
             if host is None:
                 self._entries.clear()
             else:
