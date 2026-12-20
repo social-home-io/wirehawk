@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Wirehawk">
+  <defs>
+    <linearGradient id="wing" x1="0" y1="0" x2=".8" y2="1">
+      <stop stop-color="#22d3b6"/>
+      <stop offset="1" stop-color="#007e82"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#wing)" d="M3 14 76 25Q99 28 105 49L82 55 69 46 78 60Q83 66 94 62L101 60Q88 75 72 80L43 69 72 72 46 57 25 48 55 51 22 37Z"/>
+  <path fill="#f59b2d" d="M110 51Q128 58 122 79 117 68 99 70L106 60Z"/>
+  <path fill="#099e98" d="M17 57 65 84 38 114 43 88Z"/>
+  <path fill="#19c5ae" d="M74 86 96 75 52 115Z"/>
+</svg>

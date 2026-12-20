@@ -5,7 +5,8 @@
 ```python
 import wirehawk
 
-r = wirehawk.get("http://127.0.0.1:8080/hello/Ada", params={"q": "hawk"})
+url = "http://127.0.0.1:8080/hello/Ada"
+r = wirehawk.get(url)
 r.raise_for_status()
 print(r.http_version, r.json())
 ```
@@ -25,7 +26,8 @@ closes the connection pool when the block ends.
 ```python
 from wirehawk.client import Client
 
-with Client(base_url="http://127.0.0.1:8080") as client:
+base = "http://127.0.0.1:8080"
+with Client(base_url=base) as client:
     for name in ("Ada", "Lin"):
         response = client.get(f"/hello/{name}")
         response.raise_for_status()

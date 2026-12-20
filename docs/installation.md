@@ -3,10 +3,17 @@
 Choose one of the following commands for your application.
 
 ```bash
-pip install wirehawk            # client
-pip install "wirehawk[server]"  # client + server
-pip install wirehawk-server     # server only
-pip install pytest-wirehawk     # pytest fixtures and client mocking
+# client
+pip install wirehawk
+
+# client + server
+pip install "wirehawk[server]"
+
+# server only
+pip install wirehawk-server
+
+# pytest fixtures and client mocking
+pip install pytest-wirehawk
 ```
 
 Python 3.12+ · Linux (x86_64, aarch64, glibc and musl), macOS (arm64). Windows is not supported yet.
