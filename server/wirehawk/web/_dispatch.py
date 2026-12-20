@@ -99,10 +99,15 @@ class _DispatchBase:
 
     def aborted_failure(self, request: BaseRequest, exc: Exception) -> None:
         """A handler raised after its request was aborted: nothing is sent; only real failures are logged."""
-        # An HTTP error cannot be sent any more; a write to the dropped
-        # exchange fails as closed. Anything else is a bug worth a log line.
-        if not isinstance(exc, (HTTPException, ConnectionClosedError)):
-            log.error("Error handling %s %s", request.method, log_safe(request.raw_path), exc_info=exc)
+        # An HTTP error cannot be sent any more. A write to the dropped
+        # exchange fails as closed, but so may an outbound connection of the
+        # handler's own: debug level, not silence. Anything else is a bug.
+        if isinstance(exc, HTTPException):
+            return
+        if isinstance(exc, ConnectionClosedError):
+            log.debug("Aborted %s %s: %s", request.method, log_safe(request.raw_path), exc)
+            return
+        log.error("Error handling %s %s", request.method, log_safe(request.raw_path), exc_info=exc)
 
     def no_route(self, request: BaseRequest, allowed: frozenset[str]) -> Response:
         if request._body_too_large():  # the server-wide cap applies to unrouted requests
@@ -188,7 +193,6 @@ class AsyncDispatcher(_DispatchBase):
                 return await self.loop.run_in_executor(self.executor, ctx.run, sync_handler, sreq)
             finally:
                 request._channel.started |= sreq._channel.started
-                request._channel.aborted |= sreq._channel.aborted
                 request._other_view_rejected |= sreq._body_rejected
                 if sreq._websocket is not None:
                     request._websocket = sreq._websocket

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import socket
+import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator
 
@@ -38,6 +40,7 @@ def async_app() -> Application:
         if request.path == "/mw-after":
             await handler(request)  # the handler's response is replaced by an abort
             request.abort()
+            return None
         return await handler(request)
 
     app = Application(middlewares=[abort_mw])
@@ -328,3 +331,164 @@ def test_a_bug_after_abort_is_logged_but_nothing_is_sent(serve, caplog, mode):
 
 def errors(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+# ------------------------------------------------------------------ edge cases
+def edge_app(seen: list[object]) -> Application:
+    async def mw(request: Request, handler: Callable[[Request], Awaitable[object]]) -> object:
+        if request.path == "/mw-then-sync":
+            request.abort()
+            return await handler(request)  # the sync handler still runs, and sees the abort
+        return await handler(request)
+
+    app = Application(middlewares=[mw])
+
+    @app.get("/complete")
+    async def complete(request: Request) -> StreamResponse:
+        resp = StreamResponse(headers={"Content-Length": "2"})
+        await resp.prepare(request)
+        await resp.write(b"ok")
+        await resp.write_eof()
+        request.abort(connection=request.query.get("connection") == "1")  # too late: does nothing
+        seen.append(request.aborted)
+        return resp
+
+    @app.get("/mw-then-sync")
+    def mw_then_sync(request: SyncRequest) -> Response:
+        seen.append(request.aborted)
+        return Response(text="ignored")
+
+    @app.get("/http10")
+    async def http10(request: Request) -> StreamResponse:
+        resp = StreamResponse()  # no Content-Length: HTTP/1.0 delimits the body by closing
+        await resp.prepare(request)
+        await resp.write(PARTIAL)
+        request.abort()
+        return resp
+
+    @app.get("/foreign-thread")
+    async def foreign_thread(request: Request) -> StreamResponse:
+        resp = StreamResponse(headers={"Content-Length": str(DECLARED)})
+        await resp.prepare(request)
+        await resp.write(PARTIAL)
+        await asyncio.to_thread(request.abort)
+        return resp
+
+    @app.get("/racing")
+    def racing(request: SyncRequest) -> None:
+        barrier = threading.Barrier(8)
+
+        def go(i: int) -> None:
+            barrier.wait()
+            request.abort(connection=i % 2 == 0)
+
+        threads = [threading.Thread(target=go, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        seen.append(request.aborted)
+
+    @app.get("/slow")
+    async def slow(request: Request) -> Response:
+        await asyncio.sleep(0.3)
+        return Response(text="late")
+
+    @app.get("/connection")
+    async def connection(request: Request) -> None:
+        request.abort(connection=True)
+
+    @app.get("/ok")
+    async def ok(request: Request) -> Response:
+        return Response(text="ok")
+
+    return app
+
+
+def test_abort_after_the_response_completed_does_nothing(serve, caplog):
+    seen: list[object] = []
+    with caplog.at_level(logging.INFO), serve(edge_app(seen), access_log=AccessLogConfig(enabled=True)) as srv:
+        port = srv.server.addresses[0].port
+        # HTTP/1.1: the keep-alive connection stays usable.
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+            s.sendall(b"GET /complete HTTP/1.1\r\nHost: x\r\n\r\n")
+            out = b""
+            while not out.endswith(b"\r\n\r\nok"):
+                out += s.recv(65536)
+            s.sendall(b"GET /ok HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            out = b""
+            while d := s.recv(65536):
+                out += d
+            assert out.startswith(b"HTTP/1.1 200") and out.endswith(b"\r\n\r\nok")
+        # HTTP/2, connection=True: no GOAWAY, the stream ended normally.
+        c = H2Conn(port)
+        try:
+            sid = c.get("/complete?connection=1")
+            c.until(lambda: c.ended(sid))
+            sid2 = c.get("/ok")
+            c.until(lambda: c.ended(sid2))
+            assert c.reset(sid) is None and c.goaway() is None and not c.closed
+        finally:
+            c.close()
+        wait_for(lambda: len(access_lines(caplog)) >= 4)
+    assert seen == [False, False]
+    lines = access_lines(caplog)
+    assert sum('"GET /complete' in line and '" 200 ' in line for line in lines) == 2, lines
+
+
+def test_http10_close_delimited_abort_resets_the_connection(serve):
+    with serve(edge_app([])) as srv:
+        with socket.create_connection(("127.0.0.1", srv.server.addresses[0].port), timeout=5) as s:
+            s.sendall(b"GET /http10 HTTP/1.0\r\n\r\n")
+            out = b""
+            with pytest.raises(ConnectionResetError):  # never a clean end: that would read as complete
+                while d := s.recv(65536):
+                    out += d
+            assert PARTIAL.startswith(out.partition(b"\r\n\r\n")[2]) or out == b""
+
+
+def test_sync_handler_sees_an_abort_by_async_middleware(serve):
+    seen: list[object] = []
+    with serve(edge_app(seen)) as srv:
+        assert http1_get(srv.server.addresses[0].port, "/mw-then-sync") == b""
+    assert seen == [True]
+
+
+def test_abort_from_a_foreign_thread_and_concurrent_aborts(serve):
+    seen: list[object] = []
+    with serve(edge_app(seen)) as srv:
+        port = srv.server.addresses[0].port
+        head, _, body = http1_get(port, "/foreign-thread").partition(b"\r\n\r\n")
+        assert head.startswith(b"HTTP/1.1 200") and body == PARTIAL
+        assert http1_get(port, "/racing") == b""
+        c = H2Conn(port)
+        try:
+            sid = c.get("/racing")
+            c.until(lambda: c.closed or c.reset(sid) is not None)
+            assert not c.ended(sid)
+        finally:
+            c.close()
+        assert http1_ok(port, "/ok").endswith(b"ok")
+    assert seen == [True, True]
+
+
+def test_http2_connection_abort_fails_the_other_streams(serve):
+    with serve(edge_app([])) as srv:
+        c = H2Conn(srv.server.addresses[0].port)
+        try:
+            slow = c.get("/slow")
+            sid = c.get("/connection")
+            c.until(lambda: c.closed)
+            goaway = c.goaway()
+            assert goaway is not None and goaway.error_code == h2.errors.ErrorCodes.INTERNAL_ERROR
+            assert not c.ended(slow) and not c.ended(sid)
+        finally:
+            c.close()
+        time.sleep(0.4)  # the slow handler finishes against a closed connection
+        assert http1_ok(srv.server.addresses[0].port, "/ok").endswith(b"ok")
+
+
+def wait_for(cond: Callable[[], bool], timeout: float = 5) -> None:
+    deadline = time.monotonic() + timeout
+    while not cond() and time.monotonic() < deadline:
+        time.sleep(0.01)

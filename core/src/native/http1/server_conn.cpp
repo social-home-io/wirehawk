@@ -740,6 +740,15 @@ void H1ServerConn::send_end(H1Exchange* ex, Headers trailers, Exchange::DoneCb d
 
 void H1ServerConn::abort_exchange(H1Exchange* ex) {
   if (ex != cur_.get()) return;
+  // A close-delimited body (HTTP/1.0, no Content-Length) ends where the
+  // connection does: a FIN would pass the truncated body off as complete.
+  // Reset the connection instead (SO_LINGER 0 makes close() send RST).
+  // Bodies with a Content-Length or chunked framing are visibly cut short.
+  if (response_started_ && !response_ending_ && !response_head_only_ && !response_chunked_ &&
+      response_remaining_ < 0) {
+    asio::error_code ec;
+    t_->socket().set_option(asio::socket_base::linger(true, 0), ec);
+  }
   close_now();
 }
 

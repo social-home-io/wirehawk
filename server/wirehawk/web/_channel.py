@@ -25,6 +25,7 @@ class AsyncChannel:
         "_pending_read",
         "_reading",
         "aborted",
+        "finished",
         "prepare_state",
         "started",
     )
@@ -38,6 +39,7 @@ class AsyncChannel:
         self._loop = bridge.loop
         self.started = False  # a response head was (or is being) sent
         self.aborted = False  # dropped without (finishing) a response: nothing more is sent
+        self.finished = False  # the complete response was handed over: too late to abort
         #: A native body read whose caller was cancelled: the next read() takes its chunk.
         self._pending_read: asyncio.Future[bytes] | None = None
         self._reading = False  # a caller is awaiting ``_pending_read``
@@ -51,7 +53,8 @@ class AsyncChannel:
     def respond(self, status: int, headers: HeaderList, body: Any) -> None:
         """Send a complete response (fire-and-forget; errors surface as aborted connections)."""
         self.started = True
-        self._ex.respond(status, headers, body)
+        self._ex.respond(status, headers, body)  # raises on an invalid status / header: not finished
+        self.finished = True
 
     async def read(self) -> bytes:
         if self._reading:
@@ -101,6 +104,7 @@ class AsyncChannel:
         fut: asyncio.Future[None] = self._loop.create_future()
         self._ex.finish(trailers or [], self._native, fut)
         await fut
+        self.finished = True
 
     async def accept_websocket(self, headers: HeaderList, options: _core.WsOptions) -> _core.WebSocket:
         self.started = True
@@ -116,17 +120,18 @@ class AsyncChannel:
 class SyncChannel:
     """Blocking exchange operations (any thread; the GIL is released while waiting)."""
 
-    __slots__ = ("_ex", "_parent", "aborted", "prepare_state", "started")
+    __slots__ = ("_aborted", "_ex", "_finished", "_parent", "prepare_state", "started")
 
     is_async = False
 
     def __init__(self, ex: _core.Exchange, parent: AsyncChannel | None = None) -> None:
         self._ex = ex
         #: The async channel of the same exchange (a sync handler behind async
-        #: middlewares): an abort through this view marks it too.
+        #: middlewares): its abort and completion state is shared with it.
         self._parent = parent
         self.started = False
-        self.aborted = False
+        self._aborted = False
+        self._finished = False
         #: (response, state) of the on_response_prepare step (see response.py).
         self.prepare_state: tuple[Any, int] | None = None
 
@@ -134,9 +139,32 @@ class SyncChannel:
     def exchange(self) -> _core.Exchange:
         return self._ex
 
+    @property
+    def aborted(self) -> bool:
+        """Dropped without (finishing) a response, through this view or the async request it belongs to."""
+        return self._aborted or (self._parent is not None and self._parent.aborted)
+
+    @aborted.setter
+    def aborted(self, value: bool) -> None:
+        self._aborted = value
+        if value and self._parent is not None:
+            self._parent.aborted = True
+
+    @property
+    def finished(self) -> bool:
+        """The complete response was handed over (through this view or the async request)."""
+        return self._finished or (self._parent is not None and self._parent.finished)
+
+    @finished.setter
+    def finished(self, value: bool) -> None:
+        self._finished = value
+        if value and self._parent is not None:
+            self._parent.finished = True
+
     def respond(self, status: int, headers: HeaderList, body: Any) -> None:
         self.started = True
-        self._ex.respond(status, headers, body)
+        self._ex.respond(status, headers, body)  # raises on an invalid status / header: not finished
+        self.finished = True
 
     def read(self) -> bytes:
         return self._ex.read_sync()
@@ -150,6 +178,7 @@ class SyncChannel:
 
     def finish(self, trailers: HeaderList | None = None) -> None:
         self._ex.finish_sync(trailers or [])
+        self.finished = True
 
     def accept_websocket(self, headers: HeaderList, options: _core.WsOptions) -> _core.WebSocket:
         self.started = True
@@ -157,6 +186,4 @@ class SyncChannel:
 
     def abort(self, connection: bool = False) -> None:
         self.aborted = True
-        if self._parent is not None:
-            self._parent.aborted = True
         self._ex.abort(connection)

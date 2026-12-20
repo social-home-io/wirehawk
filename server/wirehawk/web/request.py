@@ -322,10 +322,17 @@ class BaseRequest:
         ``connection=True`` drops the whole connection on HTTP/2 (``GOAWAY``)
         and HTTP/3 (``CONNECTION_CLOSE``) as well, failing the other requests
         on it (e.g. for an abusive client). An accepted WebSocket is aborted
-        too. Calling it again does nothing.
+        too.
+
+        Only the first call counts: a later ``abort(connection=True)`` does
+        not escalate a stream reset. Once the complete response was handed
+        over (``Response`` sent, ``write_eof()`` returned) there is nothing
+        left to drop: ``abort()`` does nothing and :attr:`aborted` stays
+        ``False``. On HTTP/1.1 with pipelining, an earlier response still
+        queued for writing is lost with the connection.
         """
         channel = self._channel
-        if channel.aborted:
+        if channel.aborted or channel.finished:
             return
         if self._websocket is not None:
             self._websocket.abort()
