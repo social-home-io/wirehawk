@@ -122,6 +122,57 @@ async def test_typed(wirehawk_client: WirehawkClientFactory) -> None:
     client = await wirehawk_client(app, http2=True)  # TestClient
 ```
 
+## Requests without a server
+
+Test middlewares, views, rate limiters and peer-address logic without a server
+or connection, as with aiohttp’s `make_mocked_request`.
+`make_mocked_request(method, path, headers, match_info=..., app=...,
+remote=..., body=...)` builds a real `Request` (`make_mocked_sync_request`
+a `SyncRequest`, same arguments).
+
+```python
+from wirehawk.testing import make_mocked_request
+
+
+async def test_middleware():
+    request = make_mocked_request("GET", "/api/x", {"X-Forwarded-For": "203.0.113.7"}, remote="10.0.0.1")
+    assert (await my_middleware(request, handler)).status == 200
+```
+
+You can also pass an application, route parameters and a request body.
+
+```python
+from wirehawk.testing import make_mocked_request, make_mocked_sync_request
+
+
+async def test_rate_limit() -> None:
+    request = make_mocked_request(
+        "POST",
+        "/api/items?page=2",  # the target as sent: path and query
+        {"X-Forwarded-For": "203.0.113.7", "Content-Type": "application/json"},  # or (name, value) pairs
+        match_info={"id": "42"},
+        app=app,  # request.app and its state / JSON codec (default: a new Application)
+        remote="10.0.0.1",  # or ("10.0.0.1", 4444) / Address; default 127.0.0.1
+        body=b'{"a": 1}',  # read() / text() / json() / post() / iter_chunks()
+        http_version="HTTP/1.1",  # "HTTP/1.0", "HTTP/2", "HTTP/3"
+        scheme="http",  # or "https" (request.secure)
+    )
+    assert (await rate_limit_middleware(request, handler)).status == 429
+
+
+def test_sync_view() -> None:
+    assert view(make_mocked_sync_request("GET", "/x", body=b"")).status == 200
+```
+
+Headers are passed as given (`Host` sets `request.host`, default `localhost`;
+`request.content_length` comes from a `Content-Length` header only).
+A response can be prepared and written (the output is discarded),
+`request.abort()` sets `request.aborted` (later response writes raise
+`ConnectionClosedError`, as on a served request), and `request.websocket()` raises
+`RuntimeError` (test WebSockets through a client). Arguments no server would
+deliver (spaces or control characters in the target, CR/LF in a header value,
+an unknown HTTP version) raise `ValueError`.
+
 ## Mocking the client
 
 The `wirehawk_mock` fixture intercepts requests from **every**
