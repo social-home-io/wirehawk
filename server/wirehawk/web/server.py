@@ -238,7 +238,8 @@ class Server:
         hooks = self._hooks = _HookLoop(self.config.execution.loop_factory)
         try:
             hooks.run(self.app.startup)
-            self._dispatcher = ThreadedDispatcher(self.app)
+            # Async on_response_prepare hooks run on the lifecycle hook loop.
+            self._dispatcher = ThreadedDispatcher(self.app, hooks.loop)
             native = _core.Server(
                 self._engine(),
                 self.config.to_native(),
@@ -347,6 +348,9 @@ async def _undo_startup(*steps: Callable[[], Coroutine[Any, Any, None]]) -> None
 class _HookLoop:
     """An event loop on its own thread for the lifecycle hooks of a threaded server.
 
+    Async ``on_response_prepare`` hooks run there too (the worker thread
+    sending the response waits for them).
+
     Blocking code (even a thread that runs another loop) submits hook
     coroutines with :meth:`run`; :meth:`close` cancels what the hooks left
     running, finalizes async generators and closes the loop.
@@ -373,6 +377,10 @@ class _HookLoop:
         finally:
             asyncio.set_event_loop(None)
             loop.close()
+
+    @property
+    def loop(self) -> asyncio.AbstractEventLoop:
+        return self._loop
 
     def run(self, hooks: Callable[[], Coroutine[Any, Any, None]]) -> None:
         """Run ``hooks()`` on the hook loop and wait for it (its exception is raised here)."""

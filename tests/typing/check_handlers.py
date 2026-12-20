@@ -21,6 +21,7 @@ from wirehawk.web import (
     HTTPServerError,
     Request,
     Response,
+    ResponsePrepareHook,
     Route,
     RouteTableDef,
     StreamResponse,
@@ -247,3 +248,22 @@ AccessLogConfig(enabled=True, formatter=access_line)
 AccessLogConfig(enabled=True, formatter=access_line_str)
 AccessLogConfig(enabled=True, formatter=format_access_log)
 AccessLogConfig(enabled=True, formatter=access_line_bytes)  # type: ignore[arg-type]
+
+
+# ------------------------------------------------------------------ on_response_prepare hooks
+async def async_prepare_hook(request: BaseRequest, response: StreamResponse) -> None:
+    response.headers.setdefault("X-Frame-Options", "DENY")
+
+
+def sync_prepare_hook(request: BaseRequest, response: StreamResponse) -> None:
+    response.headers["X-Content-Type-Options"] = "nosniff"
+
+
+def wrong_prepare_hook(request: BaseRequest) -> None: ...
+
+
+app.on_response_prepare.append(async_prepare_hook)
+app.on_response_prepare.append(sync_prepare_hook)
+app.on_response_prepare.append(lambda request, response: None)
+app.on_response_prepare.append(wrong_prepare_hook)  # type: ignore[arg-type]
+assert_type(app.on_response_prepare, list[ResponsePrepareHook])

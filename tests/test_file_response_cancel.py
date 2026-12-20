@@ -92,7 +92,9 @@ async def test_cancel_during_file_operation_closes_after_it(big_file, monkeypatc
         return tracked
 
     monkeypatch.setattr(Path, "open", tracked_open)
-    request = SimpleNamespace(headers=Headers(), method="GET", _channel=FakeChannel())
+    request = SimpleNamespace(
+        headers=Headers(), method="GET", _channel=FakeChannel(), app=SimpleNamespace(_response_prepare=None)
+    )
     task = asyncio.ensure_future(FileResponse(big_file).send_async(request))  # type: ignore[arg-type]
     assert await asyncio.to_thread(gate.entered.wait, 5)
     task.cancel()

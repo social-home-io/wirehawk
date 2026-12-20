@@ -558,8 +558,8 @@ def test_file_response_serves_compressed_files_as_archives(tmp_path, name, ctype
     (tmp_path / name).write_bytes(b"x")
     r = FileResponse(tmp_path / name)
     request = SimpleNamespace(headers=Headers())
-    plan = r._plan(request)  # type: ignore[arg-type]
-    headers = dict(plan.headers)
+    r._plan(request)  # type: ignore[arg-type]
+    headers = dict(r.wire_headers())
     assert headers["Content-Type"] == ctype and "Content-Encoding" not in headers
 
 
