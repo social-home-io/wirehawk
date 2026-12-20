@@ -8,7 +8,7 @@ version = "0.0.0.dev0"  # = VERSION; set with scripts/bump_version.py
 description = "pytest plugin for wirehawk: test servers and clients, and mocking of wirehawk.client requests"
 readme = "README.md"
 requires-python = ">=3.12"
-license = "Apache-2.0"
+license = "MPL-2.0"
 authors = [{ name = "Social Home" }]
 # The server helpers (TestServer, TestClient, wirehawk_server, ...) also need
 # wirehawk-server; it is imported lazily, so mocking works with the client alone.

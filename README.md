@@ -375,4 +375,4 @@ directory to keep downloaded dependency archives between builds.
 
 ## License
 
-Apache-2.0. Bundled third-party code: see `core/THIRD_PARTY_NOTICES.md`.
+MPL-2.0 (Mozilla Public License 2.0). Bundled third-party code: see `core/THIRD_PARTY_NOTICES.md`.

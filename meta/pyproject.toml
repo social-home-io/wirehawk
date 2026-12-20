@@ -8,7 +8,7 @@ version = "0.0.0.dev0"  # = VERSION; set with scripts/bump_version.py
 description = "Fast HTTP/1.1, HTTP/2, HTTP/3 and WebSocket client and server for Python (C++ core)"
 readme = "README.md"
 requires-python = ">=3.12"
-license = "Apache-2.0"
+license = "MPL-2.0"
 authors = [{ name = "Social Home" }]
 # `pip install wirehawk` is the client; `wirehawk[server]` adds the server.
 dependencies = [

@@ -10,7 +10,7 @@ dynamic = ["version"]
 description = "wirehawk native engine: C++ HTTP/1.1, HTTP/2, HTTP/3 and WebSocket transport for Python"
 readme = "README.md"
 requires-python = ">=3.12"
-license = "Apache-2.0"
+license = "MPL-2.0"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 authors = [{ name = "Social Home" }]
 dependencies = ["nbjson>=2026.12.12"]
