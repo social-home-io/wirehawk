@@ -241,11 +241,17 @@ app.add_view("/report", Report)
 
 A class cannot mix the two kinds: a plain `def get` (or `def dispatch`) in a
 `View`, or an `async def` in a `SyncView`, is a `TypeError` when the class is
-defined. `View` needs the `AUTO` execution mode (`THREADED` refuses it at
-start). The method names are reserved for handlers, and `allowed_methods` is
-computed when the class is defined. A method route on the same path wins
-over the view for its method (`app.post(path)(fn)` beside
-`add_view(path, V)`). Middlewares see view routes like any other
+defined (a decorator wrapping an `async def` handler in a plain function
+must mark the wrapper with `inspect.markcoroutinefunction`). `View` needs
+the `AUTO` execution mode (`THREADED` refuses it at start). The method names
+are reserved for handlers, and `allowed_methods` is computed when the class
+is defined.
+
+Routes on one path (static, or the same `{param}` pattern) resolve in this
+order: the request method, then GET for HEAD, then `*` (a view or
+`@app.view` handler). So `app.post(path)(fn)` beside `add_view(path, V)`
+serves POST, a GET function route serves HEAD before the view, and the
+view's `405` lists the routes beside it in `Allow`. Middlewares see view routes like any other
 (`request.match_info.route.handler` is the class). Registering a class that
 is not a `View` or `SyncView` fails at registration, as does a view under a
 method it does not implement (`app.post(path)(ViewWithoutPost)`).

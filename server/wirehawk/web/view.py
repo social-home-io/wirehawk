@@ -32,9 +32,14 @@ class _ViewBase:
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
         kind = "an async def" if cls._async else "a plain def"
-        other = "SyncView for blocking handlers" if cls._async else "View for async handlers"
+        other = (
+            "subclass SyncView for blocking handlers; mark a decorated coroutine handler"
+            " with inspect.markcoroutinefunction"
+            if cls._async
+            else "subclass View for async handlers"
+        )
         if inspect.iscoroutinefunction(cast("Any", cls).dispatch) is not cls._async:
-            raise TypeError(f"{cls.__qualname__}.dispatch() must be {kind} (subclass {other})")
+            raise TypeError(f"{cls.__qualname__}.dispatch() must be {kind} ({other})")
         methods: set[str] = set()
         for method in _VIEW_METHODS:
             name = method.lower()
@@ -44,7 +49,7 @@ class _ViewBase:
             if not inspect.isfunction(attr):
                 raise TypeError(f"{cls.__qualname__}.{name} is reserved for the {method} handler ({kind} {name}(self))")
             if inspect.iscoroutinefunction(attr) is not cls._async:
-                raise TypeError(f"{cls.__qualname__}.{name}() must be {kind} (subclass {other})")
+                raise TypeError(f"{cls.__qualname__}.{name}() must be {kind} ({other})")
             methods.add(method)
         cls.allowed_methods = frozenset(methods)
 
@@ -55,7 +60,8 @@ class _ViewBase:
         websocket = method == "CONNECT" and request.is_websocket
         serving = _serving_method(cls.allowed_methods, method, websocket=websocket)
         if serving is None:
-            raise HTTPMethodNotAllowed(method, cls.allowed_methods)
+            # Method routes beside the view on its path (app.post(path)(fn)) are allowed too.
+            raise HTTPMethodNotAllowed(method, cls.allowed_methods | request.match_info.allowed)
         return serving.lower()
 
 
@@ -78,7 +84,9 @@ class View(_ViewBase):
     :class:`SyncView` is the same with plain ``def`` handlers. The method
     names above are reserved for handlers, and a class cannot mix the two
     kinds: a plain ``def get(self)`` (or ``def dispatch(self)``) in a
-    ``View`` is a ``TypeError`` when the class is defined.
+    ``View`` is a ``TypeError`` when the class is defined. A decorator that
+    wraps an ``async def`` handler in a plain function must mark the wrapper
+    with :func:`inspect.markcoroutinefunction`.
 
     A method route on the same path takes precedence over the view for its
     method (``app.post(path)(fn)`` next to ``app.add_view(path, V)``), on

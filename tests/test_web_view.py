@@ -4,6 +4,8 @@ in the AUTO and THREADED execution modes."""
 
 from __future__ import annotations
 
+import functools
+import inspect
 from typing import Any, ClassVar
 
 import pytest
@@ -396,4 +398,52 @@ def test_method_route_beside_a_view_wins_on_static_and_dynamic_paths(serve, sync
         assert c.get(url).text == "view"
         assert c.post(url).text == "fn"
         assert c.head(url).status_code == 200  # the view's get()
-        assert c.put(url).status_code == 405
+        r = c.put(url)  # the view's 405 also lists the method routes beside it
+        assert (r.status_code, r.headers["allow"]) == (405, "GET, POST")
+
+
+@FLAVORS
+@pytest.mark.parametrize("path", ["/x", "/x/{id}"], ids=["static", "dynamic"])
+def test_head_goes_to_a_get_route_beside_a_view_without_get(serve, sync, mode, path):
+    async def aget(request: Request) -> Response:
+        return Response(text="fn-get")
+
+    def sget(request: SyncRequest) -> Response:
+        return Response(text="fn-get")
+
+    app = Application()
+    app.add_view(path, text_view(sync, post="view"))
+    app.get(path)(sget if mode is ExecutionMode.THREADED else aget)
+    url = path.replace("{id}", "1")
+    with serve(app, mode=mode) as srv, Client(config=CFG, base_url=srv.url()) as c:
+        r = c.head(url)  # exact method, then GET for HEAD, then the view
+        assert (r.status_code, r.headers["content-length"]) == (200, "6")
+        assert c.get(url).text == "fn-get"
+        assert c.post(url).text == "view"
+        r = c.delete(url)
+        assert (r.status_code, r.headers["allow"]) == (405, "GET, POST")
+
+
+async def test_decorated_coroutine_handlers_need_markcoroutinefunction():
+    def logged(fn: Any) -> Any:
+        @functools.wraps(fn)
+        def wrapper(self: View) -> Any:
+            return fn(self)  # returns the coroutine
+
+        return wrapper
+
+    with pytest.raises(TypeError, match=r"inspect\.markcoroutinefunction"):
+
+        class Unmarked(View):
+            @logged
+            async def get(self) -> Response:
+                return Response(text="ok")
+
+    class Marked(View):
+        @inspect.markcoroutinefunction
+        @logged
+        async def get(self) -> Response:
+            return Response(text="ok")
+
+    assert Marked.allowed_methods == {"GET"}
+    assert (await Marked(FakeRequest())).text == "ok"  # type: ignore[arg-type, union-attr]

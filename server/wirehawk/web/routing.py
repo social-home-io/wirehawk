@@ -54,7 +54,9 @@ class MatchInfo(dict[str, str]):
     ) -> None:
         super().__init__(params or {})
         self.route = route
-        self.allowed = allowed  # methods valid for the path when no route matched (405)
+        # Methods valid for the path when no route matched (405), or for a "*"
+        # route (a view) the method routes beside it, which its own 405 includes.
+        self.allowed = allowed
 
     def raise_unmatched(self, method: str) -> NoReturn:
         """Raise 404/405 for a request without a matching route."""
@@ -171,7 +173,10 @@ def _compile(path: str) -> re.Pattern[str]:
 
 @dataclass(frozen=True, slots=True)
 class RouteMatch:
-    """Router lookup result: a route, or the methods allowed on the path (405)."""
+    """Router lookup result: a route, or the methods allowed on the path (405).
+
+    A ``*`` route (a view) also carries the methods of the routes beside it.
+    """
 
     route: Route | None
     params: dict[str, str]
@@ -181,7 +186,7 @@ class RouteMatch:
 class Router:
     """Resolves requests to routes. Static paths are O(1) dict lookups."""
 
-    __slots__ = ("_by_name", "_dynamic", "_dynamic_methods", "_frozen", "_static")
+    __slots__ = ("_by_name", "_dynamic", "_dynamic_methods", "_frozen", "_siblings", "_static")
 
     def __init__(self) -> None:
         self._static: dict[str, dict[str, Route]] = {}
@@ -189,6 +194,8 @@ class Router:
         # Dynamic routes by path and method: a method route beside a "*" route
         # (a View) on the same pattern wins for its method, as on static paths.
         self._dynamic_methods: dict[str, dict[str, Route]] = {}
+        # Per path (or pattern): its method routes, for the 405 of a "*" route (a view) beside them.
+        self._siblings: dict[str, frozenset[str]] = {}
         self._by_name: dict[str, Route] = {}
         self._frozen = False
 
@@ -201,13 +208,16 @@ class Router:
             self._by_name[route.name] = route
         if route.dynamic:
             self._dynamic.append(route)
-            if not route.prefix:
-                self._dynamic_methods.setdefault(route.path, {}).setdefault(route.method, route)
+            if route.prefix:
+                return route
+            methods = self._dynamic_methods.setdefault(route.path, {})
+            methods.setdefault(route.method, route)
         else:
             methods = self._static.setdefault(route.path, {})
             if route.method in methods:
                 raise ValueError(f"duplicate route {route.method} {route.path}")
             methods[route.method] = route
+        self._siblings[route.path] = frozenset(methods).difference(("*",))
         return route
 
     def add_route(self, method: str, path: str, handler: Handler, *, name: str | None = None) -> Route:
@@ -238,26 +248,40 @@ class Router:
         allowed: set[str] = set()
         methods = self._static.get(path)
         if methods is not None:
-            route = methods.get(method) or methods.get("*")
-            if route is None and method == "HEAD":
-                route = methods.get("GET")
+            route = _pick(methods, method)
             if route is not None:
-                return RouteMatch(route, {})
+                return self._match(route, {})
             allowed.update(methods)
         for route in self._dynamic:
             params = route.match(path)
             if params is None:
                 continue
-            if route.method == method:
-                return RouteMatch(route, params)
-            if route.method == "*" or (method == "HEAD" and route.method == "GET"):
-                if route.prefix:
+            if route.prefix:  # a file tree: one route per prefix
+                if route.method in (method, "*") or (method == "HEAD" and route.method == "GET"):
                     return RouteMatch(route, params)
-                # Same precedence as static paths: the method, then "*", then GET for HEAD.
-                same = self._dynamic_methods[route.path]
-                return RouteMatch(same.get(method) or same.get("*") or route, params)
-            allowed.add(route.method)
+                allowed.add(route.method)
+                continue
+            # Every route of this pattern, with the same precedence as on static paths.
+            same = self._dynamic_methods[route.path]
+            picked = _pick(same, method)
+            if picked is not None:
+                return self._match(picked, params)
+            allowed.update(same)
         return RouteMatch(None, {}, frozenset(allowed))
+
+    def _match(self, route: Route, params: dict[str, str]) -> RouteMatch:
+        """A match; a ``*`` route (a view) also gets the methods of the other routes on its path (for 405s)."""
+        if route.method != "*":
+            return RouteMatch(route, params)
+        return RouteMatch(route, params, self._siblings.get(route.path, frozenset()))
+
+
+def _pick(methods: Mapping[str, Route], method: str) -> Route | None:
+    """The route for ``method`` among the routes of one path: the method, then GET for HEAD, then ``*``."""
+    route = methods.get(method)
+    if route is None and method == "HEAD":
+        route = methods.get("GET")
+    return route or methods.get("*")
 
 
 @dataclass(frozen=True, slots=True)

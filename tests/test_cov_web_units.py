@@ -221,6 +221,30 @@ def test_router_resolve_head_wildcard_and_405():
     assert router.resolve("GET", "/nope").allowed == frozenset()
 
 
+@pytest.mark.parametrize("path", ["/x", "/x/{id}"], ids=["static", "dynamic"])
+def test_router_precedence_on_one_path(path):
+    """On static paths and dynamic patterns alike: the method, then GET for HEAD, then ``*``."""
+    router = Router()
+    get, head, anym, post = (lambda r: "get"), (lambda r: "head"), (lambda r: "any"), (lambda r: "post")
+    router.add_route("GET", path, get)
+    router.add_route("HEAD", path, head)  # registered after GET: still wins for HEAD
+    router.add_route("*", path, anym)
+    router.add_route("POST", path, post)  # registered after "*": wins for POST
+    url = path.replace("{id}", "1")
+    assert router.resolve("HEAD", url).route.handler is head
+    assert router.resolve("GET", url).route.handler is get
+    assert router.resolve("POST", url).route.handler is post
+    m = router.resolve("PUT", url)  # "*" carries the method routes beside it (for a view's 405)
+    assert m.route.handler is anym and m.allowed == frozenset({"GET", "HEAD", "POST"})
+    assert router.resolve("GET", url).allowed == frozenset()  # only "*" matches carry them
+
+    router = Router()
+    router.add_route("*", path, anym)
+    router.add_route("GET", path, get)
+    assert router.resolve("HEAD", url).route.handler is get  # GET for HEAD before "*"
+    assert router.resolve("DELETE", url).allowed == frozenset({"GET"})
+
+
 def test_match_info_raise_unmatched():
     from wirehawk.web import HTTPMethodNotAllowed, HTTPNotFound
 
