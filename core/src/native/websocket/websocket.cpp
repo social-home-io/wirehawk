@@ -327,14 +327,11 @@ void WebSocket::on_read(const asio::error_code& ec, size_t n) {
   if (state_ == State::closed) return;
   if (ec) {
     if (!close_received_) {
-      close_code_ = 1006;
-      // A peer that drops the connection after our close frame is only
-      // skipping the closing handshake; before it, the session is lost.
-      if (!close_sent_) note_close("connection lost", true);
+      lose("connection lost");
       WsMessage m;
       m.type = WsMessage::close;
-      m.close_code = 1006;
-      m.reason = "connection lost";
+      m.close_code = close_code_;
+      m.reason = reason_now();
       deliver(std::move(m));
     }
     finish_close();
@@ -532,10 +529,16 @@ void WebSocket::deliver(WsMessage m) {
   inbox_.push_back(std::move(m));
 }
 
-uint64_t WebSocket::receive(RecvCb cb) {
+uint64_t WebSocket::receive(RecvCb cb, bool drain) {
   auto self = shared_from_this();
   const uint64_t id = ++next_receive_id_;
-  on_io([self, id, cb = std::move(cb)]() mutable {
+  on_io([self, id, drain, cb = std::move(cb)]() mutable {
+    if (self->interrupted_ && !drain) {  // a local close() runs: only its drain reads
+      WsMessage m;
+      m.type = WsMessage::closing;
+      cb(std::move(m));
+      return;
+    }
     if (!self->inbox_.empty()) {
       WsMessage m = std::move(self->inbox_.front());
       self->inbox_.pop_front();
@@ -578,6 +581,7 @@ void WebSocket::cancel_receive(uint64_t id) {
 void WebSocket::interrupt_receive() {
   auto self = shared_from_this();
   on_io([self] {
+    self->interrupted_ = true;
     if (!self->waiter_) return;
     auto cb = std::move(self->waiter_);
     self->waiter_ = nullptr;
@@ -585,6 +589,18 @@ void WebSocket::interrupt_receive() {
     m.type = WsMessage::closing;
     cb(std::move(m));
   });
+}
+
+void WebSocket::lose(std::string_view reason) {
+  // RFC 6455 7.1.5: without a close frame from the peer the close code is
+  // 1006. A failure already recorded (fail()) keeps its code and reason.
+  if (close_received_ || state_ == State::closed) return;
+  {
+    std::lock_guard lk(info_mu_);
+    if (failed_) return;
+  }
+  close_code_ = 1006;
+  note_close(reason, true);
 }
 
 void WebSocket::note_close(std::string_view reason, bool failed) {
@@ -718,7 +734,7 @@ void WebSocket::flush() {
     write_timer_.async_wait([w](const asio::error_code& ec) {
       if (ec) return;
       if (auto s = w.lock(); s && s->writing_) {  // peer stopped reading
-        s->note_close("write timeout", true);
+        s->lose("write timeout");
         s->abort();
       }
     });
@@ -729,7 +745,7 @@ void WebSocket::flush() {
     auto items = std::move(self->inflight_);
     self->inflight_.clear();
     Error err = ec ? Error::make(ErrorKind::closed, "websocket write failed") : Error{};
-    if (ec && !self->close_sent_ && self->state_ != State::closed) self->note_close("connection lost", true);
+    if (ec) self->lose("connection lost");
     for (auto& o : items)
       if (o.done) o.done(err);
     if (ec) {
@@ -764,7 +780,9 @@ void WebSocket::close(uint16_t code, std::string reason, DoneCb done) {
     self->close_timer_.expires_after(std::chrono::duration_cast<Clock::duration>(
         std::chrono::duration<double>(self->opts_.close_timeout)));
     self->close_timer_.async_wait([self](const asio::error_code& ec) {
-      if (!ec) self->finish_close();
+      if (ec) return;
+      self->lose("close handshake timeout");  // the peer never answered our close frame
+      self->finish_close();
     });
     if (done) done({});
     self->do_read();

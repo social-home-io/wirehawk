@@ -453,27 +453,34 @@ msg = await ws.receive(timeout=0.5)
 ```
 
 * **Receiving:** `receive()`, `receive_text()`, `receive_bytes()` and
-  `receive_json()` take `timeout=` (seconds, `None` waits forever). On expiry
-  they raise `TimeoutError` (the same class as `asyncio.TimeoutError`); the
-  socket stays open and a message arriving at that moment is kept for the
-  next call. Cancelling an async `receive()` (`asyncio.wait_for`, task
-  cancellation) never loses a message either. One task or thread receives at
-  a time: a second concurrent `receive()` gets an `ERROR` message.
+  `receive_json()` take `timeout=` (seconds; `None`, `inf` or more than
+  1e9 wait forever; negative or NaN raise `ValueError`). On expiry they raise
+  `TimeoutError` (the same class as `asyncio.TimeoutError`); the socket stays
+  open and a message arriving at that moment is kept for the next call.
+  Cancelling an async `receive()` (`asyncio.wait_for`, task cancellation) or
+  interrupting a sync one (Ctrl-C) never loses a message either. One task or
+  thread receives at a time: a second concurrent `receive()` gets an `ERROR`
+  message.
 * **Closing states:** a session ends with exactly one `CLOSE` message, whose
-  `close_code` and `reason` say why (the peer's close frame; 1006 for a lost
-  connection; 1002, 1007, 1009 or 1011 for a protocol error, an oversized
-  message or a missed pong). Every later `receive()` returns `CLOSED` (same
-  code and reason). A `receive()` waiting in another task or thread while
-  `close()` runs returns `CLOSING`; the closing side's `close()` consumes the
-  peer's `CLOSE`. `receive_text()` & co. raise `WebSocketClosed` for all
-  three. `ERROR` is only for misuse (concurrent receives).
+  `close_code` and `reason` say why (the peer's close frame; 1006 when none
+  arrived, i.e. a lost connection or a peer that did not answer our close
+  frame within `close_timeout`; 1002, 1007, 1009 or 1011 for a protocol
+  error, an oversized message or a missed pong). Later receives return
+  `CLOSED` (same code and reason). A `receive()` waiting in another task or
+  thread when `close()` starts, or started while it runs, returns `CLOSING`;
+  the closing side's `close()` consumes the peer's `CLOSE`. As in aiohttp,
+  the fifth receive answered `CLOSING`/`CLOSED` raises `WebSocketClosed`
+  (and an async one yields to the event loop first), so a loop that only
+  looks for `CLOSE` ends instead of spinning. `receive_text()` & co. raise
+  `WebSocketClosed` for all three. `ERROR` is only for misuse (concurrent
+  receives).
 * **State:** `closed` (true once `close()` started or the session ended),
   `close_code` and `close_reason` (`None` while open; the peer's code and
   reason once its close frame arrived, else ours or the failure's), and
   `exception()`: a `WebSocketError` naming the failure that ended the session
-  (protocol error, oversized message, missed pong, lost connection, stalled
-  write), or `None` after an orderly close from either side or a local
-  `abort()`.
+  (protocol error, oversized message, missed pong, lost connection, close
+  handshake timeout, stalled write), or `None` after an orderly close from
+  either side or a local `abort()`.
 * **`close(code=1000, reason="")`:** sends `code` with `reason` (`str`, or
   UTF-8 `bytes`) and waits for the peer's close frame, at most
   `close_timeout`. Allowed codes (RFC 6455 §7.4) are 1000-1003, 1007-1014 and

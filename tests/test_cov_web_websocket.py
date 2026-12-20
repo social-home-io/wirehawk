@@ -560,6 +560,8 @@ async def test_concurrent_receive_is_an_error_and_close_wakes_the_receiver():
             with pytest.raises(WebSocketClosed) as info:
                 await first
             assert info.value.code == 1000
-            assert ws.closed and ws.close_code == 1000
+            # The silent peer never sent a close frame: 1006 (RFC 6455 7.1.5).
+            assert ws.closed and (ws.close_code, ws.close_reason) == (1006, "close handshake timeout")
+            assert isinstance(ws.exception(), WebSocketError)
     finally:
         peer.close()

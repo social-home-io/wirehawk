@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 from collections.abc import AsyncIterator, Collection, Iterator
 from dataclasses import dataclass
@@ -43,6 +44,11 @@ class WSMsgType(IntEnum):
     #: A misuse such as two concurrent ``receive()`` calls; see ``exception()``.
     ERROR = -1
 
+
+#: Receives answered CLOSING / CLOSED before the next one raises WebSocketClosed (aiohttp: 5).
+_ENDED_READS_LIMIT = 5
+#: Receive timeouts above this (seconds, ~31 years) wait without a limit.
+_MAX_TIMEOUT = 1e9
 
 #: Message types that end ``async for`` / ``for`` iteration.
 _TERMINAL = frozenset({WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED, WSMsgType.ERROR})
@@ -235,7 +241,16 @@ class WebSocketConfig:
 
 
 class _WebSocketBase:
-    __slots__ = ("_closed_msg", "_closing", "_codec", "_exception", "_native", "extensions", "subprotocol")
+    __slots__ = (
+        "_closed_msg",
+        "_closing",
+        "_codec",
+        "_ended_reads",
+        "_exception",
+        "_native",
+        "extensions",
+        "subprotocol",
+    )
 
     def __init__(
         self,
@@ -250,6 +265,7 @@ class _WebSocketBase:
         #: The CLOSE message once delivered; later receives answer CLOSED.
         self._closed_msg: WSMessage | None = None
         self._closing = False  # close() started on this side
+        self._ended_reads = 0  # receives answered CLOSING / CLOSED
         self._exception: BaseException | None = None
         self.subprotocol = subprotocol or None
         self.extensions = extensions
@@ -292,13 +308,22 @@ class _WebSocketBase:
             raise WebSocketClosed(self._closed_msg.close_code or 1006, self._closed_msg.reason)
 
     def _after_close(self) -> WSMessage | None:
-        """What receive() answers without reading: CLOSED after CLOSE, CLOSING during our close()."""
+        """What receive() answers without reading: CLOSED after CLOSE, CLOSING during our close().
+
+        Like aiohttp, the fifth such receive raises ``WebSocketClosed``: a
+        loop that only checks for CLOSE ends instead of spinning forever.
+        """
         msg = self._closed_msg
+        if msg is None and not self._closing:
+            return None
+        self._ended_reads += 1
+        if self._ended_reads >= _ENDED_READS_LIMIT:
+            if msg is None:
+                raise WebSocketClosed(self._native.close_code or 1000, "closing")
+            raise WebSocketClosed(msg.close_code or 1006, msg.reason)
         if msg is not None:
             return WSMessage(WSMsgType.CLOSED, None, msg.close_code, msg.reason)
-        if self._closing:
-            return _CLOSING
-        return None
+        return _CLOSING
 
     def _note(self, msg: WSMessage) -> WSMessage:
         if msg.type is WSMsgType.CLOSE:
@@ -308,9 +333,13 @@ class _WebSocketBase:
         return msg
 
     @staticmethod
-    def _check_timeout(timeout: float | None) -> None:
-        if timeout is not None and timeout < 0:
+    def _timeout(timeout: float | None) -> float | None:
+        """Validate a receive timeout; ``inf`` and anything beyond ~31 years mean no limit."""
+        if timeout is None:
+            return None
+        if math.isnan(timeout) or timeout < 0:
             raise ValueError("timeout must be >= 0 or None")
+        return None if timeout > _MAX_TIMEOUT else float(timeout)
 
     @staticmethod
     def _expect(msg: WSMessage, kind: WSMsgType) -> Any:
@@ -359,10 +388,13 @@ class AsyncWebSocket(_WebSocketBase):
         if nothing arrives in time; the socket stays usable and a message
         arriving at that moment is kept for the next call. Returns CLOSING if
         ``close()`` runs in another task meanwhile.
+
+        The fifth receive answered CLOSING/CLOSED raises ``WebSocketClosed``.
         """
-        self._check_timeout(timeout)
+        timeout = self._timeout(timeout)
         done = self._after_close()
         if done is not None:
+            await asyncio.sleep(0)  # a loop polling a closed socket must not starve the event loop
             return done
         if self._waiting:
             # A concurrent receive: the native side reports the error.
@@ -455,7 +487,7 @@ class AsyncWebSocket(_WebSocketBase):
         # Drain until the peer's close frame (bounded natively by close_timeout).
         while self._closed_msg is None:
             drain = self._future()
-            self._native.receive(self._bridge.native, drain)
+            self._native.receive(self._bridge.native, drain, drain=True)
             msg = WSMessage._from_native(await drain)
             if msg.type is WSMsgType.CLOSE:
                 self._closed_msg = msg
@@ -501,8 +533,10 @@ class SyncWebSocket(_WebSocketBase):
         time; the socket stays usable and a message arriving at that moment is
         kept for the next call. Returns CLOSING if ``close()`` runs in another
         thread meanwhile.
+
+        The fifth receive answered CLOSING/CLOSED raises ``WebSocketClosed``.
         """
-        self._check_timeout(timeout)
+        timeout = self._timeout(timeout)
         done = self._after_close()
         if done is not None:
             return done
@@ -556,7 +590,7 @@ class SyncWebSocket(_WebSocketBase):
         self._native.interrupt_receive()
         self._native.close_sync(int(code), text)
         while self._closed_msg is None:
-            raw = self._native.receive_sync(None)
+            raw = self._native.receive_sync(None, drain=True)
             assert raw is not None
             msg = WSMessage._from_native(raw)
             if msg.type is WSMsgType.CLOSE:

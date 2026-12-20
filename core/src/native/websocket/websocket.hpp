@@ -60,12 +60,14 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
 
   void start();
   // Thread-safe API; callbacks run on the I/O thread.
-  // Returns an id for cancel_receive().
-  uint64_t receive(RecvCb cb);
+  // Returns an id for cancel_receive(). After interrupt_receive(), only a
+  // `drain` receive (the closing side's) reads; others get `closing`.
+  uint64_t receive(RecvCb cb, bool drain = false);
   // Withdraw a receive() that has not been given a message yet: its callback
   // is never called. No-op if it already ran (or another receive() waits).
   void cancel_receive(uint64_t id);
-  // Wake the receive() waiting now, if any, with a `closing` message.
+  // A local close starts: wake the receive() waiting now, if any, and every
+  // later non-drain receive() with a `closing` message.
   void interrupt_receive();
   // Put a message taken by receive() back at the head of the inbox (its
   // consumer went away before seeing it).
@@ -113,6 +115,8 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   void flush();
   void finish_close();
   void arm_ping();
+  // The session ends without the peer's close frame: close code 1006.
+  void lose(std::string_view reason);
   // Record why the session ends; a failure is kept over later reasons.
   void note_close(std::string_view reason, bool failed);
   std::string reason_now() const;
@@ -148,6 +152,7 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   }
   RecvCb waiter_;
   uint64_t waiter_id_ = 0;
+  bool interrupted_ = false;  // interrupt_receive() was called
   std::atomic<uint64_t> next_receive_id_{0};
 
   struct Out {
