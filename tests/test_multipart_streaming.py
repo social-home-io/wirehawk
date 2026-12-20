@@ -505,6 +505,21 @@ def test_sync_reader() -> None:
     assert reader.next() is None and reader.at_eof()
 
 
+def test_sync_text_and_release() -> None:
+    stream = ChunkStream([TRICKY])
+    stream.readany = stream.readany_sync  # type: ignore[method-assign]
+    reader = SyncMultipartReader(stream, B)  # type: ignore[arg-type]
+    text = reader.next()
+    assert text is not None and text.text() == "hello"
+    upload = reader.next()
+    assert upload is not None
+    upload.release()
+    assert upload.read() == b""
+    reader.release()
+    assert reader.at_eof() and reader.next() is None
+    assert stream.unread == b"\r\nepilogue\r\n--" + B.encode() + b"\r\n"
+
+
 # ------------------------------------------------------------------ server
 def make_app() -> Application:
     app = Application()
