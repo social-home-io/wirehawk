@@ -854,7 +854,9 @@ async def test_lookup_uses_earlier_deadline(kind: str, fake_dns, total_first: bo
         assert cancelled
 
 
-async def test_pinned_retries_share_total(kind: str, monkeypatch) -> None:
+@pytest.mark.parametrize("fail_first", [False, True], ids=["first-attempt", "retry"])
+async def test_pinned_retries_share_total(kind: str, monkeypatch, fail_first: bool) -> None:
+    refusal = ConnectError("first pinned dial refused")
     pins = []
     original = BaseClient._pool_for
 
@@ -862,19 +864,26 @@ async def test_pinned_retries_share_total(kind: str, monkeypatch) -> None:
         def __init__(self, pool):
             self.pool = pool
 
-        def request(self, *args, connect_to):
+        def record(self, connect_to):
             pins.append(connect_to)
+            # A bound but non-listening port need not refuse before the deadline.
+            if fail_first and len(pins) == 1:
+                raise refusal
+
+        def request(self, *args, connect_to):
+            self.record(connect_to)
             return self.pool.request(*args, connect_to=connect_to)
 
         def request_sync(self, *args, connect_to):
-            pins.append(connect_to)
+            self.record(connect_to)
             return self.pool.request_sync(*args, connect_to=connect_to)
 
     monkeypatch.setattr(BaseClient, "_pool_for", lambda self, url: RecordingPool(original(self, url)))
     rec = Recorder(lambda *_: True)
     retries = RetryConfig(connect_retries=10, backoff_factor=0.05)
     with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))  # reserved, not listening
+        sock.bind(("127.0.0.1", 0))
+        sock.listen()  # TCP connects, but no response arrives before the native deadline.
         port = sock.getsockname()[1]
         async with driver(
             kind,
@@ -887,9 +896,10 @@ async def test_pinned_retries_share_total(kind: str, monkeypatch) -> None:
             with pytest.raises(TotalTimeout) as info:
                 await c.get(f"http://svc.test:{port}/")
             assert time.monotonic() - start < 1.5
-    assert isinstance(info.value.__cause__, ConnectError)
-    assert len(pins) >= 2
-    assert pins == [["127.0.0.1"]] * len(rec.calls)
+    attempts = 2 if fail_first else 1
+    assert len(rec.calls) == attempts
+    assert pins == [["127.0.0.1"]] * attempts
+    assert info.value.__cause__ is (refusal if fail_first else None)
 
 
 async def test_total_preserves_filter_and_resolver_errors(kind: str) -> None:

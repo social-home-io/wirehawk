@@ -66,6 +66,10 @@ the sync client cannot interrupt one and raises once it returns. It does not
 apply to WebSocket handshakes. `timeout=5` sets every phase to 5 s and leaves
 `total` off.
 
+If the total deadline expires during the first native connection attempt,
+`TotalTimeout.__cause__` is `None`. If it expires during a native retry
+or its backoff, the last `ConnectError` is available as `__cause__`.
+
 Migrating from aiohttp: `ClientTimeout(total=N)` leaves every other phase
 unlimited, while `Timeout(total=N)` keeps the phase defaults above (a server
 silent for 30 s fails with `ReadTimeout` first). For the same behaviour, turn
