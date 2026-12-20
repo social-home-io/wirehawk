@@ -906,7 +906,7 @@ class _FakeExchange:
     def __init__(self) -> None:
         self.aborted = 0
 
-    def abort(self) -> None:
+    def abort(self, connection: bool = False) -> None:
         self.aborted += 1
 
 
@@ -1112,7 +1112,7 @@ class _ScriptedExchange:
     def respond(self, status: int, headers: object, body: object) -> None:
         self.responses.append(status)
 
-    def abort(self) -> None:
+    def abort(self, connection: bool = False) -> None:
         self.aborted += 1
 
 

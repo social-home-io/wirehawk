@@ -238,6 +238,7 @@ Application(middlewares=[not_a_middleware])  # type: ignore[list-item]
 
 # ---------------------------------------------------------------- access log
 def access_line(request: BaseRequest, response: StreamResponse | None, duration: float) -> str | None:
+    assert_type(request.aborted, bool)
     return f"{log_safe(request.raw_path)} {format_access_log(request, response, duration)}"
 
 

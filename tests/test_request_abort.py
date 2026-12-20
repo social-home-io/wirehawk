@@ -1,0 +1,330 @@
+"""request.abort(): drop an exchange without a response, on HTTP/1.1, HTTP/2 and HTTP/3."""
+
+from __future__ import annotations
+
+import logging
+import socket
+import time
+from collections.abc import Awaitable, Callable, Iterator
+
+import h2.config
+import h2.connection
+import h2.errors
+import h2.events
+import pytest
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion
+from wirehawk.exceptions import WirehawkError
+from wirehawk.web import (
+    AccessLogConfig,
+    Application,
+    ExecutionMode,
+    HTTPForbidden,
+    Request,
+    Response,
+    StreamResponse,
+    SyncRequest,
+    format_access_log,
+)
+
+PARTIAL = b"x" * 10
+DECLARED = 1000
+
+
+def async_app() -> Application:
+    async def abort_mw(request: Request, handler: Callable[[Request], Awaitable[object]]) -> object:
+        if request.path == "/mw":
+            request.abort()
+            return None
+        if request.path == "/mw-after":
+            await handler(request)  # the handler's response is replaced by an abort
+            request.abort()
+        return await handler(request)
+
+    app = Application(middlewares=[abort_mw])
+
+    @app.get("/before")
+    async def before(request: Request) -> None:
+        request.abort()
+        assert request.aborted
+
+    @app.get("/mid")
+    async def mid(request: Request) -> StreamResponse:
+        resp = StreamResponse(headers={"Content-Length": str(DECLARED)})
+        await resp.prepare(request)
+        await resp.write(PARTIAL)
+        request.abort()
+        request.abort()  # a second call does nothing
+        return resp  # ignored: never finished
+
+    @app.get("/raise")
+    async def raise_after(request: Request) -> Response:
+        request.abort()
+        raise HTTPForbidden()
+
+    @app.get("/connection")
+    async def connection(request: Request) -> None:
+        request.abort(connection=True)
+
+    @app.get("/sync-before")
+    def sync_before(request: SyncRequest) -> None:
+        request.abort()
+
+    @app.get("/sync-mid")
+    def sync_mid(request: SyncRequest) -> StreamResponse:
+        def body() -> Iterator[bytes]:
+            yield PARTIAL
+            request.abort()
+            yield b"never sent"
+
+        return StreamResponse(headers={"Content-Length": str(DECLARED)}, content=body())
+
+    @app.get("/mw")
+    async def mw_target(request: Request) -> Response:
+        raise AssertionError("not reached")
+
+    @app.get("/mw-after")
+    async def mw_after(request: Request) -> Response:
+        return Response(text="replaced")
+
+    @app.get("/ok")
+    async def ok(request: Request) -> Response:
+        return Response(text="ok")
+
+    @app.get("/sync-ok")
+    def sync_ok(request: SyncRequest) -> Response:
+        return Response(text="ok")
+
+    return app
+
+
+def threaded_app() -> Application:
+    def abort_mw(request: SyncRequest, handler: Callable[[SyncRequest], object]) -> object:
+        if request.path == "/mw":
+            request.abort()
+            return None
+        return handler(request)
+
+    app = Application(middlewares=[abort_mw])
+    app.get("/sync-before")(_sync_before)
+    app.get("/sync-mid")(_sync_mid)
+    app.get("/mw")(_sync_ok)
+    app.get("/sync-ok")(_sync_ok)
+    return app
+
+
+def _sync_before(request: SyncRequest) -> None:
+    request.abort()
+
+
+def _sync_mid(request: SyncRequest) -> StreamResponse:
+    def body() -> Iterator[bytes]:
+        yield PARTIAL
+        request.abort()
+        yield b"never sent"
+
+    return StreamResponse(headers={"Content-Length": str(DECLARED)}, content=body())
+
+
+def _sync_ok(request: SyncRequest) -> Response:
+    return Response(text="ok")
+
+
+def http1_get(port: int, path: str) -> bytes:
+    """Everything the server sends for one request, until it closes the connection."""
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+        s.sendall(f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+        out = b""
+        try:
+            while d := s.recv(65536):
+                out += d
+        except ConnectionResetError:
+            pass
+        return out
+
+
+def http1_ok(port: int, path: str) -> bytes:
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+        s.sendall(f"GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".encode())
+        out = b""
+        while d := s.recv(65536):
+            out += d
+        return out
+
+
+# ------------------------------------------------------------------ HTTP/1.1
+@pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
+@pytest.mark.parametrize("custom", [False, True])
+def test_http1_abort_closes_the_connection(serve, caplog, mode, custom):
+    seen = []
+
+    def formatter(request, response, duration):
+        if request.path != "/sync-ok":
+            seen.append((request.path, response, request.aborted))
+        return format_access_log(request, response, duration)
+
+    cfg = AccessLogConfig(enabled=True, formatter=formatter if custom else None)
+    app = async_app() if mode is ExecutionMode.AUTO else threaded_app()
+    paths = ["/sync-before", "/sync-mid", "/mw"]
+    if mode is ExecutionMode.AUTO:
+        paths += ["/before", "/mid", "/raise", "/connection", "/mw-after"]
+    with caplog.at_level(logging.INFO), serve(app, mode=mode, access_log=cfg) as srv:
+        port = srv.server.addresses[0].port
+        for path in paths:
+            out = http1_get(port, path)  # returns: the server closed the keep-alive connection
+            if path.endswith("mid"):
+                head, _, body = out.partition(b"\r\n\r\n")
+                assert head.startswith(b"HTTP/1.1 200") and b"content-length: 1000" in head.lower(), path
+                assert body == PARTIAL, path  # cut short of Content-Length
+            else:
+                assert out == b"", (path, out)
+        assert http1_ok(port, "/sync-ok").endswith(b"\r\n\r\nok")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and len(access_lines(caplog)) < len(paths) + 1:
+            time.sleep(0.01)
+    if custom:
+        assert sorted(seen) == [(path, None, True) for path in sorted(paths)]
+    lines = access_lines(caplog)
+    for path in paths:
+        assert any(f'"GET {path} HTTP/1.1" aborted ' in line for line in lines), (path, lines)
+    assert any('"GET /sync-ok HTTP/1.1" 200 ' in line for line in lines)
+    # Nothing in the error log: the dropped exchanges are not handler failures.
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+def access_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.name == "wirehawk.access"]
+
+
+# ------------------------------------------------------------------ HTTP/2
+class H2Conn:
+    """A raw h2c (prior knowledge) connection that records stream resets and GOAWAY."""
+
+    def __init__(self, port: int) -> None:
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.conn = h2.connection.H2Connection(config=h2.config.H2Configuration(client_side=True))
+        self.conn.initiate_connection()
+        self.sock.sendall(self.conn.data_to_send())
+        self.events: list[h2.events.Event] = []
+        self.closed = False
+
+    def get(self, path: str) -> int:
+        sid = self.conn.get_next_available_stream_id()
+        self.conn.send_headers(
+            sid, [(":method", "GET"), (":path", path), (":scheme", "http"), (":authority", "x")], end_stream=True
+        )
+        self.sock.sendall(self.conn.data_to_send())
+        return sid
+
+    def until(self, done: Callable[[], bool]) -> None:
+        while not done():
+            data = self.sock.recv(65536)
+            if not data:
+                self.closed = True
+                return
+            for ev in self.conn.receive_data(data):
+                self.events.append(ev)
+                if isinstance(ev, h2.events.DataReceived):
+                    self.conn.acknowledge_received_data(ev.flow_controlled_length, ev.stream_id)
+            if out := self.conn.data_to_send():
+                self.sock.sendall(out)
+
+    def stream_events(self, sid: int) -> list[h2.events.Event]:
+        return [e for e in self.events if getattr(e, "stream_id", None) == sid]
+
+    def reset(self, sid: int) -> h2.events.StreamReset | None:
+        return next((e for e in self.stream_events(sid) if isinstance(e, h2.events.StreamReset)), None)
+
+    def ended(self, sid: int) -> bool:
+        return any(isinstance(e, h2.events.StreamEnded) for e in self.stream_events(sid))
+
+    def goaway(self) -> h2.events.ConnectionTerminated | None:
+        return next((e for e in self.events if isinstance(e, h2.events.ConnectionTerminated)), None)
+
+    def close(self) -> None:
+        self.sock.close()
+
+
+def test_http2_abort_resets_only_the_stream(serve, caplog):
+    with caplog.at_level(logging.INFO), serve(async_app(), access_log=AccessLogConfig(enabled=True)) as srv:
+        c = H2Conn(srv.server.addresses[0].port)
+        try:
+            for path in ("/before", "/mid", "/sync-before", "/sync-mid", "/mw", "/raise", "/mw-after"):
+                sid = c.get(path)
+                c.until(lambda sid=sid: c.reset(sid) is not None or c.ended(sid))
+                reset = c.reset(sid)
+                assert reset is not None and reset.error_code == h2.errors.ErrorCodes.INTERNAL_ERROR, path
+                data = b"".join(e.data for e in c.stream_events(sid) if isinstance(e, h2.events.DataReceived))
+                assert data == (PARTIAL if path.endswith("mid") else b""), path
+            # The connection is still usable.
+            sid = c.get("/ok")
+            c.until(lambda: c.ended(sid))
+            assert b"".join(e.data for e in c.stream_events(sid) if isinstance(e, h2.events.DataReceived)) == b"ok"
+            assert c.goaway() is None and not c.closed
+        finally:
+            c.close()
+        # connection=True: the whole connection goes (GOAWAY, then close).
+        c = H2Conn(srv.server.addresses[0].port)
+        try:
+            sid = c.get("/connection")
+            c.until(lambda: c.closed)
+            goaway = c.goaway()
+            assert goaway is not None and goaway.error_code == h2.errors.ErrorCodes.INTERNAL_ERROR
+            assert not c.ended(sid)
+        finally:
+            c.close()
+    lines = access_lines(caplog)
+    assert any('"GET /mid HTTP/2" aborted ' in line for line in lines), lines
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+# ------------------------------------------------------------------ HTTP/3
+async def test_http3_abort_resets_the_stream(serve, pki):
+    cfg = ClientConfig(trust_env=False, tls=pki.client_tls(), http3=True, http_version=HTTPVersion.HTTP_3)
+    with serve(async_app(), tls=pki.server_tls(), http3=True) as srv:
+        base = srv.url(host="localhost")
+        async with AsyncClient(config=cfg) as c:
+            assert (await c.get(base + "/ok")).text == "ok"
+            for path in ("/before", "/sync-before", "/mw"):
+                with pytest.raises(WirehawkError):
+                    await c.get(base + path)
+            async with c.stream("GET", base + "/mid") as r:
+                assert r.status_code == 200
+                with pytest.raises(WirehawkError):
+                    await r.aread()
+            r = await c.get(base + "/ok")
+            assert r.text == "ok" and r.http_version == "HTTP/3"
+            with pytest.raises(WirehawkError):
+                await c.get(base + "/connection")
+            r = await c.get(base + "/ok")  # a new connection
+            assert r.text == "ok"
+
+
+@pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
+def test_a_bug_after_abort_is_logged_but_nothing_is_sent(serve, caplog, mode):
+    app = Application()
+
+    @app.get("/bug")
+    def bug(request: SyncRequest) -> Response:
+        request.abort()
+        raise RuntimeError("bug after abort")
+
+    paths = ["/bug"]
+    if mode is ExecutionMode.AUTO:  # threaded mode has no async handlers
+
+        @app.get("/abug")
+        async def abug(request: Request) -> Response:
+            request.abort()
+            raise RuntimeError("bug after abort")
+
+        paths.append("/abug")
+    with caplog.at_level(logging.INFO), serve(app, mode=mode) as srv:
+        for path in paths:
+            assert http1_get(srv.server.addresses[0].port, path) == b""
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and len(errors(caplog)) < len(paths):
+            time.sleep(0.01)
+    assert sorted(errors(caplog)) == sorted(f"Error handling GET {p}" for p in paths)
+
+
+def errors(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]

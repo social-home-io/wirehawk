@@ -2,10 +2,12 @@
 
 Access log: `AccessLogConfig(enabled=True)` logs one line per exchange on
 the `wirehawk.access` logger, e.g. `127.0.0.1 "GET /items HTTP/1.1" 200
-0.153ms` (the query string is not logged; WebSocket sessions show 101).
+0.153ms`. The query string is omitted. WebSocket sessions show 101 and
+aborted requests show `aborted` in place of the status.
 `formatter=` replaces the line: a callable `(request, response, duration)`
 returning the text, or `None` to skip it. `response` is `None` for a WebSocket
-session and `duration` is in seconds. `format_access_log` is the built-in line,
+session or an aborted request. Check `request.aborted` to distinguish them.
+`duration` is in seconds. `format_access_log` is the built-in line,
 so it can be wrapped (e.g. to redact tokens carried in the path):
 
 ```python

@@ -14,12 +14,13 @@ from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 from wirehawk import _core
 from wirehawk._runtime.bridge import LoopBridge
+from wirehawk.exceptions import ConnectionClosedError
 from wirehawk.json import default_codec
 from wirehawk.websocket import AsyncWebSocket, CloseCode, SyncWebSocket
 
 from ._channel import AsyncChannel, SyncChannel
 from ._prepare import ResponsePrepare
-from .access_log import DEFAULT_ACCESS_LOG_FORMAT, access_log_args, log_safe
+from .access_log import access_log_args, log_safe
 from .exceptions import HTTPException, HTTPMethodNotAllowed, HTTPNotFound, HTTPRequestEntityTooLarge
 from .request import BaseRequest, Request, SyncRequest
 from .response import Response, StreamResponse, request_json_codec
@@ -96,6 +97,13 @@ class _DispatchBase:
             return Response(status=500, text=text)
         return Response(status=500, text="500: Internal Server Error")
 
+    def aborted_failure(self, request: BaseRequest, exc: Exception) -> None:
+        """A handler raised after its request was aborted: nothing is sent; only real failures are logged."""
+        # An HTTP error cannot be sent any more; a write to the dropped
+        # exchange fails as closed. Anything else is a bug worth a log line.
+        if not isinstance(exc, (HTTPException, ConnectionClosedError)):
+            log.error("Error handling %s %s", request.method, log_safe(request.raw_path), exc_info=exc)
+
     def no_route(self, request: BaseRequest, allowed: frozenset[str]) -> Response:
         if request._body_too_large():  # the server-wide cap applies to unrouted requests
             return HTTPRequestEntityTooLarge().to_response()
@@ -131,9 +139,12 @@ class _DispatchBase:
         duration = time.perf_counter() - start
         if not logger.isEnabledFor(self.access_level):
             return
+        if request.aborted:
+            response = None
         formatter = self.access_formatter
         if formatter is None:  # lazy %-args: the line is built only if a handler takes the record
-            logger.log(self.access_level, DEFAULT_ACCESS_LOG_FORMAT, *access_log_args(request, response, duration))
+            fmt, args = access_log_args(request, response, duration)
+            logger.log(self.access_level, fmt, *args)
             return
         try:
             line = formatter(request, response, duration)
@@ -177,6 +188,7 @@ class AsyncDispatcher(_DispatchBase):
                 return await self.loop.run_in_executor(self.executor, ctx.run, sync_handler, sreq)
             finally:
                 request._channel.started |= sreq._channel.started
+                request._channel.aborted |= sreq._channel.aborted
                 request._other_view_rejected |= sreq._body_rejected
                 if sreq._websocket is not None:
                     request._websocket = sreq._websocket
@@ -228,19 +240,23 @@ class AsyncDispatcher(_DispatchBase):
         start = time.perf_counter()
         if self.codec is not None:
             request_json_codec.set(self.codec)  # this task's own context: no reset needed
-        response: StreamResponse | None
+        response: StreamResponse | None = None
         try:
             result = await handler(request)
-            response = self.finalize(request, result)
-            if response is not None:
-                await response.send_async(request)
-            else:  # WebSocket handler returned: end the session if it did not
-                await self._close_websocket(request, CloseCode.NORMAL)
+            if not request._channel.aborted:  # aborted: the result is ignored
+                response = self.finalize(request, result)
+                if response is not None:
+                    await response.send_async(request)
+                else:  # WebSocket handler returned: end the session if it did not
+                    await self._close_websocket(request, CloseCode.NORMAL)
         except asyncio.CancelledError:
             request._channel.abort()
             raise
         except Exception as exc:
-            response = await self._fail(request, exc)
+            if request._channel.aborted:
+                self.aborted_failure(request, exc)
+            else:
+                response = await self._fail(request, exc)
         except BaseException:  # SystemExit, KeyboardInterrupt: not an error page, the exchange is dropped
             _abort(request)
             raise
@@ -270,13 +286,13 @@ class AsyncDispatcher(_DispatchBase):
         if response is None:
             return Response(status=413)  # status for the access log only
         if request._channel.started:  # too late for an error page: drop the connection
-            request._channel.abort()
+            request.abort()
             return response
         try:
             await response.send_async(request)
         except Exception as exc2:
             _log_error_page_failure(request, response, exc2)
-            request._channel.abort()
+            request.abort()
         return response
 
     def _run_sync(self, request: Request, route: Route) -> None:
@@ -286,11 +302,13 @@ class AsyncDispatcher(_DispatchBase):
         response: StreamResponse | None = None
         token = request_json_codec.set(self.codec) if self.codec is not None else None
         try:
-            response = self.finalize(sreq, cast("SyncRouteHandler", route.call)(sreq))
-            if response is not None:
-                response.send_sync(sreq)
-            else:
-                _close_websocket_sync(sreq, CloseCode.NORMAL)
+            result = cast("SyncRouteHandler", route.call)(sreq)
+            if not sreq._channel.aborted:
+                response = self.finalize(sreq, result)
+                if response is not None:
+                    response.send_sync(sreq)
+                else:
+                    _close_websocket_sync(sreq, CloseCode.NORMAL)
         except Exception as exc:
             response = _send_error_sync(self, sreq, exc)
         except BaseException:
@@ -350,11 +368,13 @@ class ThreadedDispatcher(_DispatchBase):
             request.match_info = MatchInfo(match.route, match.params, match.allowed)
             if match.route is not None and match.route.max_body_size is not None:
                 ex.set_max_body_size(match.route.max_body_size)
-            response = self.finalize(request, self.chain(request))
-            if response is not None:
-                response.send_sync(request)
-            else:
-                _close_websocket_sync(request, CloseCode.NORMAL)
+            result = self.chain(request)
+            if not request._channel.aborted:
+                response = self.finalize(request, result)
+                if response is not None:
+                    response.send_sync(request)
+                else:
+                    _close_websocket_sync(request, CloseCode.NORMAL)
         except Exception as exc:
             response = _send_error_sync(self, request, exc)
         except BaseException:
@@ -375,7 +395,7 @@ def _raise_unmatched(request: BaseRequest) -> NoReturn:
 
 def _sync_view(request: Request) -> SyncRequest:
     """A blocking view of an async request (shares state and match info)."""
-    sreq = SyncRequest(SyncChannel(request._channel.exchange), request.app, request.match_info)
+    sreq = SyncRequest(SyncChannel(request._channel.exchange, request._channel), request.app, request.match_info)
     sreq._other_view_rejected = request._body_rejected
     sreq._state = request.state  # created here so both views share one dict
     return sreq
@@ -389,6 +409,9 @@ def _abort(request: BaseRequest) -> None:
 
 
 def _send_error_sync(d: _DispatchBase, request: SyncRequest, exc: Exception) -> StreamResponse | None:
+    if request._channel.aborted:
+        d.aborted_failure(request, exc)
+        return None
     if request._websocket is not None:
         log.error("WebSocket handler failed", exc_info=exc)
         _close_websocket_sync(request, CloseCode.INTERNAL_ERROR)
@@ -397,13 +420,13 @@ def _send_error_sync(d: _DispatchBase, request: SyncRequest, exc: Exception) -> 
     if response is None:
         return Response(status=413)  # status for the access log only
     if request._channel.started:
-        request._channel.abort()
+        request.abort()
         return response
     try:
         response.send_sync(request)
     except Exception as exc2:
         _log_error_page_failure(request, response, exc2)
-        request._channel.abort()
+        request.abort()
     return response
 
 
