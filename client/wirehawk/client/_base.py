@@ -151,17 +151,6 @@ class ClientOptions(TypedDict, total=False):
 
 
 _CONFIG_FIELDS = frozenset(f.name for f in fields(ClientConfig))
-_REQUEST_OPTION_FIELDS = (
-    "connect_timeout",
-    "read_timeout",
-    "write_timeout",
-    "pool_timeout",
-    "stream",
-    "decompress",
-    "max_body_size",
-    "max_decoded_size",
-    "version",
-)
 #: Headers that belong to the original origin: dropped on any origin change
 #: (an explicit Host would otherwise send the old name to the new server).
 _STRIP_ON_REDIRECT = ("authorization", "cookie", "host", "proxy-authorization")
@@ -578,9 +567,7 @@ class BaseClient:
         remaining = options.connect_timeout - elapsed
         if remaining <= 0:
             raise ConnectTimeout(f"timed out resolving {url.host}")
-        charged = _core.RequestOptions()
-        for name in _REQUEST_OPTION_FIELDS:
-            setattr(charged, name, getattr(options, name))
+        charged = options.copy()
         charged.connect_timeout = remaining
         return charged
 
@@ -595,11 +582,15 @@ class BaseClient:
         return None if total is None else time.monotonic() + min(total, NO_TIMEOUT)
 
     @staticmethod
-    def _remaining(deadline: float) -> float:
-        """Seconds left until ``deadline``; raises :class:`TotalTimeout` once it passed."""
+    def _remaining(deadline: float, cause: BaseException | None = None) -> float:
+        """Seconds left until ``deadline``; raises :class:`TotalTimeout` once it passed.
+
+        ``cause``: the last failure of a retry loop the deadline ends (a
+        :class:`~wirehawk.ConnectError`), kept as ``__cause__``.
+        """
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise TotalTimeout("total timeout")
+            raise TotalTimeout("total timeout") from cause
         return remaining
 
     @staticmethod
@@ -609,21 +600,12 @@ class BaseClient:
     ) -> tuple[str, str, str, int, str, list[tuple[str, str]], bytes | None, _core.RequestOptions]:
         """``args`` of :meth:`_native_call` with the native deadline set to ``remaining`` seconds.
 
-        The options are copied: the cached ones are shared by other requests.
+        The options are copied (natively, every field): the cached ones are
+        shared by other requests.
         """
-        base = args[7]
-        o = _core.RequestOptions()
-        o.connect_timeout = base.connect_timeout
-        o.read_timeout = base.read_timeout
-        o.write_timeout = base.write_timeout
-        o.pool_timeout = base.pool_timeout
-        o.stream = base.stream
-        o.decompress = base.decompress
-        o.max_body_size = base.max_body_size
-        o.max_decoded_size = base.max_decoded_size
-        o.version = base.version
-        o.total_timeout = remaining
-        return (*args[:7], o)
+        options = args[7].copy()
+        options.total_timeout = remaining
+        return (*args[:7], options)
 
     def _store_cookies(self, response: Response) -> None:
         if self.config.cookie_jar and response._native.has_header("set-cookie"):

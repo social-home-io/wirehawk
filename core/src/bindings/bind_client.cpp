@@ -93,6 +93,7 @@ T wait_or_cancel(const std::shared_ptr<wh::SyncSlot<T>>& slot, const wh::Request
 void init_client(nb::module_& m) {
   nb::class_<RequestOptions>(m, "RequestOptions")
       .def(nb::init<>())
+      .def("copy", [](const RequestOptions& o) { return o; }, "A copy with every field.")
       .def_rw("connect_timeout", &RequestOptions::connect_timeout)
       .def_rw("read_timeout", &RequestOptions::read_timeout)
       .def_rw("write_timeout", &RequestOptions::write_timeout)

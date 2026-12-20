@@ -13,10 +13,13 @@ import math
 import socket
 import threading
 import time
+from typing import ClassVar
 
 import pytest
-from wirehawk import TimeoutException, TotalTimeout
+from wirehawk import ConnectError, TimeoutException, TotalTimeout, _core
 from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion, Limits, RetryConfig, Timeout
+from wirehawk.client._base import BaseClient
+from wirehawk.client.interceptor import install_interceptor
 from wirehawk.web import Application, HTTPFound, Request, Response, StreamResponse
 
 # Generous per-phase timeouts: only `total` can fire in these tests.
@@ -269,3 +272,99 @@ async def test_huge_phase_timeouts_do_not_expire_async(serve, seconds):
     with serve(make_app()) as srv:
         async with AsyncClient(config=ClientConfig(trust_env=False, timeout=huge)) as c:
             assert (await c.get(srv.url() + "/fast")).text == "ok"
+
+
+# ------------------------------------------------ retries keep their cause
+def test_total_keeps_last_connect_error_as_cause_sync():
+    cfg = config(0.3, retries=RetryConfig(connect_retries=10, backoff_factor=0.1))
+    with Client(config=cfg) as c, pytest.raises(TotalTimeout) as info:
+        c.get(f"http://127.0.0.1:{_refused_port()}/")
+    assert isinstance(info.value.__cause__, ConnectError)
+
+
+async def test_total_keeps_last_connect_error_as_cause_async():
+    cfg = config(0.3, retries=RetryConfig(connect_retries=10, backoff_factor=0.1))
+    async with AsyncClient(config=cfg) as c:
+        with pytest.raises(TotalTimeout) as info:
+            await c.get(f"http://127.0.0.1:{_refused_port()}/")
+    assert isinstance(info.value.__cause__, ConnectError)
+
+
+# ------------------------------------------- native options copied in full
+def _option_names() -> list[str]:
+    return [n for n, v in vars(_core.RequestOptions).items() if not n.startswith("_") and isinstance(v, property)]
+
+
+def test_with_total_copies_every_request_option():
+    base = _core.RequestOptions()
+    changed: dict[str, object] = {}
+    for name in _option_names():
+        value = getattr(base, name)
+        new = (not value) if isinstance(value, bool) else value + 3
+        setattr(base, name, new)
+        changed[name] = getattr(base, name)
+    assert "total_timeout" in changed and len(changed) >= 10
+    args = ("GET", "http", "h", 80, "/", [], None, base)
+    copied = BaseClient._with_total(args, 7.5)[7]
+    assert copied is not base
+    for name, value in changed.items():
+        assert getattr(copied, name) == (7.5 if name == "total_timeout" else value), name
+    assert base.total_timeout == changed["total_timeout"]  # the shared options are left alone
+
+
+# ------------------------------------------------------ interceptors (mocks)
+class SlowInterceptor:
+    """Answers every request after ``delay`` seconds."""
+
+    def __init__(self, delay: float) -> None:
+        self.delay = delay
+
+    def intercepts(self, client: object, request: object) -> bool:
+        return True
+
+    def _answer(self) -> MockNative:
+        return MockNative()
+
+    def send_sync(self, client: object, request: object, stream: bool) -> MockNative:
+        time.sleep(self.delay)
+        return self._answer()
+
+    async def send_async(self, client: object, request: object, stream: bool) -> MockNative:
+        await asyncio.sleep(self.delay)
+        return self._answer()
+
+
+class MockNative:
+    status = 200
+    version = "1.1"
+    headers: ClassVar[list[tuple[str, str]]] = []
+    stream = None
+    tls = None
+    remote = ("mock", 80)
+
+    def has_header(self, name: str) -> bool:
+        return False
+
+    def take_body(self) -> bytes:
+        return b"mocked"
+
+
+async def test_total_bounds_an_async_interceptor():
+    with install_interceptor(SlowInterceptor(5.0)):
+        async with AsyncClient(config=config(0.3)) as c:
+            start = time.monotonic()
+            with pytest.raises(TotalTimeout):
+                await c.get("http://mock.example/")
+            assert time.monotonic() - start < 2.0
+    with install_interceptor(SlowInterceptor(0.0)):
+        async with AsyncClient(config=config(0.3)) as c:
+            assert (await c.get("http://mock.example/")).text == "mocked"
+
+
+def test_total_applies_to_a_sync_interceptor_once_it_returns():
+    # A blocking mock cannot be interrupted; its late answer is replaced by TotalTimeout.
+    with install_interceptor(SlowInterceptor(0.5)), Client(config=config(0.2)) as c:
+        with pytest.raises(TotalTimeout):
+            c.get("http://mock.example/")
+    with install_interceptor(SlowInterceptor(0.0)), Client(config=config(0.2)) as c:
+        assert c.get("http://mock.example/").text == "mocked"

@@ -11,7 +11,7 @@ from typing import Any, Unpack
 
 from wirehawk import _core
 from wirehawk._runtime import LoopBridge
-from wirehawk.exceptions import AddressBlockedError, ConnectError, ConnectTimeout
+from wirehawk.exceptions import AddressBlockedError, ConnectError, ConnectTimeout, TotalTimeout
 from wirehawk.http import URL, HeadersInput, QueryParams
 from wirehawk.websocket import AsyncWebSocket, WebSocketConfig
 
@@ -19,7 +19,7 @@ from ._base import USE_CLIENT_DEFAULT, AuthArg, BaseClient, FollowArg, RequestKw
 from ._dns import system_resolver
 from .config import HTTPVersion
 from .encoding import FilesInput
-from .interceptor import _state
+from .interceptor import NativeResponseLike, RequestInterceptor, _state
 from .models import Request, Response
 
 __all__ = ["AsyncClient"]
@@ -75,11 +75,12 @@ class AsyncClient(BaseClient):
         else:
             request = self._intercepted_request(request)
         backoff: Iterator[float] | None = None
+        last: ConnectError | None = None  # kept as the cause when the deadline ends the retries
         while True:
             start = time.perf_counter()
             try:
                 if deadline is not None:
-                    remaining = self._remaining(deadline)
+                    remaining = self._remaining(deadline, last)
                 if interceptor is None:
                     if self._pinning:
                         pin, opts = await self._connect_to(request.url, args[-1], deadline)
@@ -97,12 +98,19 @@ class AsyncClient(BaseClient):
                     except asyncio.CancelledError:
                         handle.cancel()  # abandon it on the wire and free its pool slot
                         raise
-                else:
+                elif deadline is None:
                     native = await interceptor.send_async(self, request, stream)
+                else:
+                    native = await self._intercept_with_deadline(interceptor, request, stream, remaining)
                 break
+            except TotalTimeout as exc:
+                if last is not None and exc.__cause__ is None:
+                    raise exc from last
+                raise
             except AddressBlockedError:
                 raise  # a policy decision: retrying cannot change it
-            except ConnectError:
+            except ConnectError as exc:
+                last = exc
                 if backoff is None:
                     backoff = self._connect_backoff()
                 delay = next(backoff, None)
@@ -150,6 +158,18 @@ class AsyncClient(BaseClient):
         pin = self._pin_vet(url, answer)
         self._check_lookup_deadline(url, deadline, connect_deadline)
         return pin, self._charge_lookup(url, options, time.monotonic() - started)
+
+    async def _intercept_with_deadline(
+        self, interceptor: RequestInterceptor, request: Request, stream: bool, remaining: float
+    ) -> NativeResponseLike:
+        """An interceptor's (a mock's) answer, cancelled with :class:`TotalTimeout` after ``remaining`` seconds."""
+        try:
+            async with asyncio.timeout(remaining) as scope:
+                return await interceptor.send_async(self, request, stream)
+        except TimeoutError:
+            if scope.expired():
+                raise TotalTimeout("total timeout") from None
+            raise  # the interceptor's own timeout
 
     async def request(
         self,

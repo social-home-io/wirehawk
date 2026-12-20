@@ -54,14 +54,23 @@ decoding with size limits, multipart uploads, timeouts and retries, and an
 outbound address filter with DNS pinning (below).
 
 Timeouts: `Timeout(connect=10, read=30, write=30, pool=30)` bound each phase
-(`read` is the longest gap between response bytes, not the whole download).
-`Timeout(total=60)` (aiohttp's `ClientTimeout(total=60)`; off by default) is
-one deadline for the whole request: waiting for a connection, connecting,
-connect retries, redirects and auth round trips, the upload and the response
-body, streamed bodies included (a `stream()` body that has not fully
-arrived by the deadline raises when read). It raises `TotalTimeout`, a `TimeoutException`, in the
-sync and the async client alike; it does not apply to WebSocket handshakes.
-`timeout=5` sets every phase to 5 s and leaves `total` off.
+(`read` is the longest gap between response bytes, not the whole download);
+`None` turns a phase off, and so does anything over a year. `total`
+(off by default) is one deadline for the whole request: waiting for a
+connection, connecting, connect retries, redirects and auth round trips, the
+upload and the response body, streamed bodies included (a `stream()` body
+that has not fully arrived by the deadline raises when read). It raises
+`TotalTimeout`, a `TimeoutException`, in the sync and the async client alike,
+also for a mocked (intercepted) request: the async client cancels a slow mock,
+the sync client cannot interrupt one and raises once it returns. It does not
+apply to WebSocket handshakes. `timeout=5` sets every phase to 5 s and leaves
+`total` off.
+
+Migrating from aiohttp: `ClientTimeout(total=N)` leaves every other phase
+unlimited, while `Timeout(total=N)` keeps the phase defaults above (a server
+silent for 30 s fails with `ReadTimeout` first). For the same behaviour, turn
+the phases off: `ClientTimeout(total=600, sock_connect=15)` becomes
+`Timeout(total=600, connect=15, read=None, write=None, pool=None)`.
 
 Connections are pooled and kept alive; idle ones close after
 `Limits(keepalive_expiry=30)` seconds (`0` keeps them until the server closes

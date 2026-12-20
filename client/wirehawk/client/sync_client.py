@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Unpack
 
 from wirehawk import _core
-from wirehawk.exceptions import AddressBlockedError, ConnectError, ConnectTimeout
+from wirehawk.exceptions import AddressBlockedError, ConnectError, ConnectTimeout, TotalTimeout
 from wirehawk.http import URL, HeadersInput, QueryParams
 from wirehawk.websocket import SyncWebSocket, WebSocketConfig
 
@@ -60,7 +60,9 @@ class Client(BaseClient):
         """One exchange on the network (or with the installed interceptor), with connect retries.
 
         ``deadline`` (``Timeout.total``, as ``time.monotonic()``) bounds the
-        exchange natively, and the retries and their backoff here.
+        exchange natively, and the retries and their backoff here. A blocking
+        interceptor (a mock) cannot be interrupted: past the deadline its
+        answer is replaced by :class:`~wirehawk.TotalTimeout` once it returns.
         """
         if self._closed:
             raise RuntimeError("client is closed")
@@ -74,11 +76,12 @@ class Client(BaseClient):
             request = self._intercepted_request(request)
         backoff: Iterator[float] | None = None
         native: NativeResponseLike
+        last: ConnectError | None = None  # kept as the cause when the deadline ends the retries
         while True:
             start = time.perf_counter()
             try:
                 if deadline is not None:
-                    remaining = self._remaining(deadline)
+                    remaining = self._remaining(deadline, last)
                 if interceptor is None:
                     if self._pinning:
                         pin, opts = self._connect_to(request.url, args[-1], deadline)
@@ -90,10 +93,17 @@ class Client(BaseClient):
                         native = pool.request_sync(*(args if deadline is None else self._with_total(args, remaining)))
                 else:
                     native = interceptor.send_sync(self, request, stream)
+                    if deadline is not None:
+                        self._remaining(deadline)
                 break
+            except TotalTimeout as exc:
+                if last is not None and exc.__cause__ is None:
+                    raise exc from last
+                raise
             except AddressBlockedError:
                 raise  # a policy decision: retrying cannot change it
-            except ConnectError:
+            except ConnectError as exc:
+                last = exc
                 if backoff is None:
                     backoff = self._connect_backoff()
                 delay = next(backoff, None)

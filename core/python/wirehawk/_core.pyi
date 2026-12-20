@@ -648,6 +648,9 @@ class Exchange:
 class RequestOptions:
     def __init__(self) -> None: ...
 
+    def copy(self) -> RequestOptions:
+        """A copy with every field."""
+
     @property
     def connect_timeout(self) -> float: ...
 
