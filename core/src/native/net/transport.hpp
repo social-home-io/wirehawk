@@ -26,6 +26,10 @@ class Transport : public ByteStream, public std::enable_shared_from_this<Transpo
   // bounded in time.
   virtual tcp::socket& socket() = 0;
   virtual SSL* ssl() { return nullptr; }
+  // TLS: send close_notify without waiting for the peer's, leaving the
+  // socket open (the caller may still half-close and read it); `done` runs
+  // once it was written or failed. Plain TCP: `done` runs at once.
+  virtual void send_close_notify(std::function<void()> done) { done(); }
 
   IoThread& io() noexcept override { return io_; }
   std::string remote_address();
@@ -105,6 +109,7 @@ class TlsTransport final : public Transport {
     stream_.lowest_layer().close(ec);
   }
   void shutdown(std::function<void()> done) override;
+  void send_close_notify(std::function<void()> done) override;
   tcp::socket& socket() override { return stream_.next_layer(); }
   SSL* ssl() override { return stream_.native_handle(); }
   bool is_open() override { return stream_.lowest_layer().is_open(); }

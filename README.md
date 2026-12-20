@@ -481,8 +481,9 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   SETTINGS flood limits; at most 10,000 connections per process by default
   (`ServerLimits.max_connections`, counting handshakes in progress); an
   HTTP/1.1 connection closed with unread input (a refused or unread body,
-  pipelined requests) is half-closed and drained for at most 2 s / 256 KiB
-  first, so the kernel does not reset it before the client read the response.
+  pipelined requests) is half-closed (after a TLS close_notify) and drained
+  for at most 2 s / 256 KiB first (fixed bounds, not configurable), so the
+  kernel does not reset it before the client read the response.
 * **WebSocket:** per-message and per-connection inbound byte caps
   (`max_message_size`, `max_queue_bytes`), optional `max_decompressed_ratio`,
   a `write_timeout`, and at most one pending pong. The server does **not**

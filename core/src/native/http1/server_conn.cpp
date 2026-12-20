@@ -929,9 +929,9 @@ bool H1ServerConn::has_unread_input() {
 
 // Half-close, then drain and discard input (bounded by kLingerSeconds and
 // kLingerBytes) until the client closes, then close: the client reads the
-// whole response instead of a reset. The drain reads the TCP socket itself
-// (TLS records are discarded undecrypted), so a TLS connection ends
-// without close_notify; the response is framed, its end is unambiguous.
+// whole response instead of a reset. TLS sends close_notify before the
+// FIN, so even a close-delimited (HTTP/1.0) response ends cleanly; the
+// drain then reads the TCP socket itself (records discarded undecrypted).
 void H1ServerConn::linger_close() {
   auto keep = shared_from_this();
   phase_ = Phase::closed;
@@ -941,28 +941,41 @@ void H1ServerConn::linger_close() {
     release_exchange(*cur_, "connection closed");
     cur_.reset();
   }
-  asio::error_code ec;
-  t_->socket().shutdown(tcp::socket::shutdown_send, ec);
-  if (ec) {
-    t_->close();
-    core_->remove(id);
-    return;
-  }
   lingering_ = true;
   linger_left_ = kLingerBytes;
   deadline_.expire_after(kLingerSeconds);  // on_deadline() ends the drain
-  if (!reading_) linger_read();  // else on_read() continues the drain
+  // A read in flight (on the TLS stream, possibly) must complete first:
+  // on_read() then continues here.
+  if (!reading_) linger_read();
 }
 
 void H1ServerConn::linger_read() {
   if (!lingering_) return;
-  if (rcap_ == 0) resize_buffer(kInitialReadBuf);
+  if (!linger_half_closed_) {
+    linger_half_closed_ = true;
+    auto self = shared_from_this();
+    // close_notify first (TLS); the half-close and drain follow whatever
+    // its outcome. The deadline bounds a peer that does not read it.
+    t_->send_close_notify([self] { self->linger_half_close(); });
+    return;
+  }
   reading_ = true;
   auto self = shared_from_this();
   t_->socket().async_read_some(asio::buffer(rbuf_.get(), rcap_), [self](const asio::error_code& ec, size_t n) {
     self->reading_ = false;
     self->on_linger_read(ec, n);
   });
+}
+
+void H1ServerConn::linger_half_close() {
+  if (!lingering_) return;  // ended (deadline, force_close) while close_notify was written
+  asio::error_code ec;
+  t_->socket().shutdown(tcp::socket::shutdown_send, ec);
+  if (ec) {
+    finish_linger();
+    return;
+  }
+  linger_read();
 }
 
 void H1ServerConn::on_linger_read(const asio::error_code& ec, size_t n) {
@@ -1008,6 +1021,10 @@ void H1ServerConn::close_now() {
 }
 
 void H1ServerConn::graceful_shutdown() {
+  if (lingering_) {  // the response is out: stop() need not wait for the drain
+    finish_linger();
+    return;
+  }
   shutting_down_ = true;
   if (phase_ == Phase::idle) close_after_output();
 }

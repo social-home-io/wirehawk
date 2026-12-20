@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import socket
+import ssl
 import time
 from typing import Any
 
@@ -288,8 +289,8 @@ def _closed(sock: socket.socket, timeout: float = 5) -> bool:
     sock.settimeout(timeout)
     try:
         sock.shutdown(socket.SHUT_WR)
-        while sock.recv(65536):
-            pass  # nothing but EOF may follow a "Connection: close" response
+        data = sock.recv(65536)
+        assert not data, f"bytes after a Connection: close response: {data[:200]!r}"
     except ConnectionError:
         pass  # a reset after the complete response
     return True
@@ -417,10 +418,10 @@ GET_RECORD = b"GET /record HTTP/1.1\r\nHost: x\r\n\r\n"
     [
         b"POST /ignore HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n" + b"y" * 100_000,  # unread
         b"POST /default HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n" + b"y" * 100_000,  # 413
-        b"POST /tiny HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n" + b"y" * 100 + GET_RECORD * 50,
+        b"POST /tiny HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n" + b"y" * 100 + GET_RECORD * 3000,
         b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 18446744073709551615\r\n\r\n" + b"y" * 100_000,
     ],
-    ids=["unread-held", "413-held", "413-inline-pipelined", "413-int64"],
+    ids=["unread-held", "413-held", "413-inline-pipelined-over-64KiB", "413-int64"],
 )
 def test_http1_lingering_close_keeps_the_response(serve, request_bytes: bytes) -> None:
     """Closing with unread input would make the kernel reset the connection,
@@ -439,6 +440,41 @@ def test_http1_lingering_close_keeps_the_response(serve, request_bytes: bytes) -
         assert b"connection: close" in out.lower()
         s.shutdown(socket.SHUT_WR)
         assert s.recv(65536) == b""  # then it closes
+
+
+@pytest.mark.parametrize("version", ["HTTP/1.1", "HTTP/1.0"])
+def test_http1_lingering_close_over_tls_sends_close_notify(serve, pki, version: str) -> None:
+    """Over TLS the lingering close sends close_notify before the FIN: a
+    close-delimited HTTP/1.0 response can be told from a truncated one."""
+    ctx = ssl.create_default_context(cafile=str(pki.ca))
+    with (
+        serve(make_app(), limits=LIMITS, tls=pki.server_tls()) as srv,
+        socket.create_connection(("127.0.0.1", _port(srv))) as raw,
+        ctx.wrap_socket(raw, server_hostname="localhost", suppress_ragged_eofs=False) as s,
+    ):
+        s.sendall(f"POST /ignore {version}\r\nHost: x\r\nContent-Length: 50000\r\n\r\n".encode() + b"y" * 1000)
+        s.settimeout(5)
+        out = b""
+        while chunk := s.recv(65536):  # SSLEOFError on an EOF without close_notify
+            out += chunk
+    assert out.startswith(f"{version} 200 ".encode()) and out.endswith(b"not read"), out[:200]
+
+
+def test_http1_lingering_connection_does_not_delay_stop(serve) -> None:
+    """Server shutdown ends a drain at once instead of waiting it out."""
+    srv = serve(make_app(), limits=LIMITS)
+    srv.__enter__()
+    try:
+        s = socket.create_connection(("127.0.0.1", _port(srv)))
+        s.sendall(b"POST /ignore HTTP/1.1\r\nHost: x\r\nContent-Length: 5000\r\n\r\n")
+        assert _recv_response(s).startswith(b"HTTP/1.1 200 ")
+        assert srv.server.connection_count == 1  # lingering: the client has not closed
+    finally:
+        start = time.monotonic()
+        srv.__exit__(None, None, None)
+        elapsed = time.monotonic() - start
+    s.close()
+    assert elapsed < 1.0
 
 
 def test_http1_lingering_close_is_bounded(serve) -> None:
