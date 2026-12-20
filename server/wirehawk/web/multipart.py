@@ -74,7 +74,7 @@ def parse_content_disposition(value: str) -> tuple[str, dict[str, str]]:
     The type and parameter names are lower-cased. Values may be tokens or
     quoted strings; inside quotes only ``\\"`` and ``\\\\`` are escapes (a
     browser sends a Windows path's backslashes unescaped; a quoted value
-    left unterminated after a final ``\\"``, as in ``"C:\\dir\\"``, ends
+    left unterminated after a final ``\\"`` at the very end, as in ``"C:\\dir\\"``, ends
     there with a literal backslash). ``filename*=UTF-8''%E2%82%AC.txt``
     (RFC 8187) is decoded (UTF-8 or ISO-8859-1) and replaces ``filename``;
     one in another charset, malformed, or decoding to control characters is
@@ -119,7 +119,9 @@ def parse_content_disposition(value: str) -> tuple[str, dict[str, str]]:
             last_escaped_quote = resume = -1  # where in out / after which in s the last \" was
             while True:
                 if i >= n:
-                    if last_escaped_quote < 0:
+                    if last_escaped_quote < 0 or s[resume:].strip(" \t"):
+                        # Only at the very end: resuming parameter parsing after
+                        # it would let "a\"; name=evil" smuggle in parameters.
                         raise MultipartError("unterminated quoted string in Content-Disposition")
                     # filename="C:\dir\" from a browser: that \" was the closing
                     # quote after a literal backslash.

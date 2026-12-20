@@ -282,6 +282,10 @@ def test_parse_content_disposition(value: str, expected: tuple[str, dict[str, st
         "form-data; =a",
         "form-data; na me=a",
         "form-data; *=utf-8''x",  # an extended parameter without a name
+        # The trailing-backslash fallback applies only at the very end: no parameters after it.
+        'form-data; filename="a\\"; name=evil',
+        "form-data; filename=\"a\\\"; filename*=utf-8''evil.php",
+        'form-data; filename="a\\";',
         'form-data; filename="no closing quote',
         'form-data; filename="C:\\dir\\"x',  # after the final \" only ";" may follow
     ],
