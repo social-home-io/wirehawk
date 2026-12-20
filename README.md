@@ -407,6 +407,14 @@ failures); the response is never affected. With the access log disabled (the
 default) the formatter is never called, nor while the logger filters the
 configured `level` out.
 
+Handlers raise `HTTPException` subclasses named as in aiohttp
+(`HTTPNotFound`, `HTTPBadGateway`, `HTTPGatewayTimeout`, ... for the common
+4xx/5xx statuses, plus the redirects); keyword arguments are `text=`, `body=`,
+`headers=`, `content_type=` and `reason=`. As in aiohttp,
+`HTTPRequestEntityTooLarge(max_size, actual_size)` answers
+`Maximum request body size {max_size} exceeded, actual body size {actual_size}`
+(both sizes are optional).
+
 Shared application state lives in `app.state` (a plain `dict`); `app["db"]`
 is a shortcut for `app.state["db"]`. `Application` is not a mapping:
 `app.get(path)` is always the GET route decorator.

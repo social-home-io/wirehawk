@@ -11,23 +11,41 @@ if TYPE_CHECKING:
     from .response import Response
 
 __all__ = [
+    "HTTPBadGateway",
     "HTTPBadRequest",
     "HTTPConflict",
     "HTTPError",
     "HTTPException",
+    "HTTPExpectationFailed",
+    "HTTPFailedDependency",
     "HTTPForbidden",
     "HTTPFound",
+    "HTTPGatewayTimeout",
     "HTTPGone",
+    "HTTPInsufficientStorage",
     "HTTPInternalServerError",
+    "HTTPLengthRequired",
+    "HTTPLoopDetected",
     "HTTPMethodNotAllowed",
+    "HTTPMisdirectedRequest",
     "HTTPMovedPermanently",
+    "HTTPNetworkAuthenticationRequired",
+    "HTTPNotAcceptable",
+    "HTTPNotExtended",
     "HTTPNotFound",
     "HTTPNotImplemented",
     "HTTPNotModified",
+    "HTTPPaymentRequired",
     "HTTPPermanentRedirect",
+    "HTTPPreconditionFailed",
+    "HTTPPreconditionRequired",
+    "HTTPProxyAuthenticationRequired",
     "HTTPRedirection",
     "HTTPRequestEntityTooLarge",
+    "HTTPRequestHeaderFieldsTooLarge",
     "HTTPRequestRangeNotSatisfiable",
+    "HTTPRequestTimeout",
+    "HTTPRequestURITooLong",
     "HTTPSeeOther",
     "HTTPServiceUnavailable",
     "HTTPTemporaryRedirect",
@@ -35,6 +53,9 @@ __all__ = [
     "HTTPUnauthorized",
     "HTTPUnprocessableEntity",
     "HTTPUnsupportedMediaType",
+    "HTTPUpgradeRequired",
+    "HTTPVariantAlsoNegotiates",
+    "HTTPVersionNotSupported",
 ]
 
 
@@ -134,6 +155,10 @@ class HTTPUnauthorized(HTTPError):
     status = 401
 
 
+class HTTPPaymentRequired(HTTPError):
+    status = 402
+
+
 class HTTPForbidden(HTTPError):
     status = 403
 
@@ -152,6 +177,18 @@ class HTTPMethodNotAllowed(HTTPError):
         self.headers["Allow"] = ", ".join(sorted(self.allowed))
 
 
+class HTTPNotAcceptable(HTTPError):
+    status = 406
+
+
+class HTTPProxyAuthenticationRequired(HTTPError):
+    status = 407
+
+
+class HTTPRequestTimeout(HTTPError):
+    status = 408
+
+
 class HTTPConflict(HTTPError):
     status = 409
 
@@ -160,8 +197,42 @@ class HTTPGone(HTTPError):
     status = 410
 
 
+class HTTPLengthRequired(HTTPError):
+    status = 411
+
+
+class HTTPPreconditionFailed(HTTPError):
+    status = 412
+
+
 class HTTPRequestEntityTooLarge(HTTPError):
+    """413. ``HTTPRequestEntityTooLarge(max_size, actual_size)`` (aiohttp's signature) sets the text
+    ``"Maximum request body size {max_size} exceeded, actual body size {actual_size}"``
+    unless ``text``/``body`` is given; both sizes are optional, but must be given together.
+    """
+
     status = 413
+
+    def __init__(
+        self, max_size: int | None = None, actual_size: int | None = None, **kw: Unpack[HTTPExceptionKwargs]
+    ) -> None:
+        if (max_size is None) != (actual_size is None):
+            raise TypeError("max_size and actual_size must be given together")
+        if max_size is not None and actual_size is not None:
+            for value in (max_size, actual_size):
+                if isinstance(value, bool) or not isinstance(value, int):
+                    raise TypeError("max_size and actual_size must be int")
+                if value < 0:
+                    raise ValueError("max_size and actual_size must be >= 0")
+            if kw.get("text") is None and kw.get("body") is None:
+                kw["text"] = f"Maximum request body size {max_size} exceeded, actual body size {actual_size}"
+        super().__init__(**kw)
+        self.max_size = max_size
+        self.actual_size = actual_size
+
+
+class HTTPRequestURITooLong(HTTPError):
+    status = 414
 
 
 class HTTPUnsupportedMediaType(HTTPError):
@@ -172,12 +243,36 @@ class HTTPRequestRangeNotSatisfiable(HTTPError):
     status = 416
 
 
+class HTTPExpectationFailed(HTTPError):
+    status = 417
+
+
+class HTTPMisdirectedRequest(HTTPError):
+    status = 421
+
+
 class HTTPUnprocessableEntity(HTTPError):
     status = 422
 
 
+class HTTPFailedDependency(HTTPError):
+    status = 424
+
+
+class HTTPUpgradeRequired(HTTPError):
+    status = 426
+
+
+class HTTPPreconditionRequired(HTTPError):
+    status = 428
+
+
 class HTTPTooManyRequests(HTTPError):
     status = 429
+
+
+class HTTPRequestHeaderFieldsTooLarge(HTTPError):
+    status = 431
 
 
 class HTTPInternalServerError(HTTPError):
@@ -188,5 +283,37 @@ class HTTPNotImplemented(HTTPError):
     status = 501
 
 
+class HTTPBadGateway(HTTPError):
+    status = 502
+
+
 class HTTPServiceUnavailable(HTTPError):
     status = 503
+
+
+class HTTPGatewayTimeout(HTTPError):
+    status = 504
+
+
+class HTTPVersionNotSupported(HTTPError):
+    status = 505
+
+
+class HTTPVariantAlsoNegotiates(HTTPError):
+    status = 506
+
+
+class HTTPInsufficientStorage(HTTPError):
+    status = 507
+
+
+class HTTPLoopDetected(HTTPError):
+    status = 508
+
+
+class HTTPNotExtended(HTTPError):
+    status = 510
+
+
+class HTTPNetworkAuthenticationRequired(HTTPError):
+    status = 511
