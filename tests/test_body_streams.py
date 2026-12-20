@@ -129,6 +129,27 @@ async def test_body_exists_and_at_eof(ex: FakeExchange, exists: bool) -> None:
     assert r.at_eof() is not exists
 
 
+async def test_at_eof_once_content_length_bytes_were_read() -> None:
+    ex = streamed(b"abc", b"de")
+    ex.content_length = 6
+    ex.inline = b"x"  # a first piece taken with the head counts too
+    r = areader(ex)
+    assert await r.read(1) == b"x" and not r.at_eof()
+    assert await r.readexactly(4) == b"abcd" and not r.at_eof()
+    assert await r.readany() == b"e"
+    assert r.at_eof()  # no read returned b"" yet: the length says it all arrived
+    assert await r.readany() == b"" and r.at_eof()
+    # Chunked (no Content-Length): only the read that sees the end can tell.
+    r = areader(streamed(b"ab"))
+    assert await r.read() == b"ab" and r.at_eof()
+    r = areader(streamed(b"ab"))
+    assert await r.readexactly(2) == b"ab" and not r.at_eof()
+    assert await r.readany() == b"" and r.at_eof()
+    s = sreader(streamed(b"abc"))
+    s._channel.exchange.content_length = 3  # type: ignore[union-attr]
+    assert s.readany() == b"abc" and s.at_eof()
+
+
 async def test_readany_cancelled_by_wait_for_loses_nothing() -> None:
     """The slow-sender guard: ``wait_for(readany(), t)`` times out, data arrives later."""
     ex = FakeExchange()
@@ -257,6 +278,17 @@ def make_app() -> Application:
         before = describe(request)
         request.read()
         return json_response({"before": before, "after": describe(request)})
+
+    @app.post("/a/exact")
+    async def a_exact(request: Request) -> Response:
+        n = request.content_length or 0
+        await request.content.readexactly(n)
+        return json_response({"can": request.can_read_body})
+
+    @app.post("/s/exact")
+    def s_exact(request: SyncRequest) -> Response:
+        request.content.readexactly(request.content_length or 0)
+        return json_response({"can": request.can_read_body})
 
     @app.post("/a/mixed")
     async def a_mixed(request: Request) -> Response:
@@ -426,3 +458,10 @@ def test_over_http2(serve: Callable[..., Any], pki: Any, side: str) -> None:
             assert got == {"before": {"exists": True, "can": True}, "after": {"exists": True, "can": False}}
             got = c.post(srv.url() + f"/{side}/mixed", content=b"HEAD" + b"y" * (size - 4)).json()
             assert got["head"] == "HEAD" and sum(got["sizes"]) == size - 4 and got["tail"] == ""
+
+
+@pytest.mark.parametrize("side", ["a", "s"])
+def test_can_read_body_is_false_after_content_length_bytes(serve: Callable[..., Any], side: str) -> None:
+    with serve(make_app()) as srv, Client(config=CFG, base_url=srv.url()) as c:
+        for size in (10, 1024 * 1024 + 3):  # inline, streamed
+            assert c.post(f"/{side}/exact", content=os.urandom(size)).json() == {"can": False}

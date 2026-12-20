@@ -21,7 +21,7 @@ class _BodyBuffer:
     read starts there, so no byte is lost or delivered twice.
     """
 
-    __slots__ = ("_buf", "_eof", "_exists", "_pos", "_primed", "_rejected")
+    __slots__ = ("_buf", "_eof", "_exists", "_left", "_pos", "_primed", "_rejected")
 
     def __init__(self) -> None:
         self._buf = b""
@@ -30,10 +30,13 @@ class _BodyBuffer:
         self._rejected = False
         self._eof = False  # the connection has no more body bytes for us
         self._exists = False
+        #: Streamed bytes still to come per Content-Length (-1: unknown): lets
+        #: at_eof() say so once they arrived, before the read that sees the end.
+        self._left = -1
 
-    def _exchange_head(self) -> tuple[bytes, bool]:
-        """``(inline body, body complete)``; overridden by the channel readers."""
-        return b"", True
+    def _exchange_head(self) -> tuple[bytes, bool, int]:
+        """``(inline body, body complete, Content-Length or -1)``; overridden by the channel readers."""
+        return b"", True, -1
 
     def _prime(self) -> None:
         """Take the inline body (no I/O): the first chunk of every reader."""
@@ -44,13 +47,15 @@ class _BodyBuffer:
         if self._primed:
             return
         try:
-            first, complete = self._exchange_head()
+            first, complete, length = self._exchange_head()
         except PayloadTooLargeError as exc:
             self._rejected = True
             raise HTTPRequestEntityTooLarge() from exc
         self._primed = True
         self._buf, self._pos = first, 0
         self._eof = complete
+        if not complete and length >= 0:
+            self._left = max(length - len(first), 0)
         # A body still streaming may yet turn out empty (chunked, no
         # Content-Length): it exists, as in aiohttp.
         self._exists = bool(first) or not complete
@@ -62,9 +67,13 @@ class _BodyBuffer:
         return self._exists
 
     def at_eof(self) -> bool:
-        """Every body byte was read (or the request has none)."""
+        """Every body byte was read (or the request has none).
+
+        With a ``Content-Length``, ``True`` as soon as that many bytes were
+        read; for a chunked body only once a read returned ``b""``.
+        """
         self._prime()
-        return self._eof and self._pos >= len(self._buf)
+        return (self._eof or self._left == 0) and self._pos >= len(self._buf)
 
     def _available(self) -> int:
         return len(self._buf) - self._pos
@@ -90,6 +99,8 @@ class _BodyBuffer:
             self._eof = True
             return False
         self._buf, self._pos = chunk, 0
+        if self._left > 0:
+            self._left = max(self._left - len(chunk), 0)
         return True
 
     @staticmethod
@@ -123,12 +134,12 @@ class BodyReader(_BodyBuffer):
         r._primed, r._buf, r._eof, r._exists = True, data, True, bool(data)
         return r
 
-    def _exchange_head(self) -> tuple[bytes, bool]:
+    def _exchange_head(self) -> tuple[bytes, bool, int]:
         if self._channel is None:
-            return b"", True
+            return b"", True, -1
         ex = self._channel.exchange
         first = ex.take_body()
-        return first, ex.body_complete
+        return first, ex.body_complete, ex.content_length
 
     async def _fill(self) -> bool:
         """Make sure bytes are buffered; ``False`` at the end of the body."""
@@ -218,12 +229,12 @@ class SyncBodyReader(_BodyBuffer):
         r._primed, r._buf, r._eof, r._exists = True, data, True, bool(data)
         return r
 
-    def _exchange_head(self) -> tuple[bytes, bool]:
+    def _exchange_head(self) -> tuple[bytes, bool, int]:
         if self._channel is None:
-            return b"", True
+            return b"", True, -1
         ex = self._channel.exchange
         first = ex.take_body()
-        return first, ex.body_complete
+        return first, ex.body_complete, ex.content_length
 
     def _fill(self) -> bool:
         self._prime()

@@ -78,6 +78,8 @@ async def ingest(request: Request) -> Response:
 Reads are cancel-safe: `await asyncio.wait_for(request.content.readany(), 10)`
 (a slow-sender guard) that times out loses no data, and bytes a cancelled
 `readexactly()` had collected are returned by the next read.
+`request.can_read_body` turns `False` once `Content-Length` bytes were read
+(for a chunked body, once a read returned `b""`).
 
 ## Multipart uploads
 
@@ -108,8 +110,9 @@ async def upload(request: Request) -> Response:
 ```
 
 Parts have `name`, `filename`, `headers`, `read_chunk(n)`, `read()`,
-`text()` and `release()`. `filename` (from `filename*` when given, RFC 8187)
-is exactly what the client sent: it may contain `../`, `C:\` or any other
+`text()` and `release()`; only `read_chunk()` is cancel-safe, so use it under
+timeouts. `filename` (from `filename*` when given, RFC 8187; `name*` is
+ignored, as RFC 7578 forbids it) is exactly what the client sent: it may contain `../`, `C:\` or any other
 characters, so never use it as a path. A malformed body (bad boundary,
 missing final boundary, oversized or invalid part headers, malformed
 `Content-Disposition`) raises `MultipartError`, a `ValueError` that answers

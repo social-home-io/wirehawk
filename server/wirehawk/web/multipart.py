@@ -73,12 +73,14 @@ def parse_content_disposition(value: str) -> tuple[str, dict[str, str]]:
 
     The type and parameter names are lower-cased. Values may be tokens or
     quoted strings; inside quotes only ``\\"`` and ``\\\\`` are escapes (a
-    browser sends a Windows path's backslashes unescaped). An extended
-    parameter (``filename*=UTF-8''%E2%82%AC.txt``, RFC 8187 / 5987) is
-    decoded (UTF-8 or ISO-8859-1) and replaces the plain one under the name
-    without ``*``; one in another charset is ignored. Percent escapes in
-    plain values are kept as sent. :class:`MultipartError` for a malformed
-    value or a repeated parameter.
+    browser sends a Windows path's backslashes unescaped; a quoted value
+    left unterminated after a final ``\\"``, as in ``"C:\\dir\\"``, ends
+    there with a literal backslash). ``filename*=UTF-8''%E2%82%AC.txt``
+    (RFC 8187) is decoded (UTF-8 or ISO-8859-1) and replaces ``filename``;
+    one in another charset, malformed, or decoding to control characters is
+    ignored. Other extended parameters (``name*``, which RFC 7578 4.2
+    forbids) are ignored. Percent escapes in plain values are kept as sent.
+    :class:`MultipartError` for a malformed value or a repeated parameter.
     """
     s = value
     n = len(s)
@@ -103,6 +105,8 @@ def parse_content_disposition(value: str) -> tuple[str, dict[str, str]]:
         name = s[i:eq].strip(" \t").lower()
         if not _is_token(name):
             raise MultipartError("invalid Content-Disposition parameter")
+        if name == "*":
+            raise MultipartError("invalid Content-Disposition parameter")
         if name in seen:
             raise MultipartError(f"repeated Content-Disposition parameter: {name[:40]!r}")
         seen.add(name)
@@ -112,9 +116,17 @@ def parse_content_disposition(value: str) -> tuple[str, dict[str, str]]:
         if i < n and s[i] == '"':
             i += 1
             out: list[str] = []
+            last_escaped_quote = resume = -1  # where in out / after which in s the last \" was
             while True:
                 if i >= n:
-                    raise MultipartError("unterminated quoted string in Content-Disposition")
+                    if last_escaped_quote < 0:
+                        raise MultipartError("unterminated quoted string in Content-Disposition")
+                    # filename="C:\dir\" from a browser: that \" was the closing
+                    # quote after a literal backslash.
+                    i = resume
+                    del out[last_escaped_quote:]
+                    out.append("\\")
+                    break
                 c = s[i]
                 if c == '"':
                     i += 1
@@ -122,6 +134,8 @@ def parse_content_disposition(value: str) -> tuple[str, dict[str, str]]:
                 if c == "\\" and i + 1 < n and s[i + 1] in '"\\':
                     c = s[i + 1]
                     i += 1
+                    if c == '"':
+                        last_escaped_quote, resume = len(out), i + 1
                 out.append(c)
                 i += 1
             val = "".join(out)
@@ -136,9 +150,13 @@ def parse_content_disposition(value: str) -> tuple[str, dict[str, str]]:
             val = s[i:end].strip(" \t")
             i = end
         if name.endswith("*"):
-            decoded = _decode_ext_value(val)
-            if decoded is not None:
-                extended[name[:-1]] = decoded
+            # RFC 7578 4.2: only filename may use the extended form; a name*
+            # honoured here but not by a proxy or WAF would be a parser
+            # differential, so it (and any other x*) is ignored.
+            if name == "filename*":
+                decoded = _decode_ext_value(val)
+                if decoded is not None:
+                    extended["filename"] = decoded
         else:
             plain[name] = val
     plain.update(extended)
@@ -155,9 +173,12 @@ def _decode_ext_value(value: str) -> str | None:
     if codec is None:
         return None
     try:
-        return unquote_to_bytes(encoded).decode(codec)
+        decoded = unquote_to_bytes(encoded).decode(codec)
     except UnicodeDecodeError:
         return None
+    if any(c < " " or c == "\x7f" for c in decoded):
+        return None  # C0 controls / DEL: fall back to the plain parameter
+    return decoded
 
 
 # Parser states.
@@ -450,20 +471,30 @@ class BodyPartReader(_PartInfo):
         self._reader = reader
 
     async def read_chunk(self, size: int = DEFAULT_CHUNK_SIZE) -> bytes:
-        """Up to ``size`` bytes of the part's data; ``b""`` at its end."""
+        """Up to ``size`` bytes of the part's data; ``b""`` at its end.
+
+        Cancel-safe: a cancelled call loses no data, the next one continues.
+        """
         if size <= 0:
             raise ValueError("chunk size must be positive")
         return await self._reader._read(self, size)
 
     async def read(self) -> bytes:
-        """The rest of the part's data (bounded only by ``ServerLimits.max_body_size``)."""
+        """The rest of the part's data (bounded only by ``ServerLimits.max_body_size``).
+
+        Not cancel-safe: if cancelled (``asyncio.wait_for``), the bytes read
+        so far are lost. Under a timeout, loop over :meth:`read_chunk`, which is.
+        """
         parts = []
         while chunk := await self._reader._read(self, -1):
             parts.append(chunk)
         return b"".join(parts)
 
     async def text(self, encoding: str | None = None) -> str:
-        """The rest of the data decoded with ``encoding``, the part's charset, or UTF-8."""
+        """The rest of the data decoded with ``encoding``, the part's charset, or UTF-8.
+
+        Not cancel-safe, like :meth:`read`.
+        """
         codec = self._codec(encoding)
         return (await self.read()).decode(codec, errors="replace")
 

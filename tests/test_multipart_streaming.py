@@ -248,6 +248,19 @@ def test_core_buffer_is_bounded_for_a_huge_part() -> None:
         ('form-data; name=""', ("form-data", {"name": ""})),
         ("attachment", ("attachment", {})),
         ('form-data; name="ü"', ("form-data", {"name": "ü"})),
+        # Only filename takes the extended form (RFC 7578 4.2): name* is ignored.
+        ("form-data; name=\"a\"; name*=UTF-8''b", ("form-data", {"name": "a"})),
+        ("form-data; name*=UTF-8''b", ("form-data", {})),
+        ("form-data; x*=UTF-8''b", ("form-data", {})),
+        # A decoded filename* with control characters falls back to filename.
+        ("form-data; filename=\"a.txt\"; filename*=UTF-8''evil%0D%0A.txt", ("form-data", {"filename": "a.txt"})),
+        ("form-data; filename*=UTF-8''nul%00.txt", ("form-data", {})),
+        ("form-data; filename*=UTF-8''del%7F.txt; filename=x", ("form-data", {"filename": "x"})),
+        ("form-data; filename*=UTF-8''tab%09.txt", ("form-data", {})),
+        # A browser's Windows directory path: the final \" closes the string.
+        ('form-data; name="f"; filename="C:\\dir\\"', ("form-data", {"name": "f", "filename": "C:\\dir\\"})),
+        ('form-data; filename="a\\"b\\"', ("form-data", {"filename": 'a"b\\'})),
+        ('form-data; filename="\\"  ', ("form-data", {"filename": "\\"})),
     ],
 )
 def test_parse_content_disposition(value: str, expected: tuple[str, dict[str, str]]) -> None:
@@ -268,6 +281,9 @@ def test_parse_content_disposition(value: str, expected: tuple[str, dict[str, st
         "form-data; filename*=UTF-8''a; FILENAME*=UTF-8''b",
         "form-data; =a",
         "form-data; na me=a",
+        "form-data; *=utf-8''x",  # an extended parameter without a name
+        'form-data; filename="no closing quote',
+        'form-data; filename="C:\\dir\\"x',  # after the final \" only ";" may follow
     ],
 )
 def test_parse_content_disposition_rejects(value: str) -> None:
