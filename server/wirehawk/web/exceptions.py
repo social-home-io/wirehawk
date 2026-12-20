@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, ClassVar, TypedDict, Unpack
 
@@ -13,6 +14,7 @@ if TYPE_CHECKING:
 __all__ = [
     "HTTPBadGateway",
     "HTTPBadRequest",
+    "HTTPClientError",
     "HTTPConflict",
     "HTTPError",
     "HTTPException",
@@ -47,6 +49,7 @@ __all__ = [
     "HTTPRequestTimeout",
     "HTTPRequestURITooLong",
     "HTTPSeeOther",
+    "HTTPServerError",
     "HTTPServiceUnavailable",
     "HTTPTemporaryRedirect",
     "HTTPTooManyRequests",
@@ -147,27 +150,39 @@ class HTTPError(HTTPException):
     status = 500
 
 
-class HTTPBadRequest(HTTPError):
+class HTTPClientError(HTTPError):
+    """Base of the 4xx errors."""
+
     status = 400
 
 
-class HTTPUnauthorized(HTTPError):
+class HTTPServerError(HTTPError):
+    """Base of the 5xx errors."""
+
+    status = 500
+
+
+class HTTPBadRequest(HTTPClientError):
+    status = 400
+
+
+class HTTPUnauthorized(HTTPClientError):
     status = 401
 
 
-class HTTPPaymentRequired(HTTPError):
+class HTTPPaymentRequired(HTTPClientError):
     status = 402
 
 
-class HTTPForbidden(HTTPError):
+class HTTPForbidden(HTTPClientError):
     status = 403
 
 
-class HTTPNotFound(HTTPError):
+class HTTPNotFound(HTTPClientError):
     status = 404
 
 
-class HTTPMethodNotAllowed(HTTPError):
+class HTTPMethodNotAllowed(HTTPClientError):
     status = 405
 
     def __init__(self, method: str, allowed: Iterable[str], **kw: Unpack[HTTPExceptionKwargs]) -> None:
@@ -177,35 +192,35 @@ class HTTPMethodNotAllowed(HTTPError):
         self.headers["Allow"] = ", ".join(sorted(self.allowed))
 
 
-class HTTPNotAcceptable(HTTPError):
+class HTTPNotAcceptable(HTTPClientError):
     status = 406
 
 
-class HTTPProxyAuthenticationRequired(HTTPError):
+class HTTPProxyAuthenticationRequired(HTTPClientError):
     status = 407
 
 
-class HTTPRequestTimeout(HTTPError):
+class HTTPRequestTimeout(HTTPClientError):
     status = 408
 
 
-class HTTPConflict(HTTPError):
+class HTTPConflict(HTTPClientError):
     status = 409
 
 
-class HTTPGone(HTTPError):
+class HTTPGone(HTTPClientError):
     status = 410
 
 
-class HTTPLengthRequired(HTTPError):
+class HTTPLengthRequired(HTTPClientError):
     status = 411
 
 
-class HTTPPreconditionFailed(HTTPError):
+class HTTPPreconditionFailed(HTTPClientError):
     status = 412
 
 
-class HTTPRequestEntityTooLarge(HTTPError):
+class HTTPRequestEntityTooLarge(HTTPClientError):
     """413. ``HTTPRequestEntityTooLarge(max_size, actual_size)`` (aiohttp's signature) sets the text
     ``"Maximum request body size {max_size} exceeded, actual body size {actual_size}"``
     unless ``text``/``body`` is given; both sizes are optional, but must be given together.
@@ -214,16 +229,19 @@ class HTTPRequestEntityTooLarge(HTTPError):
     status = 413
 
     def __init__(
-        self, max_size: int | None = None, actual_size: int | None = None, **kw: Unpack[HTTPExceptionKwargs]
+        self,
+        max_size: float | None = None,
+        actual_size: float | None = None,
+        **kw: Unpack[HTTPExceptionKwargs],
     ) -> None:
         if (max_size is None) != (actual_size is None):
             raise TypeError("max_size and actual_size must be given together")
         if max_size is not None and actual_size is not None:
             for value in (max_size, actual_size):
-                if isinstance(value, bool) or not isinstance(value, int):
-                    raise TypeError("max_size and actual_size must be int")
-                if value < 0:
-                    raise ValueError("max_size and actual_size must be >= 0")
+                if isinstance(value, bool) or not isinstance(value, int | float):
+                    raise TypeError("max_size and actual_size must be numbers")
+                if not math.isfinite(value) or value < 0:
+                    raise ValueError("max_size and actual_size must be finite and >= 0")
             if kw.get("text") is None and kw.get("body") is None:
                 kw["text"] = f"Maximum request body size {max_size} exceeded, actual body size {actual_size}"
         super().__init__(**kw)
@@ -231,89 +249,89 @@ class HTTPRequestEntityTooLarge(HTTPError):
         self.actual_size = actual_size
 
 
-class HTTPRequestURITooLong(HTTPError):
+class HTTPRequestURITooLong(HTTPClientError):
     status = 414
 
 
-class HTTPUnsupportedMediaType(HTTPError):
+class HTTPUnsupportedMediaType(HTTPClientError):
     status = 415
 
 
-class HTTPRequestRangeNotSatisfiable(HTTPError):
+class HTTPRequestRangeNotSatisfiable(HTTPClientError):
     status = 416
 
 
-class HTTPExpectationFailed(HTTPError):
+class HTTPExpectationFailed(HTTPClientError):
     status = 417
 
 
-class HTTPMisdirectedRequest(HTTPError):
+class HTTPMisdirectedRequest(HTTPClientError):
     status = 421
 
 
-class HTTPUnprocessableEntity(HTTPError):
+class HTTPUnprocessableEntity(HTTPClientError):
     status = 422
 
 
-class HTTPFailedDependency(HTTPError):
+class HTTPFailedDependency(HTTPClientError):
     status = 424
 
 
-class HTTPUpgradeRequired(HTTPError):
+class HTTPUpgradeRequired(HTTPClientError):
     status = 426
 
 
-class HTTPPreconditionRequired(HTTPError):
+class HTTPPreconditionRequired(HTTPClientError):
     status = 428
 
 
-class HTTPTooManyRequests(HTTPError):
+class HTTPTooManyRequests(HTTPClientError):
     status = 429
 
 
-class HTTPRequestHeaderFieldsTooLarge(HTTPError):
+class HTTPRequestHeaderFieldsTooLarge(HTTPClientError):
     status = 431
 
 
-class HTTPInternalServerError(HTTPError):
+class HTTPInternalServerError(HTTPServerError):
     status = 500
 
 
-class HTTPNotImplemented(HTTPError):
+class HTTPNotImplemented(HTTPServerError):
     status = 501
 
 
-class HTTPBadGateway(HTTPError):
+class HTTPBadGateway(HTTPServerError):
     status = 502
 
 
-class HTTPServiceUnavailable(HTTPError):
+class HTTPServiceUnavailable(HTTPServerError):
     status = 503
 
 
-class HTTPGatewayTimeout(HTTPError):
+class HTTPGatewayTimeout(HTTPServerError):
     status = 504
 
 
-class HTTPVersionNotSupported(HTTPError):
+class HTTPVersionNotSupported(HTTPServerError):
     status = 505
 
 
-class HTTPVariantAlsoNegotiates(HTTPError):
+class HTTPVariantAlsoNegotiates(HTTPServerError):
     status = 506
 
 
-class HTTPInsufficientStorage(HTTPError):
+class HTTPInsufficientStorage(HTTPServerError):
     status = 507
 
 
-class HTTPLoopDetected(HTTPError):
+class HTTPLoopDetected(HTTPServerError):
     status = 508
 
 
-class HTTPNotExtended(HTTPError):
+class HTTPNotExtended(HTTPServerError):
     status = 510
 
 
-class HTTPNetworkAuthenticationRequired(HTTPError):
+class HTTPNetworkAuthenticationRequired(HTTPServerError):
     status = 511

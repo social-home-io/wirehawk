@@ -437,11 +437,12 @@ configured `level` out.
 
 Handlers raise `HTTPException` subclasses named as in aiohttp
 (`HTTPNotFound`, `HTTPBadGateway`, `HTTPGatewayTimeout`, ... for the common
-4xx/5xx statuses, plus the redirects); keyword arguments are `text=`, `body=`,
+4xx/5xx statuses under `HTTPClientError` / `HTTPServerError`, plus the
+redirects); keyword arguments are `text=`, `body=`,
 `headers=`, `content_type=` and `reason=`. As in aiohttp,
 `HTTPRequestEntityTooLarge(max_size, actual_size)` answers
 `Maximum request body size {max_size} exceeded, actual body size {actual_size}`
-(both sizes are optional).
+(both sizes, int or float, are optional).
 
 A client that disconnects does not cancel its handler (aiohttp's
 `handler_cancellation=False`): when an HTTP/1.1 or HTTP/2 connection closes

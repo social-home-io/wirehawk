@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import math
+
 import pytest
 import wirehawk.web
 from wirehawk.client import Client
 from wirehawk.web import (
     Application,
     HTTPBadGateway,
+    HTTPClientError,
     HTTPError,
     HTTPException,
     HTTPGatewayTimeout,
     HTTPRequestEntityTooLarge,
+    HTTPServerError,
     Request,
     Response,
 )
@@ -96,7 +100,17 @@ def test_request_entity_too_large_aiohttp_signature():
     assert HTTPRequestEntityTooLarge(10, 11, body=b"raw").body == b"raw"
 
 
-@pytest.mark.parametrize(("max_size", "actual_size"), [(10, None), (None, 11), (-1, 2), (1, -2), (True, 2)])
+def test_request_entity_too_large_accepts_floats():
+    # aiohttp types both sizes as float.
+    err = HTTPRequestEntityTooLarge(1024.0, 2048.5)
+    assert err.max_size == 1024.0 and err.actual_size == 2048.5
+    assert err.body == b"Maximum request body size 1024.0 exceeded, actual body size 2048.5"
+
+
+@pytest.mark.parametrize(
+    ("max_size", "actual_size"),
+    [(10, None), (None, 11), (-1, 2), (1, -2), (True, 2), (1, "2"), (math.nan, 1), (1, math.inf)],
+)
 def test_request_entity_too_large_rejects_partial_or_invalid_sizes(max_size, actual_size):
     with pytest.raises((TypeError, ValueError)):
         HTTPRequestEntityTooLarge(max_size, actual_size)
@@ -122,3 +136,13 @@ def test_bad_gateway_raised_from_handler(serve, client_config):
 
 def test_http_exception_is_base():
     assert issubclass(HTTPBadGateway, HTTPException)
+
+
+@pytest.mark.parametrize(("name", "status"), sorted(STATUS_CLASSES.items()))
+def test_client_and_server_error_bases(name, status):
+    cls = getattr(wirehawk.web, name)
+    base = HTTPClientError if status < 500 else HTTPServerError
+    other = HTTPServerError if status < 500 else HTTPClientError
+    assert issubclass(cls, base) and not issubclass(cls, other)
+    assert issubclass(base, HTTPError)
+    assert HTTPClientError().status == 400 and HTTPServerError().status == 500
