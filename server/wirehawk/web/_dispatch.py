@@ -160,7 +160,10 @@ class AsyncDispatcher(_DispatchBase):
         handler = self.chain
         if handler is None:  # no middlewares: answer unmatched requests and sync handlers right here
             if route is None:
-                self.no_route(request, match.allowed)._respond(request)
+                start = time.perf_counter() if self.access_log is not None else 0.0
+                response = self.no_route(request, match.allowed)
+                response._respond(request)
+                self.log_access(request, response, start)
                 return
             request.match_info = MatchInfo(route, match.params, match.allowed)
             if not route.is_async:

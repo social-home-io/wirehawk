@@ -488,12 +488,13 @@ def test_access_log(serve, caplog):
         ):
             assert c.get(srv.url() + "/plain?q=1").status_code == 200
             assert c.get(srv.url() + "/sync").status_code == 204
-            assert c.get(srv.url() + "/missing").status_code == 404  # no-route fast path: not logged
+            assert c.get(srv.url() + "/missing").status_code == 404  # no-route fast path: logged too
             with c.websocket(srv.url().replace("http", "ws") + "/ok") as ws:
                 assert ws.receive().type is WSMsgType.CLOSE
     lines = sorted(r.getMessage() for r in caplog.records if r.name == "wirehawk.access")
-    assert len(lines) == 3, lines
-    for line, (path, status) in zip(lines, [("/ok", 101), ("/plain", 200), ("/sync", 204)], strict=True):
+    assert len(lines) == 4, lines
+    expected = [("/missing", 404), ("/ok", 101), ("/plain", 200), ("/sync", 204)]
+    for line, (path, status) in zip(lines, expected, strict=True):
         assert line.startswith(f'127.0.0.1 "GET {path} HTTP/1.1" {status} '), line
         assert line.endswith("ms")
     assert all(r.levelno == logging.INFO for r in caplog.records if r.name == "wirehawk.access")
