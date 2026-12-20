@@ -171,7 +171,7 @@ class H1Exchange final : public Exchange {
     auto c = conn_;
     c->send_end(this, std::move(trailers), std::move(done));
   }
-  void do_abort() override {
+  void do_abort(bool) override {  // HTTP/1.x: the connection is the exchange's
     auto c = conn_;
     c->abort_exchange(this);
   }

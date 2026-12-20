@@ -99,7 +99,7 @@ class H2Exchange final : public Exchange {
   void do_start_response(int status, Headers headers, DoneCb done) override;
   void do_write(Payload chunk, DoneCb done) override;
   void do_finish(Headers trailers, DoneCb done) override;
-  void do_abort() override;
+  void do_abort(bool connection) override;
   void do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) override;
   void on_body_consumed(size_t n) override;
   void on_body_timeout() override;
@@ -178,6 +178,14 @@ struct H2ServerSession::Impl {
   }
   void update_timer();
   void on_timer();
+  // GOAWAY (INTERNAL_ERROR), then close once it is written: an application
+  // dropping the whole connection (Exchange::abort(true)). A peer that does
+  // not read is cut off by the write timeout like any stalled connection.
+  void abort_connection() {
+    terminate(NGHTTP2_INTERNAL_ERROR);
+    flush();
+    maybe_finish();
+  }
   void terminate(uint32_t code) {
     if (!ng || closed) return;
     nghttp2_session_terminate_session(ng, code);

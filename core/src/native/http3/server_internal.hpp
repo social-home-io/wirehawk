@@ -137,7 +137,7 @@ class H3Exchange final : public Exchange {
   void do_start_response(int status, Headers headers, DoneCb done) override;
   void do_write(Payload chunk, DoneCb done) override;
   void do_finish(Headers trailers, DoneCb done) override;
-  void do_abort() override;
+  void do_abort(bool connection) override;
   void do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) override;
   void on_body_consumed(size_t n) override;
   void on_body_timeout() override;
@@ -169,6 +169,9 @@ class H3ServerConn final : public QuicConnBase,
   void ex_finish(H3Exchange* ex, Headers trailers, Exchange::DoneCb done);
   void ex_body_consumed(H3Exchange* ex, size_t n);
   void ex_abort(H3Exchange* ex, uint64_t code);
+  // CONNECTION_CLOSE (H3_INTERNAL_ERROR): the application dropped the whole
+  // connection (Exchange::abort(true)).
+  void abort_connection();
   void ex_websocket(const std::shared_ptr<H3Exchange>& ex, Headers headers, WsOptions opts, Exchange::WsCb cb);
   // Send STOP_SENDING for the request side (body no longer wanted).
   void stop_reading(H3Exchange* ex);

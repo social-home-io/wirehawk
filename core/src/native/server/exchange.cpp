@@ -53,9 +53,9 @@ void Exchange::finish(Headers trailers, DoneCb done) {
   });
 }
 
-void Exchange::abort() {
-  on_io([self = shared_from_this()](bool live) {
-    if (live && self->attached()) self->do_abort();
+void Exchange::abort(bool connection) {
+  on_io([self = shared_from_this(), connection](bool live) {
+    if (live && self->attached()) self->do_abort(connection);
   });
 }
 

@@ -31,9 +31,11 @@ void H2Exchange::do_finish(Headers trailers, DoneCb done) {
   impl_->finish(id_, std::move(trailers), std::move(done));
 }
 
-void H2Exchange::do_abort() {
+void H2Exchange::do_abort(bool connection) {
   auto keep = owner_;
-  impl_->reset_stream(id_, NGHTTP2_INTERNAL_ERROR);
+  auto* impl = impl_;  // the reset may detach this exchange
+  impl->reset_stream(id_, NGHTTP2_INTERNAL_ERROR);
+  if (connection) impl->abort_connection();
 }
 
 void H2Exchange::do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) {

@@ -421,7 +421,7 @@ void init_server(nb::module_& m) {
         return r.ws;
       }, nb::arg("headers"), nb::arg("options"),
          nb::sig("def accept_websocket_sync(self, headers: " WH_HEADERS ", options: WsOptions) -> WebSocket"))
-      .def("abort", [](ExPtr ex) { ex->abort(); });
+      .def("abort", [](ExPtr ex, bool connection) { ex->abort(connection); }, nb::arg("connection") = false);
 }
 
 }  // namespace whpy
