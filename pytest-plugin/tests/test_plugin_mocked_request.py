@@ -212,16 +212,52 @@ def test_sync_middleware_unit_test() -> None:
 async def test_mocked_body_cap(make, body, headers) -> None:
     app = Application(config=ServerConfig(limits=ServerLimits(max_body_size=4)))
     req = make("POST", "/", headers, app=app, body=body)
+    assert req.body_exists is bool(body)
+    assert req.can_read_body is bool(body)
     assert req.max_body_size == 4
     req.set_max_body_size(2)
-    for _ in range(2):
+    for reader in (req.content, req):
         with pytest.raises(HTTPRequestEntityTooLarge):
             if isinstance(req, Request):
-                await req.read()
+                await reader.read()
             else:
-                req.read()
+                reader.read()
+        assert req._body_rejected
+        assert req.content.at_eof()
     with pytest.raises(RuntimeError):
         req.set_max_body_size(0)
+
+
+@pytest.mark.parametrize("make", [make_mocked_request, make_mocked_sync_request])
+async def test_mocked_content(make) -> None:
+    req = make("POST", "/", body=b"abc")
+    assert req.body_exists and req.can_read_body
+    req.set_max_body_size(3)
+    if isinstance(req, Request):
+        assert await req.content.readexactly(1) == b"a"
+        assert await req.read() == b"bc"
+    else:
+        assert req.content.readexactly(1) == b"a"
+        assert req.read() == b"bc"
+    assert req.body_exists and not req.can_read_body
+    with pytest.raises(RuntimeError):
+        req.set_max_body_size(0)
+
+
+@pytest.mark.parametrize("make", [make_mocked_request, make_mocked_sync_request])
+async def test_mocked_multipart(make) -> None:
+    body = b'--test\r\nContent-Disposition: form-data; name="field"\r\n\r\nvalue\r\n--test--\r\n'
+    req = make("POST", "/", {"Content-Type": "multipart/form-data; boundary=test"}, body=body)
+    assert req.can_read_body
+    if isinstance(req, Request):
+        parts = [(part.name, await part.text()) async for part in await req.multipart()]
+    else:
+        parts = [(part.name, part.text()) for part in req.multipart()]
+    assert parts == [("field", "value")]
+    # The multipart reader leaves the epilogue in the shared content stream.
+    remaining = await req.content.read() if isinstance(req, Request) else req.content.read()
+    assert remaining == b"\r\n"
+    assert req.content.at_eof()
 
 
 async def test_mocked_requests_use_active_app_prepare_hooks(wirehawk_client: WirehawkClientFactory) -> None:

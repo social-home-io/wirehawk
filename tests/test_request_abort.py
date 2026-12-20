@@ -15,7 +15,7 @@ import h2.errors
 import h2.events
 import h2.settings
 import pytest
-from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion
+from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion
 from wirehawk.exceptions import WirehawkError
 from wirehawk.web import (
     AccessLogConfig,
@@ -31,6 +31,7 @@ from wirehawk.web import (
     View,
     format_access_log,
 )
+from wirehawk.web.exceptions import HTTPRequestEntityTooLarge
 
 PARTIAL = b"x" * 10
 DECLARED = 1000
@@ -325,6 +326,55 @@ def test_rejected_error_page_is_logged_as_aborted(serve, caplog, mode):
     assert "on_response_prepare hook failed on the error response" in errors[0].getMessage()
     assert errors[0].exc_info and str(errors[0].exc_info[1]) == "refused 403"
     assert any('"GET / HTTP/1.1" aborted ' in line for line in access_lines(caplog))
+
+
+@pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
+def test_manual_send_after_abort_skips_prepare_hook(serve, caplog, mode):
+    app = Application()
+    prepared: list[str] = []
+
+    def hook(request: BaseRequest, response: StreamResponse) -> None:
+        prepared.append(request.path)
+
+    async def send(request: Request) -> None:
+        request.abort()
+        await StreamResponse().prepare(request)
+
+    def send_sync(request: SyncRequest) -> None:
+        request.abort()
+        Response().send_sync(request)
+
+    app.on_response_prepare.append(hook)
+    app.get("/")(send if mode is ExecutionMode.AUTO else send_sync)
+    with caplog.at_level(logging.INFO), serve(app, mode=mode, access_log=AccessLogConfig(enabled=True)) as srv:
+        assert http1_get(srv.server.addresses[0].port, "/") == b""
+    assert prepared == []
+    assert any('"GET / HTTP/1.1" aborted ' in line for line in access_lines(caplog))
+
+
+@pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
+def test_abort_after_native_body_rejection_keeps_413(serve, caplog, mode):
+    app = Application()
+
+    async def upload(request: Request) -> None:
+        try:
+            await request.content.read()
+        except HTTPRequestEntityTooLarge:
+            request.abort()
+            raise
+
+    def upload_sync(request: SyncRequest) -> None:
+        try:
+            request.content.read()
+        except HTTPRequestEntityTooLarge:
+            request.abort()
+            raise
+
+    app.post("/", max_body_size=1)(upload if mode is ExecutionMode.AUTO else upload_sync)
+    with caplog.at_level(logging.INFO), serve(app, mode=mode, access_log=AccessLogConfig(enabled=True)) as srv:
+        with Client(config=ClientConfig(trust_env=False)) as client:
+            assert client.post(srv.url() + "/", content=b"ab").status_code == 413
+    assert any('"POST / HTTP/1.1" 413 ' in line for line in access_lines(caplog))
 
 
 def access_lines(caplog: pytest.LogCaptureFixture) -> list[str]:

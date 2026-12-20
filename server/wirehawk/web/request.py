@@ -326,7 +326,8 @@ class BaseRequest:
 
         Only the first call counts: a later ``abort(connection=True)`` does
         not escalate a stream reset. Once the complete response was handed
-        over (``Response`` sent, ``write_eof()`` returned) there is nothing
+        over (``Response`` sent, ``write_eof()`` returned) or the protocol has
+        rejected the body with a 413, there is nothing
         left to drop: ``abort()`` does nothing and :attr:`aborted` stays
         ``False``. An abort racing the completion (from another thread while
         ``write_eof()`` runs) is best effort: it may be reported as aborted
@@ -336,7 +337,7 @@ class BaseRequest:
         with the connection.
         """
         channel = self._channel
-        if channel.aborted or channel.finished:
+        if channel.aborted or channel.finished or self._body_rejected:
             return
         if self._websocket is not None:
             self._websocket.abort()

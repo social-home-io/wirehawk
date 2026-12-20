@@ -106,6 +106,10 @@ class _MockExchange:
         self.max_body_size = size
         return True
 
+    @property
+    def has_inline_body(self) -> bool:
+        return bool(self._body)
+
     def take_body(self) -> bytes:
         self._body_read = True
         # Mirror the native inline body check, including the tunnel exemption.

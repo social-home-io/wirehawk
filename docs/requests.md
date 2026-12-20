@@ -163,6 +163,10 @@ handed over (`write_eof()` returned) `abort()` does nothing; an abort racing
 that completion from another thread is best effort (it may be reported as
 aborted although the client got the whole response).
 
+An abort before response preparation skips `on_response_prepare` hooks, even
+if the handler then tries to send a response. Once the protocol has rejected
+an oversized body, `abort()` does nothing and the access log keeps the 413.
+
 After an abort the handler's return value is ignored and `request.aborted` is
 true. The access log line has the word `aborted` where the numeric status
 would be (`10.0.0.1 "GET /blob HTTP/2" aborted 12.345ms`); exchanges the
