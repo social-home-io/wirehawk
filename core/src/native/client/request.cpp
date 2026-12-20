@@ -20,7 +20,13 @@ Error set_pin(Origin& o, const std::vector<std::string>& addresses) {
     std::string canon = canonical_address(a);
     if (std::find(pin.begin(), pin.end(), canon) == pin.end()) pin.push_back(std::move(canon));
   }
+  std::string id;
+  for (const auto& a : pin) {
+    if (!id.empty()) id += ',';
+    id += a;
+  }
   o.pin = std::move(pin);
+  o.pin_id = std::move(id);
   return {};
 }
 

@@ -109,6 +109,8 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
     std::vector<std::shared_ptr<ClientConn>> conns;
     std::deque<std::shared_ptr<PendingRequest>> waiting;
     size_t connecting = 0;
+    // Dials in flight per pin (pin_key(); "" = unpinned), counted in `connecting`.
+    std::unordered_map<std::string, size_t> connecting_by_pin;
     bool h2_known = false;  // previous ALPN said h2: don't open parallel conns
     bool h3_racing = false;  // Alt-Svc upgrade dialling next to a TCP connection
   };
@@ -124,8 +126,14 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   // auto: HTTP/3 when forced or advertised, else TCP; race: background
   // Alt-Svc dial next to TCP (not counted in Host::connecting); tcp: never QUIC.
   enum class Dial { auto_, race, tcp };
-  void open_connection(Host& h, int version, Dial mode = Dial::auto_);
-  void on_connected(const std::string& key, std::shared_ptr<ClientConn> c, Error err, int version, bool race);
+  // Dial for `dial` (a waiting request's origin: its pin decides the addresses).
+  void open_connection(Host& h, const Origin& dial, double timeout, int version, Dial mode = Dial::auto_);
+  void on_connected(const std::string& key, const std::string& dial_pin, std::shared_ptr<ClientConn> c, Error err,
+                    int version, bool race);
+  // Take the least recently used idle connection of `h` that `pred` accepts
+  // out of the pool (counts included) and return it, for the caller to close.
+  template <class Pred>
+  std::shared_ptr<ClientConn> detach_idle(Host& h, Pred pred);
   void reap_idle();
   void fail_waiting(Host& h, const Error& e);
   bool use_h3(const Host& h, int version, bool pinned = false) const;

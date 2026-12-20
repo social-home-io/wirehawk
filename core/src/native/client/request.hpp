@@ -27,6 +27,7 @@ struct Origin {
   // SOCKS5) is opened to pin[0] instead of the name. Not part of key(): the
   // pool hands a pinned request only a connection whose peer is in `pin`.
   std::vector<std::string> pin;
+  std::string pin_id;  // pin joined with ',' (set_pin): groups dials per pin
   std::string key() const { return scheme + "://" + host + ":" + std::to_string(port); }
   // A connection to `peer` (canonical address; "" = unknown) may carry this request.
   bool allows_peer(const std::string& peer) const;
