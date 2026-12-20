@@ -50,6 +50,7 @@ Known gaps (close them in their own pull requests; don't copy them):
   can't be triggered reliably, a platform the CI doesn't run), say so in the pull request and
   cover as much of it as you can.
 - Write the tests first, watch them fail, then make the change.
+- Tests live in `tests/` (typing checks in `tests/typing/`) and `pytest-plugin/tests/`.
 - Test the risky paths, not only the happy path: error handling, limits, malformed input,
   cancellation and concurrency, and both the sync and the async form (see above).
 
@@ -86,7 +87,7 @@ Native changes (`core/src`, bindings):
 - Configuration is typed dataclasses, `@dataclass(slots=True)`, mostly `frozen=True` and
   `kw_only=True`.
 - Small per-request and per-connection objects use `__slots__`. Large public classes such
-  as `Client` and `Application` deliberately don't, so don't add `__slots__` to them.
+  as `Client` and `Application` don't have them; don't add `__slots__` to them.
 - Everything is fully typed: `mypy.ini` has `strict = True`.
 - Names stay close to aiohttp (server) and requests/httpx (client) where that fits.
 - Name branches by kind (`feat/`, `fix/`, `docs/`, `perf/`, `security/`, `ci/`, `chore/`,
