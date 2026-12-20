@@ -686,14 +686,13 @@ void test_huge_content_length() {
 // shared check_request() refuses anything else for every protocol (an HTTP/2
 // or HTTP/3 :path of x://h/x with a non-http :scheme passes the libraries).
 void test_check_request_target() {
-  ServerLimits lim;
   auto status = [&](std::string method, std::string target, std::string protocol = "") {
     RequestHead h;
     h.method = std::move(method);
     h.target = std::move(target);
     h.authority = "h";
     h.protocol = std::move(protocol);
-    return check_request(h, lim).status;
+    return check_request(h).status;
   };
   CHECK_EQ(status("GET", "/"), 0);
   CHECK_EQ(status("GET", "/a?b"), 0);

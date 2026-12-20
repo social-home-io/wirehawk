@@ -528,18 +528,15 @@ void Impl::on_data(SStream* s, int32_t id, const uint8_t* data, size_t len) {
   if (!s->tunnel && max_body && s->received > max_body) {
     nghttp2_session_consume(ng, id, len);
     ex.body_fail(Error::make(ErrorKind::too_large, "request body too large"));
-    if (!s->dispatched && !s->dispatch_queued) {
+    // Only dispatched exchanges have a committed cap.
+    defer_pump(s->ex);
+    s->discard = true;
+    settle(s);
+    if (!s->resp_started) {
       direct_response(s, 413, "request body too large");
     } else {
-      defer_pump(s->ex);
-      s->discard = true;
-      settle(s);
-      if (!s->resp_started) {
-        direct_response(s, 413, "request body too large");
-      } else {
-        int32_t sid = s->id;
-        defer([this, sid] { reset_stream(sid, NGHTTP2_CANCEL); });
-      }
+      int32_t sid = s->id;
+      defer([this, sid] { reset_stream(sid, NGHTTP2_CANCEL); });
     }
     return;
   }

@@ -198,7 +198,7 @@ struct H1Callbacks {
       uint64_t max_body = c->cfg_.limits.max_body_size;
       held = max_body && p->content_length > max_body;
     }
-    if (RequestReject r = check_request(h, c->cfg_.limits)) {
+    if (RequestReject r = check_request(h)) {
       c->fail_request(r.status, r.reason);
       return -1;
     }
@@ -213,10 +213,6 @@ struct H1Callbacks {
       c->streaming_ = false;
       return 0;
     }
-    // Expect: 100-continue: the client waits for the go-ahead, which the
-    // first read gives once the application's cap admits the declared
-    // length (otherwise: 413 without a byte of the body sent).
-    held = held || h.expect_continue;
     if (held || chunked || static_cast<uint64_t>(h.content_length) > c->cfg_.limits.inline_body_limit) {
       c->streaming_ = true;
       c->held_ = held;
@@ -226,6 +222,15 @@ struct H1Callbacks {
     c->phase_ = H1ServerConn::Phase::body_inline;
     c->set_deadline(c->cfg_.timeouts.body_read);
     ex.body.reserve(static_cast<size_t>(h.content_length));
+    // Within the server-wide cap and small: the go-ahead comes at once and
+    // the body is read inline (a route that lowered the cap answers 413
+    // once it reads it). A held body gets its 100 on the first read.
+    if (h.expect_continue && !c->continue_sent_) {
+      c->continue_sent_ = true;
+      H1ServerConn::OutItem it;
+      it.head = "HTTP/1.1 100 Continue\r\n\r\n";
+      c->queue_write(std::move(it));
+    }
     return 0;
   }
   static int on_body(llhttp_t* p, const char* at, size_t n) {

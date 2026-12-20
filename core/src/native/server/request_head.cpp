@@ -4,7 +4,7 @@
 
 namespace wh {
 
-RequestReject check_request(const RequestHead& h, const ServerLimits& lim) {
+RequestReject check_request(const RequestHead& h) {
   if (!valid_authority(h.authority)) return {400, "invalid authority"};
   if (h.method == "CONNECT") {
     // Only extended CONNECT (RFC 8441 / RFC 9220) is served; the HTTP/1
@@ -23,7 +23,6 @@ RequestReject check_request(const RequestHead& h, const ServerLimits& lim) {
   // The body cap is the exchange's (Exchange::body_limit): the application
   // may raise it per route or request, so the declared length is checked
   // when the body is first read, not here.
-  static_cast<void>(lim);
   return {};
 }
 
@@ -93,7 +92,7 @@ RequestReject FieldSection::finish(RequestHead& h, const ServerLimits& lim, bool
     else if (!iequals(*host, h.authority))
       return reject_ = {400, "Host does not match :authority"};
   }
-  return reject_ = check_request(h, lim);
+  return reject_ = check_request(h);
 }
 
 }  // namespace wh
