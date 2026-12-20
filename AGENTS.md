@@ -19,7 +19,7 @@ streaming and context-manager behaviour.
   |---|---|---|
   | Client | `AsyncClient`, `aclose()`, `aiter_*()`, `async with` | `Client`, `close()`, `iter_*()`, `with` |
   | Server requests | `Request` (`async def` handlers) | `SyncRequest` (`def` handlers, also in threaded mode) |
-  | Middleware | `Middleware` | `SyncMiddleware` |
+  | Middleware | `Middleware` (also wraps `def` handlers in the default mode) | `SyncMiddleware` (threaded mode) |
   | WebSockets | `AsyncWebSocket` | `SyncWebSocket` |
   | Testing | `TestClient`, `wirehawk_client`, `TestServer.start()` | `SyncTestClient`, `wirehawk_sync_client`, `TestServer.start_sync()` |
   | Callbacks (lifecycle hooks and the like) | accept `async def` | accept plain `def` |
@@ -65,7 +65,7 @@ python -m pytest -q --timeout=300 --cov=wirehawk --cov-report=term-missing:skip-
 
 Native changes (`core/src`, bindings):
 
-- Rebuild the extension.
+- Rebuild the extension (`pip install -e ./core` with the editable setup above).
 - Regenerate the stubs with `python scripts/gen_core_stubs.py`. CI checks them with `--check`.
 - CI also runs the C++ tests under ASan/UBSan and a fuzz smoke test. The `sanitizers` and `fuzz-smoke` jobs in `ci.yml` show how to run them locally.
 
