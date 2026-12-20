@@ -31,12 +31,18 @@ MAX_NAMESERVERS = 32
 #: Largest per-attempt ``timeout`` (seconds) and ``tries``.
 MAX_TIMEOUT = 300.0
 MAX_TRIES = 16
+#: Longest nameserver entry (characters), as the core accepts it.
+MAX_NAMESERVER_LENGTH = 64
 
 
 def _check_nameserver(value: object) -> str:
     """``value`` if it is a numeric nameserver (``ip``, ``ip:port``, ``[ipv6]`` or ``[ipv6]:port``)."""
     if not isinstance(value, str):
         raise TypeError(f"nameservers must be strings, not {type(value).__name__}")
+    if len(value) > MAX_NAMESERVER_LENGTH:
+        raise ValueError(
+            f"invalid nameserver {value[:MAX_NAMESERVER_LENGTH]!r}...: longer than {MAX_NAMESERVER_LENGTH} characters"
+        )
     host, port = value, ""
     if value.startswith("["):
         host, sep, rest = value[1:].partition("]")

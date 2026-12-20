@@ -315,6 +315,9 @@ def test_defaults_and_native_options() -> None:
         ({"nameservers": ["fe80::1%eth0"]}, ValueError),
         ({"nameservers": ["[fe80::1%eth0]:53"]}, ValueError),
         ({"nameservers": ["192.0.2.1"] * 33}, ValueError),
+        # Valid syntax, but longer than the core accepts: refused here, not per lookup.
+        ({"nameservers": ["192.0.2.1:" + "0" * 60 + "53"]}, ValueError),
+        ({"nameservers": ["[" + "0000:" * 7 + "0001]:" + "0" * 21 + "53"]}, ValueError),
         ({"timeout": 0}, ValueError),
         ({"timeout": -1.0}, ValueError),
         ({"timeout": math.nan}, ValueError),
