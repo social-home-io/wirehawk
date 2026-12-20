@@ -4,9 +4,12 @@
 
 #include <asio.hpp>
 
+#include <atomic>
 #include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -18,7 +21,8 @@
 namespace wh {
 
 struct WsMessage {
-  enum Type : int { text = 1, binary = 2, close = 8, ping = 9, pong = 10, error = -1 };
+  // closing: a receive() woken by interrupt_receive() (a local close started).
+  enum Type : int { text = 1, binary = 2, close = 8, ping = 9, pong = 10, closing = 0x100, error = -1 };
   Type type = binary;
   std::string data;
   uint16_t close_code = 0;
@@ -56,7 +60,13 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
 
   void start();
   // Thread-safe API; callbacks run on the I/O thread.
-  void receive(RecvCb cb);
+  // Returns an id for cancel_receive().
+  uint64_t receive(RecvCb cb);
+  // Withdraw a receive() that has not been given a message yet: its callback
+  // is never called. No-op if it already ran (or another receive() waits).
+  void cancel_receive(uint64_t id);
+  // Wake the receive() waiting now, if any, with a `closing` message.
+  void interrupt_receive();
   // Put a message taken by receive() back at the head of the inbox (its
   // consumer went away before seeing it).
   void unreceive(WsMessage m);
@@ -73,6 +83,12 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   void set_keepalive(std::shared_ptr<void> k) { keepalive_ = std::move(k); }
   bool closed() const noexcept { return state_ == State::closed; }
   uint16_t close_code() const noexcept { return close_code_; }
+  // Why the session ends (any thread): the peer's close reason, the local
+  // close() reason, or the failure that ended it. Unset while open.
+  std::optional<std::string> close_reason() const;
+  // The failure (protocol error, lost connection, missed pong, stalled
+  // write) that ended the session, if any.
+  std::optional<std::string> failure() const;
   IoThread& io() noexcept { return stream_->io(); }
 
  private:
@@ -97,12 +113,20 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   void flush();
   void finish_close();
   void arm_ping();
+  // Record why the session ends; a failure is kept over later reasons.
+  void note_close(std::string_view reason, bool failed);
+  std::string reason_now() const;
 
   std::shared_ptr<void> keepalive_;  // first: destroyed after every I/O object below
   std::shared_ptr<ByteStream> stream_;
   WsOptions opts_;
-  State state_ = State::open;
-  uint16_t close_code_ = 0;
+  // Atomic: closed() / close_code() are read from application threads.
+  std::atomic<State> state_{State::open};
+  std::atomic<uint16_t> close_code_{0};
+  mutable std::mutex info_mu_;  // guards the three fields below
+  bool reason_set_ = false;
+  bool failed_ = false;
+  std::string close_reason_;
   bool close_sent_ = false;
   bool close_received_ = false;
 
@@ -123,6 +147,8 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
     return inbox_.size() >= opts_.max_queue || (opts_.max_queue_bytes && inbox_bytes_ >= opts_.max_queue_bytes);
   }
   RecvCb waiter_;
+  uint64_t waiter_id_ = 0;
+  std::atomic<uint64_t> next_receive_id_{0};
 
   struct Out {
     int opcode = 0;
