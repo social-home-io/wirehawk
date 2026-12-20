@@ -32,7 +32,8 @@ app.run()
 ```
 
 Also included: routing with `{param}` / `{param:regex}`, middlewares,
-`StreamResponse`, `FileResponse` (ETag, Last-Modified, Range), safe static
+`AsyncStreamResponse` / `SyncStreamResponse`, `FileResponse` (ETag,
+Last-Modified, Range), safe static
 files, Server-Sent Events, multipart forms, cookies, lifecycle hooks and
 graceful shutdown.
 
@@ -107,9 +108,9 @@ app.on_response_prepare += [security_headers, nosniff]
 Hooks run once per response in registration order. They can change headers,
 cookies, `status` and a `Response` object's `body`. The following responses go through the hooks.
 
-- Handler and middleware responses, including `StreamResponse.prepare()` and
-  `prepare_sync()` before they send headers, and streams supplied as
-  `content=` iterables.
+- Handler and middleware responses, including `AsyncStreamResponse.prepare()` and
+  `SyncStreamResponse.prepare()` before they send headers, and streams
+  supplied as `content=` iterables.
 - `FileResponse` and static files, including 206, 304 and 416 responses.
   The content type, ETag, content length and range are already known.
 - `HTTPException` responses, the 500 page of a failing handler and
@@ -140,7 +141,8 @@ compression are both disabled, the server skips this step entirely.
 - If a hook raises, the server discards the response and all its changes.
   The resulting 500 or the hook's `HTTPException` goes through the hooks
   again. If they fail on the error response, the connection closes.
-  You cannot retry a failed `prepare()` or `prepare_sync()`.
+  You cannot retry a failed `prepare()`, not even from an async middleware
+  around a sync handler.
 - Header fields added or changed by a hook must have token names and
   RFC 9110 values without control characters or leading or trailing
   whitespace. Invalid fields cause a 500 because HTTP/2 and HTTP/3 would
@@ -180,19 +182,21 @@ This includes requests that exceed the server-wide limit and match no route.
 
 ## Streaming responses
 
-A `StreamResponse` sends its body in pieces. Pass `content=` (an iterable, or
-an async iterable in `async def` handlers) and return the response, or drive
-it yourself. Async handlers await `prepare()`, `write()` and `write_eof()`;
-plain `def` handlers call the blocking `prepare_sync()`, `write_sync()` and
-`write_eof_sync()`, in both execution modes:
+A streamed response sends its body in pieces. Pass `content=` (an iterable,
+or an async iterable in `async def` handlers) to any `StreamResponse` and
+return it, or drive it yourself with the class of the handler's form:
+`AsyncStreamResponse` in `async def` handlers and `SyncStreamResponse` in
+plain `def` handlers, in both execution modes. Both have the same
+`prepare()`, `write()` and `write_eof()`; the async class awaits them, the
+sync class blocks.
 
 ```python
-from wirehawk.web import Request, StreamResponse, SyncRequest
+from wirehawk.web import AsyncStreamResponse, Request, SyncRequest, SyncStreamResponse
 
 
 @app.get("/report.csv")
-async def report(request: Request) -> StreamResponse:
-    resp = StreamResponse(content_type="text/csv")
+async def report(request: Request) -> AsyncStreamResponse:
+    resp = AsyncStreamResponse(content_type="text/csv")
     await resp.prepare(request)  # runs the on_response_prepare hooks, sends the head
     async for row in rows():
         await resp.write(row)  # waits while the client is slow to read
@@ -201,35 +205,67 @@ async def report(request: Request) -> StreamResponse:
 
 
 @app.get("/export.csv")
-def export(request: SyncRequest) -> StreamResponse:
-    resp = StreamResponse(content_type="text/csv")
-    resp.prepare_sync(request)
+def export(request: SyncRequest) -> SyncStreamResponse:
+    resp = SyncStreamResponse(content_type="text/csv")
+    resp.prepare(request)
     for row in sync_rows():
-        resp.write_sync(row)  # blocks this worker thread while the client is slow to read
-    resp.write_eof_sync()
+        resp.write(row)  # blocks this worker thread while the client is slow to read
+    resp.write_eof()
     return resp
 ```
 
-Both forms behave the same:
+Both classes behave the same:
 
 - Without a `Content-Length` header the body is chunked on HTTP/1.1; with one,
   the declared length is enforced. HTTP/2 and HTTP/3 stream the same way.
-- `prepare` runs the `on_response_prepare` hooks once; calling it again does
-  nothing. `write` before `prepare` and `write` after `write_eof` raise
-  `RuntimeError`; empty writes are skipped and `write_eof` is idempotent.
+- `prepare()` runs the `on_response_prepare` hooks once; calling it again does
+  nothing. `write()` before `prepare()` and after `write_eof()` raise
+  `RuntimeError`; empty writes are skipped and `write_eof()` is idempotent.
 - Return the response from the handler. If the handler did not call
-  `write_eof`, the server writes any `content=` and finishes the response.
-- An exception after `prepare` is too late for an error page: the server
+  `write_eof()`, the server writes any `content=` and finishes the response
+  (for a sync handler behind async middlewares, on the event loop).
+- An exception after `prepare()` is too late for an error page: the server
   drops the exchange (see [request limits](requests.md), "Aborting a request").
-- Writes are flow controlled: `write()` and `write_sync()` return once the
-  chunk was handed over, waiting while the client is slow. A blocked
-  `write_sync()` holds only its worker thread.
+- Writes are flow controlled: `write()` returns once the chunk was handed
+  over, waiting while the client is slow.
 
-Each form needs its own request type: `prepare()` with a `SyncRequest`, or
-`prepare_sync()` with a `Request`, raises `TypeError`, as does continuing a
-stream in the other form. The one exception is a sync handler behind async
-middlewares in `AUTO` mode: a middleware (or the server) may continue the
-handler's stream with `await write()` and `await write_eof()` on the event loop.
+A blocked `SyncStreamResponse.write()` holds its worker thread, and the pool
+of handler threads is finite (`execution.handler_threads`, by default
+`min(32, CPU count + 4)`). A client that stops reading keeps the thread until
+`timeouts.write` expires (60 seconds by default), so a few stalled readers can
+use up the pool and delay every other sync handler. For slow or untrusted
+readers, stream from an `async def` handler: a waiting `await write()` holds
+no thread.
+
+`prepare()` takes the request of its own form: `AsyncStreamResponse.prepare()`
+with a `SyncRequest` raises `TypeError` ("use SyncStreamResponse in sync
+handlers"), and `SyncStreamResponse.prepare()` with a `Request` raises
+`TypeError` ("use AsyncStreamResponse in async handlers").
+
+Only streaming by hand is form-specific. Any response may be returned from
+either kind of handler and the server sends it: `Response`, `json_response()`,
+`FileResponse`, `EventSourceResponse`, a plain `StreamResponse(content=...)`,
+and an unprepared `AsyncStreamResponse` or `SyncStreamResponse`.
+`StreamResponse` is the common base of every response class and the type for
+annotations that accept any response (handlers, middlewares, views,
+`on_response_prepare` hooks, access log formatters). It has no `prepare()`,
+`write()` or `write_eof()`, and neither do the complete responses
+(`Response`, `FileResponse`, `EventSourceResponse`), which derive from it
+directly: to send a body by hand, use the streaming class of the handler's form.
+
+### Migrating to `AsyncStreamResponse` / `SyncStreamResponse`
+
+- Manual async streaming moved from `StreamResponse` to `AsyncStreamResponse`
+  (same async `prepare()`, `write()` and `write_eof()`). There is no alias:
+  `StreamResponse(...).prepare()` is an `AttributeError`.
+- `SyncStreamResponse` is new: the same methods, blocking, for `def` handlers.
+- `StreamResponse` is now the form-neutral base. Annotations such as
+  `-> StreamResponse` on handlers and middlewares and
+  `response: StreamResponse` in hooks and access log formatters keep working,
+  as does returning `StreamResponse(content=...)`.
+- `Response`, `FileResponse` and `EventSourceResponse` no longer have
+  `prepare()` / `write()` / `write_eof()` (aiohttp lets you prepare a
+  `Response` by hand). Return them, or stream with `AsyncStreamResponse`.
 
 ## HTTP exceptions
 
@@ -250,7 +286,7 @@ or an HTTP/2 stream is reset, an `async def` handler keeps running (it gets
 no `CancelledError`) and a `def` handler is not interrupted. Both run to
 completion and their response is discarded; only server shutdown cancels
 handlers. There is no disconnect event: a handler notices when writing a
-streamed response (`StreamResponse.write()` or `write_sync()`) or reading
+streamed response (`AsyncStreamResponse.write()` or `SyncStreamResponse.write()`) or reading
 the request body raises `ConnectionClosedError`. A generator or async generator passed as
 `StreamResponse(content=...)` stops at the first failed write and is closed
 right away, so its `finally` blocks run.
