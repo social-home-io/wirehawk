@@ -11,8 +11,9 @@ is closed, and a lookup nobody waits for any more stops querying.
 It applies to everything the client resolves: request and WebSocket
 connects, HTTP/3, proxy host names and, with ``address_filter``, the
 per-request lookups whose answers the filter vets (and which
-``dns_cache_ttl`` caches). Python is not called per lookup. The README
-("Native DNS resolver") lists how it differs from the system resolver.
+``dns_cache_ttl`` caches). Python is not called per lookup. The
+documentation (``docs/destinations.md``) lists how it differs from the
+system resolver.
 """
 
 from __future__ import annotations
