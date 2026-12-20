@@ -23,6 +23,8 @@ class _BodyBuffer:
 
     __slots__ = ("_buf", "_eof", "_exists", "_left", "_pos", "_primed", "_rejected")
 
+    _channel: AsyncChannel | SyncChannel | None
+
     def __init__(self) -> None:
         self._buf = b""
         self._pos = 0
@@ -63,16 +65,25 @@ class _BodyBuffer:
     @property
     def body_exists(self) -> bool:
         """The request has a body (a non-empty inline body, or one still streaming)."""
-        self._prime()
-        return self._exists
+        if self._primed:
+            return self._exists
+        if self._channel is None:
+            return False
+        # An open stream may still deliver bytes. Completed bodies, including
+        # length-less HTTP/2 and HTTP/3 uploads, are available inline.
+        ex = self._channel.exchange
+        return not ex.body_complete or ex.has_inline_body
 
     def at_eof(self) -> bool:
-        """Every body byte was read (or the request has none).
+        """No more bytes are readable, including after a body cap rejection.
 
         With a ``Content-Length``, ``True`` as soon as that many bytes were
         read; for a chunked body only once a read returned ``b""``.
         """
-        self._prime()
+        if self._rejected:
+            return True
+        if not self._primed:
+            return not self.body_exists
         return (self._eof or self._left == 0) and self._pos >= len(self._buf)
 
     def _available(self) -> int:
@@ -125,7 +136,7 @@ class BodyReader(_BodyBuffer):
 
     def __init__(self, channel: AsyncChannel | None) -> None:
         super().__init__()
-        self._channel = channel
+        self._channel: AsyncChannel | None = channel
 
     @classmethod
     def _buffered(cls, data: bytes) -> BodyReader:
@@ -221,7 +232,7 @@ class SyncBodyReader(_BodyBuffer):
 
     def __init__(self, channel: SyncChannel | None) -> None:
         super().__init__()
-        self._channel = channel
+        self._channel: SyncChannel | None = channel
 
     @classmethod
     def _buffered(cls, data: bytes) -> SyncBodyReader:

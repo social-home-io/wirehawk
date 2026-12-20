@@ -25,6 +25,7 @@ class FakeExchange:
 
     def __init__(self, inline: bytes = b"", *, complete: bool = False, content_length: int = -1) -> None:
         self.inline = inline
+        self.has_inline_body = bool(inline)
         self.body_complete = complete
         self.content_length = content_length
         self.futs: list[asyncio.Future[bytes]] = []
@@ -117,6 +118,7 @@ async def test_inline_body_and_iter_any() -> None:
 @pytest.mark.parametrize(
     ("ex", "exists"),
     [
+        (FakeExchange(b"x", complete=True), True),  # inline without Content-Length
         (FakeExchange(complete=True), False),  # no body
         (FakeExchange(complete=True, content_length=0), False),
         (FakeExchange(b"x", complete=True, content_length=1), True),
@@ -124,9 +126,11 @@ async def test_inline_body_and_iter_any() -> None:
     ],
 )
 async def test_body_exists_and_at_eof(ex: FakeExchange, exists: bool) -> None:
+    inline = ex.inline
     r = areader(ex)
     assert r.body_exists is exists
     assert r.at_eof() is not exists
+    assert ex.inline == inline
 
 
 async def test_at_eof_once_content_length_bytes_were_read() -> None:

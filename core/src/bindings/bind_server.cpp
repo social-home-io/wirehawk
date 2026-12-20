@@ -305,6 +305,8 @@ void init_server(nb::module_& m) {
       .def_prop_ro("headers", [](const wh::Exchange& e) { return headers_to_list(e.head.headers); },
                    nb::for_getter(nb::sig("def headers(self, /) -> list[tuple[str, str]]")))
       .def_prop_ro("body_complete", [](const wh::Exchange& e) { return e.body_complete; })
+      // Inspect an inline body without taking it or committing the request cap.
+      .def_prop_ro("has_inline_body", [](const wh::Exchange& e) { return !e.body.empty(); })
       .def("take_body", [](ExPtr ex) {
         // The first body access commits the cap: a declared length or inline
         // body over it is answered 413 by the protocol and raises here.

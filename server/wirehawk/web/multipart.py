@@ -211,6 +211,8 @@ class _MultipartCore:
     ``max_header_size``).
     """
 
+    # After a 413 the parser may still return already buffered data (at most
+    # one chunk received under the cap). The next pull raises the 413.
     __slots__ = (
         "_buf",
         "_dash_boundary",
@@ -482,7 +484,7 @@ class BodyPartReader(_PartInfo):
         return await self._reader._read(self, size)
 
     async def read(self) -> bytes:
-        """The rest of the part's data (bounded only by ``ServerLimits.max_body_size``).
+        """The rest of the part's data (bounded only by ``request.max_body_size``).
 
         Not cancel-safe: if cancelled (``asyncio.wait_for``), the bytes read
         so far are lost. Under a timeout, loop over :meth:`read_chunk`, which is.

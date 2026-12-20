@@ -627,6 +627,9 @@ class Exchange:
     @property
     def body_complete(self) -> bool: ...
 
+    @property
+    def has_inline_body(self) -> bool: ...
+
     def take_body(self) -> bytes: ...
 
     @property
