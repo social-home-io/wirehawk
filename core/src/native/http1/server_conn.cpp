@@ -411,6 +411,10 @@ void H1ServerConn::do_read() {
 void H1ServerConn::on_read(const asio::error_code& ec, size_t n) {
   reading_ = false;
   if (lingering_) {  // a read issued before the close: its bytes are drained input
+    if (ec == asio::error::operation_aborted && !linger_half_closed_) {
+      linger_read();  // cancelled by linger_close() (TLS): on to close_notify
+      return;
+    }
     on_linger_read(ec, n);
     return;
   }
@@ -944,9 +948,30 @@ void H1ServerConn::linger_close() {
   lingering_ = true;
   linger_left_ = kLingerBytes;
   deadline_.expire_after(kLingerSeconds);  // on_deadline() ends the drain
-  // A read in flight (on the TLS stream, possibly) must complete first:
-  // on_read() then continues here.
-  if (!reading_) linger_read();
+  if (!reading_) {
+    linger_read();
+    return;
+  }
+  // A read is in flight (the handler answered mid-upload): the close must
+  // not wait for the client's next bytes.
+  if (!t_->ssl()) {
+    // Plain TCP: half-close now; that read goes on as the first drain read.
+    linger_half_closed_ = true;
+    asio::error_code ec;
+    t_->socket().shutdown(tcp::socket::shutdown_send, ec);
+    if (ec) finish_linger();
+    return;
+  }
+  // TLS: close_notify cannot be written while the stream's read operation
+  // runs. Cancel it; on_read() sees operation_aborted and goes on to
+  // close_notify. A cancelled read only abandons a partial record (still
+  // buffered, never decrypted; nothing reads the stream afterwards). Only a
+  // read that was itself writing (a TLS 1.3 KeyUpdate answer) could leave a
+  // partial record before the close_notify: the client then sees a broken
+  // record instead of a clean close, on a connection that is closing anyway.
+  asio::error_code ec;
+  t_->socket().cancel(ec);
+  if (ec) finish_linger();
 }
 
 void H1ServerConn::linger_read() {

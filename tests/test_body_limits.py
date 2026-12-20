@@ -87,6 +87,12 @@ def make_app(events: list[str] | None = None) -> Application:
         await resp.write_eof()
         return resp
 
+    @app.post("/first")
+    async def first(request: Request) -> Response:
+        async for chunk in request.iter_chunks():  # answers mid-upload
+            return Response(text=str(len(chunk)))
+        return Response(text="empty")
+
     @app.post("/late", max_body_size=100_000)
     async def late(request: Request) -> Response:
         await request.read()
@@ -296,6 +302,13 @@ def _closed(sock: socket.socket, timeout: float = 5) -> bool:
     return True
 
 
+def _tls_client_context(pki: Any) -> ssl.SSLContext:
+    """A raw Python ssl client context trusting the test CA (TLS 1.2 or newer)."""
+    ctx = ssl.create_default_context(cafile=str(pki.ca))
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
+
+
 def _chunked(body: bytes, size: int = 300) -> bytes:
     out = b""
     for i in range(0, len(body), size):
@@ -446,7 +459,7 @@ def test_http1_lingering_close_keeps_the_response(serve, request_bytes: bytes) -
 def test_http1_lingering_close_over_tls_sends_close_notify(serve, pki, version: str) -> None:
     """Over TLS the lingering close sends close_notify before the FIN: a
     close-delimited HTTP/1.0 response can be told from a truncated one."""
-    ctx = ssl.create_default_context(cafile=str(pki.ca))
+    ctx = _tls_client_context(pki)
     with (
         serve(make_app(), limits=LIMITS, tls=pki.server_tls()) as srv,
         socket.create_connection(("127.0.0.1", _port(srv))) as raw,
@@ -458,6 +471,35 @@ def test_http1_lingering_close_over_tls_sends_close_notify(serve, pki, version: 
         while chunk := s.recv(65536):  # SSLEOFError on an EOF without close_notify
             out += chunk
     assert out.startswith(f"{version} 200 ".encode()) and out.endswith(b"not read"), out[:200]
+
+
+@pytest.mark.parametrize("tls", [False, True], ids=["tcp", "tls"])
+def test_http1_lingering_close_with_a_read_in_flight(serve, pki, tls: bool) -> None:
+    """The handler answers mid-upload and the client stalls, a socket read
+    still in flight: the close (close_notify over TLS, then FIN) must not
+    wait for that read, nor for the 2 s drain bound."""
+    with (
+        serve(make_app(), limits=LIMITS, tls=pki.server_tls() if tls else None) as srv,
+        socket.create_connection(("127.0.0.1", _port(srv))) as raw,
+    ):
+        s = raw
+        if tls:
+            ctx = _tls_client_context(pki)
+            s = ctx.wrap_socket(raw, server_hostname="localhost", suppress_ragged_eofs=False)
+        # 900 bytes declared (streamed: over the 512 B inline limit), 600 sent, then nothing.
+        s.sendall(b"POST /first HTTP/1.1\r\nHost: x\r\nContent-Length: 900\r\n\r\n" + b"y" * 600)
+        s.settimeout(5)
+        out = b""
+        while not _response_complete(out):
+            chunk = s.recv(65536)
+            assert chunk, out[:200]
+            out += chunk
+        start = time.monotonic()
+        assert out.startswith(b"HTTP/1.1 200 ") and b"connection: close" in out.lower(), out[:200]
+        assert s.recv(65536) == b""  # SSLEOFError without close_notify
+        assert time.monotonic() - start < 0.5
+        if tls:
+            s.close()
 
 
 def test_http1_lingering_connection_does_not_delay_stop(serve) -> None:
