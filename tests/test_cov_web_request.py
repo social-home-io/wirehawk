@@ -486,6 +486,15 @@ def test_request_query_agrees_with_request_url_h2(serve, path, query_string, que
     assert unquote(got["url_path"]) == got["path"]
 
 
+def test_request_query_hash_is_escaped_h1(serve):
+    """HTTP/1 passes "#" in a query too: escaped as in request.url.query, decoded in request.query."""
+    with serve(_query_echo_app()) as srv:
+        head, body = raw_request(srv, b"GET /s?k=a#b HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n")
+    assert head.startswith(b"HTTP/1.1 200"), head
+    got = json.loads(body)
+    assert (got["query_string"], got["url_query"], got["query"]) == ("k=a%23b", "k=a%23b", {"k": "a#b"})
+
+
 @pytest.mark.parametrize(
     "request_line",
     [

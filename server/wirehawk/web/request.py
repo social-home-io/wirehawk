@@ -59,9 +59,9 @@ class BaseRequest:
         raw_path, sep, qs = target.partition("?")
         self._raw_path = raw_path
         if not qs.isascii() or "#" in qs:
-            # Raw non-ASCII bytes or "#" (HTTP/2, HTTP/3; the engine passes bytes
-            # as Latin-1): percent-encoded as in request.url.query, so query
-            # values decode as UTF-8 like the path.
+            # "#" (any protocol) or raw non-ASCII bytes (HTTP/2, HTTP/3; the
+            # engine passes bytes as Latin-1): percent-encoded as in
+            # request.url.query, so query values decode as UTF-8 like the path.
             qs = _escape_target(qs)
         self._query_string = qs if sep else ""
         if not raw_path.isascii():
