@@ -328,8 +328,9 @@ def test_rejected_error_page_is_logged_as_aborted(serve, caplog, mode):
     assert any('"GET / HTTP/1.1" aborted ' in line for line in access_lines(caplog))
 
 
+@pytest.mark.parametrize("how", ["send", "prepare"])
 @pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
-def test_manual_send_after_abort_skips_prepare_hook(serve, caplog, mode):
+def test_manual_send_after_abort_skips_prepare_hook(serve, caplog, mode, how):
     app = Application()
     prepared: list[str] = []
 
@@ -342,14 +343,19 @@ def test_manual_send_after_abort_skips_prepare_hook(serve, caplog, mode):
 
     def send_sync(request: SyncRequest) -> None:
         request.abort()
-        Response().send_sync(request)
+        if how == "send":
+            Response().send_sync(request)
+        else:
+            StreamResponse().prepare_sync(request)
 
     app.on_response_prepare.append(hook)
-    app.get("/")(send if mode is ExecutionMode.AUTO else send_sync)
+    app.get("/")(send if mode is ExecutionMode.AUTO and how == "send" else send_sync)
     with caplog.at_level(logging.INFO), serve(app, mode=mode, access_log=AccessLogConfig(enabled=True)) as srv:
         assert http1_get(srv.server.addresses[0].port, "/") == b""
     assert prepared == []
     assert any('"GET / HTTP/1.1" aborted ' in line for line in access_lines(caplog))
+    # The refused send fails as closed (a debug line), not as a handler bug.
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
 
 
 @pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
@@ -394,7 +400,7 @@ def post_oversized_raw(port: int, path: str, size: int = 5000) -> tuple[str, byt
 
 @pytest.mark.parametrize("middleware", [False, True])
 @pytest.mark.parametrize("how", ["bug", "abort"])
-@pytest.mark.parametrize("handler", ["async", "sync"])
+@pytest.mark.parametrize("handler", ["async", "sync", "sync-manual"])
 @pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
 def test_rejected_body_after_the_response_started_drops_the_connection(serve, caplog, mode, handler, how, middleware):
     # Regression: once a response has started, the protocol cannot send its 413 any more,
@@ -437,7 +443,21 @@ def test_rejected_body_after_the_response_started_drops_the_connection(serve, ca
     def upload_sync(request: SyncRequest) -> StreamResponse:
         return StreamResponse(content=body(request))
 
-    app.post("/", max_body_size=10)(upload if handler == "async" else upload_sync)
+    def upload_sync_manual(request: SyncRequest) -> StreamResponse:
+        resp = StreamResponse()
+        resp.prepare_sync(request)
+        resp.write_sync(b"started\n")
+        try:
+            request.content.read()
+        except HTTPRequestEntityTooLarge:
+            if how == "abort":
+                request.abort()
+                return resp
+            raise RuntimeError("bug after 413") from None
+        return resp
+
+    handlers = {"async": upload, "sync": upload_sync, "sync-manual": upload_sync_manual}
+    app.post("/", max_body_size=10)(handlers[handler])
     with caplog.at_level(logging.INFO), serve(app, mode=mode, access_log=AccessLogConfig(enabled=True)) as srv:
         end, out = post_oversized_raw(srv.server.addresses[0].port, "/")
     assert end in ("closed", "reset")

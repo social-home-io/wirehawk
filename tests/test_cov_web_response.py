@@ -135,7 +135,7 @@ def test_iterable_bodies_and_sse(serve):
         r = c.get("/sync-async-iter")
         assert r.status_code == 500
         r = c.get("/sync-prepare")
-        assert r.text == "StreamResponse.prepare() needs an async Request; pass content= in sync handlers"
+        assert r.text == "StreamResponse.prepare() needs an async Request; use prepare_sync() in sync handlers"
         r = c.get("/sse-sync")
         assert r.headers["content-type"] == "text/event-stream"
         assert r.headers["cache-control"] == "x"  # caller's header kept

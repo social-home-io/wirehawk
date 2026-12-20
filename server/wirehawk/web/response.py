@@ -22,6 +22,7 @@ from wirehawk.json import JSONCodec, default_codec
 from .exceptions import HTTPNotFound, HTTPRequestRangeNotSatisfiable
 
 if TYPE_CHECKING:
+    from ._channel import AsyncChannel
     from ._prepare import ResponsePrepare
     from .request import BaseRequest, Request, SyncRequest
 
@@ -64,12 +65,19 @@ class StreamResponse:
     ``headers`` already has one: an explicit header wins.
 
     Either pass ``content`` (an iterable or async iterable of chunks, usable
-    from sync and async handlers) or, in async handlers, drive it manually::
+    from sync and async handlers) or drive it manually, in async handlers::
 
         resp = StreamResponse()
         await resp.prepare(request)
         await resp.write(b"...")
         await resp.write_eof()
+
+    and with the blocking form in sync handlers::
+
+        resp = StreamResponse()
+        resp.prepare_sync(request)
+        resp.write_sync(b"...")
+        resp.write_eof_sync()
     """
 
     __slots__ = ("_channel", "_content", "_cookies", "_eof", "_prepared", "_reason", "headers", "status")
@@ -196,13 +204,17 @@ class StreamResponse:
             prep.run_sync(request, self)
             request._channel.prepare_state = (self, _HOOKS_DONE)
 
-    # ------------------------------------------------------------ manual streaming (async handlers)
+    # ------------------------------------------------------------ manual streaming
+    # The async form (prepare / write / write_eof) for async handlers, the
+    # blocking form (*_sync) for plain ones; both behave the same. A response
+    # prepared by a sync handler behind async middlewares may be continued in
+    # the async form on the event loop (the dispatcher finishes it there).
     async def prepare(self, request: Request) -> None:
         """Send the status line and headers (after the ``on_response_prepare`` hooks ran)."""
+        if not request._channel.is_async:
+            raise TypeError("StreamResponse.prepare() needs an async Request; use prepare_sync() in sync handlers")
         if self._prepared:
             return
-        if not request._channel.is_async:
-            raise TypeError("StreamResponse.prepare() needs an async Request; pass content= in sync handlers")
         prep = request.app._response_prepare
         if prep is not None:
             await self._prepare_async(prep, request)
@@ -215,24 +227,78 @@ class StreamResponse:
             raise RuntimeError("call prepare() before write()")
         if self._eof:
             raise RuntimeError("response already finished")
+        ch = self._channel if self._channel.is_async else self._async_channel("write")
         if data:
-            await self._channel.write(data.encode() if isinstance(data, str) else data)
+            await ch.write(data.encode() if isinstance(data, str) else data)
 
     async def write_eof(self, trailers: HeadersInput = None) -> None:
         if self._eof:
             return
         if not self._prepared:
             raise RuntimeError("call prepare() before write_eof()")
+        ch = self._channel if self._channel.is_async else self._async_channel("write_eof")
         self._eof = True
-        await self._channel.finish(Headers(trailers).multi_items() if trailers else None)
+        await ch.finish(Headers(trailers).multi_items() if trailers else None)
+
+    def prepare_sync(self, request: SyncRequest) -> None:
+        """Blocking :meth:`prepare` for ``def`` handlers: send the status line and headers."""
+        if request._channel.is_async:
+            raise TypeError("StreamResponse.prepare_sync() needs a SyncRequest; use await prepare() in async handlers")
+        if self._prepared:
+            return
+        prep = request.app._response_prepare
+        if prep is not None:
+            self._prepare_sync(prep, request)
+        self._channel = request._channel
+        self._prepared = True
+        self._channel.start(self.status, self.wire_headers())
+
+    def write_sync(self, data: bytes | str) -> None:
+        """Blocking :meth:`write`: returns once the chunk was handed over (waits while the peer is slow)."""
+        if not self._prepared:
+            raise RuntimeError("call prepare_sync() before write_sync()")
+        if self._eof:
+            raise RuntimeError("response already finished")
+        ch = self._channel
+        if ch.is_async:
+            raise TypeError("StreamResponse.write_sync() on a response prepared with prepare(); use await write()")
+        if data:
+            ch.write(data.encode() if isinstance(data, str) else data)
+
+    def write_eof_sync(self, trailers: HeadersInput = None) -> None:
+        """Blocking :meth:`write_eof`: finish the body (with optional trailers)."""
+        if self._eof:
+            return
+        if not self._prepared:
+            raise RuntimeError("call prepare_sync() before write_eof_sync()")
+        ch = self._channel
+        if ch.is_async:
+            raise TypeError(
+                "StreamResponse.write_eof_sync() on a response prepared with prepare(); use await write_eof()"
+            )
+        self._eof = True
+        ch.finish(Headers(trailers).multi_items() if trailers else None)
+
+    def _async_channel(self, method: str) -> AsyncChannel:
+        """The async channel to continue a stream prepared with :meth:`prepare_sync` on.
+
+        That is the async request's channel when the sync handler ran behind
+        async middlewares and this runs on its event loop; otherwise there is
+        no async form of this exchange.
+        """
+        parent: AsyncChannel | None = self._channel._parent
+        if parent is not None and asyncio.get_running_loop() is parent._loop:
+            self._channel = parent
+            return parent
+        raise TypeError(f"StreamResponse.{method}() on a response prepared with prepare_sync(); use {method}_sync()")
 
     # ------------------------------------------------------------ dispatcher hooks
     async def send_async(self, request: Request) -> None:
         if self._eof:
             return
-        await self.prepare(request)
         content = self._content
         try:
+            await self.prepare(request)
             if isinstance(content, AsyncIterable):
                 async for chunk in content:
                     await self.write(chunk)
@@ -251,21 +317,14 @@ class StreamResponse:
         content = self._content
         if isinstance(content, AsyncIterable):
             raise TypeError("async iterable content needs an async handler")
-        prep = request.app._response_prepare
-        if prep is not None:
-            self._prepare_sync(prep, request)
-        ch = request._channel
-        self._prepared = True
         try:
-            ch.start(self.status, self.wire_headers())
+            self.prepare_sync(request)
             for chunk in content or ():
-                if chunk:
-                    ch.write(chunk.encode() if isinstance(chunk, str) else chunk)
+                self.write_sync(chunk)
         finally:
             if inspect.isgenerator(content):  # run its cleanup now (see send_async)
                 content.close()
-        self._eof = True
-        ch.finish(None)
+        self.write_eof_sync()
 
     def __repr__(self) -> str:
         return f"<{type(self).__name__} {self.status} {self.reason}>"

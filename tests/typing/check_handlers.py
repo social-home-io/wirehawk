@@ -312,3 +312,26 @@ def sync_body_streams(request: SyncRequest) -> None:
     for part in reader:
         assert_type(part, SyncBodyPartReader)
         assert_type(part.read_chunk(), bytes)
+
+
+# ------------------------------------------------------------------ manual streaming, both forms
+async def async_stream(request: Request) -> StreamResponse:
+    resp = StreamResponse(content_type="text/plain")
+    assert_type(await resp.prepare(request), None)
+    assert_type(await resp.write(b"bytes"), None)
+    assert_type(await resp.write("text"), None)
+    assert_type(await resp.write_eof(trailers={"X-Checksum": "abc"}), None)
+    resp.prepare_sync(request)  # type: ignore[arg-type]
+    return resp
+
+
+def sync_stream(request: SyncRequest) -> StreamResponse:
+    resp = StreamResponse(content_type="text/plain")
+    assert_type(resp.prepare_sync(request), None)
+    assert_type(resp.write_sync(b"bytes"), None)
+    assert_type(resp.write_sync("text"), None)
+    assert_type(resp.write_eof_sync(trailers=[("X-Checksum", "abc")]), None)
+    resp.write_eof_sync()
+    resp.write_sync(1)  # type: ignore[arg-type]
+    resp.prepare(request)  # type: ignore[arg-type, unused-coroutine]
+    return resp
