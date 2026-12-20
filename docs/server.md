@@ -81,6 +81,50 @@ overhead for blocking code).
 
 See [request limits and state](requests.md), [class-based views](views.md) and [access logging](logging.md).
 
+## Response hooks
+
+`app.on_response_prepare` (aiohttp's name and signature) holds hooks called
+as `hook(request, response)` right before a response's status line and
+headers are sent, e.g. for security or CORS headers:
+
+```python
+async def security_headers(request: BaseRequest, response: StreamResponse) -> None:
+    response.headers.setdefault("X-Frame-Options", "DENY")
+
+
+def nosniff(request: BaseRequest, response: StreamResponse) -> None:  # plain def works too
+    response.headers["X-Content-Type-Options"] = "nosniff"
+
+
+app.on_response_prepare += [security_headers, nosniff]
+```
+
+- They run once per response, in order: handler and middleware responses,
+  `StreamResponse.prepare()` (before the head goes out), `content=`
+  iterables, `FileResponse` / static files (after Content-Type, ETag,
+  Content-Length and range are known; 206/304/416 included),
+  `HTTPException`s, the 500 page of a failing handler and unmatched 404/405.
+  A hook may change headers, cookies, `status` and a `Response`'s `body`.
+- Async and plain hooks work in both execution modes and with sync and
+  async handlers. `request` is the `Request` or `SyncRequest` of the
+  handler. Async hooks of responses sent from a worker thread run on the
+  event loop (`THREADED`: the lifecycle hook loop) while the thread waits;
+  plain hooks run in the sending thread, so they must not block the loop.
+- Automatic compression runs after the hooks: they see the uncompressed
+  body, and a hook-set `Vary: Origin` becomes `Vary: Origin, Accept-Encoding`.
+- A hook that raises discards the response: none of its changes are sent.
+  The client gets a 500 (or the hook's `HTTPException`), which itself
+  goes through the hooks; if they fail on it too, the connection is closed.
+  A failed `prepare()` cannot be retried. Header names must be tokens and
+  values free of CR/LF/NUL after the hooks (else: 500).
+- Hooks are read when the server starts (after `on_startup`). Nothing runs
+  per response when there are none.
+- Not covered: WebSocket handshakes (101) and the errors the server sends
+  before Python sees a request (HTTP/1 400, 408, 413, 414, 431, 501, 505;
+  HTTP/2 and HTTP/3 400, 413, 431, 500). For those, give static headers:
+  `ServerConfig(error_headers={"X-Frame-Options": "DENY"})` (token names,
+  ASCII values, no framing fields such as Content-Length or Connection).
+
 ## HTTP exceptions
 
 Handlers raise `HTTPException` subclasses named as in aiohttp

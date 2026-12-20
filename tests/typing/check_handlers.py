@@ -265,5 +265,6 @@ def wrong_prepare_hook(request: BaseRequest) -> None: ...
 app.on_response_prepare.append(async_prepare_hook)
 app.on_response_prepare.append(sync_prepare_hook)
 app.on_response_prepare.append(lambda request, response: None)
+app.on_response_prepare += [async_prepare_hook, sync_prepare_hook]  # the README example
 app.on_response_prepare.append(wrong_prepare_hook)  # type: ignore[arg-type]
 assert_type(app.on_response_prepare, list[ResponsePrepareHook])
