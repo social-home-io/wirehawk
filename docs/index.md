@@ -1,19 +1,20 @@
-# Wirehawk for Python
+# Wirehawk
 
-Send HTTP requests and serve Python applications with synchronous or asynchronous
-code. Wirehawk supports HTTP/1.1, HTTP/2, HTTP/3, WebSockets and mutual TLS.
+Fast HTTP for Python. Build clients and servers with sync or async code.
+
+**HTTP/1.1 · 2 · 3** **WebSockets** **mTLS**
 
 ::::{grid} 1 1 2 2
 :gutter: 2
 
-:::{grid-item-card} HTTP client →
+:::{grid-item-card} {octicon}`paper-airplane` HTTP client
 :link: client
 :link-type: doc
 
 Send JSON, reuse connections and stream downloads.
 :::
 
-:::{grid-item-card} HTTP server →
+:::{grid-item-card} {octicon}`server` HTTP server
 :link: server
 :link-type: doc
 
