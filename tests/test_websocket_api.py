@@ -128,7 +128,7 @@ def drip_app() -> Application:
     async def quiet(request: Request) -> None:
         async with await request.websocket() as ws:
             async for msg in ws:
-                await asyncio.sleep(0.15)
+                await asyncio.sleep(0.5)  # well above the short client timeouts, even on slow CI runners
                 if msg.type is WSMsgType.BINARY:
                     await ws.send_bytes(msg.data)
                 else:
