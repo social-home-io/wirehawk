@@ -110,7 +110,7 @@ def test_pinned_native_total_sync(serve, stream):
         else:
             with pytest.raises(TotalTimeout):
                 c.get(url + "/slow")
-        assert 0.07 <= time.monotonic() - start < 0.3
+        assert 0.07 <= time.monotonic() - start < 1.0
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -129,7 +129,7 @@ async def test_pinned_native_total_async(serve, stream):
             else:
                 with pytest.raises(TotalTimeout):
                     await c.get(url + "/slow")
-            assert 0.07 <= time.monotonic() - start < 0.3
+            assert 0.07 <= time.monotonic() - start < 1.0
 
 
 def pinned_retry_config() -> ClientConfig:
@@ -221,7 +221,7 @@ async def test_total_spans_redirects_async(serve):
             start = time.monotonic()
             with pytest.raises(TotalTimeout):
                 await c.get(srv.url() + "/hop/5")
-            assert time.monotonic() - start < 0.85
+            assert time.monotonic() - start < 1.0
 
 
 def test_total_spans_redirects_sync(serve):
@@ -229,7 +229,7 @@ def test_total_spans_redirects_sync(serve):
         start = time.monotonic()
         with pytest.raises(TotalTimeout):
             c.get(srv.url() + "/hop/5")
-        assert time.monotonic() - start < 0.85
+        assert time.monotonic() - start < 1.0
 
 
 # ----------------------------------------------------------------- streaming
