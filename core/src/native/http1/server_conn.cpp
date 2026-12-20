@@ -529,7 +529,9 @@ void H1ServerConn::dispatch() {
 
 void H1ServerConn::body_wanted(H1Exchange* ex) {
   if (ex != cur_.get()) return;
-  if (held_) {  // the read committed a cap the declared length fits in
+  // The read committed a cap the declared length fits in. Never after a
+  // rejection: fail_request() paused the parser for good.
+  if (held_ && !ex->body_failed()) {
     held_ = false;
     paused_ = false;
   }

@@ -409,6 +409,37 @@ def test_http1_held_expect_body_sent_anyway(serve) -> None:
     assert events == ["ignore"]
 
 
+def test_http1_expect_chunked_over_lowered_cap(serve) -> None:
+    """Expect: 100-continue with a chunked body (sent anyway, a request
+    pipelined behind it) over a lowered route cap: no 100, 413 and close,
+    the pipelined request is never dispatched."""
+    events: list[str] = []
+    with serve(make_app(events), limits=LIMITS) as srv, socket.create_connection(("127.0.0.1", _port(srv))) as s:
+        head = b"POST /tiny HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n"
+        s.sendall(head + _chunked(b"y" * 100) + GET_RECORD)
+        out = _recv_all(s)
+    assert out.startswith(b"HTTP/1.1 413 "), out[:200]
+    assert b"100 Continue" not in out and out.count(b"HTTP/1.1 ") == 1
+    assert b"connection: close" in out.lower()
+    assert "get" not in events
+
+
+def test_http1_expect_inline_body_over_lowered_cap_with_pipelined_request(serve) -> None:
+    """An inline Expect body over a lowered route cap: 100 Continue, then 413
+    and close once it is read; the request pipelined behind the body is never
+    dispatched."""
+    events: list[str] = []
+    with serve(make_app(events), limits=LIMITS) as srv, socket.create_connection(("127.0.0.1", _port(srv))) as s:
+        s.sendall(b"POST /tiny HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\nExpect: 100-continue\r\n\r\n")
+        s.settimeout(5)
+        assert s.recv(65536) == b"HTTP/1.1 100 Continue\r\n\r\n"
+        s.sendall(b"y" * 100 + GET_RECORD)
+        out = _recv_all(s)
+    assert out.startswith(b"HTTP/1.1 413 ") and out.count(b"HTTP/1.1 ") == 1, out[:200]
+    assert b"connection: close" in out.lower()
+    assert "get" not in events
+
+
 @pytest.mark.parametrize("size", [100, 2000], ids=["inline", "held"])
 def test_http1_over_cap_after_response_started(serve, size: int) -> None:
     """The response is already under way: the reader gets
