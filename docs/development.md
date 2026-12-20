@@ -1,0 +1,51 @@
+# Development
+
+Test and tool dependencies are defined once, in `requirements-test.txt`
+(pytest, pytest-asyncio, pytest-timeout, pytest-cov, cryptography, aioquic, h2) and
+`requirements-dev.txt` (adds ruff, mypy, build tools, h2/hypercorn interop
+peers); CI and the wheel builds install the same files.
+
+```bash
+python -m venv .venv && . .venv/bin/activate
+pip install -r requirements-dev.txt
+pip install -e ./core -e ./client -e ./server -e ./pytest-plugin
+pytest
+```
+
+Before pushing, run what the CI lint job runs:
+
+```bash
+ruff check . && ruff format --check .
+mypy -p wirehawk.client -p wirehawk.web -p wirehawk.http -p wirehawk.tls -p wirehawk.websocket -p wirehawk.testing
+mypy tests/typing                       # typing checks of the public API (expected errors are type: ignore'd)
+python scripts/check_version.py
+python scripts/sync_readme.py --check   # meta/README.md is generated: edit README.md, then run it without --check
+```
+
+CI (`.github/workflows/`): `ci.yml` runs lint, the test suite on Linux
+x86_64/aarch64 and macOS for CPython 3.12–3.15 (with a 99% Python line coverage
+gate on Linux x86_64 with CPython 3.14), ASan/UBSan and fuzz smoke tests;
+`wheels.yml` builds the release artefacts (see above) with cibuildwheel and runs
+the full pytest suite against every `wirehawk-core` wheel, including musllinux;
+`native-deps.yml` checks the C/C++ libraries pinned in
+`core/cmake/WirehawkDeps.cmake` weekly (`python scripts/check_native_deps.py`)
+and keeps one issue listing outdated ones; `release-drafter.yml` keeps the
+draft release and labels pull requests, and `labels.yml` syncs
+`.github/labels.yml`. Dependabot covers GitHub Actions and Python
+dependencies.
+
+Native options (CMake, `core/`): `WIREHAWK_SANITIZE` (ASan/UBSan),
+`WIREHAWK_NATIVE_TESTS`, `WIREHAWK_FUZZ`, `WIREHAWK_WERROR` (warnings in
+wirehawk's own code are errors; on in the CI sanitizer build). Set `WIREHAWK_DEPS_CACHE` to a
+directory to keep downloaded dependency archives between builds.
+
+## Build the documentation
+
+Run these commands from the repository root in a virtual environment. The documentation build does not require the native extension.
+
+```bash
+python -m pip install -r docs/requirements.txt
+python -m sphinx -W -b html docs build/docs
+```
+
+Open `build/docs/index.html` locally. Edit the Markdown files in `docs/` and add new pages to the navigation in `docs/index.md`. Pull requests build the site with warnings treated as errors. Pushes to `main` publish it through GitHub Pages.

@@ -326,7 +326,7 @@ def test_access_log_config_type_hints_resolve_at_runtime():
 
 @HANDLERS
 def test_redacting_formatter_uses_the_decoded_route(serve, caplog, sync, mode):
-    """The README's advice: redact from ``match_info`` (decoded), not with a regex on ``raw_path``."""
+    """The guide's advice: redact from ``match_info`` (decoded), not with a regex on ``raw_path``."""
     app = Application()
     if sync:
 

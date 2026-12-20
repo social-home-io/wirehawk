@@ -1,5 +1,5 @@
 # Development and CI tooling: `pip install -r requirements-dev.txt`, then the
-# packages themselves (see README "Development").
+# packages themselves (see docs/development.md).
 -r requirements-test.txt
 
 # Lint and type checks (ci.yml lint job). mypy checks the sources without

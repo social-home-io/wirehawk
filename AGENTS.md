@@ -27,9 +27,9 @@ streaming and context-manager behaviour.
   Where one class serves both forms (such as `TestServer`), the method names follow the same
   pattern as the pairs above. Everything else (method names, parameters, return values,
   exceptions) is identical.
-- Tests cover both forms, and so do the typing checks in `tests/typing/`. The README
+- Tests cover both forms, and so do the typing checks in `tests/typing/`. The site
   documents both, or says once that a feature works the same in both.
-- If a feature genuinely cannot work in one form, document the reason in the README and the
+- If a feature genuinely cannot work in one form, document the reason in `docs/` and the
   pull request. Make it fail as early as it can be detected: at application or server start
   where possible (as `Server` does for handlers and middlewares that don't fit the dispatch
   mode), otherwise at the first call, with a `TypeError` that names the alternative.
@@ -40,6 +40,19 @@ Known gaps (close them in their own pull requests; don't copy them):
   only stream by returning an iterable `content=`.
 - The module-level helpers in `wirehawk.client.api` (`wirehawk.get()` & co.) are sync only.
 - The `wirehawk_server` fixture is async only.
+
+## Documentation
+
+- `docs/` is the source of truth for user and contributor documentation. Update the
+  relevant pages in the same change as any API, behaviour, default, platform support,
+  installation, testing or development workflow change. Review examples for both
+  sync and async users and explain any migration steps.
+- Keep repository and package READMEs to short summaries and links. Put guides,
+  examples and reference material in `docs/` only. If the root summary changes,
+  regenerate `meta/README.md` with `python scripts/sync_readme.py`.
+- Add new pages to the navigation in `docs/index.md`. Install `docs/requirements.txt`
+  with pip and run `python -m sphinx -W -b html docs build/docs` after documentation
+  changes. Check new examples against the current implementation.
 
 ## Tests
 
@@ -71,7 +84,7 @@ ruff check . && ruff format --check .
 mypy -p wirehawk.client -p wirehawk.web -p wirehawk.http -p wirehawk.tls -p wirehawk.websocket -p wirehawk.testing
 mypy tests/typing
 python scripts/check_version.py
-python scripts/sync_readme.py --check   # edit README.md, then run it without --check
+python scripts/sync_readme.py --check
 python -m pytest -q --timeout=300 --cov=wirehawk --cov-report=term-missing:skip-covered \
     --cov-precision=6 --cov-fail-under=99
 ```

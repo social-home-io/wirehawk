@@ -1,0 +1,14 @@
+.sidebar-brand-text { font-weight: 750; letter-spacing: -.04em; }
+.sidebar-brand-text::before {
+  content: "";
+  display: inline-block;
+  width: 1.25em;
+  height: .95em;
+  margin-right: .3em;
+  background: var(--color-brand-primary);
+  clip-path: polygon(0 0, 70% 22%, 100% 14%, 74% 48%, 46% 100%, 55% 52%, 25% 60%, 41% 40%);
+}
+h1, h2 { letter-spacing: -.035em; }
+.highlight, .highlight pre { border-radius: .5rem; }
+.sd-card { border-radius: .6rem; }
+.sd-card-title, .sd-card.sd-card-hover:hover { color: var(--color-brand-content); }
