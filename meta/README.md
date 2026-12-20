@@ -434,6 +434,17 @@ Handlers raise `HTTPException` subclasses named as in aiohttp
 `Maximum request body size {max_size} exceeded, actual body size {actual_size}`
 (both sizes are optional).
 
+A client that disconnects does not cancel its handler (aiohttp's
+`handler_cancellation=False`): when an HTTP/1.1 or HTTP/2 connection closes
+or an HTTP/2 stream is reset, an `async def` handler keeps running (it gets
+no `CancelledError`) and a `def` handler is not interrupted. Both run to
+completion and their response is discarded; only server shutdown cancels
+handlers. There is no disconnect event: a handler notices when writing a
+streamed response (`StreamResponse.write()`) or reading the request body
+raises `ConnectionClosedError`. A generator or async generator passed as
+`StreamResponse(content=...)` stops at the first failed write and is closed
+right away, so its `finally` blocks run.
+
 Shared application state lives in `app.state` (a plain `dict`); `app["db"]`
 is a shortcut for `app.state["db"]`. `Application` is not a mapping:
 `app.get(path)` is always the GET route decorator.
