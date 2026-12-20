@@ -23,8 +23,6 @@ constexpr size_t kMaxReadBuf = 64 * 1024;
 constexpr double kLingerSeconds = 2.0;
 constexpr size_t kLingerBytes = 256 * 1024;
 
-const char* kBadRequest =
-    "HTTP/1.1 %d %s\r\nContent-Type: text/plain\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s";
 
 // An HTTP/1.1 connection upgraded to a WebSocket stays registered with the
 // server, under the connection's id, through this adapter: shutdown reaches
@@ -873,12 +871,29 @@ void H1ServerConn::fail_request(int status, const char* why) {
     release_exchange(*cur_, why);
     cur_.reset();
   }
-  char buf[512];
   std::string msg = why;
   msg += "\n";
-  int n = std::snprintf(buf, sizeof(buf), kBadRequest, status, reason_phrase(status), msg.size(), msg.c_str());
   OutItem it;
-  it.head.assign(buf, static_cast<size_t>(std::max(0, std::min(n, static_cast<int>(sizeof(buf) - 1)))));
+  std::string& out = it.head;
+  char num[24];
+  out.reserve(160 + msg.size());
+  out += "HTTP/1.1 ";
+  auto r = std::to_chars(num, num + sizeof(num), status);
+  out.append(num, r.ptr);
+  out += ' ';
+  out += reason_phrase(status);
+  out += "\r\nContent-Type: text/plain\r\nContent-Length: ";
+  r = std::to_chars(num, num + sizeof(num), msg.size());
+  out.append(num, r.ptr);
+  out += "\r\nConnection: close\r\n";
+  for (const auto& [k, v] : cfg_.error_headers) {  // ServerConfig.error_headers (validated in Python)
+    out += k;
+    out += ": ";
+    out += v;
+    out += "\r\n";
+  }
+  out += "\r\n";
+  out += msg;
   closing_ = true;
   queue_write(std::move(it));
 }

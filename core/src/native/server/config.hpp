@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <string>
 
+#include "base/common.hpp"
+
 namespace wh {
 
 struct ServerLimits {
@@ -68,6 +70,11 @@ struct ServerConfig {
   std::string server_header = "wirehawk";  // empty: omit
   bool date_header = true;
   std::string alt_svc;  // computed when HTTP/3 listeners exist
+  // Added to the error responses the server answers itself, before (or
+  // without) the application seeing the request: 400, 408, 413, 414, 431,
+  // 501, 505 (HTTP/1), 400/413/431/500 (HTTP/2, HTTP/3). Validated by the
+  // Python side (token names, no CR/LF/NUL, no framing fields).
+  Headers error_headers;
 };
 
 }  // namespace wh

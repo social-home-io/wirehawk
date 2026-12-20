@@ -21,6 +21,8 @@ from wirehawk.web import (
     HTTPForbidden,
     Request,
     Response,
+    ServerConfig,
+    ServerLimits,
     StreamResponse,
     SyncRequest,
 )
@@ -619,3 +621,92 @@ async def test_sync_handler_async_hook_runs_on_the_loop(serve):
         async with AsyncClient(config=CFG) as c:
             assert (await c.get(srv.url())).text == "ok"
         assert loops == [srv._loop]
+
+
+# ------------------------------------------------------------------ native error responses: ServerConfig.error_headers
+SECURITY = {"X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff"}
+
+
+def error_headers_app() -> tuple[Application, list[int]]:
+    app = Application(config=ServerConfig(error_headers=SECURITY))
+    calls: list[int] = []
+
+    @app.post("/")
+    async def index(request: Request) -> Response:
+        return Response(body=await request.read())
+
+    app.on_response_prepare.append(lambda request, response: calls.append(response.status))
+    return app, calls
+
+
+@pytest.mark.parametrize(
+    ("raw", "status"),
+    [
+        (b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5000\r\n\r\n", 413),
+        (b"GET / HTTP/1.1\r\nHost: x\r\nX-Big: " + b"a" * 2000 + b"\r\n\r\n", 431),
+        (b"GET / HTTP/1.1\r\n\r\n", 400),  # no Host
+        (b"GET / HTTP/2.0\r\nHost: x\r\n\r\n", 505),
+    ],
+)
+def test_native_http1_errors_carry_error_headers(serve, raw, status):
+    app, calls = error_headers_app()
+    with serve(app, limits=ServerLimits(max_body_size=1024, max_header_size=1024)) as srv:
+        out = raw_request(srv.server.addresses[0].port, raw)
+    head, _, body = out.partition(b"\r\n\r\n")
+    lines = head.split(b"\r\n")
+    assert lines[0].startswith(b"HTTP/1.1 %d " % status), out
+    assert b"X-Frame-Options: DENY" in lines and b"X-Content-Type-Options: nosniff" in lines
+    assert b"Content-Type: text/plain" in lines and b"Connection: close" in lines
+    assert int(next(v for k, _, v in (ln.partition(b": ") for ln in lines) if k == b"Content-Length")) == len(body)
+    assert calls == []  # the application never saw the request: the Python hook cannot run
+
+
+async def test_native_http2_errors_carry_error_headers(serve):
+    app, calls = error_headers_app()
+    cfg = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_2)
+    with serve(app, limits=ServerLimits(max_body_size=1024)) as srv:
+        async with AsyncClient(config=cfg) as c:
+            r = await c.post(srv.url(), content=b"x" * 4096)
+    assert (r.http_version, r.status_code) == ("HTTP/2", 413)
+    assert r.headers["x-frame-options"] == "DENY" and r.headers["x-content-type-options"] == "nosniff"
+    assert calls == []
+
+
+async def test_native_http3_errors_carry_error_headers(serve, pki):
+    app, calls = error_headers_app()
+    cfg = ClientConfig(trust_env=False, tls=pki.client_tls(), http3=True, http_version=HTTPVersion.HTTP_3)
+    with serve(app, tls=pki.server_tls(), http3=True, limits=ServerLimits(max_body_size=1024)) as srv:
+        async with AsyncClient(config=cfg) as c:
+            r = await c.post(srv.url(host="localhost"), content=b"x" * 4096)
+    assert (r.http_version, r.status_code) == ("HTTP/3", 413)
+    assert r.headers["x-frame-options"] == "DENY"
+    assert calls == []
+
+
+def test_error_headers_do_not_touch_application_responses(serve):
+    app, calls = error_headers_app()
+    with serve(app) as srv, Client(config=CFG) as c:
+        r = c.post(srv.url(), content=b"ok")
+    assert r.status_code == 200 and "x-frame-options" not in r.headers
+    assert calls == [200]
+
+
+def test_error_headers_validation():
+    assert ServerConfig(error_headers=[("A", "1"), ("A", "2")]).error_headers == (("A", "1"), ("A", "2"))
+    assert ServerConfig(error_headers={"B": "x"}).error_headers == (("B", "x"),)
+    assert ServerConfig().error_headers == ()
+    for bad, err in (
+        ({"X": "a\r\nInjected: 1"}, ValueError),
+        ({"X": "nul\0"}, ValueError),
+        ({"X": "caf\u00e9"}, ValueError),
+        ({"Bad Name": "v"}, ValueError),
+        ({"": "v"}, ValueError),
+        ({"Content-Length": "0"}, ValueError),
+        ({"connection": "keep-alive"}, ValueError),
+        ({"Transfer-Encoding": "chunked"}, ValueError),
+        ({"X": "v" * 9000}, ValueError),
+        ([("only-one",)], TypeError),
+        ({"X": 1}, ValueError),
+    ):
+        with pytest.raises(err):
+            ServerConfig(error_headers=bad)  # type: ignore[arg-type]
