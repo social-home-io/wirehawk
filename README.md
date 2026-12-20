@@ -93,18 +93,33 @@ to the allowed addresses: Happy Eyeballs only races those and no second DNS
 lookup happens, so DNS rebinding between check and connect is not possible.
 TLS SNI, certificate verification and `Host` / `:authority` still use the
 host name. This applies to every redirect hop, connect retry, WebSocket
-handshake, HTTP/2 and HTTP/3 (forced or via Alt-Svc) connect. Pooled
-connections are keyed by the pinned address set too: a keep-alive
-connection is only reused by a request whose own vetting gave the same
-addresses, and a filter that changes its mind applies to the next request.
+handshake, HTTP/2 and HTTP/3 (forced or via Alt-Svc) connect, the same way
+for `Client` and `AsyncClient`. A pooled keep-alive connection is only
+reused by a request when the address it is connected to is among that
+request's vetted addresses (so rotating DNS answers keep their connection,
+and a filter that changes its mind applies to the next request);
+connection limits still count per host.
 
-* `resolver(host, port) -> addresses` replaces the system resolver (strings
-  or `ipaddress` objects in preference order; raise `OSError` for "no such
-  name"). `AsyncClient` also takes a coroutine function, bounded by the
-  connect timeout. A static answer pins a host to an address of your
-  choice: `resolver=lambda host, port: ["203.0.113.7"]`. Without it the
-  native system resolver is used (bounded by the connect timeout; the
-  connect then gets its own).
+* Without `resolver`, the system resolver (`getaddrinfo`) runs on up to 16
+  background threads, so one name that is slow to resolve does not hold up
+  other requests. Answers are cached per name for 10 seconds (at most 1024
+  names) and concurrent lookups of one name share one call; only the answer
+  is cached, `address_filter` still runs on every request. Waiting is
+  bounded by the connect timeout (`ConnectTimeout`, the connect then gets
+  its own); a lookup that never returns keeps one thread.
+* `resolver(host, port) -> addresses` replaces it (strings or `ipaddress`
+  objects in preference order; raise `OSError` for "no such name"). It is
+  called on every request, without caching: cache in the resolver if
+  needed. A static answer pins a host to an address of your choice:
+  `resolver=lambda host, port: ["203.0.113.7"]`. Both clients call a plain
+  function directly (under `AsyncClient` it runs on, and blocks, the event
+  loop: keep it fast or make it `async`). Only `AsyncClient` takes a
+  coroutine function (awaited, bounded by the connect timeout); `Client`
+  refuses one with `TypeError` at construction. A `TimeoutError` from a
+  resolver becomes `ConnectTimeout`, any other `OSError` a `ConnectError`,
+  in both clients.
+* A pinned request ignores an Alt-Svc HTTP/3 endpoint on another port than
+  the origin's (the filter vetted the origin's port), and keeps using TCP.
 * Addresses reach the filter normalised: IPv4-mapped IPv6
   (`::ffff:127.0.0.1`) as the IPv4 address (which is what gets dialled);
   other IPv6 forms embedding IPv4 (NAT64 `64:ff9b::/96`, 6to4, Teredo,
@@ -117,7 +132,11 @@ addresses, and a filter that changes its mind applies to the next request.
   site-local, multicast, unspecified (`0.0.0.0` and `::` reach the local
   host on Linux), broadcast, reserved, documentation and benchmarking
   ranges, scoped addresses, and IPv6 forms whose embedded IPv4 address is
-  any of those (NAT64 addresses of public IPv4 hosts are allowed). A filter
+  any of those. Only the well-known NAT64 prefix `64:ff9b::/96` is judged
+  by its embedded IPv4 address (NAT64 addresses of public IPv4 hosts are
+  allowed); the local-use `64:ff9b:1::/48` is refused, and a
+  network-specific NAT64 prefix of your network is not recognised: refuse
+  it in your own filter if its embedded addresses can be private. A filter
   of your own should refuse unspecified addresses too.
 * **Proxies.** The proxy's own address is configuration, not a
   destination: it is not filtered. The *target* is resolved and vetted
@@ -126,8 +145,9 @@ addresses, and a filter that changes its mind applies to the next request.
   with CONNECT too instead of forwarded, since a forwarding proxy would
   resolve the name itself), or a SOCKS5 request carrying the IPv4/IPv6
   address. Through a proxy only the first allowed address is used.
-  `socks5h://` (remote DNS) cannot be vetted and is refused with
-  `InvalidRequestError`; use `socks5://`.
+  `socks5h://` (remote DNS) cannot vet host names: requests to names are
+  refused with `InvalidRequestError` (use `socks5://`); IP-literal hosts
+  are vetted and sent as addresses.
 * Requests answered by a `wirehawk.testing` interceptor make no connection
   and are not filtered.
 

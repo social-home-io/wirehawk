@@ -13,9 +13,10 @@ check and the connect (DNS rebinding) is never used. TLS SNI, certificate
 verification and the ``Host`` header keep using the host name.
 
 The same happens for every redirect hop, every connect retry, WebSocket
-handshakes and HTTP/3. Pooled connections are keyed by the pinned address
-set as well, so a keep-alive connection is only reused by requests whose
-own vetting produced the same addresses.
+handshakes and HTTP/3. A pooled connection is only reused by a request
+whose own vetting allowed the address that connection is connected to.
+The system resolver caches answers briefly (see ``_dns``); the filter runs
+on every request regardless.
 """
 
 from __future__ import annotations
@@ -79,8 +80,10 @@ def is_public_address(address: IPAddress) -> bool:
     broadcast, reserved, documentation and benchmarking ranges (anything
     :attr:`~ipaddress.IPv4Address.is_global` refuses), any address with an
     IPv6 scope id, and IPv6 forms that embed a non-public IPv4 address:
-    IPv4-mapped, IPv4-compatible, NAT64 (``64:ff9b::/96`` is judged by its
-    IPv4 part, so NAT64 networks keep working), 6to4 and Teredo.
+    IPv4-mapped, IPv4-compatible, NAT64, 6to4 and Teredo. Only the
+    well-known NAT64 prefix ``64:ff9b::/96`` is judged by its IPv4 part (so
+    NAT64 networks keep working); network-specific NAT64 prefixes are not
+    recognised.
     """
     ip = normalize_address(address)
     if isinstance(ip, ipaddress.IPv6Address):

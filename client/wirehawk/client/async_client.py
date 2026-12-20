@@ -3,19 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import inspect
 import time
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import Any, Unpack
 
-from wirehawk import _core
 from wirehawk._runtime import LoopBridge
 from wirehawk.exceptions import AddressBlockedError, ConnectError, ConnectTimeout
 from wirehawk.http import URL, HeadersInput, QueryParams
 from wirehawk.websocket import AsyncWebSocket, WebSocketConfig
 
 from ._base import USE_CLIENT_DEFAULT, AuthArg, BaseClient, FollowArg, RequestKwargs, TimeoutArg
+from ._dns import system_resolver
 from .config import HTTPVersion
 from .encoding import FilesInput
 from .interceptor import _state
@@ -74,7 +75,7 @@ class AsyncClient(BaseClient):
             try:
                 if interceptor is None:
                     if self._pinning:
-                        pin = await self._connect_to(pool, request.url, args[-1].connect_timeout, bridge)
+                        pin = await self._connect_to(request.url, args[-1].connect_timeout)
                         fut = bridge.loop.create_future()
                         handle = pool.request(*args, bridge.native, fut, connect_to=pin)
                     else:
@@ -99,26 +100,32 @@ class AsyncClient(BaseClient):
                 await asyncio.sleep(delay)
         return self._response(native, request, time.perf_counter() - start, bridge)
 
-    async def _connect_to(self, pool: _core.Pool, url: URL, timeout: float, bridge: LoopBridge) -> list[str]:
-        """Resolve ``url``'s host and vet the answer: the addresses to pin the connect to."""
+    async def _connect_to(self, url: URL, timeout: float) -> list[str]:
+        """Resolve ``url``'s host and vet the answer: the addresses to pin the connect to.
+
+        Mirrors ``Client._connect_to``; only the waiting differs.
+        """
         pinned = self._pin_literal(url)
         if pinned is not None:
             return pinned
         resolver = self.config.resolver
-        if resolver is None:
-            fut: asyncio.Future[list[str]] = bridge.loop.create_future()
-            pool.resolve(url.host, url.effective_port, timeout, bridge.native, fut)
-            return self._pin_vet(url, await fut)
         try:
-            result = resolver(url.host, url.effective_port)
-            if inspect.isawaitable(result):
-                async with asyncio.timeout(timeout):
-                    result = await result
+            if resolver is None:
+                answer: object = system_resolver.lookup(url.host)
+                if isinstance(answer, concurrent.futures.Future):
+                    # Shielded: giving up must not cancel a lookup other requests share.
+                    async with asyncio.timeout(timeout):
+                        answer = await asyncio.shield(asyncio.wrap_future(answer))
+            else:
+                answer = resolver(url.host, url.effective_port)
+                if inspect.isawaitable(answer):
+                    async with asyncio.timeout(timeout):
+                        answer = await answer
         except TimeoutError as exc:  # before OSError: TimeoutError is one
             raise ConnectTimeout(f"timed out resolving {url.host}") from exc
         except OSError as exc:
             raise self._resolver_error(url, exc) from exc
-        return self._pin_vet(url, result)
+        return self._pin_vet(url, answer)
 
     async def request(
         self,
@@ -204,7 +211,7 @@ class AsyncClient(BaseClient):
         handshake = self._websocket_open(url, headers, subprotocols, config, timeout)
         bridge = self._loop_bridge()
         if self._pinning:
-            pin = await self._connect_to(handshake.pool, handshake.url, handshake.options.connect_timeout, bridge)
+            pin = await self._connect_to(handshake.url, handshake.options.connect_timeout)
             fut = bridge.loop.create_future()
             handle = handshake.pool.websocket(*handshake.native_args, bridge.native, fut, connect_to=pin)
         else:

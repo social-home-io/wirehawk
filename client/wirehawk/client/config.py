@@ -287,9 +287,12 @@ class ClientConfig:
     #: WebSocket and HTTP/3 connect. None allowed: :class:`~wirehawk.AddressBlockedError`.
     #: See :func:`~wirehawk.client.public_address_only` and the README.
     address_filter: AddressFilter | None = None
-    #: ``resolver(host, port) -> addresses`` (sync, or async for
-    #: :class:`~wirehawk.client.AsyncClient`): replaces the system resolver
-    #: and pins requests to its answer (then filtered by ``address_filter``).
+    #: ``resolver(host, port) -> addresses``: replaces the (cached) system
+    #: resolver and pins requests to its answer (then filtered by
+    #: ``address_filter``); called on every request. A plain function is
+    #: called directly by both clients (blocking the event loop under
+    #: :class:`~wirehawk.client.AsyncClient`); a coroutine function is only
+    #: accepted by ``AsyncClient`` (``Client`` raises ``TypeError``).
     #: TLS and the ``Host`` header still use the host name.
     resolver: Resolver | None = None
 

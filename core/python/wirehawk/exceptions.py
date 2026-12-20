@@ -86,7 +86,8 @@ class AddressBlockedError(ConnectError):
         self, host: str, port: int, addresses: tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, ...]
     ) -> None:
         shown = ", ".join(str(a) for a in addresses[:8]) + (", ..." if len(addresses) > 8 else "")
-        super().__init__(f"connection to {host}:{port} refused by address_filter ({shown})")
+        where = f"[{host}]" if ":" in host else host
+        super().__init__(f"connection to {where}:{port} refused by address_filter ({shown})")
         self.host = host
         self.port = port
         self.addresses = addresses

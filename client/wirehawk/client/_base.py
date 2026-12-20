@@ -8,12 +8,13 @@ The sync and async clients only differ in how they wait for the native pool.
 
 from __future__ import annotations
 
+import inspect
 import threading
 import warnings
 import weakref
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, fields, replace
-from typing import TYPE_CHECKING, Any, Final, TypedDict, Unpack
+from typing import TYPE_CHECKING, Any, ClassVar, Final, TypedDict, Unpack
 from urllib.parse import urlsplit
 
 from wirehawk import _core
@@ -151,6 +152,11 @@ _CONFIG_FIELDS = frozenset(f.name for f in fields(ClientConfig))
 _STRIP_ON_REDIRECT = ("authorization", "cookie", "host", "proxy-authorization")
 
 
+def _is_async_callable(fn: object) -> bool:
+    call = type(fn).__call__ if callable(fn) and not inspect.isfunction(fn) else None
+    return inspect.iscoroutinefunction(fn) or (call is not None and inspect.iscoroutinefunction(call))
+
+
 def _coerce_auth(auth: AuthInput) -> Auth:
     if auth is None:
         return NoAuth()
@@ -278,6 +284,9 @@ def _reset_clients_after_fork() -> None:
 class BaseClient:
     """State and request-building shared by the sync and async clients."""
 
+    #: Whether ``ClientConfig.resolver`` may be a coroutine function (only the async client awaits it).
+    _awaits_resolver: ClassVar[bool] = True
+
     def __init__(
         self,
         config: ClientConfig | None = None,
@@ -288,6 +297,8 @@ class BaseClient:
     ) -> None:
         self.config: ClientConfig = resolve_config(config, overrides)
         cfg = self.config
+        if cfg.resolver is not None and not self._awaits_resolver and _is_async_callable(cfg.resolver):
+            raise TypeError(f"an async resolver needs AsyncClient; {type(self).__name__} calls it synchronously")
         self.auth: Auth = _coerce_auth(auth)
         if isinstance(cookies, bool):
             raise TypeError("cookies= takes the initial cookies (a mapping); use cookie_jar=False to disable the jar")
@@ -505,18 +516,18 @@ class BaseClient:
     # ------------------------------------------- address vetting / pinning
     def _pin_literal(self, url: URL) -> list[str] | None:
         """The vetted pin of an IP-literal host (no lookup); ``None`` when the host is a name to resolve."""
+        literal = literal_address(url.host)
+        if literal is not None:
+            return vet(url.host, url.effective_port, [literal], self.config.address_filter)
         proxy = self._proxy_for(url)
         if proxy is not None and urlsplit(proxy.normalized_url).scheme.lower() == "socks5h":
             # The proxy would resolve the name itself: nothing local could vet
-            # (or pin) the address it connects to.
+            # (or pin) the address it connects to. (An IP literal is fine.)
             raise InvalidRequestError(
                 "a socks5h:// proxy resolves host names remotely, so address_filter / resolver cannot vet them; "
                 "use socks5:// (resolved and pinned locally)"
             )
-        literal = literal_address(url.host)
-        if literal is None:
-            return None
-        return vet(url.host, url.effective_port, [literal], self.config.address_filter)
+        return None
 
     def _pin_vet(self, url: URL, result: object) -> list[str]:
         """Vet resolver output for ``url``: the addresses to pin the connect to."""
