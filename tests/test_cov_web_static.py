@@ -6,7 +6,7 @@ import socket
 from pathlib import Path
 
 import pytest
-from wirehawk.client import Client, ClientConfig, HTTPVersion
+from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
 from wirehawk.web import Application, Route, StaticFiles
 
 CFG = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_1_1)
@@ -92,7 +92,7 @@ def test_custom_index_name(serve, tree):
 def test_static_files_only_answer_get_and_head(serve, tree):
     app = Application()
     app.router.add(Route("*", "/any", StaticFiles(tree), prefix=True))
-    with serve(app) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(app) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         assert c.get("/any/a.txt").text == "A"
         r = c.head("/any/a.txt")
         assert (r.status_code, r.content) == (200, b"")

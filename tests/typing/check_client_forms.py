@@ -1,0 +1,118 @@
+"""Static typing checks for the two client forms (mypy --strict, not pytest).
+
+``SyncClient`` returns ``SyncResponse`` and ``AsyncClient`` returns
+``AsyncResponse``; the method names are identical, the async ones are awaited
+(``read()``, ``close()``) or iterated with ``async for`` (``iter_*()``).
+``Client`` and ``Response`` are the common bases for annotations that accept
+either form.
+"""
+
+from __future__ import annotations
+
+from typing import assert_type
+
+from wirehawk.client import (
+    AsyncClient,
+    AsyncResponse,
+    Auth,
+    Client,
+    HTTPStatusError,
+    Request,
+    Response,
+    SyncClient,
+    SyncResponse,
+)
+from wirehawk.client.auth import AuthFlow
+
+
+def status_of(response: Response) -> int:
+    """Accepts either form."""
+    response.raise_for_status()
+    return response.status_code
+
+
+def base_url_of(client: Client) -> str | None:
+    """Accepts either form."""
+    return str(client.base_url) if client.base_url is not None else None
+
+
+class TokenRefresh(Auth):
+    """A custom auth flow serves both forms: it receives the common Response base."""
+
+    def auth_flow(self, request: Request) -> AuthFlow:
+        response = yield request
+        assert_type(response, Response)
+        if response.status_code == 401:
+            request.headers["Authorization"] = "Bearer new"
+            yield request
+
+
+def sync_form() -> None:
+    with SyncClient(auth=TokenRefresh()) as client:
+        base_url_of(client)
+        r = client.get("https://example.com")
+        assert_type(r, SyncResponse)
+        assert_type(client.post("https://example.com", json={}), SyncResponse)
+        assert_type(client.request("GET", "https://example.com"), SyncResponse)
+        assert_type(client.send(client.build_request("GET", "https://example.com")), SyncResponse)
+        assert_type(r.raise_for_status(), SyncResponse)
+        assert_type(r.history, list[SyncResponse])
+        assert_type(r.read(), bytes)
+        status_of(r)
+        with client.stream("GET", "https://example.com") as s:
+            assert_type(s, SyncResponse)
+            for chunk in s.iter_bytes():
+                assert_type(chunk, bytes)
+            for text in s.iter_text():
+                assert_type(text, str)
+            for line in s.iter_lines():
+                assert_type(line, str)
+            s.close()
+        with client.get("https://example.com") as ctx:
+            assert_type(ctx, SyncResponse)
+        try:
+            r.raise_for_status()
+        except HTTPStatusError as exc:
+            assert_type(exc.response, Response)
+            if isinstance(exc.response, SyncResponse):
+                exc.response.read()
+        client.close()
+
+
+async def async_form() -> None:
+    async with AsyncClient(auth=TokenRefresh()) as client:
+        base_url_of(client)
+        r = await client.get("https://example.com")
+        reveal_type(r)  # noqa: F821  # mypy: AsyncResponse
+        assert_type(r, AsyncResponse)
+        assert_type(await client.post("https://example.com", json={}), AsyncResponse)
+        assert_type(await client.request("GET", "https://example.com"), AsyncResponse)
+        assert_type(await client.send(client.build_request("GET", "https://example.com")), AsyncResponse)
+        assert_type(r.raise_for_status(), AsyncResponse)
+        assert_type(r.history, list[AsyncResponse])
+        assert_type(await r.read(), bytes)
+        status_of(r)
+        async with client.stream("GET", "https://example.com") as s:
+            assert_type(s, AsyncResponse)
+            async for chunk in s.iter_bytes():
+                assert_type(chunk, bytes)
+            async for text in s.iter_text():
+                assert_type(text, str)
+            async for line in s.iter_lines():
+                assert_type(line, str)
+            await s.close()
+        async with await client.get("https://example.com") as ctx:
+            assert_type(ctx, AsyncResponse)
+        await client.close()
+
+
+def misuse(async_response: AsyncResponse) -> None:
+    for _chunk in async_response.iter_bytes():  # type: ignore[attr-defined]
+        pass
+    with async_response:  # type: ignore[attr-defined]
+        pass
+
+
+async def async_misuse(sync_response: SyncResponse) -> None:
+    async for _chunk in sync_response.iter_bytes():  # type: ignore[attr-defined]
+        pass

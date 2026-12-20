@@ -6,7 +6,7 @@ import time
 from datetime import UTC, datetime
 
 import pytest
-from wirehawk.client import Client, ClientConfig, CookieJar
+from wirehawk.client import ClientConfig, CookieJar, SyncClient
 from wirehawk.http import URL
 from wirehawk.http.cookies import MAX_AGE_LIMIT, SetCookie, parse_cookie_date
 from wirehawk.testing import MockRouter
@@ -266,7 +266,7 @@ def test_loose_cookies_for_http_origin_are_not_secure() -> None:
 
 
 def test_client_binds_loose_cookies_to_base_url() -> None:
-    with Client(base_url="https://api.example.com/v1", cookies={"sid": "s"}, trust_env=False) as c:
+    with SyncClient(base_url="https://api.example.com/v1", cookies={"sid": "s"}, trust_env=False) as c:
         assert c.cookies.origin == U("https://api.example.com/v1")
         assert c.cookies.header_for(U("https://elsewhere.example/")) is None
 
@@ -291,7 +291,7 @@ def mock():
 def test_redirect_never_leaks_loose_cookies(mock: MockRouter, target: str) -> None:
     mock.get(f"{API}/start", status=302, headers={"Location": target})
     landing = mock.get(target, text="landed")
-    with Client(cookies={"session": "secret"}, trust_env=False) as client:
+    with SyncClient(cookies={"session": "secret"}, trust_env=False) as client:
         r = client.get(f"{API}/start", cookies={"extra": "1"}, headers={"Authorization": "Bearer t"})
     assert r.text == "landed"
     sent = landing.calls[0].request.headers
@@ -301,14 +301,14 @@ def test_redirect_never_leaks_loose_cookies(mock: MockRouter, target: str) -> No
 def test_redirect_same_origin_keeps_explicit_and_jar_cookies(mock: MockRouter) -> None:
     mock.get(f"{API}/start", status=302, headers={"Location": "/next", "Set-Cookie": "jar=1"})
     landing = mock.get(f"{API}/next", text="ok")
-    with Client(cookies={"loose": "l"}, trust_env=False) as client:
+    with SyncClient(cookies={"loose": "l"}, trust_env=False) as client:
         client.get(f"{API}/start", cookies={"explicit": "e"})
     assert landing.calls[0].request.headers["cookie"] == "explicit=e; loose=l; jar=1"
 
 
 def test_explicit_cookies_merge_with_jar_and_win(mock: MockRouter) -> None:
     route = mock.get(f"{API}/x", text="ok")
-    with Client(cookies={"a": "jar", "b": "jar"}, trust_env=False) as client:
+    with SyncClient(cookies={"a": "jar", "b": "jar"}, trust_env=False) as client:
         request = client.build_request("GET", f"{API}/x", cookies={"a": "explicit"})
         client.send(request)
         client.send(request)  # the request is reusable: never modified by sending
@@ -319,7 +319,7 @@ def test_explicit_cookies_merge_with_jar_and_win(mock: MockRouter) -> None:
 
 def test_explicit_cookie_header_alone_when_jar_empty(mock: MockRouter) -> None:
     route = mock.get(f"{API}/x", text="ok")
-    with Client(trust_env=False) as client:
+    with SyncClient(trust_env=False) as client:
         client.get(f"{API}/x", headers={"Cookie": "a=1"})
     assert route.calls[0].request.headers.get_all("cookie") == ["a=1"]
 
@@ -327,7 +327,7 @@ def test_explicit_cookie_header_alone_when_jar_empty(mock: MockRouter) -> None:
 def test_cookie_jar_disabled(mock: MockRouter) -> None:
     mock.get(f"{API}/set", headers={"Set-Cookie": "k=v"})
     route = mock.get(f"{API}/x", text="ok")
-    with Client(cookie_jar=False, trust_env=False) as client:
+    with SyncClient(cookie_jar=False, trust_env=False) as client:
         client.get(f"{API}/set")
         client.get(f"{API}/x", cookies={"only": "1"})
         assert len(client.cookies) == 0
@@ -336,7 +336,7 @@ def test_cookie_jar_disabled(mock: MockRouter) -> None:
 
 def test_cookie_jar_constructor_is_unambiguous() -> None:
     with pytest.raises(TypeError, match="cookie_jar=False"):
-        Client(cookies=False)  # type: ignore[arg-type]
+        SyncClient(cookies=False)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="cookie jar"):
-        Client(cookies={"a": "1"}, cookie_jar=False)
+        SyncClient(cookies={"a": "1"}, cookie_jar=False)
     assert ClientConfig(cookie_jar=False).cookie_jar is False

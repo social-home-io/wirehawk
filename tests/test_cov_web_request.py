@@ -8,7 +8,7 @@ import socket
 from urllib.parse import unquote
 
 import pytest
-from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
 from wirehawk.http import URL
 from wirehawk.web import Application, Request, Response, SyncRequest, json_response
 
@@ -164,7 +164,7 @@ def test_request_metadata(serve, prefix):
 
 def test_request_metadata_over_tls_and_without_query(serve, pki):
     cfg = ClientConfig(trust_env=False, tls=pki.client_tls(), http_version=HTTPVersion.HTTP_2)
-    with serve(make_app(), tls=pki.server_tls()) as srv, Client(config=cfg) as c:
+    with serve(make_app(), tls=pki.server_tls()) as srv, SyncClient(config=cfg) as c:
         info = c.get(srv.url(host="localhost") + "/info/x").json()
     assert info["secure"] is True and info["scheme"] == "https" and info["version"] == "HTTP/2"
     assert info["tls"]["alpn"] == "h2" and info["tls"]["version"].startswith("TLS")
@@ -181,7 +181,7 @@ def test_request_content_length_and_keep_alive_close(serve):
         return json_response({"len": request.content_length, "ka": request.keep_alive})
 
     with serve(app) as srv:
-        with Client(config=CFG, base_url=srv.url()) as c:
+        with SyncClient(config=CFG, base_url=srv.url()) as c:
             assert c.post("/", content=b"12345").json() == {"len": 5, "ka": True}
         _, body = raw_request(srv, b"POST / HTTP/1.0\r\nHost: x\r\nContent-Length: 2\r\n\r\nab")
         assert json.loads(body) == {"len": 2, "ka": False}
@@ -189,7 +189,7 @@ def test_request_content_length_and_keep_alive_close(serve):
 
 @pytest.mark.parametrize("side", ["a", "s"])
 def test_body_helpers(serve, side):
-    with serve(make_app()) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(make_app()) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         r = c.post(
             f"/{side}/text", content="é".encode("latin-1"), headers={"Content-Type": "text/plain; charset=latin-1"}
         )
@@ -226,7 +226,7 @@ def test_body_helpers(serve, side):
 @pytest.mark.parametrize("size", [0, 10, 1024 * 1024])  # 1 MiB > inline_body_limit: streamed
 def test_read_and_iter_chunks_interplay(serve, side, size):
     payload = os.urandom(size)
-    with serve(make_app()) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(make_app()) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         r = c.post(f"/{side}/read-then-chunks", content=payload).json()
         assert r["read"] == size
         assert r["chunks"] == ([size] if size else [])  # buffered body replayed as one chunk

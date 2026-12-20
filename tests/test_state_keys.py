@@ -7,7 +7,7 @@ import pickle
 from types import SimpleNamespace
 
 import pytest
-from wirehawk.client import Client, ClientConfig, HTTPVersion
+from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
 from wirehawk.web import (
     AppKey,
     Application,
@@ -188,7 +188,7 @@ def test_typed_keys_through_middlewares_and_handlers(serve):
         request["from_handler"] = "sync"
         return Response(text=f"{request.app[GREETING]} {request[USER]}")
 
-    with serve(app) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(app) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         assert c.get("/a").text == "hello alice -"
         assert c.get("/s").text == "hello alice"
     assert seen_after == [None, "sync"]
@@ -200,5 +200,5 @@ def test_typed_keys_through_middlewares_and_handlers(serve):
     def t(request: SyncRequest) -> Response:
         return Response(text=f"{request.app[GREETING]} {request['tag']} {USER in request}")
 
-    with serve(threaded, mode=ExecutionMode.THREADED) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(threaded, mode=ExecutionMode.THREADED) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         assert c.get("/t").text == "hi t False"

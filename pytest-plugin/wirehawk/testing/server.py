@@ -5,7 +5,7 @@
   or on a background thread (``server.start_sync()``, for plain sync tests).
 * :class:`TestClient` is an :class:`~wirehawk.client.AsyncClient` whose
   ``base_url`` is the server: ``await client.get("/path")``.
-* :class:`SyncTestClient` is the blocking :class:`~wirehawk.client.Client`
+* :class:`SyncTestClient` is the blocking :class:`~wirehawk.client.SyncClient`
   counterpart.
 
 Both execution modes are supported: ``AUTO`` (async and blocking handlers)
@@ -21,7 +21,7 @@ from dataclasses import replace
 from types import TracebackType
 from typing import Any, ClassVar, Self, Unpack
 
-from wirehawk.client import AsyncClient, AuthInput, Client, ClientConfig, ClientOptions
+from wirehawk.client import AsyncClient, AuthInput, ClientConfig, ClientOptions, SyncClient
 from wirehawk.http import URL
 from wirehawk.tls import TLSConfig
 
@@ -278,30 +278,26 @@ class TestClient(AsyncClient):
             self._owns_server = True
         self.base_url = URL.parse(self.server.base_url)
 
-    async def aclose(self) -> None:
+    async def close(self) -> None:
         """Close the client's connections, then stop the server if this client started it."""
-        await super().aclose()
+        await super().close()
         if self._owns_server:
             self._owns_server = False
             await self.server.close()
-
-    async def close(self) -> None:
-        """Alias of :meth:`aclose`."""
-        await self.aclose()
 
     async def __aenter__(self) -> Self:
         await self.start()
         return self
 
     async def __aexit__(self, *exc: object) -> None:
-        await self.aclose()
+        await self.close()
 
     def __repr__(self) -> str:
         return f"<TestClient {self.server!r}>"
 
 
-class SyncTestClient(Client):
-    """A blocking :class:`~wirehawk.client.Client` bound to a :class:`TestServer`.
+class SyncTestClient(SyncClient):
+    """A blocking :class:`~wirehawk.client.SyncClient` bound to a :class:`TestServer`.
 
     The server runs on a background thread, so plain (non-async) tests can use it.
 

@@ -25,7 +25,7 @@ import pytest
 from wirehawk import _core
 from wirehawk.client import ClientConfig, Limits, Timeout
 from wirehawk.client.models import Request
-from wirehawk.client.sync_client import Client
+from wirehawk.client.sync_client import SyncClient
 from wirehawk.http import URL
 from wirehawk.tls import ClientAuth, TLSConfig, TLSVersion
 from wirehawk.web import (
@@ -59,7 +59,7 @@ def _none_as_zero(value: Any) -> Any:
 
 
 def _request_options(cfg: ClientConfig) -> Any:
-    client = Client(cfg)
+    client = SyncClient(cfg)
     try:
         return client._build_options(Request("GET", URL.parse("http://x/")), False)
     finally:

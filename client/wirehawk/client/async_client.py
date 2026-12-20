@@ -7,7 +7,7 @@ import inspect
 import time
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
-from typing import Any, Unpack
+from typing import Any, Unpack, cast
 
 from wirehawk import _core
 from wirehawk._runtime import LoopBridge
@@ -15,18 +15,18 @@ from wirehawk.exceptions import AddressBlockedError, ConnectError, ConnectTimeou
 from wirehawk.http import URL, HeadersInput, QueryParams
 from wirehawk.websocket import AsyncWebSocket, WebSocketConfig
 
-from ._base import USE_CLIENT_DEFAULT, AuthArg, BaseClient, FollowArg, RequestKwargs, TimeoutArg
+from ._base import USE_CLIENT_DEFAULT, AuthArg, Client, FollowArg, RequestKwargs, TimeoutArg
 from ._dns import system_resolver
 from .config import HTTPVersion
 from .encoding import FilesInput
 from .interceptor import NativeResponseLike, RequestInterceptor, _state
-from .models import Request, Response
-from .resolver import AsyncResolver
+from .models import AsyncResponse, Request
+from .resolver import NativeResolver
 
 __all__ = ["AsyncClient"]
 
 
-class AsyncClient(BaseClient):
+class AsyncClient(Client):
     """An asyncio HTTP client with connection pooling.
 
     Network I/O runs on native threads; results are delivered to the event
@@ -50,15 +50,15 @@ class AsyncClient(BaseClient):
         stream: bool = False,
         auth: AuthArg = USE_CLIENT_DEFAULT,
         follow_redirects: FollowArg = USE_CLIENT_DEFAULT,
-    ) -> Response:
+    ) -> AsyncResponse:
         """Send a prepared request, following redirects and auth challenges."""
         deadline = self._deadline(request)
         flow = self._begin_send(request, auth, follow_redirects)
         while (response := flow.advance(await self._send_single(flow.outgoing, stream, deadline))) is None:
             pass
-        return response
+        return cast(AsyncResponse, response)  # the flow returns what _send_single produced
 
-    async def _send_single(self, request: Request, stream: bool, deadline: float | None = None) -> Response:
+    async def _send_single(self, request: Request, stream: bool, deadline: float | None = None) -> AsyncResponse:
         """One exchange on the network (or with the installed interceptor), with connect retries.
 
         ``deadline`` (``Timeout.total``, as ``time.monotonic()``) bounds the
@@ -68,7 +68,7 @@ class AsyncClient(BaseClient):
             raise RuntimeError("client is closed")
         bridge = self._loop_bridge()
         interceptor = _state.active
-        if interceptor is not None and not interceptor.intercepts(self, request):
+        if interceptor is not None and not interceptor._intercepts(self, request):
             interceptor = None
         if interceptor is None:
             pool = self._pool_for(request.url)
@@ -100,7 +100,7 @@ class AsyncClient(BaseClient):
                         handle.cancel()  # abandon it on the wire and free its pool slot
                         raise
                 elif deadline is None:
-                    native = await interceptor.send_async(self, request, stream)
+                    native = await interceptor._send_async(self, request, stream)
                 else:
                     native = await self._intercept_with_deadline(interceptor, request, stream, remaining)
                 break
@@ -120,7 +120,11 @@ class AsyncClient(BaseClient):
                 if deadline is not None:
                     delay = min(delay, max(0.0, deadline - time.monotonic()))
                 await asyncio.sleep(delay)
-        return self._response(native, request, time.perf_counter() - start, bridge)
+        response = AsyncResponse(
+            native, request, elapsed=time.perf_counter() - start, bridge=bridge, codec=self.config.json
+        )
+        self._store_cookies(response)
+        return response
 
     async def _connect_to(
         self, pool: _core.Pool, url: URL, options: _core.RequestOptions, deadline: float | None = None
@@ -128,7 +132,7 @@ class AsyncClient(BaseClient):
         """Resolve ``url``'s host and vet the answer: the addresses to pin the connect to.
 
         Returns them with ``options`` charged for the lookup time. Mirrors
-        ``Client._connect_to``; only the waiting differs.
+        ``SyncClient._connect_to``; only the waiting differs.
         """
         pinned = self._pin_literal(url)
         if pinned is not None:
@@ -138,7 +142,7 @@ class AsyncClient(BaseClient):
         connect_deadline = started + options.connect_timeout
         end = connect_deadline if deadline is None else min(deadline, connect_deadline)
         try:
-            if isinstance(resolver, AsyncResolver):
+            if isinstance(resolver, NativeResolver):
                 # Natively, bounded by the same deadline (queued for a lookup
                 # slot or resolving): the earlier of connect and total.
                 answer: object = self._dns_cache.get(url.host)
@@ -186,7 +190,7 @@ class AsyncClient(BaseClient):
         """An interceptor's (a mock's) answer, cancelled with :class:`TotalTimeout` after ``remaining`` seconds."""
         try:
             async with asyncio.timeout(remaining) as scope:
-                return await interceptor.send_async(self, request, stream)
+                return await interceptor._send_async(self, request, stream)
         except TimeoutError:
             if scope.expired():
                 raise TotalTimeout("total timeout") from None
@@ -208,7 +212,7 @@ class AsyncClient(BaseClient):
         timeout: TimeoutArg = USE_CLIENT_DEFAULT,
         follow_redirects: FollowArg = USE_CLIENT_DEFAULT,
         http_version: HTTPVersion | None = None,
-    ) -> Response:
+    ) -> AsyncResponse:
         """Build and send a request (the verb helpers take the same keyword arguments)."""
         request = self.build_request(
             method,
@@ -226,7 +230,9 @@ class AsyncClient(BaseClient):
         return await self.send(request, auth=auth, follow_redirects=follow_redirects)
 
     @asynccontextmanager
-    async def stream(self, method: str, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> AsyncIterator[Response]:
+    async def stream(
+        self, method: str, url: str | URL, **kwargs: Unpack[RequestKwargs]
+    ) -> AsyncIterator[AsyncResponse]:
         """Send a request and stream the response body (``async with client.stream(...) as r``)."""
         request = self._build_from(method, url, kwargs)
         response = await self.send(
@@ -238,28 +244,28 @@ class AsyncClient(BaseClient):
         try:
             yield response
         finally:
-            response.close()
+            await response.close()
 
     # --------------------------------------------------------- verb helpers
-    async def get(self, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> Response:
+    async def get(self, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> AsyncResponse:
         return await self.request("GET", url, **kwargs)
 
-    async def head(self, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> Response:
+    async def head(self, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> AsyncResponse:
         return await self.request("HEAD", url, **kwargs)
 
-    async def options(self, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> Response:
+    async def options(self, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> AsyncResponse:
         return await self.request("OPTIONS", url, **kwargs)
 
-    async def delete(self, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> Response:
+    async def delete(self, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> AsyncResponse:
         return await self.request("DELETE", url, **kwargs)
 
-    async def post(self, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> Response:
+    async def post(self, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> AsyncResponse:
         return await self.request("POST", url, **kwargs)
 
-    async def put(self, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> Response:
+    async def put(self, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> AsyncResponse:
         return await self.request("PUT", url, **kwargs)
 
-    async def patch(self, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> Response:
+    async def patch(self, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> AsyncResponse:
         return await self.request("PATCH", url, **kwargs)
 
     # ------------------------------------------------------------ websocket
@@ -291,14 +297,18 @@ class AsyncClient(BaseClient):
         return AsyncWebSocket(native_ws, bridge, subprotocol=protocol, extensions=extensions, codec=self.config.json)
 
     # ------------------------------------------------------------ lifecycle
-    async def aclose(self) -> None:
-        """Close every pool without blocking the event loop (shards close concurrently in threads)."""
+    async def close(self) -> None:
+        """Close every pool without blocking the event loop (shards close concurrently in threads).
+
+        The ``asyncio`` form of :meth:`SyncClient.close() <wirehawk.client.SyncClient.close>`;
+        ``async with AsyncClient() as client:`` calls it on exit.
+        """
         groups = self._detach_pools()
         if groups:
-            await asyncio.gather(*(group.aclose() for group in groups))
+            await asyncio.gather(*(group.close_async() for group in groups))
 
     async def __aenter__(self) -> AsyncClient:
         return self
 
     async def __aexit__(self, *exc: object) -> None:
-        await self.aclose()
+        await self.close()

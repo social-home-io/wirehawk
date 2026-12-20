@@ -7,9 +7,19 @@ guide's top-level examples so a user's ``mypy --strict`` accepts them.
 from __future__ import annotations
 
 import wirehawk
-from wirehawk import URL, AsyncClient, Client, ClientConfig, HTTPStatusError, Response, Timeout
+from wirehawk import (
+    URL,
+    AsyncClient,
+    AsyncResponse,
+    ClientConfig,
+    HTTPStatusError,
+    Response,
+    SyncClient,
+    SyncResponse,
+    Timeout,
+)
 
-r: Response = wirehawk.get("https://example.com/api", params={"q": "hawk"})
+r: SyncResponse = wirehawk.get("https://example.com/api", params={"q": "hawk"})
 r.raise_for_status()
 print(r.http_version, r.json())
 
@@ -19,14 +29,14 @@ with wirehawk.stream("GET", "https://example.com/big") as streamed:
     for chunk in streamed.iter_bytes():
         print(len(chunk))
 
-with wirehawk.Client(base_url="https://internal.example", timeout=wirehawk.Timeout(5)) as c:
+with wirehawk.SyncClient(base_url="https://internal.example", timeout=wirehawk.Timeout(5)) as c:
     c.post("/items", json={"name": "x"})
 
-client: Client = Client(config=ClientConfig(http3=False), timeout=Timeout(1.0))
-Client(timeout=Timeout(total=60))  # aiohttp ClientTimeout(total=60)
-Client(limits=wirehawk.Limits(keepalive=False))  # aiohttp TCPConnector(force_close=True)
+client: SyncClient = SyncClient(config=ClientConfig(http3=False), timeout=Timeout(1.0))
+SyncClient(timeout=Timeout(total=60))  # aiohttp ClientTimeout(total=60)
+SyncClient(limits=wirehawk.Limits(keepalive=False))  # aiohttp TCPConnector(force_close=True)
 wirehawk.Limits(keepalive="no")  # type: ignore[arg-type]
-Client(timeout=Timeout(total="60"))  # type: ignore[arg-type]
+SyncClient(timeout=Timeout(total="60"))  # type: ignore[arg-type]
 total_timeout: type[wirehawk.TimeoutException] = wirehawk.TotalTimeout
 client.get("https://example.com", timeout=Timeout(connect=5, total=30))
 url: URL = wirehawk.URL("https://example.com")
@@ -35,7 +45,9 @@ version: str = wirehawk.__version__
 
 async def main() -> None:
     async with AsyncClient() as ac:
-        resp = await ac.get("https://example.com")
+        resp: AsyncResponse = await ac.get("https://example.com")
+        any_form: Response = resp
+        print(any_form.status_code)
         try:
             resp.raise_for_status()
         except HTTPStatusError as exc:

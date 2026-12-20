@@ -1,4 +1,4 @@
-"""Client throughput and memory: ``python client_bench.py <url> [requests] [concurrency]``.
+"""SyncClient throughput and memory: ``python client_bench.py <url> [requests] [concurrency]``.
 
 Each client runs in a fresh subprocess so RSS numbers are independent.
 """
@@ -27,7 +27,7 @@ async def async_run(name: str, url: str, n: int, conc: int) -> float:
         async def get():
             return (await client.get(url)).content
 
-        close = client.aclose
+        close = client.close
     elif name == "aiohttp":
         import aiohttp
 
@@ -62,9 +62,9 @@ async def async_run(name: str, url: str, n: int, conc: int) -> float:
 
 def sync_run(name: str, url: str, n: int) -> float:
     if name == "wirehawk":
-        from wirehawk.client import Client, ClientConfig, HTTPVersion
+        from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
 
-        s = Client(config=ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_1_1))
+        s = SyncClient(config=ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_1_1))
     elif name == "requests":
         import requests
 

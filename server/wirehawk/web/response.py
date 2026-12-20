@@ -517,7 +517,7 @@ class FileResponse(StreamResponse):
         except BaseException:
             file.close_soon()  # cancelled or failed: never wait here
             raise
-        await file.aclose()
+        await file.close()
         await ch.finish(None)
 
     def send_sync(self, request: SyncRequest) -> None:
@@ -590,7 +590,7 @@ class _ExecutorFile:
         chunk: bytes = await self._run(self._read, n)
         return chunk
 
-    async def aclose(self) -> None:
+    async def close(self) -> None:
         f, self._file = self._file, None
         if f is not None:
             # Shielded: cancelling the caller while the close waits in the

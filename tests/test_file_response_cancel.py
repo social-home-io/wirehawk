@@ -111,7 +111,7 @@ async def test_cancel_during_file_operation_closes_after_it(big_file, monkeypatc
 
 
 async def test_cancel_while_close_is_queued_still_closes(big_file):
-    """The final ``aclose()`` waits in the executor queue; cancelling it there must not leak the file."""
+    """The final ``close()`` waits in the executor queue; cancelling it there must not leak the file."""
     from concurrent.futures import ThreadPoolExecutor
 
     from wirehawk.web.response import _ExecutorFile
@@ -125,8 +125,8 @@ async def test_cancel_while_close_is_queued_still_closes(big_file):
     with ThreadPoolExecutor(1) as executor:
         loop.set_default_executor(executor)
         blocker = loop.run_in_executor(None, busy.wait, 5)  # occupies the only worker
-        closing = asyncio.ensure_future(file.aclose())
-        await asyncio.sleep(0.01)  # aclose() is queued behind the blocker
+        closing = asyncio.ensure_future(file.close())
+        await asyncio.sleep(0.01)  # close() is queued behind the blocker
         closing.cancel()
         with pytest.raises(asyncio.CancelledError):
             await closing
