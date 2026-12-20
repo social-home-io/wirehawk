@@ -251,7 +251,12 @@ Routes on one path (static, or the same `{param}` pattern) resolve in this
 order: the request method, then GET for HEAD, then `*` (a view or
 `@app.view` handler). So `app.post(path)(fn)` beside `add_view(path, V)`
 serves POST, a GET function route serves HEAD before the view, and the
-view's `405` lists the routes beside it in `Allow`. Middlewares see view routes like any other
+view's `405` lists the routes beside it in `Allow`. Different patterns
+are still tried in registration order. Behaviour change: on dynamic
+paths, a method route now beats a `*` route of the same pattern
+registered before it, HEAD goes to GET before `*` (on static paths too),
+and an explicit HEAD route beats GET even when registered after it.
+Middlewares see view routes like any other
 (`request.match_info.route.handler` is the class). Registering a class that
 is not a `View` or `SyncView` fails at registration, as does a view under a
 method it does not implement (`app.post(path)(ViewWithoutPost)`).

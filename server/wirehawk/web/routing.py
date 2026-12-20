@@ -184,7 +184,15 @@ class RouteMatch:
 
 
 class Router:
-    """Resolves requests to routes. Static paths are O(1) dict lookups."""
+    """Resolves requests to routes. Static paths are O(1) dict lookups.
+
+    The routes of one path (a static path, or one dynamic pattern) resolve
+    as: the request method, then GET for HEAD, then ``*``. Dynamic patterns
+    are tried in registration order; a pattern's other routes are consulted
+    once one of its routes serves the request. (Behaviour change with views:
+    before, the first matching dynamic route won even if it was ``*`` and a
+    method route of the same pattern followed, and ``*`` beat GET for HEAD.)
+    """
 
     __slots__ = ("_by_name", "_dynamic", "_dynamic_methods", "_frozen", "_siblings", "_static")
 
@@ -252,21 +260,21 @@ class Router:
             if route is not None:
                 return self._match(route, {})
             allowed.update(methods)
+        # Dynamic routes are tried in registration order, one at a time; the
+        # routes of the same pattern are consulted only once the walked route
+        # itself serves the request (so a pattern never jumps ahead of another).
         for route in self._dynamic:
             params = route.match(path)
             if params is None:
                 continue
-            if route.prefix:  # a file tree: one route per prefix
-                if route.method in (method, "*") or (method == "HEAD" and route.method == "GET"):
+            if route.method == method:
+                return self._match(route, params)
+            if route.method == "*" or (method == "HEAD" and route.method == "GET"):
+                if route.prefix:  # a file tree: one route per prefix
                     return RouteMatch(route, params)
-                allowed.add(route.method)
-                continue
-            # Every route of this pattern, with the same precedence as on static paths.
-            same = self._dynamic_methods[route.path]
-            picked = _pick(same, method)
-            if picked is not None:
-                return self._match(picked, params)
-            allowed.update(same)
+                # Same precedence as on static paths: the method, then GET for HEAD, then "*".
+                return self._match(_pick(self._dynamic_methods[route.path], method) or route, params)
+            allowed.add(route.method)
         return RouteMatch(None, {}, frozenset(allowed))
 
     def _match(self, route: Route, params: dict[str, str]) -> RouteMatch:
