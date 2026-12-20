@@ -851,3 +851,63 @@ async def test_set_max_body_size_validation(serve) -> None:
         async with AsyncClient(config=ClientConfig(trust_env=False)) as c:
             assert (await c.post(srv.url() + "/", content=b"x" * 2000)).status_code == 413
     assert seen == ["ValueError", "ValueError", "TypeError", "TypeError", "413"]
+
+
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+@pytest.mark.parametrize("multipart", [False, True], ids=["stream", "multipart"])
+@pytest.mark.parametrize(
+    ("chunked", "route_cap", "override", "status"),
+    [(True, 699, None, 413), (True, 800, 699, 413), (False, 800, 300, 413), (True, 600, 700, 200)],
+)
+def test_stream_body_caps(
+    serve, sync: bool, multipart: bool, chunked: bool, route_cap: int, override: int | None, status: int
+) -> None:
+    """Count the whole upload including multipart framing. A rejected read stays rejected."""
+    app = Application()
+    errors: list[int] = []
+
+    async def upload(request: Request) -> Response:
+        if override is not None:
+            request.set_max_body_size(override)
+        try:
+            if multipart:
+                reader = await request.multipart()
+                async for part in reader:
+                    await part.read()
+            else:
+                await request.content.read()
+        except HTTPRequestEntityTooLarge:
+            errors.append(413)
+            try:
+                await request.content.readany()
+            except HTTPRequestEntityTooLarge:
+                errors.append(413)
+        return Response(text="done")
+
+    def sync_upload(request: SyncRequest) -> Response:
+        if override is not None:
+            request.set_max_body_size(override)
+        try:
+            if multipart:
+                for part in request.multipart():
+                    part.read()
+            else:
+                request.content.read()
+        except HTTPRequestEntityTooLarge:
+            errors.append(413)
+            try:
+                request.content.readany()
+            except HTTPRequestEntityTooLarge:
+                errors.append(413)
+        return Response(text="done")
+
+    app.post("/", max_body_size=route_cap)(sync_upload if sync else upload)
+    body = b"--b\r\n\r\n" + b"x" * 684 + b"\r\n--b--\r\n"
+    assert len(body) == 700
+    head = b"POST / HTTP/1.1\r\nHost: x\r\nContent-Type: multipart/form-data; boundary=b\r\n"
+    head += b"Transfer-Encoding: chunked\r\n\r\n" if chunked else b"Content-Length: 700\r\n\r\n"
+    with serve(app, limits=LIMITS) as srv, socket.create_connection(("127.0.0.1", _port(srv))) as sock:
+        sock.sendall(head + (_chunked(body) if chunked else body))
+        out = _recv_response(sock)
+        assert out.startswith(f"HTTP/1.1 {status} ".encode()), out[:200]
+    assert errors == ([413, 413] if status == 413 else [])

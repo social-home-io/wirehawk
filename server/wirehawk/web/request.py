@@ -16,8 +16,17 @@ from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocketConfig
 
 from ._channel import AsyncChannel, SyncChannel
 from .exceptions import HTTPBadRequest, HTTPUnsupportedMediaType
-from .forms import FormData, _parse_content_type
+from .forms import FormData
 from .keys import RequestKey, RequestState
+from .multipart import (
+    DEFAULT_MAX_PART_HEADER_SIZE,
+    DEFAULT_MAX_PART_HEADERS,
+    DEFAULT_MAX_PARTS,
+    MultipartError,
+    MultipartReader,
+    SyncMultipartReader,
+    _parse_content_type,
+)
 from .routing import MatchInfo, _check_body_size
 from .streams import BodyReader, SyncBodyReader, _BodyBuffer
 from .websocket import WebSocketHandshake
@@ -313,6 +322,16 @@ class BaseRequest:
         """Body bytes remain to be read (``False`` without a body or once it was read)."""
         return not self._reader().at_eof()
 
+    def _multipart_boundary(self) -> str:
+        ct = self.headers.get("content-type", "")
+        media, params = _parse_content_type(ct)
+        if not media.startswith("multipart/"):
+            raise MultipartError(f"not a multipart content type: {media[:60] if ct else '(none)'}")
+        boundary = params.get("boundary")
+        if not boundary:
+            raise MultipartError(f"{media[:60]} without boundary")
+        return boundary
+
     def _form(self, body: bytes) -> FormData:
         ct = self.headers.get("content-type", "")
         try:
@@ -343,7 +362,7 @@ class Request(BaseRequest):
     def content(self) -> BodyReader:
         """The body as a cancel-safe stream: ``read(n)``, ``readexactly(n)``, ``readany()``, ``iter_chunked(n)``.
 
-        Shared with :meth:`read` and :meth:`iter_chunks`:
+        Shared with :meth:`read`, :meth:`iter_chunks` and :meth:`multipart`:
         each continues where the others stopped (``read()`` returns the rest
         of the body and keeps it; the stream is then at its end).
         """
@@ -358,7 +377,7 @@ class Request(BaseRequest):
         """The complete body (bounded by :attr:`max_body_size`, raising :class:`HTTPRequestEntityTooLarge` beyond it).
 
         Kept: later calls, :meth:`text`, :meth:`json`, :meth:`post`,
-        and :meth:`iter_chunks` reuse it. After reads from
+        :meth:`iter_chunks` and :meth:`multipart` reuse it. After reads from
         :attr:`content`, the bytes not read yet.
         """
         if self._body is None:
@@ -383,6 +402,30 @@ class Request(BaseRequest):
         content = self.content
         while chunk := await content.readany():
             yield chunk
+
+    async def multipart(
+        self,
+        *,
+        max_parts: int = DEFAULT_MAX_PARTS,
+        max_part_headers: int = DEFAULT_MAX_PART_HEADERS,
+        max_part_header_size: int = DEFAULT_MAX_PART_HEADER_SIZE,
+    ) -> MultipartReader:
+        """A streaming reader of a ``multipart/*`` body (``reader.next()`` → parts).
+
+        :class:`MultipartError` (a 400 :class:`HTTPBadRequest`) for another
+        content type, a missing or invalid boundary and, while reading, a
+        malformed body or more than ``max_parts`` parts, ``max_part_headers``
+        headers or ``max_part_header_size`` header bytes in a part.
+        """
+        boundary = self._multipart_boundary()
+        stream = BodyReader._buffered(self._body) if self._body is not None else self.content
+        return MultipartReader(
+            stream,
+            boundary,
+            max_parts=max_parts,
+            max_part_headers=max_part_headers,
+            max_part_header_size=max_part_header_size,
+        )
 
     async def websocket(
         self,
@@ -446,6 +489,24 @@ class SyncRequest(BaseRequest):
                 yield self._body
             return
         yield from self.content.iter_any()
+
+    def multipart(
+        self,
+        *,
+        max_parts: int = DEFAULT_MAX_PARTS,
+        max_part_headers: int = DEFAULT_MAX_PART_HEADERS,
+        max_part_header_size: int = DEFAULT_MAX_PART_HEADER_SIZE,
+    ) -> SyncMultipartReader:
+        """A blocking streaming reader of a ``multipart/*`` body (see :meth:`Request.multipart`)."""
+        boundary = self._multipart_boundary()
+        stream = SyncBodyReader._buffered(self._body) if self._body is not None else self.content
+        return SyncMultipartReader(
+            stream,
+            boundary,
+            max_parts=max_parts,
+            max_part_headers=max_part_headers,
+            max_part_header_size=max_part_header_size,
+        )
 
     def websocket(
         self,

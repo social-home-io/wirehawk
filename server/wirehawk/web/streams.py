@@ -106,8 +106,8 @@ class BodyReader(_BodyBuffer):
     cancelled ``readexactly`` / ``read()`` had collected are put back, so the
     next read returns them. Reads are bounded by ``request.max_body_size``
     like :meth:`Request.read`. One reader per request; it is shared with
-    :meth:`Request.read` and :meth:`Request.iter_chunks`, which continue
-    where it stopped.
+    :meth:`Request.read`, :meth:`Request.iter_chunks` and
+    :meth:`Request.multipart`, which continue where it stopped.
     """
 
     __slots__ = ("_channel",)
