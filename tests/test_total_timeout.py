@@ -50,6 +50,11 @@ def make_app(entered: threading.Event | None = None, release: threading.Event | 
             return Response(text="done")
         raise HTTPFound(f"/hop/{n - 1}")
 
+    @app.get("/slow")
+    async def slow(request: Request) -> Response:
+        await asyncio.sleep(0.3)
+        return Response(text="late")
+
     @app.get("/fast")
     async def fast(request: Request) -> Response:
         return Response(text="ok")
@@ -80,6 +85,96 @@ def test_timeout_total_defaults_and_validation():
     with pytest.raises(TypeError):
         Timeout(total="5")  # type: ignore[arg-type]
     assert issubclass(TotalTimeout, TimeoutException) and issubclass(TotalTimeout, TimeoutError)
+
+
+# ---------------------------------------------------------- pinned requests
+def pinned_url(srv) -> str:
+    return f"http://svc.test:{srv.url().rsplit(':', 1)[1]}"
+
+
+def pinned_config() -> ClientConfig:
+    return config(0.1, resolver=lambda h, p: ["127.0.0.1"], address_filter=lambda *_: True)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_pinned_native_total_sync(serve, stream):
+    with serve(make_app()) as srv, Client(config=pinned_config()) as c:
+        url = pinned_url(srv)
+        start = time.monotonic()
+        if stream:
+            with c.stream("GET", url + "/trickle") as response:
+                chunks = response.iter_bytes()
+                assert next(chunks) == b"x"
+                with pytest.raises(TotalTimeout):
+                    list(chunks)
+        else:
+            with pytest.raises(TotalTimeout):
+                c.get(url + "/slow")
+        assert 0.07 <= time.monotonic() - start < 0.3
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_pinned_native_total_async(serve, stream):
+    with serve(make_app()) as srv:
+        async with AsyncClient(config=pinned_config()) as c:
+            url = pinned_url(srv)
+            start = time.monotonic()
+            if stream:
+                async with c.stream("GET", url + "/trickle") as response:
+                    chunks = response.aiter_bytes()
+                    assert await anext(chunks) == b"x"
+                    with pytest.raises(TotalTimeout):
+                        async for _ in chunks:
+                            pass
+            else:
+                with pytest.raises(TotalTimeout):
+                    await c.get(url + "/slow")
+            assert 0.07 <= time.monotonic() - start < 0.3
+
+
+def pinned_retry_config() -> ClientConfig:
+    first = True
+
+    def resolve(host: str, port: int) -> list[str]:
+        nonlocal first
+        if first:
+            first = False
+            raise ConnectionRefusedError("first lookup refused")
+        return ["127.0.0.1"]
+
+    return config(
+        0.3,
+        resolver=resolve,
+        address_filter=lambda *_: True,
+        retries=RetryConfig(connect_retries=1, backoff_factor=0.01),
+    )
+
+
+def test_pinned_retry_cause_sync(serve):
+    entered, release = threading.Event(), threading.Event()
+    with serve(make_app(entered, release)) as srv, Client(config=pinned_retry_config()) as c:
+        try:
+            with pytest.raises(TotalTimeout) as info:
+                c.get(pinned_url(srv) + "/held")
+            assert entered.is_set()  # the native deadline fired on the retry, not during backoff
+            assert isinstance(info.value.__cause__, ConnectError)
+            assert "first lookup refused" in str(info.value.__cause__)
+        finally:
+            release.set()
+
+
+async def test_pinned_retry_cause_async(serve):
+    entered, release = threading.Event(), threading.Event()
+    with serve(make_app(entered, release)) as srv:
+        async with AsyncClient(config=pinned_retry_config()) as c:
+            try:
+                with pytest.raises(TotalTimeout) as info:
+                    await c.get(pinned_url(srv) + "/held")
+                assert entered.is_set()
+                assert isinstance(info.value.__cause__, ConnectError)
+                assert "first lookup refused" in str(info.value.__cause__)
+            finally:
+                release.set()
 
 
 # ------------------------------------------------------- buffered responses
