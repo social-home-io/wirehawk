@@ -34,8 +34,14 @@ class View:
     Override :meth:`dispatch` to wrap every method of a view family, e.g.
     to turn domain exceptions into responses in one place.
 
-    Views are ``async`` only: a plain ``def get(self)`` is a ``TypeError``
-    when the class is defined, and a server in threaded mode refuses them.
+    The method names above are reserved for handlers. Views are ``async``
+    only: a plain ``def get(self)`` or ``def dispatch(self)`` is a
+    ``TypeError`` when the class is defined, and a server in threaded mode
+    refuses views.
+
+    A method route on the same path takes precedence over the view for its
+    method (``app.post(path)(fn)`` next to ``app.add_view(path, V)``), on
+    static and dynamic paths alike.
 
     >>> class User(View):
     ...     async def get(self) -> Response:
@@ -45,20 +51,26 @@ class View:
 
     __slots__ = ("request",)
 
-    #: The HTTP methods this class implements (upper case), set for every subclass.
+    #: The HTTP methods this class implements (upper case). Computed once, when
+    #: the class is defined: method handlers assigned to the class later are ignored.
     allowed_methods: ClassVar[frozenset[str]] = frozenset()
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
+        if not inspect.iscoroutinefunction(cls.dispatch):
+            raise TypeError(f"{cls.__qualname__}.dispatch() must be an async def: views run on the event loop")
         methods: set[str] = set()
         for method in _VIEW_METHODS:
-            attr = getattr(cls, method.lower(), None)
+            name = method.lower()
+            attr = getattr(cls, name, None)
             if attr is None:
                 continue
-            if not inspect.iscoroutinefunction(attr):
+            if not inspect.isfunction(attr):
                 raise TypeError(
-                    f"{cls.__qualname__}.{method.lower()}() must be an async def: views run on the event loop"
+                    f"{cls.__qualname__}.{name} is reserved for the {method} handler (an async def {name}(self))"
                 )
+            if not inspect.iscoroutinefunction(attr):
+                raise TypeError(f"{cls.__qualname__}.{name}() must be an async def: views run on the event loop")
             methods.add(method)
         cls.allowed_methods = frozenset(methods)
 

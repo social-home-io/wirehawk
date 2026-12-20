@@ -246,3 +246,36 @@ async def test_dispatch_can_be_called_directly():
     assert view.request is request
     assert (await view).text == "ok"  # type: ignore[union-attr]
     assert (await V(request).dispatch()).text == "ok"  # type: ignore[arg-type, union-attr]
+
+
+def test_dispatch_and_reserved_names_are_checked_when_the_class_is_defined():
+    with pytest.raises(TypeError, match=r"SyncDispatch\.dispatch\(\) must be an async def"):
+
+        class SyncDispatch(View):
+            def dispatch(self) -> None:  # type: ignore[override]
+                pass
+
+    with pytest.raises(TypeError, match=r"Opts\.options is reserved for the OPTIONS handler"):
+
+        class Opts(View):
+            options = {"a": 1}  # noqa: RUF012
+
+
+@pytest.mark.parametrize("path", ["/x", "/x/{id}"], ids=["static", "dynamic"])
+def test_method_route_beside_a_view_wins_on_static_and_dynamic_paths(serve, path):
+    class V(View):
+        async def get(self) -> Response:
+            return Response(text="view")
+
+    async def post(request: Request) -> Response:
+        return Response(text="fn")
+
+    app = Application()
+    app.add_view(path, V)
+    app.post(path)(post)
+    url = path.replace("{id}", "1")
+    with serve(app) as srv, Client(config=CFG, base_url=srv.url()) as c:
+        assert c.get(url).text == "view"
+        assert c.post(url).text == "fn"
+        assert c.head(url).status_code == 200  # the view's get()
+        assert c.put(url).status_code == 405

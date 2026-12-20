@@ -217,8 +217,11 @@ class Item(BaseView):
 app.add_view("/items/{id}", Item, name="item")  # also: app.router.add_view, @app.view("/items/{id}")
 ```
 
-View methods must be `async def` (a plain `def get` is a `TypeError` when the
-class is defined), so views need the `AUTO` execution mode. Middlewares see
+View methods and `dispatch()` must be `async def` (a plain `def get` is a
+`TypeError` when the class is defined), so views need the `AUTO` execution
+mode. The method names are reserved for handlers, and `View.allowed_methods`
+is computed when the class is defined. A method route on the same path wins
+over the view for its method (`app.post(path)(fn)` beside `add_view(path, V)`). Middlewares see
 view routes like any other (`request.match_info.route.handler` is the class).
 Registering a class that is not a `View` fails at registration, as does a view
 under a method it does not implement (`app.post(path)(ViewWithoutPost)`).

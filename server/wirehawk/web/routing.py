@@ -166,11 +166,14 @@ class RouteMatch:
 class Router:
     """Resolves requests to routes. Static paths are O(1) dict lookups."""
 
-    __slots__ = ("_by_name", "_dynamic", "_frozen", "_static")
+    __slots__ = ("_by_name", "_dynamic", "_dynamic_methods", "_frozen", "_static")
 
     def __init__(self) -> None:
         self._static: dict[str, dict[str, Route]] = {}
         self._dynamic: list[Route] = []
+        # Dynamic routes by path and method: a method route beside a "*" route
+        # (a View) on the same pattern wins for its method, as on static paths.
+        self._dynamic_methods: dict[str, dict[str, Route]] = {}
         self._by_name: dict[str, Route] = {}
         self._frozen = False
 
@@ -183,6 +186,8 @@ class Router:
             self._by_name[route.name] = route
         if route.dynamic:
             self._dynamic.append(route)
+            if not route.prefix:
+                self._dynamic_methods.setdefault(route.path, {}).setdefault(route.method, route)
         else:
             methods = self._static.setdefault(route.path, {})
             if route.method in methods:
@@ -225,8 +230,14 @@ class Router:
             params = route.match(path)
             if params is None:
                 continue
-            if route.method in (method, "*") or (method == "HEAD" and route.method == "GET"):
+            if route.method == method:
                 return RouteMatch(route, params)
+            if route.method == "*" or (method == "HEAD" and route.method == "GET"):
+                if route.prefix:
+                    return RouteMatch(route, params)
+                # Same precedence as static paths: the method, then "*", then GET for HEAD.
+                same = self._dynamic_methods[route.path]
+                return RouteMatch(same.get(method) or same.get("*") or route, params)
             allowed.add(route.method)
         return RouteMatch(None, {}, frozenset(allowed))
 
