@@ -107,6 +107,35 @@ def port_of(url: str) -> int:
     return int(url.rsplit(":", 1)[1])
 
 
+def _find_second_loopback() -> str | None:
+    """A loopback address other than 127.0.0.1 that a socket can bind to: 127.0.0.2 where
+    the whole 127/8 is local (Linux), else ``::1`` (macOS lo0 only has 127.0.0.1)."""
+    for family, address in ((socket.AF_INET, "127.0.0.2"), (socket.AF_INET6, "::1")):
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as s:
+                s.bind((address, 0))
+        except OSError:
+            continue
+        return address
+    return None
+
+
+_SECOND_LOOPBACK = _find_second_loopback()
+
+
+def second_loopback() -> str:
+    """See :func:`_find_second_loopback`; skips the test if there is none."""
+    if _SECOND_LOOPBACK is None:
+        pytest.skip("needs a second loopback address: 127.0.0.2 is not assignable and IPv6 loopback is unavailable")
+    return _SECOND_LOOPBACK
+
+
+def any_address_for(address: str) -> str:
+    """The wildcard to listen on so that both 127.0.0.1 and ``address`` reach the server
+    (``::`` is dual-stack: the servers here clear IPV6_V6ONLY)."""
+    return "::" if ip(address).version == 6 else "0.0.0.0"
+
+
 @pytest.fixture(params=["sync", "async"])
 def kind(request: pytest.FixtureRequest) -> str:
     return str(request.param)
@@ -479,14 +508,16 @@ async def test_pinned_tls_verifies_against_host_name(serve, pki, kind: str, vers
 
 # ---------------------------------------------------------------- pooled connections
 async def test_pooled_connection_not_reused_for_other_addresses(serve, kind: str) -> None:
+    other = second_loopback()
     answers = {"svc.test": ["127.0.0.1"]}
     with serve(make_app()) as srv:
         async with driver(kind, resolver=static_resolver(answers)) as c:
             url = f"http://svc.test:{port_of(srv.url())}/"
             assert (await c.get(url)).status_code == 200
-            # The name now points elsewhere (nothing listens on 127.0.0.2): the
-            # keep-alive connection to 127.0.0.1 must not be reused for it.
-            answers["svc.test"] = ["127.0.0.2"]
+            # The name now points elsewhere (nothing listens on `other`; the
+            # server is bound to 127.0.0.1 only): the keep-alive connection to
+            # 127.0.0.1 must not be reused for it.
+            answers["svc.test"] = [other]
             with pytest.raises(ConnectError):
                 await c.get(url)
             answers["svc.test"] = ["127.0.0.1"]
@@ -834,11 +865,23 @@ class _PeerHTTP(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
 
 
+class _PeerHTTP6(_PeerHTTP):
+    address_family = socket.AF_INET6
+
+    def server_bind(self) -> None:
+        with suppress(OSError):  # dual-stack "::": IPv4 clients too
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        super().server_bind()
+
+
 class _PeerHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def do_GET(self) -> None:
-        body = self.connection.getsockname()[0].encode()
+        local = ipaddress.ip_address(self.connection.getsockname()[0].split("%")[0])
+        if isinstance(local, ipaddress.IPv6Address) and local.ipv4_mapped:  # IPv4 via a dual-stack socket
+            local = local.ipv4_mapped
+        body = str(local).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -850,7 +893,7 @@ class _PeerHandler(http.server.BaseHTTPRequestHandler):
 
 @contextmanager
 def peer_server(host: str) -> Iterator[int]:
-    srv = _PeerHTTP((host, 0), _PeerHandler)
+    srv = (_PeerHTTP6 if ":" in host else _PeerHTTP)((host, 0), _PeerHandler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
         yield srv.server_address[1]
@@ -861,13 +904,14 @@ def peer_server(host: str) -> Iterator[int]:
 
 async def test_disjoint_rotation_with_one_connection_per_host(kind: str) -> None:
     """An idle connection to an address no longer vetted gives way under max_connections_per_host."""
-    answers = iter(["127.0.0.1", "127.0.0.2"] * 3)
+    other = second_loopback()
+    answers = iter(["127.0.0.1", other] * 3)
     limits = Limits(max_connections_per_host=1, pool_shards=1)
-    with peer_server("0.0.0.0") as port:
+    with peer_server(any_address_for(other)) as port:
         async with driver(
             kind, resolver=lambda h, p: [next(answers)], limits=limits, timeout=Timeout(connect=2, pool=2)
         ) as c:
-            for expected in ["127.0.0.1", "127.0.0.2"] * 3:
+            for expected in ["127.0.0.1", other] * 3:
                 r = await c.get(f"http://rot.test:{port}/")
                 assert r.text == expected
                 assert c.connections() == 1
@@ -877,8 +921,9 @@ async def test_blocked_pin_group_does_not_stop_later_groups(serve, pki, kind: st
     """Under max_connections_per_host, a request that can neither use nor evict the idle connection
     (HTTP/1.1 forced, the idle one is HTTP/2 to its own address) must not keep a request with
     another pin from evicting it; once that one is done, the first gets its turn."""
+    other = second_loopback()
     proto = serve(make_app(), tls=pki.server_tls(other_host=True))
-    listen = replace(proto.config.listen[0], host="0.0.0.0")
+    listen = replace(proto.config.listen[0], host=any_address_for(other))
     answers = {"other.test": ["127.0.0.1"]}
     limits = Limits(max_connections_per_host=1, pool_shards=1)
     with type(proto)(proto.app, replace(proto.config, listen=(listen,))) as srv:
@@ -890,10 +935,10 @@ async def test_blocked_pin_group_does_not_stop_later_groups(serve, pki, kind: st
             assert r.http_version == "HTTP/2" and r.remote_address.host == "127.0.0.1"
             first = asyncio.ensure_future(c.get(url, http_version=HTTPVersion.HTTP_1_1))
             await asyncio.sleep(0.2)  # queued first, can neither use nor evict it
-            answers["other.test"] = ["127.0.0.2"]
+            answers["other.test"] = [other]
             start = time.monotonic()
             second = await c.get(url)
-            assert second.remote_address.host == "127.0.0.2" and time.monotonic() - start < 2
+            assert ip(second.remote_address.host) == ip(other) and time.monotonic() - start < 2
             r1 = await first
             assert r1.http_version == "HTTP/1.1" and r1.remote_address.host == "127.0.0.1"
             assert c.connections() == 1
@@ -901,15 +946,16 @@ async def test_blocked_pin_group_does_not_stop_later_groups(serve, pki, kind: st
 
 async def test_failed_dial_fails_only_requests_with_that_pin(kind: str) -> None:
     """Concurrent requests pinned to different addresses are dialled, and fail, separately."""
+    other = second_loopback()
     calls: list[int] = []
     lock = threading.Lock()
 
     def resolver(host: str, port: int) -> list[str]:
         with lock:
             calls.append(1)
-            return ["127.0.0.1"] if len(calls) == 1 else ["127.0.0.2"]  # only the first gets the dead one
+            return ["127.0.0.1"] if len(calls) == 1 else [other]  # only the first gets the dead one
 
-    with peer_server("127.0.0.2") as port:  # nothing on 127.0.0.1
+    with peer_server(other) as port:  # nothing on 127.0.0.1
         async with driver(kind, resolver=resolver, timeout=Timeout(connect=2, pool=3)) as c:
 
             async def one() -> str:
@@ -919,7 +965,7 @@ async def test_failed_dial_fails_only_requests_with_that_pin(kind: str) -> None:
                     return "failed"
 
             results = await asyncio.gather(*(one() for _ in range(3)))
-    assert sorted(results) == ["127.0.0.2", "127.0.0.2", "failed"]
+    assert sorted(results) == sorted([other, other, "failed"])
 
 
 # ---------------------------------------------------------------- WebSocket
