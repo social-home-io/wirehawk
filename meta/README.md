@@ -261,12 +261,14 @@ async def per_user_cap(request: Request, handler: AsyncHandler) -> StreamRespons
 
 The cap is enforced natively when the body is read, on HTTP/1.1, HTTP/2 and
 HTTP/3 alike: a declared `Content-Length` above it is answered with 413
-before a byte of the body is read (on HTTP/1.1 no `100 Continue` is sent and
-the connection closes), a body that grows past it while streaming with 413 as
-well, and the reading handler gets `HTTPRequestEntityTooLarge`. A body over
-the server-wide cap is held back unread until the route is known, so raising
-the cap never makes the server buffer more than `body_high_water` (or the
-HTTP/2 and HTTP/3 flow-control window) ahead of the handler. Unrouted
+before the body is handed to the handler (on HTTP/1.1 the connection then
+closes), a body that grows past it while streaming with 413 as well, and the
+reading handler gets `HTTPRequestEntityTooLarge`. On HTTP/1.1, a body whose
+declared length is over the server-wide cap is held back unread until the
+first read, with no `100 Continue` before it; if the handler never reads it,
+the connection closes after the response. Raising the cap never makes the
+server buffer more than `body_high_water` (or the HTTP/2 and HTTP/3
+flow-control window) ahead of the handler. Unrouted
 requests keep the server-wide cap; a handler that never reads the body is
 not affected by it. A server runs one `Application`, so the application-wide
 default is its `ServerLimits.max_body_size`.

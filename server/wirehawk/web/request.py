@@ -248,10 +248,11 @@ class BaseRequest:
         It may be lower or higher than the route's or the server's. It can
         only change before the body is first read (:class:`RuntimeError`
         afterwards). The cap is enforced natively when the body is read: a
-        declared ``Content-Length`` above it is answered with 413 before a
-        byte of the body is read, a body that grows past it while streaming
-        with 413 as well (or a reset once a response started); the reading
-        handler gets :class:`HTTPRequestEntityTooLarge`.
+        declared ``Content-Length`` above it is answered with 413 before the
+        body is handed to the handler, a body that grows past it while
+        streaming with 413 as well (or a reset once a response started); the
+        reading handler gets :class:`HTTPRequestEntityTooLarge` (also on every
+        later read).
         """
         if not self._channel.exchange.set_max_body_size(_check_body_size(size)):
             raise RuntimeError("the body cap cannot change once the request body was read")

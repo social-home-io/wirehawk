@@ -15,10 +15,11 @@ from wirehawk.web import (
     Response,
     RouteTableDef,
     ServerLimits,
+    StreamResponse,
     SyncRequest,
 )
 from wirehawk.web.exceptions import HTTPRequestEntityTooLarge
-from wirehawk.web.middleware import AsyncHandler
+from wirehawk.web.middleware import AsyncHandler, SyncHandler
 
 LIMITS = ServerLimits(max_body_size=1000, inline_body_limit=512)
 
@@ -56,6 +57,33 @@ def make_app(events: list[str] | None = None) -> Application:
     async def ignore(request: Request) -> Response:
         events.append("ignore")
         return Response(text="not read")
+
+    @app.get("/record")
+    async def record(request: Request) -> Response:
+        events.append("get")
+        return Response(text="recorded")
+
+    @app.post("/twice", max_body_size=10)
+    async def twice(request: Request) -> Response:
+        for _ in range(2):
+            try:
+                await request.read()
+            except HTTPRequestEntityTooLarge:
+                events.append("413")
+        return Response(text="unreachable")
+
+    @app.post("/started", max_body_size=10)
+    async def started(request: Request) -> StreamResponse:
+        resp = StreamResponse()
+        await resp.prepare(request)
+        await resp.write(b"started\n")
+        try:
+            await request.read()
+        except HTTPRequestEntityTooLarge:
+            events.append("413")
+            await resp.write(b"too large\n")
+        await resp.write_eof()
+        return resp
 
     @app.post("/late", max_body_size=100_000)
     async def late(request: Request) -> Response:
@@ -159,6 +187,71 @@ def test_route_caps_sync_handlers(serve, mode: ExecutionMode) -> None:
         assert c.post(url + "/nope", content=b"x" * 2000).status_code == 413
 
 
+@pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
+def test_sync_request_parity(serve, mode: ExecutionMode) -> None:
+    """SyncRequest: the same max_body_size / set_max_body_size API, errors and
+    413 behaviour as Request, behind an async (AUTO) or blocking (THREADED)
+    middleware."""
+    seen: list[str] = []
+
+    def cap_sync(request: SyncRequest, handler: SyncHandler) -> Any:
+        if "x-cap" in request.headers:
+            request.set_max_body_size(int(request.headers["x-cap"]))
+        return handler(request)
+
+    async def cap_async(request: Request, handler: AsyncHandler) -> Any:
+        if "x-cap" in request.headers:
+            request.set_max_body_size(int(request.headers["x-cap"]))
+        return await handler(request)
+
+    app = Application(middlewares=[cap_async if mode is ExecutionMode.AUTO else cap_sync])
+
+    @app.post("/default")
+    def default(request: SyncRequest) -> Response:
+        return Response(text=f"{request.max_body_size} {len(request.read())}")
+
+    @app.post("/twice", max_body_size=10)
+    def twice(request: SyncRequest) -> Response:
+        for _ in range(2):
+            try:
+                request.read()
+            except HTTPRequestEntityTooLarge:
+                seen.append("413")
+        return Response(text="unreachable")
+
+    @app.post("/late", max_body_size=100_000)
+    def late(request: SyncRequest) -> Response:
+        for bad in (-1, 2**63, "10"):
+            try:
+                request.set_max_body_size(bad)  # type: ignore[arg-type]
+            except (TypeError, ValueError) as exc:
+                seen.append(type(exc).__name__)
+        request.read()
+        try:
+            request.set_max_body_size(1)
+        except RuntimeError:
+            return Response(text="refused")
+        return Response(text="changed")
+
+    with serve(app, limits=LIMITS, mode=mode) as srv, Client(config=ClientConfig(trust_env=False)) as c:
+        url = srv.url()
+        assert c.post(url + "/default", content=b"x" * 1000).text == "1000 1000"
+        assert c.post(url + "/default", content=b"x" * 1001).status_code == 413
+        assert c.post(url + "/default", content=b"x" * 3000, headers={"x-cap": "4000"}).text == "4000 3000"
+        assert c.post(url + "/default", content=b"x" * 20, headers={"x-cap": "10"}).status_code == 413
+        assert c.post(url + "/default", content=b"x" * 5000, headers={"x-cap": "0"}).text == "0 5000"
+        assert c.post(url + "/twice", content=b"x" * 11).status_code == 413
+        assert c.post(url + "/late", content=b"x" * 10).text == "refused"
+        assert c.post(url + "/nope", content=b"x" * 2000).status_code == 413
+        with socket.create_connection(("127.0.0.1", _port(srv))) as s:  # chunked, past the middleware's cap
+            s.sendall(b"POST /default HTTP/1.1\r\nHost: x\r\nx-cap: 2000\r\nTransfer-Encoding: chunked\r\n\r\n")
+            with contextlib.suppress(ConnectionError):
+                s.sendall(_chunked(b"y" * 3000))
+            out = _recv_response(s)
+            assert out.startswith(b"HTTP/1.1 413 ") and b"connection: close" in out.lower()
+    assert seen == ["413", "413", "ValueError", "ValueError", "TypeError"]
+
+
 # ------------------------------------------------------------------ raw HTTP/1.1
 
 
@@ -237,26 +330,27 @@ def test_http1_chunked(serve, path: str, headers: str, size: int, status: int, t
 
 
 @pytest.mark.parametrize(
-    ("path", "headers", "size", "status"),
+    ("path", "headers", "size", "outcome"),
     [
-        ("/upload", "", 100_001, 413),  # over the route's raised cap
-        ("/tiny", "", 11, 413),  # over the route's lowered cap
-        ("/default", "", 1001, 413),
-        ("/upload", "x-cap: 10\r\n", 11, 413),  # over the middleware's cap
-        ("/upload", "", 60_000, 100),  # admitted: 100 Continue, then the body
-        ("/default", "x-cap: 4000\r\n", 3000, 100),
+        # Held (declared length over the server-wide cap of 1000): decided before the go-ahead.
+        ("/upload", "", 100_001, "413"),  # over the route's raised cap
+        ("/default", "", 1001, "413"),
+        ("/upload", "x-cap: 10\r\n", 2000, "413"),  # over the middleware's cap
+        ("/upload", "", 60_000, "200"),  # admitted: 100 Continue on the first read
+        ("/default", "x-cap: 4000\r\n", 3000, "200"),
+        # Small (inline): 100 Continue at once, as without caps; a lowered cap answers once it reads the body.
+        ("/default", "", 500, "200"),
+        ("/tiny", "", 11, "100-413"),
+        ("/upload", "x-cap: 10\r\n", 11, "100-413"),
     ],
 )
-def test_http1_declared_length_decided_before_reading(serve, path: str, headers: str, size: int, status: int) -> None:
-    """With Expect: 100-continue nothing is sent before the head is answered: an
-    oversized declared length gets its 413 (and the connection closes) without
-    a byte of the body; an admitted one gets 100 Continue first."""
+def test_http1_expect_continue(serve, path: str, headers: str, size: int, outcome: str) -> None:
     with serve(make_app(), limits=LIMITS) as srv, socket.create_connection(("127.0.0.1", _port(srv))) as s:
         head = f"POST {path} HTTP/1.1\r\nHost: x\r\n{headers}Content-Length: {size}\r\nExpect: 100-continue\r\n\r\n"
         s.sendall(head.encode())
         s.settimeout(5)
         first = s.recv(65536)
-        if status == 413:
+        if outcome == "413":  # without a byte of the body sent
             assert first.startswith(b"HTTP/1.1 413 "), first[:200]
             assert b"connection: close" in first.lower()
             assert _closed(s)
@@ -264,8 +358,96 @@ def test_http1_declared_length_decided_before_reading(serve, path: str, headers:
         assert first == b"HTTP/1.1 100 Continue\r\n\r\n", first[:200]
         s.sendall(b"y" * size)
         out = _recv_response(s)
+        if outcome == "100-413":
+            assert out.startswith(b"HTTP/1.1 413 "), out[:200]
+            assert b"connection: close" in out.lower()
+            assert _closed(s)
+            return
         assert out.startswith(b"HTTP/1.1 200 "), out[:200]
         assert out.endswith(f" {size}".encode())
+        s.sendall(b"GET /record HTTP/1.1\r\nHost: x\r\n\r\n")  # still keep-alive
+        assert _recv_response(s).endswith(b"recorded")
+
+
+def _recv_all(sock: socket.socket, timeout: float = 5) -> bytes:
+    """Everything until EOF (fails on a hang)."""
+    sock.settimeout(timeout)
+    out = b""
+    while chunk := sock.recv(65536):
+        out += chunk
+    return out
+
+
+GET_RECORD = b"GET /record HTTP/1.1\r\nHost: x\r\n\r\n"
+
+
+def test_http1_held_body_with_pipelined_request(serve) -> None:
+    """A held body the handler does not read, a request pipelined behind it in
+    the same packet: one response with Connection: close, the trailing bytes
+    (the body and the pipelined request) are never parsed."""
+    events: list[str] = []
+    with serve(make_app(events), limits=LIMITS) as srv, socket.create_connection(("127.0.0.1", _port(srv))) as s:
+        s.sendall(b"POST /ignore HTTP/1.1\r\nHost: x\r\nContent-Length: 5000\r\n\r\n" + GET_RECORD)
+        out = _recv_all(s)
+    assert out.count(b"HTTP/1.1 ") == 1, out
+    assert out.startswith(b"HTTP/1.1 200 ") and b"connection: close" in out.lower()
+    assert events == ["ignore"]
+
+
+def test_http1_held_expect_body_sent_anyway(serve) -> None:
+    """Expect: 100-continue, but the body (and a pipelined request) sent at
+    once; the handler does not read: no 100, one 200 with close, the
+    pipelined request is never dispatched."""
+    events: list[str] = []
+    with serve(make_app(events), limits=LIMITS) as srv, socket.create_connection(("127.0.0.1", _port(srv))) as s:
+        head = b"POST /ignore HTTP/1.1\r\nHost: x\r\nContent-Length: 5000\r\nExpect: 100-continue\r\n\r\n"
+        s.sendall(head + b"y" * 5000 + GET_RECORD)
+        out = _recv_all(s)
+    assert out.startswith(b"HTTP/1.1 200 "), out[:200]
+    assert b"100 Continue" not in out and out.count(b"HTTP/1.1 ") == 1
+    assert b"connection: close" in out.lower()
+    assert events == ["ignore"]
+
+
+@pytest.mark.parametrize("size", [100, 2000], ids=["inline", "held"])
+def test_http1_over_cap_after_response_started(serve, size: int) -> None:
+    """The response is already under way: the reader gets
+    HTTPRequestEntityTooLarge, the chunked response completes, then the
+    connection closes (no hang)."""
+    events: list[str] = []
+    with serve(make_app(events), limits=LIMITS) as srv, socket.create_connection(("127.0.0.1", _port(srv))) as s:
+        s.sendall(f"POST /started HTTP/1.1\r\nHost: x\r\nContent-Length: {size}\r\n\r\n".encode() + b"y" * size)
+        out = _recv_all(s)
+    assert out.startswith(b"HTTP/1.1 200 "), out[:200]
+    assert b"transfer-encoding: chunked" in out.lower()
+    # Held: the head already says close. Inline: it went out as keep-alive,
+    # but the server closes after the rejected body all the same (_recv_all hit EOF).
+    assert (b"connection: close" in out.lower()) == (size > 1000)
+    assert b"started\n" in out and b"too large\n" in out and out.endswith(b"0\r\n\r\n")
+    assert events == ["413"]
+
+
+def test_http1_inline_body_over_lowered_cap_with_pipelined_request(serve) -> None:
+    """An inline body over a lowered route cap: native 413 and close; every
+    read raises; the pipelined request is never dispatched."""
+    events: list[str] = []
+    with serve(make_app(events), limits=LIMITS) as srv, socket.create_connection(("127.0.0.1", _port(srv))) as s:
+        s.sendall(b"POST /twice HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n" + b"y" * 100 + GET_RECORD)
+        out = _recv_all(s)
+    assert out.startswith(b"HTTP/1.1 413 ") and out.count(b"HTTP/1.1 ") == 1, out
+    assert b"connection: close" in out.lower()
+    assert events == ["413", "413"]
+
+
+def test_http1_keep_alive_after_admitted_held_body(serve) -> None:
+    with serve(make_app(), limits=LIMITS) as srv, socket.create_connection(("127.0.0.1", _port(srv))) as s:
+        for _ in range(2):
+            s.sendall(b"POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 5000\r\n\r\n" + b"y" * 5000)
+            out = _recv_response(s)
+            assert out.startswith(b"HTTP/1.1 200 ") and out.endswith(b"100000 5000"), out[:200]
+            assert b"connection: close" not in out.lower()
+        s.sendall(GET_RECORD)
+        assert _recv_response(s).endswith(b"recorded")
 
 
 def test_http1_held_body_not_read_by_handler(serve) -> None:
@@ -287,8 +469,15 @@ def test_http1_held_body_not_read_by_handler(serve) -> None:
 h2 = pytest.importorskip("h2")
 
 
-def _h2_post(port: int, path: str, chunks: list[bytes], headers: list[tuple[str, str]] = ()) -> tuple[int, bytes]:  # type: ignore[assignment]
-    """POST over h2c without a content-length; returns (status, body) or (-1, b"") on a reset."""
+def _h2_post(
+    port: int,
+    path: str,
+    chunks: list[bytes],
+    headers: list[tuple[str, str]] = (),  # type: ignore[assignment]
+    resets: list[int] | None = None,
+) -> tuple[int, bytes]:
+    """POST over h2c without a content-length; returns (status, body), status -1
+    if no response head came; a stream reset's error code goes to ``resets``."""
     import h2.config
     import h2.connection
     import h2.events
@@ -317,7 +506,11 @@ def _h2_post(port: int, path: str, chunks: list[bytes], headers: list[tuple[str,
                 elif isinstance(ev, h2.events.DataReceived):
                     body += ev.data
                     conn.acknowledge_received_data(ev.flow_controlled_length, ev.stream_id)
-                elif isinstance(ev, (h2.events.StreamEnded, h2.events.StreamReset)):
+                elif isinstance(ev, h2.events.StreamReset):
+                    if resets is not None:
+                        resets.append(int(ev.error_code))
+                    done = True
+                elif isinstance(ev, h2.events.StreamEnded):
                     done = True
             s.sendall(conn.data_to_send())
         return status, body
@@ -344,6 +537,17 @@ def test_http2_streamed_without_length(serve, path, headers, size: int, status: 
             assert data == text
 
 
+def test_http2_over_cap_after_response_started(serve) -> None:
+    """The response is already under way: the stream is reset with CANCEL."""
+    events: list[str] = []
+    with serve(make_app(events), limits=LIMITS) as srv:
+        resets: list[int] = []
+        status, data = _h2_post(_port(srv), "/started", [b"y" * 4096] * 4, resets=resets)
+    assert status == 200 and data.startswith(b"started\n")
+    assert resets == [0x8]  # CANCEL
+    assert events == ["413"]
+
+
 # ------------------------------------------------------------------ API
 
 
@@ -359,6 +563,11 @@ def test_route_cap_validation() -> None:
         app.post("/a", max_body_size=True)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="max_body_size"):
         app.add_route("POST", "/a", h, max_body_size=1.5)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="max_body_size"):
+        app.post("/a", max_body_size=2**63)
+    with pytest.raises(ValueError, match="max_body_size"):
+        app.add_route("POST", "/a", h, max_body_size=2**70)
+    assert app.add_route("POST", "/big", h, max_body_size=2**63 - 1).max_body_size == 2**63 - 1
     route = app.add_route("POST", "/b", h, max_body_size=5)
     assert route.max_body_size == 5
     assert app.add_route("POST", "/c", h).max_body_size is None
@@ -370,7 +579,7 @@ async def test_set_max_body_size_validation(serve) -> None:
 
     @app.post("/")
     async def h(request: Request) -> Response:
-        for bad in (-1, "10", None):
+        for bad in (-1, 2**63, "10", None):
             try:
                 request.set_max_body_size(bad)  # type: ignore[arg-type]
             except (TypeError, ValueError) as exc:
@@ -385,4 +594,4 @@ async def test_set_max_body_size_validation(serve) -> None:
     with serve(app, limits=LIMITS) as srv:
         async with AsyncClient(config=ClientConfig(trust_env=False)) as c:
             assert (await c.post(srv.url() + "/", content=b"x" * 2000)).status_code == 413
-    assert seen == ["ValueError", "TypeError", "TypeError", "413"]
+    assert seen == ["ValueError", "ValueError", "TypeError", "TypeError", "413"]

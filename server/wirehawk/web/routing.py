@@ -151,12 +151,15 @@ def _check_view(cls: type, method: str) -> None:
         raise ValueError(f"view {cls.__qualname__} does not implement {method} ({kind} {method.lower()}(self))")
 
 
+_MAX_BODY_SIZE = 2**63 - 1  # the native cap is a uint64; Content-Length fits an int64
+
+
 def _check_body_size(size: object) -> int:
-    """Validate a body cap: an ``int`` >= 0 (0 = unlimited)."""
+    """Validate a body cap: an ``int`` in 0 ... 2**63 - 1 (0 = unlimited)."""
     if not isinstance(size, int) or isinstance(size, bool):
         raise TypeError(f"max_body_size must be an int, got {type(size).__name__}")
-    if size < 0:
-        raise ValueError(f"max_body_size must be >= 0, got {size!r}")
+    if not 0 <= size <= _MAX_BODY_SIZE:
+        raise ValueError(f"max_body_size must be between 0 and 2**63 - 1, got {size!r}")
     return size
 
 

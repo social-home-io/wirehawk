@@ -168,6 +168,8 @@ async def upload(request: Request) -> Response:
 
 @routes.put("/tiny", max_body_size=0)
 def tiny(request: SyncRequest) -> Response:
+    assert_type(request.max_body_size, int)
+    request.set_max_body_size(1024)
     request.set_max_body_size(None)  # type: ignore[arg-type]
     return Response()
 
