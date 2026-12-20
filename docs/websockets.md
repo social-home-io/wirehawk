@@ -52,9 +52,9 @@ Run this in a second terminal. Each client should print `{'hello': 'Ada'}`.
 ```python
 import asyncio
 
-from wirehawk.client import AsyncClient, Client
+from wirehawk.client import AsyncClient, SyncClient
 
-with Client() as client:
+with SyncClient() as client:
     with client.websocket("ws://127.0.0.1:8080/sync") as ws:
         ws.send_json({"hello": "Ada"})
         print(ws.receive_json(timeout=5))
