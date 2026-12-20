@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar, cast, overload
 from urllib.parse import parse_qsl, unquote
 
 from wirehawk.exceptions import InvalidRequestError
@@ -17,6 +17,7 @@ from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocketConfig
 from ._channel import AsyncChannel, SyncChannel
 from .exceptions import HTTPBadRequest, HTTPUnsupportedMediaType
 from .forms import FormData, _parse_content_type
+from .keys import RequestKey, RequestState
 from .routing import MatchInfo
 from .websocket import WebSocketHandshake
 
@@ -24,6 +25,9 @@ if TYPE_CHECKING:
     from .app import Application
 
 __all__ = ["BaseRequest", "Request", "SyncRequest"]
+
+T = TypeVar("T")
+D = TypeVar("D")
 
 
 class BaseRequest:
@@ -38,17 +42,18 @@ class BaseRequest:
         "_query",
         "_query_string",
         "_raw_path",
+        "_state",
         "_websocket",
         "app",
         "match_info",
-        "state",
     )
 
     def __init__(self, channel: AsyncChannel | SyncChannel, app: Application, match_info: MatchInfo) -> None:
         self._channel = channel
         self.app = app
         self.match_info = match_info
-        self.state: dict[str, Any] = {}  # per-request storage for middlewares
+        #: Per-request storage (:attr:`state`), created on first write.
+        self._state: dict[Any, Any] | None = None
         self._headers: Headers | None = None
         self._cookies: dict[str, str] | None = None
         self._query: dict[str, str] | None = None
@@ -71,6 +76,64 @@ class BaseRequest:
             self._path = unquote(raw_path.encode("latin-1"))
         else:
             self._path = unquote(raw_path) if "%" in raw_path else raw_path
+
+    # ------------------------------------------------------------ per-request state
+    @property
+    def state(self) -> RequestState:
+        """Per-request storage for middlewares and handlers, keyed by :class:`RequestKey` or ``str``.
+
+        A ``dict``, created on first use; ``request[key]`` and
+        ``request.get(key)`` access the same storage without creating it.
+        """
+        if self._state is None:
+            self._state = RequestState()
+        return cast(RequestState, self._state)
+
+    @state.setter
+    def state(self, value: dict[Any, Any]) -> None:
+        self._state = value
+
+    @overload
+    def __getitem__(self, key: RequestKey[T]) -> T: ...
+    @overload
+    def __getitem__(self, key: str) -> Any: ...
+    def __getitem__(self, key: str | RequestKey[Any]) -> Any:
+        if self._state is None:
+            raise KeyError(key)
+        return self._state[key]
+
+    @overload
+    def __setitem__(self, key: RequestKey[T], value: T) -> None: ...
+    @overload
+    def __setitem__(self, key: str, value: Any) -> None: ...
+    def __setitem__(self, key: str | RequestKey[Any], value: Any) -> None:
+        self.state[key] = value
+
+    def __delitem__(self, key: str | RequestKey[Any]) -> None:
+        if self._state is None:
+            raise KeyError(key)
+        del self._state[key]
+
+    def __contains__(self, key: object) -> bool:
+        return self._state is not None and key in self._state
+
+    @overload
+    def get(self, key: RequestKey[T], default: None = None) -> T | None: ...
+    @overload
+    def get(self, key: RequestKey[T], default: T) -> T: ...
+    @overload
+    def get(self, key: RequestKey[T], default: D) -> T | D: ...
+    @overload
+    def get(self, key: str, default: Any = None) -> Any: ...
+    def get(self, key: str | RequestKey[Any], default: Any = None) -> Any:
+        """``request.state.get(key, default)``, without creating the state."""
+        if self._state is None:
+            return default
+        return self._state.get(key, default)
+
+    # Not a container to iterate: without this, __getitem__ would make
+    # iter(request) silently try request[0], request[1], ...
+    __iter__ = None
 
     # ------------------------------------------------------------ request line
     @property
