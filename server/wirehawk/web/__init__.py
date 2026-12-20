@@ -22,6 +22,7 @@ from .config import (
 from .exceptions import *  # noqa: F403
 from .exceptions import __all__ as _exceptions_all
 from .forms import FormData, UploadedFile
+from .keys import AppKey, RequestKey
 from .middleware import Middleware, SyncMiddleware
 from .request import BaseRequest, Request, SyncRequest
 from .response import EventSourceResponse, FileResponse, Response, ServerSentEvent, StreamResponse, json_response
@@ -31,6 +32,7 @@ from .static import StaticFiles
 
 __all__ = [
     "AccessLogConfig",
+    "AppKey",
     "Application",
     "AsyncWebSocket",
     "BaseRequest",
@@ -51,6 +53,7 @@ __all__ = [
     "MatchInfo",
     "Middleware",
     "Request",
+    "RequestKey",
     "Response",
     "Route",
     "RouteTableDef",

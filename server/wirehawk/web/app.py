@@ -5,9 +5,10 @@ from __future__ import annotations
 import inspect
 from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar, cast, overload
 
 from .config import ServerConfig
+from .keys import AppKey, AppState
 from .middleware import MiddlewareFunc
 from .routing import Handler, Route, RouteDecorators, RouteDef, Router
 from .static import StaticFiles
@@ -19,6 +20,8 @@ __all__ = ["Application", "LifecycleHook"]
 
 LifecycleHook = Callable[["Application"], Awaitable[None] | None]
 
+T = TypeVar("T")
+
 
 class Application(RouteDecorators):
     """A web application.
@@ -26,9 +29,11 @@ class Application(RouteDecorators):
     Handlers may be ``async def`` (receive :class:`~wirehawk.web.Request`)
     or plain ``def`` (receive :class:`~wirehawk.web.SyncRequest`).
 
-    Shared state lives in :attr:`state` (a plain ``dict``); ``app["db"]``
-    item access is a shortcut for ``app.state["db"]``. The application is not
-    a mapping: ``app.get(path)`` is the GET route decorator.
+    Shared state lives in :attr:`state` (a ``dict``); ``app[key]`` item
+    access is a shortcut for ``app.state[key]``. Keys are :class:`AppKey`
+    objects (typed: ``app[DB]`` is a ``Database``) or plain strings. The
+    application is not a mapping: ``app.get(path)`` is the GET route
+    decorator, so the typed getter is ``app.state.get(key, default)``.
 
     >>> app = Application()
     >>> @app.get("/hello/{name}")
@@ -44,22 +49,42 @@ class Application(RouteDecorators):
         self.on_startup: list[LifecycleHook] = []
         self.on_shutdown: list[LifecycleHook] = []
         self.on_cleanup: list[LifecycleHook] = []
-        #: Application-wide shared state (database pools, caches, ...).
-        self.state: dict[str, Any] = {}
+        self._state: dict[Any, Any] = AppState()
         self._frozen = False
 
-    # ------------------------------------------------------------ state shortcuts (app["db"] = ...)
-    def __getitem__(self, key: str) -> Any:
-        return self.state[key]
+    @property
+    def state(self) -> AppState:
+        """Application-wide shared state (database pools, caches, ...), keyed by :class:`AppKey` or ``str``.
 
-    def __setitem__(self, key: str, value: Any) -> None:
-        self.state[key] = value
+        A ``dict`` (:class:`AppState` only adds typing: ``state.get(DB)`` is
+        a ``Database | None``). Assigning another ``dict`` stores it as is.
+        """
+        return cast(AppState, self._state)
 
-    def __delitem__(self, key: str) -> None:
-        del self.state[key]
+    @state.setter
+    def state(self, value: dict[Any, Any]) -> None:
+        self._state = value
+
+    # ------------------------------------------------------------ state shortcuts (app[DB] = ...)
+    @overload
+    def __getitem__(self, key: AppKey[T]) -> T: ...
+    @overload
+    def __getitem__(self, key: str) -> Any: ...
+    def __getitem__(self, key: str | AppKey[Any]) -> Any:
+        return self._state[key]
+
+    @overload
+    def __setitem__(self, key: AppKey[T], value: T) -> None: ...
+    @overload
+    def __setitem__(self, key: str, value: Any) -> None: ...
+    def __setitem__(self, key: str | AppKey[Any], value: Any) -> None:
+        self._state[key] = value
+
+    def __delitem__(self, key: str | AppKey[Any]) -> None:
+        del self._state[key]
 
     def __contains__(self, key: object) -> bool:
-        return key in self.state
+        return key in self._state
 
     # Not a container to iterate: without this, the __getitem__ above would
     # make iter(app) silently try app[0], app[1], ...

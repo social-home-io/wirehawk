@@ -312,7 +312,7 @@ class ThreadedDispatcher(_DispatchBase):
 def _sync_view(request: Request) -> SyncRequest:
     """A blocking view of an async request (shares state and match info)."""
     sreq = SyncRequest(SyncChannel(request._channel.exchange), request.app, request.match_info)
-    sreq.state = request.state
+    sreq._state = request.state  # created here so both views share one dict
     return sreq
 
 
