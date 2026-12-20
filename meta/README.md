@@ -288,7 +288,12 @@ was sent: keep it fast, thread-safe and non-blocking. It is responsible for
 escaping what the client controls (path, headers, query): pass such values
 through `log_safe()`, which escapes quotes, backslashes, CR/LF and other control
 characters so a request cannot forge log lines (`format_access_log` already
-does it for the path). If the formatter raises or returns something other than
+does it for the path). To redact secrets, decide from the decoded request, not
+the raw path: `request.raw_path` is the path as the client sent it, so
+`GET /%6Aoin/SECRET` routes to `/join/{token}` but slips past a regex for
+`/join/` on the raw path. Use `request.match_info` (route and decoded
+parameters, e.g. log `match_info.route.path` with `{token}` replaced) or
+`request.path` (decoded). If the formatter raises or returns something other than
 `str` / `None`, that line is dropped and the error is logged on `wirehawk.web`
 with its traceback, at most once a minute (with a count of the suppressed
 failures); the response is never affected. With the access log disabled (the

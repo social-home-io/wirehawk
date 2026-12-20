@@ -104,6 +104,13 @@ MODES = pytest.mark.parametrize(
     ids=["async", "async-mw", "sync-auto", "sync-auto-mw", "threaded"],
 )
 
+#: Every behaviour holds for async handlers and for sync handlers in AUTO and THREADED mode.
+HANDLERS = pytest.mark.parametrize(
+    ("sync", "mode"),
+    [(False, ExecutionMode.AUTO), (True, ExecutionMode.AUTO), (True, ExecutionMode.THREADED)],
+    ids=["async", "sync-auto", "threaded"],
+)
+
 
 def _exercise(srv) -> None:
     with Client(config=CFG, base_url=srv.url()) as c:
@@ -158,9 +165,10 @@ def test_default_format_is_unchanged(serve, caplog, sync, mode, middleware):
     assert parsed == [(m, p, str(s or 101)) for m, p, s in EXPECTED]
 
 
-def test_format_access_log_matches_the_default_line(serve, caplog):
+@HANDLERS
+def test_format_access_log_matches_the_default_line(serve, caplog, sync, mode):
     """``formatter=format_access_log`` gives the same text as no formatter (so it can be wrapped)."""
-    app = _app(sync=False)
+    app = _app(sync)
     seen: list[tuple[str, str]] = []
 
     def wrap(request: BaseRequest, response: StreamResponse | None, duration: float) -> str:
@@ -170,7 +178,7 @@ def test_format_access_log_matches_the_default_line(serve, caplog):
 
     with (
         caplog.at_level(logging.INFO, logger="wirehawk.access"),
-        serve(app, access_log=AccessLogConfig(enabled=True, formatter=wrap)) as srv,
+        serve(app, mode=mode, access_log=AccessLogConfig(enabled=True, formatter=wrap)) as srv,
     ):
         _exercise(srv)
     lines = [r.getMessage() for r in caplog.records if r.name == "wirehawk.access"]
@@ -193,11 +201,12 @@ def test_format_access_log_escapes_the_path():
     assert line == '10.0.0.1 "GET /a\\"\\x0d\\x0aforged HTTP/1.1" 101 1.234ms'
 
 
-def test_formatter_returning_none_skips_the_line(serve, caplog):
+@HANDLERS
+def test_formatter_returning_none_skips_the_line(serve, caplog, sync, mode):
     rec = Recorder(result=None)
     with (
         caplog.at_level(logging.INFO, logger="wirehawk.access"),
-        serve(_app(sync=False), access_log=AccessLogConfig(enabled=True, formatter=rec)) as srv,
+        serve(_app(sync), mode=mode, access_log=AccessLogConfig(enabled=True, formatter=rec)) as srv,
         Client(config=CFG, base_url=srv.url()) as c,
     ):
         assert c.get("/ok").text == "ok"
@@ -205,13 +214,16 @@ def test_formatter_returning_none_skips_the_line(serve, caplog):
     assert not [r for r in caplog.records if r.name == "wirehawk.access"]
 
 
-def test_formatter_line_is_not_percent_formatted(serve, caplog):
+@HANDLERS
+def test_formatter_line_is_not_percent_formatted(serve, caplog, sync, mode):
     def fmt(request: BaseRequest, response: StreamResponse | None, duration: float) -> str:
         return "100% %s %d done"
 
     with (
         caplog.at_level(logging.INFO, logger="wirehawk.access"),
-        serve(_app(sync=False), access_log=AccessLogConfig(enabled=True, formatter=fmt, level=logging.WARNING)) as srv,
+        serve(
+            _app(sync), mode=mode, access_log=AccessLogConfig(enabled=True, formatter=fmt, level=logging.WARNING)
+        ) as srv,
         Client(config=CFG, base_url=srv.url()) as c,
     ):
         assert c.get("/ok").text == "ok"
@@ -219,11 +231,7 @@ def test_formatter_line_is_not_percent_formatted(serve, caplog):
     assert (record.getMessage(), record.levelno) == ("100% %s %d done", logging.WARNING)
 
 
-@pytest.mark.parametrize(
-    ("sync", "mode"),
-    [(False, ExecutionMode.AUTO), (True, ExecutionMode.AUTO), (True, ExecutionMode.THREADED)],
-    ids=["async", "sync-auto", "threaded"],
-)
+@HANDLERS
 @pytest.mark.parametrize("bad", ["raises", "not-a-str"])
 def test_failing_formatter_does_not_break_requests(serve, caplog, sync, mode, bad):
     calls = 0
@@ -270,23 +278,25 @@ def test_formatter_errors_are_rate_limited(caplog):
     assert "2 more failure(s) suppressed" in messages[1]
 
 
-def test_disabled_access_log_never_calls_the_formatter(serve, caplog):
+@HANDLERS
+def test_disabled_access_log_never_calls_the_formatter(serve, caplog, sync, mode):
     rec = Recorder()
     with (
         caplog.at_level(logging.DEBUG),
-        serve(_app(sync=False), access_log=AccessLogConfig(enabled=False, formatter=rec)) as srv,
+        serve(_app(sync), mode=mode, access_log=AccessLogConfig(enabled=False, formatter=rec)) as srv,
     ):
         _exercise(srv)
     assert rec.calls == []
     assert not [r for r in caplog.records if r.name == "wirehawk.access"]
 
 
-def test_formatter_skipped_when_the_logger_drops_the_level(serve, caplog):
+@HANDLERS
+def test_formatter_skipped_when_the_logger_drops_the_level(serve, caplog, sync, mode):
     rec = Recorder()
     cfg = AccessLogConfig(enabled=True, formatter=rec, logger="wirehawk.test.quiet", level=logging.DEBUG)
     with (
         caplog.at_level(logging.INFO, logger="wirehawk.test.quiet"),
-        serve(_app(sync=False), access_log=cfg) as srv,
+        serve(_app(sync), mode=mode, access_log=cfg) as srv,
         Client(config=CFG, base_url=srv.url()) as c,
     ):
         assert c.get("/ok").text == "ok"
@@ -300,3 +310,50 @@ def test_formatter_must_be_callable():
 
 def test_log_safe_is_public():
     assert log_safe('/x"\x1b') == '/x\\"\\x1b'
+
+
+def test_access_log_config_type_hints_resolve_at_runtime():
+    import collections.abc
+    import typing
+
+    hints = typing.get_type_hints(AccessLogConfig)
+    (callable_type, none_type) = typing.get_args(hints["formatter"])
+    assert none_type is type(None)
+    assert typing.get_origin(callable_type) is collections.abc.Callable
+    assert typing.get_args(callable_type)[0] == [BaseRequest, StreamResponse | None, float]
+    assert typing.get_type_hints(format_access_log)["request"] is BaseRequest
+
+
+@HANDLERS
+def test_redacting_formatter_uses_the_decoded_route(serve, caplog, sync, mode):
+    """The README's advice: redact from ``match_info`` (decoded), not with a regex on ``raw_path``."""
+    app = Application()
+    if sync:
+
+        @app.get("/join/{token}")
+        def join_sync(request: SyncRequest) -> Response:
+            return Response(text="joined")
+
+    else:
+
+        @app.get("/join/{token}")
+        async def join(request: Request) -> Response:
+            return Response(text="joined")
+
+    def redact(request: BaseRequest, response: StreamResponse | None, duration: float) -> str:
+        route = request.match_info.route
+        if route is not None and "token" in request.match_info:
+            path = route.path.replace("{token}", "***")
+        else:
+            path = log_safe(request.raw_path)
+        return f"{request.method} {path}"
+
+    with (
+        caplog.at_level(logging.INFO, logger="wirehawk.access"),
+        serve(app, mode=mode, access_log=AccessLogConfig(enabled=True, formatter=redact)) as srv,
+        Client(config=CFG, base_url=srv.url()) as c,
+    ):
+        assert c.get("/join/SECRET").text == "joined"
+        assert c.get("/%6Aoin/SECRET").text == "joined"  # escapes a regex on the raw path
+    lines = [r.getMessage() for r in caplog.records if r.name == "wirehawk.access"]
+    assert lines == ["GET /join/***", "GET /join/***"]

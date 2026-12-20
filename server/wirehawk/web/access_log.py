@@ -4,18 +4,19 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
-from typing import TYPE_CHECKING, TypeAlias
+from typing import TypeAlias
 
-if TYPE_CHECKING:
-    from .request import BaseRequest
-    from .response import StreamResponse
+# Runtime imports (no cycle: neither imports config or this module), so the
+# alias is a real type and typing.get_type_hints(AccessLogConfig) resolves.
+from .request import BaseRequest
+from .response import StreamResponse
 
 __all__ = ["DEFAULT_ACCESS_LOG_FORMAT", "AccessLogFormatter", "format_access_log", "log_safe"]
 
 #: ``formatter(request, response, duration) -> line``: ``response`` is ``None``
 #: for a WebSocket session (the exchange was upgraded, 101), ``duration`` is in
 #: seconds; returning ``None`` skips the line. See ``AccessLogConfig.formatter``.
-AccessLogFormatter: TypeAlias = "Callable[[BaseRequest, StreamResponse | None, float], str | None]"
+AccessLogFormatter: TypeAlias = Callable[[BaseRequest, StreamResponse | None, float], str | None]
 
 #: The built-in line: ``remote "METHOD raw_path HTTP/x" status duration_ms``.
 DEFAULT_ACCESS_LOG_FORMAT = '%s "%s %s %s" %d %.3fms'
@@ -63,7 +64,10 @@ def access_log_args(
 
 
 def format_access_log(request: BaseRequest, response: StreamResponse | None, duration: float) -> str:
-    """The built-in access log line, e.g. ``127.0.0.1 "GET /a?b=1 HTTP/1.1" 200 0.153ms``.
+    """The built-in access log line, e.g. ``127.0.0.1 "GET /items/7 HTTP/1.1" 200 0.153ms``.
+
+    The path is ``request.raw_path`` (escaped), which never includes the
+    query string.
 
     Byte-identical to the line logged without a formatter; wrap it to
     post-process the default (e.g. redact tokens in the path).
