@@ -165,7 +165,9 @@ aborted although the client got the whole response).
 
 An abort before response preparation skips `on_response_prepare` hooks, even
 if the handler then tries to send a response. Once the protocol has rejected
-an oversized body, `abort()` does nothing and the access log keeps the 413.
+an oversized body before any response started, `abort()` does nothing and the
+access log keeps the 413; if the handler had already started a response, the
+413 can no longer be sent and `abort()` drops the exchange as usual.
 
 After an abort the handler's return value is ignored and `request.aborted` is
 true. The access log line has the word `aborted` where the numeric status

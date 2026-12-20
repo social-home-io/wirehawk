@@ -377,6 +377,66 @@ def test_abort_after_native_body_rejection_keeps_413(serve, caplog, mode):
     assert any('"POST / HTTP/1.1" 413 ' in line for line in access_lines(caplog))
 
 
+def post_oversized_raw(port: int, path: str, size: int = 5000) -> tuple[str, bytes]:
+    """POST an oversized body on a raw socket; return how the connection ended and what arrived."""
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(b"POST %s HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % (path.encode(), size) + b"y" * size)
+        out = b""
+        try:
+            while data := sock.recv(65536):
+                out += data
+        except ConnectionResetError:
+            return "reset", out
+        except TimeoutError:
+            return "hang", out
+        return "closed", out
+
+
+@pytest.mark.parametrize("how", ["bug", "abort"])
+@pytest.mark.parametrize("handler", ["async", "sync"])
+@pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
+def test_rejected_body_after_the_response_started_drops_the_connection(serve, caplog, mode, handler, how):
+    # Regression: once a response has started, the protocol cannot send its 413 any more,
+    # so an abort (explicit, or the dispatcher's after an error) must still drop the
+    # exchange instead of hanging the connection or completing a truncated 200.
+    if mode is ExecutionMode.THREADED and handler == "async":
+        pytest.skip("threaded mode runs sync handlers only")
+    app = Application()
+
+    async def upload(request: Request) -> StreamResponse:
+        resp = StreamResponse()
+        await resp.prepare(request)
+        await resp.write(b"started\n")
+        try:
+            await request.content.read()
+        except HTTPRequestEntityTooLarge:
+            if how == "abort":
+                request.abort()
+                return resp
+            raise RuntimeError("bug after 413") from None
+        return resp
+
+    def body(request: SyncRequest) -> Iterator[bytes]:
+        yield b"started\n"
+        try:
+            request.content.read()
+        except HTTPRequestEntityTooLarge:
+            if how == "abort":
+                request.abort()
+                return
+            raise RuntimeError("bug after 413") from None
+
+    def upload_sync(request: SyncRequest) -> StreamResponse:
+        return StreamResponse(content=body(request))
+
+    app.post("/", max_body_size=10)(upload if handler == "async" else upload_sync)
+    with caplog.at_level(logging.INFO), serve(app, mode=mode, access_log=AccessLogConfig(enabled=True)) as srv:
+        end, out = post_oversized_raw(srv.server.addresses[0].port, "/")
+    assert end in ("closed", "reset")
+    assert not out.endswith(b"0\r\n\r\n")  # never reads as a complete chunked response
+    assert any('"POST / HTTP/1.1" aborted ' in line for line in access_lines(caplog))
+
+
 def access_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [r.getMessage() for r in caplog.records if r.name == "wirehawk.access"]
 
