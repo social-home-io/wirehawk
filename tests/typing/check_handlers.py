@@ -54,7 +54,7 @@ async def websocket_handler(request: Request) -> None:
 
 
 @routes.websocket("/echo")
-async def ws(request: Request) -> None:  # the README's echo example
+async def ws(request: Request) -> None:  # the guide's echo example
     sock = await request.websocket(subprotocols=["chat"])
     async for msg in sock:
         if isinstance(msg.data, str):  # TEXT; BINARY messages carry bytes

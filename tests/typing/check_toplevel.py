@@ -1,7 +1,7 @@
 """Static typing checks for the top-level ``wirehawk`` API (mypy --strict, not pytest).
 
 The client is re-exported lazily from ``wirehawk``; these lines follow the
-README's top-level examples so a user's ``mypy --strict`` accepts them.
+guide's top-level examples so a user's ``mypy --strict`` accepts them.
 """
 
 from __future__ import annotations

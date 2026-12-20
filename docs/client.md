@@ -1,0 +1,149 @@
+# HTTP client
+
+## Send a request
+
+```python
+import wirehawk
+
+url = "http://127.0.0.1:8080/hello/Ada"
+r = wirehawk.get(url)
+r.raise_for_status()
+print(r.http_version, r.json())
+```
+
+This example uses the [local server](index.md). For URLs supplied by users, see [Destination filtering](destinations.md).
+
+## Reuse connections
+
+Keep one client open across requests to the same server. The context manager
+closes the connection pool when the block ends.
+
+::::{tab-set}
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk.client import Client
+
+base = "http://127.0.0.1:8080"
+with Client(base_url=base) as client:
+    for name in ("Ada", "Lin"):
+        response = client.get(f"/hello/{name}")
+        response.raise_for_status()
+        print(response.json())
+```
+
+:::
+
+:::{tab-item} Async
+:sync: async
+
+In asyncio programs, use `async with` and await each request.
+
+```python
+import asyncio
+
+from wirehawk.client import AsyncClient
+
+
+async def main():
+    async with AsyncClient(base_url="http://127.0.0.1:8080") as client:
+        response = await client.get("/hello/Ada")
+        response.raise_for_status()
+        print(response.json())
+
+
+asyncio.run(main())
+```
+
+:::
+::::
+
+### Keep-alive
+
+Connections are pooled and kept alive; idle ones close after
+`Limits(keepalive_expiry=30)` seconds (`0` keeps them until the server closes
+them). `Limits(keepalive=False)` turns keep-alive off, like aiohttp's
+`TCPConnector(force_close=True)`: every request opens a new connection, which
+is closed once its response ended (HTTP/1.1 requests say `Connection: close`;
+HTTP/2 and HTTP/3 connections carry one request each).
+
+## Timeouts
+
+`Timeout(connect=10, read=30, write=30, pool=30)` sets a limit for each phase
+(`read` is the longest gap between response bytes, not the whole download);
+`None` turns a phase off, and so does anything over a year. `total`
+(off by default) is one deadline for the whole request: waiting for a
+connection, connecting, connect retries, redirects and auth round trips, the
+upload and the response body, streamed bodies included (a `stream()` body
+that has not fully arrived by the deadline raises when read). It raises
+`TotalTimeout`, a `TimeoutException`, in the sync and the async client alike,
+also for a mocked (intercepted) request: the async client cancels a slow mock,
+the sync client cannot interrupt one and raises once it returns. It does not
+apply to WebSocket handshakes. `timeout=5` sets every phase to 5 s and leaves
+`total` off.
+
+If the total deadline expires during the first native connection attempt,
+`TotalTimeout.__cause__` is `None`. If it expires during a native retry
+or its backoff, the last `ConnectError` is available as `__cause__`.
+
+Migrating from aiohttp: `ClientTimeout(total=N)` leaves every other phase
+unlimited, while `Timeout(total=N)` keeps the phase defaults above (a server
+silent for 30 s fails with `ReadTimeout` first). For the same behaviour, turn
+the phases off: `ClientTimeout(total=600, sock_connect=15)` becomes
+`Timeout(total=600, connect=15, read=None, write=None, pool=None)`.
+
+## Mutual TLS
+
+Supply your CA bundle and the client certificate and key for your service.
+
+```python
+from wirehawk.client import Client
+
+# Sync, connection-pooled, mutual TLS
+with Client(base_url="https://internal.example", verify="ca.pem", cert=("client.pem", "client.key")) as c:
+    c.post("/items", json={"name": "x"})
+```
+
+## Async requests, downloads and WebSockets
+
+See [WebSockets](websockets.md) for receive timeouts, heartbeat settings and close codes.
+
+Inside an async function, use `AsyncClient` with your own endpoints.
+
+```python
+from wirehawk.client import AsyncClient, ClientConfig, DigestAuth
+
+# Async (works on asyncio and uvloop event loops)
+async with AsyncClient(config=ClientConfig(http3=True)) as c:
+    r = await c.get("https://example.com", auth=DigestAuth("user", "pw"))
+    async with c.stream("GET", "https://example.com/big") as r:
+        async for chunk in r.aiter_bytes():
+            ...
+    async with await c.websocket("wss://example.com/ws") as ws:
+        await ws.send_text("hi")
+        print(await ws.receive_text())
+```
+
+Features: HTTP/2 via ALPN, HTTP/3 via Alt-Svc (or forced), Happy Eyeballs,
+HTTP CONNECT and SOCKS5 proxies (`HTTP(S)_PROXY`/`NO_PROXY`), Basic/Bearer/Digest
+auth, cookie jar, redirects that drop credentials across origins, gzip/deflate/br/zstd
+decoding with size limits, multipart uploads, timeouts and retries, and an
+[outbound address filter with DNS pinning](destinations.md).
+
+## Request and response bodies
+
+Request bodies (`content=`, `data=`, `json=`, `files=`) are built in memory
+and sent from one buffer: there is no streaming upload yet, so a large file
+needs its size in RAM once (file objects are read completely). Response
+bodies can be streamed with `stream()`.
+
+## Forking
+
+`fork()`: clients (and the module-level `wirehawk.get()` & co.) keep
+working in a forked child; their connections are rebuilt there. Objects that
+were open in the parent at the time of the fork (a streamed response whose
+body was not read yet, a WebSocket, a running server) belong to the parent's
+I/O threads and are unusable in the child: do not touch them there; close
+them in the parent.

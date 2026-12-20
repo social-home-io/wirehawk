@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300" fill="none">
+  <defs>
+    <pattern id="dots" width="18" height="18" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#6ce3d4" opacity=".27"/>
+    </pattern>
+    <linearGradient id="fade">
+      <stop stop-color="#fff" stop-opacity="0"/>
+      <stop offset=".5" stop-color="#fff"/>
+    </linearGradient>
+    <mask id="edge"><path fill="url(#fade)" d="M0 0h400v300H0z"/></mask>
+  </defs>
+  <g mask="url(#edge)">
+    <path fill="url(#dots)" d="M0 0h400v300H0z"/>
+    <g stroke="#4cddc8" opacity=".32">
+      <circle cx="241" cy="146" r="115"/>
+      <circle cx="241" cy="146" r="142" stroke-dasharray="3 7"/>
+      <circle cx="241" cy="146" r="180"/>
+      <path d="M0 262 400 53M0 281 400 72M0 300 400 91" stroke-dasharray="85 175 6 35"/>
+    </g>
+    <g fill="#ffad47"><circle cx="324" cy="66" r="4"/><circle cx="121" cy="222" r="3"/></g>
+    <circle cx="310" cy="238" r="4" fill="#43d7be"/>
+  </g>
+</svg>

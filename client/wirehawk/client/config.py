@@ -321,7 +321,7 @@ class ClientConfig:
     #: returns ``True`` for are dialled, and the connection is pinned to them
     #: (no second DNS lookup). Applies to every redirect hop, retry,
     #: WebSocket and HTTP/3 connect. None allowed: :class:`~wirehawk.AddressBlockedError`.
-    #: See :func:`~wirehawk.client.public_address_only` and the README.
+    #: See :func:`~wirehawk.client.public_address_only` and the address filtering guide.
     address_filter: AddressFilter | None = None
     #: ``resolver(host, port) -> addresses``: replaces the (cached) system
     #: resolver and pins requests to its answer (then filtered by

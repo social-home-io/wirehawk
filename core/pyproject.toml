@@ -33,6 +33,7 @@ classifiers = [
 
 [project.urls]
 Homepage = "https://github.com/social-home-io/wirehawk"
+Documentation = "https://social-home-io.github.io/wirehawk/"
 Issues = "https://github.com/social-home-io/wirehawk/issues"
 
 [tool.scikit-build]

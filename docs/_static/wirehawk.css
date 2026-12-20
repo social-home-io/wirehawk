@@ -1,0 +1,147 @@
+.sidebar-brand-text { font-weight: 750; letter-spacing: -.04em; }
+h1, h2 { letter-spacing: -.035em; }
+.sd-card-title, .sd-card.sd-card-hover:hover { color: var(--color-brand-content); }
+.sidebar-sticky .sidebar-brand {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  gap: .6rem;
+}
+.sidebar-brand .sidebar-logo-container { width: 3rem; margin: 0; }
+.sidebar-brand .sidebar-brand-text { margin: 0; }
+.mobile-header .brand {
+  padding-left: 2.1rem;
+  background: url("wirehawk.svg") left center / 1.75rem no-repeat;
+  font-weight: 750;
+  letter-spacing: -.04em;
+}
+
+@media (max-width: 40rem) {
+  article h1 { font-size: 1.75rem; }
+  article h2 { font-size: 1.5rem; }
+  article .highlight pre { padding: .85rem; }
+  article h3 { font-size: 1.2rem; }
+}
+
+/* Navigation and article headings */
+body {
+  --ink-line: color-mix(in srgb, var(--color-brand-content) 20%, transparent);
+  --wash: color-mix(in srgb, var(--color-brand-content) 7%, transparent);
+  --font-stack: Inter, system-ui, sans-serif;
+}
+.sidebar-tree .caption, .toc-title {
+  font-size: .7rem;
+  letter-spacing: .105em;
+  font-weight: 700;
+}
+.sidebar-tree .current-page > a {
+  background: var(--wash);
+  box-shadow: inset 3px 0 var(--color-brand-content);
+}
+.sidebar-sticky .sidebar-search-container {
+  margin: .6rem 1rem;
+  border: 1px solid var(--ink-line);
+  background: var(--color-background-primary);
+  border-radius: .65rem;
+}
+article > section:not(#wirehawk) > h1 {
+  padding-bottom: 1.3rem;
+  border-bottom: 1px solid var(--ink-line);
+  background: linear-gradient(90deg, #0fae9f 76%, transparent 76% 81%, #f59b2d 81%) left bottom / 5rem 4px no-repeat;
+}
+article h2 { margin-top: 1.6em; }
+article p, article li { line-height: 1.65; }
+article .highlight {
+  border: 1px solid var(--ink-line);
+  border-radius: .8rem;
+  overflow: hidden;
+}
+article .highlight pre { line-height: 1.65; padding: 1.2rem; }
+article [class^="highlight-"] .highlight::before {
+  display: block;
+  padding: .55rem 1.2rem;
+  color: var(--color-brand-content);
+  background: var(--wash);
+  border-bottom: 1px solid var(--ink-line);
+  font: 600 .72rem/1.5 var(--font-stack--monospace);
+  letter-spacing: .06em;
+}
+article .highlight-python .highlight::before { content: "Python"; }
+article .highlight-bash .highlight::before { content: "$  Terminal"; }
+
+/* The banner grows with the text, including at larger browser font sizes. */
+#wirehawk {
+  container-type: inline-size;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  clear: both;
+  padding-top: .2rem;
+}
+#wirehawk::before {
+  content: "";
+  grid-area: 1 / 1 / 4;
+  border-radius: 1.3rem;
+  background: url(wirehawk.svg) right 11% center / 24% auto no-repeat,
+              url(flight.svg) right center / auto 100% no-repeat,
+              radial-gradient(circle at 80% 42%, #124c55, transparent 46%), #092432;
+}
+#wirehawk > h1, #wirehawk > p:nth-of-type(-n+2) {
+  grid-column: 1;
+  margin: 0;
+  padding-inline: 2.3rem;
+  z-index: 1;
+}
+#wirehawk > h1 {
+  grid-row: 1;
+  padding-top: 2.4rem;
+  color: white;
+  font-size: clamp(3rem, 9cqi, 4.5rem);
+  line-height: 1.05;
+  letter-spacing: -.065em;
+}
+#wirehawk > p:first-of-type {
+  grid-row: 2;
+  max-width: 22rem;
+  margin-block: .95rem 1.35rem;
+  color: #d2e8ee;
+  font-size: 1.1rem;
+  line-height: 1.5;
+}
+#wirehawk > p:nth-of-type(2) {
+  grid-row: 3;
+  display: flex;
+  gap: .45rem;
+  flex-wrap: wrap;
+  padding-bottom: 2.4rem;
+}
+#wirehawk > p strong {
+  color: #8ff5dc;
+  font: 600 .72rem/1.6 var(--font-stack--monospace);
+  padding: .15rem .45rem;
+  border-radius: .35rem;
+  background: #17414a;
+}
+#wirehawk .sd-container-fluid { padding: 0; margin-top: 1rem; }
+#wirehawk .sd-card {
+  border: 1px solid var(--ink-line);
+  border-radius: 1rem;
+  background: linear-gradient(120deg, var(--wash), transparent);
+}
+#wirehawk .sd-card:hover, #wirehawk .sd-card:focus-within { border-color: var(--color-brand-content); }
+#wirehawk .sd-card-title { font-size: 1.2rem; }
+#wirehawk .sd-card-title::after { content: "→"; float: right; }
+#wirehawk .octicon { margin-right: .35rem; }
+#wirehawk .sd-card-text { font-size: .95rem; }
+#try-a-round-trip > h2 { margin-top: .6rem; }
+@container (max-width: 38rem) {
+  #wirehawk::before {
+    background-position: right 1rem top .65rem, right -4.5rem top -4.7rem, center;
+    background-size: 3.65rem, 15rem, cover;
+  }
+  #wirehawk > h1, #wirehawk > p:nth-of-type(-n+2) { padding-inline: 1.25rem; }
+  #wirehawk > h1 { padding-top: 1.3rem; font-size: clamp(1.9rem, 10cqi, 3rem); }
+  #wirehawk > p:first-of-type { font-size: 1rem; margin-block: 1rem; }
+  #wirehawk > p:nth-of-type(2) { padding-bottom: 1.3rem; gap: .35rem; }
+  #wirehawk > p strong { font-size: .68rem; padding-inline: .35rem; }
+}

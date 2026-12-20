@@ -1,0 +1,78 @@
+# Safe defaults
+
+Defaults are chosen for internet-facing use; every limit is a config field.
+
+* **Server:** request smuggling defences (no CL+TE, obs-fold, bare CR/LF,
+  non-`chunked` transfer codings, HTTP/0.9, `Upgrade` with a body); trailers
+  never merge into request headers; Host / `:authority` syntax checked and
+  `request.secure` taken from the transport; header, body-read, h2c-sniff,
+  write and keep-alive timeouts; HTTP/2 rapid-reset, CONTINUATION and
+  SETTINGS flood limits; at most 10,000 connections per process by default
+  (`ServerLimits.max_connections`, counting handshakes in progress); an
+  HTTP/1.1 connection closed with unread input (a refused or unread body,
+  pipelined requests) is half-closed (after a TLS close_notify) and drained
+  for at most 2 s / 256 KiB first (fixed bounds, not configurable), so the
+  kernel does not reset it before the client read the response.
+* **WebSocket:** per-message and per-connection inbound byte caps
+  (`max_message_size`, `max_queue_bytes`), optional `max_decompressed_ratio`,
+  a `write_timeout`, and at most one pending pong. The server does **not**
+  check the `Origin` header by default. Browsers send cookies with
+  cross-site WebSocket handshakes, so cookie-authenticated endpoints must set
+  `WebSocketConfig(allowed_origins={"https://app.example"})` (a handshake
+  with another `Origin` gets 403; one without `Origin`, from a non-browser
+  client, is accepted) or check `request.headers["Origin"]` themselves.
+* **Client:** credentials and cookies never follow a redirect to another
+  origin; request method, target and host are validated for every protocol;
+  buffered response bodies are capped by `Limits.max_response_body` and
+  decompressed bodies by `Limits.max_decompressed_body` (256 MiB each by
+  default; stream larger downloads). The cookie jar parses `Set-Cookie` per RFC 6265
+  (unknown attributes ignored, lifetimes capped at 400 days), refuses
+  single-label and `<registry>.<cc>` domains, `__Secure-` / `__Host-` misuse
+  and insecure overwrites of `Secure` cookies, and holds at most 50 cookies
+  per domain and 3000 in total. It has no Public Suffix List: other shared
+  suffixes (`github.io`, ...) are not recognised. Cookies given without a
+  domain (`Client(cookies={...})`, `client.cookies.set(name, value)`) belong
+  to the host of `base_url` (or of the first request) and are only sent
+  there; `cookie_jar=False` turns the jar off.
+* **URLs** are parsed as browsers parse them (the WHATWG URL Standard, with
+  the bundled [ada](https://github.com/ada-url/ada) parser), so a URL reaches
+  the host a browser would: `\` reads as `/` in http(s) URLs
+  (`http://a\@b/` is host `a`), legacy IPv4 forms are canonical (`127.1` is
+  `127.0.0.1`), non-ASCII host names go through IDNA UTS 46 as browsers
+  apply it (`straße.example` is `xn--strae-oqa.example`), and redirects are
+  resolved with the same rules. Dot segments are resolved on the client
+  too, also against `base_url` (`base_url="https://h/api/"` plus `"../x"`
+  or `"%2e%2e/x"` requests `https://h/x`). Unlike a browser, whitespace and
+  control characters anywhere in a URL are refused with
+  `InvalidRequestError` rather than silently dropped, and so are IPv6 zone
+  ids (`[fe80::1%25eth0]`) and the host characters `"`, `` ` ``, `{` and
+  `}`, which WHATWG allows but RFC 3986 does not. A `URL` parsed from text
+  joins as that text does: `base.join(URL.parse(s)) == base.join(s)`, also
+  for references that depend on the base (`"https:x"` is relative to an
+  https base, though `URL.parse("https:x")` alone is `https://x/`), and a
+  scheme-relative `//h:80/x` keeps its port.
+* **Server URLs:** `request.url` takes its host and port from the `Host`
+  header (HTTP/1) or `:authority` (HTTP/2, HTTP/3), never from an
+  origin-form target such as `//evil/x` or `/\evil`. For an absolute-form
+  target (`GET http://other.example:99/p`, RFC 9112 3.2.2) the target's
+  authority replaces `Host`, so `request.host` and `request.url` say
+  `other.example:99`, whatever `Host` was sent. A `Host` that is not
+  already canonical (`%65vil.example`, `0x7f.1`, `1`) or not a valid host
+  makes `request.url` raise `HTTPBadRequest` (a 400), rather than naming
+  another host than the peer wrote; equivalent spellings of the same
+  endpoint (IPv6 literals such as `[0:0::1]`, ports such as `:080`) are
+  accepted. Path and query are taken as sent,
+  without dot-segment or backslash normalisation, as routing sees them
+  (`unquote(request.url.path) == request.path`; raw non-ASCII bytes are
+  percent-encoded there and decoded as UTF-8 in `request.path`).
+  The query views agree with it: `request.query_string` is
+  `request.url.query` (a `#`, which any peer can send, and raw non-ASCII
+  bytes, which HTTP/2 and HTTP/3 peers can send, percent-encoded) and `request.query` decodes values as
+  UTF-8. A request target must be origin-form (`/p?q`) or, for `OPTIONS`
+  only, `*`: any other target (`GET ftp://h/x`, `GET * HTTP/1.1`, an HTTP/2
+  or HTTP/3 `:path` such as `x://h/x` sent with a non-http `:scheme`) is
+  answered 400 before routing; plain `CONNECT` is answered 405. (An HTTP/2
+  `GET *` with an http(s) `:scheme` is reset by nghttp2 before it gets that
+  far.) For `OPTIONS *`, `request.path` and
+  `request.url.path` are `*` and `str(request.url)` is the origin
+  (`http://h`, the target URI of RFC 9112 3.3), not `http://h/*`.
