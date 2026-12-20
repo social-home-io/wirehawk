@@ -29,7 +29,7 @@ from .response import EventSourceResponse, FileResponse, Response, ServerSentEve
 from .routing import MatchInfo, Route, Router, RouteTableDef
 from .server import BoundAddress, Server, run_app
 from .static import StaticFiles
-from .view import View
+from .view import SyncView, View
 
 __all__ = [
     "AccessLogConfig",
@@ -68,6 +68,7 @@ __all__ = [
     "StreamResponse",
     "SyncMiddleware",
     "SyncRequest",
+    "SyncView",
     "SyncWebSocket",
     "TLSConfig",
     "TLSVersion",

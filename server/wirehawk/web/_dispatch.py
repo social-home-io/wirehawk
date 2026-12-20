@@ -131,11 +131,11 @@ class AsyncDispatcher(_DispatchBase):
             if route is None:
                 request.match_info.raise_unmatched(request.method)
             if route.is_async:
-                return await cast("AsyncRouteHandler", route.handler)(request)
+                return await cast("AsyncRouteHandler", route.call)(request)
             sreq = _sync_view(request)
             # copy_context(): the handler sees the request's context variables (JSON codec, user vars).
             ctx = contextvars.copy_context()
-            sync_handler = cast("SyncRouteHandler", route.handler)
+            sync_handler = cast("SyncRouteHandler", route.call)
             try:
                 return await self.loop.run_in_executor(self.executor, ctx.run, sync_handler, sreq)
             finally:
@@ -166,7 +166,7 @@ class AsyncDispatcher(_DispatchBase):
             if not route.is_async:
                 self.workers.submit(self._run_sync, request, route)
                 return
-            handler = cast("AsyncRouteHandler", route.handler)
+            handler = cast("AsyncRouteHandler", route.call)
         else:
             request.match_info = MatchInfo(route, match.params, match.allowed)
         task = asyncio.Task(self._run(request, handler), loop=self.loop, eager_start=True)
@@ -233,7 +233,7 @@ class AsyncDispatcher(_DispatchBase):
         response: StreamResponse | None = None
         token = request_json_codec.set(self.codec) if self.codec is not None else None
         try:
-            response = self.finalize(sreq, cast("SyncRouteHandler", route.handler)(sreq))
+            response = self.finalize(sreq, cast("SyncRouteHandler", route.call)(sreq))
             if response is not None:
                 response.send_sync(sreq)
             else:
@@ -283,7 +283,7 @@ class ThreadedDispatcher(_DispatchBase):
         route = request.match_info.route
         if route is None:
             request.match_info.raise_unmatched(request.method)
-        return cast("SyncRouteHandler", route.handler)(request)
+        return cast("SyncRouteHandler", route.call)(request)
 
     def __call__(self, ex: _core.Exchange) -> None:
         request = SyncRequest(SyncChannel(ex), self.app, MatchInfo())

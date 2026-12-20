@@ -217,14 +217,38 @@ class Item(BaseView):
 app.add_view("/items/{id}", Item, name="item")  # also: app.router.add_view, @app.view("/items/{id}")
 ```
 
-View methods and `dispatch()` must be `async def` (a plain `def get` is a
-`TypeError` when the class is defined), so views need the `AUTO` execution
-mode. The method names are reserved for handlers, and `View.allowed_methods`
-is computed when the class is defined. A method route on the same path wins
-over the view for its method (`app.post(path)(fn)` beside `add_view(path, V)`). Middlewares see
-view routes like any other (`request.match_info.route.handler` is the class).
-Registering a class that is not a `View` fails at registration, as does a view
-under a method it does not implement (`app.post(path)(ViewWithoutPost)`).
+`SyncView` is the same with plain `def` handlers and a blocking
+`self.request` (`SyncRequest`); it runs on the worker threads like plain
+function handlers, in both execution modes:
+
+```python
+from wirehawk.web import SyncView
+
+
+class Report(SyncView):
+    def dispatch(self) -> StreamResponse | None:
+        try:
+            return super().dispatch()
+        except LookupError:
+            return json_response({"error": "not found"}, status=404)
+
+    def post(self) -> StreamResponse:
+        return json_response({"bytes": len(self.request.read())})
+
+
+app.add_view("/report", Report)
+```
+
+A class cannot mix the two kinds: a plain `def get` (or `def dispatch`) in a
+`View`, or an `async def` in a `SyncView`, is a `TypeError` when the class is
+defined. `View` needs the `AUTO` execution mode (`THREADED` refuses it at
+start). The method names are reserved for handlers, and `allowed_methods` is
+computed when the class is defined. A method route on the same path wins
+over the view for its method (`app.post(path)(fn)` beside
+`add_view(path, V)`). Middlewares see view routes like any other
+(`request.match_info.route.handler` is the class). Registering a class that
+is not a `View` or `SyncView` fails at registration, as does a view under a
+method it does not implement (`app.post(path)(ViewWithoutPost)`).
 
 Shared application state lives in `app.state` (a plain `dict`); `app["db"]`
 is a shortcut for `app.state["db"]`. `Application` is not a mapping:

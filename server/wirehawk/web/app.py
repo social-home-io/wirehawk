@@ -12,7 +12,7 @@ from .keys import AppKey, AppState
 from .middleware import MiddlewareFunc
 from .routing import Handler, Route, RouteDecorators, RouteDef, Router
 from .static import StaticFiles
-from .view import View
+from .view import SyncView, View
 
 if TYPE_CHECKING:
     from .server import Server
@@ -95,8 +95,8 @@ class Application(RouteDecorators):
     def add_route(self, method: str, path: str, handler: Handler, *, name: str | None = None) -> Route:
         return self.router.add_route(method, path, handler, name=name)
 
-    def add_view(self, path: str, view: type[View], *, name: str | None = None) -> Route:
-        """Route every method at ``path`` to a :class:`~wirehawk.web.View` subclass."""
+    def add_view(self, path: str, view: type[View] | type[SyncView], *, name: str | None = None) -> Route:
+        """Route every method at ``path`` to a :class:`~wirehawk.web.View` or :class:`~wirehawk.web.SyncView`."""
         return self.router.add_view(path, view, name=name)
 
     def add_routes(self, routes: Iterable[RouteDef]) -> None:

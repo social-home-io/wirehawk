@@ -8,9 +8,9 @@ import re
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, NoReturn, TypeAlias
+from typing import TYPE_CHECKING, NoReturn, TypeAlias, cast
 
-from .view import View, _serving_method
+from .view import SyncView, View, _call_sync_view, _serving_method
 
 if TYPE_CHECKING:
     from .request import Request, SyncRequest
@@ -35,9 +35,10 @@ AsyncRouteHandler: TypeAlias = "Callable[[Request], Awaitable[StreamResponse | N
 #: ``def h(request: SyncRequest) -> StreamResponse | None``: runs on a worker thread.
 SyncRouteHandler: TypeAlias = "Callable[[SyncRequest], StreamResponse | None]"
 #: A request handler. Which kind it is is decided at registration
-#: (:attr:`Route.is_async`): coroutine functions get a :class:`Request`,
-#: anything else a :class:`SyncRequest`.
-Handler: TypeAlias = "AsyncRouteHandler | SyncRouteHandler"
+#: (:attr:`Route.is_async`): coroutine functions and :class:`View` classes
+#: get a :class:`Request`, anything else (:class:`SyncView` classes too) a
+#: :class:`SyncRequest`.
+Handler: TypeAlias = "AsyncRouteHandler | SyncRouteHandler | type[SyncView]"
 
 _PARAM = re.compile(r"\{(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?::(?P<regex>[^{}]*(?:\{[^{}]*\}[^{}]*)*))?\}")
 _METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE"})
@@ -76,6 +77,9 @@ class Route:
     regex: re.Pattern[str] | None = None  # None: static path
     # A Route may carry a prefix matcher instead (static file trees).
     prefix: bool = False
+    #: What the dispatcher calls with the request: the handler, or for a
+    #: :class:`SyncView` a function that instantiates and dispatches it.
+    call: AsyncRouteHandler | SyncRouteHandler = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self.method = self.method.upper()
@@ -85,6 +89,10 @@ class Route:
             raise ValueError(f"route path must start with '/': {self.path!r}")
         if isinstance(self.handler, type):
             _check_view(self.handler, self.method)
+        if isinstance(self.handler, type) and issubclass(self.handler, SyncView):
+            self.call = functools.partial(_call_sync_view, self.handler)
+        else:
+            self.call = cast("AsyncRouteHandler | SyncRouteHandler", self.handler)
         self.is_async = _is_async(self.handler)
         if not self.prefix and _PARAM.search(self.path):
             self.regex = _compile(self.path)
@@ -117,19 +125,26 @@ class Route:
 
 
 def _check_view(cls: type, method: str) -> None:
-    """Refuse classes other than :class:`View` subclasses, and views that cannot serve ``method``."""
-    if not issubclass(cls, View):
-        raise TypeError(f"route handler {cls.__qualname__} is a class: class-based views subclass wirehawk.web.View")
+    """Refuse classes other than views, and views that cannot serve ``method``."""
+    if issubclass(cls, View):
+        base: type[View | SyncView] = View
+    elif issubclass(cls, SyncView):
+        base = SyncView
+    else:
+        raise TypeError(
+            f"route handler {cls.__qualname__} is a class: class-based views subclass wirehawk.web.View or SyncView"
+        )
+    kind = "async def" if base is View else "def"
     if not cls.allowed_methods:
-        if cls.dispatch is View.dispatch:  # an own dispatch() may serve requests without method handlers
-            raise TypeError(f"view {cls.__qualname__} implements no HTTP method (async def get(self), ...)")
+        if cls.dispatch is base.dispatch:  # an own dispatch() may serve requests without method handlers
+            raise TypeError(f"view {cls.__qualname__} implements no HTTP method ({kind} get(self), ...)")
     elif method != "*" and _serving_method(cls.allowed_methods, method, websocket=True) is None:
-        raise ValueError(f"view {cls.__qualname__} does not implement {method} (async def {method.lower()}(self))")
+        raise ValueError(f"view {cls.__qualname__} does not implement {method} ({kind} {method.lower()}(self))")
 
 
 def _is_async(handler: Handler) -> bool:
-    if isinstance(handler, type):  # a View class (checked by _check_view): calling it returns an awaitable
-        return True
+    if isinstance(handler, type):  # a view class (checked by _check_view); calling a View returns an awaitable
+        return issubclass(handler, View)
     while isinstance(handler, functools.partial):
         handler = handler.func
     if inspect.iscoroutinefunction(handler):
@@ -198,8 +213,11 @@ class Router:
     def add_route(self, method: str, path: str, handler: Handler, *, name: str | None = None) -> Route:
         return self.add(Route(method, path, handler, name))
 
-    def add_view(self, path: str, view: type[View], *, name: str | None = None) -> Route:
-        """Route every method at ``path`` to a :class:`~wirehawk.web.View` (it answers 405 itself)."""
+    def add_view(self, path: str, view: type[View] | type[SyncView], *, name: str | None = None) -> Route:
+        """Route every method at ``path`` to a :class:`~wirehawk.web.View` or :class:`~wirehawk.web.SyncView`.
+
+        The view answers 405 itself for methods it does not implement.
+        """
         return self.add(Route("*", path, view, name))
 
     def freeze(self) -> None:

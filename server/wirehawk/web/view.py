@@ -9,17 +9,58 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 from .exceptions import HTTPMethodNotAllowed
 
 if TYPE_CHECKING:
-    from .request import Request
+    from .request import BaseRequest, Request, SyncRequest
     from .response import StreamResponse
 
-__all__ = ["View"]
+__all__ = ["SyncView", "View"]
 
-#: The methods a view can implement, as ``async def get(self)``, ``async def post(self)``, ...
+#: The methods a view can implement, as ``def get(self)``, ``def post(self)``, ...
 _VIEW_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE")
 
 
-class View:
-    """A class-based view: one instance per request, dispatched by HTTP method.
+class _ViewBase:
+    """What :class:`View` and :class:`SyncView` share: method discovery and selection."""
+
+    __slots__ = ()
+
+    #: The HTTP methods this class implements (upper case). Computed once, when
+    #: the class is defined: method handlers assigned to the class later are ignored.
+    allowed_methods: ClassVar[frozenset[str]] = frozenset()
+    #: True for :class:`View` (``async def`` handlers), False for :class:`SyncView`.
+    _async: ClassVar[bool]
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        kind = "an async def" if cls._async else "a plain def"
+        other = "SyncView for blocking handlers" if cls._async else "View for async handlers"
+        if inspect.iscoroutinefunction(cast("Any", cls).dispatch) is not cls._async:
+            raise TypeError(f"{cls.__qualname__}.dispatch() must be {kind} (subclass {other})")
+        methods: set[str] = set()
+        for method in _VIEW_METHODS:
+            name = method.lower()
+            attr = getattr(cls, name, None)
+            if attr is None:
+                continue
+            if not inspect.isfunction(attr):
+                raise TypeError(f"{cls.__qualname__}.{name} is reserved for the {method} handler ({kind} {name}(self))")
+            if inspect.iscoroutinefunction(attr) is not cls._async:
+                raise TypeError(f"{cls.__qualname__}.{name}() must be {kind} (subclass {other})")
+            methods.add(method)
+        cls.allowed_methods = frozenset(methods)
+
+    @classmethod
+    def _handler_name(cls, request: BaseRequest) -> str:
+        """The attribute serving ``request``; raises :class:`HTTPMethodNotAllowed` (405) if there is none."""
+        method = request.method
+        websocket = method == "CONNECT" and request.is_websocket
+        serving = _serving_method(cls.allowed_methods, method, websocket=websocket)
+        if serving is None:
+            raise HTTPMethodNotAllowed(method, cls.allowed_methods)
+        return serving.lower()
+
+
+class View(_ViewBase):
+    """A class-based view with ``async def`` handlers: one instance per request, dispatched by method.
 
     Subclasses implement ``async def get(self)``, ``post``, ``put``,
     ``patch``, ``delete``, ``head``, ``options``, ``connect`` or ``trace``
@@ -34,10 +75,10 @@ class View:
     Override :meth:`dispatch` to wrap every method of a view family, e.g.
     to turn domain exceptions into responses in one place.
 
-    The method names above are reserved for handlers. Views are ``async``
-    only: a plain ``def get(self)`` or ``def dispatch(self)`` is a
-    ``TypeError`` when the class is defined, and a server in threaded mode
-    refuses views.
+    :class:`SyncView` is the same with plain ``def`` handlers. The method
+    names above are reserved for handlers, and a class cannot mix the two
+    kinds: a plain ``def get(self)`` (or ``def dispatch(self)``) in a
+    ``View`` is a ``TypeError`` when the class is defined.
 
     A method route on the same path takes precedence over the view for its
     method (``app.post(path)(fn)`` next to ``app.add_view(path, V)``), on
@@ -50,29 +91,7 @@ class View:
     """
 
     __slots__ = ("request",)
-
-    #: The HTTP methods this class implements (upper case). Computed once, when
-    #: the class is defined: method handlers assigned to the class later are ignored.
-    allowed_methods: ClassVar[frozenset[str]] = frozenset()
-
-    def __init_subclass__(cls, **kwargs: Any) -> None:
-        super().__init_subclass__(**kwargs)
-        if not inspect.iscoroutinefunction(cls.dispatch):
-            raise TypeError(f"{cls.__qualname__}.dispatch() must be an async def: views run on the event loop")
-        methods: set[str] = set()
-        for method in _VIEW_METHODS:
-            name = method.lower()
-            attr = getattr(cls, name, None)
-            if attr is None:
-                continue
-            if not inspect.isfunction(attr):
-                raise TypeError(
-                    f"{cls.__qualname__}.{name} is reserved for the {method} handler (an async def {name}(self))"
-                )
-            if not inspect.iscoroutinefunction(attr):
-                raise TypeError(f"{cls.__qualname__}.{name}() must be an async def: views run on the event loop")
-            methods.add(method)
-        cls.allowed_methods = frozenset(methods)
+    _async = True
 
     def __init__(self, request: Request) -> None:
         self.request = request
@@ -87,13 +106,44 @@ class View:
         The single entry point of every request to the view: override it
         (and ``await super().dispatch()``) to wrap all handler methods.
         """
-        request = self.request
-        websocket = request.method == "CONNECT" and request.is_websocket
-        method = _serving_method(self.allowed_methods, request.method, websocket=websocket)
-        if method is None:
-            raise HTTPMethodNotAllowed(request.method, self.allowed_methods)
-        handler = cast("Callable[[], Awaitable[StreamResponse | None]]", getattr(self, method.lower()))
-        return await handler()
+        handler = getattr(self, self._handler_name(self.request))
+        return await cast("Callable[[], Awaitable[StreamResponse | None]]", handler)()
+
+
+class SyncView(_ViewBase):
+    """A class-based view with plain ``def`` handlers; otherwise exactly like :class:`View`.
+
+    Handlers receive a :class:`~wirehawk.web.SyncRequest` as :attr:`request`
+    and run where plain function handlers run: on the worker threads (in the
+    ``AUTO`` and ``THREADED`` execution modes). Override :meth:`dispatch` to
+    wrap them. An ``async def`` handler or ``dispatch`` in a ``SyncView`` is
+    a ``TypeError`` when the class is defined.
+
+    >>> class Report(SyncView):
+    ...     def post(self) -> Response:
+    ...         return json_response({"bytes": len(self.request.read())})
+    >>> app.add_view("/report", Report)
+    """
+
+    __slots__ = ("request",)
+    _async = False
+
+    def __init__(self, request: SyncRequest) -> None:
+        self.request = request
+
+    def dispatch(self) -> StreamResponse | None:
+        """Call the method handler of :attr:`request`, or raise :class:`HTTPMethodNotAllowed`.
+
+        The single entry point of every request to the view: override it
+        (and ``return super().dispatch()``) to wrap all handler methods.
+        """
+        handler = getattr(self, self._handler_name(self.request))
+        return cast("Callable[[], StreamResponse | None]", handler)()
+
+
+def _call_sync_view(view: type[SyncView], request: SyncRequest) -> StreamResponse | None:
+    """Run one request through a :class:`SyncView` class (the route's callable)."""
+    return view(request).dispatch()
 
 
 def _serving_method(allowed: frozenset[str], method: str, *, websocket: bool) -> str | None:
