@@ -16,6 +16,8 @@ from wirehawk.json import JSONCodec, default_codec
 from wirehawk.tls import TLSConfig
 from wirehawk.websocket import WebSocketConfig
 
+from .addresses import AddressFilter, Resolver
+
 __all__ = [
     "ClientConfig",
     "HTTPVersion",
@@ -277,6 +279,19 @@ class ClientConfig:
     local_address: str | None = None
     happy_eyeballs_delay: float = 0.25
     io_threads: int | None = None  # None: share the process-wide engine
+    #: SSRF guard: ``address_filter(host, address, port)`` is called for every
+    #: address a request's host resolves to (an IP-literal host included),
+    #: on the calling thread, before anything is connected; only addresses it
+    #: returns ``True`` for are dialled, and the connection is pinned to them
+    #: (no second DNS lookup). Applies to every redirect hop, retry,
+    #: WebSocket and HTTP/3 connect. None allowed: :class:`~wirehawk.AddressBlockedError`.
+    #: See :func:`~wirehawk.client.public_address_only` and the README.
+    address_filter: AddressFilter | None = None
+    #: ``resolver(host, port) -> addresses`` (sync, or async for
+    #: :class:`~wirehawk.client.AsyncClient`): replaces the system resolver
+    #: and pins requests to its answer (then filtered by ``address_filter``).
+    #: TLS and the ``Host`` header still use the host name.
+    resolver: Resolver | None = None
 
     def default_headers(self) -> Headers:
         h = Headers(self.headers)

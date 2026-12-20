@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import inspect
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Unpack
 
-from wirehawk.exceptions import ConnectError
+from wirehawk import _core
+from wirehawk.exceptions import AddressBlockedError, ConnectError
 from wirehawk.http import URL, HeadersInput, QueryParams
 from wirehawk.websocket import SyncWebSocket, WebSocketConfig
 
@@ -68,10 +70,16 @@ class Client(BaseClient):
             start = time.perf_counter()
             try:
                 if interceptor is None:
-                    native = pool.request_sync(*args)
+                    if self._pinning:
+                        pin = self._connect_to(pool, request.url, args[-1].connect_timeout)
+                        native = pool.request_sync(*args, connect_to=pin)
+                    else:
+                        native = pool.request_sync(*args)
                 else:
                     native = interceptor.send_sync(self, request, stream)
                 break
+            except AddressBlockedError:
+                raise  # a policy decision: retrying cannot change it
             except ConnectError:
                 if backoff is None:
                     backoff = self._connect_backoff()
@@ -80,6 +88,24 @@ class Client(BaseClient):
                     raise
                 time.sleep(delay)
         return self._response(native, request, time.perf_counter() - start)
+
+    def _connect_to(self, pool: _core.Pool, url: URL, timeout: float) -> list[str]:
+        """Resolve ``url``'s host and vet the answer: the addresses to pin the connect to."""
+        pinned = self._pin_literal(url)
+        if pinned is not None:
+            return pinned
+        resolver = self.config.resolver
+        if resolver is None:
+            return self._pin_vet(url, pool.resolve_sync(url.host, url.effective_port, timeout))
+        try:
+            result = resolver(url.host, url.effective_port)
+        except OSError as exc:
+            raise self._resolver_error(url, exc) from exc
+        if inspect.isawaitable(result):
+            if inspect.iscoroutine(result):
+                result.close()  # never awaited: no "never awaited" warning
+            raise TypeError("an async resolver needs AsyncClient; Client calls it synchronously")
+        return self._pin_vet(url, result)
 
     def request(
         self,
@@ -168,7 +194,12 @@ class Client(BaseClient):
     ) -> SyncWebSocket:
         """Open a WebSocket (``ws://`` / ``wss://``, or an http(s) URL)."""
         handshake = self._websocket_open(url, headers, subprotocols, config, timeout)
-        native_ws, _response, protocol, extensions = handshake.pool.websocket_sync(*handshake.native_args)
+        if self._pinning:
+            pin = self._connect_to(handshake.pool, handshake.url, handshake.options.connect_timeout)
+            result = handshake.pool.websocket_sync(*handshake.native_args, connect_to=pin)
+        else:
+            result = handshake.pool.websocket_sync(*handshake.native_args)
+        native_ws, _response, protocol, extensions = result
         handshake.check_subprotocol(native_ws, protocol)
         return SyncWebSocket(native_ws, subprotocol=protocol, extensions=extensions, codec=self.config.json)
 

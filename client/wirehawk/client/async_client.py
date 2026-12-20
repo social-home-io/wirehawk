@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import Any, Unpack
 
+from wirehawk import _core
 from wirehawk._runtime import LoopBridge
-from wirehawk.exceptions import ConnectError
+from wirehawk.exceptions import AddressBlockedError, ConnectError, ConnectTimeout
 from wirehawk.http import URL, HeadersInput, QueryParams
 from wirehawk.websocket import AsyncWebSocket, WebSocketConfig
 
@@ -71,8 +73,13 @@ class AsyncClient(BaseClient):
             start = time.perf_counter()
             try:
                 if interceptor is None:
-                    fut = bridge.loop.create_future()
-                    handle = pool.request(*args, bridge.native, fut)
+                    if self._pinning:
+                        pin = await self._connect_to(pool, request.url, args[-1].connect_timeout, bridge)
+                        fut = bridge.loop.create_future()
+                        handle = pool.request(*args, bridge.native, fut, connect_to=pin)
+                    else:
+                        fut = bridge.loop.create_future()
+                        handle = pool.request(*args, bridge.native, fut)
                     try:
                         native = await fut
                     except asyncio.CancelledError:
@@ -81,6 +88,8 @@ class AsyncClient(BaseClient):
                 else:
                     native = await interceptor.send_async(self, request, stream)
                 break
+            except AddressBlockedError:
+                raise  # a policy decision: retrying cannot change it
             except ConnectError:
                 if backoff is None:
                     backoff = self._connect_backoff()
@@ -89,6 +98,27 @@ class AsyncClient(BaseClient):
                     raise
                 await asyncio.sleep(delay)
         return self._response(native, request, time.perf_counter() - start, bridge)
+
+    async def _connect_to(self, pool: _core.Pool, url: URL, timeout: float, bridge: LoopBridge) -> list[str]:
+        """Resolve ``url``'s host and vet the answer: the addresses to pin the connect to."""
+        pinned = self._pin_literal(url)
+        if pinned is not None:
+            return pinned
+        resolver = self.config.resolver
+        if resolver is None:
+            fut: asyncio.Future[list[str]] = bridge.loop.create_future()
+            pool.resolve(url.host, url.effective_port, timeout, bridge.native, fut)
+            return self._pin_vet(url, await fut)
+        try:
+            result = resolver(url.host, url.effective_port)
+            if inspect.isawaitable(result):
+                async with asyncio.timeout(timeout):
+                    result = await result
+        except TimeoutError as exc:  # before OSError: TimeoutError is one
+            raise ConnectTimeout(f"timed out resolving {url.host}") from exc
+        except OSError as exc:
+            raise self._resolver_error(url, exc) from exc
+        return self._pin_vet(url, result)
 
     async def request(
         self,
@@ -173,8 +203,13 @@ class AsyncClient(BaseClient):
         """Open a WebSocket (``ws://`` / ``wss://``, or an http(s) URL)."""
         handshake = self._websocket_open(url, headers, subprotocols, config, timeout)
         bridge = self._loop_bridge()
-        fut = bridge.loop.create_future()
-        handle = handshake.pool.websocket(*handshake.native_args, bridge.native, fut)
+        if self._pinning:
+            pin = await self._connect_to(handshake.pool, handshake.url, handshake.options.connect_timeout, bridge)
+            fut = bridge.loop.create_future()
+            handle = handshake.pool.websocket(*handshake.native_args, bridge.native, fut, connect_to=pin)
+        else:
+            fut = bridge.loop.create_future()
+            handle = handshake.pool.websocket(*handshake.native_args, bridge.native, fut)
         try:
             native_ws, _response, protocol, extensions = await fut
         except asyncio.CancelledError:

@@ -50,7 +50,8 @@ async with AsyncClient(config=ClientConfig(http3=True)) as c:
 Features: HTTP/2 via ALPN, HTTP/3 via Alt-Svc (or forced), Happy Eyeballs,
 HTTP CONNECT and SOCKS5 proxies (`HTTP(S)_PROXY`/`NO_PROXY`), Basic/Bearer/Digest
 auth, cookie jar, redirects that drop credentials across origins, gzip/deflate/br/zstd
-decoding with size limits, multipart uploads, timeouts and retries.
+decoding with size limits, multipart uploads, timeouts and retries, and an
+outbound address filter with DNS pinning (below).
 
 Request bodies (`content=`, `data=`, `json=`, `files=`) are built in memory
 and sent from one buffer: there is no streaming upload yet, so a large file
@@ -63,6 +64,72 @@ were open in the parent at the time of the fork (a streamed response whose
 body was not read yet, a WebSocket, a running server) belong to the parent's
 I/O threads and are unusable in the child: do not touch them there; close
 them in the parent.
+
+### Outbound address filter and DNS pinning (SSRF guard)
+
+For URLs that come from users, refuse private destinations and pin the
+address that was checked:
+
+```python
+from wirehawk import AddressBlockedError
+from wirehawk.client import AsyncClient, public_address_only
+
+async with AsyncClient(address_filter=public_address_only, trust_env=False) as c:
+    try:
+        r = await c.get(user_supplied_url)
+    except AddressBlockedError as exc:  # a ConnectError; never retried
+        print("refused", exc.host, exc.addresses)
+```
+
+With `address_filter=` and/or `resolver=` set, the client resolves each
+request's host itself before connecting (an IP-literal host is taken as
+written), then calls `address_filter(host, address, port)` for every
+address, on the calling thread (the event loop for `AsyncClient`; never a
+native I/O thread). Only addresses for which it returns exactly `True` are
+used; an exception in the filter refuses the request (chained as
+`__cause__`). If none passes, `AddressBlockedError` (a `ConnectError`) is
+raised and nothing is connected to. The native connect is then **pinned**
+to the allowed addresses: Happy Eyeballs only races those and no second DNS
+lookup happens, so DNS rebinding between check and connect is not possible.
+TLS SNI, certificate verification and `Host` / `:authority` still use the
+host name. This applies to every redirect hop, connect retry, WebSocket
+handshake, HTTP/2 and HTTP/3 (forced or via Alt-Svc) connect. Pooled
+connections are keyed by the pinned address set too: a keep-alive
+connection is only reused by a request whose own vetting gave the same
+addresses, and a filter that changes its mind applies to the next request.
+
+* `resolver(host, port) -> addresses` replaces the system resolver (strings
+  or `ipaddress` objects in preference order; raise `OSError` for "no such
+  name"). `AsyncClient` also takes a coroutine function, bounded by the
+  connect timeout. A static answer pins a host to an address of your
+  choice: `resolver=lambda host, port: ["203.0.113.7"]`. Without it the
+  native system resolver is used (bounded by the connect timeout; the
+  connect then gets its own).
+* Addresses reach the filter normalised: IPv4-mapped IPv6
+  (`::ffff:127.0.0.1`) as the IPv4 address (which is what gets dialled);
+  other IPv6 forms embedding IPv4 (NAT64 `64:ff9b::/96`, 6to4, Teredo,
+  `::a.b.c.d`) stay IPv6, as do scope ids (`fe80::1%eth0`). URL hosts are
+  already canonical (`0x7f.1` and `2130706433` are `127.0.0.1`). At most
+  64 addresses per host are considered.
+* `public_address_only` (an `address_filter`) and `is_public_address` allow
+  globally routable unicast only. They refuse loopback, RFC 1918,
+  link-local (incl. `169.254.169.254`), CGNAT `100.64/10`, ULA,
+  site-local, multicast, unspecified (`0.0.0.0` and `::` reach the local
+  host on Linux), broadcast, reserved, documentation and benchmarking
+  ranges, scoped addresses, and IPv6 forms whose embedded IPv4 address is
+  any of those (NAT64 addresses of public IPv4 hosts are allowed). A filter
+  of your own should refuse unspecified addresses too.
+* **Proxies.** The proxy's own address is configuration, not a
+  destination: it is not filtered. The *target* is resolved and vetted
+  locally, and the tunnel is opened to the vetted address, never to the
+  name: `CONNECT 203.0.113.7:443` (plain `http://` URLs are then tunnelled
+  with CONNECT too instead of forwarded, since a forwarding proxy would
+  resolve the name itself), or a SOCKS5 request carrying the IPv4/IPv6
+  address. Through a proxy only the first allowed address is used.
+  `socks5h://` (remote DNS) cannot be vetted and is refused with
+  `InvalidRequestError`; use `socks5://`.
+* Requests answered by a `wirehawk.testing` interceptor make no connection
+  and are not filtered.
 
 ## Server
 

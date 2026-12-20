@@ -14,10 +14,11 @@ import weakref
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, fields, replace
 from typing import TYPE_CHECKING, Any, Final, TypedDict, Unpack
+from urllib.parse import urlsplit
 
 from wirehawk import _core
 from wirehawk._runtime import EngineProvider, abandon_after_fork, on_fork_child
-from wirehawk.exceptions import InvalidRequestError, WebSocketHandshakeError
+from wirehawk.exceptions import ConnectError, InvalidRequestError, WebSocketHandshakeError
 from wirehawk.http import URL, Headers, HeadersInput, QueryParams
 from wirehawk.http.cookies import iter_cookie_pairs
 from wirehawk.http.url import _shown
@@ -26,6 +27,7 @@ from wirehawk.tls import TLSConfig
 from wirehawk.websocket import WebSocketConfig
 
 from ._pool import PoolGroup
+from .addresses import AddressFilter, Resolver, check_resolver_result, literal_address, vet
 from .auth import Auth, BasicAuth, FunctionAuth, NoAuth
 from .config import (
     ClientConfig,
@@ -134,6 +136,8 @@ class ClientOptions(TypedDict, total=False):
     local_address: str | None
     happy_eyeballs_delay: float
     io_threads: int | None
+    address_filter: AddressFilter | None
+    resolver: Resolver | None
     # shortcuts
     verify: bool | str
     cert: str | tuple[str, str] | tuple[str, str, str]
@@ -241,6 +245,8 @@ class WebSocketOpen:
 
     pool: _core.Pool
     target: URL
+    #: ``target`` as http(s): what the pool and the address vetting see.
+    url: URL
     headers: list[tuple[str, str]]
     options: _core.RequestOptions
     ws_options: _core.WsOptions
@@ -304,6 +310,8 @@ class BaseClient:
         self._env_proxies: dict[tuple[str, str, int], ProxyConfig | None] = {}
         self._bridge: LoopBridge | None = None  # last event loop bridge (async client)
         self._default_options: list[_core.RequestOptions | None] = [None, None]  # [stream=False, True]
+        #: Resolve and vet in Python, then pin the native connect (see addresses.py).
+        self._pinning = cfg.address_filter is not None or cfg.resolver is not None
         _clients.add(self)
 
     def _after_fork(self) -> None:
@@ -494,6 +502,30 @@ class BaseClient:
             self._options(request, stream),
         )
 
+    # ------------------------------------------- address vetting / pinning
+    def _pin_literal(self, url: URL) -> list[str] | None:
+        """The vetted pin of an IP-literal host (no lookup); ``None`` when the host is a name to resolve."""
+        proxy = self._proxy_for(url)
+        if proxy is not None and urlsplit(proxy.normalized_url).scheme.lower() == "socks5h":
+            # The proxy would resolve the name itself: nothing local could vet
+            # (or pin) the address it connects to.
+            raise InvalidRequestError(
+                "a socks5h:// proxy resolves host names remotely, so address_filter / resolver cannot vet them; "
+                "use socks5:// (resolved and pinned locally)"
+            )
+        literal = literal_address(url.host)
+        if literal is None:
+            return None
+        return vet(url.host, url.effective_port, [literal], self.config.address_filter)
+
+    def _pin_vet(self, url: URL, result: object) -> list[str]:
+        """Vet resolver output for ``url``: the addresses to pin the connect to."""
+        return vet(url.host, url.effective_port, check_resolver_result(url.host, result), self.config.address_filter)
+
+    @staticmethod
+    def _resolver_error(url: URL, exc: OSError) -> ConnectError:
+        return ConnectError(f"cannot resolve {url.host}: {exc.strerror or exc}")
+
     def _store_cookies(self, response: Response) -> None:
         if self.config.cookie_jar and response._native.has_header("set-cookie"):
             set_cookie = response.headers.get_all("set-cookie")
@@ -635,6 +667,7 @@ class BaseClient:
         return WebSocketOpen(
             pool=pool,
             target=target,
+            url=http_url,
             headers=self._wire_headers(req),
             options=self._options(req, False),
             ws_options=(config or self.config.websocket).to_native(),

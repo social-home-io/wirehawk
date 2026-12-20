@@ -241,6 +241,8 @@ SPECS: list[ConfigSpec] = [
             "retries": "connect retries",
             "json": "Python codec",
             "io_threads": "native Engine constructor argument",
+            "address_filter": "Python vetting, then the per-request native pin (connect_to)",
+            "resolver": "Python resolution, then the per-request native pin (connect_to)",
             "proxy": "nested: ProxyConfig.to_native() (see test_proxy_to_native)",
             "tls": "nested: see TLSConfig",
             "websocket": "nested: see WebSocketConfig",

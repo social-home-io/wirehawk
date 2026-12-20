@@ -4,6 +4,15 @@ from wirehawk.tls import TLSConfig
 from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocketConfig
 
 from ._base import USE_CLIENT_DEFAULT, AuthInput, ClientOptions, RequestKwargs
+from .addresses import (
+    AddressFilter,
+    IPAddress,
+    Resolver,
+    ResolverResult,
+    is_public_address,
+    normalize_address,
+    public_address_only,
+)
 from .api import delete, get, head, options, patch, post, put, request, stream, websocket_connect
 from .async_client import AsyncClient
 from .auth import Auth, BasicAuth, BearerAuth, DigestAuth, FunctionAuth
@@ -22,6 +31,7 @@ from .sync_client import Client
 
 __all__ = [
     "USE_CLIENT_DEFAULT",
+    "AddressFilter",
     "AsyncClient",
     "AsyncWebSocket",
     "Auth",
@@ -37,11 +47,14 @@ __all__ = [
     "FunctionAuth",
     "HTTPStatusError",
     "HTTPVersion",
+    "IPAddress",
     "Limits",
     "ProxyConfig",
     "RedirectConfig",
     "Request",
     "RequestKwargs",
+    "Resolver",
+    "ResolverResult",
     "Response",
     "ResponseNotRead",
     "RetryConfig",
@@ -55,9 +68,12 @@ __all__ = [
     "delete",
     "get",
     "head",
+    "is_public_address",
+    "normalize_address",
     "options",
     "patch",
     "post",
+    "public_address_only",
     "put",
     "request",
     "stream",
