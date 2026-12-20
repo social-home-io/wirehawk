@@ -873,9 +873,9 @@ namespace {
 // cannot starve the others.
 struct H3Dialer : std::enable_shared_from_this<H3Dialer> {
   H3Dialer(IoThread& io_, Origin o, uint16_t p, std::shared_ptr<TlsContext> t, const ClientConnLimits& l,
-           double timeout, std::weak_ptr<ConnOwner> ow, H3ConnectCb c)
+           double timeout, std::weak_ptr<ConnOwner> ow, DnsUse d, H3ConnectCb c)
       : io(io_), origin(std::move(o)), port(p), tls(std::move(t)), limits(l), owner(std::move(ow)),
-        cb(std::move(c)), resolver(io_.context()), timer(io_.context()) {
+        cb(std::move(c)), dns(std::move(d)), resolver(io_.context()), timer(io_.context()) {
     if (timeout > 0)
       deadline = Clock::now() + timer_duration(timeout);
   }
@@ -889,6 +889,8 @@ struct H3Dialer : std::enable_shared_from_this<H3Dialer> {
   ClientConnLimits limits;
   std::weak_ptr<ConnOwner> owner;
   H3ConnectCb cb;
+  DnsUse dns;
+  std::shared_ptr<DnsWaiter> dns_wait;
   asio::ip::udp::resolver resolver;
   asio::steady_timer timer;
   std::optional<Clock::time_point> deadline;
@@ -900,6 +902,7 @@ struct H3Dialer : std::enable_shared_from_this<H3Dialer> {
     auto f = std::move(cb);
     cb = nullptr;
     timer.cancel();
+    if (auto w = std::move(dns_wait)) w->cancel();
     f(std::move(c), std::move(e));
   }
 
@@ -931,6 +934,21 @@ struct H3Dialer : std::enable_shared_from_this<H3Dialer> {
       }
       timer.cancel();
       asio::post(io.context(), [self] { self->attempt(); });
+      return;
+    }
+    if (dns) {
+      // The native resolver; the deadline timer above still bounds it.
+      dns_wait = dns.resolver->resolve(origin.host, deadline ? remaining() : 0, [self](DnsAnswer a, Error e) {
+        if (!self->cb) return;
+        self->dns_wait.reset();
+        if (e) {
+          self->finish(nullptr, std::move(e));
+          return;
+        }
+        for (const auto& addr : a.addresses) self->eps.emplace_back(addr, self->port);
+        self->timer.cancel();
+        self->attempt();
+      }, dns.tag);
       return;
     }
     resolver.async_resolve(origin.host, std::to_string(port),
@@ -983,8 +1001,9 @@ struct H3Dialer : std::enable_shared_from_this<H3Dialer> {
 }  // namespace
 
 void connect_h3(IoThread& io, const Origin& origin, uint16_t port, std::shared_ptr<TlsContext> tls,
-                const ClientConnLimits& limits, double timeout, std::weak_ptr<ConnOwner> owner, H3ConnectCb cb) {
-  auto run = [&io, origin, port, tls = std::move(tls), limits, timeout, owner = std::move(owner),
+                const ClientConnLimits& limits, double timeout, std::weak_ptr<ConnOwner> owner,
+                DnsUse dns, H3ConnectCb cb) {
+  auto run = [&io, origin, port, tls = std::move(tls), limits, timeout, owner = std::move(owner), dns = std::move(dns),
               cb = std::move(cb)]() mutable {
     if (!tls) {
       cb(nullptr, Error::make(ErrorKind::invalid, "HTTP/3 needs a TLS context"));
@@ -995,7 +1014,7 @@ void connect_h3(IoThread& io, const Origin& origin, uint16_t port, std::shared_p
       return;
     }
     auto d = std::make_shared<H3Dialer>(io, origin, port ? port : origin.port, std::move(tls), limits, timeout,
-                                        std::move(owner), std::move(cb));
+                                        std::move(owner), std::move(dns), std::move(cb));
     d->start();
   };
   if (io.in_thread())

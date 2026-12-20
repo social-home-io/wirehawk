@@ -10,6 +10,13 @@
 namespace wh {
 
 namespace {
+// Native resolver tags (DnsResolver::cancel_tag): an origin's pool dials,
+// one WebSocket connect.
+std::string dial_dns_tag(const std::string& origin_key) { return "dial " + origin_key; }
+std::string ws_dns_tag(const RequestHandle& h) {
+  return "ws " + std::to_string(reinterpret_cast<std::uintptr_t>(&h));
+}
+
 bool idempotent(std::string_view m) {
   return m == "GET" || m == "HEAD" || m == "OPTIONS" || m == "PUT" || m == "DELETE" || m == "TRACE";
 }
@@ -34,7 +41,9 @@ std::shared_ptr<Pool> Pool::create(std::shared_ptr<Engine> engine, PoolOptions o
 }
 
 Pool::Pool(std::shared_ptr<Engine> engine, PoolOptions opts)
-    : engine_(std::move(engine)), io_(engine_->next()), opts_(std::move(opts)), reaper_(io_.context()) {}
+    : engine_(std::move(engine)), io_(engine_->next()), opts_(std::move(opts)), reaper_(io_.context()) {
+  if (opts_.dns.enabled) dns_ = DnsResolver::create(io_, opts_.dns);
+}
 
 Pool::~Pool() = default;
 
@@ -48,6 +57,8 @@ void Pool::cancel(RequestHandle& h) {
   if (h.cancelled_) return;
   h.cancelled_ = true;
   if (auto t = h.transport_.lock()) t->close();  // WebSocket handshake: fails it
+  if (auto w = h.dns_.lock()) w->cancel();       // lookup: fails it
+  if (dns_) dns_->cancel_tag(ws_dns_tag(h));     // WebSocket connect still resolving: ends the lookup
   auto pr = h.pr_.lock();
   if (!pr || pr->done()) return;
   unqueue(pr);
@@ -120,6 +131,11 @@ void Pool::unqueue(const std::shared_ptr<PendingRequest>& pr) {
   if (hit != hosts_.end()) {
     auto& w = hit->second.waiting;
     w.erase(std::remove(w.begin(), w.end(), pr), w.end());
+    // Nobody waits for this origin any more (cancelled, or the total
+    // deadline expired): dials still resolving its name (native resolver)
+    // give up, so an abandoned name holds no lookup.
+    if (dns_ && std::none_of(w.begin(), w.end(), [](auto& p) { return !p->done(); }))
+      dns_->cancel_tag(dial_dns_tag(hit->first));
   }
 }
 
@@ -325,7 +341,10 @@ void Pool::open_connection(Host& h, const Origin& dial, double timeout, int vers
     uint16_t port = h.origin.port;
     auto it = alt_svc_.find(key);
     if (version != 3 && it != alt_svc_.end()) port = it->second.port;
+    // A background race is never abandoned with the origin's dials (it
+    // would mark the Alt-Svc endpoint broken): no tag.
     connect_h3(io_, dial, port, opts_.quic_tls, opts_.limits, timeout, owner,
+               DnsUse{dns_, race ? std::string() : dial_dns_tag(key)},
                [self, key, dial_pin, version, race](std::shared_ptr<ClientConn> c, Error e) {
                  // 3 = HTTP/3 forced by the request, 13 = chosen via Alt-Svc
                  self->on_connected(key, dial_pin, std::move(c), std::move(e), version == 3 ? 3 : 13, race);
@@ -339,6 +358,7 @@ void Pool::open_connection(Host& h, const Origin& dial, double timeout, int vers
   spec.happy_eyeballs_delay = opts_.happy_eyeballs_delay;
   spec.local_address = opts_.local_address;
   spec.proxy = opts_.proxy.scheme.empty() ? nullptr : &opts_.proxy;
+  spec.dns = DnsUse{dns_, dial_dns_tag(key)};
   if (h.origin.secure()) spec.tls = (version == 1 || !opts_.http2) ? opts_.tls_h1 : opts_.tls;
   const bool via_proxy = spec.proxy != nullptr;
   const bool pinned = !dial.pin.empty();
@@ -415,6 +435,12 @@ void Pool::on_connected(const std::string& key, const std::string& dial_pin, std
   if (err || !c) {
     --total_conns_;
     if (closed_) return;
+    if (err.kind == ErrorKind::cancelled) {
+      // Abandoned while resolving (no request waited for it any more): a
+      // request queued since then gets its own dial.
+      dispatch(h);
+      return;
+    }
     if (h3_auto) {
       // Alt-Svc endpoint unreachable: forget it, and ignore re-advertisements
       // for a while so every response does not restart a doomed dial.
@@ -619,6 +645,7 @@ void Pool::close(std::function<void()> done) {
     if (self->closed_) return;
     self->closed_ = true;
     self->reaper_.cancel();
+    if (self->dns_) self->dns_->close();  // ends every lookup: their dials fail and are dropped
     std::vector<std::shared_ptr<ClientConn>> all;
     for (auto& [k, h] : self->hosts_) {
       self->fail_waiting(h, Error::make(ErrorKind::closed, "client closed"));
@@ -660,6 +687,7 @@ RequestHandlePtr Pool::websocket(ClientRequest req, WsOptions opts, WsConnectCb 
     spec.timeout = req.connect_timeout;
     spec.happy_eyeballs_delay = self->opts_.happy_eyeballs_delay;
     spec.local_address = self->opts_.local_address;
+    spec.dns = DnsUse{self->dns_, ws_dns_tag(*handle)};
     // Proxies tunnel WebSockets via CONNECT/SOCKS for both ws and wss.
     std::shared_ptr<ProxyOptions> pxp;
     if (!self->opts_.proxy.scheme.empty()) {
@@ -719,6 +747,28 @@ RequestHandlePtr Pool::websocket(ClientRequest req, WsOptions opts, WsConnectCb 
                                                  cb(std::move(r), std::move(err));
                                                });
                       });
+  });
+  return handle;
+}
+
+RequestHandlePtr Pool::resolve(std::string host, double timeout, DnsCb cb) {
+  auto self = shared_from_this();
+  auto handle = std::make_shared<RequestHandle>();
+  handle->pool_ = self;
+  io_.submit([self, handle, host = std::move(host), timeout, cb = std::move(cb)]() mutable {
+    if (self->closed_) {
+      cb({}, Error::make(ErrorKind::closed, "client is closed"));
+      return;
+    }
+    if (handle->cancelled_) {
+      cb({}, Error::make(ErrorKind::cancelled, "DNS lookup cancelled"));
+      return;
+    }
+    if (!self->dns_) {
+      cb({}, Error::make(ErrorKind::invalid, "no native resolver configured"));
+      return;
+    }
+    handle->dns_ = self->dns_->resolve(host, timeout, std::move(cb));
   });
   return handle;
 }

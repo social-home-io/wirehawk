@@ -30,6 +30,7 @@ struct Connector : std::enable_shared_from_this<Connector> {
   ConnectSpec spec;
   ConnectCb cb;
   tcp::resolver resolver;
+  std::shared_ptr<DnsWaiter> dns_wait;  // native resolver lookup in progress
   asio::steady_timer deadline;
   asio::steady_timer stagger;
   Endpoints eps;
@@ -54,6 +55,7 @@ struct Connector : std::enable_shared_from_this<Connector> {
     stagger.cancel();
     asio::error_code ec;
     resolver.cancel();
+    if (auto w = std::move(dns_wait)) w->cancel();  // ends the lookup (if nobody else waits for it)
     for (auto& s : attempts)
       if (s) s->close(ec);
     attempts.clear();
@@ -103,6 +105,23 @@ struct Connector : std::enable_shared_from_this<Connector> {
         });
         return;
       }
+    }
+    if (spec.dns) {
+      // The native resolver (no lookup thread); the deadline above bounds
+      // the lookup and the connect together.
+      dns_wait = spec.dns.resolver->resolve(connect_host, 0, [self](DnsAnswer a, Error e) {
+        if (self->done) return;
+        self->dns_wait.reset();
+        if (e) {
+          self->finish(nullptr, nullptr, std::move(e));
+          return;
+        }
+        Endpoints all;
+        for (const auto& addr : a.addresses) all.emplace_back(addr, self->connect_port);
+        self->eps = interleave(all);
+        self->attempt();
+      }, spec.dns.tag);
+      return;
     }
     resolver.async_resolve(connect_host, std::to_string(connect_port),
                            [self](const asio::error_code& ec, tcp::resolver::results_type res) {
