@@ -234,7 +234,10 @@ async def test_mocked_requests_use_active_app_prepare_hooks(wirehawk_client: Wir
     app.on_response_prepare.append(hook)
     await wirehawk_client(app)
     await Response().send_async(make_mocked_request("GET", "/async", app=app))
-    Response().send_sync(make_mocked_sync_request("GET", "/sync", app=app))
+    req = make_mocked_sync_request("GET", "/sync", app=app)
+    StreamResponse(content=[b"data"]).send_sync(req)
+    req.abort()
+    assert not req.aborted
     assert prepared == ["/async", "/sync"]
 
 

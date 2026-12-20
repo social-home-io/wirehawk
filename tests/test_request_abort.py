@@ -20,12 +20,15 @@ from wirehawk.exceptions import WirehawkError
 from wirehawk.web import (
     AccessLogConfig,
     Application,
+    BaseRequest,
     ExecutionMode,
     HTTPForbidden,
     Request,
     Response,
     StreamResponse,
     SyncRequest,
+    SyncView,
+    View,
     format_access_log,
 )
 
@@ -193,6 +196,135 @@ def test_http1_abort_closes_the_connection(serve, caplog, mode, custom):
     assert any('"GET /sync-ok HTTP/1.1" 200 ' in line for line in lines)
     # Nothing in the error log: the dropped exchanges are not handler failures.
     assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+def _abort_in_view(request: BaseRequest) -> Response:
+    request.abort()
+    if request.path == "/forbidden":
+        raise HTTPForbidden()
+    if request.path == "/bug":
+        raise RuntimeError("view failed after abort")
+    return Response(text="ignored")
+
+
+class _AbortingSyncView(SyncView):
+    def get(self) -> StreamResponse:
+        if self.request.path == "/mid":
+            return _sync_mid(self.request)
+        if self.request.path == "/late":
+            # send_sync finishes the stream before returning, like await write_eof().
+            response = StreamResponse(headers={"Content-Length": "2"}, content=[b"ok"])
+            response.send_sync(self.request)
+            self.request.abort()
+            return response
+        return _abort_in_view(self.request)
+
+
+class _AbortingView(View):
+    async def get(self) -> StreamResponse:
+        if self.request.path == "/mid":
+            response = StreamResponse(headers={"Content-Length": str(DECLARED)})
+            await response.prepare(self.request)
+            await response.write(PARTIAL)
+            self.request.abort()
+            return response
+        if self.request.path == "/late":
+            response = StreamResponse(headers={"Content-Length": "2"})
+            await response.prepare(self.request)
+            await response.write(b"ok")
+            await response.write_eof()
+            self.request.abort()
+            return response
+        return _abort_in_view(self.request)
+
+
+@pytest.mark.parametrize("middleware", [False, True], ids=["direct", "middleware"])
+@pytest.mark.parametrize(
+    ("view", "mode"),
+    [
+        (_AbortingView, ExecutionMode.AUTO),
+        (_AbortingSyncView, ExecutionMode.AUTO),
+        (_AbortingSyncView, ExecutionMode.THREADED),
+    ],
+    ids=["async", "sync-auto", "sync-threaded"],
+)
+def test_view_abort(serve, caplog, view, mode, middleware):
+    async def async_mw(request: Request, handler: Callable[[Request], Awaitable[object]]) -> object:
+        return await handler(request)
+
+    def sync_mw(request: SyncRequest, handler: Callable[[SyncRequest], object]) -> object:
+        return handler(request)
+
+    app = Application()
+    if middleware:
+        app.middlewares.append(sync_mw if mode is ExecutionMode.THREADED else async_mw)
+    prepared: list[str] = []
+
+    def hook(request: BaseRequest, response: StreamResponse) -> None:
+        prepared.append(request.path)
+
+    app.on_response_prepare.append(hook)
+    app.add_view("/{case}", view)
+    seen: list[tuple[str, bool, bool]] = []
+
+    def formatter(request: BaseRequest, response: StreamResponse | None, duration: float) -> str:
+        seen.append((request.path, response is None, request.aborted))
+        return format_access_log(request, response, duration)
+
+    cfg = AccessLogConfig(enabled=True, formatter=formatter)
+    aborted = ["/before", "/forbidden", "/bug", "/mid"]
+    expected = [(path, True, True) for path in aborted]
+    with caplog.at_level(logging.INFO), serve(app, mode=mode, access_log=cfg) as srv:
+        port = srv.server.addresses[0].port
+        for path in aborted:
+            out = http1_get(port, path)
+            if path == "/mid":
+                head, _, body = out.partition(b"\r\n\r\n")
+                assert head.startswith(b"HTTP/1.1 200")
+                assert f"content-length: {DECLARED}".encode() in head.lower()
+                assert body == PARTIAL
+            else:
+                assert out == b"", path
+        out = http1_ok(port, "/late")
+        assert out.startswith(b"HTTP/1.1 200") and out.endswith(b"\r\n\r\nok")
+        expected.append(("/late", False, False))
+
+    # Only streams whose headers were sent reached the hook, exactly once each.
+    assert prepared == ["/mid", "/late"]
+
+    assert sorted(seen) == sorted(expected)
+    lines = access_lines(caplog)
+    assert len(lines) == len(expected)
+    for path in aborted:
+        assert any(f'"GET {path} HTTP/1.1" aborted ' in line for line in lines)
+    assert any('"GET /late HTTP/1.1" 200 ' in line for line in lines)
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert [r.getMessage() for r in errors] == ["Error handling GET /bug"]
+    assert errors[0].exc_info and isinstance(errors[0].exc_info[1], RuntimeError)
+
+
+@pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
+def test_rejected_error_page_is_logged_as_aborted(serve, caplog, mode):
+    app = Application()
+
+    def reject(request: BaseRequest, response: StreamResponse) -> None:
+        raise RuntimeError(f"refused {response.status}")
+
+    async def forbidden(request: Request) -> Response:
+        raise HTTPForbidden()
+
+    def sync_forbidden(request: SyncRequest) -> Response:
+        raise HTTPForbidden()
+
+    app.get("/")(forbidden if mode is ExecutionMode.AUTO else sync_forbidden)
+    app.on_response_prepare.append(reject)
+    with caplog.at_level(logging.INFO), serve(app, mode=mode, access_log=AccessLogConfig(enabled=True)) as srv:
+        assert http1_get(srv.server.addresses[0].port, "/") == b""
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(errors) == 1
+    assert "on_response_prepare hook failed on the error response" in errors[0].getMessage()
+    assert errors[0].exc_info and str(errors[0].exc_info[1]) == "refused 403"
+    assert any('"GET / HTTP/1.1" aborted ' in line for line in access_lines(caplog))
 
 
 def access_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
