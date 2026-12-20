@@ -19,6 +19,8 @@ from wirehawk.web import (
     ServerLimits,
     StreamResponse,
     SyncRequest,
+    SyncView,
+    View,
 )
 from wirehawk.web.exceptions import HTTPRequestEntityTooLarge
 from wirehawk.web.middleware import AsyncHandler, SyncHandler
@@ -160,6 +162,65 @@ async def test_route_caps(serve, pki, version: HTTPVersion) -> None:
             assert await post("/ignore", 5000) == (200, "not read")
             assert await post("/late", 10) == (200, "refused")
             assert await post("/default", 10) == (200, "1000 10")
+
+
+class BodyView(View):
+    async def post(self) -> Response:
+        return Response(text=str(len(await self.request.read())))
+
+
+class SyncBodyView(SyncView):
+    def post(self) -> Response:
+        return Response(text=str(len(self.request.read())))
+
+
+VIEW_APIS = pytest.mark.parametrize("api", ["app.add_view", "router.add_view", "app.view", "routes.view"])
+
+
+def register_view(app: Application, api: str, path: str, view: type[View] | type[SyncView], **kwargs: Any) -> None:
+    if api == "app.add_view":
+        app.add_view(path, view, **kwargs)
+    elif api == "router.add_view":
+        app.router.add_view(path, view, **kwargs)
+    elif api == "app.view":
+        app.view(path, **kwargs)(view)
+    else:
+        assert api == "routes.view"
+        routes = RouteTableDef()
+        routes.view(path, **kwargs)(view)
+        app.add_routes(routes)
+
+
+@VIEW_APIS
+@pytest.mark.parametrize(
+    ("view", "mode"),
+    [(BodyView, ExecutionMode.AUTO), (SyncBodyView, ExecutionMode.AUTO), (SyncBodyView, ExecutionMode.THREADED)],
+    ids=["async", "sync-auto", "sync-threaded"],
+)
+def test_view_body_limits(serve, api: str, view: type[View] | type[SyncView], mode: ExecutionMode) -> None:
+    app = Application()
+    register_view(app, api, "/tiny", view, max_body_size=10)
+    register_view(app, api, "/raised", view, max_body_size=2000)
+    register_view(app, api, "/unlimited", view, max_body_size=0)
+    register_view(app, api, "/default", view)
+
+    with serve(app, limits=LIMITS, mode=mode) as srv, Client(config=ClientConfig(trust_env=False)) as c:
+        for path, cap in [("/tiny", 10), ("/raised", 2000), ("/default", LIMITS.max_body_size)]:
+            response = c.post(srv.url() + path, content=b"x" * cap)
+            assert (response.status_code, response.text) == (200, str(cap))
+            assert c.post(srv.url() + path, content=b"x" * (cap + 1)).status_code == 413
+        response = c.post(srv.url() + "/unlimited", content=b"x" * 5000)
+        assert (response.status_code, response.text) == (200, "5000")
+
+
+@VIEW_APIS
+@pytest.mark.parametrize("view", [BodyView, SyncBodyView])
+@pytest.mark.parametrize("bad, error", [(-1, ValueError), (True, TypeError), (1.5, TypeError), (2**63, ValueError)])
+def test_invalid_view_body_limit(
+    api: str, view: type[View] | type[SyncView], bad: object, error: type[Exception]
+) -> None:
+    with pytest.raises(error, match="max_body_size"):
+        register_view(Application(), api, "/bad", view, max_body_size=bad)
 
 
 @pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])

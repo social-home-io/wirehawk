@@ -247,7 +247,7 @@ or handler can change it per request before the body is first read:
 from wirehawk.web.middleware import AsyncHandler
 
 
-@app.post("/upload", max_body_size=512 * 1024 * 1024)  # also add_route(..., max_body_size=...)
+@app.post("/upload", max_body_size=512 * 1024 * 1024)  # add_route and add_view also accept max_body_size
 async def upload(request: Request) -> Response:
     async for chunk in request.iter_chunks():
         ...
