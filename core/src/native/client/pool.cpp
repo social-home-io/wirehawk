@@ -50,13 +50,7 @@ void Pool::cancel(RequestHandle& h) {
   if (auto t = h.transport_.lock()) t->close();  // WebSocket handshake: fails it
   auto pr = h.pr_.lock();
   if (!pr || pr->done()) return;
-  // Still queued for a connection: leave the queue (frees the slot it would
-  // have taken and keeps the connection math honest).
-  auto hit = hosts_.find(pr->req.origin.key());
-  if (hit != hosts_.end()) {
-    auto& w = hit->second.waiting;
-    w.erase(std::remove(w.begin(), w.end(), pr), w.end());
-  }
+  unqueue(pr);
   pr->cancel();
 }
 
@@ -101,12 +95,36 @@ RequestHandlePtr Pool::request(ClientRequest req, ResponseCb user_cb) {
     }
     auto pr = std::make_shared<PendingRequest>(self->io_, std::move(req), std::move(cb));
     handle->pr_ = pr;
+    if (pr->req.total_timeout > 0) {
+      // One deadline for the whole exchange: queueing, connecting, retries,
+      // sending and the response body. Not moved by any of them.
+      std::weak_ptr<Pool> weak = self;
+      std::weak_ptr<PendingRequest> wpr = pr;
+      pr->total_deadline.on_expire([weak, wpr] {
+        auto p = wpr.lock();
+        if (!p || p->done()) return;
+        if (auto s = weak.lock()) s->unqueue(p);
+        p->expire_total();
+      });
+      pr->total_deadline.expire_after(pr->req.total_timeout);
+    }
     self->enqueue(std::move(pr));
   });
   return handle;
 }
 
+void Pool::unqueue(const std::shared_ptr<PendingRequest>& pr) {
+  // Still queued for a connection: leave the queue (frees the slot it would
+  // have taken and keeps the connection math honest).
+  auto hit = hosts_.find(pr->req.origin.key());
+  if (hit != hosts_.end()) {
+    auto& w = hit->second.waiting;
+    w.erase(std::remove(w.begin(), w.end(), pr), w.end());
+  }
+}
+
 void Pool::enqueue(std::shared_ptr<PendingRequest> pr) {
+  if (pr->done()) return;  // failed (e.g. total timeout) while a retry was being scheduled
   const std::string key = pr->req.origin.key();
   auto [it, inserted] = hosts_.try_emplace(key);
   Host& h = it->second;
@@ -193,6 +211,7 @@ void Pool::dispatch(Host& h) {
     ClientConn* best = nullptr;
     for (auto& c : h.conns) {
       if (!c->usable() || c->active() >= c->capacity()) continue;
+      if (opts_.force_close && c->dispatched > 0) continue;  // one request per connection
       if (want == 1 && std::string_view(c->version()) != "1.1") continue;
       if (want == 2 && std::string_view(c->version()) != "2") continue;
       if (want == 3 && std::string_view(c->version()) != "3") continue;
@@ -212,6 +231,7 @@ void Pool::dispatch(Host& h) {
     }
     h.waiting.erase(h.waiting.begin() + static_cast<std::ptrdiff_t>(i));
     stuck.clear();  // the queue may have changed under submit(): re-check from here
+    ++best->dispatched;
     best->submit(std::move(pr));
   }
   if (h.waiting.empty()) return;
@@ -240,7 +260,7 @@ void Pool::dispatch(Host& h) {
     auto cit = h.connecting_by_pin.find(g.pin);
     const size_t connecting = cit == h.connecting_by_pin.end() ? 0 : cit->second;
     size_t want_new;
-    if (h.h2_known || (mode == Dial::auto_ && use_h3(h, front.version, pinned)))
+    if (!opts_.force_close && (h.h2_known || (mode == Dial::auto_ && use_h3(h, front.version, pinned))))
       want_new = connecting == 0 ? 1 : 0;  // one multiplexed connection is enough
     else
       want_new = g.waiting > connecting ? g.waiting - connecting : 0;
@@ -355,6 +375,7 @@ void Pool::open_connection(Host& h, const Origin& dial, double timeout, int vers
                       } else {
                         H1ClientOptions o;
                         o.limits = self->opts_.limits;
+                        o.force_close = self->opts_.force_close;
                         // (A pinned origin is tunnelled: see connect_transport.)
                         if (!self->opts_.proxy.scheme.empty() && self->opts_.proxy.scheme == "http" && !origin.secure() &&
                             !pinned) {
@@ -443,6 +464,12 @@ void Pool::on_connected(const std::string& key, const std::string& dial_pin, std
 void Pool::conn_available(ClientConn* c) {
   auto it = hosts_.find(c->origin.key());
   if (it == hosts_.end()) return;
+  if (opts_.force_close && c->dispatched > 0) {
+    // No keep-alive: HTTP/2 and HTTP/3 connections close once their only
+    // request ended (HTTP/1.1 closes itself after "Connection: close").
+    if (c->active() == 0) c->close();
+    return;
+  }
   if (c->active() == 0) c->idle_since = Clock::now();
   dispatch(it->second);
 }
@@ -553,7 +580,7 @@ void Pool::reap_idle() {
   reaper_armed_ = false;
   if (closed_) return;
   auto now = Clock::now();
-  auto expiry = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(opts_.keepalive_expiry));
+  auto expiry = timer_duration(opts_.keepalive_expiry);
   std::vector<std::shared_ptr<ClientConn>> victims;
   bool any = false;
   for (auto& [k, h] : hosts_) {

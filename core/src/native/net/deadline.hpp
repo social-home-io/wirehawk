@@ -27,12 +27,11 @@ class Deadline {
   void on_expire(std::function<void()> cb) { cb_ = std::move(cb); }
 
   void expire_after(double seconds) {
-    if (seconds <= 0) {
+    if (!(seconds > 0)) {  // 0, negative or NaN: no deadline
       clear();
       return;
     }
-    at_ = Clock::now() + std::chrono::duration_cast<Clock::duration>(
-                             std::chrono::duration<double>(seconds));
+    at_ = Clock::now() + timer_duration(seconds);
     arm();
   }
   void clear() noexcept { at_ = Clock::time_point::max(); }

@@ -34,7 +34,10 @@ struct PoolOptions {
   std::shared_ptr<TlsContext> quic_tls;  // TLS 1.3 context for HTTP/3
   size_t max_connections = 100;
   size_t max_connections_per_host = 0;  // 0 = no per-host limit
-  double keepalive_expiry = 30.0;
+  double keepalive_expiry = 30.0;  // idle connections close after this (0 = never)
+  // No keep-alive: every connection carries one request and is closed once
+  // its response ended (HTTP/1.1 also sends "Connection: close").
+  bool force_close = false;
   bool http1 = true;
   bool http2 = true;
   bool http3 = false;  // use HTTP/3 when forced or advertised via Alt-Svc
@@ -122,6 +125,7 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   friend class RequestHandle;
   void cancel(RequestHandle& h);
   void enqueue(std::shared_ptr<PendingRequest> pr);
+  void unqueue(const std::shared_ptr<PendingRequest>& pr);
   void dispatch(Host& h);
   // auto: HTTP/3 when forced or advertised, else TCP; race: background
   // Alt-Svc dial next to TCP (not counted in Host::connecting); tcp: never QUIC.

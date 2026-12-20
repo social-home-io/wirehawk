@@ -91,8 +91,7 @@ void ServerCore::serve_tcp(IoThread& io, tcp::socket sock, std::shared_ptr<TlsCo
   }
   auto t = std::make_shared<TlsTransport>(io, std::move(sock), std::move(tls));
   auto timer = std::make_shared<asio::steady_timer>(io.context());
-  timer->expires_after(std::chrono::duration_cast<Clock::duration>(
-      std::chrono::duration<double>(config.timeouts.tls_handshake)));
+  timer->expires_after(timer_duration(config.timeouts.tls_handshake));
   timer->async_wait([t](const asio::error_code& e) {
     if (!e) t->close();
   });
@@ -122,8 +121,7 @@ void ServerCore::serve_plain(std::shared_ptr<Transport> t, std::shared_ptr<Pendi
   // The sniff is bounded by the request-header timeout, like a partial
   // HTTP/1 head would be.
   auto timer = std::make_shared<asio::steady_timer>(t->io().context());
-  timer->expires_after(std::chrono::duration_cast<Clock::duration>(
-      std::chrono::duration<double>(config.timeouts.request_header > 0 ? config.timeouts.request_header : 10.0)));
+  timer->expires_after(timer_duration(config.timeouts.request_header > 0 ? config.timeouts.request_header : 10.0));
   timer->async_wait([t](const asio::error_code& e) {
     if (!e) t->close();
   });
@@ -373,7 +371,7 @@ void Server::stop(double grace, std::function<void()> done) {
     if (st->fired) return;  // went idle in the meantime
     st->timer = timer;
   }
-  timer->expires_after(std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(grace)));
+  timer->expires_after(timer_duration(grace));
   io.submit([timer, weak_core, fire] {
     timer->async_wait([weak_core, fire](const asio::error_code& e) {
       if (e == asio::error::operation_aborted) return;

@@ -57,17 +57,19 @@ the waiting requests may not use are closed to make room.
   from a lookup that was already running is used but not cached.
 * Resolving counts against the connect timeout: what the lookup took is
   taken off the connect's budget, so lookup plus connect stay within
-  `Timeout.connect`.
+  `Timeout.connect`. If `Timeout.total` expires first during lookup or
+  connect, the request raises `TotalTimeout`. Each retry resolves and
+  vets the addresses again within the same total deadline.
 * `resolver(host, port) -> addresses` replaces the system resolver
   (strings or `ipaddress` objects in preference order; raise `OSError` for
   "no such name"). It is called on every request and not cached: cache in
   the resolver if needed. A static answer pins a host to an address of your
   choice: `resolver=lambda host, port: ["203.0.113.7"]`. Both clients call
-  a plain function directly: the connect timeout cannot interrupt it (an
-  overrun is a `ConnectTimeout` once it returns), and under `AsyncClient`
+  a plain function directly: neither timeout can interrupt it (an
+  overrun is reported once it returns), and under `AsyncClient`
   it runs on, and blocks, the event loop: keep it fast or make it `async`.
   Only `AsyncClient` takes a coroutine function (awaited, cancelled at the
-  connect timeout); `Client` refuses one with `TypeError` at construction.
+  earlier deadline); `Client` refuses one with `TypeError` at construction.
   A `TimeoutError` from a resolver becomes `ConnectTimeout`, any other
   `OSError` a `ConnectError`, in both clients.
 * A pinned request ignores an Alt-Svc HTTP/3 endpoint on another port than

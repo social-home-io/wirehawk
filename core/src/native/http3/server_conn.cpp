@@ -720,8 +720,7 @@ void H3ServerConn::graceful_shutdown() {
 // timeouts.request_header after the GOAWAY.
 void H3ServerConn::arm_drain_deadline() {
   double secs = cfg_.timeouts.request_header > 0 ? cfg_.timeouts.request_header : 30.0;
-  goaway_timer_.expires_after(std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-      std::chrono::duration<double>(secs)));
+  goaway_timer_.expires_after(timer_duration(secs));
   std::weak_ptr<H3ServerConn> w = shared_from_this();
   goaway_timer_.async_wait([w](const asio::error_code& ec) {
     if (ec) return;

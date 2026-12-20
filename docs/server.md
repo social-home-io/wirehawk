@@ -80,3 +80,27 @@ Execution modes: `AUTO` (asyncio loop; `async def` handlers on the loop, plain
 overhead for blocking code).
 
 See [request limits and state](requests.md), [class-based views](views.md) and [access logging](logging.md).
+
+## HTTP exceptions
+
+Handlers raise `HTTPException` subclasses named as in aiohttp
+(`HTTPNotFound`, `HTTPBadGateway`, `HTTPGatewayTimeout`, ... for the common
+4xx/5xx statuses under `HTTPClientError` / `HTTPServerError`, plus the
+redirects); keyword arguments are `text=`, `body=`,
+`headers=`, `content_type=` and `reason=`. As in aiohttp,
+`HTTPRequestEntityTooLarge(max_size, actual_size)` answers
+`Maximum request body size {max_size} exceeded, actual body size {actual_size}`
+(both sizes, int or float, are optional).
+
+## Client disconnects
+
+A client that disconnects does not cancel its handler (aiohttp's
+`handler_cancellation=False`): when an HTTP/1.1 or HTTP/2 connection closes
+or an HTTP/2 stream is reset, an `async def` handler keeps running (it gets
+no `CancelledError`) and a `def` handler is not interrupted. Both run to
+completion and their response is discarded; only server shutdown cancels
+handlers. There is no disconnect event: a handler notices when writing a
+streamed response (`StreamResponse.write()`) or reading the request body
+raises `ConnectionClosedError`. A generator or async generator passed as
+`StreamResponse(content=...)` stops at the first failed write and is closed
+right away, so its `finally` blocks run.

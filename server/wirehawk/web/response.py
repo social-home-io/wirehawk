@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import mimetypes
 import os
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -39,6 +40,14 @@ BodyChunks = Iterable[bytes | str] | AsyncIterable[bytes | str]
 #: The JSON codec of the application handling the current request
 #: (``ServerConfig.json``); set by the dispatcher, read by :func:`json_response`.
 request_json_codec: ContextVar[JSONCodec] = ContextVar("wirehawk_request_json_codec", default=default_codec)
+
+
+async def _close_iterable(content: object) -> None:
+    """Close a generator body that may have been left part-way (other iterables are the caller's)."""
+    if inspect.isasyncgen(content):
+        await content.aclose()
+    elif inspect.isgenerator(content):
+        content.close()
 
 
 class StreamResponse:
@@ -176,12 +185,17 @@ class StreamResponse:
             return
         await self.prepare(request)
         content = self._content
-        if isinstance(content, AsyncIterable):
-            async for chunk in content:
-                await self.write(chunk)
-        elif content is not None:
-            for chunk in content:
-                await self.write(chunk)
+        try:
+            if isinstance(content, AsyncIterable):
+                async for chunk in content:
+                    await self.write(chunk)
+            elif content is not None:
+                for chunk in content:
+                    await self.write(chunk)
+        finally:
+            # A failed write (the client went away) stops the iteration: close
+            # a generator now so its cleanup runs, not whenever it is collected.
+            await _close_iterable(content)
         await self.write_eof()
 
     def send_sync(self, request: SyncRequest) -> None:
@@ -192,10 +206,14 @@ class StreamResponse:
             raise TypeError("async iterable content needs an async handler")
         ch = request._channel
         self._prepared = True
-        ch.start(self.status, self.wire_headers())
-        for chunk in content or ():
-            if chunk:
-                ch.write(chunk.encode() if isinstance(chunk, str) else chunk)
+        try:
+            ch.start(self.status, self.wire_headers())
+            for chunk in content or ():
+                if chunk:
+                    ch.write(chunk.encode() if isinstance(chunk, str) else chunk)
+        finally:
+            if inspect.isgenerator(content):  # run its cleanup now (see send_async)
+                content.close()
         self._eof = True
         ch.finish(None)
 
@@ -299,15 +317,31 @@ class EventSourceResponse(StreamResponse):
         def one(ev: ServerSentEvent | str) -> bytes:
             return (ev if isinstance(ev, ServerSentEvent) else ServerSentEvent(str(ev))).encode()
 
+        # The wrappers close a generator source when they are closed (the
+        # client went away and the write failed), so its cleanup runs now
+        # even if the application still holds a reference to it.
         if isinstance(events, AsyncIterable):
             source = events
 
             async def agen() -> AsyncIterator[bytes]:
-                async for ev in source:
-                    yield one(ev)
+                try:
+                    async for ev in source:
+                        yield one(ev)
+                finally:
+                    await _close_iterable(source)
 
             return agen()
-        return (one(ev) for ev in events)
+        sync_source = events
+
+        def gen() -> Iterator[bytes]:
+            try:
+                for ev in sync_source:
+                    yield one(ev)
+            finally:
+                if inspect.isgenerator(sync_source):
+                    sync_source.close()
+
+        return gen()
 
 
 @dataclass(frozen=True, slots=True)
