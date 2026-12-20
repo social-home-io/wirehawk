@@ -30,7 +30,11 @@ struct Connector : std::enable_shared_from_this<Connector> {
   ConnectSpec spec;
   ConnectCb cb;
   tcp::resolver resolver;
-  std::shared_ptr<DnsWaiter> dns_wait;  // native resolver lookup in progress
+  // Native resolver lookup in progress. Weak, and the resolver itself is not
+  // kept: the lookup owns the waiter, whose callback owns this connector, so
+  // a strong reference back would be a cycle (leaking the channel and its
+  // sockets when the engine stops mid-lookup).
+  std::weak_ptr<DnsWaiter> dns_wait;
   asio::steady_timer deadline;
   asio::steady_timer stagger;
   Endpoints eps;
@@ -55,7 +59,8 @@ struct Connector : std::enable_shared_from_this<Connector> {
     stagger.cancel();
     asio::error_code ec;
     resolver.cancel();
-    if (auto w = std::move(dns_wait)) w->cancel();  // ends the lookup (if nobody else waits for it)
+    if (auto w = dns_wait.lock()) w->cancel();  // ends the lookup (if nobody else waits for it)
+    dns_wait.reset();
     for (auto& s : attempts)
       if (s) s->close(ec);
     attempts.clear();
@@ -109,7 +114,8 @@ struct Connector : std::enable_shared_from_this<Connector> {
     if (spec.dns) {
       // The native resolver (no lookup thread); the deadline above bounds
       // the lookup and the connect together.
-      dns_wait = spec.dns.resolver->resolve(connect_host, 0, [self](DnsAnswer a, Error e) {
+      auto dns = std::move(spec.dns.resolver);
+      dns_wait = dns->resolve(connect_host, 0, [self](DnsAnswer a, Error e) {
         if (self->done) return;
         self->dns_wait.reset();
         if (e) {

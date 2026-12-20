@@ -159,11 +159,14 @@ async with AsyncClient(resolver=resolver) as c:
   uncached means a DNS change reaches the next new connection. c-ares's own
   answer cache is disabled, so `dns_cache_ttl` is the only cache.
 * **Bounds.** Concurrent lookups of one name share one query. At most 256
-  names resolve at once and 4096 callers wait per connection pool shard;
-  beyond that a lookup fails at once with `ConnectError` (there is no
-  queue). Answers are A and AAAA records, sorted by RFC 6724 like
-  `getaddrinfo` sorts them, then raced with Happy Eyeballs as before; at
-  most 64 addresses per name are used. UDP answers are limited to the EDNS
+  names resolve at once per connection pool shard; callers for further
+  names wait in a first-come queue until a lookup ends, each within its
+  own connect timeout (and cancellable). At most 4096 callers wait per
+  shard, resolving and queued together; beyond that a lookup fails at once
+  with `ConnectError` ("too many DNS lookups in flight"). Answers are A
+  and AAAA records, sorted by RFC 6724 like `getaddrinfo` sorts them,
+  then raced with Happy Eyeballs as before; at most 64 addresses per name
+  are used. UDP answers are limited to the EDNS
   size (1232 bytes); a truncated answer is retried over TCP (the DNS
   maximum, 64 KiB). Host names that are not plain ASCII without spaces or
   controls are refused before any query.
@@ -194,17 +197,22 @@ Differences from the system resolver:
   `/etc/resolv.conf`; per-domain resolvers (`/etc/resolver/<domain>`,
   split DNS of many VPN clients) are not used. `nameservers=` replaces the
   servers only; search domains and `ndots` still apply.
-* **Hosts file.** `/etc/hosts` is read by c-ares for each lookup, before
-  DNS unless `nsswitch.conf` orders otherwise (the `CARES_HOSTS`
-  environment variable is ignored). It is used with and without
-  `nameservers=`.
-* **localhost.** `localhost` and every `*.localhost` name resolve to the
-  loopback addresses (hosts-file entries, completed with `127.0.0.1` and
-  `::1`; RFC 6761) and are never sent to a DNS server. `.onion` names fail
+* **Hosts file.** `/etc/hosts` is consulted before DNS unless
+  `nsswitch.conf` orders otherwise (the `CARES_HOSTS` environment variable
+  is ignored), with and without `nameservers=`. Each connection pool shard
+  keeps one parsed copy and parses the file again only after it changes
+  (its modification time), so a large hosts file costs one parse per
+  change, not one per lookup; edits apply to the next lookup. The order of
+  `files` and `dns` is read once, when the shard starts resolving.
+* **localhost.** `localhost` and every `*.localhost` name, in any case and
+  with or without the final dot, resolve to the loopback addresses
+  (hosts-file entries, completed with `127.0.0.1` and `::1`; RFC 6761) and
+  are never sent to a DNS server. `.onion` names fail
   without a query (RFC 7686). IP literals need no lookup.
 * **No `AI_ADDRCONFIG`.** AAAA answers are used on hosts without IPv6
   connectivity too; RFC 6724 sorting puts unreachable addresses last and
   Happy Eyeballs falls back to IPv4.
 * `fork()`: as for the rest of the client: a child builds new connection
   pools, and with them new resolvers, on first use; lookups running in the
-  parent at the fork stay the parent's.
+  parent at the fork stay the parent's (the child never touches them, it
+  leaks them).

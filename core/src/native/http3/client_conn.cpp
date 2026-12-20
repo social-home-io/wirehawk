@@ -889,8 +889,8 @@ struct H3Dialer : std::enable_shared_from_this<H3Dialer> {
   ClientConnLimits limits;
   std::weak_ptr<ConnOwner> owner;
   H3ConnectCb cb;
-  DnsUse dns;
-  std::shared_ptr<DnsWaiter> dns_wait;
+  DnsUse dns;  // its resolver is released once the lookup starts (see Connector::dns_wait)
+  std::weak_ptr<DnsWaiter> dns_wait;
   asio::ip::udp::resolver resolver;
   asio::steady_timer timer;
   std::optional<Clock::time_point> deadline;
@@ -902,7 +902,8 @@ struct H3Dialer : std::enable_shared_from_this<H3Dialer> {
     auto f = std::move(cb);
     cb = nullptr;
     timer.cancel();
-    if (auto w = std::move(dns_wait)) w->cancel();
+    if (auto w = dns_wait.lock()) w->cancel();
+    dns_wait.reset();
     f(std::move(c), std::move(e));
   }
 
@@ -938,7 +939,8 @@ struct H3Dialer : std::enable_shared_from_this<H3Dialer> {
     }
     if (dns) {
       // The native resolver; the deadline timer above still bounds it.
-      dns_wait = dns.resolver->resolve(origin.host, deadline ? remaining() : 0, [self](DnsAnswer a, Error e) {
+      auto r = std::move(dns.resolver);
+      dns_wait = r->resolve(origin.host, deadline ? remaining() : 0, [self](DnsAnswer a, Error e) {
         if (!self->cb) return;
         self->dns_wait.reset();
         if (e) {

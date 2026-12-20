@@ -16,6 +16,7 @@ import struct
 import threading
 import time
 from collections.abc import AsyncIterator, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any
 
@@ -35,6 +36,7 @@ from wirehawk.client import (
     Client,
     ClientConfig,
     HTTPVersion,
+    Limits,
     ProxyConfig,
     Response,
     Timeout,
@@ -457,6 +459,25 @@ async def test_truncated_answer_falls_back_to_tcp(serve, kind: str) -> None:
     assert dns.count("big.test", "tcp") >= 1
 
 
+async def test_localhost_names_never_query_the_server(kind: str) -> None:
+    """localhost and names under it, in any case and with the final dot (RFC 6761)."""
+    with fake_dns({}) as dns:
+        async with driver(kind, dns) as c:
+            pool = c.client._pool_for(_url("http://a.test/"))
+            for name in ("localhost", "localhost.", "LOCALHOST.", "foo.localhost.", "Foo.LocalHost"):
+                if kind == "sync":
+                    addresses, _ = await asyncio.to_thread(pool.resolve_sync, name, 1.0)
+                else:
+                    client = c.client
+                    assert isinstance(client, AsyncClient)
+                    bridge = client._loop_bridge()
+                    fut = bridge.loop.create_future()
+                    pool.resolve(name, 1.0, bridge.native, fut)
+                    addresses, _ = await fut
+                assert addresses and all(ip(a).is_loopback for a in addresses), (name, addresses)
+    assert dns.queries == []
+
+
 async def test_localhost_never_queries_the_server(serve, kind: str) -> None:
     with fake_dns({}) as dns, serve(make_app()) as srv:
         async with driver(kind, dns) as c:
@@ -641,32 +662,146 @@ async def test_lookup_started_before_clear_is_not_cached(serve, kind: str) -> No
 
 
 # ---------------------------------------------------------------- bounds
-async def test_lookups_are_bounded() -> None:
-    """At most 256 names resolve at once per pool; more fail at once instead of queueing."""
+def _async_pool(c: Driver) -> tuple[Any, Any]:
+    client = c.client
+    assert isinstance(client, AsyncClient)
+    return client._pool_for(_url("http://n0.test/")), client._loop_bridge()
+
+
+async def test_lookups_beyond_the_limit_queue() -> None:
+    """At most 256 names resolve at once per pool; callers for more wait for a slot."""
     with fake_dns({}) as dns:
         dns.zones.update({f"n{i}.test": "drop" for i in range(300)})
-        async with driver("async", dns, {"timeout": 1.0, "tries": 1}) as c:
-            client = c.client
-            assert isinstance(client, AsyncClient)
-            pool = client._pool_for(_url("http://n0.test/"))
-            bridge = client._loop_bridge()
-            futs, handles = [], []
-            for i in range(257):
+        dns.zones["late.test"] = {"a": ["192.0.2.7"]}
+        async with driver("async", dns, {"timeout": 1.0, "tries": 1}, io_threads=1) as c:
+            pool, bridge = _async_pool(c)
+
+            def resolve(name: str, timeout: float) -> tuple[Any, asyncio.Future[Any]]:
                 fut = bridge.loop.create_future()
-                handles.append(pool.resolve(f"n{i}.test", 5.0, bridge.native, fut))
+                return pool.resolve(name, timeout, bridge.native, fut), fut
+
+            busy = [resolve(f"n{i}.test", 30.0) for i in range(256)]
+            queued_handle, queued = resolve("late.test", 30.0)
+            _, timed = resolve("n299.test", 0.2)
+            cancelled_handle, cancelled = resolve("n298.test", 30.0)
+            await asyncio.sleep(0.3)
+            assert not queued.done()  # waits instead of failing
+            assert dns.count("late.test") == 0
+            # A queued caller's own deadline still applies.
+            with pytest.raises(ConnectTimeout):
+                await timed
+            # Cancelling a queued caller ends its wait at once.
+            cancelled_handle.cancel()
+            with pytest.raises(RequestCancelledError):
+                await asyncio.wait_for(cancelled, 1)
+            # A slot frees: the queued name is looked up and answers.
+            busy[0][0].cancel()
+            assert await asyncio.wait_for(queued, 5) == (["192.0.2.7"], 0)
+            assert dns.count("n298.test") == dns.count("n299.test") == 0  # left the queue unasked
+            for h, _ in busy:
+                h.cancel()
+            done = await asyncio.gather(*(f for _, f in busy), return_exceptions=True)
+            assert all(isinstance(e, RequestCancelledError) for e in done)
+            del queued_handle
+
+
+async def test_waiters_are_bounded() -> None:
+    """Callers resolving or queued are bounded (4096 per pool); beyond that they fail at once."""
+    with fake_dns({f"w{i}.test": "drop" for i in range(4097)}) as dns:
+        async with driver("async", dns, {"timeout": 5.0, "tries": 1}, io_threads=1) as c:
+            pool, bridge = _async_pool(c)
+            futs = []
+            for i in range(4097):
+                fut = bridge.loop.create_future()
+                pool.resolve(f"w{i}.test", 30.0, bridge.native, fut)
                 futs.append(fut)
             with pytest.raises(ConnectError, match="too many DNS lookups"):
                 await futs[-1]
             assert not any(f.done() for f in futs[:-1])
-            for h in handles:
-                h.cancel()
-            done = await asyncio.gather(*futs[:-1], return_exceptions=True)
-            assert all(isinstance(e, RequestCancelledError) for e in done)
-            # Cancelled lookups free their slots at once.
-            fut = bridge.loop.create_future()
-            pool.resolve("n299.test", 0.2, bridge.native, fut)
-            with pytest.raises(ConnectTimeout):
-                await fut
+        # Closing the client fails every waiter, queued ones included.
+        done = await asyncio.gather(*futs[:-1], return_exceptions=True)
+        assert all(isinstance(e, ConnectionClosedError) for e in done)
+
+
+async def test_many_concurrent_names_all_resolve(serve, kind: str) -> None:
+    """More distinct names than lookup slots at once (address_filter fan-out): all succeed."""
+    names = [f"peer{i}.test" for i in range(300)]
+    with fake_dns({n: ("delay", 0.3, {"a": ["127.0.0.1"]}) for n in names}) as dns, serve(make_app()) as srv:
+        port = port_of(srv.url())
+        async with driver(kind, dns, address_filter=allow_all, io_threads=1, limits=Limits(max_connections=400)) as c:
+            client = c.client
+            if isinstance(client, Client):
+                with ThreadPoolExecutor(max_workers=len(names)) as pool:
+                    loop = asyncio.get_running_loop()
+                    rs = await asyncio.gather(
+                        *(loop.run_in_executor(pool, client.get, f"http://{n}:{port}/") for n in names)
+                    )
+            else:
+                rs = await asyncio.gather(*(client.get(f"http://{n}:{port}/") for n in names))
+    assert [r.status_code for r in rs] == [200] * len(names)
+    assert all(dns.count(n) >= 1 for n in names)
+
+
+# ---------------------------------------------------------------- the pool gives up abandoned lookups
+async def test_websocket_connect_cancelled_mid_lookup_ends_it() -> None:
+    with fake_dns({"slow.test": "drop"}) as dns:
+        async with driver("async", dns, {"timeout": 0.1, "tries": 16}, timeout=Timeout(connect=10)) as c:
+            client = c.client
+            assert isinstance(client, AsyncClient)
+            task = asyncio.create_task(client.websocket("ws://slow.test:1/ws"))
+            while dns.count("slow.test") == 0:
+                await asyncio.sleep(0.01)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await asyncio.sleep(0.15)
+            asked = dns.count("slow.test")
+            await asyncio.sleep(0.4)
+            assert dns.count("slow.test") == asked
+
+
+async def test_dial_lookup_lives_while_a_request_waits_for_it() -> None:
+    with fake_dns({"slow.test": "drop"}) as dns:
+        async with driver("async", dns, {"timeout": 0.1, "tries": 16}, timeout=Timeout(connect=10)) as c:
+            client = c.client
+            assert isinstance(client, AsyncClient)
+            a = asyncio.create_task(client.get("http://slow.test:1/"))
+            b = asyncio.create_task(client.get("http://slow.test:1/"))
+            while dns.count("slow.test") == 0:
+                await asyncio.sleep(0.01)
+            a.cancel()
+            await asyncio.gather(a, return_exceptions=True)
+            asked = dns.count("slow.test")
+            # c-ares retries after 0.1 s, then backs off (doubling, with jitter).
+            await asyncio.sleep(0.35)
+            assert dns.count("slow.test") > asked  # b still waits: the lookup goes on
+            assert not b.done()
+            b.cancel()
+            await asyncio.gather(b, return_exceptions=True)
+            await asyncio.sleep(0.15)
+            asked = dns.count("slow.test")
+            # A live lookup would retry within ~0.8-1.5 s of its first query.
+            await asyncio.sleep(1.4)
+            assert dns.count("slow.test") == asked  # nobody waits: the lookup ended
+
+
+async def test_request_after_an_abandoned_dial_gets_its_own(serve) -> None:
+    with fake_dns({"svc.test": "drop"}) as dns, serve(make_app()) as srv:
+        url = f"http://svc.test:{port_of(srv.url())}/"
+        async with driver("async", dns, {"timeout": 0.1, "tries": 16}, timeout=Timeout(connect=10, pool=10)) as c:
+            client = c.client
+            assert isinstance(client, AsyncClient)
+            first = asyncio.create_task(client.get(url))
+            while dns.count("svc.test") == 0:
+                await asyncio.sleep(0.01)
+            # In one go: the first request leaves (its dial is abandoned) and a
+            # second one arrives while that dial is still being torn down.
+            first.cancel()
+            dns.zones["svc.test"] = {"a": ["127.0.0.1"]}
+            second = asyncio.create_task(client.get(url))
+            await asyncio.gather(first, return_exceptions=True)
+            r = await asyncio.wait_for(second, 5)
+            assert r.status_code == 200
 
 
 async def test_invalid_names_never_reach_the_server(kind: str) -> None:

@@ -4,8 +4,10 @@
 
 #include <ares.h>
 #include <sys/time.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <cstring>
 
@@ -77,6 +79,46 @@ bool valid_name(std::string_view h) {
     if (c <= 0x20 || c >= 0x7f || c == '/' || c == '\\' || c == '@' || c == '#' || c == '?') return false;
   }
   return true;
+}
+
+// RFC 6761 6.3: "localhost" and names under it, with or without the final
+// dot, in any case.
+bool is_localhost(std::string_view h) {
+  if (!h.empty() && h.back() == '.') h.remove_suffix(1);
+  auto ieq = [](std::string_view a, std::string_view b) {
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+             return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+           });
+  };
+  if (ieq(h, "localhost")) return true;
+  return h.size() > 10 && ieq(h.substr(h.size() - 10), ".localhost");
+}
+
+// A c-ares answer as the client wants it (see DnsAnswer).
+DnsAnswer to_answer(const ares_addrinfo* res) {
+  DnsAnswer a;
+  for (auto* n = res ? res->nodes : nullptr; n && a.addresses.size() < kMaxPinnedAddresses; n = n->ai_next) {
+    asio::ip::address addr;
+    if (n->ai_family == AF_INET && n->ai_addr && n->ai_addrlen >= sizeof(sockaddr_in)) {
+      const auto* sin = reinterpret_cast<const sockaddr_in*>(n->ai_addr);
+      asio::ip::address_v4::bytes_type b;
+      std::memcpy(b.data(), &sin->sin_addr, b.size());
+      addr = asio::ip::address_v4(b);
+    } else if (n->ai_family == AF_INET6 && n->ai_addr && n->ai_addrlen >= sizeof(sockaddr_in6)) {
+      const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(n->ai_addr);
+      asio::ip::address_v6::bytes_type b;
+      std::memcpy(b.data(), &sin6->sin6_addr, b.size());
+      auto v6 = asio::ip::address_v6(b, sin6->sin6_scope_id);
+      if (v6.is_v4_mapped())
+        addr = asio::ip::make_address_v4(asio::ip::v4_mapped, v6);
+      else
+        addr = v6;
+    } else {
+      continue;
+    }
+    if (std::find(a.addresses.begin(), a.addresses.end(), addr) == a.addresses.end()) a.addresses.push_back(addr);
+  }
+  return a;
 }
 
 Error status_error(const std::string& host, int status) {
@@ -152,6 +194,11 @@ class DnsLookup : public std::enable_shared_from_this<DnsLookup> {
     // cache (dns_cache_ttl, clear_dns_cache()) is the only one.
     opts.qcache_max_ttl = 0;
     mask |= ARES_OPT_QUERY_CACHE;
+    // DNS only: the resolver answers from the hosts file itself (one parsed
+    // copy, not one parse per lookup on the I/O thread).
+    char dns_only[] = "b";
+    opts.lookups = dns_only;
+    mask |= ARES_OPT_LOOKUPS;
     if (o.timeout_ms > 0) {
       opts.timeout = o.timeout_ms;
       mask |= ARES_OPT_TIMEOUTMS;
@@ -317,35 +364,18 @@ class DnsLookup : public std::enable_shared_from_this<DnsLookup> {
       }
     } free_res{res};
     if (finished_) return;  // abandoned or destroyed (ARES_EDESTRUCTION)
-    if (status != ARES_SUCCESS || !res) {
-      complete({}, status_error(host_, status == ARES_SUCCESS ? ARES_ENODATA : status));
-      teardown_later();
-      return;
-    }
     DnsAnswer a;
-    for (auto* n = res->nodes; n && a.addresses.size() < kMaxPinnedAddresses; n = n->ai_next) {
-      asio::ip::address addr;
-      if (n->ai_family == AF_INET && n->ai_addr && n->ai_addrlen >= sizeof(sockaddr_in)) {
-        const auto* sin = reinterpret_cast<const sockaddr_in*>(n->ai_addr);
-        asio::ip::address_v4::bytes_type b;
-        std::memcpy(b.data(), &sin->sin_addr, b.size());
-        addr = asio::ip::address_v4(b);
-      } else if (n->ai_family == AF_INET6 && n->ai_addr && n->ai_addrlen >= sizeof(sockaddr_in6)) {
-        const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(n->ai_addr);
-        asio::ip::address_v6::bytes_type b;
-        std::memcpy(b.data(), &sin6->sin6_addr, b.size());
-        auto v6 = asio::ip::address_v6(b, sin6->sin6_scope_id);
-        if (v6.is_v4_mapped())
-          addr = asio::ip::make_address_v4(asio::ip::v4_mapped, v6);
-        else
-          addr = v6;
-      } else {
-        continue;
-      }
-      if (std::find(a.addresses.begin(), a.addresses.end(), addr) == a.addresses.end()) a.addresses.push_back(addr);
-    }
+    if (status == ARES_SUCCESS) a = to_answer(res);
     if (a.addresses.empty()) {
-      complete({}, status_error(host_, ARES_ENODATA));
+      // The system consults the hosts file after DNS ("dns files"): DNS
+      // failed, so the file decides.
+      DnsAnswer f;
+      auto r = owner_.lock();
+      if (r && r->use_files_ && !r->files_first_ && r->hosts_lookup(host_, f)) {
+        complete(std::move(f), {});
+      } else {
+        complete({}, status_error(host_, status == ARES_SUCCESS ? ARES_ENODATA : status));
+      }
     } else {
       complete(std::move(a), {});
     }
@@ -436,6 +466,9 @@ void DnsWaiter::leave(Error e) {
   if (auto l = lookup_.lock()) {
     lookup_.reset();
     l->remove(this);
+  } else if (auto r = queued_in_.lock()) {
+    queued_in_.reset();
+    r->unqueue(this);
   }
 }
 
@@ -448,17 +481,29 @@ std::shared_ptr<DnsResolver> DnsResolver::create(IoThread& io, DnsOptions opts) 
   return std::shared_ptr<DnsResolver>(new DnsResolver(io, std::move(opts)));
 }
 
-DnsResolver::DnsResolver(IoThread& io, DnsOptions opts) : io_(io), opts_(std::move(opts)) {
+DnsResolver::DnsResolver(IoThread& io, DnsOptions opts)
+    : io_(io), opts_(std::move(opts)), pid_(static_cast<long>(::getpid())) {
   config_error_ = validate_dns_options(opts_);
   if (!config_error_) servers_csv(opts_, servers_csv_);
 }
 
 DnsResolver::~DnsResolver() {
-  if (lookups_.empty()) return;
+  if (static_cast<long>(::getpid()) != pid_) {
+    // fork() child: the I/O thread does not exist here and a parent thread
+    // may have held its locks (or the reactor's) at fork(). Leak everything,
+    // as the rest of the core does (Engine::inherited).
+    new auto(std::move(lookups_));
+    new auto(std::move(queue_));
+    return;
+  }
+  if (files_) ares_destroy(static_cast<ares_channel_t*>(files_));  // no sockets, no handlers
+  if (lookups_.empty() && queue_.empty()) return;
   // Possibly not on the I/O thread: end the lookups there. (If the loop is
   // gone the task is dropped, and each lookup's destructor cleans up.)
-  io_.submit([ls = std::move(lookups_)] {
-    for (auto& [k, l] : ls) l->abort(Error::make(ErrorKind::closed, "client closed"));
+  io_.submit([ls = std::move(lookups_), q = std::move(queue_)] {
+    const Error e = Error::make(ErrorKind::closed, "client closed");
+    for (auto& [k, l] : ls) l->abort(e);
+    for (auto& item : q) item.w->settle({}, e);
   });
 }
 
@@ -466,6 +511,7 @@ void DnsResolver::forget(const DnsLookup* l) {
   for (auto it = lookups_.begin(); it != lookups_.end(); ++it) {
     if (it->second.get() == l) {
       lookups_.erase(it);
+      if (!queue_.empty()) schedule_drain();
       return;
     }
   }
@@ -473,16 +519,127 @@ void DnsResolver::forget(const DnsLookup* l) {
 
 void DnsResolver::close() {
   closed_ = true;
+  const Error e = Error::make(ErrorKind::closed, "client closed");
+  auto q = std::move(queue_);
+  queue_.clear();
+  for (auto& item : q) {
+    item.w->queued_in_.reset();
+    item.w->settle({}, e);
+  }
   auto ls = std::move(lookups_);
   lookups_.clear();
-  for (auto& [k, l] : ls) l->abort(Error::make(ErrorKind::closed, "client closed"));
+  for (auto& [k, l] : ls) l->abort(e);
 }
 
 void DnsResolver::cancel_tag(const std::string& tag) {
   if (tag.empty()) return;
   std::vector<std::shared_ptr<DnsWaiter>> hit;
   for (auto& [k, l] : lookups_) l->collect(tag, hit);
+  for (auto& item : queue_)
+    if (item.w->tag_ == tag) hit.push_back(item.w);
   for (auto& w : hit) w->cancel();
+}
+
+void DnsResolver::unqueue(const DnsWaiter* w) {
+  auto it = std::find_if(queue_.begin(), queue_.end(), [w](const Queued& q) { return q.w.get() == w; });
+  if (it != queue_.end()) queue_.erase(it);
+}
+
+// Started from forget(), which runs inside lookups' completion: posted, so
+// starting the next lookups never nests (a lookup failing at once would
+// otherwise recurse through the whole queue).
+void DnsResolver::schedule_drain() {
+  if (drain_posted_) return;
+  drain_posted_ = true;
+  asio::post(io_.context(), [weak = weak_from_this()] {
+    if (auto r = weak.lock()) {
+      r->drain_posted_ = false;
+      r->drain();
+    }
+  });
+}
+
+void DnsResolver::drain() {
+  while (!closed_ && !queue_.empty()) {
+    const Queued& front = queue_.front();
+    if (lookups_.size() >= kMaxDnsLookups && lookups_.find(front.key) == lookups_.end()) return;  // FIFO
+    Queued item = std::move(queue_.front());
+    queue_.pop_front();
+    item.w->queued_in_.reset();
+    if (!item.w->cb_) continue;  // settled meanwhile
+    begin(item.key, item.w);
+  }
+}
+
+bool DnsResolver::init_files() {
+  files_tried_ = true;
+  library_init();
+  ares_options opts{};
+  int mask = ARES_OPT_QUERY_CACHE;
+  opts.qcache_max_ttl = 0;
+  // The system's lookup order (nsswitch.conf, resolv.conf "lookup", ...),
+  // read once per resolver from a channel configured as c-ares would be.
+  ares_channel_t* probe = nullptr;
+  if (ares_init_options(&probe, &opts, mask) == ARES_SUCCESS) {
+    ares_options saved{};
+    int saved_mask = 0;
+    if (ares_save_options(probe, &saved, &saved_mask) == ARES_SUCCESS && (saved_mask & ARES_OPT_LOOKUPS) &&
+        saved.lookups) {
+      std::string_view order(saved.lookups);
+      size_t f = order.find('f'), b = order.find('b');
+      use_files_ = f != std::string_view::npos;
+      use_dns_ = b != std::string_view::npos;
+      files_first_ = use_files_ && (!use_dns_ || f < b);
+    }
+    ares_destroy_options(&saved);
+  }
+  if (probe) ares_destroy(probe);
+  char files_only[] = "f";
+  opts.lookups = files_only;
+  mask |= ARES_OPT_LOOKUPS;
+  std::string path = opts_.hosts_file;
+  if (!path.empty()) {
+    opts.hosts_path = path.data();
+    mask |= ARES_OPT_HOSTS_FILE;
+  }
+  ares_channel_t* ch = nullptr;
+  if (ares_init_options(&ch, &opts, mask) != ARES_SUCCESS) {
+    if (ch) ares_destroy(ch);
+    return false;
+  }
+  files_ = ch;
+  return true;
+}
+
+bool DnsResolver::hosts_lookup(const std::string& host, DnsAnswer& out) {
+  if (!files_ && (files_tried_ || !init_files())) return false;
+  struct Result {
+    bool called = false;
+    int status = ARES_ENOTFOUND;
+    DnsAnswer answer;
+  } result;
+  ares_addrinfo_hints hints{};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  // c-ares answers localhost names only without the final dot.
+  std::string name = host;
+  if (is_localhost(name) && name.back() == '.') name.pop_back();
+  ares_getaddrinfo(
+      static_cast<ares_channel_t*>(files_), name.c_str(), nullptr, &hints,
+      [](void* arg, int status, int, ares_addrinfo* res) {
+        auto* r = static_cast<Result*>(arg);
+        r->called = true;
+        r->status = status;
+        if (status == ARES_SUCCESS) r->answer = to_answer(res);
+        if (res) ares_freeaddrinfo(res);
+      },
+      &result);
+  // A files-only lookup completes inside ares_getaddrinfo(); never leave
+  // c-ares holding a pointer to `result` regardless.
+  if (!result.called) ares_cancel(static_cast<ares_channel_t*>(files_));
+  if (result.status != ARES_SUCCESS || result.answer.addresses.empty()) return false;
+  out = std::move(result.answer);
+  return true;
 }
 
 std::shared_ptr<DnsWaiter> DnsResolver::resolve(const std::string& host, double timeout, DnsCb cb, std::string tag) {
@@ -509,16 +666,41 @@ std::shared_ptr<DnsWaiter> DnsResolver::resolve(const std::string& host, double 
       return w;
     }
   }
-  size_t waiting = 0;
+  if (!files_tried_) init_files();
+  const bool localhost = is_localhost(host);
+  if (localhost || (use_files_ && files_first_)) {
+    // The hosts file: answered here, synchronously (from the parsed copy).
+    // localhost names never reach DNS (RFC 6761), even with no hosts file.
+    DnsAnswer a;
+    if (hosts_lookup(host, a)) {
+      w->settle(std::move(a), {});
+      return w;
+    }
+    if (localhost) {
+      a.addresses = {asio::ip::address_v6::loopback(), asio::ip::address_v4::loopback()};
+      w->settle(std::move(a), {});
+      return w;
+    }
+  }
+  if (use_files_ && !files_ && !config_error_) {
+    // Without the files channel the hosts file cannot be consulted.
+    w->settle({}, Error::make(ErrorKind::connect, "cannot resolve " + printable(host, 254) +
+                                                      ": DNS resolver unavailable"));
+    return w;
+  }
+  if (!use_dns_ && !config_error_) {
+    w->settle({}, status_error(host, ARES_ENOTFOUND));
+    return w;
+  }
+  size_t waiting = queue_.size();
   for (auto& [k, l] : lookups_) waiting += l->waiting();
-  std::string key = host;
-  to_lower_inplace(key);
-  auto it = lookups_.find(key);
-  if (waiting >= kMaxDnsWaiters || (it == lookups_.end() && lookups_.size() >= kMaxDnsLookups)) {
+  if (waiting >= kMaxDnsWaiters) {
     w->settle({}, Error::make(ErrorKind::connect, "cannot resolve " + printable(host, 254) +
                                                       ": too many DNS lookups in flight"));
     return w;
   }
+  std::string key = host;
+  to_lower_inplace(key);
   if (timeout > 0) {
     w->timer_.expires_after(std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(timeout)));
     std::weak_ptr<DnsWaiter> weak = w;
@@ -529,18 +711,33 @@ std::shared_ptr<DnsWaiter> DnsResolver::resolve(const std::string& host, double 
                              ErrorDetail::connect_timeout));
     });
   }
-  if (it != lookups_.end()) {
-    w->joined_age_ = Clock::now() - it->second->started();
-    w->lookup_ = it->second;
-    it->second->add(w);
+  if (lookups_.size() >= kMaxDnsLookups && lookups_.find(key) == lookups_.end()) {
+    // Every slot busy: wait for one (FIFO), within this caller's deadline.
+    w->queued_in_ = weak_from_this();
+    queue_.push_back({std::move(key), w});
     return w;
   }
-  auto l = std::make_shared<DnsLookup>(io_, weak_from_this(), host);
-  lookups_.emplace(std::move(key), l);
+  begin(key, w);
+  return w;
+}
+
+void DnsResolver::begin(const std::string& key, const std::shared_ptr<DnsWaiter>& w) {
+  auto it = lookups_.find(key);
+  if (it != lookups_.end()) {
+    // Joined: report how long before this caller asked the lookup had
+    // started (zero if it started after; the client's cache rule needs an
+    // upper bound on the age).
+    auto age = w->asked_ - it->second->started();
+    w->joined_age_ = age > Clock::duration::zero() ? age : Clock::duration::zero();
+    w->lookup_ = it->second;
+    it->second->add(w);
+    return;
+  }
+  auto l = std::make_shared<DnsLookup>(io_, weak_from_this(), w->host_);
+  lookups_.emplace(key, l);
   w->lookup_ = l;
   l->add(w);
   l->start(opts_, servers_csv_, config_error_);
-  return w;
 }
 
 }  // namespace wh
