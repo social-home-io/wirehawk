@@ -28,20 +28,15 @@ categories:
     labels: [documentation]
   - title: "🔧 CI and maintenance"
     labels: [ci, maintenance]
-# The "Full changelog" compare link is the footer input of the draft job
-# (workflows/release-drafter.yml): $PREVIOUS_TAG is empty before the first
-# release. (Comments inside the block scalar below would be release notes.)
+# The "Install" section and the "Full changelog" compare link are the footer
+# input of the draft job (workflows/release-drafter.yml), not part of this
+# template: $RESOLVED_VERSION goes through SemVer coercion, which drops the
+# .PATCH of a CalVer YYYY.M.D.PATCH, and $PREVIOUS_TAG is empty before the
+# first release. (Comments inside the block scalar below would be release notes.)
 template: |
   ## Changes
 
   $CHANGES
-
-  ## Install
-
-  ```bash
-  pip install "wirehawk==$RESOLVED_VERSION"            # client
-  pip install "wirehawk[server]==$RESOLVED_VERSION"    # client + server
-  ```
 
 autolabeler:
   # Kind of change: from the branch prefix (feat/..., fix/...) or a
