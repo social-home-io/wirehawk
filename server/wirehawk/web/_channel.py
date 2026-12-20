@@ -120,7 +120,7 @@ class AsyncChannel:
 class SyncChannel:
     """Blocking exchange operations (any thread; the GIL is released while waiting)."""
 
-    __slots__ = ("_aborted", "_ex", "_finished", "_parent", "_started", "prepare_state")
+    __slots__ = ("_aborted", "_ex", "_finished", "_parent", "_prepare_state", "_started")
 
     is_async = False
 
@@ -132,12 +132,27 @@ class SyncChannel:
         self._started = False
         self._aborted = False
         self._finished = False
-        #: (response, state) of the on_response_prepare step (see response.py).
-        self.prepare_state: tuple[Any, int] | None = None
+        self._prepare_state: tuple[Any, int] | None = None
 
     @property
     def exchange(self) -> _core.Exchange:
         return self._ex
+
+    @property
+    def prepare_state(self) -> tuple[Any, int] | None:
+        """(response, state) of the on_response_prepare step (see response.py), shared with the async request.
+
+        A hook that failed on this view must not run again (and the response
+        go out) when the async request sends the same response.
+        """
+        return self._prepare_state if self._parent is None else self._parent.prepare_state
+
+    @prepare_state.setter
+    def prepare_state(self, value: tuple[Any, int] | None) -> None:
+        if self._parent is None:
+            self._prepare_state = value
+        else:
+            self._parent.prepare_state = value
 
     @property
     def started(self) -> bool:
