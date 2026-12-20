@@ -48,7 +48,7 @@ class FieldSection {
   // End of the header section: joins cookie crumbs, reconciles Host with
   // :authority (RFC 9113 8.3.1 / RFC 9114 4.3.1), parses Content-Length,
   // sets the scheme from the connection and runs check_request().
-  RequestReject finish(RequestHead& h, const ServerLimits& lim, bool tls);
+  RequestReject finish(RequestHead& h, bool tls);
 
  private:
   size_t bytes_ = 0;

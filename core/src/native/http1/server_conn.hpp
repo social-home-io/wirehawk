@@ -64,6 +64,11 @@ class H1ServerConn final : public ServerConnection,
   void flush();
   void on_written(const asio::error_code& ec);
   void close_now();
+  bool has_unread_input();
+  void linger_close();
+  void linger_read();
+  void on_linger_read(const asio::error_code& ec, size_t n);
+  void finish_linger();
   void close_after_output(bool graceful = false);
   void set_deadline(double seconds);
   void on_deadline();
@@ -120,6 +125,8 @@ class H1ServerConn final : public ServerConnection,
   bool keep_alive_ = true;
   bool closing_ = false;  // close once the output queue is flushed
   bool graceful_close_ = false;
+  bool lingering_ = false;  // half-closed, draining unread input (linger_close)
+  size_t linger_left_ = 0;
   bool shutting_down_ = false;
 
   // Pipelining: responses fully queued but not yet written. The next request

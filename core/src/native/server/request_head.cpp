@@ -65,7 +65,7 @@ bool FieldSection::add(RequestHead& h, const ServerLimits& lim, std::string_view
   return true;
 }
 
-RequestReject FieldSection::finish(RequestHead& h, const ServerLimits& lim, bool tls) {
+RequestReject FieldSection::finish(RequestHead& h, bool tls) {
   if (!cookie_.empty()) {
     h.headers.emplace_back("cookie", std::move(cookie_));
     cookie_ = std::string();

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import socket
+import time
 from typing import Any
 
 import pytest
@@ -283,11 +284,15 @@ def _recv_response(sock: socket.socket, timeout: float = 5) -> bytes:
 
 
 def _closed(sock: socket.socket, timeout: float = 5) -> bool:
+    """The server closes once the client is done (it lingers, draining unread input, until then)."""
     sock.settimeout(timeout)
     try:
-        return sock.recv(1) == b""
+        sock.shutdown(socket.SHUT_WR)
+        while sock.recv(65536):
+            pass  # nothing but EOF may follow a "Connection: close" response
     except ConnectionError:
-        return True
+        pass  # a reset after the complete response
+    return True
 
 
 def _chunked(body: bytes, size: int = 300) -> bytes:
@@ -369,16 +374,97 @@ def test_http1_expect_continue(serve, path: str, headers: str, size: int, outcom
         assert _recv_response(s).endswith(b"recorded")
 
 
+def _response_complete(data: bytes) -> bool:
+    """``data`` holds at least one complete response (Content-Length or chunked)."""
+    while data.startswith(b"HTTP/1.1 1"):  # interim responses (100 Continue)
+        data = data.partition(b"\r\n\r\n")[2]
+    head, sep, rest = data.partition(b"\r\n\r\n")
+    if not sep:
+        return False
+    fields = head.lower()
+    if b"transfer-encoding: chunked" in fields:
+        return b"0\r\n\r\n" in rest
+    for line in fields.split(b"\r\n")[1:]:
+        k, _, v = line.partition(b":")
+        if k.strip() == b"content-length":
+            return len(rest) >= int(v)
+    return True
+
+
 def _recv_all(sock: socket.socket, timeout: float = 5) -> bytes:
-    """Everything until EOF (fails on a hang)."""
+    """Everything the server sends until it closes (fails on a hang). Like a
+    real client, this one closes its side once it has a complete response.
+    A reset is tolerated only after a complete response arrived."""
     sock.settimeout(timeout)
     out = b""
-    while chunk := sock.recv(65536):
-        out += chunk
+    shut = False
+    try:
+        while chunk := sock.recv(65536):
+            out += chunk
+            if not shut and _response_complete(out):
+                sock.shutdown(socket.SHUT_WR)
+                shut = True
+    except ConnectionResetError:
+        assert _response_complete(out), f"reset before a complete response: {out[:200]!r}"
     return out
 
 
 GET_RECORD = b"GET /record HTTP/1.1\r\nHost: x\r\n\r\n"
+
+
+@pytest.mark.parametrize(
+    "request_bytes",
+    [
+        b"POST /ignore HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n" + b"y" * 100_000,  # unread
+        b"POST /default HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n" + b"y" * 100_000,  # 413
+        b"POST /tiny HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n" + b"y" * 100 + GET_RECORD * 50,
+        b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 18446744073709551615\r\n\r\n" + b"y" * 100_000,
+    ],
+    ids=["unread-held", "413-held", "413-inline-pipelined", "413-int64"],
+)
+def test_http1_lingering_close_keeps_the_response(serve, request_bytes: bytes) -> None:
+    """Closing with unread input would make the kernel reset the connection,
+    which can destroy the response before the client reads it (macOS drops
+    it): the server half-closes and drains instead, until the client closes."""
+    with serve(make_app(), limits=LIMITS) as srv, socket.create_connection(("127.0.0.1", _port(srv))) as s:
+        with contextlib.suppress(ConnectionError):
+            s.sendall(request_bytes)
+        time.sleep(0.3)  # the response and the close (a reset, without lingering) have happened by now
+        s.settimeout(5)
+        out = b""
+        while not _response_complete(out):
+            chunk = s.recv(65536)  # no reset: the server waits for the client
+            assert chunk, out[:200]
+            out += chunk
+        assert b"connection: close" in out.lower()
+        s.shutdown(socket.SHUT_WR)
+        assert s.recv(65536) == b""  # then it closes
+
+
+def test_http1_lingering_close_is_bounded(serve) -> None:
+    """A client that never closes, or keeps sending, cannot hold the
+    connection: the drain stops after 2 s or 256 KiB."""
+    with serve(make_app(), limits=LIMITS) as srv:
+        with socket.create_connection(("127.0.0.1", _port(srv))) as s:  # silent, never closes
+            s.sendall(b"POST /ignore HTTP/1.1\r\nHost: x\r\nContent-Length: 5000\r\n\r\n")
+            assert _recv_response(s).startswith(b"HTTP/1.1 200 ")
+            assert s.recv(65536) == b""  # the server half-closed at once
+            start = time.monotonic()
+            while srv.server.connection_count and time.monotonic() - start < 10:
+                time.sleep(0.05)
+            assert srv.server.connection_count == 0
+            assert 1.5 < time.monotonic() - start < 4  # dropped by the 2 s bound
+        with socket.create_connection(("127.0.0.1", _port(srv))) as s:  # keeps sending
+            s.sendall(b"POST /ignore HTTP/1.1\r\nHost: x\r\nContent-Length: 100000000\r\n\r\n")
+            assert _recv_response(s).startswith(b"HTTP/1.1 200 ")
+            start = time.monotonic()
+            s.settimeout(10)
+            sent = 0
+            with contextlib.suppress(ConnectionError, TimeoutError):
+                while sent < 8 * 1024 * 1024:
+                    sent += s.send(b"y" * 65536)
+            assert sent < 8 * 1024 * 1024  # stopped by the close, not by the end of the loop
+            assert time.monotonic() - start < 1.5
 
 
 def test_http1_held_body_with_pipelined_request(serve) -> None:

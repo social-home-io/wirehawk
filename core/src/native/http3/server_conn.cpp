@@ -409,7 +409,7 @@ void H3ServerConn::on_req_headers_end(H3Exchange* ex, bool fin) {
   if (fin) ex->req_fin = true;
   ex->headers_done = true;
   if (ex->aborted) return;
-  ex->reject = ex->fields.finish(h, cfg_.limits, /*tls=*/true);  // QUIC is always TLS
+  ex->reject = ex->fields.finish(h, /*tls=*/true);  // QUIC is always TLS
   if (ex->reject) {
     int status = ex->reject.status;
     std::string why = ex->reject.reason;

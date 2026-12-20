@@ -15,6 +15,13 @@ namespace {
 // on demand for large heads/uploads, shrunk again between requests.
 constexpr size_t kInitialReadBuf = 4 * 1024;
 constexpr size_t kMaxReadBuf = 64 * 1024;
+// Lingering close: after the last response, input the server did not read
+// (a refused or unread body, pipelined requests) is drained and discarded
+// for at most this long / this many bytes before the socket closes.
+// Closing with unread input makes the kernel send RST, which can destroy
+// the response before the client read it (macOS discards it outright).
+constexpr double kLingerSeconds = 2.0;
+constexpr size_t kLingerBytes = 256 * 1024;
 
 const char* kBadRequest =
     "HTTP/1.1 %d %s\r\nContent-Type: text/plain\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s";
@@ -344,6 +351,10 @@ void H1ServerConn::start(std::string initial) {
 void H1ServerConn::set_deadline(double seconds) { deadline_.expire_after(seconds); }
 
 void H1ServerConn::on_deadline() {
+  if (lingering_) {
+    finish_linger();
+    return;
+  }
   if (phase_ == Phase::closed || phase_ == Phase::upgraded) return;
   if (phase_ == Phase::head && rend_ > rbeg_ && !response_started_) {
     fail_request(408, "request header timeout");
@@ -399,6 +410,10 @@ void H1ServerConn::do_read() {
 
 void H1ServerConn::on_read(const asio::error_code& ec, size_t n) {
   reading_ = false;
+  if (lingering_) {  // a read issued before the close: its bytes are drained input
+    on_linger_read(ec, n);
+    return;
+  }
   if (phase_ == Phase::closed) return;
   if (ec) {
     read_eof_ = true;
@@ -882,6 +897,10 @@ void H1ServerConn::close_after_output(bool graceful) {
   paused_ = true;
   if (graceful) graceful_close_ = true;
   if (writing_ || !outq_.empty()) return;  // on_written() comes back here
+  if (has_unread_input()) {
+    linger_close();
+    return;
+  }
   if (!graceful_close_) {
     close_now();
     return;
@@ -897,7 +916,80 @@ void H1ServerConn::close_after_output(bool graceful) {
   t_->shutdown([self] { self->core_->remove(self->id); });
 }
 
+// Input the client sent that this connection will never read: the rest of
+// the current request (a refused, unread or held body), bytes already
+// buffered (pipelined requests) or waiting in the kernel.
+bool H1ServerConn::has_unread_input() {
+  if (read_eof_ || phase_ == Phase::upgraded) return false;
+  if (rend_ > rbeg_) return true;
+  if (phase_ != Phase::idle && !message_done_) return true;
+  asio::error_code ec;
+  return t_->socket().available(ec) > 0 && !ec;
+}
+
+// Half-close, then drain and discard input (bounded by kLingerSeconds and
+// kLingerBytes) until the client closes, then close: the client reads the
+// whole response instead of a reset. The drain reads the TCP socket itself
+// (TLS records are discarded undecrypted), so a TLS connection ends
+// without close_notify; the response is framed, its end is unambiguous.
+void H1ServerConn::linger_close() {
+  auto keep = shared_from_this();
+  phase_ = Phase::closed;
+  deadline_.cancel();
+  write_deadline_.cancel();
+  if (cur_) {
+    release_exchange(*cur_, "connection closed");
+    cur_.reset();
+  }
+  asio::error_code ec;
+  t_->socket().shutdown(tcp::socket::shutdown_send, ec);
+  if (ec) {
+    t_->close();
+    core_->remove(id);
+    return;
+  }
+  lingering_ = true;
+  linger_left_ = kLingerBytes;
+  deadline_.expire_after(kLingerSeconds);  // on_deadline() ends the drain
+  if (!reading_) linger_read();  // else on_read() continues the drain
+}
+
+void H1ServerConn::linger_read() {
+  if (!lingering_) return;
+  if (rcap_ == 0) resize_buffer(kInitialReadBuf);
+  reading_ = true;
+  auto self = shared_from_this();
+  t_->socket().async_read_some(asio::buffer(rbuf_.get(), rcap_), [self](const asio::error_code& ec, size_t n) {
+    self->reading_ = false;
+    self->on_linger_read(ec, n);
+  });
+}
+
+void H1ServerConn::on_linger_read(const asio::error_code& ec, size_t n) {
+  if (!lingering_) return;
+  if (ec || n >= linger_left_) {  // EOF (the client closed), an error, or enough
+    finish_linger();
+    return;
+  }
+  linger_left_ -= n;
+  rbeg_ = rend_ = 0;
+  linger_read();
+}
+
+void H1ServerConn::finish_linger() {
+  if (!lingering_) return;
+  lingering_ = false;
+  auto keep = shared_from_this();
+  deadline_.cancel();
+  t_->close();
+  core_->remove(id);
+}
+
 void H1ServerConn::close_now() {
+  if (lingering_) {  // force_close() during the drain
+    finish_linger();
+    return;
+  }
   if (phase_ == Phase::closed) return;
   // Releasing the exchange and leaving the core may drop the last owners.
   auto keep = shared_from_this();
