@@ -27,12 +27,14 @@ from .models import (
     StreamConsumed,
     TooManyRedirects,
 )
+from .resolver import AsyncResolver
 from .sync_client import Client
 
 __all__ = [
     "USE_CLIENT_DEFAULT",
     "AddressFilter",
     "AsyncClient",
+    "AsyncResolver",
     "AsyncWebSocket",
     "Auth",
     "AuthInput",

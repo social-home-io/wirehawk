@@ -30,7 +30,15 @@ from wirehawk.websocket import WebSocketConfig
 
 from ._dns import DNSCache
 from ._pool import PoolGroup
-from .addresses import AddressFilter, Resolver, check_resolver_result, literal_address, vet
+from .addresses import (
+    AddressFilter,
+    IPAddress,
+    Resolver,
+    check_resolver_result,
+    literal_address,
+    normalize_address,
+    vet,
+)
 from .auth import Auth, BasicAuth, FunctionAuth, NoAuth
 from .config import (
     NO_TIMEOUT,
@@ -46,6 +54,7 @@ from .config import (
 from .cookies import CookieJar
 from .encoding import FilesInput, RequestBodyEncoder
 from .models import REDIRECT_STATUSES, Request, Response, TooManyRedirects
+from .resolver import AsyncResolver
 
 if TYPE_CHECKING:
     from wirehawk._runtime.bridge import LoopBridge
@@ -141,7 +150,7 @@ class ClientOptions(TypedDict, total=False):
     happy_eyeballs_delay: float
     io_threads: int | None
     address_filter: AddressFilter | None
-    resolver: Resolver | None
+    resolver: Resolver | AsyncResolver | None
     dns_cache_ttl: float | None
     # shortcuts
     verify: bool | str
@@ -333,7 +342,10 @@ class BaseClient:
         self._bridge: LoopBridge | None = None  # last event loop bridge (async client)
         self._default_options: list[_core.RequestOptions | None] = [None, None]  # [stream=False, True]
         #: Resolve and vet in Python, then pin the native connect (see addresses.py).
-        self._pinning = cfg.address_filter is not None or cfg.resolver is not None
+        #: An AsyncResolver alone resolves inside the native connect instead (resolver.py).
+        self._pinning = cfg.address_filter is not None or (
+            cfg.resolver is not None and not isinstance(cfg.resolver, AsyncResolver)
+        )
         self._dns_cache = DNSCache(cfg.dns_cache_ttl)
         _clients.add(self)
 
@@ -552,6 +564,16 @@ class BaseClient:
     def _pin_vet(self, url: URL, result: object) -> list[str]:
         """Vet resolver output for ``url``: the addresses to pin the connect to."""
         return vet(url.host, url.effective_port, check_resolver_result(url.host, result), self.config.address_filter)
+
+    def _native_answer(self, url: URL, addresses: list[str], started_ns: int) -> tuple[IPAddress, ...]:
+        """An :class:`AsyncResolver` answer for ``url``'s host, stored in this client's DNS cache.
+
+        ``started_ns``: ``time.monotonic_ns()`` no later than the (possibly
+        shared) lookup started, see :meth:`DNSCache.put`.
+        """
+        answer = tuple(normalize_address(a) for a in addresses)
+        self._dns_cache.put(url.host, answer, started_ns)
+        return answer
 
     @staticmethod
     def _check_lookup_deadline(url: URL, deadline: float | None, connect_deadline: float) -> None:
