@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, cast, overload
 
+from ._prepare import ResponsePrepareHook
 from .config import ServerConfig
 from .keys import AppKey, AppState
 from .middleware import MiddlewareFunc
@@ -15,9 +16,10 @@ from .static import StaticFiles
 from .view import SyncView, View
 
 if TYPE_CHECKING:
+    from ._prepare import ResponsePrepare
     from .server import Server
 
-__all__ = ["Application", "LifecycleHook"]
+__all__ = ["Application", "LifecycleHook", "ResponsePrepareHook"]
 
 LifecycleHook = Callable[["Application"], Awaitable[None] | None]
 
@@ -50,6 +52,15 @@ class Application(RouteDecorators):
         self.on_startup: list[LifecycleHook] = []
         self.on_shutdown: list[LifecycleHook] = []
         self.on_cleanup: list[LifecycleHook] = []
+        #: Called with ``(request, response)`` right before every response's
+        #: status line and headers are sent; may change headers, cookies,
+        #: status and (``Response``) body. ``async def`` or plain ``def``, in
+        #: both execution modes. Read when the server starts, after the
+        #: ``on_startup`` hooks ran; one running server per application.
+        self.on_response_prepare: list[ResponsePrepareHook] = []
+        #: Set by the running server (cleared when it stops): the hooks and
+        #: compression applied before each head.
+        self._response_prepare: ResponsePrepare | None = None
         self._state: dict[Any, Any] = AppState()
         self._frozen = False
 

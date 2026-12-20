@@ -21,7 +21,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -30,6 +30,7 @@ from wirehawk.json import JSONCodec, default_codec
 from wirehawk.tls import TLSConfig
 from wirehawk.websocket import WebSocketConfig
 
+from ._fields import is_token, valid_field_value
 from .access_log import AccessLogFormatter
 
 __all__ = [
@@ -50,6 +51,52 @@ __all__ = [
 
 
 _QUIC_VARINT_MAX = 2**62 - 1
+
+#: Fields the native error responses set themselves, that frame the message
+#: or that describe a body they do not have.
+_ERROR_HEADERS_RESERVED = frozenset(
+    {
+        "content-length",
+        "content-type",
+        "content-encoding",
+        "content-range",
+        "transfer-encoding",
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "upgrade",
+        "te",
+        "trailer",
+    }
+)
+_ERROR_HEADERS_MAX_FIELDS = 64
+_ERROR_HEADERS_MAX_NAME = 256
+#: Bytes on the wire: "name: value\r\n" per field (HTTP/2 and HTTP/3 count 32 per field more).
+_ERROR_HEADERS_MAX = 8 * 1024
+
+
+def _error_headers(value: Mapping[str, str] | Sequence[tuple[str, str]]) -> tuple[tuple[str, str], ...]:
+    items = tuple(value.items()) if isinstance(value, Mapping) else tuple(value)
+    if len(items) > _ERROR_HEADERS_MAX_FIELDS:
+        raise ValueError(f"error_headers: {len(items)} fields, at most {_ERROR_HEADERS_MAX_FIELDS}")
+    size = 0
+    for item in items:
+        if not isinstance(item, tuple) or len(item) != 2:
+            raise TypeError(f"error_headers: expected (name, value) pairs, got {item!r}")
+        name, val = item
+        if not is_token(name) or len(name) > _ERROR_HEADERS_MAX_NAME:
+            raise ValueError(f"error_headers: invalid header name {name!r} (a token, at most 256 characters)")
+        if name.lower() in _ERROR_HEADERS_RESERVED:
+            raise ValueError(f"error_headers: {name!r} is set by the server itself")
+        if not valid_field_value(val, ascii_only=True):
+            raise ValueError(
+                f"error_headers: invalid value for {name!r} "
+                "(visible ASCII, spaces only between characters, no control characters)"
+            )
+        size += len(name) + len(val) + 4
+    if size > _ERROR_HEADERS_MAX:
+        raise ValueError(f"error_headers: {size} bytes, at most {_ERROR_HEADERS_MAX}")
+    return items
 
 
 def _positive(name: str, value: float, *, allow_zero: bool = False) -> None:
@@ -363,8 +410,14 @@ class ServerConfig:
     server_header: str = "wirehawk"  # "" omits the Server header
     date_header: bool = True
     debug: bool = False  # include tracebacks in 500 responses
+    #: Headers added to the error responses the server sends itself, before
+    #: the application sees the request (400, 408, 413, 414, 431, 501, 505;
+    #: see the README): ``Application.on_response_prepare`` does not run for
+    #: them. Normalized to a tuple of ``(name, value)`` pairs.
+    error_headers: Mapping[str, str] | Sequence[tuple[str, str]] = ()
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "error_headers", _error_headers(self.error_headers))
         if not self.listen:
             raise ValueError("at least one ListenConfig is required")
         if not (self.http1.enabled or self.http2.enabled or self.uses_http3):
@@ -387,6 +440,7 @@ class ServerConfig:
         n.http3 = self.http3.to_native(self.uses_http3)
         n.server_header = self.server_header
         n.date_header = self.date_header
+        n.error_headers = list(_error_headers(self.error_headers))
         return n
 
     def alpn(self) -> list[str]:

@@ -321,6 +321,7 @@ int H3ServerConn::h3_acked_stream_data(nghttp3_conn*, int64_t, uint64_t datalen,
 void H3ServerConn::send_error_response(const std::shared_ptr<H3Exchange>& ex, int status, const std::string& why) {
   if (ex->closed || ex->resp_started || ex->aborted) return;
   Headers hs{{"content-type", "text/plain"}};
+  hs.insert(hs.end(), cfg_.error_headers.begin(), cfg_.error_headers.end());
   ex_respond(ex.get(), status, std::move(hs), Payload::from_string(why + "\n"), nullptr);
   stop_reading(ex.get());
 }

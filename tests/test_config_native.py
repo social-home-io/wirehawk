@@ -122,7 +122,7 @@ SPECS: list[ConfigSpec] = [
         ServerConfig,
         lambda c: c.to_native(),
         _core.ServerConfig,
-        {"server_header": "server_header", "date_header": "date_header"},
+        {"server_header": "server_header", "date_header": "date_header", "error_headers": "error_headers"},
         python_only={
             "listen": "each ListenConfig becomes a native Server.listen() call",
             "limits": "nested: see ServerLimits",
@@ -138,7 +138,8 @@ SPECS: list[ConfigSpec] = [
             "json": "Python codec",
             "debug": "error pages in the dispatcher",
         },
-        values={"server_header": "custom"},
+        values={"server_header": "custom", "error_headers": {"X-Frame-Options": "DENY"}},
+        convert={"error_headers": lambda v: list(v.items()) if isinstance(v, dict) else list(v)},
     ),
     ConfigSpec(
         ListenConfig,

@@ -232,7 +232,8 @@ void init_server(nb::module_& m) {
       .def_rw("http2", &wh::ServerConfig::http2)
       .def_rw("http3", &wh::ServerConfig::http3)
       .def_rw("server_header", &wh::ServerConfig::server_header)
-      .def_rw("date_header", &wh::ServerConfig::date_header);
+      .def_rw("date_header", &wh::ServerConfig::date_header)
+      .def_rw("error_headers", &wh::ServerConfig::error_headers);
 
   // Held by shared_ptr so the exit hook can reach (and outlive) live pools.
   nb::class_<WorkerPool>(m, "WorkerPool")

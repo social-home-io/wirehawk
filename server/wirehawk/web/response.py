@@ -22,6 +22,7 @@ from wirehawk.json import JSONCodec, default_codec
 from .exceptions import HTTPNotFound, HTTPRequestRangeNotSatisfiable
 
 if TYPE_CHECKING:
+    from ._prepare import ResponsePrepare
     from .request import BaseRequest, Request, SyncRequest
 
 __all__ = [
@@ -40,6 +41,12 @@ BodyChunks = Iterable[bytes | str] | AsyncIterable[bytes | str]
 #: The JSON codec of the application handling the current request
 #: (``ServerConfig.json``); set by the dispatcher, read by :func:`json_response`.
 request_json_codec: ContextVar[JSONCodec] = ContextVar("wirehawk_request_json_codec", default=default_codec)
+
+# Where the on_response_prepare step of a response is, per exchange (the
+# channel's ``prepare_state``): a Response object may be shared and sent by
+# many requests, each running the hooks once.
+_HOOKS_RUNNING = 1  # running, or failed: the response must not be sent
+_HOOKS_DONE = 2
 
 
 async def _close_iterable(content: object) -> None:
@@ -65,7 +72,7 @@ class StreamResponse:
         await resp.write_eof()
     """
 
-    __slots__ = ("_channel", "_content", "_cookies", "_eof", "_prepared", "headers", "reason", "status")
+    __slots__ = ("_channel", "_content", "_cookies", "_eof", "_prepared", "_reason", "headers", "status")
 
     def __init__(
         self,
@@ -77,7 +84,8 @@ class StreamResponse:
         content: BodyChunks | None = None,
     ) -> None:
         self.status = status
-        self.reason = reason or reason_phrase(status)
+        #: An explicit reason phrase; ``None``: the standard phrase of the current status.
+        self._reason = reason or None
         self.headers = Headers(headers)
         if content_type and "content-type" not in self.headers:
             self.headers["Content-Type"] = content_type
@@ -96,6 +104,15 @@ class StreamResponse:
     @content_type.setter
     def content_type(self, value: str) -> None:
         self.headers["Content-Type"] = value
+
+    @property
+    def reason(self) -> str:
+        """The reason phrase: as set, else the standard phrase of :attr:`status` (follows status changes)."""
+        return self._reason if self._reason is not None else reason_phrase(self.status)
+
+    @reason.setter
+    def reason(self, value: str | None) -> None:
+        self._reason = value or None
 
     @property
     def prepared(self) -> bool:
@@ -146,19 +163,49 @@ class StreamResponse:
 
     def wire_headers(self) -> list[tuple[str, str]]:
         items = self.headers.multi_items()
-        if self.reason != reason_phrase(self.status):
+        if self._reason is not None and self._reason != reason_phrase(self.status):
             # Custom HTTP/1 reason phrase; the core drops it for HTTP/2 and HTTP/3.
-            items.append((":reason", self.reason))
+            items.append((":reason", self._reason))
         if self._cookies:
             items.extend(("Set-Cookie", c.header_value()) for c in self._cookies.values())
         return items
 
+    # ------------------------------------------------------------ on_response_prepare
+    def _hooks_failed(self, request: BaseRequest) -> bool:
+        """Whether this request's on_response_prepare step failed on this response."""
+        return request._channel.prepare_state == (self, _HOOKS_RUNNING)
+
+    def _enter_hooks(self, request: BaseRequest) -> bool:
+        """Whether the prepare step still has to run for this request (raises if it failed or is running)."""
+        ch = request._channel
+        state = ch.prepare_state
+        if state is not None and state[0] is self:
+            if state[1] == _HOOKS_DONE:
+                return False
+            raise RuntimeError("response not sendable: an on_response_prepare hook failed or is still running")
+        ch.prepare_state = (self, _HOOKS_RUNNING)  # stays so if a hook raises
+        return True
+
+    async def _prepare_async(self, prep: ResponsePrepare, request: Request) -> None:
+        if self._enter_hooks(request):
+            await prep.run_async(request, self)
+            request._channel.prepare_state = (self, _HOOKS_DONE)
+
+    def _prepare_sync(self, prep: ResponsePrepare, request: SyncRequest) -> None:
+        if self._enter_hooks(request):
+            prep.run_sync(request, self)
+            request._channel.prepare_state = (self, _HOOKS_DONE)
+
     # ------------------------------------------------------------ manual streaming (async handlers)
     async def prepare(self, request: Request) -> None:
+        """Send the status line and headers (after the ``on_response_prepare`` hooks ran)."""
         if self._prepared:
             return
         if not request._channel.is_async:
             raise TypeError("StreamResponse.prepare() needs an async Request; pass content= in sync handlers")
+        prep = request.app._response_prepare
+        if prep is not None:
+            await self._prepare_async(prep, request)
         self._channel = request._channel
         self._prepared = True
         await self._channel.start(self.status, self.wire_headers())
@@ -204,6 +251,9 @@ class StreamResponse:
         content = self._content
         if isinstance(content, AsyncIterable):
             raise TypeError("async iterable content needs an async handler")
+        prep = request.app._response_prepare
+        if prep is not None:
+            self._prepare_sync(prep, request)
         ch = request._channel
         self._prepared = True
         try:
@@ -259,9 +309,15 @@ class Response(StreamResponse):
         request._channel.respond(self.status, self.wire_headers(), self.body)
 
     async def send_async(self, request: Request) -> None:
+        prep = request.app._response_prepare
+        if prep is not None:
+            await self._prepare_async(prep, request)
         self._respond(request)
 
     def send_sync(self, request: SyncRequest) -> None:
+        prep = request.app._response_prepare
+        if prep is not None:
+            self._prepare_sync(prep, request)
         self._respond(request)
 
 
@@ -346,10 +402,9 @@ class EventSourceResponse(StreamResponse):
 
 @dataclass(frozen=True, slots=True)
 class _FilePlan:
-    """What to send for a file request after conditional/range evaluation."""
+    """What to send for a file request after conditional/range evaluation (headers are set on the response)."""
 
     status: int
-    headers: list[tuple[str, str]]
     offset: int = 0
     length: int = 0
 
@@ -400,11 +455,11 @@ class FileResponse(StreamResponse):
         inm = rh.get("if-none-match")
         if inm is not None:
             if inm.strip() == "*" or etag in (t.strip().removeprefix("W/") for t in inm.split(",")):
-                return _FilePlan(304, self.wire_headers())
+                return _FilePlan(304)
         elif (ims := rh.get("if-modified-since")) is not None:
             try:
                 if mtime <= parsedate_to_datetime(ims):
-                    return _FilePlan(304, self.wire_headers())
+                    return _FilePlan(304)
             except (TypeError, ValueError):
                 pass
 
@@ -422,7 +477,7 @@ class FileResponse(StreamResponse):
 
     def _sized(self, status: int, offset: int, length: int) -> _FilePlan:
         self.headers["Content-Length"] = str(length)
-        return _FilePlan(status, self.wire_headers(), offset, length)
+        return _FilePlan(status, offset, length)
 
     def _read(self, offset: int, length: int) -> bytes:
         with self.path.open("rb") as f:
@@ -434,16 +489,21 @@ class FileResponse(StreamResponse):
         # on a slow or network file system they would stall the event loop.
         loop = asyncio.get_running_loop()
         plan = await loop.run_in_executor(None, self._plan, request)
+        self.status = plan.status
+        prep = request.app._response_prepare
+        if prep is not None:  # the hooks see the final metadata (type, ETag, length, range)
+            await self._prepare_async(prep, request)
+        status, headers = self.status, self.wire_headers()
         ch = request._channel
         self._prepared = self._eof = True
-        if plan.status == 304 or request.method == "HEAD":
-            ch.respond(plan.status, plan.headers, None)
+        if status == 304 or request.method == "HEAD":
+            ch.respond(status, headers, None)
             return
         if plan.length <= self.INLINE_LIMIT:
             data = await loop.run_in_executor(None, self._read, plan.offset, plan.length)
-            ch.respond(plan.status, plan.headers, data)
+            ch.respond(status, headers, data)
             return
-        await ch.start(plan.status, plan.headers)
+        await ch.start(status, headers)
         file = _ExecutorFile(loop, self.path)
         try:
             await file.open(plan.offset)
@@ -462,15 +522,20 @@ class FileResponse(StreamResponse):
 
     def send_sync(self, request: SyncRequest) -> None:
         plan = self._plan(request)
+        self.status = plan.status
+        prep = request.app._response_prepare
+        if prep is not None:  # the hooks see the final metadata (type, ETag, length, range)
+            self._prepare_sync(prep, request)
+        status, headers = self.status, self.wire_headers()
         ch = request._channel
         self._prepared = self._eof = True
-        if plan.status == 304 or request.method == "HEAD":
-            ch.respond(plan.status, plan.headers, None)
+        if status == 304 or request.method == "HEAD":
+            ch.respond(status, headers, None)
             return
         if plan.length <= self.INLINE_LIMIT:
-            ch.respond(plan.status, plan.headers, self._read(plan.offset, plan.length))
+            ch.respond(status, headers, self._read(plan.offset, plan.length))
             return
-        ch.start(plan.status, plan.headers)
+        ch.start(status, headers)
         with self.path.open("rb") as f:
             f.seek(plan.offset)
             remaining = plan.length

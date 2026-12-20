@@ -189,6 +189,8 @@ class Server:
                 if self._workers is not None:
                     # Let queued/in-flight sync handlers finish (they hold exchanges).
                     await asyncio.to_thread(self._workers.stop)
+                if self._dispatcher is not None:
+                    self._dispatcher.close()
         finally:
             self._stop_requested = False
             await self.app.cleanup()
@@ -238,7 +240,8 @@ class Server:
         hooks = self._hooks = _HookLoop(self.config.execution.loop_factory)
         try:
             hooks.run(self.app.startup)
-            self._dispatcher = ThreadedDispatcher(self.app)
+            # Async on_response_prepare hooks run on the lifecycle hook loop.
+            self._dispatcher = ThreadedDispatcher(self.app, hooks.loop)
             native = _core.Server(
                 self._engine(),
                 self.config.to_native(),
@@ -274,7 +277,14 @@ class Server:
             try:
                 hooks.run(self.app.shutdown)
             finally:
-                native.stop_sync(self.config.timeouts.shutdown_grace)
+                grace = self.config.timeouts.shutdown_grace
+                if self._dispatcher is not None:
+                    # Async on_response_prepare hooks (run on the hook loop for the
+                    # worker threads) get the grace period, then are cancelled.
+                    hooks.call_later(grace, self._dispatcher.cancel_hook_tasks)
+                native.stop_sync(grace)
+                if self._dispatcher is not None:
+                    self._dispatcher.close()
         finally:
             self._stop_requested = False
             try:
@@ -347,6 +357,9 @@ async def _undo_startup(*steps: Callable[[], Coroutine[Any, Any, None]]) -> None
 class _HookLoop:
     """An event loop on its own thread for the lifecycle hooks of a threaded server.
 
+    Async ``on_response_prepare`` hooks run there too (the worker thread
+    sending the response waits for them).
+
     Blocking code (even a thread that runs another loop) submits hook
     coroutines with :meth:`run`; :meth:`close` cancels what the hooks left
     running, finalizes async generators and closes the loop.
@@ -373,6 +386,14 @@ class _HookLoop:
         finally:
             asyncio.set_event_loop(None)
             loop.close()
+
+    @property
+    def loop(self) -> asyncio.AbstractEventLoop:
+        return self._loop
+
+    def call_later(self, delay: float, callback: Callable[[], None]) -> None:
+        """Call ``callback`` on the hook loop after ``delay`` seconds (thread-safe)."""
+        self._loop.call_soon_threadsafe(self._loop.call_later, delay, callback)
 
     def run(self, hooks: Callable[[], Coroutine[Any, Any, None]]) -> None:
         """Run ``hooks()`` on the hook loop and wait for it (its exception is raised here)."""

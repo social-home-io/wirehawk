@@ -18,8 +18,8 @@ from wirehawk.json import default_codec
 from wirehawk.websocket import AsyncWebSocket, CloseCode, SyncWebSocket
 
 from ._channel import AsyncChannel, SyncChannel
+from ._prepare import ResponsePrepare
 from .access_log import DEFAULT_ACCESS_LOG_FORMAT, access_log_args, log_safe
-from .compression import ResponseCompressor
 from .exceptions import HTTPException, HTTPMethodNotAllowed, HTTPNotFound, HTTPRequestEntityTooLarge
 from .request import BaseRequest, Request, SyncRequest
 from .response import Response, StreamResponse, request_json_codec
@@ -62,13 +62,19 @@ class _ErrorRateLimit:
 class _DispatchBase:
     """Shared error handling, compression and access logging."""
 
-    def __init__(self, app: Application) -> None:
+    def __init__(self, app: Application, loop: asyncio.AbstractEventLoop | None) -> None:
+        #: Handler tasks (async mode) and async on_response_prepare hooks run for worker threads.
+        self.tasks: set[asyncio.Task[None]] = set()
         self.app = app
         self.config = app.config
         self.router = app.router
         #: ServerConfig.json for json_response(); None for the default codec (nothing to set per request).
         self.codec = self.config.json if self.config.json is not default_codec else None
-        self.compressor = ResponseCompressor(self.config.compression) if self.config.compression.enabled else None
+        #: on_response_prepare hooks + compression, run by the responses right before their head
+        #: is sent; None (no per-response cost) when there are neither.
+        self.prepare = ResponsePrepare.install(app, loop, self.tasks)
+        #: 404/405 without middlewares go through a task only when hooks may change them.
+        self.hooked = self.prepare is not None and bool(self.prepare.hooks)
         access = self.config.access_log
         #: None when the access log is disabled: log_access() is then a single check.
         self.access_log = logging.getLogger(access.logger) if access.enabled else None
@@ -76,7 +82,12 @@ class _DispatchBase:
         self.access_formatter = access.formatter
         self.formatter_errors = _ErrorRateLimit(_FORMATTER_ERROR_INTERVAL)
 
-    def error_response(self, request: BaseRequest, exc: BaseException) -> Response:
+    def error_response(self, request: BaseRequest, exc: BaseException) -> Response | None:
+        """None when the protocol already handles the 413 from a failed body read."""
+        if isinstance(exc, HTTPRequestEntityTooLarge) and request._body_rejected:
+            if request._channel.started:
+                request._channel.abort()
+            return None
         if isinstance(exc, HTTPException):
             return exc.to_response()
         log.error("Error handling %s %s", request.method, log_safe(request.raw_path), exc_info=exc)
@@ -100,9 +111,18 @@ class _DispatchBase:
             raise TypeError(f"handler for {request.method} {request.path} returned None")
         if not isinstance(response, StreamResponse):
             raise TypeError(f"handler returned {type(response).__name__}, expected a Response")
-        if self.compressor is not None and type(response) is Response:
-            self.compressor.apply(response, request.headers.get("accept-encoding"))
         return response
+
+    def cancel_hook_tasks(self) -> None:
+        """Shutdown is past its grace period: cancel async hooks run for worker threads, refuse new ones."""
+        if self.prepare is not None:
+            self.prepare.stopping = True
+        for task in list(self.tasks):
+            task.cancel()
+
+    def close(self) -> None:
+        """The server stopped: forget its on_response_prepare snapshot."""
+        ResponsePrepare.uninstall(self.app, self.prepare)
 
     def log_access(self, request: BaseRequest, response: StreamResponse | None, start: float) -> None:
         logger = self.access_log
@@ -131,12 +151,11 @@ class AsyncDispatcher(_DispatchBase):
     """Runs on the event loop. ``async`` handlers run as eager tasks; plain handlers in a thread pool."""
 
     def __init__(self, app: Application, bridge: LoopBridge, executor: Executor, workers: _core.WorkerPool) -> None:
-        super().__init__(app)
+        super().__init__(app, bridge.loop)
         self.bridge = bridge
         self.loop = bridge.loop
         self.executor = executor  # sync handlers behind async middlewares (need a result future)
         self.workers = workers  # native pool: sync handlers that send their own response
-        self.tasks: set[asyncio.Task[None]] = set()
         self.chain = self._build_chain()
 
     def _build_chain(self) -> Callable[[Request], Awaitable[Any]] | None:
@@ -158,6 +177,7 @@ class AsyncDispatcher(_DispatchBase):
                 return await self.loop.run_in_executor(self.executor, ctx.run, sync_handler, sreq)
             finally:
                 request._channel.started |= sreq._channel.started
+                request._body_rejected |= sreq._body_rejected
                 if sreq._websocket is not None:
                     request._websocket = sreq._websocket
 
@@ -180,22 +200,29 @@ class AsyncDispatcher(_DispatchBase):
         handler = self.chain
         if handler is None:  # no middlewares: answer unmatched requests and sync handlers right here
             if route is None:
-                start = time.perf_counter() if self.access_log is not None else 0.0
-                response = self.no_route(request, match.allowed)
-                response._respond(request)
-                self.log_access(request, response, start)
-                return
-            request.match_info = MatchInfo(route, match.params, match.allowed)
-            if not route.is_async:
-                self.workers.submit(self._run_sync, request, route)
-                return
-            handler = cast("AsyncRouteHandler", route.call)
+                if not self.hooked:  # (compression: 404/405 bodies are tiny)
+                    start = time.perf_counter() if self.access_log is not None else 0.0
+                    response = self.no_route(request, match.allowed)
+                    response._respond(request)
+                    self.log_access(request, response, start)
+                    return
+                request.match_info = MatchInfo(None, match.params, match.allowed)
+                handler = self._unmatched  # the 404/405 goes through the hooks: needs a task
+            else:
+                request.match_info = MatchInfo(route, match.params, match.allowed)
+                if not route.is_async:
+                    self.workers.submit(self._run_sync, request, route)
+                    return
+                handler = cast("AsyncRouteHandler", route.call)
         else:
             request.match_info = MatchInfo(route, match.params, match.allowed)
         task = asyncio.Task(self._run(request, handler), loop=self.loop, eager_start=True)
         if not task.done():
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)
+
+    async def _unmatched(self, request: Request) -> Response:
+        return self.no_route(request, request.match_info.allowed)
 
     async def _run(self, request: Request, handler: Callable[[Request], Awaitable[Any]]) -> None:
         start = time.perf_counter()
@@ -240,12 +267,15 @@ class AsyncDispatcher(_DispatchBase):
             await self._close_websocket(request, CloseCode.INTERNAL_ERROR)
             return None
         response = self.error_response(request, exc)
+        if response is None:
+            return Response(status=413)  # status for the access log only
         if request._channel.started:  # too late for an error page: drop the connection
             request._channel.abort()
             return response
         try:
             await response.send_async(request)
-        except Exception:
+        except Exception as exc2:
+            _log_error_page_failure(request, response, exc2)
             request._channel.abort()
         return response
 
@@ -278,6 +308,8 @@ class AsyncDispatcher(_DispatchBase):
 
     async def cancel_all(self, timeout: float) -> None:
         """Cancel the handler tasks still running and wait (up to ``timeout``) until they finished."""
+        if self.prepare is not None:
+            self.prepare.stopping = True  # worker threads' error pages must not start new hook tasks
         tasks = [t for t in self.tasks if not t.done()]
         if not tasks:
             return
@@ -291,8 +323,8 @@ class AsyncDispatcher(_DispatchBase):
 class ThreadedDispatcher(_DispatchBase):
     """Runs on native worker threads; plain handlers and blocking middlewares only."""
 
-    def __init__(self, app: Application) -> None:
-        super().__init__(app)
+    def __init__(self, app: Application, loop: asyncio.AbstractEventLoop | None = None) -> None:
+        super().__init__(app, loop)
         handler: Callable[[SyncRequest], Any] = self._call_route
         for mw in reversed(app.middlewares):
             # Threaded mode: every middleware is blocking (the Server checks it).
@@ -344,6 +376,7 @@ def _raise_unmatched(request: BaseRequest) -> NoReturn:
 def _sync_view(request: Request) -> SyncRequest:
     """A blocking view of an async request (shares state and match info)."""
     sreq = SyncRequest(SyncChannel(request._channel.exchange), request.app, request.match_info)
+    sreq._body_rejected = request._body_rejected
     sreq._state = request.state  # created here so both views share one dict
     return sreq
 
@@ -361,14 +394,29 @@ def _send_error_sync(d: _DispatchBase, request: SyncRequest, exc: Exception) -> 
         _close_websocket_sync(request, CloseCode.INTERNAL_ERROR)
         return None
     response = d.error_response(request, exc)
+    if response is None:
+        return Response(status=413)  # status for the access log only
     if request._channel.started:
         request._channel.abort()
         return response
     try:
         response.send_sync(request)
-    except Exception:
+    except Exception as exc2:
+        _log_error_page_failure(request, response, exc2)
         request._channel.abort()
     return response
+
+
+def _log_error_page_failure(request: BaseRequest, response: StreamResponse, exc: Exception) -> None:
+    """Log an error page that an on_response_prepare hook refused (I/O failures stay quiet)."""
+    if not response._hooks_failed(request):
+        return
+    log.error(
+        "on_response_prepare hook failed on the error response for %s %s; connection dropped",
+        request.method,
+        log_safe(request.raw_path),
+        exc_info=exc,
+    )
 
 
 def _close_websocket_sync(request: SyncRequest, code: CloseCode) -> None:

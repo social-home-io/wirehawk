@@ -103,12 +103,18 @@ void Impl::direct_response(SStream* s, int status, const char* msg) {
   std::string body = std::string(msg ? msg : "") + "\n";
   h2::NvList nv;
   ResponseFraming f;
-  build_head(method, status, {{"content-type", "text/plain"}}, static_cast<int64_t>(body.size()), nv, f);
+  Headers hs{{"content-type", "text/plain"}};
+  hs.insert(hs.end(), cfg.error_headers.begin(), cfg.error_headers.end());
   s->resp_started = true;
+  if (!build_head(method, status, hs, static_cast<int64_t>(body.size()), nv, f)) {
+    reset_stream(s->id, NGHTTP2_INTERNAL_ERROR);  // never leave the stream without an answer
+    return;
+  }
   s->head_only = f.no_content;
   if (!f.no_content) s->out.push(Payload::from_string(std::move(body)), nullptr);
   s->out_eof = true;
-  submit(s, nv, !f.no_content);
+  const int32_t id = s->id;  // submit() flushes: the stream may be gone afterwards
+  if (submit(s, nv, !f.no_content) != 0) reset_stream(id, NGHTTP2_INTERNAL_ERROR);
 }
 
 void Impl::respond(int32_t id, int status, Headers headers, Payload body, h2::DoneFn done) {
