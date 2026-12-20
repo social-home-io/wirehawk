@@ -230,3 +230,42 @@ async def test_per_request_total_overrides_client_async(serve):
                 await c.get(srv.url() + "/trickle", timeout=Timeout(total=0.3, **PHASES))
             r = await c.get(srv.url() + "/hop/2", timeout=Timeout(total=5, **PHASES))
             assert r.text == "done" and len(r.history) == 2
+
+
+# ------------------------------------------------- huge values mean "no limit"
+# A double this large overflowed the native nanosecond deadline, which then
+# lay in the past: the request timed out at once.
+HUGE = [9.3e9, 1e10, 1e18]
+
+
+@pytest.mark.parametrize("seconds", HUGE)
+def test_huge_total_does_not_expire_sync(serve, seconds):
+    with serve(make_app()) as srv, Client(config=config(seconds)) as c:
+        assert c.get(srv.url() + "/fast").text == "ok"
+        with c.stream("GET", srv.url() + "/fast") as r:
+            assert r.read() == b"ok"
+
+
+@pytest.mark.parametrize("seconds", HUGE)
+async def test_huge_total_does_not_expire_async(serve, seconds):
+    with serve(make_app()) as srv:
+        async with AsyncClient(config=config(seconds)) as c:
+            assert (await c.get(srv.url() + "/fast")).text == "ok"
+
+
+@pytest.mark.parametrize("version", VERSIONS, ids=["h1", "h2"])
+@pytest.mark.parametrize("seconds", HUGE)
+def test_huge_phase_timeouts_do_not_expire(serve, seconds, version):
+    huge = Timeout(connect=seconds, read=seconds, write=seconds, pool=seconds)
+    with serve(make_app()) as srv:
+        with Client(config=ClientConfig(trust_env=False, http_version=version, timeout=huge)) as c:
+            assert c.get(srv.url() + "/fast").text == "ok"
+            assert c.post(srv.url() + "/hop/0", content=b"x").status_code == 405
+
+
+@pytest.mark.parametrize("seconds", HUGE)
+async def test_huge_phase_timeouts_do_not_expire_async(serve, seconds):
+    huge = Timeout(connect=seconds, read=seconds, write=seconds, pool=seconds)
+    with serve(make_app()) as srv:
+        async with AsyncClient(config=ClientConfig(trust_env=False, timeout=huge)) as c:
+            assert (await c.get(srv.url() + "/fast")).text == "ok"

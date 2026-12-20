@@ -33,6 +33,7 @@ from ._pool import PoolGroup
 from .addresses import AddressFilter, Resolver, check_resolver_result, literal_address, vet
 from .auth import Auth, BasicAuth, FunctionAuth, NoAuth
 from .config import (
+    NO_TIMEOUT,
     ClientConfig,
     HTTPVersion,
     Limits,
@@ -591,7 +592,7 @@ class BaseClient:
     def _deadline(self, request: Request) -> float | None:
         """The ``time.monotonic()`` by which the whole ``send()`` must finish (``Timeout.total``)."""
         total = (request.timeout or self.config.timeout).total
-        return None if total is None else time.monotonic() + total
+        return None if total is None else time.monotonic() + min(total, NO_TIMEOUT)
 
     @staticmethod
     def _remaining(deadline: float) -> float:

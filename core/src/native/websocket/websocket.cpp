@@ -285,8 +285,7 @@ void WebSocket::start() {
 void WebSocket::arm_ping() {
   if (opts_.ping_interval <= 0 || state_ != State::open) return;
   auto self = shared_from_this();
-  ping_timer_.expires_after(std::chrono::duration_cast<Clock::duration>(
-      std::chrono::duration<double>(awaiting_pong_ ? opts_.ping_timeout : opts_.ping_interval)));
+  ping_timer_.expires_after(timer_duration(awaiting_pong_ ? opts_.ping_timeout : opts_.ping_interval));
   ping_timer_.async_wait([self](const asio::error_code& ec) {
     if (ec || self->state_ != State::open) return;
     if (self->awaiting_pong_) {
@@ -459,8 +458,7 @@ bool WebSocket::handle_frame(int opcode, bool fin, bool rsv1, std::string_view p
       if (opts_.is_client) {
         // Client waits for the server to close TCP, bounded by close_timeout.
         auto self = shared_from_this();
-        close_timer_.expires_after(std::chrono::duration_cast<Clock::duration>(
-            std::chrono::duration<double>(opts_.close_timeout)));
+        close_timer_.expires_after(timer_duration(opts_.close_timeout));
         close_timer_.async_wait([self](const asio::error_code& ec) {
           if (!ec) self->finish_close();
         });
@@ -652,8 +650,7 @@ void WebSocket::flush() {
   }
   auto self = shared_from_this();
   if (opts_.write_timeout > 0) {
-    write_timer_.expires_after(std::chrono::duration_cast<Clock::duration>(
-        std::chrono::duration<double>(opts_.write_timeout)));
+    write_timer_.expires_after(timer_duration(opts_.write_timeout));
     std::weak_ptr<WebSocket> w = self;
     write_timer_.async_wait([w](const asio::error_code& ec) {
       if (ec) return;
@@ -696,8 +693,7 @@ void WebSocket::close(uint16_t code, std::string reason, DoneCb done) {
     self->close_code_ = code;
     self->queue_frame(WsMessage::close, pl, {}, false, nullptr);
     // Wait for the peer's close frame, bounded by close_timeout.
-    self->close_timer_.expires_after(std::chrono::duration_cast<Clock::duration>(
-        std::chrono::duration<double>(self->opts_.close_timeout)));
+    self->close_timer_.expires_after(timer_duration(self->opts_.close_timeout));
     self->close_timer_.async_wait([self](const asio::error_code& ec) {
       if (!ec) self->finish_close();
     });
@@ -724,8 +720,7 @@ void WebSocket::fail(uint16_t code, std::string reason) {
     queue_frame(WsMessage::close, pl, {}, false, [self](Error) { self->finish_close(); });
     // The close frame may never drain (a peer that stopped reading, with
     // write_timeout disabled): bound the wait so the session always ends.
-    close_timer_.expires_after(std::chrono::duration_cast<Clock::duration>(
-        std::chrono::duration<double>(opts_.close_timeout > 0 ? opts_.close_timeout : 5.0)));
+    close_timer_.expires_after(timer_duration(opts_.close_timeout > 0 ? opts_.close_timeout : 5.0));
     close_timer_.async_wait([self](const asio::error_code& ec) {
       if (!ec) self->finish_close();
     });

@@ -63,7 +63,7 @@ struct Connector : std::enable_shared_from_this<Connector> {
 
   void start() {
     auto self = shared_from_this();
-    deadline.expires_after(std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(spec.timeout)));
+    deadline.expires_after(timer_duration(spec.timeout));
     deadline.async_wait([self](const asio::error_code& ec) {
       if (!ec) self->finish(nullptr, nullptr, Error::make(ErrorKind::timeout, "connect timeout", ErrorDetail::connect_timeout));
     });
@@ -167,8 +167,7 @@ struct Connector : std::enable_shared_from_this<Connector> {
       self->connected(std::move(*sock));
     });
     if (next < eps.size()) {
-      stagger.expires_after(std::chrono::duration_cast<Clock::duration>(
-          std::chrono::duration<double>(spec.happy_eyeballs_delay)));
+      stagger.expires_after(timer_duration(spec.happy_eyeballs_delay));
       stagger.async_wait([self](const asio::error_code& e) {
         if (!e && !self->done) self->attempt();
       });

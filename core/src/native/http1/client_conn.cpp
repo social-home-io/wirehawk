@@ -518,8 +518,7 @@ void h1_websocket_handshake(std::shared_ptr<Transport> t, std::shared_ptr<const 
   hs->parser.data = hs.get();
 
   hs->timer = std::make_shared<asio::steady_timer>(hs->t->io().context());
-  hs->timer->expires_after(std::chrono::duration_cast<Clock::duration>(
-      std::chrono::duration<double>(req.read_timeout > 0 ? req.read_timeout : 30.0)));
+  hs->timer->expires_after(timer_duration(req.read_timeout > 0 ? req.read_timeout : 30.0));
   hs->timer->async_wait([hs](const asio::error_code& ec) {
     if (!ec) hs->done(nullptr, nullptr, {}, Error::make(ErrorKind::timeout, "websocket handshake timeout"));
   });

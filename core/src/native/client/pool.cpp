@@ -580,7 +580,7 @@ void Pool::reap_idle() {
   reaper_armed_ = false;
   if (closed_) return;
   auto now = Clock::now();
-  auto expiry = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(opts_.keepalive_expiry));
+  auto expiry = timer_duration(opts_.keepalive_expiry);
   std::vector<std::shared_ptr<ClientConn>> victims;
   bool any = false;
   for (auto& [k, h] : hosts_) {

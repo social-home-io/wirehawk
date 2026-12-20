@@ -40,6 +40,14 @@ class HTTPVersion(IntEnum):
     HTTP_3 = 3
 
 
+#: The longest timeout sent to the native layer; ``None`` (no timeout) means this too.
+NO_TIMEOUT = 365 * 24 * 3600.0
+
+
+def _phase(seconds: float | None) -> float:
+    return NO_TIMEOUT if seconds is None else min(seconds, NO_TIMEOUT)
+
+
 @dataclass(frozen=True, slots=True)
 class Timeout:
     """Timeouts in seconds. ``None`` disables a timeout.
@@ -56,6 +64,7 @@ class Timeout:
     upload and the response body, also when it is streamed (a ``stream()``
     body that has not fully arrived by the deadline raises when read). It raises
     :class:`~wirehawk.TotalTimeout`. It does not apply to WebSocket handshakes.
+    Any timeout longer than a year counts as no timeout.
     ``Timeout.of(seconds)`` leaves it off.
     """
 
@@ -84,11 +93,11 @@ class Timeout:
         return cls(float(value), float(value), float(value), float(value))
 
     def apply(self, o: _core.RequestOptions) -> None:
-        big = 365 * 24 * 3600.0
-        o.connect_timeout = self.connect if self.connect is not None else big
-        o.read_timeout = self.read if self.read is not None else big
-        o.write_timeout = self.write if self.write is not None else big
-        o.pool_timeout = self.pool if self.pool is not None else big
+        # None, and anything longer than a year, is "no timeout": a year.
+        o.connect_timeout = _phase(self.connect)
+        o.read_timeout = _phase(self.read)
+        o.write_timeout = _phase(self.write)
+        o.pool_timeout = _phase(self.pool)
 
 
 @dataclass(frozen=True, slots=True)
