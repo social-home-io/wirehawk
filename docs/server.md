@@ -2,6 +2,8 @@
 
 ## Routes and WebSockets
 
+See [WebSockets](websockets.md) for receive timeouts, heartbeat settings and close codes.
+
 ```python
 from wirehawk.web import Application, Request, Response, SyncRequest, json_response
 

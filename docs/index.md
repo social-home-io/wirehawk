@@ -101,6 +101,7 @@ The blocking client can talk to an async handler. For repeated requests, use a
 installation
 client
 server
+websockets
 testing
 ```
 

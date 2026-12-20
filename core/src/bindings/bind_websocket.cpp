@@ -2,6 +2,13 @@
 #include "bind_common.hpp"
 #include "websocket/websocket.hpp"
 
+#include <nanobind/stl/optional.h>
+
+#include <cmath>
+#include <condition_variable>
+#include <mutex>
+#include <optional>
+
 namespace whpy {
 
 nb::object ws_message_to_py(const wh::WsMessage& m) {
@@ -31,6 +38,74 @@ void done_to_future(std::shared_ptr<Bridge> b, nb::handle fut, std::function<voi
   op([b, f](wh::Error e) {
     post_settle(b, f, [e = std::move(e)](nb::handle fu) { settle_error(fu, e, [] { return nb::none(); }); });
   });
+}
+
+// A blocking receive() that may give up (timeout, Ctrl-C): a message that
+// arrives after its caller left is put back for the next receive().
+struct SyncReceive {
+  std::mutex mu;
+  std::condition_variable cv;
+  bool done = false;
+  bool abandoned = false;
+  wh::WsMessage msg;
+};
+
+// `timeout` < 0: no limit.
+std::optional<wh::WsMessage> receive_sync(const WsPtr& ws, double timeout, bool drain) {
+  auto st = std::make_shared<SyncReceive>();
+  std::weak_ptr<wh::WebSocket> weak = ws;
+  uint64_t id = ws->receive(
+      [st, weak](wh::WsMessage m) {
+    {
+      std::lock_guard lk(st->mu);
+      if (!st->abandoned) {
+        st->msg = std::move(m);
+        st->done = true;
+        st->cv.notify_all();
+        return;
+      }
+    }
+    if (auto w = weak.lock()) w->unreceive(std::move(m));
+      },
+      drain);
+  using Clock = std::chrono::steady_clock;
+  const bool bounded = timeout >= 0;
+  const auto deadline = Clock::now() + std::chrono::duration_cast<Clock::duration>(
+                                           std::chrono::duration<double>(bounded ? timeout : 0.0));
+  // Stop waiting: false if the message arrived meanwhile (then it is ours).
+  auto abandon = [&] {
+    {
+      std::lock_guard lk(st->mu);
+      if (st->done) return false;
+      st->abandoned = true;
+    }
+    ws->cancel_receive(id);
+    return true;
+  };
+  for (;;) {
+    bool done;
+    {
+      nb::gil_scoped_release r;
+      std::unique_lock lk(st->mu);
+      auto until = Clock::now() + std::chrono::milliseconds(200);
+      if (bounded && deadline < until) until = deadline;
+      done = st->cv.wait_until(lk, until, [&] { return st->done; });
+    }
+    // A signal (Ctrl-C) that came while waiting is raised before a message
+    // is handed out, which would otherwise be lost with the exception.
+    try {
+      if (PyErr_CheckSignals() != 0) throw nb::python_error();
+      check_running();
+    } catch (...) {
+      if (done || !abandon()) ws->unreceive(std::move(st->msg));  // keep it for the next receive()
+      throw;
+    }
+    if (done) return std::move(st->msg);
+    if (bounded && Clock::now() >= deadline) {
+      if (abandon()) return std::nullopt;
+      return std::move(st->msg);
+    }
+  }
 }
 
 void done_sync(std::function<void(wh::WebSocket::DoneCb)> op) {
@@ -71,29 +146,38 @@ void init_websocket(nb::module_& m) {
   nb::class_<wh::WebSocket>(m, "WebSocket")
       .def_prop_ro("closed", &wh::WebSocket::closed)
       .def_prop_ro("close_code", &wh::WebSocket::close_code)
-      .def("receive", [](WsPtr ws, std::shared_ptr<Bridge> b, nb::handle fut) {
+      .def_prop_ro("close_reason", &wh::WebSocket::close_reason)
+      .def_prop_ro("failure", &wh::WebSocket::failure)
+      .def("receive", [](WsPtr ws, std::shared_ptr<Bridge> b, nb::handle fut, bool drain) {
         auto f = ref(fut);
         std::weak_ptr<wh::WebSocket> weak = ws;
-        ws->receive([b, f, weak](wh::WsMessage msg) {
-          b->post([f, weak, msg = std::move(msg)]() mutable {
-            settle(f->get(), [&] {
-              // The receiver went away (cancelled): never lose the message.
-              if (future_is_done(f->get())) {
-                if (auto w = weak.lock()) w->unreceive(std::move(msg));
-                return;
-              }
-              resolve(f->get(), ws_message_to_py(msg));
-            });
-          });
-        });
-      }, nb::arg("bridge"), nb::arg("future"),
+        return ws->receive(
+            [b, f, weak](wh::WsMessage msg) {
+              b->post([f, weak, msg = std::move(msg)]() mutable {
+                settle(f->get(), [&] {
+                  // The receiver went away (cancelled): never lose the message.
+                  if (future_is_done(f->get())) {
+                    if (auto w = weak.lock()) w->unreceive(std::move(msg));
+                    return;
+                  }
+                  resolve(f->get(), ws_message_to_py(msg));
+                });
+              });
+            },
+            drain);
+      }, nb::arg("bridge"), nb::arg("future"), nb::arg("drain") = false,
          nb::sig("def receive(self, bridge: Bridge, future: " WH_FUTURE("tuple[int, str | bytes | None, int, str]")
-                 ") -> None"))
-      .def("receive_sync", [](WsPtr ws) {
-        auto slot = std::make_shared<wh::SyncSlot<wh::WsMessage>>();
-        ws->receive([slot](wh::WsMessage msg) { slot->set(std::move(msg)); });
-        return ws_message_to_py(wait_slot(slot));
-      }, nb::sig("def receive_sync(self) -> tuple[int, str | bytes | None, int, str]"))
+                 ", drain: bool = False) -> int"))
+      .def("interrupt_receive", &wh::WebSocket::interrupt_receive)
+      .def("receive_sync", [](WsPtr ws, std::optional<double> timeout, bool drain) -> nb::object {
+        double t = -1.0;  // no limit: None, inf, NaN or beyond any real wait
+        if (timeout && std::isfinite(*timeout) && *timeout <= 1e9) t = std::max(*timeout, 0.0);
+        auto m = receive_sync(ws, t, drain);
+        if (!m) return nb::none();
+        return ws_message_to_py(*m);
+      }, nb::arg("timeout").none() = nb::none(), nb::arg("drain") = false,
+         nb::sig("def receive_sync(self, timeout: float | None = None, drain: bool = False) -> "
+                 "tuple[int, str | bytes | None, int, str] | None"))
       .def("send", [](WsPtr ws, int opcode, nb::handle data, std::shared_ptr<Bridge> b, nb::handle fut) {
         wh::Payload p = to_payload(data);
         done_to_future(b, fut, [&](wh::WebSocket::DoneCb cb) { ws->send(opcode, std::move(p), std::move(cb)); });

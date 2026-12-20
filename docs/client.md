@@ -74,6 +74,8 @@ with Client(base_url="https://internal.example", verify="ca.pem", cert=("client.
 
 ## Async requests, downloads and WebSockets
 
+See [WebSockets](websockets.md) for receive timeouts, heartbeat settings and close codes.
+
 Inside an async function, use `AsyncClient` with your own endpoints.
 
 ```python

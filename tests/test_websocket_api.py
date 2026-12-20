@@ -1,0 +1,1179 @@
+"""WebSocket session API: receive timeouts, close states, exception(), close codes,
+concurrent senders and per-socket heartbeat / size limits (server and client)."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import hashlib
+import linecache
+import math
+import os
+import random
+import signal
+import socket
+import sys
+import threading
+import time
+import zlib
+from collections.abc import Iterator
+from contextlib import contextmanager
+
+import pytest
+from wirehawk import WebSocketClosed, WebSocketError
+from wirehawk.client import AsyncClient, Client, ClientConfig
+from wirehawk.web import Application, Request, SyncRequest, WebSocketConfig, WSMsgType
+from wirehawk.websocket import validate_close
+
+CFG = ClientConfig(trust_env=False)
+
+
+def ws_url(srv, path: str) -> str:
+    return srv.url().replace("http", "ws") + path
+
+
+# ------------------------------------------------------------------ helpers
+def recv_exact(s: socket.socket, n: int) -> bytes:
+    buf = b""
+    while len(buf) < n:
+        chunk = s.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("eof")
+        buf += chunk
+    return buf
+
+
+def read_frame(s: socket.socket) -> tuple[int, bytes]:
+    """One unmasked (server to client) frame: (opcode, payload)."""
+    b0, b1 = recv_exact(s, 2)
+    n = b1 & 0x7F
+    if n == 126:
+        n = int.from_bytes(recv_exact(s, 2), "big")
+    elif n == 127:
+        n = int.from_bytes(recv_exact(s, 8), "big")
+    return b0 & 0x0F, recv_exact(s, n)
+
+
+def client_frame(opcode: int, payload: bytes, *, fin: bool = True, rsv1: bool = False) -> bytes:
+    """One masked (client to server) frame."""
+    head = bytes([(0x80 if fin else 0) | (0x40 if rsv1 else 0) | opcode])
+    n = len(payload)
+    if n < 126:
+        head += bytes([0x80 | n])
+    elif n < 65536:
+        head += bytes([0x80 | 126]) + n.to_bytes(2, "big")
+    else:
+        head += bytes([0x80 | 127]) + n.to_bytes(8, "big")
+    key = os.urandom(4)
+    return head + key + bytes(b ^ key[i % 4] for i, b in enumerate(payload))
+
+
+@contextmanager
+def raw_ws_client(port: int, path: str, *, deflate: bool = False) -> Iterator[socket.socket]:
+    """A hand-rolled client that completes the handshake and then does nothing on its own."""
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+        key = base64.b64encode(os.urandom(16)).decode()
+        ext = "Sec-WebSocket-Extensions: permessage-deflate\r\n" if deflate else ""
+        s.sendall(
+            (
+                f"GET {path} HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                f"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n{ext}\r\n"
+            ).encode()
+        )
+        head = b""
+        while b"\r\n\r\n" not in head:
+            head += s.recv(1)
+        assert head.startswith(b"HTTP/1.1 101"), head
+        yield s
+
+
+def wait_in_receive(ident: int, timeout: float = 10.0) -> None:
+    """Return once thread ``ident`` is in a sync ``receive()``'s native wait.
+
+    Ordering by observation instead of by sleeping: slow CI runners can take
+    any time to get a thread there. The innermost Python frame of a thread
+    blocked in the native call is ``receive()`` on its ``receive_sync`` line.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        frame = sys._current_frames().get(ident)
+        if (
+            frame is not None
+            and frame.f_code.co_name == "receive"
+            and frame.f_code.co_filename.endswith(os.path.join("wirehawk", "websocket.py"))
+            and "receive_sync(" in linecache.getline(frame.f_code.co_filename, frame.f_lineno)
+        ):
+            return
+        time.sleep(0.001)
+    raise AssertionError("the thread never blocked in receive()")
+
+
+def start_receiver(receive) -> threading.Thread:
+    """Run ``receive`` in a thread and return once it is blocked in ``receive()``."""
+    t = threading.Thread(target=receive)
+    t.start()
+    assert t.ident is not None
+    wait_in_receive(t.ident)
+    return t
+
+
+async def wait_until(cond, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not cond():
+        if time.monotonic() > deadline:
+            raise AssertionError("condition not met in time")
+        await asyncio.sleep(0.01)
+
+
+# ------------------------------------------------------------------ receive(timeout=)
+def drip_app() -> Application:
+    """Sends ``n`` numbered messages with small random gaps when asked."""
+    app = Application()
+
+    @app.websocket("/drip")
+    async def drip(request: Request) -> None:
+        async with await request.websocket() as ws:
+            async for msg in ws:
+                n = int(msg.data)
+                for i in range(n):
+                    if i % 50 == 25:
+                        await asyncio.sleep(0.05)  # far above the client's timeouts: some must expire
+                    elif random.random() < 0.3:
+                        await asyncio.sleep(random.random() * 0.004)
+                    await ws.send_json({"i": i})
+
+    @app.websocket("/quiet")
+    async def quiet(request: Request) -> None:
+        async with await request.websocket() as ws:
+            async for msg in ws:
+                await asyncio.sleep(0.5)  # well above the short client timeouts, even on slow CI runners
+                if msg.type is WSMsgType.BINARY:
+                    await ws.send_bytes(msg.data)
+                else:
+                    await ws.send_text(msg.data)
+
+    return app
+
+
+async def test_async_receive_timeout_raises_and_keeps_the_socket(serve):
+    with serve(drip_app()) as srv:
+        async with AsyncClient(config=CFG) as c, await c.websocket(ws_url(srv, "/quiet")) as ws:
+            for helper in ("receive", "receive_text", "receive_json"):
+                with pytest.raises(asyncio.TimeoutError):
+                    await getattr(ws, helper)(timeout=0.02)
+            await ws.send_text('"late"')
+            with pytest.raises(TimeoutError):
+                await ws.receive_text(timeout=0.05)
+            assert await ws.receive_json(timeout=2) == "late"  # the message was not lost
+            await ws.send_bytes(b"x")
+            with pytest.raises(TimeoutError):
+                await ws.receive_bytes(timeout=0.01)
+            assert await ws.receive_bytes(timeout=2) == b"x"
+            assert not ws.closed and ws.exception() is None
+
+
+async def test_async_receive_timeouts_never_lose_messages(serve):
+    """Tight timeouts racing with arrivals: every message still arrives exactly once, in order."""
+    n = 400
+    with serve(drip_app()) as srv:
+        async with AsyncClient(config=CFG) as c, await c.websocket(ws_url(srv, "/drip")) as ws:
+            await ws.send_text(str(n))
+            got: list[int] = []
+            timeouts = 0
+            while len(got) < n:
+                try:
+                    got.append((await ws.receive_json(timeout=random.choice((0.0005, 0.001, 0.002))))["i"])
+                except TimeoutError:
+                    timeouts += 1
+            assert got == list(range(n))
+            assert timeouts > 0
+
+
+def test_sync_receive_timeout_raises_and_keeps_the_socket(serve):
+    with serve(drip_app()) as srv, Client(config=CFG) as c, c.websocket(ws_url(srv, "/quiet")) as ws:
+        for helper in ("receive", "receive_text", "receive_bytes", "receive_json"):
+            with pytest.raises(TimeoutError):
+                getattr(ws, helper)(timeout=0.02)
+        ws.send_text("late")
+        with pytest.raises(TimeoutError):
+            ws.receive(timeout=0.05)
+        assert ws.receive_text(timeout=2) == "late"
+        assert not ws.closed and ws.exception() is None
+
+
+def test_sync_receive_timeouts_never_lose_messages(serve):
+    n = 300
+    with serve(drip_app()) as srv, Client(config=CFG) as c, c.websocket(ws_url(srv, "/drip")) as ws:
+        ws.send_text(str(n))
+        got: list[int] = []
+        while len(got) < n:
+            with contextlib.suppress(TimeoutError):
+                got.append(ws.receive_json(timeout=random.choice((0.0005, 0.001, 0.002)))["i"])
+        assert got == list(range(n))
+
+
+def timeout_handler_app(seen: list) -> Application:
+    app = Application()
+
+    @app.websocket("/async")
+    async def a(request: Request) -> None:
+        async with await request.websocket() as ws:
+            for helper in ("receive", "receive_text", "receive_bytes", "receive_json"):
+                try:
+                    await getattr(ws, helper)(timeout=0.02)
+                except TimeoutError as exc:
+                    seen.append(type(exc))
+            await ws.send_text("ready")
+            seen.append(await ws.receive_text(timeout=5))
+
+    @app.websocket("/sync")
+    def s(request: SyncRequest) -> None:
+        with request.websocket() as ws:
+            for helper in ("receive", "receive_text", "receive_bytes", "receive_json"):
+                try:
+                    getattr(ws, helper)(timeout=0.02)
+                except TimeoutError as exc:
+                    seen.append(type(exc))
+            ws.send_text("ready")
+            seen.append(ws.receive_text(timeout=5))
+
+    return app
+
+
+@pytest.mark.parametrize("kind", ["async", "sync"])
+def test_server_handler_receive_timeout(serve, kind):
+    seen: list[object] = []
+    with serve(timeout_handler_app(seen)) as srv, Client(config=CFG) as c, c.websocket(ws_url(srv, f"/{kind}")) as ws:
+        assert ws.receive_text(timeout=5) == "ready"
+        ws.send_text("hi")
+        assert ws.receive(timeout=5).type is WSMsgType.CLOSE
+    assert seen == [TimeoutError] * 4 + ["hi"]
+
+
+async def test_receive_timeout_must_not_be_negative(serve):
+    with serve(drip_app()) as srv:
+        with Client(config=CFG) as c, c.websocket(ws_url(srv, "/quiet")) as ws:
+            with pytest.raises(ValueError):
+                ws.receive(timeout=-1)
+        async with AsyncClient(config=CFG) as ac, await ac.websocket(ws_url(srv, "/quiet")) as aws:
+            with pytest.raises(ValueError):
+                await aws.receive(timeout=-1)
+
+
+# ------------------------------------------------------------------ CLOSE / CLOSING / CLOSED
+def closer_app(events: list) -> Application:
+    app = Application()
+
+    @app.websocket("/close-async")
+    async def close_async(request: Request) -> None:
+        ws = await request.websocket()
+        await ws.receive()
+        await ws.close(4401, "auth-failed")
+        events.append(("server", ws.close_code, ws.close_reason, (await ws.receive()).type))
+
+    @app.websocket("/close-sync")
+    def close_sync(request: SyncRequest) -> None:
+        ws = request.websocket()
+        ws.receive()
+        ws.close(4401, "auth-failed")
+        events.append(("server", ws.close_code, ws.close_reason, ws.receive().type))
+
+    @app.websocket("/hold")
+    async def hold(request: Request) -> None:
+        async with await request.websocket() as ws:
+            async for _ in ws:
+                pass
+
+    @app.websocket("/closing-async")
+    async def closing_async(request: Request) -> None:
+        ws = await request.websocket()
+        reader = asyncio.create_task(ws.receive())
+        await asyncio.sleep(0.05)
+        await ws.close(4000, "server stop")
+        msg = await reader
+        events.append(("closing", msg.type, ws.close_code, (await ws.receive()).type, ws.exception()))
+
+    @app.websocket("/closing-sync")
+    def closing_sync(request: SyncRequest) -> None:
+        ws = request.websocket()
+        got: list = []
+        t = start_receiver(lambda: got.append(ws.receive(timeout=5)))
+        ws.close(4000, "server stop")
+        t.join(5)
+        events.append(("closing", got[0].type, ws.close_code, ws.receive().type, ws.exception()))
+
+    return app
+
+
+@pytest.mark.parametrize("kind", ["async", "sync"])
+async def test_server_close_wakes_a_concurrent_receiver_with_closing(serve, kind):
+    events: list = []
+    with serve(closer_app(events)) as srv:
+        async with AsyncClient(config=CFG) as c:
+            ws = await c.websocket(ws_url(srv, f"/closing-{kind}"))
+            msg = await ws.receive(timeout=5)
+            assert (msg.type, msg.close_code, msg.reason) == (WSMsgType.CLOSE, 4000, "server stop")
+            await ws.close()
+        await wait_until(lambda: bool(events))
+    assert events == [("closing", WSMsgType.CLOSING, 4000, WSMsgType.CLOSED, None)]
+
+
+@pytest.mark.parametrize("kind", ["async", "sync"])
+async def test_close_then_closed_messages(serve, kind):
+    events: list = []
+    with serve(closer_app(events)) as srv:
+        async with AsyncClient(config=CFG) as c:
+            ws = await c.websocket(ws_url(srv, f"/close-{kind}"))
+            await ws.send_text("go")
+            first = await ws.receive()
+            assert (first.type, first.close_code, first.reason) == (WSMsgType.CLOSE, 4401, "auth-failed")
+            assert ws.closed and ws.close_code == 4401 and ws.close_reason == "auth-failed"
+            for _ in range(2):
+                again = await ws.receive()
+                assert (again.type, again.close_code, again.reason) == (WSMsgType.CLOSED, 4401, "auth-failed")
+            assert ws.exception() is None
+            await ws.close()
+    await wait_until(lambda: bool(events))
+    # close() consumed the peer's CLOSE: the server's next receive() reports CLOSED.
+    assert events == [("server", 4401, "auth-failed", WSMsgType.CLOSED)]
+
+
+@pytest.mark.parametrize("kind", ["async", "sync"])
+def test_sync_close_then_closed_messages(serve, kind):
+    events: list = []
+    with serve(closer_app(events)) as srv, Client(config=CFG) as c:
+        ws = c.websocket(ws_url(srv, f"/close-{kind}"))
+        ws.send_text("go")
+        first = ws.receive()
+        assert (first.type, first.close_code, first.reason) == (WSMsgType.CLOSE, 4401, "auth-failed")
+        again = ws.receive()
+        assert (again.type, again.close_code, again.reason) == (WSMsgType.CLOSED, 4401, "auth-failed")
+        assert ws.closed and ws.close_code == 4401 and ws.close_reason == "auth-failed"
+        assert ws.exception() is None
+        assert list(ws) == []
+        ws.close()
+    assert events == [("server", 4401, "auth-failed", WSMsgType.CLOSED)]
+
+
+async def test_close_wakes_a_concurrent_receiver_with_closing(serve):
+    """Like aiohttp: close() from another task makes the pending receive() return CLOSING."""
+    with serve(closer_app([])) as srv:
+        async with AsyncClient(config=CFG) as c:
+            ws = await c.websocket(ws_url(srv, "/hold"))
+            reader = asyncio.create_task(ws.receive())
+            await asyncio.sleep(0.05)
+            await asyncio.wait_for(ws.close(4000, "stop"), 5)
+            msg = await asyncio.wait_for(reader, 1)
+            assert msg.type is WSMsgType.CLOSING
+            assert ws.closed and ws.close_code == 4000
+            assert (await ws.receive()).type is WSMsgType.CLOSED
+            assert ws.exception() is None
+
+
+async def test_async_for_ends_on_closing(serve):
+    with serve(closer_app([])) as srv:
+        async with AsyncClient(config=CFG) as c:
+            ws = await c.websocket(ws_url(srv, "/hold"))
+
+            async def loop() -> list:
+                return [m async for m in ws]
+
+            task = asyncio.create_task(loop())
+            await asyncio.sleep(0.05)
+            await ws.close()
+            assert await asyncio.wait_for(task, 2) == []
+
+
+def test_for_loop_ends_on_closing(serve):
+    with serve(closer_app([])) as srv, Client(config=CFG) as c:
+        ws = c.websocket(ws_url(srv, "/hold"))
+        got: list = []
+        t = start_receiver(lambda: got.extend(ws))
+        ws.close()
+        t.join(5)
+        assert not t.is_alive() and got == []
+
+
+def test_sync_close_wakes_a_receiver_in_another_thread_with_closing(serve):
+    with serve(closer_app([])) as srv, Client(config=CFG) as c:
+        ws = c.websocket(ws_url(srv, "/hold"))
+        got: list = []
+        t = start_receiver(lambda: got.append(ws.receive(timeout=5).type))
+        ws.close(4000)
+        t.join(5)
+        assert got == [WSMsgType.CLOSING]
+        assert ws.closed and ws.close_code == 4000
+        assert ws.receive().type is WSMsgType.CLOSED
+        assert ws.exception() is None
+
+
+# ------------------------------------------------------------------ exception() / close_reason
+def failure_app(seen: dict) -> Application:
+    app = Application()
+    cfg = WebSocketConfig(compression=False, ping_interval=None)
+
+    @app.websocket("/async")
+    async def a(request: Request) -> None:
+        ws = await request.websocket(config=cfg)
+        seen["before"] = (ws.exception(), ws.close_reason)
+        await ws.send_text("ready")  # the peer misbehaves only after this
+        msg = await ws.receive()
+        seen.update(msg=msg, exc=ws.exception(), code=ws.close_code, reason=ws.close_reason)
+
+    @app.websocket("/sync")
+    def s(request: SyncRequest) -> None:
+        ws = request.websocket(config=cfg)
+        seen["before"] = (ws.exception(), ws.close_reason)
+        ws.send_text("ready")  # the peer misbehaves only after this
+        msg = ws.receive()
+        seen.update(msg=msg, exc=ws.exception(), code=ws.close_code, reason=ws.close_reason)
+
+    return app
+
+
+@pytest.mark.parametrize("kind", ["async", "sync"])
+async def test_protocol_failure_sets_exception(serve, kind):
+    seen: dict[str, object] = {}
+    with serve(failure_app(seen)) as srv, raw_ws_client(srv.server.addresses[0].port, f"/{kind}") as s:
+        assert read_frame(s) == (1, b"ready")
+        s.sendall(b"\x81\x02hi")  # unmasked client frame: protocol error
+        opcode, payload = read_frame(s)
+        assert opcode == 8 and payload[:2] == (1002).to_bytes(2, "big")
+        await wait_until(lambda: "msg" in seen)
+    assert seen["before"] == (None, None)
+    msg = seen["msg"]
+    assert msg.type is WSMsgType.CLOSE and msg.close_code == 1002
+    assert isinstance(seen["exc"], WebSocketError) and "unmasked" in str(seen["exc"])
+    assert seen["code"] == 1002 and seen["reason"] == "unmasked frame from client"
+
+
+async def test_local_abort_is_not_an_error(serve):
+    with serve(closer_app([])) as srv:
+        async with AsyncClient(config=CFG) as c:
+            ws = await c.websocket(ws_url(srv, "/hold"))
+            ws.abort()
+            msg = await ws.receive(timeout=5)
+            assert msg.type is WSMsgType.CLOSE and msg.close_code == 1006
+            assert ws.close_code == 1006 and ws.close_reason == ""
+            assert ws.exception() is None
+        with Client(config=CFG) as sc:
+            sws = sc.websocket(ws_url(srv, "/hold"))
+            sws.abort()
+            assert sws.receive(timeout=5).close_code == 1006
+            assert sws.exception() is None
+
+
+@pytest.mark.parametrize("kind", ["async", "sync"])
+async def test_peer_drop_sets_exception(serve, kind):
+    app = Application()
+    seen: dict[str, object] = {}
+
+    @app.websocket("/async")
+    async def a(request: Request) -> None:
+        ws = await request.websocket()
+        msg = await ws.receive(timeout=5)
+        seen.update(type=msg.type, code=msg.close_code, exc=ws.exception())
+
+    @app.websocket("/sync")
+    def s(request: SyncRequest) -> None:
+        ws = request.websocket()
+        msg = ws.receive(timeout=5)
+        seen.update(type=msg.type, code=msg.close_code, exc=ws.exception())
+
+    with serve(app) as srv:
+        with raw_ws_client(srv.server.addresses[0].port, f"/{kind}"):
+            pass  # TCP closed without a close frame
+        await wait_until(lambda: bool(seen))
+    assert seen["type"] is WSMsgType.CLOSE and seen["code"] == 1006
+    assert isinstance(seen["exc"], WebSocketError)
+
+
+def test_concurrent_receive_error_is_recorded(serve):
+    with serve(closer_app([])) as srv, Client(config=CFG) as c, c.websocket(ws_url(srv, "/hold")) as ws:
+        t = start_receiver(lambda: quiet_receive(ws, 10))
+        msg = ws.receive(timeout=5)
+        assert msg.type is WSMsgType.ERROR
+        assert isinstance(ws.exception(), WebSocketError)
+        ws.close()  # wakes the first receive with CLOSING
+        t.join(5)
+        assert not t.is_alive()
+
+
+async def test_async_concurrent_receive_error_is_recorded(serve):
+    with serve(closer_app([])) as srv:
+        async with AsyncClient(config=CFG) as c, await c.websocket(ws_url(srv, "/hold")) as ws:
+            first = asyncio.create_task(ws.receive(timeout=10))
+            await asyncio.sleep(0)  # the task runs up to its (native) wait
+            msg = await ws.receive(timeout=5)
+            assert msg.type is WSMsgType.ERROR
+            assert isinstance(ws.exception(), WebSocketError)
+            await ws.close()  # wakes the first receive with CLOSING
+            assert (await asyncio.wait_for(first, 5)).type is WSMsgType.CLOSING
+
+
+def quiet_receive(ws, timeout: float) -> None:
+    with contextlib.suppress(TimeoutError):
+        ws.receive(timeout=timeout)
+
+
+# ------------------------------------------------------------------ close codes
+@pytest.mark.parametrize("code", [1000, 1001, 1003, 1007, 1011, 1014, 3000, 4000, 4401, 4999])
+def test_validate_close_accepts(code):
+    validate_close(code, "x" * 123)
+    validate_close(code, "é" * 61 + "x")  # 123 bytes of UTF-8
+
+
+@pytest.mark.parametrize("code", [0, 999, 1004, 1005, 1006, 1015, 1016, 2999, 5000, 65535])
+def test_validate_close_rejects_codes(code):
+    with pytest.raises(ValueError):
+        validate_close(code, "")
+
+
+def test_validate_close_rejects_long_reason():
+    with pytest.raises(ValueError):
+        validate_close(1000, "x" * 124)
+    with pytest.raises(ValueError):
+        validate_close(1000, "é" * 62)  # 62 characters, 124 bytes
+    with pytest.raises(ValueError):
+        validate_close(1000, b"\xff")  # not UTF-8
+    validate_close(1000, b"bytes reason")
+
+
+def app_close_code_app(events: list) -> Application:
+    app = Application()
+
+    @app.websocket("/a")
+    async def a(request: Request) -> None:
+        ws = await request.websocket()
+        msg = await ws.receive()
+        events.append(("a", msg.close_code, msg.reason))
+
+    @app.websocket("/s")
+    def s(request: SyncRequest) -> None:
+        ws = request.websocket()
+        msg = ws.receive()
+        events.append(("s", msg.close_code, msg.reason))
+
+    @app.websocket("/server-closes")
+    async def server_closes(request: Request) -> None:
+        ws = await request.websocket()
+        with pytest.raises(ValueError):
+            await ws.close(1005)
+        with pytest.raises(ValueError):
+            await ws.close(4000, "r" * 124)
+        await ws.close(4408, "claim-timeout")
+
+    @app.websocket("/sync-server-closes")
+    def sync_server_closes(request: SyncRequest) -> None:
+        ws = request.websocket()
+        with pytest.raises(ValueError):
+            ws.close(1006)
+        ws.close(4999, b"bytes")
+
+    return app
+
+
+async def test_application_close_codes_both_sides(serve):
+    events: list = []
+    with serve(app_close_code_app(events)) as srv:
+        async with AsyncClient(config=CFG) as c:
+            ws = await c.websocket(ws_url(srv, "/a"))
+            for bad in (1004, 1005, 1006, 1015, 5000, 999):
+                with pytest.raises(ValueError):
+                    await ws.close(bad)
+            assert not ws.closed  # a rejected close() leaves the socket open
+            await ws.close(4400, "claim-required")
+            ws = await c.websocket(ws_url(srv, "/server-closes"))
+            msg = await ws.receive(timeout=5)
+            assert (msg.close_code, msg.reason) == (4408, "claim-timeout")
+            ws = await c.websocket(ws_url(srv, "/sync-server-closes"))
+            msg = await ws.receive(timeout=5)
+            assert (msg.close_code, msg.reason) == (4999, "bytes")
+        with Client(config=CFG) as sc:
+            sws = sc.websocket(ws_url(srv, "/s"))
+            with pytest.raises(ValueError):
+                sws.close(1015)
+            sws.close(4001, "é" * 61)
+        await wait_until(lambda: len(events) == 2)
+    assert sorted(events) == [("a", 4400, "claim-required"), ("s", 4001, "é" * 61)]
+
+
+async def test_close_validation_happens_even_when_already_closed(serve):
+    with serve(closer_app([])) as srv:
+        async with AsyncClient(config=CFG) as c:
+            ws = await c.websocket(ws_url(srv, "/hold"))
+            await ws.close()
+            with pytest.raises(ValueError):
+                await ws.close(1006)
+            await ws.close()  # still a no-op
+
+
+# ------------------------------------------------------------------ concurrent senders
+def sink_app(results: dict) -> Application:
+    """Collects every message and checks each one is intact."""
+    app = Application()
+
+    @app.websocket("/sink")
+    async def sink(request: Request) -> None:
+        async with await request.websocket(config=WebSocketConfig(max_message_size=1 << 22)) as ws:
+            bad = 0
+            count = 0
+            per_sender: dict[str, list[int]] = {}
+            async for msg in ws:
+                data = msg.data if isinstance(msg.data, bytes) else msg.data.encode()
+                head, _, body = data.partition(b"|")
+                sender, seq, size, digest = head.decode().split(":")
+                if len(body) != int(size) or hashlib.sha256(body).hexdigest()[:16] != digest:
+                    bad += 1
+                per_sender.setdefault(sender, []).append(int(seq))
+                count += 1
+                if count == results["expect"]:
+                    break
+            results.update(bad=bad, count=count, per_sender=per_sender)
+            await ws.send_text("ok")
+
+    return app
+
+
+def frame_payload(sender: str, seq: int, *, text: bool = False) -> bytes:
+    """``sender:seq:size:digest|body``: the receiver can tell a torn or mixed message."""
+    size = random.choice((0, 1, 125, 126, 1000, 65535, 65536, 70000, 300_000))
+    body = os.urandom(size // 2).hex().encode() if text else os.urandom(size)
+    return f"{sender}:{seq}:{len(body)}:{hashlib.sha256(body).hexdigest()[:16]}|".encode() + body
+
+
+@pytest.mark.parametrize("compression", [True, False])
+async def test_concurrent_async_senders_never_interleave(serve, compression):
+    tasks, per_task = 12, 25
+    results: dict = {"expect": tasks * per_task}
+    with serve(sink_app(results)) as srv:
+        cfg = ClientConfig(trust_env=False, websocket=WebSocketConfig(compression=compression))
+        async with AsyncClient(config=cfg) as c, await c.websocket(ws_url(srv, "/sink")) as ws:
+
+            async def sender(name: str) -> None:
+                for i in range(per_task):
+                    if i % 2:
+                        await ws.send_text(frame_payload(name, i, text=True).decode())
+                    else:
+                        await ws.send_bytes(frame_payload(name, i))
+                    if random.random() < 0.2:
+                        await asyncio.sleep(0)
+
+            await asyncio.gather(*(sender(f"t{k}") for k in range(tasks)))
+            assert await ws.receive_text(timeout=30) == "ok"
+    assert results["bad"] == 0 and results["count"] == tasks * per_task
+    for seqs in results["per_sender"].values():
+        assert seqs == list(range(per_task))  # each sender's messages keep their order
+
+
+def test_concurrent_sync_senders_from_threads_never_interleave(serve):
+    threads, per_thread = 8, 25
+    results: dict = {"expect": threads * per_thread}
+    with serve(sink_app(results)) as srv, Client(config=CFG) as c, c.websocket(ws_url(srv, "/sink")) as ws:
+        errors: list[BaseException] = []
+
+        def sender(name: str) -> None:
+            try:
+                for i in range(per_thread):
+                    ws.send_bytes(frame_payload(name, i))
+            except BaseException as exc:  # pragma: no cover - reported below
+                errors.append(exc)
+
+        pool = [threading.Thread(target=sender, args=(f"th{k}",)) for k in range(threads)]
+        for t in pool:
+            t.start()
+        for t in pool:
+            t.join(60)
+        assert not errors
+        assert ws.receive_text(timeout=30) == "ok"
+    assert results["bad"] == 0 and results["count"] == threads * per_thread
+    for seqs in results["per_sender"].values():
+        assert seqs == list(range(per_thread))
+
+
+async def test_server_fan_out_from_many_tasks(serve):
+    """The server side: several tasks write to one socket while the handler reads it."""
+    app = Application()
+    tasks, per_task = 10, 30
+
+    @app.websocket("/fan")
+    async def fan(request: Request) -> None:
+        async with await request.websocket() as ws:
+
+            async def pump(k: int) -> None:
+                for i in range(per_task):
+                    await ws.send_json({"k": k, "i": i, "pad": "p" * random.choice((0, 200, 70000))})
+
+            await asyncio.gather(*(pump(k) for k in range(tasks)))
+            await ws.receive()
+
+    with serve(app) as srv:
+        async with AsyncClient(config=CFG) as c, await c.websocket(ws_url(srv, "/fan")) as ws:
+            seen: dict[int, list[int]] = {}
+            for _ in range(tasks * per_task):
+                obj = await ws.receive_json(timeout=30)
+                seen.setdefault(obj["k"], []).append(obj["i"])
+            assert seen == {k: list(range(per_task)) for k in range(tasks)}
+
+
+def test_sync_server_fan_out_from_many_threads(serve):
+    """A sync handler's socket written from several threads while another thread reads it."""
+    app = Application()
+    threads, per_thread = 8, 30
+
+    @app.websocket("/fan")
+    def fan(request: SyncRequest) -> None:
+        with request.websocket() as ws:
+
+            def pump(k: int) -> None:
+                for i in range(per_thread):
+                    ws.send_json({"k": k, "i": i, "pad": "p" * random.choice((0, 200, 70000))})
+
+            pool = [threading.Thread(target=pump, args=(k,)) for k in range(threads)]
+            for t in pool:
+                t.start()
+            for t in pool:
+                t.join(60)
+            ws.receive()
+
+    with serve(app) as srv, Client(config=CFG) as c, c.websocket(ws_url(srv, "/fan")) as ws:
+        seen: dict[int, list[int]] = {}
+        for _ in range(threads * per_thread):
+            obj = ws.receive_json(timeout=30)
+            seen.setdefault(obj["k"], []).append(obj["i"])
+        assert seen == {k: list(range(per_thread)) for k in range(threads)}
+
+
+# ------------------------------------------------------------------ per-socket heartbeat / size
+@pytest.mark.parametrize("kind", ["async", "sync"])
+async def test_server_heartbeat_closes_a_dead_peer(serve, kind):
+    seen: dict[str, object] = {}
+    app = Application()
+    cfg = WebSocketConfig(ping_interval=0.1, ping_timeout=0.2, close_timeout=0.2, compression=False)
+
+    @app.websocket("/async")
+    async def a(request: Request) -> None:
+        ws = await request.websocket(config=cfg)
+        start = time.monotonic()
+        msg = await ws.receive(timeout=10)
+        seen.update(msg=msg, exc=ws.exception(), elapsed=time.monotonic() - start)
+
+    @app.websocket("/sync")
+    def s(request: SyncRequest) -> None:
+        ws = request.websocket(config=cfg)
+        start = time.monotonic()
+        msg = ws.receive(timeout=10)
+        seen.update(msg=msg, exc=ws.exception(), elapsed=time.monotonic() - start)
+
+    with serve(app) as srv, raw_ws_client(srv.server.addresses[0].port, f"/{kind}") as sock:
+        opcode, _ = read_frame(sock)
+        assert opcode == 9  # a ping we never answer
+        await wait_until(lambda: bool(seen))
+    msg = seen["msg"]
+    assert msg.type is WSMsgType.CLOSE and msg.close_code == 1011
+    assert msg.reason == "keepalive ping timeout"
+    assert isinstance(seen["exc"], WebSocketError)
+    assert seen["elapsed"] < 3
+
+
+@contextmanager
+def silent_ws_server() -> Iterator[int]:
+    """A server that accepts the WebSocket handshake and then never answers anything."""
+    from wirehawk import _core
+
+    lsock = socket.socket()
+    lsock.bind(("127.0.0.1", 0))
+    lsock.listen()
+    conns: list[socket.socket] = []
+
+    def run() -> None:
+        try:
+            conn, _ = lsock.accept()
+        except OSError:
+            return
+        conns.append(conn)
+        head = b""
+        while b"\r\n\r\n" not in head:
+            head += conn.recv(4096)
+        key = next(
+            line.split(b":", 1)[1].strip().decode()
+            for line in head.split(b"\r\n")
+            if line.lower().startswith(b"sec-websocket-key:")
+        )
+        conn.sendall(
+            (
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {_core.ws_accept_key(key)}\r\n\r\n"
+            ).encode()
+        )
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    try:
+        yield lsock.getsockname()[1]
+    finally:
+        lsock.close()
+        for conn in conns:
+            conn.close()
+        t.join(2)
+
+
+async def test_client_heartbeat_closes_a_dead_peer():
+    with silent_ws_server() as port:
+        async with AsyncClient(config=CFG) as c:
+            cfg = WebSocketConfig(ping_interval=0.1, ping_timeout=0.2, close_timeout=0.2)
+            ws = await c.websocket(f"ws://127.0.0.1:{port}/", config=cfg)
+            msg = await ws.receive(timeout=10)
+            assert msg.type is WSMsgType.CLOSE and msg.close_code == 1011
+            assert isinstance(ws.exception(), WebSocketError)
+            assert ws.close_reason == "keepalive ping timeout"
+
+
+def test_sync_client_heartbeat_closes_a_dead_peer():
+    with silent_ws_server() as port, Client(config=CFG) as c:
+        cfg = WebSocketConfig(ping_interval=0.1, ping_timeout=0.2, close_timeout=0.2)
+        ws = c.websocket(f"ws://127.0.0.1:{port}/", config=cfg)
+        msg = ws.receive(timeout=10)
+        assert msg.type is WSMsgType.CLOSE and msg.close_code == 1011
+        assert isinstance(ws.exception(), WebSocketError)
+        assert ws.close_reason == "keepalive ping timeout"
+
+
+async def test_per_socket_max_message_size(serve):
+    app = Application()
+
+    @app.websocket("/small")
+    async def small(request: Request) -> None:
+        async with await request.websocket(config=WebSocketConfig(max_message_size=1024)) as ws:
+            async for msg in ws:
+                await ws.send_bytes(msg.data * 4)  # 4 KiB answers to the client's 1 KiB
+
+    @app.websocket("/big")
+    async def big(request: Request) -> None:
+        async with await request.websocket() as ws:
+            async for _ in ws:
+                await ws.send_bytes(b"z" * 4096)
+
+    with serve(app) as srv:
+        async with AsyncClient(config=CFG) as c:
+            ws = await c.websocket(ws_url(srv, "/small"), config=WebSocketConfig(compression=False))
+            await ws.send_bytes(os.urandom(1024))  # at the server's limit: accepted
+            assert len(await ws.receive_bytes(timeout=5)) == 4096
+            await ws.send_bytes(os.urandom(1025))  # over it: 1009
+            msg = await ws.receive(timeout=5)
+            assert msg.type is WSMsgType.CLOSE and msg.close_code == 1009
+            ws = await c.websocket(
+                ws_url(srv, "/big"), config=WebSocketConfig(max_message_size=1000, compression=False)
+            )
+            await ws.send_text("go")
+            msg = await ws.receive(timeout=5)
+            assert msg.type is WSMsgType.CLOSE and msg.close_code == 1009
+            assert isinstance(ws.exception(), WebSocketError)
+
+
+def test_per_socket_max_message_size_sync(serve):
+    app = Application()
+
+    @app.websocket("/small")
+    def small(request: SyncRequest) -> None:
+        with request.websocket(config=WebSocketConfig(max_message_size=1024)) as ws:
+            for msg in ws:
+                ws.send_bytes(msg.data * 4)
+
+    @app.websocket("/big")
+    def big(request: SyncRequest) -> None:
+        with request.websocket() as ws:
+            for _ in ws:
+                ws.send_bytes(b"z" * 4096)
+
+    with serve(app) as srv, Client(config=CFG) as c:
+        ws = c.websocket(ws_url(srv, "/small"), config=WebSocketConfig(compression=False))
+        ws.send_bytes(os.urandom(1024))
+        assert len(ws.receive_bytes(timeout=5)) == 4096
+        ws.send_bytes(os.urandom(1025))
+        msg = ws.receive(timeout=5)
+        assert msg.type is WSMsgType.CLOSE and msg.close_code == 1009
+        ws = c.websocket(ws_url(srv, "/big"), config=WebSocketConfig(max_message_size=1000, compression=False))
+        ws.send_text("go")
+        msg = ws.receive(timeout=5)
+        assert msg.type is WSMsgType.CLOSE and msg.close_code == 1009
+        assert isinstance(ws.exception(), WebSocketError)
+
+
+# ------------------------------------------------------------------ review regressions
+@pytest.mark.parametrize("kind", ["async", "sync"])
+@pytest.mark.parametrize("shape", ["fragmented", "deflated"])
+async def test_server_max_message_size_counts_fragments_and_inflated_size(serve, kind, shape):
+    seen: dict[str, object] = {}
+    app = Application()
+    cfg = WebSocketConfig(max_message_size=1024, ping_interval=None)
+
+    @app.websocket("/async")
+    async def a(request: Request) -> None:
+        ws = await request.websocket(config=cfg)
+        msg = await ws.receive(timeout=5)
+        seen.update(msg=msg, exc=ws.exception())
+
+    @app.websocket("/sync")
+    def s(request: SyncRequest) -> None:
+        ws = request.websocket(config=cfg)
+        msg = ws.receive(timeout=5)
+        seen.update(msg=msg, exc=ws.exception())
+
+    port = None
+    with serve(app) as srv:
+        port = srv.server.addresses[0].port
+        with raw_ws_client(port, f"/{kind}", deflate=shape == "deflated") as sock:
+            if shape == "fragmented":  # 600 + 600 bytes: each frame fits, the message does not
+                sock.sendall(client_frame(2, b"a" * 600, fin=False) + client_frame(0, b"b" * 600))
+            else:  # 100 KB of zeros deflate to ~100 bytes
+                co = zlib.compressobj(wbits=-15)
+                data = (co.compress(b"\0" * 100_000) + co.flush(zlib.Z_SYNC_FLUSH))[:-4]
+                assert len(data) < 1024
+                sock.sendall(client_frame(2, data, rsv1=True))
+            opcode, payload = read_frame(sock)
+            assert opcode == 8 and payload[:2] == (1009).to_bytes(2, "big")
+            await wait_until(lambda: bool(seen))
+    msg = seen["msg"]
+    assert msg.type is WSMsgType.CLOSE and msg.close_code == 1009
+    assert isinstance(seen["exc"], WebSocketError)
+
+
+@pytest.mark.parametrize("compression", [False, True])
+async def test_client_max_message_size_counts_inflated_size(serve, compression):
+    app = Application()
+
+    @app.websocket("/big")
+    async def big(request: Request) -> None:
+        async with await request.websocket() as ws:
+            async for _ in ws:
+                await ws.send_bytes(b"z" * 4096)  # deflates to a few bytes
+
+    with serve(app) as srv:
+        cfg = WebSocketConfig(max_message_size=1000, compression=compression)
+        async with AsyncClient(config=CFG) as c:
+            ws = await c.websocket(ws_url(srv, "/big"), config=cfg)
+            assert ("permessage-deflate" in ws.extensions) is compression
+            await ws.send_text("go")
+            msg = await ws.receive(timeout=5)
+            assert msg.type is WSMsgType.CLOSE and msg.close_code == 1009
+        with Client(config=CFG) as sc:
+            sws = sc.websocket(ws_url(srv, "/big"), config=cfg)
+            sws.send_text("go")
+            assert sws.receive(timeout=5).close_code == 1009
+
+
+def gated_app(gate: threading.Event) -> Application:
+    """Answers "late" only once ``gate`` is set."""
+    app = Application()
+
+    @app.websocket("/gated")
+    async def gated(request: Request) -> None:
+        async with await request.websocket() as ws:
+            async for _ in ws:
+                await asyncio.to_thread(gate.wait, 30)
+                await ws.send_text("late")
+
+    return app
+
+
+@pytest.mark.skipif(not hasattr(signal, "pthread_kill"), reason="needs pthread_kill")
+def test_sync_receive_interrupted_by_ctrl_c_keeps_the_message(serve):
+    """SIGINT is pending when the message arrives: receive() raises KeyboardInterrupt and keeps the message.
+
+    Ordered by events, not timers: the signal is sent once the main thread
+    waits in receive(), and the server answers only after that. The message
+    usually lands before receive()'s 200 ms signal poll (the path that lost
+    it before the fix); if the poll wins, no message was taken either.
+    """
+    gate = threading.Event()
+    main = threading.get_ident()
+
+    def interrupt() -> None:
+        wait_in_receive(main)
+        signal.pthread_kill(main, signal.SIGINT)
+        gate.set()  # only now may the message come
+
+    with serve(gated_app(gate)) as srv, Client(config=CFG) as c, c.websocket(ws_url(srv, "/gated")) as ws:
+        ws.send_text("go")
+        killer = threading.Thread(target=interrupt)
+        got = None
+        killer.start()
+        try:
+            with pytest.raises(KeyboardInterrupt) as info:
+                got = ws.receive(timeout=30)
+        finally:
+            killer.join(30)
+        assert got is None
+        assert any(entry.name == "receive" for entry in info.traceback)  # raised by receive() itself
+        msg = ws.receive(timeout=10)  # nothing was lost
+        assert (msg.type, msg.data) == (WSMsgType.TEXT, "late")
+
+
+async def test_async_receive_loop_that_ignores_closing_cannot_spin(serve):
+    """Like aiohttp: receives past the end yield to the loop, then raise instead of spinning forever."""
+    with serve(closer_app([])) as srv:
+        async with AsyncClient(config=CFG) as c:
+            ws = await c.websocket(ws_url(srv, "/hold"))
+            count = 0
+
+            async def reader() -> None:
+                nonlocal count
+                while True:
+                    msg = await ws.receive()
+                    count += 1
+                    if msg.type is WSMsgType.CLOSE:  # never true: this task sees CLOSING, then CLOSED
+                        return
+
+            task = asyncio.create_task(reader())
+            await asyncio.sleep(0.05)
+            await asyncio.wait_for(ws.close(), 5)  # would never return if the reader spun
+            with pytest.raises(WebSocketClosed):
+                await asyncio.wait_for(task, 5)
+            assert count < 10
+
+
+def test_sync_receive_past_the_end_raises(serve):
+    with serve(closer_app([])) as srv, Client(config=CFG) as c:
+        ws = c.websocket(ws_url(srv, "/hold"))
+        ws.close()
+        types = []
+        with pytest.raises(WebSocketClosed):
+            for _ in range(10):
+                types.append(ws.receive().type)
+        assert types == [WSMsgType.CLOSED] * 4
+
+
+async def test_async_receive_past_the_end_raises(serve):
+    with serve(closer_app([])) as srv:
+        async with AsyncClient(config=CFG) as c:
+            ws = await c.websocket(ws_url(srv, "/hold"))
+            await ws.close()
+            types = []
+            with pytest.raises(WebSocketClosed):
+                for _ in range(10):
+                    types.append((await ws.receive()).type)
+            assert types == [WSMsgType.CLOSED] * 4
+
+
+@pytest.mark.parametrize("timeout", [math.inf, 1e10, 1e300])
+async def test_huge_receive_timeouts_mean_no_timeout(serve, timeout):
+    with serve(drip_app()) as srv:
+        with Client(config=CFG) as c, c.websocket(ws_url(srv, "/quiet")) as ws:
+            ws.send_text("a")
+            assert ws.receive_text(timeout=timeout) == "a"
+        async with AsyncClient(config=CFG) as ac, await ac.websocket(ws_url(srv, "/quiet")) as aws:
+            await aws.send_text("a")
+            assert await aws.receive_text(timeout=timeout) == "a"
+
+
+async def test_nan_receive_timeout_is_rejected(serve):
+    with serve(drip_app()) as srv:
+        with Client(config=CFG) as c, c.websocket(ws_url(srv, "/quiet")) as ws:
+            with pytest.raises(ValueError):
+                ws.receive(timeout=math.nan)
+        async with AsyncClient(config=CFG) as ac, await ac.websocket(ws_url(srv, "/quiet")) as aws:
+            with pytest.raises(ValueError):
+                await aws.receive(timeout=math.nan)
+
+
+class EchoLessPeer:
+    """A raw server that completes the handshake, then either stays silent or drops TCP on the first frame."""
+
+    def __init__(self, mode: str) -> None:
+        from wirehawk import _core
+
+        self._core = _core
+        self.mode = mode
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen()
+        self.port = self.sock.getsockname()[1]
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def run(self) -> None:
+        try:
+            conn, _ = self.sock.accept()
+        except OSError:
+            return
+        with conn:
+            head = b""
+            while b"\r\n\r\n" not in head:
+                head += conn.recv(4096)
+            key = next(
+                line.split(b":", 1)[1].strip().decode()
+                for line in head.split(b"\r\n")
+                if line.lower().startswith(b"sec-websocket-key:")
+            )
+            conn.sendall(
+                (
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                    f"Sec-WebSocket-Accept: {self._core.ws_accept_key(key)}\r\n\r\n"
+                ).encode()
+            )
+            if self.mode == "drop":
+                conn.recv(100)  # our close frame: drop TCP without answering
+            else:
+                time.sleep(3)
+
+    def close(self) -> None:
+        self.sock.close()
+        self.thread.join(5)
+
+
+EXPECTED_NO_ECHO = {"silent": "close handshake timeout", "drop": "connection lost"}
+
+
+@pytest.mark.parametrize("mode", ["silent", "drop"])
+async def test_close_without_the_peers_close_frame_is_abnormal(mode):
+    """RFC 6455 7.1.5: no close frame received means 1006, and exception() says why."""
+    peer = EchoLessPeer(mode)
+    try:
+        cfg = WebSocketConfig(compression=False, close_timeout=0.3)
+        async with AsyncClient(config=CFG) as c:
+            ws = await c.websocket(f"ws://127.0.0.1:{peer.port}/", config=cfg)
+            await asyncio.wait_for(ws.close(1000, "bye"), 5)
+            assert (ws.close_code, ws.close_reason) == (1006, EXPECTED_NO_ECHO[mode])
+            assert isinstance(ws.exception(), WebSocketError)
+    finally:
+        peer.close()
+
+
+@pytest.mark.parametrize("mode", ["silent", "drop"])
+def test_sync_close_without_the_peers_close_frame_is_abnormal(mode):
+    peer = EchoLessPeer(mode)
+    try:
+        cfg = WebSocketConfig(compression=False, close_timeout=0.3)
+        with Client(config=CFG) as c:
+            ws = c.websocket(f"ws://127.0.0.1:{peer.port}/", config=cfg)
+            ws.close(1000, "bye")
+            assert (ws.close_code, ws.close_reason) == (1006, EXPECTED_NO_ECHO[mode])
+            assert isinstance(ws.exception(), WebSocketError)
+    finally:
+        peer.close()
+
+
+def late_receives(ws, go: threading.Barrier, got: list) -> None:
+    go.wait()
+    for _ in range(3):
+        with contextlib.suppress(WebSocketClosed):
+            got.append(ws.receive(timeout=5).type)
+
+
+def test_sync_receive_racing_close_answers_closing(serve):
+    """A receive() that starts while close() runs in another thread answers CLOSING, never ERROR."""
+    for _ in range(20):
+        with serve(closer_app([])) as srv, Client(config=CFG) as c:
+            ws = c.websocket(ws_url(srv, "/hold"))
+            got: list = []
+            go = threading.Barrier(2)
+
+            t = threading.Thread(target=late_receives, args=(ws, go, got))
+            t.start()
+            go.wait()
+            ws.close()
+            t.join(5)
+            assert WSMsgType.ERROR not in got
+            assert ws.exception() is None
