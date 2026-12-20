@@ -357,10 +357,10 @@ python scripts/sync_readme.py --check   # meta/README.md is generated: edit READ
 ```
 
 CI (`.github/workflows/`): `ci.yml` runs lint, the test suite on Linux
-x86_64/aarch64 and macOS for CPython 3.12–3.15 (with a 90% coverage
-gate), ASan/UBSan and fuzz smoke tests; `wheels.yml` builds the release
-artefacts (see above) with cibuildwheel and runs the full pytest suite against every
-`wirehawk-core` wheel, including musllinux;
+x86_64/aarch64 and macOS for CPython 3.12–3.15 (with a 99% Python line coverage
+gate on Linux x86_64 with CPython 3.14), ASan/UBSan and fuzz smoke tests;
+`wheels.yml` builds the release artefacts (see above) with cibuildwheel and runs
+the full pytest suite against every `wirehawk-core` wheel, including musllinux;
 `native-deps.yml` checks the C/C++ libraries pinned in
 `core/cmake/WirehawkDeps.cmake` weekly (`python scripts/check_native_deps.py`)
 and keeps one issue listing outdated ones; `release-drafter.yml` keeps the
