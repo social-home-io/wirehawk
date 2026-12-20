@@ -7,11 +7,13 @@ import asyncio
 import base64
 import contextlib
 import hashlib
+import linecache
 import math
 import os
 import random
 import signal
 import socket
+import sys
 import threading
 import time
 import zlib
@@ -86,18 +88,33 @@ def raw_ws_client(port: int, path: str, *, deflate: bool = False) -> Iterator[so
         yield s
 
 
+def wait_in_receive(ident: int, timeout: float = 10.0) -> None:
+    """Return once thread ``ident`` is in a sync ``receive()``'s native wait.
+
+    Ordering by observation instead of by sleeping: slow CI runners can take
+    any time to get a thread there. The innermost Python frame of a thread
+    blocked in the native call is ``receive()`` on its ``receive_sync`` line.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        frame = sys._current_frames().get(ident)
+        if (
+            frame is not None
+            and frame.f_code.co_name == "receive"
+            and frame.f_code.co_filename.endswith(os.path.join("wirehawk", "websocket.py"))
+            and "receive_sync(" in linecache.getline(frame.f_code.co_filename, frame.f_lineno)
+        ):
+            return
+        time.sleep(0.001)
+    raise AssertionError("the thread never blocked in receive()")
+
+
 def start_receiver(receive) -> threading.Thread:
-    """Run ``receive`` in a thread and return once it is (almost surely) blocked in it."""
-    started = threading.Event()
-
-    def run() -> None:
-        started.set()
-        receive()
-
-    t = threading.Thread(target=run)
+    """Run ``receive`` in a thread and return once it is blocked in ``receive()``."""
+    t = threading.Thread(target=receive)
     t.start()
-    started.wait(5)
-    time.sleep(0.1)  # from the event to the native receive is a few microseconds
+    assert t.ident is not None
+    wait_in_receive(t.ident)
     return t
 
 
@@ -120,7 +137,9 @@ def drip_app() -> Application:
             async for msg in ws:
                 n = int(msg.data)
                 for i in range(n):
-                    if random.random() < 0.3:
+                    if i % 50 == 25:
+                        await asyncio.sleep(0.05)  # far above the client's timeouts: some must expire
+                    elif random.random() < 0.3:
                         await asyncio.sleep(random.random() * 0.004)
                     await ws.send_json({"i": i})
 
@@ -472,25 +491,25 @@ async def test_peer_drop_sets_exception(serve, kind):
 
 def test_concurrent_receive_error_is_recorded(serve):
     with serve(closer_app([])) as srv, Client(config=CFG) as c, c.websocket(ws_url(srv, "/hold")) as ws:
-        t = threading.Thread(target=quiet_receive, args=(ws, 0.5))
-        t.start()
-        time.sleep(0.1)
-        msg = ws.receive(timeout=0.2)
+        t = start_receiver(lambda: quiet_receive(ws, 10))
+        msg = ws.receive(timeout=5)
         assert msg.type is WSMsgType.ERROR
         assert isinstance(ws.exception(), WebSocketError)
-        t.join(2)
+        ws.close()  # wakes the first receive with CLOSING
+        t.join(5)
+        assert not t.is_alive()
 
 
 async def test_async_concurrent_receive_error_is_recorded(serve):
     with serve(closer_app([])) as srv:
         async with AsyncClient(config=CFG) as c, await c.websocket(ws_url(srv, "/hold")) as ws:
-            first = asyncio.create_task(ws.receive(timeout=0.5))
-            await asyncio.sleep(0.05)
-            msg = await ws.receive(timeout=0.2)
+            first = asyncio.create_task(ws.receive(timeout=10))
+            await asyncio.sleep(0)  # the task runs up to its (native) wait
+            msg = await ws.receive(timeout=5)
             assert msg.type is WSMsgType.ERROR
             assert isinstance(ws.exception(), WebSocketError)
-            with pytest.raises(TimeoutError):
-                await first
+            await ws.close()  # wakes the first receive with CLOSING
+            assert (await asyncio.wait_for(first, 5)).type is WSMsgType.CLOSING
 
 
 def quiet_receive(ws, timeout: float) -> None:
@@ -945,14 +964,15 @@ async def test_client_max_message_size_counts_inflated_size(serve, compression):
             assert sws.receive(timeout=5).close_code == 1009
 
 
-def delayed_echo_app() -> Application:
+def gated_app(gate: threading.Event) -> Application:
+    """Answers "late" only once ``gate`` is set."""
     app = Application()
 
-    @app.websocket("/later")
-    async def later(request: Request) -> None:
+    @app.websocket("/gated")
+    async def gated(request: Request) -> None:
         async with await request.websocket() as ws:
-            async for msg in ws:
-                await asyncio.sleep(float(msg.data))
+            async for _ in ws:
+                await asyncio.to_thread(gate.wait, 30)
                 await ws.send_text("late")
 
     return app
@@ -960,21 +980,34 @@ def delayed_echo_app() -> Application:
 
 @pytest.mark.skipif(not hasattr(signal, "pthread_kill"), reason="needs pthread_kill")
 def test_sync_receive_interrupted_by_ctrl_c_keeps_the_message(serve):
-    """SIGINT pending when the message arrives (before the 200 ms signal poll): the message stays."""
-    with serve(delayed_echo_app()) as srv, Client(config=CFG) as c, c.websocket(ws_url(srv, "/later")) as ws:
-        ws.send_text("0.1")
-        main = threading.get_ident()
-        timer = threading.Timer(0.03, lambda: signal.pthread_kill(main, signal.SIGINT))
+    """SIGINT is pending when the message arrives: receive() raises KeyboardInterrupt and keeps the message.
+
+    Ordered by events, not timers: the signal is sent once the main thread
+    waits in receive(), and the server answers only after that. The message
+    usually lands before receive()'s 200 ms signal poll (the path that lost
+    it before the fix); if the poll wins, no message was taken either.
+    """
+    gate = threading.Event()
+    main = threading.get_ident()
+
+    def interrupt() -> None:
+        wait_in_receive(main)
+        signal.pthread_kill(main, signal.SIGINT)
+        gate.set()  # only now may the message come
+
+    with serve(gated_app(gate)) as srv, Client(config=CFG) as c, c.websocket(ws_url(srv, "/gated")) as ws:
+        ws.send_text("go")
+        killer = threading.Thread(target=interrupt)
         got = None
-        timer.start()
+        killer.start()
         try:
-            with pytest.raises(KeyboardInterrupt):
-                got = ws.receive(timeout=5)
-                time.sleep(1)  # (before the fix: the interrupt surfaced here, after the message was taken)
+            with pytest.raises(KeyboardInterrupt) as info:
+                got = ws.receive(timeout=30)
         finally:
-            timer.join()
+            killer.join(30)
         assert got is None
-        msg = ws.receive(timeout=2)
+        assert any(entry.name == "receive" for entry in info.traceback)  # raised by receive() itself
+        msg = ws.receive(timeout=10)  # nothing was lost
         assert (msg.type, msg.data) == (WSMsgType.TEXT, "late")
 
 
