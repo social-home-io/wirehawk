@@ -131,7 +131,9 @@ async with AsyncClient(resolver=resolver) as c:
 * **No lookup threads, every lookup ends.** A lookup is a few non-blocking
   sockets and a timer on the I/O loop. It ends when it is answered, when
   the connect timeout expires (`ConnectTimeout`; lookup plus connect stay
-  within `Timeout.connect`), when its request is cancelled, or when the
+  within `Timeout.connect`), when `Timeout.total` expires first
+  (`TotalTimeout`; queued lookups and retries included), when its request
+  is cancelled, or when the
   client is closed (`ConnectionClosedError`), and then it stops querying
   at once (its sockets are closed). A name whose server never answers
   costs a socket and a timer until its deadline and never delays other

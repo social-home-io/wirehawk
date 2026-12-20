@@ -28,6 +28,7 @@ from wirehawk import (
     ConnectTimeout,
     InvalidRequestError,
     RequestCancelledError,
+    TotalTimeout,
     _core,
 )
 from wirehawk.client import (
@@ -39,6 +40,7 @@ from wirehawk.client import (
     Limits,
     ProxyConfig,
     Response,
+    RetryConfig,
     Timeout,
     public_address_only,
 )
@@ -611,6 +613,119 @@ async def test_close_mid_lookup(kind: str, filtered: bool) -> None:
         asked = dns.count("slow.test")
         await asyncio.sleep(0.4)
         assert dns.count("slow.test") == asked
+
+
+# ---------------------------------------------------------------- Timeout.total
+@pytest.mark.parametrize("filtered", [False, True], ids=["plain", "filtered"])
+@pytest.mark.parametrize("total_first", [True, False], ids=["total-first", "connect-first"])
+async def test_silent_server_ends_at_the_earlier_deadline(kind: str, total_first: bool, filtered: bool) -> None:
+    """The lookup waits at most min(connect, total); the earlier one names the error.
+
+    Filtered: the client resolves (and its lookup is bounded) itself. Plain:
+    the pool's dial resolves, and the request's total deadline abandons it.
+    """
+    timeout = Timeout(connect=5, total=0.3) if total_first else Timeout(connect=0.3, total=5)
+    extra = {"address_filter": allow_all} if filtered else {}
+    with fake_dns({"slow.test": "drop"}) as dns:
+        async with driver(kind, dns, {"timeout": 0.1, "tries": 16}, timeout=timeout, **extra) as c:
+            started = time.monotonic()
+            with pytest.raises(TotalTimeout if total_first else ConnectTimeout) as info:
+                await c.get("http://slow.test:1/")
+            elapsed = time.monotonic() - started
+            await asyncio.sleep(0.15)
+            asked = dns.count("slow.test")
+            await asyncio.sleep(0.4)
+            assert dns.count("slow.test") == asked  # the lookup ended with the deadline
+    assert 0.25 <= elapsed < 1.3
+    if total_first and filtered:
+        assert isinstance(info.value.__cause__, ConnectTimeout)
+    if not total_first:
+        assert not isinstance(info.value, TotalTimeout)
+
+
+async def test_queued_lookup_ends_at_the_total_deadline(kind: str) -> None:
+    """A lookup queued for a slot (all 256 busy) is bounded by Timeout.total too."""
+    with fake_dns({f"n{i}.test": "drop" for i in range(256)} | {"late.test": "drop"}) as dns:
+        async with driver(
+            kind,
+            dns,
+            {"timeout": 1.0, "tries": 16},
+            address_filter=allow_all,
+            io_threads=1,
+            timeout=Timeout(connect=10, total=0.3),
+        ) as c:
+            pool = c.client._pool_for(_url("http://n0.test/"))
+            with ThreadPoolExecutor(max_workers=256) as busy:
+                loop = asyncio.get_running_loop()
+                holders = [loop.run_in_executor(busy, pool.resolve_sync, f"n{i}.test", 30.0) for i in range(256)]
+                while sum(dns.count(f"n{i}.test") > 0 for i in range(256)) < 256:
+                    await asyncio.sleep(0.01)
+                started = time.monotonic()
+                with pytest.raises(TotalTimeout):
+                    await c.get("http://late.test:1/")
+                elapsed = time.monotonic() - started
+                assert dns.count("late.test") == 0  # never left the queue
+                await c.close()
+                done = await asyncio.gather(*holders, return_exceptions=True)
+    assert all(isinstance(e, ConnectionClosedError) for e in done)
+    assert 0.25 <= elapsed < 1.3
+
+
+@pytest.mark.parametrize("fail_first", [False, True], ids=["first-attempt", "retry"])
+async def test_pinned_retries_resolve_natively_within_total(kind: str, monkeypatch, fail_first: bool) -> None:
+    """Every attempt resolves through the native resolver, is vetted and pinned, inside Timeout.total."""
+    refusal = ConnectError("first pinned dial refused")
+    pins: list[list[str]] = []
+    vetted: list[Any] = []
+    original = BaseClient._pool_for
+
+    class RecordingPool:
+        def __init__(self, pool: Any) -> None:
+            self.pool = pool
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.pool, name)  # resolve / resolve_sync: the native resolver
+
+        def record(self, connect_to: list[str]) -> None:
+            pins.append(connect_to)
+            if fail_first and len(pins) == 1:
+                raise refusal
+
+        def request(self, *args: Any, connect_to: list[str]) -> Any:
+            self.record(connect_to)
+            return self.pool.request(*args, connect_to=connect_to)
+
+        def request_sync(self, *args: Any, connect_to: list[str]) -> Any:
+            self.record(connect_to)
+            return self.pool.request_sync(*args, connect_to=connect_to)
+
+    def vet(host: str, address: Any, port: int) -> bool:
+        vetted.append(address)
+        return True
+
+    monkeypatch.setattr(BaseClient, "_pool_for", lambda self, url: RecordingPool(original(self, url)))
+    with fake_dns({"svc.test": {"a": ["127.0.0.1"]}}) as dns, socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        sock.listen()  # TCP connects, but no response arrives before the deadline
+        port = sock.getsockname()[1]
+        async with driver(
+            kind,
+            dns,
+            address_filter=vet,
+            dns_cache_ttl=None,  # every attempt looks the name up again
+            retries=RetryConfig(connect_retries=10, backoff_factor=0.05),
+            timeout=Timeout(total=0.4),
+        ) as c:
+            started = time.monotonic()
+            with pytest.raises(TotalTimeout) as info:
+                await c.get(f"http://svc.test:{port}/")
+            elapsed = time.monotonic() - started
+    attempts = 2 if fail_first else 1
+    assert pins == [["127.0.0.1"]] * attempts
+    assert vetted == [ip("127.0.0.1")] * attempts
+    assert dns.count("svc.test") == 2 * attempts  # A + AAAA, natively, per attempt
+    assert info.value.__cause__ is (refusal if fail_first else None)
+    assert elapsed < 1.4
 
 
 # ---------------------------------------------------------------- the client's DNS cache
