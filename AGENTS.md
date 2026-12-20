@@ -88,7 +88,7 @@ Known gaps (close them in their own pull requests; don't copy them):
 
 - APIs that don't follow the naming above yet (they move to the pairs above):
   - Form-specific classes and helpers with a plain name: `wirehawk.client.Client`,
-    `wirehawk.web.Request`, `View`, `Middleware`, `StreamResponse`, `TestClient`,
+    `wirehawk.web.Request`, `View`, `Middleware`, `TestClient`,
     `BodyReader`, `MultipartReader`, `BodyPartReader`, `make_mocked_request`,
     `WirehawkClientFactory`, `WirehawkServerFactory`, the `wirehawk_client` and
     `wirehawk_server` fixtures. The shared data class `wirehawk.client.Request` keeps its
@@ -101,13 +101,9 @@ Known gaps (close them in their own pull requests; don't copy them):
     `start_threaded()` / `stop_threaded()` / `run()` / `run_single()`; `start()` refuses
     threaded mode) and `TestServer` (`start_sync()` / `close_sync()`).
   - `AsyncClient.aclose()` and `TestClient.aclose()` become `close()`.
-  - `wirehawk.web.Response`, `FileResponse` and `EventSourceResponse` inherit the async
-    `prepare()` / `write()` / `write_eof()` of `StreamResponse`.
-  - `send_sync()` / `send_async()` on the server responses and `MockRouter` are internal
-    hooks; don't call or copy them (they become private).
+  - `send_sync()` / `send_async()` on `MockRouter` are internal hooks; don't call or copy
+    them (they become private).
   - `AsyncResolver` works with both clients; it gets a descriptive name.
-- `StreamResponse.prepare()` / `write()` exist only for async handlers. Sync handlers can
-  only stream by returning an iterable `content=`.
 - The module-level helpers in `wirehawk.client.api` (`wirehawk.get()` & co.) are sync only.
 - The `wirehawk_server` fixture is async only (it becomes `wirehawk_async_server`, with a
   `wirehawk_sync_server` sibling).

@@ -169,7 +169,9 @@ Headers are passed as given (`Host` sets `request.host`, default `localhost`;
 Both helpers support `request.content` and `request.multipart()` and use
 the application's body limit. You can change it with
 `request.set_max_body_size()` before the first read.
-A response can be prepared and written (the output is discarded),
+A response can be prepared and written (the output is discarded): `prepare()`,
+`write()` and `write_eof()` on a mocked `Request`, `prepare_sync()`,
+`write_sync()` and `write_eof_sync()` on a mocked `SyncRequest`;
 `request.abort()` sets `request.aborted` (later response writes raise
 `ConnectionClosedError`, as on a served request), and `request.websocket()` raises
 `RuntimeError` (test WebSockets through a client). Arguments no server would

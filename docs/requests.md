@@ -147,9 +147,9 @@ def upload_sync(request: SyncRequest) -> Response:
 ## Aborting a request
 
 `request.abort()` (on `Request` and `SyncRequest`, from handlers or
-middlewares, before or after `prepare()`, from any thread) drops the exchange
-without sending (or finishing) a response, e.g. for a reader that stalls
-mid-body. HTTP/1.x closes the connection (FIN; unsent bytes are discarded,
+middlewares, before or after `prepare()` / `prepare_sync()`, from any thread)
+drops the exchange without sending (or finishing) a response, e.g. for a
+reader that stalls mid-body. HTTP/1.x closes the connection (FIN; unsent bytes are discarded,
 like aiohttp's `request.transport.close()`; a body delimited only by the
 connection closing, as on HTTP/1.0 without `Content-Length`, ends with a RST
 instead so it never reads as complete; with pipelining, an earlier response
@@ -159,9 +159,9 @@ lost too), HTTP/2 resets the stream (`RST_STREAM`
 requests on an HTTP/2 or HTTP/3 connection go on unless you pass
 `connection=True` (`GOAWAY` / `CONNECTION_CLOSE`). The first call counts (a
 later `connection=True` does not escalate), and once the complete response was
-handed over (`write_eof()` returned) `abort()` does nothing; an abort racing
-that completion from another thread is best effort (it may be reported as
-aborted although the client got the whole response).
+handed over (`write_eof()` or `write_eof_sync()` returned) `abort()` does
+nothing; an abort racing that completion from another thread is best effort
+(it may be reported as aborted although the client got the whole response).
 
 An abort before response preparation skips `on_response_prepare` hooks, even
 if the handler then tries to send a response. Once the protocol has rejected
