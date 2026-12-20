@@ -225,7 +225,7 @@ def session_app(events: list) -> Application:
             async for msg in ws:  # iterate until the client's close frame
                 await ws.send_text(f"echo:{msg.data}")
             events.append(("a-closed", ws.closed, ws.close_code))
-            again = await ws.receive()  # cached close message
+            again = await ws.receive()  # CLOSE was delivered: CLOSED from now on
             events.append(("a-again", again.type, again.close_code, again.reason))
             try:
                 await ws.send_text("late")
@@ -276,7 +276,7 @@ def _expected_events(side: str) -> list:
     return [
         (f"{side}-bin-json", [1, 2]),
         (f"{side}-closed", True, 4001),
-        (f"{side}-again", WSMsgType.CLOSE, 4001, "done"),
+        (f"{side}-again", WSMsgType.CLOSED, 4001, "done"),
         (f"{side}-late", 4001),
         (f"{side}-json-after-close", 4001),
     ]
@@ -333,7 +333,7 @@ async def test_session_api_async_client(serve, side):
                 await ws.close(4001, "done")
                 assert ws.closed and ws.close_code == 4001
                 await ws.close()  # no-op
-                assert (await ws.receive()).type is WSMsgType.CLOSE
+                assert (await ws.receive()).type is WSMsgType.CLOSED  # close() consumed the CLOSE
                 with pytest.raises(WebSocketClosed) as info:
                     await ws.send_bytes(b"late")
                 assert info.value.code == 4001
@@ -542,9 +542,9 @@ class SilentPeer:
         self.thread.join(2)
 
 
-async def test_concurrent_receive_is_an_error_and_close_stops_draining():
+async def test_concurrent_receive_is_an_error_and_close_wakes_the_receiver():
     peer = SilentPeer()
-    cfg = ClientConfig(trust_env=False, websocket=WebSocketConfig(compression=False))
+    cfg = ClientConfig(trust_env=False, websocket=WebSocketConfig(compression=False, close_timeout=0.2))
     try:
         async with AsyncClient(config=cfg) as c:
             ws = await c.websocket(f"ws://127.0.0.1:{peer.port}/")
@@ -554,12 +554,14 @@ async def test_concurrent_receive_is_an_error_and_close_stops_draining():
             second = asyncio.Task(ws.receive_text(), loop=loop, eager_start=True)
             with pytest.raises(WebSocketError, match="concurrent receive"):
                 await second
-            # close(): the drain receive() collides with the pending one -> ERROR -> stop draining.
-            await ws.close(1000)
-            assert not first.done()
-            ws.abort()
+            # close(): the pending receive answers CLOSING; the drain waits for the
+            # silent peer's close frame only up to close_timeout.
+            await asyncio.wait_for(ws.close(1000), 5)
             with pytest.raises(WebSocketClosed) as info:
                 await first
-            assert info.value.code == 1000  # the code this side sent in its close frame
+            assert info.value.code == 1000
+            # The silent peer never sent a close frame: 1006 (RFC 6455 7.1.5).
+            assert ws.closed and (ws.close_code, ws.close_reason) == (1006, "close handshake timeout")
+            assert isinstance(ws.exception(), WebSocketError)
     finally:
         peer.close()
