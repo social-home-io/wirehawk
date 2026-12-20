@@ -97,27 +97,41 @@ handshake, HTTP/2 and HTTP/3 (forced or via Alt-Svc) connect, the same way
 for `Client` and `AsyncClient`. A pooled keep-alive connection is only
 reused by a request when the address it is connected to is among that
 request's vetted addresses (so rotating DNS answers keep their connection,
-and a filter that changes its mind applies to the next request);
-connection limits still count per host.
+and a filter that changes its mind applies to the next request).
+Connection limits still count per host; requests with different vetted
+addresses dial separately, a failed dial only fails requests with the same
+addresses, and when a limit blocks a dial, idle connections to addresses
+the waiting requests may not use are closed to make room.
 
 * Without `resolver`, the system resolver (`getaddrinfo`) runs on up to 16
-  background threads, so one name that is slow to resolve does not hold up
-  other requests. Answers are cached per name for 10 seconds (at most 1024
-  names) and concurrent lookups of one name share one call; only the answer
-  is cached, `address_filter` still runs on every request. Waiting is
-  bounded by the connect timeout (`ConnectTimeout`, the connect then gets
-  its own); a lookup that never returns keeps one thread.
-* `resolver(host, port) -> addresses` replaces it (strings or `ipaddress`
-  objects in preference order; raise `OSError` for "no such name"). It is
-  called on every request, without caching: cache in the resolver if
-  needed. A static answer pins a host to an address of your choice:
-  `resolver=lambda host, port: ["203.0.113.7"]`. Both clients call a plain
-  function directly (under `AsyncClient` it runs on, and blocks, the event
-  loop: keep it fast or make it `async`). Only `AsyncClient` takes a
-  coroutine function (awaited, bounded by the connect timeout); `Client`
-  refuses one with `TypeError` at construction. A `TimeoutError` from a
-  resolver becomes `ConnectTimeout`, any other `OSError` a `ConnectError`,
-  in both clients.
+  process-wide background threads (idle ones exit after 30 s), so one name
+  that is slow to resolve does not hold up other requests; concurrent
+  lookups of one name share one call. A lookup whose callers all gave up
+  (timeout, cancellation) is dropped before it starts, and at most 256
+  lookups wait for a thread: beyond that a new name fails at once with
+  `ConnectError`. A lookup that never returns keeps one thread.
+* Each client caches those answers per host name for `dns_cache_ttl`
+  seconds (default 10, like aiohttp's `ttl_dns_cache`; `None` or `0`
+  disables the cache; at most 1024 names). Only the answer is cached:
+  `address_filter` still runs, and the request is still pinned, on every
+  request. The cache belongs to the client: its TTL and
+  `client.clear_dns_cache(host=None)` (one host, or every host; on `Client`
+  and `AsyncClient`) never affect another client.
+* Resolving counts against the connect timeout: what the lookup took is
+  taken off the connect's budget, so lookup plus connect stay within
+  `Timeout.connect`.
+* `resolver(host, port) -> addresses` replaces the system resolver
+  (strings or `ipaddress` objects in preference order; raise `OSError` for
+  "no such name"). It is called on every request and not cached: cache in
+  the resolver if needed. A static answer pins a host to an address of your
+  choice: `resolver=lambda host, port: ["203.0.113.7"]`. Both clients call
+  a plain function directly: the connect timeout cannot interrupt it (an
+  overrun is a `ConnectTimeout` once it returns), and under `AsyncClient`
+  it runs on, and blocks, the event loop: keep it fast or make it `async`.
+  Only `AsyncClient` takes a coroutine function (awaited, cancelled at the
+  connect timeout); `Client` refuses one with `TypeError` at construction.
+  A `TimeoutError` from a resolver becomes `ConnectTimeout`, any other
+  `OSError` a `ConnectError`, in both clients.
 * A pinned request ignores an Alt-Svc HTTP/3 endpoint on another port than
   the origin's (the filter vetted the origin's port), and keeps using TCP.
 * Addresses reach the filter normalised: IPv4-mapped IPv6

@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
 import inspect
 import time
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import Any, Unpack
 
+from wirehawk import _core
 from wirehawk._runtime import LoopBridge
 from wirehawk.exceptions import AddressBlockedError, ConnectError, ConnectTimeout
 from wirehawk.http import URL, HeadersInput, QueryParams
@@ -75,9 +75,9 @@ class AsyncClient(BaseClient):
             try:
                 if interceptor is None:
                     if self._pinning:
-                        pin = await self._connect_to(request.url, args[-1].connect_timeout)
+                        pin, opts = await self._connect_to(request.url, args[-1])
                         fut = bridge.loop.create_future()
-                        handle = pool.request(*args, bridge.native, fut, connect_to=pin)
+                        handle = pool.request(*args[:-1], opts, bridge.native, fut, connect_to=pin)
                     else:
                         fut = bridge.loop.create_future()
                         handle = pool.request(*args, bridge.native, fut)
@@ -100,22 +100,28 @@ class AsyncClient(BaseClient):
                 await asyncio.sleep(delay)
         return self._response(native, request, time.perf_counter() - start, bridge)
 
-    async def _connect_to(self, url: URL, timeout: float) -> list[str]:
+    async def _connect_to(self, url: URL, options: _core.RequestOptions) -> tuple[list[str], _core.RequestOptions]:
         """Resolve ``url``'s host and vet the answer: the addresses to pin the connect to.
 
-        Mirrors ``Client._connect_to``; only the waiting differs.
+        Returns them with ``options`` charged for the lookup time. Mirrors
+        ``Client._connect_to``; only the waiting differs.
         """
         pinned = self._pin_literal(url)
         if pinned is not None:
-            return pinned
+            return pinned, options
         resolver = self.config.resolver
+        timeout = options.connect_timeout
+        started = time.monotonic()
         try:
             if resolver is None:
-                answer: object = system_resolver.lookup(url.host)
-                if isinstance(answer, concurrent.futures.Future):
-                    # Shielded: giving up must not cancel a lookup other requests share.
-                    async with asyncio.timeout(timeout):
-                        answer = await asyncio.shield(asyncio.wrap_future(answer))
+                cache = self._dns_cache
+                answer: object = cache.get(url.host)
+                if answer is None:
+                    generation = cache.generation
+                    claim = system_resolver.lookup(url.host)
+                    fresh = await claim.wait_async(timeout)
+                    cache.put(url.host, fresh, generation)
+                    answer = fresh
             else:
                 answer = resolver(url.host, url.effective_port)
                 if inspect.isawaitable(answer):
@@ -125,7 +131,8 @@ class AsyncClient(BaseClient):
             raise ConnectTimeout(f"timed out resolving {url.host}") from exc
         except OSError as exc:
             raise self._resolver_error(url, exc) from exc
-        return self._pin_vet(url, answer)
+        pin = self._pin_vet(url, answer)
+        return pin, self._charge_lookup(url, options, time.monotonic() - started)
 
     async def request(
         self,
@@ -211,9 +218,9 @@ class AsyncClient(BaseClient):
         handshake = self._websocket_open(url, headers, subprotocols, config, timeout)
         bridge = self._loop_bridge()
         if self._pinning:
-            pin = await self._connect_to(handshake.url, handshake.options.connect_timeout)
+            pin, opts = await self._connect_to(handshake.url, handshake.options)
             fut = bridge.loop.create_future()
-            handle = handshake.pool.websocket(*handshake.native_args, bridge.native, fut, connect_to=pin)
+            handle = handshake.pool.websocket(*handshake.with_options(opts), bridge.native, fut, connect_to=pin)
         else:
             fut = bridge.loop.create_future()
             handle = handshake.pool.websocket(*handshake.native_args, bridge.native, fut)

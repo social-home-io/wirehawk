@@ -243,6 +243,7 @@ SPECS: list[ConfigSpec] = [
             "io_threads": "native Engine constructor argument",
             "address_filter": "Python vetting, then the per-request native pin (connect_to)",
             "resolver": "Python resolution, then the per-request native pin (connect_to)",
+            "dns_cache_ttl": "per-client Python answer cache of the address vetting",
             "proxy": "nested: ProxyConfig.to_native() (see test_proxy_to_native)",
             "tls": "nested: see TLSConfig",
             "websocket": "nested: see WebSocketConfig",

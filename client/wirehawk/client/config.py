@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import ipaddress
+import math
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -291,10 +292,26 @@ class ClientConfig:
     #: resolver and pins requests to its answer (then filtered by
     #: ``address_filter``); called on every request. A plain function is
     #: called directly by both clients (blocking the event loop under
-    #: :class:`~wirehawk.client.AsyncClient`); a coroutine function is only
-    #: accepted by ``AsyncClient`` (``Client`` raises ``TypeError``).
+    #: :class:`~wirehawk.client.AsyncClient`) and is not interrupted by the
+    #: connect timeout (an overrun raises ``ConnectTimeout`` once it
+    #: returns); a coroutine function is only accepted by ``AsyncClient``
+    #: (``Client`` raises ``TypeError``), which cancels it at the timeout.
+    #: Lookup time is taken off the connect timeout.
     #: TLS and the ``Host`` header still use the host name.
     resolver: Resolver | None = None
+    #: Seconds this client reuses a system-resolver answer for a host name
+    #: (used when ``address_filter`` / ``resolver`` makes the client resolve
+    #: names itself; a custom ``resolver`` is not cached). ``None`` or ``0``:
+    #: no caching. Per client: see ``clear_dns_cache()``. ``address_filter``
+    #: still runs on every request, cached answer or not.
+    dns_cache_ttl: float | None = 10.0
+
+    def __post_init__(self) -> None:
+        ttl = self.dns_cache_ttl
+        if ttl is not None and (
+            isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not math.isfinite(ttl) or ttl < 0
+        ):
+            raise ValueError(f"dns_cache_ttl must be None or a finite number >= 0, not {ttl!r}")
 
     def default_headers(self) -> Headers:
         h = Headers(self.headers)

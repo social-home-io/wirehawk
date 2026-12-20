@@ -6,6 +6,7 @@ Every behaviour is checked on both Client and AsyncClient (the ``kind`` fixture)
 from __future__ import annotations
 
 import asyncio
+import http.server
 import ipaddress
 import socket
 import socketserver
@@ -34,6 +35,7 @@ from wirehawk.client import (
     public_address_only,
     sync_client,
 )
+from wirehawk.client._base import BaseClient
 from wirehawk.web import Application, Request, WSMsgType, json_response
 from wirehawk.web import Response as WebResponse
 
@@ -528,15 +530,95 @@ async def test_answers_cached_but_filter_runs_every_time(serve, kind: str, fake_
     assert len(rec.calls) == 3
 
 
-async def test_cached_answer_expires(serve, kind: str, fake_dns, monkeypatch) -> None:
-    monkeypatch.setattr(_dns, "TTL", 0.05)
+async def test_cached_answer_expires(serve, kind: str, fake_dns) -> None:
+    dns = fake_dns({"svc.test": ["127.0.0.1"]})
+    rec = Recorder(lambda h, a, p: True)
+    with serve(make_app()) as srv:
+        async with driver(kind, address_filter=rec, dns_cache_ttl=0.2) as c:
+            url = f"http://svc.test:{port_of(srv.url())}/"
+            await c.get(url)
+            await c.get(url)  # cached
+            assert dns.calls == ["svc.test"]
+            await asyncio.sleep(0.3)
+            await c.get(url)
+    assert dns.calls == ["svc.test", "svc.test"]
+    assert len(rec.calls) == 3
+
+
+@pytest.mark.parametrize("ttl", [0, 0.0, None])
+async def test_dns_cache_disabled(serve, kind: str, fake_dns, ttl: float | None) -> None:
     dns = fake_dns({"svc.test": ["127.0.0.1"]})
     with serve(make_app()) as srv:
-        async with driver(kind, address_filter=lambda h, a, p: True) as c:
-            await c.get(f"http://svc.test:{port_of(srv.url())}/")
-            await asyncio.sleep(0.1)
-            await c.get(f"http://svc.test:{port_of(srv.url())}/")
-    assert dns.calls == ["svc.test", "svc.test"]
+        async with driver(kind, address_filter=lambda h, a, p: True, dns_cache_ttl=ttl) as c:
+            for _ in range(3):
+                await c.get(f"http://svc.test:{port_of(srv.url())}/")
+    assert dns.calls == ["svc.test"] * 3
+
+
+async def test_clear_dns_cache_one_host_and_all(serve, kind: str, fake_dns) -> None:
+    dns = fake_dns({"a.test": ["127.0.0.1"], "b.test": ["127.0.0.1"]})
+    rec = Recorder(lambda h, a, p: True)
+    with serve(make_app()) as srv:
+        port = port_of(srv.url())
+        async with driver(kind, address_filter=rec) as c, driver(kind, address_filter=rec) as other:
+            for client in (c, other):
+                await client.get(f"http://a.test:{port}/")
+                await client.get(f"http://b.test:{port}/")
+            assert dns.calls.count("a.test") == 2 and dns.calls.count("b.test") == 2  # one per client
+            c.client.clear_dns_cache("A.test")  # one host, any case
+            for client in (c, other):
+                await client.get(f"http://a.test:{port}/")
+                await client.get(f"http://b.test:{port}/")
+            assert dns.calls.count("a.test") == 3 and dns.calls.count("b.test") == 2  # the other client kept its
+            c.client.clear_dns_cache()  # everything
+            await c.get(f"http://a.test:{port}/")
+            await c.get(f"http://b.test:{port}/")
+            assert dns.calls.count("a.test") == 4 and dns.calls.count("b.test") == 3
+            c.client.clear_dns_cache("never-seen.test")  # harmless
+    assert len(rec.calls) == 10  # the filter ran on every request, cached or not
+
+
+@pytest.mark.parametrize("ttl", [-1, float("nan"), float("inf"), "10", True])
+def test_dns_cache_ttl_validated(ttl: object) -> None:
+    with pytest.raises(ValueError, match="dns_cache_ttl"):
+        ClientConfig(dns_cache_ttl=ttl)  # type: ignore[arg-type]
+
+
+async def test_custom_resolver_is_not_cached(serve, kind: str) -> None:
+    calls: list[str] = []
+
+    def resolver(host: str, port: int) -> list[str]:
+        calls.append(host)
+        return ["127.0.0.1"]
+
+    with serve(make_app()) as srv:
+        async with driver(kind, resolver=resolver) as c:
+            for _ in range(2):
+                await c.get(f"http://a.test:{port_of(srv.url())}/")
+    assert calls == ["a.test", "a.test"]
+
+
+def test_dns_cache_unit() -> None:
+    cache = _dns.DNSCache(60)
+    answer = (ip("127.0.0.1"),)
+    gen = cache.generation
+    cache.put("A.test", answer, gen)
+    assert cache.get("a.test") == answer
+    stale = cache.generation
+    cache.clear("other.test")
+    cache.put("b.test", answer, stale)  # a lookup that started before a clear is not stored
+    assert cache.get("b.test") is None and cache.get("a.test") == answer
+    cache.put("[::1]", answer, cache.generation)
+    assert cache.get("::1") == answer
+
+
+def test_dns_cache_is_bounded(monkeypatch) -> None:
+    monkeypatch.setattr(_dns, "MAX_ENTRIES", 4)
+    cache = _dns.DNSCache(60)
+    for i in range(10):
+        cache.put(f"h{i}.test", (ip("127.0.0.1"),), cache.generation)
+    assert len(cache) == 4
+    assert cache.get("h9.test") is not None and cache.get("h0.test") is None
 
 
 async def test_concurrent_lookups_of_one_name_are_shared(serve, kind: str, fake_dns) -> None:
@@ -569,8 +651,7 @@ async def test_slow_name_does_not_stall_other_requests(serve, kind: str, fake_dn
     assert dns.calls.count("slow.test") == 1
 
 
-def test_system_resolver_bounds_threads_and_cache(monkeypatch) -> None:
-    monkeypatch.setattr(_dns, "MAX_ENTRIES", 4)
+def test_system_resolver_bounds_threads() -> None:
     gate = threading.Event()
 
     def lookup(host: str) -> tuple[IP, ...]:
@@ -578,15 +659,220 @@ def test_system_resolver_bounds_threads_and_cache(monkeypatch) -> None:
         return (ip("127.0.0.1"),)
 
     r = _dns.SystemResolver(lookup)
-    futures = [r.lookup(f"h{i}.test") for i in range(_dns.MAX_WORKERS + 5)]
+    claims = [r.lookup(f"h{i}.test") for i in range(_dns.MAX_WORKERS + 5)]
     assert r._threads == _dns.MAX_WORKERS  # the rest queue
     gate.set()
-    for f in futures:
-        assert not isinstance(f, tuple)
-        assert f.result(5) == (ip("127.0.0.1"),)
-    assert len(r._cache) == 4
-    cached = next(iter(r._cache))
-    assert r.lookup(cached) == (ip("127.0.0.1"),)  # answered from the cache, no thread
+    for claim in claims:
+        assert claim.wait(5) == (ip("127.0.0.1"),)
+
+
+class StuckDNS:
+    """Lookups of ``stuck*`` names block until released one by one; everything else answers at once."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.release = threading.Semaphore(0)
+
+    def __call__(self, host: str) -> tuple[IP, ...]:
+        self.calls.append(host)
+        if host.startswith("stuck"):
+            self.release.acquire(timeout=10)
+        return (ip("127.0.0.1"),)
+
+
+def _wait_until(cond: Callable[[], bool], timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not cond():
+        assert time.monotonic() < deadline, "condition not reached"
+        time.sleep(0.01)
+
+
+async def test_abandoned_lookups_do_not_starve_later_ones(kind: str) -> None:
+    dns = StuckDNS()
+    r = _dns.SystemResolver(dns)
+    stuck = [r.lookup(f"stuck{i}.test") for i in range(_dns.MAX_WORKERS)]
+    _wait_until(lambda: r._busy == _dns.MAX_WORKERS)  # every thread is held
+    # Callers that give up (timeout, or cancellation for async ones) on names
+    # still waiting for a thread: those lookups must never run.
+    for i in range(100):
+        claim = r.lookup(f"abandoned{i}.test")
+        assert isinstance(claim, _dns.Pending)
+        if kind == "sync":
+            with pytest.raises(TimeoutError):
+                claim.wait(0.001)
+        else:
+            task = asyncio.ensure_future(claim.wait_async(10))
+            await asyncio.sleep(0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    assert len(r._pending) == 0 and len(r._inflight) == _dns.MAX_WORKERS
+    fresh = r.lookup("fresh.test")
+    assert isinstance(fresh, _dns.Pending)
+    dns.release.release()  # one thread frees up
+    start = time.monotonic()
+    answer = await asyncio.to_thread(fresh.wait, 2) if kind == "sync" else await fresh.wait_async(2)
+    assert answer == (ip("127.0.0.1"),)
+    assert time.monotonic() - start < 1.0
+    assert not any(c.startswith("abandoned") for c in dns.calls)
+    for _ in stuck:
+        dns.release.release()
+    for claim in stuck:
+        assert isinstance(claim, _dns.Pending)
+        claim.wait(5)
+
+
+async def test_cancelled_async_waiter_is_released_at_once() -> None:
+    dns = StuckDNS()
+    r = _dns.SystemResolver(dns)
+    claim = r.lookup("stuck.test")
+    assert isinstance(claim, _dns.Pending)
+    task = asyncio.ensure_future(claim.wait_async(10))
+    await asyncio.sleep(0.05)
+    lk = r._inflight["stuck.test"]
+    assert lk.waiters == 1 and len(lk.callbacks) == 1
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert lk.waiters == 0 and lk.callbacks == []  # no reference to the dead future is kept
+    dns.release.release()
+
+
+def test_pending_lookups_are_bounded(monkeypatch) -> None:
+    monkeypatch.setattr(_dns, "MAX_WORKERS", 1)
+    monkeypatch.setattr(_dns, "MAX_PENDING", 2)
+    dns = StuckDNS()
+    r = _dns.SystemResolver(dns)
+    held = [r.lookup("stuck0.test")]
+    _wait_until(lambda: r._busy == 1)
+    held += [r.lookup("stuck1.test"), r.lookup("stuck2.test")]
+    start = time.monotonic()
+    with pytest.raises(ConnectError, match="too many DNS lookups pending"):
+        r.lookup("one-more.test")
+    assert time.monotonic() - start < 0.5
+    assert isinstance(r.lookup("stuck1.test"), _dns.Pending)  # joining a pending name is fine
+    for _ in range(3):
+        dns.release.release()
+    for claim in held:
+        assert isinstance(claim, _dns.Pending)
+        claim.wait(5)
+
+
+def test_idle_lookup_threads_exit(monkeypatch) -> None:
+    monkeypatch.setattr(_dns, "IDLE_TIMEOUT", 0.05)
+    r = _dns.SystemResolver(lambda host: (ip("127.0.0.1"),))
+    claim = r.lookup("a.test")
+    assert isinstance(claim, _dns.Pending)
+    claim.wait(5)
+    _wait_until(lambda: r._threads == 0)
+    claim = r.lookup("b.test")  # a new thread is started
+    assert isinstance(claim, _dns.Pending)
+    assert claim.wait(5) == (ip("127.0.0.1"),)
+
+
+async def test_lookup_time_counts_against_the_connect_timeout(serve, kind: str, monkeypatch) -> None:
+    budgets: list[float] = []
+    charge = BaseClient._charge_lookup
+
+    def spy(url: Any, options: Any, elapsed: float) -> Any:
+        charged = charge(url, options, elapsed)
+        budgets.append(charged.connect_timeout)
+        return charged
+
+    monkeypatch.setattr(BaseClient, "_charge_lookup", staticmethod(spy))
+
+    def slow(host: str, port: int) -> list[str]:
+        time.sleep(0.3)
+        return ["127.0.0.1"]
+
+    with serve(make_app()) as srv:
+        async with driver(kind, resolver=slow, timeout=Timeout(connect=1.0)) as c:
+            r = await c.get(f"http://svc.test:{port_of(srv.url())}/")
+            assert r.status_code == 200
+    assert len(budgets) == 1 and 0.5 < budgets[0] <= 0.71  # the connect gets what the lookup left
+    async with driver(kind, resolver=lambda h, p: time.sleep(0.3) or ["127.0.0.1"], timeout=Timeout(connect=0.2)) as c:
+        with pytest.raises(ConnectTimeout, match="resolving"):
+            await c.get("http://svc.test/")
+
+
+def test_charge_lookup_keeps_other_options() -> None:
+    from wirehawk import _core
+    from wirehawk.http import URL
+
+    o = _core.RequestOptions()
+    o.connect_timeout, o.read_timeout, o.stream, o.version, o.max_body_size = 5.0, 7.0, True, 2, 123
+    assert BaseClient._charge_lookup(URL.parse("http://a.test/"), o, 0.0) is o  # nothing spent: shared object
+    c = BaseClient._charge_lookup(URL.parse("http://a.test/"), o, 2.0)
+    assert c is not o and c.connect_timeout == 3.0
+    assert (c.read_timeout, c.stream, c.version, c.max_body_size) == (7.0, True, 2, 123)
+    assert o.connect_timeout == 5.0
+
+
+# ---------------------------------------------------------------- pool: several pins for one host
+class _PeerHTTP(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+
+
+class _PeerHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self) -> None:
+        body = self.connection.getsockname()[0].encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+
+@contextmanager
+def peer_server(host: str) -> Iterator[int]:
+    srv = _PeerHTTP((host, 0), _PeerHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        yield srv.server_address[1]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+async def test_disjoint_rotation_with_one_connection_per_host(kind: str) -> None:
+    """An idle connection to an address no longer vetted gives way under max_connections_per_host."""
+    answers = iter(["127.0.0.1", "127.0.0.2"] * 3)
+    limits = Limits(max_connections_per_host=1, pool_shards=1)
+    with peer_server("0.0.0.0") as port:
+        async with driver(
+            kind, resolver=lambda h, p: [next(answers)], limits=limits, timeout=Timeout(connect=2, pool=2)
+        ) as c:
+            for expected in ["127.0.0.1", "127.0.0.2"] * 3:
+                r = await c.get(f"http://rot.test:{port}/")
+                assert r.text == expected
+                assert c.connections() == 1
+
+
+async def test_failed_dial_fails_only_requests_with_that_pin(kind: str) -> None:
+    """Concurrent requests pinned to different addresses are dialled, and fail, separately."""
+    calls: list[int] = []
+    lock = threading.Lock()
+
+    def resolver(host: str, port: int) -> list[str]:
+        with lock:
+            calls.append(1)
+            return ["127.0.0.1"] if len(calls) == 1 else ["127.0.0.2"]  # only the first gets the dead one
+
+    with peer_server("127.0.0.2") as port:  # nothing on 127.0.0.1
+        async with driver(kind, resolver=resolver, timeout=Timeout(connect=2, pool=3)) as c:
+
+            async def one() -> str:
+                try:
+                    return (await c.get(f"http://mix.test:{port}/")).text
+                except ConnectError:
+                    return "failed"
+
+            results = await asyncio.gather(*(one() for _ in range(3)))
+    assert sorted(results) == ["127.0.0.2", "127.0.0.2", "failed"]
 
 
 # ---------------------------------------------------------------- WebSocket

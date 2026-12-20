@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 
 from wirehawk import _core
 from wirehawk._runtime import EngineProvider, abandon_after_fork, on_fork_child
-from wirehawk.exceptions import ConnectError, InvalidRequestError, WebSocketHandshakeError
+from wirehawk.exceptions import ConnectError, ConnectTimeout, InvalidRequestError, WebSocketHandshakeError
 from wirehawk.http import URL, Headers, HeadersInput, QueryParams
 from wirehawk.http.cookies import iter_cookie_pairs
 from wirehawk.http.url import _shown
@@ -27,6 +27,7 @@ from wirehawk.json import JSONCodec
 from wirehawk.tls import TLSConfig
 from wirehawk.websocket import WebSocketConfig
 
+from ._dns import DNSCache
 from ._pool import PoolGroup
 from .addresses import AddressFilter, Resolver, check_resolver_result, literal_address, vet
 from .auth import Auth, BasicAuth, FunctionAuth, NoAuth
@@ -139,6 +140,7 @@ class ClientOptions(TypedDict, total=False):
     io_threads: int | None
     address_filter: AddressFilter | None
     resolver: Resolver | None
+    dns_cache_ttl: float | None
     # shortcuts
     verify: bool | str
     cert: str | tuple[str, str] | tuple[str, str, str]
@@ -147,6 +149,17 @@ class ClientOptions(TypedDict, total=False):
 
 
 _CONFIG_FIELDS = frozenset(f.name for f in fields(ClientConfig))
+_REQUEST_OPTION_FIELDS = (
+    "connect_timeout",
+    "read_timeout",
+    "write_timeout",
+    "pool_timeout",
+    "stream",
+    "decompress",
+    "max_body_size",
+    "max_decoded_size",
+    "version",
+)
 #: Headers that belong to the original origin: dropped on any origin change
 #: (an explicit Host would otherwise send the old name to the new server).
 _STRIP_ON_REDIRECT = ("authorization", "cookie", "host", "proxy-authorization")
@@ -264,6 +277,13 @@ class WebSocketOpen:
         t = self.target
         return (t.scheme, t.host, t.effective_port, t.target, self.headers, self.options, self.ws_options)
 
+    def with_options(
+        self, options: _core.RequestOptions
+    ) -> tuple[str, str, int, str, list[tuple[str, str]], _core.RequestOptions, _core.WsOptions]:
+        """:attr:`native_args` with other request options (the connect budget after a lookup)."""
+        t = self.target
+        return (t.scheme, t.host, t.effective_port, t.target, self.headers, options, self.ws_options)
+
     def check_subprotocol(self, native_ws: _core.WebSocket, protocol: str | None) -> None:
         """Abort and raise when the server picked a subprotocol that was not offered."""
         if self.subprotocols and protocol and protocol not in self.subprotocols:
@@ -323,6 +343,7 @@ class BaseClient:
         self._default_options: list[_core.RequestOptions | None] = [None, None]  # [stream=False, True]
         #: Resolve and vet in Python, then pin the native connect (see addresses.py).
         self._pinning = cfg.address_filter is not None or cfg.resolver is not None
+        self._dns_cache = DNSCache(cfg.dns_cache_ttl)
         _clients.add(self)
 
     def _after_fork(self) -> None:
@@ -514,6 +535,14 @@ class BaseClient:
         )
 
     # ------------------------------------------- address vetting / pinning
+    def clear_dns_cache(self, host: str | None = None) -> None:
+        """Forget this client's cached answer for ``host`` (as in URLs, e.g. ``"example.com"``), or all of them.
+
+        Only this client's cache (``ClientConfig.dns_cache_ttl``); other
+        clients keep theirs. Lookups running now are not stored afterwards.
+        """
+        self._dns_cache.clear(host)
+
     def _pin_literal(self, url: URL) -> list[str] | None:
         """The vetted pin of an IP-literal host (no lookup); ``None`` when the host is a name to resolve."""
         literal = literal_address(url.host)
@@ -532,6 +561,20 @@ class BaseClient:
     def _pin_vet(self, url: URL, result: object) -> list[str]:
         """Vet resolver output for ``url``: the addresses to pin the connect to."""
         return vet(url.host, url.effective_port, check_resolver_result(url.host, result), self.config.address_filter)
+
+    @staticmethod
+    def _charge_lookup(url: URL, options: _core.RequestOptions, elapsed: float) -> _core.RequestOptions:
+        """``options`` with the time spent resolving taken off the connect budget."""
+        if elapsed < 0.001:
+            return options  # cached answer or IP literal: keep the shared options object
+        remaining = options.connect_timeout - elapsed
+        if remaining <= 0:
+            raise ConnectTimeout(f"timed out resolving {url.host}")
+        charged = _core.RequestOptions()
+        for name in _REQUEST_OPTION_FIELDS:
+            setattr(charged, name, getattr(options, name))
+        charged.connect_timeout = remaining
+        return charged
 
     @staticmethod
     def _resolver_error(url: URL, exc: OSError) -> ConnectError:

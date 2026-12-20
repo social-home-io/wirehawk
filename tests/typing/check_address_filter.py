@@ -45,3 +45,11 @@ cfg = ClientConfig(address_filter=f, resolver=r)
 async def main() -> None:
     async with AsyncClient(config=cfg) as ac:
         await ac.get("https://example.com")
+        ac.clear_dns_cache()
+        ac.clear_dns_cache("example.com")
+
+
+cached = ClientConfig(address_filter=f, dns_cache_ttl=30.0)
+uncached = ClientConfig(address_filter=f, dns_cache_ttl=None)
+with Client(config=cached) as cc:
+    cc.clear_dns_cache(host="example.com")
