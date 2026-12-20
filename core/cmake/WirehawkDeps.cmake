@@ -4,6 +4,7 @@
 # Heavy libraries (TLS, HTTP/2, QUIC, compression) are built with
 # ExternalProject into a private prefix and linked statically; small
 # source-only libraries (llhttp, ada, asio) are compiled into the module.
+# c-ares (DNS) is built the same way as the heavy libraries.
 #
 # Set WIREHAWK_DEPS_CACHE to a directory holding the archives (same file
 # names as below) to build offline.
@@ -59,6 +60,8 @@ set(WH_BROTLI_VERSION  1.2.1)
 set(WH_BROTLI_SHA256   98d35d11a78dc453aebb7d10c3748f3f73ff78c8267c0dc697b8631f67bf7e8f)
 set(WH_ZSTD_VERSION    1.6.0)
 set(WH_ZSTD_SHA256     2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8)
+set(WH_CARES_VERSION   1.34.9)
+set(WH_CARES_SHA256    9364b70a12eb59a06830fb488d9357f90100dff0d98b23ea3593a183d43e6f2f)
 
 # nghttp2, nghttp3 and ngtcp2 deliberately strip -DNDEBUG from their
 # per-build-type flags, so their internal assert()s would stay live in a
@@ -113,6 +116,7 @@ wh_lib(WH_LIB_NGTCP2_CRYPTO ngtcp2_crypto_boringssl)
 wh_lib(WH_LIB_BROTLIENC brotlienc)
 wh_lib(WH_LIB_BROTLIDEC brotlidec)
 wh_lib(WH_LIB_BROTLICOMMON brotlicommon)
+wh_lib(WH_LIB_CARES cares)  # (Windows would name it cares_static; not ported)
 
 file(MAKE_DIRECTORY "${WH_DEPS_PREFIX}/include")
 
@@ -204,6 +208,22 @@ ExternalProject_Add(ep_zstd
   BUILD_BYPRODUCTS ${WH_LIB_ZSTD}
 )
 
+# ---- c-ares (opt-in native DNS resolver, wirehawk.client.AsyncResolver) ---
+# Without thread support: every channel is driven by exactly one I/O thread
+# (client/dns.cpp), so c-ares needs no locks of its own, and a fork() child
+# cannot inherit one held by a parent thread.
+wh_dep_url(_u c-ares-${WH_CARES_VERSION}.tar.gz
+  https://github.com/c-ares/c-ares/releases/download/v${WH_CARES_VERSION}/c-ares-${WH_CARES_VERSION}.tar.gz ${WH_CARES_SHA256})
+ExternalProject_Add(ep_cares
+  URL ${_u} URL_HASH SHA256=${WH_CARES_SHA256}
+  DOWNLOAD_EXTRACT_TIMESTAMP ON
+  CMAKE_ARGS ${WH_EP_COMMON_ARGS}
+    -DCARES_STATIC=ON -DCARES_SHARED=OFF -DCARES_STATIC_PIC=ON -DCARES_INSTALL=ON
+    -DCARES_BUILD_TOOLS=OFF -DCARES_BUILD_TESTS=OFF -DCARES_BUILD_CONTAINER_TESTS=OFF
+    -DCARES_THREADS=OFF -DCARES_SYMBOL_HIDING=ON
+  BUILD_BYPRODUCTS ${WH_LIB_CARES}
+)
+
 # ---- Source-only deps ------------------------------------------------------
 wh_dep_url(_u llhttp-${WH_LLHTTP_VERSION}.tar.gz
   https://github.com/nodejs/llhttp/archive/refs/tags/release/v${WH_LLHTTP_VERSION}.tar.gz ${WH_LLHTTP_SHA256})
@@ -242,18 +262,21 @@ target_compile_definitions(wh_asio INTERFACE ASIO_STANDALONE ASIO_NO_DEPRECATED
 
 # ---- Imported targets for the ExternalProject libraries --------------------
 add_library(wh_deps INTERFACE)
-add_dependencies(wh_deps ep_awslc ep_nghttp2 ep_nghttp3 ep_ngtcp2 ep_zlibng ep_brotli ep_zstd)
+add_dependencies(wh_deps ep_awslc ep_nghttp2 ep_nghttp3 ep_ngtcp2 ep_zlibng ep_brotli ep_zstd ep_cares)
 target_include_directories(wh_deps SYSTEM INTERFACE ${WH_DEPS_PREFIX}/include)
 target_compile_definitions(wh_deps INTERFACE NGHTTP2_STATICLIB NGHTTP3_STATICLIB
-  NGTCP2_STATICLIB ZSTD_STATIC_LINKING_ONLY)
+  NGTCP2_STATICLIB ZSTD_STATIC_LINKING_ONLY CARES_STATICLIB)
 target_link_libraries(wh_deps INTERFACE
   ${WH_LIB_NGTCP2_CRYPTO} ${WH_LIB_NGTCP2} ${WH_LIB_NGHTTP3} ${WH_LIB_NGHTTP2}
   ${WH_LIB_SSL} ${WH_LIB_CRYPTO}
   ${WH_LIB_BROTLIENC} ${WH_LIB_BROTLIDEC} ${WH_LIB_BROTLICOMMON}
-  ${WH_LIB_ZSTD} ${WH_LIB_ZLIBNG})
+  ${WH_LIB_ZSTD} ${WH_LIB_ZLIBNG} ${WH_LIB_CARES})
 if(WIN32)
   target_link_libraries(wh_deps INTERFACE ws2_32 mswsock crypt32 advapi32 bcrypt)
-elseif(NOT APPLE)
+elseif(APPLE)
+  # c-ares: res_* helpers of libresolv (system DNS configuration).
+  target_link_libraries(wh_deps INTERFACE resolv)
+else()
   find_package(Threads REQUIRED)
   target_link_libraries(wh_deps INTERFACE Threads::Threads)
 endif()
