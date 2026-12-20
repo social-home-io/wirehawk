@@ -8,6 +8,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "base/io.hpp"
@@ -143,8 +144,23 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   enum class Dial { auto_, race, tcp };
   // Dial for `dial` (a waiting request's origin: its pin decides the addresses).
   void open_connection(Host& h, const Origin& dial, double timeout, int version, Dial mode = Dial::auto_);
-  void on_connected(const std::string& key, const std::string& dial_pin, std::shared_ptr<ClientConn> c, Error err,
-                    int version, bool race);
+  void on_connected(const std::string& key, const std::string& dial_pin, uint64_t dial_seq,
+                    std::shared_ptr<ClientConn> c, Error err, int version, bool race);
+  // A dial now serves `pr`: its connect timeout starts (once per wait).
+  void start_connect_clock(PendingRequest& pr);
+  // Nobody waits for `h` any more: its dials still resolving give up.
+  void abandon_lookups_if_unwanted(const std::string& key, const Host& h);
+  // `h` needs a connection but max_connections is reached: remember it, so
+  // that a slot freed on another origin (or an idle connection there that
+  // can be evicted) wakes it.
+  void mark_starved(const Host& h);
+  void forget_starved(const std::string& key);
+  // A connection slot was freed or an idle connection became evictable:
+  // dispatch the starved origins (posted, never re-entrant).
+  void wake_starved();
+  bool any_idle() const;
+  // Drop `it` once nothing refers to it (no connection, waiter or dial).
+  void forget_if_unused(const std::string& key);
   // Take the least recently used idle connection of `h` that `pred` accepts
   // out of the pool (counts included) and return it, for the caller to close.
   template <class Pred>
@@ -165,6 +181,12 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   std::unordered_map<std::string, Clock::time_point> alt_svc_broken_;
   std::atomic<size_t> total_conns_{0};  // written on the I/O thread only
   bool closed_ = false;
+  uint64_t queue_seq_ = 0;  // PendingRequest::queue_seq
+  // Origins waiting for a slot under max_connections, oldest first (keys,
+  // in starved_set_; an entry not in it is stale and skipped).
+  std::deque<std::string> starved_;
+  std::unordered_set<std::string> starved_set_;
+  bool wake_posted_ = false;
   asio::steady_timer reaper_;
   bool reaper_armed_ = false;
 };
