@@ -10,6 +10,8 @@ from __future__ import annotations
 from typing import assert_type
 
 from wirehawk.web import (
+    AccessLogConfig,
+    AccessLogFormatter,
     Application,
     Request,
     Response,
@@ -19,14 +21,6 @@ from wirehawk.web import (
     SyncRequest,
     SyncView,
     View,
-    AccessLogConfig,
-    AccessLogFormatter,
-    Application,
-    Request,
-    Response,
-    RouteTableDef,
-    StreamResponse,
-    SyncRequest,
     format_access_log,
     log_safe,
 )
