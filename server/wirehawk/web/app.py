@@ -92,19 +92,30 @@ class Application(RouteDecorators):
     __iter__ = None
 
     # ------------------------------------------------------------ routes
-    def add_route(self, method: str, path: str, handler: Handler, *, name: str | None = None) -> Route:
-        return self.router.add_route(method, path, handler, name=name)
+    def add_route(
+        self, method: str, path: str, handler: Handler, *, name: str | None = None, max_body_size: int | None = None
+    ) -> Route:
+        """Register ``handler``; ``max_body_size`` caps the route's request bodies.
 
-    def add_view(self, path: str, view: type[View] | type[SyncView], *, name: str | None = None) -> Route:
+        ``None`` (the default) keeps the server's ``ServerLimits.max_body_size``;
+        0 means unlimited. The cap may be higher or lower than the server's.
+        """
+        return self.router.add_route(method, path, handler, name=name, max_body_size=max_body_size)
+
+    def add_view(
+        self, path: str, view: type[View] | type[SyncView], *, name: str | None = None, max_body_size: int | None = None
+    ) -> Route:
         """Route every method at ``path`` to a :class:`~wirehawk.web.View` or :class:`~wirehawk.web.SyncView`."""
-        return self.router.add_view(path, view, name=name)
+        return self.router.add_view(path, view, name=name, max_body_size=max_body_size)
 
     def add_routes(self, routes: Iterable[RouteDef]) -> None:
         for r in routes:
-            self.add_route(r.method, r.path, r.handler, name=r.name)
+            self.add_route(r.method, r.path, r.handler, name=r.name, max_body_size=r.max_body_size)
 
-    def _register(self, method: str, path: str, handler: Handler, name: str | None) -> None:
-        self.add_route(method, path, handler, name=name)
+    def _register(
+        self, method: str, path: str, handler: Handler, name: str | None, *, max_body_size: int | None = None
+    ) -> None:
+        self.add_route(method, path, handler, name=name, max_body_size=max_body_size)
 
     def add_static(
         self,

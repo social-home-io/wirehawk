@@ -10,7 +10,7 @@ import time
 import traceback
 from collections.abc import Awaitable, Callable
 from concurrent.futures import Executor
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 from wirehawk import _core
 from wirehawk._runtime.bridge import LoopBridge
@@ -20,7 +20,7 @@ from wirehawk.websocket import AsyncWebSocket, CloseCode, SyncWebSocket
 from ._channel import AsyncChannel, SyncChannel
 from .access_log import DEFAULT_ACCESS_LOG_FORMAT, access_log_args, log_safe
 from .compression import ResponseCompressor
-from .exceptions import HTTPException, HTTPMethodNotAllowed, HTTPNotFound
+from .exceptions import HTTPException, HTTPMethodNotAllowed, HTTPNotFound, HTTPRequestEntityTooLarge
 from .request import BaseRequest, Request, SyncRequest
 from .response import Response, StreamResponse, request_json_codec
 from .routing import AsyncRouteHandler, MatchInfo, Route, SyncRouteHandler
@@ -86,6 +86,8 @@ class _DispatchBase:
         return Response(status=500, text="500: Internal Server Error")
 
     def no_route(self, request: BaseRequest, allowed: frozenset[str]) -> Response:
+        if request._body_too_large():  # the server-wide cap applies to unrouted requests
+            return HTTPRequestEntityTooLarge().to_response()
         if allowed:
             return HTTPMethodNotAllowed(request.method, allowed).to_response()
         return HTTPNotFound().to_response()
@@ -145,7 +147,7 @@ class AsyncDispatcher(_DispatchBase):
         async def call_route(request: Request) -> Any:
             route = request.match_info.route
             if route is None:
-                request.match_info.raise_unmatched(request.method)
+                _raise_unmatched(request)
             if route.is_async:
                 return await cast("AsyncRouteHandler", route.call)(request)
             sreq = _sync_view(request)
@@ -173,6 +175,8 @@ class AsyncDispatcher(_DispatchBase):
         request = Request(AsyncChannel(ex, self.bridge), self.app, MatchInfo())
         match = self.router.resolve(ex.method, request.path)
         route = match.route
+        if route is not None and route.max_body_size is not None:
+            ex.set_max_body_size(route.max_body_size)  # before middlewares, which may change it again
         handler = self.chain
         if handler is None:  # no middlewares: answer unmatched requests and sync handlers right here
             if route is None:
@@ -301,7 +305,7 @@ class ThreadedDispatcher(_DispatchBase):
     def _call_route(request: SyncRequest) -> Any:
         route = request.match_info.route
         if route is None:
-            request.match_info.raise_unmatched(request.method)
+            _raise_unmatched(request)
         return cast("SyncRouteHandler", route.call)(request)
 
     def __call__(self, ex: _core.Exchange) -> None:
@@ -312,6 +316,8 @@ class ThreadedDispatcher(_DispatchBase):
         try:
             match = self.router.resolve(ex.method, request.path)
             request.match_info = MatchInfo(match.route, match.params, match.allowed)
+            if match.route is not None and match.route.max_body_size is not None:
+                ex.set_max_body_size(match.route.max_body_size)
             response = self.finalize(request, self.chain(request))
             if response is not None:
                 response.send_sync(request)
@@ -326,6 +332,13 @@ class ThreadedDispatcher(_DispatchBase):
             if token is not None:
                 request_json_codec.reset(token)
         self.log_access(request, response, start)
+
+
+def _raise_unmatched(request: BaseRequest) -> NoReturn:
+    """404/405 for a request without a route; 413 first if its declared body is over the server's cap."""
+    if request._body_too_large():
+        raise HTTPRequestEntityTooLarge()
+    request.match_info.raise_unmatched(request.method)
 
 
 def _sync_view(request: Request) -> SyncRequest:

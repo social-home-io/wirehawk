@@ -141,6 +141,7 @@ class H3Exchange final : public Exchange {
   void do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) override;
   void on_body_consumed(size_t n) override;
   void on_body_timeout() override;
+  void on_body_rejected() override;
 };
 
 // ------------------------------------------------------------- connection
@@ -171,6 +172,9 @@ class H3ServerConn final : public QuicConnBase,
   void ex_websocket(const std::shared_ptr<H3Exchange>& ex, Headers headers, WsOptions opts, Exchange::WsCb cb);
   // Send STOP_SENDING for the request side (body no longer wanted).
   void stop_reading(H3Exchange* ex);
+  // The body is over the exchange's committed cap: 413 unless a response
+  // started, and stop the upload.
+  void ex_body_rejected(const std::shared_ptr<H3Exchange>& ex);
   // An exchange that held back its stream credit was released.
   void return_stream_credit();
   // Nobody will read the queued request bytes: return their credit.

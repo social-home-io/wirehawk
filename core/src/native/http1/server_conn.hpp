@@ -34,6 +34,7 @@ class H1ServerConn final : public ServerConnection,
   void send_end(H1Exchange* ex, Headers trailers, Exchange::DoneCb done);
   void body_wanted(H1Exchange* ex);
   void body_timed_out(H1Exchange* ex);
+  void body_rejected(H1Exchange* ex);
   void abort_exchange(H1Exchange* ex);
   void upgrade_websocket(H1Exchange* ex, Headers headers, WsOptions opts, Exchange::WsCb cb);
 
@@ -63,6 +64,12 @@ class H1ServerConn final : public ServerConnection,
   void flush();
   void on_written(const asio::error_code& ec);
   void close_now();
+  bool has_unread_input();
+  void linger_close();
+  void linger_read();
+  void linger_half_close();
+  void on_linger_read(const asio::error_code& ec, size_t n);
+  void finish_linger();
   void close_after_output(bool graceful = false);
   void set_deadline(double seconds);
   void on_deadline();
@@ -100,6 +107,10 @@ class H1ServerConn final : public ServerConnection,
   bool headers_done_ = false;      // later header callbacks are chunked trailers
   size_t trailer_count_ = 0;
   bool continue_sent_ = false;
+  // The declared length is over the server-wide cap: the body stays unread
+  // (no parsing, no socket reads) until a read admits it under the
+  // exchange's committed cap.
+  bool held_ = false;
   uint64_t total_streamed_ = 0;
   std::shared_ptr<H1Exchange> cur_;
 
@@ -115,6 +126,9 @@ class H1ServerConn final : public ServerConnection,
   bool keep_alive_ = true;
   bool closing_ = false;  // close once the output queue is flushed
   bool graceful_close_ = false;
+  bool lingering_ = false;  // closing, draining unread input (linger_close)
+  bool linger_half_closed_ = false;  // close_notify (TLS) sent, then SHUT_WR
+  size_t linger_left_ = 0;
   bool shutting_down_ = false;
 
   // Pipelining: responses fully queued but not yet written. The next request
@@ -172,6 +186,10 @@ class H1Exchange final : public Exchange {
   void on_body_timeout() override {
     auto c = conn_;
     c->body_timed_out(this);
+  }
+  void on_body_rejected() override {
+    auto c = conn_;
+    c->body_rejected(this);
   }
 
  private:

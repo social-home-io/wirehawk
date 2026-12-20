@@ -52,4 +52,14 @@ void TlsTransport::shutdown(std::function<void()> done) {
   });
 }
 
+void TlsTransport::send_close_notify(std::function<void()> done) {
+  // Behave as if the peer's close_notify had arrived: SSL_shutdown() then
+  // only writes ours and reports completion, so the shutdown operation ends
+  // once it is written instead of reading (and waiting) for the peer's.
+  SSL* s = stream_.native_handle();
+  SSL_set_shutdown(s, SSL_get_shutdown(s) | SSL_RECEIVED_SHUTDOWN);
+  auto self = std::static_pointer_cast<TlsTransport>(shared_from_this());
+  stream_.async_shutdown([self, done = std::move(done)](const asio::error_code&) { done(); });
+}
+
 }  // namespace wh

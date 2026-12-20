@@ -339,6 +339,7 @@ H3Exchange* H3ServerConn::open_request_stream(int64_t sid) {
   ex->head.version_major = 3;
   ex->head.version_minor = 0;
   ex->set_body_timeout(cfg_.timeouts.body_read);
+  ex->init_body_limit(cfg_.limits.max_body_size);
   streams_.emplace(sid, ex);
   idle_.clear();
   arm_stream_timer();
@@ -408,7 +409,7 @@ void H3ServerConn::on_req_headers_end(H3Exchange* ex, bool fin) {
   if (fin) ex->req_fin = true;
   ex->headers_done = true;
   if (ex->aborted) return;
-  ex->reject = ex->fields.finish(h, cfg_.limits, /*tls=*/true);  // QUIC is always TLS
+  ex->reject = ex->fields.finish(h, /*tls=*/true);  // QUIC is always TLS
   if (ex->reject) {
     int status = ex->reject.status;
     std::string why = ex->reject.reason;
@@ -454,7 +455,9 @@ void H3ServerConn::on_req_data(H3Exchange* ex, const uint8_t* data, size_t len) 
     consume(ex->sid, len);  // discarded
     return;
   }
-  uint64_t max_body = cfg_.limits.max_body_size;
+  // The cap applies once the application committed it (first read); until
+  // then, flow control bounds what is buffered.
+  uint64_t max_body = ex->body_limit_committed() ? ex->body_limit() : 0;
   if (!ex->tunnel && max_body && ex->received > max_body) {
     ex->body_fail(Error::make(ErrorKind::too_large, "request body too large"));
     consume(ex->sid, len);

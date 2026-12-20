@@ -22,8 +22,9 @@ inline bool target_too_long(size_t n, const ServerLimits& lim) noexcept { return
 
 // Checks common to all versions once the request head is complete:
 // authority syntax, CONNECT / :protocol, request-target form (origin-form,
-// or "*" for OPTIONS), declared body size.
-RequestReject check_request(const RequestHead& h, const ServerLimits& lim);
+// or "*" for OPTIONS). The declared body size is not checked here: it is
+// held against the exchange's own cap when the body is first read.
+RequestReject check_request(const RequestHead& h);
 
 // Accumulates one HTTP/2 or HTTP/3 request field section into a RequestHead.
 // Size accounting is the same for both: every field (pseudo-headers
@@ -47,7 +48,7 @@ class FieldSection {
   // End of the header section: joins cookie crumbs, reconciles Host with
   // :authority (RFC 9113 8.3.1 / RFC 9114 4.3.1), parses Content-Length,
   // sets the scheme from the connection and runs check_request().
-  RequestReject finish(RequestHead& h, const ServerLimits& lim, bool tls);
+  RequestReject finish(RequestHead& h, bool tls);
 
  private:
   size_t bytes_ = 0;

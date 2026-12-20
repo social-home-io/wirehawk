@@ -158,6 +158,26 @@ def no_request() -> Response:
     return Response()
 
 
+# ------------------------------------------------------------- body caps
+@app.post("/upload", max_body_size=512 * 1024 * 1024)
+async def upload(request: Request) -> Response:
+    assert_type(request.max_body_size, int)
+    request.set_max_body_size(1024)
+    return Response()
+
+
+@routes.put("/tiny", max_body_size=0)
+def tiny(request: SyncRequest) -> Response:
+    assert_type(request.max_body_size, int)
+    request.set_max_body_size(1024)
+    request.set_max_body_size(None)  # type: ignore[arg-type]
+    return Response()
+
+
+app.add_route("POST", "/raw", CallableView(), max_body_size=10)
+app.post("/bad-cap", max_body_size="1k")  # type: ignore[arg-type]
+
+
 # --------------------------------------------------------------- middlewares
 async def middleware(request: Request, handler: AsyncHandler) -> StreamResponse:
     response = await handler(request)

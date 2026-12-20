@@ -103,6 +103,7 @@ class H2Exchange final : public Exchange {
   void do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) override;
   void on_body_consumed(size_t n) override;
   void on_body_timeout() override;
+  void on_body_rejected() override;
 
  private:
   std::shared_ptr<H2ServerSession> owner_;
@@ -208,6 +209,7 @@ struct H2ServerSession::Impl {
   void finish(int32_t id, Headers trailers, h2::DoneFn done);
   void body_taken(int32_t id, size_t n);
   void body_timeout(int32_t id);
+  void body_rejected(int32_t id);
   void accept_websocket(const std::shared_ptr<H2Exchange>& ex, Headers headers, WsOptions opts,
                         Exchange::WsCb cb);
   void resume(SStream* s) {

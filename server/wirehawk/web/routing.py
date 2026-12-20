@@ -82,9 +82,16 @@ class Route:
     #: What the dispatcher calls with the request: the handler, or for a
     #: :class:`SyncView` a function that instantiates and dispatches it.
     call: AsyncRouteHandler | SyncRouteHandler = field(init=False, repr=False, compare=False)
+    #: Request body cap for this route (0 = unlimited); ``None``: the
+    #: server's ``ServerLimits.max_body_size``. Raising it above the server
+    #: limit is allowed: the native layer holds an oversized body back until
+    #: the route is known.
+    max_body_size: int | None = None
 
     def __post_init__(self) -> None:
         self.method = self.method.upper()
+        if self.max_body_size is not None:
+            _check_body_size(self.max_body_size)
         if self.method != "*" and self.method not in _METHODS:
             raise ValueError(f"unsupported method: {self.method}")
         if not self.path.startswith("/"):
@@ -142,6 +149,18 @@ def _check_view(cls: type, method: str) -> None:
             raise TypeError(f"view {cls.__qualname__} implements no HTTP method ({kind} get(self), ...)")
     elif method != "*" and _serving_method(cls.allowed_methods, method, websocket=True) is None:
         raise ValueError(f"view {cls.__qualname__} does not implement {method} ({kind} {method.lower()}(self))")
+
+
+_MAX_BODY_SIZE = 2**63 - 1  # the native cap is a uint64; Content-Length fits an int64
+
+
+def _check_body_size(size: object) -> int:
+    """Validate a body cap: an ``int`` in 0 ... 2**63 - 1 (0 = unlimited)."""
+    if not isinstance(size, int) or isinstance(size, bool):
+        raise TypeError(f"max_body_size must be an int, got {type(size).__name__}")
+    if not 0 <= size <= _MAX_BODY_SIZE:
+        raise ValueError(f"max_body_size must be between 0 and 2**63 - 1, got {size!r}")
+    return size
 
 
 def _is_async(handler: Handler) -> bool:
@@ -228,15 +247,19 @@ class Router:
         self._siblings[route.path] = frozenset(methods).difference(("*",))
         return route
 
-    def add_route(self, method: str, path: str, handler: Handler, *, name: str | None = None) -> Route:
-        return self.add(Route(method, path, handler, name))
+    def add_route(
+        self, method: str, path: str, handler: Handler, *, name: str | None = None, max_body_size: int | None = None
+    ) -> Route:
+        return self.add(Route(method, path, handler, name, max_body_size=max_body_size))
 
-    def add_view(self, path: str, view: type[View] | type[SyncView], *, name: str | None = None) -> Route:
+    def add_view(
+        self, path: str, view: type[View] | type[SyncView], *, name: str | None = None, max_body_size: int | None = None
+    ) -> Route:
         """Route every method at ``path`` to a :class:`~wirehawk.web.View` or :class:`~wirehawk.web.SyncView`.
 
         The view answers 405 itself for methods it does not implement.
         """
-        return self.add(Route("*", path, view, name))
+        return self.add(Route("*", path, view, name, max_body_size=max_body_size))
 
     def freeze(self) -> None:
         self._frozen = True
@@ -298,6 +321,7 @@ class RouteDef:
     path: str
     handler: Handler
     name: str | None = None
+    max_body_size: int | None = None
 
 
 def _check_path(path: object) -> None:
@@ -318,42 +342,65 @@ class RouteDecorators(ABC):
     __slots__ = ()
 
     @abstractmethod
-    def _register(self, method: str, path: str, handler: Handler, name: str | None) -> None: ...
+    def _register(
+        self, method: str, path: str, handler: Handler, name: str | None, *, max_body_size: int | None = None
+    ) -> None: ...
 
-    def route[H: Handler](self, method: str, path: str, *, name: str | None = None) -> Callable[[H], H]:
+    def route[H: Handler](
+        self, method: str, path: str, *, name: str | None = None, max_body_size: int | None = None
+    ) -> Callable[[H], H]:
+        """Register a handler; ``max_body_size`` caps its request bodies (0 = unlimited, default: the server's)."""
         _check_path(path)
+        if max_body_size is not None:
+            _check_body_size(max_body_size)
 
         def decorator(handler: H) -> H:
-            self._register(method, path, handler, name)
+            self._register(method, path, handler, name, max_body_size=max_body_size)
             return handler
 
         return decorator
 
-    def get[H: Handler](self, path: str, *, name: str | None = None) -> Callable[[H], H]:
+    def get[H: Handler](
+        self, path: str, *, name: str | None = None, max_body_size: int | None = None
+    ) -> Callable[[H], H]:
         """GET (HEAD requests are served by the GET route unless a HEAD route exists)."""
-        return self.route("GET", path, name=name)
+        return self.route("GET", path, name=name, max_body_size=max_body_size)
 
-    def head[H: Handler](self, path: str, *, name: str | None = None) -> Callable[[H], H]:
-        return self.route("HEAD", path, name=name)
+    def head[H: Handler](
+        self, path: str, *, name: str | None = None, max_body_size: int | None = None
+    ) -> Callable[[H], H]:
+        return self.route("HEAD", path, name=name, max_body_size=max_body_size)
 
-    def post[H: Handler](self, path: str, *, name: str | None = None) -> Callable[[H], H]:
-        return self.route("POST", path, name=name)
+    def post[H: Handler](
+        self, path: str, *, name: str | None = None, max_body_size: int | None = None
+    ) -> Callable[[H], H]:
+        return self.route("POST", path, name=name, max_body_size=max_body_size)
 
-    def put[H: Handler](self, path: str, *, name: str | None = None) -> Callable[[H], H]:
-        return self.route("PUT", path, name=name)
+    def put[H: Handler](
+        self, path: str, *, name: str | None = None, max_body_size: int | None = None
+    ) -> Callable[[H], H]:
+        return self.route("PUT", path, name=name, max_body_size=max_body_size)
 
-    def patch[H: Handler](self, path: str, *, name: str | None = None) -> Callable[[H], H]:
-        return self.route("PATCH", path, name=name)
+    def patch[H: Handler](
+        self, path: str, *, name: str | None = None, max_body_size: int | None = None
+    ) -> Callable[[H], H]:
+        return self.route("PATCH", path, name=name, max_body_size=max_body_size)
 
-    def delete[H: Handler](self, path: str, *, name: str | None = None) -> Callable[[H], H]:
-        return self.route("DELETE", path, name=name)
+    def delete[H: Handler](
+        self, path: str, *, name: str | None = None, max_body_size: int | None = None
+    ) -> Callable[[H], H]:
+        return self.route("DELETE", path, name=name, max_body_size=max_body_size)
 
-    def options[H: Handler](self, path: str, *, name: str | None = None) -> Callable[[H], H]:
-        return self.route("OPTIONS", path, name=name)
+    def options[H: Handler](
+        self, path: str, *, name: str | None = None, max_body_size: int | None = None
+    ) -> Callable[[H], H]:
+        return self.route("OPTIONS", path, name=name, max_body_size=max_body_size)
 
-    def view[H: Handler](self, path: str, *, name: str | None = None) -> Callable[[H], H]:
+    def view[H: Handler](
+        self, path: str, *, name: str | None = None, max_body_size: int | None = None
+    ) -> Callable[[H], H]:
         """Every method (``*``): the handler dispatches on ``request.method`` itself (e.g. a :class:`View`)."""
-        return self.route("*", path, name=name)
+        return self.route("*", path, name=name, max_body_size=max_body_size)
 
     def websocket[H: Handler](self, path: str, *, name: str | None = None) -> Callable[[H], H]:
         """Route for WebSocket handlers (GET upgrades and HTTP/2-3 extended CONNECT)."""
@@ -361,7 +408,7 @@ class RouteDecorators(ABC):
 
         def decorator(handler: H) -> H:
             self._register("GET", path, handler, name)
-            self._register("CONNECT", path, handler, None)
+            self._register("CONNECT", path, handler, None)  # a tunnel: never body-capped
             return handler
 
         return decorator
@@ -373,8 +420,10 @@ class RouteTableDef(RouteDecorators):
 
     routes: list[RouteDef] = field(default_factory=list)
 
-    def _register(self, method: str, path: str, handler: Handler, name: str | None) -> None:
-        self.routes.append(RouteDef(method, path, handler, name))
+    def _register(
+        self, method: str, path: str, handler: Handler, name: str | None, *, max_body_size: int | None = None
+    ) -> None:
+        self.routes.append(RouteDef(method, path, handler, name, max_body_size))
 
     def __iter__(self) -> Iterator[RouteDef]:
         return iter(self.routes)

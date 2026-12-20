@@ -75,6 +75,11 @@ void H3Exchange::on_body_timeout() {
   c->stop_reading(this);
 }
 
+void H3Exchange::on_body_rejected() {
+  auto c = conn;
+  c->ex_body_rejected(std::static_pointer_cast<H3Exchange>(shared_from_this()));
+}
+
 // ========================================================= response side
 bool H3ServerConn::build_response(const std::string& method, int status, const Headers& headers, int64_t body_size,
                                   FieldList& out, ResponseFraming& f) {
@@ -317,6 +322,11 @@ void H3ServerConn::send_error_response(const std::shared_ptr<H3Exchange>& ex, in
   if (ex->closed || ex->resp_started || ex->aborted) return;
   Headers hs{{"content-type", "text/plain"}};
   ex_respond(ex.get(), status, std::move(hs), Payload::from_string(why + "\n"), nullptr);
+  stop_reading(ex.get());
+}
+
+void H3ServerConn::ex_body_rejected(const std::shared_ptr<H3Exchange>& ex) {
+  send_error_response(ex, 413, "request body too large");  // no-op once a response started
   stop_reading(ex.get());
 }
 

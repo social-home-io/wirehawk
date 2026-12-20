@@ -15,6 +15,13 @@ namespace {
 // on demand for large heads/uploads, shrunk again between requests.
 constexpr size_t kInitialReadBuf = 4 * 1024;
 constexpr size_t kMaxReadBuf = 64 * 1024;
+// Lingering close: after the last response, input the server did not read
+// (a refused or unread body, pipelined requests) is drained and discarded
+// for at most this long / this many bytes before the socket closes.
+// Closing with unread input makes the kernel send RST, which can destroy
+// the response before the client read it (macOS discards it outright).
+constexpr double kLingerSeconds = 2.0;
+constexpr size_t kLingerBytes = 256 * 1024;
 
 const char* kBadRequest =
     "HTTP/1.1 %d %s\r\nContent-Type: text/plain\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s";
@@ -62,6 +69,7 @@ struct H1Callbacks {
     c->cur_->peer.tls = c->tls_;
     c->cur_->head.scheme = c->tls_ ? "https" : "http";
     c->cur_->set_body_timeout(c->cfg_.timeouts.body_read);
+    c->cur_->init_body_limit(c->cfg_.limits.max_body_size);
     return 0;
   }
   static int on_url(llhttp_t* p, const char* at, size_t n) {
@@ -182,17 +190,22 @@ struct H1Callbacks {
       c->fail_request(400, "missing or duplicate Host header");
       return -1;
     }
+    bool held = false;
     if (p->flags & F_CONTENT_LENGTH) {
       // llhttp accepts any uint64 length; one beyond int64 would turn
       // negative below and bypass every body limit.
-      uint64_t max_body = c->cfg_.limits.max_body_size;
-      if (p->content_length > static_cast<uint64_t>(INT64_MAX) || (max_body && p->content_length > max_body)) {
+      if (p->content_length > static_cast<uint64_t>(INT64_MAX)) {
         c->fail_request(413, "request body too large");
         return -1;
       }
       h.content_length = static_cast<int64_t>(p->content_length);
+      // Over the server-wide cap: the route or a middleware may still
+      // raise it. Dispatch without reading a byte of the body; the first
+      // read decides (413 and close, or the body flows).
+      uint64_t max_body = c->cfg_.limits.max_body_size;
+      held = max_body && p->content_length > max_body;
     }
-    if (RequestReject r = check_request(h, c->cfg_.limits)) {
+    if (RequestReject r = check_request(h)) {
       c->fail_request(r.status, r.reason);
       return -1;
     }
@@ -207,14 +220,18 @@ struct H1Callbacks {
       c->streaming_ = false;
       return 0;
     }
-    if (chunked || static_cast<uint64_t>(h.content_length) > c->cfg_.limits.inline_body_limit) {
+    if (held || chunked || static_cast<uint64_t>(h.content_length) > c->cfg_.limits.inline_body_limit) {
       c->streaming_ = true;
+      c->held_ = held;
       return HPE_PAUSED;  // dispatch now, body streams afterwards
     }
     c->streaming_ = false;
     c->phase_ = H1ServerConn::Phase::body_inline;
     c->set_deadline(c->cfg_.timeouts.body_read);
     ex.body.reserve(static_cast<size_t>(h.content_length));
+    // Within the server-wide cap and small: the go-ahead comes at once and
+    // the body is read inline (a route that lowered the cap answers 413
+    // once it reads it). A held body gets its 100 on the first read.
     if (h.expect_continue && !c->continue_sent_) {
       c->continue_sent_ = true;
       H1ServerConn::OutItem it;
@@ -238,7 +255,9 @@ struct H1Callbacks {
       ex.body.append(at, n);
       return 0;
     }
-    uint64_t max_body = c->cfg_.limits.max_body_size;
+    // The cap applies once the application committed it (first read);
+    // until then, backpressure bounds what is buffered.
+    uint64_t max_body = ex.body_limit_committed() ? ex.body_limit() : 0;
     c->total_streamed_ += n;
     if (max_body && c->total_streamed_ > max_body) {
       ex.body_fail(Error::make(ErrorKind::too_large, "request body too large"));
@@ -332,6 +351,10 @@ void H1ServerConn::start(std::string initial) {
 void H1ServerConn::set_deadline(double seconds) { deadline_.expire_after(seconds); }
 
 void H1ServerConn::on_deadline() {
+  if (lingering_) {
+    finish_linger();
+    return;
+  }
   if (phase_ == Phase::closed || phase_ == Phase::upgraded) return;
   if (phase_ == Phase::head && rend_ > rbeg_ && !response_started_) {
     fail_request(408, "request header timeout");
@@ -387,6 +410,14 @@ void H1ServerConn::do_read() {
 
 void H1ServerConn::on_read(const asio::error_code& ec, size_t n) {
   reading_ = false;
+  if (lingering_) {  // a read issued before the close: its bytes are drained input
+    if (ec == asio::error::operation_aborted && !linger_half_closed_) {
+      linger_read();  // cancelled by linger_close() (TLS): on to close_notify
+      return;
+    }
+    on_linger_read(ec, n);
+    return;
+  }
   if (phase_ == Phase::closed) return;
   if (ec) {
     read_eof_ = true;
@@ -465,6 +496,10 @@ void H1ServerConn::parse_once() {
       // paused at headers_complete in streaming mode
       llhttp_resume(&parser_);
       dispatch();
+      if (held_ && phase_ != Phase::closed) {
+        paused_ = true;  // not a byte of the body until a read admits it (body_wanted)
+        return;
+      }
       continue;
     }
     if (phase_ == Phase::closed) return;
@@ -513,6 +548,12 @@ void H1ServerConn::dispatch() {
 
 void H1ServerConn::body_wanted(H1Exchange* ex) {
   if (ex != cur_.get()) return;
+  // The read committed a cap the declared length fits in. Never after a
+  // rejection: fail_request() paused the parser for good.
+  if (held_ && !ex->body_failed()) {
+    held_ = false;
+    paused_ = false;
+  }
   if (ex->head.expect_continue && !continue_sent_ && !response_started_) {
     continue_sent_ = true;
     OutItem it;
@@ -525,6 +566,12 @@ void H1ServerConn::body_wanted(H1Exchange* ex) {
     else
       do_read();
   }
+}
+
+void H1ServerConn::body_rejected(H1Exchange* ex) {
+  // Over the committed cap: 413 and close, as for the server-wide limit
+  // (the rest of the body is never read).
+  if (ex == cur_.get()) fail_request(413, "request body too large");
 }
 
 void H1ServerConn::body_timed_out(H1Exchange* ex) {
@@ -800,6 +847,7 @@ void H1ServerConn::reset_message() {
   trailer_count_ = 0;
   continue_sent_ = false;
   total_streamed_ = 0;
+  held_ = false;
   response_started_ = response_ending_ = response_chunked_ = response_head_only_ = false;
   response_remaining_ = -1;
 }
@@ -853,6 +901,10 @@ void H1ServerConn::close_after_output(bool graceful) {
   paused_ = true;
   if (graceful) graceful_close_ = true;
   if (writing_ || !outq_.empty()) return;  // on_written() comes back here
+  if (has_unread_input()) {
+    linger_close();
+    return;
+  }
   if (!graceful_close_) {
     close_now();
     return;
@@ -868,7 +920,114 @@ void H1ServerConn::close_after_output(bool graceful) {
   t_->shutdown([self] { self->core_->remove(self->id); });
 }
 
+// Input the client sent that this connection will never read: the rest of
+// the current request (a refused, unread or held body), bytes already
+// buffered (pipelined requests) or waiting in the kernel.
+bool H1ServerConn::has_unread_input() {
+  if (read_eof_ || phase_ == Phase::upgraded) return false;
+  if (rend_ > rbeg_) return true;
+  if (phase_ != Phase::idle && !message_done_) return true;
+  asio::error_code ec;
+  return t_->socket().available(ec) > 0 && !ec;
+}
+
+// Half-close, then drain and discard input (bounded by kLingerSeconds and
+// kLingerBytes) until the client closes, then close: the client reads the
+// whole response instead of a reset. TLS sends close_notify before the
+// FIN, so even a close-delimited (HTTP/1.0) response ends cleanly; the
+// drain then reads the TCP socket itself (records discarded undecrypted).
+void H1ServerConn::linger_close() {
+  auto keep = shared_from_this();
+  phase_ = Phase::closed;
+  deadline_.cancel();
+  write_deadline_.cancel();
+  if (cur_) {
+    release_exchange(*cur_, "connection closed");
+    cur_.reset();
+  }
+  lingering_ = true;
+  linger_left_ = kLingerBytes;
+  deadline_.expire_after(kLingerSeconds);  // on_deadline() ends the drain
+  if (!reading_) {
+    linger_read();
+    return;
+  }
+  // A read is in flight (the handler answered mid-upload): the close must
+  // not wait for the client's next bytes.
+  if (!t_->ssl()) {
+    // Plain TCP: half-close now; that read goes on as the first drain read.
+    linger_half_closed_ = true;
+    asio::error_code ec;
+    t_->socket().shutdown(tcp::socket::shutdown_send, ec);
+    if (ec) finish_linger();
+    return;
+  }
+  // TLS: close_notify cannot be written while the stream's read operation
+  // runs. Cancel it; on_read() sees operation_aborted and goes on to
+  // close_notify. A cancelled read only abandons a partial record (still
+  // buffered, never decrypted; nothing reads the stream afterwards). Only a
+  // read that was itself writing (a TLS 1.3 KeyUpdate answer) could leave a
+  // partial record before the close_notify: the client then sees a broken
+  // record instead of a clean close, on a connection that is closing anyway.
+  asio::error_code ec;
+  t_->socket().cancel(ec);
+  if (ec) finish_linger();
+}
+
+void H1ServerConn::linger_read() {
+  if (!lingering_) return;
+  if (!linger_half_closed_) {
+    linger_half_closed_ = true;
+    auto self = shared_from_this();
+    // close_notify first (TLS); the half-close and drain follow whatever
+    // its outcome. The deadline bounds a peer that does not read it.
+    t_->send_close_notify([self] { self->linger_half_close(); });
+    return;
+  }
+  reading_ = true;
+  auto self = shared_from_this();
+  t_->socket().async_read_some(asio::buffer(rbuf_.get(), rcap_), [self](const asio::error_code& ec, size_t n) {
+    self->reading_ = false;
+    self->on_linger_read(ec, n);
+  });
+}
+
+void H1ServerConn::linger_half_close() {
+  if (!lingering_) return;  // ended (deadline, force_close) while close_notify was written
+  asio::error_code ec;
+  t_->socket().shutdown(tcp::socket::shutdown_send, ec);
+  if (ec) {
+    finish_linger();
+    return;
+  }
+  linger_read();
+}
+
+void H1ServerConn::on_linger_read(const asio::error_code& ec, size_t n) {
+  if (!lingering_) return;
+  if (ec || n >= linger_left_) {  // EOF (the client closed), an error, or enough
+    finish_linger();
+    return;
+  }
+  linger_left_ -= n;
+  rbeg_ = rend_ = 0;
+  linger_read();
+}
+
+void H1ServerConn::finish_linger() {
+  if (!lingering_) return;
+  lingering_ = false;
+  auto keep = shared_from_this();
+  deadline_.cancel();
+  t_->close();
+  core_->remove(id);
+}
+
 void H1ServerConn::close_now() {
+  if (lingering_) {  // force_close() during the drain
+    finish_linger();
+    return;
+  }
   if (phase_ == Phase::closed) return;
   // Releasing the exchange and leaving the core may drop the last owners.
   auto keep = shared_from_this();
@@ -887,6 +1046,10 @@ void H1ServerConn::close_now() {
 }
 
 void H1ServerConn::graceful_shutdown() {
+  if (lingering_) {  // the response is out: stop() need not wait for the drain
+    finish_linger();
+    return;
+  }
   shutting_down_ = true;
   if (phase_ == Phase::idle) close_after_output();
 }

@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, TypeVar, cast, overload
 from urllib.parse import parse_qsl, unquote
 
-from wirehawk.exceptions import InvalidRequestError
+from wirehawk.exceptions import InvalidRequestError, PayloadTooLargeError
 from wirehawk.http import URL, Address, Headers, http_version_label
 from wirehawk.http.charset import text_codec
 from wirehawk.http.cookies import parse_cookie_headers
@@ -15,10 +15,10 @@ from wirehawk.tls import TLSInfo
 from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocketConfig
 
 from ._channel import AsyncChannel, SyncChannel
-from .exceptions import HTTPBadRequest, HTTPUnsupportedMediaType
+from .exceptions import HTTPBadRequest, HTTPRequestEntityTooLarge, HTTPUnsupportedMediaType
 from .forms import FormData, _parse_content_type
 from .keys import RequestKey, RequestState
-from .routing import MatchInfo
+from .routing import MatchInfo, _check_body_size
 from .websocket import WebSocketHandshake
 
 if TYPE_CHECKING:
@@ -232,6 +232,44 @@ class BaseRequest:
     def keep_alive(self) -> bool:
         return self._channel.exchange.keep_alive
 
+    # ------------------------------------------------------------ body cap
+    @property
+    def max_body_size(self) -> int:
+        """The request body cap in bytes (0 = unlimited).
+
+        The route's ``max_body_size`` if it has one, else the server's
+        ``ServerLimits.max_body_size``, unless changed by :meth:`set_max_body_size`.
+        """
+        return self._channel.exchange.max_body_size
+
+    def set_max_body_size(self, size: int) -> None:
+        """Change the body cap of this request (0 = unlimited), e.g. from a middleware.
+
+        It may be lower or higher than the route's or the server's. It can
+        only change before the body is first read (:class:`RuntimeError`
+        afterwards). The cap is enforced natively when the body is read: a
+        declared ``Content-Length`` above it is answered with 413 before the
+        body is handed to the handler, a body that grows past it while
+        streaming with 413 as well (or a reset once a response started); the
+        reading handler gets :class:`HTTPRequestEntityTooLarge` (also on every
+        later read).
+        """
+        if not self._channel.exchange.set_max_body_size(_check_body_size(size)):
+            raise RuntimeError("the body cap cannot change once the request body was read")
+
+    def _body_too_large(self) -> bool:
+        """The declared ``Content-Length`` exceeds the body cap."""
+        ex = self._channel.exchange
+        limit = ex.max_body_size
+        return 0 < limit < ex.content_length
+
+    def _take_body(self) -> bytes:
+        """The inline body (empty for a streamed one); commits the body cap."""
+        try:
+            return self._channel.exchange.take_body()
+        except PayloadTooLargeError as exc:
+            raise HTTPRequestEntityTooLarge() from exc
+
     @property
     def cookies(self) -> Mapping[str, str]:
         if self._cookies is None:
@@ -279,13 +317,12 @@ class Request(BaseRequest):
     _channel: AsyncChannel
 
     async def read(self) -> bytes:
-        """The complete body (bounded by ``ServerLimits.max_body_size``)."""
+        """The complete body (bounded by :attr:`max_body_size`: :class:`HTTPRequestEntityTooLarge` beyond it)."""
         if self._body is None:
-            ex = self._channel.exchange
-            if ex.body_complete:
-                self._body = ex.take_body()
+            if self._channel.exchange.body_complete:
+                self._body = self._take_body()
             else:
-                parts = [ex.take_body()]
+                parts = [self._take_body()]
                 async for chunk in self._stream():
                     parts.append(chunk)
                 self._body = b"".join(parts)
@@ -306,18 +343,20 @@ class Request(BaseRequest):
             if self._body:
                 yield self._body
             return
-        ex = self._channel.exchange
-        first = ex.take_body()
+        first = self._take_body()
         if first:
             yield first
-        if not ex.body_complete:
+        if not self._channel.exchange.body_complete:
             async for chunk in self._stream():
                 yield chunk
         self._body = b""
 
     async def _stream(self) -> AsyncIterator[bytes]:
-        while chunk := await self._channel.read():
-            yield chunk
+        try:
+            while chunk := await self._channel.read():
+                yield chunk
+        except PayloadTooLargeError as exc:  # the protocol already answered 413
+            raise HTTPRequestEntityTooLarge() from exc
 
     async def websocket(
         self,
@@ -352,11 +391,10 @@ class SyncRequest(BaseRequest):
 
     def read(self) -> bytes:
         if self._body is None:
-            ex = self._channel.exchange
-            if ex.body_complete:
-                self._body = ex.take_body()
+            if self._channel.exchange.body_complete:
+                self._body = self._take_body()
             else:
-                parts = [ex.take_body()]
+                parts = [self._take_body()]
                 parts.extend(self._stream())
                 self._body = b"".join(parts)
         return self._body
@@ -375,17 +413,19 @@ class SyncRequest(BaseRequest):
             if self._body:
                 yield self._body
             return
-        ex = self._channel.exchange
-        first = ex.take_body()
+        first = self._take_body()
         if first:
             yield first
-        if not ex.body_complete:
+        if not self._channel.exchange.body_complete:
             yield from self._stream()
         self._body = b""
 
     def _stream(self) -> Iterator[bytes]:
-        while chunk := self._channel.read():
-            yield chunk
+        try:
+            while chunk := self._channel.read():
+                yield chunk
+        except PayloadTooLargeError as exc:  # the protocol already answered 413
+            raise HTTPRequestEntityTooLarge() from exc
 
     def websocket(
         self,

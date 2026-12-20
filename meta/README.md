@@ -239,6 +239,40 @@ Execution modes: `AUTO` (asyncio loop; `async def` handlers on the loop, plain
 `def` handlers on native worker threads) or `THREADED` (no event loop, lowest
 overhead for blocking code).
 
+Request bodies are capped by `ServerLimits.max_body_size` (64 MiB; 0 =
+unlimited). A route can set its own cap, higher or lower, and a middleware
+or handler can change it per request before the body is first read:
+
+```python
+from wirehawk.web.middleware import AsyncHandler
+
+
+@app.post("/upload", max_body_size=512 * 1024 * 1024)  # add_route and add_view also accept max_body_size
+async def upload(request: Request) -> Response:
+    async for chunk in request.iter_chunks():
+        ...
+
+
+async def per_user_cap(request: Request, handler: AsyncHandler) -> StreamResponse:
+    if request.headers.get("x-plan") == "free":
+        request.set_max_body_size(1024 * 1024)  # RuntimeError once the body was read
+    return await handler(request)
+```
+
+The cap is enforced natively when the body is read, on HTTP/1.1, HTTP/2 and
+HTTP/3 alike: a declared `Content-Length` above it is answered with 413
+before the body is handed to the handler (on HTTP/1.1 the connection then
+closes), a body that grows past it while streaming with 413 as well, and the
+reading handler gets `HTTPRequestEntityTooLarge`. On HTTP/1.1, a body whose
+declared length is over the server-wide cap is held back unread until the
+first read, with no `100 Continue` before it; if the handler never reads it,
+the connection closes after the response. Raising the cap never makes the
+server buffer more than `body_high_water` (or the HTTP/2 and HTTP/3
+flow-control window) ahead of the handler. Unrouted
+requests keep the server-wide cap; a handler that never reads the body is
+not affected by it. A server runs one `Application`, so the application-wide
+default is its `ServerLimits.max_body_size`.
+
 Also included: routing with `{param}` / `{param:regex}`, middlewares,
 `StreamResponse`, `FileResponse` (ETag, Last-Modified, Range), safe static
 files, Server-Sent Events, multipart forms, cookies, lifecycle hooks and
@@ -445,7 +479,11 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   `request.secure` taken from the transport; header, body-read, h2c-sniff,
   write and keep-alive timeouts; HTTP/2 rapid-reset, CONTINUATION and
   SETTINGS flood limits; at most 10,000 connections per process by default
-  (`ServerLimits.max_connections`, counting handshakes in progress).
+  (`ServerLimits.max_connections`, counting handshakes in progress); an
+  HTTP/1.1 connection closed with unread input (a refused or unread body,
+  pipelined requests) is half-closed (after a TLS close_notify) and drained
+  for at most 2 s / 256 KiB first (fixed bounds, not configurable), so the
+  kernel does not reset it before the client read the response.
 * **WebSocket:** per-message and per-connection inbound byte caps
   (`max_message_size`, `max_queue_bytes`), optional `max_decompressed_ratio`,
   a `write_timeout`, and at most one pending pong. The server does **not**

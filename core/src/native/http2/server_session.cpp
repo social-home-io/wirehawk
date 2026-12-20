@@ -468,6 +468,7 @@ void Impl::on_begin_request(int32_t id) {
   ex.head.version_minor = 0;
   ex.head.keep_alive = true;
   ex.set_body_timeout(cfg.timeouts.body_read);
+  ex.init_body_limit(cfg.limits.max_body_size);
   streams.emplace(id, std::move(s));
   if (streams.size() == 1) update_timer();
 }
@@ -488,7 +489,7 @@ void Impl::on_request_headers(SStream* s, bool end_stream) {
     s->in_eof = true;
     ex.body_end();
   }
-  s->reject = s->fields.finish(h, cfg.limits, tls != nullptr);
+  s->reject = s->fields.finish(h, tls != nullptr);
   if (s->reject) {
     direct_response(s, s->reject.status, s->reject.reason);
     return;
@@ -521,22 +522,21 @@ void Impl::on_data(SStream* s, int32_t id, const uint8_t* data, size_t len) {
   s->received += len;
   s->last_in = Clock::now();
   auto& ex = *s->ex;
-  uint64_t max_body = cfg.limits.max_body_size;
+  // The cap applies once the application committed it (first read); until
+  // then, flow control bounds what is buffered.
+  uint64_t max_body = ex.body_limit_committed() ? ex.body_limit() : 0;
   if (!s->tunnel && max_body && s->received > max_body) {
     nghttp2_session_consume(ng, id, len);
     ex.body_fail(Error::make(ErrorKind::too_large, "request body too large"));
-    if (!s->dispatched && !s->dispatch_queued) {
+    // Only dispatched exchanges have a committed cap.
+    defer_pump(s->ex);
+    s->discard = true;
+    settle(s);
+    if (!s->resp_started) {
       direct_response(s, 413, "request body too large");
     } else {
-      defer_pump(s->ex);
-      s->discard = true;
-      settle(s);
-      if (!s->resp_started) {
-        direct_response(s, 413, "request body too large");
-      } else {
-        int32_t sid = s->id;
-        defer([this, sid] { reset_stream(sid, NGHTTP2_CANCEL); });
-      }
+      int32_t sid = s->id;
+      defer([this, sid] { reset_stream(sid, NGHTTP2_CANCEL); });
     }
     return;
   }
