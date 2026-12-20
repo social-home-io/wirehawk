@@ -19,6 +19,16 @@ from wirehawk.web import (
     SyncRequest,
     SyncView,
     View,
+    AccessLogConfig,
+    AccessLogFormatter,
+    Application,
+    Request,
+    Response,
+    RouteTableDef,
+    StreamResponse,
+    SyncRequest,
+    format_access_log,
+    log_safe,
 )
 from wirehawk.web.middleware import AsyncHandler, Middleware, SyncHandler, SyncMiddleware
 from wirehawk.web.request import BaseRequest
@@ -182,3 +192,23 @@ async def not_a_middleware(request: Request) -> Response:
 Application(middlewares=[middleware, ClassMiddleware()])
 Application(middlewares=[sync_middleware, ClassSyncMiddleware()])
 Application(middlewares=[not_a_middleware])  # type: ignore[list-item]
+
+
+# ---------------------------------------------------------------- access log
+def access_line(request: BaseRequest, response: StreamResponse | None, duration: float) -> str | None:
+    return f"{log_safe(request.raw_path)} {format_access_log(request, response, duration)}"
+
+
+def access_line_str(request: BaseRequest, response: StreamResponse | None, duration: float) -> str:
+    return format_access_log(request, response, duration)
+
+
+def access_line_bytes(request: BaseRequest, response: StreamResponse | None, duration: float) -> bytes:
+    return b""
+
+
+formatter: AccessLogFormatter = access_line
+AccessLogConfig(enabled=True, formatter=access_line)
+AccessLogConfig(enabled=True, formatter=access_line_str)
+AccessLogConfig(enabled=True, formatter=format_access_log)
+AccessLogConfig(enabled=True, formatter=access_line_bytes)  # type: ignore[arg-type]

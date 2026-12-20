@@ -30,6 +30,8 @@ from wirehawk.json import JSONCodec, default_codec
 from wirehawk.tls import TLSConfig
 from wirehawk.websocket import WebSocketConfig
 
+from .access_log import AccessLogFormatter
+
 __all__ = [
     "AccessLogConfig",
     "CompressionConfig",
@@ -319,9 +321,27 @@ class CompressionConfig:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class AccessLogConfig:
+    """One log record per exchange on ``logger`` at ``level``.
+
+    ``formatter(request, response, duration)`` replaces the built-in line
+    (:func:`~wirehawk.web.format_access_log`): ``response`` is ``None`` for a
+    WebSocket session, ``duration`` is in seconds, a ``None`` result skips the
+    line. It runs on the thread that finished the exchange (event loop or
+    handler thread), so it must be quick and thread-safe. It must escape
+    client-controlled text itself (:func:`~wirehawk.web.log_safe`). If it
+    raises (or returns something other than ``str``/``None``), the line is
+    dropped and the error is logged on ``wirehawk.web`` with its traceback,
+    at most once a minute; the response is not affected.
+    """
+
     enabled: bool = False
     logger: str = "wirehawk.access"
     level: int = logging.INFO
+    formatter: AccessLogFormatter | None = None
+
+    def __post_init__(self) -> None:
+        if self.formatter is not None and not callable(self.formatter):
+            raise TypeError(f"formatter must be callable, got {type(self.formatter).__name__}")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

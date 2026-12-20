@@ -25,8 +25,8 @@ from wirehawk.web import (
     SyncRequest,
     WSMsgType,
     json_response,
+    log_safe,
 )
-from wirehawk.web._dispatch import log_safe
 
 CFG = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_1_1)
 
