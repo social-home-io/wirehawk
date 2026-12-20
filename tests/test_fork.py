@@ -27,7 +27,7 @@ def run_script(body: str, url: str) -> subprocess.CompletedProcess[str]:
     """Run ``body`` in a fresh interpreter (forking inside pytest's own process is unsafe)."""
     prelude = textwrap.dedent(
         """
-        import os, sys, warnings
+        import os, signal, sys, time, warnings
         warnings.simplefilter("ignore", DeprecationWarning)  # fork() with threads
         URL = sys.argv[1]
 
@@ -41,7 +41,17 @@ def run_script(body: str, url: str) -> subprocess.CompletedProcess[str]:
                     os._exit(1)
                 # A normal interpreter exit: atexit hooks must not hang either.
                 sys.exit(0)
-            _, status = os.waitpid(pid, 0)
+            # Bounded wait: a hung child is killed (and reported), not orphaned.
+            deadline = time.monotonic() + 30
+            while True:
+                done, status = os.waitpid(pid, os.WNOHANG)
+                if done:
+                    break
+                if time.monotonic() > deadline:
+                    os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+                    raise AssertionError("child did not exit within 30 s")
+                time.sleep(0.01)
             assert os.waitstatus_to_exitcode(status) == 0, status
         """
     )
@@ -131,3 +141,98 @@ def test_fork_after_client_close(serve):
             srv.url(),
         )
         check(proc)
+
+
+GUARD_PRELUDE = """
+import ctypes, threading
+import wirehawk._core  # installs the fork() repair
+
+api = ctypes.pythonapi
+api.PyInterpreterGuard_FromCurrent.restype = ctypes.c_void_p
+api.PyInterpreterGuard_Close.argtypes = [ctypes.c_void_p]
+api.PyInterpreterView_FromCurrent.restype = ctypes.c_void_p
+api.PyThreadState_EnsureFromView.argtypes = [ctypes.c_void_p]
+api.PyThreadState_EnsureFromView.restype = ctypes.c_void_p
+api.PyThreadState_Release.argtypes = [ctypes.c_void_p]
+held, release = threading.Event(), threading.Event()
+PARENT = os.getpid()  # the child unwinds through the same finally blocks on sys.exit()
+
+def other_thread_holds_a_guard():
+    guard = api.PyInterpreterGuard_FromCurrent()
+    assert guard
+    held.set()
+    release.wait()
+    api.PyInterpreterGuard_Close(guard)
+
+t = threading.Thread(target=other_thread_holds_a_guard)
+t.start()
+held.wait()
+"""
+
+py315_only = pytest.mark.skipif(sys.version_info[:2] != (3, 15), reason="CPython 3.15 finalization guards (PEP 788)")
+
+
+@py315_only
+@pytest.mark.parametrize(
+    "body",
+    [
+        # Only the other thread's guard: stale in the child.
+        "in_child(lambda: None)",
+        # The forking thread is attached through PyThreadState_EnsureFromView()
+        # (owned_guard): its guard is the child's and released there.
+        """
+token = api.PyThreadState_EnsureFromView(api.PyInterpreterView_FromCurrent())
+assert token
+try:
+    in_child(lambda: api.PyThreadState_Release(token))
+finally:
+    if os.getpid() == PARENT:
+        api.PyThreadState_Release(token)
+""",
+        # The forking thread holds a guard it does not record anywhere and
+        # the child closes it: the repair must not close it a second time
+        # (the count would wrap and every later attach would fail).
+        """
+mine = api.PyInterpreterGuard_FromCurrent()
+assert mine
+
+def child():
+    api.PyInterpreterGuard_Close(mine)
+    # A native thread entering Python (PyGILState_Ensure()) must still work.
+    libc = ctypes.CDLL(None)
+    cb_type = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)
+    entered = []
+    cb = cb_type(lambda arg: entered.append(1))
+    libc.pthread_create.argtypes = [ctypes.POINTER(ctypes.c_ulong), ctypes.c_void_p, cb_type, ctypes.c_void_p]
+    libc.pthread_join.argtypes = [ctypes.c_ulong, ctypes.c_void_p]
+    tid = ctypes.c_ulong()
+    assert libc.pthread_create(ctypes.byref(tid), None, cb, None) == 0
+    libc.pthread_join(tid.value, None)
+    assert entered == [1]
+
+try:
+    in_child(child)
+finally:
+    if os.getpid() == PARENT:
+        api.PyInterpreterGuard_Close(mine)
+""",
+    ],
+    ids=["other-thread", "forking-thread-owned", "forking-thread-unrecorded"],
+)
+def test_fork_child_exits_despite_guards_held_at_fork(body: str):
+    """python/cpython#164116: guards held at fork() by threads that do not exist in the child must not hang its exit.
+
+    Without wirehawk's repair (lifecycle.cpp) the child's Py_Finalize() waits
+    forever for the other thread's guard; guards that belong to the child
+    must stay intact.
+    """
+    proc = run_script(
+        GUARD_PRELUDE
+        + "try:\n"
+        + textwrap.indent(textwrap.dedent(body), "    ")
+        + "\nfinally:  # also on failure: a guard still held would hang this process's exit\n"
+        + "    release.set()\n    t.join()\nprint('done')\n",
+        "unused",
+    )
+    check(proc)
+    assert "done" in proc.stdout
