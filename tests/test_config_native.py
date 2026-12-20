@@ -193,6 +193,10 @@ SPECS: list[ConfigSpec] = [
         _timeout_native,
         _core.RequestOptions,
         {"connect": "connect_timeout", "read": "read_timeout", "write": "write_timeout", "pool": "pool_timeout"},
+        python_only={
+            "total": "a deadline per send(): the client sets RequestOptions.total_timeout to the time left "
+            "for each exchange (tests/test_total_timeout.py)"
+        },
     ),
     ConfigSpec(
         Limits,

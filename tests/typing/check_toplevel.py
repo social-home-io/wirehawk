@@ -23,6 +23,10 @@ with wirehawk.Client(base_url="https://internal.example", timeout=wirehawk.Timeo
     c.post("/items", json={"name": "x"})
 
 client: Client = Client(config=ClientConfig(http3=False), timeout=Timeout(1.0))
+Client(timeout=Timeout(total=60))  # aiohttp ClientTimeout(total=60)
+Client(timeout=Timeout(total="60"))  # type: ignore[arg-type]
+total_timeout: type[wirehawk.TimeoutException] = wirehawk.TotalTimeout
+client.get("https://example.com", timeout=Timeout(connect=5, total=30))
 url: URL = wirehawk.URL("https://example.com")
 version: str = wirehawk.__version__
 

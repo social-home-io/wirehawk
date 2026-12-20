@@ -47,6 +47,7 @@ enum class ErrorDetail : int {
   read_timeout = 3,
   write_timeout = 4,
   decoding = 5,
+  total_timeout = 6,
 };
 
 struct Error {

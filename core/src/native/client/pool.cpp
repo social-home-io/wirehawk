@@ -50,13 +50,7 @@ void Pool::cancel(RequestHandle& h) {
   if (auto t = h.transport_.lock()) t->close();  // WebSocket handshake: fails it
   auto pr = h.pr_.lock();
   if (!pr || pr->done()) return;
-  // Still queued for a connection: leave the queue (frees the slot it would
-  // have taken and keeps the connection math honest).
-  auto hit = hosts_.find(pr->req.origin.key());
-  if (hit != hosts_.end()) {
-    auto& w = hit->second.waiting;
-    w.erase(std::remove(w.begin(), w.end(), pr), w.end());
-  }
+  unqueue(pr);
   pr->cancel();
 }
 
@@ -101,12 +95,36 @@ RequestHandlePtr Pool::request(ClientRequest req, ResponseCb user_cb) {
     }
     auto pr = std::make_shared<PendingRequest>(self->io_, std::move(req), std::move(cb));
     handle->pr_ = pr;
+    if (pr->req.total_timeout > 0) {
+      // One deadline for the whole exchange: queueing, connecting, retries,
+      // sending and the response body. Not moved by any of them.
+      std::weak_ptr<Pool> weak = self;
+      std::weak_ptr<PendingRequest> wpr = pr;
+      pr->total_deadline.on_expire([weak, wpr] {
+        auto p = wpr.lock();
+        if (!p || p->done()) return;
+        if (auto s = weak.lock()) s->unqueue(p);
+        p->expire_total();
+      });
+      pr->total_deadline.expire_after(pr->req.total_timeout);
+    }
     self->enqueue(std::move(pr));
   });
   return handle;
 }
 
+void Pool::unqueue(const std::shared_ptr<PendingRequest>& pr) {
+  // Still queued for a connection: leave the queue (frees the slot it would
+  // have taken and keeps the connection math honest).
+  auto hit = hosts_.find(pr->req.origin.key());
+  if (hit != hosts_.end()) {
+    auto& w = hit->second.waiting;
+    w.erase(std::remove(w.begin(), w.end(), pr), w.end());
+  }
+}
+
 void Pool::enqueue(std::shared_ptr<PendingRequest> pr) {
+  if (pr->done()) return;  // failed (e.g. total timeout) while a retry was being scheduled
   const std::string key = pr->req.origin.key();
   auto [it, inserted] = hosts_.try_emplace(key);
   Host& h = it->second;

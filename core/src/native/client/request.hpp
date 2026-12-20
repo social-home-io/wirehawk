@@ -61,6 +61,9 @@ struct ClientRequest {
   double read_timeout = 30.0;   // idle gap while waiting for response bytes
   double write_timeout = 30.0;
   double pool_timeout = 30.0;   // waiting for a free connection
+  // Deadline for the whole exchange, from submission until the last body
+  // byte (streamed bodies included), across connect retries. 0 = none.
+  double total_timeout = 0.0;
   bool stream = false;          // false: buffer the whole body natively
   bool decompress = true;
   uint64_t max_body_size = 0;   // buffered mode limit (0 = unlimited)
@@ -136,6 +139,9 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   // connection's abort hook (HTTP/1.1 closes the connection, HTTP/2 and
   // HTTP/3 reset the stream), then fail it with ErrorKind::cancelled.
   void cancel();
+  // The total deadline expired: fail the request with a total timeout,
+  // then abandon it on the wire (as cancel() does).
+  void expire_total();
   // Connection side: how to abandon this request on the wire. Cleared when
   // the request finishes or is re-queued.
   void set_abort(std::function<void()> fn) { abort_ = std::move(fn); }
@@ -151,6 +157,8 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   int retries = 0;
   // Read deadline management
   Deadline deadline;
+  // ClientRequest::total_timeout (armed by the pool, never moved)
+  Deadline total_deadline;
 
  private:
   void fire(Error err);

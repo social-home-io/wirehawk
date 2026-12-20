@@ -49,12 +49,31 @@ class Timeout:
     server sends its response head before it consumed the request body, upload
     progress also extends the read deadline (by ``max(read, write)``), so a
     server that is still reading the body is not timed out for its silence.
+
+    ``total`` (off by default, like aiohttp's ``ClientTimeout(total=)``) is one
+    deadline for the whole request: waiting for a connection, connecting,
+    connect retries and their backoff, redirects and auth round trips, the
+    upload and the response body, also when it is streamed (a ``stream()``
+    body that has not fully arrived by the deadline raises when read). It raises
+    :class:`~wirehawk.TotalTimeout`. It does not apply to WebSocket handshakes.
+    ``Timeout.of(seconds)`` leaves it off.
     """
 
     connect: float | None = 10.0
     read: float | None = 30.0
     write: float | None = 30.0
     pool: float | None = 30.0
+    total: float | None = None
+
+    def __post_init__(self) -> None:
+        total = self.total
+        if total is None:
+            return
+        if isinstance(total, bool) or not isinstance(total, int | float):
+            raise TypeError("Timeout.total must be a number of seconds or None")
+        if not math.isfinite(total) or total <= 0:
+            raise ValueError("Timeout.total must be a positive, finite number of seconds (or None)")
+        object.__setattr__(self, "total", float(total))
 
     @classmethod
     def of(cls, value: Timeout | float | None) -> Timeout:

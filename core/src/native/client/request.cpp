@@ -139,7 +139,7 @@ void ResponseBody::cancel() {
 
 // ---------------------------------------------------------- PendingRequest
 PendingRequest::PendingRequest(IoThread& io_thread, ClientRequest r, ResponseCb cb)
-    : req(std::move(r)), io(io_thread), deadline(io_thread), cb_(std::move(cb)) {}
+    : req(std::move(r)), io(io_thread), deadline(io_thread), total_deadline(io_thread), cb_(std::move(cb)) {}
 
 PendingRequest::~PendingRequest() {
   if (!fired_ && cb_) {
@@ -240,6 +240,7 @@ void PendingRequest::deliver_end(Error err) {
   finished_ = true;
   abort_ = nullptr;
   deadline.cancel();
+  total_deadline.cancel();
   if (req.stream) {
     resp_->stream->finish({});
   } else {
@@ -257,11 +258,22 @@ void PendingRequest::cancel() {
   fail(Error::make(ErrorKind::cancelled, "request cancelled"));
 }
 
+void PendingRequest::expire_total() {
+  if (finished_) return;
+  // Fail first, so the caller sees the timeout rather than the abort hook's
+  // own error (HTTP/1.1 fails the request as cancelled when it closes).
+  auto abort = std::move(abort_);
+  abort_ = nullptr;
+  fail(Error::make(ErrorKind::timeout, "total timeout", ErrorDetail::total_timeout));
+  if (abort) abort();
+}
+
 void PendingRequest::fail(Error err) {
   if (finished_) return;
   finished_ = true;
   abort_ = nullptr;
   deadline.cancel();
+  total_deadline.cancel();
   if (!fired_) {
     fired_ = true;
     auto cb = std::move(cb_);

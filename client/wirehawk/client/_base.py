@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import inspect
 import threading
+import time
 import warnings
 import weakref
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
@@ -19,7 +20,7 @@ from urllib.parse import urlsplit
 
 from wirehawk import _core
 from wirehawk._runtime import EngineProvider, abandon_after_fork, on_fork_child
-from wirehawk.exceptions import ConnectError, ConnectTimeout, InvalidRequestError, WebSocketHandshakeError
+from wirehawk.exceptions import ConnectError, ConnectTimeout, InvalidRequestError, TotalTimeout, WebSocketHandshakeError
 from wirehawk.http import URL, Headers, HeadersInput, QueryParams
 from wirehawk.http.cookies import iter_cookie_pairs
 from wirehawk.http.url import _shown
@@ -563,6 +564,12 @@ class BaseClient:
         return vet(url.host, url.effective_port, check_resolver_result(url.host, result), self.config.address_filter)
 
     @staticmethod
+    def _check_lookup_deadline(url: URL, deadline: float | None, connect_deadline: float) -> None:
+        """A blocking resolver may return after both deadlines. The earlier one wins."""
+        if deadline is not None and deadline < connect_deadline and time.monotonic() >= deadline:
+            raise TotalTimeout("total timeout") from ConnectTimeout(f"timed out resolving {url.host}")
+
+    @staticmethod
     def _charge_lookup(url: URL, options: _core.RequestOptions, elapsed: float) -> _core.RequestOptions:
         """``options`` with the time spent resolving taken off the connect budget."""
         if elapsed < 0.001:
@@ -579,6 +586,43 @@ class BaseClient:
     @staticmethod
     def _resolver_error(url: URL, exc: OSError) -> ConnectError:
         return ConnectError(f"cannot resolve {url.host}: {exc.strerror or exc}")
+
+    # -------------------------------------------------------- total timeout
+    def _deadline(self, request: Request) -> float | None:
+        """The ``time.monotonic()`` by which the whole ``send()`` must finish (``Timeout.total``)."""
+        total = (request.timeout or self.config.timeout).total
+        return None if total is None else time.monotonic() + total
+
+    @staticmethod
+    def _remaining(deadline: float) -> float:
+        """Seconds left until ``deadline``; raises :class:`TotalTimeout` once it passed."""
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TotalTimeout("total timeout")
+        return remaining
+
+    @staticmethod
+    def _with_total(
+        args: tuple[str, str, str, int, str, list[tuple[str, str]], bytes | None, _core.RequestOptions],
+        remaining: float,
+    ) -> tuple[str, str, str, int, str, list[tuple[str, str]], bytes | None, _core.RequestOptions]:
+        """``args`` of :meth:`_native_call` with the native deadline set to ``remaining`` seconds.
+
+        The options are copied: the cached ones are shared by other requests.
+        """
+        base = args[7]
+        o = _core.RequestOptions()
+        o.connect_timeout = base.connect_timeout
+        o.read_timeout = base.read_timeout
+        o.write_timeout = base.write_timeout
+        o.pool_timeout = base.pool_timeout
+        o.stream = base.stream
+        o.decompress = base.decompress
+        o.max_body_size = base.max_body_size
+        o.max_decoded_size = base.max_decoded_size
+        o.version = base.version
+        o.total_timeout = remaining
+        return (*args[:7], o)
 
     def _store_cookies(self, response: Response) -> None:
         if self.config.cookie_jar and response._native.has_header("set-cookie"):

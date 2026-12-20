@@ -19,7 +19,7 @@ from dataclasses import replace
 from typing import Any
 
 import pytest
-from wirehawk import AddressBlockedError, ConnectError, ConnectTimeout, InvalidRequestError, TLSError
+from wirehawk import AddressBlockedError, ConnectError, ConnectTimeout, InvalidRequestError, TLSError, TotalTimeout
 from wirehawk.client import (
     AsyncClient,
     Client,
@@ -820,6 +820,85 @@ def test_idle_lookup_threads_exit(monkeypatch) -> None:
     claim = r.lookup("b.test")  # a new thread is started
     assert isinstance(claim, _dns.Pending)
     assert claim.wait(5) == (ip("127.0.0.1"),)
+
+
+@pytest.mark.parametrize("total_first", [True, False])
+@pytest.mark.parametrize("system", [True, False])
+async def test_lookup_uses_earlier_deadline(kind: str, fake_dns, total_first: bool, system: bool) -> None:
+    timeout = Timeout(connect=1 if total_first else 0.05, total=0.05 if total_first else 1)
+    cancelled = False
+
+    async def slow_async(host: str, port: int) -> list[str]:
+        nonlocal cancelled
+        try:
+            await asyncio.sleep(2)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        return ["127.0.0.1"]
+
+    def slow_sync(host: str, port: int) -> list[str]:
+        time.sleep(0.1)
+        return ["127.0.0.1"]
+
+    fake_dns({"svc.test": ["127.0.0.1"]}, {"svc.test": 2})
+    resolver = None if system else slow_async if kind == "async" else slow_sync
+    async with driver(kind, resolver=resolver, address_filter=lambda *_: True, timeout=timeout) as c:
+        start = time.monotonic()
+        with pytest.raises(TotalTimeout if total_first else ConnectTimeout) as info:
+            await c.get("http://svc.test/")
+        assert time.monotonic() - start < 0.8
+    if total_first:
+        assert isinstance(info.value.__cause__, ConnectTimeout)
+    if not system and kind == "async":
+        assert cancelled
+
+
+async def test_pinned_retries_share_total(kind: str, monkeypatch) -> None:
+    pins = []
+    original = BaseClient._pool_for
+
+    class RecordingPool:
+        def __init__(self, pool):
+            self.pool = pool
+
+        def request(self, *args, connect_to):
+            pins.append(connect_to)
+            return self.pool.request(*args, connect_to=connect_to)
+
+        def request_sync(self, *args, connect_to):
+            pins.append(connect_to)
+            return self.pool.request_sync(*args, connect_to=connect_to)
+
+    monkeypatch.setattr(BaseClient, "_pool_for", lambda self, url: RecordingPool(original(self, url)))
+    rec = Recorder(lambda *_: True)
+    retries = RetryConfig(connect_retries=10, backoff_factor=0.05)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))  # reserved, not listening
+        port = sock.getsockname()[1]
+        async with driver(
+            kind,
+            resolver=static_resolver({"svc.test": ["127.0.0.1"]}),
+            address_filter=rec,
+            retries=retries,
+            timeout=Timeout(total=0.4),
+        ) as c:
+            start = time.monotonic()
+            with pytest.raises(TotalTimeout) as info:
+                await c.get(f"http://svc.test:{port}/")
+            assert time.monotonic() - start < 1.5
+    assert isinstance(info.value.__cause__, ConnectError)
+    assert len(pins) >= 2
+    assert pins == [["127.0.0.1"]] * len(rec.calls)
+
+
+async def test_total_preserves_filter_and_resolver_errors(kind: str) -> None:
+    resolver = static_resolver({"svc.test": ["127.0.0.1"]})
+    async with driver(kind, resolver=resolver, address_filter=public_address_only, timeout=Timeout(total=1)) as c:
+        with pytest.raises(AddressBlockedError):
+            await c.get("http://svc.test/")
+        with pytest.raises(ConnectError, match="no such host"):
+            await c.get("http://missing.test/")
 
 
 async def test_lookup_time_counts_against_the_connect_timeout(serve, kind: str, monkeypatch) -> None:

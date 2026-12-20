@@ -122,6 +122,7 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   friend class RequestHandle;
   void cancel(RequestHandle& h);
   void enqueue(std::shared_ptr<PendingRequest> pr);
+  void unqueue(const std::shared_ptr<PendingRequest>& pr);
   void dispatch(Host& h);
   // auto: HTTP/3 when forced or advertised, else TCP; race: background
   // Alt-Svc dial next to TCP (not counted in Host::connecting); tcp: never QUIC.
