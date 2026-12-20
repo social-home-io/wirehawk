@@ -218,6 +218,14 @@ class RouteDef:
     name: str | None = None
 
 
+def _check_path(path: object) -> None:
+    """Fail at decoration time on a non-``str`` path (e.g. aiohttp-style ``app.get(KEY)``)."""
+    if not isinstance(path, str):
+        raise TypeError(
+            f"route path must be a str, not {type(path).__name__}; to read application state use app.state.get(key)"
+        )
+
+
 class RouteDecorators(ABC):
     """The route decorators of :class:`~wirehawk.web.Application` and :class:`RouteTableDef`.
 
@@ -231,6 +239,8 @@ class RouteDecorators(ABC):
     def _register(self, method: str, path: str, handler: Handler, name: str | None) -> None: ...
 
     def route[H: Handler](self, method: str, path: str, *, name: str | None = None) -> Callable[[H], H]:
+        _check_path(path)
+
         def decorator(handler: H) -> H:
             self._register(method, path, handler, name)
             return handler
@@ -265,6 +275,7 @@ class RouteDecorators(ABC):
 
     def websocket[H: Handler](self, path: str, *, name: str | None = None) -> Callable[[H], H]:
         """Route for WebSocket handlers (GET upgrades and HTTP/2-3 extended CONNECT)."""
+        _check_path(path)
 
         def decorator(handler: H) -> H:
             self._register("GET", path, handler, name)

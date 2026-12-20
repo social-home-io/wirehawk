@@ -180,7 +180,12 @@ the GET route decorator, so read optional app state with
 `app.state.get(key, default)`. State is not frozen at startup (routes are):
 set it before `run()` or in `on_startup` hooks, and treat it as read-only
 while serving, since handlers run concurrently on threads and worker
-processes each have their own copy.
+processes each have their own copy. Typing note: `app.state` /
+`request.state` are now keyed by `str | AppKey[Any]` /
+`str | RequestKey[Any]`, so they no longer match a parameter annotated
+`dict[str, Any]` (use `Mapping[Any, Any]`); `update()` and `|=` do not
+check values against typed keys. `app.get(KEY)` (aiohttp's state getter)
+raises `TypeError`: route paths must be strings.
 
 ## Testing
 

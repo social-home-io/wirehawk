@@ -101,7 +101,14 @@ class AppState(dict[str | AppKey[Any], Any]):
 
     At runtime this is ``dict`` (no overridden methods, so no overhead); the
     overloads below only teach type checkers that an :class:`AppKey` ``[T]``
-    maps to ``T`` and a ``str`` key to ``Any``.
+    maps to ``T`` and a ``str`` key to ``Any``. Bulk writes (``update()``,
+    ``|=``, the constructor) are not checked per key: use item assignment
+    for typed values.
+
+    Typing note: the key type is ``str | AppKey[Any]``, so ``app.state`` no
+    longer matches a parameter annotated ``dict[str, Any]`` (it was
+    ``dict[str, Any]`` before typed keys); annotate such parameters
+    ``Mapping[Any, Any]`` / ``dict[Any, Any]`` or pass ``dict(app.state)``.
     """
 
     __slots__ = ()
@@ -148,7 +155,12 @@ class AppState(dict[str | AppKey[Any], Any]):
 
 
 class RequestState(dict[str | RequestKey[Any], Any]):
-    """``request.state``: a plain ``dict`` with typed access for :class:`RequestKey` (see :class:`AppState`)."""
+    """``request.state``: a plain ``dict`` with typed access for :class:`RequestKey`.
+
+    The same rules as :class:`AppState` apply: bulk writes are not checked
+    per key, and the key type is ``str | RequestKey[Any]`` (no longer
+    ``dict[str, Any]``).
+    """
 
     __slots__ = ()
 

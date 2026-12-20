@@ -90,8 +90,22 @@ def test_application_typed_item_access():
         app[other]
     del app[db_key]
     assert db_key not in app and app.state == {"legacy": 1}
-    # app.get stays the route decorator, even with a key.
+    # app.get stays the route decorator.
     assert callable(app.get("/x"))
+
+
+@pytest.mark.parametrize("method", ["get", "head", "post", "put", "patch", "delete", "options", "view", "websocket"])
+def test_route_decorators_reject_a_non_str_path_eagerly(method):
+    # aiohttp code reads state with app.get(KEY): that must fail loudly, not
+    # return a (truthy, non-None) decorator that makes `is not None` checks pass.
+    from wirehawk.web import RouteTableDef
+
+    key = AppKey("db", Database)
+    for target in (Application(), RouteTableDef()):
+        with pytest.raises(TypeError, match=r"use app\.state\.get\(key\)"):
+            getattr(target, method)(key)
+    with pytest.raises(TypeError, match="route path must be a str"):
+        Application().route("GET", b"/x")  # type: ignore[arg-type]
 
 
 def test_application_state_is_assignable():
@@ -145,9 +159,13 @@ GREETING = AppKey("greeting", str)
 
 
 def test_typed_keys_through_middlewares_and_handlers(serve):
+    seen_after: list[object] = []
+
     async def auth(request, handler):
         request[USER] = "alice"
-        return await handler(request)
+        response = await handler(request)
+        seen_after.append(request.get("from_handler"))  # writes by handlers are visible here
+        return response
 
     class Tag(SyncMiddleware):
         def __call__(self, request, handler):
@@ -167,11 +185,13 @@ def test_typed_keys_through_middlewares_and_handlers(serve):
 
     @app.get("/s")
     def s(request: SyncRequest) -> Response:  # a blocking handler sees the async middleware's items
+        request["from_handler"] = "sync"
         return Response(text=f"{request.app[GREETING]} {request[USER]}")
 
     with serve(app) as srv, Client(config=CFG, base_url=srv.url()) as c:
         assert c.get("/a").text == "hello alice -"
         assert c.get("/s").text == "hello alice"
+    assert seen_after == [None, "sync"]
 
     threaded = Application(middlewares=[Tag()])
     threaded[GREETING] = "hi"
