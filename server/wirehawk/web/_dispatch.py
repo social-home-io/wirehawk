@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 from wirehawk import _core
 from wirehawk._runtime.bridge import LoopBridge
-from wirehawk.exceptions import PayloadTooLargeError
 from wirehawk.json import default_codec
 from wirehawk.websocket import AsyncWebSocket, CloseCode, SyncWebSocket
 
@@ -85,7 +84,7 @@ class _DispatchBase:
 
     def error_response(self, request: BaseRequest, exc: BaseException) -> Response | None:
         """None when the protocol already handles the 413 from a failed body read."""
-        if isinstance(exc, HTTPRequestEntityTooLarge) and isinstance(exc.__cause__, PayloadTooLargeError):
+        if isinstance(exc, HTTPRequestEntityTooLarge) and request._body_rejected:
             if request._channel.started:
                 request._channel.abort()
             return None
@@ -178,6 +177,7 @@ class AsyncDispatcher(_DispatchBase):
                 return await self.loop.run_in_executor(self.executor, ctx.run, sync_handler, sreq)
             finally:
                 request._channel.started |= sreq._channel.started
+                request._body_rejected |= sreq._body_rejected
                 if sreq._websocket is not None:
                     request._websocket = sreq._websocket
 
@@ -376,6 +376,7 @@ def _raise_unmatched(request: BaseRequest) -> NoReturn:
 def _sync_view(request: Request) -> SyncRequest:
     """A blocking view of an async request (shares state and match info)."""
     sreq = SyncRequest(SyncChannel(request._channel.exchange), request.app, request.match_info)
+    sreq._body_rejected = request._body_rejected
     sreq._state = request.state  # created here so both views share one dict
     return sreq
 

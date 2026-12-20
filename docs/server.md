@@ -83,65 +83,99 @@ See [request limits and state](requests.md), [class-based views](views.md) and [
 
 ## Response hooks
 
-`app.on_response_prepare` (aiohttp's name and signature) holds hooks called
-as `hook(request, response)` right before a response's status line and
-headers are sent, e.g. for security or CORS headers:
+Register hooks on `app.on_response_prepare` to set security or CORS headers.
+As in aiohttp, the server calls `hook(request, response)` just before it
+sends the status line and headers.
 
 ```python
+from wirehawk.web import Application, BaseRequest, StreamResponse
+
+app = Application()
+
+
 async def security_headers(request: BaseRequest, response: StreamResponse) -> None:
     response.headers.setdefault("X-Frame-Options", "DENY")
 
 
-def nosniff(request: BaseRequest, response: StreamResponse) -> None:  # plain def works too
+def nosniff(request: BaseRequest, response: StreamResponse) -> None:
     response.headers["X-Content-Type-Options"] = "nosniff"
 
 
 app.on_response_prepare += [security_headers, nosniff]
 ```
 
-- They run once per response, in order: handler and middleware responses,
-  `StreamResponse.prepare()` (before the head goes out), `content=`
-  iterables, `FileResponse` / static files (after Content-Type, ETag,
-  Content-Length and range are known; 206/304/416 included),
-  `HTTPException`s, the 500 page of a failing handler and unmatched 404/405.
-  A hook may change headers, cookies, `status` and a `Response`'s `body`.
-- Async and plain hooks work in both execution modes and with sync and
-  async handlers. `request` is the `Request` or `SyncRequest` of the
-  handler. Async hooks of responses sent from a worker thread run on the
-  event loop (`THREADED`: the lifecycle hook loop) in the thread's context
-  variables while the thread waits; shutdown waits for them up to
-  `shutdown_grace`, then cancels them. Plain hooks run in the sending
-  thread, so they must not block the loop. In `THREADED` mode prefer plain
-  hooks: async ones all funnel through that single loop thread.
-- Automatic compression runs in the same step, after the hooks: they see
-  the uncompressed body, and a hook-set `Vary: Origin` becomes
-  `Vary: Origin, Accept-Encoding`. It applies to every `Response`,
-  including `HTTPException` bodies and the debug 500 page.
-- Changing `status` updates the reason phrase unless one was set explicitly
-  (`reason=`). A `Response` object may be shared between requests: the hooks
-  run once per request that sends it (but they mutate the shared object).
-- A hook that raises discards the response: none of its changes are sent.
-  The client gets a 500 (or the hook's `HTTPException`), which itself
-  goes through the hooks; if they fail on it too, the connection is closed.
-  A failed `prepare()` cannot be retried. Fields a hook adds or changes must
-  have token names and RFC 9110 values (no control characters, no leading
-  or trailing whitespace; HTTP/2 and HTTP/3 would drop them silently), else
-  the client gets a 500.
-- Hooks are read when the server starts (after `on_startup`) and dropped
-  when it stops; one running server per application. Nothing runs per
-  response when there are no hooks and no compression.
-- Hooks skip WebSocket handshakes (101) and native errors (HTTP/1 400,
-  408, 413, 414, 431, 501, 505; HTTP/2 and HTTP/3 400, 413, 431, 500).
-  The protocol sends a 413 when a body read exceeds the cap, with or
-  without a declared length. No hooks run for that response. A 413 raised
-  in Python before reading the body, including a server-cap rejection on
-  an unmatched route, runs each hook once. For native errors, use static
-  headers such as
-  `ServerConfig(error_headers={"X-Frame-Options": "DENY"})`: at most 64
-  fields of 8 KiB together, token names up to 256 characters, visible-ASCII
-  values without leading/trailing whitespace, no fields the server sets or
-  that describe a body (Content-Length/-Type/-Encoding/-Range, Connection,
-  Transfer-Encoding, ...).
+Hooks run once per response in registration order. They can change headers,
+cookies, `status` and a `Response` object's `body`. The following responses go through the hooks.
+
+- Handler and middleware responses, including `StreamResponse.prepare()`
+  before it sends headers and streams supplied as `content=` iterables.
+- `FileResponse` and static files, including 206, 304 and 416 responses.
+  The content type, ETag, content length and range are already known.
+- `HTTPException` responses, the 500 page of a failing handler and
+  unmatched 404 and 405 responses.
+
+Both `async def` and plain `def` hooks work with sync and async handlers in
+both execution modes. Each hook receives the handler's `Request` or
+`SyncRequest`. Plain hooks run in the sending thread, so avoid blocking
+the event loop. When a worker thread sends a response, it waits while
+async hooks run on the event loop with the worker's context variables.
+In `THREADED` mode, prefer plain hooks because all async hooks share the
+single lifecycle event loop. Shutdown waits up to `shutdown_grace` for
+worker threads' async hooks, then cancels them.
+
+The server reads the hook list after `on_startup` and releases it when it
+stops. Run only one server per application at a time. If hooks and
+compression are both disabled, the server skips this step entirely.
+
+### Response changes and failures
+
+- Automatic compression runs after the hooks, so hooks see the uncompressed
+  body. A hook that sets `Vary: Origin` gets `Vary: Origin, Accept-Encoding`
+  after compression. Compression applies to every `Response`, including
+  `HTTPException` bodies and the debug 500 page.
+- Changing `status` updates the reason phrase unless you set `reason=`
+  explicitly. If requests share a `Response`, the hooks run once for each
+  request that sends it and mutate the shared object.
+- If a hook raises, the server discards the response and all its changes.
+  The resulting 500 or the hook's `HTTPException` goes through the hooks
+  again. If they fail on the error response, the connection closes.
+  You cannot retry a failed `prepare()`.
+- Header fields added or changed by a hook must have token names and
+  RFC 9110 values without control characters or leading or trailing
+  whitespace. Invalid fields cause a 500 because HTTP/2 and HTTP/3 would
+  otherwise drop them silently.
+
+### Native errors and static headers
+
+Hooks skip WebSocket handshakes (101) and native errors. These include
+400, 408, 413, 414, 431, 501 and 505 on HTTP/1, and 400, 413, 431 and 500
+on HTTP/2 and HTTP/3.
+
+Use `ServerConfig.error_headers` to set static headers on native errors.
+
+```python
+from wirehawk.web import ServerConfig
+
+config = ServerConfig(error_headers={"X-Frame-Options": "DENY"})
+```
+
+You can set up to 64 fields totalling at most 8 KiB. Names must be tokens
+of at most 256 characters. Values must use visible ASCII without leading
+or trailing whitespace. Omit fields the server sets and fields describing
+the body, such as `Content-Length`, `Content-Type`, `Content-Encoding`,
+`Content-Range`, `Connection` and `Transfer-Encoding`.
+
+### Request body limits and 413 responses
+
+When a body read exceeds the [request body limit](requests.md), the protocol
+sends a native 413 whether or not the request declared its length. No hooks
+run for that response. A handler cannot replace it. If the handler catches
+`HTTPRequestEntityTooLarge` from the read and returns its own response,
+the hooks and [access log](logging.md) see the handler's response, but the
+client still receives the native 413.
+
+A 413 raised in Python before reading the body runs each hook once.
+This includes requests that exceed the server-wide limit and match no route.
 
 ## HTTP exceptions
 

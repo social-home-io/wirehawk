@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion
+from wirehawk.exceptions import PayloadTooLargeError
 from wirehawk.web import (
     Application,
     BaseRequest,
@@ -1037,4 +1038,46 @@ def test_native_chunked_body_rejection_skips_hooks(serve, sync):
         )
     assert out.startswith(b"HTTP/1.1 413 ")
     assert b"X-E: 1" in out.partition(b"\r\n\r\n")[0].split(b"\r\n")
+    assert rec.seen == []
+
+
+@pytest.mark.parametrize(
+    ("mode", "sync"),
+    [(ExecutionMode.AUTO, False), (ExecutionMode.AUTO, True), (ExecutionMode.THREADED, True)],
+)
+def test_chained_413_from_other_operation_runs_hooks(serve, mode, sync):
+    """A client-side limit failure says nothing about the incoming request body."""
+    app = Application()
+    if sync:
+
+        @app.get("/")
+        def index_sync(request: SyncRequest) -> Response:
+            raise HTTPRequestEntityTooLarge() from PayloadTooLargeError("upstream response too large")
+
+    else:
+
+        @app.get("/")
+        async def index(request: Request) -> Response:
+            raise HTTPRequestEntityTooLarge() from PayloadTooLargeError("upstream response too large")
+
+    rec = hooked(app)
+    with serve(app, mode=mode) as srv, Client(config=CFG) as c:
+        response = c.get(srv.url(), timeout=2)
+    assert response.status_code == 413
+    assert response.headers["x-async-hook"] == "413"
+    assert "x-sync-hook" in response.headers
+    assert [kind for kind, *_ in rec.seen] == ["async", "sync"]
+
+
+def test_native_body_rejection_in_sync_handler_behind_async_middleware(serve):
+    async def passthrough(request, handler):
+        return await handler(request)
+
+    app = capped_upload_app(sync=True)
+    app.middlewares.append(passthrough)
+    rec = hooked(app)
+    with serve(app) as srv, Client(config=CFG) as c:
+        response = c.post(srv.url(), content=b"x" * 11)
+    assert response.status_code == 413
+    assert response.headers["x-e"] == "1"
     assert rec.seen == []

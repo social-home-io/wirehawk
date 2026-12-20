@@ -35,6 +35,7 @@ class BaseRequest:
 
     __slots__ = (
         "_body",
+        "_body_rejected",
         "_channel",
         "_cookies",
         "_headers",
@@ -58,6 +59,7 @@ class BaseRequest:
         self._cookies: dict[str, str] | None = None
         self._query: dict[str, str] | None = None
         self._body: bytes | None = None
+        self._body_rejected = False  # the protocol handles the 413 on a failed body read
         #: The accepted WebSocket; the dispatcher closes it when the handler exits.
         self._websocket: AsyncWebSocket | SyncWebSocket | None = None
         target = channel.exchange.target
@@ -268,6 +270,7 @@ class BaseRequest:
         try:
             return self._channel.exchange.take_body()
         except PayloadTooLargeError as exc:
+            self._body_rejected = True
             raise HTTPRequestEntityTooLarge() from exc
 
     @property
@@ -356,6 +359,7 @@ class Request(BaseRequest):
             while chunk := await self._channel.read():
                 yield chunk
         except PayloadTooLargeError as exc:  # the protocol already answered 413
+            self._body_rejected = True
             raise HTTPRequestEntityTooLarge() from exc
 
     async def websocket(
@@ -425,6 +429,7 @@ class SyncRequest(BaseRequest):
             while chunk := self._channel.read():
                 yield chunk
         except PayloadTooLargeError as exc:  # the protocol already answered 413
+            self._body_rejected = True
             raise HTTPRequestEntityTooLarge() from exc
 
     def websocket(
