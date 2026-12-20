@@ -61,6 +61,19 @@ struct WsResult {
   wh::Error err;
 };
 
+struct DnsResult {
+  wh::DnsAnswer a;
+  wh::Error err;
+};
+
+// (addresses as canonical numeric strings, joined_age in nanoseconds)
+nb::object dns_answer_to_py(const wh::DnsAnswer& a) {
+  nb::list addrs;
+  for (const auto& ip : a.addresses) addrs.append(nb::str(wh::canonical_address(ip).c_str()));
+  auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(a.joined_age).count();
+  return nb::make_tuple(addrs, static_cast<long long>(ns < 0 ? 0 : ns));
+}
+
 nb::str latin1(const std::string& s) {
   return nb::steal<nb::str>(PyUnicode_DecodeLatin1(s.data(), static_cast<Py_ssize_t>(s.size()), nullptr));
 }
@@ -125,6 +138,14 @@ void init_client(nb::module_& m) {
       .def_rw("h3_initial_max_stream_data", &wh::ClientConnLimits::h3_initial_max_stream_data)
       .def_rw("h3_idle_timeout", &wh::ClientConnLimits::h3_idle_timeout);
 
+  nb::class_<wh::DnsOptions>(m, "DnsOptions")
+      .def(nb::init<>())
+      .def_rw("enabled", &wh::DnsOptions::enabled)
+      .def_rw("nameservers", &wh::DnsOptions::nameservers)
+      .def_rw("timeout_ms", &wh::DnsOptions::timeout_ms)
+      .def_rw("tries", &wh::DnsOptions::tries)
+      .def_rw("rotate", &wh::DnsOptions::rotate);
+
   nb::class_<wh::PoolOptions>(m, "PoolOptions")
       .def(nb::init<>())
       .def_prop_rw("tls", [](const wh::PoolOptions& o) { return o.tls; },
@@ -152,7 +173,12 @@ void init_client(nb::module_& m) {
       .def_rw("happy_eyeballs_delay", &wh::PoolOptions::happy_eyeballs_delay)
       .def_rw("local_address", &wh::PoolOptions::local_address)
       .def_rw("proxy", &wh::PoolOptions::proxy)
-      .def_rw("limits", &wh::PoolOptions::limits);
+      .def_rw("limits", &wh::PoolOptions::limits)
+      .def_prop_rw("dns", [](const wh::PoolOptions& o) { return o.dns; },
+                   [](wh::PoolOptions& o, const wh::DnsOptions& v) {
+                     if (wh::Error e = wh::validate_dns_options(v)) raise_error(e);
+                     o.dns = v;
+                   });
 
   nb::class_<wh::ResponseBody>(m, "ResponseStream")
       .def("read", [](std::shared_ptr<wh::ResponseBody> s, std::shared_ptr<Bridge> b, nb::handle fut) {
@@ -285,6 +311,28 @@ void init_client(nb::module_& m) {
          nb::sig("def websocket_sync(self, scheme: str, host: str, port: int, target: str, "
                  "headers: " WH_HEADERS ", options: RequestOptions, ws_options: WsOptions, "
                  "connect_to: collections.abc.Sequence[str] = ...) -> tuple[WebSocket, Response, str, str]"))
+      .def("resolve", [](PoolPtr pool, const std::string& host, double timeout, std::shared_ptr<Bridge> b,
+                         nb::handle fut) {
+        auto f = ref(fut);
+        return pool->resolve(host, timeout, [b, f](wh::DnsAnswer a, wh::Error e) {
+          post_settle(b, f, [a = std::move(a), e = std::move(e)](nb::handle fu) {
+            settle_error(fu, e, [&] { return dns_answer_to_py(a); });
+          });
+        });
+      }, nb::arg("host"), nb::arg("timeout"), nb::arg("bridge"), nb::arg("future"),
+         nb::sig("def resolve(self, host: str, timeout: float, bridge: Bridge, future: "
+                 WH_FUTURE("tuple[list[str], int]") ") -> RequestHandle"),
+         "Resolve ``host`` with the native resolver: ``(addresses, joined_age_ns)``.")
+      .def("resolve_sync", [](PoolPtr pool, const std::string& host, double timeout) {
+        auto slot = std::make_shared<wh::SyncSlot<DnsResult>>();
+        auto h = pool->resolve(host, timeout,
+                               [slot](wh::DnsAnswer a, wh::Error e) { slot->set(DnsResult{std::move(a), std::move(e)}); });
+        auto r = wait_or_cancel(slot, h);
+        if (r.err) raise_error(r.err);
+        return dns_answer_to_py(r.a);
+      }, nb::arg("host"), nb::arg("timeout"),
+         nb::sig("def resolve_sync(self, host: str, timeout: float) -> tuple[list[str], int]"),
+         "Blocking :meth:`resolve`.")
       .def("close", [](PoolPtr pool) { pool->close(); })
       .def("close_sync", [](PoolPtr pool) {
         // Waits until every connection was told to close (bounded wait).

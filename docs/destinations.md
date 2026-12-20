@@ -45,8 +45,12 @@ the waiting requests may not use are closed to make room.
   `ConnectError`. A lookup that never returns keeps one thread:
   `getaddrinfo` cannot be interrupted, so a deployment that fetches URLs
   from untrusted input (whose names may be made to resolve slowly) should
-  consider an async `resolver=` with `AsyncClient`, e.g. one built on
-  aiodns, which is cancelled at the connect timeout.
+  use `resolver=AsyncResolver()` (see [Native DNS resolver](#native-dns-resolver)):
+  no lookup threads, every lookup ended at the connect timeout, on
+  cancellation or on close, the same on `Client` and `AsyncClient`.
+* With `resolver=AsyncResolver(...)` the lookups above go to the native
+  c-ares resolver instead of the thread pool; everything else here (the
+  cache, the filter, pinning) is the same.
 * Each client caches those answers per host name for `dns_cache_ttl`
   seconds (default 10, like aiohttp's `ttl_dns_cache`; `None` or `0`
   disables the cache; at most 1024 names). Only the answer is cached:
@@ -104,3 +108,113 @@ the waiting requests may not use are closed to make room.
   are vetted and sent as addresses.
 * Requests answered by a `wirehawk.testing` interceptor make no connection
   and are not filtered.
+
+(native-dns-resolver)=
+## Native DNS resolver
+
+`resolver=AsyncResolver(...)` moves all of a client's name resolution from
+the system's `getaddrinfo` (on threads) to [c-ares](https://c-ares.org),
+driven by the client's native I/O threads. It is opt-in: `getaddrinfo`
+stays the default. `Client` and `AsyncClient` take the same object (named
+after aiohttp's `AsyncResolver`, also c-ares based):
+
+```python
+from wirehawk.client import AsyncClient, AsyncResolver, Client, public_address_only
+
+client = Client(resolver=AsyncResolver(), address_filter=public_address_only)
+
+resolver = AsyncResolver(nameservers=["9.9.9.9", "[2620:fe::fe]:53"], timeout=1.0, tries=2)
+async with AsyncClient(resolver=resolver) as c:
+    r = await c.get("https://example.com/")
+```
+
+* **No lookup threads, every lookup ends.** A lookup is a few non-blocking
+  sockets and a timer on the I/O loop. It ends when it is answered, when
+  the connect timeout expires (`ConnectTimeout`; lookup plus connect stay
+  within `Timeout.connect`), when `Timeout.total` expires first
+  (`TotalTimeout`; queued lookups and retries included), when its request
+  is cancelled, or when the
+  client is closed (`ConnectionClosedError`), and then it stops querying
+  at once (its sockets are closed). A name whose server never answers
+  costs a socket and a timer until its deadline and never delays other
+  names. A connect's lookup is shared by the requests waiting for that
+  origin: it ends when the last of them is cancelled.
+* **Everything the client resolves uses it:** request and WebSocket
+  connects, HTTP/3 (QUIC), proxy host names, and, with `address_filter`,
+  the per-request lookups whose answer is vetted and pinned. Python is
+  never called per lookup.
+* **Options.** `nameservers`: IP addresses with an optional port
+  (`"192.0.2.53"`, `"192.0.2.53:5353"`, `"2001:db8::53"`,
+  `"[2001:db8::53]:5353"`; at most 32; host names are refused), `None`:
+  the system's. `timeout`: seconds per attempt, `tries`: attempts per
+  query and server; `None`: the system's (resolv.conf `options timeout:` /
+  `attempts:`, else 2 s and 3). `rotate=True` spreads queries over the
+  servers (`False`: as the system configures). Invalid values raise
+  `ValueError` / `TypeError` when the `AsyncResolver` is created.
+* **Caching.** With `address_filter`, answers go into the client's DNS
+  cache exactly like system-resolver answers: `dns_cache_ttl` and
+  `clear_dns_cache()` apply. Without `address_filter`, a name is only
+  looked up when a new connection is dialled (a pooled connection needs no
+  lookup), and that lookup is not cached, the same as the default
+  `getaddrinfo` path. The filtered path caches because it looks a name up
+  on *every* request; the unfiltered path does not need to, and keeping it
+  uncached means a DNS change reaches the next new connection. c-ares's own
+  answer cache is disabled, so `dns_cache_ttl` is the only cache.
+* **Bounds.** Concurrent lookups of one name share one query. At most 256
+  names resolve at once per connection pool shard; callers for further
+  names wait in a first-come queue until a lookup ends, each within its
+  own connect timeout (and cancellable). At most 4096 callers wait per
+  shard, resolving and queued together; beyond that a lookup fails at once
+  with `ConnectError` ("too many DNS lookups in flight"). Answers are A
+  and AAAA records, sorted by RFC 6724 like `getaddrinfo` sorts them,
+  then raced with Happy Eyeballs as before; at most 64 addresses per name
+  are used. UDP answers are limited to the EDNS
+  size (1232 bytes); a truncated answer is retried over TCP (the DNS
+  maximum, 64 KiB). Host names that are not plain ASCII without spaces or
+  controls are refused before any query.
+* **Errors.** NXDOMAIN, no A/AAAA records, SERVFAIL, a refusing or
+  unreachable server and malformed answers raise `ConnectError` ("cannot
+  resolve <host>: ...", retried by `RetryConfig.connect_retries` like
+  other connect errors). A lookup that times out raises `ConnectTimeout`
+  (not retried), whether the connect timeout expired or c-ares gave up
+  after `timeout` x `tries` (with `getaddrinfo`, the C library's own
+  timeout surfaces as `ConnectError`). Same on both clients, with and
+  without `address_filter`.
+
+Differences from the system resolver:
+
+* **No NSS.** c-ares implements DNS and the hosts file, not the
+  `nsswitch.conf` modules: mDNS `.local` names (nss-mdns, Avahi; Bonjour on
+  macOS), names only systemd-resolved knows (LLMNR, `_gateway`, the
+  machine's own host name from nss-myhostname / nss-resolve), NIS and LDAP
+  do not resolve. systemd-resolved's stub server (`127.0.0.53` in
+  `/etc/resolv.conf`) still answers ordinary DNS names, and so does
+  Docker's embedded DNS.
+* **Configuration.** Linux: `/etc/resolv.conf` (`nameserver`, `search`,
+  `domain`, `options ndots/timeout/attempts/rotate/use-vc`), the
+  `LOCALDOMAIN` and `RES_OPTIONS` environment variables, and the order of
+  `files` and `dns` on the `hosts:` line of `/etc/nsswitch.conf` (other
+  sources are ignored). macOS: the system DNS configuration (the default
+  resolvers' servers and search domains that `scutil --dns` shows), not
+  `/etc/resolv.conf`; per-domain resolvers (`/etc/resolver/<domain>`,
+  split DNS of many VPN clients) are not used. `nameservers=` replaces the
+  servers only; search domains and `ndots` still apply.
+* **Hosts file.** `/etc/hosts` is consulted before DNS unless
+  `nsswitch.conf` orders otherwise (the `CARES_HOSTS` environment variable
+  is ignored), with and without `nameservers=`. Each connection pool shard
+  keeps one parsed copy and parses the file again only after it changes
+  (its modification time), so a large hosts file costs one parse per
+  change, not one per lookup; edits apply to the next lookup. The order of
+  `files` and `dns` is read once, when the shard starts resolving.
+* **localhost.** `localhost` and every `*.localhost` name, in any case and
+  with or without the final dot, resolve to the loopback addresses
+  (hosts-file entries, completed with `127.0.0.1` and `::1`; RFC 6761) and
+  are never sent to a DNS server. `.onion` names fail
+  without a query (RFC 7686). IP literals need no lookup.
+* **No `AI_ADDRCONFIG`.** AAAA answers are used on hosts without IPv6
+  connectivity too; RFC 6724 sorting puts unreachable addresses last and
+  Happy Eyeballs falls back to IPv4.
+* `fork()`: as for the rest of the client: a child builds new connection
+  pools, and with them new resolvers, on first use; lookups running in the
+  parent at the fork stay the parent's (the child never touches them, it
+  leaks them).

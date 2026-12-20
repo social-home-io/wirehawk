@@ -18,6 +18,7 @@ from wirehawk.tls import TLSConfig
 from wirehawk.websocket import WebSocketConfig
 
 from .addresses import AddressFilter, Resolver
+from .resolver import AsyncResolver
 
 __all__ = [
     "ClientConfig",
@@ -333,10 +334,15 @@ class ClientConfig:
     #: (``Client`` raises ``TypeError``), which cancels it at the timeout.
     #: Lookup time is taken off the connect timeout.
     #: TLS and the ``Host`` header still use the host name.
-    resolver: Resolver | None = None
-    #: Seconds this client reuses a system-resolver answer for a host name
-    #: (used when ``address_filter`` / ``resolver`` makes the client resolve
-    #: names itself; a custom ``resolver`` is not cached). ``None`` or ``0``:
+    #: An :class:`~wirehawk.client.AsyncResolver` instead switches every
+    #: lookup of the client to the native c-ares resolver (no lookup
+    #: threads, cancellable; see its docs): alone it does not pin requests,
+    #: with ``address_filter`` its answers are vetted and pinned as above.
+    resolver: Resolver | AsyncResolver | None = None
+    #: Seconds this client reuses a system-resolver (or ``AsyncResolver``)
+    #: answer for a host name in the lookups it makes itself to vet and pin
+    #: requests (with ``address_filter``; a custom ``resolver`` is not
+    #: cached, nor are the lookups of an unpinned connect). ``None`` or ``0``:
     #: no caching. Per client: see ``clear_dns_cache()``. ``address_filter``
     #: still runs on every request, cached answer or not.
     dns_cache_ttl: float | None = 10.0
@@ -381,6 +387,8 @@ class ClientConfig:
         o.force_close = not self.limits.keepalive
         o.happy_eyeballs_delay = self.happy_eyeballs_delay
         o.local_address = self.local_address or ""
+        if isinstance(self.resolver, AsyncResolver):
+            o.dns = self.resolver.to_native()
         if proxy is not None:
             o.proxy = proxy.to_native()
         lim = _core.ClientConnLimits()

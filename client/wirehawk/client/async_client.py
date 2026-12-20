@@ -21,6 +21,7 @@ from .config import HTTPVersion
 from .encoding import FilesInput
 from .interceptor import NativeResponseLike, RequestInterceptor, _state
 from .models import Request, Response
+from .resolver import AsyncResolver
 
 __all__ = ["AsyncClient"]
 
@@ -83,7 +84,7 @@ class AsyncClient(BaseClient):
                     remaining = self._remaining(deadline, last)
                 if interceptor is None:
                     if self._pinning:
-                        pin, opts = await self._connect_to(request.url, args[-1], deadline)
+                        pin, opts = await self._connect_to(pool, request.url, args[-1], deadline)
                         call = (*args[:-1], opts)
                         if deadline is not None:
                             call = self._with_total(call, self._remaining(deadline))
@@ -122,7 +123,7 @@ class AsyncClient(BaseClient):
         return self._response(native, request, time.perf_counter() - start, bridge)
 
     async def _connect_to(
-        self, url: URL, options: _core.RequestOptions, deadline: float | None = None
+        self, pool: _core.Pool, url: URL, options: _core.RequestOptions, deadline: float | None = None
     ) -> tuple[list[str], _core.RequestOptions]:
         """Resolve ``url``'s host and vet the answer: the addresses to pin the connect to.
 
@@ -137,9 +138,27 @@ class AsyncClient(BaseClient):
         connect_deadline = started + options.connect_timeout
         end = connect_deadline if deadline is None else min(deadline, connect_deadline)
         try:
-            if resolver is None:
+            if isinstance(resolver, AsyncResolver):
+                # Natively, bounded by the same deadline (queued for a lookup
+                # slot or resolving): the earlier of connect and total.
+                answer: object = self._dns_cache.get(url.host)
+                if answer is None:
+                    budget = end - time.monotonic()
+                    if budget <= 0:
+                        raise ConnectTimeout(f"timed out resolving {url.host}")
+                    bridge = self._loop_bridge()
+                    fut = bridge.loop.create_future()
+                    asked_ns = time.monotonic_ns()
+                    handle = pool.resolve(url.host, budget, bridge.native, fut)
+                    try:
+                        addresses, joined_age_ns = await fut
+                    except asyncio.CancelledError:
+                        handle.cancel()  # ends the lookup unless another request waits for it
+                        raise
+                    answer = self._native_answer(url, addresses, asked_ns - joined_age_ns)
+            elif resolver is None:
                 cache = self._dns_cache
-                answer: object = cache.get(url.host)
+                answer = cache.get(url.host)
                 if answer is None:
                     claim = system_resolver.lookup(url.host)
                     fresh = await claim.wait_async(max(0.0, end - time.monotonic()))
@@ -152,6 +171,8 @@ class AsyncClient(BaseClient):
                         answer = await answer
         except TimeoutError as exc:  # before OSError: TimeoutError is one
             self._check_lookup_deadline(url, deadline, connect_deadline)
+            if isinstance(exc, ConnectTimeout):
+                raise  # the native resolver's own (it names the host)
             raise ConnectTimeout(f"timed out resolving {url.host}") from exc
         except OSError as exc:
             raise self._resolver_error(url, exc) from exc
@@ -255,7 +276,7 @@ class AsyncClient(BaseClient):
         handshake = self._websocket_open(url, headers, subprotocols, config, timeout)
         bridge = self._loop_bridge()
         if self._pinning:
-            pin, opts = await self._connect_to(handshake.url, handshake.options)
+            pin, opts = await self._connect_to(handshake.pool, handshake.url, handshake.options)
             fut = bridge.loop.create_future()
             handle = handshake.pool.websocket(*handshake.with_options(opts), bridge.native, fut, connect_to=pin)
         else:

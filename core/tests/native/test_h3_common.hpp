@@ -150,7 +150,7 @@ inline ConnResult connect(IoThread& io, uint16_t port, std::shared_ptr<TlsContex
   o.scheme = "https";
   o.host = host;
   o.port = port;
-  connect_h3(io, o, port, std::move(tls), limits, timeout, owner,
+  connect_h3(io, o, port, std::move(tls), limits, timeout, owner, DnsUse{},
              [&p](std::shared_ptr<ClientConn> c, Error e) { p.set_value(ConnResult{std::move(c), std::move(e)}); });
   return p.get_future().get();
 }

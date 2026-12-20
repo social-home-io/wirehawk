@@ -123,6 +123,52 @@ def test_fork_with_open_clients(serve):
         check(proc)
 
 
+def test_fork_with_native_lookups_in_flight(serve):
+    """Native resolver (AsyncResolver) lookups running at fork(): the child drops the parent's resolver
+    without touching its I/O thread, and resolves on its own."""
+    with serve(make_app()) as srv:
+        proc = run_script(
+            """
+            import gc, socket, threading
+            from wirehawk.client import AsyncResolver, Client, ClientConfig, Timeout
+            hole = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)  # a nameserver that never answers
+            hole.bind(("127.0.0.1", 0))
+            resolver = AsyncResolver(nameservers=[f"127.0.0.1:{hole.getsockname()[1]}"], timeout=0.1, tries=16)
+            local = URL.replace("127.0.0.1", "localhost")  # from the hosts file, natively
+            for filtered in (False, True):
+                extra = {"address_filter": lambda host, address, port: True} if filtered else {}
+                clients = [Client(config=ClientConfig(trust_env=False, resolver=resolver,
+                                                      timeout=Timeout(connect=1.5), **extra))]
+                errors = []
+
+                def get(i):
+                    try:
+                        clients[0].get(f"http://slow{i}.test:9/")
+                    except Exception as exc:
+                        errors.append(type(exc).__name__)
+
+                threads = [threading.Thread(target=get, args=(i,)) for i in range(4)]
+                for t in threads:
+                    t.start()
+                time.sleep(0.3)  # the lookups are in flight
+
+                def child():
+                    clients.clear()  # the parent's client, pools and resolvers go
+                    gc.collect()
+                    with Client(config=ClientConfig(trust_env=False, resolver=resolver, **extra)) as c:
+                        assert c.get(local, timeout=10).text == "ok"
+                in_child(child)
+                for t in threads:
+                    t.join()
+                assert errors == ["ConnectTimeout"] * 4, errors
+                clients[0].close()
+            print("done")
+            """,
+            srv.url(),
+        )
+        check(proc)
+
+
 def test_fork_after_client_close(serve):
     with serve(make_app()) as srv:
         proc = run_script(

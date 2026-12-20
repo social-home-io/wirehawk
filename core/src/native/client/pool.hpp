@@ -12,6 +12,7 @@
 
 #include "base/io.hpp"
 #include "client/conn.hpp"
+#include "client/dns.hpp"
 #include "client/request.hpp"
 #include "net/transport.hpp"
 #include "websocket/websocket.hpp"
@@ -45,6 +46,10 @@ struct PoolOptions {
   std::string local_address;
   ProxyOptions proxy;
   ClientConnLimits limits;
+  // enabled: resolve names with the native resolver (client/dns.hpp)
+  // instead of getaddrinfo, for every connect (TCP, QUIC, proxies) and for
+  // Pool::resolve().
+  DnsOptions dns;
 };
 
 struct WsConnectResult {
@@ -73,6 +78,7 @@ class RequestHandle : public std::enable_shared_from_this<RequestHandle> {
   // I/O thread only.
   std::weak_ptr<PendingRequest> pr_;
   std::weak_ptr<Transport> transport_;  // WebSocket handshake in progress
+  std::weak_ptr<DnsWaiter> dns_;         // Pool::resolve() in progress
   bool cancelled_ = false;
 };
 using RequestHandlePtr = std::shared_ptr<RequestHandle>;
@@ -86,6 +92,11 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   // cancels the operation (see RequestHandle).
   RequestHandlePtr request(ClientRequest req, ResponseCb cb);
   RequestHandlePtr websocket(ClientRequest handshake, WsOptions opts, WsConnectCb cb);
+  // Thread-safe. Resolve `host` with the native resolver (PoolOptions::dns;
+  // ErrorKind::invalid without one). `timeout` > 0 bounds the lookup
+  // (ErrorDetail::connect_timeout). The callback runs on the I/O thread;
+  // the handle cancels the lookup. Closing the pool fails it.
+  RequestHandlePtr resolve(std::string host, double timeout, DnsCb cb);
   // Fails waiters and closes all connections; `done` runs (on the I/O thread)
   // once that has happened.
   void close(std::function<void()> done = {});
@@ -147,6 +158,7 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   std::atomic<uint32_t> inflight_{0};
   IoThread& io_;
   PoolOptions opts_;
+  std::shared_ptr<DnsResolver> dns_;  // opts_.dns.enabled; I/O thread only
   std::unordered_map<std::string, Host> hosts_;
   std::unordered_map<std::string, AltSvc> alt_svc_;
   // Origins whose advertised HTTP/3 endpoint failed: ignore Alt-Svc until then.
@@ -166,6 +178,7 @@ struct ConnectSpec {
   const ProxyOptions* proxy = nullptr;
   bool force_tunnel = false;  // CONNECT even for plaintext origins (WebSocket)
   std::shared_ptr<TlsContext> tls;  // null: plaintext
+  DnsUse dns;  // no resolver: getaddrinfo (asio resolver)
 };
 using ConnectCb = std::function<void(std::shared_ptr<Transport>, std::shared_ptr<const TlsInfo>, Error)>;
 // TCP (+proxy) (+TLS) connect with Happy Eyeballs (RFC 8305).

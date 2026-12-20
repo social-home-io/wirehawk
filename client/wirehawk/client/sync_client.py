@@ -19,6 +19,7 @@ from .config import HTTPVersion
 from .encoding import FilesInput
 from .interceptor import _state
 from .models import Request, Response
+from .resolver import AsyncResolver
 
 if TYPE_CHECKING:
     from .interceptor import NativeResponseLike
@@ -84,7 +85,7 @@ class Client(BaseClient):
                     remaining = self._remaining(deadline, last)
                 if interceptor is None:
                     if self._pinning:
-                        pin, opts = self._connect_to(request.url, args[-1], deadline)
+                        pin, opts = self._connect_to(pool, request.url, args[-1], deadline)
                         call = (*args[:-1], opts)
                         if deadline is not None:
                             call = self._with_total(call, self._remaining(deadline))
@@ -115,7 +116,7 @@ class Client(BaseClient):
         return self._response(native, request, time.perf_counter() - start)
 
     def _connect_to(
-        self, url: URL, options: _core.RequestOptions, deadline: float | None = None
+        self, pool: _core.Pool, url: URL, options: _core.RequestOptions, deadline: float | None = None
     ) -> tuple[list[str], _core.RequestOptions]:
         """Resolve ``url``'s host and vet the answer: the addresses to pin the connect to.
 
@@ -130,9 +131,20 @@ class Client(BaseClient):
         connect_deadline = started + options.connect_timeout
         end = connect_deadline if deadline is None else min(deadline, connect_deadline)
         try:
-            if resolver is None:
+            if isinstance(resolver, AsyncResolver):
+                # Natively, bounded by the same deadline (queued for a lookup
+                # slot or resolving): the earlier of connect and total.
+                answer: object = self._dns_cache.get(url.host)
+                if answer is None:
+                    budget = end - time.monotonic()
+                    if budget <= 0:
+                        raise ConnectTimeout(f"timed out resolving {url.host}")
+                    asked_ns = time.monotonic_ns()
+                    addresses, joined_age_ns = pool.resolve_sync(url.host, budget)
+                    answer = self._native_answer(url, addresses, asked_ns - joined_age_ns)
+            elif resolver is None:
                 cache = self._dns_cache
-                answer: object = cache.get(url.host)
+                answer = cache.get(url.host)
                 if answer is None:
                     claim = system_resolver.lookup(url.host)
                     fresh = claim.wait(max(0.0, end - time.monotonic()))
@@ -146,6 +158,8 @@ class Client(BaseClient):
                     raise TypeError("an async resolver needs AsyncClient; Client calls it synchronously")
         except TimeoutError as exc:  # before OSError: TimeoutError is one
             self._check_lookup_deadline(url, deadline, connect_deadline)
+            if isinstance(exc, ConnectTimeout):
+                raise  # the native resolver's own (it names the host)
             raise ConnectTimeout(f"timed out resolving {url.host}") from exc
         except OSError as exc:
             raise self._resolver_error(url, exc) from exc
@@ -241,7 +255,7 @@ class Client(BaseClient):
         """Open a WebSocket (``ws://`` / ``wss://``, or an http(s) URL)."""
         handshake = self._websocket_open(url, headers, subprotocols, config, timeout)
         if self._pinning:
-            pin, opts = self._connect_to(handshake.url, handshake.options)
+            pin, opts = self._connect_to(handshake.pool, handshake.url, handshake.options)
             result = handshake.pool.websocket_sync(*handshake.with_options(opts), connect_to=pin)
         else:
             result = handshake.pool.websocket_sync(*handshake.native_args)

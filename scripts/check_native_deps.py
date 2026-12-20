@@ -39,6 +39,9 @@ TAG_RES = {
 }
 
 _SET_RE = re.compile(r"^set\(WH_(\w+)_VERSION\s+(\S+)\)", re.MULTILINE)
+# Variables derived from a version, e.g. asio's tag spelling:
+# string(REPLACE "." "-" _wh_asio_tag "${WH_ASIO_VERSION}")
+_DERIVED_RE = re.compile(r'^string\(REPLACE\s+"([^"]*)"\s+"([^"]*)"\s+(\w+)\s+"\$\{WH_(\w+)_VERSION\}"\)', re.MULTILINE)
 _DEP_URL_RE = re.compile(r"wh_dep_url\(\s*_u\s+(\S+)\s+(https://\S+)\s+\$\{WH_(\w+)_SHA256\}\)", re.DOTALL)
 _GITHUB_URL_RE = re.compile(
     r"https://github\.com/([\w.-]+/[\w.-]+)/(?:archive/refs/tags/(.+)\.(?:tar\.gz|zip)|releases/download/([^/]+)/)"
@@ -70,6 +73,7 @@ def _tag_version(tag_re: str, tag: str) -> str | None:
 
 def parse_cmake(text: str) -> tuple[list[Dep], list[str]]:
     versions = dict(_SET_RE.findall(text))
+    derived = {var: (key, old, new) for old, new, var, key in _DERIVED_RE.findall(text)}
     deps: list[Dep] = []
     errors: list[str] = []
     seen: set[str] = set()
@@ -79,6 +83,11 @@ def parse_cmake(text: str) -> tuple[list[Dep], list[str]]:
             continue
         version = versions[key]
         expanded = re.sub(r"\$\{WH_(\w+)_VERSION\}", lambda m: versions.get(m.group(1), m.group(0)), url)
+        uses_version = "${WH_" + key + "_VERSION}" in url
+        for var, (dkey, old, new) in derived.items():
+            if "${" + var + "}" in expanded and dkey in versions:
+                expanded = expanded.replace("${" + var + "}", versions[dkey].replace(old, new))
+                uses_version = uses_version or dkey == key
         m = _GITHUB_URL_RE.match(expanded)
         if not m:
             errors.append(f"{key}: cannot derive a GitHub repository and tag from {url}")
@@ -88,7 +97,7 @@ def parse_cmake(text: str) -> tuple[list[Dep], list[str]]:
         if _tag_version(tag_re, tag) != version:
             # e.g. a hard-coded tag that was not updated with WH_<KEY>_VERSION
             errors.append(f"{key}: download URL tag {tag!r} does not match WH_{key}_VERSION {version}")
-        if "${WH_" + key + "_VERSION}" not in url:
+        if not uses_version:
             print(f"note: {key}: download URL does not use ${{WH_{key}_VERSION}}: {url}", file=sys.stderr)
         deps.append(Dep(key, version, repo, tag_re))
         seen.add(key)

@@ -823,6 +823,39 @@ class ClientConnLimits:
     @h3_idle_timeout.setter
     def h3_idle_timeout(self, arg: float, /) -> None: ...
 
+class DnsOptions:
+    def __init__(self) -> None: ...
+
+    @property
+    def enabled(self) -> bool: ...
+
+    @enabled.setter
+    def enabled(self, arg: bool, /) -> None: ...
+
+    @property
+    def nameservers(self) -> list[str]: ...
+
+    @nameservers.setter
+    def nameservers(self, arg: Sequence[str], /) -> None: ...
+
+    @property
+    def timeout_ms(self) -> int: ...
+
+    @timeout_ms.setter
+    def timeout_ms(self, arg: int, /) -> None: ...
+
+    @property
+    def tries(self) -> int: ...
+
+    @tries.setter
+    def tries(self, arg: int, /) -> None: ...
+
+    @property
+    def rotate(self) -> bool: ...
+
+    @rotate.setter
+    def rotate(self, arg: bool, /) -> None: ...
+
 class PoolOptions:
     def __init__(self) -> None: ...
 
@@ -910,6 +943,12 @@ class PoolOptions:
     @limits.setter
     def limits(self, arg: ClientConnLimits, /) -> None: ...
 
+    @property
+    def dns(self) -> DnsOptions: ...
+
+    @dns.setter
+    def dns(self, arg: DnsOptions, /) -> None: ...
+
 class ResponseStream:
     def read(self, bridge: Bridge, future: asyncio.Future[bytes]) -> None: ...
 
@@ -955,6 +994,14 @@ class Pool:
     def websocket(self, scheme: str, host: str, port: int, target: str, headers: Iterable[tuple[str | bytes, str | bytes]], options: RequestOptions, ws_options: WsOptions, bridge: Bridge, future: asyncio.Future[tuple[WebSocket, Response, str, str]], connect_to: Sequence[str] = ...) -> RequestHandle: ...
 
     def websocket_sync(self, scheme: str, host: str, port: int, target: str, headers: Iterable[tuple[str | bytes, str | bytes]], options: RequestOptions, ws_options: WsOptions, connect_to: Sequence[str] = ...) -> tuple[WebSocket, Response, str, str]: ...
+
+    def resolve(self, host: str, timeout: float, bridge: Bridge, future: asyncio.Future[tuple[list[str], int]]) -> RequestHandle:
+        """
+        Resolve ``host`` with the native resolver: ``(addresses, joined_age_ns)``.
+        """
+
+    def resolve_sync(self, host: str, timeout: float) -> tuple[list[str], int]:
+        """Blocking :meth:`resolve`."""
 
     def close(self) -> None: ...
 

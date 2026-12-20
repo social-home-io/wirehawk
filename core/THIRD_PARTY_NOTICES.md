@@ -16,6 +16,7 @@ project at the listed version.
 | [zlib-ng](https://github.com/zlib-ng/zlib-ng) | 2.3.3 | Zlib | gzip/deflate, permessage-deflate |
 | [Brotli](https://github.com/google/brotli) | 1.2.1 | MIT | br content coding |
 | [Zstandard](https://github.com/facebook/zstd) | 1.6.0 | BSD-3-Clause | zstd content coding |
+| [c-ares](https://github.com/c-ares/c-ares) | 1.34.9 | MIT | opt-in native DNS resolver (`AsyncResolver`) |
 | [nanobind](https://github.com/wjakob/nanobind) | 3.1.0 | BSD-3-Clause | Python bindings |
 
 Runtime dependency (not bundled): [nbjson](https://github.com/social-home-io/nbjson).
