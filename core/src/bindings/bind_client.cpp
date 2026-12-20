@@ -280,30 +280,6 @@ void init_client(nb::module_& m) {
          nb::sig("def websocket_sync(self, scheme: str, host: str, port: int, target: str, "
                  "headers: " WH_HEADERS ", options: RequestOptions, ws_options: WsOptions, "
                  "connect_to: collections.abc.Sequence[str] = ...) -> tuple[WebSocket, Response, str, str]"))
-      .def("resolve", [](PoolPtr pool, const std::string& host, uint16_t port, double timeout,
-                         std::shared_ptr<Bridge> b, nb::handle fut) {
-        auto f = ref(fut);
-        pool->resolve(host, port, timeout, [b, f](std::vector<std::string> addrs, wh::Error e) {
-          post_settle(b, f, [addrs = std::move(addrs), e = std::move(e)](nb::handle fu) {
-            settle_error(fu, e, [&] { return nb::cast(addrs); });
-          });
-        });
-      }, nb::arg("host"), nb::arg("port"), nb::arg("timeout"), nb::arg("bridge"), nb::arg("future"),
-         nb::sig("def resolve(self, host: str, port: int, timeout: float, bridge: Bridge, future: "
-                 WH_FUTURE("list[str]") ") -> None"),
-         "Look ``host`` up like a connect would: canonical numeric addresses, IPv4-mapped IPv6 as IPv4.")
-      .def("resolve_sync", [](PoolPtr pool, const std::string& host, uint16_t port, double timeout) {
-        struct R {
-          std::vector<std::string> addrs;
-          wh::Error err;
-        };
-        auto slot = std::make_shared<wh::SyncSlot<R>>();
-        pool->resolve(host, port, timeout,
-                      [slot](std::vector<std::string> a, wh::Error e) { slot->set(R{std::move(a), std::move(e)}); });
-        R r = wait_slot(slot);
-        if (r.err) raise_error(r.err);
-        return r.addrs;
-      }, nb::arg("host"), nb::arg("port"), nb::arg("timeout"))
       .def("close", [](PoolPtr pool) { pool->close(); })
       .def("close_sync", [](PoolPtr pool) {
         // Waits until every connection was told to close (bounded wait).

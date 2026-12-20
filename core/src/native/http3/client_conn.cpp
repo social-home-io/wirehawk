@@ -965,6 +965,7 @@ struct H3Dialer : std::enable_shared_from_this<H3Dialer> {
     auto c = std::make_shared<h3::H3ClientConn>(io, tls, limits);
     c->bind_self(std::static_pointer_cast<void>(c));
     c->origin = origin;
+    c->peer = canonical_address(ep.address());
     c->owner = owner;
     auto self = shared_from_this();
     c->connect(ep, budget, [self](std::shared_ptr<ClientConn> conn, Error e) {

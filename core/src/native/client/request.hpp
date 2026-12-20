@@ -24,14 +24,12 @@ struct Origin {
   // set_pin). Non-empty: the connection goes to exactly these addresses
   // without a DNS lookup, while TLS SNI, certificate verification and the
   // Host header keep using `host`. Through a proxy, the tunnel (CONNECT or
-  // SOCKS5) is opened to pin[0] instead of the name.
+  // SOCKS5) is opened to pin[0] instead of the name. Not part of key(): the
+  // pool hands a pinned request only a connection whose peer is in `pin`.
   std::vector<std::string> pin;
-  std::string pin_key;  // sorted pin: part of key(), so connections are only shared within one pin set
-  std::string key() const {
-    std::string k = scheme + "://" + host + ":" + std::to_string(port);
-    if (!pin_key.empty()) k += "#" + pin_key;
-    return k;
-  }
+  std::string key() const { return scheme + "://" + host + ":" + std::to_string(port); }
+  // A connection to `peer` (canonical address; "" = unknown) may carry this request.
+  bool allows_peer(const std::string& peer) const;
   bool secure() const { return scheme == "https" || scheme == "wss"; }
   // Host header / :authority value (brackets IPv6, omits default port)
   std::string authority() const;
@@ -48,6 +46,8 @@ Error set_pin(Origin& o, const std::vector<std::string>& addresses);
 // Parse one pinned address (as stored by set_pin). Fails closed: callers
 // must not dial anything when `ec` is set.
 asio::ip::address pinned_address(const std::string& a, asio::error_code& ec);
+// `a` as set_pin stores addresses (IPv4-mapped IPv6 as IPv4).
+std::string canonical_address(const asio::ip::address& a);
 
 struct ClientRequest {
   std::string method = "GET";

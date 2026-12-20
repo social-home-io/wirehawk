@@ -919,13 +919,6 @@ class Pool:
 
     def websocket_sync(self, scheme: str, host: str, port: int, target: str, headers: Iterable[tuple[str | bytes, str | bytes]], options: RequestOptions, ws_options: WsOptions, connect_to: Sequence[str] = ...) -> tuple[WebSocket, Response, str, str]: ...
 
-    def resolve(self, host: str, port: int, timeout: float, bridge: Bridge, future: asyncio.Future[list[str]]) -> None:
-        """
-        Look ``host`` up like a connect would: canonical numeric addresses, IPv4-mapped IPv6 as IPv4.
-        """
-
-    def resolve_sync(self, host: str, port: int, timeout: float) -> list[str]: ...
-
     def close(self) -> None: ...
 
     def close_sync(self) -> None: ...

@@ -83,12 +83,6 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   // cancels the operation (see RequestHandle).
   RequestHandlePtr request(ClientRequest req, ResponseCb cb);
   RequestHandlePtr websocket(ClientRequest handshake, WsOptions opts, WsConnectCb cb);
-  // Look `host` up with the system resolver, as a connect would (any
-  // thread; the callback runs on the I/O thread). The addresses come in
-  // resolver order, canonical, IPv4-mapped IPv6 as IPv4, without
-  // duplicates; for vetting them before pinning a request to them.
-  using ResolveCb = std::function<void(std::vector<std::string>, Error)>;
-  void resolve(std::string host, uint16_t port, double timeout, ResolveCb cb);
   // Fails waiters and closes all connections; `done` runs (on the I/O thread)
   // once that has happened.
   void close(std::function<void()> done = {});
@@ -134,7 +128,7 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   void on_connected(const std::string& key, std::shared_ptr<ClientConn> c, Error err, int version, bool race);
   void reap_idle();
   void fail_waiting(Host& h, const Error& e);
-  bool use_h3(const Host& h, int version) const;
+  bool use_h3(const Host& h, int version, bool pinned = false) const;
 
   std::shared_ptr<Engine> engine_;
 

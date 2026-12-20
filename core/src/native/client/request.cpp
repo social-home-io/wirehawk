@@ -4,13 +4,6 @@
 
 namespace wh {
 
-namespace {
-asio::ip::address normalise(asio::ip::address a) {
-  if (a.is_v6() && a.to_v6().is_v4_mapped()) return asio::ip::make_address_v4(asio::ip::v4_mapped, a.to_v6());
-  return a;
-}
-}  // namespace
-
 Error set_pin(Origin& o, const std::vector<std::string>& addresses) {
   if (addresses.size() > kMaxPinnedAddresses)
     return Error::make(ErrorKind::invalid, "too many pinned addresses (at most " +
@@ -24,19 +17,22 @@ Error set_pin(Origin& o, const std::vector<std::string>& addresses) {
     if (!s.empty() && s.size() <= 64) a = asio::ip::make_address(s, ec);
     if (s.empty() || s.size() > 64 || ec)
       return Error::make(ErrorKind::invalid, "invalid pinned address: " + printable(s, 64));
-    std::string canon = normalise(a).to_string();
+    std::string canon = canonical_address(a);
     if (std::find(pin.begin(), pin.end(), canon) == pin.end()) pin.push_back(std::move(canon));
   }
-  std::vector<std::string> sorted = pin;
-  std::sort(sorted.begin(), sorted.end());
-  std::string key;
-  for (const auto& a : sorted) {
-    if (!key.empty()) key += ',';
-    key += a;
-  }
   o.pin = std::move(pin);
-  o.pin_key = std::move(key);
   return {};
+}
+
+bool Origin::allows_peer(const std::string& peer) const {
+  if (pin.empty()) return true;
+  return !peer.empty() && std::find(pin.begin(), pin.end(), peer) != pin.end();
+}
+
+std::string canonical_address(const asio::ip::address& a) {
+  if (a.is_v6() && a.to_v6().is_v4_mapped())
+    return asio::ip::make_address_v4(asio::ip::v4_mapped, a.to_v6()).to_string();
+  return a.to_string();
 }
 
 asio::ip::address pinned_address(const std::string& a, asio::error_code& ec) {

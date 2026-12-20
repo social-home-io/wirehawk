@@ -69,6 +69,10 @@ class ClientConn : public std::enable_shared_from_this<ClientConn> {
   }
 
   Origin origin;
+  // The address actually connected to (canonical; the tunnel target through
+  // a proxy, "" when unknown): a pinned request only uses a connection whose
+  // peer is among its vetted addresses (Origin::allows_peer).
+  std::string peer;
   Clock::time_point idle_since = Clock::now();
   std::weak_ptr<ConnOwner> owner;
 };

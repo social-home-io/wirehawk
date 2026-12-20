@@ -110,7 +110,10 @@ void Pool::enqueue(std::shared_ptr<PendingRequest> pr) {
   const std::string key = pr->req.origin.key();
   auto [it, inserted] = hosts_.try_emplace(key);
   Host& h = it->second;
-  if (inserted) h.origin = pr->req.origin;
+  if (inserted) {
+    h.origin = pr->req.origin;
+    h.origin.pin.clear();  // per request: each dial uses the front request's pin
+  }
   pr->set_abort(nullptr);  // re-queued: the previous connection's hook is stale
   // Pool timeout while waiting for a connection.
   std::weak_ptr<Pool> weak = shared_from_this();
@@ -132,13 +135,16 @@ void Pool::enqueue(std::shared_ptr<PendingRequest> pr) {
   dispatch(h);
 }
 
-bool Pool::use_h3(const Host& h, int version) const {
+bool Pool::use_h3(const Host& h, int version, bool pinned) const {
   if (!h.origin.secure() || !opts_.quic_tls) return false;
   if (version == 3) return true;
   if (version != 0 || !opts_.http3) return false;
   if (!opts_.proxy.scheme.empty()) return false;
   auto it = alt_svc_.find(h.origin.key());
-  return it != alt_svc_.end() && it->second.expires > Clock::now();
+  if (it == alt_svc_.end() || it->second.expires <= Clock::now()) return false;
+  // Pinned: the address filter vetted (address, origin port); an Alt-Svc
+  // endpoint on another port was never put through it.
+  return !pinned || it->second.port == h.origin.port;
 }
 
 void Pool::dispatch(Host& h) {
@@ -146,7 +152,7 @@ void Pool::dispatch(Host& h) {
   // Alt-Svc advertised HTTP/3 while we already talk TCP to this origin: dial
   // QUIC in the background and keep using the TCP connection meanwhile.
   if (!h.h3_racing && !h.conns.empty() && !h.waiting.empty() && h.waiting.front()->req.version == 0 &&
-      use_h3(h, 0) &&
+      use_h3(h, 0, !h.waiting.front()->req.origin.pin.empty()) &&
       std::none_of(h.conns.begin(), h.conns.end(), [](auto& c) { return std::string_view(c->version()) == "3"; })) {
     h.h3_racing = true;
     open_connection(h, 0, Dial::race);
@@ -164,6 +170,8 @@ void Pool::dispatch(Host& h) {
       if (want == 1 && std::string_view(c->version()) != "1.1") continue;
       if (want == 2 && std::string_view(c->version()) != "2") continue;
       if (want == 3 && std::string_view(c->version()) != "3") continue;
+      // Pinned: only a connection to one of the request's vetted addresses.
+      if (!pr->req.origin.allows_peer(c->peer)) continue;
       // Preference: HTTP/3 > other multiplexed > HTTP/1.1.
       auto rank = [](const ClientConn* x) {
         return std::string_view(x->version()) == "3" ? 2 : x->multiplexed() ? 1 : 0;
@@ -186,7 +194,8 @@ void Pool::dispatch(Host& h) {
   const int front_version = h.waiting.front()->req.version;
   const Dial mode = h.h3_racing && front_version != 3 ? Dial::tcp : Dial::auto_;
   size_t want_new;
-  if (h.h2_known || (mode == Dial::auto_ && use_h3(h, front_version)))
+  const bool front_pinned = !h.waiting.front()->req.origin.pin.empty();
+  if (h.h2_known || (mode == Dial::auto_ && use_h3(h, front_version, front_pinned)))
     want_new = h.connecting == 0 ? 1 : 0;  // one multiplexed connection is enough
   else
     want_new = h.waiting.size() > h.connecting ? h.waiting.size() - h.connecting : 0;
@@ -217,12 +226,14 @@ void Pool::open_connection(Host& h, int version, Dial mode) {
   auto self = shared_from_this();
   std::weak_ptr<ConnOwner> owner = std::static_pointer_cast<ConnOwner>(self);
   double timeout = h.waiting.empty() ? 10.0 : h.waiting.front()->req.connect_timeout;
+  // Dial for the front request: its pin (if any) decides where to connect.
+  const Origin dial = h.waiting.empty() ? h.origin : h.waiting.front()->req.origin;
 
-  if (mode != Dial::tcp && use_h3(h, version)) {
+  if (mode != Dial::tcp && use_h3(h, version, !dial.pin.empty())) {
     uint16_t port = h.origin.port;
     auto it = alt_svc_.find(key);
     if (version != 3 && it != alt_svc_.end()) port = it->second.port;
-    connect_h3(io_, h.origin, port, opts_.quic_tls, opts_.limits, timeout, owner,
+    connect_h3(io_, dial, port, opts_.quic_tls, opts_.limits, timeout, owner,
                [self, key, version, race](std::shared_ptr<ClientConn> c, Error e) {
                  // 3 = HTTP/3 forced by the request, 13 = chosen via Alt-Svc
                  self->on_connected(key, std::move(c), std::move(e), version == 3 ? 3 : 13, race);
@@ -231,14 +242,19 @@ void Pool::open_connection(Host& h, int version, Dial mode) {
   }
 
   ConnectSpec spec;
-  spec.origin = h.origin;
+  spec.origin = dial;
   spec.timeout = timeout;
   spec.happy_eyeballs_delay = opts_.happy_eyeballs_delay;
   spec.local_address = opts_.local_address;
   spec.proxy = opts_.proxy.scheme.empty() ? nullptr : &opts_.proxy;
   if (h.origin.secure()) spec.tls = (version == 1 || !opts_.http2) ? opts_.tls_h1 : opts_.tls;
+  const bool via_proxy = spec.proxy != nullptr;
+  const bool pinned = !dial.pin.empty();
+  // Through a proxy the peer that matters is the tunnel target (pinned: pin[0]).
+  std::string tunnel_peer = via_proxy && pinned ? dial.pin.front() : std::string();
   connect_transport(io_, std::move(spec),
-                    [self, key, version, owner](std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info, Error e) {
+                    [self, key, version, owner, via_proxy, pinned, tunnel_peer](
+                        std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info, Error e) {
                       if (e) {
                         self->on_connected(key, nullptr, std::move(e), version, false);
                         return;
@@ -269,13 +285,20 @@ void Pool::open_connection(Host& h, int version, Dial mode) {
                         o.limits = self->opts_.limits;
                         // (A pinned origin is tunnelled: see connect_transport.)
                         if (!self->opts_.proxy.scheme.empty() && self->opts_.proxy.scheme == "http" && !origin.secure() &&
-                            origin.pin.empty()) {
+                            !pinned) {
                           o.absolute_form = true;
                           o.proxy_authorization = self->opts_.proxy.authorization;
                         }
                         auto c1 = std::make_shared<H1ClientConn>(t, info, origin, std::move(o), owner);
                         c1->start();
                         conn = c1;
+                      }
+                      if (via_proxy) {
+                        conn->peer = tunnel_peer;
+                      } else {
+                        asio::error_code aec;
+                        auto peer = asio::ip::make_address(t->remote_address(), aec);
+                        if (!aec) conn->peer = canonical_address(peer);
                       }
                       self->on_connected(key, std::move(conn), {}, version, false);
                     });
@@ -497,62 +520,6 @@ void Pool::close(std::function<void()> done) {
     fn();
   else
     io_.submit(fn);
-}
-
-void Pool::resolve(std::string host, uint16_t port, double timeout, ResolveCb cb) {
-  struct Lookup {
-    explicit Lookup(IoThread& io) : resolver(io.context()), timer(io.context()) {}
-    tcp::resolver resolver;
-    asio::steady_timer timer;
-    ResolveCb cb;
-    std::string host;
-    void finish(std::vector<std::string> out, Error e) {
-      if (!cb) return;
-      auto f = std::move(cb);
-      cb = nullptr;
-      timer.cancel();
-      resolver.cancel();
-      f(std::move(out), std::move(e));
-    }
-  };
-  auto self = shared_from_this();
-  io_.submit([self, host = std::move(host), port, timeout, cb = std::move(cb)]() mutable {
-    auto l = std::make_shared<Lookup>(self->io_);
-    l->cb = std::move(cb);
-    l->host = std::move(host);
-    if (self->closed_) {
-      l->finish({}, Error::make(ErrorKind::closed, "client is closed"));
-      return;
-    }
-    if (l->host.empty() || !valid_authority(l->host)) {
-      l->finish({}, Error::make(ErrorKind::invalid, "invalid host"));
-      return;
-    }
-    l->timer.expires_after(std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(timeout)));
-    l->timer.async_wait([l](const asio::error_code& ec) {
-      if (!ec)
-        l->finish({}, Error::make(ErrorKind::timeout, "timed out resolving " + l->host, ErrorDetail::connect_timeout));
-    });
-    l->resolver.async_resolve(l->host, std::to_string(port),
-                              [l](const asio::error_code& ec, tcp::resolver::results_type res) {
-                                if (ec || res.empty()) {
-                                  l->finish({}, Error::make(ErrorKind::connect,
-                                                            "cannot resolve " + l->host + ": " +
-                                                                (ec ? ec.message() : "no addresses")));
-                                  return;
-                                }
-                                std::vector<std::string> out;
-                                for (auto& e : res) {
-                                  auto a = e.endpoint().address();
-                                  if (a.is_v6() && a.to_v6().is_v4_mapped())
-                                    a = asio::ip::make_address_v4(asio::ip::v4_mapped, a.to_v6());
-                                  auto s = a.to_string();
-                                  if (std::find(out.begin(), out.end(), s) == out.end()) out.push_back(std::move(s));
-                                  if (out.size() >= kMaxPinnedAddresses) break;
-                                }
-                                l->finish(std::move(out), {});
-                              });
-  });
 }
 
 RequestHandlePtr Pool::websocket(ClientRequest req, WsOptions opts, WsConnectCb cb) {
