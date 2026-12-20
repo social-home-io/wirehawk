@@ -15,8 +15,13 @@ streaming and context-manager behaviour.
   Arguments, defaults, errors and behaviour must be the same in both forms.
 - One class per form. Every public feature that behaves differently in blocking and
   `asyncio` code gets its own sync class and its own async class. Don't serve both forms
-  from one class through suffixes or prefixes (`write_sync()`, `aread()`) or through
-  methods whose behaviour depends on the argument type.
+  from one class through suffixes or prefixes (`write_sync()`, `aread()`), or through one
+  method that blocks or returns an awaitable depending on how it is called. Accepting a
+  `def` or `async def` callable, or an iterable or async iterable, as an argument is fine
+  and does not make a class form-dependent (route handlers, hooks, `content=`).
+- The form is how the caller drives an object (blocking or `await`), not the server's
+  `ExecutionMode`. Both classes of a pair support every mode unless the docs say
+  otherwise.
 - Method names are identical within a pair. The async class awaits them (`await
   response.read()`, `async for chunk in response.iter_bytes()`, `async with`), the sync
   class blocks. Parameters, defaults, return values (the matching class of the same
@@ -25,31 +30,42 @@ streaming and context-manager behaviour.
   prefix, the sync class the `Sync` prefix (`AsyncClient` / `SyncClient`, `AsyncRequest` /
   `SyncRequest`, `AsyncWebSocket` / `SyncWebSocket`). This holds for the client, the server,
   WebSockets and the testing helpers alike, and for pytest fixtures
-  (`wirehawk_async_client` / `wirehawk_sync_client`). A form-specific class never has the
-  plain name.
-
-  Use the prefixes only to mark the form. A class that works with both forms gets a
-  descriptive name without `Async` or `Sync`.
-- Classes without form-dependent methods stay shared and keep plain names: configuration
-  dataclasses, `Application`, the complete responses that server handlers return
-  (`Response`, `FileResponse`, `EventSourceResponse`; the server sends them), exceptions,
-  `WSMessage` and the like. Put the form-neutral parts of a pair into a common base. Never
-  make one form a subclass of the other: an async override of a sync method (or the
-  reverse) breaks typing.
+  (`wirehawk_async_client` / `wirehawk_sync_client`).
+- The common base of a pair has the plain name, and both forms inherit from it: `Client`
+  is the base of `AsyncClient` and `SyncClient`, `Request` of `AsyncRequest` and
+  `SyncRequest`, `StreamResponse` of `AsyncStreamResponse` and `SyncStreamResponse`. The
+  base holds everything that doesn't depend on the form (attributes, properties,
+  configuration, pure helpers) and is the type to use in annotations that accept either
+  form. It declares no blocking or awaitable methods; those live only in the two
+  subclasses. Never make one form a subclass of the other: an async override of a sync
+  method (or the reverse) breaks typing.
+- Classes without form-dependent methods are not split and keep plain names:
+  configuration dataclasses, `Application`, `Router`, `MockRouter`, exceptions,
+  `WSMessage`, and the complete responses that server handlers return
+  (`wirehawk.web.Response`, `FileResponse`, `EventSourceResponse`; the server sends
+  them). Those responses derive from the `StreamResponse` base, never from
+  `AsyncStreamResponse` or `SyncStreamResponse`. A class that works with both forms gets a
+  descriptive name; use the prefixes only to mark the form.
+- Functions follow the same rule where the form matters (`make_mocked_async_request` /
+  `make_mocked_sync_request`). Methods that exist only for the dispatcher or an
+  interceptor are private (leading underscore), so they never count as public API.
 - Callbacks (lifecycle hooks, event hooks, `on_response_prepare` and the like) accept
   `async def` in the async form and plain `def` in the sync form.
 - Pairs:
 
-  | Area | Async | Sync |
-  |---|---|---|
-  | Client | `AsyncClient`, `AsyncResponse` | `SyncClient`, `SyncResponse` |
-  | Server requests | `AsyncRequest` (`async def` handlers) | `SyncRequest` (`def` handlers, also in threaded mode) |
-  | Class-based views | `AsyncView` | `SyncView` |
-  | Middleware | `AsyncMiddleware` (also wraps `def` handlers in the default mode) | `SyncMiddleware` (threaded mode) |
-  | Streaming responses | `AsyncStreamResponse` | `SyncStreamResponse` |
-  | Server | `AsyncServer` | `SyncServer` |
-  | WebSockets | `AsyncWebSocket` | `SyncWebSocket` |
-  | Testing | `AsyncTestServer`, `AsyncTestClient`, `wirehawk_async_client` | `SyncTestServer`, `SyncTestClient`, `wirehawk_sync_client` |
+  | Area | Base | Async | Sync |
+  |---|---|---|---|
+  | Client | `Client`, `Response` | `AsyncClient`, `AsyncResponse` | `SyncClient`, `SyncResponse` |
+  | Server requests | `Request` | `AsyncRequest` (`async def` handlers) | `SyncRequest` (`def` handlers, also in threaded mode) |
+  | Class-based views | `View` | `AsyncView` | `SyncView` |
+  | Middleware | `Middleware` | `AsyncMiddleware` (also wraps `def` handlers in the default mode) | `SyncMiddleware` (threaded mode) |
+  | Streaming responses | `StreamResponse` | `AsyncStreamResponse` | `SyncStreamResponse` |
+  | Server | `Server` | `AsyncServer` | `SyncServer` |
+  | WebSockets | `WebSocket` | `AsyncWebSocket` | `SyncWebSocket` |
+  | Request bodies | `BodyReader`, `MultipartReader`, `BodyPartReader` | `AsyncBodyReader`, `AsyncMultipartReader`, `AsyncBodyPartReader` | `SyncBodyReader`, `SyncMultipartReader`, `SyncBodyPartReader` |
+  | Testing | `TestServer`, `TestClient` | `AsyncTestServer`, `AsyncTestClient`, `make_mocked_async_request`, `wirehawk_async_client` | `SyncTestServer`, `SyncTestClient`, `make_mocked_sync_request`, `wirehawk_sync_client` |
+
+  The table is not exhaustive; every new pair follows the same scheme.
 
 - Breaking changes are acceptable while wirehawk is pre-1.0. When an API moves to this
   scheme, rename it without aliases or deprecation shims, and list the renames in a
@@ -63,12 +79,21 @@ streaming and context-manager behaviour.
 
 Known gaps (close them in their own pull requests; don't copy them):
 
-- APIs that don't follow the naming above yet: form-specific classes with a plain name
-  (`Client`, `Request`, `View`, `Middleware`, `StreamResponse`, `TestClient`, the
-  `wirehawk_client` fixture) and classes that serve both forms (the client `Response` with
-  `aread()`, `aiter_*()` and `aclose()`, `AsyncClient.aclose()`, `Server` with
-  `start_threaded()` / `stop_threaded()`, `TestServer` with `start_sync()` /
-  `close_sync()`). They move to the pairs above.
+- APIs that don't follow the naming above yet (they move to the pairs above):
+  - Form-specific classes and helpers with a plain name: `Client`, `Request`, `View`,
+    `Middleware`, `StreamResponse`, `TestClient`, `BodyReader`, `MultipartReader`,
+    `BodyPartReader`, `make_mocked_request`, the `wirehawk_client` fixture.
+  - Bases with another name: `BaseClient`, `BaseRequest`, `_ViewBase`, `_WebSocketBase`.
+  - Classes that serve both forms: the client `Response` (`aread()`, `aiter_*()`,
+    `aclose()`), `Server` (`start()` / `stop()` / `serve_forever()` versus
+    `start_threaded()` / `stop_threaded()` / `run()` / `run_single()`; `start()` refuses
+    threaded mode) and `TestServer` (`start_sync()` / `close_sync()`).
+  - `AsyncClient.aclose()` and `TestClient.aclose()` become `close()`.
+  - `wirehawk.web.Response`, `FileResponse` and `EventSourceResponse` inherit the async
+    `prepare()` / `write()` / `write_eof()` of `StreamResponse`.
+  - `send_sync()` / `send_async()` on the server responses and `MockRouter` are internal
+    hooks; don't call or copy them (they become private).
+  - `AsyncResolver` works with both clients; it gets a descriptive name.
 - `StreamResponse.prepare()` / `write()` exist only for async handlers. Sync handlers can
   only stream by returning an iterable `content=`.
 - The module-level helpers in `wirehawk.client.api` (`wirehawk.get()` & co.) are sync only.
