@@ -97,7 +97,14 @@ class Limits:
 
     max_connections: int = 100
     max_connections_per_host: int = 0  # 0 = unlimited
+    #: Seconds an idle pooled connection is kept; 0 keeps idle connections
+    #: until the server closes them (it does *not* turn keep-alive off).
     keepalive_expiry: float = 30.0
+    #: ``False``: no keep-alive (aiohttp's ``TCPConnector(force_close=True)``).
+    #: Every request gets a new connection, which is closed once its response
+    #: ended; HTTP/1.1 requests carry ``Connection: close``, HTTP/2 and HTTP/3
+    #: connections carry one request each.
+    keepalive: bool = True
     #: Largest body of a buffered (not streamed) response, as received;
     #: larger ones raise PayloadTooLargeError. Use ``stream()`` for bigger
     #: downloads, or 0 for no limit.
@@ -362,6 +369,7 @@ class ClientConfig:
         o.max_connections = self.limits.max_connections
         o.max_connections_per_host = self.limits.max_connections_per_host
         o.keepalive_expiry = self.limits.keepalive_expiry
+        o.force_close = not self.limits.keepalive
         o.happy_eyeballs_delay = self.happy_eyeballs_delay
         o.local_address = self.local_address or ""
         if proxy is not None:

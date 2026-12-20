@@ -144,6 +144,7 @@ void init_client(nb::module_& m) {
       .def_rw("max_connections", &wh::PoolOptions::max_connections)
       .def_rw("max_connections_per_host", &wh::PoolOptions::max_connections_per_host)
       .def_rw("keepalive_expiry", &wh::PoolOptions::keepalive_expiry)
+      .def_rw("force_close", &wh::PoolOptions::force_close)
       .def_rw("http1", &wh::PoolOptions::http1)
       .def_rw("http2", &wh::PoolOptions::http2)
       .def_rw("http3", &wh::PoolOptions::http3)

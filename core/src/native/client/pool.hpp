@@ -34,7 +34,10 @@ struct PoolOptions {
   std::shared_ptr<TlsContext> quic_tls;  // TLS 1.3 context for HTTP/3
   size_t max_connections = 100;
   size_t max_connections_per_host = 0;  // 0 = no per-host limit
-  double keepalive_expiry = 30.0;
+  double keepalive_expiry = 30.0;  // idle connections close after this (0 = never)
+  // No keep-alive: every connection carries one request and is closed once
+  // its response ended (HTTP/1.1 also sends "Connection: close").
+  bool force_close = false;
   bool http1 = true;
   bool http2 = true;
   bool http3 = false;  // use HTTP/3 when forced or advertised via Alt-Svc

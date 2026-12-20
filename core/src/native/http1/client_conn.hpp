@@ -15,6 +15,7 @@ namespace wh {
 struct H1ClientOptions {
   bool absolute_form = false;      // plain HTTP via an HTTP proxy
   std::string proxy_authorization;  // sent with absolute-form requests
+  bool force_close = false;         // "Connection: close" and no reuse (PoolOptions)
   ClientConnLimits limits;
 };
 

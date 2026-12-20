@@ -74,6 +74,7 @@ class ClientConn : public std::enable_shared_from_this<ClientConn> {
   // peer is among its vetted addresses (Origin::allows_peer).
   std::string peer;
   Clock::time_point idle_since = Clock::now();
+  uint64_t dispatched = 0;  // requests the pool handed to this connection (I/O thread)
   std::weak_ptr<ConnOwner> owner;
 };
 

@@ -211,6 +211,7 @@ void Pool::dispatch(Host& h) {
     ClientConn* best = nullptr;
     for (auto& c : h.conns) {
       if (!c->usable() || c->active() >= c->capacity()) continue;
+      if (opts_.force_close && c->dispatched > 0) continue;  // one request per connection
       if (want == 1 && std::string_view(c->version()) != "1.1") continue;
       if (want == 2 && std::string_view(c->version()) != "2") continue;
       if (want == 3 && std::string_view(c->version()) != "3") continue;
@@ -230,6 +231,7 @@ void Pool::dispatch(Host& h) {
     }
     h.waiting.erase(h.waiting.begin() + static_cast<std::ptrdiff_t>(i));
     stuck.clear();  // the queue may have changed under submit(): re-check from here
+    ++best->dispatched;
     best->submit(std::move(pr));
   }
   if (h.waiting.empty()) return;
@@ -258,7 +260,7 @@ void Pool::dispatch(Host& h) {
     auto cit = h.connecting_by_pin.find(g.pin);
     const size_t connecting = cit == h.connecting_by_pin.end() ? 0 : cit->second;
     size_t want_new;
-    if (h.h2_known || (mode == Dial::auto_ && use_h3(h, front.version, pinned)))
+    if (!opts_.force_close && (h.h2_known || (mode == Dial::auto_ && use_h3(h, front.version, pinned))))
       want_new = connecting == 0 ? 1 : 0;  // one multiplexed connection is enough
     else
       want_new = g.waiting > connecting ? g.waiting - connecting : 0;
@@ -373,6 +375,7 @@ void Pool::open_connection(Host& h, const Origin& dial, double timeout, int vers
                       } else {
                         H1ClientOptions o;
                         o.limits = self->opts_.limits;
+                        o.force_close = self->opts_.force_close;
                         // (A pinned origin is tunnelled: see connect_transport.)
                         if (!self->opts_.proxy.scheme.empty() && self->opts_.proxy.scheme == "http" && !origin.secure() &&
                             !pinned) {
@@ -461,6 +464,12 @@ void Pool::on_connected(const std::string& key, const std::string& dial_pin, std
 void Pool::conn_available(ClientConn* c) {
   auto it = hosts_.find(c->origin.key());
   if (it == hosts_.end()) return;
+  if (opts_.force_close && c->dispatched > 0) {
+    // No keep-alive: HTTP/2 and HTTP/3 connections close once their only
+    // request ended (HTTP/1.1 closes itself after "Connection: close").
+    if (c->active() == 0) c->close();
+    return;
+  }
   if (c->active() == 0) c->idle_since = Clock::now();
   dispatch(it->second);
 }

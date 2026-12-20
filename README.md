@@ -63,6 +63,13 @@ arrived by the deadline raises when read). It raises `TotalTimeout`, a `TimeoutE
 sync and the async client alike; it does not apply to WebSocket handshakes.
 `timeout=5` sets every phase to 5 s and leaves `total` off.
 
+Connections are pooled and kept alive; idle ones close after
+`Limits(keepalive_expiry=30)` seconds (`0` keeps them until the server closes
+them). `Limits(keepalive=False)` turns keep-alive off, like aiohttp's
+`TCPConnector(force_close=True)`: every request opens a new connection, which
+is closed once its response ended (HTTP/1.1 requests say `Connection: close`;
+HTTP/2 and HTTP/3 connections carry one request each).
+
 Request bodies (`content=`, `data=`, `json=`, `files=`) are built in memory
 and sent from one buffer: there is no streaming upload yet, so a large file
 needs its size in RAM once (file objects are read completely). Response
