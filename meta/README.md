@@ -187,6 +187,46 @@ processes each have their own copy. Typing note: `app.state` /
 check values against typed keys. `app.get(KEY)` (aiohttp's state getter)
 raises `TypeError`: route paths must be strings.
 
+Class-based views get one instance per request (`self.request`) and are
+dispatched by method name; other methods answer `405` with an `Allow` header.
+`HEAD` (and a WebSocket extended CONNECT) is served by `get` unless the view
+defines `head` (`connect`). Override the public `dispatch()` to wrap every
+handler of a view family, e.g. to map domain errors to responses in one place:
+
+```python
+from wirehawk.web import Response, StreamResponse, View, json_response
+
+
+class BaseView(View):
+    async def dispatch(self) -> StreamResponse | None:
+        try:
+            return await super().dispatch()  # runs get(), post(), ... or raises 405
+        except LookupError:
+            return json_response({"error": "not found"}, status=404)
+
+
+class Item(BaseView):
+    async def get(self) -> StreamResponse:
+        return json_response(items[self.request.match_info["id"]])
+
+    async def delete(self) -> StreamResponse:
+        del items[self.request.match_info["id"]]
+        return Response(status=204)
+
+
+app.add_view("/items/{id}", Item, name="item")  # also: app.router.add_view, @app.view("/items/{id}")
+```
+
+View methods must be `async def` (a plain `def get` is a `TypeError` when the
+class is defined), so views need the `AUTO` execution mode. Middlewares see
+view routes like any other (`request.match_info.route.handler` is the class).
+Registering a class that is not a `View` fails at registration, as does a view
+under a method it does not implement (`app.post(path)(ViewWithoutPost)`).
+
+Shared application state lives in `app.state` (a plain `dict`); `app["db"]`
+is a shortcut for `app.state["db"]`. `Application` is not a mapping:
+`app.get(path)` is always the GET route decorator.
+
 ## Testing
 
 `pytest-wirehawk` is a pytest plugin (fixtures register automatically) for
