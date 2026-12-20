@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import assert_type
 
-from wirehawk.web import Application, Request, Response, RouteTableDef, StreamResponse, SyncRequest
+from wirehawk.web import Application, Request, Response, Route, RouteTableDef, StreamResponse, SyncRequest, View
 from wirehawk.web.middleware import AsyncHandler, Middleware, SyncHandler, SyncMiddleware
 from wirehawk.web.request import BaseRequest
 
@@ -52,6 +52,41 @@ class CallableView:
 
 
 app.add_route("GET", "/view", CallableView())
+
+
+# ------------------------------------------------------------- class-based views
+class ItemView(View):
+    async def get(self) -> Response:
+        assert_type(self.request, Request)
+        return Response()
+
+
+class MappingView(View):
+    async def dispatch(self) -> StreamResponse | None:
+        try:
+            return await super().dispatch()
+        except LookupError:
+            return Response(status=404)
+
+
+@app.view("/items")
+class DecoratedView(MappingView):
+    async def post(self) -> Response:
+        return Response()
+
+
+assert_type(app.add_view("/item", ItemView, name="item"), Route)
+assert_type(app.router.add_view("/item2", ItemView), Route)
+assert_type(DecoratedView, type[DecoratedView])  # decorators return the class unchanged
+assert_type(ItemView.allowed_methods, frozenset[str])
+routes.view("/r")(ItemView)
+app.add_route("*", "/raw", ItemView)
+app.add_view("/fn", async_handler)  # type: ignore[arg-type]  # add_view takes a View class
+
+
+async def awaiting_a_view(request: Request) -> None:
+    assert_type(await ItemView(request), StreamResponse | None)
+    assert_type(await ItemView(request).dispatch(), StreamResponse | None)
 
 
 async def decorated_handlers_keep_their_signatures(request: Request, sync_request: SyncRequest) -> None:

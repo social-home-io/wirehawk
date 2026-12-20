@@ -29,6 +29,7 @@ from .response import EventSourceResponse, FileResponse, Response, ServerSentEve
 from .routing import MatchInfo, Route, Router, RouteTableDef
 from .server import BoundAddress, Server, run_app
 from .static import StaticFiles
+from .view import View
 
 __all__ = [
     "AccessLogConfig",
@@ -71,6 +72,7 @@ __all__ = [
     "TLSConfig",
     "TLSVersion",
     "UploadedFile",
+    "View",
     "WSMessage",
     "WSMsgType",
     "WebSocketConfig",
