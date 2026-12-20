@@ -138,9 +138,49 @@ Also included: routing with `{param}` / `{param:regex}`, middlewares,
 files, Server-Sent Events, multipart forms, cookies, lifecycle hooks and
 graceful shutdown.
 
-Shared application state lives in `app.state` (a plain `dict`); `app["db"]`
-is a shortcut for `app.state["db"]`. `Application` is not a mapping:
-`app.get(path)` is always the GET route decorator.
+Shared application state lives in `app.state` (a `dict`) and per-request
+state in `request.state` (created on first use). Keys are typed `AppKey` /
+`RequestKey` constants or plain strings; `app[key]` and `request[key]` are
+shortcuts for the `state` dicts:
+
+```python
+from wirehawk.web import AppKey, RequestKey
+from wirehawk.web.middleware import AsyncHandler
+
+DB = AppKey("db", Database)  # or: DB: AppKey[Database] = AppKey("db")
+CACHE: AppKey[dict[str, bytes]] = AppKey("cache")
+USER = RequestKey("user", User)
+
+
+async def open_db(app: Application) -> None:
+    app[DB] = await Database.connect()  # mypy: the value must be a Database
+
+
+app.on_startup.append(open_db)
+
+
+async def auth(request: Request, handler: AsyncHandler) -> StreamResponse:
+    request[USER] = await authenticate(request)
+    return await handler(request)
+
+
+@app.get("/me")
+async def me(request: Request) -> Response:
+    db = request.app[DB]  # mypy: Database
+    user = request.get(USER)  # mypy: User | None
+    cache = request.app.state.get(CACHE, {})  # mypy: dict[str, bytes]
+    ...
+```
+
+Keys compare by identity, so two libraries using the same name never clash.
+`request` supports `request[key]`, `request[key] = v`, `del request[key]`,
+`key in request` and `request.get(key, default)`; `app` supports the same
+except `get`: `Application` is not a mapping and `app.get(path)` is always
+the GET route decorator, so read optional app state with
+`app.state.get(key, default)`. State is not frozen at startup (routes are):
+set it before `run()` or in `on_startup` hooks, and treat it as read-only
+while serving, since handlers run concurrently on threads and worker
+processes each have their own copy.
 
 ## Testing
 
