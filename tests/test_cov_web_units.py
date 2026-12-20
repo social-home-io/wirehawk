@@ -221,6 +221,51 @@ def test_router_resolve_head_wildcard_and_405():
     assert router.resolve("GET", "/nope").allowed == frozenset()
 
 
+@pytest.mark.parametrize("path", ["/x", "/x/{id}"], ids=["static", "dynamic"])
+def test_router_precedence_on_one_path(path):
+    """On static paths and dynamic patterns alike: the method, then GET for HEAD, then ``*``."""
+    router = Router()
+    get, head, anym, post = (lambda r: "get"), (lambda r: "head"), (lambda r: "any"), (lambda r: "post")
+    router.add_route("GET", path, get)
+    router.add_route("HEAD", path, head)  # registered after GET: still wins for HEAD
+    router.add_route("*", path, anym)
+    router.add_route("POST", path, post)  # registered after "*": wins for POST
+    url = path.replace("{id}", "1")
+    assert router.resolve("HEAD", url).route.handler is head
+    assert router.resolve("GET", url).route.handler is get
+    assert router.resolve("POST", url).route.handler is post
+    m = router.resolve("PUT", url)  # "*" carries the method routes beside it (for a view's 405)
+    assert m.route.handler is anym and m.allowed == frozenset({"GET", "HEAD", "POST"})
+    assert router.resolve("GET", url).allowed == frozenset()  # only "*" matches carry them
+
+    router = Router()
+    router.add_route("*", path, anym)
+    router.add_route("GET", path, get)
+    assert router.resolve("HEAD", url).route.handler is get  # GET for HEAD before "*"
+    assert router.resolve("DELETE", url).allowed == frozenset({"GET"})
+
+
+def test_router_dynamic_patterns_keep_registration_order():
+    """Same-pattern precedence never lets one pattern jump ahead of an earlier one."""
+    router = Router()
+    by_slug_post, by_id, by_slug = (lambda r: "p"), (lambda r: "id"), (lambda r: "slug")
+    router.add_route("POST", "/items/{slug}", by_slug_post)
+    router.add_route("GET", r"/items/{id:\d+}", by_id)
+    router.add_route("GET", "/items/{slug}", by_slug)
+    m = router.resolve("GET", "/items/42")
+    assert (m.route.handler, m.params) == (by_id, {"id": "42"})
+    m = router.resolve("HEAD", "/items/42")
+    assert (m.route.handler, m.params) == (by_id, {"id": "42"})
+    m = router.resolve("GET", "/items/abc")
+    assert (m.route.handler, m.params) == (by_slug, {"slug": "abc"})
+    assert router.resolve("POST", "/items/42").route.handler is by_slug_post
+
+    router = Router()  # a "*" route of a later pattern does not win over an earlier one either
+    router.add_route("*", "/v/{slug}", by_slug)
+    router.add_route("GET", r"/v/{id:\d+}", by_id)
+    assert router.resolve("GET", "/v/1").route.handler is by_slug
+
+
 def test_match_info_raise_unmatched():
     from wirehawk.web import HTTPMethodNotAllowed, HTTPNotFound
 

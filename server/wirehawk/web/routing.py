@@ -8,7 +8,9 @@ import re
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, NoReturn, TypeAlias
+from typing import TYPE_CHECKING, NoReturn, TypeAlias, cast
+
+from .view import SyncView, View, _call_sync_view, _serving_method
 
 if TYPE_CHECKING:
     from .request import Request, SyncRequest
@@ -33,9 +35,10 @@ AsyncRouteHandler: TypeAlias = "Callable[[Request], Awaitable[StreamResponse | N
 #: ``def h(request: SyncRequest) -> StreamResponse | None``: runs on a worker thread.
 SyncRouteHandler: TypeAlias = "Callable[[SyncRequest], StreamResponse | None]"
 #: A request handler. Which kind it is is decided at registration
-#: (:attr:`Route.is_async`): coroutine functions get a :class:`Request`,
-#: anything else a :class:`SyncRequest`.
-Handler: TypeAlias = "AsyncRouteHandler | SyncRouteHandler"
+#: (:attr:`Route.is_async`): coroutine functions and :class:`View` classes
+#: get a :class:`Request`, anything else (:class:`SyncView` classes too) a
+#: :class:`SyncRequest`.
+Handler: TypeAlias = "AsyncRouteHandler | SyncRouteHandler | type[SyncView]"
 
 _PARAM = re.compile(r"\{(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?::(?P<regex>[^{}]*(?:\{[^{}]*\}[^{}]*)*))?\}")
 _METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE"})
@@ -51,7 +54,9 @@ class MatchInfo(dict[str, str]):
     ) -> None:
         super().__init__(params or {})
         self.route = route
-        self.allowed = allowed  # methods valid for the path when no route matched (405)
+        # Methods valid for the path when no route matched (405), or for a "*"
+        # route (a view) the method routes beside it, which its own 405 includes.
+        self.allowed = allowed
 
     def raise_unmatched(self, method: str) -> NoReturn:
         """Raise 404/405 for a request without a matching route."""
@@ -74,6 +79,9 @@ class Route:
     regex: re.Pattern[str] | None = None  # None: static path
     # A Route may carry a prefix matcher instead (static file trees).
     prefix: bool = False
+    #: What the dispatcher calls with the request: the handler, or for a
+    #: :class:`SyncView` a function that instantiates and dispatches it.
+    call: AsyncRouteHandler | SyncRouteHandler = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self.method = self.method.upper()
@@ -81,6 +89,12 @@ class Route:
             raise ValueError(f"unsupported method: {self.method}")
         if not self.path.startswith("/"):
             raise ValueError(f"route path must start with '/': {self.path!r}")
+        if isinstance(self.handler, type):
+            _check_view(self.handler, self.method)
+        if isinstance(self.handler, type) and issubclass(self.handler, SyncView):
+            self.call = functools.partial(_call_sync_view, self.handler)
+        else:
+            self.call = cast("AsyncRouteHandler | SyncRouteHandler", self.handler)
         self.is_async = _is_async(self.handler)
         if not self.prefix and _PARAM.search(self.path):
             self.regex = _compile(self.path)
@@ -112,7 +126,27 @@ class Route:
         return _PARAM.sub(sub, self.path)
 
 
+def _check_view(cls: type, method: str) -> None:
+    """Refuse classes other than views, and views that cannot serve ``method``."""
+    if issubclass(cls, View):
+        base: type[View | SyncView] = View
+    elif issubclass(cls, SyncView):
+        base = SyncView
+    else:
+        raise TypeError(
+            f"route handler {cls.__qualname__} is a class: class-based views subclass wirehawk.web.View or SyncView"
+        )
+    kind = "async def" if base is View else "def"
+    if not cls.allowed_methods:
+        if cls.dispatch is base.dispatch:  # an own dispatch() may serve requests without method handlers
+            raise TypeError(f"view {cls.__qualname__} implements no HTTP method ({kind} get(self), ...)")
+    elif method != "*" and _serving_method(cls.allowed_methods, method, websocket=True) is None:
+        raise ValueError(f"view {cls.__qualname__} does not implement {method} ({kind} {method.lower()}(self))")
+
+
 def _is_async(handler: Handler) -> bool:
+    if isinstance(handler, type):  # a view class (checked by _check_view); calling a View returns an awaitable
+        return issubclass(handler, View)
     while isinstance(handler, functools.partial):
         handler = handler.func
     if inspect.iscoroutinefunction(handler):
@@ -139,7 +173,10 @@ def _compile(path: str) -> re.Pattern[str]:
 
 @dataclass(frozen=True, slots=True)
 class RouteMatch:
-    """Router lookup result: a route, or the methods allowed on the path (405)."""
+    """Router lookup result: a route, or the methods allowed on the path (405).
+
+    A ``*`` route (a view) also carries the methods of the routes beside it.
+    """
 
     route: Route | None
     params: dict[str, str]
@@ -147,13 +184,26 @@ class RouteMatch:
 
 
 class Router:
-    """Resolves requests to routes. Static paths are O(1) dict lookups."""
+    """Resolves requests to routes. Static paths are O(1) dict lookups.
 
-    __slots__ = ("_by_name", "_dynamic", "_frozen", "_static")
+    The routes of one path (a static path, or one dynamic pattern) resolve
+    as: the request method, then GET for HEAD, then ``*``. Dynamic patterns
+    are tried in registration order; a pattern's other routes are consulted
+    once one of its routes serves the request. (Behaviour change with views:
+    before, the first matching dynamic route won even if it was ``*`` and a
+    method route of the same pattern followed, and ``*`` beat GET for HEAD.)
+    """
+
+    __slots__ = ("_by_name", "_dynamic", "_dynamic_methods", "_frozen", "_siblings", "_static")
 
     def __init__(self) -> None:
         self._static: dict[str, dict[str, Route]] = {}
         self._dynamic: list[Route] = []
+        # Dynamic routes by path and method: a method route beside a "*" route
+        # (a View) on the same pattern wins for its method, as on static paths.
+        self._dynamic_methods: dict[str, dict[str, Route]] = {}
+        # Per path (or pattern): its method routes, for the 405 of a "*" route (a view) beside them.
+        self._siblings: dict[str, frozenset[str]] = {}
         self._by_name: dict[str, Route] = {}
         self._frozen = False
 
@@ -166,15 +216,27 @@ class Router:
             self._by_name[route.name] = route
         if route.dynamic:
             self._dynamic.append(route)
+            if route.prefix:
+                return route
+            methods = self._dynamic_methods.setdefault(route.path, {})
+            methods.setdefault(route.method, route)
         else:
             methods = self._static.setdefault(route.path, {})
             if route.method in methods:
                 raise ValueError(f"duplicate route {route.method} {route.path}")
             methods[route.method] = route
+        self._siblings[route.path] = frozenset(methods).difference(("*",))
         return route
 
     def add_route(self, method: str, path: str, handler: Handler, *, name: str | None = None) -> Route:
         return self.add(Route(method, path, handler, name))
+
+    def add_view(self, path: str, view: type[View] | type[SyncView], *, name: str | None = None) -> Route:
+        """Route every method at ``path`` to a :class:`~wirehawk.web.View` or :class:`~wirehawk.web.SyncView`.
+
+        The view answers 405 itself for methods it does not implement.
+        """
+        return self.add(Route("*", path, view, name))
 
     def freeze(self) -> None:
         self._frozen = True
@@ -194,20 +256,40 @@ class Router:
         allowed: set[str] = set()
         methods = self._static.get(path)
         if methods is not None:
-            route = methods.get(method) or methods.get("*")
-            if route is None and method == "HEAD":
-                route = methods.get("GET")
+            route = _pick(methods, method)
             if route is not None:
-                return RouteMatch(route, {})
+                return self._match(route, {})
             allowed.update(methods)
+        # Dynamic routes are tried in registration order, one at a time; the
+        # routes of the same pattern are consulted only once the walked route
+        # itself serves the request (so a pattern never jumps ahead of another).
         for route in self._dynamic:
             params = route.match(path)
             if params is None:
                 continue
-            if route.method in (method, "*") or (method == "HEAD" and route.method == "GET"):
-                return RouteMatch(route, params)
+            if route.method == method:
+                return self._match(route, params)
+            if route.method == "*" or (method == "HEAD" and route.method == "GET"):
+                if route.prefix:  # a file tree: one route per prefix
+                    return RouteMatch(route, params)
+                # Same precedence as on static paths: the method, then GET for HEAD, then "*".
+                return self._match(_pick(self._dynamic_methods[route.path], method) or route, params)
             allowed.add(route.method)
         return RouteMatch(None, {}, frozenset(allowed))
+
+    def _match(self, route: Route, params: dict[str, str]) -> RouteMatch:
+        """A match; a ``*`` route (a view) also gets the methods of the other routes on its path (for 405s)."""
+        if route.method != "*":
+            return RouteMatch(route, params)
+        return RouteMatch(route, params, self._siblings.get(route.path, frozenset()))
+
+
+def _pick(methods: Mapping[str, Route], method: str) -> Route | None:
+    """The route for ``method`` among the routes of one path: the method, then GET for HEAD, then ``*``."""
+    route = methods.get(method)
+    if route is None and method == "HEAD":
+        route = methods.get("GET")
+    return route or methods.get("*")
 
 
 @dataclass(frozen=True, slots=True)
@@ -270,7 +352,7 @@ class RouteDecorators(ABC):
         return self.route("OPTIONS", path, name=name)
 
     def view[H: Handler](self, path: str, *, name: str | None = None) -> Callable[[H], H]:
-        """Every method (``*``): the handler dispatches on ``request.method`` itself."""
+        """Every method (``*``): the handler dispatches on ``request.method`` itself (e.g. a :class:`View`)."""
         return self.route("*", path, name=name)
 
     def websocket[H: Handler](self, path: str, *, name: str | None = None) -> Callable[[H], H]:

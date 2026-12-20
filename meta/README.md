@@ -187,6 +187,84 @@ processes each have their own copy. Typing note: `app.state` /
 check values against typed keys. `app.get(KEY)` (aiohttp's state getter)
 raises `TypeError`: route paths must be strings.
 
+Class-based views get one instance per request (`self.request`) and are
+dispatched by method name; other methods answer `405` with an `Allow` header.
+`HEAD` (and a WebSocket extended CONNECT) is served by `get` unless the view
+defines `head` (`connect`). Override the public `dispatch()` to wrap every
+handler of a view family, e.g. to map domain errors to responses in one place:
+
+```python
+from wirehawk.web import Response, StreamResponse, View, json_response
+
+
+class BaseView(View):
+    async def dispatch(self) -> StreamResponse | None:
+        try:
+            return await super().dispatch()  # runs get(), post(), ... or raises 405
+        except LookupError:
+            return json_response({"error": "not found"}, status=404)
+
+
+class Item(BaseView):
+    async def get(self) -> StreamResponse:
+        return json_response(items[self.request.match_info["id"]])
+
+    async def delete(self) -> StreamResponse:
+        del items[self.request.match_info["id"]]
+        return Response(status=204)
+
+
+app.add_view("/items/{id}", Item, name="item")  # also: app.router.add_view, @app.view("/items/{id}")
+```
+
+`SyncView` is the same with plain `def` handlers and a blocking
+`self.request` (`SyncRequest`); it runs on the worker threads like plain
+function handlers, in both execution modes:
+
+```python
+from wirehawk.web import SyncView
+
+
+class Report(SyncView):
+    def dispatch(self) -> StreamResponse | None:
+        try:
+            return super().dispatch()
+        except LookupError:
+            return json_response({"error": "not found"}, status=404)
+
+    def post(self) -> StreamResponse:
+        return json_response({"bytes": len(self.request.read())})
+
+
+app.add_view("/report", Report)
+```
+
+A class cannot mix the two kinds: a plain `def get` (or `def dispatch`) in a
+`View`, or an `async def` in a `SyncView`, is a `TypeError` when the class is
+defined (a decorator wrapping an `async def` handler in a plain function
+must mark the wrapper with `inspect.markcoroutinefunction`). `View` needs
+the `AUTO` execution mode (`THREADED` refuses it at start). The method names
+are reserved for handlers, and `allowed_methods` is computed when the class
+is defined.
+
+Routes on one path (static, or the same `{param}` pattern) resolve in this
+order: the request method, then GET for HEAD, then `*` (a view or
+`@app.view` handler). So `app.post(path)(fn)` beside `add_view(path, V)`
+serves POST, a GET function route serves HEAD before the view, and the
+view's `405` lists the routes beside it in `Allow`. Different patterns
+are still tried in registration order. Behaviour change: on dynamic
+paths, a method route now beats a `*` route of the same pattern
+registered before it, HEAD goes to GET before `*` (on static paths too),
+and an explicit HEAD route beats GET even when registered after it.
+Middlewares see view routes like any other
+(`request.match_info.route.handler` is the class). Registering a class that
+is not a `View` or `SyncView` fails at registration, as does a view under a
+method it does not implement (`app.post(path)(ViewWithoutPost)`).
+
+Shared application state lives in `app.state` (a plain `dict`); `app["db"]`
+is a shortcut for `app.state["db"]`. `Application` is not a mapping:
+`app.get(path)` is always the GET route decorator.
+
 ## Testing
 
 `pytest-wirehawk` is a pytest plugin (fixtures register automatically) for
