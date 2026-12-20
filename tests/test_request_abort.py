@@ -344,7 +344,7 @@ def test_manual_send_after_abort_skips_prepare_hook(serve, caplog, mode, how):
         request.abort()
         await AsyncStreamResponse().prepare(request)
 
-    def send_sync(request: SyncRequest) -> None:
+    def sync_send(request: SyncRequest) -> None:
         request.abort()
         if how == "send":
             Response()._send_sync(request)  # the server's own send path
@@ -352,7 +352,7 @@ def test_manual_send_after_abort_skips_prepare_hook(serve, caplog, mode, how):
             SyncStreamResponse().prepare(request)
 
     app.on_response_prepare.append(hook)
-    app.get("/")(send if mode is ExecutionMode.AUTO and how == "send" else send_sync)
+    app.get("/")(send if mode is ExecutionMode.AUTO and how == "send" else sync_send)
     with caplog.at_level(logging.INFO), serve(app, mode=mode, access_log=AccessLogConfig(enabled=True)) as srv:
         assert http1_get(srv.server.addresses[0].port, "/") == b""
     assert prepared == []
