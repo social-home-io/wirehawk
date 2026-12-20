@@ -248,10 +248,17 @@ void Pool::dispatch(Host& h) {
     // group's vetted addresses, e.g. after the name moved) gives way to it.
     auto unusable = [&front](const ClientConn& c) { return !front.origin.allows_peer(c.peer); };
     while (want_new-- > 0) {
+      // Detached from the pool but not closed yet: close them on every way out.
       std::vector<std::shared_ptr<ClientConn>> evicted;
+      auto close_evicted = [&evicted] {
+        for (auto& v : evicted) v->close();
+        evicted.clear();
+      };
       if (opts_.max_connections_per_host && h.conns.size() + h.connecting >= opts_.max_connections_per_host) {
         auto v = detach_idle(h, unusable);
-        if (!v) return;  // the limit holds: wait for a connection to free up
+        // The limit holds for this group: wait for a connection to free up.
+        // A later group (another pin) may still have one it can evict.
+        if (!v) break;
         evicted.push_back(std::move(v));
       }
       if (opts_.max_connections && total_conns_ >= opts_.max_connections) {
@@ -265,12 +272,18 @@ void Pool::dispatch(Host& h) {
             for (auto& c : other.conns)
               if (c->active() == 0 && (!victim || c->idle_since < victim->idle_since)) victim = c;
           }
-          if (!victim) return;
+          if (!victim) {
+            close_evicted();
+            return;
+          }
           victim->close();
-          if (opts_.max_connections && total_conns_ >= opts_.max_connections) return;
+          if (opts_.max_connections && total_conns_ >= opts_.max_connections) {
+            close_evicted();
+            return;
+          }
         }
       }
-      for (auto& v : evicted) v->close();
+      close_evicted();
       open_connection(h, front.origin, front.connect_timeout, front.version, mode);
     }
   }
