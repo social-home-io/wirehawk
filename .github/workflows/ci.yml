@@ -61,9 +61,11 @@ jobs:
       - name: Test
         if: ${{ !(matrix.os == 'ubuntu-latest' && matrix.python == '3.14') }}
         run: python -m pytest -q --timeout=300
-      - name: Test with coverage (gate at 90%)
+      - name: Test with coverage (gate at 99%)
         if: ${{ matrix.os == 'ubuntu-latest' && matrix.python == '3.14' }}
-        run: python -m pytest -q --timeout=300 --cov=wirehawk --cov-report=term-missing:skip-covered --cov-fail-under=90
+        run: >-
+          python -m pytest -q --timeout=300 --cov=wirehawk
+          --cov-report=term-missing:skip-covered --cov-precision=6 --cov-fail-under=99
       - name: _core.pyi matches the built extension
         if: ${{ matrix.os == 'ubuntu-latest' && matrix.python == '3.14' }}
         run: |
