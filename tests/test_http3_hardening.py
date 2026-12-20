@@ -268,6 +268,53 @@ async def test_unread_bodies_return_connection_credit(serve, pki):
             assert r["headers"][":status"] == "200" and r["data"] == str(len(body)).encode()
 
 
+@pytest.mark.parametrize("declared", [True, False], ids=["content-length", "streamed"])
+async def test_route_body_caps(serve, pki, declared: bool) -> None:
+    """Per-route and per-request body caps, with and without a declared length."""
+    app = Application()
+
+    @app.post("/default")
+    async def default(request: Request) -> Response:
+        if "x-cap" in request.headers:
+            request.set_max_body_size(int(request.headers["x-cap"]))
+        return Response(text=str(len(await request.read())))
+
+    @app.post("/upload", max_body_size=100_000)
+    async def upload(request: Request) -> Response:
+        return Response(text=str(len(await request.read())))
+
+    @app.post("/tiny", max_body_size=10)
+    async def tiny(request: Request) -> Response:
+        return Response(text=str(len(await request.read())))
+
+    def send(p: Peer, path: str, size: int, headers: list[tuple[str, str]]) -> int:
+        if declared:
+            headers = [*headers, ("content-length", str(size))]
+        sid = p.request(path, headers, method="POST", end=False)
+        p.h3.send_data(sid, b"y" * size, end_stream=True)
+        p.transmit()
+        return sid
+
+    cases = [
+        ("/default", [], 1000, "200"),
+        ("/default", [], 1001, "413"),
+        ("/upload", [], 60_000, "200"),
+        ("/upload", [], 100_001, "413"),
+        ("/tiny", [], 11, "413"),
+        ("/tiny", [], 10, "200"),
+        ("/default", [("x-cap", "4000")], 3000, "200"),
+    ]
+    with h3_server(serve, app, pki, limits=ServerLimits(max_body_size=1000, inline_body_limit=512)) as srv:
+        async with peer(h3_port(srv), str(pki.ca)) as p:
+            for path, headers, size, status in cases:
+                r = await p.wait(send(p, path, size, headers), timeout=10)
+                assert r["headers"] is not None, (path, size)
+                assert r["headers"][":status"] == status, (path, size, r["headers"])
+                if status == "200":
+                    assert r["data"] == str(size).encode()
+            assert p.terminated is None
+
+
 def ws_frame(payload: bytes) -> bytes:
     """A masked text frame (client to server), payload < 64 KiB."""
     mask = b"\x01\x02\x03\x04"
