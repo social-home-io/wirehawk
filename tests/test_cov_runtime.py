@@ -351,3 +351,70 @@ def test_bridge_native_type() -> None:
     assert isinstance(b.fd, int)
     b.drain()  # nothing pending: no-op
     b.close()
+
+
+def test_late_signal_after_loop_collection(fake_core: type[FakeNative]) -> None:
+    loop = asyncio.new_event_loop()
+    bridge = LoopBridge(loop)
+    native = bridge.native
+    assert isinstance(native, FakeNative) and native.signal is not None
+    loop.close()
+    del loop
+    gc.collect()
+    assert bridge._loop_ref() is None
+    drained = native.drained
+    native.signal()
+    assert native.drained == drained
+
+
+def test_fallback_registry_drains_closed_loops(fake_core: type[FakeNative]) -> None:
+    old, new = Unweakrefable(), Unweakrefable()
+    stale = LoopBridge.for_loop(old)  # type: ignore[arg-type]
+    old._closed = True
+    fresh = LoopBridge.for_loop(new)  # type: ignore[arg-type]
+    try:
+        assert id(old) not in LoopBridge._fallback
+        assert stale.native.drained == 1
+        assert not fresh.closed
+    finally:
+        fresh.close()
+
+
+async def test_clients_rebuild_pools_after_fork(monkeypatch: pytest.MonkeyPatch) -> None:
+    from wirehawk.client import AsyncClient, ClientConfig, SyncClient, _base, _dns
+    from wirehawk.client.api import DefaultClient
+    from wirehawk.http import URL
+
+    # Simulate the child hooks with isolated registries so other clients and loops are untouched.
+    monkeypatch.setattr(_base, "_clients", weakref.WeakSet())
+    monkeypatch.setattr(engine_mod, "_abandoned", [])
+    monkeypatch.setattr(EngineProvider, "_shared", None)
+    monkeypatch.setattr(EngineProvider, "_lock", threading.Lock())
+    monkeypatch.setattr(LoopBridge, "_registry", weakref.WeakKeyDictionary())
+    monkeypatch.setattr(LoopBridge, "_fallback", {})
+    monkeypatch.setattr(LoopBridge, "_lock", threading.Lock())
+    monkeypatch.setattr(DefaultClient, "_lock", threading.Lock())
+    resolver = _dns.SystemResolver()
+    hooks = [
+        resolver.after_fork if hook == _dns.system_resolver.after_fork else hook for hook in engine_mod._fork_hooks
+    ]
+    monkeypatch.setattr(engine_mod, "_fork_hooks", hooks)
+    url = URL.parse("http://localhost/")
+    with SyncClient(config=ClientConfig(trust_env=False)) as sync:
+        async with AsyncClient(config=ClientConfig(io_threads=1, trust_env=False)) as asynchronous:
+            clients = (sync, asynchronous)
+            pools = [client._pool_for(url) for client in clients]
+            bridge = LoopBridge.current()
+            asynchronous._bridge = bridge
+            lock = DefaultClient._lock
+            condition = resolver._cond
+            EngineProvider._after_fork_in_child()
+            assert DefaultClient._lock is not lock
+            assert resolver._cond is not condition
+            assert asynchronous._bridge is None
+            assert LoopBridge.current() is not bridge
+            for client, pool in zip(clients, pools, strict=True):
+                assert client._engine is None and not client._pools
+                assert client._pool_for(url) is not pool
+            bridge.close()
+            LoopBridge.current().close()
