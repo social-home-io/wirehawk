@@ -66,6 +66,14 @@ jobs:
         run: >-
           python -m pytest -q --timeout=300 --cov=wirehawk
           --cov-report=term-missing:skip-covered --cov-precision=6 --cov-fail-under=99
+      - name: Native HTTP/2 server tests with libc++
+        if: ${{ matrix.os == 'macos-15' && matrix.python == '3.14' }}
+        run: |
+          cmake -S core -B core/build/libcxx -G Ninja \
+            -DWIREHAWK_NATIVE_TESTS=ON -DWIREHAWK_PYTHON=OFF
+          cmake --build core/build/libcxx --target test_h2_server -j4
+          # Cleartext HTTP/2 exercises callback ownership without generating a TLS certificate.
+          core/build/libcxx/test_h2_server notls
       - name: _core.pyi matches the built extension
         if: ${{ matrix.os == 'ubuntu-latest' && matrix.python == '3.14' }}
         run: |
