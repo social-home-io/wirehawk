@@ -109,7 +109,7 @@ wirehawk is pre-1.0; these renames have no aliases or deprecation period.
 | `response.aiter_text()` / `response.aiter_lines()` | `response.iter_text()` / `response.iter_lines()` (with `async for`) |
 | `await response.aclose()` | `await response.close()` |
 | `await async_client.aclose()` | `await async_client.close()` |
-| `await test_client.aclose()` (`wirehawk.testing.TestClient`) | `await test_client.close()` |
+| `await test_client.aclose()` (`wirehawk.testing.TestClient`, now `AsyncTestClient`) | `await test_client.close()` |
 | `AsyncResolver` | `NativeResolver` (works with both clients) |
 | Custom interceptors: `intercepts()` / `send_sync()` / `send_async()` on `RequestInterceptor` and `MockRouter` | Private (`_intercepts()` / `_send_sync()` / `_send_async()`); they are internal hooks |
 

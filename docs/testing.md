@@ -22,13 +22,13 @@ client mocking only needs the client.
 ## Testing a server
 
 ```python
-from wirehawk.web import Application, Request, Response, SyncRequest, json_response
+from wirehawk.web import Application, AsyncRequest, Response, SyncRequest, json_response
 
 app = Application()
 
 
 @app.get("/hello/{name}")
-async def hello(request: Request) -> Response:
+async def hello(request: AsyncRequest) -> Response:
     return Response(text=f"hello {request.match_info['name']}")
 
 
@@ -37,11 +37,31 @@ def create(request: SyncRequest) -> Response:  # blocking handlers work too
     return json_response(request.json(), status=201)
 ```
 
-### async tests
+Every server helper comes in an async and a sync form with the same method
+names; the async form is awaited, the sync form blocks. Both forms serve both
+execution modes (`AUTO` and `THREADED`).
+
+| | Async (`async def` tests) | Sync (plain `def` tests) | Common base (annotations) |
+| --- | --- | --- | --- |
+| Test server | `AsyncTestServer` | `SyncTestServer` | `TestServer` |
+| Test client | `AsyncTestClient` (an `AsyncClient`) | `SyncTestClient` (a `SyncClient`) | `TestClient` |
+| Server fixture | `wirehawk_async_server` | `wirehawk_sync_server` | |
+| Client fixture | `wirehawk_async_client` | `wirehawk_sync_client` | |
+| Fixture type | `WirehawkAsyncServerFactory`, `WirehawkAsyncClientFactory` | `WirehawkSyncServerFactory`, `WirehawkSyncClientFactory` | |
+| Mocked request | `make_mocked_async_request()` → `AsyncRequest` | `make_mocked_sync_request()` → `SyncRequest` | `Request` |
+
+Renamed from earlier versions: see the [migration guide](migration.md).
+
+### Clients
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
 
 ```python
-async def test_hello(wirehawk_client):
-    client = await wirehawk_client(app)  # starts a TestServer, returns a TestClient
+async def test_hello(wirehawk_async_client):
+    client = await wirehawk_async_client(app)  # starts an AsyncTestServer, returns an AsyncTestClient
     r = await client.get("/hello/hawk")
     assert r.status_code == 200
     assert r.text == "hello hawk"
@@ -50,105 +70,216 @@ async def test_hello(wirehawk_client):
     assert r.status_code == 201 and r.json() == {"name": "x"}
 ```
 
-`TestClient` is a `wirehawk.client.AsyncClient` whose `base_url` is the test
-server, so everything the client can do works: `client.stream(...)`,
-`await client.websocket("/ws")`, cookies, auth, `raise_for_status()`.
+:::
+
+:::{tab-item} Sync
+:sync: sync
 
 ```python
-async def test_with_server(wirehawk_server):
-    server = await wirehawk_server(app)  # TestServer
+def test_hello(wirehawk_sync_client):
+    client = wirehawk_sync_client(app)  # starts a SyncTestServer (background threads), returns a SyncTestClient
+    r = client.get("/hello/hawk")
+    assert r.status_code == 200
+    assert r.text == "hello hawk"
+
+    r = client.post("/items", json={"name": "x"})
+    assert r.status_code == 201 and r.json() == {"name": "x"}
+```
+
+:::
+::::
+
+`AsyncTestClient` is a `wirehawk.client.AsyncClient` and `SyncTestClient` a
+`wirehawk.client.SyncClient` whose `base_url` is the test server, so
+everything the client can do works: `client.stream(...)`,
+`client.websocket("/ws")`, cookies, auth, `raise_for_status()`.
+
+### Servers
+
+The server fixtures start a test server and return it; use any client with
+`server.url(path)`.
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+from wirehawk.client import AsyncClient
+
+
+async def test_with_server(wirehawk_async_server, wirehawk_async_client):
+    server = await wirehawk_async_server(app)  # AsyncTestServer
     async with AsyncClient() as c:
         r = await c.get(server.url("/hello/x"))  # http://127.0.0.1:<port>/hello/x
+    client = await wirehawk_async_client(server)  # a test client of this server
 ```
 
-### sync tests
+:::
+
+:::{tab-item} Sync
+:sync: sync
 
 ```python
-def test_hello_sync(wirehawk_sync_client):
-    client = wirehawk_sync_client(app)  # server runs on a background thread
-    assert client.get("/hello/hawk").text == "hello hawk"
+from wirehawk.client import SyncClient
+
+
+def test_with_server(wirehawk_sync_server, wirehawk_sync_client):
+    server = wirehawk_sync_server(app)  # SyncTestServer
+    with SyncClient() as c:
+        r = c.get(server.url("/hello/x"))  # http://127.0.0.1:<port>/hello/x
+    client = wirehawk_sync_client(server)  # a test client of this server
 ```
+
+:::
+::::
+
+A client fixture takes an application or a test server of its own form:
+`wirehawk_async_client` refuses a `SyncTestServer` and `wirehawk_sync_client`
+an `AsyncTestServer` with a `TypeError` that names the other fixture.
 
 ### Options
 
 ```python
 from wirehawk.web import ExecutionMode
 
-await wirehawk_client(app, server_kwargs={"mode": ExecutionMode.THREADED})
-await wirehawk_client(app, server_kwargs={"tls": server_tls_config}, verify="ca.pem")
-await wirehawk_client(app, server_kwargs={"config": my_server_config}, http2=True)
+await wirehawk_async_server(app, mode=ExecutionMode.THREADED)
+await wirehawk_async_client(app, server_kwargs={"mode": ExecutionMode.THREADED})
+await wirehawk_async_client(app, server_kwargs={"tls": server_tls_config}, verify="ca.pem")
+wirehawk_sync_server(app, config=my_server_config)
+wirehawk_sync_client(app, server_kwargs={"config": my_server_config}, http2=True)
 ```
 
-`TestServer(app, *, config=None, tls=None, http3=False, mode=None, host="127.0.0.1", port=0)`:
-`config` defaults to `app.config` with its `listen` addresses replaced by the
-test listener. Client keyword arguments are `AsyncClient` / `SyncClient` options
-(`trust_env` defaults to `False`).
+`AsyncTestServer(app, *, config=None, tls=None, http3=False, mode=None, host="127.0.0.1", port=0)`
+(`SyncTestServer` takes the same arguments): `config` defaults to
+`app.config` with its `listen` addresses replaced by the test listener, and
+`mode` overrides its execution mode. Client keyword arguments are
+`AsyncClient` / `SyncClient` options (`trust_env` defaults to `False`).
+
+Where the server runs:
+
+- `AsyncTestServer` runs an `AsyncServer`: in `AUTO` mode on the test's event
+  loop, in `THREADED` mode on native worker threads (its lifecycle hooks on
+  the server's own hook loop thread).
+- `SyncTestServer` runs a `SyncServer`: in `AUTO` mode on its own event loop
+  thread, in `THREADED` mode on native worker threads.
 
 ### Without fixtures
 
-```python
-from wirehawk.testing import SyncTestClient, TestClient, TestServer
+::::{tab-set}
 
-async with TestClient(TestServer(app)) as client:
+:::{tab-item} Async
+:sync: async
+
+```python
+from wirehawk.testing import AsyncTestClient, AsyncTestServer
+
+async with AsyncTestClient(AsyncTestServer(app)) as client:  # or AsyncTestClient(app)
     r = await client.get("/hello/x")
 
-with SyncTestClient(app) as client:
-    r = client.get("/hello/x")
-
-async with TestServer(app) as server:  # or: with TestServer(app) as server:  (background thread)
+async with AsyncTestServer(app) as server:  # await server.start() / await server.close()
     print(server.url("/"), server.port)
 ```
 
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk.testing import SyncTestClient, SyncTestServer
+
+with SyncTestClient(SyncTestServer(app)) as client:  # or SyncTestClient(app)
+    r = client.get("/hello/x")
+
+with SyncTestServer(app) as server:  # server.start() / server.close()
+    print(server.url("/"), server.port)
+```
+
+:::
+::::
+
+A test client starts its server unless it runs already, and stops it again
+on `close()` (awaited on `AsyncTestClient`) and on leaving `with` /
+`async with` if it started it. A client takes a server of its own form:
+`AsyncTestClient(SyncTestServer(app))` and `SyncTestClient(AsyncTestServer(app))`
+raise `TypeError`. `TestServer` and `TestClient` are the common bases for
+annotations (`server.url()`, `server.port`, `client.server`, `client.app`);
+they cannot be instantiated.
+
 | fixture | returns |
 | --- | --- |
-| `wirehawk_server` | `await wirehawk_server(app, **TestServer_kwargs)` → `TestServer` |
-| `wirehawk_client` | `await wirehawk_client(app_or_server, server_kwargs=None, **client_kwargs)` → `TestClient` |
-| `wirehawk_sync_client` | `wirehawk_sync_client(app_or_server, server_kwargs=None, **client_kwargs)` → `SyncTestClient` |
+| `wirehawk_async_server` | `await wirehawk_async_server(app, **server_options)` → `AsyncTestServer` |
+| `wirehawk_sync_server` | `wirehawk_sync_server(app, **server_options)` → `SyncTestServer` |
+| `wirehawk_async_client` | `await wirehawk_async_client(app_or_async_test_server, server_kwargs=None, **client_options)` → `AsyncTestClient` |
+| `wirehawk_sync_client` | `wirehawk_sync_client(app_or_sync_test_server, server_kwargs=None, **client_options)` → `SyncTestClient` |
 | `wirehawk_unused_port` | `wirehawk_unused_port()` → a free TCP port |
 | `wirehawk_mock` | an active `MockRouter` |
 
-Everything created through a fixture is closed at teardown. A `TestClient`
-stops the server it started on `await client.close()` and on leaving
-`async with` (it extends `AsyncClient`, whose `close()` is awaited; see the
-{ref}`client migration note <client-migration>` for the old spelling).
-A `SyncTestClient` does the same on `client.close()` and on leaving `with`.
+Everything created through a fixture is closed at teardown.
 
 For type checkers, annotate the fixtures with the factory protocols
 (`ServerOptions` and `wirehawk.client.ClientOptions` type the keyword arguments):
 
 ```python
-from wirehawk.testing import WirehawkClientFactory
+from wirehawk.testing import WirehawkAsyncClientFactory, WirehawkSyncServerFactory
 
 
-async def test_typed(wirehawk_client: WirehawkClientFactory) -> None:
-    client = await wirehawk_client(app, http2=True)  # TestClient
+async def test_typed(wirehawk_async_client: WirehawkAsyncClientFactory) -> None:
+    client = await wirehawk_async_client(app, http2=True)  # AsyncTestClient
+
+
+def test_typed_sync(wirehawk_sync_server: WirehawkSyncServerFactory) -> None:
+    server = wirehawk_sync_server(app)  # SyncTestServer
 ```
 
 ## Requests without a server
 
 Test middlewares, views, rate limiters and peer-address logic without a server
 or connection, as with aiohttp's `make_mocked_request`.
-`make_mocked_request(method, path, headers, match_info=..., app=...,
-remote=..., body=...)` builds a real `Request` (`make_mocked_sync_request`
+`make_mocked_async_request(method, path, headers, match_info=..., app=...,
+remote=..., body=...)` builds a real `AsyncRequest` (`make_mocked_sync_request`
 a `SyncRequest`, same arguments).
 
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
 ```python
-from wirehawk.testing import make_mocked_request
+from wirehawk.testing import make_mocked_async_request
 
 
 async def test_middleware():
-    request = make_mocked_request("GET", "/api/x", {"X-Forwarded-For": "203.0.113.7"}, remote="10.0.0.1")
+    request = make_mocked_async_request("GET", "/api/x", {"X-Forwarded-For": "203.0.113.7"}, remote="10.0.0.1")
     assert (await my_middleware(request, handler)).status == 200
 ```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk.testing import make_mocked_sync_request
+
+
+def test_middleware():
+    request = make_mocked_sync_request("GET", "/api/x", {"X-Forwarded-For": "203.0.113.7"}, remote="10.0.0.1")
+    assert my_sync_middleware(request, handler).status == 200
+```
+
+:::
+::::
 
 You can also pass an application, route parameters and a request body.
 
 ```python
-from wirehawk.testing import make_mocked_request, make_mocked_sync_request
+from wirehawk.testing import make_mocked_async_request, make_mocked_sync_request
 
 
 async def test_rate_limit() -> None:
-    request = make_mocked_request(
+    request = make_mocked_async_request(
         "POST",
         "/api/items?page=2",  # the target as sent: path and query
         {"X-Forwarded-For": "203.0.113.7", "Content-Type": "application/json"},  # or (name, value) pairs
@@ -172,11 +303,11 @@ Both helpers support `request.content` and `request.multipart()` and use
 the application's body limit. You can change it with
 `request.set_max_body_size()` before the first read.
 A response can be prepared and written (the output is discarded): an
-`AsyncStreamResponse` with a mocked `Request`, a `SyncStreamResponse` with a
+`AsyncStreamResponse` with a mocked `AsyncRequest`, a `SyncStreamResponse` with a
 mocked `SyncRequest`;
 `request.abort()` sets `request.aborted` (later response writes raise
 `ConnectionClosedError`, as on a served request), and `request.websocket()` raises
-`RuntimeError` (test WebSockets through a client). Arguments no server would
+`RuntimeError` (test WebSockets through a test client). Arguments no server would
 deliver (spaces or control characters in the target, CR/LF in a header value,
 an unknown HTTP version) raise `ValueError`.
 
@@ -258,8 +389,8 @@ A request that matches no route raises `UnmatchedRequestError` (an
 ### Passthrough
 
 Unmatched requests to `localhost` / loopback addresses go to the network, so
-a `TestServer` and `wirehawk_mock` work together; requests from
-`TestClient` / `SyncTestClient` are never intercepted. Configure with the
+a test server and `wirehawk_mock` work together; requests from
+`AsyncTestClient` / `SyncTestClient` are never intercepted. Configure with the
 marker or the router:
 
 ```python
