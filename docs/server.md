@@ -136,8 +136,12 @@ server.stop()  # graceful: shutdown hooks, grace period, cleanup hooks
 | --- | --- | --- |
 | `start()` | `await server.start()` | `server.start()` |
 | `stop()` | `await server.stop()` (does nothing if not running) | `server.stop()` |
-| `serve_forever()` | starts if needed, serves until `request_stop()` or cancellation, then stops | starts if needed, serves until `request_stop()`, then stops |
+| `serve_forever()` | starts if needed, serves until `request_stop()`, `stop()` or cancellation, then stops | starts if needed, serves until `request_stop()` or `stop()`, then stops |
 | `run()` | `serve_forever()` with SIGINT/SIGTERM handlers on the running loop | `serve_forever()` with SIGINT/SIGTERM handlers; forks worker processes when `WorkersConfig.processes > 1` |
+
+Both `run()` methods restore the signal handlers they replaced when they
+return, including `SIG_IGN` and (`AsyncServer`) a handler the loop had for
+the signal.
 
 `Server` is their common base: `app`, `config`, `addresses`, `mode`,
 `running`, `connection_count` and `request_stop()` (thread- and
@@ -147,15 +151,29 @@ server serves). Use it in annotations that accept either form;
 
 Where the code runs:
 
-- `AUTO` mode: `AsyncServer` runs on the calling event loop; `SyncServer`
-  runs its own event loop on a background thread (made by
-  `ExecutionConfig.loop_factory`). Lifecycle hooks and `async def` handlers
-  run on that loop, plain `def` handlers on worker threads.
+- `AUTO` mode: `AsyncServer` runs on the calling event loop. `SyncServer`
+  runs its own event loop (made by `ExecutionConfig.loop_factory`): `run()`
+  (and so `app.run()` and `run_app()`) runs it on the calling thread, so
+  startup hooks on the main thread can add loop signal handlers;
+  `start()` and `serve_forever()` run it on a background thread. Lifecycle
+  hooks and `async def` handlers run on that loop, plain `def` handlers on
+  worker threads.
 - `THREADED` mode: handlers run on native worker threads and the lifecycle
   hooks on the server's own hook loop thread, whichever class drives it.
   `AsyncServer` runs the blocking start and stop steps in a worker thread, so
   the calling loop keeps running; a cancelled `start()` waits for the step
   to finish and then stops the server again.
+
+`start()` and `stop()` run one at a time, in both classes: a `start()` made
+while a `stop()` runs waits for it to finish and then starts the server
+again, and a second `stop()` returns once the server is stopped.
+
+A handler or startup hook cannot stop its own server with `stop()`: the stop
+would wait for that handler or hook, so the call raises `RuntimeError`. Call
+`server.request_stop()` instead; `serve_forever()` and `run()` then stop the
+server. To fail the start, raise from the startup hook. A `stop()` from a
+shutdown or cleanup hook does nothing, since the server is stopping already.
+Likewise, a `start()` from a handler or lifecycle hook raises `RuntimeError`.
 
 Worker processes (`WorkersConfig.processes > 1`) are forked by
 `SyncServer.run()` (and so `app.run()` and `run_app()`) only.

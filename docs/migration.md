@@ -51,13 +51,19 @@ Behaviour changes:
   `start_threaded()` always served in threaded mode whatever the configured
   mode was. Now the configured `ExecutionConfig.mode` decides how handlers
   run, and the class decides only how you drive the server. A
-  `SyncServer` in `AUTO` mode runs its event loop on a background thread,
-  also under `run()`, which used to run it on the calling thread.
+  `SyncServer` in `AUTO` mode runs its event loop on a background thread
+  for `start()` and `serve_forever()`; `run()` (and so `app.run()` and
+  `run_app()`) still runs it on the calling thread.
 - `AsyncServer` in `THREADED` mode runs the lifecycle hooks on the server's
   own hook loop thread, as the blocking server always did.
 - `AsyncServer.run()` is new: `serve_forever()` with SIGINT/SIGTERM handlers
-  on the running loop. It refuses worker processes with `TypeError`; fork
-  them with `SyncServer.run()` or `app.run()`.
+  on the running loop, restored when it returns. It refuses worker processes
+  with `TypeError`; fork them with `SyncServer.run()` or `app.run()`.
+- `start()` and `stop()` run one at a time: a `start()` during a `stop()`
+  waits for it, and a second `stop()` returns once the server is stopped.
+  A `stop()` from the server's own handlers or startup hooks raises
+  `RuntimeError` (call `request_stop()`); one from a shutdown or cleanup
+  hook does nothing, as `stop_threaded()` from a shutdown hook did.
 - Mode mismatches name the alternative: an `async def` handler or an async
   middleware in `THREADED` mode, or a blocking middleware in `AUTO` mode,
   raise `TypeError` at start that names the mode (and class) they need.
@@ -90,6 +96,8 @@ test's loop); now `AsyncTestClient(SyncTestServer(app))`,
 raise `TypeError` naming the other class or fixture. A server started with
 `start()` closes with `close()` of the same class: the old cross-form
 `await server.close()` after `server.start_sync()` has no counterpart.
+`SyncTestServer.start()` keeps the 30-second limit of `start_sync()`: it
+cancels startup hooks still running then and raises `TimeoutError`.
 
 To migrate a test suite, rename in this order so the new base names do not
 catch the old async names: `wirehawk_client` → `wirehawk_async_client`,

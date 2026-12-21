@@ -6,6 +6,7 @@ import asyncio
 import contextvars
 import functools
 import logging
+import threading
 import time
 import traceback
 from collections.abc import Awaitable, Callable
@@ -32,6 +33,9 @@ if TYPE_CHECKING:
 __all__ = ["AsyncDispatcher", "ThreadedDispatcher"]
 
 log = logging.getLogger("wirehawk.web")
+
+#: ``dispatcher``: the dispatcher whose plain handler this thread runs (a server's stop() must not wait there).
+_handler_thread = threading.local()
 
 #: At most one "access log formatter failed" error per this many seconds.
 _FORMATTER_ERROR_INTERVAL = 60.0
@@ -301,6 +305,7 @@ class AsyncDispatcher(_DispatchBase):
 
     def _run_sync(self, request: AsyncRequest, route: Route) -> None:
         """Plain handler without middlewares: the whole exchange runs in the worker thread."""
+        _handler_thread.dispatcher = self
         sreq = _sync_view(request)
         start = time.perf_counter()
         response: StreamResponse | None = None
@@ -322,6 +327,16 @@ class AsyncDispatcher(_DispatchBase):
             if token is not None:
                 request_json_codec.reset(token)
         self.log_access(sreq, response, start)
+
+    def runs_handler(self, task: asyncio.Task[Any]) -> bool:
+        """Is ``task`` one of this dispatcher's request tasks (a handler and its middlewares)?
+
+        Asked only by ``stop()``: the request path pays nothing for it.
+        """
+        frame = getattr(task.get_coro(), "cr_frame", None)
+        return (
+            frame is not None and frame.f_code is AsyncDispatcher._run.__code__ and frame.f_locals.get("self") is self
+        )
 
     async def drain(self, timeout: float) -> None:
         """Wait up to ``timeout`` seconds for the running handler tasks."""
@@ -363,6 +378,7 @@ class ThreadedDispatcher(_DispatchBase):
         return cast("SyncRouteHandler", route.call)(request)
 
     def __call__(self, ex: _core.Exchange) -> None:
+        _handler_thread.dispatcher = self
         request = SyncRequest(SyncChannel(ex), self.app, MatchInfo())
         start = time.perf_counter()
         response: StreamResponse | None = None
