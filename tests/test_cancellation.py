@@ -13,14 +13,17 @@ from wirehawk.web import Application, AsyncRequest, AsyncStreamResponse, Respons
 
 def make_app() -> Application:
     app = Application()
+    fast_started = asyncio.Event()
 
     @app.get("/slow")
     async def slow(request: AsyncRequest) -> Response:
-        await asyncio.sleep(3)
+        # Hold the slot until the next request reaches the server.
+        await asyncio.wait_for(fast_started.wait(), 3)
         return Response(text="late")
 
     @app.get("/fast")
     async def fast(request: AsyncRequest) -> Response:
+        fast_started.set()
         return Response(text="ok")
 
     @app.get("/trickle")
@@ -72,7 +75,7 @@ async def _check_cancel_frees_slot(c: AsyncClient, base: str, version: str) -> N
     start = time.perf_counter()
     r = await c.get(base + "/fast")
     assert r.text == "ok" and r.http_version == version
-    # Not queued behind the abandoned request (which takes 3 s).
+    # Not queued behind the abandoned request.
     assert time.perf_counter() - start < 1.0
     assert _inflight(c) == 0
 

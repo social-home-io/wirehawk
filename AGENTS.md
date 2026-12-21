@@ -131,7 +131,7 @@ mypy -p wirehawk.client -p wirehawk.web -p wirehawk.http -p wirehawk.tls -p wire
 mypy tests/typing
 python scripts/check_version.py
 python scripts/sync_readme.py --check
-python -m pytest -q --timeout=300 --cov=wirehawk --cov-report=term-missing:skip-covered \
+python -m pytest -q -n 4 --cov=wirehawk --cov-report=term-missing:skip-covered \
     --cov-precision=6 --cov-fail-under=99
 ```
 

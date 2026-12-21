@@ -36,8 +36,9 @@ server = ["wirehawk-server==0.0.0.dev0"]
 wirehawk = "wirehawk.testing.plugin"
 
 [project.urls]
-Homepage = "https://github.com/social-home-io/wirehawk"
-Documentation = "https://social-home-io.github.io/wirehawk/"
+Homepage = "https://wirehawk.net/"
+Repository = "https://github.com/social-home-io/wirehawk"
+Documentation = "https://wirehawk.net/"
 
 [tool.hatch.build.targets.wheel]
 only-include = ["wirehawk/testing"]

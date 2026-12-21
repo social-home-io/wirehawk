@@ -894,15 +894,15 @@ print("OK", flush=True)
 """
 
 
-def test_exit_with_live_native_threads() -> None:
-    for _ in range(3):
-        start = time.monotonic()
-        proc = subprocess.run(
-            [sys.executable, "-c", _EXIT_SCRIPT], check=False, capture_output=True, text=True, timeout=DEADLINE + 10
-        )
-        assert proc.returncode == 0, proc.stderr[-2000:]
-        assert proc.stdout.split() == ["OK", "late:", "ConnectionClosedError"], proc.stdout
-        assert time.monotonic() - start < DEADLINE + 4
+@pytest.mark.parametrize("_attempt", range(3))
+def test_exit_with_live_native_threads(_attempt: int) -> None:
+    start = time.monotonic()
+    proc = subprocess.run(
+        [sys.executable, "-c", _EXIT_SCRIPT], check=False, capture_output=True, text=True, timeout=DEADLINE + 4
+    )
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    assert proc.stdout.split() == ["OK", "late:", "ConnectionClosedError"], proc.stdout
+    assert time.monotonic() - start < DEADLINE + 4
 
 
 class _FakeExchange:
