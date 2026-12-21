@@ -47,6 +47,10 @@ def _validate(response: StreamResponse, before: set[tuple[str, str]], reason_bef
         raise ValueError(f"on_response_prepare hook set an invalid status: {response.status!r}")
 
 
+class HookCancelled(asyncio.CancelledError):
+    """An async hook was cancelled while a worker waited for its result."""
+
+
 class ResponsePrepare:
     """What every response of a running application goes through right before its head is sent.
 
@@ -142,7 +146,7 @@ class ResponsePrepare:
         try:
             asyncio.run_coroutine_threadsafe(self._tracked(coro, ctx), loop).result()
         except concurrent.futures.CancelledError:
-            raise RuntimeError("async on_response_prepare hook cancelled by the server shutdown") from None
+            raise HookCancelled from None
 
     async def _tracked(self, coro: Coroutine[Any, Any, Any], ctx: contextvars.Context) -> None:
         """Runs on the loop: a handler task the server waits for and cancels at shutdown."""

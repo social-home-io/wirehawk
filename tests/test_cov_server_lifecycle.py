@@ -1281,3 +1281,53 @@ async def test_cancel_during_error_prepare_aborts_and_releases() -> None:
     assert ex.aborted == 1 and ex.responses == []
     assert request._channel.prepare_state is request._channel.response is None
     assert seen == [(True, None)]
+
+
+@pytest.mark.parametrize("kind", ["async", "sync", "threaded"])
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_interrupted_error_hook(kind, cancel, caplog):
+    import logging
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    from wirehawk.web import HTTPForbidden
+    from wirehawk.web._dispatch import AsyncDispatcher, ThreadedDispatcher
+    from wirehawk.web.routing import MatchInfo
+
+    class Interrupted(BaseException):
+        pass
+
+    app = _raising_app(HTTPForbidden(), sync=kind != "async")
+    requests = []
+
+    async def hook(request, response):
+        requests.append(request)
+        raise asyncio.CancelledError if cancel else Interrupted
+
+    app.on_response_prepare.append(hook)
+    bridge = LoopBridge.current()
+    dispatcher = (
+        ThreadedDispatcher(app, asyncio.get_running_loop())
+        if kind == "threaded"
+        else AsyncDispatcher(app, bridge, Mock(), Mock())
+    )
+    dispatcher.access_log = Mock()
+    seen = []
+    dispatcher.access_formatter = lambda req, resp, elapsed: seen.append((req.aborted, resp))
+    ex = _ScriptedExchange()
+    route = next(iter(app.router))
+    expected = pytest.raises(asyncio.CancelledError if cancel else Interrupted)
+    async with asyncio.timeout(5):
+        with nullcontext() if cancel and kind != "async" else expected:
+            if kind == "threaded":
+                await asyncio.to_thread(dispatcher, ex)
+            else:
+                request = AsyncRequest(AsyncChannel(ex, bridge), app, MatchInfo())
+                if kind == "sync":
+                    await asyncio.to_thread(dispatcher._run_sync, request, route)
+                else:
+                    await dispatcher._run(request, route.handler)
+    assert ex.aborted == 1 and ex.responses == []
+    assert requests[0]._channel.released
+    assert seen == [(True, None)]
+    assert not [record for record in caplog.records if record.levelno >= logging.ERROR]

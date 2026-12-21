@@ -20,7 +20,7 @@ from wirehawk.json import default_codec
 from wirehawk.websocket import AsyncWebSocket, CloseCode, SyncWebSocket
 
 from ._channel import AsyncChannel, SyncChannel
-from ._prepare import ResponsePrepare
+from ._prepare import HookCancelled, ResponsePrepare
 from .access_log import access_log_args, log_safe
 from .exceptions import HTTPException, HTTPMethodNotAllowed, HTTPNotFound, HTTPRequestEntityTooLarge
 from .request import AsyncRequest, Request, SyncRequest
@@ -375,8 +375,10 @@ class AsyncDispatcher(_DispatchBase):
                     response._send_sync(sreq)
                 else:
                     _close_websocket_sync(sreq, CloseCode.NORMAL)
+        except HookCancelled:
+            sreq.abort()
         except Exception as exc:
-            response = _send_error_sync(self, sreq, exc)
+            response = _fail_sync(self, sreq, exc, start)
         except BaseException:
             _abort(sreq)
             raise
@@ -455,8 +457,10 @@ class ThreadedDispatcher(_DispatchBase):
                     response._send_sync(request)
                 else:
                     _close_websocket_sync(request, CloseCode.NORMAL)
+        except HookCancelled:
+            request.abort()
         except Exception as exc:
-            response = _send_error_sync(self, request, exc)
+            response = _fail_sync(self, request, exc, start)
         except BaseException:
             _abort(request)
             raise
@@ -507,6 +511,20 @@ def _release(request: Request) -> StreamResponse | None:
     channel.response = None
     channel.prepare_state = None
     return sent
+
+
+def _fail_sync(d: _DispatchBase, request: SyncRequest, exc: Exception, start: float) -> StreamResponse | None:
+    try:
+        return _send_error_sync(d, request, exc)
+    except HookCancelled:
+        # A worker has no asyncio task to cancel. Finish the aborted exchange
+        # here instead of reporting an unraisable exception to the native pool.
+        request.abort()
+        return None
+    except BaseException:
+        request.abort()
+        d.log_access(request, None, start)
+        raise
 
 
 def _send_error_sync(d: _DispatchBase, request: SyncRequest, exc: Exception) -> StreamResponse | None:

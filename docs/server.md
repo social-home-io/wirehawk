@@ -351,7 +351,11 @@ compression are both disabled, the server skips this step entirely.
 - Changing `status` updates the reason phrase unless you set `reason=`
   explicitly. If requests share a `Response`, the hooks run once for each
   request that sends it and mutate the shared object.
-- If a hook raises, the server discards the response and all its changes.
+- If a hook is cancelled while preparing an error page, the server drops
+  the exchange and logs it as `aborted` without retrying the hooks. This
+  applies to both sync and async handlers.
+- If a hook raises an `Exception`, the server discards the response and all
+  its changes.
   The resulting 500 or the hook's `HTTPException` goes through the hooks
   again. If a hook fails on a raised or returned `HTTPException`, the
   server tries a fresh 500 once, including the hooks. This also applies to
