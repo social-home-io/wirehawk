@@ -625,10 +625,11 @@ def test_http2_tls_linger(serve, pki, limit):
         try:
             sid = c.get("/ok")
             c.until(lambda: c.ended(sid))
-            # A one-byte PING forces GOAWAY. Extra frames in later TLS
-            # records race the close without relying on thread scheduling.
+            # A one-byte PING forces GOAWAY. Race the close with extra TLS
+            # records except when measuring the exact raw TCP drain budget.
             bad_ping = b"\x00\x00\x01\x06" + bytes(6)
-            c.sock.sendall(bad_ping + unknown_frames(64 * 1024))
+            extra = b"" if limit == "bytes" else unknown_frames(64 * 1024)
+            c.sock.sendall(bad_ping + extra)
             c.until(lambda: c.closed)
             assert c.goaway() is not None
             # close_notify must be followed by FIN without waiting for our alert.
@@ -641,10 +642,18 @@ def test_http2_tls_linger(serve, pki, limit):
                     srv.server.stop()
                     assert time.monotonic() - start < 1
                 elif limit == "bytes":
-                    # The drain discards raw bytes and stops at the byte cap.
-                    raw.sendall(bytes(256 * 1024))
+                    # Send exactly the cap. Excess bytes can trigger a reset
+                    # before sendall returns on systems with small send buffers.
+                    raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    start = time.monotonic()
+                    raw.sendall(bytes(256 * 1024 - 1))
+                    wait_for(lambda: srv.server.connection_count == 0, timeout=0.1)
+                    assert srv.server.connection_count == 1
+                    raw.sendall(b"x")
                 wait_for(lambda: srv.server.connection_count == 0, timeout=4 if limit == "time" else 1)
                 assert srv.server.connection_count == 0
+                if limit == "bytes":
+                    assert time.monotonic() - start < 1.5
         finally:
             c.close()
 
