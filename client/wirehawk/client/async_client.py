@@ -36,6 +36,16 @@ class AsyncClient(Client):
     ...     r = await client.get("https://example.com")
     """
 
+    @staticmethod
+    def default() -> AsyncClient:
+        """Borrow the process-wide client used by ``wirehawk.aget()``.
+
+        Leave closing and configuration to the application.
+        """
+        from .async_api import DefaultAsyncClient
+
+        return DefaultAsyncClient.get()
+
     def _loop_bridge(self) -> LoopBridge:
         """The bridge to the running event loop (re-created when the loop changed)."""
         bridge = self._bridge

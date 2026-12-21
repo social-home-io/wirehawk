@@ -958,3 +958,20 @@ async def test_helper_pool_owned_until_last_close(default_client):
     wirehawk.close()
     assert pool.is_closed
     assert default_client.get()._pool is not pool
+
+
+def test_default_client_accessors(default_client):
+    # Both lookups work without a running event loop.
+    sync = wirehawk.SyncClient.default()
+    asynchronous = wirehawk.AsyncClient.default()
+    try:
+        assert sync is SyncClient.default() is default_client.get()
+        assert asynchronous is AsyncClient.default() is DefaultAsyncClient.get()
+        assert sync._pool is asynchronous._pool
+        wirehawk.close()
+        assert sync.is_closed and SyncClient.default() is not sync
+        assert not asynchronous.is_closed
+        asyncio.run(wirehawk.aclose())
+        assert asynchronous.is_closed and AsyncClient.default() is not asynchronous
+    finally:
+        asyncio.run(wirehawk.aclose())

@@ -34,6 +34,39 @@ async def main():
 asyncio.run(main())
 ```
 
+## Borrow a client in a library
+
+Accept a client from the application and fall back to the process-wide
+client when none is supplied. `SyncClient.default()` and `AsyncClient.default()`
+return the clients used by `wirehawk.get()` and `wirehawk.aget()` respectively.
+Both lookups work without a running event loop. Only the async request needs
+`await`.
+
+```python
+import wirehawk
+
+
+def fetch(url: str, client: wirehawk.SyncClient | None = None) -> wirehawk.SyncResponse:
+    if client is None:
+        client = wirehawk.SyncClient.default()
+    return client.get(url)
+
+
+async def fetch_async(url: str, client: wirehawk.AsyncClient | None = None) -> wirehawk.AsyncResponse:
+    if client is None:
+        client = wirehawk.AsyncClient.default()
+    return await client.get(url)
+```
+
+Leave shutdown to the owner. A client context manager closes the client on
+exit, so avoid wrapping a borrowed client in one. After `wirehawk.close()`
+or `await wirehawk.aclose()`, the next corresponding `default()` call returns
+a fresh client. Existing references stay closed.
+
+Pass API keys and timeouts on individual requests. Other callers of the same
+form share the default client's mutable state, including its cookie jar.
+Inject a dedicated client for account-specific sessions.
+
 ## Reuse connections
 
 Keep one client open across requests to the same server. The context manager
