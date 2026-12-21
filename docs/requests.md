@@ -7,7 +7,7 @@ unlimited). A route can set its own cap, higher or lower, and a middleware
 or handler can change it per request before the body is first read:
 
 ```python
-from wirehawk.web import Application, Request, Response, StreamResponse
+from wirehawk.web import Application, AsyncStreamResponse, Request, Response, StreamResponse
 from wirehawk.web.middleware import AsyncHandler
 
 app = Application()
@@ -178,7 +178,7 @@ are logged the same way.
 ```python
 @app.get("/blob")
 async def blob(request: Request) -> StreamResponse:
-    resp = StreamResponse(headers={"Content-Length": str(size)})
+    resp = AsyncStreamResponse(headers={"Content-Length": str(size)})
     await resp.prepare(request)
     try:
         async with asyncio.timeout(30):

@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 from wirehawk import DecodingError, InvalidRequestError, ProxyError, WirehawkError
 from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, ProxyConfig, SyncClient
-from wirehawk.web import Application, Request, StreamResponse
+from wirehawk.web import Application, AsyncStreamResponse, Request, StreamResponse
 
 CFG = ClientConfig(trust_env=False)
 
@@ -221,7 +221,7 @@ async def test_quic_close_reason_server(serve, pki):
 
     @app.get("/stream")
     async def stream(request: Request) -> StreamResponse:
-        resp = StreamResponse()
+        resp = AsyncStreamResponse()
         await resp.prepare(request)
         state["flag"] = True
         try:

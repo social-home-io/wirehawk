@@ -19,7 +19,7 @@ import pytest
 from wirehawk import ConnectError, TimeoutException, TotalTimeout, _core
 from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion, Limits, RetryConfig, SyncClient, Timeout
 from wirehawk.client.interceptor import install_interceptor
-from wirehawk.web import Application, HTTPFound, Request, Response, StreamResponse
+from wirehawk.web import Application, AsyncStreamResponse, HTTPFound, Request, Response, StreamResponse
 
 # Generous per-phase timeouts: only `total` can fire in these tests.
 PHASES = {"connect": 5.0, "read": 5.0, "write": 5.0, "pool": 5.0}
@@ -32,7 +32,7 @@ def make_app(entered: threading.Event | None = None, release: threading.Event | 
     @app.get("/trickle")
     async def trickle(request: Request) -> StreamResponse:
         # A byte every 50 ms for 5 s: never idle long enough for a read timeout.
-        resp = StreamResponse()
+        resp = AsyncStreamResponse()
         await resp.prepare(request)
         for _ in range(100):
             await resp.write(b"x")

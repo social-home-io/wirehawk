@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 
 import pytest
 from wirehawk.exceptions import ConnectionClosedError
@@ -11,7 +11,9 @@ from wirehawk.json import JSONCodec
 from wirehawk.testing import WirehawkClientFactory, make_mocked_request, make_mocked_sync_request
 from wirehawk.web import (
     Application,
+    AsyncStreamResponse,
     BaseRequest,
+    EventSourceResponse,
     HTTPBadRequest,
     HTTPNotFound,
     Request,
@@ -20,6 +22,8 @@ from wirehawk.web import (
     ServerLimits,
     StreamResponse,
     SyncRequest,
+    SyncStreamResponse,
+    json_response,
 )
 from wirehawk.web.exceptions import HTTPRequestEntityTooLarge
 
@@ -269,9 +273,11 @@ async def test_mocked_requests_use_active_app_prepare_hooks(wirehawk_client: Wir
 
     app.on_response_prepare.append(hook)
     await wirehawk_client(app)
-    await Response().send_async(make_mocked_request("GET", "/async", app=app))
+    await AsyncStreamResponse().prepare(make_mocked_request("GET", "/async", app=app))
     req = make_mocked_sync_request("GET", "/sync", app=app)
-    StreamResponse(content=[b"data"]).send_sync(req)
+    resp = SyncStreamResponse()
+    resp.prepare(req)
+    resp.write_eof()
     req.abort()
     assert not req.aborted
     assert prepared == ["/async", "/sync"]
@@ -279,7 +285,7 @@ async def test_mocked_requests_use_active_app_prepare_hooks(wirehawk_client: Wir
 
 async def test_async_streaming_response_and_abort() -> None:
     req = make_mocked_request("GET", "/")
-    resp = StreamResponse()
+    resp = AsyncStreamResponse()
     await resp.prepare(req)  # accepted and discarded: no connection
     await resp.write(b"data")
     await resp.write_eof()
@@ -298,7 +304,9 @@ def test_sync_abort() -> None:
     req.abort(connection=True)
     assert req.aborted
     req = make_mocked_sync_request("GET", "/")
-    Response(text="x").send_sync(req)
+    resp = SyncStreamResponse()
+    resp.prepare(req)
+    resp.write_eof()
     req.abort()
     assert not req.aborted
 
@@ -328,7 +336,7 @@ def test_unmatched_match_info_raises_like_the_router() -> None:
 
 async def test_async_writes_after_abort_fail_as_closed() -> None:
     req = make_mocked_request("GET", "/")
-    resp = StreamResponse()
+    resp = AsyncStreamResponse()
     await resp.prepare(req)
     req.abort()
     with pytest.raises(ConnectionClosedError):
@@ -337,7 +345,7 @@ async def test_async_writes_after_abort_fail_as_closed() -> None:
         await resp.write_eof()
     assert req.aborted and not req._channel.finished
     with pytest.raises(ConnectionClosedError):
-        await StreamResponse().prepare(req)
+        await AsyncStreamResponse().prepare(req)
 
 
 def test_sync_writes_after_abort_fail_as_closed() -> None:
@@ -349,5 +357,217 @@ def test_sync_writes_after_abort_fail_as_closed() -> None:
         yield b"more"
 
     with pytest.raises(ConnectionClosedError):
-        StreamResponse(content=body()).send_sync(req)
+        StreamResponse(content=body())._send_sync(req)  # the server's send path for a returned response
     assert req.aborted and not req._channel.finished
+
+
+def test_sync_streaming_response_and_abort() -> None:
+    req = make_mocked_sync_request("GET", "/")
+    resp = SyncStreamResponse()
+    resp.prepare(req)  # accepted and discarded: no connection
+    resp.write(b"data")
+    resp.write_eof(trailers={"X-Checksum": "abc"})
+    assert resp.prepared
+    assert not req.aborted
+    req.abort()  # the response is complete: nothing left to drop
+    assert not req.aborted
+
+
+def test_sync_manual_writes_after_abort_fail_as_closed() -> None:
+    req = make_mocked_sync_request("GET", "/")
+    resp = SyncStreamResponse()
+    resp.prepare(req)
+    req.abort()
+    with pytest.raises(ConnectionClosedError):
+        resp.write(b"more")
+    with pytest.raises(ConnectionClosedError):
+        resp.write_eof()
+    assert req.aborted and not req._channel.finished
+    with pytest.raises(ConnectionClosedError):
+        SyncStreamResponse().prepare(req)
+
+
+async def test_mocked_streams_run_the_prepare_hooks_once(wirehawk_client: WirehawkClientFactory) -> None:
+    app = Application()
+    prepared: list[str] = []
+
+    def hook(request: BaseRequest, response: StreamResponse) -> None:
+        prepared.append(request.path)
+
+    app.on_response_prepare.append(hook)
+    await wirehawk_client(app)
+    resp = AsyncStreamResponse()
+    req = make_mocked_request("GET", "/async", app=app)
+    await resp.prepare(req)
+    await resp.prepare(req)
+    await resp._send_async(req)  # the server's finish: no second hook run
+    sresp = SyncStreamResponse()
+    sreq = make_mocked_sync_request("GET", "/sync", app=app)
+    sresp.prepare(sreq)
+    sresp.prepare(sreq)
+    sresp._send_sync(sreq)
+    assert prepared == ["/async", "/sync"]
+    assert req._channel.finished and sreq._channel.finished
+
+
+async def test_stream_classes_refuse_the_other_form() -> None:
+    req = make_mocked_request("GET", "/")
+    sreq = make_mocked_sync_request("GET", "/")
+    with pytest.raises(
+        TypeError, match=r"^SyncStreamResponse.prepare\(\) needs a SyncRequest; use AsyncStreamResponse in async"
+    ):
+        SyncStreamResponse().prepare(req)  # type: ignore[arg-type]
+    with pytest.raises(
+        TypeError, match=r"^AsyncStreamResponse.prepare\(\) needs an async Request; use SyncStreamResponse in sync"
+    ):
+        await AsyncStreamResponse().prepare(sreq)  # type: ignore[arg-type]
+    # Complete responses are not streamed by hand in either form (the server sends them).
+    for complete in (Response(), json_response({})):
+        assert not hasattr(complete, "prepare") and not hasattr(complete, "write")
+    # Checked before "already prepared".
+    resp = AsyncStreamResponse()
+    await resp.prepare(req)
+    with pytest.raises(TypeError, match=r"needs an async Request"):
+        await resp.prepare(sreq)  # type: ignore[arg-type]
+    sresp = SyncStreamResponse()
+    sresp.prepare(sreq)
+    with pytest.raises(TypeError, match=r"needs a SyncRequest"):
+        sresp.prepare(req)  # type: ignore[arg-type]
+    # The misuse errors are the same in both classes.
+    with pytest.raises(RuntimeError, match=r"^call prepare\(\) before write\(\)$"):
+        await AsyncStreamResponse().write(b"x")
+    with pytest.raises(RuntimeError, match=r"^call prepare\(\) before write\(\)$"):
+        SyncStreamResponse().write(b"x")
+    with pytest.raises(RuntimeError, match=r"^call prepare\(\) before write_eof\(\)$"):
+        await AsyncStreamResponse().write_eof()
+    with pytest.raises(RuntimeError, match=r"^call prepare\(\) before write_eof\(\)$"):
+        SyncStreamResponse().write_eof()
+
+
+async def test_unprepared_responses_of_either_class_are_sent_by_both_paths() -> None:
+    for cls in (StreamResponse, SyncStreamResponse):
+        req = make_mocked_request("GET", "/")
+        await cls(content=[b"x"])._send_async(req)
+        assert req._channel.finished
+        sreq = make_mocked_sync_request("GET", "/")
+        cls(content=[b"x"])._send_sync(sreq)
+        assert sreq._channel.finished
+    # A sync stream can be finished on the loop only through the async request it belongs to.
+    sresp = SyncStreamResponse()
+    sresp.prepare(make_mocked_sync_request("GET", "/"))
+    with pytest.raises(TypeError, match="prepared with a SyncRequest cannot be sent asynchronously"):
+        await sresp._send_async(make_mocked_request("GET", "/"))
+    # The reverse: an async stream cannot be sent through the blocking path.
+    aresp = AsyncStreamResponse()
+    await aresp.prepare(make_mocked_request("GET", "/"))
+    with pytest.raises(TypeError, match="prepared with an async Request cannot be sent synchronously"):
+        aresp._send_sync(make_mocked_sync_request("GET", "/"))
+
+
+async def test_a_started_generator_body_is_closed_when_prepare_fails() -> None:
+    closed: list[str] = []
+
+    def body(kind: str) -> Iterator[bytes]:
+        try:
+            yield b"first"
+            yield b"second"
+        finally:
+            closed.append(kind)
+
+    async def abody() -> AsyncIterator[bytes]:
+        try:
+            yield b"first"
+            yield b"second"
+        finally:
+            closed.append("async-gen")
+
+    req = make_mocked_request("GET", "/")
+    req.abort()
+    gen = body("async")
+    next(gen)  # started by the application: its cleanup is pending
+    with pytest.raises(ConnectionClosedError):
+        await StreamResponse(content=gen)._send_async(req)
+    agen = abody()
+    await anext(agen)
+    with pytest.raises(ConnectionClosedError):
+        await StreamResponse(content=agen)._send_async(req)
+    sreq = make_mocked_sync_request("GET", "/")
+    sreq.abort()
+    sgen = body("sync")
+    next(sgen)
+    with pytest.raises(ConnectionClosedError):
+        SyncStreamResponse(content=sgen)._send_sync(sreq)
+    assert closed == ["async", "async-gen", "sync"]
+
+
+async def test_blocking_prepare_on_the_loop_thread_refuses_async_hooks(wirehawk_client: WirehawkClientFactory) -> None:
+    # The hook would be scheduled on the loop this thread is blocking: refuse instead of hanging.
+    app = Application()
+    ran: list[str] = []
+
+    async def hook(request: BaseRequest, response: StreamResponse) -> None:
+        ran.append(request.path)
+
+    app.on_response_prepare.append(hook)
+    await wirehawk_client(app)
+    with pytest.raises(RuntimeError, match=r"event loop thread.*use AsyncStreamResponse"):
+        SyncStreamResponse().prepare(make_mocked_sync_request("GET", "/", app=app))
+    await AsyncStreamResponse().prepare(make_mocked_request("GET", "/async", app=app))
+    assert ran == ["/async"]
+
+
+async def test_event_source_closes_a_started_source_when_the_start_fails() -> None:
+    closed: list[str] = []
+
+    def events(kind: str) -> Iterator[str]:
+        try:
+            yield "first"
+            yield "second"
+        finally:
+            closed.append(kind)
+
+    async def aevents() -> AsyncIterator[str]:
+        try:
+            yield "first"
+            yield "second"
+        finally:
+            closed.append("async-gen")
+
+    req = make_mocked_request("GET", "/")
+    req.abort()
+    gen = events("async")
+    next(gen)  # started by the application: its cleanup is pending
+    with pytest.raises(ConnectionClosedError):
+        await EventSourceResponse(gen)._send_async(req)
+    agen = aevents()
+    await anext(agen)
+    with pytest.raises(ConnectionClosedError):
+        await EventSourceResponse(agen)._send_async(req)
+    sreq = make_mocked_sync_request("GET", "/")
+    sreq.abort()
+    sgen = events("sync")
+    next(sgen)
+    with pytest.raises(ConnectionClosedError):
+        EventSourceResponse(sgen)._send_sync(sreq)
+    assert closed == ["async", "async-gen", "sync"]
+
+
+async def test_a_response_sent_again_on_the_same_request_runs_the_hooks_once(
+    wirehawk_client: WirehawkClientFactory,
+) -> None:
+    app = Application()
+    prepared: list[str] = []
+
+    def hook(request: BaseRequest, response: StreamResponse) -> None:
+        prepared.append(request.path)
+
+    app.on_response_prepare.append(hook)
+    await wirehawk_client(app)
+    resp = Response(text="x")
+    req = make_mocked_request("GET", "/async", app=app)
+    await resp._send_async(req)
+    await resp._send_async(req)
+    sreq = make_mocked_sync_request("GET", "/sync", app=app)
+    resp._send_sync(sreq)
+    resp._send_sync(sreq)
+    assert prepared == ["/async", "/sync"]

@@ -130,6 +130,13 @@ class ResponsePrepare:
             raise RuntimeError(
                 "async on_response_prepare hook refused: the server is stopping (or its loop is not running)"
             )
+        if _running_loop() is loop:  # blocking here would wait for this very thread: never completes
+            coro.close()
+            raise RuntimeError(
+                "async on_response_prepare hook refused: a blocking send (SyncStreamResponse.prepare() with a "
+                "SyncRequest) runs on the event loop thread the hook needs; use AsyncStreamResponse and await "
+                "prepare() with an async Request there"
+            )
         # The hook sees the worker's context variables (JSON codec, the handler's own vars).
         ctx = contextvars.copy_context()
         try:
@@ -146,6 +153,13 @@ class ResponsePrepare:
             await asyncio.get_running_loop().create_task(coro, context=ctx)
         finally:
             self.tasks.discard(task)
+
+
+def _running_loop() -> asyncio.AbstractEventLoop | None:
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
 
 
 async def _await(awaitable: Awaitable[Any]) -> Any:

@@ -26,6 +26,7 @@ from wirehawk.web import (
     ServerConfig,
     ServerTimeouts,
     SyncRequest,
+    SyncStreamResponse,
     json_response,
 )
 
@@ -43,6 +44,15 @@ def make_app(*, with_async: bool = True) -> Application:
     @app.post("/echo")
     def echo(request: SyncRequest) -> Response:
         return Response(body=request.read(), content_type="application/octet-stream")
+
+    @app.get("/stream")
+    def stream(request: SyncRequest) -> SyncStreamResponse:
+        resp = SyncStreamResponse(content_type="text/plain")
+        resp.prepare(request)
+        for i in range(3):
+            resp.write(f"chunk{i};")
+        resp.write_eof()
+        return resp
 
     if with_async:
 
@@ -193,6 +203,22 @@ def test_sync_test_client_threaded_mode() -> None:
     with SyncTestClient(server) as client:
         assert client.post("/echo", content=b"x" * 10_000).content == b"x" * 10_000
     assert not server.started
+
+
+@pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
+def test_sync_test_client_reads_a_sync_stream(mode: ExecutionMode) -> None:
+    server = TestServer(make_app(with_async=False), mode=mode)
+    with SyncTestClient(server) as client:
+        assert client.get("/stream").text == "chunk0;chunk1;chunk2;"
+        with client.stream("GET", "/stream") as r:
+            assert r.headers["transfer-encoding"] == "chunked"
+            assert b"".join(r.iter_bytes()) == b"chunk0;chunk1;chunk2;"
+
+
+async def test_test_client_reads_a_sync_stream() -> None:
+    async with TestClient(make_app()) as client:
+        async with client.stream("GET", "/stream") as r:
+            assert b"".join([chunk async for chunk in r.iter_bytes()]) == b"chunk0;chunk1;chunk2;"
 
 
 def test_sync_server_context_manager() -> None:

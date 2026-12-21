@@ -35,7 +35,16 @@ from .multipart import (
     parse_content_disposition,
 )
 from .request import BaseRequest, Request, SyncRequest
-from .response import EventSourceResponse, FileResponse, Response, ServerSentEvent, StreamResponse, json_response
+from .response import (
+    AsyncStreamResponse,
+    EventSourceResponse,
+    FileResponse,
+    Response,
+    ServerSentEvent,
+    StreamResponse,
+    SyncStreamResponse,
+    json_response,
+)
 from .routing import MatchInfo, Route, Router, RouteTableDef
 from .server import BoundAddress, Server, run_app
 from .static import StaticFiles
@@ -47,6 +56,7 @@ __all__ = [
     "AccessLogFormatter",
     "AppKey",
     "Application",
+    "AsyncStreamResponse",
     "AsyncWebSocket",
     "BaseRequest",
     "BodyPartReader",
@@ -83,6 +93,7 @@ __all__ = [
     "ServerTimeouts",
     "StaticFiles",
     "StreamResponse",
+    "SyncStreamResponse",
     "SyncBodyPartReader",
     "SyncBodyReader",
     "SyncMiddleware",

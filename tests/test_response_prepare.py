@@ -17,6 +17,7 @@ from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
 from wirehawk.exceptions import PayloadTooLargeError
 from wirehawk.web import (
     Application,
+    AsyncStreamResponse,
     BaseRequest,
     CompressionConfig,
     ExecutionMode,
@@ -87,7 +88,7 @@ def route_app(files: Path | None = None) -> Application:
 
     @app.get("/stream")
     async def stream(request: Request) -> StreamResponse:
-        resp = StreamResponse(content_type="text/event-stream")
+        resp = AsyncStreamResponse(content_type="text/event-stream")
         await resp.prepare(request)
         # The hooks ran inside prepare(): their headers are already on the wire.
         assert resp.headers["X-Sync-Hook"] == "text/event-stream"
@@ -241,7 +242,7 @@ async def test_middleware_short_circuits_and_exceptions(serve):
         if request.query.get("short"):
             return Response(text="short", status=202)
         if request.query.get("stream"):
-            resp = StreamResponse()
+            resp = AsyncStreamResponse()
             await resp.prepare(request)
             await resp.write(b"mw-stream")
             await resp.write_eof()
@@ -427,7 +428,7 @@ async def test_failing_hook_answers_500_without_its_changes(serve, caplog):
 
     @app.get("/stream")
     async def stream(request: Request) -> StreamResponse:
-        resp = StreamResponse()
+        resp = AsyncStreamResponse()
         try:
             await resp.prepare(request)
         except RuntimeError as exc:

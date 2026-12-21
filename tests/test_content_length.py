@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 import pytest
 from wirehawk import WirehawkError
 from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion
-from wirehawk.web import Application, Request, Response, StreamResponse
+from wirehawk.web import Application, AsyncStreamResponse, Request, Response, StreamResponse
 
 
 @dataclass
@@ -37,7 +37,7 @@ def make_app(state: Errors) -> Application:
 
     @app.get("/short")
     async def short(request: Request) -> StreamResponse:
-        resp = StreamResponse(headers={"Content-Length": "10"})
+        resp = AsyncStreamResponse(headers={"Content-Length": "10"})
         await resp.prepare(request)
         await resp.write(b"12345")
         try:
@@ -48,7 +48,7 @@ def make_app(state: Errors) -> Application:
 
     @app.get("/long")
     async def long(request: Request) -> StreamResponse:
-        resp = StreamResponse(headers={"Content-Length": "4"})
+        resp = AsyncStreamResponse(headers={"Content-Length": "4"})
         await resp.prepare(request)
         await resp.write(b"abcd")
         try:
@@ -60,7 +60,7 @@ def make_app(state: Errors) -> Application:
 
     @app.get("/exact")
     async def exact(request: Request) -> StreamResponse:
-        resp = StreamResponse(headers={"Content-Length": "6"})
+        resp = AsyncStreamResponse(headers={"Content-Length": "6"})
         await resp.prepare(request)
         await resp.write(b"abc")
         await resp.write(b"def")

@@ -331,7 +331,7 @@ def test_abort_after_response_started_does_not_crash_process(scenario):
             if scenario == "explicit-abort":
                 request._channel.abort()
                 return None
-            resp = StreamResponse()
+            resp = AsyncStreamResponse()
             await resp.prepare(request)
             await resp.write(b"partial")
             raise RuntimeError("fail mid-stream")

@@ -20,6 +20,7 @@ from wirehawk.exceptions import WirehawkError
 from wirehawk.web import (
     AccessLogConfig,
     Application,
+    AsyncStreamResponse,
     BaseRequest,
     ExecutionMode,
     HTTPForbidden,
@@ -27,6 +28,7 @@ from wirehawk.web import (
     Response,
     StreamResponse,
     SyncRequest,
+    SyncStreamResponse,
     SyncView,
     View,
     format_access_log,
@@ -57,7 +59,7 @@ def async_app() -> Application:
 
     @app.get("/mid")
     async def mid(request: Request) -> StreamResponse:
-        resp = StreamResponse(headers={"Content-Length": str(DECLARED)})
+        resp = AsyncStreamResponse(headers={"Content-Length": str(DECLARED)})
         await resp.prepare(request)
         await resp.write(PARTIAL)
         request.abort()
@@ -213,9 +215,10 @@ class _AbortingSyncView(SyncView):
         if self.request.path == "/mid":
             return _sync_mid(self.request)
         if self.request.path == "/late":
-            # send_sync finishes the stream before returning, like await write_eof().
-            response = StreamResponse(headers={"Content-Length": "2"}, content=[b"ok"])
-            response.send_sync(self.request)
+            response = SyncStreamResponse(headers={"Content-Length": "2"})
+            response.prepare(self.request)
+            response.write(b"ok")
+            response.write_eof()
             self.request.abort()
             return response
         return _abort_in_view(self.request)
@@ -224,13 +227,13 @@ class _AbortingSyncView(SyncView):
 class _AbortingView(View):
     async def get(self) -> StreamResponse:
         if self.request.path == "/mid":
-            response = StreamResponse(headers={"Content-Length": str(DECLARED)})
+            response = AsyncStreamResponse(headers={"Content-Length": str(DECLARED)})
             await response.prepare(self.request)
             await response.write(PARTIAL)
             self.request.abort()
             return response
         if self.request.path == "/late":
-            response = StreamResponse(headers={"Content-Length": "2"})
+            response = AsyncStreamResponse(headers={"Content-Length": "2"})
             await response.prepare(self.request)
             await response.write(b"ok")
             await response.write_eof()
@@ -328,8 +331,9 @@ def test_rejected_error_page_is_logged_as_aborted(serve, caplog, mode):
     assert any('"GET / HTTP/1.1" aborted ' in line for line in access_lines(caplog))
 
 
+@pytest.mark.parametrize("how", ["send", "prepare"])
 @pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
-def test_manual_send_after_abort_skips_prepare_hook(serve, caplog, mode):
+def test_manual_send_after_abort_skips_prepare_hook(serve, caplog, mode, how):
     app = Application()
     prepared: list[str] = []
 
@@ -338,18 +342,23 @@ def test_manual_send_after_abort_skips_prepare_hook(serve, caplog, mode):
 
     async def send(request: Request) -> None:
         request.abort()
-        await StreamResponse().prepare(request)
+        await AsyncStreamResponse().prepare(request)
 
-    def send_sync(request: SyncRequest) -> None:
+    def sync_send(request: SyncRequest) -> None:
         request.abort()
-        Response().send_sync(request)
+        if how == "send":
+            Response()._send_sync(request)  # the server's own send path
+        else:
+            SyncStreamResponse().prepare(request)
 
     app.on_response_prepare.append(hook)
-    app.get("/")(send if mode is ExecutionMode.AUTO else send_sync)
+    app.get("/")(send if mode is ExecutionMode.AUTO and how == "send" else sync_send)
     with caplog.at_level(logging.INFO), serve(app, mode=mode, access_log=AccessLogConfig(enabled=True)) as srv:
         assert http1_get(srv.server.addresses[0].port, "/") == b""
     assert prepared == []
     assert any('"GET / HTTP/1.1" aborted ' in line for line in access_lines(caplog))
+    # The refused send fails as closed (a debug line), not as a handler bug.
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
 
 
 @pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
@@ -394,7 +403,7 @@ def post_oversized_raw(port: int, path: str, size: int = 5000) -> tuple[str, byt
 
 @pytest.mark.parametrize("middleware", [False, True])
 @pytest.mark.parametrize("how", ["bug", "abort"])
-@pytest.mark.parametrize("handler", ["async", "sync"])
+@pytest.mark.parametrize("handler", ["async", "sync", "sync-manual"])
 @pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
 def test_rejected_body_after_the_response_started_drops_the_connection(serve, caplog, mode, handler, how, middleware):
     # Regression: once a response has started, the protocol cannot send its 413 any more,
@@ -412,7 +421,7 @@ def test_rejected_body_after_the_response_started_drops_the_connection(serve, ca
     app = Application(middlewares=[passthrough] if middleware else [])
 
     async def upload(request: Request) -> StreamResponse:
-        resp = StreamResponse()
+        resp = AsyncStreamResponse()
         await resp.prepare(request)
         await resp.write(b"started\n")
         try:
@@ -437,7 +446,21 @@ def test_rejected_body_after_the_response_started_drops_the_connection(serve, ca
     def upload_sync(request: SyncRequest) -> StreamResponse:
         return StreamResponse(content=body(request))
 
-    app.post("/", max_body_size=10)(upload if handler == "async" else upload_sync)
+    def upload_sync_manual(request: SyncRequest) -> SyncStreamResponse:
+        resp = SyncStreamResponse()
+        resp.prepare(request)
+        resp.write(b"started\n")
+        try:
+            request.content.read()
+        except HTTPRequestEntityTooLarge:
+            if how == "abort":
+                request.abort()
+                return resp
+            raise RuntimeError("bug after 413") from None
+        return resp
+
+    handlers = {"async": upload, "sync": upload_sync, "sync-manual": upload_sync_manual}
+    app.post("/", max_body_size=10)(handlers[handler])
     with caplog.at_level(logging.INFO), serve(app, mode=mode, access_log=AccessLogConfig(enabled=True)) as srv:
         end, out = post_oversized_raw(srv.server.addresses[0].port, "/")
     assert end in ("closed", "reset")
@@ -600,7 +623,7 @@ def edge_app(seen: list[object]) -> Application:
 
     @app.get("/complete")
     async def complete(request: Request) -> StreamResponse:
-        resp = StreamResponse(headers={"Content-Length": "2"})
+        resp = AsyncStreamResponse(headers={"Content-Length": "2"})
         await resp.prepare(request)
         await resp.write(b"ok")
         await resp.write_eof()
@@ -615,7 +638,7 @@ def edge_app(seen: list[object]) -> Application:
 
     @app.get("/http10")
     async def http10(request: Request) -> StreamResponse:
-        resp = StreamResponse()  # no Content-Length: HTTP/1.0 delimits the body by closing
+        resp = AsyncStreamResponse()  # no Content-Length: HTTP/1.0 delimits the body by closing
         await resp.prepare(request)
         await resp.write(PARTIAL)
         request.abort()
@@ -623,7 +646,7 @@ def edge_app(seen: list[object]) -> Application:
 
     @app.get("/foreign-thread")
     async def foreign_thread(request: Request) -> StreamResponse:
-        resp = StreamResponse(headers={"Content-Length": str(DECLARED)})
+        resp = AsyncStreamResponse(headers={"Content-Length": str(DECLARED)})
         await resp.prepare(request)
         await resp.write(PARTIAL)
         await asyncio.to_thread(request.abort)
@@ -655,7 +678,7 @@ def edge_app(seen: list[object]) -> Application:
 
     @app.get("/endless")
     async def endless(request: Request) -> StreamResponse:
-        resp = StreamResponse()
+        resp = AsyncStreamResponse()
         await resp.prepare(request)
         chunk = b"z" * 65536
         while True:  # until the connection is gone (the write then fails)

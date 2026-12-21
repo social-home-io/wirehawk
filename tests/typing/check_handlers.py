@@ -13,6 +13,7 @@ from wirehawk.web import (
     AccessLogConfig,
     AccessLogFormatter,
     Application,
+    AsyncStreamResponse,
     BodyPartReader,
     BodyReader,
     HTTPBadGateway,
@@ -32,6 +33,7 @@ from wirehawk.web import (
     SyncBodyReader,
     SyncMultipartReader,
     SyncRequest,
+    SyncStreamResponse,
     SyncView,
     View,
     format_access_log,
@@ -312,3 +314,54 @@ def sync_body_streams(request: SyncRequest) -> None:
     for part in reader:
         assert_type(part, SyncBodyPartReader)
         assert_type(part.read_chunk(), bytes)
+
+
+# ------------------------------------------------------------------ manual streaming, one class per form
+async def async_stream(request: Request) -> StreamResponse:
+    resp = AsyncStreamResponse(content_type="text/plain")
+    assert_type(await resp.prepare(request), None)
+    assert_type(await resp.write(b"bytes"), None)
+    assert_type(await resp.write("text"), None)
+    assert_type(await resp.write_eof(trailers={"X-Checksum": "abc"}), None)
+    SyncStreamResponse().prepare(request)  # type: ignore[arg-type]
+    return resp
+
+
+def sync_stream(request: SyncRequest) -> SyncStreamResponse:
+    resp = SyncStreamResponse(content_type="text/plain")
+    assert_type(resp.prepare(request), None)
+    assert_type(resp.write(b"bytes"), None)
+    assert_type(resp.write("text"), None)
+    assert_type(resp.write_eof(trailers=[("X-Checksum", "abc")]), None)
+    resp.write_eof()
+    resp.write(1)  # type: ignore[arg-type]
+    AsyncStreamResponse().prepare(request)  # type: ignore[arg-type, unused-coroutine]
+    return resp
+
+
+# Both classes are responses: handlers, middlewares, hooks and the access log take StreamResponse.
+app.get("/stream")(async_stream)
+app.get("/sync-stream")(sync_stream)
+
+
+def sync_middleware_any(request: SyncRequest, handler: SyncHandler) -> StreamResponse:
+    response = handler(request)
+    assert_type(response, StreamResponse)
+    return response
+
+
+def stream_hook(request: BaseRequest, response: StreamResponse) -> None:
+    response.headers["X-Hook"] = "1"
+
+
+app.on_response_prepare.append(stream_hook)
+# Both forms (and the complete responses) are StreamResponse; neither form is the other, and
+# complete responses are not streamed by hand.
+any_response: StreamResponse = SyncStreamResponse()
+any_response = AsyncStreamResponse()
+any_response = Response()
+not_async: AsyncStreamResponse = SyncStreamResponse()  # type: ignore[assignment]
+not_sync: SyncStreamResponse = AsyncStreamResponse()  # type: ignore[assignment]
+not_streamed: AsyncStreamResponse = Response()  # type: ignore[assignment]
+Response().prepare(request=None)  # type: ignore[attr-defined]
+StreamResponse().write(b"x")  # type: ignore[attr-defined]

@@ -38,7 +38,7 @@ from wirehawk.client.auth import AuthFlow
 from wirehawk.client.interceptor import install_interceptor
 from wirehawk.exceptions import InvalidRequestError
 from wirehawk.http import URL, Address
-from wirehawk.web import Application, StreamResponse, json_response
+from wirehawk.web import Application, AsyncStreamResponse, StreamResponse, json_response
 from wirehawk.web import Request as ServerRequest
 from wirehawk.web import Response as ServerResponse
 
@@ -87,7 +87,7 @@ def make_app() -> Application:
 
     @app.get("/stream")
     async def stream(request: ServerRequest) -> StreamResponse:
-        resp = StreamResponse(content_type="text/plain; charset=utf-8")
+        resp = AsyncStreamResponse(content_type="text/plain; charset=utf-8")
         await resp.prepare(request)
         for chunk in STREAM_CHUNKS:
             await resp.write(chunk)
@@ -97,7 +97,7 @@ def make_app() -> Application:
     @app.get("/drip")
     async def drip(request: ServerRequest) -> StreamResponse:
         # A body that outlives any test: only the client giving up ends it.
-        resp = StreamResponse(content_type="text/plain")
+        resp = AsyncStreamResponse(content_type="text/plain")
         await resp.prepare(request)
         for _ in range(600):
             await resp.write(b"x" * 64)
@@ -108,7 +108,7 @@ def make_app() -> Application:
     async def stall(request: ServerRequest) -> StreamResponse:
         # One chunk, then 1 s gaps (longer than the test's read timeout); the
         # write after the client gave up ends the handler.
-        resp = StreamResponse(content_type="text/plain")
+        resp = AsyncStreamResponse(content_type="text/plain")
         await resp.prepare(request)
         await resp.write(b"first")
         for _ in range(30):
