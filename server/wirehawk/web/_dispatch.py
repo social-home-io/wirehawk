@@ -275,7 +275,14 @@ class AsyncDispatcher(_DispatchBase):
             if request._channel.aborted:
                 self.aborted_failure(request, exc)
             else:
-                response = await self._fail(request, exc)
+                try:
+                    response = await self._fail(request, exc)
+                except BaseException:
+                    # Cancellation in an error hook or WebSocket close bypasses
+                    # the handler's exception clauses above.
+                    request.abort()
+                    self.log_access(request, None, start)
+                    raise
         except BaseException:  # SystemExit, KeyboardInterrupt: not an error page, the exchange is dropped
             _abort(request)
             raise

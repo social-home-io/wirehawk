@@ -181,7 +181,8 @@ true. The access log line has the word `aborted` where the numeric status
 would be (`10.0.0.1 "GET /blob HTTP/2" aborted 12.345ms`); exchanges the
 server drops itself, such as a handler failing after its response started or
 a complete response returned after a stream was prepared (see
-[streaming responses](server.md)), are logged the same way.
+[streaming responses](server.md)), are logged the same way. This also
+applies when cancellation interrupts the server while it sends an error page.
 
 ```python
 @app.get("/blob")
