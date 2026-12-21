@@ -7,7 +7,6 @@ import json
 import os
 import socket
 import threading
-import time
 from collections.abc import Callable
 from typing import Any
 
@@ -346,24 +345,6 @@ def make_app() -> Application:
         total = sum([len(x) async for x in request.iter_chunks()])
         return json_response({"total": total, "content": len(await request.content.read())})
 
-    @app.post("/a/slowloris")
-    async def a_slowloris(request: AsyncRequest) -> Response:
-        """socialhome's progress guard: readany() under wait_for, timeouts tolerated."""
-        buf = bytearray()
-        timeouts = 0
-        while True:
-            try:
-                chunk = await asyncio.wait_for(request.content.readany(), 0.05)
-            except TimeoutError:
-                timeouts += 1
-                if timeouts > 200:
-                    return Response(status=408)
-                continue
-            if not chunk:
-                break
-            buf += chunk
-        return json_response({"len": len(buf), "timeouts": timeouts, "body": buf.decode()})
-
     return app
 
 
@@ -381,7 +362,13 @@ def test_flags_without_and_with_body(serve: Callable[..., Any], side: str) -> No
 
 
 def chunked_request(
-    srv: Any, path: str, body: bytes, piece: int, *, pause: float = 0.0, ctype: str = "application/octet-stream"
+    srv: Any,
+    path: str,
+    body: bytes,
+    piece: int,
+    *,
+    before_chunk: Callable[[int], None] | None = None,
+    ctype: str = "application/octet-stream",
 ) -> tuple[bytes, bytes]:
     """POST ``body`` with ``Transfer-Encoding: chunked`` in ``piece``-byte chunks (streamed to the
     handler); return the response (head, body)."""
@@ -391,8 +378,8 @@ def chunked_request(
             "Transfer-Encoding: chunked\r\n\r\n".encode()
         )
         for i in range(0, len(body), piece):
-            if pause:
-                time.sleep(pause)
+            if before_chunk is not None:
+                before_chunk(i)
             part = body[i : i + piece]
             s.sendall(b"%x\r\n%s\r\n" % (len(part), part))
         s.sendall(b"0\r\n\r\n")
@@ -434,12 +421,40 @@ def test_read_returns_the_rest_and_is_kept(serve: Callable[..., Any], side: str,
 def test_readany_under_wait_for_keeps_every_byte(serve: Callable[..., Any]) -> None:
     """A trickling sender: many wait_for timeouts between chunks, no byte lost."""
     body = b"0123456789abcdefghij"
-    with serve(make_app()) as srv:
-        # Pauses longer than the handler's wait_for timeout.
-        head, payload = chunked_request(srv, "/a/slowloris", body, 4, pause=0.12)
+    piece = 4
+    app = Application()
+    # Release each chunk only after the handler timed out at that byte offset.
+    # A fixed sender delay can expire before the handler even starts.
+    waiting = {i: threading.Event() for i in range(0, len(body), piece)}
+
+    def wait_for_timeout(offset: int) -> None:
+        assert waiting[offset].wait(2), f"no read timeout at byte {offset}"
+
+    @app.post("/a/slowloris")
+    async def a_slowloris(request: AsyncRequest) -> Response:
+        """socialhome's progress guard: readany() under wait_for, timeouts tolerated."""
+        buf = bytearray()
+        timeouts = 0
+        while True:
+            try:
+                chunk = await asyncio.wait_for(request.content.readany(), 0.05)
+            except TimeoutError:
+                if len(buf) in waiting:
+                    waiting[len(buf)].set()
+                timeouts += 1
+                if timeouts > 200:
+                    return Response(status=408)
+                continue
+            if not chunk:
+                break
+            buf += chunk
+        return json_response({"len": len(buf), "timeouts": timeouts, "body": buf.decode()})
+
+    with serve(app) as srv:
+        head, payload = chunked_request(srv, "/a/slowloris", body, piece, before_chunk=wait_for_timeout)
     assert head.startswith(b"HTTP/1.1 200"), head
     got = json.loads(payload)
-    assert got["body"] == body.decode() and got["timeouts"] >= 4
+    assert got["body"] == body.decode() and got["timeouts"] >= len(waiting)
 
 
 def test_sync_content_from_threads(serve: Callable[..., Any]) -> None:
