@@ -14,10 +14,13 @@ pytest
 
 Run `python -m pytest tests/test_api_parity.py` when changing the public API.
 It discovers pairs from both the `Async` and `Sync` exports and checks their
-bases, methods, properties, signatures, fixtures and factories. It also checks
-module-level helpers such as `get` and `aget` in both `wirehawk` and
-`wirehawk.client`, including the `stream` and `astream` context managers. Document any
-new immediate helper in the test and cover both forms in `tests/typing/`.
+bases, public names, call forms and parameter signatures, including annotations
+and defaults. It compares public constructor parameters for classes users
+construct. It also checks fixtures, factory protocols and module-level helpers
+such as `get` and `aget`, including the `stream` and `astream` context managers.
+
+The test also looks for async APIs outside the naming scheme. Document any
+exception in the test and cover both forms in `tests/typing/`.
 Keep behaviour tests for each form too, since matching signatures cannot
 guarantee the same results or errors.
 
