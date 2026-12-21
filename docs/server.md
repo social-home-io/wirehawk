@@ -204,8 +204,6 @@ annotations that accept either form. The base cannot be instantiated.
 | WebSockets | `WebSocket` | `AsyncWebSocket` | `SyncWebSocket` |
 | Servers | `Server` | `AsyncServer` | `SyncServer` |
 
-The [migration guide](migration.md) lists the renames from earlier versions.
-
 ## Middlewares
 
 A middleware wraps the handler chain: it receives the request and the rest
@@ -484,23 +482,6 @@ annotations that accept any response (handlers, middlewares, views,
 `write()` or `write_eof()`, and neither do the complete responses
 (`Response`, `FileResponse`, `EventSourceResponse`), which derive from it
 directly: to send a body by hand, use the streaming class of the handler's form.
-
-### Migrating to `AsyncStreamResponse` / `SyncStreamResponse`
-
-- Manual async streaming moved from `StreamResponse` to `AsyncStreamResponse`
-  (same async `prepare()`, `write()` and `write_eof()`). There is no alias:
-  `StreamResponse(...).prepare()` is an `AttributeError`.
-- `SyncStreamResponse` is new: the same methods, blocking, for `def` handlers.
-- `StreamResponse` is now the form-neutral base. Annotations such as
-  `-> StreamResponse` on handlers and middlewares and
-  `response: StreamResponse` in hooks and access log formatters keep working,
-  as does returning `StreamResponse(content=...)`.
-- `Response`, `FileResponse` and `EventSourceResponse` no longer have
-  `prepare()` / `write()` / `write_eof()` (aiohttp lets you prepare a
-  `Response` by hand). Return them, or stream with `AsyncStreamResponse` or
-  `SyncStreamResponse`.
-- The server's internal `send_async()` / `send_sync()` hooks on the response
-  classes are private now (`_send_async()` / `_send_sync()`); don't call them.
 
 ## HTTP exceptions
 

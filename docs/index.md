@@ -75,14 +75,13 @@ print(response.json())  # {'hello': 'Ada'}
 ```python
 import asyncio
 
-from wirehawk.client import AsyncClient
+import wirehawk
 
 
 async def main():
-    async with AsyncClient() as client:
-        response = await client.get("http://127.0.0.1:8080/hello/Ada")
-        response.raise_for_status()
-        print(response.json())  # {'hello': 'Ada'}
+    response = await wirehawk.aget("http://127.0.0.1:8080/hello/Ada")
+    response.raise_for_status()
+    print(response.json())  # {'hello': 'Ada'}
 
 
 asyncio.run(main())
@@ -116,7 +115,6 @@ requests
 views
 logging
 defaults
-migration
 ```
 
 ```{toctree}

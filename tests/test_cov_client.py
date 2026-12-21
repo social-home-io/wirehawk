@@ -958,3 +958,49 @@ async def test_helper_pool_owned_until_last_close(default_client):
     wirehawk.close()
     assert pool.is_closed
     assert default_client.get()._pool is not pool
+
+
+def test_default_client_accessors(default_client):
+    # Both lookups work without a running event loop.
+    sync = wirehawk.SyncClient.default()
+    asynchronous = wirehawk.AsyncClient.default()
+    try:
+        assert sync is SyncClient.default() is default_client.get()
+        assert asynchronous is AsyncClient.default() is DefaultAsyncClient.get()
+        assert sync._pool is asynchronous._pool
+        wirehawk.close()
+        assert sync.is_closed and SyncClient.default() is not sync
+        assert not asynchronous.is_closed
+        asyncio.run(wirehawk.aclose())
+        assert asynchronous.is_closed and AsyncClient.default() is not asynchronous
+    finally:
+        asyncio.run(wirehawk.aclose())
+
+
+async def test_library_client_fallback(srv, default_client):
+    url = srv.url() + "/echo"
+
+    def fetch(client=None):
+        if client is None:
+            client = SyncClient.default()
+        return client.get(url).json()["headers"].get("x-library")
+
+    async def fetch_async(client=None):
+        if client is None:
+            client = AsyncClient.default()
+        return (await client.get(url)).json()["headers"].get("x-library")
+
+    try:
+        with SyncClient(headers={"X-Library": "sync"}) as sync:
+            assert await asyncio.to_thread(fetch, sync) == "sync"
+        async with AsyncClient(headers={"X-Library": "async"}) as asynchronous:
+            assert await fetch_async(asynchronous) == "async"
+        with SyncClient.default() as first:
+            assert await asyncio.to_thread(fetch) is None
+        async with AsyncClient.default() as second:
+            assert await fetch_async() is None
+        assert first.is_closed and second.is_closed
+        assert await asyncio.to_thread(fetch) is None
+        assert await fetch_async() is None
+    finally:
+        await wirehawk.aclose()

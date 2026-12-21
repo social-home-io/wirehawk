@@ -41,6 +41,16 @@ class SyncClient(Client):
 
     _awaits_resolver = False
 
+    @staticmethod
+    def default() -> SyncClient:
+        """Borrow the process-wide client used by ``wirehawk.get()``.
+
+        Leave shutdown to the application. Avoid changing shared headers, auth or cookies.
+        """
+        from .api import DefaultClient
+
+        return DefaultClient.get()
+
     # ------------------------------------------------------------- sending
     def send(
         self,

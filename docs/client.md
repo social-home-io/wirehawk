@@ -2,6 +2,11 @@
 
 ## Send a request
 
+::::{tab-set}
+
+:::{tab-item} Sync
+:sync: sync
+
 ```python
 import wirehawk
 
@@ -11,6 +16,30 @@ r.raise_for_status()
 print(r.http_version, r.json())
 ```
 
+:::
+
+:::{tab-item} Async
+:sync: async
+
+```python
+import asyncio
+
+import wirehawk
+
+
+async def main():
+    url = "http://127.0.0.1:8080/hello/Ada"
+    r = await wirehawk.aget(url)
+    r.raise_for_status()
+    print(r.http_version, r.json())
+
+
+asyncio.run(main())
+```
+
+:::
+::::
+
 This example uses the [local server](index.md). For URLs supplied by users, see [Destination filtering](destinations.md).
 
 When passing a method explicitly, use Python's `http.HTTPMethod` enum,
@@ -18,12 +47,13 @@ available from `wirehawk`, `wirehawk.client` and `wirehawk.web`. Both sync
 and async clients also accept plain strings, including custom methods
 such as `"PROPFIND"`.
 
-For asyncio, prefix the module function with `a` (for example, `await wirehawk.aget(url)`).
-This applies to all HTTP verbs, `arequest`, `astream` and `awebsocket_connect`.
+The async helpers are the sync ones with an `a` prefix. This applies to all HTTP verbs,
+`arequest`, `astream` and `awebsocket_connect`.
 Sync and async helpers share one process-wide connection pool. They keep
 separate cookie jars. `wirehawk.close()` closes the sync client and
 `await wirehawk.aclose()` closes the async client. The last one to close
 releases the pool. Both close at process exit and reopen on demand.
+See {ref}`borrow-client` for using these clients directly.
 
 ```python
 import asyncio
@@ -38,6 +68,41 @@ async def main():
 
 asyncio.run(main())
 ```
+
+(borrow-client)=
+## Borrow a client in a library
+
+Accept a client from the application and fall back to the process-wide
+client when none is supplied. `SyncClient.default()` and `AsyncClient.default()`
+return the clients used by `wirehawk.get()` and `wirehawk.aget()` respectively.
+Both lookups work without a running event loop. Only the async request needs
+`await`.
+
+```python
+import wirehawk
+
+
+def fetch(url: str, client: wirehawk.SyncClient | None = None) -> wirehawk.SyncResponse:
+    if client is None:
+        client = wirehawk.SyncClient.default()
+    return client.get(url)
+
+
+async def fetch_async(url: str, client: wirehawk.AsyncClient | None = None) -> wirehawk.AsyncResponse:
+    if client is None:
+        client = wirehawk.AsyncClient.default()
+    return await client.get(url)
+```
+
+Store only the injected client and look up the default on each request.
+Leave shutdown to the owner. A client context manager closes the client on
+exit, so avoid wrapping a borrowed client in one. After `wirehawk.close()`
+or `await wirehawk.aclose()`, the next corresponding `default()` call returns
+a fresh client. Existing references stay closed.
+
+Pass API keys and timeouts on individual requests. Other callers of the same
+form share the default client's mutable state, including its cookie jar.
+Inject a dedicated client for account-specific sessions.
 
 ## Reuse connections
 
@@ -173,27 +238,9 @@ raises that the object does not support the context manager protocol.
 `ResponseNotRead`, `StreamConsumed` and `StreamClosed` behave the same in
 both forms.
 
-(client-migration)=
-### Migration
-
-wirehawk is pre-1.0; these renames have no aliases or deprecation period.
-
-| Before | Now |
-|---|---|
-| `Client` (blocking client) | `SyncClient` (`Client` is now the common base) |
-| `Response` (both forms) | `SyncResponse` from `SyncClient`, `AsyncResponse` from `AsyncClient` (`Response` is now the common base) |
-| `await response.aread()` | `await response.read()` |
-| `async for ... in response.aiter_bytes()` | `async for ... in response.iter_bytes()` |
-| `response.aiter_text()` / `response.aiter_lines()` | `response.iter_text()` / `response.iter_lines()` (with `async for`) |
-| `await response.aclose()` | `await response.close()` |
-| `await async_client.aclose()` | `await async_client.close()` |
-| `await test_client.aclose()` (`wirehawk.testing.TestClient`, now `AsyncTestClient`) | `await test_client.close()` |
-| `AsyncResolver` | `NativeResolver` (works with both clients) |
-| Custom interceptors: `intercepts()` / `send_sync()` / `send_async()` on `RequestInterceptor` and `MockRouter` | Private (`_intercepts()` / `_send_sync()` / `_send_async()`); they are internal hooks |
-
 On an `AsyncResponse`, `response.close()` returns a coroutine and nothing
-happens until it is awaited. `contextlib.aclosing()` no longer applies to
-`AsyncClient` or `AsyncResponse` because they have no `aclose()` method: use
+happens until it is awaited. `AsyncClient` and `AsyncResponse` have no
+`aclose()` method, so `contextlib.aclosing()` does not apply: use
 `async with`, which closes them on exit.
 
 ### Keep-alive

@@ -73,3 +73,7 @@ async def shared_pool() -> None:
                 assert sync.is_closed == client.is_closed == pool.is_closed
     finally:
         pool.close()
+
+
+def borrow_clients() -> tuple[SyncClient, AsyncClient]:
+    return wirehawk.SyncClient.default(), wirehawk.AsyncClient.default()
