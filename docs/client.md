@@ -13,6 +13,27 @@ print(r.http_version, r.json())
 
 This example uses the [local server](index.md). For URLs supplied by users, see [Destination filtering](destinations.md).
 
+For asyncio, prefix the module function with `a` (for example, `await wirehawk.aget(url)`).
+This applies to all HTTP verbs, `arequest`, `astream` and `awebsocket_connect`.
+The sync and async helpers each reuse a separate process-wide client.
+Both close at process exit. To release connections earlier, call `wirehawk.close()`
+or `await wirehawk.aclose()` after outstanding requests finish. The next call
+creates a new client.
+
+```python
+import asyncio
+import wirehawk
+
+
+async def main():
+    async with wirehawk.astream("GET", "http://127.0.0.1:8080/hello/Ada") as response:
+        response.raise_for_status()
+        print(await response.read())
+
+
+asyncio.run(main())
+```
+
 ## Reuse connections
 
 Keep one client open across requests to the same server. The context manager
