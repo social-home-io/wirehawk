@@ -95,7 +95,7 @@ class H2Exchange final : public Exchange {
   int32_t id() const noexcept { return id_; }
 
  protected:
-  void do_respond(int status, Headers headers, Payload body, DoneCb done) override;
+  void do_respond(int status, Headers headers, Payload body, DoneCb done, bool notify_head) override;
   void do_start_response(int status, Headers headers, DoneCb done) override;
   void do_write(Payload chunk, DoneCb done) override;
   void do_finish(Headers trailers, DoneCb done) override;
@@ -151,6 +151,7 @@ struct H2ServerSession::Impl {
   bool closed = false, removed = false, shutting = false, terminating = false;
   bool tick_armed = false;
   bool lingering = false;
+  bool linger_half_closed = false;
   size_t linger_left = 0;
   Clock::time_point write_started;
   Clock::time_point rst_window{};
@@ -226,7 +227,7 @@ struct H2ServerSession::Impl {
   bool build_head(const std::string& method, int status, const Headers& headers, int64_t body_size,
                   h2::NvList& nv, ResponseFraming& framing);
   void direct_response(SStream* s, int status, const char* msg);
-  void respond(int32_t id, int status, Headers headers, Payload body, h2::DoneFn done);
+  void respond(int32_t id, int status, Headers headers, Payload body, h2::DoneFn done, bool notify_head);
   void start_response(int32_t id, int status, Headers headers, h2::DoneFn done);
   void write(int32_t id, Payload chunk, h2::DoneFn done);
   void finish(int32_t id, Headers trailers, h2::DoneFn done);

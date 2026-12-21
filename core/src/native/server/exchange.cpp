@@ -12,14 +12,14 @@ Exchange::Exchange(IoThread& io, std::weak_ptr<Engine> engine) : io_(io), engine
 Exchange::~Exchange() { drop_deadline(); }
 
 // ------------------------------------------------------------- application
-void Exchange::respond(int status, Headers headers, Payload body, DoneCb done) {
+void Exchange::respond(int status, Headers headers, Payload body, DoneCb done, bool notify_head) {
   on_io([self = shared_from_this(), status, headers = std::move(headers), body = std::move(body),
-         done = std::move(done)](bool live) mutable {
+         done = std::move(done), notify_head](bool live) mutable {
     if (!live || !self->attached()) {
       if (done) done(closed_error());
       return;
     }
-    self->do_respond(status, std::move(headers), std::move(body), std::move(done));
+    self->do_respond(status, std::move(headers), std::move(body), std::move(done), notify_head);
   });
 }
 

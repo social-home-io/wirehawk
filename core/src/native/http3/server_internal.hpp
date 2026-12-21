@@ -133,7 +133,7 @@ class H3Exchange final : public Exchange {
   Error close_err;  // why the stream ended uncleanly (reported to later writes)
 
  protected:
-  void do_respond(int status, Headers headers, Payload body, DoneCb done) override;
+  void do_respond(int status, Headers headers, Payload body, DoneCb done, bool /*notify_head*/) override;
   void do_start_response(int status, Headers headers, DoneCb done) override;
   void do_write(Payload chunk, DoneCb done) override;
   void do_finish(Headers trailers, DoneCb done) override;

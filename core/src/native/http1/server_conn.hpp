@@ -155,7 +155,7 @@ class H1Exchange final : public Exchange {
  protected:
   // The connection may release this exchange (and its last owner) while a
   // call runs: each hook keeps its own reference.
-  void do_respond(int status, Headers headers, Payload body, DoneCb done) override {
+  void do_respond(int status, Headers headers, Payload body, DoneCb done, bool /*notify_head*/) override {
     auto c = conn_;
     c->send_full(this, status, std::move(headers), std::move(body), std::move(done));
   }

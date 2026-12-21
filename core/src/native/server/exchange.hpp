@@ -123,7 +123,9 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   PeerInfo peer;
 
   // ---- application API
-  void respond(int status, Headers headers, Payload body, DoneCb done);
+  // For HTTP/2 access logging, notify on HEADERS instead of waiting for
+  // the response body (which can be blocked by stream flow control).
+  void respond(int status, Headers headers, Payload body, DoneCb done, bool notify_head = false);
   void start_response(int status, Headers headers, DoneCb done);
   void write(Payload chunk, DoneCb done);
   void finish(Headers trailers, DoneCb done);
@@ -183,7 +185,7 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
 
  protected:
   // ---- protocol hooks (I/O thread; do_* only while attached)
-  virtual void do_respond(int status, Headers headers, Payload body, DoneCb done) = 0;
+  virtual void do_respond(int status, Headers headers, Payload body, DoneCb done, bool notify_head) = 0;
   virtual void do_start_response(int status, Headers headers, DoneCb done) = 0;
   virtual void do_write(Payload chunk, DoneCb done) = 0;
   virtual void do_finish(Headers trailers, DoneCb done) = 0;

@@ -541,7 +541,8 @@ class H2Conn:
 
 
 @pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
-def test_http2_unsent_headers(serve, mode, caplog):
+@pytest.mark.parametrize("streaming", [False, True])
+def test_http2_unsent_headers(serve, mode, caplog, streaming):
     app = Application()
     headers = {"x-large": "a" * (128 * 1024)}
     failed = threading.Event()
@@ -549,7 +550,9 @@ def test_http2_unsent_headers(serve, mode, caplog):
     if mode is ExecutionMode.AUTO:
 
         @app.get("/large")
-        async def large(request: AsyncRequest) -> None:
+        async def large(request: AsyncRequest) -> Response | None:
+            if not streaming:
+                return Response(headers=headers, text="too large")
             try:
                 await AsyncStreamResponse(headers=headers).prepare(request)
             except ConnectionClosedError:
@@ -558,7 +561,9 @@ def test_http2_unsent_headers(serve, mode, caplog):
     else:
 
         @app.get("/large")
-        def large_sync(request: SyncRequest) -> None:
+        def large_sync(request: SyncRequest) -> Response | None:
+            if not streaming:
+                return Response(headers=headers, text="too large")
             try:
                 SyncStreamResponse(headers=headers).prepare(request)
             except ConnectionClosedError:
@@ -576,13 +581,22 @@ def test_http2_unsent_headers(serve, mode, caplog):
             c.until(lambda: c.reset(sid) is not None or c.ended(sid))
             reset = c.reset(sid)
             assert reset and reset.error_code == h2.errors.ErrorCodes.INTERNAL_ERROR
-            assert failed.wait(2)
+            if streaming:
+                assert failed.wait(2)
+            # A plain response must be logged once its head is sent, even
+            # when flow control prevents the server from sending its body.
+            c.conn.update_settings({h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: 0})
             other = c.get("/ok")
-            c.until(lambda: c.ended(other))
-            assert c.ended(other)
+            c.until(lambda: any(isinstance(e, h2.events.ResponseReceived) for e in c.stream_events(other)))
+            assert not c.ended(other)
             wait_for(lambda: len(access_lines(caplog)) >= 2)
             assert len(access_lines(caplog)) == 2
             assert any('"GET /large HTTP/2" aborted ' in line for line in access_lines(caplog))
+            assert any('"GET /ok HTTP/2" 200 ' in line for line in access_lines(caplog))
+            c.conn.increment_flow_control_window(2, stream_id=other)
+            c.sock.sendall(c.conn.data_to_send())
+            c.until(lambda: c.ended(other))
+            assert c.ended(other)
         finally:
             c.close()
 

@@ -454,13 +454,16 @@ class Response(StreamResponse):
     def text(self) -> str:
         return bytes(self.body).decode("utf-8", errors="replace")
 
-    def _respond(self, request: Request) -> None:
+    def _begin_response(self, request: Request) -> bool:
         if self._abort_started(request):  # again: a stream may have started while the hooks ran
-            return
+            return False
         self._prepared = self._eof = True
-        ch = request._channel
-        ch.response = self
-        ch.respond(self.status, self._wire_headers(), self.body)
+        request._channel.response = self
+        return True
+
+    def _respond(self, request: Request) -> None:
+        if self._begin_response(request):
+            request._channel.respond(self.status, self._wire_headers(), self.body)
 
     async def _send_async(self, request: AsyncRequest) -> None:
         if self._abort_started(request):
@@ -468,7 +471,11 @@ class Response(StreamResponse):
         prep = request.app._response_prepare
         if prep is not None:
             await self._arun_hooks(prep, request)
-        self._respond(request)
+        if request.app.config.access_log.enabled and request._channel.exchange.version == "2":
+            if self._begin_response(request):
+                await request._channel.respond_logged(self.status, self._wire_headers(), self.body)
+        else:
+            self._respond(request)
 
     def _send_sync(self, request: SyncRequest) -> None:
         if self._abort_started(request):
@@ -476,7 +483,11 @@ class Response(StreamResponse):
         prep = request.app._response_prepare
         if prep is not None:
             self._run_hooks(prep, request)
-        self._respond(request)
+        if request.app.config.access_log.enabled and request._channel.exchange.version == "2":
+            if self._begin_response(request):
+                request._channel.respond_logged(self.status, self._wire_headers(), self.body)
+        else:
+            self._respond(request)
 
 
 def json_response(

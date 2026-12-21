@@ -11,9 +11,9 @@ namespace wh {
 // ================================================================ exchange
 // A hook may detach this exchange (dropping owner_, the session's last
 // owner) while the session is still working: each keeps its own reference.
-void H2Exchange::do_respond(int status, Headers headers, Payload body, DoneCb done) {
+void H2Exchange::do_respond(int status, Headers headers, Payload body, DoneCb done, bool notify_head) {
   auto keep = owner_;
-  impl_->respond(id_, status, std::move(headers), std::move(body), std::move(done));
+  impl_->respond(id_, status, std::move(headers), std::move(body), std::move(done), notify_head);
 }
 
 void H2Exchange::do_start_response(int status, Headers headers, DoneCb done) {
@@ -119,7 +119,7 @@ void Impl::direct_response(SStream* s, int status, const char* msg) {
   if (submit(s, nv, !f.no_content) != 0) reset_stream(id, NGHTTP2_INTERNAL_ERROR);
 }
 
-void Impl::respond(int32_t id, int status, Headers headers, Payload body, h2::DoneFn done) {
+void Impl::respond(int32_t id, int status, Headers headers, Payload body, h2::DoneFn done, bool notify_head) {
   SStream* s = find(id);
   if (closed || !s || !s->ex || s->resp_started) {
     if (done) done(Error::make(ErrorKind::invalid, "response already sent or stream closed"));
@@ -136,16 +136,17 @@ void Impl::respond(int32_t id, int status, Headers headers, Payload body, h2::Do
   }
   s->head_only = f.no_content;
   s->resp_started = true;
-  s->finish_done = std::move(done);
+  (notify_head ? s->head_done : s->finish_done) = std::move(done);
   bool with_body = !s->head_only && body.size > 0;
   if (with_body) s->out.push(std::move(body), nullptr);
   s->out_eof = true;
   int rv = submit(s, nv, with_body);
   if (rv != 0) {
     // The stream may be gone (rst) by now; fail if we still own the callback.
-    if (SStream* s2 = find(id); s2 && s2->finish_done) {
-      auto d = std::move(s2->finish_done);
-      d(Error::make(ErrorKind::closed, "http2: " + h2::error_string(rv)));
+    if (SStream* s2 = find(id)) {
+      auto d = std::move(notify_head ? s2->head_done : s2->finish_done);
+      reset_stream(id, NGHTTP2_INTERNAL_ERROR);
+      if (d) d(Error::make(ErrorKind::closed, "http2: " + h2::error_string(rv)));
     }
   }
 }

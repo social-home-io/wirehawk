@@ -336,6 +336,26 @@ void init_server(nb::module_& m) {
         ex->respond(status, std::move(h), std::move(p), nullptr);
       }, nb::arg("status"), nb::arg("headers"), nb::arg("body").none(),
          nb::sig("def respond(self, status: int, headers: " WH_HEADERS ", body: " WH_BODY " | None) -> None"))
+      .def("respond_logged", [](ExPtr ex, int status, nb::handle headers, nb::handle body,
+                                 std::shared_ptr<Bridge> b, nb::handle fut) {
+        check_status(status);
+        wh::Headers h = response_headers(headers);
+        wh::Payload p = to_payload(body);
+        op_async(b, fut, [&](wh::Exchange::DoneCb cb) {
+          ex->respond(status, std::move(h), std::move(p), std::move(cb), /*notify_head=*/true);
+        });
+      }, nb::arg("status"), nb::arg("headers"), nb::arg("body").none(), nb::arg("bridge"), nb::arg("future"),
+         nb::sig("def respond_logged(self, status: int, headers: " WH_HEADERS ", body: " WH_BODY
+                 " | None, bridge: Bridge, future: " WH_FUTURE("None") ") -> None"))
+      .def("respond_logged_sync", [](ExPtr ex, int status, nb::handle headers, nb::handle body) {
+        check_status(status);
+        wh::Headers h = response_headers(headers);
+        wh::Payload p = to_payload(body);
+        op_sync([&](wh::Exchange::DoneCb cb) {
+          ex->respond(status, std::move(h), std::move(p), std::move(cb), /*notify_head=*/true);
+        });
+      }, nb::arg("status"), nb::arg("headers"), nb::arg("body").none(),
+         nb::sig("def respond_logged_sync(self, status: int, headers: " WH_HEADERS ", body: " WH_BODY " | None) -> None"))
       .def("start_response", [](ExPtr ex, int status, nb::handle headers, std::shared_ptr<Bridge> b, nb::handle fut) {
         check_status(status);
         wh::Headers h = response_headers(headers);

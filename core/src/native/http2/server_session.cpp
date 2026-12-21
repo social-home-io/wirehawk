@@ -76,7 +76,8 @@ int cb_stream_close(nghttp2_session*, int32_t id, uint32_t code, void* ud) {
 }
 
 int cb_frame_not_send(nghttp2_session* ng, const nghttp2_frame* f, int, void* ud) {
-  if (f->hd.type != NGHTTP2_HEADERS && f->hd.type != NGHTTP2_DATA) return 0;
+  // nghttp2 handles DATA failures separately and never reports them here.
+  if (f->hd.type != NGHTTP2_HEADERS) return 0;
   // Submission can succeed but encoding can still fail (e.g. a large
   // header block). Queue the reset in this send pass. on_stream_close
   // releases the exchange and fails any pending application callbacks.
@@ -371,6 +372,7 @@ void Impl::close_graceful() {
   finish_streams(h2_closed_error("connection closed"));
   run_pending();
   lingering = true;
+  linger_left = kLingerBytes;
   timer.expire_after(kLingerSeconds);
   if (!t->ssl()) {
     linger_half_close();  // an outstanding TCP read becomes the first drain read
@@ -393,7 +395,7 @@ void Impl::linger_notify() {
 void Impl::linger_half_close() {
   if (!lingering) return;  // deadline or force_close during close_notify
   asio::error_code ec;
-  linger_left = kLingerBytes;
+  linger_half_closed = true;
   t->socket().shutdown(tcp::socket::shutdown_send, ec);
   if (ec || stop_linger())
     finish_linger();
@@ -402,11 +404,10 @@ void Impl::linger_half_close() {
 }
 
 // During stop, drain only input already queued. Never wait for the peer
-// to send more or close its side. A zero budget before FIN means the TLS
-// shutdown is still in progress and must be allowed to finish.
+// to send more or close its side. Allow TLS shutdown to finish before closing.
 bool Impl::stop_linger() {
   asio::error_code ec;
-  return linger_left && core->draining.load() && t->socket().available(ec) == 0;
+  return linger_half_closed && core->draining.load() && t->socket().available(ec) == 0;
 }
 
 void Impl::linger_read() {

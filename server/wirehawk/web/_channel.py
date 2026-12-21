@@ -61,6 +61,13 @@ class AsyncChannel:
         self._ex.respond(status, headers, body)  # raises on an invalid status / header: not finished
         self.finished = True
 
+    async def respond_logged(self, status: int, headers: HeaderList, body: Any) -> None:
+        self.started = True
+        fut: asyncio.Future[None] = self._loop.create_future()
+        self._ex.respond_logged(status, headers, body, self._native, fut)
+        await fut
+        self.finished = True
+
     async def read(self) -> bytes:
         if self._reading:
             # A concurrent read: let the native side report it.
@@ -220,6 +227,11 @@ class SyncChannel:
     def respond(self, status: int, headers: HeaderList, body: Any) -> None:
         self.started = True
         self._ex.respond(status, headers, body)  # raises on an invalid status / header: not finished
+        self.finished = True
+
+    def respond_logged(self, status: int, headers: HeaderList, body: Any) -> None:
+        self.started = True
+        self._ex.respond_logged_sync(status, headers, body)
         self.finished = True
 
     def read(self) -> bytes:

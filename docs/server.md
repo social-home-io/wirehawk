@@ -515,6 +515,8 @@ If HTTP/2 cannot send a response frame, for example because the response
 headers are too large to encode, the server resets that stream with
 `INTERNAL_ERROR`. Other streams remain usable. A pending `prepare()` on
 either a sync or an async streaming response raises `ConnectionClosedError`.
+When HTTP/2 rejects the headers, the access log shows `aborted` for both
+a plain `Response` and a streaming response.
 
 After the final GOAWAY, the server sends TLS `close_notify` where applicable,
 half-closes the socket and drains unread input for up to two seconds or
