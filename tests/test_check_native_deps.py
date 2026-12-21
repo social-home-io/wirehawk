@@ -40,3 +40,12 @@ wh_dep_url(_u bar.tar.gz
 """
     _deps, errors = parse_cmake(text)
     assert errors == ["BAR: download URL tag 'v1.9.0' does not match WH_BAR_VERSION 2.0.0"]
+
+
+def test_third_party_notices_match_native_pins() -> None:
+    notices = (DEPS_CMAKE.parents[1] / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+    deps, errors = parse_cmake(DEPS_CMAKE.read_text(encoding="utf-8"))
+    assert not errors
+    for dep in deps:
+        url = "https://think-async.com/Asio/" if dep.key == "ASIO" else f"https://github.com/{dep.repo}"
+        assert f"]({url}) | {dep.version} |" in notices

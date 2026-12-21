@@ -46,6 +46,11 @@ draft release and labels pull requests, and `labels.yml` syncs
 `.github/labels.yml`. Dependabot covers GitHub Actions and Python
 dependencies.
 
+When updating a native dependency, change its version and archive SHA-256 in
+`core/cmake/WirehawkDeps.cmake` and its version in `core/THIRD_PARTY_NOTICES.md`.
+Rebuild the extension and run the native and Python suites. The offline
+dependency tests check that the notices match the pins.
+
 Native options (CMake, `core/`): `WIREHAWK_SANITIZE` (ASan/UBSan),
 `WIREHAWK_NATIVE_TESTS`, `WIREHAWK_FUZZ`, `WIREHAWK_WERROR` (warnings in
 wirehawk's own code are errors; on in the CI sanitizer build). Set `WIREHAWK_DEPS_CACHE` to a
