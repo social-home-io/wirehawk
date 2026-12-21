@@ -144,6 +144,7 @@ class SyncSlot {
   void set(T v) {
     {
       std::lock_guard lk(mu_);
+      if (done_) return;
       value_ = std::move(v);
       done_ = true;
     }

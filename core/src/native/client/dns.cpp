@@ -74,6 +74,7 @@ Error servers_csv(const DnsOptions& o, std::string& csv) {
 // refused before c-ares sees it.
 bool valid_name(std::string_view h) {
   if (h.empty() || h.size() > 254) return false;
+  if (h.front() == '.' || h.find("..") != std::string_view::npos) return false;
   for (char ch : h) {
     unsigned char c = static_cast<unsigned char>(ch);
     if (c <= 0x20 || c >= 0x7f || c == '/' || c == '\\' || c == '@' || c == '#' || c == '?') return false;

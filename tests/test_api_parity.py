@@ -144,8 +144,21 @@ def test_unpaired_exports(module: ModuleType) -> None:
             )
 
 
+def test_unpaired_async_exemptions() -> None:
+    for cls, methods in _UNPAIRED_ASYNC.items():
+        name = cls.__name__
+        exports = [module for module in _REQUIRED if name in module.__all__ and getattr(module, name) is cls]
+        assert exports and not name.startswith(("Async", "Sync")), f"{name} is no longer a shared export"
+        for key in methods:
+            assert key in _public_names(cls) and _is_async(getattr(cls, key)), f"{name}.{key} is no longer async"
+            for module in exports:
+                sync = getattr(module, f"Sync{name}", None)
+                assert not hasattr(sync, _PROTOCOLS.get(key, key)), f"{name}.{key} now has a sync form"
+
+
 def test_exemption_classes() -> None:
     bases = {getattr(module, name) for module, names in _REQUIRED.items() for name in names}
+    assert bases >= _INTERNAL_CONSTRUCTORS
     for name in _IMMEDIATE:
         assert name in {base.__name__ for base in bases}, f"unknown immediate helper class {name}"
     for base in _BASE_COROUTINES:

@@ -417,6 +417,11 @@ void test_hosts_file_is_parsed_once() {
   CHECK(!fresh[2].error && fresh[2].answer.addresses.at(0).to_string() == "192.0.2.1");
   CHECK(!fresh[3].error && fresh[3].answer.addresses.at(0).to_string() == "192.0.2.3");
   CHECK(!fresh[4].error && fresh[4].answer.addresses.at(0).to_string() == "192.0.2.4");
+  // Stripping one dot must not turn an empty label into a dotted hosts entry.
+  std::vector<Outcome> malformed;
+  resolve_many(io, r, {"dotted.test.."}, &malformed);
+  CHECK(malformed[0].error.kind == ErrorKind::invalid);
+  CHECK(malformed[0].answer.addresses.empty());
   // Names not in the file still go to DNS (here: a server that never answers).
   Pending dns;
   auto w = on_io(io, [&] { return r->resolve("h7.test", 0, dns.cb()); });
