@@ -986,9 +986,9 @@ class _PeerHandler(http.server.BaseHTTPRequestHandler):
 
 
 @contextmanager
-def peer_server(host: str) -> Iterator[int]:
-    srv = (_PeerHTTP6 if ":" in host else _PeerHTTP)((host, 0), _PeerHandler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+def peer_server(host: str, port: int = 0) -> Iterator[int]:
+    srv = (_PeerHTTP6 if ":" in host else _PeerHTTP)((host, port), _PeerHandler)
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     try:
         yield srv.server_address[1]
     finally:
@@ -1049,16 +1049,19 @@ async def test_failed_dial_fails_only_requests_with_that_pin(kind: str) -> None:
             calls.append(1)
             return ["127.0.0.1"] if len(calls) == 1 else [other]  # only the first gets the dead one
 
-    with peer_server(other) as port:  # nothing on 127.0.0.1
-        async with driver(kind, resolver=resolver, timeout=Timeout(connect=2, pool=3)) as c:
+    # Reserve the refused endpoint without listening so another worker cannot serve it.
+    with socket.socket() as refused:
+        refused.bind(("127.0.0.1", 0))
+        with peer_server(other, refused.getsockname()[1]) as port:
+            async with driver(kind, resolver=resolver, timeout=Timeout(connect=2, pool=3)) as c:
 
-            async def one() -> str:
-                try:
-                    return (await c.get(f"http://mix.test:{port}/")).text
-                except ConnectError:
-                    return "failed"
+                async def one() -> str:
+                    try:
+                        return (await c.get(f"http://mix.test:{port}/")).text
+                    except ConnectError:
+                        return "failed"
 
-            results = await asyncio.gather(*(one() for _ in range(3)))
+                results = await asyncio.gather(*(one() for _ in range(3)))
     assert sorted(results) == sorted([other, other, "failed"])
 
 
