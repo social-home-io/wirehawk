@@ -34,6 +34,7 @@ from wirehawk.client import (
 )
 from wirehawk.client._pool import PoolGroup
 from wirehawk.client.api import DefaultClient
+from wirehawk.client.async_api import DefaultAsyncClient
 from wirehawk.client.auth import AuthFlow
 from wirehawk.client.interceptor import install_interceptor
 from wirehawk.exceptions import InvalidRequestError
@@ -838,7 +839,7 @@ def test_default_client_is_shared_and_recreated(default_client):
     a.close()
     b = default_client.get()
     assert b is not a and not b.is_closed
-    default_client.close()
+    wirehawk.close()
     assert b.is_closed
     default_client.close()  # no client: no-op
 
@@ -898,3 +899,48 @@ async def test_declining_interceptor_passes_requests_to_the_network(srv, cfg):
         with SyncClient(cfg, base_url=srv.url()) as c:
             assert c.get("/status/204").status_code == 204
     assert len(interceptor.seen) == 2
+
+
+async def test_async_module_helpers(srv, default_client):
+    try:
+        for method in METHODS:
+            r = await getattr(wirehawk, "a" + method.lower())(srv.url() + "/echo")
+            assert r.status_code == 200 and r.headers["x-method"] == method
+        async with wirehawk.astream("GET", srv.url() + "/stream") as r:
+            assert await r.read() == b"".join(STREAM_CHUNKS)
+        async with await wirehawk.awebsocket_connect(srv.url() + "/ws", subprotocols=["chat"], timeout=5.0) as ws:
+            await ws.send_text("m")
+            assert await ws.receive_text() == "m"
+    finally:
+        await wirehawk.aclose()
+
+
+def test_async_default_across_loops(srv, default_client):
+    url = srv.url() + "/echo"
+    try:
+        assert asyncio.run(wirehawk.aget(url)).status_code == 200
+        first = DefaultAsyncClient.get()
+        gc.collect()
+        assert asyncio.run(wirehawk.aget(url)).status_code == 200
+        assert DefaultAsyncClient.get() is first
+        asyncio.run(wirehawk.aclose())
+        assert first.is_closed
+        assert asyncio.run(wirehawk.aget(url)).status_code == 200
+        assert DefaultAsyncClient.get() is not first
+    finally:
+        asyncio.run(wirehawk.aclose())
+
+
+async def test_async_default_shutdown_and_concurrent_requests(srv, default_client):
+    try:
+        url = srv.url() + "/echo"
+        responses = await asyncio.gather(*(wirehawk.aget(url) for _ in range(4)))
+        assert all(r.status_code == 200 for r in responses)
+        client = DefaultAsyncClient.get()
+        DefaultAsyncClient._close_at_exit()
+        assert client.is_closed
+        assert (await wirehawk.aget(url)).status_code == 200
+        assert DefaultAsyncClient.get() is not client
+    finally:
+        await wirehawk.aclose()
+        await wirehawk.aclose()

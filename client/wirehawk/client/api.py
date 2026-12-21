@@ -22,6 +22,7 @@ from .sync_client import SyncClient
 
 __all__ = [
     "DefaultClient",
+    "close",
     "delete",
     "get",
     "head",
@@ -70,6 +71,11 @@ class DefaultClient:
 
 
 on_fork_child(DefaultClient._after_fork)
+
+
+def close() -> None:
+    """Close the shared sync client. The next request creates a fresh one."""
+    DefaultClient.close()
 
 
 def request(method: str, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> SyncResponse:

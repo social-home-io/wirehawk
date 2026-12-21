@@ -85,10 +85,6 @@ streaming and context-manager behaviour.
   fit the execution mode), otherwise at the first call, with a `TypeError` that names the
   alternative.
 
-Known gaps (close them in their own pull requests; don't copy them):
-
-- The module-level helpers in `wirehawk.client.api` (`wirehawk.get()` & co.) are sync only.
-
 ## Documentation
 
 - `docs/` is the source of truth for user and contributor documentation. Update the
