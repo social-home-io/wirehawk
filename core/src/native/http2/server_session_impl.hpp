@@ -115,7 +115,7 @@ class H2Exchange final : public Exchange {
 struct H2ServerSession::Impl {
   static constexpr size_t kReadBuf = 64 * 1024;
   static constexpr size_t kBatchCap = 512 * 1024;  // bytes per gathered write
-  // Lingering close (plain TCP): after the final frames (GOAWAY) and the
+  // Lingering close (TCP and TLS): after the final frames (GOAWAY) and the
   // FIN, input is drained and discarded for at most this long / this many
   // bytes before the socket is closed. Closing with unread input sends a
   // RST, and some stacks (macOS) then drop data the client has received
@@ -178,6 +178,9 @@ struct H2ServerSession::Impl {
   void maybe_finish();
   void close_now(Error why);
   void close_graceful();
+  bool stop_linger();
+  void linger_notify();
+  void linger_half_close();
   void linger_read();
   void on_linger_read(const asio::error_code& ec, size_t n);
   void finish_linger();

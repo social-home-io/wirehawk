@@ -500,6 +500,20 @@ redirects); keyword arguments are `text=`, `body=`,
 `Maximum request body size {max_size} exceeded, actual body size {actual_size}`
 (both sizes, int or float, are optional).
 
+## HTTP/2 response failures and shutdown
+
+If HTTP/2 cannot send a response frame, for example because the response
+headers are too large to encode, the server resets that stream with
+`INTERNAL_ERROR`. Other streams remain usable. A pending `prepare()` on
+either a sync or an async streaming response raises `ConnectionClosedError`.
+
+After the final GOAWAY, the server sends TLS `close_notify` where applicable,
+half-closes the socket and drains unread input for up to two seconds or
+256 KiB, whichever comes first. The connection still counts toward
+`max_connections` during this time. During `stop()`, active streams have
+up to `shutdown_grace` to finish. Once the final frames are written, the
+server drains only queued input without waiting for the peer to close.
+
 ## Client disconnects
 
 A client that disconnects does not cancel its handler (aiohttp's
