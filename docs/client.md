@@ -87,7 +87,8 @@ apply to WebSocket handshakes. `timeout=5` sets every phase to 5 s and leaves
 `pool` bounds the wait for a connection: a request that no connection
 attempt serves within `pool` seconds fails with `PoolTimeout`. Once an
 attempt serves it, `connect` bounds the rest of the wait instead
-(`ConnectTimeout`), name lookup included. Requests for one origin may share an
+(`ConnectTimeout`), name lookup included; `connect=0` has expired already
+and fails the request at once. Requests for one origin may share an
 attempt, for example with HTTP/2; each still fails at its own connect timeout,
 counted from when an attempt started serving it, and the attempt goes on for
 the others. A failed attempt fails only a request that was already waiting
