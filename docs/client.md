@@ -84,15 +84,20 @@ the sync client cannot interrupt one and raises once it returns. It does not
 apply to WebSocket handshakes. `timeout=5` sets every phase to 5 s and leaves
 `total` off.
 
-`pool` bounds the wait for a connection slot (`PoolTimeout`), and `connect`
-how long a request waits once a connection is being opened for it
-(`ConnectTimeout`), name lookup included. Requests for one origin may share
-that connection attempt, for example with HTTP/2 or under a per-host limit;
-each still fails at its own connect timeout, and the attempt goes on for the
-others. A failed attempt fails only a request that was already waiting when it
-started. With `Limits(max_connections=)` reached, a request for one origin
-takes the slot of a failed or closed connection to another origin, or closes
-an idle one there, as soon as it frees up.
+`pool` bounds the wait for a connection: a request that no connection
+attempt serves within `pool` seconds fails with `PoolTimeout`. Once an
+attempt serves it, `connect` bounds the rest of the wait instead
+(`ConnectTimeout`), name lookup included. Requests for one origin may share an
+attempt, for example with HTTP/2; each still fails at its own connect timeout,
+counted from when an attempt started serving it, and the attempt goes on for
+the others. A failed attempt fails only a request that was already waiting
+when it started.
+
+When `Limits(max_connections=)` is reached, requests wait for a slot in the
+order they were queued, across origins: a slot freed by a failed or closed
+connection, or an idle connection (which is then closed), goes to the origin
+whose request has waited longest, before newer requests of the origin that
+freed it.
 
 If the total deadline expires during the first native connection attempt,
 `TotalTimeout.__cause__` is `None`. If it expires during a native retry
