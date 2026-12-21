@@ -29,6 +29,7 @@ from wirehawk.web import (
     HTTPForbidden,
     Request,
     Response,
+    ServerTimeouts,
     StreamResponse,
     SyncRequest,
     SyncStreamResponse,
@@ -1057,6 +1058,91 @@ def test_cancelled_response_hook_logs_one_abort(serve, caplog, kind):
     mode = ExecutionMode.THREADED if kind == "threaded" else ExecutionMode.AUTO
     with caplog.at_level(logging.INFO), serve(app, mode=mode, access_log=AccessLogConfig(enabled=True)) as srv:
         assert http1_get(srv.server.addresses[0].port, "/") == b""
+    lines = access_lines(caplog)
+    assert len(lines) == 1
+    assert '"GET / HTTP/1.1" aborted ' in lines[0]
+
+
+@pytest.mark.parametrize("kind", ["async", "sync", "threaded"])
+@pytest.mark.parametrize("websocket", [False, True], ids=["stream", "websocket"])
+def test_shutdown_access_after_completion(serve, caplog, kind, websocket):
+    app = Application()
+    ready = threading.Event()
+    shutdown = threading.Event()
+    cancelled = threading.Event()
+    app.on_shutdown.append(lambda app: shutdown.set())
+
+    async def async_handler(request):
+        if websocket:
+            ws = await request.websocket()
+            await ws.close()
+        else:
+            response = AsyncStreamResponse()
+            await response.prepare(request)
+            await response.write(b"ok")
+            await response.write_eof()
+        ready.set()
+        try:
+            await asyncio.wait_for(asyncio.Event().wait(), 5)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    def sync_handler(request):
+        response = None
+        if websocket:
+            request.websocket().close()
+        else:
+            response = SyncStreamResponse()
+            response.prepare(request)
+            response.write(b"ok")
+            response.write_eof()
+        ready.set()
+        assert shutdown.wait(5)
+        return response
+
+    app.add_route("GET", "/", async_handler if kind == "async" else sync_handler)
+    mode = ExecutionMode.THREADED if kind == "threaded" else ExecutionMode.AUTO
+    with (
+        caplog.at_level(logging.INFO),
+        serve(
+            app, mode=mode, access_log=AccessLogConfig(enabled=True), timeouts=ServerTimeouts(shutdown_grace=0.3)
+        ) as srv,
+        SyncClient(config=ClientConfig(trust_env=False)) as client,
+    ):
+        if websocket:
+            with client.websocket(srv.url().replace("http", "ws") + "/") as ws:
+                assert ws.receive().close_code == 1000
+        else:
+            assert client.get(srv.url() + "/").read() == b"ok"
+        assert ready.wait(5)
+    assert cancelled.is_set() == (kind == "async")
+    lines = access_lines(caplog)
+    assert len(lines) == 1
+    assert f'"GET / HTTP/1.1" {101 if websocket else 200} ' in lines[0]
+
+
+@pytest.mark.parametrize("shutdown", [False, True])
+def test_cancelled_handler_logs_one_abort(serve, caplog, shutdown):
+    app = Application()
+    entered = threading.Event()
+
+    @app.get("/")
+    async def handler(request):
+        entered.set()
+        if shutdown:
+            await asyncio.wait_for(asyncio.Event().wait(), 5)
+        raise asyncio.CancelledError
+
+    with (
+        caplog.at_level(logging.INFO),
+        socket.socket() as sock,
+        serve(app, access_log=AccessLogConfig(enabled=True), timeouts=ServerTimeouts(shutdown_grace=0.3)) as srv,
+    ):
+        sock.settimeout(5)
+        sock.connect(("127.0.0.1", srv.server.addresses[0].port))
+        sock.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        assert entered.wait(5)
     lines = access_lines(caplog)
     assert len(lines) == 1
     assert '"GET / HTTP/1.1" aborted ' in lines[0]

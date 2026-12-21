@@ -445,9 +445,9 @@ Both classes behave the same:
   This can happen when a worker outlives a middleware timeout.
 - If an async hook is cancelled, `await resp.prepare(request)` propagates
   `asyncio.CancelledError`. In a `def` handler, calling `resp.prepare(request)`
-  on a `SyncStreamResponse` can raise `HookCancelled`, a subclass
-  of `asyncio.CancelledError`. In both cases, `except Exception` misses
-  cancellation. Use `finally` for cleanup and let cancellation propagate.
+  on a `SyncStreamResponse` can raise a subclass of `asyncio.CancelledError`.
+  In both cases, `except Exception` misses cancellation.
+  Use `finally` for cleanup and let cancellation propagate.
 - `write()` before `prepare()` and after `write_eof()` raise
   `RuntimeError`; empty writes are skipped and `write_eof()` is idempotent.
 - Return the response from the handler. If the handler did not call
@@ -547,3 +547,7 @@ streamed response (`AsyncStreamResponse.write()` or `SyncStreamResponse.write()`
 the request body raises `ConnectionClosedError`. A generator or async generator passed as
 `StreamResponse(content=...)` stops at the first failed write and is closed
 right away, so its `finally` blocks run.
+
+If shutdown cancels a handler after `write_eof()` returns or a WebSocket
+closes, the access log keeps the response status or the WebSocket handshake
+status (101). Cancellation during an unfinished exchange logs `aborted`.
