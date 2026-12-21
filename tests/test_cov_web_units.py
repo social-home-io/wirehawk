@@ -142,8 +142,8 @@ def test_multipart_max_parts():
 
 # ------------------------------------------------------------------ routing
 def test_route_validation():
-    with pytest.raises(ValueError, match="unsupported method"):
-        Route("FETCH", "/", lambda r: None)
+    with pytest.raises(ValueError, match="invalid HTTP method"):
+        Route("BAD METHOD", "/", lambda r: None)
     with pytest.raises(ValueError, match="must start with '/'"):
         Route("GET", "x", lambda r: None)
     with pytest.raises(ValueError, match="duplicate route parameter"):

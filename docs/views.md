@@ -69,6 +69,39 @@ the `AUTO` execution mode (`THREADED` refuses it at start). The method names
 are reserved for handlers, and `allowed_methods` is computed when the class
 is defined.
 
+## Extension methods
+
+`AsyncView` and `SyncView` automatically recognize handlers for `GET`, `HEAD`,
+`POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`, `CONNECT` and `TRACE`. Declare every
+other method in `extra_methods`, including WebDAV methods. This keeps helpers
+such as `purge()` out of dispatch and the `Allow` header.
+
+```python
+from wirehawk.web import Response, SyncView
+
+
+class CollectionView(SyncView):
+    extra_methods = frozenset({"PROPFIND", "MKCOL"})
+
+    def propfind(self) -> Response:
+        return Response(text=self.request.method)
+
+    def mkcol(self) -> Response:
+        return Response(status=201)
+```
+
+Use the same declaration with `async def` handlers on an `AsyncView`.
+`extra_methods` accepts a collection of method names, such as a set or
+frozenset. Subclasses inherit the declaration and can clear it with
+`extra_methods = frozenset()`. The class computes `allowed_methods` when
+it is defined.
+
+Handler names are lowercase with hyphens replaced by underscores. For example,
+`X-CUSTOM` uses `x_custom` and only matches the exact token `X-CUSTOM`. Each
+declared method needs a corresponding handler when the class is defined.
+Use a function route for tokens that cannot map to a public Python identifier
+or would conflict with `dispatch`.
+
 ## Route precedence
 
 Routes on one path (static, or the same `{param}` pattern) resolve in this
