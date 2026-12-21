@@ -22,8 +22,9 @@ client = []  # accepted for symmetry; the client is always installed
 testing = ["pytest-wirehawk==0.0.0.dev0"]  # pytest fixtures and client mocking (wirehawk.testing)
 
 [project.urls]
-Homepage = "https://github.com/social-home-io/wirehawk"
-Documentation = "https://social-home-io.github.io/wirehawk/"
+Homepage = "https://wirehawk.net/"
+Repository = "https://github.com/social-home-io/wirehawk"
+Documentation = "https://wirehawk.net/"
 
 [tool.hatch.build.targets.wheel]
 bypass-selection = true

@@ -1090,6 +1090,7 @@ class EchoLessPeer:
 
         self._core = _core
         self.mode = mode
+        self.stop = threading.Event()
         self.sock = socket.socket()
         self.sock.bind(("127.0.0.1", 0))
         self.sock.listen()
@@ -1120,9 +1121,10 @@ class EchoLessPeer:
             if self.mode == "drop":
                 conn.recv(100)  # our close frame: drop TCP without answering
             else:
-                time.sleep(3)
+                self.stop.wait(5)
 
     def close(self) -> None:
+        self.stop.set()
         self.sock.close()
         self.thread.join(5)
 

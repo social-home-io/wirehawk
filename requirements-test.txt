@@ -4,6 +4,7 @@
 pytest>=8.0
 pytest-asyncio>=0.24
 pytest-timeout>=2.3
+pytest-xdist>=3.5
 pytest-cov>=6.1  # CI uses --cov-precision for the gate and terminal report.
 # Test certificates (tests/conftest.py); also pulled in by aioquic.
 cryptography>=43
