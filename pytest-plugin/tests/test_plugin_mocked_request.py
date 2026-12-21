@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+import inspect
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Iterator
+from pathlib import Path
 
 import pytest
 from wirehawk.exceptions import ConnectionClosedError
@@ -14,6 +16,7 @@ from wirehawk.web import (
     AsyncRequest,
     AsyncStreamResponse,
     EventSourceResponse,
+    FileResponse,
     HTTPBadRequest,
     HTTPNotFound,
     Request,
@@ -575,3 +578,56 @@ async def test_a_response_sent_again_on_the_same_request_runs_the_hooks_once(
     resp._send_sync(sreq)
     resp._send_sync(sreq)
     assert prepared == ["/async", "/sync"]
+
+
+def _replacements(path: Path, bodies: list[Generator[bytes]]) -> list[StreamResponse]:
+    def body() -> Generator[bytes]:
+        yield b"late"
+
+    (path / "f.txt").write_bytes(b"file")
+    bodies.append(body())
+    return [
+        Response(status=504),
+        FileResponse(path / "f.txt"),
+        FileResponse(path / "missing.txt"),  # not even planned: no 404 either
+        EventSourceResponse(["late"]),
+        StreamResponse(content=bodies[0]),
+    ]
+
+
+async def test_response_sent_after_another_started_aborts_the_exchange(tmp_path: Path) -> None:
+    bodies: list[Generator[bytes]] = []
+    for replacement in _replacements(tmp_path, bodies):
+        req = make_mocked_async_request("GET", "/")
+        stream = AsyncStreamResponse()
+        await stream.prepare(req)
+        await stream.write(b"partial")
+        await replacement._send_async(req)  # the server's send path for a returned response
+        assert req.aborted, replacement
+    # The replacement's body is closed, never sent.
+    assert inspect.getgeneratorstate(bodies[0]) == inspect.GEN_CLOSED
+
+
+def test_response_sent_after_another_started_aborts_the_exchange_sync(tmp_path: Path) -> None:
+    bodies: list[Generator[bytes]] = []
+    for replacement in _replacements(tmp_path, bodies):
+        req = make_mocked_sync_request("GET", "/")
+        stream = SyncStreamResponse()
+        stream.prepare(req)
+        stream.write(b"partial")
+        replacement._send_sync(req)
+        assert req.aborted, replacement
+    assert inspect.getgeneratorstate(bodies[0]) == inspect.GEN_CLOSED
+
+
+async def test_finishing_the_started_stream_itself_is_not_an_abort() -> None:
+    req = make_mocked_async_request("GET", "/")
+    stream = AsyncStreamResponse(content=[b"rest"])
+    await stream.prepare(req)
+    await stream._send_async(req)
+    assert not req.aborted and req._channel.finished
+    sreq = make_mocked_sync_request("GET", "/")
+    sstream = SyncStreamResponse(content=[b"rest"])
+    sstream.prepare(sreq)
+    sstream._send_sync(sreq)
+    assert not sreq.aborted and sreq._channel.finished

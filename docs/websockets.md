@@ -48,6 +48,11 @@ def echo_sync(request: SyncRequest) -> None:
 app.run()
 ```
 
+When the handler returns, the server closes a socket it left open with 1000
+and the access log shows `101`. The upgrade is the handler's response: a
+`Response` (or any other response) returned after `request.websocket()` is
+ignored the same way, in `async def` and `def` handlers alike.
+
 ## Client connections
 
 Run this in a second terminal. Each client should print `{'hello': 'Ada'}`.

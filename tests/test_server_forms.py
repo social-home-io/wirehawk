@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import http.client
 import os
 import signal
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
@@ -1102,3 +1103,47 @@ def test_signal_handlers_skip_a_previous_handler_not_installed_from_python() -> 
     before = signal.getsignal(signal.SIGTERM)
     handlers.__exit__(None, None, None)  # raised TypeError before
     assert signal.getsignal(signal.SIGTERM) is before
+
+
+def test_foreign_stop_racing_the_end_of_run_leaves_no_stale_stop_request() -> None:
+    # Regression: a foreign stop() hands the stop to an AUTO run() outside the lifecycle lock.
+    # When run() had meanwhile stopped for another reason (a signal, request_stop()), the
+    # hand-off used to set the server's stop request after the fact: it stayed set, and a
+    # later serve_forever() on the same server stopped right after starting.
+    app, calls = make_app(ExecutionMode.AUTO)
+    server = SyncServer(app, config(ExecutionMode.AUTO))
+    runner = threading.Thread(target=server.run, daemon=True)
+    lifecycle = server._lifecycle
+    raced: list[bool] = []
+
+    @contextlib.contextmanager
+    def racing_lifecycle() -> Iterator[None]:
+        with lifecycle():
+            yield
+        if threading.current_thread() is not runner and not raced:
+            # The foreign stop() saw run() serving and released the lock: run() now
+            # stops for another reason and returns before stop() hands the stop over.
+            raced.append(True)
+            server.request_stop()
+            runner.join(DEADLINE)
+
+    server._lifecycle = racing_lifecycle  # type: ignore[method-assign]
+    runner.start()
+    wait_for(lambda: server.running, "run() start")
+    bounded(server.stop, "stop() from another thread")
+    assert raced == [True]
+    assert not runner.is_alive(), "run() hung"
+    assert not server.running
+    assert not server._stop_requested
+
+    forever = threading.Thread(target=server.serve_forever, daemon=True)
+    forever.start()
+    try:
+        wait_for(lambda: server.running, "serve_forever() start")
+        assert get(server.addresses[0].port) == (200, b"ok")
+        assert forever.is_alive() and server.running  # did not stop on a stale request
+    finally:
+        bounded(server.stop, "stop()")
+        forever.join(DEADLINE)
+    assert not forever.is_alive()
+    assert calls == ["startup", "shutdown", "cleanup"] * 2

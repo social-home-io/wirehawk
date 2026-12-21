@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 import os
 import signal
@@ -521,6 +522,8 @@ class SyncServer(Server):
         self._start_timeout = _start_timeout
         #: Set while an AUTO run() serves on its own loop; set() once that run() stopped the server.
         self._run_stopped: threading.Event | None = None
+        #: Wakes that run() (sets its own stop event): a foreign stop() hands the stop to it.
+        self._run_wake: Callable[[], None] | None = None
 
     @contextlib.contextmanager
     def _lifecycle(self) -> Iterator[None]:
@@ -567,7 +570,7 @@ class SyncServer(Server):
         with self._lifecycle():
             if self._native is None:
                 return
-            run_stopped = self._run_stopped
+            run_stopped, run_wake = self._run_stopped, self._run_wake
             if run_stopped is None:
                 self._stopping = True
                 try:
@@ -585,7 +588,10 @@ class SyncServer(Server):
                 return
         # An AUTO run() serves on its own loop, which must never wait for this thread (it may need the lifecycle
         # lock meanwhile, for a stop request of its own): let run() stop the server, and wait outside the lock.
-        self.request_stop()
+        # Wake that run() only, not through request_stop(): run() may have stopped for another reason since the
+        # lock was released, and a stop request made now would outlive it and stop the next serve_forever().
+        assert run_wake is not None  # set together with run_stopped
+        run_wake()
         run_stopped.wait()
 
     def serve_forever(self) -> None:
@@ -648,6 +654,7 @@ class SyncServer(Server):
                     finally:
                         self._end_start()
                     run_stopped = self._run_stopped = threading.Event()
+                    self._run_wake = functools.partial(_wake_loop_event, asyncio.get_running_loop(), event)
                 try:
                     await event.wait()
                 finally:
@@ -660,7 +667,7 @@ class SyncServer(Server):
                                 finally:
                                     self._stopping = False
                         finally:
-                            self._run_stopped = None
+                            self._run_stopped = self._run_wake = None
                             run_stopped.set()
             finally:
                 self._stop_event = None
@@ -671,6 +678,12 @@ class SyncServer(Server):
 _CANCEL_WAIT = 5.0
 #: Wake-up interval of the blocking serve_forever() loop (keeps it responsive to signals).
 _STOP_POLL = 0.5
+
+
+def _wake_loop_event(loop: asyncio.AbstractEventLoop, event: asyncio.Event) -> None:
+    """Set an asyncio ``event`` from another thread (a closed loop has nothing left to wake)."""
+    with contextlib.suppress(RuntimeError):
+        loop.call_soon_threadsafe(event.set)
 
 
 def _running_loop() -> asyncio.AbstractEventLoop | None:
