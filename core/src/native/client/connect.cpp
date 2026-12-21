@@ -68,6 +68,14 @@ struct Connector : std::enable_shared_from_this<Connector> {
     c(std::move(t), std::move(info), std::move(e));
   }
 
+  // Fail from a later task: the caller never sees its callback run from
+  // inside connect_transport() (the pool may be iterating its state).
+  void fail_later(Error e) {
+    asio::post(io.context(), [self = shared_from_this(), e = std::move(e)]() mutable {
+      self->finish(nullptr, nullptr, std::move(e));
+    });
+  }
+
   void start() {
     auto self = shared_from_this();
     deadline.expires_after(timer_duration(spec.timeout));
@@ -84,7 +92,7 @@ struct Connector : std::enable_shared_from_this<Connector> {
       tunnel = px->scheme.rfind("socks", 0) == 0 || spec.origin.secure() || spec.force_tunnel ||
                !spec.origin.pin.empty();
       if (px->scheme == "https") {
-        finish(nullptr, nullptr, Error::make(ErrorKind::proxy, "https:// proxies are not supported; use http:// or socks5://"));
+        fail_later(Error::make(ErrorKind::proxy, "https:// proxies are not supported; use http:// or socks5://"));
         return;
       }
     } else {
@@ -97,7 +105,7 @@ struct Connector : std::enable_shared_from_this<Connector> {
           asio::error_code ec;
           auto addr = pinned_address(a, ec);
           if (ec) {
-            finish(nullptr, nullptr, Error::make(ErrorKind::invalid, "invalid pinned address: " + printable(a, 64)));
+            fail_later(Error::make(ErrorKind::invalid, "invalid pinned address: " + printable(a, 64)));
             return;
           }
           pinned.emplace_back(addr, connect_port);

@@ -155,7 +155,16 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   // Connection-level: was any byte of this request written? (retry safety)
   bool sent_any = false;
   int retries = 0;
-  // Read deadline management
+  // ---- pool side, while the request waits for a connection (I/O thread)
+  // Enqueue order (Pool::queue_seq_): a dial fails only requests that were
+  // already waiting when it started.
+  uint64_t queue_seq = 0;
+  // Where the pool timeout (plus connect timeout) of this wait ends.
+  Clock::time_point wait_until = Clock::time_point::max();
+  // A dial now serves this request (its own or a shared one): `deadline`
+  // runs its connect timeout, and its expiry is a connect timeout.
+  bool dialing = false;
+  // Read deadline management (pool: the wait for a connection)
   Deadline deadline;
   // ClientRequest::total_timeout (armed by the pool, never moved)
   Deadline total_deadline;

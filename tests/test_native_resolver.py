@@ -522,13 +522,15 @@ async def test_unanswered_lookup_times_out_on_time(kind: str, filtered: bool) ->
     extra = {"address_filter": allow_all} if filtered else {}
     with fake_dns({"slow.test": "drop"}) as dns:
         async with driver(kind, dns, {"timeout": 0.1, "tries": 16}, timeout=Timeout(connect=0.5), **extra) as c:
-            threads = threading.active_count()
+            # Threads that already run may exit meanwhile (an idle system-resolver
+            # thread left by an earlier test does after 30 s): look for new ones.
+            threads = set(threading.enumerate())
             started = time.monotonic()
             with pytest.raises(ConnectTimeout, match=r"slow\.test" if filtered else "connect timeout"):
                 await c.get("http://slow.test:1/")
             elapsed = time.monotonic() - started
             if kind == "async":
-                assert threading.active_count() == threads  # no lookup thread
+                assert not set(threading.enumerate()) - threads  # no lookup thread
             asked = dns.count("slow.test")
             await asyncio.sleep(0.4)
             # The lookup ended with the deadline: no retransmissions after it.
