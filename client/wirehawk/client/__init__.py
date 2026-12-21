@@ -13,7 +13,20 @@ from .addresses import (
     normalize_address,
     public_address_only,
 )
-from .api import delete, get, head, options, patch, post, put, request, stream, websocket_connect
+from .api import close, delete, get, head, options, patch, post, put, request, stream, websocket_connect
+from .async_api import (
+    aclose,
+    adelete,
+    aget,
+    ahead,
+    aoptions,
+    apatch,
+    apost,
+    aput,
+    arequest,
+    astream,
+    awebsocket_connect,
+)
 from .async_client import AsyncClient
 from .auth import Auth, BasicAuth, BearerAuth, DigestAuth, FunctionAuth
 from .config import ClientConfig, HTTPVersion, Limits, ProxyConfig, RedirectConfig, RetryConfig, Timeout
@@ -73,6 +86,18 @@ __all__ = [
     "TooManyRedirects",
     "WebSocket",
     "WebSocketConfig",
+    "aclose",
+    "adelete",
+    "aget",
+    "ahead",
+    "aoptions",
+    "apatch",
+    "apost",
+    "aput",
+    "arequest",
+    "astream",
+    "awebsocket_connect",
+    "close",
     "delete",
     "get",
     "head",

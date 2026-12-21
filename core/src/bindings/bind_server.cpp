@@ -304,6 +304,7 @@ void init_server(nb::module_& m) {
       .def_prop_ro("content_length", [](const wh::Exchange& e) { return e.head.content_length; })
       .def_prop_ro("headers", [](const wh::Exchange& e) { return headers_to_list(e.head.headers); },
                    nb::for_getter(nb::sig("def headers(self, /) -> list[tuple[str, str]]")))
+      .def_prop_ro("empty_stream", &wh::Exchange::empty_stream)
       .def_prop_ro("body_complete", [](const wh::Exchange& e) { return e.body_complete; })
       // Inspect an inline body without taking it or committing the request cap.
       .def_prop_ro("has_inline_body", [](const wh::Exchange& e) { return !e.body.empty(); })

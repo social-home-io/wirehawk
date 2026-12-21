@@ -1152,3 +1152,154 @@ def test_streaming_413_prepare_hooks(serve, mode: ExecutionMode, sync: bool, ope
     assert out.startswith(b"HTTP/1.1 413 ")
     assert b"X-E: 1" in out.partition(b"\r\n\r\n")[0].split(b"\r\n")
     assert rec.seen == []
+
+
+@pytest.mark.parametrize(
+    ("sync", "mode"), [(False, ExecutionMode.AUTO), (True, ExecutionMode.AUTO), (True, ExecutionMode.THREADED)]
+)
+@pytest.mark.parametrize("kind", ["raise", "return", "unmatched"])
+@pytest.mark.parametrize("error", [RuntimeError, HTTPForbidden])
+def test_http_error_hook_failure_retries_once(serve, sync, mode, kind, error):
+    app = Application()
+    statuses = []
+
+    def hook(request: Request, response: StreamResponse) -> None:
+        statuses.append(response.status)
+        if response.status != 500:
+            response.headers["X-Discard"] = "yes"
+            raise error()
+
+    def conflict(request: SyncRequest) -> HTTPConflict:
+        if kind == "raise":
+            raise HTTPConflict()
+        return HTTPConflict()
+
+    async def async_conflict(request: AsyncRequest) -> HTTPConflict:
+        if kind == "raise":
+            raise HTTPConflict()
+        return HTTPConflict()
+
+    app.on_response_prepare.append(hook)
+    if kind != "unmatched":
+        app.get("/")(conflict if sync else async_conflict)
+    with serve(app, mode=mode) as srv:
+        out = raw_request(srv.server.addresses[0].port, b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    assert statuses == [404 if kind == "unmatched" else 409, 500]
+    assert out.startswith(b"HTTP/1.1 500") and out.endswith(b"500: Internal Server Error")
+    assert b"x-discard" not in out.lower()
+
+
+@pytest.mark.parametrize("sync", [False, True])
+async def test_prepare_after_release_does_not_retain_stream(sync):
+    import gc
+    import weakref
+    from unittest.mock import Mock
+
+    from wirehawk._runtime.bridge import LoopBridge
+    from wirehawk.exceptions import ConnectionClosedError
+    from wirehawk.testing import make_mocked_async_request
+    from wirehawk.web import SyncStreamResponse
+    from wirehawk.web._dispatch import AsyncDispatcher, _sync_view
+
+    request = make_mocked_async_request("GET", "/")
+    statuses = []
+
+    def hook(request: Request, response: StreamResponse) -> None:
+        statuses.append(response.status)
+
+    request.app.on_response_prepare.append(hook)
+    dispatcher = AsyncDispatcher(request.app, LoopBridge.current(), Mock(), Mock())
+    worker = _sync_view(request)
+
+    class SyncProbe(SyncStreamResponse):
+        pass
+
+    class AsyncProbe(AsyncStreamResponse):
+        pass
+
+    async def timeout(request: AsyncRequest) -> Response:
+        return Response(status=504)
+
+    # The timeout response has already been sent and logged when the worker wakes.
+    await dispatcher._run(request, timeout)
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+
+        def late_prepare():
+            stream = SyncProbe()
+            with pytest.raises(ConnectionClosedError):
+                stream.prepare(worker)
+            return weakref.ref(stream)
+
+        if sync:
+            ref = await asyncio.wait_for(asyncio.to_thread(late_prepare), 5)
+        else:
+            stream = AsyncProbe()
+            ref = weakref.ref(stream)
+            with pytest.raises(ConnectionClosedError):
+                await stream.prepare(request)
+            del stream
+        assert statuses == [504]
+        assert request._channel.prepare_state is request._channel.response is None
+        assert ref() is None
+    finally:
+        if enabled:
+            gc.enable()
+        dispatcher.close()
+
+
+@pytest.mark.parametrize(
+    ("sync", "mode"), [(False, ExecutionMode.AUTO), (True, ExecutionMode.AUTO), (True, ExecutionMode.THREADED)]
+)
+def test_returned_http_exception_reaches_middleware_as_response(serve, sync, mode):
+    def decorate(response: Response) -> Response:
+        response.headers["X-Status"] = str(response.status)
+        return response
+
+    async def middleware(request, handler):
+        return decorate(await handler(request))
+
+    def sync_middleware(request, handler):
+        return decorate(handler(request))
+
+    app = Application(middlewares=[sync_middleware if mode == ExecutionMode.THREADED else middleware])
+
+    def conflict(request: SyncRequest) -> HTTPConflict:
+        return HTTPConflict(text="conflict")
+
+    async def async_conflict(request: AsyncRequest) -> HTTPConflict:
+        return HTTPConflict(text="conflict")
+
+    app.get("/")(conflict if sync else async_conflict)
+    with serve(app, mode=mode) as srv, SyncClient(config=CFG) as client:
+        response = client.get(srv.url())
+        assert (response.status_code, response.text, response.headers["X-Status"]) == (409, "conflict", "409")
+
+
+@pytest.mark.parametrize("sync", [False, True])
+async def test_release_during_prepare_does_not_restore_hook_state(sync):
+    from unittest.mock import Mock
+
+    from wirehawk._runtime.bridge import LoopBridge
+    from wirehawk.exceptions import ConnectionClosedError
+    from wirehawk.testing import make_mocked_async_request
+    from wirehawk.web import SyncStreamResponse
+    from wirehawk.web._dispatch import AsyncDispatcher, _release, _sync_view
+
+    request = make_mocked_async_request("GET", "/")
+
+    def hook(req: Request, response: StreamResponse) -> None:
+        _release(request)
+
+    request.app.on_response_prepare.append(hook)
+    dispatcher = AsyncDispatcher(request.app, LoopBridge.current(), Mock(), Mock())
+    try:
+        with pytest.raises(ConnectionClosedError):
+            if sync:
+                SyncStreamResponse().prepare(_sync_view(request))
+            else:
+                await AsyncStreamResponse().prepare(request)
+        assert request._channel.prepare_state is request._channel.response is None
+    finally:
+        dispatcher.close()

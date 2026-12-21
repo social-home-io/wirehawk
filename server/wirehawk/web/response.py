@@ -15,6 +15,7 @@ from email.utils import format_datetime, parsedate_to_datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO
 
+from wirehawk.exceptions import ConnectionClosedError
 from wirehawk.http import Headers, HeadersInput, reason_phrase
 from wirehawk.http.cookies import SameSite, SetCookie
 from wirehawk.json import JSONCodec, default_codec
@@ -176,6 +177,15 @@ class StreamResponse:
         """Whether this request's on_response_prepare step failed on this response."""
         return request._channel.prepare_state == (self, _HOOKS_RUNNING)
 
+    @staticmethod
+    def _check_released(request: Request) -> None:
+        # A worker can outlive its middleware. Check after recording state too:
+        # release may have raced a blocking start or a suspended hook.
+        ch = request._channel
+        if ch.released:
+            ch.prepare_state = ch.response = None
+            raise ConnectionClosedError("connection closed")
+
     def _enter_hooks(self, request: Request) -> bool:
         """Whether the prepare step still has to run for this request (raises if it failed or is running)."""
         ch = request._channel
@@ -185,17 +195,20 @@ class StreamResponse:
                 return False
             raise RuntimeError("response not sendable: an on_response_prepare hook failed or is still running")
         ch.prepare_state = (self, _HOOKS_RUNNING)  # stays so if a hook raises
+        self._check_released(request)
         return True
 
     async def _arun_hooks(self, prep: ResponsePrepare, request: AsyncRequest) -> None:
         if not request._channel.aborted and self._enter_hooks(request):
             await prep.run_async(request, self)
             request._channel.prepare_state = (self, _HOOKS_DONE)
+            self._check_released(request)
 
     def _run_hooks(self, prep: ResponsePrepare, request: SyncRequest) -> None:
         if not request._channel.aborted and self._enter_hooks(request):
             prep.run_sync(request, self)
             request._channel.prepare_state = (self, _HOOKS_DONE)
+            self._check_released(request)
 
     # ------------------------------------------------------------ starting the response
     async def _start_async(self, request: AsyncRequest, *, send: bool = False) -> bool:
@@ -214,6 +227,8 @@ class StreamResponse:
         self._prepared = True
         await ch.start(self.status, self._wire_headers())
         ch.response = self
+        if not send:
+            self._check_released(request)
         return True
 
     def _start_sync(self, request: SyncRequest, *, send: bool = False) -> bool:
@@ -227,6 +242,8 @@ class StreamResponse:
         self._prepared = True
         ch.start(self.status, self._wire_headers())
         ch.response = self
+        if not send:
+            self._check_released(request)
         return True
 
     def _abort_started(self, request: Request) -> bool:
@@ -342,6 +359,7 @@ class AsyncStreamResponse(StreamResponse):
             raise TypeError(
                 f"{type(self).__name__}.prepare() needs an AsyncRequest; use SyncStreamResponse in sync handlers"
             )
+        self._check_released(request)
         if not self._prepared:
             await self._start_async(request)
 
@@ -381,6 +399,7 @@ class SyncStreamResponse(StreamResponse):
             raise TypeError(
                 f"{type(self).__name__}.prepare() needs a SyncRequest; use AsyncStreamResponse in async handlers"
             )
+        self._check_released(request)
         if not self._prepared:
             self._start_sync(request)
 
@@ -404,7 +423,7 @@ class SyncStreamResponse(StreamResponse):
 class Response(StreamResponse):
     """A response with a complete body."""
 
-    __slots__ = ("body",)
+    __slots__ = ("_from_http_exception", "body")
 
     def __init__(
         self,
@@ -428,6 +447,7 @@ class Response(StreamResponse):
             if charset and "charset=" not in content_type:
                 content_type = f"{content_type}; charset={charset}"
             self.headers["Content-Type"] = content_type
+        self._from_http_exception = False
         self.body: bytes | bytearray | memoryview = body if body is not None else b""
 
     @property

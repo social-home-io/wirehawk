@@ -307,8 +307,10 @@ def test_view_abort(serve, caplog, view, mode, middleware):
     assert errors[0].exc_info and isinstance(errors[0].exc_info[1], RuntimeError)
 
 
-@pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
-def test_rejected_error_page_is_logged_as_aborted(serve, caplog, mode):
+@pytest.mark.parametrize(
+    ("sync", "mode"), [(False, ExecutionMode.AUTO), (True, ExecutionMode.AUTO), (True, ExecutionMode.THREADED)]
+)
+def test_rejected_error_page_is_logged_as_aborted(serve, caplog, sync, mode):
     app = Application()
 
     def reject(request: Request, response: StreamResponse) -> None:
@@ -320,14 +322,13 @@ def test_rejected_error_page_is_logged_as_aborted(serve, caplog, mode):
     def sync_forbidden(request: SyncRequest) -> Response:
         raise HTTPForbidden()
 
-    app.get("/")(forbidden if mode is ExecutionMode.AUTO else sync_forbidden)
+    app.get("/")(sync_forbidden if sync else forbidden)
     app.on_response_prepare.append(reject)
     with caplog.at_level(logging.INFO), serve(app, mode=mode, access_log=AccessLogConfig(enabled=True)) as srv:
         assert http1_get(srv.server.addresses[0].port, "/") == b""
     errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
-    assert len(errors) == 1
-    assert "on_response_prepare hook failed on the error response" in errors[0].getMessage()
-    assert errors[0].exc_info and str(errors[0].exc_info[1]) == "refused 403"
+    assert [str(r.exc_info[1]) for r in errors if r.exc_info] == ["refused 403", "refused 500"]
+    assert "on_response_prepare hook failed on the error response" in errors[-1].getMessage()
     assert any('"GET / HTTP/1.1" aborted ' in line for line in access_lines(caplog))
 
 

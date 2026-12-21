@@ -73,7 +73,7 @@ class HTTPExceptionKwargs(TypedDict, total=False):
 
 
 class HTTPException(Exception):
-    """Raise from a handler to send an HTTP error/redirect response.
+    """Raise or return from a handler to send an HTTP error/redirect response.
 
     ``raise HTTPNotFound(text="no such user")``
 
@@ -109,7 +109,9 @@ class HTTPException(Exception):
 
         # Only a custom phrase is kept: a hook changing the status gets the standard phrase of the new one.
         custom = self.reason if self.reason != reason_phrase(self.status) else None
-        return Response(body=self.body, status=self.status, headers=self.headers, reason=custom)
+        response = Response(body=self.body, status=self.status, headers=self.headers, reason=custom)
+        response._from_http_exception = True
+        return response
 
 
 class HTTPRedirection(HTTPException):

@@ -93,6 +93,14 @@ class _DispatchBase:
             if request._channel.started:
                 request._channel.abort()
             return None
+        # Returned exceptions and automatic 404/405 responses enter through
+        # the normal send path. A hook rejecting one gets the same single
+        # fallback as a hook rejecting a raised HTTP exception.
+        state = request._channel.prepare_state
+        if state is not None:
+            page = state[0]
+            if isinstance(page, Response) and page._from_http_exception and page._hooks_failed(request):
+                return _plain_error_page(request, exc)
         if isinstance(exc, HTTPException):
             return exc.to_response()
         log.error("Error handling %s %s", request.method, log_safe(request.raw_path), exc_info=exc)
@@ -126,6 +134,8 @@ class _DispatchBase:
             if request._websocket is not None:
                 return None
             raise TypeError(f"handler for {request.method} {request.path} returned None")
+        if isinstance(response, HTTPException):
+            response = response.to_response()
         if not isinstance(response, StreamResponse):
             raise TypeError(f"handler returned {type(response).__name__}, expected a Response")
         if request._websocket is not None:
@@ -198,13 +208,13 @@ class AsyncDispatcher(_DispatchBase):
             if route is None:
                 _raise_unmatched(request)
             if route.is_async:
-                return await cast("AsyncRouteHandler", route.call)(request)
+                return _route_response(await cast("AsyncRouteHandler", route.call)(request))
             sreq = _sync_view(request)
             # copy_context(): the handler sees the request's context variables (JSON codec, user vars).
             ctx = contextvars.copy_context()
             sync_handler = cast("SyncRouteHandler", route.call)
             try:
-                return await self.loop.run_in_executor(self.executor, ctx.run, sync_handler, sreq)
+                return _route_response(await self.loop.run_in_executor(self.executor, ctx.run, sync_handler, sreq))
             finally:
                 request._channel.started |= sreq._channel.started
                 request._other_view_rejected |= sreq._body_rejected
@@ -275,7 +285,14 @@ class AsyncDispatcher(_DispatchBase):
             if request._channel.aborted:
                 self.aborted_failure(request, exc)
             else:
-                response = await self._fail(request, exc)
+                try:
+                    response = await self._fail(request, exc)
+                except BaseException:
+                    # Cancellation in an error hook or WebSocket close bypasses
+                    # the handler's exception clauses above.
+                    request.abort()
+                    self.log_access(request, None, start)
+                    raise
         except BaseException:  # SystemExit, KeyboardInterrupt: not an error page, the exchange is dropped
             _abort(request)
             raise
@@ -307,12 +324,15 @@ class AsyncDispatcher(_DispatchBase):
         if request._channel.started:  # too late for an error page: drop the connection
             request.abort()
             return response
-        try:
-            await response._send_async(request)
-        except Exception as exc2:
-            _log_error_page_failure(request, response, exc2)
-            request.abort()
-        return response
+        while True:
+            try:
+                await response._send_async(request)
+                return response
+            except Exception as failure:
+                fallback = _error_page_failure(request, response, failure)
+                if fallback is None:
+                    return response
+                response = fallback
 
     def _run_sync(self, request: AsyncRequest, route: Route) -> None:
         """Plain handler without middlewares: the whole exchange runs in the worker thread."""
@@ -386,7 +406,7 @@ class ThreadedDispatcher(_DispatchBase):
         route = request.match_info.route
         if route is None:
             _raise_unmatched(request)
-        return cast("SyncRouteHandler", route.call)(request)
+        return _route_response(cast("SyncRouteHandler", route.call)(request))
 
     def __call__(self, ex: _core.Exchange) -> None:
         _handler_thread.dispatcher = self
@@ -415,6 +435,11 @@ class ThreadedDispatcher(_DispatchBase):
             if token is not None:
                 request_json_codec.reset(token)
         self.log_access(request, response, start)
+
+
+def _route_response(result: StreamResponse | HTTPException | None) -> StreamResponse | None:
+    """Middleware sees a returned HTTP exception as the response it represents."""
+    return result.to_response() if isinstance(result, HTTPException) else result
 
 
 def _raise_unmatched(request: Request) -> NoReturn:
@@ -449,6 +474,7 @@ def _release(request: Request) -> StreamResponse | None:
     """
     channel = request._channel
     sent: StreamResponse | None = channel.response
+    channel.released = True
     channel.response = None
     channel.prepare_state = None
     return sent
@@ -468,24 +494,40 @@ def _send_error_sync(d: _DispatchBase, request: SyncRequest, exc: Exception) -> 
     if request._channel.started:
         request.abort()
         return response
-    try:
-        response._send_sync(request)
-    except Exception as exc2:
-        _log_error_page_failure(request, response, exc2)
-        request.abort()
-    return response
+    while True:
+        try:
+            response._send_sync(request)
+            return response
+        except Exception as failure:
+            fallback = _error_page_failure(request, response, failure)
+            if fallback is None:
+                return response
+            response = fallback
 
 
-def _log_error_page_failure(request: Request, response: StreamResponse, exc: Exception) -> None:
-    """Log an error page that an on_response_prepare hook refused (I/O failures stay quiet)."""
-    if not response._hooks_failed(request):
-        return
+def _plain_error_page(request: Request, exc: BaseException) -> Response:
     log.error(
-        "on_response_prepare hook failed on the error response for %s %s; connection dropped",
+        "on_response_prepare hook failed on the error response for %s %s; trying 500",
         request.method,
         log_safe(request.raw_path),
         exc_info=exc,
     )
+    return Response(status=500, text="500: Internal Server Error")
+
+
+def _error_page_failure(request: Request, response: Response, exc: Exception) -> Response | None:
+    """Retry a rejected HTTP exception once. Never retry I/O or a failed fallback."""
+    if response._hooks_failed(request):
+        if response._from_http_exception and not request._channel.started and not request.aborted:
+            return _plain_error_page(request, exc)
+        log.error(
+            "on_response_prepare hook failed on the error response for %s %s; connection dropped",
+            request.method,
+            log_safe(request.raw_path),
+            exc_info=exc,
+        )
+    request.abort()
+    return None
 
 
 def _close_websocket_sync(request: SyncRequest, code: CloseCode) -> None:

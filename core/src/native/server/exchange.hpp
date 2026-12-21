@@ -132,6 +132,9 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   void write(Payload chunk, DoneCb done);
   void finish(Headers trailers, DoneCb done);
   void read_body(ChunkCb cb);
+  // A nonblocking EOF probe from the application thread. Only publish an
+  // empty stream: nonempty chunks may still be queued or in flight.
+  bool empty_stream() const noexcept { return empty_stream_.load(std::memory_order_relaxed); }
   // Drop the exchange without (finishing) its response: HTTP/1.x closes the
   // connection, HTTP/2 resets the stream (RST_STREAM INTERNAL_ERROR), HTTP/3
   // resets and stops the request stream (H3_INTERNAL_ERROR). With
@@ -238,6 +241,7 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   uint64_t received_ = 0;  // bytes appended to the queue, in total
   std::atomic<uint64_t> body_limit_{0};
   std::atomic<bool> limit_committed_{false};
+  std::atomic<bool> empty_stream_{false};
   bool eof_ = false;
   bool pumping_ = false;
   Error error_;

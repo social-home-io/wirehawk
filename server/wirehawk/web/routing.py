@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, NoReturn, TypeAlias, cast
 from .view import AsyncView, SyncView, View, _call_sync_view, _serving_method
 
 if TYPE_CHECKING:
+    from .exceptions import HTTPException
     from .request import AsyncRequest, SyncRequest
     from .response import StreamResponse
 
@@ -29,11 +30,11 @@ __all__ = [
     "SyncRouteHandler",
 ]
 
-#: ``async def h(request: AsyncRequest) -> StreamResponse | None`` (``None``: a
+#: ``async def h(request: AsyncRequest) -> StreamResponse | HTTPException | None`` (``None``: a
 #: WebSocket handler), or an object with such an ``async def __call__``.
-AsyncRouteHandler: TypeAlias = "Callable[[AsyncRequest], Awaitable[StreamResponse | None]]"
-#: ``def h(request: SyncRequest) -> StreamResponse | None``: runs on a worker thread.
-SyncRouteHandler: TypeAlias = "Callable[[SyncRequest], StreamResponse | None]"
+AsyncRouteHandler: TypeAlias = "Callable[[AsyncRequest], Awaitable[StreamResponse | HTTPException | None]]"
+#: ``def h(request: SyncRequest) -> StreamResponse | HTTPException | None``: runs on a worker thread.
+SyncRouteHandler: TypeAlias = "Callable[[SyncRequest], StreamResponse | HTTPException | None]"
 #: A request handler. Which kind it is is decided at registration
 #: (:attr:`Route.is_async`): coroutine functions and :class:`AsyncView` classes
 #: get an :class:`AsyncRequest`, anything else (:class:`SyncView` classes too) a
