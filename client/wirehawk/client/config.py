@@ -7,8 +7,9 @@ import ipaddress
 import math
 import os
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, replace
 from enum import IntEnum
+from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from wirehawk import _core
@@ -402,3 +403,45 @@ class ClientConfig:
         lim.h3_idle_timeout = self.limits.h3_idle_timeout
         o.limits = lim
         return o
+
+
+_CONFIG_FIELDS = frozenset(f.name for f in fields(ClientConfig))
+
+
+def resolve_config(config: ClientConfig | None, overrides: Mapping[str, Any]) -> ClientConfig:
+    """Merge keyword overrides (incl. requests-style shortcuts) into a config."""
+    cfg = config or ClientConfig()
+    if not overrides:
+        return cfg
+    direct: dict[str, Any] = {}
+    tls_changes: dict[str, Any] = {}
+    for key, value in overrides.items():
+        if key == "verify":
+            if isinstance(value, bool):
+                tls_changes["verify"] = value
+            else:
+                tls_changes["ca_file"] = value
+        elif key == "cert":
+            if isinstance(value, tuple):
+                tls_changes["cert_file"] = value[0]
+                tls_changes["key_file"] = value[1] if len(value) > 1 else None
+                if len(value) > 2:
+                    tls_changes["key_password"] = value[2]
+            else:
+                tls_changes["cert_file"] = value
+        elif key == "timeout":
+            direct["timeout"] = Timeout.of(value)
+        elif key == "proxy":
+            direct["proxy"] = ProxyConfig(value) if isinstance(value, str) else value
+        elif key == "follow_redirects":
+            direct["redirects"] = replace(direct.get("redirects", cfg.redirects), follow=bool(value))
+        elif key == "max_redirects":
+            direct["redirects"] = replace(direct.get("redirects", cfg.redirects), max_redirects=int(value))
+        elif key in _CONFIG_FIELDS:
+            direct[key] = value
+        else:
+            raise TypeError(f"unexpected client option: {key!r}")
+    if tls_changes:
+        base_tls: TLSConfig = direct.get("tls", cfg.tls)
+        direct["tls"] = replace(base_tls, **tls_changes)
+    return replace(cfg, **direct)

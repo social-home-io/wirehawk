@@ -3,10 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+import weakref
+from typing import TypedDict, Unpack
 
 from wirehawk import _core
+from wirehawk._runtime import EngineProvider, abandon_after_fork, on_fork_child
+from wirehawk.tls import TLSConfig
 
-__all__ = ["PoolGroup"]
+from .addresses import AddressFilter, Resolver
+from .config import ClientConfig, HTTPVersion, Limits, ProxyConfig, TLSContextCache, resolve_config
+from .resolver import NativeResolver
+
+__all__ = ["ConnectionPool", "PoolGroup"]
 
 
 def _share(limit: int, shards: int, index: int) -> int:
@@ -68,3 +77,113 @@ class PoolGroup:
     async def close_async(self) -> None:
         """Close the shards concurrently in worker threads, keeping the event loop free."""
         await asyncio.gather(*(asyncio.to_thread(p.close_sync) for p in self.pools))
+
+
+class _PoolOptions(TypedDict, total=False):
+    """Options that must agree across all clients sharing connections."""
+
+    limits: Limits
+    tls: TLSConfig
+    http_version: HTTPVersion
+    http1: bool
+    http2: bool
+    http3: bool
+    proxy: ProxyConfig | str | None
+    trust_env: bool
+    local_address: str | None
+    happy_eyeballs_delay: float
+    io_threads: int | None
+    address_filter: AddressFilter | None
+    resolver: Resolver | NativeResolver | None
+    verify: bool | str
+    cert: str | tuple[str, str] | tuple[str, str, str]
+
+
+_TRANSPORT_FIELDS = frozenset(_PoolOptions.__annotations__) - {"verify", "cert"}
+
+
+class ConnectionPool:
+    """Native connections shared by compatible sync and async clients.
+
+    Only transport options are inherited from a ClientConfig. Call close()
+    when all borrowers are finished. It schedules shutdown without blocking.
+    """
+
+    def __init__(self, config: ClientConfig | None = None, **options: Unpack[_PoolOptions]) -> None:
+        if options and options.keys() - _PoolOptions.__annotations__.keys():
+            raise TypeError("expected connection pool options only")
+        if config is not None:
+            # Do not propagate request defaults such as cookies or authorization headers.
+            config = ClientConfig(**{key: getattr(config, key) for key in _TRANSPORT_FIELDS})
+        self._config = cfg = resolve_config(config, options)
+        self._engine: _core.Engine | None = (
+            EngineProvider.dedicated(cfg.io_threads) if cfg.io_threads else EngineProvider.shared()
+        )
+        self._groups: dict[str | None, PoolGroup] = {}
+        self._tls_contexts = TLSContextCache(cfg.tls)  # shared by every pool group
+        self._pool_lock = threading.Lock()
+        self._closed = False
+        _pools.add(self)
+
+    @property
+    def is_closed(self) -> bool:
+        return self._closed
+
+    def _validate(self, config: ClientConfig) -> None:
+        if self._closed:
+            raise RuntimeError("connection pool is closed")
+        for key in _TRANSPORT_FIELDS:
+            expected, actual = getattr(self._config, key), getattr(config, key)
+            if expected is actual:
+                continue
+            if key in ("address_filter", "resolver") or expected != actual:
+                raise ValueError(f"{key} does not match the shared connection pool")
+
+    def _after_fork(self) -> None:
+        abandon_after_fork(self._groups, self._engine)
+        self._engine = None
+        self._groups = {}
+        self._pool_lock = threading.Lock()
+
+    def _pick(self, proxy: ProxyConfig | None) -> _core.Pool:
+        key = proxy.url if proxy else None
+        group = self._groups.get(key)
+        if group is None:
+            with self._pool_lock:
+                if self._closed:
+                    raise RuntimeError("connection pool is closed")
+                group = self._groups.get(key)
+                if group is None:
+                    engine = self._engine
+                    if engine is None:  # first use in a fork() child
+                        io = self._config.io_threads
+                        engine = self._engine = EngineProvider.dedicated(io) if io else EngineProvider.shared()
+                    shards = self._config.limits.pool_shards or engine.threads
+                    group = PoolGroup(engine, self._config.pool_options(proxy, self._tls_contexts), shards)
+                    self._groups[key] = group
+        return group.pick()
+
+    def _detach(self) -> list[PoolGroup]:
+        with self._pool_lock:
+            self._closed = True
+            groups = list(self._groups.values())
+            self._groups.clear()
+            return groups
+
+    def close(self) -> None:
+        """Reject new work and schedule native shutdown. Safe on the event loop."""
+        for group in self._detach():
+            group.close_nowait()
+
+    def __del__(self) -> None:
+        if getattr(self, "_groups", None):
+            self.close()
+
+
+_pools: weakref.WeakSet[ConnectionPool] = weakref.WeakSet()
+
+
+@on_fork_child
+def _reset_pools_after_fork() -> None:
+    for pool in list(_pools):
+        pool._after_fork()

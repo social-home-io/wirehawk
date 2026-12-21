@@ -62,3 +62,13 @@ async def main() -> None:
 
 
 typo = wirehawk.nonexistent  # type: ignore[attr-defined]  # no module __getattr__ for type checkers
+
+
+async def shared_pool() -> None:
+    pool = wirehawk.ConnectionPool(limits=wirehawk.Limits(max_connections=5))
+    try:
+        with SyncClient(pool=pool) as sync:
+            async with AsyncClient(pool=pool) as client:
+                assert sync.is_closed == client.is_closed == pool.is_closed
+    finally:
+        pool.close()
