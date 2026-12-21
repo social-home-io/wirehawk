@@ -112,6 +112,11 @@ streaming and context-manager behaviour.
 - Tests live in `tests/` (typing checks in `tests/typing/`) and `pytest-plugin/tests/`.
 - Test the risky paths, not only the happy path: error handling, limits, malformed input,
   cancellation and concurrency, and both the sync and the async form (see above).
+- **Debug to root cause before any fix** — no symptom patches; add a
+  regression test.
+- **Verify before you claim it** — run the command in the same turn and quote
+  the real output; never claim a pass you didn't observe (a subagent's
+  "success" report is not evidence).
 
 ## Setup
 
