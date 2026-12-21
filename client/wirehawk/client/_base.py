@@ -14,26 +14,23 @@ import time
 import warnings
 import weakref
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
-from dataclasses import dataclass, fields, replace
-from typing import TYPE_CHECKING, Any, ClassVar, Final, TypedDict, Unpack
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Self, TypedDict, Unpack
 from urllib.parse import urlsplit
 
 from wirehawk import _core
-from wirehawk._runtime import EngineProvider, abandon_after_fork, on_fork_child
+from wirehawk._runtime import abandon_after_fork, on_fork_child
 from wirehawk.exceptions import ConnectError, ConnectTimeout, InvalidRequestError, TotalTimeout, WebSocketHandshakeError
 from wirehawk.http import URL, Headers, HeadersInput, QueryParams
 from wirehawk.http.cookies import iter_cookie_pairs
 from wirehawk.http.url import _shown
 from wirehawk.json import JSONCodec
-from wirehawk.tls import TLSConfig
 from wirehawk.websocket import WebSocketConfig
 
 from ._dns import DNSCache
-from ._pool import PoolGroup
+from ._pool import ConnectionPool, ConnectionPoolOptions, PoolGroup
 from .addresses import (
-    AddressFilter,
     IPAddress,
-    Resolver,
     check_resolver_result,
     literal_address,
     normalize_address,
@@ -44,12 +41,11 @@ from .config import (
     NO_TIMEOUT,
     ClientConfig,
     HTTPVersion,
-    Limits,
     ProxyConfig,
     RedirectConfig,
     RetryConfig,
     Timeout,
-    TLSContextCache,
+    resolve_config,
 )
 from .cookies import CookieJar
 from .encoding import FilesInput, RequestBodyEncoder
@@ -118,7 +114,7 @@ class RequestKwargs(TypedDict, total=False):
     http_version: HTTPVersion | None
 
 
-class ClientOptions(TypedDict, total=False):
+class ClientOptions(ConnectionPoolOptions, total=False):
     """Keyword options of ``SyncClient(...)`` / ``AsyncClient(...)``.
 
     Every :class:`~wirehawk.client.ClientConfig` field (overriding the
@@ -130,35 +126,19 @@ class ClientOptions(TypedDict, total=False):
     base_url: str | None
     headers: HeadersInput
     timeout: Timeout | float | None
-    limits: Limits
-    tls: TLSConfig
-    http_version: HTTPVersion
-    http1: bool
-    http2: bool
-    http3: bool
     redirects: RedirectConfig
     retries: RetryConfig
-    proxy: ProxyConfig | str | None
-    trust_env: bool
     decompress: bool
     cookie_jar: bool
     user_agent: str | None
     websocket: WebSocketConfig
     json: JSONCodec
-    local_address: str | None
-    happy_eyeballs_delay: float
-    io_threads: int | None
-    address_filter: AddressFilter | None
-    resolver: Resolver | NativeResolver | None
     dns_cache_ttl: float | None
     # shortcuts
-    verify: bool | str
-    cert: str | tuple[str, str] | tuple[str, str, str]
     follow_redirects: bool
     max_redirects: int
 
 
-_CONFIG_FIELDS = frozenset(f.name for f in fields(ClientConfig))
 #: Headers that belong to the original origin: dropped on any origin change
 #: (an explicit Host would otherwise send the old name to the new server).
 _STRIP_ON_REDIRECT = ("authorization", "cookie", "host", "proxy-authorization")
@@ -179,45 +159,6 @@ def _coerce_auth(auth: AuthInput) -> Auth:
     if callable(auth):
         return FunctionAuth(auth)
     raise TypeError("auth must be an Auth instance, a (username, password) tuple or a callable")
-
-
-def resolve_config(config: ClientConfig | None, overrides: Mapping[str, Any]) -> ClientConfig:
-    """Merge keyword overrides (incl. requests-style shortcuts) into a config."""
-    cfg = config or ClientConfig()
-    if not overrides:
-        return cfg
-    direct: dict[str, Any] = {}
-    tls_changes: dict[str, Any] = {}
-    for key, value in overrides.items():
-        if key == "verify":
-            if isinstance(value, bool):
-                tls_changes["verify"] = value
-            else:
-                tls_changes["ca_file"] = value
-        elif key == "cert":
-            if isinstance(value, tuple):
-                tls_changes["cert_file"] = value[0]
-                tls_changes["key_file"] = value[1] if len(value) > 1 else None
-                if len(value) > 2:
-                    tls_changes["key_password"] = value[2]
-            else:
-                tls_changes["cert_file"] = value
-        elif key == "timeout":
-            direct["timeout"] = Timeout.of(value)
-        elif key == "proxy":
-            direct["proxy"] = ProxyConfig(value) if isinstance(value, str) else value
-        elif key == "follow_redirects":
-            direct["redirects"] = replace(direct.get("redirects", cfg.redirects), follow=bool(value))
-        elif key == "max_redirects":
-            direct["redirects"] = replace(direct.get("redirects", cfg.redirects), max_redirects=int(value))
-        elif key in _CONFIG_FIELDS:
-            direct[key] = value
-        else:
-            raise TypeError(f"unexpected client option: {key!r}")
-    if tls_changes:
-        base_tls: TLSConfig = direct.get("tls", cfg.tls)
-        direct["tls"] = replace(base_tls, **tls_changes)
-    return replace(cfg, **direct)
 
 
 @dataclass(slots=True)
@@ -290,12 +231,22 @@ class WebSocketOpen:
             raise WebSocketHandshakeError(f"server selected unexpected subprotocol {protocol!r}")
 
 
+class _Defaults:
+    """Protect the shared pool across independent sync and async client lifetimes."""
+
+    lock: ClassVar[threading.Lock] = threading.Lock()
+    pool: ClassVar[ConnectionPool | None] = None
+    # A finalizer that cannot take the lock must not leave a phantom user.
+    users: ClassVar[weakref.WeakSet[Client]] = weakref.WeakSet()
+
+
 #: Live clients, reset in a fork() child (see Client._after_fork).
 _clients: weakref.WeakSet[Client] = weakref.WeakSet()
 
 
 @on_fork_child
 def _reset_clients_after_fork() -> None:
+    _Defaults.lock = threading.Lock()
     for client in list(_clients):
         client._after_fork()
 
@@ -319,6 +270,7 @@ class Client:
         self,
         config: ClientConfig | None = None,
         *,
+        pool: ConnectionPool | None = None,
         auth: AuthInput = None,
         cookies: Mapping[str, str] | None = None,
         **overrides: Unpack[ClientOptions],
@@ -327,7 +279,11 @@ class Client:
             raise TypeError(
                 "Client is the common base of the two client forms; use SyncClient (blocking) or AsyncClient (asyncio)"
             )
+        if pool is not None and config is None:
+            config = pool._config
         self.config: ClientConfig = resolve_config(config, overrides)
+        if pool is not None:
+            pool._validate(self.config)
         cfg = self.config
         if cfg.resolver is not None and not self._awaits_resolver and _is_async_callable(cfg.resolver):
             raise TypeError(f"an async resolver needs AsyncClient; {type(self).__name__} calls it synchronously")
@@ -342,12 +298,8 @@ class Client:
             self.cookies.bind(self.base_url)  # domain-less cookies belong to base_url's origin
         self.headers: Headers = cfg.default_headers()
         self._encoder = RequestBodyEncoder(cfg.json)
-        self._engine: _core.Engine | None = (
-            EngineProvider.dedicated(cfg.io_threads) if cfg.io_threads else EngineProvider.shared()
-        )
-        self._pools: dict[str | None, PoolGroup] = {}
-        self._tls_contexts = TLSContextCache(cfg.tls)  # shared by every pool group
-        self._pool_lock = threading.Lock()
+        self._pool = pool if pool is not None else ConnectionPool(cfg)
+        self._owns_pool = pool is None
         self._options_cache: dict[tuple[Any, ...], _core.RequestOptions] = {}
         self._closed = False
         self._env_proxies: dict[tuple[str, str, int], ProxyConfig | None] = {}
@@ -362,22 +314,22 @@ class Client:
         _clients.add(self)
 
     def _after_fork(self) -> None:
-        """In a fork() child: the parent's connections and I/O threads are gone.
-
-        Their native objects are abandoned (kept alive, never closed: that
-        would wait for threads that do not exist); pools and the engine are
-        recreated on first use, so the client keeps working in the child.
-        """
-        abandon_after_fork(self._pools, self._engine, self._bridge)
-        self._pools = {}
-        self._pool_lock = threading.Lock()
+        abandon_after_fork(self._bridge)
         self._bridge = None
-        self._engine = None
 
-    # ---------------------------------------------------------- properties
+    @classmethod
+    def _for_helpers(cls) -> Self:
+        """The two module clients jointly own one pool, until both close."""
+        with _Defaults.lock:
+            if _Defaults.pool is None:
+                _Defaults.pool = ConnectionPool()
+            client = cls(pool=_Defaults.pool)
+            _Defaults.users.add(client)
+            return client
+
     @property
     def is_closed(self) -> bool:
-        return self._closed
+        return self._closed or self._pool.is_closed
 
     # ------------------------------------------------------- request build
     def _merge_url(self, url: str | URL) -> URL:
@@ -454,23 +406,9 @@ class Client:
         return None
 
     def _pool_for(self, url: URL) -> _core.Pool:
-        proxy = self._proxy_for(url)
-        key = proxy.url if proxy else None
-        group = self._pools.get(key)
-        if group is None:
-            with self._pool_lock:
-                if self._closed:
-                    raise RuntimeError("client is closed")
-                group = self._pools.get(key)
-                if group is None:
-                    engine = self._engine
-                    if engine is None:  # first use in a fork() child
-                        io = self.config.io_threads
-                        engine = self._engine = EngineProvider.dedicated(io) if io else EngineProvider.shared()
-                    shards = self.config.limits.pool_shards or engine.threads
-                    group = PoolGroup(engine, self.config.pool_options(proxy, self._tls_contexts), shards)
-                    self._pools[key] = group
-        return group.pick()
+        if self.is_closed:
+            raise RuntimeError("client is closed")
+        return self._pool._pick(self._proxy_for(url))
 
     def _wire_headers(self, request: Request) -> list[tuple[str, str]]:
         """The header list to send: ``request.headers`` plus the jar's cookies (``request`` is not modified).
@@ -782,13 +720,27 @@ class Client:
         )
 
     # ------------------------------------------------------------ lifecycle
-    def _detach_pools(self) -> list[PoolGroup]:
-        """Mark the client closed and hand over its pools (to close them)."""
-        with self._pool_lock:
+    def _detach_pools(self, *, blocking: bool = True) -> list[PoolGroup]:
+        # Explicit borrowers only change their own state. In particular, they
+        # never wait for another client's TLS setup or the default client lock.
+        if self._pool is not _Defaults.pool:
             self._closed = True
-            pools = list(self._pools.values())
-            self._pools.clear()
-        return pools
+            return self._pool._detach() if self._owns_pool else []
+
+        # A finalizer can run inside _for_helpers while it holds this lock.
+        if not _Defaults.lock.acquire(blocking=blocking):
+            return []
+        try:
+            if self._closed:
+                return []
+            self._closed = True
+            _Defaults.users.discard(self)
+            if _Defaults.users:
+                return []
+            _Defaults.pool = None
+        finally:
+            _Defaults.lock.release()
+        return self._pool._detach()
 
     def _close_pools(self) -> None:
         for group in self._detach_pools():
@@ -800,7 +752,7 @@ class Client:
         try:
             if self._closed:
                 return
-            for group in self._detach_pools():
+            for group in self._detach_pools(blocking=False):
                 group.close_nowait()
             warnings.warn(f"unclosed {type(self).__name__} {self!r}", ResourceWarning, source=self, stacklevel=1)
         except Exception:  # interpreter shutdown, or a half-constructed client

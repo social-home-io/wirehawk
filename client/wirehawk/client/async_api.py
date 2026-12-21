@@ -44,7 +44,7 @@ class DefaultAsyncClient:
         if client is None or client.is_closed:
             with cls._lock:
                 if cls._client is None or cls._client.is_closed:
-                    cls._client = AsyncClient()
+                    cls._client = AsyncClient._for_helpers()
                     if not cls._atexit_registered:  # once, however often the client is recreated
                         cls._atexit_registered = True
                         atexit.register(cls._close_at_exit)

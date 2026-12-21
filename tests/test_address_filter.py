@@ -171,7 +171,7 @@ class Driver:
             return await aws.receive_text()
 
     def connections(self) -> int:
-        return sum(p.connection_count for g in self.client._pools.values() for p in g.pools)
+        return sum(p.connection_count for g in self.client._pool._groups.values() for p in g.pools)
 
     async def close(self) -> None:
         if isinstance(self.client, SyncClient):

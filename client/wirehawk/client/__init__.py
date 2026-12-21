@@ -4,6 +4,7 @@ from wirehawk.tls import TLSConfig
 from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocket, WebSocketConfig
 
 from ._base import USE_CLIENT_DEFAULT, AuthInput, Client, ClientOptions, RequestKwargs
+from ._pool import ConnectionPool, ConnectionPoolOptions
 from .addresses import (
     AddressFilter,
     IPAddress,
@@ -58,6 +59,8 @@ __all__ = [
     "Client",
     "ClientConfig",
     "ClientOptions",
+    "ConnectionPool",
+    "ConnectionPoolOptions",
     "Cookie",
     "CookieJar",
     "DigestAuth",

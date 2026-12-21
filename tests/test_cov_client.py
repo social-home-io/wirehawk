@@ -576,7 +576,7 @@ async def test_unclosed_async_client_finalizer_does_not_block_the_loop(srv, cfg,
     monkeypatch.setattr(PoolGroup, "close_nowait", close_nowait)
     a = AsyncClient(cfg, base_url=srv.url())
     assert (await a.get("/status/200")).status_code == 200
-    assert a._pools  # a live pool with a kept-alive connection
+    assert a._pool._groups  # a live pool with a kept-alive connection
     with pytest.warns(ResourceWarning, match="unclosed AsyncClient"):
         del a
         gc.collect()  # runs on the loop thread: must not wait for the pool to close
@@ -944,3 +944,17 @@ async def test_async_default_shutdown_and_concurrent_requests(srv, default_clien
     finally:
         await wirehawk.aclose()
         await wirehawk.aclose()
+
+
+async def test_helper_pool_owned_until_last_close(default_client):
+    await wirehawk.aclose()
+    sync, asynchronous = await asyncio.gather(
+        asyncio.to_thread(default_client.get), asyncio.to_thread(DefaultAsyncClient.get)
+    )
+    pool = sync._pool
+    assert asynchronous._pool is pool
+    await wirehawk.aclose()
+    assert not pool.is_closed
+    wirehawk.close()
+    assert pool.is_closed
+    assert default_client.get()._pool is not pool

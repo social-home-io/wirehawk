@@ -31,9 +31,9 @@ from wirehawk.client import (
     SyncClient,
     Timeout,
 )
-from wirehawk.client._base import resolve_config
 from wirehawk.client._pool import PoolGroup
 from wirehawk.client.auth import Auth, NoAuth
+from wirehawk.client.config import resolve_config
 from wirehawk.client.encoding import FileField, RequestBodyEncoder
 from wirehawk.exceptions import InvalidRequestError
 from wirehawk.http import URL, Address, Headers, http_version_label
@@ -558,7 +558,7 @@ def test_tls_contexts_are_built_once_per_client():
     with SyncClient(cfg) as client:
         client._pool_for(URL.parse("http://a.test/"))
         client._pool_for(URL.parse("http://b.test/"))  # same pool group
-        assert len(client._tls_contexts) == 2
+        assert len(client._pool._tls_contexts) == 2
 
 
 # =================================================================== config
@@ -874,11 +874,11 @@ async def test_aclose_closes_shards_concurrently_off_the_loop():
     barrier = threading.Barrier(4)
     pools = [_SlowPool(barrier, loop_ran) for _ in range(4)]
     client = AsyncClient(trust_env=False)
-    real = client._pools
+    real = client._pool._groups
     for key, shard in ((None, pools[:3]), ("http://proxy:1", pools[3:])):
         group = object.__new__(PoolGroup)
         group.pools = shard
-        client._pools[key] = group
+        client._pool._groups[key] = group
 
     async def tick() -> None:
         await asyncio.sleep(0)

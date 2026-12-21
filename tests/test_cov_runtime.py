@@ -381,12 +381,13 @@ def test_fallback_registry_drains_closed_loops(fake_core: type[FakeNative]) -> N
 
 
 async def test_clients_rebuild_pools_after_fork(monkeypatch: pytest.MonkeyPatch) -> None:
-    from wirehawk.client import AsyncClient, ClientConfig, SyncClient, _base, _dns
+    from wirehawk.client import AsyncClient, ClientConfig, SyncClient, _base, _dns, _pool
     from wirehawk.client.api import DefaultClient
     from wirehawk.http import URL
 
     # Simulate the child hooks with isolated registries so other clients and loops are untouched.
     monkeypatch.setattr(_base, "_clients", weakref.WeakSet())
+    monkeypatch.setattr(_pool, "_pools", weakref.WeakSet())
     monkeypatch.setattr(engine_mod, "_abandoned", [])
     monkeypatch.setattr(EngineProvider, "_shared", None)
     monkeypatch.setattr(EngineProvider, "_lock", threading.Lock())
@@ -414,7 +415,7 @@ async def test_clients_rebuild_pools_after_fork(monkeypatch: pytest.MonkeyPatch)
             assert asynchronous._bridge is None
             assert LoopBridge.current() is not bridge
             for client, pool in zip(clients, pools, strict=True):
-                assert client._engine is None and not client._pools
+                assert client._pool._engine is None and not client._pool._groups
                 assert client._pool_for(url) is not pool
             bridge.close()
             LoopBridge.current().close()

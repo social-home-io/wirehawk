@@ -15,10 +15,10 @@ This example uses the [local server](index.md). For URLs supplied by users, see 
 
 For asyncio, prefix the module function with `a` (for example, `await wirehawk.aget(url)`).
 This applies to all HTTP verbs, `arequest`, `astream` and `awebsocket_connect`.
-The sync and async helpers each reuse a separate process-wide client.
-Both close at process exit. To release connections earlier, call `wirehawk.close()`
-or `await wirehawk.aclose()` after outstanding requests finish. The next call
-creates a new client.
+Sync and async helpers share one process-wide connection pool. They keep
+separate cookie jars. `wirehawk.close()` closes the sync client and
+`await wirehawk.aclose()` closes the async client. The last one to close
+releases the pool. Both close at process exit and reopen on demand.
 
 ```python
 import asyncio
@@ -80,6 +80,58 @@ asyncio.run(main())
 
 :::
 ::::
+
+(shared-connection-pool)=
+## Share a pool across clients
+
+Pass the same `ConnectionPool` to multiple clients to reuse connections
+and enforce one set of connection limits per proxy route. This works
+across sync and async callers and between clients of the same form.
+Borrowers also share HTTP/2 sessions, Alt-Svc and HTTP/3 state, and the TLS
+session cache. Without `pool=`, each explicit client owns a private pool.
+
+```python
+import asyncio
+
+import wirehawk
+
+
+async def main():
+    url = "http://127.0.0.1:8080/hello/Ada"
+    pool = wirehawk.ConnectionPool(limits=wirehawk.Limits(max_connections=20))
+    try:
+        with wirehawk.SyncClient(pool=pool) as sync:
+            async with wirehawk.AsyncClient(pool=pool, timeout=5) as client:
+                first = await asyncio.to_thread(sync.get, url)
+                second = await client.get(url)
+                print(first.status_code, second.status_code)
+    finally:
+        pool.close()
+
+
+asyncio.run(main())
+```
+
+Closing a borrowing client leaves the pool available to other clients.
+After outstanding requests finish, call `pool.close()` from either form.
+It immediately rejects new requests and schedules native shutdown without
+waiting for it. There is no way to await shutdown completion. Closing a pool
+cancels in-flight requests and makes its clients report `is_closed`. An unclosed
+pool emits a `ResourceWarning` when garbage-collected.
+
+Set transport options on the pool. Use `wirehawk.ConnectionPoolOptions` to
+type a dictionary of keyword arguments for the constructor. Clients inherit
+them unless you supply a full `ClientConfig`, in which case the transport
+settings must match. Conflicting TLS, proxy, protocol, local address, I/O
+thread, connection limit or resolver settings raise `ValueError`. Resolvers
+and address filters must be identical or compare equal. For example, you can
+pass `guard.check` separately to the pool and to a client using the same
+`guard` instance. Use separate pools for different client certificates or
+destination policies.
+
+`ConnectionPool(config)` takes only transport settings from the configuration.
+Credentials sent in request headers, cookies, base URLs, retries and timeouts
+belong to individual clients. Each client also keeps its own DNS cache and TTL.
 
 ## Sync and async forms
 

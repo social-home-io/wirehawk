@@ -64,7 +64,7 @@ class AsyncClient(Client):
         ``deadline`` (``Timeout.total``, as ``time.monotonic()``) bounds the
         exchange natively, and the retries and their backoff here.
         """
-        if self._closed:
+        if self.is_closed:
             raise RuntimeError("client is closed")
         bridge = self._loop_bridge()
         interceptor = _state.active
@@ -298,7 +298,7 @@ class AsyncClient(Client):
 
     # ------------------------------------------------------------ lifecycle
     async def close(self) -> None:
-        """Close every pool without blocking the event loop (shards close concurrently in threads).
+        """Close this client and any owned pools without blocking the event loop.
 
         The ``asyncio`` form of :meth:`SyncClient.close() <wirehawk.client.SyncClient.close>`;
         ``async with AsyncClient() as client:`` calls it on exit.

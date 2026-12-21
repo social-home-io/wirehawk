@@ -54,7 +54,7 @@ def make_app() -> Application:
 
 
 def _inflight(c: AsyncClient) -> int:
-    return sum(p.inflight for group in c._pools.values() for p in group.pools)
+    return sum(p.inflight for group in c._pool._groups.values() for p in group.pools)
 
 
 async def _wait_idle(c: AsyncClient) -> None:

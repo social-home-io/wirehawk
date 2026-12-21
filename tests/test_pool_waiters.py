@@ -70,7 +70,7 @@ class Driver:
 
     def origins(self) -> int:
         """Origins the native pools keep state for (internal ``Pool.origins``)."""
-        return sum(p.origins for g in self.client._pools.values() for p in g.pools)
+        return sum(p.origins for g in self.client._pool._groups.values() for p in g.pools)
 
     async def origins_settle(self, at_most: int) -> int:
         """``origins()`` once it is ``at_most`` or less (the I/O thread forgets an
