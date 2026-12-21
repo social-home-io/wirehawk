@@ -96,11 +96,13 @@ class AsyncChannel:
         self._pending_read = None
         return chunk
 
-    async def start(self, status: int, headers: HeaderList) -> None:
+    async def start(self, status: int, headers: HeaderList) -> bool:
         self.started = True
         fut: asyncio.Future[None] = self._loop.create_future()
-        self._ex.start_response(status, headers, self._native, fut)
+        if not self._ex.start_response(status, headers, self._native, fut):
+            return False
         await fut
+        return True
 
     async def write(self, data: bytes) -> None:
         fut: asyncio.Future[None] = self._loop.create_future()
@@ -229,9 +231,9 @@ class SyncChannel:
     def read(self) -> bytes:
         return self._ex.read_sync()
 
-    def start(self, status: int, headers: HeaderList) -> None:
+    def start(self, status: int, headers: HeaderList) -> bool:
         self.started = True
-        self._ex.start_response_sync(status, headers)
+        return self._ex.start_response_sync(status, headers)
 
     def write(self, data: bytes) -> None:
         self._ex.write_sync(data)
