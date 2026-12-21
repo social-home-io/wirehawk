@@ -7,6 +7,7 @@ C++20 (Asio, AWS-LC, llhttp, nghttp2, ngtcp2/nghttp3, ada, c-ares) bound with na
 the Python layer is plain, typed, dataclass-configured OOP.
 
 [Documentation](https://social-home-io.github.io/wirehawk/) · [Installation](https://social-home-io.github.io/wirehawk/installation.html) · [Client](https://social-home-io.github.io/wirehawk/client.html) · [Server](https://social-home-io.github.io/wirehawk/server.html) · [Testing](https://social-home-io.github.io/wirehawk/testing.html)
+· [Migrating from aiohttp](https://social-home-io.github.io/wirehawk/aiohttp-migration.html)
 
 ## License
 

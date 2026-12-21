@@ -104,6 +104,7 @@ client
 server
 websockets
 testing
+aiohttp-migration
 ```
 
 ```{toctree}
