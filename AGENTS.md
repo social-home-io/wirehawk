@@ -75,8 +75,9 @@ streaming and context-manager behaviour.
   The table is not exhaustive; every new pair follows the same scheme.
 
 - Breaking changes are acceptable while wirehawk is pre-1.0. When an API moves to this
-  scheme, rename it without aliases or deprecation shims, and list the renames in a
-  migration note in `docs/`.
+  scheme, rename it without aliases or deprecation shims. Until 1.0, don't add migration
+  notes or rename tables to `docs/`: describe the current API only. Release notes and the
+  pull request record what changed.
 - Tests cover both forms, and so do the typing checks in `tests/typing/`. The site
   documents both, or says once that a feature works the same in both.
 - If a feature genuinely cannot work in one form, document the reason in `docs/` and the
@@ -90,7 +91,8 @@ streaming and context-manager behaviour.
 - `docs/` is the source of truth for user and contributor documentation. Update the
   relevant pages in the same change as any API, behaviour, default, platform support,
   installation, testing or development workflow change. Review examples for both
-  sync and async users and explain any migration steps.
+  sync and async users. Document the current behaviour, not how it differs from older
+  versions (see the pre-1.0 rule above).
 - Keep repository and package READMEs to short summaries and links. Put guides,
   examples and reference material in `docs/` only. If the root summary changes,
   regenerate `meta/README.md` with `python scripts/sync_readme.py`.
