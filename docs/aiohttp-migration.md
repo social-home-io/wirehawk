@@ -14,8 +14,7 @@ Across wirehawk, use the `Async*` class with `await`, `async with` and
 `async for`, or the `Sync*` class with ordinary calls, `with` and `for`.
 The plain name (such as `Request` or `Client`) is the common base for code
 that handles either form. Shared types such as `Application` and the server's
-`Response` need no prefix. For upgrades from older wirehawk versions see
-[wirehawk's class renames](migration.md).
+`Response` need no prefix.
 
 ## Server
 

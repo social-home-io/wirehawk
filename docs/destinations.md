@@ -117,8 +117,7 @@ the system's `getaddrinfo` (on threads) to [c-ares](https://c-ares.org),
 driven by the client's native I/O threads. It is opt-in: `getaddrinfo`
 stays the default. `SyncClient` and `AsyncClient` take the same object,
 so its name has no `Sync` / `Async` prefix. It plays the role of aiohttp's
-aiodns-based resolver (see the {ref}`migration note <client-migration>` for its
-old name):
+aiodns-based resolver:
 
 ::::{tab-set}
 
