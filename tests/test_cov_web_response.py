@@ -11,12 +11,13 @@ from email.utils import format_datetime
 from pathlib import Path
 
 import pytest
-from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
 from wirehawk.web import (
     Application,
+    AsyncRequest,
+    AsyncStreamResponse,
     EventSourceResponse,
     FileResponse,
-    Request,
     Response,
     ServerSentEvent,
     StreamResponse,
@@ -43,8 +44,8 @@ def streaming_app() -> Application:
     app = Application()
 
     @app.get("/misuse")
-    async def misuse(request: Request) -> StreamResponse:
-        resp = StreamResponse(content_type="text/plain")
+    async def misuse(request: AsyncRequest) -> StreamResponse:
+        resp = AsyncStreamResponse(content_type="text/plain")
         errors = []
         for op in (resp.write(b"x"), resp.write_eof()):
             try:
@@ -66,15 +67,15 @@ def streaming_app() -> Application:
         return resp
 
     @app.get("/trailers")
-    async def trailers(request: Request) -> StreamResponse:
-        resp = StreamResponse(headers={"Trailer": "X-Checksum"})
+    async def trailers(request: AsyncRequest) -> StreamResponse:
+        resp = AsyncStreamResponse(headers={"Trailer": "X-Checksum"})
         await resp.prepare(request)
         await resp.write(b"data")
         await resp.write_eof(trailers={"X-Checksum": "abc"})
         return resp
 
     @app.get("/iter")
-    async def iter_body(request: Request) -> StreamResponse:
+    async def iter_body(request: AsyncRequest) -> StreamResponse:
         return StreamResponse(content=[b"a", "", "b", "c"], content_type="text/plain")
 
     @app.get("/sync-iter")
@@ -94,7 +95,7 @@ def streaming_app() -> Application:
 
     @app.get("/sync-prepare")
     def sync_prepare(request: SyncRequest) -> Response:
-        resp = StreamResponse()
+        resp = AsyncStreamResponse()
         try:
             asyncio.run(resp.prepare(request))  # type: ignore[arg-type]
         except TypeError as exc:
@@ -111,7 +112,7 @@ def streaming_app() -> Application:
 
 
 def test_stream_response_misuse_and_idempotence(serve):
-    with serve(streaming_app()) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(streaming_app()) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         r = c.get("/misuse")
         assert r.status_code == 200
         assert r.text == "call prepare() before write()|call prepare() before write_eof()"
@@ -126,7 +127,7 @@ def test_stream_response_trailers_on_the_wire(serve):
 
 
 def test_iterable_bodies_and_sse(serve):
-    with serve(streaming_app()) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(streaming_app()) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         assert c.get("/iter").text == "abc"
         r = c.get("/sync-iter")
         assert (r.status_code, r.text, r.headers["x-s"]) == (201, "xy", "1")
@@ -135,7 +136,7 @@ def test_iterable_bodies_and_sse(serve):
         r = c.get("/sync-async-iter")
         assert r.status_code == 500
         r = c.get("/sync-prepare")
-        assert r.text == "StreamResponse.prepare() needs an async Request; pass content= in sync handlers"
+        assert r.text == "AsyncStreamResponse.prepare() needs an AsyncRequest; use SyncStreamResponse in sync handlers"
         r = c.get("/sse-sync")
         assert r.headers["content-type"] == "text/event-stream"
         assert r.headers["cache-control"] == "x"  # caller's header kept
@@ -157,7 +158,7 @@ def file_app(root: Path) -> Application:
     app = Application()
 
     @app.route("*", "/a/{name}")
-    async def a_file(request: Request) -> FileResponse:
+    async def a_file(request: AsyncRequest) -> FileResponse:
         return _file_for(root, request)
 
     @app.route("*", "/s/{name}")
@@ -183,7 +184,7 @@ def side(request) -> str:
 
 
 def test_file_basic_metadata(serve, files, side):
-    with serve(file_app(files)) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(file_app(files)) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         r = c.get(f"/{side}/small.txt")
         assert r.status_code == 200 and r.content == SMALL
         assert r.headers["content-type"].startswith("text/plain")
@@ -208,7 +209,7 @@ def test_file_basic_metadata(serve, files, side):
 
 
 def test_file_head_sends_metadata_without_body(serve, files, side):
-    with serve(file_app(files)) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(file_app(files)) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         get = c.get(f"/{side}/big.bin")
         r = c.head(f"/{side}/big.bin")
         assert r.status_code == 200 and r.content == b""
@@ -218,12 +219,12 @@ def test_file_head_sends_metadata_without_body(serve, files, side):
 
 
 def test_file_head_content_length_matches_get(serve, files, side):
-    with serve(file_app(files)) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(file_app(files)) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         assert c.head(f"/{side}/small.txt").headers["content-length"] == "100"
 
 
 def test_file_conditional_requests(serve, files, side):
-    with serve(file_app(files)) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(file_app(files)) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         url = f"/{side}/small.txt"
         first = c.get(url)
         etag, lm = first.headers["etag"], first.headers["last-modified"]
@@ -248,7 +249,7 @@ def test_file_conditional_requests(serve, files, side):
 
 
 def test_file_ranges(serve, files, side):
-    with serve(file_app(files)) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(file_app(files)) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         url = f"/{side}/small.txt"
         etag = c.get(url).headers["etag"]
         old = format_datetime(datetime(2000, 1, 1, tzinfo=UTC), usegmt=True)
@@ -291,14 +292,14 @@ def test_json_response_from_sync_and_async(serve):
     app = Application()
 
     @app.get("/a")
-    async def a(request: Request) -> Response:
+    async def a(request: AsyncRequest) -> Response:
         return json_response({"x": [1, 2]}, status=202, headers={"X-A": "1"})
 
     @app.get("/s")
     def s(request: SyncRequest) -> Response:
         return Response(text="ok", status=203, reason="Fine")
 
-    with serve(app) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(app) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         r = c.get("/a")
         assert (r.status_code, r.json(), r.headers["x-a"]) == (202, {"x": [1, 2]}, "1")
         r = c.get("/s")

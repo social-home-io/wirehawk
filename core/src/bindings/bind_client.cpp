@@ -342,7 +342,8 @@ void init_client(nb::module_& m) {
         slot->wait_for(std::chrono::seconds(5));
       })
       .def_prop_ro("connection_count", &wh::Pool::connection_count)
-      .def_prop_ro("inflight", &wh::Pool::inflight);
+      .def_prop_ro("inflight", &wh::Pool::inflight)
+      .def_prop_ro("origins", &wh::Pool::origin_count);
 }
 
 }  // namespace whpy

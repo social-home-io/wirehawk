@@ -1,4 +1,4 @@
-"""Client behaviour: auth, redirects, cookies, timeouts, errors, module-level API."""
+"""SyncClient behaviour: auth, redirects, cookies, timeouts, errors, module-level API."""
 
 from __future__ import annotations
 
@@ -17,14 +17,14 @@ from wirehawk.client import (
     AsyncClient,
     BasicAuth,
     BearerAuth,
-    Client,
     ClientConfig,
     DigestAuth,
     HTTPStatusError,
     Limits,
+    SyncClient,
     TooManyRedirects,
 )
-from wirehawk.web import Application, HTTPFound, Request, Response, json_response
+from wirehawk.web import Application, AsyncRequest, HTTPFound, Response, json_response
 
 REALM, NONCE, USER, PASSWORD = "test", "abc123nonce", "alice", "s3cret"
 
@@ -37,18 +37,18 @@ def make_app(other_origin: list[str]) -> Application:
     app = Application()
 
     @app.get("/headers")
-    async def headers(request: Request) -> Response:
+    async def headers(request: AsyncRequest) -> Response:
         return json_response({k.lower(): v for k, v in request.headers.items()})
 
     @app.get("/basic")
-    async def basic(request: Request) -> Response:
+    async def basic(request: AsyncRequest) -> Response:
         expected = "Basic " + base64.b64encode(f"{USER}:{PASSWORD}".encode()).decode()
         if request.headers.get("authorization") != expected:
             return Response(status=401, headers={"WWW-Authenticate": 'Basic realm="x"'})
         return Response(text="ok")
 
     @app.get("/digest")
-    async def digest(request: Request) -> Response:
+    async def digest(request: AsyncRequest) -> Response:
         auth = request.headers.get("authorization", "")
         challenge = f'Digest realm="{REALM}", nonce="{NONCE}", qop="auth", algorithm=MD5'
         if not auth.startswith("Digest "):
@@ -62,24 +62,24 @@ def make_app(other_origin: list[str]) -> Application:
         return Response(text="digest ok")
 
     @app.get("/to-other")
-    async def to_other(request: Request) -> Response:
+    async def to_other(request: AsyncRequest) -> Response:
         raise HTTPFound(other_origin[0] + "/headers")
 
     @app.get("/loop")
-    async def loop(request: Request) -> Response:
+    async def loop(request: AsyncRequest) -> Response:
         raise HTTPFound("/loop")
 
     @app.get("/slow")
-    async def slow(request: Request) -> Response:
+    async def slow(request: AsyncRequest) -> Response:
         await asyncio.sleep(2)
         return Response(text="late")
 
     @app.get("/status/{code}")
-    async def status(request: Request) -> Response:
+    async def status(request: AsyncRequest) -> Response:
         return Response(status=int(request.match_info["code"]))
 
     @app.get("/set")
-    async def set_cookie(request: Request) -> Response:
+    async def set_cookie(request: AsyncRequest) -> Response:
         r = Response(text="set")
         r.set_cookie("a", "1")
         r.set_cookie("scoped", "2", path="/headers")
@@ -94,7 +94,7 @@ def cfg() -> ClientConfig:
 
 
 def test_basic_bearer_digest(serve, cfg):
-    with serve(make_app([""])) as srv, Client(config=cfg, base_url=srv.url()) as c:
+    with serve(make_app([""])) as srv, SyncClient(config=cfg, base_url=srv.url()) as c:
         assert c.get("/basic").status_code == 401
         assert c.get("/basic", auth=(USER, PASSWORD)).text == "ok"
         assert c.get("/basic", auth=BasicAuth(USER, PASSWORD)).text == "ok"
@@ -109,7 +109,7 @@ def test_cross_origin_redirect_strips_credentials(serve, cfg):
     other: list[str] = []
     with serve(make_app(other)) as a, serve(make_app(other)) as b:
         other.append(b.url(host="localhost"))  # different origin (host differs)
-        with Client(config=cfg, base_url=a.url()) as c:
+        with SyncClient(config=cfg, base_url=a.url()) as c:
             sent = {"Authorization": "Bearer secret", "Cookie": "x=1", "Host": "a.internal"}
             r = c.get("/to-other", headers=sent)
             seen = r.json()
@@ -127,12 +127,12 @@ def test_scheme_relative_redirect_spellings_strip_credentials(serve, cfg, prefix
     app = make_app([""])
 
     @app.get("/to-scheme-relative")
-    async def to_scheme_relative(request: Request) -> Response:
+    async def to_scheme_relative(request: AsyncRequest) -> Response:
         raise HTTPFound(location[0])
 
     with serve(app) as a, serve(make_app([""])) as b:
         location.append(prefix + b.url(host="localhost").removeprefix("http://") + "/headers")
-        with Client(config=cfg, base_url=a.url()) as c:
+        with SyncClient(config=cfg, base_url=a.url()) as c:
             c.get("/set")  # jar cookies for the first origin
             sent = {"Cookie": "x=1"} if auth else {"Authorization": "Bearer secret", "Cookie": "x=1"}
             r = c.get("/to-scheme-relative", headers=sent, auth=auth)
@@ -143,13 +143,13 @@ def test_scheme_relative_redirect_spellings_strip_credentials(serve, cfg, prefix
 
 
 def test_redirect_limit(serve, cfg):
-    with serve(make_app([""])) as srv, Client(config=cfg, base_url=srv.url(), max_redirects=3) as c:
+    with serve(make_app([""])) as srv, SyncClient(config=cfg, base_url=srv.url(), max_redirects=3) as c:
         with pytest.raises(TooManyRedirects):
             c.get("/loop")
 
 
 def test_cookie_jar(serve, cfg):
-    with serve(make_app([""])) as srv, Client(config=cfg, base_url=srv.url()) as c:
+    with serve(make_app([""])) as srv, SyncClient(config=cfg, base_url=srv.url()) as c:
         c.get("/set")
         sent = c.get("/headers").json()["cookie"]
         assert "a=1" in sent and "scoped=2" in sent
@@ -158,7 +158,7 @@ def test_cookie_jar(serve, cfg):
 
 
 def test_raise_for_status(serve, cfg):
-    with serve(make_app([""])) as srv, Client(config=cfg, base_url=srv.url()) as c:
+    with serve(make_app([""])) as srv, SyncClient(config=cfg, base_url=srv.url()) as c:
         assert c.get("/status/204").raise_for_status().status_code == 204
         with pytest.raises(HTTPStatusError) as info:
             c.get("/status/503").raise_for_status()
@@ -179,7 +179,7 @@ def test_connect_error(cfg):
     s.bind(("127.0.0.1", 0))
     port = s.getsockname()[1]
     s.close()
-    with Client(config=cfg) as c, pytest.raises(ConnectError):
+    with SyncClient(config=cfg) as c, pytest.raises(ConnectError):
         c.get(f"http://127.0.0.1:{port}/")
 
 

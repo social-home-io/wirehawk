@@ -12,8 +12,8 @@ import threading
 
 import pytest
 from wirehawk import WebSocketClosed, WebSocketError
-from wirehawk.client import AsyncClient, Client, ClientConfig
-from wirehawk.web import Application, Request, SyncRequest, WebSocketConfig, WSMsgType
+from wirehawk.client import AsyncClient, ClientConfig, SyncClient
+from wirehawk.web import Application, AsyncRequest, SyncRequest, WebSocketConfig, WSMsgType
 
 CFG = ClientConfig(trust_env=False)
 KEY = "dGhlIHNhbXBsZSBub25jZQ=="  # RFC 6455 sample key
@@ -46,13 +46,13 @@ def hs_app() -> Application:
     app = Application()
 
     @app.websocket("/hs")
-    async def hs(request: Request) -> None:
+    async def hs(request: AsyncRequest) -> None:
         cfg = WebSocketConfig(compression=request.query.get("deflate") == "1")
         ws = await request.websocket(subprotocols=["v2", "v1"], config=cfg, headers={"X-Extra": "yes"})
         await ws.close()
 
     @app.route("*", "/any-ws")
-    async def any_ws(request: Request) -> None:
+    async def any_ws(request: AsyncRequest) -> None:
         await request.websocket()
 
     @app.get("/sync-hs")
@@ -90,7 +90,7 @@ def origin_app() -> Application:
     app = Application()
 
     @app.websocket("/ws")
-    async def ws(request: Request) -> None:
+    async def ws(request: AsyncRequest) -> None:
         sock = await request.websocket()
         await sock.close()
 
@@ -190,7 +190,7 @@ def test_sync_handler_handshake_and_is_websocket(serve):
         seen.append(request.is_websocket)
         request.websocket().close()
 
-    with serve(app) as srv, Client(config=CFG) as c:
+    with serve(app) as srv, SyncClient(config=CFG) as c:
         base = srv.url().replace("http", "ws")
         with c.websocket(base + "/sync-hs", subprotocols=["x", "only"]) as ws:
             assert ws.subprotocol == "only"
@@ -205,7 +205,7 @@ def session_app(events: list) -> Application:
     app = Application()
 
     @app.websocket("/a")
-    async def a(request: Request) -> None:
+    async def a(request: AsyncRequest) -> None:
         async with await request.websocket() as ws:
             obj = await ws.receive_json()  # text JSON
             await ws.send_json(obj)
@@ -285,7 +285,7 @@ def _expected_events(side: str) -> list:
 @pytest.mark.parametrize("side", ["a", "s"])
 def test_session_api_sync_client(serve, side):
     events: list = []
-    with serve(session_app(events)) as srv, Client(config=CFG) as c:
+    with serve(session_app(events)) as srv, SyncClient(config=CFG) as c:
         ws = c.websocket(srv.url().replace("http", "ws") + f"/{side}")
         with ws:
             assert not ws.closed and ws.close_code is None
@@ -344,7 +344,7 @@ def server_close_app() -> Application:
     app = Application()
 
     @app.websocket("/close")
-    async def close(request: Request) -> None:
+    async def close(request: AsyncRequest) -> None:
         ws = await request.websocket()
         await ws.receive()
         await ws.close(4002, "server bye")
@@ -363,7 +363,7 @@ async def test_receive_helpers_raise_on_server_close(serve):
                     await getattr(ws, helper)()
                 assert (info.value.code, ws.close_code) == (4002, 4002)
                 await ws.close()
-        with Client(config=CFG) as sc:
+        with SyncClient(config=CFG) as sc:
             ws = sc.websocket(url)
             ws.send_text("go")
             with pytest.raises(WebSocketClosed):
@@ -376,7 +376,7 @@ def abort_app() -> Application:
     app = Application()
 
     @app.websocket("/abort")
-    async def abort(request: Request) -> None:
+    async def abort(request: AsyncRequest) -> None:
         ws = await request.websocket()
         await ws.receive()
         ws.abort()
@@ -404,7 +404,7 @@ async def test_peer_abort_surfaces_as_error(serve, path):
                     ws._expect(msg, WSMsgType.TEXT)
             assert [m async for m in ws] == []
             await ws.close()  # returns promptly on a dead connection
-        with Client(config=CFG) as sc:
+        with SyncClient(config=CFG) as sc:
             ws = sc.websocket(url)
             ws.send_text("go")
             assert list(ws) == []
@@ -412,7 +412,7 @@ async def test_peer_abort_surfaces_as_error(serve, path):
 
 
 def test_client_abort(serve):
-    with serve(server_close_app()) as srv, Client(config=CFG) as c:
+    with serve(server_close_app()) as srv, SyncClient(config=CFG) as c:
         ws = c.websocket(srv.url().replace("http", "ws") + "/close")
         ws.abort()
         assert ws.receive().type in (WSMsgType.ERROR, WSMsgType.CLOSE)  # the local abort ends the session
@@ -429,7 +429,7 @@ def test_large_compressed_echo_roundtrip(serve):
                 ws.send_bytes(msg.data if isinstance(msg.data, bytes) else msg.data.encode())
 
     payload = base64.b64encode(os.urandom(64 * 1024))
-    with serve(app) as srv, Client(config=CFG) as c:
+    with serve(app) as srv, SyncClient(config=CFG) as c:
         with c.websocket(srv.url().replace("http", "ws") + "/echo") as ws:
             assert "permessage-deflate" in ws.extensions
             ws.send_bytes(payload)
@@ -488,7 +488,7 @@ def test_extended_connect_websocket_over_h2c(serve):
     seen: list[tuple] = []
 
     @app.websocket("/h2ws")
-    async def h2ws(request: Request) -> None:
+    async def h2ws(request: AsyncRequest) -> None:
         seen.append((request.method, request.http_version, request.is_websocket))
         ws = await request.websocket(headers={"x-extra": "1"})
         await ws.send_text("hi")

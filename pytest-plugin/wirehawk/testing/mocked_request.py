@@ -1,12 +1,12 @@
-"""Requests without a server: :func:`make_mocked_request` and :func:`make_mocked_sync_request`.
+"""Requests without a server: :func:`make_mocked_async_request` and :func:`make_mocked_sync_request`.
 
 For unit tests of middlewares, views, rate limiters, peer-address logic, ...
-that only need a :class:`~wirehawk.web.Request` (or
+that only need a :class:`~wirehawk.web.AsyncRequest` (or
 :class:`~wirehawk.web.SyncRequest`), like aiohttp's
-``aiohttp.test_utils.make_mocked_request``. The request is a real one: only
+``aiohttp.test_utils.make_mocked_async_request``. The request is a real one: only
 the native exchange underneath is replaced by an in-memory stand-in.
 
->>> request = make_mocked_request("GET", "/api/x?page=2", {"X-Forwarded-For": "203.0.113.7"}, remote="10.0.0.1")
+>>> request = make_mocked_async_request("GET", "/api/x?page=2", {"X-Forwarded-For": "203.0.113.7"}, remote="10.0.0.1")
 >>> response = await middleware(request, handler)
 """
 
@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, Final, cast
 
 from wirehawk.exceptions import ConnectionClosedError, PayloadTooLargeError
 from wirehawk.http import Address, Headers, HeadersInput
-from wirehawk.web import Application, Request, SyncRequest
+from wirehawk.web import Application, AsyncRequest, SyncRequest
 from wirehawk.web._channel import AsyncChannel, HeaderList, SyncChannel
 from wirehawk.web.routing import MatchInfo
 
@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from wirehawk import _core
     from wirehawk._runtime.bridge import LoopBridge
 
-__all__ = ["make_mocked_request", "make_mocked_sync_request"]
+__all__ = ["make_mocked_async_request", "make_mocked_sync_request"]
 
 _VERSIONS: Final = {"HTTP/1.0": "1.0", "HTTP/1.1": "1.1", "HTTP/2": "2", "HTTP/3": "3"}
 _TOKEN: Final = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
@@ -39,7 +39,9 @@ _TARGET: Final = re.compile(r"(?:/[^\x00-\x20\x7f]*|\*)")
 _BAD_VALUE: Final = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]|[^\x00-\xff]")
 #: Longer Content-Length values do not fit the engine's 64-bit length.
 _MAX_LENGTH_DIGITS: Final = 18
-_WEBSOCKET_REFUSED: Final = "a mocked request has no connection to accept a WebSocket on; use TestClient"
+_WEBSOCKET_REFUSED: Final = (
+    "a mocked request has no connection to accept a WebSocket on; use AsyncTestClient or SyncTestClient"
+)
 
 RemoteInput = Address | tuple[str, int] | str | None
 
@@ -141,6 +143,7 @@ class _MockAsyncChannel(AsyncChannel):
         self._pending_read = None
         self._reading = False
         self.prepare_state = None
+        self.response = None
         self.started = False
         self.aborted = False
         self.finished = False
@@ -201,7 +204,7 @@ class _MockSyncChannel(SyncChannel):
         self.aborted = True
 
 
-def make_mocked_request(
+def make_mocked_async_request(
     method: str,
     path: str,
     headers: HeadersInput = None,
@@ -212,15 +215,15 @@ def make_mocked_request(
     body: bytes = b"",
     http_version: str = "HTTP/1.1",
     scheme: str = "http",
-) -> Request:
-    """A :class:`~wirehawk.web.Request` for ``async`` code, without a server.
+) -> AsyncRequest:
+    """A :class:`~wirehawk.web.AsyncRequest` for ``async`` code, without a server.
 
     * ``path``: the request-target as sent (``"/items/1?page=2"``, percent-encoding
       as on the wire; non-ASCII characters are sent as UTF-8).
     * ``headers``: a mapping or ``(name, value)`` pairs (repeat a name for a
       multi-valued header), passed as given. ``Host`` sets
-      :attr:`~wirehawk.web.Request.host` (default ``localhost``);
-      :attr:`~wirehawk.web.Request.content_length` comes from ``Content-Length``
+      :attr:`~wirehawk.web.AsyncRequest.host` (default ``localhost``);
+      :attr:`~wirehawk.web.AsyncRequest.content_length` comes from ``Content-Length``
       only (``None`` when it is missing or not a number), never from ``body``.
     * ``match_info``: the route's path parameters (no route is matched).
     * ``app``: the application (``request.app``, its state and JSON codec);
@@ -238,14 +241,14 @@ def make_mocked_request(
     ``request.abort()`` sets ``request.aborted``, and later response writes
     raise :class:`~wirehawk.exceptions.ConnectionClosedError` as on a served
     request; ``request.websocket()``
-    raises :class:`RuntimeError` (test WebSockets through a ``TestClient``).
+    raises :class:`RuntimeError` (test WebSockets through an ``AsyncTestClient`` or a ``SyncTestClient``).
     Arguments no server would deliver (a target with spaces or control
     characters, CR/LF in a header, ...) raise :class:`ValueError`.
     """
     app = app or Application()
     ex = _exchange(method, path, headers, remote=remote, body=body, http_version=http_version, scheme=scheme)
     ex.max_body_size = app.config.limits.max_body_size
-    return Request(_MockAsyncChannel(ex), app, MatchInfo(None, match_info))
+    return AsyncRequest(_MockAsyncChannel(ex), app, MatchInfo(None, match_info))
 
 
 def make_mocked_sync_request(
@@ -260,7 +263,7 @@ def make_mocked_sync_request(
     http_version: str = "HTTP/1.1",
     scheme: str = "http",
 ) -> SyncRequest:
-    """A :class:`~wirehawk.web.SyncRequest` for blocking code: the counterpart of :func:`make_mocked_request`.
+    """A :class:`~wirehawk.web.SyncRequest` for blocking code: the counterpart of :func:`make_mocked_async_request`.
 
     Same arguments and behaviour; the body methods are the blocking ones.
     """

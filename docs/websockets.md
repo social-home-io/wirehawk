@@ -3,7 +3,10 @@
 Server (`request.websocket()` in `async def` and `def` handlers) and client
 (`client.websocket(url)`) sockets share one API: `AsyncWebSocket` for asyncio,
 `SyncWebSocket` for blocking code, with the same methods, arguments and
-semantics.
+semantics. Their common base `WebSocket` holds the form-neutral state
+(`subprotocol`, `extensions`, `closed`, `close_code`, `close_reason`,
+`exception()`) for annotations that accept either form; it cannot be
+instantiated.
 
 ## Server handlers
 
@@ -12,14 +15,14 @@ the first JSON message. If the client takes more than five seconds, the
 handler closes the connection with application code 4408.
 
 ```python
-from wirehawk.web import Application, Request, SyncRequest, WebSocketConfig
+from wirehawk.web import Application, AsyncRequest, SyncRequest, WebSocketConfig
 
 app = Application()
 config = WebSocketConfig(ping_interval=30, ping_timeout=15, max_message_size=64 * 1024)
 
 
 @app.websocket("/async")
-async def echo(request: Request) -> None:
+async def echo(request: AsyncRequest) -> None:
     ws = await request.websocket(config=config)
     try:
         message = await ws.receive_json(timeout=5)
@@ -45,6 +48,11 @@ def echo_sync(request: SyncRequest) -> None:
 app.run()
 ```
 
+When the handler returns, the server closes a socket it left open with 1000
+and the access log shows `101`. The upgrade is the handler's response: a
+`Response` (or any other response) returned after `request.websocket()` is
+ignored the same way, in `async def` and `def` handlers alike.
+
 ## Client connections
 
 Run this in a second terminal. Each client should print `{'hello': 'Ada'}`.
@@ -52,9 +60,9 @@ Run this in a second terminal. Each client should print `{'hello': 'Ada'}`.
 ```python
 import asyncio
 
-from wirehawk.client import AsyncClient, Client
+from wirehawk.client import AsyncClient, SyncClient
 
-with Client() as client:
+with SyncClient() as client:
     with client.websocket("ws://127.0.0.1:8080/sync") as ws:
         ws.send_json({"hello": "Ada"})
         print(ws.receive_json(timeout=5))

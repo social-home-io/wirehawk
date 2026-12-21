@@ -6,9 +6,10 @@ import math
 
 import pytest
 import wirehawk.web
-from wirehawk.client import Client
+from wirehawk.client import SyncClient
 from wirehawk.web import (
     Application,
+    AsyncRequest,
     HTTPBadGateway,
     HTTPClientError,
     HTTPError,
@@ -16,7 +17,6 @@ from wirehawk.web import (
     HTTPGatewayTimeout,
     HTTPRequestEntityTooLarge,
     HTTPServerError,
-    Request,
     Response,
 )
 from wirehawk.web import exceptions as exc_module
@@ -120,14 +120,14 @@ def test_bad_gateway_raised_from_handler(serve, client_config):
     app = Application()
 
     @app.get("/up")
-    async def up(request: Request) -> Response:
+    async def up(request: AsyncRequest) -> Response:
         raise HTTPBadGateway(text="upstream failed")
 
     @app.get("/big")
-    async def big(request: Request) -> Response:
+    async def big(request: AsyncRequest) -> Response:
         raise HTTPRequestEntityTooLarge(5, 6)
 
-    with serve(app) as srv, Client(base_url=srv.url(), config=client_config) as client:
+    with serve(app) as srv, SyncClient(base_url=srv.url(), config=client_config) as client:
         r = client.get("/up")
         assert r.status_code == 502 and r.text == "upstream failed"
         r = client.get("/big")

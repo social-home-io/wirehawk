@@ -11,23 +11,24 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
 from wirehawk.web import (
     Application,
+    AsyncRequest,
+    AsyncStreamResponse,
+    AsyncView,
     ExecutionMode,
-    Request,
     Response,
     RouteTableDef,
     ServerLimits,
     StreamResponse,
     SyncRequest,
     SyncView,
-    View,
 )
 from wirehawk.web._channel import AsyncChannel, SyncChannel
 from wirehawk.web.exceptions import HTTPRequestEntityTooLarge
 from wirehawk.web.middleware import AsyncHandler, SyncHandler
-from wirehawk.web.streams import _BodyBuffer
+from wirehawk.web.streams import BodyReader
 
 LIMITS = ServerLimits(max_body_size=1000, inline_body_limit=512)
 
@@ -35,7 +36,7 @@ LIMITS = ServerLimits(max_body_size=1000, inline_body_limit=512)
 def make_app(events: list[str] | None = None) -> Application:
     events = events if events is not None else []
 
-    async def cap(request: Request, handler: AsyncHandler) -> Any:
+    async def cap(request: AsyncRequest, handler: AsyncHandler) -> Any:
         if "x-cap" in request.headers:
             request.set_max_body_size(int(request.headers["x-cap"]))
         return await handler(request)
@@ -43,36 +44,36 @@ def make_app(events: list[str] | None = None) -> Application:
     app = Application(middlewares=[cap])
 
     @app.post("/default")
-    async def default(request: Request) -> Response:
+    async def default(request: AsyncRequest) -> Response:
         return Response(text=f"{request.max_body_size} {len(await request.read())}")
 
     @app.post("/upload", max_body_size=100_000)
-    async def upload(request: Request) -> Response:
+    async def upload(request: AsyncRequest) -> Response:
         size = 0
         async for chunk in request.iter_chunks():
             size += len(chunk)
         return Response(text=f"{request.max_body_size} {size}")
 
     @app.post("/tiny", max_body_size=10)
-    async def tiny(request: Request) -> Response:
+    async def tiny(request: AsyncRequest) -> Response:
         return Response(text=f"{request.max_body_size} {len(await request.read())}")
 
     @app.post("/free", max_body_size=0)
-    async def free(request: Request) -> Response:
+    async def free(request: AsyncRequest) -> Response:
         return Response(text=f"{request.max_body_size} {len(await request.read())}")
 
     @app.post("/ignore")
-    async def ignore(request: Request) -> Response:
+    async def ignore(request: AsyncRequest) -> Response:
         events.append("ignore")
         return Response(text="not read")
 
     @app.get("/record")
-    async def record(request: Request) -> Response:
+    async def record(request: AsyncRequest) -> Response:
         events.append("get")
         return Response(text="recorded")
 
     @app.post("/twice", max_body_size=10)
-    async def twice(request: Request) -> Response:
+    async def twice(request: AsyncRequest) -> Response:
         for _ in range(2):
             try:
                 await request.read()
@@ -81,8 +82,8 @@ def make_app(events: list[str] | None = None) -> Application:
         return Response(text="unreachable")
 
     @app.post("/started", max_body_size=10)
-    async def started(request: Request) -> StreamResponse:
-        resp = StreamResponse()
+    async def started(request: AsyncRequest) -> StreamResponse:
+        resp = AsyncStreamResponse()
         await resp.prepare(request)
         await resp.write(b"started\n")
         try:
@@ -94,13 +95,13 @@ def make_app(events: list[str] | None = None) -> Application:
         return resp
 
     @app.post("/first")
-    async def first(request: Request) -> Response:
+    async def first(request: AsyncRequest) -> Response:
         async for chunk in request.iter_chunks():  # answers mid-upload
             return Response(text=str(len(chunk)))
         return Response(text="empty")
 
     @app.post("/late", max_body_size=100_000)
-    async def late(request: Request) -> Response:
+    async def late(request: AsyncRequest) -> Response:
         await request.read()
         try:
             request.set_max_body_size(1)
@@ -168,7 +169,7 @@ async def test_route_caps(serve, pki, version: HTTPVersion) -> None:
             assert await post("/default", 10) == (200, "1000 10")
 
 
-class BodyView(View):
+class BodyView(AsyncView):
     async def post(self) -> Response:
         return Response(text=str(len(await self.request.read())))
 
@@ -181,7 +182,7 @@ class SyncBodyView(SyncView):
 VIEW_APIS = pytest.mark.parametrize("api", ["app.add_view", "router.add_view", "app.view", "routes.view"])
 
 
-def register_view(app: Application, api: str, path: str, view: type[View] | type[SyncView], **kwargs: Any) -> None:
+def register_view(app: Application, api: str, path: str, view: type[AsyncView] | type[SyncView], **kwargs: Any) -> None:
     if api == "app.add_view":
         app.add_view(path, view, **kwargs)
     elif api == "router.add_view":
@@ -201,14 +202,14 @@ def register_view(app: Application, api: str, path: str, view: type[View] | type
     [(BodyView, ExecutionMode.AUTO), (SyncBodyView, ExecutionMode.AUTO), (SyncBodyView, ExecutionMode.THREADED)],
     ids=["async", "sync-auto", "sync-threaded"],
 )
-def test_view_body_limits(serve, api: str, view: type[View] | type[SyncView], mode: ExecutionMode) -> None:
+def test_view_body_limits(serve, api: str, view: type[AsyncView] | type[SyncView], mode: ExecutionMode) -> None:
     app = Application()
     register_view(app, api, "/tiny", view, max_body_size=10)
     register_view(app, api, "/raised", view, max_body_size=2000)
     register_view(app, api, "/unlimited", view, max_body_size=0)
     register_view(app, api, "/default", view)
 
-    with serve(app, limits=LIMITS, mode=mode) as srv, Client(config=ClientConfig(trust_env=False)) as c:
+    with serve(app, limits=LIMITS, mode=mode) as srv, SyncClient(config=ClientConfig(trust_env=False)) as c:
         for path, cap in [("/tiny", 10), ("/raised", 2000), ("/default", LIMITS.max_body_size)]:
             response = c.post(srv.url() + path, content=b"x" * cap)
             assert (response.status_code, response.text) == (200, str(cap))
@@ -221,7 +222,7 @@ def test_view_body_limits(serve, api: str, view: type[View] | type[SyncView], mo
 @pytest.mark.parametrize("view", [BodyView, SyncBodyView])
 @pytest.mark.parametrize("bad, error", [(-1, ValueError), (True, TypeError), (1.5, TypeError), (2**63, ValueError)])
 def test_invalid_view_body_limit(
-    api: str, view: type[View] | type[SyncView], bad: object, error: type[Exception]
+    api: str, view: type[AsyncView] | type[SyncView], bad: object, error: type[Exception]
 ) -> None:
     with pytest.raises(error, match="max_body_size"):
         register_view(Application(), api, "/bad", view, max_body_size=bad)
@@ -249,7 +250,7 @@ def test_route_caps_sync_handlers(serve, mode: ExecutionMode) -> None:
 
     app = Application()
     app.add_routes(routes)
-    with serve(app, limits=LIMITS, mode=mode) as srv, Client(config=ClientConfig(trust_env=False)) as c:
+    with serve(app, limits=LIMITS, mode=mode) as srv, SyncClient(config=ClientConfig(trust_env=False)) as c:
         url = srv.url()
         assert c.post(url + "/upload", content=b"x" * 50_000).text == "100000 50000"
         assert c.post(url + "/upload", content=b"x" * 100_001).status_code == 413
@@ -263,7 +264,7 @@ def test_route_caps_sync_handlers(serve, mode: ExecutionMode) -> None:
 @pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
 def test_sync_request_parity(serve, mode: ExecutionMode) -> None:
     """SyncRequest: the same max_body_size / set_max_body_size API, errors and
-    413 behaviour as Request, behind an async (AUTO) or blocking (THREADED)
+    413 behaviour as AsyncRequest, behind an async (AUTO) or blocking (THREADED)
     middleware."""
     seen: list[str] = []
 
@@ -272,7 +273,7 @@ def test_sync_request_parity(serve, mode: ExecutionMode) -> None:
             request.set_max_body_size(int(request.headers["x-cap"]))
         return handler(request)
 
-    async def cap_async(request: Request, handler: AsyncHandler) -> Any:
+    async def cap_async(request: AsyncRequest, handler: AsyncHandler) -> Any:
         if "x-cap" in request.headers:
             request.set_max_body_size(int(request.headers["x-cap"]))
         return await handler(request)
@@ -306,7 +307,7 @@ def test_sync_request_parity(serve, mode: ExecutionMode) -> None:
             return Response(text="refused")
         return Response(text="changed")
 
-    with serve(app, limits=LIMITS, mode=mode) as srv, Client(config=ClientConfig(trust_env=False)) as c:
+    with serve(app, limits=LIMITS, mode=mode) as srv, SyncClient(config=ClientConfig(trust_env=False)) as c:
         url = srv.url()
         assert c.post(url + "/default", content=b"x" * 1000).text == "1000 1000"
         assert c.post(url + "/default", content=b"x" * 1001).status_code == 413
@@ -814,7 +815,7 @@ def test_http2_over_cap_after_response_started(serve) -> None:
 def test_route_cap_validation() -> None:
     app = Application()
 
-    async def h(request: Request) -> Response:
+    async def h(request: AsyncRequest) -> Response:
         return Response()
 
     with pytest.raises(ValueError, match="max_body_size"):
@@ -838,7 +839,7 @@ async def test_set_max_body_size_validation(serve) -> None:
     seen: list[str] = []
 
     @app.post("/")
-    async def h(request: Request) -> Response:
+    async def h(request: AsyncRequest) -> Response:
         for bad in (-1, 2**63, "10", None):
             try:
                 request.set_max_body_size(bad)  # type: ignore[arg-type]
@@ -870,7 +871,7 @@ def test_stream_body_caps(
     app = Application()
     errors: list[int] = []
 
-    async def upload(request: Request) -> Response:
+    async def upload(request: AsyncRequest) -> Response:
         if override is not None:
             request.set_max_body_size(override)
         try:
@@ -919,11 +920,11 @@ def test_stream_body_caps(
 
 @pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
 def test_inspect_before_raising_cap(serve, mode: ExecutionMode) -> None:
-    def inspect(request: Request | SyncRequest) -> None:
+    def inspect(request: AsyncRequest | SyncRequest) -> None:
         assert request.can_read_body and request.body_exists and not request.content.at_eof()
         request.set_max_body_size(2000)
 
-    async def cap(request: Request, handler: AsyncHandler) -> Any:
+    async def cap(request: AsyncRequest, handler: AsyncHandler) -> Any:
         inspect(request)
         return await handler(request)
 
@@ -931,7 +932,7 @@ def test_inspect_before_raising_cap(serve, mode: ExecutionMode) -> None:
         inspect(request)
         return handler(request)
 
-    async def echo(request: Request) -> Response:
+    async def echo(request: AsyncRequest) -> Response:
         return Response(body=await request.read())
 
     def sync_echo(request: SyncRequest) -> Response:
@@ -940,7 +941,7 @@ def test_inspect_before_raising_cap(serve, mode: ExecutionMode) -> None:
     threaded = mode is ExecutionMode.THREADED
     app = Application(middlewares=[sync_cap if threaded else cap])
     app.post("/", max_body_size=100)(sync_echo if threaded else echo)
-    with serve(app, limits=LIMITS, mode=mode) as srv, Client(config=ClientConfig(trust_env=False)) as client:
+    with serve(app, limits=LIMITS, mode=mode) as srv, SyncClient(config=ClientConfig(trust_env=False)) as client:
         for size in (200, 1500):  # inline, then held above the server cap
             body = b"x" * size
             response = client.post(srv.url() + "/", content=body)
@@ -956,20 +957,20 @@ def test_partial_read_then_413(serve, monkeypatch, sync: bool, mode: ExecutionMo
     collected = threading.Event()
     done = threading.Event()
     prefix = bytearray()
-    take = _BodyBuffer._take
+    take = BodyReader._take
 
-    def observe(reader: _BodyBuffer, n: int) -> bytes:
+    def observe(reader: BodyReader, n: int) -> bytes:
         data = take(reader, n)
         prefix.extend(data)
         if len(prefix) == 500:
             collected.set()
         return data
 
-    monkeypatch.setattr(_BodyBuffer, "_take", observe)
+    monkeypatch.setattr(BodyReader, "_take", observe)
     errors: list[int] = []
     state: list[tuple[int, bool, int]] = []
 
-    async def upload(request: Request) -> Response:
+    async def upload(request: AsyncRequest) -> Response:
         stream = request.content
         try:
             await (stream.readexactly(5000) if exact else stream.read())

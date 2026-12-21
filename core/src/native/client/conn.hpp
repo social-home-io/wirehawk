@@ -4,6 +4,7 @@
 // to the I/O thread), the rest only on it.
 #pragma once
 
+#include <list>
 #include <memory>
 #include <string>
 
@@ -75,6 +76,9 @@ class ClientConn : public std::enable_shared_from_this<ClientConn> {
   std::string peer;
   Clock::time_point idle_since = Clock::now();
   uint64_t dispatched = 0;  // requests the pool handed to this connection (I/O thread)
+  // The pool's list of idle connections, least recently idle first (I/O thread).
+  std::list<ClientConn*>::iterator idle_pos;
+  bool idle_listed = false;
   std::weak_ptr<ConnOwner> owner;
 };
 

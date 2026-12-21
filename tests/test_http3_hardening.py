@@ -24,9 +24,9 @@ from aioquic.quic.configuration import QuicConfiguration  # noqa: E402
 from aioquic.quic.events import ConnectionTerminated, StreamReset  # noqa: E402
 from wirehawk.web import (  # noqa: E402
     Application,
+    AsyncRequest,
     HTTP2Config,
     HTTP3Config,
-    Request,
     Response,
     ServerLimits,
     ServerTimeouts,
@@ -96,15 +96,15 @@ def make_app(state: dict[str, int]) -> Application:
     app = Application()
 
     @app.get("/cookies")
-    async def cookies(request: Request) -> Response:
+    async def cookies(request: AsyncRequest) -> Response:
         return Response(text=repr(request.headers.get_all("cookie")))
 
     @app.get("/where")
-    async def where(request: Request) -> Response:
+    async def where(request: AsyncRequest) -> Response:
         return Response(text=request.host)
 
     @app.post("/chunks")
-    async def chunks(request: Request) -> Response:
+    async def chunks(request: AsyncRequest) -> Response:
         n = size = 0
         async for chunk in request.iter_chunks():
             n += 1
@@ -112,7 +112,7 @@ def make_app(state: dict[str, int]) -> Application:
         return Response(text=f"{n} {size}")
 
     @app.get("/sleep")
-    async def sleep(request: Request) -> Response:
+    async def sleep(request: AsyncRequest) -> Response:
         state["active"] += 1
         state["peak"] = max(state["peak"], state["active"])
         try:
@@ -248,12 +248,12 @@ async def test_unread_bodies_return_connection_credit(serve, pki):
     app = Application()
 
     @app.post("/ignore")
-    async def ignore(request: Request) -> Response:
+    async def ignore(request: AsyncRequest) -> Response:
         await asyncio.sleep(0.2)  # the body arrives (and is queued), but is never read
         return Response(status=404, text="no")
 
     @app.post("/count")
-    async def count(request: Request) -> Response:
+    async def count(request: AsyncRequest) -> Response:
         return Response(text=str(len(await request.read())))
 
     body = b"x" * (64 * 1024)
@@ -274,17 +274,17 @@ async def test_route_body_caps(serve, pki, declared: bool) -> None:
     app = Application()
 
     @app.post("/default")
-    async def default(request: Request) -> Response:
+    async def default(request: AsyncRequest) -> Response:
         if "x-cap" in request.headers:
             request.set_max_body_size(int(request.headers["x-cap"]))
         return Response(text=str(len(await request.read())))
 
     @app.post("/upload", max_body_size=100_000)
-    async def upload(request: Request) -> Response:
+    async def upload(request: AsyncRequest) -> Response:
         return Response(text=str(len(await request.read())))
 
     @app.post("/tiny", max_body_size=10)
-    async def tiny(request: Request) -> Response:
+    async def tiny(request: AsyncRequest) -> Response:
         return Response(text=str(len(await request.read())))
 
     def send(p: Peer, path: str, size: int, headers: list[tuple[str, str]]) -> int:
@@ -337,7 +337,7 @@ async def test_websocket_tunnel_not_limited_by_max_body_size(serve, pki):
     app = Application()
 
     @app.websocket("/ws")
-    async def ws_handler(request: Request) -> Any:
+    async def ws_handler(request: AsyncRequest) -> Any:
         ws = await request.websocket()
         async for msg in ws:
             if msg.type is WSMsgType.TEXT:
@@ -420,7 +420,7 @@ async def test_partial_frame_stream_does_not_hold_the_connection(serve, pki, ack
 
 
 def _url_app() -> Application:
-    async def unmatched(request: Request, handler: Any) -> Response:
+    async def unmatched(request: AsyncRequest, handler: Any) -> Response:
         if request.match_info.route is not None:
             return await handler(request)
         if request.path != "*":  # request.url would answer 400 for a target that is not origin-form
@@ -430,11 +430,11 @@ def _url_app() -> Application:
     app = Application(middlewares=[unmatched])
 
     @app.get("/admin/{a}/{b}")
-    async def admin(request: Request) -> Response:
+    async def admin(request: AsyncRequest) -> Response:
         return Response(text=json.dumps({"route": "admin", "path": request.path, "url_path": request.url.path}))
 
     @app.get("/{rest:.*}")
-    async def echo(request: Request) -> Response:
+    async def echo(request: AsyncRequest) -> Response:
         u = request.url
         return Response(
             text=json.dumps(

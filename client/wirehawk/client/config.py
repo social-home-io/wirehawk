@@ -18,7 +18,7 @@ from wirehawk.tls import TLSConfig
 from wirehawk.websocket import WebSocketConfig
 
 from .addresses import AddressFilter, Resolver
-from .resolver import AsyncResolver
+from .resolver import NativeResolver
 
 __all__ = [
     "ClientConfig",
@@ -286,7 +286,7 @@ def _no_proxy_matches(entry: str, host: str, port: int | None) -> bool:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ClientConfig:
-    """Everything a :class:`~wirehawk.client.Client` needs.
+    """Everything a :class:`~wirehawk.client.SyncClient` needs.
 
     All fields have production-ready defaults; pass a ``ClientConfig`` or the
     same names as keyword arguments to the client constructor.
@@ -331,15 +331,15 @@ class ClientConfig:
     #: :class:`~wirehawk.client.AsyncClient`) and is not interrupted by the
     #: connect timeout (an overrun raises ``ConnectTimeout`` once it
     #: returns); a coroutine function is only accepted by ``AsyncClient``
-    #: (``Client`` raises ``TypeError``), which cancels it at the timeout.
+    #: (``SyncClient`` raises ``TypeError``), which cancels it at the timeout.
     #: Lookup time is taken off the connect timeout.
     #: TLS and the ``Host`` header still use the host name.
-    #: An :class:`~wirehawk.client.AsyncResolver` instead switches every
+    #: An :class:`~wirehawk.client.NativeResolver` instead switches every
     #: lookup of the client to the native c-ares resolver (no lookup
     #: threads, cancellable; see its docs): alone it does not pin requests,
     #: with ``address_filter`` its answers are vetted and pinned as above.
-    resolver: Resolver | AsyncResolver | None = None
-    #: Seconds this client reuses a system-resolver (or ``AsyncResolver``)
+    resolver: Resolver | NativeResolver | None = None
+    #: Seconds this client reuses a system-resolver (or ``NativeResolver``)
     #: answer for a host name in the lookups it makes itself to vet and pin
     #: requests (with ``address_filter``; a custom ``resolver`` is not
     #: cached, nor are the lookups of an unpinned connect). ``None`` or ``0``:
@@ -387,7 +387,7 @@ class ClientConfig:
         o.force_close = not self.limits.keepalive
         o.happy_eyeballs_delay = self.happy_eyeballs_delay
         o.local_address = self.local_address or ""
-        if isinstance(self.resolver, AsyncResolver):
+        if isinstance(self.resolver, NativeResolver):
             o.dns = self.resolver.to_native()
         if proxy is not None:
             o.proxy = proxy.to_native()

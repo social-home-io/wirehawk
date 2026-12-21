@@ -1,4 +1,4 @@
-"""Protocol-independent client logic shared by Client and AsyncClient.
+"""Protocol-independent client logic shared by SyncClient and AsyncClient.
 
 Everything here is sans-I/O: request building, cookie handling, proxy
 selection, the redirect/auth state machine (`_flow` driven by `SendFlow`),
@@ -54,18 +54,17 @@ from .config import (
 from .cookies import CookieJar
 from .encoding import FilesInput, RequestBodyEncoder
 from .models import REDIRECT_STATUSES, Request, Response, TooManyRedirects
-from .resolver import AsyncResolver
+from .resolver import NativeResolver
 
 if TYPE_CHECKING:
     from wirehawk._runtime.bridge import LoopBridge
 
-    from .interceptor import NativeResponseLike
 
 __all__ = [
     "USE_CLIENT_DEFAULT",
     "AuthArg",
     "AuthInput",
-    "BaseClient",
+    "Client",
     "ClientOptions",
     "FollowArg",
     "RequestKwargs",
@@ -103,7 +102,7 @@ FollowArg = bool | UseClientDefault
 class RequestKwargs(TypedDict, total=False):
     """Keyword arguments of ``request()``, ``stream()`` and the verb helpers (``get()``, ...).
 
-    Mirrors the keyword-only parameters of ``Client.request`` / ``AsyncClient.request``.
+    Mirrors the keyword-only parameters of ``SyncClient.request`` / ``AsyncClient.request``.
     """
 
     params: QueryParams
@@ -120,7 +119,7 @@ class RequestKwargs(TypedDict, total=False):
 
 
 class ClientOptions(TypedDict, total=False):
-    """Keyword options of ``Client(...)`` / ``AsyncClient(...)``.
+    """Keyword options of ``SyncClient(...)`` / ``AsyncClient(...)``.
 
     Every :class:`~wirehawk.client.ClientConfig` field (overriding the
     ``config`` argument), plus requests-style shortcuts: ``verify`` (bool or
@@ -150,7 +149,7 @@ class ClientOptions(TypedDict, total=False):
     happy_eyeballs_delay: float
     io_threads: int | None
     address_filter: AddressFilter | None
-    resolver: Resolver | AsyncResolver | None
+    resolver: Resolver | NativeResolver | None
     dns_cache_ttl: float | None
     # shortcuts
     verify: bool | str
@@ -223,7 +222,7 @@ def resolve_config(config: ClientConfig | None, overrides: Mapping[str, Any]) ->
 
 @dataclass(slots=True)
 class SendFlow:
-    """Drives :meth:`BaseClient._flow` for one ``send()``: the client only performs the I/O.
+    """Drives :meth:`Client._flow` for one ``send()``: the client only performs the I/O.
 
     >>> flow = client._begin_send(request, auth, follow)
     >>> while (done := flow.advance(transport(flow.outgoing))) is None:
@@ -252,9 +251,9 @@ class SendFlow:
         except BaseException:
             # TooManyRedirects, a refused redirect scheme, an auth flow error:
             # nobody gets this (streamed) response, so free its pool slot now.
-            response.close()
+            response._close()
             raise
-        response.close()  # superseded (redirect / auth retry): free its stream before the next send
+        response._close()  # superseded (redirect / auth retry): free its stream before the next send
         return None
 
 
@@ -291,8 +290,8 @@ class WebSocketOpen:
             raise WebSocketHandshakeError(f"server selected unexpected subprotocol {protocol!r}")
 
 
-#: Live clients, reset in a fork() child (see BaseClient._after_fork).
-_clients: weakref.WeakSet[BaseClient] = weakref.WeakSet()
+#: Live clients, reset in a fork() child (see Client._after_fork).
+_clients: weakref.WeakSet[Client] = weakref.WeakSet()
 
 
 @on_fork_child
@@ -301,8 +300,17 @@ def _reset_clients_after_fork() -> None:
         client._after_fork()
 
 
-class BaseClient:
-    """State and request-building shared by the sync and async clients."""
+class Client:
+    """The common base of :class:`~wirehawk.client.SyncClient` and :class:`~wirehawk.client.AsyncClient`.
+
+    It holds everything that doesn't depend on the form: the configuration
+    (:attr:`config`), :attr:`auth`, :attr:`cookies`, :attr:`headers`,
+    :attr:`base_url`, :meth:`build_request`, :meth:`clear_dns_cache` and
+    :attr:`is_closed`. Sending, streaming, WebSockets and closing block in
+    ``SyncClient`` and are awaited in ``AsyncClient``, so they live only there.
+    Use ``Client`` in annotations that accept either form; it cannot be
+    instantiated itself.
+    """
 
     #: Whether ``ClientConfig.resolver`` may be a coroutine function (only the async client awaits it).
     _awaits_resolver: ClassVar[bool] = True
@@ -315,6 +323,10 @@ class BaseClient:
         cookies: Mapping[str, str] | None = None,
         **overrides: Unpack[ClientOptions],
     ) -> None:
+        if type(self) is Client:
+            raise TypeError(
+                "Client is the common base of the two client forms; use SyncClient (blocking) or AsyncClient (asyncio)"
+            )
         self.config: ClientConfig = resolve_config(config, overrides)
         cfg = self.config
         if cfg.resolver is not None and not self._awaits_resolver and _is_async_callable(cfg.resolver):
@@ -342,9 +354,9 @@ class BaseClient:
         self._bridge: LoopBridge | None = None  # last event loop bridge (async client)
         self._default_options: list[_core.RequestOptions | None] = [None, None]  # [stream=False, True]
         #: Resolve and vet in Python, then pin the native connect (see addresses.py).
-        #: An AsyncResolver alone resolves inside the native connect instead (resolver.py).
+        #: A NativeResolver alone resolves inside the native connect instead (resolver.py).
         self._pinning = cfg.address_filter is not None or (
-            cfg.resolver is not None and not isinstance(cfg.resolver, AsyncResolver)
+            cfg.resolver is not None and not isinstance(cfg.resolver, NativeResolver)
         )
         self._dns_cache = DNSCache(cfg.dns_cache_ttl)
         _clients.add(self)
@@ -566,7 +578,7 @@ class BaseClient:
         return vet(url.host, url.effective_port, check_resolver_result(url.host, result), self.config.address_filter)
 
     def _native_answer(self, url: URL, addresses: list[str], started_ns: int) -> tuple[IPAddress, ...]:
-        """An :class:`AsyncResolver` answer for ``url``'s host, stored in this client's DNS cache.
+        """An :class:`NativeResolver` answer for ``url``'s host, stored in this client's DNS cache.
 
         ``started_ns``: ``time.monotonic_ns()`` no later than the (possibly
         shared) lookup started, see :meth:`DNSCache.put`.
@@ -665,7 +677,7 @@ class BaseClient:
         return Request(method, url.without_fragment(), headers, content, request.timeout, request.http_version)
 
     def _flow(self, request: Request, auth: Auth, redirects: RedirectConfig) -> Generator[Request, Response, Response]:
-        """Sans-I/O driver: yields requests to send, receives responses."""
+        """Sans-I/O driver: yields requests to send, receives responses (all of the client's form)."""
         history: list[Response] = []
         no_auth = type(auth) is NoAuth
         auth_origin = request.url.origin
@@ -728,14 +740,6 @@ class BaseClient:
         for _ in range(retries.connect_retries):
             yield delay
             delay *= 2
-
-    def _response(
-        self, native: NativeResponseLike, request: Request, elapsed: float, bridge: LoopBridge | None = None
-    ) -> Response:
-        """Wrap a native (or intercepted) response and store its cookies."""
-        response = Response(native, request, elapsed=elapsed, codec=self.config.json, bridge=bridge)
-        self._store_cookies(response)
-        return response
 
     # ------------------------------------------------------------ websocket
     def _ws_target(self, url: str | URL) -> URL:

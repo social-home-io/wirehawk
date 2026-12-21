@@ -6,6 +6,7 @@ import asyncio
 import contextvars
 import functools
 import logging
+import threading
 import time
 import traceback
 from collections.abc import Awaitable, Callable
@@ -22,7 +23,7 @@ from ._channel import AsyncChannel, SyncChannel
 from ._prepare import ResponsePrepare
 from .access_log import access_log_args, log_safe
 from .exceptions import HTTPException, HTTPMethodNotAllowed, HTTPNotFound, HTTPRequestEntityTooLarge
-from .request import BaseRequest, Request, SyncRequest
+from .request import AsyncRequest, Request, SyncRequest
 from .response import Response, StreamResponse, request_json_codec
 from .routing import AsyncRouteHandler, MatchInfo, Route, SyncRouteHandler
 
@@ -32,6 +33,9 @@ if TYPE_CHECKING:
 __all__ = ["AsyncDispatcher", "ThreadedDispatcher"]
 
 log = logging.getLogger("wirehawk.web")
+
+#: ``dispatcher``: the dispatcher whose plain handler this thread runs (a server's stop() must not wait there).
+_handler_thread = threading.local()
 
 #: At most one "access log formatter failed" error per this many seconds.
 _FORMATTER_ERROR_INTERVAL = 60.0
@@ -83,7 +87,7 @@ class _DispatchBase:
         self.access_formatter = access.formatter
         self.formatter_errors = _ErrorRateLimit(_FORMATTER_ERROR_INTERVAL)
 
-    def error_response(self, request: BaseRequest, exc: BaseException) -> Response | None:
+    def error_response(self, request: Request, exc: BaseException) -> Response | None:
         """None when the protocol already handles the 413 from a failed body read."""
         if isinstance(exc, HTTPRequestEntityTooLarge) and request._body_rejected:
             if request._channel.started:
@@ -97,7 +101,7 @@ class _DispatchBase:
             return Response(status=500, text=text)
         return Response(status=500, text="500: Internal Server Error")
 
-    def aborted_failure(self, request: BaseRequest, exc: Exception) -> None:
+    def aborted_failure(self, request: Request, exc: Exception) -> None:
         """A handler raised after its request was aborted: nothing is sent; only real failures are logged."""
         # An HTTP error cannot be sent any more. A write to the dropped
         # exchange fails as closed, but so may an outbound connection of the
@@ -109,14 +113,14 @@ class _DispatchBase:
             return
         log.error("Error handling %s %s", request.method, log_safe(request.raw_path), exc_info=exc)
 
-    def no_route(self, request: BaseRequest, allowed: frozenset[str]) -> Response:
+    def no_route(self, request: Request, allowed: frozenset[str]) -> Response:
         if request._body_too_large():  # the server-wide cap applies to unrouted requests
             return HTTPRequestEntityTooLarge().to_response()
         if allowed:
             return HTTPMethodNotAllowed(request.method, allowed).to_response()
         return HTTPNotFound().to_response()
 
-    def finalize(self, request: BaseRequest, response: object) -> StreamResponse | None:
+    def finalize(self, request: Request, response: object) -> StreamResponse | None:
         """Validate a handler result; ``None`` means nothing to send (WebSocket)."""
         if response is None:
             if request._websocket is not None:
@@ -124,6 +128,10 @@ class _DispatchBase:
             raise TypeError(f"handler for {request.method} {request.path} returned None")
         if not isinstance(response, StreamResponse):
             raise TypeError(f"handler returned {type(response).__name__}, expected a Response")
+        if request._websocket is not None:
+            # The upgrade was the response: one returned after it cannot be sent.
+            # Ended like a None result (closed normally, logged as 101).
+            return None
         return response
 
     def cancel_hook_tasks(self) -> None:
@@ -137,7 +145,9 @@ class _DispatchBase:
         """The server stopped: forget its on_response_prepare snapshot."""
         ResponsePrepare.uninstall(self.app, self.prepare)
 
-    def log_access(self, request: BaseRequest, response: StreamResponse | None, start: float) -> None:
+    def log_access(self, request: Request, response: StreamResponse | None, start: float) -> None:
+        """Log the finished exchange (and release its channel's response records, see :func:`_release`)."""
+        sent = _release(request)
         logger = self.access_log
         if logger is None:
             return
@@ -146,6 +156,10 @@ class _DispatchBase:
             return
         if request.aborted:
             response = None
+        elif response is not None and sent is not None:
+            # Another response went out complete before this one was returned
+            # or raised (which could not be sent then): log the one the client got.
+            response = sent
         formatter = self.access_formatter
         if formatter is None:  # lazy %-args: the line is built only if a handler takes the record
             fmt, args = access_log_args(request, response, duration)
@@ -174,12 +188,12 @@ class AsyncDispatcher(_DispatchBase):
         self.workers = workers  # native pool: sync handlers that send their own response
         self.chain = self._build_chain()
 
-    def _build_chain(self) -> Callable[[Request], Awaitable[Any]] | None:
+    def _build_chain(self) -> Callable[[AsyncRequest], Awaitable[Any]] | None:
         """Compose middlewares around the route handler; ``None`` when there are none (fast path)."""
         if not self.app.middlewares:
             return None
 
-        async def call_route(request: Request) -> Any:
+        async def call_route(request: AsyncRequest) -> Any:
             route = request.match_info.route
             if route is None:
                 _raise_unmatched(request)
@@ -197,18 +211,18 @@ class AsyncDispatcher(_DispatchBase):
                 if sreq._websocket is not None:
                     request._websocket = sreq._websocket
 
-        handler: Callable[[Request], Awaitable[Any]] = call_route
+        handler: Callable[[AsyncRequest], Awaitable[Any]] = call_route
         for mw in reversed(self.app.middlewares):
             # Async mode: every middleware is async (the Server checks it), so the
             # partial is the async rest of the chain. A Callable type cannot name
             # its parameters: mypy does not know about `handler=`.
             chained = functools.partial(mw, handler=handler)  # type: ignore[call-arg]
-            handler = cast("Callable[[Request], Awaitable[Any]]", chained)
+            handler = cast("Callable[[AsyncRequest], Awaitable[Any]]", chained)
         return handler
 
     # Called by the native bridge, on the loop thread, once per request.
     def __call__(self, ex: _core.Exchange) -> None:
-        request = Request(AsyncChannel(ex, self.bridge), self.app, MatchInfo())
+        request = AsyncRequest(AsyncChannel(ex, self.bridge), self.app, MatchInfo())
         match = self.router.resolve(ex.method, request.path)
         route = match.route
         if route is not None and route.max_body_size is not None:
@@ -237,10 +251,10 @@ class AsyncDispatcher(_DispatchBase):
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)
 
-    async def _unmatched(self, request: Request) -> Response:
+    async def _unmatched(self, request: AsyncRequest) -> Response:
         return self.no_route(request, request.match_info.allowed)
 
-    async def _run(self, request: Request, handler: Callable[[Request], Awaitable[Any]]) -> None:
+    async def _run(self, request: AsyncRequest, handler: Callable[[AsyncRequest], Awaitable[Any]]) -> None:
         start = time.perf_counter()
         if self.codec is not None:
             request_json_codec.set(self.codec)  # this task's own context: no reset needed
@@ -250,11 +264,12 @@ class AsyncDispatcher(_DispatchBase):
             if not request._channel.aborted:  # aborted: the result is ignored
                 response = self.finalize(request, result)
                 if response is not None:
-                    await response.send_async(request)
+                    await response._send_async(request)
                 else:  # WebSocket handler returned: end the session if it did not
                     await self._close_websocket(request, CloseCode.NORMAL)
         except asyncio.CancelledError:
             request._channel.abort()
+            _release(request)
             raise
         except Exception as exc:
             if request._channel.aborted:
@@ -266,7 +281,7 @@ class AsyncDispatcher(_DispatchBase):
             raise
         self.log_access(request, response, start)
 
-    async def _close_websocket(self, request: Request, code: CloseCode) -> None:
+    async def _close_websocket(self, request: AsyncRequest, code: CloseCode) -> None:
         ws = request._websocket
         if ws is None or ws.closed:
             return
@@ -281,7 +296,7 @@ class AsyncDispatcher(_DispatchBase):
         except Exception:
             ws.abort()
 
-    async def _fail(self, request: Request, exc: Exception) -> StreamResponse | None:
+    async def _fail(self, request: AsyncRequest, exc: Exception) -> StreamResponse | None:
         if request._websocket is not None:
             log.error("WebSocket handler failed", exc_info=exc)
             await self._close_websocket(request, CloseCode.INTERNAL_ERROR)
@@ -293,14 +308,15 @@ class AsyncDispatcher(_DispatchBase):
             request.abort()
             return response
         try:
-            await response.send_async(request)
+            await response._send_async(request)
         except Exception as exc2:
             _log_error_page_failure(request, response, exc2)
             request.abort()
         return response
 
-    def _run_sync(self, request: Request, route: Route) -> None:
+    def _run_sync(self, request: AsyncRequest, route: Route) -> None:
         """Plain handler without middlewares: the whole exchange runs in the worker thread."""
+        _handler_thread.dispatcher = self
         sreq = _sync_view(request)
         start = time.perf_counter()
         response: StreamResponse | None = None
@@ -310,7 +326,7 @@ class AsyncDispatcher(_DispatchBase):
             if not sreq._channel.aborted:
                 response = self.finalize(sreq, result)
                 if response is not None:
-                    response.send_sync(sreq)
+                    response._send_sync(sreq)
                 else:
                     _close_websocket_sync(sreq, CloseCode.NORMAL)
         except Exception as exc:
@@ -322,6 +338,16 @@ class AsyncDispatcher(_DispatchBase):
             if token is not None:
                 request_json_codec.reset(token)
         self.log_access(sreq, response, start)
+
+    def runs_handler(self, task: asyncio.Task[Any]) -> bool:
+        """Is ``task`` one of this dispatcher's request tasks (a handler and its middlewares)?
+
+        Asked only by ``stop()``: the request path pays nothing for it.
+        """
+        frame = getattr(task.get_coro(), "cr_frame", None)
+        return (
+            frame is not None and frame.f_code is AsyncDispatcher._run.__code__ and frame.f_locals.get("self") is self
+        )
 
     async def drain(self, timeout: float) -> None:
         """Wait up to ``timeout`` seconds for the running handler tasks."""
@@ -363,6 +389,7 @@ class ThreadedDispatcher(_DispatchBase):
         return cast("SyncRouteHandler", route.call)(request)
 
     def __call__(self, ex: _core.Exchange) -> None:
+        _handler_thread.dispatcher = self
         request = SyncRequest(SyncChannel(ex), self.app, MatchInfo())
         start = time.perf_counter()
         response: StreamResponse | None = None
@@ -376,7 +403,7 @@ class ThreadedDispatcher(_DispatchBase):
             if not request._channel.aborted:
                 response = self.finalize(request, result)
                 if response is not None:
-                    response.send_sync(request)
+                    response._send_sync(request)
                 else:
                     _close_websocket_sync(request, CloseCode.NORMAL)
         except Exception as exc:
@@ -390,14 +417,14 @@ class ThreadedDispatcher(_DispatchBase):
         self.log_access(request, response, start)
 
 
-def _raise_unmatched(request: BaseRequest) -> NoReturn:
+def _raise_unmatched(request: Request) -> NoReturn:
     """404/405 for a request without a route; 413 first if its declared body is over the server's cap."""
     if request._body_too_large():
         raise HTTPRequestEntityTooLarge()
-    request.match_info.raise_unmatched(request.method)
+    request.match_info._raise_unmatched(request.method)
 
 
-def _sync_view(request: Request) -> SyncRequest:
+def _sync_view(request: AsyncRequest) -> SyncRequest:
     """A blocking view of an async request (shares state and match info)."""
     sreq = SyncRequest(SyncChannel(request._channel.exchange, request._channel), request.app, request.match_info)
     sreq._other_view_rejected = request._body_rejected
@@ -405,11 +432,26 @@ def _sync_view(request: Request) -> SyncRequest:
     return sreq
 
 
-def _abort(request: BaseRequest) -> None:
+def _abort(request: Request) -> None:
     """Drop the exchange (and an accepted WebSocket) without answering."""
     if request._websocket is not None:
         request._websocket.abort()
     request._channel.abort()
+    _release(request)
+
+
+def _release(request: Request) -> StreamResponse | None:
+    """The exchange is over: drop the channel's references to responses; returns the one that was sent.
+
+    A prepared stream holds its channel, so a channel pointing back at it
+    (``response``, ``prepare_state``) would leave the channel, its native
+    exchange and the response to the cyclic garbage collector.
+    """
+    channel = request._channel
+    sent: StreamResponse | None = channel.response
+    channel.response = None
+    channel.prepare_state = None
+    return sent
 
 
 def _send_error_sync(d: _DispatchBase, request: SyncRequest, exc: Exception) -> StreamResponse | None:
@@ -427,14 +469,14 @@ def _send_error_sync(d: _DispatchBase, request: SyncRequest, exc: Exception) -> 
         request.abort()
         return response
     try:
-        response.send_sync(request)
+        response._send_sync(request)
     except Exception as exc2:
         _log_error_page_failure(request, response, exc2)
         request.abort()
     return response
 
 
-def _log_error_page_failure(request: BaseRequest, response: StreamResponse, exc: Exception) -> None:
+def _log_error_page_failure(request: Request, response: StreamResponse, exc: Exception) -> None:
     """Log an error page that an on_response_prepare hook refused (I/O failures stay quiet)."""
     if not response._hooks_failed(request):
         return

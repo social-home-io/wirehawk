@@ -5,13 +5,13 @@
 See [WebSockets](websockets.md) for receive timeouts, heartbeat settings and close codes.
 
 ```python
-from wirehawk.web import Application, Request, Response, SyncRequest, json_response
+from wirehawk.web import Application, AsyncRequest, Response, SyncRequest, json_response
 
 app = Application()
 
 
 @app.get("/hello/{name}")
-async def hello(request: Request) -> Response:  # async handler
+async def hello(request: AsyncRequest) -> Response:  # async handler
     return Response(text=f"hello {request.match_info['name']}")
 
 
@@ -21,7 +21,7 @@ def report(request: SyncRequest) -> Response:  # blocking handler: runs on worke
 
 
 @app.websocket("/ws")
-async def ws(request: Request) -> None:  # HTTP/1.1 upgrade or HTTP/2 extended CONNECT
+async def ws(request: AsyncRequest) -> None:  # HTTP/1.1 upgrade or HTTP/2 extended CONNECT
     sock = await request.websocket(subprotocols=["chat"])
     async for msg in sock:
         if isinstance(msg.data, str):  # TEXT; BINARY messages carry bytes
@@ -32,7 +32,8 @@ app.run()
 ```
 
 Also included: routing with `{param}` / `{param:regex}`, middlewares,
-`StreamResponse`, `FileResponse` (ETag, Last-Modified, Range), safe static
+`AsyncStreamResponse` / `SyncStreamResponse`, `FileResponse` (ETag,
+Last-Modified, Range), safe static
 files, Server-Sent Events, multipart forms, cookies, lifecycle hooks and
 graceful shutdown.
 
@@ -79,6 +80,212 @@ Execution modes: `AUTO` (asyncio loop; `async def` handlers on the loop, plain
 `def` handlers on native worker threads) or `THREADED` (no event loop, lowest
 overhead for blocking code).
 
+## Running the server
+
+`app.run()` (or `run_app(app)`) serves until SIGINT or SIGTERM and is the
+usual entry point of a server process. To start and stop a server from your
+own code, use the server class of your code's form: `AsyncServer` from
+asyncio code, `SyncServer` from blocking code. Both have the same methods
+(awaited on `AsyncServer`, blocking on `SyncServer`) and both serve every
+execution mode.
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+import asyncio
+
+from wirehawk.web import AsyncServer
+
+
+async def main() -> None:
+    server = AsyncServer(app)  # or app.make_async_server(config)
+    await server.start()  # startup hooks, bind, accept
+    print(server.addresses[0].url)
+    ...
+    await server.stop()  # graceful: shutdown hooks, grace period, cleanup hooks
+
+
+asyncio.run(main())
+# or: asyncio.run(AsyncServer(app).run())  serves until SIGINT/SIGTERM
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk.web import SyncServer
+
+server = SyncServer(app)  # or app.make_sync_server(config)
+server.start()  # startup hooks, bind, accept; returns once it accepts
+print(server.addresses[0].url)
+...
+server.stop()  # graceful: shutdown hooks, grace period, cleanup hooks
+
+# or: SyncServer(app).run()  serves until SIGINT/SIGTERM (what app.run() does)
+```
+
+:::
+::::
+
+| Method | `AsyncServer` | `SyncServer` |
+| --- | --- | --- |
+| `start()` | `await server.start()` | `server.start()` |
+| `stop()` | `await server.stop()` (does nothing if not running) | `server.stop()` |
+| `serve_forever()` | starts if needed, serves until `request_stop()`, `stop()` or cancellation, then stops | starts if needed, serves until `request_stop()` or `stop()`, then stops |
+| `run()` | `serve_forever()` with SIGINT/SIGTERM handlers on the running loop | `serve_forever()` with SIGINT/SIGTERM handlers; forks worker processes when `WorkersConfig.processes > 1` |
+
+Both `run()` methods restore the signal handlers they replaced when they
+return, including `SIG_IGN` and (`AsyncServer`) a handler the loop had for
+the signal.
+
+`Server` is their common base: `app`, `config`, `addresses`, `mode`,
+`running`, `connection_count` and `request_stop()` (thread- and
+signal-safe; a request made before or during startup is honoured once the
+server serves). Use it in annotations that accept either form;
+`Server(app)` raises `TypeError`.
+
+Where the code runs:
+
+- `AUTO` mode: `AsyncServer` runs on the calling event loop. `SyncServer`
+  runs its own event loop (made by `ExecutionConfig.loop_factory`): `run()`
+  (and so `app.run()` and `run_app()`) runs it on the calling thread, so
+  startup hooks on the main thread can add loop signal handlers;
+  `start()` and `serve_forever()` run it on a background thread. Lifecycle
+  hooks and `async def` handlers run on that loop, plain `def` handlers on
+  worker threads.
+- `THREADED` mode: handlers run on native worker threads and the lifecycle
+  hooks on the server's own hook loop thread, whichever class drives it.
+  `AsyncServer` runs the blocking start and stop steps in a worker thread, so
+  the calling loop keeps running; a cancelled `start()` waits for the step
+  to finish and then stops the server again.
+
+`start()` and `stop()` run one at a time, in both classes: a `start()` made
+while a `stop()` runs waits for it to finish and then starts the server
+again, and a second `stop()` returns once the server is stopped.
+
+A handler or startup hook cannot stop its own server with `stop()`: the stop
+would wait for that handler or hook, so the call raises `RuntimeError`. Call
+`server.request_stop()` instead; `serve_forever()` and `run()` then stop the
+server. To fail the start, raise from the startup hook. A `stop()` from a
+shutdown or cleanup hook does nothing, since the server is stopping already.
+Likewise, a `start()` from a handler or lifecycle hook raises `RuntimeError`.
+
+Worker processes (`WorkersConfig.processes > 1`) are forked by
+`SyncServer.run()` (and so `app.run()` and `run_app()`) only.
+`AsyncServer.run()` raises `TypeError` for them, because a process with a
+running event loop cannot fork safely; `start()` and `serve_forever()` of
+either class serve in the current process.
+
+## Sync and async classes
+
+Every server class whose methods block in one form and are awaited in the
+other comes as a pair with the same method names, plus a common base for
+annotations that accept either form. The base cannot be instantiated.
+
+| Area | Common base | Async form | Sync form |
+| --- | --- | --- | --- |
+| Requests | `Request` | `AsyncRequest` (`async def` handlers) | `SyncRequest` (`def` handlers) |
+| Class-based views | `View` | `AsyncView` | `SyncView` |
+| Middleware classes | `Middleware` | `AsyncMiddleware` (`AUTO` mode) | `SyncMiddleware` (`THREADED` mode) |
+| Streaming responses | `StreamResponse` | `AsyncStreamResponse` | `SyncStreamResponse` |
+| Request body streams | `BodyReader` | `AsyncBodyReader` | `SyncBodyReader` |
+| Multipart readers | `MultipartReader` | `AsyncMultipartReader` | `SyncMultipartReader` |
+| Multipart parts | `BodyPartReader` | `AsyncBodyPartReader` | `SyncBodyPartReader` |
+| WebSockets | `WebSocket` | `AsyncWebSocket` | `SyncWebSocket` |
+| Servers | `Server` | `AsyncServer` | `SyncServer` |
+
+The [migration guide](migration.md) lists the renames from earlier versions.
+
+## Middlewares
+
+A middleware wraps the handler chain: it receives the request and the rest
+of the chain as `handler`, and returns a response. Its form follows the
+execution mode: async middlewares in `AUTO` mode (they also wrap plain `def`
+handlers there), blocking middlewares in `THREADED` mode. The server refuses
+a middleware of the other form when it starts, with a `TypeError` that names
+the mode it needs.
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+from wirehawk.web import Application, AsyncMiddleware, AsyncRequest, HTTPUnauthorized, StreamResponse
+from wirehawk.web.middleware import AsyncHandler
+
+
+async def timing(request: AsyncRequest, handler: AsyncHandler) -> StreamResponse:
+    response = await handler(request)
+    response.headers["X-Handled"] = "1"
+    return response
+
+
+class RequireToken(AsyncMiddleware):
+    def __init__(self, token: str) -> None:
+        self.token = token
+
+    async def __call__(self, request: AsyncRequest, handler: AsyncHandler) -> StreamResponse:
+        if request.headers.get("Authorization") != f"Bearer {self.token}":
+            raise HTTPUnauthorized()
+        return await handler(request)
+
+
+app = Application(middlewares=[timing, RequireToken("secret")])
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk.web import (
+    Application,
+    ExecutionConfig,
+    ExecutionMode,
+    HTTPUnauthorized,
+    ServerConfig,
+    StreamResponse,
+    SyncMiddleware,
+    SyncRequest,
+)
+from wirehawk.web.middleware import SyncHandler
+
+
+def timing(request: SyncRequest, handler: SyncHandler) -> StreamResponse:
+    response = handler(request)
+    response.headers["X-Handled"] = "1"
+    return response
+
+
+class RequireToken(SyncMiddleware):
+    def __init__(self, token: str) -> None:
+        self.token = token
+
+    def __call__(self, request: SyncRequest, handler: SyncHandler) -> StreamResponse:
+        if request.headers.get("Authorization") != f"Bearer {self.token}":
+            raise HTTPUnauthorized()
+        return handler(request)
+
+
+config = ServerConfig(execution=ExecutionConfig(mode=ExecutionMode.THREADED))
+app = Application(config=config, middlewares=[timing, RequireToken("secret")])
+```
+
+:::
+::::
+
+The chain passes `handler` by keyword, so the parameter must be named
+`handler`. `Middleware` is the common base of the two classes, for
+`isinstance()` checks and annotations; it declares no `__call__` and cannot be
+instantiated.
+
 See [request limits and state](requests.md), [class-based views](views.md) and [access logging](logging.md).
 
 ## Response hooks
@@ -88,16 +295,16 @@ As in aiohttp, the server calls `hook(request, response)` just before it
 sends the status line and headers.
 
 ```python
-from wirehawk.web import Application, BaseRequest, StreamResponse
+from wirehawk.web import Application, Request, StreamResponse
 
 app = Application()
 
 
-async def security_headers(request: BaseRequest, response: StreamResponse) -> None:
+async def security_headers(request: Request, response: StreamResponse) -> None:
     response.headers.setdefault("X-Frame-Options", "DENY")
 
 
-def nosniff(request: BaseRequest, response: StreamResponse) -> None:
+def nosniff(request: Request, response: StreamResponse) -> None:
     response.headers["X-Content-Type-Options"] = "nosniff"
 
 
@@ -107,16 +314,17 @@ app.on_response_prepare += [security_headers, nosniff]
 Hooks run once per response in registration order. They can change headers,
 cookies, `status` and a `Response` object's `body`. The following responses go through the hooks.
 
-- Handler and middleware responses, including `StreamResponse.prepare()`
-  before it sends headers and streams supplied as `content=` iterables.
+- Handler and middleware responses, including `AsyncStreamResponse.prepare()` and
+  `SyncStreamResponse.prepare()` before they send headers, and streams
+  supplied as `content=` iterables.
 - `FileResponse` and static files, including 206, 304 and 416 responses.
   The content type, ETag, content length and range are already known.
 - `HTTPException` responses, the 500 page of a failing handler and
   unmatched 404 and 405 responses.
 
 Both `async def` and plain `def` hooks work with sync and async handlers in
-both execution modes. Each hook receives the handler's `Request` or
-`SyncRequest`. Plain hooks run in the sending thread, so avoid blocking
+both execution modes. Each hook receives the handler's `AsyncRequest` or
+`SyncRequest` (annotate it with their common base `Request`). Plain hooks run in the sending thread, so avoid blocking
 the event loop. When a worker thread sends a response, it waits while
 async hooks run on the event loop with the worker's context variables.
 In `THREADED` mode, prefer plain hooks because all async hooks share the
@@ -139,7 +347,8 @@ compression are both disabled, the server skips this step entirely.
 - If a hook raises, the server discards the response and all its changes.
   The resulting 500 or the hook's `HTTPException` goes through the hooks
   again. If they fail on the error response, the connection closes.
-  You cannot retry a failed `prepare()`.
+  You cannot retry a failed `prepare()`, not even from an async middleware
+  around a sync handler.
 - Header fields added or changed by a hook must have token names and
   RFC 9110 values without control characters or leading or trailing
   whitespace. Invalid fields cause a 500 because HTTP/2 and HTTP/3 would
@@ -177,6 +386,109 @@ client still receives the native 413.
 A 413 raised in Python before reading the body runs each hook once.
 This includes requests that exceed the server-wide limit and match no route.
 
+## Streaming responses
+
+A streamed response sends its body in pieces. Pass `content=` (an iterable,
+or an async iterable in `async def` handlers) to any `StreamResponse` and
+return it, or drive it yourself with the class of the handler's form:
+`AsyncStreamResponse` in `async def` handlers and `SyncStreamResponse` in
+plain `def` handlers, in both execution modes. Both have the same
+`prepare()`, `write()` and `write_eof()`; the async class awaits them, the
+sync class blocks.
+
+```python
+from wirehawk.web import AsyncStreamResponse, AsyncRequest, SyncRequest, SyncStreamResponse
+
+
+@app.get("/report.csv")
+async def report(request: AsyncRequest) -> AsyncStreamResponse:
+    resp = AsyncStreamResponse(content_type="text/csv")
+    await resp.prepare(request)  # runs the on_response_prepare hooks, sends the head
+    async for row in rows():
+        await resp.write(row)  # waits while the client is slow to read
+    await resp.write_eof()  # optional: write_eof(trailers={...})
+    return resp
+
+
+@app.get("/export.csv")
+def export(request: SyncRequest) -> SyncStreamResponse:
+    resp = SyncStreamResponse(content_type="text/csv")
+    resp.prepare(request)
+    for row in sync_rows():
+        resp.write(row)  # blocks this worker thread while the client is slow to read
+    resp.write_eof()
+    return resp
+```
+
+Both classes behave the same:
+
+- Without a `Content-Length` header the body is chunked on HTTP/1.1; with one,
+  the declared length is enforced. HTTP/2 and HTTP/3 stream the same way.
+- `prepare()` runs the `on_response_prepare` hooks once; calling it again does
+  nothing. `write()` before `prepare()` and after `write_eof()` raise
+  `RuntimeError`; empty writes are skipped and `write_eof()` is idempotent.
+- Return the response from the handler. If the handler did not call
+  `write_eof()`, the server writes any `content=` and finishes the response
+  (for a sync handler behind async middlewares, on the event loop).
+- An exception after `prepare()` is too late for an error page: the server
+  drops the exchange (see [request limits](requests.md), "Aborting a request").
+- The same goes for any other response sent once a stream was prepared: a
+  `Response`, `FileResponse`, `EventSourceResponse` or second stream that the
+  handler, a middleware or an error handler returns instead (a 504 from a
+  timeout middleware, say) cannot replace headers that are already out. The
+  server aborts the exchange as `request.abort()` does: HTTP/1.x closes the
+  connection, HTTP/2 and HTTP/3 reset the stream, so the client never waits
+  for the rest of the 200, and the access log shows `aborted`, not the
+  replacement's status. This holds even when the stream starts while the
+  replacement is still running its `on_response_prepare` hooks or reading its
+  file. If the stream was complete already (`write_eof()` returned), the
+  client has its whole response: nothing is aborted, the replacement is
+  dropped and the access log shows the stream's status. Sync and async
+  handlers and middlewares behave alike.
+- Writes are flow controlled: `write()` returns once the chunk was handed
+  over, waiting while the client is slow.
+
+A blocked `SyncStreamResponse.write()` holds its worker thread, and the pool
+of handler threads is finite (`execution.handler_threads`, by default
+`min(32, CPU count + 4)`). A client that stops reading keeps the thread until
+`timeouts.write` expires (60 seconds by default), so a few stalled readers can
+use up the pool and delay every other sync handler. For slow or untrusted
+readers, stream from an `async def` handler: a waiting `await write()` holds
+no thread.
+
+`prepare()` takes the request of its own form: `AsyncStreamResponse.prepare()`
+with a `SyncRequest` raises `TypeError` ("use SyncStreamResponse in sync
+handlers"), and `SyncStreamResponse.prepare()` with an `AsyncRequest` raises
+`TypeError` ("use AsyncStreamResponse in async handlers").
+
+Only streaming by hand is form-specific. Any response may be returned from
+either kind of handler and the server sends it: `Response`, `json_response()`,
+`FileResponse`, `EventSourceResponse`, a plain `StreamResponse(content=...)`,
+and an unprepared `AsyncStreamResponse` or `SyncStreamResponse`.
+`StreamResponse` is the common base of every response class and the type for
+annotations that accept any response (handlers, middlewares, views,
+`on_response_prepare` hooks, access log formatters). It has no `prepare()`,
+`write()` or `write_eof()`, and neither do the complete responses
+(`Response`, `FileResponse`, `EventSourceResponse`), which derive from it
+directly: to send a body by hand, use the streaming class of the handler's form.
+
+### Migrating to `AsyncStreamResponse` / `SyncStreamResponse`
+
+- Manual async streaming moved from `StreamResponse` to `AsyncStreamResponse`
+  (same async `prepare()`, `write()` and `write_eof()`). There is no alias:
+  `StreamResponse(...).prepare()` is an `AttributeError`.
+- `SyncStreamResponse` is new: the same methods, blocking, for `def` handlers.
+- `StreamResponse` is now the form-neutral base. Annotations such as
+  `-> StreamResponse` on handlers and middlewares and
+  `response: StreamResponse` in hooks and access log formatters keep working,
+  as does returning `StreamResponse(content=...)`.
+- `Response`, `FileResponse` and `EventSourceResponse` no longer have
+  `prepare()` / `write()` / `write_eof()` (aiohttp lets you prepare a
+  `Response` by hand). Return them, or stream with `AsyncStreamResponse` or
+  `SyncStreamResponse`.
+- The server's internal `send_async()` / `send_sync()` hooks on the response
+  classes are private now (`_send_async()` / `_send_sync()`); don't call them.
+
 ## HTTP exceptions
 
 Handlers raise `HTTPException` subclasses named as in aiohttp
@@ -196,7 +508,7 @@ or an HTTP/2 stream is reset, an `async def` handler keeps running (it gets
 no `CancelledError`) and a `def` handler is not interrupted. Both run to
 completion and their response is discarded; only server shutdown cancels
 handlers. There is no disconnect event: a handler notices when writing a
-streamed response (`StreamResponse.write()`) or reading the request body
-raises `ConnectionClosedError`. A generator or async generator passed as
+streamed response (`AsyncStreamResponse.write()` or `SyncStreamResponse.write()`) or reading
+the request body raises `ConnectionClosedError`. A generator or async generator passed as
 `StreamResponse(content=...)` stops at the first failed write and is closed
 right away, so its `finally` blocks run.

@@ -7,16 +7,17 @@ import os
 from pathlib import Path
 
 import pytest
-from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
 from wirehawk.web import (
     Application,
+    AsyncRequest,
+    AsyncStreamResponse,
     CompressionConfig,
     EventSourceResponse,
     ExecutionMode,
     FileResponse,
     HTTPBadRequest,
     HTTPFound,
-    Request,
     Response,
     RouteTableDef,
     ServerLimits,
@@ -29,12 +30,12 @@ routes = RouteTableDef()
 
 
 @routes.get("/")
-async def index(request: Request) -> Response:
+async def index(request: AsyncRequest) -> Response:
     return Response(text="hello")
 
 
 @routes.get("/users/{id:\\d+}", name="user")
-async def user(request: Request) -> Response:
+async def user(request: AsyncRequest) -> Response:
     return json_response({"id": int(request.match_info["id"]), "q": request.query})
 
 
@@ -44,7 +45,7 @@ def sync_handler(request: SyncRequest) -> Response:
 
 
 @routes.post("/echo")
-async def echo(request: Request) -> Response:
+async def echo(request: AsyncRequest) -> Response:
     return Response(body=await request.read(), content_type=request.content_type or "application/octet-stream")
 
 
@@ -54,7 +55,7 @@ def sync_echo(request: SyncRequest) -> Response:
 
 
 @routes.post("/count")
-async def count(request: Request) -> Response:
+async def count(request: AsyncRequest) -> Response:
     total = 0
     async for chunk in request.iter_chunks():
         total += len(chunk)
@@ -62,7 +63,7 @@ async def count(request: Request) -> Response:
 
 
 @routes.post("/form")
-async def form(request: Request) -> Response:
+async def form(request: AsyncRequest) -> Response:
     data = await request.post()
     out = {}
     for name in data:
@@ -72,35 +73,35 @@ async def form(request: Request) -> Response:
 
 
 @routes.post("/json")
-async def json_echo(request: Request) -> Response:
+async def json_echo(request: AsyncRequest) -> Response:
     return json_response({"got": await request.json()})
 
 
 @routes.get("/cookies")
-async def cookies(request: Request) -> Response:
+async def cookies(request: AsyncRequest) -> Response:
     resp = json_response(dict(request.cookies))
     resp.set_cookie("session", "abc", httponly=True)
     return resp
 
 
 @routes.get("/redirect")
-async def redirect(request: Request) -> Response:
+async def redirect(request: AsyncRequest) -> Response:
     raise HTTPFound("/")
 
 
 @routes.get("/bad")
-async def bad(request: Request) -> Response:
+async def bad(request: AsyncRequest) -> Response:
     raise HTTPBadRequest(text="nope")
 
 
 @routes.get("/boom")
-async def boom(request: Request) -> Response:
+async def boom(request: AsyncRequest) -> Response:
     raise RuntimeError("secret detail")
 
 
 @routes.get("/stream")
-async def stream(request: Request) -> StreamResponse:
-    resp = StreamResponse(content_type="text/plain")
+async def stream(request: AsyncRequest) -> StreamResponse:
+    resp = AsyncStreamResponse(content_type="text/plain")
     await resp.prepare(request)
     for i in range(5):
         await resp.write(f"chunk{i};")
@@ -114,7 +115,7 @@ def sync_stream(request: SyncRequest) -> StreamResponse:
 
 
 @routes.get("/sse")
-async def sse(request: Request) -> EventSourceResponse:
+async def sse(request: AsyncRequest) -> EventSourceResponse:
     async def events():
         for i in range(3):
             yield f"event {i}"
@@ -124,12 +125,12 @@ async def sse(request: Request) -> EventSourceResponse:
 
 
 @routes.get("/big")
-async def big(request: Request) -> Response:
+async def big(request: AsyncRequest) -> Response:
     return Response(body=b"z" * (3 * 1024 * 1024))
 
 
 @routes.get("/text")
-async def text(request: Request) -> Response:
+async def text(request: AsyncRequest) -> Response:
     return Response(text="compress me " * 500)
 
 
@@ -145,7 +146,7 @@ def make_app(tmp: Path | None = None, **config) -> Application:
         app.add_static("/static", tmp / "static")
 
         @app.get("/file")
-        async def file(request: Request) -> FileResponse:
+        async def file(request: AsyncRequest) -> FileResponse:
             return FileResponse(tmp / "big.bin")
 
     return app
@@ -176,7 +177,7 @@ async def test_basic_routes_async_client(serve, cfg, mode):
 
 
 def test_basic_routes_sync_client(serve, cfg):
-    with serve(make_app()) as srv, Client(config=cfg, base_url=srv.url()) as c:
+    with serve(make_app()) as srv, SyncClient(config=cfg, base_url=srv.url()) as c:
         assert c.get("/").text == "hello"
         assert c.get("/sync/x").json()["name"] == "x"
         assert c.post("/sync-echo", content=b"abc").content == b"abc"
@@ -229,7 +230,7 @@ async def test_streaming_responses(serve, cfg):
             assert r.text == "".join(f"data: event {i}\n\n" for i in range(3))
             async with c.stream("GET", "/big") as r:
                 n = 0
-                async for chunk in r.aiter_bytes():
+                async for chunk in r.iter_bytes():
                     n += len(chunk)
             assert n == 3 * 1024 * 1024
 
@@ -293,7 +294,7 @@ def test_threaded_mode(serve, cfg):
     def echo(request: SyncRequest) -> Response:
         return Response(body=request.read())
 
-    with serve(app, mode=ExecutionMode.THREADED) as srv, Client(config=cfg, base_url=srv.url()) as c:
+    with serve(app, mode=ExecutionMode.THREADED) as srv, SyncClient(config=cfg, base_url=srv.url()) as c:
         assert c.get("/").text == "threaded"
         payload = os.urandom(2 * 1024 * 1024)
         assert c.post("/echo", content=payload).content == payload

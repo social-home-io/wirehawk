@@ -10,15 +10,15 @@ import time
 
 import pytest
 from wirehawk import WebSocketClosed, WirehawkError
-from wirehawk.client import AsyncClient, Client, ClientConfig
-from wirehawk.web import Application, Request, SyncRequest, WebSocketConfig, WSMsgType
+from wirehawk.client import AsyncClient, ClientConfig, SyncClient
+from wirehawk.web import Application, AsyncRequest, SyncRequest, WebSocketConfig, WSMsgType
 
 
 def make_app() -> Application:
     app = Application()
 
     @app.websocket("/ws")
-    async def ws_echo(request: Request) -> None:
+    async def ws_echo(request: AsyncRequest) -> None:
         ws = await request.websocket(subprotocols=["chat", "other"])
         async for msg in ws:
             if msg.type is WSMsgType.TEXT:
@@ -37,7 +37,7 @@ def make_app() -> Application:
                 ws.send_json({"echo": msg.data, "ext": ws.extensions})
 
     @app.get("/plain")
-    async def plain(request: Request) -> None:
+    async def plain(request: AsyncRequest) -> None:
         await request.websocket()
 
     return app
@@ -62,7 +62,7 @@ async def test_async_websocket(serve):
 
 
 def test_sync_websocket_against_sync_handler(serve):
-    with serve(make_app()) as srv, Client(config=ClientConfig(trust_env=False)) as c:
+    with serve(make_app()) as srv, SyncClient(config=ClientConfig(trust_env=False)) as c:
         with c.websocket(srv.url().replace("http", "ws") + "/sync-ws") as ws:
             ws.send_text("x" * 10000)
             msg = ws.receive_json()
@@ -72,7 +72,7 @@ def test_sync_websocket_against_sync_handler(serve):
 
 def test_websocket_without_compression(serve):
     cfg = ClientConfig(trust_env=False, websocket=WebSocketConfig(compression=False))
-    with serve(make_app()) as srv, Client(config=cfg) as c:
+    with serve(make_app()) as srv, SyncClient(config=cfg) as c:
         with c.websocket(srv.url().replace("http", "ws") + "/ws") as ws:
             assert ws.extensions == ""
             ws.send_text("abc")
@@ -80,7 +80,7 @@ def test_websocket_without_compression(serve):
 
 
 def test_plain_get_to_websocket_route(serve):
-    with serve(make_app()) as srv, Client(config=ClientConfig(trust_env=False)) as c:
+    with serve(make_app()) as srv, SyncClient(config=ClientConfig(trust_env=False)) as c:
         assert c.get(srv.url() + "/plain").status_code == 400
 
 
@@ -91,7 +91,7 @@ async def test_failed_session_closes_although_peer_stopped_reading(serve):
     cfg = WebSocketConfig(write_timeout=None, close_timeout=0.3, ping_interval=0, compression=False)
 
     @app.websocket("/flood")
-    async def flood(request: Request) -> None:
+    async def flood(request: AsyncRequest) -> None:
         ws = await request.websocket(config=cfg)
         start = time.monotonic()
         try:

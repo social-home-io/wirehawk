@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 import os
 import signal
 import sys
 import threading
 import time
-from collections.abc import Callable, Coroutine
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
@@ -20,14 +21,14 @@ from wirehawk._runtime.bridge import LoopBridge
 from wirehawk._runtime.engine import EngineProvider
 from wirehawk.http import Address
 
-from ._dispatch import AsyncDispatcher, ThreadedDispatcher
+from ._dispatch import AsyncDispatcher, ThreadedDispatcher, _handler_thread
 from .config import ExecutionMode, ListenConfig, ServerConfig
-from .middleware import is_async_middleware
+from .middleware import _is_async_middleware
 
 if TYPE_CHECKING:
     from .app import Application
 
-__all__ = ["BoundAddress", "Server", "run_app"]
+__all__ = ["AsyncServer", "BoundAddress", "Server", "SyncServer", "run_app"]
 
 log = logging.getLogger("wirehawk.web")
 
@@ -45,19 +46,23 @@ class BoundAddress(Address):
 
 
 class Server:
-    """Serves one application.
+    """The common base of :class:`AsyncServer` and :class:`SyncServer`: serves one application.
 
-    Async use (inside a running loop)::
-
-        server = Server(app)
-        await server.start()
-        ...
-        await server.stop()
-
-    Blocking use: ``Server(app).run()`` (handles SIGINT/SIGTERM).
+    It holds what doesn't depend on the form: :attr:`app`, :attr:`config`,
+    :attr:`addresses`, :attr:`mode`, :attr:`running`,
+    :attr:`connection_count` and :meth:`request_stop`. Starting, stopping and
+    serving are awaited in ``AsyncServer`` and block in ``SyncServer``, so
+    they live only there. Both forms serve every :class:`ExecutionMode`. Use
+    ``Server`` in annotations that accept either form; it cannot be
+    instantiated itself.
     """
 
     def __init__(self, app: Application, config: ServerConfig | None = None) -> None:
+        if type(self) is Server:
+            raise TypeError(
+                "Server is the common base of the two server forms; use AsyncServer (asyncio: await "
+                "server.start()) or SyncServer (blocking: server.start())"
+            )
         self.app = app
         self.config = config or app.config
         if config is not None:
@@ -69,10 +74,22 @@ class Server:
         self._workers: _core.WorkerPool | None = None
         self._dispatcher: AsyncDispatcher | ThreadedDispatcher | None = None
         self._stop_event: asyncio.Event | threading.Event | None = None
-        self._hooks: _HookLoop | None = None  # threaded mode: the event loop of the lifecycle hooks
+        #: The loop of an asyncio ``_stop_event`` (request_stop() sets it from any thread).
+        self._stop_loop: asyncio.AbstractEventLoop | None = None
+        #: The server's own event loop thread: the lifecycle hooks of a THREADED server, and
+        #: everything of an AUTO server driven by SyncServer.
+        self._loop_thread: _LoopThread | None = None
         # Set by request_stop() even before serve_forever()/run() has created
         # its stop event (e.g. SIGTERM while startup hooks run).
         self._stop_requested = False
+        #: A start() is in progress (it awaits or blocks before the server runs).
+        self._starting = False
+        #: A stop() (or the undo of a failed start) is in progress: its hooks run.
+        self._stopping = False
+        #: The thread running a SyncServer start()/stop() (it holds the lifecycle lock).
+        self._lifecycle_thread: int | None = None
+        #: The task running an AsyncServer start()/stop() (it holds the lifecycle lock).
+        self._lifecycle_task: asyncio.Task[Any] | None = None
 
     @property
     def mode(self) -> ExecutionMode:
@@ -86,6 +103,67 @@ class Server:
     def connection_count(self) -> int:
         return self._native.connection_count if self._native else 0
 
+    def request_stop(self) -> None:
+        """Ask a running ``serve_forever()`` / ``run()`` to stop (thread- and signal-safe, never blocks).
+
+        A request made while the server is still starting (or before
+        ``serve_forever()`` is called) is remembered and honoured as soon as
+        it starts serving; ``stop()`` and ``run()`` reset it.
+        """
+        self._stop_requested = True
+        self._wake()
+
+    def _wake(self) -> None:
+        """Wake a waiting ``serve_forever()`` (a stop request, or the server was stopped)."""
+        # serve_forever() sets the loop before the event and clears it after: read both once.
+        event, loop = self._stop_event, self._stop_loop
+        if isinstance(event, asyncio.Event) and loop is not None:
+            with contextlib.suppress(RuntimeError):  # loop closed or gone: nothing left to stop
+                loop.call_soon_threadsafe(event.set)
+        elif isinstance(event, threading.Event):
+            event.set()
+
+    # ------------------------------------------------------------ calls from the server's own code
+    def _own_caller(self) -> bool:
+        """Is the caller this server's own code (a lifecycle hook or a handler)?
+
+        A ``start()`` or ``stop()`` from there would wait for itself: for the
+        lifecycle lock its caller holds, for the loop it blocks, or for the
+        handler that is calling it.
+        """
+        if self._lifecycle_thread == threading.get_ident():
+            return True
+        task = _current_task()
+        if task is not None and task is self._lifecycle_task:
+            return True
+        dispatcher = self._dispatcher
+        if task is not None and isinstance(dispatcher, AsyncDispatcher) and dispatcher.runs_handler(task):
+            return True
+        loop_thread = self._loop_thread
+        if loop_thread is not None and loop_thread.is_current():
+            return True
+        return dispatcher is not None and getattr(_handler_thread, "dispatcher", None) is dispatcher
+
+    def _guard(self, method: str) -> bool:
+        """Check a ``start()``/``stop()`` call before it waits for anything.
+
+        Returns ``True`` for a ``stop()`` made by the server's own code while
+        it stops already (a shutdown or cleanup hook): that call does nothing.
+        Raises ``RuntimeError`` for other calls from the server's own code.
+        """
+        if not self._own_caller():
+            return False
+        if method == "stop" and self._stopping:
+            return True
+        name = type(self).__name__
+        if method == "stop":
+            raise RuntimeError(
+                f"{name}.stop() cannot be called from the server's own handlers or startup hooks: it would "
+                "wait for itself; call server.request_stop() instead (serve_forever() and run() then stop "
+                "the server), or raise from a startup hook to fail the start"
+            )
+        raise RuntimeError(f"{name}.start() cannot be called from the server's own handlers or lifecycle hooks")
+
     # ------------------------------------------------------------ validation
     def _check_app(self) -> None:
         if not len(self.app.router):
@@ -93,11 +171,29 @@ class Server:
         if self.mode is ExecutionMode.THREADED:
             bad = [f"{r.method} {r.path}" for r in self.app.router if r.is_async]
             if bad:
-                raise TypeError(f"threaded mode needs plain (non-async) handlers; async: {', '.join(bad)}")
-            if any(is_async_middleware(mw) for mw in self.app.middlewares):
-                raise TypeError("threaded mode needs blocking middlewares")
-        elif any(not is_async_middleware(mw) for mw in self.app.middlewares):
-            raise TypeError("async mode needs async middlewares (async def mw(request, handler))")
+                raise TypeError(
+                    f"threaded mode needs plain (non-async) handlers; async: {', '.join(bad)} "
+                    "(use ExecutionMode.AUTO for async def handlers)"
+                )
+            if any(_is_async_middleware(mw) for mw in self.app.middlewares):
+                raise TypeError(
+                    "threaded mode needs blocking middlewares (SyncMiddleware or def mw(request, handler)); "
+                    "AsyncMiddleware needs ExecutionMode.AUTO"
+                )
+        elif any(not _is_async_middleware(mw) for mw in self.app.middlewares):
+            raise TypeError(
+                "async mode needs async middlewares (AsyncMiddleware or async def mw(request, handler)); "
+                "SyncMiddleware needs ExecutionMode.THREADED"
+            )
+
+    def _begin_start(self) -> None:
+        """Claim the start (one at a time, never twice); :meth:`_end_start` releases the claim."""
+        if self._native is not None or self._starting:
+            raise RuntimeError("server already started")
+        self._starting = True
+
+    def _end_start(self) -> None:
+        self._starting = False
 
     def _listen(self, native: _core.Server) -> None:
         self.addresses.clear()
@@ -117,13 +213,13 @@ class Server:
     def _engine(self) -> _core.Engine:
         return EngineProvider.dedicated(self.config.execution.resolved_io_threads)
 
-    # ------------------------------------------------------------ async lifecycle
-    async def start(self) -> None:
-        """Run startup hooks, bind the listeners and start accepting (async/auto mode)."""
-        if self._native is not None:
-            raise RuntimeError("server already started")
-        if self.mode is ExecutionMode.THREADED:
-            raise RuntimeError("threaded mode servers use start_threaded()/run()")
+    def _mark_handler_thread(self) -> None:
+        """Executor thread initializer: the thread runs this server's plain handlers (see :meth:`_own_caller`)."""
+        _handler_thread.dispatcher = self._dispatcher
+
+    # ------------------------------------------------------------ AUTO mode (on an event loop)
+    async def _start_on_loop(self) -> None:
+        """Run startup hooks, bind the listeners and start accepting (AUTO mode, on the running loop)."""
         self._check_app()
         self.app.freeze()
         executor: ThreadPoolExecutor | None = None
@@ -133,7 +229,9 @@ class Server:
             loop = asyncio.get_running_loop()
             self._bridge = LoopBridge.for_loop(loop)
             threads = self.config.execution.resolved_handler_threads
-            executor = self._executor = ThreadPoolExecutor(threads, thread_name_prefix="wirehawk-handler")
+            executor = self._executor = ThreadPoolExecutor(
+                threads, thread_name_prefix="wirehawk-handler", initializer=self._mark_handler_thread
+            )
             workers = self._workers = _core.WorkerPool(threads)
             self._dispatcher = AsyncDispatcher(self.app, self._bridge, executor, workers)
             native = _core.Server(self._engine(), self.config.to_native(), self._dispatcher, self._bridge.native)
@@ -145,30 +243,20 @@ class Server:
             if workers is not None:
                 workers.stop()
             # Startup hooks ran (maybe only some): give the app its shutdown/cleanup hooks too.
-            await _undo_startup(self.app.shutdown, self.app.cleanup)
+            self._stopping = True
+            try:
+                await _undo_startup(self.app.shutdown, self.app.cleanup)
+            finally:
+                self._stopping = False
             raise
         self._native = native
         for addr in self.addresses:
             log.info("listening on %s%s", addr.url, " (+HTTP/3)" if addr.http3 else "")
 
-    async def stop(self) -> None:
-        """Shut down gracefully.
-
-        1. stop accepting: the listeners are closed;
-        2. run the ``on_shutdown`` hooks;
-        3. wait up to ``shutdown_grace`` seconds (counted from step 1) for
-           in-flight requests and handlers; connections still open then are
-           closed;
-        4. cancel the handler tasks still running and wait for them to finish
-           (sync handlers already running in worker threads cannot be
-           cancelled and are waited for);
-        5. run the ``on_cleanup`` hooks.
-
-        The native server is always stopped and the cleanup hooks always run,
-        even if a shutdown hook raises.
-        """
+    async def _stop_on_loop(self) -> None:
+        """Graceful stop of an AUTO server, on its loop (see :meth:`AsyncServer.stop`)."""
         native, self._native = self._native, None
-        if native is None:
+        if native is None:  # pragma: no cover - both callers check first (no await in between, or a lock)
             return
         assert self._bridge is not None
         loop = self._bridge.loop
@@ -193,53 +281,26 @@ class Server:
                     self._dispatcher.close()
         finally:
             self._stop_requested = False
-            await self.app.cleanup()
+            try:
+                await self.app.cleanup()
+            finally:
+                self._wake()  # a serve_forever() waiting for a stop request: the server is stopped
 
-    async def serve_forever(self) -> None:
-        """Start (if needed) and serve until :meth:`request_stop` or cancellation."""
-        if self._native is None:
-            await self.start()
-        event = asyncio.Event()
-        self._stop_event = event
-        if self._stop_requested:  # requested before the event existed
-            event.set()
-        try:
-            await event.wait()
-        finally:
-            self._stop_event = None
-            await self.stop()
-
-    def request_stop(self) -> None:
-        """Ask a running :meth:`serve_forever` / :meth:`run` to stop (thread- and signal-safe).
-
-        A request made while the server is still starting (or before
-        :meth:`serve_forever` is called) is remembered and honoured as soon as
-        it starts serving; :meth:`stop` and :meth:`run` reset it.
-        """
-        self._stop_requested = True
-        event = self._stop_event
-        if isinstance(event, asyncio.Event) and self._bridge is not None:
-            with contextlib.suppress(RuntimeError):  # loop closed or gone: nothing left to stop
-                self._bridge.loop.call_soon_threadsafe(event.set)
-        elif isinstance(event, threading.Event):
-            event.set()
-
-    # ------------------------------------------------------------ threaded lifecycle
-    def start_threaded(self) -> None:
-        """Run startup hooks, bind and start (threaded mode).
+    # ------------------------------------------------------------ THREADED mode (blocking)
+    def _start_threaded(self, timeout: float | None = None) -> None:
+        """Run startup hooks, bind and start (THREADED mode; blocks).
 
         All lifecycle hooks of a threaded server run on one event loop (on a
-        helper thread) that lives until :meth:`stop_threaded` finished, so
+        helper thread) that lives until :meth:`_stop_threaded` finished, so
         resources created by startup hooks (connection pools, tasks) are
-        still usable from the shutdown and cleanup hooks.
+        still usable from the shutdown and cleanup hooks. Startup hooks
+        still running after ``timeout`` seconds are cancelled (``TimeoutError``).
         """
-        if self._native is not None:
-            raise RuntimeError("server already started")
         self._check_app()
         self.app.freeze()
-        hooks = self._hooks = _HookLoop(self.config.execution.loop_factory)
+        hooks = self._loop_thread = _LoopThread(self.config.execution.loop_factory)
         try:
-            hooks.run(self.app.startup)
+            hooks.run(self.app.startup, timeout)
             # Async on_response_prepare hooks run on the lifecycle hook loop.
             self._dispatcher = ThreadedDispatcher(self.app, hooks.loop)
             native = _core.Server(
@@ -253,25 +314,23 @@ class Server:
             native.start()
         except BaseException:
             # Startup hooks ran (maybe only some): give the app its shutdown/cleanup hooks too.
+            self._stopping = True
             try:
                 hooks.run(lambda: _undo_startup(self.app.shutdown, self.app.cleanup))
             finally:
-                self._close_hooks()
+                self._stopping = False
+                self._close_loop_thread()
             raise
         self._native = native
         for addr in self.addresses:
             log.info("listening on %s (threaded)", addr.url)
 
-    def stop_threaded(self) -> None:
-        """Run shutdown hooks, stop (waiting up to ``shutdown_grace``), run cleanup hooks.
-
-        The native server is always stopped and the cleanup hooks always run,
-        even if a shutdown hook raises.
-        """
+    def _stop_threaded(self) -> None:
+        """Run shutdown hooks, stop (waiting up to ``shutdown_grace``), run cleanup hooks (THREADED mode; blocks)."""
         native, self._native = self._native, None
-        if native is None:
+        if native is None:  # pragma: no cover - every caller checks first, holding the lifecycle lock
             return
-        hooks = self._hooks
+        hooks = self._loop_thread
         assert hooks is not None
         try:
             try:
@@ -290,59 +349,380 @@ class Server:
             try:
                 hooks.run(self.app.cleanup)
             finally:
-                self._close_hooks()
+                self._close_loop_thread()
+                self._wake()  # a serve_forever() waiting for a stop request: the server is stopped
 
-    def _close_hooks(self) -> None:
-        hooks, self._hooks = self._hooks, None
-        if hooks is not None:
-            hooks.close()
+    def _close_loop_thread(self) -> None:
+        loop_thread, self._loop_thread = self._loop_thread, None
+        if loop_thread is not None:
+            loop_thread.close()
 
-    # ------------------------------------------------------------ blocking entry point
+
+class AsyncServer(Server):
+    """Serves one application from asyncio code: ``start()``, ``stop()``, ``serve_forever()`` and ``run()`` are awaited.
+
+    ::
+
+        server = AsyncServer(app)
+        await server.start()
+        ...
+        await server.stop()
+
+    In the ``AUTO`` execution mode the server runs on the calling event
+    loop: lifecycle hooks and ``async def`` handlers run there, plain ``def``
+    handlers on worker threads. In ``THREADED`` mode the handlers run on
+    native worker threads and the lifecycle hooks on the server's own hook
+    loop thread (as with :class:`SyncServer`); the blocking start and stop
+    steps run in a worker thread, so the calling loop is never blocked.
+
+    ``start()`` and ``stop()`` run one at a time: a ``start()`` made while a
+    ``stop()`` runs waits for it, and so does a second ``stop()``. The
+    server's own handlers and startup hooks cannot ``stop()`` it (it would
+    wait for itself; they call :meth:`request_stop`); a ``stop()`` from a
+    shutdown or cleanup hook does nothing.
+
+    :class:`SyncServer` is the same with blocking methods.
+    """
+
+    def __init__(self, app: Application, config: ServerConfig | None = None) -> None:
+        super().__init__(app, config)
+        #: Serializes start() and stop() (one lock per event loop the server is driven from).
+        self._lock: asyncio.Lock | None = None
+        self._lock_loop: asyncio.AbstractEventLoop | None = None
+
+    @contextlib.asynccontextmanager
+    async def _lifecycle(self) -> AsyncIterator[None]:
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._lock_loop is not loop:
+            self._lock, self._lock_loop = asyncio.Lock(), loop
+        async with self._lock:
+            self._lifecycle_task = asyncio.current_task()
+            try:
+                yield
+            finally:
+                self._lifecycle_task = None
+
+    async def start(self) -> None:
+        """Run startup hooks, bind the listeners and start accepting."""
+        self._guard("start")
+        async with self._lifecycle():
+            self._begin_start()
+            try:
+                if self.mode is ExecutionMode.THREADED:
+                    await _in_thread(self._start_threaded, undo=self._stop_threaded)
+                else:
+                    await self._start_on_loop()
+            finally:
+                self._end_start()
+
+    async def stop(self) -> None:
+        """Shut down gracefully.
+
+        1. stop accepting: the listeners are closed;
+        2. run the ``on_shutdown`` hooks;
+        3. wait up to ``shutdown_grace`` seconds (counted from step 1) for
+           in-flight requests and handlers; connections still open then are
+           closed;
+        4. cancel the handler tasks still running and wait for them to finish
+           (sync handlers already running in worker threads cannot be
+           cancelled and are waited for);
+        5. run the ``on_cleanup`` hooks.
+
+        The native server is always stopped and the cleanup hooks always run,
+        even if a shutdown hook raises. Does nothing if the server is not
+        running. A concurrent second call waits until the server is stopped.
+        """
+        if self._guard("stop"):
+            return
+        async with self._lifecycle():
+            if self._native is None:
+                return
+            self._stopping = True
+            try:
+                if self.mode is ExecutionMode.THREADED:
+                    await _in_thread(self._stop_threaded)
+                else:
+                    await self._stop_on_loop()
+            finally:
+                self._stopping = False
+
+    async def serve_forever(self) -> None:
+        """Start (if needed) and serve until :meth:`request_stop`, :meth:`stop` or cancellation, then stop."""
+        if self._native is None:
+            await self.start()
+        event = asyncio.Event()
+        self._stop_loop = asyncio.get_running_loop()
+        self._stop_event = event
+        if self._stop_requested:  # requested before the event existed
+            event.set()
+        try:
+            await event.wait()
+        finally:
+            self._stop_event = None
+            self._stop_loop = None
+            await self.stop()
+
+    async def run(self) -> None:
+        """Serve until SIGINT/SIGTERM (or :meth:`request_stop`): :meth:`serve_forever` with signal handlers.
+
+        The handlers are installed on the running loop where it supports them
+        (the main thread, not on Windows); the previous signal handlers (also
+        ``SIG_IGN`` and the loop's own) are restored afterwards. Worker
+        processes (``WorkersConfig.processes > 1``) need the blocking entry
+        point (:meth:`SyncServer.run` or :meth:`Application.run`): a process
+        with a running event loop cannot fork safely, so they raise
+        ``TypeError`` here.
+        """
+        if self.config.workers.processes > 1:
+            raise TypeError(
+                "worker processes (WorkersConfig.processes > 1) cannot be forked from a running event loop; "
+                "use SyncServer(app).run() or app.run()"
+            )
+        self._stop_requested = False  # a fresh run: forget requests made before it
+        with _LoopSignalHandlers(self.request_stop):
+            await self.serve_forever()
+
+
+class SyncServer(Server):
+    """Serves one application from blocking code: ``start()``, ``stop()``, ``serve_forever()`` and ``run()`` block.
+
+    ::
+
+        server = SyncServer(app)
+        server.start()  # returns once the server accepts connections
+        ...
+        server.stop()
+
+    ``SyncServer(app).run()`` (what :meth:`Application.run` does) serves
+    until SIGINT/SIGTERM and forks worker processes when
+    ``WorkersConfig.processes > 1``.
+
+    In ``THREADED`` mode the handlers run on native worker threads and the
+    lifecycle hooks on the server's own hook loop thread. In the ``AUTO``
+    mode lifecycle hooks and ``async def`` handlers run on an event loop
+    (``ExecutionConfig.loop_factory`` makes it), plain ``def`` handlers on
+    worker threads: ``run()`` runs that loop on the calling thread,
+    ``start()`` and ``serve_forever()`` on a background thread.
+
+    ``start()`` and ``stop()`` from several threads run one at a time. The
+    server's own handlers and startup hooks cannot ``stop()`` it (it would
+    wait for itself; they call :meth:`request_stop`); a ``stop()`` from a
+    shutdown or cleanup hook does nothing.
+
+    :class:`AsyncServer` is the same with awaitable methods.
+    """
+
+    def __init__(
+        self, app: Application, config: ServerConfig | None = None, *, _start_timeout: float | None = None
+    ) -> None:
+        super().__init__(app, config)
+        #: Serializes start() and stop() calls from several threads.
+        self._lock = threading.Lock()
+        #: Startup hooks still running after this many seconds are cancelled (for SyncTestServer).
+        self._start_timeout = _start_timeout
+        #: Set while an AUTO run() serves on its own loop; set() once that run() stopped the server.
+        self._run_stopped: threading.Event | None = None
+        #: Wakes that run() (sets its own stop event): a foreign stop() hands the stop to it.
+        self._run_wake: Callable[[], None] | None = None
+
+    @contextlib.contextmanager
+    def _lifecycle(self) -> Iterator[None]:
+        with self._lock:
+            self._lifecycle_thread = threading.get_ident()
+            try:
+                yield
+            finally:
+                self._lifecycle_thread = None
+
+    def _own_caller(self) -> bool:
+        # A blocking call from the AUTO server's event loop (under run(): no loop thread) blocks that loop.
+        bridge = self._bridge
+        return super()._own_caller() or (bridge is not None and _running_loop() is bridge.loop)
+
+    def start(self) -> None:
+        """Run startup hooks, bind the listeners and start accepting (returns once it accepts)."""
+        self._guard("start")
+        with self._lifecycle():
+            self._begin_start()
+            try:
+                if self.mode is ExecutionMode.THREADED:
+                    self._start_threaded(self._start_timeout)
+                    return
+                loop_thread = self._loop_thread = _LoopThread(self.config.execution.loop_factory)
+                try:
+                    loop_thread.run(self._start_on_loop, self._start_timeout)
+                except BaseException:
+                    self._close_loop_thread()
+                    raise
+            finally:
+                self._end_start()
+
+    def stop(self) -> None:
+        """Shut down gracefully (the steps of :meth:`AsyncServer.stop`); does nothing if not running.
+
+        Concurrent calls from several threads stop the server once; the others
+        wait for that stop to finish. A server that an ``AUTO`` :meth:`run`
+        serves is stopped by that ``run()`` (as by :meth:`request_stop`);
+        ``stop()`` waits until it did.
+        """
+        if self._guard("stop"):
+            return
+        with self._lifecycle():
+            if self._native is None:
+                return
+            run_stopped, run_wake = self._run_stopped, self._run_wake
+            if run_stopped is None:
+                self._stopping = True
+                try:
+                    if self.mode is ExecutionMode.THREADED:
+                        self._stop_threaded()
+                    else:
+                        loop_thread = self._loop_thread
+                        assert loop_thread is not None
+                        try:
+                            loop_thread.run(self._stop_on_loop)
+                        finally:
+                            self._close_loop_thread()
+                finally:
+                    self._stopping = False
+                return
+        # An AUTO run() serves on its own loop, which must never wait for this thread (it may need the lifecycle
+        # lock meanwhile, for a stop request of its own): let run() stop the server, and wait outside the lock.
+        # Wake that run() only, not through request_stop(): run() may have stopped for another reason since the
+        # lock was released, and a stop request made now would outlive it and stop the next serve_forever().
+        assert run_wake is not None  # set together with run_stopped
+        run_wake()
+        run_stopped.wait()
+
+    def serve_forever(self) -> None:
+        """Start (if needed) and serve until :meth:`request_stop` or :meth:`stop`, then stop."""
+        event = threading.Event()
+        self._stop_event = event
+        if self._stop_requested:  # requested before the event existed
+            event.set()
+        try:
+            if self._native is None:
+                self.start()  # a stop() from now on wakes the event
+            while not event.wait(_STOP_POLL):  # short waits keep the main thread responsive to signals
+                pass
+        finally:
+            self._stop_event = None
+            self.stop()
+
     def run(self) -> None:
-        """Serve until SIGINT/SIGTERM. Forks worker processes when ``WorkersConfig.processes > 1``."""
+        """Serve until SIGINT/SIGTERM (or :meth:`request_stop`): :meth:`serve_forever` with signal handlers.
+
+        The signal handlers are installed when called from the main thread
+        and restored afterwards. Forks worker processes when
+        ``WorkersConfig.processes > 1``. In ``AUTO`` mode the event loop runs
+        on the calling thread, so startup hooks can install their own loop
+        signal handlers.
+        """
         if self.config.workers.processes > 1:
             WorkerSupervisor(self).run()
             return
-        self.run_single()
+        self._run_single()
 
-    def run_single(self) -> None:
+    def _run_single(self) -> None:
+        """One process: :meth:`serve_forever` with signal handlers (a worker process runs this)."""
         self._stop_requested = False  # a fresh blocking run: forget requests made before it
         if self.mode is ExecutionMode.THREADED:
-            event = threading.Event()
-            self._stop_event = event
             with _SignalHandlers(self.request_stop):
-                self.start_threaded()
-                try:
-                    while not event.wait(_STOP_POLL):
-                        pass
-                finally:
-                    self.stop_threaded()
+                self.serve_forever()
             return
-        factory = self.config.execution.loop_factory
-        with asyncio.Runner(loop_factory=factory) as runner:
-            runner.run(self._serve_with_signals())
+        with asyncio.Runner(loop_factory=self.config.execution.loop_factory) as runner:
+            runner.run(self._serve_on_this_loop())
 
-    async def _serve_with_signals(self) -> None:
-        loop = asyncio.get_running_loop()
-        installed: list[signal.Signals] = []
-        for sig in (signal.SIGINT, signal.SIGTERM):
+    async def _serve_on_this_loop(self) -> None:
+        """AUTO ``run()``: start, serve and stop on the running loop.
+
+        It takes the lifecycle lock on the loop, blocking it only briefly:
+        while ``run()`` serves, other threads' ``stop()`` calls hand the stop
+        to it and never hold the lock while they wait for this loop.
+        """
+        with _LoopSignalHandlers(self.request_stop):
+            event = asyncio.Event()
+            self._stop_loop = asyncio.get_running_loop()
+            self._stop_event = event
+            if self._stop_requested:  # requested before the event existed (while the loop was made)
+                event.set()
             try:
-                loop.add_signal_handler(sig, self.request_stop)
-                installed.append(sig)
-            except (NotImplementedError, RuntimeError, ValueError):
-                pass  # Windows: KeyboardInterrupt cancels the runner instead
-        try:
-            await self.start()
-            await self.serve_forever()
-        finally:
-            for sig in installed:
-                loop.remove_signal_handler(sig)
+                with self._lifecycle():
+                    self._begin_start()
+                    try:
+                        await self._start_on_loop()
+                    finally:
+                        self._end_start()
+                    run_stopped = self._run_stopped = threading.Event()
+                    self._run_wake = functools.partial(_wake_loop_event, asyncio.get_running_loop(), event)
+                try:
+                    await event.wait()
+                finally:
+                    with self._lifecycle():
+                        try:
+                            if self._native is not None:
+                                self._stopping = True
+                                try:
+                                    await self._stop_on_loop()
+                                finally:
+                                    self._stopping = False
+                        finally:
+                            self._run_stopped = self._run_wake = None
+                            run_stopped.set()
+            finally:
+                self._stop_event = None
+                self._stop_loop = None
 
 
 #: How long stop() waits for cancelled handler tasks to unwind.
 _CANCEL_WAIT = 5.0
-#: Wake-up interval of the blocking THREADED run loop (keeps it responsive to signals).
+#: Wake-up interval of the blocking serve_forever() loop (keeps it responsive to signals).
 _STOP_POLL = 0.5
+
+
+def _wake_loop_event(loop: asyncio.AbstractEventLoop, event: asyncio.Event) -> None:
+    """Set an asyncio ``event`` from another thread (a closed loop has nothing left to wake)."""
+    with contextlib.suppress(RuntimeError):
+        loop.call_soon_threadsafe(event.set)
+
+
+def _running_loop() -> asyncio.AbstractEventLoop | None:
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+
+
+def _current_task() -> asyncio.Task[Any] | None:
+    return asyncio.current_task() if _running_loop() is not None else None
+
+
+async def _in_thread(step: Callable[[], None], *, undo: Callable[[], None] | None = None) -> None:
+    """Run a blocking lifecycle ``step`` in a thread without leaving it half done on cancellation.
+
+    A cancelled caller still waits for ``step`` to finish (it cannot be
+    interrupted); ``undo`` then reverses a step that succeeded, so a cancelled
+    ``start()`` leaves no server running. Further cancellations meanwhile
+    don't cut these waits short; the caller is cancelled once they are done.
+    """
+    task = asyncio.ensure_future(asyncio.to_thread(step))
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await _finish(task)
+        if undo is not None and task.exception() is None:
+            undone = asyncio.ensure_future(asyncio.to_thread(undo))
+            await _finish(undone)
+            if undone.exception() is not None:
+                log.error("error undoing a cancelled server start", exc_info=undone.exception())
+        raise
+
+
+async def _finish(fut: asyncio.Future[None]) -> None:
+    """Wait until ``fut`` is done, whatever cancels the caller meanwhile (a thread cannot be interrupted)."""
+    while not fut.done():
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait({fut})
 
 
 async def _undo_startup(*steps: Callable[[], Coroutine[Any, Any, None]]) -> None:
@@ -354,8 +734,8 @@ async def _undo_startup(*steps: Callable[[], Coroutine[Any, Any, None]]) -> None
             log.exception("error in lifecycle hooks after a failed server start")
 
 
-class _HookLoop:
-    """An event loop on its own thread for the lifecycle hooks of a threaded server.
+class _LoopThread:
+    """An event loop on its own thread: the lifecycle hooks of a threaded server, or a whole AUTO SyncServer.
 
     Async ``on_response_prepare`` hooks run there too (the worker thread
     sending the response waits for them).
@@ -369,7 +749,7 @@ class _HookLoop:
 
     def __init__(self, loop_factory: Callable[[], asyncio.AbstractEventLoop] | None = None) -> None:
         self._loop = (loop_factory or asyncio.new_event_loop)()
-        self._thread = threading.Thread(target=self._main, name="wirehawk-hooks", daemon=True)
+        self._thread = threading.Thread(target=self._main, name="wirehawk-loop", daemon=True)
         self._thread.start()
 
     def _main(self) -> None:
@@ -391,13 +771,37 @@ class _HookLoop:
     def loop(self) -> asyncio.AbstractEventLoop:
         return self._loop
 
+    def is_current(self) -> bool:
+        """Is the caller running on this loop's thread?"""
+        return threading.current_thread() is self._thread
+
     def call_later(self, delay: float, callback: Callable[[], None]) -> None:
         """Call ``callback`` on the hook loop after ``delay`` seconds (thread-safe)."""
         self._loop.call_soon_threadsafe(self._loop.call_later, delay, callback)
 
-    def run(self, hooks: Callable[[], Coroutine[Any, Any, None]]) -> None:
-        """Run ``hooks()`` on the hook loop and wait for it (its exception is raised here)."""
-        asyncio.run_coroutine_threadsafe(hooks(), self._loop).result()
+    def run(self, hooks: Callable[[], Coroutine[Any, Any, None]], timeout: float | None = None) -> None:
+        """Run ``hooks()`` on the hook loop and wait for it (its exception is raised here).
+
+        After ``timeout`` seconds ``hooks()`` is cancelled; once it unwound
+        (waiting up to ``timeout`` seconds more) ``TimeoutError`` is raised.
+        """
+        finished = threading.Event()
+
+        async def main() -> None:
+            try:
+                await hooks()
+            finally:
+                finished.set()
+
+        future = asyncio.run_coroutine_threadsafe(main(), self._loop)
+        try:
+            future.result(timeout)
+        except TimeoutError:
+            if future.done():  # raised by the hooks themselves
+                raise
+            future.cancel()
+            finished.wait(timeout)
+            raise TimeoutError(f"lifecycle hooks did not finish within {timeout} s; they were cancelled") from None
 
     def close(self) -> None:
         self._loop.call_soon_threadsafe(self._loop.stop)
@@ -419,7 +823,45 @@ class _SignalHandlers:
 
     def __exit__(self, *exc: object) -> None:
         for sig, handler in self._previous.items():
-            signal.signal(sig, handler)
+            if handler is not None:  # None: a handler not installed from Python (nothing to restore)
+                signal.signal(sig, handler)
+
+
+class _LoopSignalHandlers:
+    """Installs SIGINT/SIGTERM handlers on the running loop where it supports them; restores the previous ones.
+
+    Restored are the process-wide handlers (also ``SIG_IGN``) and handlers
+    the loop had itself (when the loop shows them, as asyncio's Unix loops do).
+    """
+
+    def __init__(self, callback: Callable[[], None]) -> None:
+        self._callback = callback
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._installed: list[tuple[signal.Signals, signal._HANDLER, asyncio.Handle | None]] = []
+
+    def __enter__(self) -> _LoopSignalHandlers:
+        loop = self._loop = asyncio.get_running_loop()
+        loop_handlers = getattr(loop, "_signal_handlers", None)
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous = signal.getsignal(sig)
+            handle = loop_handlers.get(sig) if isinstance(loop_handlers, dict) else None
+            try:
+                loop.add_signal_handler(sig, self._callback)
+            except (NotImplementedError, RuntimeError, ValueError):
+                continue  # not the main thread, or Windows: KeyboardInterrupt cancels the caller instead
+            self._installed.append((sig, previous, handle if isinstance(handle, asyncio.Handle) else None))
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        loop = self._loop
+        assert loop is not None
+        for sig, previous, handle in reversed(self._installed):
+            loop.remove_signal_handler(sig)
+            if handle is not None and not handle.cancelled():
+                # Handle has no public accessors; the Unix loops keep these attributes.
+                loop.add_signal_handler(sig, getattr(handle, "_callback"), *handle._args)  # noqa: B009
+            elif previous is not None:
+                signal.signal(sig, previous)
 
 
 @dataclass(slots=True)
@@ -442,7 +884,7 @@ class WorkerSupervisor:
     ``shutdown_grace + WorkersConfig.kill_after`` seconds later get SIGKILL.
     """
 
-    server: Server
+    server: SyncServer
     config: ServerConfig = field(init=False)
     children: dict[int, int] = field(init=False, default_factory=dict)  # pid -> slot
     stopping: bool = field(init=False, default=False)
@@ -467,7 +909,7 @@ class WorkerSupervisor:
             try:
                 signal.signal(signal.SIGINT, signal.SIG_DFL)
                 signal.signal(signal.SIGTERM, signal.SIG_DFL)
-                Server(self.server.app, self.config).run_single()
+                SyncServer(self.server.app, self.config)._run_single()
             except BaseException:
                 log.exception("worker %d crashed", os.getpid())
                 code = 1
@@ -558,7 +1000,10 @@ class WorkerSupervisor:
 
 
 def run_app(app: Application, *, host: str = "127.0.0.1", port: int = 8080, config: ServerConfig | None = None) -> None:
-    """Serve ``app`` (convenience wrapper; pass ``config`` for full control)."""
+    """Serve ``app`` until SIGINT/SIGTERM (blocking: :meth:`SyncServer.run`; pass ``config`` for full control).
+
+    From asyncio code, ``await AsyncServer(app, config).run()`` does the same.
+    """
     if config is None:
         config = replace(app.config, listen=(ListenConfig(host=host, port=port),))
-    Server(app, config).run()
+    SyncServer(app, config).run()

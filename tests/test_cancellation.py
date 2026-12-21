@@ -8,24 +8,24 @@ import time
 
 import pytest
 from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, Limits
-from wirehawk.web import Application, Request, Response, StreamResponse
+from wirehawk.web import Application, AsyncRequest, AsyncStreamResponse, Response, StreamResponse
 
 
 def make_app() -> Application:
     app = Application()
 
     @app.get("/slow")
-    async def slow(request: Request) -> Response:
+    async def slow(request: AsyncRequest) -> Response:
         await asyncio.sleep(3)
         return Response(text="late")
 
     @app.get("/fast")
-    async def fast(request: Request) -> Response:
+    async def fast(request: AsyncRequest) -> Response:
         return Response(text="ok")
 
     @app.get("/trickle")
-    async def trickle(request: Request) -> StreamResponse:
-        resp = StreamResponse()
+    async def trickle(request: AsyncRequest) -> StreamResponse:
+        resp = AsyncStreamResponse()
         await resp.prepare(request)
         for i in range(3):
             await asyncio.sleep(0.3)
@@ -34,7 +34,7 @@ def make_app() -> Application:
         return resp
 
     @app.post("/twice")
-    async def twice(request: Request) -> Response:
+    async def twice(request: AsyncRequest) -> Response:
         # Two reads at once: one gets the chunk, the other the native error;
         # never the same chunk twice.
         ch = request._channel
@@ -42,7 +42,7 @@ def make_app() -> Application:
         return Response(text=" ".join(type(g).__name__ if isinstance(g, BaseException) else g.decode() for g in got))
 
     @app.websocket("/ws")
-    async def ws_late(request: Request) -> None:
+    async def ws_late(request: AsyncRequest) -> None:
         ws = await request.websocket()
         await asyncio.sleep(0.4)
         await ws.send_text("one")
@@ -125,8 +125,8 @@ async def test_cancelled_stream_read_releases_connection(serve):
     app = make_app()
 
     @app.get("/held-body")
-    async def held_body(request: Request) -> StreamResponse:
-        resp = StreamResponse()
+    async def held_body(request: AsyncRequest) -> StreamResponse:
+        resp = AsyncStreamResponse()
         await resp.prepare(request)
         await asyncio.to_thread(release.wait, 30)  # no body until the test is done
         await resp.write(b"late")
@@ -138,7 +138,7 @@ async def test_cancelled_stream_read_releases_connection(serve):
             async with AsyncClient(config=cfg) as c:
                 async with c.stream("GET", srv.url() + "/held-body") as r:
                     with pytest.raises(TimeoutError):  # no chunk can arrive: no timing guess
-                        await asyncio.wait_for(anext(r.aiter_bytes()), 0.1)
+                        await asyncio.wait_for(anext(r.iter_bytes()), 0.1)
                     assert r._stream is None  # abandoned natively right away
                 # The only connection is free again while /held-body still holds
                 # its response open: without the release this waits for the pool.

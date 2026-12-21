@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .exceptions import HTTPForbidden, HTTPNotFound
-from .request import BaseRequest
+from .request import Request
 from .response import FileResponse
 
 __all__ = ["StaticFiles"]
@@ -64,7 +64,7 @@ class StaticFiles:
             raise HTTPForbidden()
         return target
 
-    def __call__(self, request: BaseRequest) -> FileResponse:
+    def __call__(self, request: Request) -> FileResponse:
         if request.method not in ("GET", "HEAD"):
             raise HTTPNotFound()
         return FileResponse(self.resolve(request.match_info.get("tail", "")), chunk_size=self.chunk_size)

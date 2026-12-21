@@ -8,7 +8,7 @@ import sys
 import textwrap
 
 import pytest
-from wirehawk.web import Application, Request, Response
+from wirehawk.web import Application, AsyncRequest, Response
 
 pytestmark = pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
 
@@ -17,7 +17,7 @@ def make_app() -> Application:
     app = Application()
 
     @app.get("/")
-    async def index(request: Request) -> Response:
+    async def index(request: AsyncRequest) -> Response:
         return Response(text="ok")
 
     return app
@@ -94,11 +94,11 @@ def test_fork_with_open_clients(serve):
         proc = run_script(
             """
             import asyncio
-            from wirehawk.client import AsyncClient, Client, ClientConfig
+            from wirehawk.client import AsyncClient, SyncClient, ClientConfig
             cfg = ClientConfig(trust_env=False)
-            sync = Client(config=cfg)
+            sync = SyncClient(config=cfg)
             assert sync.get(URL).text == "ok"
-            dedicated = Client(config=ClientConfig(trust_env=False, io_threads=2))
+            dedicated = SyncClient(config=ClientConfig(trust_env=False, io_threads=2))
             assert dedicated.get(URL).text == "ok"
 
             async def use_async():
@@ -124,20 +124,20 @@ def test_fork_with_open_clients(serve):
 
 
 def test_fork_with_native_lookups_in_flight(serve):
-    """Native resolver (AsyncResolver) lookups running at fork(): the child drops the parent's resolver
+    """Native resolver (NativeResolver) lookups running at fork(): the child drops the parent's resolver
     without touching its I/O thread, and resolves on its own."""
     with serve(make_app()) as srv:
         proc = run_script(
             """
             import gc, socket, threading
-            from wirehawk.client import AsyncResolver, Client, ClientConfig, Timeout
+            from wirehawk.client import NativeResolver, SyncClient, ClientConfig, Timeout
             hole = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)  # a nameserver that never answers
             hole.bind(("127.0.0.1", 0))
-            resolver = AsyncResolver(nameservers=[f"127.0.0.1:{hole.getsockname()[1]}"], timeout=0.1, tries=16)
+            resolver = NativeResolver(nameservers=[f"127.0.0.1:{hole.getsockname()[1]}"], timeout=0.1, tries=16)
             local = URL.replace("127.0.0.1", "localhost")  # from the hosts file, natively
             for filtered in (False, True):
                 extra = {"address_filter": lambda host, address, port: True} if filtered else {}
-                clients = [Client(config=ClientConfig(trust_env=False, resolver=resolver,
+                clients = [SyncClient(config=ClientConfig(trust_env=False, resolver=resolver,
                                                       timeout=Timeout(connect=1.5), **extra))]
                 errors = []
 
@@ -155,7 +155,7 @@ def test_fork_with_native_lookups_in_flight(serve):
                 def child():
                     clients.clear()  # the parent's client, pools and resolvers go
                     gc.collect()
-                    with Client(config=ClientConfig(trust_env=False, resolver=resolver, **extra)) as c:
+                    with SyncClient(config=ClientConfig(trust_env=False, resolver=resolver, **extra)) as c:
                         assert c.get(local, timeout=10).text == "ok"
                 in_child(child)
                 for t in threads:
@@ -173,13 +173,13 @@ def test_fork_after_client_close(serve):
     with serve(make_app()) as srv:
         proc = run_script(
             """
-            from wirehawk.client import Client, ClientConfig
+            from wirehawk.client import SyncClient, ClientConfig
             cfg = ClientConfig(trust_env=False)
-            with Client(config=cfg) as c:
+            with SyncClient(config=cfg) as c:
                 assert c.get(URL).text == "ok"
 
             def child():
-                with Client(config=cfg) as c2:
+                with SyncClient(config=cfg) as c2:
                     assert c2.get(URL, timeout=10).text == "ok"
             in_child(child)
             print("done")

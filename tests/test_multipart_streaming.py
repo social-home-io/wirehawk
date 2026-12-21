@@ -9,16 +9,16 @@ from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
 import pytest
-from wirehawk.client import Client, ClientConfig, HTTPVersion
+from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
 from wirehawk.web import (
     Application,
-    BodyPartReader,
-    BodyReader,
+    AsyncBodyPartReader,
+    AsyncBodyReader,
+    AsyncMultipartReader,
+    AsyncRequest,
     FormData,
     HTTPBadRequest,
     MultipartError,
-    MultipartReader,
-    Request,
     Response,
     SyncBodyPartReader,
     SyncMultipartReader,
@@ -320,7 +320,7 @@ def test_formdata_parse_shares_the_parser() -> None:
 
 # ------------------------------------------------------------------ async reader
 class ChunkStream:
-    """Duck-typed BodyReader: hands out the given chunks, records what is given back."""
+    """Duck-typed AsyncBodyReader: hands out the given chunks, records what is given back."""
 
     def __init__(self, chunks: Iterable[bytes]) -> None:
         self.chunks: Iterator[bytes] = iter(chunks)
@@ -339,15 +339,15 @@ class ChunkStream:
             self.unread = data + self.unread
 
 
-def areader(chunks: Iterable[bytes], **kw: int) -> tuple[MultipartReader, ChunkStream]:
+def areader(chunks: Iterable[bytes], **kw: int) -> tuple[AsyncMultipartReader, ChunkStream]:
     stream = ChunkStream(chunks)
-    return MultipartReader(stream, B, **kw), stream  # type: ignore[arg-type]
+    return AsyncMultipartReader(stream, B, **kw), stream  # type: ignore[arg-type]
 
 
-async def collect(reader: MultipartReader, size: int = 5) -> list[Any]:
+async def collect(reader: AsyncMultipartReader, size: int = 5) -> list[Any]:
     out = []
     async for part in reader:
-        assert isinstance(part, BodyPartReader)
+        assert isinstance(part, AsyncBodyPartReader)
         data = b""
         while chunk := await part.read_chunk(size):
             assert len(chunk) <= size
@@ -381,7 +381,7 @@ async def test_reader_part_api() -> None:
     )
     reader, _ = areader([body[i : i + 7] for i in range(0, len(body), 7)])
     a = await reader.next()
-    assert a is not None and repr(a) == "<BodyPartReader name='a' filename=None>"
+    assert a is not None and repr(a) == "<AsyncBodyPartReader name='a' filename=None>"
     assert a.headers["content-type"] == "text/plain; charset=latin-1"
     assert await a.text() == "été"
     skipped = await reader.next()
@@ -474,8 +474,8 @@ class FakeBridge:
 
 async def test_cancelled_read_chunk_and_next_lose_nothing() -> None:
     ex = FakeExchange()
-    stream = BodyReader(AsyncChannel(ex, FakeBridge(asyncio.get_running_loop())))  # type: ignore[arg-type]
-    reader = MultipartReader(stream, B)
+    stream = AsyncBodyReader(AsyncChannel(ex, FakeBridge(asyncio.get_running_loop())))  # type: ignore[arg-type]
+    reader = AsyncMultipartReader(stream, B)
     with pytest.raises(TimeoutError):
         await asyncio.wait_for(reader.next(), 0.01)
     ex.futs[0].set_result(b"--" + B.encode() + b"\r\nA: 1\r\n\r\nhel")
@@ -524,10 +524,10 @@ def test_sync_text_and_release() -> None:
 def make_app() -> Application:
     app = Application()
 
-    async def a_describe(reader: MultipartReader) -> list[dict[str, Any]]:
+    async def a_describe(reader: AsyncMultipartReader) -> list[dict[str, Any]]:
         out = []
         while (part := await reader.next()) is not None:
-            assert isinstance(part, BodyPartReader)
+            assert isinstance(part, AsyncBodyPartReader)
             h = hashlib.sha256()
             size = 0
             while chunk := await part.read_chunk(64 * 1024):
@@ -564,7 +564,7 @@ def make_app() -> Application:
         return out
 
     @app.post("/a/upload")
-    async def a_upload(request: Request) -> Response:
+    async def a_upload(request: AsyncRequest) -> Response:
         return json_response(await a_describe(await request.multipart()))
 
     @app.post("/s/upload")
@@ -572,7 +572,7 @@ def make_app() -> Application:
         return json_response(s_describe(request.multipart()))
 
     @app.post("/a/read-then-multipart")
-    async def a_read_then(request: Request) -> Response:
+    async def a_read_then(request: AsyncRequest) -> Response:
         await request.read()
         return json_response(await a_describe(await request.multipart()))
 
@@ -582,7 +582,7 @@ def make_app() -> Application:
         return json_response(s_describe(request.multipart()))
 
     @app.post("/a/epilogue")
-    async def a_epilogue(request: Request) -> Response:
+    async def a_epilogue(request: AsyncRequest) -> Response:
         reader = await request.multipart()
         await reader.release()
         return Response(body=await request.content.read())
@@ -605,7 +605,7 @@ def _describe(name: str, filename: str | None, ctype: str | None, data: bytes) -
 @pytest.mark.parametrize("size", [0, 1000, 3 * 1024 * 1024])  # 3 MiB > inline_body_limit: streamed
 def test_upload(serve: Callable[..., Any], side: str, route: str, size: int) -> None:
     blob = bytes(range(256)) * (size // 256) + b"\r\n--" * (size % 256 > 0)
-    with serve(make_app()) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(make_app()) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         r = c.post(f"/{side}/{route}", data={"caption": "hi"}, files={"file": ("ph oto.jpg", blob, "image/jpeg")})
         assert r.status_code == 200, r.text
         assert r.json() == [

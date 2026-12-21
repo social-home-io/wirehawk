@@ -6,34 +6,34 @@ import inspect
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, Unpack
+from typing import TYPE_CHECKING, Any, Self, Unpack, cast
 
 from wirehawk import _core
 from wirehawk.exceptions import AddressBlockedError, ConnectError, ConnectTimeout, TotalTimeout
 from wirehawk.http import URL, HeadersInput, QueryParams
 from wirehawk.websocket import SyncWebSocket, WebSocketConfig
 
-from ._base import USE_CLIENT_DEFAULT, AuthArg, BaseClient, FollowArg, RequestKwargs, TimeoutArg
+from ._base import USE_CLIENT_DEFAULT, AuthArg, Client, FollowArg, RequestKwargs, TimeoutArg
 from ._dns import system_resolver
 from .config import HTTPVersion
 from .encoding import FilesInput
 from .interceptor import _state
-from .models import Request, Response
-from .resolver import AsyncResolver
+from .models import Request, SyncResponse
+from .resolver import NativeResolver
 
 if TYPE_CHECKING:
     from .interceptor import NativeResponseLike
 
-__all__ = ["Client"]
+__all__ = ["SyncClient"]
 
 
-class Client(BaseClient):
+class SyncClient(Client):
     """A blocking HTTP client with connection pooling.
 
     Safe to share between threads. The GIL is released while waiting for
     the network, so threads issue requests truly concurrently.
 
-    >>> with Client(base_url="https://api.example.com", http2=True) as client:
+    >>> with SyncClient(base_url="https://api.example.com", http2=True) as client:
     ...     r = client.get("/users", params={"page": 2})
     ...     r.raise_for_status()
     ...     users = r.json()
@@ -49,15 +49,15 @@ class Client(BaseClient):
         stream: bool = False,
         auth: AuthArg = USE_CLIENT_DEFAULT,
         follow_redirects: FollowArg = USE_CLIENT_DEFAULT,
-    ) -> Response:
+    ) -> SyncResponse:
         """Send a prepared request, following redirects and auth challenges."""
         deadline = self._deadline(request)
         flow = self._begin_send(request, auth, follow_redirects)
         while (response := flow.advance(self._send_single(flow.outgoing, stream, deadline))) is None:
             pass
-        return response
+        return cast(SyncResponse, response)  # the flow returns what _send_single produced
 
-    def _send_single(self, request: Request, stream: bool, deadline: float | None = None) -> Response:
+    def _send_single(self, request: Request, stream: bool, deadline: float | None = None) -> SyncResponse:
         """One exchange on the network (or with the installed interceptor), with connect retries.
 
         ``deadline`` (``Timeout.total``, as ``time.monotonic()``) bounds the
@@ -68,7 +68,7 @@ class Client(BaseClient):
         if self._closed:
             raise RuntimeError("client is closed")
         interceptor = _state.active
-        if interceptor is not None and not interceptor.intercepts(self, request):
+        if interceptor is not None and not interceptor._intercepts(self, request):
             interceptor = None
         if interceptor is None:
             pool = self._pool_for(request.url)
@@ -93,7 +93,7 @@ class Client(BaseClient):
                     else:
                         native = pool.request_sync(*(args if deadline is None else self._with_total(args, remaining)))
                 else:
-                    native = interceptor.send_sync(self, request, stream)
+                    native = interceptor._send_sync(self, request, stream)
                     if deadline is not None:
                         self._remaining(deadline)
                 break
@@ -113,7 +113,9 @@ class Client(BaseClient):
                 if deadline is not None:
                     delay = min(delay, max(0.0, deadline - time.monotonic()))
                 time.sleep(delay)
-        return self._response(native, request, time.perf_counter() - start)
+        response = SyncResponse(native, request, elapsed=time.perf_counter() - start, codec=self.config.json)
+        self._store_cookies(response)
+        return response
 
     def _connect_to(
         self, pool: _core.Pool, url: URL, options: _core.RequestOptions, deadline: float | None = None
@@ -131,7 +133,7 @@ class Client(BaseClient):
         connect_deadline = started + options.connect_timeout
         end = connect_deadline if deadline is None else min(deadline, connect_deadline)
         try:
-            if isinstance(resolver, AsyncResolver):
+            if isinstance(resolver, NativeResolver):
                 # Natively, bounded by the same deadline (queued for a lookup
                 # slot or resolving): the earlier of connect and total.
                 answer: object = self._dns_cache.get(url.host)
@@ -155,7 +157,7 @@ class Client(BaseClient):
                 if inspect.isawaitable(answer):  # refused at construction for coroutine functions
                     if inspect.iscoroutine(answer):
                         answer.close()
-                    raise TypeError("an async resolver needs AsyncClient; Client calls it synchronously")
+                    raise TypeError("an async resolver needs AsyncClient; SyncClient calls it synchronously")
         except TimeoutError as exc:  # before OSError: TimeoutError is one
             self._check_lookup_deadline(url, deadline, connect_deadline)
             if isinstance(exc, ConnectTimeout):
@@ -183,7 +185,7 @@ class Client(BaseClient):
         timeout: TimeoutArg = USE_CLIENT_DEFAULT,
         follow_redirects: FollowArg = USE_CLIENT_DEFAULT,
         http_version: HTTPVersion | None = None,
-    ) -> Response:
+    ) -> SyncResponse:
         """Build and send a request (the verb helpers take the same keyword arguments)."""
         request = self.build_request(
             method,
@@ -201,7 +203,7 @@ class Client(BaseClient):
         return self.send(request, auth=auth, follow_redirects=follow_redirects)
 
     @contextmanager
-    def stream(self, method: str, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> Iterator[Response]:
+    def stream(self, method: str, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> Iterator[SyncResponse]:
         """Send a request and stream the response body.
 
         >>> with client.stream("GET", url) as r:
@@ -221,25 +223,25 @@ class Client(BaseClient):
             response.close()
 
     # --------------------------------------------------------- verb helpers
-    def get(self, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> Response:
+    def get(self, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> SyncResponse:
         return self.request("GET", url, **kwargs)
 
-    def head(self, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> Response:
+    def head(self, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> SyncResponse:
         return self.request("HEAD", url, **kwargs)
 
-    def options(self, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> Response:
+    def options(self, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> SyncResponse:
         return self.request("OPTIONS", url, **kwargs)
 
-    def delete(self, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> Response:
+    def delete(self, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> SyncResponse:
         return self.request("DELETE", url, **kwargs)
 
-    def post(self, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> Response:
+    def post(self, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> SyncResponse:
         return self.request("POST", url, **kwargs)
 
-    def put(self, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> Response:
+    def put(self, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> SyncResponse:
         return self.request("PUT", url, **kwargs)
 
-    def patch(self, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> Response:
+    def patch(self, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> SyncResponse:
         return self.request("PATCH", url, **kwargs)
 
     # ------------------------------------------------------------ websocket
@@ -267,7 +269,7 @@ class Client(BaseClient):
     def close(self) -> None:
         self._close_pools()
 
-    def __enter__(self) -> Client:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc: object) -> None:

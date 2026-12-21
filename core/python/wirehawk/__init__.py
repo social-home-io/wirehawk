@@ -9,7 +9,7 @@ Distributions:
   the ``wirehawk[server]`` extra
 
 The client API is re-exported here lazily (``wirehawk.get(...)``,
-``wirehawk.Client``); the server lives in :mod:`wirehawk.web`.
+``wirehawk.SyncClient``); the server lives in :mod:`wirehawk.web`.
 """
 
 from __future__ import annotations
@@ -51,7 +51,7 @@ from .exceptions import (
 )
 from .http import URL, Headers
 from .tls import ClientAuth, TLSConfig, TLSInfo, TLSVersion
-from .websocket import WebSocketConfig, WSMessage, WSMsgType
+from .websocket import WebSocket, WebSocketConfig, WSMessage, WSMsgType
 
 _core.set_error_factory(error_from_native)
 
@@ -60,7 +60,7 @@ if TYPE_CHECKING:
         USE_CLIENT_DEFAULT,
         AddressFilter,
         AsyncClient,
-        AsyncResolver,
+        AsyncResponse,
         AsyncWebSocket,
         Auth,
         AuthInput,
@@ -77,6 +77,7 @@ if TYPE_CHECKING:
         HTTPVersion,
         IPAddress,
         Limits,
+        NativeResolver,
         ProxyConfig,
         RedirectConfig,
         Request,
@@ -88,6 +89,8 @@ if TYPE_CHECKING:
         RetryConfig,
         StreamClosed,
         StreamConsumed,
+        SyncClient,
+        SyncResponse,
         SyncWebSocket,
         Timeout,
         TooManyRedirects,
@@ -107,13 +110,13 @@ if TYPE_CHECKING:
     )
 
 #: ``wirehawk.client.__all__`` minus the names this module defines itself
-#: (``TLSConfig``, ``WebSocketConfig``); imported on first access.
+#: (``TLSConfig``, ``WebSocket``, ``WebSocketConfig``); imported on first access.
 _CLIENT_EXPORTS = frozenset(
     {
         "USE_CLIENT_DEFAULT",
         "AddressFilter",
         "AsyncClient",
-        "AsyncResolver",
+        "AsyncResponse",
         "AsyncWebSocket",
         "Auth",
         "AuthInput",
@@ -130,6 +133,7 @@ _CLIENT_EXPORTS = frozenset(
         "HTTPVersion",
         "IPAddress",
         "Limits",
+        "NativeResolver",
         "ProxyConfig",
         "RedirectConfig",
         "Request",
@@ -141,6 +145,8 @@ _CLIENT_EXPORTS = frozenset(
         "RetryConfig",
         "StreamClosed",
         "StreamConsumed",
+        "SyncClient",
+        "SyncResponse",
         "SyncWebSocket",
         "Timeout",
         "TooManyRedirects",
@@ -202,6 +208,7 @@ __all__ = [
     "TransportError",
     "WSMessage",
     "WSMsgType",
+    "WebSocket",
     "WebSocketClosed",
     "WebSocketConfig",
     "WebSocketError",
@@ -212,7 +219,7 @@ __all__ = [
     "USE_CLIENT_DEFAULT",
     "AddressFilter",
     "AsyncClient",
-    "AsyncResolver",
+    "AsyncResponse",
     "AsyncWebSocket",
     "Auth",
     "AuthInput",
@@ -229,6 +236,7 @@ __all__ = [
     "HTTPVersion",
     "IPAddress",
     "Limits",
+    "NativeResolver",
     "ProxyConfig",
     "RedirectConfig",
     "Request",
@@ -240,6 +248,8 @@ __all__ = [
     "RetryConfig",
     "StreamClosed",
     "StreamConsumed",
+    "SyncClient",
+    "SyncResponse",
     "SyncWebSocket",
     "Timeout",
     "TooManyRedirects",

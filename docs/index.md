@@ -37,13 +37,13 @@ Save this as `app.py` and run `python app.py`. The server listens on
 `127.0.0.1:8080` by default. The route captures the last part of the path as `name`.
 
 ```python
-from wirehawk.web import Application, Request, Response, json_response
+from wirehawk.web import Application, AsyncRequest, Response, json_response
 
 app = Application()
 
 
 @app.get("/hello/{name}")
-async def hello(request: Request) -> Response:
+async def hello(request: AsyncRequest) -> Response:
     return json_response({"hello": request.match_info["name"]})
 
 
@@ -91,7 +91,8 @@ asyncio.run(main())
 ::::
 
 The blocking client can talk to an async handler. For repeated requests, use a
-[pooled client](client.md). To exercise the handler inside pytest, use the
+[pooled client](client.md): `SyncClient` (blocking) or `AsyncClient`
+(asyncio), with the same method names in both. To exercise the handler inside pytest, use the
 [test fixtures](testing.md). Press Ctrl+C in the first terminal to stop the server.
 
 ```{toctree}
@@ -114,6 +115,7 @@ requests
 views
 logging
 defaults
+migration
 ```
 
 ```{toctree}

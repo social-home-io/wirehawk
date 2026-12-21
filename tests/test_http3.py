@@ -7,19 +7,19 @@ import socket
 import time
 
 import pytest
-from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion
-from wirehawk.web import Application, Request, Response, json_response
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
+from wirehawk.web import Application, AsyncRequest, Response, json_response
 
 
 def make_app() -> Application:
     app = Application()
 
     @app.get("/")
-    async def index(request: Request) -> Response:
+    async def index(request: AsyncRequest) -> Response:
         return json_response({"version": request.http_version, "tls": request.tls.version if request.tls else None})
 
     @app.post("/echo")
-    async def echo(request: Request) -> Response:
+    async def echo(request: AsyncRequest) -> Response:
         return Response(body=await request.read())
 
     @app.get("/sync")
@@ -45,7 +45,7 @@ async def test_forced_http3(serve, pki):
 
 def test_alt_svc_upgrade_to_http3(serve, pki):
     cfg = ClientConfig(trust_env=False, tls=pki.client_tls(), http3=True)
-    with serve(make_app(), tls=pki.server_tls(), http3=True) as srv, Client(config=cfg) as c:
+    with serve(make_app(), tls=pki.server_tls(), http3=True) as srv, SyncClient(config=cfg) as c:
         base = srv.url(host="localhost")
         first = c.get(base + "/")
         assert first.http_version in ("HTTP/2", "HTTP/1.1")
@@ -67,18 +67,18 @@ def test_busy_udp_port_fails_with_a_clear_error(pki):
     cannot be forced from a test.)
     """
     from wirehawk import WirehawkError
-    from wirehawk.web import ListenConfig, Server, ServerConfig
+    from wirehawk.web import ListenConfig, ServerConfig, SyncServer
 
     udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     udp.bind(("127.0.0.1", 0))
     port = udp.getsockname()[1]
     try:
         cfg = ServerConfig(listen=(ListenConfig(host="127.0.0.1", port=port, tls=pki.server_tls(), http3=True),))
-        server = Server(Application(), cfg)
+        server = SyncServer(Application(), cfg)
         # The TCP port of the same number may be taken too (it is not reserved
         # here): either way start must fail and leave nothing running.
         with pytest.raises(WirehawkError, match="bind"):
-            server.start_threaded()
+            server.start()
         assert not server.running
     finally:
         udp.close()

@@ -2,9 +2,10 @@
 
 A :class:`MockRouter` is installed through the client's official
 interception hook (:mod:`wirehawk.client.interceptor`). While it is active,
-every request from every :class:`~wirehawk.client.Client` and
+every request from every :class:`~wirehawk.client.SyncClient` and
 :class:`~wirehawk.client.AsyncClient` in the process is matched against the
-registered routes and answered with a real :class:`wirehawk.client.Response`.
+registered routes and answered with a real response of the client's form
+(:class:`wirehawk.client.SyncResponse` or :class:`wirehawk.client.AsyncResponse`).
 Redirects, the auth flow, cookies, connect retries and ``raise_for_status``
 still run through the normal client code.
 
@@ -645,7 +646,7 @@ class MockRouter:
                 return route
         return None
 
-    def intercepts(self, client: object, request: Request) -> bool:
+    def _intercepts(self, client: object, request: Request) -> bool:
         if getattr(client, "_wirehawk_mock_bypass", False):
             return False
         with self._lock:
@@ -684,7 +685,7 @@ class MockRouter:
             raise TypeError(f"mock callback for {route.describe()} returned {result!r}; expected a MockResponse")
         return result
 
-    def send_sync(self, client: object, request: Request, stream: bool) -> _MockNative:
+    def _send_sync(self, client: object, request: Request, stream: bool) -> _MockNative:
         route, spec = self._select(request)
         try:
             exc = self._as_exception(spec)
@@ -698,7 +699,8 @@ class MockRouter:
                     if inspect.iscoroutine(result):
                         result.close()
                     raise TypeError(
-                        f"async mock callback for {route.describe()} used by a blocking Client; use a plain function"
+                        f"async mock callback for {route.describe()} used by a blocking SyncClient; "
+                        "use a plain function"
                     )
                 response = self._check(result, route)
         except BaseException as err:
@@ -707,7 +709,7 @@ class MockRouter:
         self._record(route, request, response, None)
         return _MockNative(response, request, stream)
 
-    async def send_async(self, client: object, request: Request, stream: bool) -> _MockNative:
+    async def _send_async(self, client: object, request: Request, stream: bool) -> _MockNative:
         route, spec = self._select(request)
         try:
             exc = self._as_exception(spec)

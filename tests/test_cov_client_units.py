@@ -20,7 +20,6 @@ from wirehawk.client import (
     USE_CLIENT_DEFAULT,
     AsyncClient,
     BasicAuth,
-    Client,
     ClientConfig,
     Cookie,
     CookieJar,
@@ -29,6 +28,7 @@ from wirehawk.client import (
     ProxyConfig,
     Request,
     RequestKwargs,
+    SyncClient,
     Timeout,
 )
 from wirehawk.client._base import resolve_config
@@ -555,7 +555,7 @@ def test_tls_contexts_are_built_once_per_client():
     other = TLSContextCache(TLSConfig())
     cfg.pool_options(None, other)
     assert len(other) == 0
-    with Client(cfg) as client:
+    with SyncClient(cfg) as client:
         client._pool_for(URL.parse("http://a.test/"))
         client._pool_for(URL.parse("http://b.test/"))  # same pool group
         assert len(client._tls_contexts) == 2
@@ -700,14 +700,14 @@ def test_no_proxy_ports_and_networks(clean_env, no_proxy, host, port, bypass):
 def test_client_resolves_env_proxy_once_per_origin(clean_env):
     clean_env.setenv("HTTP_PROXY", "http://p:1")
     clean_env.setenv("NO_PROXY", "direct.test")
-    c = Client(ClientConfig(trust_env=True))
+    c = SyncClient(ClientConfig(trust_env=True))
     try:
         assert c._proxy_for(U("http://x.test/")).url == "http://p:1"
         assert c._proxy_for(U("http://direct.test/")) is None
         clean_env.setenv("HTTP_PROXY", "http://changed:1")
         assert c._proxy_for(U("http://x.test/")).url == "http://p:1"  # cached
-        assert Client(ClientConfig(trust_env=False))._proxy_for(U("http://x.test/")) is None
-        explicit = Client(ClientConfig(trust_env=True), proxy="http://explicit:2")
+        assert SyncClient(ClientConfig(trust_env=False))._proxy_for(U("http://x.test/")) is None
+        explicit = SyncClient(ClientConfig(trust_env=True), proxy="http://explicit:2")
         assert explicit._proxy_for(U("http://x.test/")).url == "http://explicit:2"
     finally:
         c.close()
@@ -756,16 +756,16 @@ def test_client_auth_coercion():
         return req
 
     cfg = ClientConfig(trust_env=False)
-    assert isinstance(Client(cfg, auth=hook).auth, FunctionAuth)
-    assert Client(cfg, auth=("u", "p")).auth == BasicAuth("u", "p")
-    assert isinstance(Client(cfg).auth, NoAuth)
+    assert isinstance(SyncClient(cfg, auth=hook).auth, FunctionAuth)
+    assert SyncClient(cfg, auth=("u", "p")).auth == BasicAuth("u", "p")
+    assert isinstance(SyncClient(cfg).auth, NoAuth)
     with pytest.raises(TypeError, match="auth must be"):
-        Client(cfg, auth=42)  # type: ignore[arg-type]
+        SyncClient(cfg, auth=42)  # type: ignore[arg-type]
     assert repr(USE_CLIENT_DEFAULT) == "USE_CLIENT_DEFAULT"
 
 
 def test_build_request_merging():
-    with Client(ClientConfig(trust_env=False), base_url="http://h:8080/api/", headers={"X-A": "1"}) as c:
+    with SyncClient(ClientConfig(trust_env=False), base_url="http://h:8080/api/", headers={"X-A": "1"}) as c:
         r = c.build_request(
             "post",
             "users#frag",
@@ -794,7 +794,7 @@ def test_build_request_merging():
 
 
 def test_build_request_password_only_userinfo_becomes_basic_auth():
-    with Client(ClientConfig(trust_env=False)) as c:
+    with SyncClient(ClientConfig(trust_env=False)) as c:
         r = c.build_request("GET", "http://:pw@h/x")
     assert r.headers["authorization"] == "Basic OnB3"  # ":pw"
     assert (r.url.username, r.url.password, str(r.url)) == ("", "", "http://h/x")
@@ -805,7 +805,7 @@ def test_build_request_password_only_userinfo_becomes_basic_auth():
 )
 def test_build_request_relative_url_object_merges_as_its_string(ref, expected):
     """A parsed relative URL keeps its dot segments, so base_url resolves it as the string."""
-    with Client(ClientConfig(trust_env=False), base_url="http://h/api/v1/") as c:
+    with SyncClient(ClientConfig(trust_env=False), base_url="http://h/api/v1/") as c:
         assert str(c.build_request("GET", URL.parse(ref)).url) == "http://h" + expected
         assert str(c.build_request("GET", ref).url) == "http://h" + expected
 
@@ -819,13 +819,13 @@ def test_build_request_relative_url_object_merges_as_its_string(ref, expected):
     ],
 )
 def test_build_request_rejects(kwargs, url, error):
-    with Client(ClientConfig(trust_env=False), **kwargs) as c, pytest.raises(InvalidRequestError, match=error):
+    with SyncClient(ClientConfig(trust_env=False), **kwargs) as c, pytest.raises(InvalidRequestError, match=error):
         c.build_request("GET", url)
 
 
 @pytest.mark.parametrize("url", ["//user:secret@h/x", URL.parse("//user:secret@h/x")])
 def test_build_request_relative_url_error_hides_the_password(url):
-    with Client(ClientConfig(trust_env=False)) as c, pytest.raises(InvalidRequestError) as exc:
+    with SyncClient(ClientConfig(trust_env=False)) as c, pytest.raises(InvalidRequestError) as exc:
         c.build_request("GET", url)
     assert "secret" not in str(exc.value) and "***@h/x" in str(exc.value)
 
@@ -841,12 +841,12 @@ def test_build_request_relative_url_error_hides_the_password(url):
     ],
 )
 def test_ws_target(base_url, url, expected):
-    with Client(ClientConfig(trust_env=False), base_url=base_url) as c:
+    with SyncClient(ClientConfig(trust_env=False), base_url=base_url) as c:
         assert str(c._ws_target(url)) == expected
 
 
 def test_ws_target_rejects_other_schemes():
-    with Client(ClientConfig(trust_env=False)) as c, pytest.raises(InvalidRequestError):
+    with SyncClient(ClientConfig(trust_env=False)) as c, pytest.raises(InvalidRequestError):
         c._ws_target("ftp://h/")
 
 
@@ -885,14 +885,14 @@ async def test_aclose_closes_shards_concurrently_off_the_loop():
         loop_ran.set()
 
     ticker = asyncio.create_task(tick())
-    await client.aclose()
+    await client.close()
     await ticker
     assert all(p.closed for p in pools) and client.is_closed and not real
-    await client.aclose()  # idempotent
+    await client.close()  # idempotent
 
 
 def test_closed_client_refuses_requests():
-    c = Client(trust_env=False)
+    c = SyncClient(trust_env=False)
     c.close()
     with pytest.raises(RuntimeError, match="client is closed"):
         c.get("http://127.0.0.1:9/")
@@ -903,7 +903,7 @@ def test_callable_auth_is_wrapped():
         request.headers["X-Sig"] = "1"
         return request
 
-    c = Client(trust_env=False, auth=sign)
+    c = SyncClient(trust_env=False, auth=sign)
     try:
         assert isinstance(c.auth, FunctionAuth) and c.auth.func is sign
     finally:
@@ -925,7 +925,7 @@ def test_type_checking_exports_match_lazy_client_exports():
                 if isinstance(stmt, ast.ImportFrom) and stmt.module == "client":
                     imported |= {alias.name for alias in stmt.names}
     assert imported == set(wirehawk._CLIENT_EXPORTS)
-    own = {"TLSConfig", "WebSocketConfig"}  # defined by wirehawk itself (the same objects)
+    own = {"TLSConfig", "WebSocket", "WebSocketConfig"}  # defined by wirehawk itself (the same objects)
     assert set(wirehawk.client.__all__) == imported | own
     for name in own:
         assert getattr(wirehawk, name) is getattr(wirehawk.client, name)
@@ -962,7 +962,7 @@ def test_address_str_and_native_conversion():
     assert http_version_label("9") == "HTTP/9"
 
 
-@pytest.mark.parametrize("cls", [Client, AsyncClient])
+@pytest.mark.parametrize("cls", [SyncClient, AsyncClient])
 def test_request_kwargs_mirror_request_parameters(cls):
     """The verb helpers' ``Unpack[RequestKwargs]`` stays in sync with ``request()``'s keyword arguments."""
     params = inspect.signature(cls.request).parameters.values()

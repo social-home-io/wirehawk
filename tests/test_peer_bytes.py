@@ -15,8 +15,8 @@ from typing import Any
 
 import pytest
 from wirehawk import DecodingError, InvalidRequestError, ProxyError, WirehawkError
-from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion, ProxyConfig
-from wirehawk.web import Application, Request, StreamResponse
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, ProxyConfig, SyncClient
+from wirehawk.web import Application, AsyncRequest, AsyncStreamResponse, StreamResponse
 
 CFG = ClientConfig(trust_env=False)
 
@@ -86,7 +86,7 @@ async def test_content_encoding_async():
 
 
 def test_content_encoding_sync():
-    with raw_server(BAD_ENCODING) as port, Client(config=CFG) as c, pytest.raises(DecodingError, match=r"x\\xffy"):
+    with raw_server(BAD_ENCODING) as port, SyncClient(config=CFG) as c, pytest.raises(DecodingError, match=r"x\\xffy"):
         c.get(f"http://127.0.0.1:{port}/")
 
 
@@ -99,7 +99,7 @@ async def test_proxy_connect_status_line():
                 # https: tunnelled through CONNECT
                 await asyncio.wait_for(c.get("https://example.invalid/"), 10)
             assert len(str(info.value)) < 400  # quoted bytes are capped
-        with Client(config=cfg) as sc, pytest.raises(ProxyError):
+        with SyncClient(config=cfg) as sc, pytest.raises(ProxyError):
             sc.get("https://example.invalid/")
 
 
@@ -111,7 +111,7 @@ async def test_websocket_subprotocol_async():
 
 
 def test_websocket_subprotocol_sync():
-    with raw_server(_ws_reply(b"ch\xffat")) as port, Client(config=CFG) as c:
+    with raw_server(_ws_reply(b"ch\xffat")) as port, SyncClient(config=CFG) as c:
         with pytest.raises(WirehawkError):
             c.websocket(f"ws://127.0.0.1:{port}/", subprotocols=["chat"])
 
@@ -121,7 +121,7 @@ async def test_latin1_header_name(serve, pki, version):
     app = Application()
 
     @app.get("/")
-    async def index(request: Request) -> StreamResponse:
+    async def index(request: AsyncRequest) -> StreamResponse:
         raise AssertionError("never sent")
 
     cfg = ClientConfig(trust_env=False, tls=pki.client_tls(), http3=True, http_version=version)
@@ -129,7 +129,7 @@ async def test_latin1_header_name(serve, pki, version):
         async with AsyncClient(config=cfg) as c:
             with pytest.raises((InvalidRequestError, ValueError)):
                 await asyncio.wait_for(c.get(srv.url(host="localhost") + "/", headers={"X-\xdc": "v"}), 10)
-        with Client(config=cfg) as sc, pytest.raises((InvalidRequestError, ValueError)):
+        with SyncClient(config=cfg) as sc, pytest.raises((InvalidRequestError, ValueError)):
             sc.get(srv.url(host="localhost") + "/", headers={"X-\xdc": "v"})
 
 
@@ -150,7 +150,7 @@ def test_truncated_compressed_body_is_an_error(coding, stream):
         len(cut),
         cut,
     )
-    with raw_server(reply) as port, Client(config=CFG) as c:
+    with raw_server(reply) as port, SyncClient(config=CFG) as c:
         with pytest.raises(DecodingError, match="truncated"):
             if stream:
                 with c.stream("GET", f"http://127.0.0.1:{port}/") as r:
@@ -167,10 +167,10 @@ def test_complete_and_empty_compressed_bodies_decode(coding):
         len(body),
         body,
     )
-    with raw_server(full) as port, Client(config=CFG) as c:
+    with raw_server(full) as port, SyncClient(config=CFG) as c:
         assert c.get(f"http://127.0.0.1:{port}/").content == b"hello world " * 2000
     empty = b"HTTP/1.1 200 OK\r\nContent-Encoding: %s\r\nContent-Length: 0\r\n\r\n" % coding.encode()
-    with raw_server(empty) as port, Client(config=CFG) as c:
+    with raw_server(empty) as port, SyncClient(config=CFG) as c:
         assert c.get(f"http://127.0.0.1:{port}/").content == b""
 
 
@@ -220,8 +220,8 @@ async def test_quic_close_reason_server(serve, pki):
     app = Application()
 
     @app.get("/stream")
-    async def stream(request: Request) -> StreamResponse:
-        resp = StreamResponse()
+    async def stream(request: AsyncRequest) -> StreamResponse:
+        resp = AsyncStreamResponse()
         await resp.prepare(request)
         state["flag"] = True
         try:

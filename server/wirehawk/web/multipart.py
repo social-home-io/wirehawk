@@ -17,9 +17,11 @@ from wirehawk.http import Headers
 from wirehawk.http.charset import text_codec
 
 from .exceptions import HTTPBadRequest
-from .streams import BodyReader, SyncBodyReader
+from .streams import AsyncBodyReader, BodyReader, SyncBodyReader
 
 __all__ = [
+    "AsyncBodyPartReader",
+    "AsyncMultipartReader",
     "BodyPartReader",
     "MultipartError",
     "MultipartReader",
@@ -28,7 +30,7 @@ __all__ = [
     "parse_content_disposition",
 ]
 
-#: Defaults for the per-request limits of :meth:`Request.multipart`.
+#: Defaults for the per-request limits of :meth:`AsyncRequest.multipart`.
 DEFAULT_MAX_PARTS: Final = 1000
 DEFAULT_MAX_PART_HEADERS: Final = 32
 DEFAULT_MAX_PART_HEADER_SIZE: Final = 8 * 1024
@@ -429,12 +431,24 @@ class _MultipartCore:
 
 
 # ---------------------------------------------------------------- readers
-class _PartInfo:
-    """Headers and Content-Disposition of one part (shared by the async and blocking parts)."""
+class BodyPartReader:
+    """The common base of :class:`AsyncBodyPartReader` and :class:`SyncBodyPartReader`: one part.
+
+    It holds the part's :attr:`headers`, :attr:`name`, :attr:`filename` and
+    :meth:`at_eof`. Reading the part's data is awaited on
+    ``AsyncBodyPartReader`` and blocks on ``SyncBodyPartReader``. Use
+    ``BodyPartReader`` in annotations that accept either form; the multipart
+    readers create the parts, and it cannot be instantiated itself.
+    """
 
     __slots__ = ("_done", "filename", "headers", "name")
 
     def __init__(self, headers: HeaderList) -> None:
+        if type(self) is BodyPartReader:
+            raise TypeError(
+                "BodyPartReader is the common base of the two part forms; AsyncMultipartReader.next() "
+                "returns an AsyncBodyPartReader, SyncMultipartReader.next() a SyncBodyPartReader"
+            )
         #: The part's headers (values decoded as UTF-8).
         self.headers = Headers._from_list(headers)
         disp = self.headers.get("content-disposition")
@@ -465,12 +479,12 @@ class _PartInfo:
         return f"<{type(self).__name__} name={self.name!r} filename={self.filename!r}>"
 
 
-class BodyPartReader(_PartInfo):
-    """One part of a :class:`MultipartReader`; its data streams from the request body."""
+class AsyncBodyPartReader(BodyPartReader):
+    """One part of an :class:`AsyncMultipartReader`; its data streams from the request body."""
 
     __slots__ = ("_reader",)
 
-    def __init__(self, reader: MultipartReader, headers: HeaderList) -> None:
+    def __init__(self, reader: AsyncMultipartReader, headers: HeaderList) -> None:
         super().__init__(headers)
         self._reader = reader
 
@@ -509,18 +523,19 @@ class BodyPartReader(_PartInfo):
 
 
 class MultipartReader:
-    """Reads a multipart body part by part (``await request.multipart()``), like aiohttp's.
+    """The common base of :class:`AsyncMultipartReader` and :class:`SyncMultipartReader`.
 
-    ``await reader.next()`` returns the next :class:`BodyPartReader` (the
-    unread rest of the previous part is skipped) or ``None`` after the last
-    one; ``async for part in reader`` does the same. A malformed or truncated
-    body raises :class:`MultipartError` (a ``ValueError`` and a 400
-    :class:`HTTPBadRequest`). Nested multipart parts are returned as plain
-    parts. Memory stays bounded whatever the part sizes: enforce your own
-    caps while calling :meth:`BodyPartReader.read_chunk`.
+    It holds the parser state and :meth:`at_eof`. Moving to the next part and
+    skipping parts are awaited on ``AsyncMultipartReader`` (``await
+    request.multipart()``) and block on ``SyncMultipartReader``
+    (``request.multipart()`` in ``def`` handlers). Use ``MultipartReader`` in
+    annotations that accept either form; it cannot be instantiated.
     """
 
     __slots__ = ("_core", "_part", "_stream")
+
+    _stream: BodyReader
+    _part: BodyPartReader | None
 
     def __init__(
         self,
@@ -531,11 +546,56 @@ class MultipartReader:
         max_part_headers: int = DEFAULT_MAX_PART_HEADERS,
         max_part_header_size: int = DEFAULT_MAX_PART_HEADER_SIZE,
     ) -> None:
+        if type(self) is MultipartReader:
+            raise TypeError(
+                "MultipartReader is the common base of the two multipart reader forms; use "
+                "AsyncMultipartReader (await request.multipart()) or SyncMultipartReader (request.multipart() "
+                "in def handlers)"
+            )
         self._stream = stream
         self._core = _MultipartCore(
             boundary, max_parts=max_parts, max_headers=max_part_headers, max_header_size=max_part_header_size
         )
-        self._part: BodyPartReader | None = None
+        self._part = None
+
+    def at_eof(self) -> bool:
+        """The close delimiter was read."""
+        return self._core.done
+
+
+class AsyncMultipartReader(MultipartReader):
+    """Reads a multipart body part by part (``await request.multipart()``), like aiohttp's.
+
+    ``await reader.next()`` returns the next :class:`AsyncBodyPartReader` (the
+    unread rest of the previous part is skipped) or ``None`` after the last
+    one; ``async for part in reader`` does the same. A malformed or truncated
+    body raises :class:`MultipartError` (a ``ValueError`` and a 400
+    :class:`HTTPBadRequest`). Nested multipart parts are returned as plain
+    parts. Memory stays bounded whatever the part sizes: enforce your own
+    caps while calling :meth:`AsyncBodyPartReader.read_chunk`.
+    """
+
+    __slots__ = ()
+
+    _stream: AsyncBodyReader
+    _part: AsyncBodyPartReader | None
+
+    def __init__(
+        self,
+        stream: AsyncBodyReader,
+        boundary: str,
+        *,
+        max_parts: int = DEFAULT_MAX_PARTS,
+        max_part_headers: int = DEFAULT_MAX_PART_HEADERS,
+        max_part_header_size: int = DEFAULT_MAX_PART_HEADER_SIZE,
+    ) -> None:
+        super().__init__(
+            stream,
+            boundary,
+            max_parts=max_parts,
+            max_part_headers=max_part_headers,
+            max_part_header_size=max_part_header_size,
+        )
 
     async def _pull(self) -> None:
         chunk = await self._stream.readany()
@@ -544,7 +604,7 @@ class MultipartReader:
         else:
             self._core.feed_eof()
 
-    async def next(self) -> BodyPartReader | None:
+    async def next(self) -> AsyncBodyPartReader | None:
         """The next part, or ``None`` after the last one."""
         if self._part is not None:
             self._part._done = True
@@ -555,10 +615,10 @@ class MultipartReader:
         if isinstance(headers, _End):
             self._stream._unread(core.leftover())  # the epilogue stays in request.content
             return None
-        self._part = BodyPartReader(self, headers)
+        self._part = AsyncBodyPartReader(self, headers)
         return self._part
 
-    async def _read(self, part: BodyPartReader, n: int) -> bytes:
+    async def _read(self, part: AsyncBodyPartReader, n: int) -> bytes:
         if part is not self._part or part._done:
             return b""
         while (data := self._core.read(n)) is None:
@@ -567,25 +627,21 @@ class MultipartReader:
             part._done = True
         return data
 
-    def at_eof(self) -> bool:
-        """The close delimiter was read."""
-        return self._core.done
-
     async def release(self) -> None:
         """Skip all remaining parts."""
         while await self.next() is not None:
             pass
 
-    def __aiter__(self) -> AsyncIterator[BodyPartReader]:
+    def __aiter__(self) -> AsyncIterator[AsyncBodyPartReader]:
         return self._iter()
 
-    async def _iter(self) -> AsyncIterator[BodyPartReader]:
+    async def _iter(self) -> AsyncIterator[AsyncBodyPartReader]:
         while (part := await self.next()) is not None:
             yield part
 
 
-class SyncBodyPartReader(_PartInfo):
-    """One part of a :class:`SyncMultipartReader` (blocking :class:`BodyPartReader`)."""
+class SyncBodyPartReader(BodyPartReader):
+    """One part of a :class:`SyncMultipartReader` (blocking :class:`AsyncBodyPartReader`)."""
 
     __slots__ = ("_reader",)
 
@@ -613,10 +669,13 @@ class SyncBodyPartReader(_PartInfo):
             pass
 
 
-class SyncMultipartReader:
-    """Blocking :class:`MultipartReader` (``request.multipart()`` in ``def`` handlers)."""
+class SyncMultipartReader(MultipartReader):
+    """Blocking :class:`AsyncMultipartReader` (``request.multipart()`` in ``def`` handlers)."""
 
-    __slots__ = ("_core", "_part", "_stream")
+    __slots__ = ()
+
+    _stream: SyncBodyReader
+    _part: SyncBodyPartReader | None
 
     def __init__(
         self,
@@ -627,11 +686,13 @@ class SyncMultipartReader:
         max_part_headers: int = DEFAULT_MAX_PART_HEADERS,
         max_part_header_size: int = DEFAULT_MAX_PART_HEADER_SIZE,
     ) -> None:
-        self._stream = stream
-        self._core = _MultipartCore(
-            boundary, max_parts=max_parts, max_headers=max_part_headers, max_header_size=max_part_header_size
+        super().__init__(
+            stream,
+            boundary,
+            max_parts=max_parts,
+            max_part_headers=max_part_headers,
+            max_part_header_size=max_part_header_size,
         )
-        self._part: SyncBodyPartReader | None = None
 
     def _pull(self) -> None:
         chunk = self._stream.readany()
@@ -661,9 +722,6 @@ class SyncMultipartReader:
         if not data:
             part._done = True
         return data
-
-    def at_eof(self) -> bool:
-        return self._core.done
 
     def release(self) -> None:
         while self.next() is not None:

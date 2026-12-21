@@ -1,4 +1,4 @@
-"""FileResponse.send_async cancelled during a file operation: the file is closed, after the operation."""
+"""FileResponse._send_async cancelled during a file operation: the file is closed, after the operation."""
 
 from __future__ import annotations
 
@@ -59,6 +59,8 @@ class Gate:
 
 
 class FakeChannel:
+    started = False  # no response started yet: FileResponse sends this one
+
     async def start(self, status: int, headers: Any) -> None:
         pass
 
@@ -95,7 +97,7 @@ async def test_cancel_during_file_operation_closes_after_it(big_file, monkeypatc
     request = SimpleNamespace(
         headers=Headers(), method="GET", _channel=FakeChannel(), app=SimpleNamespace(_response_prepare=None)
     )
-    task = asyncio.ensure_future(FileResponse(big_file).send_async(request))  # type: ignore[arg-type]
+    task = asyncio.ensure_future(FileResponse(big_file)._send_async(request))  # type: ignore[arg-type]
     assert await asyncio.to_thread(gate.entered.wait, 5)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -111,7 +113,7 @@ async def test_cancel_during_file_operation_closes_after_it(big_file, monkeypatc
 
 
 async def test_cancel_while_close_is_queued_still_closes(big_file):
-    """The final ``aclose()`` waits in the executor queue; cancelling it there must not leak the file."""
+    """The final ``close()`` waits in the executor queue; cancelling it there must not leak the file."""
     from concurrent.futures import ThreadPoolExecutor
 
     from wirehawk.web.response import _ExecutorFile
@@ -125,8 +127,8 @@ async def test_cancel_while_close_is_queued_still_closes(big_file):
     with ThreadPoolExecutor(1) as executor:
         loop.set_default_executor(executor)
         blocker = loop.run_in_executor(None, busy.wait, 5)  # occupies the only worker
-        closing = asyncio.ensure_future(file.aclose())
-        await asyncio.sleep(0.01)  # aclose() is queued behind the blocker
+        closing = asyncio.ensure_future(file.close())
+        await asyncio.sleep(0.01)  # close() is queued behind the blocker
         closing.cancel()
         with pytest.raises(asyncio.CancelledError):
             await closing

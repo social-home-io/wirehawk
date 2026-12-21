@@ -22,6 +22,7 @@ __all__ = [
     "CloseCode",
     "SyncWebSocket",
     "WSMessage",
+    "WebSocket",
     "WSMsgType",
     "WebSocketConfig",
     "validate_close",
@@ -240,7 +241,17 @@ class WebSocketConfig:
         return o
 
 
-class _WebSocketBase:
+class WebSocket:
+    """The common base of :class:`AsyncWebSocket` and :class:`SyncWebSocket`: an open WebSocket session.
+
+    It holds the form-neutral state: :attr:`subprotocol`, :attr:`extensions`,
+    :attr:`closed`, :attr:`close_code`, :attr:`close_reason` and
+    :meth:`exception`. Sending, receiving and closing are awaited on
+    ``AsyncWebSocket`` and block on ``SyncWebSocket``, so they live only
+    there. Use ``WebSocket`` in annotations that accept either form; the
+    client and the server create the sessions, and it cannot be instantiated.
+    """
+
     __slots__ = (
         "_closed_msg",
         "_closing",
@@ -260,6 +271,11 @@ class _WebSocketBase:
         extensions: str = "",
         codec: JSONCodec = default_codec,
     ) -> None:
+        if type(self) is WebSocket:
+            raise TypeError(
+                "WebSocket is the common base of the two WebSocket forms; use AsyncWebSocket (asyncio) "
+                "or SyncWebSocket (blocking)"
+            )
         self._native = native
         self._codec = codec
         #: The CLOSE message once delivered; later receives answer CLOSED.
@@ -359,7 +375,7 @@ class _WebSocketBase:
         return msg.json(self._codec)
 
 
-class AsyncWebSocket(_WebSocketBase):
+class AsyncWebSocket(WebSocket):
     """An open WebSocket used from asyncio code.
 
     Any number of tasks may call the ``send_*`` methods concurrently: each
@@ -515,7 +531,7 @@ class AsyncWebSocket(_WebSocketBase):
         await self.close()
 
 
-class SyncWebSocket(_WebSocketBase):
+class SyncWebSocket(WebSocket):
     """An open WebSocket used from blocking code (any thread).
 
     Any number of threads may call the ``send_*`` methods concurrently: each

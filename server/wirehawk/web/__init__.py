@@ -2,7 +2,7 @@
 
 from wirehawk.http import Headers, HTTPStatus
 from wirehawk.tls import ClientAuth, TLSConfig, TLSVersion
-from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocketConfig, WSMessage, WSMsgType
+from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocket, WebSocketConfig, WSMessage, WSMsgType
 
 from ._prepare import ResponsePrepareHook
 from .access_log import AccessLogFormatter, format_access_log, log_safe
@@ -25,8 +25,10 @@ from .exceptions import *  # noqa: F403
 from .exceptions import __all__ as _exceptions_all
 from .forms import FormData, UploadedFile
 from .keys import AppKey, RequestKey
-from .middleware import Middleware, SyncMiddleware
+from .middleware import AsyncMiddleware, Middleware, SyncMiddleware
 from .multipart import (
+    AsyncBodyPartReader,
+    AsyncMultipartReader,
     BodyPartReader,
     MultipartError,
     MultipartReader,
@@ -34,21 +36,37 @@ from .multipart import (
     SyncMultipartReader,
     parse_content_disposition,
 )
-from .request import BaseRequest, Request, SyncRequest
-from .response import EventSourceResponse, FileResponse, Response, ServerSentEvent, StreamResponse, json_response
+from .request import AsyncRequest, Request, SyncRequest
+from .response import (
+    AsyncStreamResponse,
+    EventSourceResponse,
+    FileResponse,
+    Response,
+    ServerSentEvent,
+    StreamResponse,
+    SyncStreamResponse,
+    json_response,
+)
 from .routing import MatchInfo, Route, Router, RouteTableDef
-from .server import BoundAddress, Server, run_app
+from .server import AsyncServer, BoundAddress, Server, SyncServer, run_app
 from .static import StaticFiles
-from .streams import BodyReader, SyncBodyReader
-from .view import SyncView, View
+from .streams import AsyncBodyReader, BodyReader, SyncBodyReader
+from .view import AsyncView, SyncView, View
 
 __all__ = [
     "AccessLogConfig",
     "AccessLogFormatter",
     "AppKey",
     "Application",
+    "AsyncBodyPartReader",
+    "AsyncBodyReader",
+    "AsyncMiddleware",
+    "AsyncMultipartReader",
+    "AsyncRequest",
+    "AsyncServer",
+    "AsyncStreamResponse",
+    "AsyncView",
     "AsyncWebSocket",
-    "BaseRequest",
     "BodyPartReader",
     "BodyReader",
     "BoundAddress",
@@ -88,6 +106,8 @@ __all__ = [
     "SyncMiddleware",
     "SyncMultipartReader",
     "SyncRequest",
+    "SyncServer",
+    "SyncStreamResponse",
     "SyncView",
     "SyncWebSocket",
     "TLSConfig",
@@ -96,6 +116,7 @@ __all__ = [
     "View",
     "WSMessage",
     "WSMsgType",
+    "WebSocket",
     "WebSocketConfig",
     "WorkersConfig",
     "format_access_log",

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import Any, assert_type
 
-from wirehawk.client import AsyncClient, Client
-from wirehawk.web import Application, Request, SyncRequest, WebSocketConfig, WSMessage, WSMsgType
+from wirehawk.client import AsyncClient, SyncClient
+from wirehawk.web import Application, AsyncRequest, SyncRequest, WebSocketConfig, WSMessage, WSMsgType
 from wirehawk.websocket import AsyncWebSocket, CloseCode, SyncWebSocket, validate_close
 
 app = Application()
@@ -13,7 +13,7 @@ per_socket = WebSocketConfig(ping_interval=30, ping_timeout=15, max_message_size
 
 
 @app.websocket("/async")
-async def async_ws(request: Request) -> None:
+async def async_ws(request: AsyncRequest) -> None:
     ws = await request.websocket(config=per_socket)
     assert_type(await ws.receive(timeout=5), WSMessage)
     assert_type(await ws.receive_text(timeout=5), str)
@@ -48,7 +48,7 @@ async def clients() -> None:
         msg = await aws.receive(timeout=0.5)
         if msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED):
             print(aws.close_code, aws.close_reason, msg.reason)
-    with Client() as c:
+    with SyncClient() as c:
         sws = c.websocket("wss://example.com/ws", config=per_socket)
         assert_type(sws, SyncWebSocket)
         assert_type(sws.receive(timeout=0.5).type, WSMsgType)

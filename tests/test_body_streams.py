@@ -12,8 +12,16 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
-from wirehawk.client import Client, ClientConfig, HTTPVersion
-from wirehawk.web import Application, BodyReader, Request, Response, SyncBodyReader, SyncRequest, json_response
+from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
+from wirehawk.web import (
+    Application,
+    AsyncBodyReader,
+    AsyncRequest,
+    Response,
+    SyncBodyReader,
+    SyncRequest,
+    json_response,
+)
 from wirehawk.web._channel import AsyncChannel
 
 CFG = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_1_1)
@@ -50,8 +58,8 @@ class FakeBridge:
         self.native = object()
 
 
-def areader(ex: FakeExchange) -> BodyReader:
-    return BodyReader(AsyncChannel(ex, FakeBridge(asyncio.get_running_loop())))  # type: ignore[arg-type]
+def areader(ex: FakeExchange) -> AsyncBodyReader:
+    return AsyncBodyReader(AsyncChannel(ex, FakeBridge(asyncio.get_running_loop())))  # type: ignore[arg-type]
 
 
 class FakeSyncChannel:
@@ -223,9 +231,9 @@ async def test_read_error_keeps_collected_bytes() -> None:
 
 
 async def test_buffered_reader() -> None:
-    r = BodyReader._buffered(b"kept")
+    r = AsyncBodyReader._buffered(b"kept")
     assert r.body_exists and await r.read(2) == b"ke" and await r.read() == b"pt" and r.at_eof()
-    assert not BodyReader._buffered(b"").body_exists
+    assert not AsyncBodyReader._buffered(b"").body_exists
 
 
 # ------------------------------------------------------------------ unit: sync
@@ -272,7 +280,7 @@ def make_app() -> Application:
         return {"exists": request.body_exists, "can": request.can_read_body}
 
     @app.route("*", "/a/flags")
-    async def a_flags(request: Request) -> Response:
+    async def a_flags(request: AsyncRequest) -> Response:
         before = describe(request)
         await request.read()
         return json_response({"before": before, "after": describe(request)})
@@ -284,7 +292,7 @@ def make_app() -> Application:
         return json_response({"before": before, "after": describe(request)})
 
     @app.post("/a/exact")
-    async def a_exact(request: Request) -> Response:
+    async def a_exact(request: AsyncRequest) -> Response:
         n = request.content_length or 0
         await request.content.readexactly(n)
         return json_response({"can": request.can_read_body})
@@ -295,7 +303,7 @@ def make_app() -> Application:
         return json_response({"can": request.can_read_body})
 
     @app.post("/a/mixed")
-    async def a_mixed(request: Request) -> Response:
+    async def a_mixed(request: AsyncRequest) -> Response:
         c = request.content
         head = await c.readexactly(4)
         sizes = [len(x) async for x in c.iter_chunked(1000)]
@@ -319,7 +327,7 @@ def make_app() -> Application:
         return json_response({"head": head.decode(), "sizes": sizes, "tail": tail, "read": len(request.read())})
 
     @app.post("/a/head-then-read")
-    async def a_head_then_read(request: Request) -> Response:
+    async def a_head_then_read(request: AsyncRequest) -> Response:
         head = await request.content.read(3)
         rest = await request.read()
         chunks = [len(x) async for x in request.iter_chunks()]  # read() kept the rest: replayed
@@ -333,12 +341,12 @@ def make_app() -> Application:
         return json_response({"head": len(head), "rest": len(rest), "chunks": chunks})
 
     @app.post("/a/chunks-then-content")
-    async def a_chunks_then_content(request: Request) -> Response:
+    async def a_chunks_then_content(request: AsyncRequest) -> Response:
         total = sum([len(x) async for x in request.iter_chunks()])
         return json_response({"total": total, "content": len(await request.content.read())})
 
     @app.post("/a/slowloris")
-    async def a_slowloris(request: Request) -> Response:
+    async def a_slowloris(request: AsyncRequest) -> Response:
         """socialhome's progress guard: readany() under wait_for, timeouts tolerated."""
         buf = bytearray()
         timeouts = 0
@@ -360,7 +368,7 @@ def make_app() -> Application:
 
 @pytest.mark.parametrize("side", ["a", "s"])
 def test_flags_without_and_with_body(serve: Callable[..., Any], side: str) -> None:
-    with serve(make_app()) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(make_app()) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         got = c.get(f"/{side}/flags").json()
         assert got == {"before": {"exists": False, "can": False}, "after": {"exists": False, "can": False}}
         got = c.post(f"/{side}/flags", content=b"").json()
@@ -405,7 +413,7 @@ def test_mixed_reads(serve: Callable[..., Any], side: str, size: int, chunked: b
             assert head.startswith(b"HTTP/1.1 200"), head
             got = json.loads(body)
         else:
-            with Client(config=CFG, base_url=srv.url()) as c:
+            with SyncClient(config=CFG, base_url=srv.url()) as c:
                 got = c.post(f"/{side}/mixed", content=payload).json()
     rest = size - 4
     expected = [1000] * (rest // 1000) + ([rest % 1000] if rest % 1000 else [])
@@ -415,7 +423,7 @@ def test_mixed_reads(serve: Callable[..., Any], side: str, size: int, chunked: b
 @pytest.mark.parametrize("side", ["a", "s"])
 @pytest.mark.parametrize("size", [10, 600 * 1024])
 def test_read_returns_the_rest_and_is_kept(serve: Callable[..., Any], side: str, size: int) -> None:
-    with serve(make_app()) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(make_app()) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         got = c.post(f"/{side}/head-then-read", content=os.urandom(size)).json()
         assert got == {"head": 3, "rest": size - 3, "chunks": [size - 3]}
         got = c.post("/a/chunks-then-content", content=os.urandom(size)).json()
@@ -440,7 +448,7 @@ def test_sync_content_from_threads(serve: Callable[..., Any]) -> None:
     with serve(make_app()) as srv:
 
         def send(i: int) -> None:
-            with Client(config=CFG, base_url=srv.url()) as c:
+            with SyncClient(config=CFG, base_url=srv.url()) as c:
                 results[i] = c.post("/s/mixed", content=payloads[i]).json()
 
         threads = [threading.Thread(target=send, args=(i,)) for i in range(len(payloads))]
@@ -454,7 +462,7 @@ def test_sync_content_from_threads(serve: Callable[..., Any]) -> None:
 @pytest.mark.parametrize("side", ["a", "s"])
 def test_over_http2(serve: Callable[..., Any], pki: Any, side: str) -> None:
     cfg = ClientConfig(trust_env=False, tls=pki.client_tls(), http_version=HTTPVersion.HTTP_2)
-    with serve(make_app(), tls=pki.server_tls()) as srv, Client(config=cfg) as c:
+    with serve(make_app(), tls=pki.server_tls()) as srv, SyncClient(config=cfg) as c:
         got = c.get(srv.url() + f"/{side}/flags").json()
         assert got["before"] == {"exists": False, "can": False}
         for size in (10, 1024 * 1024):  # inline, streamed
@@ -466,6 +474,6 @@ def test_over_http2(serve: Callable[..., Any], pki: Any, side: str) -> None:
 
 @pytest.mark.parametrize("side", ["a", "s"])
 def test_can_read_body_is_false_after_content_length_bytes(serve: Callable[..., Any], side: str) -> None:
-    with serve(make_app()) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(make_app()) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         for size in (10, 1024 * 1024 + 3):  # inline, streamed
             assert c.post(f"/{side}/exact", content=os.urandom(size)).json() == {"can": False}

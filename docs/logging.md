@@ -7,14 +7,17 @@ aborted requests show `aborted` in place of the status.
 `formatter=` replaces the line: a callable `(request, response, duration)`
 returning the text, or `None` to skip it. `response` is `None` for a WebSocket
 session or an aborted request. Check `request.aborted` to distinguish them.
+Otherwise it is the response the client got: a stream the handler completed
+with `write_eof()`, not a response returned or raised after it (that one
+could not be sent any more).
 `duration` is in seconds. `format_access_log` is the built-in line,
 so it can be wrapped (e.g. to redact tokens carried in the path):
 
 ```python
-from wirehawk.web import AccessLogConfig, BaseRequest, ServerConfig, StreamResponse, format_access_log, log_safe
+from wirehawk.web import AccessLogConfig, Request, ServerConfig, StreamResponse, format_access_log, log_safe
 
 
-def with_agent(request: BaseRequest, response: StreamResponse | None, duration: float) -> str | None:
+def with_agent(request: Request, response: StreamResponse | None, duration: float) -> str | None:
     if request.path == "/health":
         return None  # not logged
     agent = log_safe(request.headers.get("user-agent", "-"))  # client-controlled: escape it

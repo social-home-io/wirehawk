@@ -7,21 +7,21 @@ unlimited). A route can set its own cap, higher or lower, and a middleware
 or handler can change it per request before the body is first read:
 
 ```python
-from wirehawk.web import Application, Request, Response, StreamResponse
+from wirehawk.web import Application, AsyncStreamResponse, AsyncRequest, Response, StreamResponse
 from wirehawk.web.middleware import AsyncHandler
 
 app = Application()
 
 
 @app.post("/upload", max_body_size=512 * 1024 * 1024)  # add_route and add_view also accept max_body_size
-async def upload(request: Request) -> Response:
+async def upload(request: AsyncRequest) -> Response:
     size = 0
     async for chunk in request.iter_chunks():
         size += len(chunk)
     return Response(text=str(size))
 
 
-async def per_user_cap(request: Request, handler: AsyncHandler) -> StreamResponse:
+async def per_user_cap(request: AsyncRequest, handler: AsyncHandler) -> StreamResponse:
     if request.headers.get("x-plan") == "free":
         request.set_max_body_size(1024 * 1024)  # RuntimeError once the body was read
     return await handler(request)
@@ -57,13 +57,13 @@ continues where the others stopped):
 ```python
 import asyncio
 
-from wirehawk.web import Application, HTTPBadRequest, Request, Response
+from wirehawk.web import Application, HTTPBadRequest, AsyncRequest, Response
 
 app = Application()
 
 
 @app.post("/ingest")
-async def ingest(request: Request) -> Response:
+async def ingest(request: AsyncRequest) -> Response:
     if not request.can_read_body:  # no body, or already read; see also request.body_exists
         raise HTTPBadRequest(text="body required")
     try:
@@ -91,14 +91,14 @@ never has to fit in memory. The request cap includes multipart headers and
 boundaries. Enforce any additional per-part limits while reading:
 
 ```python
-from wirehawk.web import Application, HTTPRequestEntityTooLarge, Request, Response
+from wirehawk.web import Application, HTTPRequestEntityTooLarge, AsyncRequest, Response
 
 app = Application()
 MAX_UPLOAD = 10 * 1024 * 1024  # 10 MiB per file
 
 
 @app.post("/upload")
-async def upload(request: Request) -> Response:
+async def upload(request: AsyncRequest) -> Response:
     reader = await request.multipart()  # max_parts=1000, max_part_headers=32, max_part_header_size=8 KiB
     while (part := await reader.next()) is not None:  # or: async for part in reader
         if part.name != "file":
@@ -121,7 +121,10 @@ missing final boundary, oversized or invalid part headers, malformed
 `Content-Disposition`) raises `MultipartError`, a `ValueError` that answers
 400 when not caught. Blocking handlers get the same API without `await`
 (`request.content` is a `SyncBodyReader`, `request.multipart()` a
-`SyncMultipartReader`). `request.post()` parses forms with the same parser.
+`SyncMultipartReader` of `SyncBodyPartReader` parts; async handlers get an
+`AsyncBodyReader`, an `AsyncMultipartReader` and `AsyncBodyPartReader` parts).
+`BodyReader`, `MultipartReader` and `BodyPartReader` are their common bases
+for annotations. `request.post()` parses forms with the same parser.
 
 A blocking handler can iterate over the same parts and chunks using
 ordinary `for` and `while` loops. This example uses the same per-file limit.
@@ -146,7 +149,7 @@ def upload_sync(request: SyncRequest) -> Response:
 
 ## Aborting a request
 
-`request.abort()` (on `Request` and `SyncRequest`, from handlers or
+`request.abort()` (on `AsyncRequest` and `SyncRequest`, from handlers or
 middlewares, before or after `prepare()`, from any thread) drops the exchange
 without sending (or finishing) a response, e.g. for a reader that stalls
 mid-body. HTTP/1.x closes the connection (FIN; unsent bytes are discarded,
@@ -172,13 +175,14 @@ access log keeps the 413; if the handler had already started a response, the
 After an abort the handler's return value is ignored and `request.aborted` is
 true. The access log line has the word `aborted` where the numeric status
 would be (`10.0.0.1 "GET /blob HTTP/2" aborted 12.345ms`); exchanges the
-server drops itself, such as a handler failing after its response started,
-are logged the same way.
+server drops itself, such as a handler failing after its response started or
+a complete response returned after a stream was prepared (see
+[streaming responses](server.md)), are logged the same way.
 
 ```python
 @app.get("/blob")
-async def blob(request: Request) -> StreamResponse:
-    resp = StreamResponse(headers={"Content-Length": str(size)})
+async def blob(request: AsyncRequest) -> StreamResponse:
+    resp = AsyncStreamResponse(headers={"Content-Length": str(size)})
     await resp.prepare(request)
     try:
         async with asyncio.timeout(30):
@@ -214,13 +218,13 @@ async def open_db(app: Application) -> None:
 app.on_startup.append(open_db)
 
 
-async def auth(request: Request, handler: AsyncHandler) -> StreamResponse:
+async def auth(request: AsyncRequest, handler: AsyncHandler) -> StreamResponse:
     request[USER] = await authenticate(request)
     return await handler(request)
 
 
 @app.get("/me")
-async def me(request: Request) -> Response:
+async def me(request: AsyncRequest) -> Response:
     db = request.app[DB]  # mypy: Database
     user = request.get(USER)  # mypy: User | None
     cache = request.app.state.get(CACHE, {})  # mypy: dict[str, bytes]

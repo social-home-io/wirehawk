@@ -7,11 +7,11 @@ import pickle
 from types import SimpleNamespace
 
 import pytest
-from wirehawk.client import Client, ClientConfig, HTTPVersion
+from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
 from wirehawk.web import (
     AppKey,
     Application,
-    BaseRequest,
+    AsyncRequest,
     Request,
     RequestKey,
     Response,
@@ -28,7 +28,7 @@ class Database:
     pass
 
 
-def make_request(cls: type[BaseRequest] = Request) -> BaseRequest:
+def make_request(cls: type[Request] = AsyncRequest) -> Request:
     channel = SimpleNamespace(exchange=SimpleNamespace(target="/x", method="GET"))
     return cls(channel, Application(), None)  # type: ignore[arg-type]
 
@@ -118,7 +118,7 @@ def test_application_state_is_assignable():
 
 
 # ------------------------------------------------------------------ requests
-@pytest.mark.parametrize("cls", [Request, SyncRequest])
+@pytest.mark.parametrize("cls", [AsyncRequest, SyncRequest])
 def test_request_item_access(cls):
     user_key = RequestKey("user", str)
     request = make_request(cls)
@@ -180,7 +180,7 @@ def test_typed_keys_through_middlewares_and_handlers(serve):
     app.on_startup.append(startup)
 
     @app.get("/a")
-    async def a(request: Request) -> Response:
+    async def a(request: AsyncRequest) -> Response:
         return Response(text=f"{request.app[GREETING]} {request[USER]} {request.get('tag', '-')}")
 
     @app.get("/s")
@@ -188,7 +188,7 @@ def test_typed_keys_through_middlewares_and_handlers(serve):
         request["from_handler"] = "sync"
         return Response(text=f"{request.app[GREETING]} {request[USER]}")
 
-    with serve(app) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(app) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         assert c.get("/a").text == "hello alice -"
         assert c.get("/s").text == "hello alice"
     assert seen_after == [None, "sync"]
@@ -200,5 +200,5 @@ def test_typed_keys_through_middlewares_and_handlers(serve):
     def t(request: SyncRequest) -> Response:
         return Response(text=f"{request.app[GREETING]} {request['tag']} {USER in request}")
 
-    with serve(threaded, mode=ExecutionMode.THREADED) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(threaded, mode=ExecutionMode.THREADED) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         assert c.get("/t").text == "hi t False"

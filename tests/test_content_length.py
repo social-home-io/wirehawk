@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 import pytest
 from wirehawk import WirehawkError
 from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion
-from wirehawk.web import Application, Request, Response, StreamResponse
+from wirehawk.web import Application, AsyncRequest, AsyncStreamResponse, Response, StreamResponse
 
 
 @dataclass
@@ -36,8 +36,8 @@ def make_app(state: Errors) -> Application:
     app = Application()
 
     @app.get("/short")
-    async def short(request: Request) -> StreamResponse:
-        resp = StreamResponse(headers={"Content-Length": "10"})
+    async def short(request: AsyncRequest) -> StreamResponse:
+        resp = AsyncStreamResponse(headers={"Content-Length": "10"})
         await resp.prepare(request)
         await resp.write(b"12345")
         try:
@@ -47,8 +47,8 @@ def make_app(state: Errors) -> Application:
         return resp
 
     @app.get("/long")
-    async def long(request: Request) -> StreamResponse:
-        resp = StreamResponse(headers={"Content-Length": "4"})
+    async def long(request: AsyncRequest) -> StreamResponse:
+        resp = AsyncStreamResponse(headers={"Content-Length": "4"})
         await resp.prepare(request)
         await resp.write(b"abcd")
         try:
@@ -59,8 +59,8 @@ def make_app(state: Errors) -> Application:
         return resp
 
     @app.get("/exact")
-    async def exact(request: Request) -> StreamResponse:
-        resp = StreamResponse(headers={"Content-Length": "6"})
+    async def exact(request: AsyncRequest) -> StreamResponse:
+        resp = AsyncStreamResponse(headers={"Content-Length": "6"})
         await resp.prepare(request)
         await resp.write(b"abc")
         await resp.write(b"def")
@@ -68,7 +68,7 @@ def make_app(state: Errors) -> Application:
         return resp
 
     @app.get("/next")
-    async def nxt(request: Request) -> Response:
+    async def nxt(request: AsyncRequest) -> Response:
         return Response(text="next")
 
     return app

@@ -13,16 +13,18 @@ from wirehawk.web import (
     AccessLogConfig,
     AccessLogFormatter,
     Application,
-    BodyPartReader,
-    BodyReader,
+    AsyncBodyPartReader,
+    AsyncBodyReader,
+    AsyncMultipartReader,
+    AsyncRequest,
+    AsyncStreamResponse,
+    AsyncView,
     HTTPBadGateway,
     HTTPBadRequest,
     HTTPClientError,
     HTTPGatewayTimeout,
     HTTPRequestEntityTooLarge,
     HTTPServerError,
-    MultipartReader,
-    Request,
     Response,
     ResponsePrepareHook,
     Route,
@@ -32,13 +34,13 @@ from wirehawk.web import (
     SyncBodyReader,
     SyncMultipartReader,
     SyncRequest,
+    SyncStreamResponse,
     SyncView,
-    View,
     format_access_log,
     log_safe,
 )
-from wirehawk.web.middleware import AsyncHandler, Middleware, SyncHandler, SyncMiddleware
-from wirehawk.web.request import BaseRequest
+from wirehawk.web.middleware import AsyncHandler, AsyncMiddleware, SyncHandler, SyncMiddleware
+from wirehawk.web.request import Request
 
 app = Application()
 routes = RouteTableDef()
@@ -46,7 +48,7 @@ routes = RouteTableDef()
 
 # ------------------------------------------------------------------ handlers
 @app.get("/a")
-async def async_handler(request: Request) -> Response:
+async def async_handler(request: AsyncRequest) -> Response:
     return Response(text="a")
 
 
@@ -56,12 +58,12 @@ def sync_handler(request: SyncRequest) -> Response:
 
 
 @routes.websocket("/ws")
-async def websocket_handler(request: Request) -> None:
+async def websocket_handler(request: AsyncRequest) -> None:
     await request.websocket()
 
 
 @routes.websocket("/echo")
-async def ws(request: Request) -> None:  # the guide's echo example
+async def ws(request: AsyncRequest) -> None:  # the guide's echo example
     sock = await request.websocket(subprotocols=["chat"])
     async for msg in sock:
         if isinstance(msg.data, str):  # TEXT; BINARY messages carry bytes
@@ -69,12 +71,12 @@ async def ws(request: Request) -> None:  # the guide's echo example
 
 
 @app.view("/any")
-async def base_request_handler(request: BaseRequest) -> StreamResponse:
+async def base_request_handler(request: Request) -> StreamResponse:
     return Response()
 
 
 class CallableView:
-    async def __call__(self, request: Request) -> Response:
+    async def __call__(self, request: AsyncRequest) -> Response:
         return Response()
 
 
@@ -82,13 +84,13 @@ app.add_route("GET", "/view", CallableView())
 
 
 # ------------------------------------------------------------- class-based views
-class ItemView(View):
+class ItemView(AsyncView):
     async def get(self) -> Response:
-        assert_type(self.request, Request)
+        assert_type(self.request, AsyncRequest)
         return Response()
 
 
-class MappingView(View):
+class MappingView(AsyncView):
     async def dispatch(self) -> StreamResponse | None:
         try:
             return await super().dispatch()
@@ -108,10 +110,10 @@ assert_type(DecoratedView, type[DecoratedView])  # decorators return the class u
 assert_type(ItemView.allowed_methods, frozenset[str])
 routes.view("/r")(ItemView)
 app.add_route("*", "/raw", ItemView)
-app.add_view("/fn", async_handler)  # type: ignore[arg-type]  # add_view takes a View class
+app.add_view("/fn", async_handler)  # type: ignore[arg-type]  # add_view takes an AsyncView class
 
 
-async def awaiting_a_view(request: Request) -> None:
+async def awaiting_a_view(request: AsyncRequest) -> None:
     assert_type(await ItemView(request), StreamResponse | None)
     assert_type(await ItemView(request).dispatch(), StreamResponse | None)
 
@@ -147,10 +149,10 @@ app.add_view("/sync-fn", sync_handler)  # type: ignore[arg-type]  # add_view tak
 
 def calling_a_sync_view(request: SyncRequest) -> None:
     assert_type(SyncItemView(request).dispatch(), StreamResponse | None)
-    ItemView(request)  # type: ignore[arg-type]  # an async view gets a Request
+    ItemView(request)  # type: ignore[arg-type]  # an async view gets an AsyncRequest
 
 
-async def decorated_handlers_keep_their_signatures(request: Request, sync_request: SyncRequest) -> None:
+async def decorated_handlers_keep_their_signatures(request: AsyncRequest, sync_request: SyncRequest) -> None:
     assert_type(await async_handler(request), Response)
     assert_type(sync_handler(sync_request), Response)
     sync_handler(request)  # type: ignore[arg-type]
@@ -158,7 +160,7 @@ async def decorated_handlers_keep_their_signatures(request: Request, sync_reques
 
 # ------------------------------------------------------------------ errors
 @app.get("/errors")
-async def raises_errors(request: Request) -> Response:
+async def raises_errors(request: AsyncRequest) -> Response:
     too_large = HTTPRequestEntityTooLarge(1024, 4096, headers={"X-A": "1"})
     assert_type(too_large.max_size, float | None)
     HTTPRequestEntityTooLarge(1024.0, 2048.5)
@@ -171,13 +173,13 @@ async def raises_errors(request: Request) -> Response:
     raise HTTPBadGateway(reason="Upstream Failed")
 
 
-@app.get("/wrong-request")  # type: ignore[type-var]  # async handlers get a Request
+@app.get("/wrong-request")  # type: ignore[type-var]  # async handlers get an AsyncRequest
 async def wrong_request(request: SyncRequest) -> Response:
     return Response()
 
 
 @app.get("/wrong-result")  # type: ignore[type-var]  # a handler returns a response
-async def wrong_result(request: Request) -> str:
+async def wrong_result(request: AsyncRequest) -> str:
     return ""
 
 
@@ -188,7 +190,7 @@ def no_request() -> Response:
 
 # ------------------------------------------------------------- body caps
 @app.post("/upload", max_body_size=512 * 1024 * 1024)
-async def upload(request: Request) -> Response:
+async def upload(request: AsyncRequest) -> Response:
     assert_type(request.max_body_size, int)
     request.set_max_body_size(1024)
     return Response()
@@ -207,7 +209,7 @@ app.post("/bad-cap", max_body_size="1k")  # type: ignore[arg-type]
 
 
 # --------------------------------------------------------------- middlewares
-async def middleware(request: Request, handler: AsyncHandler) -> StreamResponse:
+async def middleware(request: AsyncRequest, handler: AsyncHandler) -> StreamResponse:
     response = await handler(request)
     response.headers["X-Mw"] = "1"
     return response
@@ -217,8 +219,8 @@ def sync_middleware(request: SyncRequest, handler: SyncHandler) -> StreamRespons
     return handler(request)
 
 
-class ClassMiddleware(Middleware):
-    async def __call__(self, request: Request, handler: AsyncHandler) -> StreamResponse:
+class ClassMiddleware(AsyncMiddleware):
+    async def __call__(self, request: AsyncRequest, handler: AsyncHandler) -> StreamResponse:
         return await handler(request)
 
 
@@ -227,7 +229,7 @@ class ClassSyncMiddleware(SyncMiddleware):
         return handler(request)
 
 
-async def not_a_middleware(request: Request) -> Response:
+async def not_a_middleware(request: AsyncRequest) -> Response:
     return Response()
 
 
@@ -237,16 +239,16 @@ Application(middlewares=[not_a_middleware])  # type: ignore[list-item]
 
 
 # ---------------------------------------------------------------- access log
-def access_line(request: BaseRequest, response: StreamResponse | None, duration: float) -> str | None:
+def access_line(request: Request, response: StreamResponse | None, duration: float) -> str | None:
     assert_type(request.aborted, bool)
     return f"{log_safe(request.raw_path)} {format_access_log(request, response, duration)}"
 
 
-def access_line_str(request: BaseRequest, response: StreamResponse | None, duration: float) -> str:
+def access_line_str(request: Request, response: StreamResponse | None, duration: float) -> str:
     return format_access_log(request, response, duration)
 
 
-def access_line_bytes(request: BaseRequest, response: StreamResponse | None, duration: float) -> bytes:
+def access_line_bytes(request: Request, response: StreamResponse | None, duration: float) -> bytes:
     return b""
 
 
@@ -258,15 +260,15 @@ AccessLogConfig(enabled=True, formatter=access_line_bytes)  # type: ignore[arg-t
 
 
 # ------------------------------------------------------------------ on_response_prepare hooks
-async def async_prepare_hook(request: BaseRequest, response: StreamResponse) -> None:
+async def async_prepare_hook(request: Request, response: StreamResponse) -> None:
     response.headers.setdefault("X-Frame-Options", "DENY")
 
 
-def sync_prepare_hook(request: BaseRequest, response: StreamResponse) -> None:
+def sync_prepare_hook(request: Request, response: StreamResponse) -> None:
     response.headers["X-Content-Type-Options"] = "nosniff"
 
 
-def wrong_prepare_hook(request: BaseRequest) -> None: ...
+def wrong_prepare_hook(request: Request) -> None: ...
 
 
 app.on_response_prepare.append(async_prepare_hook)
@@ -278,8 +280,8 @@ assert_type(app.on_response_prepare, list[ResponsePrepareHook])
 
 
 # ------------------------------------------------------------------ body streams and multipart
-async def body_streams(request: Request) -> None:
-    assert_type(request.content, BodyReader)
+async def body_streams(request: AsyncRequest) -> None:
+    assert_type(request.content, AsyncBodyReader)
     assert_type(await request.content.readexactly(4), bytes)
     assert_type(await request.content.readany(), bytes)
     assert_type(await request.content.read(10), bytes)
@@ -288,17 +290,17 @@ async def body_streams(request: Request) -> None:
     assert_type(request.can_read_body, bool)
     assert_type(request.body_exists, bool)
     reader = await request.multipart(max_parts=10)
-    assert_type(reader, MultipartReader)
+    assert_type(reader, AsyncMultipartReader)
     part = await reader.next()
     if part is not None:
-        assert_type(part, BodyPartReader)
+        assert_type(part, AsyncBodyPartReader)
         assert_type(part.name, str | None)
         assert_type(part.filename, str | None)
         assert_type(part.headers.get("Content-Type"), str | None)
         assert_type(await part.read_chunk(1024), bytes)
         assert_type(await part.text(), str)
     async for p in reader:
-        assert_type(p, BodyPartReader)
+        assert_type(p, AsyncBodyPartReader)
     reader.next()  # type: ignore[unused-coroutine]
 
 
@@ -312,3 +314,54 @@ def sync_body_streams(request: SyncRequest) -> None:
     for part in reader:
         assert_type(part, SyncBodyPartReader)
         assert_type(part.read_chunk(), bytes)
+
+
+# ------------------------------------------------------------------ manual streaming, one class per form
+async def async_stream(request: AsyncRequest) -> StreamResponse:
+    resp = AsyncStreamResponse(content_type="text/plain")
+    assert_type(await resp.prepare(request), None)
+    assert_type(await resp.write(b"bytes"), None)
+    assert_type(await resp.write("text"), None)
+    assert_type(await resp.write_eof(trailers={"X-Checksum": "abc"}), None)
+    SyncStreamResponse().prepare(request)  # type: ignore[arg-type]
+    return resp
+
+
+def sync_stream(request: SyncRequest) -> SyncStreamResponse:
+    resp = SyncStreamResponse(content_type="text/plain")
+    assert_type(resp.prepare(request), None)
+    assert_type(resp.write(b"bytes"), None)
+    assert_type(resp.write("text"), None)
+    assert_type(resp.write_eof(trailers=[("X-Checksum", "abc")]), None)
+    resp.write_eof()
+    resp.write(1)  # type: ignore[arg-type]
+    AsyncStreamResponse().prepare(request)  # type: ignore[arg-type, unused-coroutine]
+    return resp
+
+
+# Both classes are responses: handlers, middlewares, hooks and the access log take StreamResponse.
+app.get("/stream")(async_stream)
+app.get("/sync-stream")(sync_stream)
+
+
+def sync_middleware_any(request: SyncRequest, handler: SyncHandler) -> StreamResponse:
+    response = handler(request)
+    assert_type(response, StreamResponse)
+    return response
+
+
+def stream_hook(request: Request, response: StreamResponse) -> None:
+    response.headers["X-Hook"] = "1"
+
+
+app.on_response_prepare.append(stream_hook)
+# Both forms (and the complete responses) are StreamResponse; neither form is the other, and
+# complete responses are not streamed by hand.
+any_response: StreamResponse = SyncStreamResponse()
+any_response = AsyncStreamResponse()
+any_response = Response()
+not_async: AsyncStreamResponse = SyncStreamResponse()  # type: ignore[assignment]
+not_sync: SyncStreamResponse = AsyncStreamResponse()  # type: ignore[assignment]
+not_streamed: AsyncStreamResponse = Response()  # type: ignore[assignment]
+Response().prepare(request=None)  # type: ignore[attr-defined]
+StreamResponse().write(b"x")  # type: ignore[attr-defined]
