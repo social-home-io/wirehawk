@@ -110,7 +110,7 @@ def is_public_address(address: IPAddress) -> bool:
 def public_address_only(host: str, address: IPAddress, port: int) -> bool:
     """An ``address_filter`` that allows public addresses only (:func:`is_public_address`).
 
-    >>> Client(address_filter=public_address_only)
+    >>> SyncClient(address_filter=public_address_only)
     """
     return is_public_address(address)
 

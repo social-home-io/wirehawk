@@ -138,7 +138,7 @@ async def test_cancelled_stream_read_releases_connection(serve):
             async with AsyncClient(config=cfg) as c:
                 async with c.stream("GET", srv.url() + "/held-body") as r:
                     with pytest.raises(TimeoutError):  # no chunk can arrive: no timing guess
-                        await asyncio.wait_for(anext(r.aiter_bytes()), 0.1)
+                        await asyncio.wait_for(anext(r.iter_bytes()), 0.1)
                     assert r._stream is None  # abandoned natively right away
                 # The only connection is free again while /held-body still holds
                 # its response open: without the release this waits for the pool.

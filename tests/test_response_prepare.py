@@ -13,7 +13,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
 from wirehawk.exceptions import PayloadTooLargeError
 from wirehawk.web import (
     Application,
@@ -291,7 +291,7 @@ def test_every_response_path_threaded_mode(serve, files):
     app.middlewares.append(short)
     app.add_static("/static", files)
     rec = hooked(app)
-    with serve(app, mode=ExecutionMode.THREADED) as srv, Client(config=CFG) as c:
+    with serve(app, mode=ExecutionMode.THREADED) as srv, SyncClient(config=CFG) as c:
         for path, status in (
             ("/ok", 200),
             ("/iter", 200),
@@ -331,7 +331,7 @@ def test_threaded_mode_async_hooks_run_on_the_lifecycle_loop(serve):
 
     app.on_startup.append(on_startup)
     app.on_response_prepare.append(hook)
-    with serve(app, mode=ExecutionMode.THREADED) as srv, Client(config=CFG) as c:
+    with serve(app, mode=ExecutionMode.THREADED) as srv, SyncClient(config=CFG) as c:
         assert c.get(srv.url()).headers["x-hook"] == "async"
     assert len(loops) == 2 and loops[0] is loops[1]
 
@@ -380,7 +380,7 @@ def test_sync_and_async_hooks_have_the_same_semantics(serve, mode, handler_kind,
     else:
         app.on_response_prepare.append(apply)
     results = []
-    with serve(app, mode=mode) as srv, Client(config=CFG) as c:
+    with serve(app, mode=mode) as srv, SyncClient(config=CFG) as c:
         for path in ("/", "/fail", "/missing", "/?bad=1"):
             r = c.get(srv.url() + path)
             results.append((r.status_code, r.headers.get("x-keep"), r.headers.get("x-status")))
@@ -613,7 +613,7 @@ def test_hooks_are_snapshotted_at_startup_and_free_without_hooks(serve):
 
     app2.on_startup.append(on_startup)
     app2.on_response_prepare.append(lambda request, response: calls.append(1))
-    with serve(app2) as srv, Client(config=CFG) as c:
+    with serve(app2) as srv, SyncClient(config=CFG) as c:
         app2.on_response_prepare.append(lambda request, response: calls.append(3))  # too late: ignored
         assert c.get(srv.url()).status_code == 200
     assert calls == [1, 2]
@@ -701,7 +701,7 @@ async def test_native_http3_errors_carry_error_headers(serve, pki):
 
 def test_error_headers_do_not_touch_application_responses(serve):
     app, calls = error_headers_app()
-    with serve(app) as srv, Client(config=CFG) as c:
+    with serve(app) as srv, SyncClient(config=CFG) as c:
         r = c.post(srv.url(), content=b"ok")
     assert r.status_code == 200 and "x-frame-options" not in r.headers
     assert calls == [200]
@@ -849,7 +849,7 @@ def test_async_hook_for_a_worker_thread_sees_its_context(serve, mode):
         response.headers["X-Var"] = REQUEST_VAR.get()
 
     app.on_response_prepare.append(hook)
-    with serve(app, mode=mode) as srv, Client(config=CFG) as c:
+    with serve(app, mode=mode) as srv, SyncClient(config=CFG) as c:
         assert c.get(srv.url() + "/?v=abc").headers["x-var"] == "abc"
 
 
@@ -897,7 +897,7 @@ def test_compression_only_keeps_the_unmatched_fast_path_and_stop_clears_the_snap
     async def index(request: Request) -> Response:
         return Response(text="ok")
 
-    with serve(app, compression=CompressionConfig(enabled=True)) as srv, Client(config=CFG) as c:
+    with serve(app, compression=CompressionConfig(enabled=True)) as srv, SyncClient(config=CFG) as c:
         dispatcher = srv.server._dispatcher
         assert dispatcher is not None and not dispatcher.hooked and app._response_prepare is not None
         assert c.get(srv.url() + "/missing").status_code == 404
@@ -971,7 +971,7 @@ def test_route_body_cap_prepare(serve, mode, size, precheck):
 
     rec = Recorder()
     app.on_response_prepare.append(rec.async_hook)
-    with serve(app, mode=mode, limits=ServerLimits(inline_body_limit=512)) as srv, Client(config=CFG) as c:
+    with serve(app, mode=mode, limits=ServerLimits(inline_body_limit=512)) as srv, SyncClient(config=CFG) as c:
         response = c.post(srv.url(), content=b"x" * size)
     assert response.status_code == 413
     if precheck:
@@ -987,7 +987,7 @@ def test_unmatched_body_cap_runs_prepare_once(serve, mode):
     app = Application()
     rec = Recorder()
     app.on_response_prepare.append(rec.async_hook)
-    with serve(app, mode=mode, limits=ServerLimits(max_body_size=10)) as srv, Client(config=CFG) as c:
+    with serve(app, mode=mode, limits=ServerLimits(max_body_size=10)) as srv, SyncClient(config=CFG) as c:
         response = c.post(srv.url(), content=b"x" * 11)
     assert response.status_code == 413
     assert response.headers["x-async-hook"] == "413"
@@ -1020,7 +1020,7 @@ def test_native_body_rejection_during_upload(serve, pki, sync, version):
     cfg = ClientConfig(trust_env=False, tls=pki.client_tls(), http3=True, http_version=version)
     with serve(app, tls=pki.server_tls(), http3=True, limits=ServerLimits(inline_body_limit=512)) as srv:
         for _ in range(25):
-            with Client(config=cfg) as c:
+            with SyncClient(config=cfg) as c:
                 r = c.post(srv.url(host="localhost"), content=b"x" * 300_000)
             assert r.http_version == ("HTTP/3" if version is HTTPVersion.HTTP_3 else "HTTP/2")
             assert r.status_code == 413
@@ -1062,7 +1062,7 @@ def test_chained_413_from_other_operation_runs_hooks(serve, mode, sync):
             raise HTTPRequestEntityTooLarge() from PayloadTooLargeError("upstream response too large")
 
     rec = hooked(app)
-    with serve(app, mode=mode) as srv, Client(config=CFG) as c:
+    with serve(app, mode=mode) as srv, SyncClient(config=CFG) as c:
         response = c.get(srv.url(), timeout=2)
     assert response.status_code == 413
     assert response.headers["x-async-hook"] == "413"
@@ -1077,7 +1077,7 @@ def test_native_body_rejection_in_sync_handler_behind_async_middleware(serve):
     app = capped_upload_app(sync=True)
     app.middlewares.append(passthrough)
     rec = hooked(app)
-    with serve(app) as srv, Client(config=CFG) as c:
+    with serve(app) as srv, SyncClient(config=CFG) as c:
         response = c.post(srv.url(), content=b"x" * 11)
     assert response.status_code == 413
     assert response.headers["x-e"] == "1"
@@ -1133,7 +1133,7 @@ def test_streaming_413_prepare_hooks(serve, mode: ExecutionMode, sync: bool, ope
 
     with serve(app, mode=mode) as srv:
         if operation == "upstream":
-            with Client(config=CFG) as client:
+            with SyncClient(config=CFG) as client:
                 response = client.post(srv.url(), content=b"x", timeout=2)
             assert response.status_code == 413
             assert response.headers["x-async-hook"] == "413"

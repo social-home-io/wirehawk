@@ -11,7 +11,7 @@ from email.utils import format_datetime
 from pathlib import Path
 
 import pytest
-from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
 from wirehawk.web import (
     Application,
     AsyncStreamResponse,
@@ -112,7 +112,7 @@ def streaming_app() -> Application:
 
 
 def test_stream_response_misuse_and_idempotence(serve):
-    with serve(streaming_app()) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(streaming_app()) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         r = c.get("/misuse")
         assert r.status_code == 200
         assert r.text == "call prepare() before write()|call prepare() before write_eof()"
@@ -127,7 +127,7 @@ def test_stream_response_trailers_on_the_wire(serve):
 
 
 def test_iterable_bodies_and_sse(serve):
-    with serve(streaming_app()) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(streaming_app()) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         assert c.get("/iter").text == "abc"
         r = c.get("/sync-iter")
         assert (r.status_code, r.text, r.headers["x-s"]) == (201, "xy", "1")
@@ -184,7 +184,7 @@ def side(request) -> str:
 
 
 def test_file_basic_metadata(serve, files, side):
-    with serve(file_app(files)) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(file_app(files)) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         r = c.get(f"/{side}/small.txt")
         assert r.status_code == 200 and r.content == SMALL
         assert r.headers["content-type"].startswith("text/plain")
@@ -209,7 +209,7 @@ def test_file_basic_metadata(serve, files, side):
 
 
 def test_file_head_sends_metadata_without_body(serve, files, side):
-    with serve(file_app(files)) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(file_app(files)) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         get = c.get(f"/{side}/big.bin")
         r = c.head(f"/{side}/big.bin")
         assert r.status_code == 200 and r.content == b""
@@ -219,12 +219,12 @@ def test_file_head_sends_metadata_without_body(serve, files, side):
 
 
 def test_file_head_content_length_matches_get(serve, files, side):
-    with serve(file_app(files)) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(file_app(files)) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         assert c.head(f"/{side}/small.txt").headers["content-length"] == "100"
 
 
 def test_file_conditional_requests(serve, files, side):
-    with serve(file_app(files)) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(file_app(files)) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         url = f"/{side}/small.txt"
         first = c.get(url)
         etag, lm = first.headers["etag"], first.headers["last-modified"]
@@ -249,7 +249,7 @@ def test_file_conditional_requests(serve, files, side):
 
 
 def test_file_ranges(serve, files, side):
-    with serve(file_app(files)) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(file_app(files)) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         url = f"/{side}/small.txt"
         etag = c.get(url).headers["etag"]
         old = format_datetime(datetime(2000, 1, 1, tzinfo=UTC), usegmt=True)
@@ -299,7 +299,7 @@ def test_json_response_from_sync_and_async(serve):
     def s(request: SyncRequest) -> Response:
         return Response(text="ok", status=203, reason="Fine")
 
-    with serve(app) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(app) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         r = c.get("/a")
         assert (r.status_code, r.json(), r.headers["x-a"]) == (202, {"x": [1, 2]}, "1")
         r = c.get("/s")

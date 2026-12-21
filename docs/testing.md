@@ -81,7 +81,7 @@ await wirehawk_client(app, server_kwargs={"config": my_server_config}, http2=Tru
 
 `TestServer(app, *, config=None, tls=None, http3=False, mode=None, host="127.0.0.1", port=0)`:
 `config` defaults to `app.config` with its `listen` addresses replaced by the
-test listener. Client keyword arguments are `AsyncClient` / `Client` options
+test listener. Client keyword arguments are `AsyncClient` / `SyncClient` options
 (`trust_env` defaults to `False`).
 
 ### Without fixtures
@@ -108,8 +108,10 @@ async with TestServer(app) as server:  # or: with TestServer(app) as server:  (b
 | `wirehawk_mock` | an active `MockRouter` |
 
 Everything created through a fixture is closed at teardown. A `TestClient`
-stops the server it started on `await client.aclose()` (`close()` is an alias)
-and on leaving `async with`.
+stops the server it started on `await client.close()` and on leaving
+`async with` (it extends `AsyncClient`, whose `close()` is awaited; see the
+{ref}`client migration note <client-migration>` for the old spelling).
+A `SyncTestClient` does the same on `client.close()` and on leaving `with`.
 
 For type checkers, annotate the fixtures with the factory protocols
 (`ServerOptions` and `wirehawk.client.ClientOptions` type the keyword arguments):
@@ -181,8 +183,9 @@ an unknown HTTP version) raise `ValueError`.
 ## Mocking the client
 
 The `wirehawk_mock` fixture intercepts requests from **every**
-`wirehawk.client.Client` / `AsyncClient` (and `wirehawk.get(...)`) while the
-test runs. Responses are real `wirehawk.client.Response` objects, and
+`wirehawk.client.SyncClient` / `AsyncClient` (and `wirehawk.get(...)`) while the
+test runs. Responses are real client responses of the client's form
+(`SyncResponse` from `SyncClient`, `AsyncResponse` from `AsyncClient`), and
 redirects, auth, cookies, retries and `raise_for_status()` run through the
 normal client code.
 

@@ -1,6 +1,6 @@
-"""Client address filter and DNS pinning (SSRF guard): ClientConfig(address_filter=, resolver=).
+"""SyncClient address filter and DNS pinning (SSRF guard): ClientConfig(address_filter=, resolver=).
 
-Every behaviour is checked on both Client and AsyncClient (the ``kind`` fixture).
+Every behaviour is checked on both SyncClient and AsyncClient (the ``kind`` fixture).
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ from wirehawk.client import (
     ProxyConfig,
     Response,
     RetryConfig,
+    SyncClient,
     Timeout,
     _dns,
     async_client,
@@ -36,7 +37,6 @@ from wirehawk.client import (
     public_address_only,
     sync_client,
 )
-from wirehawk.client._base import BaseClient
 from wirehawk.web import Application, Request, WSMsgType, json_response
 from wirehawk.web import Response as WebResponse
 
@@ -142,23 +142,25 @@ def kind(request: pytest.FixtureRequest) -> str:
 
 
 class Driver:
-    """The same calls on a Client (in a worker thread) or an AsyncClient."""
+    """The same calls on a SyncClient (in a worker thread) or an AsyncClient."""
 
     def __init__(self, kind: str, config: ClientConfig) -> None:
-        self.client: Client | AsyncClient = Client(config=config) if kind == "sync" else AsyncClient(config=config)
+        self.client: SyncClient | AsyncClient = (
+            SyncClient(config=config) if kind == "sync" else AsyncClient(config=config)
+        )
 
     async def get(self, url: str, **kw: Any) -> Response:
         c = self.client
-        if isinstance(c, Client):
+        if isinstance(c, SyncClient):
             return await asyncio.to_thread(c.get, url, **kw)
         return await c.get(url, **kw)
 
     async def ws_echo(self, url: str, text: str) -> str:
         c = self.client
-        if isinstance(c, Client):
+        if isinstance(c, SyncClient):
 
             def run() -> str:
-                assert isinstance(c, Client)
+                assert isinstance(c, SyncClient)
                 with c.websocket(url) as ws:
                     ws.send_text(text)
                     return ws.receive_text()
@@ -172,10 +174,10 @@ class Driver:
         return sum(p.connection_count for g in self.client._pools.values() for p in g.pools)
 
     async def close(self) -> None:
-        if isinstance(self.client, Client):
+        if isinstance(self.client, SyncClient):
             self.client.close()
         else:
-            await self.client.aclose()
+            await self.client.close()
 
 
 @asynccontextmanager
@@ -369,7 +371,7 @@ async def test_async_resolver_bounded_by_connect_timeout() -> None:
 
 
 def test_sync_client_refuses_async_resolver_at_construction() -> None:
-    """The one documented sync/async difference: Client cannot await a resolver."""
+    """The one documented sync/async difference: SyncClient cannot await a resolver."""
 
     async def resolver(host: str, port: int) -> list[str]:
         return ["127.0.0.1"]
@@ -380,7 +382,7 @@ def test_sync_client_refuses_async_resolver_at_construction() -> None:
 
     for r in (resolver, Callable_()):
         with pytest.raises(TypeError, match="AsyncClient"):
-            Client(config=cfg(resolver=r))
+            SyncClient(config=cfg(resolver=r))
     AsyncClient(config=cfg(resolver=resolver))  # fine
 
 
@@ -388,7 +390,7 @@ def test_sync_client_refuses_awaitable_from_plain_function() -> None:
     async def inner() -> list[str]:
         return ["127.0.0.1"]
 
-    with Client(config=cfg(resolver=lambda h, p: inner())) as c, pytest.raises(TypeError, match="AsyncClient"):
+    with SyncClient(config=cfg(resolver=lambda h, p: inner())) as c, pytest.raises(TypeError, match="AsyncClient"):
         c.get("http://svc.test:1/")
 
 
@@ -858,7 +860,7 @@ async def test_lookup_uses_earlier_deadline(kind: str, fake_dns, total_first: bo
 async def test_pinned_retries_share_total(kind: str, monkeypatch, fail_first: bool) -> None:
     refusal = ConnectError("first pinned dial refused")
     pins = []
-    original = BaseClient._pool_for
+    original = Client._pool_for
 
     class RecordingPool:
         def __init__(self, pool):
@@ -878,7 +880,7 @@ async def test_pinned_retries_share_total(kind: str, monkeypatch, fail_first: bo
             self.record(connect_to)
             return self.pool.request_sync(*args, connect_to=connect_to)
 
-    monkeypatch.setattr(BaseClient, "_pool_for", lambda self, url: RecordingPool(original(self, url)))
+    monkeypatch.setattr(Client, "_pool_for", lambda self, url: RecordingPool(original(self, url)))
     rec = Recorder(lambda *_: True)
     retries = RetryConfig(connect_retries=10, backoff_factor=0.05)
     with socket.socket() as sock:
@@ -913,14 +915,14 @@ async def test_total_preserves_filter_and_resolver_errors(kind: str) -> None:
 
 async def test_lookup_time_counts_against_the_connect_timeout(serve, kind: str, monkeypatch) -> None:
     budgets: list[float] = []
-    charge = BaseClient._charge_lookup
+    charge = Client._charge_lookup
 
     def spy(url: Any, options: Any, elapsed: float) -> Any:
         charged = charge(url, options, elapsed)
         budgets.append(charged.connect_timeout)
         return charged
 
-    monkeypatch.setattr(BaseClient, "_charge_lookup", staticmethod(spy))
+    monkeypatch.setattr(Client, "_charge_lookup", staticmethod(spy))
 
     def slow(host: str, port: int) -> list[str]:
         time.sleep(0.3)
@@ -942,8 +944,8 @@ def test_charge_lookup_keeps_other_options() -> None:
 
     o = _core.RequestOptions()
     o.connect_timeout, o.read_timeout, o.stream, o.version, o.max_body_size = 5.0, 7.0, True, 2, 123
-    assert BaseClient._charge_lookup(URL.parse("http://a.test/"), o, 0.0) is o  # nothing spent: shared object
-    c = BaseClient._charge_lookup(URL.parse("http://a.test/"), o, 2.0)
+    assert Client._charge_lookup(URL.parse("http://a.test/"), o, 0.0) is o  # nothing spent: shared object
+    c = Client._charge_lookup(URL.parse("http://a.test/"), o, 2.0)
     assert c is not o and c.connect_timeout == 3.0
     assert (c.read_timeout, c.stream, c.version, c.max_body_size) == (7.0, True, 2, 123)
     assert o.connect_timeout == 5.0
@@ -1278,7 +1280,7 @@ async def test_proxy_with_http3_still_refused(kind: str) -> None:
 def test_native_pin_validation() -> None:
     from wirehawk import _core
 
-    with Client(config=cfg()) as c:
+    with SyncClient(config=cfg()) as c:
         pool = c._pool_for(c._merge_url("http://a.test/"))
         opts = _core.RequestOptions()
         for bad in (["not-an-ip"], ["127.0.0.1:80"], ["[::1]"], [""], ["127.0.0.1"] * 65):

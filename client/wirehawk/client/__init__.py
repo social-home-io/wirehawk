@@ -3,7 +3,7 @@
 from wirehawk.tls import TLSConfig
 from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocketConfig
 
-from ._base import USE_CLIENT_DEFAULT, AuthInput, ClientOptions, RequestKwargs
+from ._base import USE_CLIENT_DEFAULT, AuthInput, Client, ClientOptions, RequestKwargs
 from .addresses import (
     AddressFilter,
     IPAddress,
@@ -19,22 +19,24 @@ from .auth import Auth, BasicAuth, BearerAuth, DigestAuth, FunctionAuth
 from .config import ClientConfig, HTTPVersion, Limits, ProxyConfig, RedirectConfig, RetryConfig, Timeout
 from .cookies import Cookie, CookieJar
 from .models import (
+    AsyncResponse,
     HTTPStatusError,
     Request,
     Response,
     ResponseNotRead,
     StreamClosed,
     StreamConsumed,
+    SyncResponse,
     TooManyRedirects,
 )
-from .resolver import AsyncResolver
-from .sync_client import Client
+from .resolver import NativeResolver
+from .sync_client import SyncClient
 
 __all__ = [
     "USE_CLIENT_DEFAULT",
     "AddressFilter",
     "AsyncClient",
-    "AsyncResolver",
+    "AsyncResponse",
     "AsyncWebSocket",
     "Auth",
     "AuthInput",
@@ -51,6 +53,7 @@ __all__ = [
     "HTTPVersion",
     "IPAddress",
     "Limits",
+    "NativeResolver",
     "ProxyConfig",
     "RedirectConfig",
     "Request",
@@ -62,6 +65,8 @@ __all__ = [
     "RetryConfig",
     "StreamClosed",
     "StreamConsumed",
+    "SyncClient",
+    "SyncResponse",
     "SyncWebSocket",
     "TLSConfig",
     "Timeout",

@@ -31,7 +31,7 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   and insecure overwrites of `Secure` cookies, and holds at most 50 cookies
   per domain and 3000 in total. It has no Public Suffix List: other shared
   suffixes (`github.io`, ...) are not recognised. Cookies given without a
-  domain (`Client(cookies={...})`, `client.cookies.set(name, value)`) belong
+  domain (`SyncClient(cookies={...})` / `AsyncClient(cookies={...})`, `client.cookies.set(name, value)`) belong
   to the host of `base_url` (or of the first request) and are only sent
   there; `cookie_jar=False` turns the jar off.
 * **URLs** are parsed as browsers parse them (the WHATWG URL Standard, with

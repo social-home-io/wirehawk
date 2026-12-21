@@ -11,7 +11,7 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
 from wirehawk.web import (
     Application,
     AsyncStreamResponse,
@@ -209,7 +209,7 @@ def test_view_body_limits(serve, api: str, view: type[View] | type[SyncView], mo
     register_view(app, api, "/unlimited", view, max_body_size=0)
     register_view(app, api, "/default", view)
 
-    with serve(app, limits=LIMITS, mode=mode) as srv, Client(config=ClientConfig(trust_env=False)) as c:
+    with serve(app, limits=LIMITS, mode=mode) as srv, SyncClient(config=ClientConfig(trust_env=False)) as c:
         for path, cap in [("/tiny", 10), ("/raised", 2000), ("/default", LIMITS.max_body_size)]:
             response = c.post(srv.url() + path, content=b"x" * cap)
             assert (response.status_code, response.text) == (200, str(cap))
@@ -250,7 +250,7 @@ def test_route_caps_sync_handlers(serve, mode: ExecutionMode) -> None:
 
     app = Application()
     app.add_routes(routes)
-    with serve(app, limits=LIMITS, mode=mode) as srv, Client(config=ClientConfig(trust_env=False)) as c:
+    with serve(app, limits=LIMITS, mode=mode) as srv, SyncClient(config=ClientConfig(trust_env=False)) as c:
         url = srv.url()
         assert c.post(url + "/upload", content=b"x" * 50_000).text == "100000 50000"
         assert c.post(url + "/upload", content=b"x" * 100_001).status_code == 413
@@ -307,7 +307,7 @@ def test_sync_request_parity(serve, mode: ExecutionMode) -> None:
             return Response(text="refused")
         return Response(text="changed")
 
-    with serve(app, limits=LIMITS, mode=mode) as srv, Client(config=ClientConfig(trust_env=False)) as c:
+    with serve(app, limits=LIMITS, mode=mode) as srv, SyncClient(config=ClientConfig(trust_env=False)) as c:
         url = srv.url()
         assert c.post(url + "/default", content=b"x" * 1000).text == "1000 1000"
         assert c.post(url + "/default", content=b"x" * 1001).status_code == 413
@@ -941,7 +941,7 @@ def test_inspect_before_raising_cap(serve, mode: ExecutionMode) -> None:
     threaded = mode is ExecutionMode.THREADED
     app = Application(middlewares=[sync_cap if threaded else cap])
     app.post("/", max_body_size=100)(sync_echo if threaded else echo)
-    with serve(app, limits=LIMITS, mode=mode) as srv, Client(config=ClientConfig(trust_env=False)) as client:
+    with serve(app, limits=LIMITS, mode=mode) as srv, SyncClient(config=ClientConfig(trust_env=False)) as client:
         for size in (200, 1500):  # inline, then held above the server cap
             body = b"x" * size
             response = client.post(srv.url() + "/", content=body)

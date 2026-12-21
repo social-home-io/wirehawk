@@ -10,7 +10,7 @@ import time
 
 import pytest
 from wirehawk import WebSocketClosed, WirehawkError
-from wirehawk.client import AsyncClient, Client, ClientConfig
+from wirehawk.client import AsyncClient, ClientConfig, SyncClient
 from wirehawk.web import Application, Request, SyncRequest, WebSocketConfig, WSMsgType
 
 
@@ -62,7 +62,7 @@ async def test_async_websocket(serve):
 
 
 def test_sync_websocket_against_sync_handler(serve):
-    with serve(make_app()) as srv, Client(config=ClientConfig(trust_env=False)) as c:
+    with serve(make_app()) as srv, SyncClient(config=ClientConfig(trust_env=False)) as c:
         with c.websocket(srv.url().replace("http", "ws") + "/sync-ws") as ws:
             ws.send_text("x" * 10000)
             msg = ws.receive_json()
@@ -72,7 +72,7 @@ def test_sync_websocket_against_sync_handler(serve):
 
 def test_websocket_without_compression(serve):
     cfg = ClientConfig(trust_env=False, websocket=WebSocketConfig(compression=False))
-    with serve(make_app()) as srv, Client(config=cfg) as c:
+    with serve(make_app()) as srv, SyncClient(config=cfg) as c:
         with c.websocket(srv.url().replace("http", "ws") + "/ws") as ws:
             assert ws.extensions == ""
             ws.send_text("abc")
@@ -80,7 +80,7 @@ def test_websocket_without_compression(serve):
 
 
 def test_plain_get_to_websocket_route(serve):
-    with serve(make_app()) as srv, Client(config=ClientConfig(trust_env=False)) as c:
+    with serve(make_app()) as srv, SyncClient(config=ClientConfig(trust_env=False)) as c:
         assert c.get(srv.url() + "/plain").status_code == 400
 
 

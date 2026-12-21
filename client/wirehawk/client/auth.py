@@ -15,6 +15,10 @@ from .models import Request, Response
 
 __all__ = ["Auth", "BasicAuth", "BearerAuth", "DigestAuth", "FunctionAuth", "NoAuth"]
 
+#: ``auth_flow()``'s generator type. Auth flows are sans-I/O and serve both
+#: client forms: they receive a :class:`SyncResponse` from ``SyncClient`` and
+#: an :class:`AsyncResponse` from ``AsyncClient`` (status and headers only;
+#: the body of a streamed response is not read for them).
 AuthFlow = Generator[Request, Response, None]
 
 

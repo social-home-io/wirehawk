@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 
 import pytest
-from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
 from wirehawk.web import (
     Application,
     AsyncStreamResponse,
@@ -177,7 +177,7 @@ async def test_basic_routes_async_client(serve, cfg, mode):
 
 
 def test_basic_routes_sync_client(serve, cfg):
-    with serve(make_app()) as srv, Client(config=cfg, base_url=srv.url()) as c:
+    with serve(make_app()) as srv, SyncClient(config=cfg, base_url=srv.url()) as c:
         assert c.get("/").text == "hello"
         assert c.get("/sync/x").json()["name"] == "x"
         assert c.post("/sync-echo", content=b"abc").content == b"abc"
@@ -230,7 +230,7 @@ async def test_streaming_responses(serve, cfg):
             assert r.text == "".join(f"data: event {i}\n\n" for i in range(3))
             async with c.stream("GET", "/big") as r:
                 n = 0
-                async for chunk in r.aiter_bytes():
+                async for chunk in r.iter_bytes():
                     n += len(chunk)
             assert n == 3 * 1024 * 1024
 
@@ -294,7 +294,7 @@ def test_threaded_mode(serve, cfg):
     def echo(request: SyncRequest) -> Response:
         return Response(body=request.read())
 
-    with serve(app, mode=ExecutionMode.THREADED) as srv, Client(config=cfg, base_url=srv.url()) as c:
+    with serve(app, mode=ExecutionMode.THREADED) as srv, SyncClient(config=cfg, base_url=srv.url()) as c:
         assert c.get("/").text == "threaded"
         payload = os.urandom(2 * 1024 * 1024)
         assert c.post("/echo", content=payload).content == payload

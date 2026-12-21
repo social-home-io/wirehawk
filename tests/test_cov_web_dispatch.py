@@ -9,7 +9,7 @@ import sys
 import textwrap
 
 import pytest
-from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
 from wirehawk.json import JSONCodec, JSONEncodeError
 from wirehawk.web import (
     AccessLogConfig,
@@ -63,7 +63,7 @@ def method_app(sync: bool) -> Application:
     ids=["async", "sync-auto", "sync-threaded"],
 )
 def test_route_decorators_for_every_method(serve, sync, mode):
-    with serve(method_app(sync), mode=mode) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(method_app(sync), mode=mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         assert c.get("/r").text == "get:GET:"
         assert c.post("/r", content=b"b").text == "post:POST:b"
         assert c.put("/r", content=b"b").text == "put:PUT:b"
@@ -138,7 +138,7 @@ def test_lifecycle_hooks_run_with_server(serve):
     async def index(request: Request) -> Response:
         return Response(text=request.app["db"])
 
-    with serve(app) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(app) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         assert c.get("/").text == "connected"
         assert events == ["startup"]
     assert events == ["startup", "shutdown", "cleanup"]
@@ -151,7 +151,7 @@ def test_lifecycle_hooks_threaded(serve):
     app.on_shutdown.append(lambda a: events.append("shutdown"))
     app.on_cleanup.append(lambda a: events.append("cleanup"))
     app.get("/")(lambda request: Response(text="t"))
-    with serve(app, mode=ExecutionMode.THREADED) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(app, mode=ExecutionMode.THREADED) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         assert c.get("/").text == "t"
     assert events == ["startup", "shutdown", "cleanup"]
 
@@ -229,7 +229,7 @@ def test_threaded_sync_middlewares(serve):
     def p(request: SyncRequest) -> Response:
         return Response(text="p")
 
-    with serve(app, mode=ExecutionMode.THREADED) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(app, mode=ExecutionMode.THREADED) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         r = c.get("/")
         assert (r.text, r.headers["x-tag"]) == ("plain", "t")
         assert c.get("/missing").status_code == 404
@@ -301,7 +301,7 @@ def test_handler_errors_become_500(serve, caplog, mode, debug):
             if not route.is_async:
                 app.add_route(route.method, route.path, route.handler)
     with caplog.at_level(logging.ERROR, logger="wirehawk.web"):
-        with serve(app, mode=mode, debug=debug) as srv, Client(config=CFG, base_url=srv.url()) as c:
+        with serve(app, mode=mode, debug=debug) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
             for side in sides:
                 for path, detail in (("none", "returned None"), ("str", "expected a Response"), ("boom", "secret")):
                     r = c.get(f"/{side}/{path}")
@@ -401,7 +401,7 @@ def ws_fail_app() -> Application:
 
 def test_websocket_handler_failure_is_logged_not_answered(serve, caplog):
     with caplog.at_level(logging.ERROR, logger="wirehawk.web"):
-        with serve(ws_fail_app()) as srv, Client(config=ClientConfig(trust_env=False)) as c:
+        with serve(ws_fail_app()) as srv, SyncClient(config=ClientConfig(trust_env=False)) as c:
             base = srv.url().replace("http", "ws")
             for side in ("a", "s"):
                 ws = c.websocket(f"{base}/{side}")
@@ -484,7 +484,7 @@ def test_access_log(serve, caplog):
     with caplog.at_level(logging.INFO, logger="wirehawk.access"):
         with (
             serve(app, access_log=AccessLogConfig(enabled=True)) as srv,
-            Client(config=ClientConfig(trust_env=False)) as c,
+            SyncClient(config=ClientConfig(trust_env=False)) as c,
         ):
             assert c.get(srv.url() + "/plain?q=1").status_code == 200
             assert c.get(srv.url() + "/sync").status_code == 204
@@ -579,7 +579,7 @@ def test_json_response_uses_the_app_codec(serve, mode, middleware, paths):
         app = Application(config=app.config)
         app.get("/sync")(lambda request: json_response(_Point(2)))
     expected = {"/async": {"x": 1}, "/sync": {"x": 2}, "/explicit": [3]}
-    with serve(app, mode=mode) as srv, Client(CFG, base_url=srv.url()) as c:
+    with serve(app, mode=mode) as srv, SyncClient(CFG, base_url=srv.url()) as c:
         for path in paths:
             r = c.get(path)
             assert (r.status_code, r.json()) == (200, expected[path]), path

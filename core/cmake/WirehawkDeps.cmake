@@ -208,7 +208,7 @@ ExternalProject_Add(ep_zstd
   BUILD_BYPRODUCTS ${WH_LIB_ZSTD}
 )
 
-# ---- c-ares (opt-in native DNS resolver, wirehawk.client.AsyncResolver) ---
+# ---- c-ares (opt-in native DNS resolver, wirehawk.client.NativeResolver) ---
 # Without thread support: every channel is driven by exactly one I/O thread
 # (client/dns.cpp), so c-ares needs no locks of its own, and a fork() child
 # cannot inherit one held by a parent thread.

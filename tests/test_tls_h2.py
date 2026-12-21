@@ -7,7 +7,7 @@ from dataclasses import replace
 
 import pytest
 from wirehawk import ConnectError, TLSError
-from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
 from wirehawk.tls import ClientAuth
 from wirehawk.web import Application, Request, Response, json_response
 
@@ -61,25 +61,25 @@ async def test_https_forced_http1(serve, pki):
 
 
 def test_untrusted_certificate_rejected(serve, pki):
-    with serve(make_app(), tls=pki.server_tls()) as srv, Client(config=ClientConfig(trust_env=False)) as c:
+    with serve(make_app(), tls=pki.server_tls()) as srv, SyncClient(config=ClientConfig(trust_env=False)) as c:
         with pytest.raises((TLSError, ConnectError)):
             c.get(srv.url(host="localhost") + "/")
 
 
 def test_hostname_mismatch_rejected(serve, pki):
     cfg = ClientConfig(trust_env=False, tls=pki.client_tls())
-    with serve(make_app(), tls=pki.server_tls()) as srv, Client(config=cfg) as c:
+    with serve(make_app(), tls=pki.server_tls()) as srv, SyncClient(config=cfg) as c:
         # The certificate covers localhost/127.0.0.1: the IP SAN matches.
         assert c.get(srv.url(host="localhost").replace("localhost", "127.0.0.1") + "/").status_code == 200
     # A certificate from the trusted CA, but issued for another name only.
-    with serve(make_app(), tls=pki.server_tls(other_host=True)) as srv, Client(config=cfg) as c:
+    with serve(make_app(), tls=pki.server_tls(other_host=True)) as srv, SyncClient(config=cfg) as c:
         with pytest.raises(TLSError, match="mismatch"):
             c.get(srv.url(host="localhost").replace("localhost", "127.0.0.1") + "/")
 
 
 def test_verify_false(serve, pki):
     cfg = ClientConfig(trust_env=False)
-    with serve(make_app(), tls=pki.server_tls()) as srv, Client(config=cfg, verify=False) as c:
+    with serve(make_app(), tls=pki.server_tls()) as srv, SyncClient(config=cfg, verify=False) as c:
         assert c.get(srv.url() + "/").status_code == 200
 
 
@@ -89,17 +89,17 @@ def test_mutual_tls(serve, pki, version):
     with serve(make_app(), tls=server_tls) as srv:
         base = srv.url(host="localhost")
         no_cert = ClientConfig(trust_env=False, tls=pki.client_tls(), http_version=version)
-        with Client(config=no_cert) as c, pytest.raises((TLSError, ConnectError, Exception)):
+        with SyncClient(config=no_cert) as c, pytest.raises((TLSError, ConnectError, Exception)):
             c.get(base + "/")
         with_cert = replace(no_cert, tls=pki.client_tls(with_cert=True))
-        with Client(config=with_cert) as c:
+        with SyncClient(config=with_cert) as c:
             r = c.get(base + "/")
             assert r.json()["client_cert"] is True
 
 
 def test_requests_style_cert_argument(serve, pki):
     with serve(make_app(), tls=pki.server_tls(client_auth=ClientAuth.REQUIRED)) as srv:
-        with Client(
+        with SyncClient(
             config=ClientConfig(trust_env=False), verify=str(pki.ca), cert=(str(pki.client_cert), str(pki.client_key))
         ) as c:
             assert c.get(srv.url(host="localhost") + "/").json()["client_cert"] is True

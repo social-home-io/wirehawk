@@ -1,18 +1,21 @@
-"""Client against real local servers: Response model, streaming, redirects, retries, websockets, module API."""
+"""Clients against real local servers: response models, streaming, redirects, retries, websockets, module API."""
 
 from __future__ import annotations
 
 import asyncio
 import gc
+import inspect
 import socket
 from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 import wirehawk
-from wirehawk import ConnectError, ReadTimeout, WebSocketHandshakeError, WirehawkError
+from wirehawk import ConnectError, ReadTimeout, WebSocketHandshakeError
 from wirehawk.client import (
     AsyncClient,
+    AsyncResponse,
+    Auth,
     Client,
     ClientConfig,
     DigestAuth,
@@ -24,11 +27,14 @@ from wirehawk.client import (
     RetryConfig,
     StreamClosed,
     StreamConsumed,
+    SyncClient,
+    SyncResponse,
     Timeout,
     TooManyRedirects,
 )
 from wirehawk.client._pool import PoolGroup
 from wirehawk.client.api import DefaultClient
+from wirehawk.client.auth import AuthFlow
 from wirehawk.client.interceptor import install_interceptor
 from wirehawk.exceptions import InvalidRequestError
 from wirehawk.http import URL, Address
@@ -191,8 +197,12 @@ class FakeNative:
 
 
 def fake_response(status=200, headers=None, body=b"", stream=None, bridge=None) -> Response:
+    """A :class:`SyncResponse`, or an :class:`AsyncResponse` when ``bridge`` is given."""
     req = Request("get", URL.parse("http://h/p"))
-    return Response(FakeNative(status, headers, body, stream), req, elapsed=0.25, bridge=bridge)
+    native = FakeNative(status, headers, body, stream)
+    if bridge is None:
+        return SyncResponse(native, req, elapsed=0.25)
+    return AsyncResponse(native, req, elapsed=0.25, bridge=bridge)
 
 
 @pytest.mark.parametrize(
@@ -268,7 +278,7 @@ def test_metadata_and_repr():
     assert r.tls is None and r.tls is None
     assert r.remote_address == Address("127.0.0.1", 1)
     assert r.elapsed.total_seconds() == 0.25
-    assert repr(r) == "<Response [404 Not Found] HTTP/1.1>"
+    assert repr(r) == "<SyncResponse [404 Not Found] HTTP/1.1>"
 
 
 def test_buffered_body_iteration():
@@ -344,34 +354,83 @@ def test_close_cancels_unfinished_stream():
 async def test_streamed_body_async_iteration():
     bridge = SimpleNamespace(loop=asyncio.get_running_loop(), native=None)
     r = fake_response(stream=FakeStream(STREAM_CHUNKS), bridge=bridge)
-    assert [line async for line in r.aiter_lines()] == ["alpha", "beta", "\u00e9t\u00e9", "tail"]
+    assert [line async for line in r.iter_lines()] == ["alpha", "beta", "\u00e9t\u00e9", "tail"]
     with pytest.raises(StreamConsumed):
-        [c async for c in r.aiter_bytes()]
+        [c async for c in r.iter_bytes()]
     with pytest.raises(StreamConsumed):
-        await r.aread()
+        await r.read()
 
     r = fake_response(stream=FakeStream([b"x\xc3"]), bridge=bridge)
-    assert [t async for t in r.aiter_text()] == ["x", "\ufffd"]
+    assert [t async for t in r.iter_text()] == ["x", "\ufffd"]
 
     r = fake_response(stream=FakeStream([b"a", b"b"]), bridge=bridge)
-    assert await r.aread() == b"ab" and await r.aread() == b"ab"
-    assert [c async for c in r.aiter_bytes()] == [b"ab"]
+    assert await r.read() == b"ab" and await r.read() == b"ab"
+    assert [c async for c in r.iter_bytes()] == [b"ab"]
 
     stream = FakeStream([b"a"])
     async with fake_response(stream=stream, bridge=bridge) as r:
         pass
     assert stream.cancelled
     stream = FakeStream([b"a"])
-    await fake_response(stream=stream, bridge=bridge).aclose()
+    await fake_response(stream=stream, bridge=bridge).close()
     assert stream.cancelled
 
 
-async def test_async_iteration_needs_async_client_bridge():
+async def test_async_response_buffered_body():
+    bridge = SimpleNamespace(loop=asyncio.get_running_loop(), native=None)
+    r = fake_response(body=b"one\ntwo", bridge=bridge)
+    assert repr(r) == "<AsyncResponse [200 OK] HTTP/1.1>"
+    assert await r.read() == b"one\ntwo"
+    assert [line async for line in r.iter_lines()] == ["one", "two"]
+    assert [c async for c in fake_response(body=b"", bridge=bridge).iter_bytes()] == []
+
+
+async def test_async_response_methods_are_awaitable():
+    """Same method names as SyncResponse; read()/close() are coroutines, iter_*() async iterators."""
+    bridge = SimpleNamespace(loop=asyncio.get_running_loop(), native=None)
+    r = fake_response(stream=FakeStream([b"a"]), bridge=bridge)
+    for name in ("read", "close"):
+        assert inspect.iscoroutinefunction(getattr(AsyncResponse, name))
+        assert not inspect.iscoroutinefunction(getattr(SyncResponse, name))
+    for name in ("iter_bytes", "iter_text", "iter_lines"):
+        assert inspect.isasyncgenfunction(getattr(AsyncResponse, name))
+        assert inspect.isgeneratorfunction(getattr(SyncResponse, name))
+    public = {n for n in dir(SyncResponse) if not n.startswith("_")}
+    assert public == {n for n in dir(AsyncResponse) if not n.startswith("_")}
+    assert not issubclass(AsyncResponse, SyncResponse) and not issubclass(SyncResponse, AsyncResponse)
+    assert issubclass(AsyncResponse, Response) and issubclass(SyncResponse, Response)
+    for name in ("read", "close", "iter_bytes", "iter_text", "iter_lines", "__enter__", "__aenter__"):
+        assert not hasattr(Response, name)  # the base has no blocking or awaitable methods
+    await r.close()
+
+
+async def test_async_response_misuse_fails_clearly():
+    """Using an AsyncResponse like a SyncResponse raises Python's usual TypeError, not a hang."""
+    bridge = SimpleNamespace(loop=asyncio.get_running_loop(), native=None)
+    stream = FakeStream([b"a"])
+    r = fake_response(stream=stream, bridge=bridge)
+    for name in ("iter_bytes", "iter_text", "iter_lines"):
+        with pytest.raises(TypeError, match="'async_generator' object is not iterable"):
+            for _ in getattr(r, name)():
+                pass
+    with pytest.raises(TypeError, match="context manager"):
+        with r:  # type: ignore[attr-defined]
+            pass
+    assert not stream.cancelled and not r.is_stream_consumed  # nothing was read
+    assert await r.read() == b"a"
+
+
+async def test_sync_response_misuse_fails_clearly():
     r = fake_response(stream=FakeStream([b"a"]))
-    with pytest.raises(WirehawkError, match="not produced by an AsyncClient"):
-        await r.aread()
+    with pytest.raises(TypeError, match="async for"):
+        async for _ in r.iter_bytes():  # type: ignore[attr-defined]
+            pass
+    with pytest.raises(TypeError, match="asynchronous context manager"):
+        async with r:  # type: ignore[attr-defined]
+            pass
+    with pytest.raises(TypeError, match="await"):
+        await r.read()  # type: ignore[misc]
     r.close()
-    assert [c async for c in fake_response(body=b"").aiter_bytes()] == []
 
 
 # ======================================================= sync client (live)
@@ -379,7 +438,7 @@ async def test_async_iteration_needs_async_client_bridge():
 
 @pytest.mark.parametrize("method", METHODS)
 def test_sync_verb_helpers(srv, cfg, method):
-    with Client(cfg, base_url=srv.url()) as c:
+    with SyncClient(cfg, base_url=srv.url()) as c:
         r = getattr(c, method.lower())("/echo", params={"q": "1"})
         assert r.status_code == 200 and r.headers["x-method"] == method
         if method == "HEAD":
@@ -389,7 +448,7 @@ def test_sync_verb_helpers(srv, cfg, method):
 
 
 def test_sync_response_against_server(srv, cfg):
-    with Client(cfg, base_url=srv.url()) as c:
+    with SyncClient(cfg, base_url=srv.url()) as c:
         r = c.get("/text/latin-1")
         assert r.text == "caf\u00e9" and r.encoding == "iso8859-1"
         assert r.http_version.startswith("HTTP/") and r.tls is None
@@ -398,7 +457,7 @@ def test_sync_response_against_server(srv, cfg):
 
 
 def test_sync_stream_iter_lines(srv, cfg):
-    with Client(cfg, base_url=srv.url()) as c:
+    with SyncClient(cfg, base_url=srv.url()) as c:
         with c.stream("GET", "/stream") as r:
             assert r.status_code == 200 and not r.is_stream_consumed
             assert list(r.iter_lines()) == ["alpha", "beta", "\u00e9t\u00e9", "tail"]
@@ -407,7 +466,7 @@ def test_sync_stream_iter_lines(srv, cfg):
 
 
 def test_sync_stream_closed_early(srv, cfg):
-    with Client(cfg, base_url=srv.url()) as c:
+    with SyncClient(cfg, base_url=srv.url()) as c:
         with c.stream("GET", "/stream") as r:
             assert next(r.iter_bytes())
         with pytest.raises(StreamConsumed):
@@ -427,7 +486,7 @@ def test_sync_stream_closed_early(srv, cfg):
     ],
 )
 def test_redirect_method_rewriting(srv, cfg, code, method, final_method, body_kept):
-    with Client(cfg, base_url=srv.url()) as c:
+    with SyncClient(cfg, base_url=srv.url()) as c:
         r = c.request(method, f"/redirect/{code}", content=b"payload", headers={"Content-Type": "text/x"})
         seen = r.json()
         assert [h.status_code for h in r.history] == [code]
@@ -437,7 +496,7 @@ def test_redirect_method_rewriting(srv, cfg, code, method, final_method, body_ke
 
 
 def test_redirect_chain_streamed_and_unfollowed(srv, cfg):
-    with Client(cfg, base_url=srv.url()) as c:
+    with SyncClient(cfg, base_url=srv.url()) as c:
         with c.stream("GET", "/redirect/302?to=/redirect/307") as r:
             assert [h.status_code for h in r.history] == [302, 307]
             assert b'"method":"GET"' in r.read()
@@ -448,20 +507,20 @@ def test_redirect_chain_streamed_and_unfollowed(srv, cfg):
 
 
 def test_redirect_same_origin_recomputes_cookies(srv, cfg):
-    with Client(cfg, base_url=srv.url()) as c:
+    with SyncClient(cfg, base_url=srv.url()) as c:
         c.get("/set")
         seen = c.get("/redirect/302").json()
         assert seen["headers"]["cookie"] == "jar=1"
 
 
 def test_redirect_to_non_http_scheme_refused(srv, cfg):
-    with Client(cfg, base_url=srv.url()) as c, pytest.raises(InvalidRequestError, match="refusing redirect"):
+    with SyncClient(cfg, base_url=srv.url()) as c, pytest.raises(InvalidRequestError, match="refusing redirect"):
         c.get("/redirect/302?to=ftp://h/x")
 
 
 def test_auth_flow_with_redirect(srv, cfg):
     # Auth generator path (not the NoAuth fast path): 302 -> /echo, auth only for the same origin.
-    with Client(cfg, base_url=srv.url(), auth=("u", "p")) as c:
+    with SyncClient(cfg, base_url=srv.url(), auth=("u", "p")) as c:
         r = c.get("/redirect/302")
         assert r.json()["headers"]["authorization"] == "Basic dTpw"
         assert len(r.history) == 1
@@ -471,13 +530,13 @@ def test_auth_flow_with_redirect(srv, cfg):
 
 def test_connect_retries_then_fails(cfg):
     port = free_port()
-    with Client(cfg, retries=RetryConfig(connect_retries=2, backoff_factor=0.0)) as c:
+    with SyncClient(cfg, retries=RetryConfig(connect_retries=2, backoff_factor=0.0)) as c:
         with pytest.raises(ConnectError):
             c.get(f"http://127.0.0.1:{port}/")
 
 
 def test_closed_client_refuses_requests(srv, cfg):
-    c = Client(cfg, base_url=srv.url())
+    c = SyncClient(cfg, base_url=srv.url())
     assert c.get("/status/200").status_code == 200
     c.close()
     assert c.is_closed
@@ -490,16 +549,16 @@ def test_closed_client_refuses_requests(srv, cfg):
 def test_failed_construction_and_gc_are_silent(srv, cfg):
     # __del__ must swallow errors on half-initialised clients (pytest turns unraisables into errors).
     with pytest.raises(TypeError):
-        Client(cfg, nonsense=True)
+        SyncClient(cfg, nonsense=True)
     with pytest.raises(TypeError):
         AsyncClient(cfg, nonsense=True)
-    c = Client(cfg, base_url=srv.url())
+    c = SyncClient(cfg, base_url=srv.url())
     assert c.get("/status/200").status_code == 200
     a = AsyncClient(cfg)
-    with pytest.warns(ResourceWarning, match="unclosed (Async)?Client") as record:
+    with pytest.warns(ResourceWarning, match="unclosed (Async|Sync)Client") as record:
         del c, a
         gc.collect()
-    assert {str(w.message).split()[1] for w in record} >= {"Client", "AsyncClient"}
+    assert {str(w.message).split()[1] for w in record} >= {"SyncClient", "AsyncClient"}
 
 
 async def test_unclosed_async_client_finalizer_does_not_block_the_loop(srv, cfg, monkeypatch):
@@ -531,7 +590,7 @@ def _one_connection(cfg: ClientConfig) -> ClientConfig:
 
 
 def test_dropped_streamed_response_frees_its_connection(srv, cfg):
-    with Client(_one_connection(cfg), base_url=srv.url()) as c:
+    with SyncClient(_one_connection(cfg), base_url=srv.url()) as c:
         r = c.send(c.build_request("GET", "/drip"), stream=True)
         assert r.status_code == 200
         with pytest.warns(ResourceWarning, match="unclosed streamed response"):
@@ -561,7 +620,7 @@ def _no_resource_warnings(recwarn: pytest.WarningsRecorder) -> None:
     [("/redirect/302", 0, TooManyRedirects), ("/redirect/302?to=ftp://elsewhere/", 5, InvalidRequestError)],
 )
 def test_streamed_redirect_failure_closes_the_last_response(srv, cfg, recwarn, path, max_redirects, error):
-    with Client(_one_connection(cfg), base_url=srv.url(), max_redirects=max_redirects) as c:
+    with SyncClient(_one_connection(cfg), base_url=srv.url(), max_redirects=max_redirects) as c:
         with pytest.raises(error):
             c.send(c.build_request("GET", path), stream=True, follow_redirects=True)
         _no_resource_warnings(recwarn)
@@ -577,7 +636,7 @@ async def test_async_streamed_redirect_failure_closes_the_last_response(srv, cfg
 
 
 def test_iter_bytes_read_failure_closes_the_stream(srv, cfg, recwarn):
-    with Client(_one_connection(cfg), base_url=srv.url()) as c:
+    with SyncClient(_one_connection(cfg), base_url=srv.url()) as c:
         r = c.send(c.build_request("GET", "/stall", timeout=Timeout(5, read=0.3)), stream=True)
         chunks: list[bytes] = []
         with pytest.raises(ReadTimeout):
@@ -591,7 +650,7 @@ def test_iter_bytes_read_failure_closes_the_stream(srv, cfg, recwarn):
 
 
 def test_finalized_responses_without_stream_are_silent(srv, cfg, recwarn):
-    with Client(cfg, base_url=srv.url()) as c:
+    with SyncClient(cfg, base_url=srv.url()) as c:
         r = c.get("/stream")  # fully read
         with c.stream("GET", "/drip") as streamed:
             assert streamed.status_code == 200  # closed by the context manager
@@ -617,7 +676,7 @@ def test_native_websocket_validates_like_request(cfg, index, value, error):
     """Pool.websocket checks scheme, host and target before connecting, as Pool.request does."""
     from wirehawk.client import USE_CLIENT_DEFAULT
 
-    with Client(cfg) as c:
+    with SyncClient(cfg) as c:
         handshake = c._websocket_open("ws://127.0.0.1:9/", None, (), None, USE_CLIENT_DEFAULT)
         args = list(handshake.native_args)
         args[index] = value
@@ -626,7 +685,7 @@ def test_native_websocket_validates_like_request(cfg, index, value, error):
 
 
 def test_sync_websocket_headers_and_subprotocols(srv, cfg):
-    with Client(cfg) as c:
+    with SyncClient(cfg) as c:
         with c.websocket(srv.url() + "/ws", headers={"X-T": "1"}, subprotocols=["chat"], timeout=5) as ws:
             assert ws.subprotocol == "chat"
             ws.send_text("hi")
@@ -634,7 +693,7 @@ def test_sync_websocket_headers_and_subprotocols(srv, cfg):
 
 
 def test_sync_websocket_rejects_unexpected_subprotocol(srv, cfg):
-    with Client(cfg) as c, pytest.raises(WebSocketHandshakeError, match="unexpected subprotocol 'rogue'"):
+    with SyncClient(cfg) as c, pytest.raises(WebSocketHandshakeError, match="unexpected subprotocol 'rogue'"):
         c.websocket(srv.url() + "/rogue-ws", subprotocols=["chat"])
 
 
@@ -651,10 +710,10 @@ async def test_async_verb_helpers(srv, cfg, method):
 async def test_async_stream_and_redirect_chain(srv, cfg):
     async with AsyncClient(cfg, base_url=srv.url()) as c:
         async with c.stream("GET", "/stream") as r:
-            assert [line async for line in r.aiter_lines()] == ["alpha", "beta", "\u00e9t\u00e9", "tail"]
+            assert [line async for line in r.iter_lines()] == ["alpha", "beta", "\u00e9t\u00e9", "tail"]
         async with c.stream("GET", "/redirect/302?to=/redirect/308") as r:
             assert [h.status_code for h in r.history] == [302, 308]
-            assert (await r.aread()).startswith(b"{")
+            assert (await r.read()).startswith(b"{")
         r = await c.get("/redirect/301", follow_redirects=False)
         assert r.status_code == 301 and r.history == []
         r = await c.get("/noloc")
@@ -668,7 +727,7 @@ async def test_async_connect_retries_and_closed(cfg):
     c = AsyncClient(cfg, retries=RetryConfig(connect_retries=1, backoff_factor=0.0))
     with pytest.raises(ConnectError):
         await c.get(f"http://127.0.0.1:{port}/")
-    await c.aclose()
+    await c.close()
     with pytest.raises(RuntimeError, match="client is closed"):
         await c.get(f"http://127.0.0.1:{port}/")
 
@@ -682,6 +741,66 @@ async def test_async_websocket_headers_and_rogue_subprotocol(srv, cfg):
             assert await ws.receive_text() == "hi"
         with pytest.raises(WebSocketHandshakeError, match="unexpected subprotocol 'rogue'"):
             await c.websocket(srv.url() + "/rogue-ws", subprotocols=["chat"])
+
+
+# ================================================== response class per form
+
+
+class RecordingAuth(Auth):
+    """Records the class of every response the auth flow receives (and answers one 401 retry)."""
+
+    def __init__(self) -> None:
+        self.seen: list[type] = []
+
+    def auth_flow(self, request: Request) -> AuthFlow:
+        response = yield request
+        self.seen.append(type(response))
+        if response.status_code == 401:
+            yield request
+
+
+def test_sync_client_returns_sync_responses_everywhere(srv, cfg):
+    auth = RecordingAuth()
+    with SyncClient(cfg, base_url=srv.url(), auth=auth) as c:
+        r = c.get("/redirect/302?to=/redirect/308")
+        assert type(r) is SyncResponse and r.status_code == 200
+        assert [type(h) for h in r.history] == [SyncResponse, SyncResponse]
+        assert set(auth.seen) == {SyncResponse}  # one per hop
+        with c.stream("GET", "/redirect/302?to=/stream") as streamed:
+            assert type(streamed) is SyncResponse and type(streamed.history[0]) is SyncResponse
+            assert b"".join(streamed.iter_bytes()) == b"".join(STREAM_CHUNKS)
+        with pytest.raises(HTTPStatusError) as info:
+            c.get("/status/404").raise_for_status()
+        assert type(info.value.response) is SyncResponse
+        assert isinstance(info.value.response, Response)
+
+
+async def test_async_client_returns_async_responses_everywhere(srv, cfg):
+    auth = RecordingAuth()
+    async with AsyncClient(cfg, base_url=srv.url(), auth=auth) as c:
+        r = await c.get("/redirect/302?to=/redirect/308")
+        assert type(r) is AsyncResponse and r.status_code == 200
+        assert [type(h) for h in r.history] == [AsyncResponse, AsyncResponse]
+        assert set(auth.seen) == {AsyncResponse}
+        async with c.stream("GET", "/redirect/302?to=/stream") as streamed:
+            assert type(streamed) is AsyncResponse and type(streamed.history[0]) is AsyncResponse
+            assert b"".join([chunk async for chunk in streamed.iter_bytes()]) == b"".join(STREAM_CHUNKS)
+        with pytest.raises(HTTPStatusError) as info:
+            (await c.get("/status/503")).raise_for_status()
+        assert type(info.value.response) is AsyncResponse
+        assert isinstance(info.value.response, Response)
+
+
+def test_client_base_is_not_instantiable():
+    with pytest.raises(TypeError, match=r"use SyncClient \(blocking\) or AsyncClient \(asyncio\)"):
+        Client()
+    assert issubclass(SyncClient, Client) and issubclass(AsyncClient, Client)
+    assert not issubclass(AsyncClient, SyncClient) and not issubclass(SyncClient, AsyncClient)
+    for name in ("get", "send", "stream", "websocket", "close", "__enter__", "__aenter__"):
+        assert not hasattr(Client, name)  # the base has no blocking or awaitable methods
+    public = {n for n in dir(SyncClient) if not n.startswith("_")}
+    assert public == {n for n in dir(AsyncClient) if not n.startswith("_")}
+    assert inspect.iscoroutinefunction(AsyncClient.close) and not inspect.iscoroutinefunction(SyncClient.close)
 
 
 # ================================================================ module API
@@ -749,7 +868,7 @@ def test_async_client_reused_across_event_loops(srv, cfg):
         try:
             return await one()
         finally:
-            await c.aclose()
+            await c.close()
 
     assert asyncio.run(last()) == 200
 
@@ -760,14 +879,14 @@ class _Declining:
     def __init__(self) -> None:
         self.seen: list[str] = []
 
-    def intercepts(self, client: object, request: Request) -> bool:
+    def _intercepts(self, client: object, request: Request) -> bool:
         self.seen.append(str(request.url))
         return False
 
-    def send_sync(self, client: object, request: Request, stream: bool) -> object:
+    def _send_sync(self, client: object, request: Request, stream: bool) -> object:
         raise AssertionError("not intercepted")
 
-    async def send_async(self, client: object, request: Request, stream: bool) -> object:
+    async def _send_async(self, client: object, request: Request, stream: bool) -> object:
         raise AssertionError("not intercepted")
 
 
@@ -776,6 +895,6 @@ async def test_declining_interceptor_passes_requests_to_the_network(srv, cfg):
     with install_interceptor(interceptor):
         async with AsyncClient(cfg, base_url=srv.url()) as ac:
             assert (await ac.get("/status/204")).status_code == 204
-        with Client(cfg, base_url=srv.url()) as c:
+        with SyncClient(cfg, base_url=srv.url()) as c:
             assert c.get("/status/204").status_code == 204
     assert len(interceptor.seen) == 2

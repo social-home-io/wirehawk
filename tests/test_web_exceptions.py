@@ -6,7 +6,7 @@ import math
 
 import pytest
 import wirehawk.web
-from wirehawk.client import Client
+from wirehawk.client import SyncClient
 from wirehawk.web import (
     Application,
     HTTPBadGateway,
@@ -127,7 +127,7 @@ def test_bad_gateway_raised_from_handler(serve, client_config):
     async def big(request: Request) -> Response:
         raise HTTPRequestEntityTooLarge(5, 6)
 
-    with serve(app) as srv, Client(base_url=srv.url(), config=client_config) as client:
+    with serve(app) as srv, SyncClient(base_url=srv.url(), config=client_config) as client:
         r = client.get("/up")
         assert r.status_code == 502 and r.text == "upstream failed"
         r = client.get("/big")

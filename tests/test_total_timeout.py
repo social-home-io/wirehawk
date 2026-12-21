@@ -17,8 +17,7 @@ from typing import ClassVar
 
 import pytest
 from wirehawk import ConnectError, TimeoutException, TotalTimeout, _core
-from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion, Limits, RetryConfig, Timeout
-from wirehawk.client._base import BaseClient
+from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion, Limits, RetryConfig, SyncClient, Timeout
 from wirehawk.client.interceptor import install_interceptor
 from wirehawk.web import Application, AsyncStreamResponse, HTTPFound, Request, Response, StreamResponse
 
@@ -98,7 +97,7 @@ def pinned_config() -> ClientConfig:
 
 @pytest.mark.parametrize("stream", [False, True])
 def test_pinned_native_total_sync(serve, stream):
-    with serve(make_app()) as srv, Client(config=pinned_config()) as c:
+    with serve(make_app()) as srv, SyncClient(config=pinned_config()) as c:
         url = pinned_url(srv)
         start = time.monotonic()
         if stream:
@@ -121,7 +120,7 @@ async def test_pinned_native_total_async(serve, stream):
             start = time.monotonic()
             if stream:
                 async with c.stream("GET", url + "/trickle") as response:
-                    chunks = response.aiter_bytes()
+                    chunks = response.iter_bytes()
                     assert await anext(chunks) == b"x"
                     with pytest.raises(TotalTimeout):
                         async for _ in chunks:
@@ -152,7 +151,7 @@ def pinned_retry_config() -> ClientConfig:
 
 def test_pinned_retry_cause_sync(serve):
     entered, release = threading.Event(), threading.Event()
-    with serve(make_app(entered, release)) as srv, Client(config=pinned_retry_config()) as c:
+    with serve(make_app(entered, release)) as srv, SyncClient(config=pinned_retry_config()) as c:
         try:
             with pytest.raises(TotalTimeout) as info:
                 c.get(pinned_url(srv) + "/held")
@@ -192,7 +191,7 @@ async def test_total_bounds_trickled_body_async(serve, version):
 
 @pytest.mark.parametrize("version", VERSIONS, ids=["h1", "h2"])
 def test_total_bounds_trickled_body_sync(serve, version):
-    with serve(make_app()) as srv, Client(config=config(0.5, version)) as c:
+    with serve(make_app()) as srv, SyncClient(config=config(0.5, version)) as c:
         start = time.monotonic()
         with pytest.raises(TotalTimeout):
             c.get(srv.url() + "/trickle")
@@ -201,14 +200,14 @@ def test_total_bounds_trickled_body_sync(serve, version):
 
 
 def test_per_request_total_overrides_client(serve):
-    with serve(make_app()) as srv, Client(config=config(None)) as c:
+    with serve(make_app()) as srv, SyncClient(config=config(None)) as c:
         with pytest.raises(TotalTimeout):
             c.get(srv.url() + "/trickle", timeout=Timeout(total=0.3, **PHASES))
         assert c.get(srv.url() + "/fast", timeout=Timeout(total=5, **PHASES)).text == "ok"
 
 
 def test_total_not_reached(serve):
-    with serve(make_app()) as srv, Client(config=config(5.0)) as c:
+    with serve(make_app()) as srv, SyncClient(config=config(5.0)) as c:
         r = c.get(srv.url() + "/hop/2")
         assert r.text == "done" and len(r.history) == 2
 
@@ -225,7 +224,7 @@ async def test_total_spans_redirects_async(serve):
 
 
 def test_total_spans_redirects_sync(serve):
-    with serve(make_app()) as srv, Client(config=config(0.5)) as c:
+    with serve(make_app()) as srv, SyncClient(config=config(0.5)) as c:
         start = time.monotonic()
         with pytest.raises(TotalTimeout):
             c.get(srv.url() + "/hop/5")
@@ -240,13 +239,13 @@ async def test_total_covers_streamed_body_async(serve):
                 assert r.status_code == 200  # the head arrives in time
                 got = b""
                 with pytest.raises(TotalTimeout):
-                    async for chunk in r.aiter_bytes():
+                    async for chunk in r.iter_bytes():
                         got += chunk
                 assert 0 < len(got) < 100
 
 
 def test_total_covers_streamed_body_sync(serve):
-    with serve(make_app()) as srv, Client(config=config(0.5)) as c:
+    with serve(make_app()) as srv, SyncClient(config=config(0.5)) as c:
         with c.stream("GET", srv.url() + "/trickle") as r:
             assert r.status_code == 200
             with pytest.raises(TotalTimeout):
@@ -275,7 +274,7 @@ async def test_total_spans_connect_retries_async():
 
 def test_total_spans_connect_retries_sync():
     cfg = config(0.4, retries=RetryConfig(connect_retries=10, backoff_factor=0.2))
-    with Client(config=cfg) as c:
+    with SyncClient(config=cfg) as c:
         start = time.monotonic()
         with pytest.raises(TotalTimeout):
             c.get(f"http://127.0.0.1:{_refused_port()}/")
@@ -304,7 +303,7 @@ async def test_total_bounds_waiting_for_a_connection(serve):
 def test_total_bounds_waiting_for_a_connection_sync(serve):
     entered, release = threading.Event(), threading.Event()
     cfg = config(None, limits=Limits(max_connections=1, max_connections_per_host=1))
-    with serve(make_app(entered, release)) as srv, Client(config=cfg) as c:
+    with serve(make_app(entered, release)) as srv, SyncClient(config=cfg) as c:
         result: list[str] = []
         first = threading.Thread(target=lambda: result.append(c.get(srv.url() + "/held").text))
         first.start()
@@ -338,7 +337,7 @@ HUGE = [9.3e9, 1e10, 1e18]
 
 @pytest.mark.parametrize("seconds", HUGE)
 def test_huge_total_does_not_expire_sync(serve, seconds):
-    with serve(make_app()) as srv, Client(config=config(seconds)) as c:
+    with serve(make_app()) as srv, SyncClient(config=config(seconds)) as c:
         assert c.get(srv.url() + "/fast").text == "ok"
         with c.stream("GET", srv.url() + "/fast") as r:
             assert r.read() == b"ok"
@@ -356,7 +355,7 @@ async def test_huge_total_does_not_expire_async(serve, seconds):
 def test_huge_phase_timeouts_do_not_expire(serve, seconds, version):
     huge = Timeout(connect=seconds, read=seconds, write=seconds, pool=seconds)
     with serve(make_app()) as srv:
-        with Client(config=ClientConfig(trust_env=False, http_version=version, timeout=huge)) as c:
+        with SyncClient(config=ClientConfig(trust_env=False, http_version=version, timeout=huge)) as c:
             assert c.get(srv.url() + "/fast").text == "ok"
             assert c.post(srv.url() + "/hop/0", content=b"x").status_code == 405
 
@@ -372,7 +371,7 @@ async def test_huge_phase_timeouts_do_not_expire_async(serve, seconds):
 # ------------------------------------------------ retries keep their cause
 def test_total_keeps_last_connect_error_as_cause_sync():
     cfg = config(0.3, retries=RetryConfig(connect_retries=10, backoff_factor=0.1))
-    with Client(config=cfg) as c, pytest.raises(TotalTimeout) as info:
+    with SyncClient(config=cfg) as c, pytest.raises(TotalTimeout) as info:
         c.get(f"http://127.0.0.1:{_refused_port()}/")
     assert isinstance(info.value.__cause__, ConnectError)
 
@@ -400,7 +399,7 @@ def test_with_total_copies_every_request_option():
         changed[name] = getattr(base, name)
     assert "total_timeout" in changed and len(changed) >= 10
     args = ("GET", "http", "h", 80, "/", [], None, base)
-    copied = BaseClient._with_total(args, 7.5)[7]
+    copied = Client._with_total(args, 7.5)[7]
     assert copied is not base
     for name, value in changed.items():
         assert getattr(copied, name) == (7.5 if name == "total_timeout" else value), name
@@ -414,17 +413,17 @@ class SlowInterceptor:
     def __init__(self, delay: float) -> None:
         self.delay = delay
 
-    def intercepts(self, client: object, request: object) -> bool:
+    def _intercepts(self, client: object, request: object) -> bool:
         return True
 
     def _answer(self) -> MockNative:
         return MockNative()
 
-    def send_sync(self, client: object, request: object, stream: bool) -> MockNative:
+    def _send_sync(self, client: object, request: object, stream: bool) -> MockNative:
         time.sleep(self.delay)
         return self._answer()
 
-    async def send_async(self, client: object, request: object, stream: bool) -> MockNative:
+    async def _send_async(self, client: object, request: object, stream: bool) -> MockNative:
         await asyncio.sleep(self.delay)
         return self._answer()
 
@@ -458,8 +457,8 @@ async def test_total_bounds_an_async_interceptor():
 
 def test_total_applies_to_a_sync_interceptor_once_it_returns():
     # A blocking mock cannot be interrupted; its late answer is replaced by TotalTimeout.
-    with install_interceptor(SlowInterceptor(0.5)), Client(config=config(0.2)) as c:
+    with install_interceptor(SlowInterceptor(0.5)), SyncClient(config=config(0.2)) as c:
         with pytest.raises(TotalTimeout):
             c.get("http://mock.example/")
-    with install_interceptor(SlowInterceptor(0.0)), Client(config=config(0.2)) as c:
+    with install_interceptor(SlowInterceptor(0.0)), SyncClient(config=config(0.2)) as c:
         assert c.get("http://mock.example/").text == "mocked"
