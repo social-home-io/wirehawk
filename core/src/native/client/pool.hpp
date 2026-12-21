@@ -223,7 +223,7 @@ struct ConnectSpec {
   double timeout = 10.0;
   double happy_eyeballs_delay = 0.25;
   std::string local_address;
-  const ProxyOptions* proxy = nullptr;
+  std::shared_ptr<const ProxyOptions> proxy;
   bool force_tunnel = false;  // CONNECT even for plaintext origins (WebSocket)
   std::shared_ptr<TlsContext> tls;  // null: plaintext
   DnsUse dns;  // no resolver: getaddrinfo (asio resolver)

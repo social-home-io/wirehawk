@@ -221,7 +221,9 @@ Differences from the system resolver:
   servers only; search domains and `ndots` still apply.
 * **Hosts file.** `/etc/hosts` is consulted before DNS unless
   `nsswitch.conf` orders otherwise (the `CARES_HOSTS` environment variable
-  is ignored), with and without `nameservers=`. Each connection pool shard
+  is ignored), with and without `nameservers=`. The resolver ignores one
+  trailing dot when matching hosts-file entries. If it needs to query DNS,
+  it keeps the dot so the name remains absolute. Each connection pool shard
   keeps one parsed copy and parses the file again only after it changes
   (its modification time), so a large hosts file costs one parse per
   change, not one per lookup; edits apply to the next lookup. The order of

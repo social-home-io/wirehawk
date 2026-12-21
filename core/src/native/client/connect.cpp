@@ -82,7 +82,7 @@ struct Connector : std::enable_shared_from_this<Connector> {
     deadline.async_wait([self](const asio::error_code& ec) {
       if (!ec) self->finish(nullptr, nullptr, Error::make(ErrorKind::timeout, "connect timeout", ErrorDetail::connect_timeout));
     });
-    const ProxyOptions* px = spec.proxy;
+    const auto& px = spec.proxy;
     if (px && !px->scheme.empty()) {
       via_proxy = true;
       connect_host = px->host;

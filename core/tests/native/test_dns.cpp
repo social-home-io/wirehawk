@@ -7,6 +7,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cstdio>
@@ -18,6 +19,7 @@
 #include "client/dns.hpp"
 #include "client/pool.hpp"
 #include "test_h2_common.hpp"
+#include "test_h3_common.hpp"
 
 using namespace wh;
 using namespace wh::test;
@@ -181,17 +183,42 @@ void test_resolver_dropped_off_thread_mid_lookup() {
 
 void test_engine_stopped_mid_lookup() {
   BlackHole hole;
+  auto engine = Engine::create(1);
+  IoThread& io = engine->at(0);
+  auto r = DnsResolver::create(io, options(hole));
   Pending a;
-  {
-    auto engine = Engine::create(1);
-    IoThread& io = engine->at(0);
-    auto r = DnsResolver::create(io, options(hole));
-    on_io(io, [&] { r->resolve("slow.test", 0, a.cb()); });
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    engine->stop();  // drops the lookup's handlers: its destructor cleans up
-    r.reset();
+  std::weak_ptr<DnsWaiter> waiter = on_io(io, [&] { return r->resolve("slow.test", 0, a.cb()); });
+  CHECK(!waiter.expired());
+  engine->stop();
+  r.reset();
+  engine.reset();
+  CHECK(waiter.expired());
+  CHECK_EQ(a.p.use_count(), 1L);  // the callback no longer owns the promise
+}
+
+void test_fork_with_pending_lookup() {
+  BlackHole hole;
+  auto engine = Engine::create(1);
+  IoThread& io = engine->at(0);
+  auto r = DnsResolver::create(io, options(hole));
+  Pending a;
+  on_io(io, [&] { r->resolve("slow.test", 0, a.cb()); });
+  const auto pid = ::fork();
+  if (pid == 0) {
+    ::alarm(5);
+    r.reset();  // the parent's I/O thread is gone
+    ::_exit(0);
   }
-  CHECK(true);  // reaching here without a sanitizer report is the test
+  CHECK(pid > 0);
+  if (pid > 0) {
+    int status = 0;
+    CHECK(::waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  }
+  r.reset();
+  const bool ready = a.ready();
+  CHECK(ready);
+  if (ready) CHECK(a.f.get().error.kind == ErrorKind::closed);
 }
 
 void test_literals_bad_names_and_bad_config() {
@@ -384,8 +411,9 @@ void test_hosts_file_is_parsed_once() {
   // A changed file is read again.
   hosts.write("192.0.2.9 fresh.test\n", false);
   std::vector<Outcome> fresh;
-  resolve_many(io, r, {"fresh.test"}, &fresh);
+  resolve_many(io, r, {"fresh.test", "FRESH.test."}, &fresh);
   CHECK(!fresh[0].error && fresh[0].answer.addresses[0].to_string() == "192.0.2.9");
+  CHECK(!fresh[1].error && fresh[1].answer.addresses == fresh[0].answer.addresses);
   // Names not in the file still go to DNS (here: a server that never answers).
   Pending dns;
   auto w = on_io(io, [&] { return r->resolve("h7.test", 0, dns.cb()); });
@@ -420,7 +448,7 @@ void test_localhost_names() {
 // A connect resolving natively owns no reference back to the resolver: when
 // the resolver goes (pool dropped, engine stopping) the lookup ends, and
 // nothing keeps the channel, its sockets or the connector alive.
-void test_connect_does_not_keep_the_resolver_alive() {
+void test_connect_does_not_keep_the_resolver_alive(bool h3) {
   BlackHole hole;
   for (bool stop_engine : {false, true}) {
     auto engine = Engine::create(1);
@@ -433,26 +461,68 @@ void test_connect_does_not_keep_the_resolver_alive() {
     auto fut = done->get_future();
     on_io(io, [&] {
       ConnectSpec spec;
-      spec.origin.scheme = "http";
+      spec.origin.scheme = h3 ? "https" : "http";
       spec.origin.host = "slow.test";
-      spec.origin.port = 80;
+      spec.origin.port = h3 ? 443 : 80;
       spec.timeout = 30;
       spec.dns = DnsUse{r, "dial slow"};
+      if (h3) {
+        connect_h3(io, spec.origin, spec.origin.port, h3test::client_quic_tls(), {}, spec.timeout, {},
+                   std::move(spec.dns), [sentinel, done](std::shared_ptr<ClientConn>, Error e) {
+                     done->set_value(std::move(e));
+                   });
+        return;
+      }
       connect_transport(io, std::move(spec), [sentinel, done](std::shared_ptr<Transport>, std::shared_ptr<const TlsInfo>,
                                                                Error e) { done->set_value(std::move(e)); });
     });
     sentinel.reset();
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK_EQ(on_io(io, [&] { return r->lookups(); }), size_t(1));
     if (stop_engine) engine->stop();
     r.reset();
     CHECK(weak_r.expired());
     if (!stop_engine) {
-      CHECK(fut.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
-      CHECK(fut.get().kind == ErrorKind::closed);
+      const bool ready = fut.wait_for(std::chrono::seconds(3)) == std::future_status::ready;
+      CHECK(ready);
+      if (ready) CHECK(fut.get().kind == ErrorKind::closed);
     }
     engine.reset();
     CHECK(weak_s.expired());  // the connector (and its callback) are gone
   }
+}
+
+void test_pool_stopped_mid_lookup(bool h3) {
+  BlackHole hole;
+  auto engine = Engine::create(1);
+  PoolOptions opts;
+  opts.dns = options(hole);
+  if (h3) {
+    opts.http3 = true;
+    opts.tls = client_tls();
+    opts.quic_tls = h3test::client_quic_tls();
+  }
+  auto pool = Pool::create(engine, std::move(opts));
+  std::weak_ptr<Pool> weak_pool = pool;
+  ClientRequest req;
+  req.origin.scheme = h3 ? "https" : "http";
+  req.origin.host = "slow.test";
+  req.origin.port = h3 ? 443 : 80;
+  req.version = h3 ? 3 : 1;
+  auto sentinel = std::make_shared<int>(0);
+  std::weak_ptr<int> weak = sentinel;
+  // A WebSocket dial can share the same pending lookup.
+  auto ws = req;
+  ws.origin.scheme = "ws";
+  pool->websocket(std::move(ws), {}, [sentinel](WsConnectResult, Error) {});
+  pool->request(std::move(req), [sentinel](std::shared_ptr<ClientResponse>, Error) {});
+  sentinel.reset();
+  on_io(pool->io(), [] {});
+  CHECK_EQ(pool->connection_count(), size_t(1));
+  engine->stop();
+  pool.reset();
+  engine.reset();
+  CHECK(weak_pool.expired());
+  CHECK(weak.expired());
 }
 
 }  // namespace
@@ -472,6 +542,7 @@ int main() {
   test_resolver_dropped_off_thread_mid_lookup();
   std::fprintf(stderr, "[engine stopped mid-lookup]\n");
   test_engine_stopped_mid_lookup();
+  test_fork_with_pending_lookup();
   std::fprintf(stderr, "[literals, bad names, bad config]\n");
   test_literals_bad_names_and_bad_config();
   std::fprintf(stderr, "[bounds and queue]\n");
@@ -483,6 +554,9 @@ int main() {
   std::fprintf(stderr, "[localhost names]\n");
   test_localhost_names();
   std::fprintf(stderr, "[connect does not keep the resolver alive]\n");
-  test_connect_does_not_keep_the_resolver_alive();
+  for (bool h3 : {false, true}) {
+    test_connect_does_not_keep_the_resolver_alive(h3);
+    test_pool_stopped_mid_lookup(h3);
+  }
   return finish_tests("test_dns");
 }

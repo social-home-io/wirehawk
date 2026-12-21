@@ -621,9 +621,10 @@ bool DnsResolver::hosts_lookup(const std::string& host, DnsAnswer& out) {
   ares_addrinfo_hints hints{};
   hints.ai_family = AF_UNSPEC;
   hints.ai_socktype = SOCK_STREAM;
-  // c-ares answers localhost names only without the final dot.
+  // The root dot matters for DNS search domains, but not for matching
+  // hosts-file entries or c-ares' built-in localhost names.
   std::string name = host;
-  if (is_localhost(name) && name.back() == '.') name.pop_back();
+  if (name.size() > 1 && name.back() == '.') name.pop_back();
   ares_getaddrinfo(
       static_cast<ares_channel_t*>(files_), name.c_str(), nullptr, &hints,
       [](void* arg, int status, int, ares_addrinfo* res) {
