@@ -40,7 +40,7 @@ from wirehawk.client import (
     Timeout,
 )
 from wirehawk.http import URL
-from wirehawk.web import Application, Request
+from wirehawk.web import Application, AsyncRequest
 from wirehawk.web import Response as WebResponse
 
 
@@ -238,17 +238,17 @@ def slow_app() -> Application:
     app = Application()
 
     @app.get("/slow")
-    async def slow(request: Request) -> WebResponse:
+    async def slow(request: AsyncRequest) -> WebResponse:
         await asyncio.sleep(0.3)
         return WebResponse(text="slow")
 
     @app.get("/busy")
-    async def busy(request: Request) -> WebResponse:
+    async def busy(request: AsyncRequest) -> WebResponse:
         await asyncio.sleep(0.1)
         return WebResponse(text="busy")
 
     @app.get("/")
-    async def index(request: Request) -> WebResponse:
+    async def index(request: AsyncRequest) -> WebResponse:
         return WebResponse(text="ok")
 
     return app
