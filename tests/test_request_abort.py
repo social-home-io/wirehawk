@@ -1035,3 +1035,28 @@ def test_http2_connection_abort_with_unread_input_still_delivers_goaway(serve):
             assert not c.ended(sid)
         finally:
             c.close()
+
+
+@pytest.mark.parametrize("kind", ["async", "sync-middleware", "sync", "threaded"])
+def test_cancelled_response_hook_logs_one_abort(serve, caplog, kind):
+    async def middleware(request, handler):
+        return await handler(request)
+
+    async def hook(request, response):
+        raise asyncio.CancelledError
+
+    async def async_handler(request):
+        return Response()
+
+    def sync_handler(request):
+        return Response()
+
+    app = Application(middlewares=[middleware] if kind == "sync-middleware" else [])
+    app.on_response_prepare.append(hook)
+    app.add_route("GET", "/", async_handler if kind == "async" else sync_handler)
+    mode = ExecutionMode.THREADED if kind == "threaded" else ExecutionMode.AUTO
+    with caplog.at_level(logging.INFO), serve(app, mode=mode, access_log=AccessLogConfig(enabled=True)) as srv:
+        assert http1_get(srv.server.addresses[0].port, "/") == b""
+    lines = access_lines(caplog)
+    assert len(lines) == 1
+    assert '"GET / HTTP/1.1" aborted ' in lines[0]

@@ -305,7 +305,7 @@ class AsyncDispatcher(_DispatchBase):
                     await self._close_websocket(request, CloseCode.NORMAL)
         except asyncio.CancelledError:
             request._channel.abort()
-            _release(request)
+            self.log_access(request, None, start)
             raise
         except Exception as exc:
             if request._channel.aborted:
