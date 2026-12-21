@@ -17,7 +17,6 @@ from .async_client import AsyncClient
 from .models import AsyncResponse
 
 __all__ = [
-    "aclose",
     "adelete",
     "aget",
     "ahead",
@@ -36,19 +35,17 @@ class DefaultAsyncClient:
 
     _lock: ClassVar[threading.Lock] = threading.Lock()
     _client: ClassVar[AsyncClient | None] = None
-    _atexit_registered: ClassVar[bool] = False
 
     @classmethod
     def get(cls) -> AsyncClient:
         client = cls._client
-        if client is None or client.is_closed:
+        if client is None:
             with cls._lock:
-                if cls._client is None or cls._client.is_closed:
-                    cls._client = AsyncClient._for_helpers()
-                    if not cls._atexit_registered:  # once, however often the client is recreated
-                        cls._atexit_registered = True
-                        atexit.register(cls._close_at_exit)
                 client = cls._client
+                if client is None:
+                    client = AsyncClient._for_helpers()
+                    atexit.register(cls._close_at_exit)
+                    cls._client = client
         return client
 
     @classmethod
@@ -59,25 +56,11 @@ class DefaultAsyncClient:
 
     @classmethod
     def _close_at_exit(cls) -> None:
-        # Event loops may already be closed during interpreter shutdown.
         if cls._client is not None:
-            cls._client._close_pools()
-
-    @classmethod
-    def detach(cls) -> AsyncClient | None:
-        with cls._lock:
-            client, cls._client = cls._client, None
-            return client
+            cls._client._release_at_exit()
 
 
 on_fork_child(DefaultAsyncClient._after_fork)
-
-
-async def aclose() -> None:
-    """Close the shared async client. The next request creates a fresh one."""
-    client = DefaultAsyncClient.detach()
-    if client is not None:
-        await client.close()
 
 
 async def arequest(method: str, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> AsyncResponse:

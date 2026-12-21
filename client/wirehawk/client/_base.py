@@ -301,6 +301,7 @@ class Client:
         self._pool = pool if pool is not None else ConnectionPool(cfg)
         self._owns_pool = pool is None
         self._options_cache: dict[tuple[Any, ...], _core.RequestOptions] = {}
+        self._shared_default = False
         self._closed = False
         self._env_proxies: dict[tuple[str, str, int], ProxyConfig | None] = {}
         self._bridge: LoopBridge | None = None  # last event loop bridge (async client)
@@ -324,6 +325,7 @@ class Client:
             if _Defaults.pool is None:
                 _Defaults.pool = ConnectionPool()
             client = cls(pool=_Defaults.pool)
+            client._shared_default = True
             _Defaults.users.add(client)
             return client
 
@@ -720,6 +722,13 @@ class Client:
         )
 
     # ------------------------------------------------------------ lifecycle
+    def _check_lifetime_control(self) -> None:
+        if self._shared_default:
+            raise RuntimeError(
+                "The shared default client is owned by wirehawk and is closed at interpreter exit. "
+                "Please create your own client if you need to control its lifetime."
+            )
+
     def _detach_pools(self, *, blocking: bool = True) -> list[PoolGroup]:
         # Explicit borrowers only change their own state. In particular, they
         # never wait for another client's TLS setup or the default client lock.
@@ -742,6 +751,16 @@ class Client:
             _Defaults.lock.release()
         return self._pool._detach()
 
+    def _release_at_exit(self) -> None:
+        # Earlier-registered atexit callbacks run later and may still use either
+        # default. Drain connections on the last release without closing the clients.
+        with _Defaults.lock:
+            _Defaults.users.discard(self)
+            if _Defaults.users:
+                return
+        for group in self._pool._detach(at_exit=True):
+            group.close_sync()
+
     def _close_pools(self) -> None:
         for group in self._detach_pools():
             group.close_sync()
@@ -750,7 +769,7 @@ class Client:
         # A finalizer may run on any thread, an event loop's included: never
         # block here. Unclosed clients are a bug in the caller, so say so.
         try:
-            if self._closed:
+            if self._closed or (self._shared_default and self._pool._released_at_exit):
                 return
             for group in self._detach_pools(blocking=False):
                 group.close_nowait()

@@ -18,6 +18,8 @@ import wirehawk
 from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, Limits, SyncClient
 from wirehawk.client._base import _Defaults
 from wirehawk.client._pool import _TRANSPORT_FIELDS
+from wirehawk.client.api import DefaultClient
+from wirehawk.client.async_api import DefaultAsyncClient
 from wirehawk.web import Application, AsyncRequest, Response
 
 VERSIONS = [HTTPVersion.HTTP_1_1, HTTPVersion.HTTP_2]  # HTTP/2: h2c prior knowledge
@@ -142,18 +144,12 @@ async def test_shared_connection_pool(serve, version):
         SyncClient(pool=pool)
 
 
-async def test_simple_helpers_share_connection(serve):
+async def test_simple_helpers_share_connection(serve, _reset_defaults):
     with serve(make_app()) as srv:
         url = srv.url() + "/peer"
-        try:
-            first = await asyncio.to_thread(wirehawk.get, url)
-            assert (await wirehawk.aget(url)).text == first.text
-            await asyncio.to_thread(wirehawk.close)
-            assert (await wirehawk.aget(url)).text == first.text
-            assert (await asyncio.to_thread(wirehawk.get, url)).text == first.text
-        finally:
-            await wirehawk.aclose()
-            await asyncio.to_thread(wirehawk.close)
+        first = await asyncio.to_thread(wirehawk.get, url)
+        assert (await wirehawk.aget(url)).text == first.text
+        assert (await asyncio.to_thread(wirehawk.get, url)).text == first.text
 
 
 def test_shared_pool_rejects_incompatible_options():
@@ -266,27 +262,17 @@ async def test_native_shutdown(serve, finalize):
 
 
 @pytest.mark.parametrize("sync_first", [False, True])
-async def test_helper_shutdown(serve, sync_first):
+async def test_helper_shutdown(serve, sync_first, _reset_defaults):
     with serve(make_app()) as srv:
         url = srv.url() + "/peer"
-        try:
-            await asyncio.to_thread(wirehawk.get, url)
-            await wirehawk.aget(url)
-            pool = _Defaults.pool
-            shards = _native_pools(pool)
-            if sync_first:
-                await asyncio.to_thread(wirehawk.close)
-            else:
-                await wirehawk.aclose()
-            assert any(p.connection_count for p in shards)
-            if sync_first:
-                await wirehawk.aclose()
-            else:
-                await asyncio.to_thread(wirehawk.close)
-            await _assert_drained(shards)
-        finally:
-            await wirehawk.aclose()
-            await asyncio.to_thread(wirehawk.close)
+        await asyncio.to_thread(wirehawk.get, url)
+        await wirehawk.aget(url)
+        shards = _native_pools(_Defaults.pool)
+        first, last = (DefaultClient, DefaultAsyncClient) if sync_first else (DefaultAsyncClient, DefaultClient)
+        await asyncio.to_thread(first._close_at_exit)
+        assert any(p.connection_count for p in shards)
+        await asyncio.to_thread(last._close_at_exit)
+        await _assert_drained(shards)
 
 
 async def test_close_in_flight(serve):
@@ -370,9 +356,7 @@ async def test_equal_bound_methods(key):
         pool.close()
 
 
-def test_helper_finalizer_does_not_wait_for_lock():
-    wirehawk.close()
-    asyncio.run(wirehawk.aclose())
+def test_helper_finalizer_does_not_wait_for_lock(_reset_defaults):
     survivor = SyncClient._for_helpers()
     clients = [AsyncClient._for_helpers()]
 
@@ -389,7 +373,7 @@ def test_helper_finalizer_does_not_wait_for_lock():
                 assert not worker.is_alive()
     finally:
         worker.join(5)
-        survivor.close()
+        survivor._close_pools()
     assert survivor._pool.is_closed
 
 
