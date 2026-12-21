@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import builtins
 import ipaddress
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .http import Headers
 from enum import IntEnum
 
 __all__ = [
@@ -157,6 +161,14 @@ class WebSocketError(WirehawkError):
 
 class WebSocketHandshakeError(WebSocketError, ProtocolError):
     """The server's answer to a WebSocket opening handshake is not acceptable (e.g. a subprotocol not offered)."""
+
+    def __init__(
+        self, message: str, *, status_code: int | None = None, headers: Headers | None = None, body: bytes = b""
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.headers = headers
+        self.body = body
 
 
 class WebSocketClosed(WebSocketError):

@@ -6,6 +6,7 @@ import inspect
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Self, Unpack, cast
 
 from wirehawk import _core
@@ -15,6 +16,7 @@ from wirehawk.websocket import SyncWebSocket, WebSocketConfig
 
 from ._base import USE_CLIENT_DEFAULT, AuthArg, Client, FollowArg, RequestKwargs, TimeoutArg
 from ._dns import system_resolver
+from ._upload import Content, UploadBody
 from .config import HTTPVersion
 from .encoding import FilesInput
 from .interceptor import _state
@@ -77,14 +79,25 @@ class SyncClient(Client):
         """
         if self.is_closed:
             raise RuntimeError("client is closed")
+        if isinstance(request.content, UploadBody):
+            request.content.check_sync()
         interceptor = _state.active
         if interceptor is not None and not interceptor._intercepts(self, request):
             interceptor = None
         if interceptor is None:
             pool = self._pool_for(request.url)
             args = self._native_call(request, stream)
+            if isinstance(request.content, UploadBody):
+                upload = args[-2]
+                assert isinstance(upload, _core.Upload)
+                chunks = request.content.chunks()
+                upload.set_iterator(chunks)
         else:
             request = self._intercepted_request(request)
+            if isinstance(request.content, UploadBody):
+                request.content.prepare(request.headers)
+                data = b"".join(request.content.chunks())
+                request = replace(request, content=data)
         backoff: Iterator[float] | None = None
         native: NativeResponseLike
         last: ConnectError | None = None  # kept as the cause when the deadline ends the retries
@@ -102,6 +115,8 @@ class SyncClient(Client):
                         native = pool.request_sync(*call, connect_to=pin)
                     else:
                         native = pool.request_sync(*(args if deadline is None else self._with_total(args, remaining)))
+                    if isinstance(request.content, UploadBody) and request.content.remaining == 0:
+                        next(chunks, None)  # check for excess data even if the peer already answered
                 else:
                     native = interceptor._send_sync(self, request, stream)
                     if deadline is not None:
@@ -114,6 +129,8 @@ class SyncClient(Client):
             except AddressBlockedError:
                 raise  # a policy decision: retrying cannot change it
             except ConnectError as exc:
+                if isinstance(request.content, UploadBody) and request.content.started:
+                    raise
                 last = exc
                 if backoff is None:
                     backoff = self._connect_backoff()
@@ -122,7 +139,18 @@ class SyncClient(Client):
                     raise
                 if deadline is not None:
                     delay = min(delay, max(0.0, deadline - time.monotonic()))
+                if isinstance(request.content, UploadBody):
+                    # A failed dial settles the native channel. The source
+                    # has not been touched, so retry with a fresh channel.
+                    request.content.used = False
+                    args = self._native_call(request, stream)
+                    upload = args[-2]
+                    assert isinstance(upload, _core.Upload)
+                    upload.set_iterator(chunks)
                 time.sleep(delay)
+            finally:
+                if isinstance(request.content, UploadBody) and request.content.started:
+                    chunks.close()
         response = SyncResponse(native, request, elapsed=time.perf_counter() - start, codec=self.config.json)
         self._store_cookies(response)
         return response
@@ -186,7 +214,7 @@ class SyncClient(Client):
         *,
         params: QueryParams = None,
         headers: HeadersInput = None,
-        content: bytes | str | None = None,
+        content: Content | None = None,
         data: Mapping[str, Any] | None = None,
         files: FilesInput | None = None,
         json: Any = None,
@@ -272,13 +300,30 @@ class SyncClient(Client):
         else:
             result = handshake.pool.websocket_sync(*handshake.native_args)
         native_ws, _response, protocol, extensions = result
+        self._check_upgrade(_response)
         handshake.check_subprotocol(native_ws, protocol)
-        return SyncWebSocket(native_ws, subprotocol=protocol, extensions=extensions, codec=self.config.json)
+        ws = SyncWebSocket(native_ws, subprotocol=protocol, extensions=extensions, codec=self.config.json)
+        self._register_socket(ws)
+        return ws
 
     # ------------------------------------------------------------ lifecycle
     def close(self) -> None:
         self._check_lifetime_control()
-        self._close_pools()
+        groups = self._detach_pools()
+        try:
+            error = None
+            for ws in self._take_sockets():
+                assert isinstance(ws, SyncWebSocket)
+                try:
+                    ws.close(1001)
+                except Exception as exc:
+                    ws.abort()
+                    error = exc
+            if error is not None:
+                raise error
+        finally:
+            for group in groups:
+                group.close_sync()
 
     def __enter__(self) -> Self:
         self._check_lifetime_control()

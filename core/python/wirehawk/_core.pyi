@@ -3,7 +3,13 @@ wirehawk native engine (C++20 / Asio / AWS-LC / nghttp2 / ngtcp2 / nghttp3)
 """
 
 import asyncio
-from collections.abc import Buffer, Callable, Iterable, Sequence
+from collections.abc import (
+    Buffer,
+    Callable,
+    Iterable,
+    Iterator,
+    Sequence
+)
 
 
 tls_library: str
@@ -673,6 +679,15 @@ class Exchange:
 
     def abort(self, connection: bool = False) -> None: ...
 
+class Upload:
+    def __init__(self) -> None: ...
+
+    def set_iterator(self, it: Iterator[bytes]) -> None: ...
+
+    def wait(self, bridge: Bridge, future: asyncio.Future[bool]) -> None: ...
+
+    def feed(self, arg: bytes, /) -> None: ...
+
 class RequestOptions:
     def __init__(self) -> None: ...
 
@@ -971,6 +986,9 @@ class Response:
     def status(self) -> int: ...
 
     @property
+    def reason(self) -> str: ...
+
+    @property
     def version(self) -> str: ...
 
     @property
@@ -993,9 +1011,9 @@ class Pool:
     @staticmethod
     def create(engine: Engine, options: PoolOptions) -> Pool: ...
 
-    def request(self, method: str, scheme: str, host: str, port: int, target: str, headers: Iterable[tuple[str | bytes, str | bytes]], body: Buffer | str | None, options: RequestOptions, bridge: Bridge, future: asyncio.Future[Response], connect_to: Sequence[str] = ...) -> RequestHandle: ...
+    def request(self, method: str, scheme: str, host: str, port: int, target: str, headers: Iterable[tuple[str | bytes, str | bytes]], body: Buffer | str | Upload | None, options: RequestOptions, bridge: Bridge, future: asyncio.Future[Response], connect_to: Sequence[str] = ...) -> RequestHandle: ...
 
-    def request_sync(self, method: str, scheme: str, host: str, port: int, target: str, headers: Iterable[tuple[str | bytes, str | bytes]], body: Buffer | str | None, options: RequestOptions, connect_to: Sequence[str] = ...) -> Response: ...
+    def request_sync(self, method: str, scheme: str, host: str, port: int, target: str, headers: Iterable[tuple[str | bytes, str | bytes]], body: Buffer | str | Upload | None, options: RequestOptions, connect_to: Sequence[str] = ...) -> Response: ...
 
     def websocket(self, scheme: str, host: str, port: int, target: str, headers: Iterable[tuple[str | bytes, str | bytes]], options: RequestOptions, ws_options: WsOptions, bridge: Bridge, future: asyncio.Future[tuple[WebSocket, Response, str, str]], connect_to: Sequence[str] = ...) -> RequestHandle: ...
 

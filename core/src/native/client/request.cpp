@@ -151,10 +151,11 @@ PendingRequest::~PendingRequest() {
 
 bool PendingRequest::deliver_head(int status, Headers headers, const char* version,
                                   std::shared_ptr<const TlsInfo> tls, const std::string& addr,
-                                  uint16_t port) {
+                                  uint16_t port, std::string reason) {
   if (finished_) return false;
   resp_ = std::make_shared<ClientResponse>();
   resp_->status = status;
+  resp_->reason = std::move(reason);
   resp_->version = version;
   resp_->headers = std::move(headers);
   resp_->tls = std::move(tls);
@@ -180,12 +181,16 @@ bool PendingRequest::deliver_head(int status, Headers headers, const char* versi
   }
   if (req.stream) {
     resp_->stream = std::make_shared<ResponseBody>(io);
-    fired_ = true;
-    auto cb = std::move(cb_);
-    cb_ = nullptr;
-    cb(resp_, {});
+    // The caller drives the producer until this callback fires. An early
+    // head must not end an upload while the peer still wants its body.
+    if (!req.upload || upload_complete_) fire({});
   }
   return true;
+}
+
+void PendingRequest::upload_complete() {
+  upload_complete_ = true;
+  if (resp_ && req.stream && !finished_) fire({});
 }
 
 bool PendingRequest::deliver_data(const char* data, size_t n) {
@@ -243,9 +248,8 @@ void PendingRequest::deliver_end(Error err) {
   total_deadline.cancel();
   if (req.stream) {
     resp_->stream->finish({});
-  } else {
-    fire({});
   }
+  fire({});
 }
 
 void PendingRequest::cancel() {

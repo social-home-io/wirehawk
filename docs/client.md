@@ -365,11 +365,29 @@ decoding with size limits, multipart uploads, timeouts and retries, and an
 
 ## Request and response bodies
 
-Request bodies (`content=`, `data=`, `json=`, `files=`) are built in memory
-and sent from one buffer: there is no streaming upload yet, so a large file
-needs its size in RAM once (file objects are read completely). Response
+Pass an iterable of bytes to `content=` to stream an upload. An
+`AsyncClient` also accepts an async iterable. For example, a blocking client
+can send a file in 64 KiB chunks with
+`client.post(url, content=iter(lambda: file.read(65536), b""))`.
+For live audio, use `await client.post(url, content=audio_chunks())` with
+an async generator that yields bytes. The client waits for each write before
+pulling another chunk. Empty chunks are ignored.
+
+HTTP/1.1 uses chunked transfer encoding and HTTP/2 and HTTP/3 use DATA
+frames. If you set `Content-Length`, the stream must produce exactly that
+many bytes or the request raises `InvalidRequestError`. Streams are single
+use. A redirect or authentication challenge that requires replay raises
+`InvalidRequestError`. Connect retries are allowed until iteration starts.
+Producer exceptions abort the upload and propagate to the caller. When
+a mock intercepts the request, it buffers the stream for body matching.
+
+Strings, bytes, forms, JSON and multipart files are buffered. Response
 bodies can be streamed with `stream()` and read with `read()` or the
 `iter_*()` methods (awaited / `async for` on an `AsyncResponse`).
+
+On HTTP/1.x, `response.reason_phrase` uses the peer's reason phrase with
+control characters removed and a limit of 256 characters. An empty phrase
+and HTTP/2 or HTTP/3 responses use the standard phrase for the status.
 
 ## Forking
 

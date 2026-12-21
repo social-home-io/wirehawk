@@ -261,3 +261,19 @@ async def test_quic_close_reason_server(serve, pki):
         # the handler's error carries the (escaped) peer reason.
         for _ in range(3):
             assert r"bye \xff\xfe" in str(await attempt(port))
+
+
+def test_reason_phrase_is_bounded_and_clean():
+    reply = b"HTTP/1.1 403 A\tB\x80\xff" + b"x" * 400 + b"\r\nContent-Length: 0\r\n\r\n"
+    with raw_server(reply) as port, SyncClient(CFG) as client:
+        assert client.get(f"http://127.0.0.1:{port}/").reason_phrase == "ABÿ" + "x" * 253
+
+
+def test_refusal_timeout_preserves_status():
+    from wirehawk import WebSocketHandshakeError
+
+    with raw_server(b"HTTP/1.1 403 No\r\nContent-Length: 10\r\n\r\nabc") as port, SyncClient(CFG) as client:
+        with pytest.raises(WebSocketHandshakeError) as exc:
+            client.websocket(f"http://127.0.0.1:{port}/", timeout=0.3)
+        assert exc.value.status_code == 403
+        assert exc.value.body == b"abc"

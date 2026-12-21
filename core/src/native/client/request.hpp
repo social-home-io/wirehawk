@@ -50,7 +50,17 @@ asio::ip::address pinned_address(const std::string& a, asio::error_code& ec);
 // `a` as set_pin stores addresses (IPv4-mapped IPv6 as IPv4).
 std::string canonical_address(const asio::ip::address& a);
 
+// One outstanding demand per request. A zero-length payload ends the body.
+// The producer hands the continuation back to the connection's I/O thread.
+struct Upload {
+  virtual ~Upload() = default;
+  virtual void pull(IoThread& io, std::function<void(Payload)> consume) = 0;
+  virtual bool detach_for_retry() = 0;
+  std::string length;  // empty for unknown size
+};
+
 struct ClientRequest {
+  std::shared_ptr<Upload> upload;
   std::string method = "GET";
   Origin origin;
   std::string target = "/";  // path + query (origin-form)
@@ -75,6 +85,7 @@ class ResponseBody;
 
 struct ClientResponse {
   int status = 0;
+  std::string reason;
   std::string version;  // "1.1", "2", "3"
   Headers headers;
   std::string body;  // buffered mode
@@ -131,7 +142,8 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   // ---- called by connections
   // Returns false when the request has been failed (e.g. bad encoding).
   bool deliver_head(int status, Headers headers, const char* version,
-                    std::shared_ptr<const TlsInfo> tls, const std::string& addr, uint16_t port);
+                    std::shared_ptr<const TlsInfo> tls, const std::string& addr, uint16_t port, std::string reason = {});
+  void upload_complete();
   bool deliver_data(const char* data, size_t n);
   void deliver_end(Error err);
   void fail(Error err);
@@ -176,6 +188,7 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   std::unique_ptr<ContentDecoder> decoder_;
   uint64_t received_ = 0;
   bool finished_ = false;
+  bool upload_complete_ = false;
   bool fired_ = false;
   bool cancelled_ = false;
   std::function<void()> abort_;

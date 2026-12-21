@@ -9,6 +9,7 @@ either form.
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterable
 from typing import assert_type
 
 from wirehawk.client import (
@@ -27,6 +28,7 @@ from wirehawk.client.auth import AuthFlow
 
 def status_of(response: Response) -> int:
     """Accepts either form."""
+    assert_type(response.reason_phrase, str)
     response.raise_for_status()
     return response.status_code
 
@@ -52,6 +54,7 @@ def sync_form() -> None:
         base_url_of(client)
         r = client.get("https://example.com")
         assert_type(r, SyncResponse)
+        assert_type(client.post("https://example.com", content=iter([b"data"])), SyncResponse)
         assert_type(client.post("https://example.com", json={}), SyncResponse)
         assert_type(client.request("GET", "https://example.com"), SyncResponse)
         assert_type(client.send(client.build_request("GET", "https://example.com")), SyncResponse)
@@ -79,11 +82,12 @@ def sync_form() -> None:
         client.close()
 
 
-async def async_form() -> None:
+async def async_form(source: AsyncIterable[bytes]) -> None:
     async with AsyncClient(auth=TokenRefresh()) as client:
         base_url_of(client)
         r = await client.get("https://example.com")
         assert_type(r, AsyncResponse)
+        assert_type(await client.post("https://example.com", content=source), AsyncResponse)
         assert_type(await client.post("https://example.com", json={}), AsyncResponse)
         assert_type(await client.request("GET", "https://example.com"), AsyncResponse)
         assert_type(await client.send(client.build_request("GET", "https://example.com")), AsyncResponse)
