@@ -10,7 +10,8 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, NoReturn, TypeAlias, cast
 
-from .view import AsyncView, SyncView, View, _call_sync_view, _serving_method
+from ._fields import is_token
+from .view import AsyncView, SyncView, View, _call_sync_view, _handler_attribute, _serving_method
 
 if TYPE_CHECKING:
     from .exceptions import HTTPException
@@ -42,7 +43,14 @@ SyncRouteHandler: TypeAlias = "Callable[[SyncRequest], StreamResponse | HTTPExce
 Handler: TypeAlias = "AsyncRouteHandler | SyncRouteHandler | type[SyncView]"
 
 _PARAM = re.compile(r"\{(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?::(?P<regex>[^{}]*(?:\{[^{}]*\}[^{}]*)*))?\}")
-_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE"})
+
+
+def _route_method(method: str) -> str:
+    # Validate before uppercasing: some non-ASCII characters uppercase to ASCII.
+    # The wildcard "*" is itself a valid token.
+    if not is_token(method):
+        raise ValueError(f"invalid HTTP method: {method!r}")
+    return str.upper(method)
 
 
 class MatchInfo(dict[str, str]):
@@ -90,11 +98,9 @@ class Route:
     max_body_size: int | None = None
 
     def __post_init__(self) -> None:
-        self.method = self.method.upper()
+        self.method = _route_method(self.method)
         if self.max_body_size is not None:
             _check_body_size(self.max_body_size)
-        if self.method != "*" and self.method not in _METHODS:
-            raise ValueError(f"unsupported method: {self.method}")
         if not self.path.startswith("/"):
             raise ValueError(f"route path must start with '/': {self.path!r}")
         if isinstance(self.handler, type):
@@ -149,7 +155,9 @@ def _check_view(cls: type, method: str) -> None:
         if cls.dispatch is base.dispatch:  # an own dispatch() may serve requests without method handlers
             raise TypeError(f"view {cls.__qualname__} implements no HTTP method ({kind} get(self), ...)")
     elif method != "*" and _serving_method(cls.allowed_methods, method, websocket=True) is None:
-        raise ValueError(f"view {cls.__qualname__} does not implement {method} ({kind} {method.lower()}(self))")
+        raise ValueError(
+            f"view {cls.__qualname__} does not implement {method} ({kind} {_handler_attribute(method)}(self))"
+        )
 
 
 _MAX_BODY_SIZE = 2**63 - 1  # the native cap is a uint64; Content-Length fits an int64
@@ -331,7 +339,7 @@ class RouteDef:
     max_body_size: int | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "method", self.method.upper())
+        object.__setattr__(self, "method", _route_method(self.method))
 
 
 def _check_path(path: object) -> None:

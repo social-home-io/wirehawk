@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Awaitable, Callable, Generator
+from collections.abc import Awaitable, Callable, Collection, Generator
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
+from ._fields import is_token
 from .exceptions import HTTPMethodNotAllowed
 
 if TYPE_CHECKING:
@@ -14,8 +15,12 @@ if TYPE_CHECKING:
 
 __all__ = ["AsyncView", "SyncView", "View"]
 
-#: The methods a view can implement, as ``def get(self)``, ``def post(self)``, ...
-_VIEW_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE")
+# Extension names can coincide with existing helpers. Only expose them by explicit opt-in.
+_VIEW_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE"})
+
+
+def _handler_attribute(method: str) -> str:
+    return method.lower().replace("-", "_")
 
 
 class View:
@@ -34,6 +39,8 @@ class View:
     #: The request being served.
     request: Request
 
+    #: Additional HTTP methods to discover by name (e.g. X-CUSTOM uses x_custom).
+    extra_methods: ClassVar[Collection[str]] = frozenset()
     #: The HTTP methods this class implements (upper case). Computed once, when
     #: the class is defined: method handlers assigned to the class later are ignored.
     allowed_methods: ClassVar[frozenset[str]] = frozenset()
@@ -65,10 +72,21 @@ class View:
         if inspect.iscoroutinefunction(cast("Any", cls).dispatch) is not cls._async:
             raise TypeError(f"{cls.__qualname__}.dispatch() must be {kind} ({other})")
         methods: set[str] = set()
-        for method in _VIEW_METHODS:
-            name = method.lower()
+        extra: set[str] = set()
+        if isinstance(cls.extra_methods, (str, bytes)) or not isinstance(cls.extra_methods, Collection):
+            raise TypeError(f"{cls.__qualname__}.extra_methods must be a frozenset or set of method names")
+        for token in cls.extra_methods:
+            if not is_token(token):
+                raise ValueError(f"invalid view method: {token!r}")
+            extra.add(str.upper(token))
+        for method in sorted(_VIEW_METHODS | extra):
+            name = _handler_attribute(method)
+            if not name.isidentifier() or name.startswith("_") or name == "dispatch":
+                raise ValueError(f"invalid view method: {method!r}")
             attr = getattr(cls, name, None)
             if attr is None:
+                if method in extra:
+                    raise ValueError(f"missing handler for view method {method!r}: {name}")
                 continue
             if not inspect.isfunction(attr):
                 raise TypeError(f"{cls.__qualname__}.{name} is reserved for the {method} handler ({kind} {name}(self))")
@@ -86,14 +104,13 @@ class View:
         if serving is None:
             # Method routes beside the view on its path (app.post(path)(fn)) are allowed too.
             raise HTTPMethodNotAllowed(method, cls.allowed_methods | request.match_info.allowed)
-        return serving.lower()
+        return _handler_attribute(serving)
 
 
 class AsyncView(View):
     """A class-based view with ``async def`` handlers: one instance per request, dispatched by method.
 
-    Subclasses implement ``async def get(self)``, ``post``, ``put``,
-    ``patch``, ``delete``, ``head``, ``options``, ``connect`` or ``trace``
+    Subclasses implement handlers such as ``async def get(self)`` or ``post``
     (no arguments; the request is :attr:`request`) and return a response,
     or ``None`` after a WebSocket session. ``HEAD`` is served by ``get``
     unless the view implements ``head``; a WebSocket extended CONNECT
@@ -101,6 +118,7 @@ class AsyncView(View):
     Any other method answers ``405 Method Not Allowed`` with an ``Allow``
     header listing :attr:`allowed_methods`.
 
+    Declare extension methods such as ``PROPFIND`` in :attr:`extra_methods`.
     Register with :meth:`Application.add_view` (or any route decorator).
     Override :meth:`dispatch` to wrap every method of a view family, e.g.
     to turn domain exceptions into responses in one place.

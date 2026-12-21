@@ -7,7 +7,7 @@ them stops being an error.
 
 from __future__ import annotations
 
-from typing import assert_type
+from typing import ClassVar, assert_type
 
 from wirehawk.web import (
     AccessLogConfig,
@@ -85,6 +85,11 @@ app.add_route("GET", "/view", CallableView())
 
 # ------------------------------------------------------------- class-based views
 class ItemView(AsyncView):
+    extra_methods: ClassVar[set[str]] = {"X-CUSTOM"}
+
+    async def x_custom(self) -> Response:
+        return Response()
+
     async def get(self) -> Response:
         assert_type(self.request, AsyncRequest)
         return Response()
@@ -119,6 +124,11 @@ async def awaiting_a_view(request: AsyncRequest) -> None:
 
 
 class SyncItemView(SyncView):
+    extra_methods: ClassVar[set[str]] = {"X-CUSTOM"}
+
+    def x_custom(self) -> Response:
+        return Response()
+
     def get(self) -> Response:
         assert_type(self.request, SyncRequest)
         return Response()
