@@ -1,7 +1,7 @@
 """Fail if any version location disagrees with the root VERSION file.
 
     python scripts/check_version.py                              # CI lint job
-    python scripts/check_version.py --tag v2026.12.19 --release   # release workflow
+    python scripts/check_version.py --tag 2026.12.19 --release   # release workflow
 
 With ``--tag`` the tag must match VERSION. With ``--release`` the version must
 also be publishable: CalVer (final or beta, no .devN, not the 0.0.0.dev0
@@ -101,7 +101,7 @@ def check(tag: str | None = None, release: bool = False) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.strip().splitlines()[0])
-    parser.add_argument("--tag", help="release tag that must match VERSION, e.g. v2026.12.19")
+    parser.add_argument("--tag", help="release tag that must match VERSION, e.g. 2026.12.19")
     parser.add_argument("--release", action="store_true", help="also require a publishable, newest CalVer")
     args = parser.parse_args()
     errors = check(args.tag, args.release)

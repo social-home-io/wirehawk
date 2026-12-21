@@ -3,8 +3,8 @@
 # `scripts/bump_version.py --next --print`, then passed as the action's
 # version/tag/name inputs; the templates below are the fallback.
 # Labels used here are defined in .github/labels.yml.
-name-template: "v$RESOLVED_VERSION"
-tag-template: "v$RESOLVED_VERSION"
+name-template: "$RESOLVED_VERSION"
+tag-template: "$RESOLVED_VERSION"
 change-template: "- $TITLE (#$NUMBER) @$AUTHOR"
 change-title-escapes: '\<*_&'  # keep #, @ and ` intact
 no-changes-template: "- No user-facing changes"

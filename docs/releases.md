@@ -25,11 +25,11 @@ Cutting a release:
    (`feat: ...`, `fix!: ...`) and the changed paths; see
    `.github/release-drafter.yml` and `.github/labels.yml`.
 2. On every push to `main`, release-drafter updates a draft GitHub release
-   with notes grouped by label, named and tagged `vYYYY.M.D`: today's date, or
+   with notes grouped by label, named and tagged `YYYY.M.D`: today's date, or
    the next `.PATCH` if today was already released
    (`scripts/bump_version.py --next`).
 3. Review the draft and publish it (tick "pre-release" and change the tag to
-   e.g. `v2026.12.19b1` for a beta).
+   e.g. `2026.12.19b1` for a beta).
 4. Publishing runs `.github/workflows/wheels.yml`: it takes the version from
    the tag, rejects it unless it is CalVer with a real date, not in the future and newer
    than every earlier release tag, writes it into every package in each build
@@ -41,7 +41,7 @@ Cutting a release:
 Setting a version by hand (local builds; not to be committed):
 
 ```bash
-python scripts/bump_version.py 2026.12.19     # or v2026.12.19, 2026.12.19.1, 2026.12.19b1
+python scripts/bump_version.py 2026.12.19     # or 2026.12.19.1, 2026.12.19b1
 python scripts/bump_version.py --next --print # next CalVer from today's date and git tags
 python scripts/bump_version.py 0.0.0.dev0     # back to the committed placeholder
 python scripts/check_version.py               # every location agrees with VERSION
