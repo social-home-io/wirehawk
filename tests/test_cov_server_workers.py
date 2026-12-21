@@ -15,6 +15,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from wirehawk.web import Application, AsyncRequest, ListenConfig, Response, ServerConfig, SyncServer, WorkersConfig
@@ -363,9 +364,15 @@ def test_child_branch_runs_single_server_and_exits(
 # ---------------------------------------------------------------- real processes
 _WORKERS_SCRIPT = r"""
 import os, sys
+from pathlib import Path
 from wirehawk.web import Application, ExecutionConfig, ListenConfig, Response, ServerConfig, WorkersConfig, run_app
 
 app = Application()
+
+def record_worker(app):
+    (Path(sys.argv[2]) / str(os.getpid())).touch()
+
+app.on_startup.append(record_worker)
 
 @app.get("/")
 async def index(request):
@@ -397,7 +404,7 @@ def _get(port: int, path: str = "/") -> str | None:
         conn.close()
 
 
-def _wait_for_pids(port: int, want: Callable[[set[int]], bool], seen: set[int]) -> set[int]:
+def _wait_for_pids(port: int, want: Callable[[set[int]], bool], seen: set[int]) -> None:
     end = time.monotonic() + DEADLINE
     while not want(seen):
         if time.monotonic() > end:
@@ -407,29 +414,47 @@ def _wait_for_pids(port: int, want: Callable[[set[int]], bool], seen: set[int]) 
             seen.add(int(body))
         else:
             time.sleep(0.02)
-    return seen
 
 
-def test_real_workers_share_port_restart_and_stop_on_sigterm() -> None:
-    port = free_port()
+@pytest.fixture
+def worker_port() -> Iterator[int]:
+    # Reserve the port across process startup. Only the workers (which also
+    # set SO_REUSEPORT) listen, so the reservation never accepts a request.
+    with socket.socket() as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        sock.bind(("127.0.0.1", 0))
+        yield sock.getsockname()[1]
+
+
+def test_real_workers_share_port_restart_and_stop_on_sigterm(tmp_path: Path, worker_port: int) -> None:
+    port = worker_port
     proc = subprocess.Popen(
-        [sys.executable, "-c", _WORKERS_SCRIPT, str(port)],
+        [sys.executable, "-c", _WORKERS_SCRIPT, str(port), str(tmp_path)],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         start_new_session=True,
     )
+
+    def started() -> set[int]:
+        return {int(p.name) for p in tmp_path.iterdir()}
+
     workers: set[int] = set()
     try:
         # Only Linux SO_REUSEPORT spreads connections over the workers; on
         # macOS/BSD the most recently bound socket receives all of them.
         spread = 2 if sys.platform.startswith("linux") else 1
-        first = _wait_for_pids(port, lambda s: len(s) >= spread, workers)
+        # A worker that never got a request can serve the next one after the
+        # crash. Identify both original workers independently of port sharing.
+        _wait_for_pids(port, lambda s: len(s) >= spread and len(started()) >= 2, workers)
+        first = started()
+        assert len(first) == 2 and workers <= first
         assert proc.pid not in first  # requests are served by forked workers
-        first = set(first)
+        workers.update(first)
         assert _get(port, "/crash") is None  # the worker dies mid-request
         # the supervisor forks a replacement
         _wait_for_pids(port, lambda s: bool(s - first), workers)
+        assert len(workers) == 3 and workers == started()
         proc.send_signal(signal.SIGTERM)
         out, err = proc.communicate(timeout=DEADLINE)
         assert proc.returncode == 0, err[-2000:]
