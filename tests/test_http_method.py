@@ -7,6 +7,7 @@ import wirehawk
 from wirehawk import client, web
 from wirehawk.testing import (
     AsyncTestClient,
+    AsyncTestServer,
     MockRouter,
     SyncTestClient,
     SyncTestServer,
@@ -41,6 +42,18 @@ def test_sync_methods(mode):
         # Bypass Request's uppercasing to pass a str subclass to the native binding.
         request.method = HTTPMethod.GET
         assert c.send(request).text == "GET"
+
+
+@pytest.mark.parametrize("mode", [web.ExecutionMode.AUTO, web.ExecutionMode.THREADED])
+async def test_async_custom_method(mode):
+    app = web.Application()
+
+    def echo(request):
+        return web.Response(text=request.method)
+
+    app.add_route("*", "/dav", echo)
+    async with AsyncTestClient(AsyncTestServer(app, mode=mode)) as c:
+        assert (await c.request("PROPFIND", "/dav")).text == "PROPFIND"
 
 
 async def test_async_methods():
