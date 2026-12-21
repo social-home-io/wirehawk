@@ -124,6 +124,7 @@ class ConnectionPool:
         self._tls_contexts = TLSContextCache(cfg.tls)  # shared by every pool group
         self._pool_lock = threading.Lock()
         self._closed = False
+        self._released_at_exit = False
         _pools.add(self)
 
     @property
@@ -163,9 +164,12 @@ class ConnectionPool:
                     self._groups[key] = group
         return group.pick()
 
-    def _detach(self) -> list[PoolGroup]:
+    def _detach(self, *, at_exit: bool = False) -> list[PoolGroup]:
         with self._pool_lock:
-            self._closed = True
+            if at_exit:
+                self._released_at_exit = True
+            else:
+                self._closed = True
             groups = list(self._groups.values())
             self._groups.clear()
             return groups
@@ -176,7 +180,7 @@ class ConnectionPool:
             group.close_nowait()
 
     def __del__(self) -> None:
-        if getattr(self, "_closed", True):
+        if getattr(self, "_closed", True) or self._released_at_exit:
             return
         try:
             self.close()

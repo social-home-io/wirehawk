@@ -61,7 +61,7 @@ class DefaultClient:
     @classmethod
     def _close_at_exit(cls) -> None:
         if cls._client is not None:
-            cls._client._close_pools()
+            cls._client._release_at_exit()
 
 
 on_fork_child(DefaultClient._after_fork)

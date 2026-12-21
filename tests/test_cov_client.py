@@ -913,7 +913,9 @@ async def test_async_default_shutdown_and_concurrent_requests(srv, default_clien
     assert all(r.status_code == 200 for r in responses)
     client = DefaultAsyncClient.get()
     DefaultAsyncClient._close_at_exit()
-    assert client.is_closed
+    assert not client.is_closed
+    assert not client._pool._groups
+    assert (await client.get(url)).status_code == 200
 
 
 async def test_helper_pool_owned_until_last_close(default_client):
@@ -925,7 +927,8 @@ async def test_helper_pool_owned_until_last_close(default_client):
     DefaultAsyncClient._close_at_exit()
     assert not pool.is_closed
     DefaultClient._close_at_exit()
-    assert pool.is_closed
+    assert not pool.is_closed
+    assert not sync.is_closed and not asynchronous.is_closed
 
 
 def test_default_client_accessors(default_client):
@@ -965,9 +968,11 @@ def test_shared_sync_lifetime(srv, default_client):
     client = SyncClient.default()
     with pytest.raises(RuntimeError, match=_SHARED_ERROR):
         client.close()
+    entered = False
     with pytest.raises(RuntimeError, match=_SHARED_ERROR):
         with client:
-            pytest.fail("entered shared client")
+            entered = True
+    assert not entered
     assert client is SyncClient.default()
     assert client.get(srv.url() + "/echo").status_code == 200
     assert wirehawk.get(srv.url() + "/echo").status_code == 200
@@ -977,9 +982,11 @@ async def test_shared_async_lifetime(srv, default_client):
     client = AsyncClient.default()
     with pytest.raises(RuntimeError, match=_SHARED_ERROR):
         await client.close()
+    entered = False
     with pytest.raises(RuntimeError, match=_SHARED_ERROR):
         async with client:
-            pytest.fail("entered shared client")
+            entered = True
+    assert not entered
     assert client is AsyncClient.default()
     assert (await client.get(srv.url() + "/echo")).status_code == 200
     assert (await wirehawk.aget(srv.url() + "/echo")).status_code == 200
@@ -1006,21 +1013,41 @@ async def test_owned_client_lifetime():
         assert client.is_closed and other.is_closed
 
 
-def test_shared_shutdown_at_exit():
+def test_shared_shutdown_at_exit(srv):
     import subprocess
     import sys
 
     code = """
+import asyncio
 import atexit
+import sys
 import wirehawk
+
+url = sys.argv[1]
 
 @atexit.register
 def report():
-    print(sync.is_closed, asynchronous.is_closed, sync._pool.is_closed)
+    assert not sync._pool._groups
+    assert sync is wirehawk.SyncClient.default()
+    assert asynchronous is wirehawk.AsyncClient.default()
+    assert sync.get(url, timeout=3).status_code == 200
+    assert wirehawk.get(url, timeout=3).status_code == 200
+    assert asyncio.run(asynchronous.get(url, timeout=3)).status_code == 200
+    assert asyncio.run(wirehawk.aget(url, timeout=3)).status_code == 200
+    print("done")
 
 sync = wirehawk.SyncClient.default()
 asynchronous = wirehawk.AsyncClient.default()
+assert sync.get(url, timeout=3).status_code == 200
+assert asyncio.run(asynchronous.get(url, timeout=3)).status_code == 200
+assert sync._pool._groups
 """
-    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=15, check=True)
-    assert result.stdout.strip() == "True True True"
+    result = subprocess.run(
+        [sys.executable, "-Walways::ResourceWarning", "-c", code, srv.url() + "/echo"],
+        capture_output=True,
+        text=True,
+        timeout=25,
+        check=True,
+    )
     assert not result.stderr
+    assert result.stdout.strip() == "done"

@@ -50,8 +50,9 @@ such as `"PROPFIND"`.
 The async helpers are the sync ones with an `a` prefix. This applies to all HTTP verbs,
 `arequest`, `astream` and `awebsocket_connect`.
 Sync and async helpers share one process-wide connection pool. They keep
-separate cookie jars. Wirehawk owns both clients and closes them and
-their pool at interpreter exit.
+separate cookie jars. Wirehawk owns both clients and releases their connections
+at interpreter exit. If a later exit callback uses a stored default client or
+a module helper, the shared pool opens new connections on demand.
 See {ref}`borrow-client` for using these clients directly.
 
 ```python

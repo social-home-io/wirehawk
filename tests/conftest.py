@@ -207,7 +207,8 @@ def _reset_defaults() -> Iterator[None]:
     def reset() -> None:
         for owner in (DefaultClient, DefaultAsyncClient):
             atexit.unregister(owner._close_at_exit)
-            owner._close_at_exit()
+            if owner._client is not None:
+                owner._client._close_pools()
             owner._client = None
 
     reset()

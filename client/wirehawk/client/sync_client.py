@@ -45,7 +45,7 @@ class SyncClient(Client):
     def default() -> SyncClient:
         """Borrow the process-wide client used by ``wirehawk.get()``.
 
-        Wirehawk closes it at interpreter exit. Avoid changing shared headers, auth or cookies.
+        Wirehawk releases its connections at interpreter exit. Avoid changing shared headers, auth or cookies.
         """
         from .api import DefaultClient
 

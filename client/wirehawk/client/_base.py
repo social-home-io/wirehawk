@@ -751,6 +751,16 @@ class Client:
             _Defaults.lock.release()
         return self._pool._detach()
 
+    def _release_at_exit(self) -> None:
+        # Earlier-registered atexit callbacks run later and may still use either
+        # default. Drain connections on the last release without closing the clients.
+        with _Defaults.lock:
+            _Defaults.users.discard(self)
+            if _Defaults.users:
+                return
+        for group in self._pool._detach(at_exit=True):
+            group.close_sync()
+
     def _close_pools(self) -> None:
         for group in self._detach_pools():
             group.close_sync()
@@ -759,7 +769,7 @@ class Client:
         # A finalizer may run on any thread, an event loop's included: never
         # block here. Unclosed clients are a bug in the caller, so say so.
         try:
-            if self._closed:
+            if self._closed or (self._shared_default and self._pool._released_at_exit):
                 return
             for group in self._detach_pools(blocking=False):
                 group.close_nowait()
