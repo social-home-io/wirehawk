@@ -69,6 +69,33 @@ the `AUTO` execution mode (`THREADED` refuses it at start). The method names
 are reserved for handlers, and `allowed_methods` is computed when the class
 is defined.
 
+## Extension methods
+
+Both view forms recognize the [HTTP/1.1 methods listed in the routing guide](server.md)
+and `CONNECT`. Define `async def propfind(self)` on an `AsyncView` or
+`def propfind(self)` on a `SyncView` to include `PROPFIND` in `allowed_methods`.
+These names are reserved for request handlers, including names such as
+`copy`, `move` and `search`. Use private names for helpers.
+
+For other methods, declare `extra_methods` so that helper functions stay
+out of dispatch. For example, this view handles `X-CUSTOM` over HTTP/2 and HTTP/3.
+
+```python
+from wirehawk.web import Response, SyncView
+
+
+class Custom(SyncView):
+    extra_methods = frozenset({"X-CUSTOM"})
+
+    def x_custom(self) -> Response:
+        return Response(text=self.request.method)
+```
+
+Handler names are lowercase with hyphens replaced by underscores. Each
+declared method needs a corresponding handler when the class is defined.
+Use a function route for tokens that cannot map to a public Python identifier
+or would conflict with `dispatch`.
+
 ## Route precedence
 
 Routes on one path (static, or the same `{param}` pattern) resolve in this

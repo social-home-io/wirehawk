@@ -85,6 +85,11 @@ app.add_route("GET", "/view", CallableView())
 
 # ------------------------------------------------------------- class-based views
 class ItemView(AsyncView):
+    extra_methods = frozenset({"X-CUSTOM"})
+
+    async def x_custom(self) -> Response:
+        return Response()
+
     async def get(self) -> Response:
         assert_type(self.request, AsyncRequest)
         return Response()
@@ -119,6 +124,11 @@ async def awaiting_a_view(request: AsyncRequest) -> None:
 
 
 class SyncItemView(SyncView):
+    extra_methods = frozenset({"X-CUSTOM"})
+
+    def x_custom(self) -> Response:
+        return Response()
+
     def get(self) -> Response:
         assert_type(self.request, SyncRequest)
         return Response()

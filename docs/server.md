@@ -33,10 +33,34 @@ app.run()
 
 For an explicit method, import `HTTPMethod` from `wirehawk.web` and use
 `app.add_route(HTTPMethod.GET, path, handler)` or `@app.route(HTTPMethod.GET, path)`.
-Standard method strings also work. For extension methods such as `"PROPFIND"`,
-register a wildcard route with `"*"` and check `request.method` in the handler.
+For extension methods, use `app.add_route("PROPFIND", "/dav", handler)` or
+`@app.route("PROPFIND", "/dav")`. The same method strings work with
+`app.router.add_route` and `RouteTableDef.route`, for both blocking and async
+handlers. Registration accepts any nonempty RFC 9110 token and raises
+`ValueError` for invalid names, including whitespace, separators and non-ASCII
+characters. Route definitions and registered routes store uppercase strings.
+Send the uppercase spelling on the wire because method matching is case-sensitive.
+`"*"` matches any method that reaches the router. If only `PROPFIND` is
+registered on a path, a GET receives `405` with `Allow: PROPFIND`.
 
-Route definitions and registered routes store uppercase method strings.
+The protocol determines which methods reach the router.
+
+- HTTP/1.1 uses llhttp. It accepts `GET`, `HEAD`, `POST`, `PUT`, `PATCH`,
+  `DELETE`, `OPTIONS`, `TRACE` and the following extensions for ordinary requests.
+  Unknown methods such as `X-CUSTOM` receive `400` before routing, even on a
+  wildcard path.
+
+  ```text
+  ACL BIND CHECKOUT COPY LINK LOCK MERGE MKACTIVITY MKCALENDAR MKCOL MOVE
+  M-SEARCH NOTIFY PROPFIND PROPPATCH PURGE QUERY REBIND REPORT SEARCH SOURCE
+  SUBSCRIBE UNBIND UNLINK UNLOCK UNSUBSCRIBE
+  ```
+
+- HTTP/2 and HTTP/3 accept arbitrary method tokens, including `X-CUSTOM`.
+  The server supports `CONNECT` only as extended CONNECT on these protocols.
+
+See [class-based views](views.md) for method handler names.
+
 `HTTPMethodNotAllowed.method` and the members of `.allowed` are plain strings
 even when you pass enum members.
 
