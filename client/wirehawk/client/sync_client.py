@@ -6,7 +6,7 @@ import inspect
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, Unpack, cast
+from typing import TYPE_CHECKING, Any, Self, Unpack, cast
 
 from wirehawk import _core
 from wirehawk.exceptions import AddressBlockedError, ConnectError, ConnectTimeout, TotalTimeout
@@ -269,7 +269,7 @@ class SyncClient(Client):
     def close(self) -> None:
         self._close_pools()
 
-    def __enter__(self) -> SyncClient:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc: object) -> None:

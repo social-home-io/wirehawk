@@ -1,4 +1,4 @@
-"""SyncClient throughput and memory: ``python client_bench.py <url> [requests] [concurrency]``.
+"""Client throughput and memory: ``python client_bench.py <url> [requests] [concurrency]``.
 
 Each client runs in a fresh subprocess so RSS numbers are independent.
 """

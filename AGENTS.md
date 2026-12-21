@@ -90,14 +90,14 @@ Known gaps (close them in their own pull requests; don't copy them):
   - Form-specific classes and helpers with a plain name: `wirehawk.web.Request`, `View`,
     `Middleware`, `StreamResponse`, `TestClient`, `BodyReader`, `MultipartReader`,
     `BodyPartReader`, `make_mocked_request`, `WirehawkClientFactory`,
-    `WirehawkServerFactory`, the `wirehawk_client` and `wirehawk_server` fixtures. The shared data class `wirehawk.client.Request` keeps its
-    name.
+    `WirehawkServerFactory`, the `wirehawk_client` and `wirehawk_server` fixtures. The
+    shared data class `wirehawk.client.Request` keeps its name.
   - Bases with another name: `BaseRequest`, `_ViewBase`, `_WebSocketBase`,
     `_BodyBuffer`, `_PartInfo`. The middleware, multipart-reader and test-client pairs
     have no common base yet.
   - Classes that serve both forms: `Server` (`start()` / `stop()` / `serve_forever()`
-    versus `start_threaded()` / `stop_threaded()` / `run()` / `run_single()`; `start()` refuses
-    threaded mode) and `TestServer` (`start_sync()` / `close_sync()`).
+    versus `start_threaded()` / `stop_threaded()` / `run()` / `run_single()`; `start()`
+    refuses threaded mode) and `TestServer` (`start_sync()` / `close_sync()`).
   - `wirehawk.web.Response`, `FileResponse` and `EventSourceResponse` inherit the async
     `prepare()` / `write()` / `write_eof()` of `StreamResponse`.
   - `send_sync()` / `send_async()` on the server responses are internal hooks; don't call

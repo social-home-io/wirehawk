@@ -111,6 +111,7 @@ wirehawk is pre-1.0; these renames have no aliases or deprecation period.
 | `await async_client.aclose()` | `await async_client.close()` |
 | `await test_client.aclose()` (`wirehawk.testing.TestClient`) | `await test_client.close()` |
 | `AsyncResolver` | `NativeResolver` (works with both clients) |
+| Custom interceptors: `intercepts()` / `send_sync()` / `send_async()` on `RequestInterceptor` and `MockRouter` | Private (`_intercepts()` / `_send_sync()` / `_send_async()`); they are internal hooks |
 
 On an `AsyncResponse`, `response.close()` returns a coroutine and nothing
 happens until it is awaited. `contextlib.aclosing()` no longer applies to

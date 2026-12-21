@@ -7,7 +7,7 @@ import inspect
 import time
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
-from typing import Any, Unpack, cast
+from typing import Any, Self, Unpack, cast
 
 from wirehawk import _core
 from wirehawk._runtime import LoopBridge
@@ -307,7 +307,7 @@ class AsyncClient(Client):
         if groups:
             await asyncio.gather(*(group.close_async() for group in groups))
 
-    async def __aenter__(self) -> AsyncClient:
+    async def __aenter__(self) -> Self:
         return self
 
     async def __aexit__(self, *exc: object) -> None:

@@ -83,7 +83,6 @@ async def async_form() -> None:
     async with AsyncClient(auth=TokenRefresh()) as client:
         base_url_of(client)
         r = await client.get("https://example.com")
-        reveal_type(r)  # noqa: F821  # mypy: AsyncResponse
         assert_type(r, AsyncResponse)
         assert_type(await client.post("https://example.com", json={}), AsyncResponse)
         assert_type(await client.request("GET", "https://example.com"), AsyncResponse)
