@@ -1,14 +1,17 @@
-# wirehawk
+[![Wirehawk logo](https://wirehawk.net/_static/wirehawk.svg)](https://wirehawk.net/)
 
-Fast HTTP for Python: an aiohttp-style **server** and a requests-style
-**client**, both with sync *and* async APIs, over **HTTP/1.1, HTTP/2 and
-HTTP/3**, with **WebSockets** and **mutual TLS**. The protocol engine is
-C++20 (Asio, AWS-LC, llhttp, nghttp2, ngtcp2/nghttp3, ada, c-ares) bound with nanobind;
-the Python layer is plain, typed, dataclass-configured OOP.
+# Wirehawk
 
-[Documentation](https://social-home-io.github.io/wirehawk/) · [Installation](https://social-home-io.github.io/wirehawk/installation.html) · [Client](https://social-home-io.github.io/wirehawk/client.html) · [Server](https://social-home-io.github.io/wirehawk/server.html) · [Testing](https://social-home-io.github.io/wirehawk/testing.html)
-· [Migrating from aiohttp](https://social-home-io.github.io/wirehawk/aiohttp-migration.html)
+Build HTTP clients and servers in Python with **sync and async APIs**.
+Wirehawk supports **HTTP/1.1, HTTP/2, HTTP/3, WebSockets, and mutual TLS**.
+
+The client follows the style of Requests, and the server uses aiohttp-style
+routes and handlers. Both share a C++20 protocol engine and use typed Python
+dataclasses for configuration.
+
+[Documentation](https://wirehawk.net/) · [Installation](https://wirehawk.net/installation.html) · [Client](https://wirehawk.net/client.html) · [Server](https://wirehawk.net/server.html) · [WebSockets](https://wirehawk.net/websockets.html) · [Testing](https://wirehawk.net/testing.html)
+· [Migrating from aiohttp](https://wirehawk.net/aiohttp-migration.html)
 
 ## License
 
-MPL-2.0 (Mozilla Public License 2.0). Bundled third-party code: see `core/THIRD_PARTY_NOTICES.md`.
+[Mozilla Public License 2.0](https://github.com/social-home-io/wirehawk/blob/main/LICENSE) · [Third-party notices](https://github.com/social-home-io/wirehawk/blob/main/core/THIRD_PARTY_NOTICES.md)
