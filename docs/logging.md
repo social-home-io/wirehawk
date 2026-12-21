@@ -7,6 +7,9 @@ aborted requests show `aborted` in place of the status.
 `formatter=` replaces the line: a callable `(request, response, duration)`
 returning the text, or `None` to skip it. `response` is `None` for a WebSocket
 session or an aborted request. Check `request.aborted` to distinguish them.
+Otherwise it is the response the client got: a stream the handler completed
+with `write_eof()`, not a response returned or raised after it (that one
+could not be sent any more).
 `duration` is in seconds. `format_access_log` is the built-in line,
 so it can be wrapped (e.g. to redact tokens carried in the path):
 

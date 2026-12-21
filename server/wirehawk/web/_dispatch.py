@@ -128,6 +128,10 @@ class _DispatchBase:
             raise TypeError(f"handler for {request.method} {request.path} returned None")
         if not isinstance(response, StreamResponse):
             raise TypeError(f"handler returned {type(response).__name__}, expected a Response")
+        if request._websocket is not None:
+            # The upgrade was the response: one returned after it cannot be sent.
+            # Ended like a None result (closed normally, logged as 101).
+            return None
         return response
 
     def cancel_hook_tasks(self) -> None:
@@ -150,6 +154,10 @@ class _DispatchBase:
             return
         if request.aborted:
             response = None
+        elif response is not None and (sent := request._channel.response) is not None:
+            # Another response went out complete before this one was returned
+            # or raised (which could not be sent then): log the one the client got.
+            response = sent
         formatter = self.access_formatter
         if formatter is None:  # lazy %-args: the line is built only if a handler takes the record
             fmt, args = access_log_args(request, response, duration)

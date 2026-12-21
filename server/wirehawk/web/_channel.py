@@ -27,6 +27,7 @@ class AsyncChannel:
         "aborted",
         "finished",
         "prepare_state",
+        "response",
         "started",
     )
 
@@ -45,6 +46,8 @@ class AsyncChannel:
         self._reading = False  # a caller is awaiting ``_pending_read``
         #: (response, state) of the on_response_prepare step (see response.py).
         self.prepare_state: tuple[Any, int] | None = None
+        #: The response whose head was sent (see response.py): the access log reports it.
+        self.response: Any = None
 
     @property
     def exchange(self) -> _core.Exchange:
@@ -120,7 +123,7 @@ class AsyncChannel:
 class SyncChannel:
     """Blocking exchange operations (any thread; the GIL is released while waiting)."""
 
-    __slots__ = ("_aborted", "_ex", "_finished", "_parent", "_prepare_state", "_started")
+    __slots__ = ("_aborted", "_ex", "_finished", "_parent", "_prepare_state", "_response", "_started")
 
     is_async = False
 
@@ -133,10 +136,23 @@ class SyncChannel:
         self._aborted = False
         self._finished = False
         self._prepare_state: tuple[Any, int] | None = None
+        self._response: Any = None
 
     @property
     def exchange(self) -> _core.Exchange:
         return self._ex
+
+    @property
+    def response(self) -> Any:
+        """The response whose head was sent, through this view or the async request it belongs to."""
+        return self._response if self._parent is None else self._parent.response
+
+    @response.setter
+    def response(self, value: Any) -> None:
+        if self._parent is None:
+            self._response = value
+        else:
+            self._parent.response = value
 
     @property
     def prepare_state(self) -> tuple[Any, int] | None:

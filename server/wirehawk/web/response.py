@@ -198,23 +198,36 @@ class StreamResponse:
             request._channel.prepare_state = (self, _HOOKS_DONE)
 
     # ------------------------------------------------------------ starting the response
-    async def _start_async(self, request: AsyncRequest) -> None:
-        """Run the prepare step, then send the status line and headers (async request)."""
+    async def _start_async(self, request: AsyncRequest, *, send: bool = False) -> bool:
+        """Run the prepare step, then send the status line and headers (async request).
+
+        ``send``: the server sends a returned response, which another one may
+        have started meanwhile (while the hooks ran): ``False`` if so (see
+        :meth:`_abort_started`). An explicit ``prepare()`` fails in the core instead.
+        """
         prep = request.app._response_prepare
         if prep is not None:
             await self._arun_hooks(prep, request)
-        self._channel = request._channel
+        if send and self._abort_started(request):
+            return False
+        ch = self._channel = request._channel
         self._prepared = True
-        await self._channel.start(self.status, self._wire_headers())
+        await ch.start(self.status, self._wire_headers())
+        ch.response = self
+        return True
 
-    def _start_sync(self, request: SyncRequest) -> None:
+    def _start_sync(self, request: SyncRequest, *, send: bool = False) -> bool:
         """Blocking :meth:`_start_async`."""
         prep = request.app._response_prepare
         if prep is not None:
             self._run_hooks(prep, request)
-        self._channel = request._channel
+        if send and self._abort_started(request):
+            return False
+        ch = self._channel = request._channel
         self._prepared = True
-        self._channel.start(self.status, self._wire_headers())
+        ch.start(self.status, self._wire_headers())
+        ch.response = self
+        return True
 
     def _abort_started(self, request: Request) -> bool:
         """Whether another response already started on this exchange; it is then aborted.
@@ -224,7 +237,12 @@ class StreamResponse:
         for the rest of the other one (e.g. a middleware returning a 504 after
         the handler prepared a stream). Like :meth:`Request.abort`: the
         connection (HTTP/1.x) or stream (HTTP/2, HTTP/3) is reset and the
-        access log shows ``aborted``.
+        access log shows ``aborted``. If the other response was complete
+        already, nothing is aborted and the access log shows that one.
+
+        The send paths check this at the start and again right before the
+        head goes out, with no ``await`` in between: a stream may start while
+        hooks, a file plan or a file read are awaited.
         """
         if self._prepared or not request._channel.started:
             return False
@@ -249,8 +267,8 @@ class StreamResponse:
         try:
             if self._abort_started(request):
                 return  # (the body is closed below, never sent)
-            if not self._prepared:
-                await self._start_async(request)
+            if not self._prepared and not await self._start_async(request, send=True):
+                return
             ch = self._channel
             if not ch.is_async:
                 # Prepared by a sync handler behind async middlewares: finish it
@@ -284,8 +302,8 @@ class StreamResponse:
         try:
             if self._abort_started(request):
                 return  # (the body is closed below, never sent)
-            if not self._prepared:
-                self._start_sync(request)
+            if not self._prepared and not self._start_sync(request, send=True):
+                return
             ch = self._channel
             if ch.is_async:
                 raise TypeError(f"{type(self).__name__} prepared with an AsyncRequest cannot be sent synchronously")
@@ -417,8 +435,12 @@ class Response(StreamResponse):
         return bytes(self.body).decode("utf-8", errors="replace")
 
     def _respond(self, request: Request) -> None:
+        if self._abort_started(request):  # again: a stream may have started while the hooks ran
+            return
         self._prepared = self._eof = True
-        request._channel.respond(self.status, self._wire_headers(), self.body)
+        ch = request._channel
+        ch.response = self
+        ch.respond(self.status, self._wire_headers(), self.body)
 
     async def _send_async(self, request: AsyncRequest) -> None:
         if self._abort_started(request):
@@ -612,6 +634,15 @@ class FileResponse(StreamResponse):
             f.seek(offset)
             return f.read(length)
 
+    def _claim(self, request: Request) -> bool:
+        """Right before the head goes out: ``False`` if another response started meanwhile (the plan,
+        the hooks or the read were awaited) and the exchange was aborted for it."""
+        if self._abort_started(request):
+            return False
+        self._prepared = self._eof = True
+        request._channel.response = self
+        return True
+
     async def _send_async(self, request: AsyncRequest) -> None:
         if self._abort_started(request):
             return
@@ -625,13 +656,16 @@ class FileResponse(StreamResponse):
             await self._arun_hooks(prep, request)
         status, headers = self.status, self._wire_headers()
         ch = request._channel
-        self._prepared = self._eof = True
         if status == 304 or request.method == "HEAD":
-            ch.respond(status, headers, None)
+            if self._claim(request):
+                ch.respond(status, headers, None)
             return
         if plan.length <= self.INLINE_LIMIT:
             data = await loop.run_in_executor(None, self._read, plan.offset, plan.length)
-            ch.respond(status, headers, data)
+            if self._claim(request):
+                ch.respond(status, headers, data)
+            return
+        if not self._claim(request):
             return
         await ch.start(status, headers)
         file = _ExecutorFile(loop, self.path)
@@ -660,12 +694,16 @@ class FileResponse(StreamResponse):
             self._run_hooks(prep, request)
         status, headers = self.status, self._wire_headers()
         ch = request._channel
-        self._prepared = self._eof = True
         if status == 304 or request.method == "HEAD":
-            ch.respond(status, headers, None)
+            if self._claim(request):
+                ch.respond(status, headers, None)
             return
         if plan.length <= self.INLINE_LIMIT:
-            ch.respond(status, headers, self._read(plan.offset, plan.length))
+            data = self._read(plan.offset, plan.length)
+            if self._claim(request):
+                ch.respond(status, headers, data)
+            return
+        if not self._claim(request):
             return
         ch.start(status, headers)
         with self.path.open("rb") as f:

@@ -439,7 +439,12 @@ Both classes behave the same:
   server aborts the exchange as `request.abort()` does: HTTP/1.x closes the
   connection, HTTP/2 and HTTP/3 reset the stream, so the client never waits
   for the rest of the 200, and the access log shows `aborted`, not the
-  replacement's status. Sync and async handlers and middlewares behave alike.
+  replacement's status. This holds even when the stream starts while the
+  replacement is still running its `on_response_prepare` hooks or reading its
+  file. If the stream was complete already (`write_eof()` returned), the
+  client has its whole response: nothing is aborted, the replacement is
+  dropped and the access log shows the stream's status. Sync and async
+  handlers and middlewares behave alike.
 - Writes are flow controlled: `write()` returns once the chunk was handed
   over, waiting while the client is slow.
 
