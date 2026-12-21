@@ -87,7 +87,8 @@ asyncio.run(main())
 Pass the same `ConnectionPool` to multiple clients to reuse connections
 and enforce one set of connection limits per proxy route. This works
 across sync and async callers and between clients of the same form.
-Without `pool=`, each explicit client owns a private pool.
+Borrowers also share HTTP/2 sessions, Alt-Svc and HTTP/3 state, and the TLS
+session cache. Without `pool=`, each explicit client owns a private pool.
 
 ```python
 import asyncio
@@ -114,14 +115,19 @@ asyncio.run(main())
 Closing a borrowing client leaves the pool available to other clients.
 After outstanding requests finish, call `pool.close()` from either form.
 It immediately rejects new requests and schedules native shutdown without
-waiting for it. Closing a pool also makes its clients report `is_closed`.
+waiting for it. There is no way to await shutdown completion. Closing a pool
+cancels in-flight requests and makes its clients report `is_closed`. An unclosed
+pool emits a `ResourceWarning` when garbage-collected.
 
-Set transport options on the pool. Clients inherit them unless you supply
-a full `ClientConfig`, in which case the transport settings must match.
-Conflicting TLS, proxy, protocol, local address, I/O thread, connection
-limit or resolver settings raise `ValueError`. Use the same resolver and address
-filter objects across borrowers. Use separate pools for different client
-certificates or destination policies.
+Set transport options on the pool. Use `wirehawk.ConnectionPoolOptions` to
+type a dictionary of keyword arguments for the constructor. Clients inherit
+them unless you supply a full `ClientConfig`, in which case the transport
+settings must match. Conflicting TLS, proxy, protocol, local address, I/O
+thread, connection limit or resolver settings raise `ValueError`. Resolvers
+and address filters must be identical or compare equal. For example, you can
+pass `guard.check` separately to the pool and to a client using the same
+`guard` instance. Use separate pools for different client certificates or
+destination policies.
 
 `ConnectionPool(config)` takes only transport settings from the configuration.
 Credentials sent in request headers, cookies, base URLs, retries and timeouts

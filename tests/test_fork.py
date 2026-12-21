@@ -282,3 +282,34 @@ def test_fork_child_exits_despite_guards_held_at_fork(body: str):
     )
     check(proc)
     assert "done" in proc.stdout
+
+
+def test_fork_with_explicit_shared_pool(serve):
+    with serve(make_app()) as srv:
+        check(
+            run_script(
+                """
+            import asyncio
+            from wirehawk import AsyncClient, ConnectionPool, SyncClient
+            pool = ConnectionPool(trust_env=False)
+            sync = SyncClient(pool=pool)
+            async def use_async():
+                async with AsyncClient(pool=pool) as client:
+                    assert (await client.get(URL, timeout=5)).text == "ok"
+
+            assert sync.get(URL, timeout=5).text == "ok"
+            def child():
+                assert not pool._groups
+                asyncio.run(use_async())
+                assert sync.get(URL, timeout=5).text == "ok"
+                sync.close()
+                pool.close()
+            in_child(child)
+            asyncio.run(use_async())
+            sync.close()
+            pool.close()
+            print("done")
+            """,
+                srv.url(),
+            )
+        )

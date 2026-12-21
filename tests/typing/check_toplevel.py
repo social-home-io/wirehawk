@@ -65,7 +65,8 @@ typo = wirehawk.nonexistent  # type: ignore[attr-defined]  # no module __getattr
 
 
 async def shared_pool() -> None:
-    pool = wirehawk.ConnectionPool(limits=wirehawk.Limits(max_connections=5))
+    options: wirehawk.ConnectionPoolOptions = {"limits": wirehawk.Limits(max_connections=5)}
+    pool = wirehawk.ConnectionPool(**options)
     try:
         with SyncClient(pool=pool) as sync:
             async with AsyncClient(pool=pool) as client:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import warnings
 import weakref
 from typing import TypedDict, Unpack
 
@@ -15,7 +16,7 @@ from .addresses import AddressFilter, Resolver
 from .config import ClientConfig, HTTPVersion, Limits, ProxyConfig, TLSContextCache, resolve_config
 from .resolver import NativeResolver
 
-__all__ = ["ConnectionPool", "PoolGroup"]
+__all__ = ["ConnectionPool", "ConnectionPoolOptions", "PoolGroup"]
 
 
 def _share(limit: int, shards: int, index: int) -> int:
@@ -79,7 +80,7 @@ class PoolGroup:
         await asyncio.gather(*(asyncio.to_thread(p.close_sync) for p in self.pools))
 
 
-class _PoolOptions(TypedDict, total=False):
+class ConnectionPoolOptions(TypedDict, total=False):
     """Options that must agree across all clients sharing connections."""
 
     limits: Limits
@@ -99,7 +100,7 @@ class _PoolOptions(TypedDict, total=False):
     cert: str | tuple[str, str] | tuple[str, str, str]
 
 
-_TRANSPORT_FIELDS = frozenset(_PoolOptions.__annotations__) - {"verify", "cert"}
+_TRANSPORT_FIELDS = frozenset(ConnectionPoolOptions.__annotations__) - {"verify", "cert"}
 
 
 class ConnectionPool:
@@ -109,8 +110,8 @@ class ConnectionPool:
     when all borrowers are finished. It schedules shutdown without blocking.
     """
 
-    def __init__(self, config: ClientConfig | None = None, **options: Unpack[_PoolOptions]) -> None:
-        if options and options.keys() - _PoolOptions.__annotations__.keys():
+    def __init__(self, config: ClientConfig | None = None, **options: Unpack[ConnectionPoolOptions]) -> None:
+        if options and options.keys() - ConnectionPoolOptions.__annotations__.keys():
             raise TypeError("expected connection pool options only")
         if config is not None:
             # Do not propagate request defaults such as cookies or authorization headers.
@@ -134,10 +135,9 @@ class ConnectionPool:
             raise RuntimeError("connection pool is closed")
         for key in _TRANSPORT_FIELDS:
             expected, actual = getattr(self._config, key), getattr(config, key)
-            if expected is actual:
+            if expected is actual or expected == actual:
                 continue
-            if key in ("address_filter", "resolver") or expected != actual:
-                raise ValueError(f"{key} does not match the shared connection pool")
+            raise ValueError(f"{key} does not match the shared connection pool")
 
     def _after_fork(self) -> None:
         abandon_after_fork(self._groups, self._engine)
@@ -176,8 +176,13 @@ class ConnectionPool:
             group.close_nowait()
 
     def __del__(self) -> None:
-        if getattr(self, "_groups", None):
+        if getattr(self, "_closed", True):
+            return
+        try:
             self.close()
+            warnings.warn(f"unclosed ConnectionPool {self!r}", ResourceWarning, source=self, stacklevel=1)
+        except Exception:  # interpreter shutdown
+            pass
 
 
 _pools: weakref.WeakSet[ConnectionPool] = weakref.WeakSet()

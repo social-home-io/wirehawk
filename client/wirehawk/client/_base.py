@@ -28,7 +28,7 @@ from wirehawk.json import JSONCodec
 from wirehawk.websocket import WebSocketConfig
 
 from ._dns import DNSCache
-from ._pool import ConnectionPool, PoolGroup, _PoolOptions
+from ._pool import ConnectionPool, ConnectionPoolOptions, PoolGroup
 from .addresses import (
     IPAddress,
     check_resolver_result,
@@ -114,7 +114,7 @@ class RequestKwargs(TypedDict, total=False):
     http_version: HTTPVersion | None
 
 
-class ClientOptions(_PoolOptions, total=False):
+class ClientOptions(ConnectionPoolOptions, total=False):
     """Keyword options of ``SyncClient(...)`` / ``AsyncClient(...)``.
 
     Every :class:`~wirehawk.client.ClientConfig` field (overriding the
@@ -234,9 +234,10 @@ class WebSocketOpen:
 class _Defaults:
     """Protect the shared pool across independent sync and async client lifetimes."""
 
-    lock = threading.Lock()
+    lock: ClassVar[threading.Lock] = threading.Lock()
     pool: ClassVar[ConnectionPool | None] = None
-    users: ClassVar[int] = 0
+    # A finalizer that cannot take the lock must not leave a phantom user.
+    users: ClassVar[weakref.WeakSet[Client]] = weakref.WeakSet()
 
 
 #: Live clients, reset in a fork() child (see Client._after_fork).
@@ -323,7 +324,7 @@ class Client:
             if _Defaults.pool is None:
                 _Defaults.pool = ConnectionPool()
             client = cls(pool=_Defaults.pool)
-            _Defaults.users += 1
+            _Defaults.users.add(client)
             return client
 
     @property
@@ -719,21 +720,26 @@ class Client:
         )
 
     # ------------------------------------------------------------ lifecycle
-    def _detach_pools(self) -> list[PoolGroup]:
+    def _detach_pools(self, *, blocking: bool = True) -> list[PoolGroup]:
         # Explicit borrowers only change their own state. In particular, they
         # never wait for another client's TLS setup or the default client lock.
         if self._pool is not _Defaults.pool:
             self._closed = True
             return self._pool._detach() if self._owns_pool else []
 
-        with _Defaults.lock:
+        # A finalizer can run inside _for_helpers while it holds this lock.
+        if not _Defaults.lock.acquire(blocking=blocking):
+            return []
+        try:
             if self._closed:
                 return []
             self._closed = True
-            _Defaults.users -= 1
+            _Defaults.users.discard(self)
             if _Defaults.users:
                 return []
             _Defaults.pool = None
+        finally:
+            _Defaults.lock.release()
         return self._pool._detach()
 
     def _close_pools(self) -> None:
@@ -746,7 +752,7 @@ class Client:
         try:
             if self._closed:
                 return
-            for group in self._detach_pools():
+            for group in self._detach_pools(blocking=False):
                 group.close_nowait()
             warnings.warn(f"unclosed {type(self).__name__} {self!r}", ResourceWarning, source=self, stacklevel=1)
         except Exception:  # interpreter shutdown, or a half-constructed client
