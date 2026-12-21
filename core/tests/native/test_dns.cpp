@@ -409,11 +409,14 @@ void test_hosts_file_is_parsed_once() {
   CHECK_EQ(on_io(io, [&] { return r->lookups(); }), size_t(0));  // never reached DNS
 
   // A changed file is read again.
-  hosts.write("192.0.2.9 fresh.test\n", false);
+  hosts.write("192.0.2.9 fresh.test\n192.0.2.1 dotted.test.\n192.0.2.3 both.test.\n192.0.2.4 both.test\n", false);
   std::vector<Outcome> fresh;
-  resolve_many(io, r, {"fresh.test", "FRESH.test."}, &fresh);
+  resolve_many(io, r, {"fresh.test", "FRESH.test.", "dotted.test.", "both.test.", "both.test"}, &fresh);
   CHECK(!fresh[0].error && fresh[0].answer.addresses[0].to_string() == "192.0.2.9");
   CHECK(!fresh[1].error && fresh[1].answer.addresses == fresh[0].answer.addresses);
+  CHECK(!fresh[2].error && fresh[2].answer.addresses.at(0).to_string() == "192.0.2.1");
+  CHECK(!fresh[3].error && fresh[3].answer.addresses.at(0).to_string() == "192.0.2.3");
+  CHECK(!fresh[4].error && fresh[4].answer.addresses.at(0).to_string() == "192.0.2.4");
   // Names not in the file still go to DNS (here: a server that never answers).
   Pending dns;
   auto w = on_io(io, [&] { return r->resolve("h7.test", 0, dns.cb()); });

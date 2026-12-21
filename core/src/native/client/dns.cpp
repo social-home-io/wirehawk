@@ -617,30 +617,33 @@ bool DnsResolver::hosts_lookup(const std::string& host, DnsAnswer& out) {
     bool called = false;
     int status = ARES_ENOTFOUND;
     DnsAnswer answer;
-  } result;
+  };
   ares_addrinfo_hints hints{};
   hints.ai_family = AF_UNSPEC;
   hints.ai_socktype = SOCK_STREAM;
-  // The root dot matters for DNS search domains, but not for matching
-  // hosts-file entries or c-ares' built-in localhost names.
-  std::string name = host;
-  if (name.size() > 1 && name.back() == '.') name.pop_back();
-  ares_getaddrinfo(
-      static_cast<ares_channel_t*>(files_), name.c_str(), nullptr, &hints,
-      [](void* arg, int status, int, ares_addrinfo* res) {
-        auto* r = static_cast<Result*>(arg);
-        r->called = true;
-        r->status = status;
-        if (status == ARES_SUCCESS) r->answer = to_answer(res);
-        if (res) ares_freeaddrinfo(res);
-      },
-      &result);
-  // A files-only lookup completes inside ares_getaddrinfo(); never leave
-  // c-ares holding a pointer to `result` regardless.
-  if (!result.called) ares_cancel(static_cast<ares_channel_t*>(files_));
-  if (result.status != ARES_SUCCESS || result.answer.addresses.empty()) return false;
-  out = std::move(result.answer);
-  return true;
+  auto lookup = [&](const std::string& name) {
+    Result result;
+    ares_getaddrinfo(
+        static_cast<ares_channel_t*>(files_), name.c_str(), nullptr, &hints,
+        [](void* arg, int status, int, ares_addrinfo* res) {
+          auto* r = static_cast<Result*>(arg);
+          r->called = true;
+          r->status = status;
+          if (status == ARES_SUCCESS) r->answer = to_answer(res);
+          if (res) ares_freeaddrinfo(res);
+        },
+        &result);
+    // A files-only lookup completes inside ares_getaddrinfo(); never leave
+    // c-ares holding a pointer to `result` regardless.
+    if (!result.called) ares_cancel(static_cast<ares_channel_t*>(files_));
+    if (result.status != ARES_SUCCESS || result.answer.addresses.empty()) return false;
+    out = std::move(result.answer);
+    return true;
+  };
+  // Prefer an explicit dotted entry. Only the files-only lookup retries
+  // without the root dot, so DNS still sees an absolute name.
+  if (lookup(host)) return true;
+  return host.size() > 1 && host.back() == '.' && lookup(host.substr(0, host.size() - 1));
 }
 
 std::shared_ptr<DnsWaiter> DnsResolver::resolve(const std::string& host, double timeout, DnsCb cb, std::string tag) {
