@@ -34,6 +34,7 @@ class FakeExchange:
     def __init__(self, inline: bytes = b"", *, complete: bool = False, content_length: int = -1) -> None:
         self.inline = inline
         self.has_inline_body = bool(inline)
+        self.empty_stream = False
         self.body_complete = complete
         self.content_length = content_length
         self.futs: list[asyncio.Future[bytes]] = []
@@ -477,3 +478,11 @@ def test_can_read_body_is_false_after_content_length_bytes(serve: Callable[..., 
     with serve(make_app()) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         for size in (10, 1024 * 1024 + 3):  # inline, streamed
             assert c.post(f"/{side}/exact", content=os.urandom(size)).json() == {"can": False}
+
+
+@pytest.mark.parametrize("reader", [areader, sreader])
+async def test_streamed_zero_length_before_read(reader):
+    ex = FakeExchange(content_length=0)
+    body = reader(ex)
+    assert body.at_eof()
+    assert not ex.futs

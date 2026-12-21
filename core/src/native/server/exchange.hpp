@@ -123,11 +123,18 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   PeerInfo peer;
 
   // ---- application API
+  // Bindings claim the head after validation and before posting either kind
+  // of send. A fire-and-forget respond must learn synchronously if it lost.
+  // This only arbitrates callers: protocol state stays on the I/O thread.
+  bool try_claim_response() noexcept { return !response_claimed_.test_and_set(std::memory_order_relaxed); }
   void respond(int status, Headers headers, Payload body, DoneCb done);
   void start_response(int status, Headers headers, DoneCb done);
   void write(Payload chunk, DoneCb done);
   void finish(Headers trailers, DoneCb done);
   void read_body(ChunkCb cb);
+  // A nonblocking EOF probe from the application thread. Only publish an
+  // empty stream: nonempty chunks may still be queued or in flight.
+  bool empty_stream() const noexcept { return empty_stream_.load(std::memory_order_relaxed); }
   // Drop the exchange without (finishing) its response: HTTP/1.x closes the
   // connection, HTTP/2 resets the stream (RST_STREAM INTERNAL_ERROR), HTTP/3
   // resets and stops the request stream (H3_INTERNAL_ERROR). With
@@ -227,12 +234,14 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   // I/O thread: fail the body with too_large; true if this set the error.
   bool fail_too_large();
 
+  std::atomic_flag response_claimed_{};
   std::deque<Payload> chunks_;
   std::string acc_;  // received bytes not yet sealed into chunks_
   size_t queued_ = 0;
   uint64_t received_ = 0;  // bytes appended to the queue, in total
   std::atomic<uint64_t> body_limit_{0};
   std::atomic<bool> limit_committed_{false};
+  std::atomic<bool> empty_stream_{false};
   bool eof_ = false;
   bool pumping_ = false;
   Error error_;

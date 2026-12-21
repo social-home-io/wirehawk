@@ -1112,8 +1112,9 @@ class _ScriptedExchange:
         self.aborted = 0
         self.responses: list[int] = []
 
-    def respond(self, status: int, headers: object, body: object) -> None:
+    def respond(self, status: int, headers: object, body: object) -> bool:
         self.responses.append(status)
+        return True
 
     def abort(self, connection: bool = False) -> None:
         self.aborted += 1
@@ -1178,7 +1179,7 @@ async def test_async_dispatch_reraises_fatal_exceptions(exc: BaseException) -> N
 
 
 class _DisconnectedExchange(_ScriptedExchange):
-    def respond(self, status: int, headers: object, body: object) -> None:
+    def respond(self, status: int, headers: object, body: object) -> bool:
         super().respond(status, headers, body)
         raise BrokenPipeError
 
@@ -1247,3 +1248,36 @@ async def test_dispatch_aborts_websocket_on_failure(sync: bool, failure: type[Ba
     ws.abort.assert_called_once_with()
     assert ex.responses == []
     assert ex.aborted == int(failure is not BrokenPipeError)
+
+
+async def test_cancel_during_error_prepare_aborts_and_releases() -> None:
+    from unittest.mock import Mock
+
+    from wirehawk.web import HTTPForbidden
+    from wirehawk.web._dispatch import AsyncDispatcher
+    from wirehawk.web.routing import MatchInfo
+
+    entered = asyncio.Event()
+    app = _raising_app(HTTPForbidden(), sync=False)
+
+    async def hook(request, response):
+        entered.set()
+        await asyncio.Future()
+
+    app.on_response_prepare.append(hook)
+    bridge = LoopBridge.current()
+    dispatcher = AsyncDispatcher(app, bridge, Mock(), Mock())
+    dispatcher.access_log = Mock()
+    seen = []
+    dispatcher.access_formatter = lambda req, resp, elapsed: seen.append((req.aborted, resp))
+    ex = _ScriptedExchange()
+    request = AsyncRequest(AsyncChannel(ex, bridge), app, MatchInfo())  # type: ignore[arg-type]
+    async with asyncio.timeout(5):
+        task = asyncio.create_task(dispatcher._run(request, next(iter(app.router)).handler))
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert ex.aborted == 1 and ex.responses == []
+    assert request._channel.prepare_state is request._channel.response is None
+    assert seen == [(True, None)]

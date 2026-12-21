@@ -175,7 +175,9 @@ void Exchange::seal() {
 }
 
 void Exchange::body_end() noexcept {
-  if (!error_) eof_ = true;
+  if (error_) return;
+  eof_ = true;
+  if (received_ == 0) empty_stream_.store(true, std::memory_order_relaxed);
 }
 
 void Exchange::body_fail(Error e) {

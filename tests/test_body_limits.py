@@ -1016,3 +1016,37 @@ def test_partial_read_then_413(serve, monkeypatch, sync: bool, mode: ExecutionMo
         assert done.wait(5)
     assert errors == [413] * 4
     assert state == [(0, False, 0)]
+
+
+@pytest.mark.parametrize(
+    ("sync", "mode"), [(False, ExecutionMode.AUTO), (True, ExecutionMode.AUTO), (True, ExecutionMode.THREADED)]
+)
+@pytest.mark.parametrize("version", VERSIONS, ids=["h1", "h2", "h3"])
+def test_empty_body_before_read(serve, pki, sync, mode, version):
+    app = Application()
+
+    def check(request):
+        # Dispatch may race the parser consuming the chunk terminator.
+        if request.headers.get("Transfer-Encoding") == "chunked":
+            deadline = time.monotonic() + 2
+            while not request.content.at_eof() and time.monotonic() < deadline:
+                time.sleep(0.001)
+        eof = request.content.at_eof()
+        request.set_max_body_size(42)
+        return Response(text=str(eof and not request.can_read_body))
+
+    async def async_check(request: AsyncRequest) -> Response:
+        return check(request)
+
+    app.route("*", "/")(check if sync else async_check)
+    with serve_for(serve, version, pki, app, mode=mode) as srv:
+        with SyncClient(config=client_config(version, pki), base_url=base_url(srv, version)) as client:
+            # A GET ends on the headers. Also check explicit zero length.
+            assert client.get("/").text == "True"
+            assert client.post("/", content=b"", headers={"Content-Length": "0"}).text == "True"
+        if version == HTTPVersion.HTTP_1_1:
+            with socket.create_connection(("127.0.0.1", _port(srv)), timeout=5) as sock:
+                sock.sendall(
+                    b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n"
+                )
+                assert b"".join(iter(lambda: sock.recv(4096), b"")).endswith(b"True")

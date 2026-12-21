@@ -142,6 +142,7 @@ class _MockAsyncChannel(AsyncChannel):
         self._loop = cast("asyncio.AbstractEventLoop", None)
         self._pending_read = None
         self._reading = False
+        self.released = False
         self.prepare_state = None
         self.response = None
         self.started = False
@@ -154,9 +155,10 @@ class _MockAsyncChannel(AsyncChannel):
     async def read(self) -> bytes:
         return b""  # the body is inline (taken by the request): EOF
 
-    async def start(self, status: int, headers: HeaderList) -> None:
+    async def start(self, status: int, headers: HeaderList) -> bool:
         _check_open(self)
         self.started = True
+        return True
 
     async def write(self, data: bytes) -> None:
         _check_open(self)
@@ -186,9 +188,10 @@ class _MockSyncChannel(SyncChannel):
     def read(self) -> bytes:
         return b""
 
-    def start(self, status: int, headers: HeaderList) -> None:
+    def start(self, status: int, headers: HeaderList) -> bool:
         _check_open(self)
         self.started = True
+        return True
 
     def write(self, data: bytes) -> None:
         _check_open(self)

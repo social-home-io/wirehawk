@@ -79,7 +79,11 @@ Reads are cancel-safe: `await asyncio.wait_for(request.content.readany(), 10)`
 (a slow-sender guard) that times out loses no data, and bytes a cancelled
 `readexactly()` had collected are returned by the next read.
 `request.can_read_body` turns `False` once `Content-Length` bytes were read
-(for a chunked body, once a read returned `b""`) or after a 413.
+or after a 413. Both readers report `at_eof()` before the first read for
+a known empty body. For a stream without a declared length, that means
+the protocol has received the end of the stream without any body bytes.
+Until then the stream may still deliver data. For a nonempty chunked body,
+a read returning `b""` signals EOF.
 Checking `request.body_exists`, `request.can_read_body` or
 `request.content.at_eof()` leaves the body untouched, so middleware can
 still call `request.set_max_body_size()` before the first read.
@@ -177,7 +181,8 @@ true. The access log line has the word `aborted` where the numeric status
 would be (`10.0.0.1 "GET /blob HTTP/2" aborted 12.345ms`); exchanges the
 server drops itself, such as a handler failing after its response started or
 a complete response returned after a stream was prepared (see
-[streaming responses](server.md)), are logged the same way.
+[streaming responses](server.md)), are logged the same way. This also
+applies when cancellation interrupts the server while it sends an error page.
 
 ```python
 @app.get("/blob")

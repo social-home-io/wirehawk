@@ -88,12 +88,17 @@ class BodyReader:
         """No more bytes are readable, including after a body cap rejection.
 
         With a ``Content-Length``, ``True`` as soon as that many bytes were
-        read; for a chunked body only once a read returned ``b""``.
+        read. An empty stream is at EOF as soon as its end arrives.
         """
         if self._rejected:
             return True
         if not self._primed:
-            return not self.body_exists
+            if self._channel is None:
+                return True
+            ex = self._channel.exchange
+            if ex.body_complete:
+                return not ex.has_inline_body
+            return ex.content_length == 0 or ex.empty_stream
         return (self._eof or self._left == 0) and self._pos >= len(self._buf)
 
     def _available(self) -> int:
