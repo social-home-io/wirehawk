@@ -42,6 +42,7 @@ std::shared_ptr<Pool> Pool::create(std::shared_ptr<Engine> engine, PoolOptions o
 
 Pool::Pool(std::shared_ptr<Engine> engine, PoolOptions opts)
     : engine_(std::move(engine)), io_(engine_->next()), opts_(std::move(opts)), reaper_(io_.context()) {
+  if (!opts_.proxy.scheme.empty()) proxy_ = std::make_shared<const ProxyOptions>(opts_.proxy);
   if (opts_.dns.enabled) dns_ = DnsResolver::create(io_, opts_.dns);
 }
 
@@ -71,8 +72,10 @@ RequestHandlePtr Pool::request(ClientRequest req, ResponseCb user_cb) {
   handle->pool_ = self;
   inflight_.fetch_add(1, std::memory_order_relaxed);
   // Counts requests until their response head (or error) is delivered.
-  ResponseCb cb = [self, user_cb = std::move(user_cb)](std::shared_ptr<ClientResponse> r, Error e) {
-    self->inflight_.fetch_sub(1, std::memory_order_relaxed);
+  // A waiting request is owned by hosts_. It must not keep the pool (and
+  // thus a stopped engine with no way to deliver the response) alive.
+  ResponseCb cb = [weak = weak_from_this(), user_cb = std::move(user_cb)](std::shared_ptr<ClientResponse> r, Error e) {
+    if (auto pool = weak.lock()) pool->inflight_.fetch_sub(1, std::memory_order_relaxed);
     user_cb(std::move(r), std::move(e));
   };
   io_.submit([self, handle, req = std::move(req), cb = std::move(cb)]() mutable {
@@ -465,8 +468,10 @@ void Pool::open_connection(Host& h, const Origin& dial, double timeout, int vers
   }
   ++total_conns_;
   std::string key = h.origin.key();
-  auto self = shared_from_this();
-  std::weak_ptr<ConnOwner> owner = std::static_pointer_cast<ConnOwner>(self);
+  // The pool owns the resolver and engine. Both can hold the dial's
+  // callback indefinitely if the engine stops before DNS completes.
+  auto weak = weak_from_this();
+  std::weak_ptr<ConnOwner> owner = weak;
   const std::string dial_pin = dial.pin_id;
   const uint64_t dial_seq = queue_seq_;  // requests queued so far
   const Clock::time_point dial_until = Clock::now() + timer_duration(timeout);  // its own deadline
@@ -479,7 +484,12 @@ void Pool::open_connection(Host& h, const Origin& dial, double timeout, int vers
     // would mark the Alt-Svc endpoint broken): no tag.
     connect_h3(io_, dial, port, opts_.quic_tls, opts_.limits, timeout, owner,
                DnsUse{dns_, race ? std::string() : dial_dns_tag(key)},
-               [self, key, dial_pin, dial_seq, dial_until, version, race](std::shared_ptr<ClientConn> c, Error e) {
+               [weak, key, dial_pin, dial_seq, dial_until, version, race](std::shared_ptr<ClientConn> c, Error e) {
+                 auto self = weak.lock();
+                 if (!self) {
+                   if (c) c->close();
+                   return;
+                 }
                  // 3 = HTTP/3 forced by the request, 13 = chosen via Alt-Svc
                  self->on_connected(key, dial_pin, dial_seq, dial_until, std::move(c), std::move(e), version == 3 ? 3 : 13, race);
                });
@@ -491,7 +501,7 @@ void Pool::open_connection(Host& h, const Origin& dial, double timeout, int vers
   spec.timeout = timeout;
   spec.happy_eyeballs_delay = opts_.happy_eyeballs_delay;
   spec.local_address = opts_.local_address;
-  spec.proxy = opts_.proxy.scheme.empty() ? nullptr : &opts_.proxy;
+  spec.proxy = proxy_;
   spec.dns = DnsUse{dns_, dial_dns_tag(key)};
   if (h.origin.secure()) spec.tls = (version == 1 || !opts_.http2) ? opts_.tls_h1 : opts_.tls;
   const bool via_proxy = spec.proxy != nullptr;
@@ -499,8 +509,13 @@ void Pool::open_connection(Host& h, const Origin& dial, double timeout, int vers
   // Through a proxy the peer that matters is the tunnel target (pinned: pin[0]).
   std::string tunnel_peer = via_proxy && pinned ? dial.pin.front() : std::string();
   connect_transport(io_, std::move(spec),
-                    [self, key, dial_pin, dial_seq, dial_until, version, owner, via_proxy, pinned, tunnel_peer](
+                    [weak, key, dial_pin, dial_seq, dial_until, version, owner, via_proxy, pinned, tunnel_peer](
                         std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info, Error e) {
+                      auto self = weak.lock();
+                      if (!self) {
+                        if (t) t->close();
+                        return;
+                      }
                       if (e) {
                         self->on_connected(key, dial_pin, dial_seq, dial_until, nullptr, std::move(e), version, false);
                         return;
@@ -963,10 +978,8 @@ RequestHandlePtr Pool::websocket(ClientRequest req, WsOptions opts, WsConnectCb 
     spec.local_address = self->opts_.local_address;
     spec.dns = DnsUse{self->dns_, ws_dns_tag(*handle)};
     // Proxies tunnel WebSockets via CONNECT/SOCKS for both ws and wss.
-    std::shared_ptr<ProxyOptions> pxp;
-    if (!self->opts_.proxy.scheme.empty()) {
-      pxp = std::make_shared<ProxyOptions>(self->opts_.proxy);
-      spec.proxy = pxp.get();
+    if (self->proxy_) {
+      spec.proxy = self->proxy_;
       spec.force_tunnel = true;
     }
     bool secure = req.origin.scheme == "wss" || req.origin.scheme == "https";
@@ -980,7 +993,7 @@ RequestHandlePtr Pool::websocket(ClientRequest req, WsOptions opts, WsConnectCb 
       spec.tls = self->opts_.tls_h1;
     }
     connect_transport(self->io_, std::move(spec),
-                      [self, handle, pxp, req = std::move(req), opts, cb = std::move(cb)](
+                      [handle, req = std::move(req), opts, cb = std::move(cb)](
                           std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info, Error e) mutable {
                         if (e) {
                           cb({}, std::move(e));
