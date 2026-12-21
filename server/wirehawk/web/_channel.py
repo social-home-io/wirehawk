@@ -27,6 +27,7 @@ class AsyncChannel:
         "aborted",
         "finished",
         "prepare_state",
+        "released",
         "response",
         "started",
     )
@@ -40,6 +41,7 @@ class AsyncChannel:
         self._loop = bridge.loop
         self.started = False  # a response head was (or is being) sent
         self.aborted = False  # dropped without (finishing) a response: nothing more is sent
+        self.released = False  # dispatch is over, including access logging cleanup
         self.finished = False  # the complete response was handed over: too late to abort
         #: A native body read whose caller was cancelled: the next read() takes its chunk.
         self._pending_read: asyncio.Future[bytes] | None = None
@@ -123,7 +125,7 @@ class AsyncChannel:
 class SyncChannel:
     """Blocking exchange operations (any thread; the GIL is released while waiting)."""
 
-    __slots__ = ("_aborted", "_ex", "_finished", "_parent", "_prepare_state", "_response", "_started")
+    __slots__ = ("_aborted", "_ex", "_finished", "_parent", "_prepare_state", "_released", "_response", "_started")
 
     is_async = False
 
@@ -135,12 +137,24 @@ class SyncChannel:
         self._started = False
         self._aborted = False
         self._finished = False
+        self._released = False
         self._prepare_state: tuple[Any, int] | None = None
         self._response: Any = None
 
     @property
     def exchange(self) -> _core.Exchange:
         return self._ex
+
+    @property
+    def released(self) -> bool:
+        return self._released if self._parent is None else self._parent.released
+
+    @released.setter
+    def released(self, value: bool) -> None:
+        if self._parent is None:
+            self._released = value
+        else:
+            self._parent.released = value
 
     @property
     def response(self) -> Any:

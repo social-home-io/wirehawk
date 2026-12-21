@@ -346,7 +346,10 @@ compression are both disabled, the server skips this step entirely.
   request that sends it and mutate the shared object.
 - If a hook raises, the server discards the response and all its changes.
   The resulting 500 or the hook's `HTTPException` goes through the hooks
-  again. If they fail on the error response, the connection closes.
+  again. If a hook fails on a raised or returned `HTTPException`, the
+  server tries a fresh 500 once, including the hooks. This also applies to
+  routing errors such as 404 and 405. If the hooks reject the fallback,
+  the server drops the exchange and logs it as `aborted`.
   You cannot retry a failed `prepare()`, not even from an async middleware
   around a sync handler.
 - Header fields added or changed by a hook must have token names and
@@ -425,7 +428,10 @@ Both classes behave the same:
 - Without a `Content-Length` header the body is chunked on HTTP/1.1; with one,
   the declared length is enforced. HTTP/2 and HTTP/3 stream the same way.
 - `prepare()` runs the `on_response_prepare` hooks once; calling it again does
-  nothing. `write()` before `prepare()` and after `write_eof()` raise
+  nothing while the handler is active. Once the dispatcher releases the
+  exchange, `prepare()` raises `ConnectionClosedError` without running hooks.
+  This can happen when a worker outlives a middleware timeout.
+  `write()` before `prepare()` and after `write_eof()` raise
   `RuntimeError`; empty writes are skipped and `write_eof()` is idempotent.
 - Return the response from the handler. If the handler did not call
   `write_eof()`, the server writes any `content=` and finishes the response
@@ -491,7 +497,7 @@ directly: to send a body by hand, use the streaming class of the handler's form.
 
 ## HTTP exceptions
 
-Handlers raise `HTTPException` subclasses named as in aiohttp
+Handlers can raise or return `HTTPException` subclasses named as in aiohttp
 (`HTTPNotFound`, `HTTPBadGateway`, `HTTPGatewayTimeout`, ... for the common
 4xx/5xx statuses under `HTTPClientError` / `HTTPServerError`, plus the
 redirects); keyword arguments are `text=`, `body=`,
@@ -499,6 +505,9 @@ redirects); keyword arguments are `text=`, `body=`,
 `HTTPRequestEntityTooLarge(max_size, actual_size)` answers
 `Maximum request body size {max_size} exceeded, actual body size {actual_size}`
 (both sizes, int or float, are optional).
+
+In both handler forms, middleware receives a returned HTTP exception as a
+`Response`. A raised HTTP exception propagates through middleware as usual.
 
 ## HTTP/2 response failures and shutdown
 

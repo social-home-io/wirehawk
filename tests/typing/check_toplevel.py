@@ -44,6 +44,11 @@ version: str = wirehawk.__version__
 
 
 async def main() -> None:
+    result: AsyncResponse = await wirehawk.aget("https://example.com/api", params={"q": "hawk"})
+    result.raise_for_status()
+    async with wirehawk.astream("GET", "https://example.com/big") as response:
+        await response.read()
+    await wirehawk.aclose()
     async with AsyncClient() as ac:
         resp: AsyncResponse = await ac.get("https://example.com")
         any_form: Response = resp
