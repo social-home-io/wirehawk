@@ -9,7 +9,7 @@ from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
 import pytest
-from wirehawk.client import Client, ClientConfig, HTTPVersion
+from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
 from wirehawk.web import (
     Application,
     BodyPartReader,
@@ -605,7 +605,7 @@ def _describe(name: str, filename: str | None, ctype: str | None, data: bytes) -
 @pytest.mark.parametrize("size", [0, 1000, 3 * 1024 * 1024])  # 3 MiB > inline_body_limit: streamed
 def test_upload(serve: Callable[..., Any], side: str, route: str, size: int) -> None:
     blob = bytes(range(256)) * (size // 256) + b"\r\n--" * (size % 256 > 0)
-    with serve(make_app()) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(make_app()) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         r = c.post(f"/{side}/{route}", data={"caption": "hi"}, files={"file": ("ph oto.jpg", blob, "image/jpeg")})
         assert r.status_code == 200, r.text
         assert r.json() == [

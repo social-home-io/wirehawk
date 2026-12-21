@@ -1,8 +1,8 @@
-"""The opt-in native asynchronous DNS resolver: ``ClientConfig(resolver=AsyncResolver())``.
+"""The opt-in native (c-ares) DNS resolver: ``ClientConfig(resolver=NativeResolver())``.
 
 By default a client resolves names with the system's ``getaddrinfo`` on a
 thread, which cannot be interrupted: a name whose DNS server never answers
-holds that thread until the C library gives up. :class:`AsyncResolver`
+holds that thread until the C library gives up. :class:`NativeResolver`
 switches the client to `c-ares <https://c-ares.org>`_, driven by the
 client's own native I/O threads: no lookup thread at all, every lookup ends
 when its connect timeout expires, when it is cancelled, or when the client
@@ -25,9 +25,9 @@ from dataclasses import dataclass
 
 from wirehawk import _core
 
-__all__ = ["AsyncResolver"]
+__all__ = ["NativeResolver"]
 
-#: Most nameservers an :class:`AsyncResolver` takes.
+#: Most nameservers a :class:`NativeResolver` takes.
 MAX_NAMESERVERS = 32
 #: Largest per-attempt ``timeout`` (seconds) and ``tries``.
 MAX_TIMEOUT = 300.0
@@ -66,15 +66,17 @@ def _check_nameserver(value: object) -> str:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class AsyncResolver:
-    """Resolve names natively and asynchronously with c-ares (pass as ``ClientConfig.resolver``).
+class NativeResolver:
+    """Resolve names natively with c-ares (pass as ``ClientConfig.resolver``).
 
-    >>> Client(resolver=AsyncResolver())
-    >>> AsyncClient(resolver=AsyncResolver(nameservers=["9.9.9.9", "[2620:fe::fe]:53"]), address_filter=...)
+    >>> SyncClient(resolver=NativeResolver())
+    >>> AsyncClient(resolver=NativeResolver(nameservers=["9.9.9.9", "[2620:fe::fe]:53"]), address_filter=...)
 
-    Named after aiohttp's ``AsyncResolver`` (aiodns, also c-ares based); the
-    same object works with :class:`~wirehawk.client.Client` and
-    :class:`~wirehawk.client.AsyncClient`.
+    It serves both client forms: the same object works with
+    :class:`~wirehawk.client.SyncClient` and :class:`~wirehawk.client.AsyncClient`
+    (the lookups run on the native I/O threads either way; only the waiting
+    differs), so its name carries no ``Async``/``Sync`` prefix. It plays the
+    role of aiohttp's aiodns-based resolver (also c-ares).
     """
 
     #: Nameservers to query, as IP addresses with an optional port

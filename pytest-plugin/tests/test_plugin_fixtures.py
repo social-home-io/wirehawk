@@ -197,7 +197,7 @@ def test_marker_passthrough_options(run) -> None:
     result = run(
         """
 import pytest
-from wirehawk.client import Client
+from wirehawk.client import SyncClient
 from wirehawk.testing import UnmatchedRequestError
 from myapp import app
 
@@ -205,7 +205,7 @@ from myapp import app
 def test_loopback_intercepted(wirehawk_mock, wirehawk_sync_client):
     tc = wirehawk_sync_client(app)
     assert tc.get("/sync").status_code == 200  # the test client bypasses the mock
-    with Client() as c, pytest.raises(UnmatchedRequestError):
+    with SyncClient() as c, pytest.raises(UnmatchedRequestError):
         c.get(tc.url("/sync"))
 
 def test_server_calls_out_to_mocked_api(wirehawk_mock, wirehawk_sync_client):

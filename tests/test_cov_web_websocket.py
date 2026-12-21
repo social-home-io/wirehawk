@@ -12,7 +12,7 @@ import threading
 
 import pytest
 from wirehawk import WebSocketClosed, WebSocketError
-from wirehawk.client import AsyncClient, Client, ClientConfig
+from wirehawk.client import AsyncClient, ClientConfig, SyncClient
 from wirehawk.web import Application, Request, SyncRequest, WebSocketConfig, WSMsgType
 
 CFG = ClientConfig(trust_env=False)
@@ -190,7 +190,7 @@ def test_sync_handler_handshake_and_is_websocket(serve):
         seen.append(request.is_websocket)
         request.websocket().close()
 
-    with serve(app) as srv, Client(config=CFG) as c:
+    with serve(app) as srv, SyncClient(config=CFG) as c:
         base = srv.url().replace("http", "ws")
         with c.websocket(base + "/sync-hs", subprotocols=["x", "only"]) as ws:
             assert ws.subprotocol == "only"
@@ -285,7 +285,7 @@ def _expected_events(side: str) -> list:
 @pytest.mark.parametrize("side", ["a", "s"])
 def test_session_api_sync_client(serve, side):
     events: list = []
-    with serve(session_app(events)) as srv, Client(config=CFG) as c:
+    with serve(session_app(events)) as srv, SyncClient(config=CFG) as c:
         ws = c.websocket(srv.url().replace("http", "ws") + f"/{side}")
         with ws:
             assert not ws.closed and ws.close_code is None
@@ -363,7 +363,7 @@ async def test_receive_helpers_raise_on_server_close(serve):
                     await getattr(ws, helper)()
                 assert (info.value.code, ws.close_code) == (4002, 4002)
                 await ws.close()
-        with Client(config=CFG) as sc:
+        with SyncClient(config=CFG) as sc:
             ws = sc.websocket(url)
             ws.send_text("go")
             with pytest.raises(WebSocketClosed):
@@ -404,7 +404,7 @@ async def test_peer_abort_surfaces_as_error(serve, path):
                     ws._expect(msg, WSMsgType.TEXT)
             assert [m async for m in ws] == []
             await ws.close()  # returns promptly on a dead connection
-        with Client(config=CFG) as sc:
+        with SyncClient(config=CFG) as sc:
             ws = sc.websocket(url)
             ws.send_text("go")
             assert list(ws) == []
@@ -412,7 +412,7 @@ async def test_peer_abort_surfaces_as_error(serve, path):
 
 
 def test_client_abort(serve):
-    with serve(server_close_app()) as srv, Client(config=CFG) as c:
+    with serve(server_close_app()) as srv, SyncClient(config=CFG) as c:
         ws = c.websocket(srv.url().replace("http", "ws") + "/close")
         ws.abort()
         assert ws.receive().type in (WSMsgType.ERROR, WSMsgType.CLOSE)  # the local abort ends the session
@@ -429,7 +429,7 @@ def test_large_compressed_echo_roundtrip(serve):
                 ws.send_bytes(msg.data if isinstance(msg.data, bytes) else msg.data.encode())
 
     payload = base64.b64encode(os.urandom(64 * 1024))
-    with serve(app) as srv, Client(config=CFG) as c:
+    with serve(app) as srv, SyncClient(config=CFG) as c:
         with c.websocket(srv.url().replace("http", "ws") + "/echo") as ws:
             assert "permessage-deflate" in ws.extensions
             ws.send_bytes(payload)

@@ -91,7 +91,8 @@ asyncio.run(main())
 ::::
 
 The blocking client can talk to an async handler. For repeated requests, use a
-[pooled client](client.md). To exercise the handler inside pytest, use the
+[pooled client](client.md): `SyncClient` (blocking) or `AsyncClient`
+(asyncio), with the same method names in both. To exercise the handler inside pytest, use the
 [test fixtures](testing.md). Press Ctrl+C in the first terminal to stop the server.
 
 ```{toctree}

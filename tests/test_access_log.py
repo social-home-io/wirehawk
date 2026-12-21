@@ -7,7 +7,7 @@ import re
 import threading
 
 import pytest
-from wirehawk.client import Client, ClientConfig, HTTPVersion
+from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
 from wirehawk.web import (
     AccessLogConfig,
     Application,
@@ -113,7 +113,7 @@ HANDLERS = pytest.mark.parametrize(
 
 
 def _exercise(srv) -> None:
-    with Client(config=CFG, base_url=srv.url()) as c:
+    with SyncClient(config=CFG, base_url=srv.url()) as c:
         assert c.get("/ok?token=secret").text == "ok"
         assert c.get("/boom").status_code == 500
         assert c.get("/forbidden").status_code == 403
@@ -211,7 +211,7 @@ def test_formatter_returning_none_skips_the_line(serve, caplog, sync, mode):
     with (
         caplog.at_level(logging.INFO, logger="wirehawk.access"),
         serve(_app(sync), mode=mode, access_log=AccessLogConfig(enabled=True, formatter=rec)) as srv,
-        Client(config=CFG, base_url=srv.url()) as c,
+        SyncClient(config=CFG, base_url=srv.url()) as c,
     ):
         assert c.get("/ok").text == "ok"
     assert len(rec.calls) == 1
@@ -228,7 +228,7 @@ def test_formatter_line_is_not_percent_formatted(serve, caplog, sync, mode):
         serve(
             _app(sync), mode=mode, access_log=AccessLogConfig(enabled=True, formatter=fmt, level=logging.WARNING)
         ) as srv,
-        Client(config=CFG, base_url=srv.url()) as c,
+        SyncClient(config=CFG, base_url=srv.url()) as c,
     ):
         assert c.get("/ok").text == "ok"
     (record,) = [r for r in caplog.records if r.name == "wirehawk.access"]
@@ -250,7 +250,7 @@ def test_failing_formatter_does_not_break_requests(serve, caplog, sync, mode, ba
     with (
         caplog.at_level(logging.INFO),
         serve(_app(sync), mode=mode, access_log=AccessLogConfig(enabled=True, formatter=fmt)) as srv,
-        Client(config=CFG, base_url=srv.url()) as c,
+        SyncClient(config=CFG, base_url=srv.url()) as c,
     ):
         for _ in range(3):
             assert c.get("/ok").text == "ok"
@@ -301,7 +301,7 @@ def test_formatter_skipped_when_the_logger_drops_the_level(serve, caplog, sync, 
     with (
         caplog.at_level(logging.INFO, logger="wirehawk.test.quiet"),
         serve(_app(sync), mode=mode, access_log=cfg) as srv,
-        Client(config=CFG, base_url=srv.url()) as c,
+        SyncClient(config=CFG, base_url=srv.url()) as c,
     ):
         assert c.get("/ok").text == "ok"
     assert rec.calls == []
@@ -355,7 +355,7 @@ def test_redacting_formatter_uses_the_decoded_route(serve, caplog, sync, mode):
     with (
         caplog.at_level(logging.INFO, logger="wirehawk.access"),
         serve(app, mode=mode, access_log=AccessLogConfig(enabled=True, formatter=redact)) as srv,
-        Client(config=CFG, base_url=srv.url()) as c,
+        SyncClient(config=CFG, base_url=srv.url()) as c,
     ):
         assert c.get("/join/SECRET").text == "joined"
         assert c.get("/%6Aoin/SECRET").text == "joined"  # escapes a regex on the raw path

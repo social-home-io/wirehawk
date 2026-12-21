@@ -27,7 +27,7 @@ lookup happens, so DNS rebinding between check and connect is not possible.
 TLS SNI, certificate verification and `Host` / `:authority` still use the
 host name. This applies to every redirect hop, connect retry, WebSocket
 handshake, HTTP/2 and HTTP/3 (forced or via Alt-Svc) connect, the same way
-for `Client` and `AsyncClient`. A pooled keep-alive connection is only
+for `SyncClient` and `AsyncClient`. A pooled keep-alive connection is only
 reused by a request when the address it is connected to is among that
 request's vetted addresses (so rotating DNS answers keep their connection,
 and a filter that changes its mind applies to the next request).
@@ -45,10 +45,10 @@ the waiting requests may not use are closed to make room.
   `ConnectError`. A lookup that never returns keeps one thread:
   `getaddrinfo` cannot be interrupted, so a deployment that fetches URLs
   from untrusted input (whose names may be made to resolve slowly) should
-  use `resolver=AsyncResolver()` (see [Native DNS resolver](#native-dns-resolver)):
+  use `resolver=NativeResolver()` (see [Native DNS resolver](#native-dns-resolver)):
   no lookup threads, every lookup ended at the connect timeout, on
-  cancellation or on close, the same on `Client` and `AsyncClient`.
-* With `resolver=AsyncResolver(...)` the lookups above go to the native
+  cancellation or on close, the same on `SyncClient` and `AsyncClient`.
+* With `resolver=NativeResolver(...)` the lookups above go to the native
   c-ares resolver instead of the thread pool; everything else here (the
   cache, the filter, pinning) is the same.
 * Each client caches those answers per host name for `dns_cache_ttl`
@@ -56,7 +56,7 @@ the waiting requests may not use are closed to make room.
   disables the cache; at most 1024 names). Only the answer is cached:
   `address_filter` still runs, and the request is still pinned, on every
   request. The cache belongs to the client: its TTL and
-  `client.clear_dns_cache(host=None)` (one host, or every host; on `Client`
+  `client.clear_dns_cache(host=None)` (one host, or every host; on `SyncClient`
   and `AsyncClient`) never affect another client. After a clear, an answer
   from a lookup that was already running is used but not cached.
 * Resolving counts against the connect timeout: what the lookup took is
@@ -73,7 +73,7 @@ the waiting requests may not use are closed to make room.
   overrun is reported once it returns), and under `AsyncClient`
   it runs on, and blocks, the event loop: keep it fast or make it `async`.
   Only `AsyncClient` takes a coroutine function (awaited, cancelled at the
-  earlier deadline); `Client` refuses one with `TypeError` at construction.
+  earlier deadline); `SyncClient` refuses one with `TypeError` at construction.
   A `TimeoutError` from a resolver becomes `ConnectTimeout`, any other
   `OSError` a `ConnectError`, in both clients.
 * A pinned request ignores an Alt-Svc HTTP/3 endpoint on another port than
@@ -112,21 +112,41 @@ the waiting requests may not use are closed to make room.
 (native-dns-resolver)=
 ## Native DNS resolver
 
-`resolver=AsyncResolver(...)` moves all of a client's name resolution from
+`resolver=NativeResolver(...)` moves all of a client's name resolution from
 the system's `getaddrinfo` (on threads) to [c-ares](https://c-ares.org),
 driven by the client's native I/O threads. It is opt-in: `getaddrinfo`
-stays the default. `Client` and `AsyncClient` take the same object (named
-after aiohttp's `AsyncResolver`, also c-ares based):
+stays the default. `SyncClient` and `AsyncClient` take the same object,
+so its name has no `Sync` / `Async` prefix. It plays the role of aiohttp's
+aiodns-based resolver (see the {ref}`migration note <client-migration>` for its
+old name):
+
+::::{tab-set}
+
+:::{tab-item} Sync
+:sync: sync
 
 ```python
-from wirehawk.client import AsyncClient, AsyncResolver, Client, public_address_only
+from wirehawk.client import NativeResolver, SyncClient, public_address_only
 
-client = Client(resolver=AsyncResolver(), address_filter=public_address_only)
+with SyncClient(resolver=NativeResolver(), address_filter=public_address_only) as client:
+    r = client.get("https://example.com/")
+```
 
-resolver = AsyncResolver(nameservers=["9.9.9.9", "[2620:fe::fe]:53"], timeout=1.0, tries=2)
+:::
+
+:::{tab-item} Async
+:sync: async
+
+```python
+from wirehawk.client import AsyncClient, NativeResolver
+
+resolver = NativeResolver(nameservers=["9.9.9.9", "[2620:fe::fe]:53"], timeout=1.0, tries=2)
 async with AsyncClient(resolver=resolver) as c:
     r = await c.get("https://example.com/")
 ```
+
+:::
+::::
 
 * **No lookup threads, every lookup ends.** A lookup is a few non-blocking
   sockets and a timer on the I/O loop. It ends when it is answered, when
@@ -150,7 +170,7 @@ async with AsyncClient(resolver=resolver) as c:
   query and server; `None`: the system's (resolv.conf `options timeout:` /
   `attempts:`, else 2 s and 3). `rotate=True` spreads queries over the
   servers (`False`: as the system configures). Invalid values raise
-  `ValueError` / `TypeError` when the `AsyncResolver` is created.
+  `ValueError` / `TypeError` when the `NativeResolver` is created.
 * **Caching.** With `address_filter`, answers go into the client's DNS
   cache exactly like system-resolver answers: `dns_cache_ttl` and
   `clear_dns_cache()` apply. Without `address_filter`, a name is only

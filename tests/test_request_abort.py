@@ -15,7 +15,7 @@ import h2.errors
 import h2.events
 import h2.settings
 import pytest
-from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
 from wirehawk.exceptions import WirehawkError
 from wirehawk.web import (
     AccessLogConfig,
@@ -372,7 +372,7 @@ def test_abort_after_native_body_rejection_keeps_413(serve, caplog, mode):
 
     app.post("/", max_body_size=1)(upload if mode is ExecutionMode.AUTO else upload_sync)
     with caplog.at_level(logging.INFO), serve(app, mode=mode, access_log=AccessLogConfig(enabled=True)) as srv:
-        with Client(config=ClientConfig(trust_env=False)) as client:
+        with SyncClient(config=ClientConfig(trust_env=False)) as client:
             assert client.post(srv.url() + "/", content=b"ab").status_code == 413
     assert any('"POST / HTTP/1.1" 413 ' in line for line in access_lines(caplog))
 
@@ -548,7 +548,7 @@ async def test_http3_abort_resets_the_stream(serve, pki):
             async with c.stream("GET", base + "/mid") as r:
                 assert r.status_code == 200
                 with pytest.raises(WirehawkError):
-                    await r.aread()
+                    await r.read()
             r = await c.get(base + "/ok")
             assert r.text == "ok" and r.http_version == "HTTP/3"
             with pytest.raises(WirehawkError):

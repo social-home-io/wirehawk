@@ -8,10 +8,10 @@ from wirehawk import AddressBlockedError
 from wirehawk.client import (
     AddressFilter,
     AsyncClient,
-    Client,
     ClientConfig,
     IPAddress,
     Resolver,
+    SyncClient,
     is_public_address,
     normalize_address,
     public_address_only,
@@ -32,7 +32,7 @@ async def dns(host: str, port: int) -> list[IPAddress]:
 
 f: AddressFilter = public_address_only
 r: Resolver = dns
-with Client(address_filter=only_v4, resolver=static) as c:
+with SyncClient(address_filter=only_v4, resolver=static) as c:
     try:
         c.get("https://example.com")
     except AddressBlockedError as exc:
@@ -51,5 +51,5 @@ async def main() -> None:
 
 cached = ClientConfig(address_filter=f, dns_cache_ttl=30.0)
 uncached = ClientConfig(address_filter=f, dns_cache_ttl=None)
-with Client(config=cached) as cc:
+with SyncClient(config=cached) as cc:
     cc.clear_dns_cache(host="example.com")

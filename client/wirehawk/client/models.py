@@ -8,7 +8,7 @@ import warnings
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Self
 
 from wirehawk.exceptions import WirehawkError
 from wirehawk.http import URL, Address, Headers, http_version_label, reason_phrase
@@ -24,9 +24,11 @@ if TYPE_CHECKING:
     from .interceptor import NativeResponseLike
 
 __all__ = [
+    "AsyncResponse",
     "HTTPStatusError",
     "Request",
     "Response",
+    "SyncResponse",
     "ResponseNotRead",
     "StreamClosed",
     "StreamConsumed",
@@ -54,7 +56,12 @@ class Request:
 
 
 class HTTPStatusError(WirehawkError):
-    """Raised by :meth:`Response.raise_for_status` for 4xx/5xx responses."""
+    """Raised by ``raise_for_status()`` for 4xx/5xx responses.
+
+    :attr:`response` is a :class:`SyncResponse` for :class:`~wirehawk.client.SyncClient`
+    and an :class:`AsyncResponse` for :class:`~wirehawk.client.AsyncClient`
+    (typed as their common base, :class:`Response`).
+    """
 
     def __init__(self, message: str, *, request: Request, response: Response) -> None:
         super().__init__(message)
@@ -69,29 +76,31 @@ class TooManyRedirects(WirehawkError):
 class StreamConsumed(WirehawkError):
     """A streamed body was already iterated, so it cannot be read (again).
 
-    Call :meth:`Response.read` / :meth:`Response.aread` *before* iterating to
-    keep the body, or collect the chunks while iterating.
+    Call ``read()`` *before* iterating to keep the body, or collect the
+    chunks while iterating.
     """
 
 
 class StreamClosed(WirehawkError):
-    """A streamed body was closed (``Response.close()``) before it was read."""
+    """A streamed body was closed (``close()``) before it was read."""
 
 
 class ResponseNotRead(WirehawkError):
-    """``content`` / ``text`` / ``json()`` of a streamed response before :meth:`Response.read`."""
+    """``content`` / ``text`` / ``json()`` of a streamed response before ``read()``."""
 
 
 class Response:
-    """An HTTP response.
+    """The common base of :class:`SyncResponse` and :class:`AsyncResponse`.
 
-    For regular requests the body is already fully received (natively) and
-    available through :attr:`content`, :attr:`text` and :meth:`json`. For
-    streamed requests read it with :meth:`iter_bytes` / :meth:`aiter_bytes`.
+    Status, headers, URL, request, history, the received body (``content`` /
+    ``text`` / ``json()``) and :meth:`raise_for_status`. Reading a streamed
+    body (``read()``, ``iter_bytes()`` & co.) and closing it block in
+    ``SyncResponse`` and are awaited in ``AsyncResponse``, so they live only
+    there; neither subclasses the other. Use ``Response`` in annotations that
+    accept either form. Responses are created by the clients.
     """
 
     __slots__ = (
-        "_bridge",
         "_codec",
         "_content",
         "_headers",
@@ -112,20 +121,19 @@ class Response:
         *,
         elapsed: float,
         codec: JSONCodec = default_codec,
-        bridge: LoopBridge | None = None,
     ) -> None:
         self._native = native
         self.request = request
         self.status_code: int = native.status
         self.elapsed = timedelta(seconds=elapsed)
-        self.history: list[Response] = []
+        #: The redirect responses before this one (oldest first), of the same class.
+        self.history: list[Self] = []
         self._codec = codec
         self._headers: Headers | None = None
         self._tls: TLSInfo | None | Literal[False] = False  # False: not converted yet
         self._stream = native.stream
-        self._streamed = False  # iter_bytes()/aiter_bytes() started pulling from the stream
+        self._streamed = False  # iter_bytes() started pulling from the stream
         self._content: bytes | None = None if self._stream is not None else native.take_body()
-        self._bridge = bridge
 
     # ------------------------------------------------------------- metadata
     @property
@@ -188,7 +196,7 @@ class Response:
         """requests-compatible alias: status below 400."""
         return self.status_code < 400
 
-    def raise_for_status(self) -> Response:
+    def raise_for_status(self) -> Self:
         if self.status_code >= 400:
             kind = "Client error" if self.status_code < 500 else "Server error"
             raise HTTPStatusError(
@@ -208,7 +216,7 @@ class Response:
     def content(self) -> bytes:
         if self._content is None:
             self._check_readable()  # StreamConsumed / StreamClosed when it can no longer be read
-            raise ResponseNotRead("streamed response: call read() / aread() first")
+            raise ResponseNotRead("streamed response: call read() first")
         return self._content
 
     @property
@@ -232,119 +240,24 @@ class Response:
     def _check_readable(self) -> None:
         """Raise unless the unread streamed body can still be read."""
         if self._streamed:
-            raise StreamConsumed("the response body was already streamed (iter_bytes()/aiter_bytes())")
+            raise StreamConsumed("the response body was already streamed (iter_bytes())")
         if self._stream is None:
             raise StreamClosed("the streamed response was closed before its body was read")
 
-    def read(self) -> bytes:
-        """The complete body; for streamed responses it is received now (once)."""
-        if self._content is None:
-            self._check_readable()
-            self._content = b"".join(self.iter_bytes())
-        return self._content
-
-    async def aread(self) -> bytes:
-        if self._content is None:
-            self._check_readable()
-            self._content = b"".join([chunk async for chunk in self.aiter_bytes()])
-        return self._content
-
-    def iter_bytes(self) -> Iterator[bytes]:
-        if self._content is not None:
-            if self._content:
-                yield self._content
-            return
+    def _start_stream(self) -> Any:
+        """The native stream, marked as being consumed (after :meth:`_check_readable`)."""
         self._check_readable()
-        stream = self._stream
         self._streamed = True
-        while True:
-            try:
-                chunk = stream.read_sync()
-            except BaseException:
-                # ReadTimeout, a reset, Ctrl-C: the body can never be resumed,
-                # abandon it natively (like aiter_bytes()).
-                self.close()
-                raise
-            if not chunk:
-                self._stream = None
-                return
-            yield chunk
+        return self._stream
 
-    async def aiter_bytes(self) -> AsyncIterator[bytes]:
-        if self._content is not None:
-            if self._content:
-                yield self._content
-            return
-        self._check_readable()
-        if self._bridge is None:
-            raise WirehawkError("response was not produced by an AsyncClient")
-        stream = self._stream
-        bridge = self._bridge
-        self._streamed = True
-        while True:
-            fut = bridge.loop.create_future()
-            stream.read(bridge.native, fut)
-            try:
-                chunk = await fut
-            except BaseException:
-                # Cancelled (or failed): the iterator is gone and the body can
-                # never be resumed, so abandon it natively (closes the HTTP/1.1
-                # connection, resets the HTTP/2 or HTTP/3 stream).
-                self.close()
-                raise
-            if not chunk:
-                self._stream = None
-                return
-            yield chunk
+    def _text_decoder(self) -> codecs.IncrementalDecoder:
+        return codecs.getincrementaldecoder(self.encoding)(errors="replace")
 
-    def iter_text(self) -> Iterator[str]:
-        decoder = codecs.getincrementaldecoder(self.encoding)(errors="replace")
-        for chunk in self.iter_bytes():
-            text = decoder.decode(chunk)
-            if text:
-                yield text
-        tail = decoder.decode(b"", final=True)
-        if tail:
-            yield tail
-
-    async def aiter_text(self) -> AsyncIterator[str]:
-        decoder = codecs.getincrementaldecoder(self.encoding)(errors="replace")
-        async for chunk in self.aiter_bytes():
-            text = decoder.decode(chunk)
-            if text:
-                yield text
-        tail = decoder.decode(b"", final=True)
-        if tail:
-            yield tail
-
-    def iter_lines(self) -> Iterator[str]:
-        pending = ""
-        for text in self.iter_text():
-            pending += text
-            *lines, pending = pending.split("\n")
-            for line in lines:
-                yield line.rstrip("\r")
-        if pending:
-            yield pending
-
-    async def aiter_lines(self) -> AsyncIterator[str]:
-        pending = ""
-        async for text in self.aiter_text():
-            pending += text
-            *lines, pending = pending.split("\n")
-            for line in lines:
-                yield line.rstrip("\r")
-        if pending:
-            yield pending
-
-    def close(self) -> None:
-        """Abort an unfinished streamed body (frees the connection/stream)."""
+    def _close(self) -> None:
+        """Abort an unfinished streamed body natively; never blocks (both forms, internal callers)."""
         if self._stream is not None:
             self._stream.cancel()
             self._stream = None
-
-    async def aclose(self) -> None:
-        self.close()
 
     def __del__(self) -> None:
         # An unread streamed body holds a pool slot (HTTP/1.1 connection,
@@ -361,17 +274,167 @@ class Response:
         except Exception:  # interpreter shutdown, or a half-constructed response
             pass
 
-    def __enter__(self) -> Response:
+    def __repr__(self) -> str:
+        return f"<{type(self).__name__} [{self.status_code} {self.reason_phrase}] {self.http_version}>"
+
+
+def _split_lines(pending: str, text: str) -> tuple[list[str], str]:
+    """Complete lines (``\\r\\n`` or ``\\n`` stripped) of ``pending + text``, and the unterminated rest."""
+    *lines, rest = (pending + text).split("\n")
+    return [line.rstrip("\r") for line in lines], rest
+
+
+class SyncResponse(Response):
+    """An HTTP response of the blocking :class:`~wirehawk.client.SyncClient`.
+
+    For regular requests the body is already fully received (natively) and
+    available through :attr:`content`, :attr:`text` and :meth:`json`. For
+    streamed requests (``client.stream()``) read it with :meth:`read` or
+    :meth:`iter_bytes` / :meth:`iter_text` / :meth:`iter_lines`.
+    :class:`AsyncResponse` is the ``asyncio`` form, with the same methods.
+    """
+
+    __slots__ = ()
+
+    def read(self) -> bytes:
+        """The complete body; for streamed responses it is received now (once)."""
+        if self._content is None:
+            self._check_readable()
+            self._content = b"".join(self.iter_bytes())
+        return self._content
+
+    def iter_bytes(self) -> Iterator[bytes]:
+        """The body in chunks as they arrive (the whole body once if it was read already)."""
+        if self._content is not None:
+            if self._content:
+                yield self._content
+            return
+        stream = self._start_stream()
+        while True:
+            try:
+                chunk = stream.read_sync()
+            except BaseException:
+                # ReadTimeout, a reset, Ctrl-C: the body can never be resumed,
+                # abandon it natively.
+                self._close()
+                raise
+            if not chunk:
+                self._stream = None
+                return
+            yield chunk
+
+    def iter_text(self) -> Iterator[str]:
+        """The body decoded incrementally with :attr:`encoding`."""
+        decoder = self._text_decoder()
+        for chunk in self.iter_bytes():
+            text = decoder.decode(chunk)
+            if text:
+                yield text
+        tail = decoder.decode(b"", final=True)
+        if tail:
+            yield tail
+
+    def iter_lines(self) -> Iterator[str]:
+        """The body's lines, without their ``\\n`` / ``\\r\\n``."""
+        pending = ""
+        for text in self.iter_text():
+            lines, pending = _split_lines(pending, text)
+            yield from lines
+        if pending:
+            yield pending
+
+    def close(self) -> None:
+        """Abort an unfinished streamed body (frees the connection/stream)."""
+        self._close()
+
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc: object) -> None:
         self.close()
 
-    async def __aenter__(self) -> Response:
+
+class AsyncResponse(Response):
+    """An HTTP response of :class:`~wirehawk.client.AsyncClient`.
+
+    The ``asyncio`` form of :class:`SyncResponse`, with the same attributes and
+    method names: :meth:`read` and :meth:`close` are awaited, and
+    :meth:`iter_bytes` / :meth:`iter_text` / :meth:`iter_lines` are iterated
+    with ``async for``.
+    """
+
+    __slots__ = ("_bridge",)
+
+    def __init__(
+        self,
+        native: NativeResponseLike,
+        request: Request,
+        *,
+        elapsed: float,
+        bridge: LoopBridge,
+        codec: JSONCodec = default_codec,
+    ) -> None:
+        self._bridge = bridge
+        super().__init__(native, request, elapsed=elapsed, codec=codec)
+
+    async def read(self) -> bytes:
+        """The complete body; for streamed responses it is received now (once)."""
+        if self._content is None:
+            self._check_readable()
+            self._content = b"".join([chunk async for chunk in self.iter_bytes()])
+        return self._content
+
+    async def iter_bytes(self) -> AsyncIterator[bytes]:
+        """The body in chunks as they arrive (the whole body once if it was read already)."""
+        if self._content is not None:
+            if self._content:
+                yield self._content
+            return
+        stream = self._start_stream()
+        bridge = self._bridge
+        while True:
+            fut = bridge.loop.create_future()
+            stream.read(bridge.native, fut)
+            try:
+                chunk = await fut
+            except BaseException:
+                # Cancelled (or failed): the iterator is gone and the body can
+                # never be resumed, so abandon it natively (closes the HTTP/1.1
+                # connection, resets the HTTP/2 or HTTP/3 stream).
+                self._close()
+                raise
+            if not chunk:
+                self._stream = None
+                return
+            yield chunk
+
+    async def iter_text(self) -> AsyncIterator[str]:
+        """The body decoded incrementally with :attr:`encoding`."""
+        decoder = self._text_decoder()
+        async for chunk in self.iter_bytes():
+            text = decoder.decode(chunk)
+            if text:
+                yield text
+        tail = decoder.decode(b"", final=True)
+        if tail:
+            yield tail
+
+    async def iter_lines(self) -> AsyncIterator[str]:
+        """The body's lines, without their ``\\n`` / ``\\r\\n``."""
+        pending = ""
+        async for text in self.iter_text():
+            lines, pending = _split_lines(pending, text)
+            for line in lines:
+                yield line
+        if pending:
+            yield pending
+
+    async def close(self) -> None:
+        """Abort an unfinished streamed body (frees the connection/stream)."""
+        self._close()
+
+    async def __aenter__(self) -> Self:
         return self
 
     async def __aexit__(self, *exc: object) -> None:
-        self.close()
-
-    def __repr__(self) -> str:
-        return f"<Response [{self.status_code} {self.reason_phrase}] {self.http_version}>"
+        await self.close()

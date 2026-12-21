@@ -1,7 +1,7 @@
-"""The opt-in native DNS resolver: ClientConfig(resolver=AsyncResolver(...)).
+"""The opt-in native DNS resolver: ClientConfig(resolver=NativeResolver(...)).
 
 Lookups go to an in-process fake DNS server (UDP and TCP on 127.0.0.1) given
-through ``nameservers=``. Every behaviour is checked on both Client and
+through ``nameservers=``. Every behaviour is checked on both SyncClient and
 AsyncClient (the ``kind`` fixture).
 """
 
@@ -33,18 +33,18 @@ from wirehawk import (
 )
 from wirehawk.client import (
     AsyncClient,
-    AsyncResolver,
     Client,
     ClientConfig,
     HTTPVersion,
     Limits,
+    NativeResolver,
     ProxyConfig,
     Response,
     RetryConfig,
+    SyncClient,
     Timeout,
     public_address_only,
 )
-from wirehawk.client._base import BaseClient
 from wirehawk.web import Application, Request, WSMsgType, json_response
 from wirehawk.web import Response as WebResponse
 
@@ -231,23 +231,25 @@ def kind(request: pytest.FixtureRequest) -> str:
 
 
 class Driver:
-    """The same calls on a Client (in a worker thread) or an AsyncClient."""
+    """The same calls on a SyncClient (in a worker thread) or an AsyncClient."""
 
     def __init__(self, kind: str, config: ClientConfig) -> None:
-        self.client: Client | AsyncClient = Client(config=config) if kind == "sync" else AsyncClient(config=config)
+        self.client: SyncClient | AsyncClient = (
+            SyncClient(config=config) if kind == "sync" else AsyncClient(config=config)
+        )
 
     async def get(self, url: str, **kw: Any) -> Response:
         c = self.client
-        if isinstance(c, Client):
+        if isinstance(c, SyncClient):
             return await asyncio.to_thread(c.get, url, **kw)
         return await c.get(url, **kw)
 
     async def ws_echo(self, url: str, text: str) -> str:
         c = self.client
-        if isinstance(c, Client):
+        if isinstance(c, SyncClient):
 
             def run() -> str:
-                assert isinstance(c, Client)
+                assert isinstance(c, SyncClient)
                 with c.websocket(url) as ws:
                     ws.send_text(text)
                     return ws.receive_text()
@@ -258,17 +260,17 @@ class Driver:
             return await aws.receive_text()
 
     async def close(self) -> None:
-        if isinstance(self.client, Client):
+        if isinstance(self.client, SyncClient):
             await asyncio.to_thread(self.client.close)
         else:
-            await self.client.aclose()
+            await self.client.close()
 
 
 @asynccontextmanager
 async def driver(
     kind: str, dns: FakeDNSServer, resolver_kw: dict[str, Any] | None = None, **kw: Any
 ) -> AsyncIterator[Driver]:
-    resolver = AsyncResolver(nameservers=[dns.address], **(resolver_kw or {}))
+    resolver = NativeResolver(nameservers=[dns.address], **(resolver_kw or {}))
     d = Driver(kind, ClientConfig(trust_env=False, resolver=resolver, **kw))
     try:
         yield d
@@ -285,9 +287,9 @@ LOCAL = {"a": ["127.0.0.1"], "aaaa": ["::1"]}
 
 # ---------------------------------------------------------------- configuration
 def test_defaults_and_native_options() -> None:
-    o = AsyncResolver().to_native()
+    o = NativeResolver().to_native()
     assert (o.enabled, o.nameservers, o.timeout_ms, o.tries, o.rotate) == (True, [], 0, 0, False)
-    r = AsyncResolver(
+    r = NativeResolver(
         nameservers=["192.0.2.1", "192.0.2.2:5353", "2001:db8::1", "[2001:db8::2]:53"],
         timeout=0.25,
         tries=2,
@@ -296,7 +298,7 @@ def test_defaults_and_native_options() -> None:
     assert r.nameservers == ("192.0.2.1", "192.0.2.2:5353", "2001:db8::1", "[2001:db8::2]:53")
     o = r.to_native()
     assert (o.nameservers, o.timeout_ms, o.tries, o.rotate) == (list(r.nameservers), 250, 2, True)
-    assert hash(r) == hash(AsyncResolver(nameservers=list(r.nameservers), timeout=0.25, tries=2, rotate=True))
+    assert hash(r) == hash(NativeResolver(nameservers=list(r.nameservers), timeout=0.25, tries=2, rotate=True))
 
 
 @pytest.mark.parametrize(
@@ -338,10 +340,10 @@ def test_defaults_and_native_options() -> None:
 )
 def test_invalid_config(kw: dict[str, Any], exc: type[Exception] | None) -> None:
     if exc is None:
-        AsyncResolver(**kw)
+        NativeResolver(**kw)
         return
     with pytest.raises(exc):
-        AsyncResolver(**kw)
+        NativeResolver(**kw)
 
 
 def test_native_options_are_checked_again() -> None:
@@ -374,11 +376,11 @@ async def test_pool_without_native_resolver_refuses_resolve(kind: str) -> None:
 
 
 def test_both_clients_accept_it() -> None:
-    """Parity: the same config object for Client and AsyncClient; alone it does not pin."""
-    for cls in (Client, AsyncClient):
-        c = cls(resolver=AsyncResolver(), trust_env=False)
+    """Parity: the same config object for SyncClient and AsyncClient; alone it does not pin."""
+    for cls in (SyncClient, AsyncClient):
+        c = cls(resolver=NativeResolver(), trust_env=False)
         assert c._pinning is False
-        assert cls(resolver=AsyncResolver(), address_filter=allow_all)._pinning is True
+        assert cls(resolver=NativeResolver(), address_filter=allow_all)._pinning is True
         pool = c._pool_for(_url("http://a.test/"))
         assert pool is not None
 
@@ -537,14 +539,14 @@ async def test_unanswered_lookup_times_out_on_time(kind: str, filtered: bool) ->
 
 async def test_lookup_time_counts_against_the_connect_timeout(serve, kind: str, monkeypatch) -> None:
     budgets: list[float] = []
-    charge = BaseClient._charge_lookup
+    charge = Client._charge_lookup
 
     def spy(url: Any, options: Any, elapsed: float) -> Any:
         charged = charge(url, options, elapsed)
         budgets.append(charged.connect_timeout)
         return charged
 
-    monkeypatch.setattr(BaseClient, "_charge_lookup", staticmethod(spy))
+    monkeypatch.setattr(Client, "_charge_lookup", staticmethod(spy))
     with fake_dns({"svc.test": ("delay", 0.3, LOCAL)}) as dns, serve(make_app()) as srv:
         url = f"http://svc.test:{port_of(srv.url())}/"
         async with driver(kind, dns, address_filter=allow_all, timeout=Timeout(connect=1.0)) as c:
@@ -596,7 +598,7 @@ async def test_close_mid_lookup(kind: str, filtered: bool) -> None:
             kind,
             ClientConfig(
                 trust_env=False,
-                resolver=AsyncResolver(nameservers=[dns.address], timeout=0.1, tries=16),
+                resolver=NativeResolver(nameservers=[dns.address], timeout=0.1, tries=16),
                 timeout=Timeout(connect=10),
                 **extra,
             ),
@@ -677,7 +679,7 @@ async def test_pinned_retries_resolve_natively_within_total(kind: str, monkeypat
     refusal = ConnectError("first pinned dial refused")
     pins: list[list[str]] = []
     vetted: list[Any] = []
-    original = BaseClient._pool_for
+    original = Client._pool_for
 
     class RecordingPool:
         def __init__(self, pool: Any) -> None:
@@ -703,7 +705,7 @@ async def test_pinned_retries_resolve_natively_within_total(kind: str, monkeypat
         vetted.append(address)
         return True
 
-    monkeypatch.setattr(BaseClient, "_pool_for", lambda self, url: RecordingPool(original(self, url)))
+    monkeypatch.setattr(Client, "_pool_for", lambda self, url: RecordingPool(original(self, url)))
     with fake_dns({"svc.test": {"a": ["127.0.0.1"]}}) as dns, socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         sock.listen()  # TCP connects, but no response arrives before the deadline
@@ -845,7 +847,7 @@ async def test_many_concurrent_names_all_resolve(serve, kind: str) -> None:
         port = port_of(srv.url())
         async with driver(kind, dns, address_filter=allow_all, io_threads=1, limits=Limits(max_connections=400)) as c:
             client = c.client
-            if isinstance(client, Client):
+            if isinstance(client, SyncClient):
                 with ThreadPoolExecutor(max_workers=len(names)) as pool:
                     loop = asyncio.get_running_loop()
                     rs = await asyncio.gather(
