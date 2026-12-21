@@ -146,6 +146,8 @@ class _DispatchBase:
         ResponsePrepare.uninstall(self.app, self.prepare)
 
     def log_access(self, request: Request, response: StreamResponse | None, start: float) -> None:
+        """Log the finished exchange (and release its channel's response records, see :func:`_release`)."""
+        sent = _release(request)
         logger = self.access_log
         if logger is None:
             return
@@ -154,7 +156,7 @@ class _DispatchBase:
             return
         if request.aborted:
             response = None
-        elif response is not None and (sent := request._channel.response) is not None:
+        elif response is not None and sent is not None:
             # Another response went out complete before this one was returned
             # or raised (which could not be sent then): log the one the client got.
             response = sent
@@ -267,6 +269,7 @@ class AsyncDispatcher(_DispatchBase):
                     await self._close_websocket(request, CloseCode.NORMAL)
         except asyncio.CancelledError:
             request._channel.abort()
+            _release(request)
             raise
         except Exception as exc:
             if request._channel.aborted:
@@ -434,6 +437,21 @@ def _abort(request: Request) -> None:
     if request._websocket is not None:
         request._websocket.abort()
     request._channel.abort()
+    _release(request)
+
+
+def _release(request: Request) -> StreamResponse | None:
+    """The exchange is over: drop the channel's references to responses; returns the one that was sent.
+
+    A prepared stream holds its channel, so a channel pointing back at it
+    (``response``, ``prepare_state``) would leave the channel, its native
+    exchange and the response to the cyclic garbage collector.
+    """
+    channel = request._channel
+    sent: StreamResponse | None = channel.response
+    channel.response = None
+    channel.prepare_state = None
+    return sent
 
 
 def _send_error_sync(d: _DispatchBase, request: SyncRequest, exc: Exception) -> StreamResponse | None:

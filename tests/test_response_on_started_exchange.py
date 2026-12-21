@@ -12,6 +12,7 @@ log says ``aborted``.
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import socket
 import threading
@@ -512,3 +513,71 @@ async def test_response_returned_after_a_websocket_upgrade_is_ignored(serve, cap
     lines = access_lines(caplog)
     for p in paths:
         assert any(f'"GET {p} HTTP/1.1" 101 ' in line for line in lines), (p, lines)
+
+
+# ------------------------------------------------------------------ lifetime
+def lifetime_app(mode: ExecutionMode, hooks: bool) -> Application:
+    app = Application()
+    if hooks:  # on_response_prepare state is recorded on the channel too
+        app.on_response_prepare.append(lambda request, response: None)
+
+    @app.get("/sync-manual")
+    def sync_manual(request: SyncRequest) -> StreamResponse:
+        resp = SyncStreamResponse()
+        resp.prepare(request)
+        resp.write(b"x")
+        return resp
+
+    @app.get("/sync-content")
+    def sync_content(request: SyncRequest) -> StreamResponse:
+        return StreamResponse(content=[b"x"])
+
+    if mode is ExecutionMode.AUTO:
+
+        @app.get("/async-manual")
+        async def async_manual(request: AsyncRequest) -> StreamResponse:
+            resp = AsyncStreamResponse()
+            await resp.prepare(request)
+            await resp.write(b"x")
+            await resp.write_eof()
+            return resp
+
+        @app.get("/async-content")
+        async def async_content(request: AsyncRequest) -> StreamResponse:
+            return StreamResponse(content=[b"x"])
+
+    return app
+
+
+def live_exchange_objects() -> int:
+    from wirehawk.web._channel import AsyncChannel, SyncChannel
+
+    return sum(isinstance(o, AsyncChannel | SyncChannel | StreamResponse) for o in gc.get_objects())
+
+
+@pytest.mark.parametrize("hooks", [False, True], ids=["plain", "hooks"])
+@pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
+def test_streamed_exchanges_are_freed_without_the_cycle_collector(serve, caplog, mode, hooks):
+    # Regression: the channel pointed back at the stream that holds it, so every
+    # streamed exchange (channel, native exchange, response) waited for the cyclic GC.
+    n = 30
+    paths = ["/sync-manual", "/sync-content"]
+    if mode is ExecutionMode.AUTO:
+        paths += ["/async-manual", "/async-content"]
+    cfg = AccessLogConfig(enabled=True)
+    with caplog.at_level(logging.INFO), serve(lifetime_app(mode, hooks), mode=mode, access_log=cfg) as srv:
+        port = srv.server.addresses[0].port
+        assert http1_ok(port, paths[0]).endswith(b"\r\n1\r\nx\r\n0\r\n\r\n")  # warm up
+        wait_for(lambda: len(access_lines(caplog)) >= 1)
+        gc.collect()
+        gc.disable()
+        try:
+            before = live_exchange_objects()
+            for p in paths:
+                for _ in range(n):
+                    assert http1_ok(port, p).endswith(b"\r\n1\r\nx\r\n0\r\n\r\n"), p
+            wait_for(lambda: len(access_lines(caplog)) >= 1 + n * len(paths))
+            leaked = live_exchange_objects() - before
+        finally:
+            gc.enable()
+    assert leaked <= 3, f"{leaked} channels/responses alive after {n * len(paths)} exchanges"
