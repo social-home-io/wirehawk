@@ -110,29 +110,14 @@ async def outcome(task: asyncio.Task[Response], started: float) -> tuple[type[Ba
     return r.status_code, time.monotonic() - started
 
 
-@pytest.fixture
-def refused_port() -> Iterator[int]:
-    """Reserve a TCP port that refuses new connections on Linux and macOS."""
-    # XNU silently drops SYNs matching a bound, unconnected socket (TCPS_CLOSED).
-    # An established connection holds its source port against other pytest workers
-    # but only matches its own peer. New dials to that port get a reset.
-    with socket.create_server(("127.0.0.1", 0)) as listener, socket.socket() as client:
-        listener.settimeout(2)
-        client.settimeout(2)
-        client.bind(("127.0.0.1", 0))
-        client.connect(listener.getsockname())
-        with listener.accept()[0]:
-            yield int(client.getsockname()[1])
-
-
-def test_refused_port_is_reserved_and_refuses_connections(refused_port: int) -> None:
+def test_refused_port_is_reserved(refused_port: int) -> None:
     endpoint = ("127.0.0.1", refused_port)
     with socket.socket() as competitor, pytest.raises(OSError) as error:
         competitor.bind(endpoint)
     assert error.value.errno == errno.EADDRINUSE
-    with socket.socket() as probe:
+    with socket.socket() as probe, pytest.raises(ConnectionRefusedError):
         probe.settimeout(1)
-        assert probe.connect_ex(endpoint) == errno.ECONNREFUSED
+        probe.connect(endpoint)
 
 
 def pin_to_loopback(host: str, port: int) -> list[str]:

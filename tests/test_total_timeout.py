@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import math
-import socket
 import threading
 import time
 from typing import ClassVar
@@ -254,30 +253,22 @@ def test_total_covers_streamed_body_sync(serve):
 
 
 # ------------------------------------------------- connecting and the pool
-def _refused_port() -> int:
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()  # nothing listens there: connections are refused at once
-    return port
-
-
-async def test_total_spans_connect_retries_async():
+async def test_total_spans_connect_retries_async(refused_port: int) -> None:
     cfg = config(0.4, retries=RetryConfig(connect_retries=10, backoff_factor=0.2))
     async with AsyncClient(config=cfg) as c:
         start = time.monotonic()
         with pytest.raises(TotalTimeout):
-            await c.get(f"http://127.0.0.1:{_refused_port()}/")
+            await c.get(f"http://127.0.0.1:{refused_port}/")
         # Without the deadline the backoff alone would sleep 0.2 * (2**10 - 1) s.
         assert time.monotonic() - start < 1.0
 
 
-def test_total_spans_connect_retries_sync():
+def test_total_spans_connect_retries_sync(refused_port: int) -> None:
     cfg = config(0.4, retries=RetryConfig(connect_retries=10, backoff_factor=0.2))
     with SyncClient(config=cfg) as c:
         start = time.monotonic()
         with pytest.raises(TotalTimeout):
-            c.get(f"http://127.0.0.1:{_refused_port()}/")
+            c.get(f"http://127.0.0.1:{refused_port}/")
         assert time.monotonic() - start < 1.0
 
 
@@ -369,18 +360,18 @@ async def test_huge_phase_timeouts_do_not_expire_async(serve, seconds):
 
 
 # ------------------------------------------------ retries keep their cause
-def test_total_keeps_last_connect_error_as_cause_sync():
+def test_total_keeps_last_connect_error_as_cause_sync(refused_port: int) -> None:
     cfg = config(0.3, retries=RetryConfig(connect_retries=10, backoff_factor=0.1))
     with SyncClient(config=cfg) as c, pytest.raises(TotalTimeout) as info:
-        c.get(f"http://127.0.0.1:{_refused_port()}/")
+        c.get(f"http://127.0.0.1:{refused_port}/")
     assert isinstance(info.value.__cause__, ConnectError)
 
 
-async def test_total_keeps_last_connect_error_as_cause_async():
+async def test_total_keeps_last_connect_error_as_cause_async(refused_port: int) -> None:
     cfg = config(0.3, retries=RetryConfig(connect_retries=10, backoff_factor=0.1))
     async with AsyncClient(config=cfg) as c:
         with pytest.raises(TotalTimeout) as info:
-            await c.get(f"http://127.0.0.1:{_refused_port()}/")
+            await c.get(f"http://127.0.0.1:{refused_port}/")
     assert isinstance(info.value.__cause__, ConnectError)
 
 

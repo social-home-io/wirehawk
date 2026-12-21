@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import gc
 import inspect
-import socket
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -148,14 +147,6 @@ def cfg() -> ClientConfig:
 def srv(serve):
     with serve(make_app()) as s:
         yield s
-
-
-def free_port() -> int:
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
 
 
 # ======================================================= Response (offline)
@@ -529,11 +520,10 @@ def test_auth_flow_with_redirect(srv, cfg):
         assert r.status_code == 302 and "authorization" not in r.request.headers
 
 
-def test_connect_retries_then_fails(cfg):
-    port = free_port()
+def test_connect_retries_then_fails(cfg: ClientConfig, refused_port: int) -> None:
     with SyncClient(cfg, retries=RetryConfig(connect_retries=2, backoff_factor=0.0)) as c:
         with pytest.raises(ConnectError):
-            c.get(f"http://127.0.0.1:{port}/")
+            c.get(f"http://127.0.0.1:{refused_port}/")
 
 
 def test_closed_client_refuses_requests(srv, cfg):
@@ -723,14 +713,13 @@ async def test_async_stream_and_redirect_chain(srv, cfg):
         assert r.json()["headers"]["authorization"] == "Basic dTpw"
 
 
-async def test_async_connect_retries_and_closed(cfg):
-    port = free_port()
+async def test_async_connect_retries_and_closed(cfg: ClientConfig, refused_port: int) -> None:
     c = AsyncClient(cfg, retries=RetryConfig(connect_retries=1, backoff_factor=0.0))
     with pytest.raises(ConnectError):
-        await c.get(f"http://127.0.0.1:{port}/")
+        await c.get(f"http://127.0.0.1:{refused_port}/")
     await c.close()
     with pytest.raises(RuntimeError, match="client is closed"):
-        await c.get(f"http://127.0.0.1:{port}/")
+        await c.get(f"http://127.0.0.1:{refused_port}/")
 
 
 async def test_async_websocket_headers_and_rogue_subprotocol(srv, cfg):

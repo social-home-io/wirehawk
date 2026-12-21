@@ -416,14 +416,10 @@ def _wait_for_pids(port: int, want: Callable[[set[int]], bool], seen: set[int]) 
             time.sleep(0.02)
 
 
-@pytest.fixture
-def worker_port() -> Iterator[int]:
-    # Reserve the port across process startup. Only the workers (which also
-    # set SO_REUSEPORT) listen, so the reservation never accepts a request.
-    with socket.socket() as sock:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-        sock.bind(("127.0.0.1", 0))
-        yield sock.getsockname()[1]
+def test_worker_port_refuses_connections_before_startup(worker_port: int) -> None:
+    with socket.socket() as probe, pytest.raises(ConnectionRefusedError):
+        probe.settimeout(1)
+        probe.connect(("127.0.0.1", worker_port))
 
 
 def test_real_workers_share_port_restart_and_stop_on_sigterm(tmp_path: Path, worker_port: int) -> None:
