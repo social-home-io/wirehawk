@@ -1154,6 +1154,41 @@ def test_streaming_413_prepare_hooks(serve, mode: ExecutionMode, sync: bool, ope
     assert rec.seen == []
 
 
+@pytest.mark.parametrize(
+    ("sync", "mode"), [(False, ExecutionMode.AUTO), (True, ExecutionMode.AUTO), (True, ExecutionMode.THREADED)]
+)
+@pytest.mark.parametrize("kind", ["raise", "return", "unmatched"])
+@pytest.mark.parametrize("error", [RuntimeError, HTTPForbidden])
+def test_http_error_hook_failure_retries_once(serve, sync, mode, kind, error):
+    app = Application()
+    statuses = []
+
+    def hook(request: Request, response: StreamResponse) -> None:
+        statuses.append(response.status)
+        if response.status != 500:
+            response.headers["X-Discard"] = "yes"
+            raise error()
+
+    def conflict(request: SyncRequest) -> HTTPConflict:
+        if kind == "raise":
+            raise HTTPConflict()
+        return HTTPConflict()
+
+    async def async_conflict(request: AsyncRequest) -> HTTPConflict:
+        if kind == "raise":
+            raise HTTPConflict()
+        return HTTPConflict()
+
+    app.on_response_prepare.append(hook)
+    if kind != "unmatched":
+        app.get("/")(conflict if sync else async_conflict)
+    with serve(app, mode=mode) as srv:
+        out = raw_request(srv.server.addresses[0].port, b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    assert statuses == [404 if kind == "unmatched" else 409, 500]
+    assert out.startswith(b"HTTP/1.1 500") and out.endswith(b"500: Internal Server Error")
+    assert b"x-discard" not in out.lower()
+
+
 @pytest.mark.parametrize("sync", [False, True])
 async def test_prepare_after_release_does_not_retain_stream(sync):
     import gc
@@ -1212,6 +1247,34 @@ async def test_prepare_after_release_does_not_retain_stream(sync):
         if enabled:
             gc.enable()
         dispatcher.close()
+
+
+@pytest.mark.parametrize(
+    ("sync", "mode"), [(False, ExecutionMode.AUTO), (True, ExecutionMode.AUTO), (True, ExecutionMode.THREADED)]
+)
+def test_returned_http_exception_reaches_middleware_as_response(serve, sync, mode):
+    def decorate(response: Response) -> Response:
+        response.headers["X-Status"] = str(response.status)
+        return response
+
+    async def middleware(request, handler):
+        return decorate(await handler(request))
+
+    def sync_middleware(request, handler):
+        return decorate(handler(request))
+
+    app = Application(middlewares=[sync_middleware if mode == ExecutionMode.THREADED else middleware])
+
+    def conflict(request: SyncRequest) -> HTTPConflict:
+        return HTTPConflict(text="conflict")
+
+    async def async_conflict(request: AsyncRequest) -> HTTPConflict:
+        return HTTPConflict(text="conflict")
+
+    app.get("/")(conflict if sync else async_conflict)
+    with serve(app, mode=mode) as srv, SyncClient(config=CFG) as client:
+        response = client.get(srv.url())
+        assert (response.status_code, response.text, response.headers["X-Status"]) == (409, "conflict", "409")
 
 
 @pytest.mark.parametrize("sync", [False, True])

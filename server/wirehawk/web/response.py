@@ -423,7 +423,7 @@ class SyncStreamResponse(StreamResponse):
 class Response(StreamResponse):
     """A response with a complete body."""
 
-    __slots__ = ("body",)
+    __slots__ = ("_from_http_exception", "body")
 
     def __init__(
         self,
@@ -447,6 +447,7 @@ class Response(StreamResponse):
             if charset and "charset=" not in content_type:
                 content_type = f"{content_type}; charset={charset}"
             self.headers["Content-Type"] = content_type
+        self._from_http_exception = False
         self.body: bytes | bytearray | memoryview = body if body is not None else b""
 
     @property
