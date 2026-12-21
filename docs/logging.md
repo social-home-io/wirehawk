@@ -27,8 +27,13 @@ def with_agent(request: Request, response: StreamResponse | None, duration: floa
 config = ServerConfig(access_log=AccessLogConfig(enabled=True, formatter=with_agent))
 ```
 
-The formatter runs on the event loop or a handler thread, after the response
-was sent: keep it fast, thread-safe and non-blocking. It is responsible for
+For a plain HTTP/2 `Response`, the server logs the outcome of the header
+write. A failed write or a client cancellation before the write shows
+`aborted`. The handler can finish before that line appears, and the log
+does not wait for the client to consume the body.
+
+The formatter runs on the event loop or a handler thread. Keep it fast,
+thread-safe and non-blocking. It is responsible for
 escaping what the client controls (path, headers, query): pass such values
 through `log_safe()`, which escapes quotes, backslashes, CR/LF and other control
 characters so a request cannot forge log lines (`format_access_log` already

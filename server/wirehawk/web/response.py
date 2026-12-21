@@ -15,7 +15,7 @@ from email.utils import format_datetime, parsedate_to_datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO
 
-from wirehawk.exceptions import ConnectionClosedError
+from wirehawk.exceptions import ConnectionClosedError, InvalidRequestError
 from wirehawk.http import Headers, HeadersInput, reason_phrase
 from wirehawk.http.cookies import SameSite, SetCookie
 from wirehawk.json import JSONCodec, default_codec
@@ -216,7 +216,7 @@ class StreamResponse:
 
         ``send``: the server sends a returned response, which another one may
         have started meanwhile (while the hooks ran): ``False`` if so (see
-        :meth:`_abort_started`). An explicit ``prepare()`` fails in the core instead.
+        :meth:`_abort_started`). An explicit ``prepare()`` raises on refusal.
         """
         prep = request.app._response_prepare
         if prep is not None:
@@ -225,7 +225,11 @@ class StreamResponse:
             return False
         ch = self._channel = request._channel
         self._prepared = True
-        await ch.start(self.status, self._wire_headers())
+        if not await ch.start(self.status, self._wire_headers()):
+            if not send:
+                raise InvalidRequestError("response already started")
+            request.abort()
+            return False
         ch.response = self
         if not send:
             self._check_released(request)
@@ -240,7 +244,11 @@ class StreamResponse:
             return False
         ch = self._channel = request._channel
         self._prepared = True
-        ch.start(self.status, self._wire_headers())
+        if not ch.start(self.status, self._wire_headers()):
+            if not send:
+                raise InvalidRequestError("response already started")
+            request.abort()
+            return False
         ch.response = self
         if not send:
             self._check_released(request)
@@ -454,16 +462,12 @@ class Response(StreamResponse):
     def text(self) -> str:
         return bytes(self.body).decode("utf-8", errors="replace")
 
-    def _begin_response(self, request: Request) -> bool:
-        if self._abort_started(request):  # again: a stream may have started while the hooks ran
-            return False
-        self._prepared = self._eof = True
-        request._channel.response = self
-        return True
-
     def _respond(self, request: Request) -> None:
-        if self._begin_response(request):
-            request._channel.respond(self.status, self._wire_headers(), self.body)
+        if self._abort_started(request):  # again: a stream may have started while the hooks ran
+            return
+        self._prepared = self._eof = True
+        ch = request._channel
+        ch.respond(self.status, self._wire_headers(), self.body)
 
     async def _send_async(self, request: AsyncRequest) -> None:
         if self._abort_started(request):
@@ -471,11 +475,7 @@ class Response(StreamResponse):
         prep = request.app._response_prepare
         if prep is not None:
             await self._arun_hooks(prep, request)
-        if request.app.config.access_log.enabled and request._channel.exchange.version == "2":
-            if self._begin_response(request):
-                await request._channel.respond_logged(self.status, self._wire_headers(), self.body)
-        else:
-            self._respond(request)
+        self._respond(request)
 
     def _send_sync(self, request: SyncRequest) -> None:
         if self._abort_started(request):
@@ -483,11 +483,7 @@ class Response(StreamResponse):
         prep = request.app._response_prepare
         if prep is not None:
             self._run_hooks(prep, request)
-        if request.app.config.access_log.enabled and request._channel.exchange.version == "2":
-            if self._begin_response(request):
-                request._channel.respond_logged(self.status, self._wire_headers(), self.body)
-        else:
-            self._respond(request)
+        self._respond(request)
 
 
 def json_response(
@@ -671,7 +667,6 @@ class FileResponse(StreamResponse):
         if self._abort_started(request):
             return False
         self._prepared = self._eof = True
-        request._channel.response = self
         return True
 
     async def _send_async(self, request: AsyncRequest) -> None:
@@ -698,7 +693,9 @@ class FileResponse(StreamResponse):
             return
         if not self._claim(request):
             return
-        await ch.start(status, headers)
+        if not await ch.start(status, headers):
+            request.abort()
+            return
         file = _ExecutorFile(loop, self.path)
         try:
             await file.open(plan.offset)
@@ -736,7 +733,9 @@ class FileResponse(StreamResponse):
             return
         if not self._claim(request):
             return
-        ch.start(status, headers)
+        if not ch.start(status, headers):
+            request.abort()
+            return
         with self.path.open("rb") as f:
             f.seek(plan.offset)
             remaining = plan.length

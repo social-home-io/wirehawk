@@ -447,7 +447,9 @@ Both classes behave the same:
   for the rest of the 200, and the access log shows `aborted`, not the
   replacement's status. This holds even when the stream starts while the
   replacement is still running its `on_response_prepare` hooks or reading its
-  file. If the stream was complete already (`write_eof()` returned), the
+  file, or when another thread starts the stream just as the server submits
+  the replacement. A refused replacement does not log a handler error.
+  If the stream was complete already (`write_eof()` returned), the
   client has its whole response: nothing is aborted, the replacement is
   dropped and the access log shows the stream's status. Sync and async
   handlers and middlewares behave alike.
@@ -516,7 +518,11 @@ headers are too large to encode, the server resets that stream with
 `INTERNAL_ERROR`. Other streams remain usable. A pending `prepare()` on
 either a sync or an async streaming response raises `ConnectionClosedError`.
 When HTTP/2 rejects the headers, the access log shows `aborted` for both
-a plain `Response` and a streaming response.
+a plain `Response` and a streaming response. Returning a plain `Response`
+releases the handler without waiting for a socket write. With access logging
+enabled, the server records the result when the header write completes.
+If the client cancels before the server can send the headers, the access
+log shows `aborted` and the server skips the error page.
 
 After the final GOAWAY, the server sends TLS `close_notify` where applicable,
 half-closes the socket and drains unread input for up to two seconds or

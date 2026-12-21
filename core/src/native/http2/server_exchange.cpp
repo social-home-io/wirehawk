@@ -130,8 +130,9 @@ void Impl::respond(int32_t id, int status, Headers headers, Payload body, h2::Do
   if (!build_head(s->ex->head.method, status, headers, static_cast<int64_t>(body.size), nv, f)) {
     if (done)
       done(Error::make(ErrorKind::invalid, "invalid status or header (CR/LF/NUL or bad name)"));
-    else
-      reset_stream(id, NGHTTP2_INTERNAL_ERROR);  // nobody to tell: don't leave the stream hanging
+    // An access-log notification only observes the outcome. It cannot
+    // submit a replacement or reset a rejected response.
+    if (notify_head || !done) reset_stream(id, NGHTTP2_INTERNAL_ERROR);
     return;
   }
   s->head_only = f.no_content;
@@ -173,9 +174,10 @@ void Impl::start_response(int32_t id, int status, Headers headers, h2::DoneFn do
   if (s->head_only) s->out_eof = true;
   int rv = submit(s, nv, !s->head_only);
   if (rv != 0) {
-    if (SStream* s2 = find(id); s2 && s2->head_done) {
+    if (SStream* s2 = find(id)) {
       auto d = std::move(s2->head_done);
-      d(Error::make(ErrorKind::closed, "http2: " + h2::error_string(rv)));
+      reset_stream(id, NGHTTP2_INTERNAL_ERROR);
+      if (d) d(Error::make(ErrorKind::closed, "http2: " + h2::error_string(rv)));
     }
   }
 }

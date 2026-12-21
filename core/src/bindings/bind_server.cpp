@@ -29,6 +29,10 @@ void check_status(int status) {
 // The handler could not take the exchange: answer 500, or drop the
 // connection/stream when a response is already under way. Thread-safe.
 void fail_exchange(const ExPtr& ex) {
+  if (!ex->try_claim_response()) {
+    ex->abort();
+    return;
+  }
   ex->respond(500, {}, wh::Payload::from_string("Internal Server Error"), [ex](wh::Error e) {
     if (e) ex->abort();
   });
@@ -329,46 +333,44 @@ void init_server(nb::module_& m) {
         if (!e.peer.tls) return nb::none();
         return nb::cast(*e.peer.tls);
       }, nb::for_getter(nb::sig("def tls(self, /) -> TlsInfo | None")))
-      .def("respond", [](ExPtr ex, int status, nb::handle headers, nb::handle body) {
+      .def("respond", [](ExPtr ex, int status, nb::handle headers, nb::handle body,
+                         std::shared_ptr<Bridge> bridge, nb::handle on_head) {
         check_status(status);
         wh::Headers h = response_headers(headers);
         wh::Payload p = to_payload(body);
-        ex->respond(status, std::move(h), std::move(p), nullptr);
+        wh::Exchange::DoneCb done;
+        if (!on_head.is_none()) {
+          if (!bridge) throw nb::value_error("on_head requires a bridge");
+          // Report the head result on the loop, never on the I/O thread.
+          // Neither the handler nor a worker waits for socket writability.
+          done = [bridge, cb = ref(on_head)](wh::Error e) {
+            bridge->post([cb, sent = !e] { cb->get()(sent); });
+          };
+        }
+        if (!ex->try_claim_response()) return false;
+        ex->respond(status, std::move(h), std::move(p), std::move(done), /*notify_head=*/true);
+        return true;
       }, nb::arg("status"), nb::arg("headers"), nb::arg("body").none(),
-         nb::sig("def respond(self, status: int, headers: " WH_HEADERS ", body: " WH_BODY " | None) -> None"))
-      .def("respond_logged", [](ExPtr ex, int status, nb::handle headers, nb::handle body,
-                                 std::shared_ptr<Bridge> b, nb::handle fut) {
-        check_status(status);
-        wh::Headers h = response_headers(headers);
-        wh::Payload p = to_payload(body);
-        op_async(b, fut, [&](wh::Exchange::DoneCb cb) {
-          ex->respond(status, std::move(h), std::move(p), std::move(cb), /*notify_head=*/true);
-        });
-      }, nb::arg("status"), nb::arg("headers"), nb::arg("body").none(), nb::arg("bridge"), nb::arg("future"),
-         nb::sig("def respond_logged(self, status: int, headers: " WH_HEADERS ", body: " WH_BODY
-                 " | None, bridge: Bridge, future: " WH_FUTURE("None") ") -> None"))
-      .def("respond_logged_sync", [](ExPtr ex, int status, nb::handle headers, nb::handle body) {
-        check_status(status);
-        wh::Headers h = response_headers(headers);
-        wh::Payload p = to_payload(body);
-        op_sync([&](wh::Exchange::DoneCb cb) {
-          ex->respond(status, std::move(h), std::move(p), std::move(cb), /*notify_head=*/true);
-        });
-      }, nb::arg("status"), nb::arg("headers"), nb::arg("body").none(),
-         nb::sig("def respond_logged_sync(self, status: int, headers: " WH_HEADERS ", body: " WH_BODY " | None) -> None"))
+         nb::arg("bridge") = nb::none(), nb::arg("on_head") = nb::none(),
+         nb::sig("def respond(self, status: int, headers: " WH_HEADERS ", body: " WH_BODY
+                 " | None, bridge: Bridge | None = None, on_head: collections.abc.Callable[[bool], None] | None = None) -> bool"))
       .def("start_response", [](ExPtr ex, int status, nb::handle headers, std::shared_ptr<Bridge> b, nb::handle fut) {
         check_status(status);
         wh::Headers h = response_headers(headers);
+        if (!ex->try_claim_response()) return false;
         op_async(b, fut, [&](wh::Exchange::DoneCb cb) { ex->start_response(status, std::move(h), std::move(cb)); });
+        return true;
       }, nb::arg("status"), nb::arg("headers"), nb::arg("bridge"), nb::arg("future").none(),
          nb::sig("def start_response(self, status: int, headers: " WH_HEADERS ", bridge: Bridge, future: "
-                 WH_FUTURE("None") " | None) -> None"))
+                 WH_FUTURE("None") " | None) -> bool"))
       .def("start_response_sync", [](ExPtr ex, int status, nb::handle headers) {
         check_status(status);
         wh::Headers h = response_headers(headers);
+        if (!ex->try_claim_response()) return false;
         op_sync([&](wh::Exchange::DoneCb cb) { ex->start_response(status, std::move(h), std::move(cb)); });
+        return true;
       }, nb::arg("status"), nb::arg("headers"),
-         nb::sig("def start_response_sync(self, status: int, headers: " WH_HEADERS ") -> None"))
+         nb::sig("def start_response_sync(self, status: int, headers: " WH_HEADERS ") -> bool"))
       .def("write", [](ExPtr ex, nb::handle data, std::shared_ptr<Bridge> b, nb::handle fut) {
         wh::Payload p = to_payload(data);
         op_async(b, fut, [&](wh::Exchange::DoneCb cb) { ex->write(std::move(p), std::move(cb)); });
@@ -413,6 +415,7 @@ void init_server(nb::module_& m) {
                                   nb::handle fut) {
         wh::Headers h = response_headers(headers);
         auto f = ref(fut);
+        if (!ex->try_claim_response()) raise_error(wh::Error::make(wh::ErrorKind::invalid, "response already started"));
         ex->accept_websocket(std::move(h), opts, [b, f](std::shared_ptr<wh::WebSocket> ws, wh::Error e) {
           b->post([f, ws = std::move(ws), e = std::move(e)] {
             settle(f->get(), [&] {
@@ -435,6 +438,7 @@ void init_server(nb::module_& m) {
           wh::Error e;
         };
         auto slot = std::make_shared<wh::SyncSlot<R>>();
+        if (!ex->try_claim_response()) raise_error(wh::Error::make(wh::ErrorKind::invalid, "response already started"));
         ex->accept_websocket(std::move(h), opts,
                              [slot](std::shared_ptr<wh::WebSocket> ws, wh::Error e) { slot->set(R{std::move(ws), std::move(e)}); });
         R r = wait_slot(slot);

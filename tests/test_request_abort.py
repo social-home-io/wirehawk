@@ -599,6 +599,94 @@ def test_http2_unsent_headers(serve, mode, caplog, streaming):
             assert c.ended(other)
         finally:
             c.close()
+    assert len(access_lines(caplog)) == 2
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+@pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
+def test_http2_logged_responses_release_worker(serve, mode):
+    app = Application()
+    body = bytes(4 * 1024 * 1024)
+    started = threading.Event()
+    remaining = 12
+
+    @app.get("/large")
+    def large(request: SyncRequest) -> Response:
+        nonlocal remaining
+        remaining -= 1  # one worker
+        if remaining == 0:
+            started.set()
+        return Response(body=body)
+
+    @app.get("/ok")
+    def ok(request: SyncRequest) -> Response:
+        return Response(text="ok")
+
+    with serve(app, mode=mode, handler_threads=1, access_log=AccessLogConfig(enabled=True)) as srv:
+        port = srv.server.addresses[0].port
+        slow = H2Conn(port, rcvbuf=4096)
+        try:
+            slow.conn.update_settings({h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: 2**31 - 1})
+            slow.conn.increment_flow_control_window(2**30)
+            for _ in range(remaining):
+                slow.get("/large")
+            assert started.wait(2)
+            # The first connection never reads. Later HEADERS queue behind a stalled write.
+            other = H2Conn(port)
+            try:
+                other.sock.settimeout(2)
+                sid = other.get("/ok")
+                other.until(lambda: other.ended(sid))
+                assert other.ended(sid)
+            finally:
+                other.close()
+        finally:
+            slow.close()
+
+
+@pytest.mark.parametrize("form", ["async", "sync", "threaded"])
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_http2_cancel_before_logged_response(serve, caplog, form, disconnect):
+    app = Application()
+    started = threading.Event()
+    release = threading.Event()
+
+    async def async_handler(request: AsyncRequest) -> Response:
+        started.set()
+        assert await asyncio.to_thread(release.wait, 5)
+        return Response(text="late")
+
+    def sync_handler(request: SyncRequest) -> Response:
+        started.set()
+        assert release.wait(5)
+        return Response(text="late")
+
+    app.get("/")(async_handler if form == "async" else sync_handler)
+    mode = ExecutionMode.THREADED if form == "threaded" else ExecutionMode.AUTO
+    with caplog.at_level(logging.INFO), serve(app, mode=mode, access_log=AccessLogConfig(enabled=True)) as srv:
+        c = H2Conn(srv.server.addresses[0].port)
+        try:
+            sid = c.get("/")
+            assert started.wait(2)
+            if disconnect:
+                c.close()
+                wait_for(lambda: srv.server.connection_count == 0, timeout=2)
+                assert srv.server.connection_count == 0
+            else:
+                # The PING acknowledgement proves the server saw CANCEL.
+                c.conn.reset_stream(sid, h2.errors.ErrorCodes.CANCEL)
+                c.conn.ping(b"barrier!")
+                c.sock.sendall(c.conn.data_to_send())
+                c.until(lambda: any(isinstance(e, h2.events.PingAckReceived) for e in c.events))
+                assert not c.closed
+            release.set()
+            wait_for(lambda: bool(access_lines(caplog)))
+        finally:
+            release.set()
+            c.close()
+    lines = access_lines(caplog)
+    assert len(lines) == 1 and '"GET / HTTP/2" aborted ' in lines[0]
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
 
 
 @pytest.mark.parametrize("tls", [False, True])

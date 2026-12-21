@@ -24,7 +24,7 @@ import h2.errors
 import pytest
 from test_request_abort import H2Conn, access_lines, http1_ok, wait_for
 from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion
-from wirehawk.exceptions import WirehawkError
+from wirehawk.exceptions import ProtocolError
 from wirehawk.web import (
     AccessLogConfig,
     Application,
@@ -33,6 +33,7 @@ from wirehawk.web import (
     EventSourceResponse,
     ExecutionMode,
     FileResponse,
+    HTTPConflict,
     Request,
     Response,
     StreamResponse,
@@ -288,16 +289,22 @@ def test_http2_complete_response_after_start_resets_the_stream(serve, caplog, tm
 
 
 # ------------------------------------------------------------------ HTTP/3
+async def assert_http3_reset(client: AsyncClient, url: str) -> None:
+    # QUIC may deliver the reset before the response headers reach the client.
+    async with asyncio.timeout(10):
+        with pytest.raises(ProtocolError, match=r"HTTP/3 stream reset by peer \(0x102\)"):
+            async with client.stream("GET", url) as r:
+                assert r.status_code == 200 and r.http_version == "HTTP/3"
+                await r.read()
+
+
 async def test_http3_complete_response_after_start_resets_the_stream(serve, pki, tmp_path):
     cfg = ClientConfig(trust_env=False, tls=pki.client_tls(), http3=True, http_version=HTTPVersion.HTTP_3)
     with serve(async_app(files(tmp_path)), tls=pki.server_tls(), http3=True) as srv:
         base = srv.url(host="localhost")
         async with AsyncClient(config=cfg) as c:
             for p in ASYNC_PATHS:
-                async with c.stream("GET", base + p) as r:
-                    assert r.status_code == 200 and r.http_version == "HTTP/3"
-                    with pytest.raises(WirehawkError):
-                        await asyncio.wait_for(r.read(), 10)  # a hang fails as TimeoutError
+                await assert_http3_reset(c, base + p)
             r = await c.get(base + "/ok")
             assert r.text == "ok" and r.http_version == "HTTP/3"
 
@@ -406,6 +413,176 @@ def test_stream_started_while_the_replacement_awaits(serve, caplog, tmp_path, mo
     assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
 
 
+def test_native_exchange_reports_refused_respond(serve):
+    app = Application()
+    accepted: list[bool] = []
+
+    @app.get("/")
+    async def handler(request: AsyncRequest) -> StreamResponse:
+        stream = await _astream(request)
+        ex = request._channel.exchange
+        accepted.append(await asyncio.wait_for(asyncio.to_thread(ex.respond, 504, [], b"late"), 5))
+        request.abort()  # let the client finish even on a broken build
+        return stream
+
+    with serve(app) as srv:
+        end, out = http1_get(srv.server.addresses[0].port, "/")
+    assert end in ("closed", "reset") and out.endswith(b"\r\n\r\n" + PARTIAL)
+    assert accepted == [False]
+
+
+# Force the last race, after the Python checks and before the native respond().
+# A worker uses the same exchange, including the parent channel in async mode.
+def racing_app(
+    monkeypatch, form: str, response: StreamResponse | None, *, finish: bool = False
+) -> tuple[Application, threading.Event]:
+    from wirehawk.web._dispatch import _sync_view
+
+    check = StreamResponse._abort_started
+    started = threading.Event()
+    checks = 0
+
+    def gated(self: StreamResponse, request: Request) -> bool:
+        nonlocal checks
+        result = check(self, request)
+        target = self.status == 500 if response is None else self is response
+        if not target:
+            return result
+        checks += 1
+        if checks == 2:  # first at dispatch, then immediately before submitting the head
+            worker = _sync_view(request) if isinstance(request, AsyncRequest) else request
+
+            def run() -> None:
+                if response is None:  # avoid running hooks on the blocked loop
+                    worker._channel.start(200, [("Content-Length", str(DECLARED))])
+                    worker._channel.write(PARTIAL)
+                    started.set()
+                    return
+                stream = SyncStreamResponse(headers={"Content-Length": str(len(PARTIAL) if finish else DECLARED)})
+                stream.prepare(worker)
+                stream.write(PARTIAL)
+                if finish:
+                    stream.write_eof()
+                started.set()
+
+            threading.Thread(target=run, daemon=True).start()
+            assert started.wait(5)
+        return result
+
+    monkeypatch.setattr(StreamResponse, "_abort_started", gated)
+    app = Application()
+
+    if response is None:
+
+        def reject(request: Request, resp: StreamResponse) -> None:
+            if resp.status == 409:
+                raise RuntimeError("reject conflict")
+
+        app.on_response_prepare.append(reject)
+
+    async def async_handler(request: AsyncRequest) -> StreamResponse:
+        if response is None:
+            raise HTTPConflict()
+        return response
+
+    def sync_handler(request: SyncRequest) -> StreamResponse:
+        if response is None:
+            raise HTTPConflict()
+        return response
+
+    app.get("/")(async_handler if form == "async" else sync_handler)
+    return app, started
+
+
+@pytest.mark.parametrize("form", ["async", "sync", "threaded"])
+@pytest.mark.parametrize("kind", KINDS)
+def test_refused_respond_closes_http1(serve, caplog, monkeypatch, tmp_path, form, kind):
+    app, started = racing_app(monkeypatch, form, replacement(kind, files(tmp_path)))
+    mode = ExecutionMode.THREADED if form == "threaded" else ExecutionMode.AUTO
+    with caplog.at_level(logging.INFO), serve(app, mode=mode, access_log=AccessLogConfig(enabled=True)) as srv:
+        end, out = http1_get(srv.server.addresses[0].port, "/")
+        assert end in ("closed", "reset"), (end, out)
+        assert out.startswith(b"HTTP/1.1 200 ") and out.endswith(b"\r\n\r\n" + PARTIAL)
+        wait_for(lambda: bool(access_lines(caplog)))
+    assert started.is_set(), "worker did not start the stream"
+    assert '"GET / HTTP/1.1" aborted ' in access_lines(caplog)[0]
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+@pytest.mark.parametrize("form", ["async", "sync", "threaded"])
+def test_refused_fallback_aborts_once(serve, caplog, monkeypatch, form):
+    from wirehawk.web import _dispatch
+
+    app, started = racing_app(monkeypatch, form, None)
+    mode = ExecutionMode.THREADED if form == "threaded" else ExecutionMode.AUTO
+    release = _dispatch._release
+    released = []
+
+    def record(request):
+        sent = release(request)
+        released.append((request._channel.released, request.aborted, request._channel.prepare_state))
+        return sent
+
+    monkeypatch.setattr(_dispatch, "_release", record)
+    with caplog.at_level(logging.INFO), serve(app, mode=mode, access_log=AccessLogConfig(enabled=True)) as srv:
+        end, out = http1_get(srv.server.addresses[0].port, "/")
+        assert end in ("closed", "reset") and out.endswith(PARTIAL)
+        wait_for(lambda: bool(access_lines(caplog)))
+    assert started.is_set()
+    assert released == [(True, True, None)]
+    assert len(access_lines(caplog)) == 1 and '"GET / HTTP/1.1" aborted ' in access_lines(caplog)[0]
+
+
+@pytest.mark.parametrize("form", ["async", "sync", "threaded"])
+def test_refused_respond_keeps_completed_stream_status(serve, caplog, monkeypatch, form):
+    app, started = racing_app(monkeypatch, form, Response(status=504), finish=True)
+    mode = ExecutionMode.THREADED if form == "threaded" else ExecutionMode.AUTO
+    with caplog.at_level(logging.INFO), serve(app, mode=mode, access_log=AccessLogConfig(enabled=True)) as srv:
+        out = http1_ok(srv.server.addresses[0].port, "/")
+        assert out.startswith(b"HTTP/1.1 200 ") and out.endswith(b"\r\n\r\n" + PARTIAL)
+        wait_for(lambda: bool(access_lines(caplog)))
+    assert started.is_set(), "worker did not start the stream"
+    assert '"GET / HTTP/1.1" 200 ' in access_lines(caplog)[0]
+
+
+@pytest.mark.parametrize("form", ["async", "sync", "threaded"])
+@pytest.mark.parametrize("finish", [False, True])
+def test_refused_respond_http2(serve, caplog, monkeypatch, form, finish):
+    app, started = racing_app(monkeypatch, form, Response(status=504), finish=finish)
+    mode = ExecutionMode.THREADED if form == "threaded" else ExecutionMode.AUTO
+    with caplog.at_level(logging.INFO), serve(app, mode=mode, access_log=AccessLogConfig(enabled=True)) as srv:
+        c = H2Conn(srv.server.addresses[0].port)
+        try:
+            sid = c.get("/")
+            c.until(lambda: c.reset(sid) is not None or c.ended(sid))
+            if finish:
+                assert c.ended(sid)
+            else:
+                assert c.reset(sid).error_code == h2.errors.ErrorCodes.INTERNAL_ERROR
+        finally:
+            c.close()
+        wait_for(lambda: bool(access_lines(caplog)))
+    assert started.is_set(), "worker did not start the stream"
+    status = "200" if finish else "aborted"
+    assert len(access_lines(caplog)) == 1
+    assert f'"GET / HTTP/2" {status} ' in access_lines(caplog)[0]
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+async def test_refused_respond_resets_http3(serve, caplog, monkeypatch, pki):
+    app, started = racing_app(monkeypatch, "async", Response(status=504))
+    cfg = ClientConfig(trust_env=False, tls=pki.client_tls(), http3=True, http_version=HTTPVersion.HTTP_3)
+    with (
+        caplog.at_level(logging.INFO),
+        serve(app, tls=pki.server_tls(), http3=True, access_log=AccessLogConfig(enabled=True)) as srv,
+    ):
+        async with AsyncClient(config=cfg) as c:
+            await assert_http3_reset(c, srv.url(host="localhost") + "/")
+        await asyncio.to_thread(wait_for, lambda: bool(access_lines(caplog)))
+    assert started.is_set(), "worker did not start the stream"
+    assert '"GET / HTTP/3" aborted ' in access_lines(caplog)[0]
+
+
 # ------------------------------------------------------------------ the first response was complete already
 def complete_app(mode: ExecutionMode) -> Application:
     """The handler finished a 200 stream, then returns or raises something else (or a middleware replaces it)."""
@@ -475,12 +652,13 @@ def test_access_log_reports_a_completed_response_not_its_replacement(serve, capl
 
 
 # ------------------------------------------------------------------ a response returned after a WebSocket upgrade
-def ws_app(mode: ExecutionMode) -> Application:
+def ws_app(mode: ExecutionMode, accepted: list[bool]) -> Application:
     app = Application()
 
     @app.websocket("/sync-{state}")
     def sync_ws(request: SyncRequest) -> StreamResponse:
         ws = request.websocket()
+        accepted.append(request._channel.exchange.respond(500, [], None))
         if request.match_info["state"] == "closed":
             ws.close()
         return Response(status=500)
@@ -490,6 +668,7 @@ def ws_app(mode: ExecutionMode) -> Application:
         @app.websocket("/async-{state}")
         async def async_ws(request: AsyncRequest) -> StreamResponse:
             ws = await request.websocket()
+            accepted.append(request._channel.exchange.respond(500, [], None))
             if request.match_info["state"] == "closed":
                 await ws.close()
             return Response(status=500)
@@ -499,17 +678,24 @@ def ws_app(mode: ExecutionMode) -> Application:
 
 @pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
 async def test_response_returned_after_a_websocket_upgrade_is_ignored(serve, caplog, mode):
+    accepted = []
     paths = ["/sync-open", "/sync-closed"]
     if mode is ExecutionMode.AUTO:
         paths += ["/async-open", "/async-closed"]
-    with caplog.at_level(logging.INFO), serve(ws_app(mode), mode=mode, access_log=AccessLogConfig(enabled=True)) as srv:
+    with (
+        caplog.at_level(logging.INFO),
+        serve(ws_app(mode, accepted), mode=mode, access_log=AccessLogConfig(enabled=True)) as srv,
+    ):
         async with AsyncClient(config=ClientConfig(trust_env=False)) as c:
             for p in paths:
+                bad = await c.get(srv.url() + p)
+                assert bad.status_code == 400
                 ws = await c.websocket(srv.url().replace("http", "ws") + p)
                 msg = await asyncio.wait_for(ws.receive(), 5)
                 assert (msg.type, msg.close_code) == (WSMsgType.CLOSE, 1000), (p, msg)  # a normal close, not 1006
                 await ws.close()
-        await asyncio.to_thread(wait_for, lambda: len(access_lines(caplog)) >= len(paths))
+        await asyncio.to_thread(wait_for, lambda: len(access_lines(caplog)) >= 2 * len(paths))
+    assert accepted == [False] * len(paths)
     lines = access_lines(caplog)
     for p in paths:
         assert any(f'"GET {p} HTTP/1.1" 101 ' in line for line in lines), (p, lines)

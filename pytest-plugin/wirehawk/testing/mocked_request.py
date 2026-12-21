@@ -139,6 +139,8 @@ class _MockAsyncChannel(AsyncChannel):
         self._ex = cast("_core.Exchange", ex)
         self._bridge = cast("LoopBridge", None)
         self._native = cast("_core.Bridge", None)
+        self.log_bridge = None
+        self.head_result = None
         self._loop = cast("asyncio.AbstractEventLoop", None)
         self._pending_read = None
         self._reading = False
@@ -152,15 +154,13 @@ class _MockAsyncChannel(AsyncChannel):
     def respond(self, status: int, headers: HeaderList, body: Any) -> None:
         self.started = self.finished = True
 
-    async def respond_logged(self, status: int, headers: HeaderList, body: Any) -> None:
-        self.respond(status, headers, body)
-
     async def read(self) -> bytes:
         return b""  # the body is inline (taken by the request): EOF
 
-    async def start(self, status: int, headers: HeaderList) -> None:
+    async def start(self, status: int, headers: HeaderList) -> bool:
         _check_open(self)
         self.started = True
+        return True
 
     async def write(self, data: bytes) -> None:
         _check_open(self)
@@ -187,15 +187,13 @@ class _MockSyncChannel(SyncChannel):
     def respond(self, status: int, headers: HeaderList, body: Any) -> None:
         self.started = self.finished = True
 
-    def respond_logged(self, status: int, headers: HeaderList, body: Any) -> None:
-        self.respond(status, headers, body)
-
     def read(self) -> bytes:
         return b""
 
-    def start(self, status: int, headers: HeaderList) -> None:
+    def start(self, status: int, headers: HeaderList) -> bool:
         _check_open(self)
         self.started = True
+        return True
 
     def write(self, data: bytes) -> None:
         _check_open(self)

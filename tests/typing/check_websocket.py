@@ -48,10 +48,18 @@ async def clients() -> None:
         msg = await aws.receive(timeout=0.5)
         if msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED):
             print(aws.close_code, aws.close_reason, msg.reason)
+        async with aws as session:
+            assert_type(session, AsyncWebSocket)
+            async for message in session:
+                assert_type(message, WSMessage)
     with SyncClient() as c:
         sws = c.websocket("wss://example.com/ws", config=per_socket)
         assert_type(sws, SyncWebSocket)
         assert_type(sws.receive(timeout=0.5).type, WSMsgType)
+        with sws as sync_session:
+            assert_type(sync_session, SyncWebSocket)
+            for message in sync_session:
+                assert_type(message, WSMessage)
 
 
 assert_type(validate_close(4000, "x"), str)
