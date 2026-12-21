@@ -486,6 +486,7 @@ class H2Conn:
         self.sock.connect(("127.0.0.1", port))
         if ca:
             ctx = ssl.create_default_context(cafile=str(ca))
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
             ctx.set_alpn_protocols(["h2"])
             self.sock = ctx.wrap_socket(self.sock, server_hostname="localhost", suppress_ragged_eofs=False)
         self.conn = h2.connection.H2Connection(config=h2.config.H2Configuration(client_side=True))
