@@ -524,6 +524,10 @@ enabled, the server records the result when the header write completes.
 If the client cancels before the server can send the headers, the access
 log shows `aborted` and the server skips the error page.
 
+For both sync and async streaming responses, a normal HTTP/2 stream close
+after the final frame does not cause `write_eof()` to raise
+`ConnectionClosedError`. The pending write reports its own result.
+
 After the final GOAWAY, the server sends TLS `close_notify` where applicable,
 half-closes the socket and drains unread input for up to two seconds or
 256 KiB, whichever comes first. The connection still counts toward

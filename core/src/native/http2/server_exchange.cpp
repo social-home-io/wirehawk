@@ -1,6 +1,7 @@
 // wirehawk core: HTTP/2 server exchanges and the response side of the
 // session (see server_session_impl.hpp).
 #include <charconv>
+#include <utility>
 
 #include "http2/server_session_impl.hpp"
 #include "server/exchange_stream.hpp"
@@ -145,7 +146,7 @@ void Impl::respond(int32_t id, int status, Headers headers, Payload body, h2::Do
   if (rv != 0) {
     // The stream may be gone (rst) by now; fail if we still own the callback.
     if (SStream* s2 = find(id)) {
-      auto d = std::move(notify_head ? s2->head_done : s2->finish_done);
+      auto d = std::exchange(notify_head ? s2->head_done : s2->finish_done, {});
       reset_stream(id, NGHTTP2_INTERNAL_ERROR);
       if (d) d(Error::make(ErrorKind::closed, "http2: " + h2::error_string(rv)));
     }
@@ -175,7 +176,7 @@ void Impl::start_response(int32_t id, int status, Headers headers, h2::DoneFn do
   int rv = submit(s, nv, !s->head_only);
   if (rv != 0) {
     if (SStream* s2 = find(id)) {
-      auto d = std::move(s2->head_done);
+      auto d = std::exchange(s2->head_done, {});
       reset_stream(id, NGHTTP2_INTERNAL_ERROR);
       if (d) d(Error::make(ErrorKind::closed, "http2: " + h2::error_string(rv)));
     }
