@@ -14,7 +14,9 @@ pytest
 
 Run `python -m pytest tests/test_api_parity.py` when changing the public API.
 It discovers pairs from both the `Async` and `Sync` exports and checks their
-bases, methods, properties, signatures, fixtures and factories. Document any
+bases, methods, properties, signatures, fixtures and factories. It also checks
+module-level helpers such as `get` and `aget` in both `wirehawk` and
+`wirehawk.client`, including the `stream` and `astream` context managers. Document any
 new immediate helper in the test and cover both forms in `tests/typing/`.
 Keep behaviour tests for each form too, since matching signatures cannot
 guarantee the same results or errors.

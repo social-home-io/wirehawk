@@ -1,11 +1,9 @@
-"""Mechanical checks for the public pairs in AGENTS.md.
-
-The sync-only module helpers in wirehawk.client.api are a documented known gap.
-"""
+"""Mechanical checks for the public pairs in AGENTS.md."""
 
 from __future__ import annotations
 
 import inspect
+from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from types import ModuleType
 from typing import Any
 
@@ -13,6 +11,7 @@ import pytest
 import wirehawk
 from _pytest.fixtures import getfixturemarker
 from wirehawk import client, testing, web, websocket
+from wirehawk.client import api, async_api
 from wirehawk.testing import plugin
 
 # Pin the table too, so removing both forms cannot hide a regression.
@@ -211,3 +210,30 @@ def test_fixture_protocols(suffix: str) -> None:
     _check_signature(left, right, f"{names[0]}.__call__ / {names[1]}.__call__")
     assert _is_async(left), f"{names[0]}.__call__ must be async"
     assert not _is_async(right), f"{names[1]}.__call__ must be synchronous"
+
+
+@pytest.mark.parametrize(
+    "name",
+    sorted((set(api.__all__) - {"DefaultClient"}) | {key.removeprefix("a") for key in async_api.__all__}),
+)
+def test_convenience_helpers(name: str) -> None:
+    async_name = "a" + name
+    for source, key in ((api, name), (async_api, async_name)):
+        assert key in source.__all__, f"{source.__name__}.__all__ missing {key}"
+        helper = getattr(source, key, None)
+        assert inspect.isfunction(helper), f"{source.__name__}.{key} must be a function"
+        for public in (client, wirehawk):
+            assert key in public.__all__, f"{public.__name__}.__all__ missing {key}"
+            assert getattr(public, key, None) is helper, f"{public.__name__}.{key} must export {source.__name__}.{key}"
+
+    left, right = getattr(async_api, async_name), getattr(api, name)
+    _check_signature(left, right, f"wirehawk.{async_name} / wirehawk.{name}")
+    assert not _is_async(right), f"wirehawk.{name} must be synchronous"
+    if name == "stream":
+        # Construct the managers without entering them or issuing a request.
+        assert inspect.isasyncgenfunction(inspect.unwrap(left)), "wirehawk.astream must wrap an async generator"
+        assert inspect.isgeneratorfunction(inspect.unwrap(right)), "wirehawk.stream must wrap a generator"
+        assert isinstance(left("GET", "/"), AbstractAsyncContextManager), "wirehawk.astream must support async with"
+        assert isinstance(right("GET", "/"), AbstractContextManager), "wirehawk.stream must support with"
+    else:
+        assert inspect.iscoroutinefunction(left), f"wirehawk.{async_name} must be a coroutine function"
