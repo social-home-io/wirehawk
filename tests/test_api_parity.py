@@ -323,7 +323,7 @@ def test_fixture_protocols(suffix: str) -> None:
 
 @pytest.mark.parametrize(
     "name",
-    sorted((set(api.__all__) - {"DefaultClient"}) | {key.removeprefix("a") for key in async_api.__all__}),
+    sorted(set(api.__all__) | {key.removeprefix("a") for key in async_api.__all__}),
 )
 def test_convenience_helpers(name: str) -> None:
     async_name = "a" + name
@@ -348,10 +348,13 @@ def test_convenience_helpers(name: str) -> None:
         assert inspect.iscoroutinefunction(left), f"wirehawk.{async_name} must be a coroutine function"
 
 
-async def test_inherited_default_is_the_process_client():
-    try:
-        assert testing.SyncTestClient.default() is wirehawk.SyncClient.default()
-        assert testing.AsyncTestClient.default() is wirehawk.AsyncClient.default()
-    finally:
-        wirehawk.close()
-        await wirehawk.aclose()
+def test_inherited_default_is_the_process_client(_reset_defaults):
+    assert testing.SyncTestClient.default() is wirehawk.SyncClient.default()
+    assert testing.AsyncTestClient.default() is wirehawk.AsyncClient.default()
+
+
+@pytest.mark.parametrize("module", [wirehawk, client, api, async_api])
+def test_no_shared_close_helpers(module):
+    for name in ("close", "aclose"):
+        assert name not in module.__all__
+        assert not hasattr(module, name)

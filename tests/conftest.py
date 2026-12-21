@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import ipaddress
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -194,3 +194,22 @@ def serve() -> ServeFn:
 @pytest.fixture
 def client_config() -> ClientConfig:
     return ClientConfig(trust_env=False)
+
+
+@pytest.fixture
+def _reset_defaults() -> Iterator[None]:
+    """Isolate tests that exercise process-wide clients and their exit hooks."""
+    import atexit
+
+    from wirehawk.client.api import DefaultClient
+    from wirehawk.client.async_api import DefaultAsyncClient
+
+    def reset() -> None:
+        for owner in (DefaultClient, DefaultAsyncClient):
+            atexit.unregister(owner._close_at_exit)
+            owner._close_at_exit()
+            owner._client = None
+
+    reset()
+    yield
+    reset()

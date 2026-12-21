@@ -75,13 +75,21 @@ def test_fork_after_module_level_request(serve):
     with serve(make_app()) as srv:
         proc = run_script(
             """
+            import asyncio
             import wirehawk
-            assert wirehawk.get(URL).text == "ok"
 
-            def child():
+            sync = wirehawk.SyncClient.default()
+            asynchronous = wirehawk.AsyncClient.default()
+
+            def request():
+                assert wirehawk.SyncClient.default() is sync
+                assert wirehawk.AsyncClient.default() is asynchronous
                 assert wirehawk.get(URL, timeout=10).text == "ok"
-            in_child(child)
-            assert wirehawk.get(URL).text == "ok"  # the parent is unaffected
+                assert asyncio.run(wirehawk.aget(URL, timeout=10)).text == "ok"
+
+            request()
+            in_child(request)
+            request()  # the parent is unaffected
             print("done")
             """,
             srv.url(),

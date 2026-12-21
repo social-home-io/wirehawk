@@ -40,7 +40,7 @@ class AsyncClient(Client):
     def default() -> AsyncClient:
         """Borrow the process-wide client used by ``wirehawk.aget()``.
 
-        Leave shutdown to the application. Avoid changing shared headers, auth or cookies.
+        Wirehawk closes it at interpreter exit. Avoid changing shared headers, auth or cookies.
         """
         from .async_api import DefaultAsyncClient
 
@@ -313,11 +313,13 @@ class AsyncClient(Client):
         The ``asyncio`` form of :meth:`SyncClient.close() <wirehawk.client.SyncClient.close>`;
         ``async with AsyncClient() as client:`` calls it on exit.
         """
+        self._check_lifetime_control()
         groups = self._detach_pools()
         if groups:
             await asyncio.gather(*(group.close_async() for group in groups))
 
     async def __aenter__(self) -> Self:
+        self._check_lifetime_control()
         return self
 
     async def __aexit__(self, *exc: object) -> None:

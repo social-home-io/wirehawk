@@ -21,8 +21,6 @@ from .models import SyncResponse
 from .sync_client import SyncClient
 
 __all__ = [
-    "DefaultClient",
-    "close",
     "delete",
     "get",
     "head",
@@ -41,19 +39,17 @@ class DefaultClient:
 
     _lock: ClassVar[threading.Lock] = threading.Lock()
     _client: ClassVar[SyncClient | None] = None
-    _atexit_registered: ClassVar[bool] = False
 
     @classmethod
     def get(cls) -> SyncClient:
         client = cls._client
-        if client is None or client.is_closed:
+        if client is None:
             with cls._lock:
-                if cls._client is None or cls._client.is_closed:
-                    cls._client = SyncClient._for_helpers()
-                    if not cls._atexit_registered:  # once, however often the client is recreated
-                        cls._atexit_registered = True
-                        atexit.register(cls.close)
                 client = cls._client
+                if client is None:
+                    client = SyncClient._for_helpers()
+                    atexit.register(cls._close_at_exit)
+                    cls._client = client
         return client
 
     @classmethod
@@ -63,19 +59,12 @@ class DefaultClient:
         cls._lock = threading.Lock()
 
     @classmethod
-    def close(cls) -> None:
-        with cls._lock:
-            if cls._client is not None:
-                cls._client.close()
-                cls._client = None
+    def _close_at_exit(cls) -> None:
+        if cls._client is not None:
+            cls._client._close_pools()
 
 
 on_fork_child(DefaultClient._after_fork)
-
-
-def close() -> None:
-    """Close the shared sync client. The next request creates a fresh one."""
-    DefaultClient.close()
 
 
 def request(method: str, url: str | URL, **kwargs: Unpack[RequestKwargs]) -> SyncResponse:

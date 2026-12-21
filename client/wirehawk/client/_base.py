@@ -301,6 +301,7 @@ class Client:
         self._pool = pool if pool is not None else ConnectionPool(cfg)
         self._owns_pool = pool is None
         self._options_cache: dict[tuple[Any, ...], _core.RequestOptions] = {}
+        self._shared_default = False
         self._closed = False
         self._env_proxies: dict[tuple[str, str, int], ProxyConfig | None] = {}
         self._bridge: LoopBridge | None = None  # last event loop bridge (async client)
@@ -324,6 +325,7 @@ class Client:
             if _Defaults.pool is None:
                 _Defaults.pool = ConnectionPool()
             client = cls(pool=_Defaults.pool)
+            client._shared_default = True
             _Defaults.users.add(client)
             return client
 
@@ -720,6 +722,13 @@ class Client:
         )
 
     # ------------------------------------------------------------ lifecycle
+    def _check_lifetime_control(self) -> None:
+        if self._shared_default:
+            raise RuntimeError(
+                "The shared default client is owned by wirehawk and is closed at interpreter exit. "
+                "Please create your own client if you need to control its lifetime."
+            )
+
     def _detach_pools(self, *, blocking: bool = True) -> list[PoolGroup]:
         # Explicit borrowers only change their own state. In particular, they
         # never wait for another client's TLS setup or the default client lock.

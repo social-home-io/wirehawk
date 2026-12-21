@@ -45,7 +45,7 @@ class SyncClient(Client):
     def default() -> SyncClient:
         """Borrow the process-wide client used by ``wirehawk.get()``.
 
-        Leave shutdown to the application. Avoid changing shared headers, auth or cookies.
+        Wirehawk closes it at interpreter exit. Avoid changing shared headers, auth or cookies.
         """
         from .api import DefaultClient
 
@@ -277,9 +277,11 @@ class SyncClient(Client):
 
     # ------------------------------------------------------------ lifecycle
     def close(self) -> None:
+        self._check_lifetime_control()
         self._close_pools()
 
     def __enter__(self) -> Self:
+        self._check_lifetime_control()
         return self
 
     def __exit__(self, *exc: object) -> None:

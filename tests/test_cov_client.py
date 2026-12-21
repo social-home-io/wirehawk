@@ -808,13 +808,11 @@ def test_client_base_is_not_instantiable():
 
 
 @pytest.fixture
-def default_client(monkeypatch):
+def default_client(monkeypatch, _reset_defaults):
     for name in ("http_proxy", "https_proxy", "all_proxy"):
         monkeypatch.delenv(name, raising=False)
         monkeypatch.delenv(name.upper(), raising=False)
-    DefaultClient.close()
-    yield DefaultClient
-    DefaultClient.close()
+    return DefaultClient
 
 
 @pytest.mark.parametrize("method", METHODS)
@@ -833,25 +831,13 @@ def test_module_level_request_stream_and_websocket(srv, default_client):
         assert ws.receive_text() == "m"
 
 
-def test_default_client_is_shared_and_recreated(default_client):
-    a = default_client.get()
-    assert default_client.get() is a
-    a.close()
-    b = default_client.get()
-    assert b is not a and not b.is_closed
-    wirehawk.close()
-    assert b.is_closed
-    default_client.close()  # no client: no-op
-
-
-def test_default_client_registers_atexit_once(default_client, monkeypatch):
+@pytest.mark.parametrize("owner", [DefaultClient, DefaultAsyncClient])
+def test_default_client_registers_atexit_once(default_client, owner, monkeypatch):
     registered: list[object] = []
     monkeypatch.setattr("wirehawk.client.api.atexit.register", registered.append)
-    monkeypatch.setattr(DefaultClient, "_atexit_registered", False)
-    for _ in range(3):  # closed and recreated: still one hook
-        default_client.get()
-        default_client.close()
-    assert registered == [DefaultClient.close]
+    for _ in range(3):
+        owner.get()
+    assert registered == [owner._close_at_exit]
 
 
 def test_async_client_reused_across_event_loops(srv, cfg):
@@ -902,79 +888,53 @@ async def test_declining_interceptor_passes_requests_to_the_network(srv, cfg):
 
 
 async def test_async_module_helpers(srv, default_client):
-    try:
-        for method in METHODS:
-            r = await getattr(wirehawk, "a" + method.lower())(srv.url() + "/echo")
-            assert r.status_code == 200 and r.headers["x-method"] == method
-        async with wirehawk.astream("GET", srv.url() + "/stream") as r:
-            assert await r.read() == b"".join(STREAM_CHUNKS)
-        async with await wirehawk.awebsocket_connect(srv.url() + "/ws", subprotocols=["chat"], timeout=5.0) as ws:
-            await ws.send_text("m")
-            assert await ws.receive_text() == "m"
-    finally:
-        await wirehawk.aclose()
+    for method in METHODS:
+        r = await getattr(wirehawk, "a" + method.lower())(srv.url() + "/echo")
+        assert r.status_code == 200 and r.headers["x-method"] == method
+    async with wirehawk.astream("GET", srv.url() + "/stream") as r:
+        assert await r.read() == b"".join(STREAM_CHUNKS)
+    async with await wirehawk.awebsocket_connect(srv.url() + "/ws", subprotocols=["chat"], timeout=5.0) as ws:
+        await ws.send_text("m")
+        assert await ws.receive_text() == "m"
 
 
 def test_async_default_across_loops(srv, default_client):
     url = srv.url() + "/echo"
-    try:
-        assert asyncio.run(wirehawk.aget(url)).status_code == 200
-        first = DefaultAsyncClient.get()
-        gc.collect()
-        assert asyncio.run(wirehawk.aget(url)).status_code == 200
-        assert DefaultAsyncClient.get() is first
-        asyncio.run(wirehawk.aclose())
-        assert first.is_closed
-        assert asyncio.run(wirehawk.aget(url)).status_code == 200
-        assert DefaultAsyncClient.get() is not first
-    finally:
-        asyncio.run(wirehawk.aclose())
+    assert asyncio.run(wirehawk.aget(url)).status_code == 200
+    first = DefaultAsyncClient.get()
+    gc.collect()
+    assert asyncio.run(wirehawk.aget(url)).status_code == 200
+    assert DefaultAsyncClient.get() is first
 
 
 async def test_async_default_shutdown_and_concurrent_requests(srv, default_client):
-    try:
-        url = srv.url() + "/echo"
-        responses = await asyncio.gather(*(wirehawk.aget(url) for _ in range(4)))
-        assert all(r.status_code == 200 for r in responses)
-        client = DefaultAsyncClient.get()
-        DefaultAsyncClient._close_at_exit()
-        assert client.is_closed
-        assert (await wirehawk.aget(url)).status_code == 200
-        assert DefaultAsyncClient.get() is not client
-    finally:
-        await wirehawk.aclose()
-        await wirehawk.aclose()
+    url = srv.url() + "/echo"
+    responses = await asyncio.gather(*(wirehawk.aget(url) for _ in range(4)))
+    assert all(r.status_code == 200 for r in responses)
+    client = DefaultAsyncClient.get()
+    DefaultAsyncClient._close_at_exit()
+    assert client.is_closed
 
 
 async def test_helper_pool_owned_until_last_close(default_client):
-    await wirehawk.aclose()
     sync, asynchronous = await asyncio.gather(
         asyncio.to_thread(default_client.get), asyncio.to_thread(DefaultAsyncClient.get)
     )
     pool = sync._pool
     assert asynchronous._pool is pool
-    await wirehawk.aclose()
+    DefaultAsyncClient._close_at_exit()
     assert not pool.is_closed
-    wirehawk.close()
+    DefaultClient._close_at_exit()
     assert pool.is_closed
-    assert default_client.get()._pool is not pool
 
 
 def test_default_client_accessors(default_client):
     # Both lookups work without a running event loop.
     sync = wirehawk.SyncClient.default()
     asynchronous = wirehawk.AsyncClient.default()
-    try:
-        assert sync is SyncClient.default() is default_client.get()
-        assert asynchronous is AsyncClient.default() is DefaultAsyncClient.get()
-        assert sync._pool is asynchronous._pool
-        wirehawk.close()
-        assert sync.is_closed and SyncClient.default() is not sync
-        assert not asynchronous.is_closed
-        asyncio.run(wirehawk.aclose())
-        assert asynchronous.is_closed and AsyncClient.default() is not asynchronous
-    finally:
-        asyncio.run(wirehawk.aclose())
+    assert sync is SyncClient.default() is default_client.get()
+    assert asynchronous is AsyncClient.default() is DefaultAsyncClient.get()
+    assert sync._pool is asynchronous._pool
 
 
 async def test_library_client_fallback(srv, default_client):
@@ -990,17 +950,77 @@ async def test_library_client_fallback(srv, default_client):
             client = AsyncClient.default()
         return (await client.get(url)).json()["headers"].get("x-library")
 
-    try:
-        with SyncClient(headers={"X-Library": "sync"}) as sync:
-            assert await asyncio.to_thread(fetch, sync) == "sync"
-        async with AsyncClient(headers={"X-Library": "async"}) as asynchronous:
-            assert await fetch_async(asynchronous) == "async"
-        with SyncClient.default() as first:
-            assert await asyncio.to_thread(fetch) is None
-        async with AsyncClient.default() as second:
-            assert await fetch_async() is None
-        assert first.is_closed and second.is_closed
-        assert await asyncio.to_thread(fetch) is None
-        assert await fetch_async() is None
-    finally:
-        await wirehawk.aclose()
+    with SyncClient(headers={"X-Library": "sync"}) as sync:
+        assert await asyncio.to_thread(fetch, sync) == "sync"
+    async with AsyncClient(headers={"X-Library": "async"}) as asynchronous:
+        assert await fetch_async(asynchronous) == "async"
+    assert await asyncio.to_thread(fetch) is None
+    assert await fetch_async() is None
+
+
+_SHARED_ERROR = "shared default client is owned by wirehawk.*interpreter exit.*create your own client"
+
+
+def test_shared_sync_lifetime(srv, default_client):
+    client = SyncClient.default()
+    with pytest.raises(RuntimeError, match=_SHARED_ERROR):
+        client.close()
+    with pytest.raises(RuntimeError, match=_SHARED_ERROR):
+        with client:
+            pytest.fail("entered shared client")
+    assert client is SyncClient.default()
+    assert client.get(srv.url() + "/echo").status_code == 200
+    assert wirehawk.get(srv.url() + "/echo").status_code == 200
+
+
+async def test_shared_async_lifetime(srv, default_client):
+    client = AsyncClient.default()
+    with pytest.raises(RuntimeError, match=_SHARED_ERROR):
+        await client.close()
+    with pytest.raises(RuntimeError, match=_SHARED_ERROR):
+        async with client:
+            pytest.fail("entered shared client")
+    assert client is AsyncClient.default()
+    assert (await client.get(srv.url() + "/echo")).status_code == 200
+    assert (await wirehawk.aget(srv.url() + "/echo")).status_code == 200
+
+
+@pytest.mark.parametrize("cls", [SyncClient, AsyncClient])
+async def test_shared_identity_across_threads(cls, default_client):
+    clients = await asyncio.wait_for(asyncio.gather(*(asyncio.to_thread(cls.default) for _ in range(8))), 10)
+    assert all(client is cls.default() for client in clients)
+
+
+async def test_owned_client_lifetime():
+    class CustomSync(SyncClient):
+        pass
+
+    class CustomAsync(AsyncClient):
+        pass
+
+    for sync, asynchronous in ((SyncClient, AsyncClient), (CustomSync, CustomAsync)):
+        with sync() as client:
+            assert not client.is_closed
+        async with asynchronous() as other:
+            assert not other.is_closed
+        assert client.is_closed and other.is_closed
+
+
+def test_shared_shutdown_at_exit():
+    import subprocess
+    import sys
+
+    code = """
+import atexit
+import wirehawk
+
+@atexit.register
+def report():
+    print(sync.is_closed, asynchronous.is_closed, sync._pool.is_closed)
+
+sync = wirehawk.SyncClient.default()
+asynchronous = wirehawk.AsyncClient.default()
+"""
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=15, check=True)
+    assert result.stdout.strip() == "True True True"
+    assert not result.stderr

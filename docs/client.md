@@ -50,9 +50,8 @@ such as `"PROPFIND"`.
 The async helpers are the sync ones with an `a` prefix. This applies to all HTTP verbs,
 `arequest`, `astream` and `awebsocket_connect`.
 Sync and async helpers share one process-wide connection pool. They keep
-separate cookie jars. `wirehawk.close()` closes the sync client and
-`await wirehawk.aclose()` closes the async client. The last one to close
-releases the pool. Both close at process exit and reopen on demand.
+separate cookie jars. Wirehawk owns both clients and closes them and
+their pool at interpreter exit.
 See {ref}`borrow-client` for using these clients directly.
 
 ```python
@@ -94,14 +93,15 @@ async def fetch_async(url: str, client: wirehawk.AsyncClient | None = None) -> w
     return await client.get(url)
 ```
 
-Store only the injected client and look up the default on each request.
-Leave shutdown to the owner. A client context manager closes the client on
-exit, so avoid wrapping a borrowed client in one. After `wirehawk.close()`
-or `await wirehawk.aclose()`, the next corresponding `default()` call returns
-a fresh client. Existing references stay closed.
+You can store the default client in your library. Each form returns the
+same object throughout the process, even across threads. Never close a
+borrowed client. Both `client.close()` and `await client.close()` raise
+`RuntimeError` on their respective defaults. Using a default as a context
+manager also raises `RuntimeError` before the block runs.
+Create your own client if you need to control its lifetime.
 
-Pass API keys and timeouts on individual requests. Other callers of the same
-form share the default client's mutable state, including its cookie jar.
+Avoid changing shared headers, auth or cookies. Pass API keys and timeouts
+on individual requests. Other callers of the same form share the cookie jar.
 Inject a dedicated client for account-specific sessions.
 
 ## Reuse connections
@@ -220,7 +220,7 @@ uses `with`.
 | Iterate a streamed body | `for chunk in r.iter_bytes():` | `async for chunk in r.iter_bytes():` |
 | Text and lines | `r.iter_text()`, `r.iter_lines()` | `r.iter_text()`, `r.iter_lines()` (with `async for`) |
 | Close a response | `r.close()` / `with r:` | `await r.close()` / `async with r:` |
-| Close the client | `client.close()` / `with SyncClient() as client:` | `await client.close()` / `async with AsyncClient() as client:` |
+| Close your own client | `client.close()` / `with SyncClient() as client:` | `await client.close()` / `async with AsyncClient() as client:` |
 
 Everything that doesn't depend on the form lives in the common bases
 `Client` and `Response`: status, headers, `url`, `request`, `history`,
