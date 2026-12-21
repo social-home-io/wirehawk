@@ -16,6 +16,7 @@ Every behaviour is checked on both Client and AsyncClient (the ``kind`` fixture)
 from __future__ import annotations
 
 import asyncio
+import resource
 import socket
 import threading
 import time
@@ -27,7 +28,17 @@ from typing import Any
 import pytest
 from test_native_resolver import FakeDNSServer, fake_dns
 from wirehawk import ConnectError, ConnectTimeout, PoolTimeout, ProxyError, TotalTimeout, _core
-from wirehawk.client import AsyncClient, AsyncResolver, Client, ClientConfig, Limits, ProxyConfig, Response, Timeout
+from wirehawk.client import (
+    AsyncClient,
+    AsyncResolver,
+    Client,
+    ClientConfig,
+    HTTPVersion,
+    Limits,
+    ProxyConfig,
+    Response,
+    Timeout,
+)
 from wirehawk.http import URL
 from wirehawk.web import Application, Request
 from wirehawk.web import Response as WebResponse
@@ -469,3 +480,86 @@ async def test_dial_refused_before_it_starts_fails_only_its_request(kind: str, m
         results = await asyncio.gather(*(outcome(c.start(f"http://o{i % 3}.test/"), started) for i in range(6)))
         assert await c.origins_settle(0) == 0
     assert {r[0] for r in results} == {ProxyError}
+
+
+# ---------------------------------------------------------------- no busy loops
+def cpu_seconds() -> float:
+    r = resource.getrusage(resource.RUSAGE_SELF)
+    return r.ru_utime + r.ru_stime
+
+
+@contextmanager
+def counting_server() -> Iterator[tuple[int, list[int]]]:
+    """Accepts TCP connections and closes them at once; counts them."""
+    srv = socket.create_server(("127.0.0.1", 0), backlog=4096)
+    accepted = [0]
+    stop = threading.Event()
+
+    def accept() -> None:
+        srv.settimeout(0.05)
+        while not stop.is_set():
+            try:
+                srv.accept()[0].close()
+            except OSError:
+                continue
+            accepted[0] += 1
+
+    t = threading.Thread(target=accept, daemon=True)
+    t.start()
+    try:
+        yield int(srv.getsockname()[1]), accepted
+    finally:
+        stop.set()
+        t.join()
+        srv.close()
+
+
+async def test_zero_connect_timeout_expires_at_once(kind: str) -> None:
+    """Timeout(connect=0) means the connect timeout has already expired: one
+    ConnectTimeout, at once (a dial bounded by it used to be redialled until
+    the pool timeout, opening hundreds of connections)."""
+    with counting_server() as (port, accepted):
+        async with driver(kind) as c:
+            started = time.monotonic()
+            got, took = await outcome(
+                c.start(f"http://127.0.0.1:{port}/", timeout=Timeout(connect=0, pool=3, read=0.5)), started
+            )
+        await asyncio.sleep(0.1)
+    assert got is ConnectTimeout
+    assert took < 1.0
+    assert accepted[0] <= 2
+
+
+async def test_zero_connect_timeout_in_a_multiplexed_dial(pki, kind: str) -> None:
+    """HTTP/3 dials are shared (multiplexed): of two requests waiting for one, the
+    one with connect=0 fails at once, the other at its own 0.5 s."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as silent:  # QUIC handshake never answered
+        silent.bind(("127.0.0.1", 0))
+        url = f"https://127.0.0.1:{silent.getsockname()[1]}/"
+        async with driver(kind, tls=pki.client_tls(), http3=True) as c:
+            started = time.monotonic()
+            first = c.start(url, http_version=HTTPVersion.HTTP_3, timeout=Timeout(connect=0.5, pool=3))
+            await asyncio.sleep(0.1)
+            joined = time.monotonic()
+            second = c.start(url, http_version=HTTPVersion.HTTP_3, timeout=Timeout(connect=0, pool=3))
+            results = await asyncio.gather(outcome(first, started), outcome(second, joined))
+    assert [r[0] for r in results] == [ConnectTimeout, ConnectTimeout]
+    assert 0.45 <= results[0][1] < 1.2, results
+    assert results[1][1] < 0.3, results
+
+
+async def test_idle_connection_of_another_version_makes_room(serve, kind: str) -> None:
+    """max_connections=1, the origin's only connection is an idle HTTP/1.1 one and
+    an HTTP/2-only request arrives: that connection gives way to it. (It used to
+    stay, the request waited for its pool timeout and the wake-up spun meanwhile.)"""
+    with serve(slow_app()) as srv:
+        url = srv.url() + "/"
+        async with driver(kind, limits=Limits(max_connections=1), timeout=Timeout(connect=5, pool=3)) as c:
+            first = await c.start(url)
+            assert first.http_version == "HTTP/1.1"
+            cpu, started = cpu_seconds(), time.monotonic()
+            got, took = await outcome(c.start(url, http_version=HTTPVersion.HTTP_2), started)
+            used = cpu_seconds() - cpu
+    assert got == 200, (got, took)
+    assert took < 1.5
+    assert used < 1.0  # no busy loop while it waits

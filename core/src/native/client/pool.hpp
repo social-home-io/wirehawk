@@ -154,6 +154,8 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   // A dial now serves `pr`: its connect timeout replaces the pool timeout
   // (once per wait).
   static void start_connect_clock(PendingRequest& pr);
+  // Its connect timeout in seconds; non-positive (or NaN) counts as 0: expired.
+  static double connect_timeout(const PendingRequest& pr);
   // The timeout for a dial serving `pr`: what is left of its connect timeout.
   static double dial_timeout(const PendingRequest& pr);
   // queue_seq of the oldest live waiter of `h` (UINT64_MAX: none).
@@ -172,6 +174,9 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   // A connection slot was freed or an idle connection became evictable:
   // dispatch the starved origins (posted, never re-entrant).
   void wake_starved();
+  void wake_pass();
+  // `c` may carry `req` (version, pin, keep-alive), capacity aside.
+  bool serves(const ClientRequest& req, const ClientConn& c) const;
   bool any_idle();
   // Drop `it` once nothing refers to it (no connection, waiter or dial).
   void forget_if_unused(const std::string& key);
@@ -206,6 +211,8 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   // (entries are re-checked when used).
   std::list<ClientConn*> idle_;
   bool wake_posted_ = false;
+  bool waking_ = false;     // inside wake_pass()
+  uint64_t progress_ = 0;   // requests handed out + dials opened (wake_pass)
   asio::steady_timer reaper_;
   bool reaper_armed_ = false;
 };
