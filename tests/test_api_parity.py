@@ -149,11 +149,10 @@ def test_unpaired_async_exemptions() -> None:
         name = cls.__name__
         exports = [module for module in _REQUIRED if name in module.__all__ and getattr(module, name) is cls]
         assert exports and not name.startswith(("Async", "Sync")), f"{name} is no longer a shared export"
+        for module in exports:
+            assert f"Sync{name}" not in module.__all__, f"{name} now has a sync form"
         for key in methods:
             assert key in _public_names(cls) and _is_async(getattr(cls, key)), f"{name}.{key} is no longer async"
-            for module in exports:
-                sync = getattr(module, f"Sync{name}", None)
-                assert not hasattr(sync, _PROTOCOLS.get(key, key)), f"{name}.{key} now has a sync form"
 
 
 def test_exemption_classes() -> None:
