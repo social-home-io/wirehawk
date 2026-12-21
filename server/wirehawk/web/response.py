@@ -216,6 +216,21 @@ class StreamResponse:
         self._prepared = True
         self._channel.start(self.status, self._wire_headers())
 
+    def _abort_started(self, request: Request) -> bool:
+        """Whether another response already started on this exchange; it is then aborted.
+
+        Its head (and maybe part of its body) is out, so this one cannot be
+        sent any more, and silently dropping it would leave the client waiting
+        for the rest of the other one (e.g. a middleware returning a 504 after
+        the handler prepared a stream). Like :meth:`Request.abort`: the
+        connection (HTTP/1.x) or stream (HTTP/2, HTTP/3) is reset and the
+        access log shows ``aborted``.
+        """
+        if self._prepared or not request._channel.started:
+            return False
+        request.abort()
+        return True
+
     # ------------------------------------------------------------ closing a body
     async def _aclose_content(self) -> None:
         """Close a generator body that may have been left part-way (other iterables are the caller's)."""
@@ -232,6 +247,8 @@ class StreamResponse:
             return
         content = self._content
         try:
+            if self._abort_started(request):
+                return  # (the body is closed below, never sent)
             if not self._prepared:
                 await self._start_async(request)
             ch = self._channel
@@ -265,6 +282,8 @@ class StreamResponse:
         if isinstance(content, AsyncIterable):
             raise TypeError("async iterable content needs an async handler")
         try:
+            if self._abort_started(request):
+                return  # (the body is closed below, never sent)
             if not self._prepared:
                 self._start_sync(request)
             ch = self._channel
@@ -402,12 +421,16 @@ class Response(StreamResponse):
         request._channel.respond(self.status, self._wire_headers(), self.body)
 
     async def _send_async(self, request: AsyncRequest) -> None:
+        if self._abort_started(request):
+            return
         prep = request.app._response_prepare
         if prep is not None:
             await self._arun_hooks(prep, request)
         self._respond(request)
 
     def _send_sync(self, request: SyncRequest) -> None:
+        if self._abort_started(request):
+            return
         prep = request.app._response_prepare
         if prep is not None:
             self._run_hooks(prep, request)
@@ -590,6 +613,8 @@ class FileResponse(StreamResponse):
             return f.read(length)
 
     async def _send_async(self, request: AsyncRequest) -> None:
+        if self._abort_started(request):
+            return
         # File system calls (stat, open, read) run in the default executor:
         # on a slow or network file system they would stall the event loop.
         loop = asyncio.get_running_loop()
@@ -626,6 +651,8 @@ class FileResponse(StreamResponse):
         await ch.finish(None)
 
     def _send_sync(self, request: SyncRequest) -> None:
+        if self._abort_started(request):
+            return
         plan = self._plan(request)
         self.status = plan.status
         prep = request.app._response_prepare

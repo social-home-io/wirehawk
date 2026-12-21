@@ -432,6 +432,14 @@ Both classes behave the same:
   (for a sync handler behind async middlewares, on the event loop).
 - An exception after `prepare()` is too late for an error page: the server
   drops the exchange (see [request limits](requests.md), "Aborting a request").
+- The same goes for any other response sent once a stream was prepared: a
+  `Response`, `FileResponse`, `EventSourceResponse` or second stream that the
+  handler, a middleware or an error handler returns instead (a 504 from a
+  timeout middleware, say) cannot replace headers that are already out. The
+  server aborts the exchange as `request.abort()` does: HTTP/1.x closes the
+  connection, HTTP/2 and HTTP/3 reset the stream, so the client never waits
+  for the rest of the 200, and the access log shows `aborted`, not the
+  replacement's status. Sync and async handlers and middlewares behave alike.
 - Writes are flow controlled: `write()` returns once the chunk was handed
   over, waiting while the client is slow.
 

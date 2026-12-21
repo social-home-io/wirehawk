@@ -175,8 +175,9 @@ access log keeps the 413; if the handler had already started a response, the
 After an abort the handler's return value is ignored and `request.aborted` is
 true. The access log line has the word `aborted` where the numeric status
 would be (`10.0.0.1 "GET /blob HTTP/2" aborted 12.345ms`); exchanges the
-server drops itself, such as a handler failing after its response started,
-are logged the same way.
+server drops itself, such as a handler failing after its response started or
+a complete response returned after a stream was prepared (see
+[streaming responses](server.md)), are logged the same way.
 
 ```python
 @app.get("/blob")
