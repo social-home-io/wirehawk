@@ -8,7 +8,8 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
+#include <list>
+#include <set>
 #include <vector>
 
 #include "base/io.hpp"
@@ -115,6 +116,8 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
 
   // Any thread (the binding reads it from Python).
   size_t connection_count() const noexcept { return total_conns_.load(std::memory_order_relaxed); }
+  // Origins the pool keeps state for (connections, waiters or dials); for tests.
+  size_t origin_count() const noexcept { return origins_.load(std::memory_order_relaxed); }
 
  private:
   Pool(std::shared_ptr<Engine> engine, PoolOptions opts);
@@ -144,10 +147,17 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   enum class Dial { auto_, race, tcp };
   // Dial for `dial` (a waiting request's origin: its pin decides the addresses).
   void open_connection(Host& h, const Origin& dial, double timeout, int version, Dial mode = Dial::auto_);
+  // `dial_seq`: requests queued when the dial started; `dial_until`: its deadline.
   void on_connected(const std::string& key, const std::string& dial_pin, uint64_t dial_seq,
-                    std::shared_ptr<ClientConn> c, Error err, int version, bool race);
-  // A dial now serves `pr`: its connect timeout starts (once per wait).
-  void start_connect_clock(PendingRequest& pr);
+                    Clock::time_point dial_until, std::shared_ptr<ClientConn> c, Error err, int version,
+                    bool race);
+  // A dial now serves `pr`: its connect timeout replaces the pool timeout
+  // (once per wait).
+  static void start_connect_clock(PendingRequest& pr);
+  // The timeout for a dial serving `pr`: what is left of its connect timeout.
+  static double dial_timeout(const PendingRequest& pr);
+  // queue_seq of the oldest live waiter of `h` (UINT64_MAX: none).
+  static uint64_t oldest_waiter(const Host& h);
   // Nobody waits for `h` any more: its dials still resolving give up.
   void abandon_lookups_if_unwanted(const std::string& key, const Host& h);
   // `h` needs a connection but max_connections is reached: remember it, so
@@ -155,10 +165,14 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   // can be evicted) wakes it.
   void mark_starved(const Host& h);
   void forget_starved(const std::string& key);
+  // An origin other than `h` waits for a slot with a request queued before `seq`.
+  bool older_starved(uint64_t seq, const Host& h) const;
+  void list_idle(ClientConn& c);
+  void unlist_idle(ClientConn& c);
   // A connection slot was freed or an idle connection became evictable:
   // dispatch the starved origins (posted, never re-entrant).
   void wake_starved();
-  bool any_idle() const;
+  bool any_idle();
   // Drop `it` once nothing refers to it (no connection, waiter or dial).
   void forget_if_unused(const std::string& key);
   // Take the least recently used idle connection of `h` that `pred` accepts
@@ -180,12 +194,17 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   // Origins whose advertised HTTP/3 endpoint failed: ignore Alt-Svc until then.
   std::unordered_map<std::string, Clock::time_point> alt_svc_broken_;
   std::atomic<size_t> total_conns_{0};  // written on the I/O thread only
+  std::atomic<size_t> origins_{0};      // hosts_.size(), for origin_count()
+  void count_origins() noexcept { origins_.store(hosts_.size(), std::memory_order_relaxed); }
   bool closed_ = false;
   uint64_t queue_seq_ = 0;  // PendingRequest::queue_seq
-  // Origins waiting for a slot under max_connections, oldest first (keys,
-  // in starved_set_; an entry not in it is stale and skipped).
-  std::deque<std::string> starved_;
-  std::unordered_set<std::string> starved_set_;
+  // Origins waiting for a slot under max_connections, by the queue_seq of
+  // their oldest waiter when marked (an origin's waiters only get younger).
+  std::set<std::pair<uint64_t, std::string>> starved_;
+  std::unordered_map<std::string, uint64_t> starved_at_;
+  // Idle connections, least recently idle first: eviction candidates
+  // (entries are re-checked when used).
+  std::list<ClientConn*> idle_;
   bool wake_posted_ = false;
   asio::steady_timer reaper_;
   bool reaper_armed_ = false;

@@ -1016,6 +1016,9 @@ class Pool:
     @property
     def inflight(self) -> int: ...
 
+    @property
+    def origins(self) -> int: ...
+
 def parse_url(input: str, base: str | None = None) -> tuple[str, str, int | None, str, str, str, str, str] | None:
     """
     Parse ``input`` (resolved against ``base``) as a WHATWG URL with ada.

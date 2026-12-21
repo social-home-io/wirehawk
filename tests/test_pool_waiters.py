@@ -6,7 +6,9 @@
 * A dial's failure only fails a request that was already waiting when the dial
   started; once nobody waits for an origin, its dials stop resolving.
 * Every request keeps its own connect timeout, also when another request's
-  dial is the one it waits for.
+  dial is the one it waits for; ``pool`` alone bounds the wait for a slot.
+* Origins get connections in the order their requests were queued, and the
+  pool forgets origins nobody waits for any more.
 
 Every behaviour is checked on both Client and AsyncClient (the ``kind`` fixture).
 """
@@ -24,8 +26,8 @@ from typing import Any
 
 import pytest
 from test_native_resolver import FakeDNSServer, fake_dns
-from wirehawk import ConnectError, ConnectTimeout, PoolTimeout, TotalTimeout
-from wirehawk.client import AsyncClient, AsyncResolver, Client, ClientConfig, Limits, Response, Timeout
+from wirehawk import ConnectError, ConnectTimeout, PoolTimeout, ProxyError, TotalTimeout, _core
+from wirehawk.client import AsyncClient, AsyncResolver, Client, ClientConfig, Limits, ProxyConfig, Response, Timeout
 from wirehawk.http import URL
 from wirehawk.web import Application, Request
 from wirehawk.web import Response as WebResponse
@@ -53,6 +55,18 @@ class Driver:
 
         return asyncio.ensure_future(run())
 
+    def origins(self) -> int:
+        """Origins the native pools keep state for (internal ``Pool.origins``)."""
+        return sum(p.origins for g in self.client._pools.values() for p in g.pools)
+
+    async def origins_settle(self, at_most: int) -> int:
+        """``origins()`` once it is ``at_most`` or less (the I/O thread forgets an
+        origin just after failing its last request), or after 2 s."""
+        deadline = time.monotonic() + 2.0
+        while self.origins() > at_most and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        return self.origins()
+
     async def close(self) -> None:
         if isinstance(self.client, Client):
             await asyncio.to_thread(self.client.close)
@@ -61,10 +75,11 @@ class Driver:
 
 
 @asynccontextmanager
-async def driver(kind: str, **kw: Any) -> AsyncIterator[Driver]:
-    # One pool shard: every request of a test meets in the same native pool
-    # (and its max_connections is the whole limit).
-    kw["limits"] = replace(kw.get("limits", Limits()), pool_shards=1)
+async def driver(kind: str, *, one_shard: bool = True, **kw: Any) -> AsyncIterator[Driver]:
+    # One pool shard by default: every request of a test meets in the same
+    # native pool (and its max_connections is the whole limit).
+    if one_shard:
+        kw["limits"] = replace(kw.get("limits", Limits()), pool_shards=1)
     d = Driver(kind, ClientConfig(trust_env=False, **kw))
     try:
         yield d
@@ -171,6 +186,41 @@ async def test_many_origins_through_one_shard(kind: str) -> None:
     assert max(r[1] for r in results) < 3.5, results
 
 
+@pytest.mark.parametrize("target", ["refused", "stalled"])
+async def test_many_origins_with_default_shards(kind: str, target: str) -> None:
+    """The reported scenario with the default pool shards (one per engine thread,
+    each with its share of max_connections): 50 distinct origins pinned by a
+    resolver that takes a moment, connects refused (or 16, stalled for 0.3 s). Every
+    request fails with its own connect error. The limit is small enough that a
+    shard's share is below the 8 requests the first shard takes before requests
+    spread out (as with the default 100 on 16 or more engine threads)."""
+
+    def resolver(host: str, port: int) -> list[str]:
+        time.sleep(0.005)
+        return ["127.0.0.1"]
+
+    async def async_resolver(host: str, port: int) -> list[str]:
+        await asyncio.sleep(0.005)
+        return ["127.0.0.1"]
+
+    chosen = resolver if kind == "sync" else async_resolver  # the sync client takes no coroutine function
+    with stalling_server() as stall:
+        url = f"http://priv{{}}.test:{refused_port()}/" if target == "refused" else f"https://priv{{}}.test:{stall}/"
+        async with driver(
+            kind,
+            one_shard=False,
+            resolver=chosen,
+            limits=Limits(max_connections=8),
+            timeout=Timeout(connect=0.3, pool=6),
+        ) as c:
+            started = time.monotonic()
+            # Stalled dials hold their slot for 0.3 s each: fewer, so that they all fit in time.
+            tasks = [c.start(url.format(i)) for i in range(50 if target == "refused" else 16)]
+            results = await asyncio.gather(*(outcome(t, started) for t in tasks))
+    assert {r[0] for r in results} == {ConnectError if target == "refused" else ConnectTimeout}
+    assert max(r[1] for r in results) < 4.0, results  # a hang lasts the pool timeout (6 s) or more
+
+
 def slow_app() -> Application:
     app = Application()
 
@@ -178,6 +228,11 @@ def slow_app() -> Application:
     async def slow(request: Request) -> WebResponse:
         await asyncio.sleep(0.3)
         return WebResponse(text="slow")
+
+    @app.get("/busy")
+    async def busy(request: Request) -> WebResponse:
+        await asyncio.sleep(0.1)
+        return WebResponse(text="busy")
 
     @app.get("/")
     async def index(request: Request) -> WebResponse:
@@ -200,6 +255,63 @@ async def test_idle_connection_of_another_origin_makes_room(serve, kind: str) ->
             results = await asyncio.gather(outcome(a, started), outcome(b, started))
     assert [r[0] for r in results] == [200, 200]
     assert results[1][1] < 3.0, results
+
+
+async def test_origin_with_a_backlog_does_not_starve_another(serve, kind: str) -> None:
+    """max_connections=2, origin A keeps a backlog on both connections; a request
+    for origin B queued meanwhile gets a connection before A's requests queued
+    after it (it used to wait for its pool timeout while A reused every
+    connection that went idle)."""
+    with serve(slow_app()) as srv:
+        port = int(srv.url().rsplit(":", 1)[1])
+        async with driver(kind, limits=Limits(max_connections=2), timeout=Timeout(connect=5, pool=3)) as c:
+            stop = False
+            served = 0
+
+            async def worker() -> None:
+                nonlocal served
+                while not stop:
+                    await c.start(f"http://127.0.0.1:{port}/busy")
+                    served += 1
+
+            workers = [asyncio.ensure_future(worker()) for _ in range(6)]
+            await asyncio.sleep(0.35)
+            started = time.monotonic()
+            b = await outcome(c.start(f"http://localhost:{port}/"), started)
+            stop = True
+            await asyncio.gather(*workers)
+    assert b[0] == 200, b
+    # Behind A's requests queued before it: two rounds of 0.1 s on two connections.
+    assert b[1] < 1.5, b
+    assert served > 0
+
+
+@pytest.mark.parametrize("way", ["pool", "total", "cancel"])
+async def test_origins_that_leave_the_queue_are_forgotten(kind: str, way: str) -> None:
+    """Requests for many distinct origins wait for the only slot and leave by their
+    pool timeout, their total timeout or cancellation: the pool keeps no state for
+    those origins afterwards (it used to keep every one, and scanned them all)."""
+    if way == "cancel" and kind == "sync":
+        pytest.skip("a blocking call cannot be cancelled; the sync client's counterpart is a timeout")
+    timeouts = {"pool": Timeout(connect=5, pool=0.05), "total": Timeout(connect=5, pool=5, total=0.05)}
+    with stalling_server() as stall:
+        async with driver(kind, limits=Limits(max_connections=1)) as c:
+            holder = c.start(f"https://127.0.0.1:{stall}/", timeout=Timeout(connect=30, pool=5))
+            await asyncio.sleep(0.1)
+            urls = [f"http://127.0.0.1:{20000 + i}/" for i in range(300)]  # never dialled
+            if way == "cancel":
+                tasks = [c.start(u) for u in urls]
+                await asyncio.sleep(0.2)
+                for t in tasks:
+                    t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                await asyncio.sleep(0.1)  # the native cancellations run on the I/O thread
+            else:
+                results = await asyncio.gather(*(outcome(c.start(u, timeout=timeouts[way]), 0.0) for u in urls))
+                assert {r[0] for r in results} == {PoolTimeout if way == "pool" else TotalTimeout}
+            assert await c.origins_settle(1) == 1  # the holder's origin, nothing else
+            holder.cancel()
+            await asyncio.gather(holder, return_exceptions=True)
 
 
 # ---------------------------------------------------------------- a stale sibling dial
@@ -278,28 +390,28 @@ def _stall_route(name: str, dns: FakeDNSServer) -> tuple[str, dict[str, Any]]:
     return "stall.test", {"resolver": AsyncResolver(nameservers=[dns.address])}
 
 
+@pytest.mark.parametrize("order", ["long_first", "short_first"])
 @pytest.mark.parametrize("route", ["system", "resolver", "native"])
-async def test_each_request_keeps_its_own_connect_timeout(kind: str, route: str) -> None:
-    """A request with connect=0.3 queued behind one with connect=1.5 for the same
-    origin fails after its own 0.3 s (it used to wait for a dial bounded by the
-    other request's 1.5 s). The other request's dial goes on: it still ends at
-    its own deadline, not earlier."""
+async def test_each_request_keeps_its_own_connect_timeout(kind: str, route: str, order: str) -> None:
+    """Two requests for one origin, connect=1.5 and connect=0.3, the second queued
+    0.1 s after the first: each fails at its own connect timeout, counted from
+    when it was queued. The shorter one used to wait for a dial bounded by the
+    longer one's timeout (long_first), and the longer one was failed by a dial
+    bounded by the shorter one's (short_first)."""
+    first_t, second_t = (1.5, 0.3) if order == "long_first" else (0.3, 1.5)
     with fake_dns({"stall.test": {"a": ["127.0.0.1"]}}) as dns, stalling_server() as port:
         host, extra = _stall_route(route, dns)
         url = f"https://{host}:{port}/"
         async with driver(kind, **extra) as c:
             started = time.monotonic()
-            slow = c.start(url, timeout=Timeout(connect=1.5, pool=5))
+            first = c.start(url, timeout=Timeout(connect=first_t, pool=5))
             await asyncio.sleep(0.1)
             joined = time.monotonic()
-            quick = c.start(url, timeout=Timeout(connect=0.3, pool=5))
-            kind_q, took_q = await outcome(quick, joined)
-            assert not slow.done()
-            kind_s, took_s = await outcome(slow, started)
-    assert kind_q is ConnectTimeout
-    assert 0.25 <= took_q < 1.0
-    assert kind_s is ConnectTimeout
-    assert 1.4 <= took_s < 3.0
+            second = c.start(url, timeout=Timeout(connect=second_t, pool=5))
+            results = await asyncio.gather(outcome(first, started), outcome(second, joined))
+    assert [r[0] for r in results] == [ConnectTimeout, ConnectTimeout]
+    for (_, took), want in zip(results, (first_t, second_t), strict=True):
+        assert want - 0.05 <= took < want + 0.7, results
 
 
 @pytest.mark.parametrize("route", ["system", "native"])
@@ -325,12 +437,35 @@ async def test_pool_timeout_still_applies_while_no_dial_serves_the_request(kind:
     with stalling_server() as port:
         url = f"https://127.0.0.1:{port}/"
         async with driver(kind, limits=Limits(max_connections_per_host=1)) as c:
-            started = time.monotonic()
             first = c.start(url, timeout=Timeout(connect=3, pool=5))
             await asyncio.sleep(0.1)
-            second = c.start(url, timeout=Timeout(connect=0.2, pool=0.2))
-            kind_b, took_b = await outcome(second, started)
+            queued = time.monotonic()
+            # Never dialled (the per-host slot is the first one's): the pool
+            # timeout alone bounds the wait, not pool + connect.
+            second = c.start(url, timeout=Timeout(connect=3, pool=0.3))
+            kind_b, took_b = await outcome(second, queued)
             first.cancel()
             await asyncio.gather(first, return_exceptions=True)
     assert kind_b is PoolTimeout
-    assert took_b < 2.0
+    assert 0.25 <= took_b < 1.5
+
+
+# ---------------------------------------------------------------- dials that fail at once
+async def test_dial_refused_before_it_starts_fails_only_its_request(kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A dial the connector refuses before starting (an https:// proxy reaching the
+    native layer; Python rejects those earlier) reports its failure from a later
+    task, not from inside the pool's dispatch, which it would otherwise pull the
+    origin out from under (caught by the ASan run of this test)."""
+    to_native = ProxyConfig.to_native
+
+    def https_proxy(self: ProxyConfig) -> _core.ProxyOptions:
+        o = to_native(self)
+        o.scheme = "https"
+        return o
+
+    monkeypatch.setattr(ProxyConfig, "to_native", https_proxy)
+    async with driver(kind, proxy=ProxyConfig("http://127.0.0.1:1")) as c:
+        started = time.monotonic()
+        results = await asyncio.gather(*(outcome(c.start(f"http://o{i % 3}.test/"), started) for i in range(6)))
+        assert await c.origins_settle(0) == 0
+    assert {r[0] for r in results} == {ProxyError}
