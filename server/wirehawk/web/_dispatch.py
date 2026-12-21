@@ -456,6 +456,7 @@ def _release(request: Request) -> StreamResponse | None:
     """
     channel = request._channel
     sent: StreamResponse | None = channel.response
+    channel.released = True
     channel.response = None
     channel.prepare_state = None
     return sent

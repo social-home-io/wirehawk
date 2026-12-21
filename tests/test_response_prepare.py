@@ -1152,3 +1152,91 @@ def test_streaming_413_prepare_hooks(serve, mode: ExecutionMode, sync: bool, ope
     assert out.startswith(b"HTTP/1.1 413 ")
     assert b"X-E: 1" in out.partition(b"\r\n\r\n")[0].split(b"\r\n")
     assert rec.seen == []
+
+
+@pytest.mark.parametrize("sync", [False, True])
+async def test_prepare_after_release_does_not_retain_stream(sync):
+    import gc
+    import weakref
+    from unittest.mock import Mock
+
+    from wirehawk._runtime.bridge import LoopBridge
+    from wirehawk.exceptions import ConnectionClosedError
+    from wirehawk.testing import make_mocked_async_request
+    from wirehawk.web import SyncStreamResponse
+    from wirehawk.web._dispatch import AsyncDispatcher, _sync_view
+
+    request = make_mocked_async_request("GET", "/")
+    statuses = []
+
+    def hook(request: Request, response: StreamResponse) -> None:
+        statuses.append(response.status)
+
+    request.app.on_response_prepare.append(hook)
+    dispatcher = AsyncDispatcher(request.app, LoopBridge.current(), Mock(), Mock())
+    worker = _sync_view(request)
+
+    class SyncProbe(SyncStreamResponse):
+        pass
+
+    class AsyncProbe(AsyncStreamResponse):
+        pass
+
+    async def timeout(request: AsyncRequest) -> Response:
+        return Response(status=504)
+
+    # The timeout response has already been sent and logged when the worker wakes.
+    await dispatcher._run(request, timeout)
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+
+        def late_prepare():
+            stream = SyncProbe()
+            with pytest.raises(ConnectionClosedError):
+                stream.prepare(worker)
+            return weakref.ref(stream)
+
+        if sync:
+            ref = await asyncio.wait_for(asyncio.to_thread(late_prepare), 5)
+        else:
+            stream = AsyncProbe()
+            ref = weakref.ref(stream)
+            with pytest.raises(ConnectionClosedError):
+                await stream.prepare(request)
+            del stream
+        assert statuses == [504]
+        assert request._channel.prepare_state is request._channel.response is None
+        assert ref() is None
+    finally:
+        if enabled:
+            gc.enable()
+        dispatcher.close()
+
+
+@pytest.mark.parametrize("sync", [False, True])
+async def test_release_during_prepare_does_not_restore_hook_state(sync):
+    from unittest.mock import Mock
+
+    from wirehawk._runtime.bridge import LoopBridge
+    from wirehawk.exceptions import ConnectionClosedError
+    from wirehawk.testing import make_mocked_async_request
+    from wirehawk.web import SyncStreamResponse
+    from wirehawk.web._dispatch import AsyncDispatcher, _release, _sync_view
+
+    request = make_mocked_async_request("GET", "/")
+
+    def hook(req: Request, response: StreamResponse) -> None:
+        _release(request)
+
+    request.app.on_response_prepare.append(hook)
+    dispatcher = AsyncDispatcher(request.app, LoopBridge.current(), Mock(), Mock())
+    try:
+        with pytest.raises(ConnectionClosedError):
+            if sync:
+                SyncStreamResponse().prepare(_sync_view(request))
+            else:
+                await AsyncStreamResponse().prepare(request)
+        assert request._channel.prepare_state is request._channel.response is None
+    finally:
+        dispatcher.close()

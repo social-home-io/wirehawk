@@ -425,7 +425,10 @@ Both classes behave the same:
 - Without a `Content-Length` header the body is chunked on HTTP/1.1; with one,
   the declared length is enforced. HTTP/2 and HTTP/3 stream the same way.
 - `prepare()` runs the `on_response_prepare` hooks once; calling it again does
-  nothing. `write()` before `prepare()` and after `write_eof()` raise
+  nothing while the handler is active. Once the dispatcher releases the
+  exchange, `prepare()` raises `ConnectionClosedError` without running hooks.
+  This can happen when a worker outlives a middleware timeout.
+  `write()` before `prepare()` and after `write_eof()` raise
   `RuntimeError`; empty writes are skipped and `write_eof()` is idempotent.
 - Return the response from the handler. If the handler did not call
   `write_eof()`, the server writes any `content=` and finishes the response
