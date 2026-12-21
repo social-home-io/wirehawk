@@ -202,8 +202,7 @@ class SyncTestServer(TestServer):
         """
         with self._lock:
             self._claim()
-            server = self.server = SyncServer(self.app, self.config)
-        server._start_timeout = _START_TIMEOUT
+            server = self.server = SyncServer(self.app, self.config, _start_timeout=_START_TIMEOUT)
         try:
             server.start()
         except BaseException:

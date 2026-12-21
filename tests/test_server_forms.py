@@ -1000,3 +1000,105 @@ async def test_async_server_threaded_cancelled_start_logs_a_failing_undo(caplog:
     assert not server.running
     assert calls == ["startup", "shutdown", "cleanup"]
     assert "error undoing a cancelled server start" in caplog.text
+
+
+# ---------------------------------------------------------------- AUTO run() and a stop() from another thread
+def _slow_stop_app(mode: ExecutionMode) -> tuple[Application, list[str]]:
+    app, calls = make_app(mode)
+
+    async def slow_shutdown(_app: Application) -> None:
+        await asyncio.sleep(0.6)
+
+    app.on_shutdown.append(slow_shutdown)
+    return app, calls
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_run_with_a_stop_request_during_a_foreign_stop(mode: ExecutionMode) -> None:
+    app, calls = _slow_stop_app(mode)
+    server = SyncServer(app, config(mode))
+    runner = threading.Thread(target=server.run, daemon=True)
+    runner.start()
+    wait_for(lambda: server.running, "run() start")
+    threading.Timer(0.2, server.request_stop).start()  # arrives while the stop() below runs
+    bounded(server.stop, "stop() from another thread")
+    runner.join(DEADLINE)
+    assert not runner.is_alive(), "run() hung"
+    assert not server.running
+    assert calls == ["startup", "shutdown", "cleanup"]
+
+
+_SIGNAL_DURING_FOREIGN_STOP = """
+import asyncio, os, signal, sys, threading, time
+from wirehawk.web import Application, AsyncRequest, ExecutionConfig, ExecutionMode, ListenConfig, Response
+from wirehawk.web import ServerConfig, SyncServer
+mode = ExecutionMode(sys.argv[1])
+app = Application()
+calls = []
+if mode is ExecutionMode.AUTO:
+    @app.get("/")
+    async def index(request: AsyncRequest) -> Response:
+        return Response(text="ok")
+async def slow_shutdown(_app):
+    calls.append("shutdown")
+    await asyncio.sleep(0.6)
+app.on_shutdown.append(slow_shutdown)
+app.on_cleanup.append(lambda _app: calls.append("cleanup"))
+server = SyncServer(app, ServerConfig(listen=(ListenConfig(host="127.0.0.1", port=0),),
+                                      execution=ExecutionConfig(mode=mode, io_threads=1, handler_threads=2)))
+def other():
+    while not server.running:
+        time.sleep(0.01)
+    threading.Timer(0.2, os.kill, (os.getpid(), signal.SIGTERM)).start()
+    server.stop()
+    calls.append("stop returned")
+threading.Thread(target=other, daemon=True).start()
+server.run()
+time.sleep(0.1)
+print(calls)
+"""
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_run_with_a_signal_during_a_foreign_stop(mode: ExecutionMode) -> None:
+    import subprocess
+    import sys
+
+    proc = subprocess.run(
+        [sys.executable, "-c", _SIGNAL_DURING_FOREIGN_STOP, mode.value],
+        capture_output=True,
+        text=True,
+        timeout=DEADLINE,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "['shutdown', 'cleanup', 'stop returned']"
+
+
+def test_run_honours_a_stop_request_made_while_its_loop_is_created() -> None:
+    app, calls = make_app(ExecutionMode.AUTO)
+    servers: list[SyncServer] = []
+
+    def loop_factory() -> asyncio.AbstractEventLoop:
+        servers[0].request_stop()  # before run() has its stop event
+        return asyncio.new_event_loop()
+
+    cfg = ServerConfig(
+        listen=(ListenConfig(host="127.0.0.1", port=0),),
+        execution=ExecutionConfig(mode=ExecutionMode.AUTO, io_threads=1, loop_factory=loop_factory),
+    )
+    server = SyncServer(app, cfg)
+    servers.append(server)
+    bounded(server.run, "run()")
+    assert not server.running
+    assert calls == ["startup", "shutdown", "cleanup"]
+
+
+def test_signal_handlers_skip_a_previous_handler_not_installed_from_python() -> None:
+    from wirehawk.web.server import _SignalHandlers
+
+    handlers = _SignalHandlers(lambda: None)
+    handlers._previous = {signal.SIGTERM: None}  # what signal.signal() returns for such a handler
+    before = signal.getsignal(signal.SIGTERM)
+    handlers.__exit__(None, None, None)  # raised TypeError before
+    assert signal.getsignal(signal.SIGTERM) is before

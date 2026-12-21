@@ -511,12 +511,16 @@ class SyncServer(Server):
     :class:`AsyncServer` is the same with awaitable methods.
     """
 
-    def __init__(self, app: Application, config: ServerConfig | None = None) -> None:
+    def __init__(
+        self, app: Application, config: ServerConfig | None = None, *, _start_timeout: float | None = None
+    ) -> None:
         super().__init__(app, config)
         #: Serializes start() and stop() calls from several threads.
         self._lock = threading.Lock()
-        #: Startup hooks still running after this many seconds are cancelled (SyncTestServer sets it).
-        self._start_timeout: float | None = None
+        #: Startup hooks still running after this many seconds are cancelled (for SyncTestServer).
+        self._start_timeout = _start_timeout
+        #: Set while an AUTO run() serves on its own loop; set() once that run() stopped the server.
+        self._run_stopped: threading.Event | None = None
 
     @contextlib.contextmanager
     def _lifecycle(self) -> Iterator[None]:
@@ -554,27 +558,35 @@ class SyncServer(Server):
         """Shut down gracefully (the steps of :meth:`AsyncServer.stop`); does nothing if not running.
 
         Concurrent calls from several threads stop the server once; the others
-        wait for that stop to finish.
+        wait for that stop to finish. A server that an ``AUTO`` :meth:`run`
+        serves is stopped by that ``run()`` (as by :meth:`request_stop`);
+        ``stop()`` waits until it did.
         """
         if self._guard("stop"):
             return
         with self._lifecycle():
             if self._native is None:
                 return
-            self._stopping = True
-            try:
-                if self.mode is ExecutionMode.THREADED:
-                    self._stop_threaded()
-                elif (loop_thread := self._loop_thread) is not None:
-                    try:
-                        loop_thread.run(self._stop_on_loop)
-                    finally:
-                        self._close_loop_thread()
-                else:  # an AUTO run(): its loop runs on the thread that called run()
-                    assert self._bridge is not None
-                    asyncio.run_coroutine_threadsafe(self._stop_on_loop(), self._bridge.loop).result()
-            finally:
-                self._stopping = False
+            run_stopped = self._run_stopped
+            if run_stopped is None:
+                self._stopping = True
+                try:
+                    if self.mode is ExecutionMode.THREADED:
+                        self._stop_threaded()
+                    else:
+                        loop_thread = self._loop_thread
+                        assert loop_thread is not None
+                        try:
+                            loop_thread.run(self._stop_on_loop)
+                        finally:
+                            self._close_loop_thread()
+                finally:
+                    self._stopping = False
+                return
+        # An AUTO run() serves on its own loop, which must never wait for this thread (it may need the lifecycle
+        # lock meanwhile, for a stop request of its own): let run() stop the server, and wait outside the lock.
+        self.request_stop()
+        run_stopped.wait()
 
     def serve_forever(self) -> None:
         """Start (if needed) and serve until :meth:`request_stop` or :meth:`stop`, then stop."""
@@ -616,12 +628,17 @@ class SyncServer(Server):
             runner.run(self._serve_on_this_loop())
 
     async def _serve_on_this_loop(self) -> None:
-        """AUTO ``run()``: start, serve and stop on the running loop (blocking only for the lifecycle lock)."""
+        """AUTO ``run()``: start, serve and stop on the running loop.
+
+        It takes the lifecycle lock on the loop, blocking it only briefly:
+        while ``run()`` serves, other threads' ``stop()`` calls hand the stop
+        to it and never hold the lock while they wait for this loop.
+        """
         with _LoopSignalHandlers(self.request_stop):
             event = asyncio.Event()
             self._stop_loop = asyncio.get_running_loop()
             self._stop_event = event
-            if self._stop_requested:  # pragma: no cover - a request_stop() racing the loop's start
+            if self._stop_requested:  # requested before the event existed (while the loop was made)
                 event.set()
             try:
                 with self._lifecycle():
@@ -630,17 +647,24 @@ class SyncServer(Server):
                         await self._start_on_loop()
                     finally:
                         self._end_start()
-                await event.wait()
+                    run_stopped = self._run_stopped = threading.Event()
+                try:
+                    await event.wait()
+                finally:
+                    with self._lifecycle():
+                        try:
+                            if self._native is not None:
+                                self._stopping = True
+                                try:
+                                    await self._stop_on_loop()
+                                finally:
+                                    self._stopping = False
+                        finally:
+                            self._run_stopped = None
+                            run_stopped.set()
             finally:
                 self._stop_event = None
                 self._stop_loop = None
-                with self._lifecycle():
-                    if self._native is not None:
-                        self._stopping = True
-                        try:
-                            await self._stop_on_loop()
-                        finally:
-                            self._stopping = False
 
 
 #: How long stop() waits for cancelled handler tasks to unwind.
@@ -786,7 +810,8 @@ class _SignalHandlers:
 
     def __exit__(self, *exc: object) -> None:
         for sig, handler in self._previous.items():
-            signal.signal(sig, handler)
+            if handler is not None:  # None: a handler not installed from Python (nothing to restore)
+                signal.signal(sig, handler)
 
 
 class _LoopSignalHandlers:
