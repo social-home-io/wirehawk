@@ -268,6 +268,8 @@ class StreamResponse:
             if not self._prepared:
                 self._start_sync(request)
             ch = self._channel
+            if ch.is_async:
+                raise TypeError(f"{type(self).__name__} prepared with an async Request cannot be sent synchronously")
             for chunk in content or ():
                 if chunk:
                     ch.write(chunk.encode() if isinstance(chunk, str) else chunk)

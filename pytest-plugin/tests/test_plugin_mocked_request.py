@@ -457,6 +457,11 @@ async def test_unprepared_responses_of_either_class_are_sent_by_both_paths() -> 
     sresp.prepare(make_mocked_sync_request("GET", "/"))
     with pytest.raises(TypeError, match="prepared with a SyncRequest cannot be sent asynchronously"):
         await sresp._send_async(make_mocked_request("GET", "/"))
+    # The reverse: an async stream cannot be sent through the blocking path.
+    aresp = AsyncStreamResponse()
+    await aresp.prepare(make_mocked_request("GET", "/"))
+    with pytest.raises(TypeError, match="prepared with an async Request cannot be sent synchronously"):
+        aresp._send_sync(make_mocked_sync_request("GET", "/"))
 
 
 async def test_a_started_generator_body_is_closed_when_prepare_fails() -> None:

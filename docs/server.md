@@ -265,7 +265,10 @@ directly: to send a body by hand, use the streaming class of the handler's form.
   as does returning `StreamResponse(content=...)`.
 - `Response`, `FileResponse` and `EventSourceResponse` no longer have
   `prepare()` / `write()` / `write_eof()` (aiohttp lets you prepare a
-  `Response` by hand). Return them, or stream with `AsyncStreamResponse`.
+  `Response` by hand). Return them, or stream with `AsyncStreamResponse` or
+  `SyncStreamResponse`.
+- The server's internal `send_async()` / `send_sync()` hooks on the response
+  classes are private now (`_send_async()` / `_send_sync()`); don't call them.
 
 ## HTTP exceptions
 
