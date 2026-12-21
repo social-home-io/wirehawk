@@ -123,6 +123,10 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   PeerInfo peer;
 
   // ---- application API
+  // Bindings claim the head after validation and before posting either kind
+  // of send. A fire-and-forget respond must learn synchronously if it lost.
+  // This only arbitrates callers: protocol state stays on the I/O thread.
+  bool try_claim_response() noexcept { return !response_claimed_.test_and_set(std::memory_order_relaxed); }
   void respond(int status, Headers headers, Payload body, DoneCb done);
   void start_response(int status, Headers headers, DoneCb done);
   void write(Payload chunk, DoneCb done);
@@ -230,6 +234,7 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   // I/O thread: fail the body with too_large; true if this set the error.
   bool fail_too_large();
 
+  std::atomic_flag response_claimed_{};
   std::deque<Payload> chunks_;
   std::string acc_;  // received bytes not yet sealed into chunks_
   size_t queued_ = 0;

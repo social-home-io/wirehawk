@@ -58,8 +58,10 @@ class AsyncChannel:
     def respond(self, status: int, headers: HeaderList, body: Any) -> None:
         """Send a complete response (fire-and-forget; errors surface as aborted connections)."""
         self.started = True
-        self._ex.respond(status, headers, body)  # raises on an invalid status / header: not finished
-        self.finished = True
+        if self._ex.respond(status, headers, body):
+            self.finished = True
+        elif not self.finished and not self.aborted:
+            self.abort()  # a worker claimed the stream after the dispatcher's last check
 
     async def read(self) -> bytes:
         if self._reading:
@@ -94,11 +96,13 @@ class AsyncChannel:
         self._pending_read = None
         return chunk
 
-    async def start(self, status: int, headers: HeaderList) -> None:
+    async def start(self, status: int, headers: HeaderList) -> bool:
         self.started = True
         fut: asyncio.Future[None] = self._loop.create_future()
-        self._ex.start_response(status, headers, self._native, fut)
+        if not self._ex.start_response(status, headers, self._native, fut):
+            return False
         await fut
+        return True
 
     async def write(self, data: bytes) -> None:
         fut: asyncio.Future[None] = self._loop.create_future()
@@ -219,15 +223,17 @@ class SyncChannel:
 
     def respond(self, status: int, headers: HeaderList, body: Any) -> None:
         self.started = True
-        self._ex.respond(status, headers, body)  # raises on an invalid status / header: not finished
-        self.finished = True
+        if self._ex.respond(status, headers, body):
+            self.finished = True
+        elif not self.finished and not self.aborted:
+            self.abort()  # a worker claimed the stream after the dispatcher's last check
 
     def read(self) -> bytes:
         return self._ex.read_sync()
 
-    def start(self, status: int, headers: HeaderList) -> None:
+    def start(self, status: int, headers: HeaderList) -> bool:
         self.started = True
-        self._ex.start_response_sync(status, headers)
+        return self._ex.start_response_sync(status, headers)
 
     def write(self, data: bytes) -> None:
         self._ex.write_sync(data)
