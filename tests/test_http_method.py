@@ -188,6 +188,8 @@ async def test_async_extension_routes():
     app = web.Application()
 
     class Dav(web.AsyncView):
+        extra_methods = frozenset({"PROPFIND"})
+
         async def propfind(self):
             return web.Response(text=self.request.method)
 
@@ -209,6 +211,8 @@ async def test_async_extension_routes():
 @pytest.mark.parametrize("mode", [web.ExecutionMode.AUTO, web.ExecutionMode.THREADED])
 def test_sync_extension_view(mode):
     class Dav(web.SyncView):
+        extra_methods = frozenset({"PROPFIND"})
+
         def propfind(self):
             return web.Response(text=self.request.method)
 
@@ -245,3 +249,62 @@ def test_invalid_view_extension(method):
 
         class Invalid(web.SyncView):
             extra_methods = frozenset({method})
+
+
+@pytest.mark.parametrize("value", ["X-CUSTOM", b"X-CUSTOM", None, 42])
+def test_invalid_extra_methods_collection(value):
+    with pytest.raises(TypeError, match="frozenset or set of method names"):
+
+        class Invalid(web.SyncView):
+            extra_methods = value
+
+
+@pytest.mark.parametrize(
+    "base,make_request", [(web.SyncView, make_mocked_sync_request), (web.AsyncView, make_mocked_async_request)]
+)
+async def test_view_extension_boundaries(base, make_request):
+    def sync_handler(self):
+        return web.Response(text=self.request.method)
+
+    async def async_handler(self):
+        return sync_handler(self)
+
+    class Custom(base):
+        extra_methods = frozenset({"PROPFIND", "X-CUSTOM"})
+        get = propfind = x_custom = helper = purge = sync_handler if base is web.SyncView else async_handler
+
+    class Inherited(Custom):
+        pass
+
+    class Reset(Custom):
+        extra_methods = frozenset()
+
+    async def dispatch(cls, method):
+        view = cls(make_request(method, "/"))
+        return view.dispatch() if base is web.SyncView else await view.dispatch()
+
+    for method in ("HELPER", "DISPATCH", "__INIT__", "X_CUSTOM", "propfind", "get", "PURGE"):
+        with pytest.raises(web.HTTPMethodNotAllowed) as exc:
+            await dispatch(Inherited, method)
+        assert exc.value.allowed == {"GET", "PROPFIND", "X-CUSTOM"}
+
+    assert (await dispatch(Inherited, "PROPFIND")).text == "PROPFIND"
+    assert Reset.allowed_methods == {"GET"}
+    with pytest.raises(web.HTTPMethodNotAllowed):
+        await dispatch(Reset, "PROPFIND")
+
+
+def test_purge_helper_is_private():
+    class Maintenance(web.SyncView):
+        def post(self):
+            return web.Response()
+
+        def purge(self):
+            return web.Response(text="helper")
+
+    app = web.Application()
+    app.add_view("/", Maintenance)
+    with SyncTestClient(app) as c:
+        response = c.request("PURGE", "/")
+        assert response.status_code == 405
+        assert response.headers["Allow"] == "POST"

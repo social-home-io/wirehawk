@@ -71,27 +71,33 @@ is defined.
 
 ## Extension methods
 
-Both view forms recognize the [HTTP/1.1 methods listed in the routing guide](server.md)
-and `CONNECT`. Define `async def propfind(self)` on an `AsyncView` or
-`def propfind(self)` on a `SyncView` to include `PROPFIND` in `allowed_methods`.
-These names are reserved for request handlers, including names such as
-`copy`, `move` and `search`. Use private names for helpers.
-
-For other methods, declare `extra_methods` so that helper functions stay
-out of dispatch. For example, this view handles `X-CUSTOM` over HTTP/2 and HTTP/3.
+`AsyncView` and `SyncView` automatically recognize handlers for `GET`, `HEAD`,
+`POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`, `CONNECT` and `TRACE`. Declare every
+other method in `extra_methods`, including WebDAV methods. This keeps helpers
+such as `purge()` out of dispatch and the `Allow` header.
 
 ```python
 from wirehawk.web import Response, SyncView
 
 
-class Custom(SyncView):
-    extra_methods = frozenset({"X-CUSTOM"})
+class CollectionView(SyncView):
+    extra_methods = frozenset({"PROPFIND", "MKCOL"})
 
-    def x_custom(self) -> Response:
+    def propfind(self) -> Response:
         return Response(text=self.request.method)
+
+    def mkcol(self) -> Response:
+        return Response(status=201)
 ```
 
-Handler names are lowercase with hyphens replaced by underscores. Each
+Use the same declaration with `async def` handlers on an `AsyncView`.
+`extra_methods` accepts a collection of method names, such as a set or
+frozenset. Subclasses inherit the declaration and can clear it with
+`extra_methods = frozenset()`. The class computes `allowed_methods` when
+it is defined.
+
+Handler names are lowercase with hyphens replaced by underscores. For example,
+`X-CUSTOM` uses `x_custom` and only matches the exact token `X-CUSTOM`. Each
 declared method needs a corresponding handler when the class is defined.
 Use a function route for tokens that cannot map to a public Python identifier
 or would conflict with `dispatch`.

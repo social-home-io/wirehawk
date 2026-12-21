@@ -59,7 +59,9 @@ The protocol determines which methods reach the router.
 - HTTP/2 and HTTP/3 accept arbitrary method tokens, including `X-CUSTOM`.
   The server supports `CONNECT` only as extended CONNECT on these protocols.
 
-See [class-based views](views.md) for method handler names.
+For [class-based views](views.md), explicitly declare extensions on the
+view class, for example `extra_methods = frozenset({"PROPFIND", "MKCOL"})`,
+and define `propfind` and `mkcol` handlers. This applies to both view forms.
 
 `HTTPMethodNotAllowed.method` and the members of `.allowed` are plain strings
 even when you pass enum members.

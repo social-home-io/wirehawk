@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Awaitable, Callable, Generator
+from collections.abc import Awaitable, Callable, Collection, Generator
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from ._fields import is_token
@@ -15,47 +15,8 @@ if TYPE_CHECKING:
 
 __all__ = ["AsyncView", "SyncView", "View"]
 
-# Reserve known handler names only. Automatically dispatching every public
-# function would expose unrelated helpers to arbitrary HTTP/2 and HTTP/3 methods.
-_VIEW_METHODS = frozenset(
-    [
-        "GET",
-        "HEAD",
-        "POST",
-        "PUT",
-        "PATCH",
-        "DELETE",
-        "OPTIONS",
-        "CONNECT",
-        "TRACE",
-        "COPY",
-        "LOCK",
-        "MKCOL",
-        "MOVE",
-        "PROPFIND",
-        "PROPPATCH",
-        "SEARCH",
-        "UNLOCK",
-        "BIND",
-        "REBIND",
-        "UNBIND",
-        "ACL",
-        "REPORT",
-        "MKACTIVITY",
-        "CHECKOUT",
-        "MERGE",
-        "M-SEARCH",
-        "NOTIFY",
-        "SUBSCRIBE",
-        "UNSUBSCRIBE",
-        "PURGE",
-        "MKCALENDAR",
-        "LINK",
-        "UNLINK",
-        "SOURCE",
-        "QUERY",
-    ]
-)
+# Extension names can coincide with existing helpers. Only expose them by explicit opt-in.
+_VIEW_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE"})
 
 
 def _handler_attribute(method: str) -> str:
@@ -79,7 +40,7 @@ class View:
     request: Request
 
     #: Additional HTTP methods to discover by name (e.g. X-CUSTOM uses x_custom).
-    extra_methods: ClassVar[frozenset[str]] = frozenset()
+    extra_methods: ClassVar[Collection[str]] = frozenset()
     #: The HTTP methods this class implements (upper case). Computed once, when
     #: the class is defined: method handlers assigned to the class later are ignored.
     allowed_methods: ClassVar[frozenset[str]] = frozenset()
@@ -112,6 +73,8 @@ class View:
             raise TypeError(f"{cls.__qualname__}.dispatch() must be {kind} ({other})")
         methods: set[str] = set()
         extra: set[str] = set()
+        if isinstance(cls.extra_methods, (str, bytes)) or not isinstance(cls.extra_methods, Collection):
+            raise TypeError(f"{cls.__qualname__}.extra_methods must be a frozenset or set of method names")
         for token in cls.extra_methods:
             if not is_token(token):
                 raise ValueError(f"invalid view method: {token!r}")
@@ -147,7 +110,7 @@ class View:
 class AsyncView(View):
     """A class-based view with ``async def`` handlers: one instance per request, dispatched by method.
 
-    Subclasses implement handlers such as ``async def get(self)``, ``post`` or ``propfind``
+    Subclasses implement handlers such as ``async def get(self)`` or ``post``
     (no arguments; the request is :attr:`request`) and return a response,
     or ``None`` after a WebSocket session. ``HEAD`` is served by ``get``
     unless the view implements ``head``; a WebSocket extended CONNECT
@@ -155,6 +118,7 @@ class AsyncView(View):
     Any other method answers ``405 Method Not Allowed`` with an ``Allow``
     header listing :attr:`allowed_methods`.
 
+    Declare extension methods such as ``PROPFIND`` in :attr:`extra_methods`.
     Register with :meth:`Application.add_view` (or any route decorator).
     Override :meth:`dispatch` to wrap every method of a view family, e.g.
     to turn domain exceptions into responses in one place.
