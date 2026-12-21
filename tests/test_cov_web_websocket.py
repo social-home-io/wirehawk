@@ -13,7 +13,7 @@ import threading
 import pytest
 from wirehawk import WebSocketClosed, WebSocketError
 from wirehawk.client import AsyncClient, ClientConfig, SyncClient
-from wirehawk.web import Application, AsyncRequest, SyncRequest, WebSocketConfig, WSMsgType
+from wirehawk.web import Application, AsyncRequest, ExecutionMode, SyncRequest, WebSocketConfig, WSMsgType
 
 CFG = ClientConfig(trust_env=False)
 KEY = "dGhlIHNhbXBsZSBub25jZQ=="  # RFC 6455 sample key
@@ -84,6 +84,32 @@ def test_handshake_validation(serve, request_bytes, status, needle):
         head = raw_request(srv.server.addresses[0].port, request_bytes)
     assert head.startswith(b"HTTP/1.1 " + status), head
     assert needle in head, head
+
+
+@pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
+@pytest.mark.parametrize(
+    ("data", "message"),
+    [
+        (handshake(key="short"), b"invalid Sec-WebSocket-Key"),
+        (handshake(version="8"), b"unsupported WebSocket version"),
+    ],
+)
+def test_sync_handshake_error_page(serve, mode, data, message):
+    from http.client import HTTPResponse
+
+    app = Application()
+
+    @app.websocket("/hs")
+    def accept(request: SyncRequest) -> None:
+        request.websocket()
+
+    with serve(app, mode=mode) as srv:
+        with socket.create_connection(("127.0.0.1", srv.server.addresses[0].port), timeout=5) as sock:
+            sock.sendall(data)
+            with HTTPResponse(sock) as response:
+                response.begin()
+                assert response.status == 400
+                assert message in response.read()
 
 
 def origin_app() -> Application:
