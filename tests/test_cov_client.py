@@ -39,7 +39,7 @@ from wirehawk.client.interceptor import install_interceptor
 from wirehawk.exceptions import InvalidRequestError
 from wirehawk.http import URL, Address
 from wirehawk.web import Application, AsyncStreamResponse, StreamResponse, json_response
-from wirehawk.web import Request as ServerRequest
+from wirehawk.web import AsyncRequest as ServerRequest
 from wirehawk.web import Response as ServerResponse
 
 METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD")

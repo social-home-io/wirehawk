@@ -1,4 +1,4 @@
-"""Class-based views (View and SyncView): per-request instances, method dispatch, 405/Allow,
+"""Class-based views (AsyncView and SyncView): per-request instances, method dispatch, 405/Allow,
 the dispatch hook, registration checks; async views on the loop, sync views on worker threads
 in the AUTO and THREADED execution modes."""
 
@@ -13,15 +13,15 @@ from test_cov_web_websocket import _h2_connect
 from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
 from wirehawk.web import (
     Application,
+    AsyncRequest,
+    AsyncView,
     ExecutionMode,
     HTTPForbidden,
-    Request,
     Response,
     RouteTableDef,
     StreamResponse,
     SyncRequest,
     SyncView,
-    View,
     json_response,
 )
 from wirehawk.web.middleware import AsyncHandler, SyncHandler
@@ -41,7 +41,7 @@ class DomainError(Exception):
 
 
 # ------------------------------------------------------------------ async views
-class Item(View):
+class Item(AsyncView):
     instances: ClassVar[list[object]] = []
 
     async def get(self) -> Response:
@@ -55,7 +55,7 @@ class Item(View):
         return Response(status=204)
 
 
-class Base(View):
+class Base(AsyncView):
     """A project base view mapping domain errors in one place (socialhome's BaseView pattern)."""
 
     async def dispatch(self) -> StreamResponse | None:
@@ -108,7 +108,7 @@ class SyncFailing(SyncBase):
         raise RuntimeError("bug")
 
 
-def text_view(sync: bool, **texts: str) -> type[View] | type[SyncView]:
+def text_view(sync: bool, **texts: str) -> type[AsyncView] | type[SyncView]:
     """A view answering ``texts[method]`` for each given method name."""
 
     def make(text: str) -> Any:
@@ -119,12 +119,12 @@ def text_view(sync: bool, **texts: str) -> type[View] | type[SyncView]:
 
             return handler
 
-        async def ahandler(self: View) -> Response:
+        async def ahandler(self: AsyncView) -> Response:
             return Response(text=text)
 
         return ahandler
 
-    base: type[View] | type[SyncView] = SyncView if sync else View
+    base: type[AsyncView] | type[SyncView] = SyncView if sync else AsyncView
     attrs = {name: make(text) for name, text in texts.items()}
     return type("V", (base,), attrs)
 
@@ -170,7 +170,7 @@ def test_dispatch_override_maps_exceptions(serve, sync, mode, middleware):
     seen: list[object] = []
     view = SyncFailing if sync else Failing
 
-    async def amw(request: Request, handler: AsyncHandler) -> StreamResponse:
+    async def amw(request: AsyncRequest, handler: AsyncHandler) -> StreamResponse:
         seen.append(request.match_info.route.handler if request.match_info.route else None)
         response = await handler(request)
         response.headers["x-mw"] = "1"
@@ -220,7 +220,7 @@ def test_view_works_with_route_decorators_and_tables(serve, sync, mode):
 def test_websocket_view_over_http1_and_extended_connect(serve, sync, mode):
     seen: list[tuple[str, bool]] = []
 
-    class WS(View):
+    class WS(AsyncView):
         async def get(self) -> None:
             seen.append((self.request.method, self.request.is_websocket))
             ws = await self.request.websocket()
@@ -249,7 +249,7 @@ def test_websocket_view_over_http1_and_extended_connect(serve, sync, mode):
 
 @pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
 def test_registration_errors(sync):
-    base: type[View] | type[SyncView] = SyncView if sync else View
+    base: type[AsyncView] | type[SyncView] = SyncView if sync else AsyncView
     app = Application()
 
     with pytest.raises(TypeError, match="implements no HTTP method"):
@@ -265,7 +265,7 @@ def test_registration_errors(sync):
 
     else:
 
-        class Custom(View):  # type: ignore[no-redef]
+        class Custom(AsyncView):  # type: ignore[no-redef]
             async def dispatch(self) -> Response:
                 return Response(text=self.request.method)
 
@@ -282,29 +282,29 @@ def test_registration_errors(sync):
         def get(self) -> Response:
             return Response()
 
-    with pytest.raises(TypeError, match=r"views subclass wirehawk\.web\.View or SyncView"):
+    with pytest.raises(TypeError, match=r"views subclass AsyncView or SyncView"):
         app.view("/n")(NotAView)  # type: ignore[type-var]
-    with pytest.raises(TypeError, match=r"views subclass wirehawk\.web\.View or SyncView"):
+    with pytest.raises(TypeError, match=r"views subclass AsyncView or SyncView"):
         app.add_view("/n", NotAView)  # type: ignore[arg-type]
 
 
 def test_handler_kinds_cannot_be_mixed():
     with pytest.raises(TypeError, match=r"Sync\.get\(\) must be an async def \(subclass SyncView"):
 
-        class Sync(View):
+        class Sync(AsyncView):
             def get(self) -> Response:
                 return Response()
 
     with pytest.raises(TypeError, match=r"Mixed\.post\(\) must be an async def"):
 
-        class Mixed(View):
+        class Mixed(AsyncView):
             async def get(self) -> Response:
                 return Response()
 
             def post(self) -> Response:
                 return Response()
 
-    with pytest.raises(TypeError, match=r"Async\.get\(\) must be a plain def \(subclass View"):
+    with pytest.raises(TypeError, match=r"Async\.get\(\) must be a plain def \(subclass AsyncView"):
 
         class Async(SyncView):
             async def get(self) -> Response:
@@ -319,16 +319,16 @@ def test_handler_kinds_cannot_be_mixed():
             async def post(self) -> Response:
                 return Response()
 
-    with pytest.raises(TypeError):
+    with pytest.raises(TypeError, match="an AsyncView or a SyncView, not both"):
 
-        class Both(View, SyncView):  # type: ignore[misc]
+        class Both(AsyncView, SyncView):  # type: ignore[misc]
             pass
 
 
 def test_dispatch_and_reserved_names_are_checked_when_the_class_is_defined():
     with pytest.raises(TypeError, match=r"SyncDispatch\.dispatch\(\) must be an async def"):
 
-        class SyncDispatch(View):
+        class SyncDispatch(AsyncView):
             def dispatch(self) -> None:  # type: ignore[override]
                 pass
 
@@ -338,7 +338,7 @@ def test_dispatch_and_reserved_names_are_checked_when_the_class_is_defined():
             async def dispatch(self) -> None:  # type: ignore[override]
                 pass
 
-    for base, kind in ((View, "an async def"), (SyncView, "a plain def")):
+    for base, kind in ((AsyncView, "an async def"), (SyncView, "a plain def")):
         with pytest.raises(TypeError, match=rf"Opts\.options is reserved for the OPTIONS handler \({kind} options"):
             type("Opts", (base,), {"options": {"a": 1}})
 
@@ -359,7 +359,7 @@ class FakeRequest:
 async def test_dispatch_can_be_called_directly():
     """A view is awaitable (aiohttp style) and dispatch() is public: both run the method handler."""
 
-    class V(View):
+    class V(AsyncView):
         async def get(self) -> Response:
             return Response(text="ok")
 
@@ -384,7 +384,7 @@ def test_sync_dispatch_can_be_called_directly():
 @FLAVORS
 @pytest.mark.parametrize("path", ["/x", "/x/{id}"], ids=["static", "dynamic"])
 def test_method_route_beside_a_view_wins_on_static_and_dynamic_paths(serve, sync, mode, path):
-    async def apost(request: Request) -> Response:
+    async def apost(request: AsyncRequest) -> Response:
         return Response(text="fn")
 
     def spost(request: SyncRequest) -> Response:
@@ -405,7 +405,7 @@ def test_method_route_beside_a_view_wins_on_static_and_dynamic_paths(serve, sync
 @FLAVORS
 @pytest.mark.parametrize("path", ["/x", "/x/{id}"], ids=["static", "dynamic"])
 def test_head_goes_to_a_get_route_beside_a_view_without_get(serve, sync, mode, path):
-    async def aget(request: Request) -> Response:
+    async def aget(request: AsyncRequest) -> Response:
         return Response(text="fn-get")
 
     def sget(request: SyncRequest) -> Response:
@@ -427,19 +427,19 @@ def test_head_goes_to_a_get_route_beside_a_view_without_get(serve, sync, mode, p
 async def test_decorated_coroutine_handlers_need_markcoroutinefunction():
     def logged(fn: Any) -> Any:
         @functools.wraps(fn)
-        def wrapper(self: View) -> Any:
+        def wrapper(self: AsyncView) -> Any:
             return fn(self)  # returns the coroutine
 
         return wrapper
 
     with pytest.raises(TypeError, match=r"inspect\.markcoroutinefunction"):
 
-        class Unmarked(View):
+        class Unmarked(AsyncView):
             @logged
             async def get(self) -> Response:
                 return Response(text="ok")
 
-    class Marked(View):
+    class Marked(AsyncView):
         @inspect.markcoroutinefunction
         @logged
         async def get(self) -> Response:

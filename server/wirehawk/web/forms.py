@@ -95,7 +95,7 @@ def _checked_charset(label: str) -> str:
 class MultipartParser:
     """Parses a complete multipart/form-data body (RFC 7578).
 
-    The streaming parser of :class:`~wirehawk.web.MultipartReader` run over
+    The streaming parser of :class:`~wirehawk.web.AsyncMultipartReader` run over
     the whole body: parts are sliced out of it, so each part's data is the
     only copy made.
     """

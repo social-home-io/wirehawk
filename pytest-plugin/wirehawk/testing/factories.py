@@ -1,7 +1,7 @@
 """Types of the pytest fixture factories, for annotating tests.
 
->>> async def test_hello(wirehawk_client: WirehawkClientFactory) -> None:
-...     client = await wirehawk_client(app)
+>>> async def test_hello(wirehawk_async_client: WirehawkAsyncClientFactory) -> None:
+...     client = await wirehawk_async_client(app)
 """
 
 from __future__ import annotations
@@ -15,18 +15,19 @@ if TYPE_CHECKING:
     from wirehawk.tls import TLSConfig
     from wirehawk.web import Application, ExecutionMode, ServerConfig
 
-    from .server import SyncTestClient, TestClient, TestServer
+    from .server import AsyncTestClient, AsyncTestServer, SyncTestClient, SyncTestServer
 
 __all__ = [
     "ServerOptions",
-    "WirehawkClientFactory",
-    "WirehawkServerFactory",
+    "WirehawkAsyncClientFactory",
+    "WirehawkAsyncServerFactory",
     "WirehawkSyncClientFactory",
+    "WirehawkSyncServerFactory",
 ]
 
 
 class ServerOptions(TypedDict, total=False):
-    """Keyword options of :class:`~wirehawk.testing.TestServer`."""
+    """Keyword options of :class:`~wirehawk.testing.AsyncTestServer` and :class:`~wirehawk.testing.SyncTestServer`."""
 
     config: ServerConfig | None
     tls: TLSConfig | None
@@ -36,25 +37,31 @@ class ServerOptions(TypedDict, total=False):
     port: int
 
 
-class WirehawkServerFactory(Protocol):
-    """The ``wirehawk_server`` fixture: ``server = await wirehawk_server(app, tls=..., mode=...)``."""
+class WirehawkAsyncServerFactory(Protocol):
+    """The ``wirehawk_async_server`` fixture: ``server = await wirehawk_async_server(app, tls=..., mode=...)``."""
 
-    async def __call__(self, app: Application, **kwargs: Unpack[ServerOptions]) -> TestServer: ...
+    async def __call__(self, app: Application, **kwargs: Unpack[ServerOptions]) -> AsyncTestServer: ...
 
 
-class WirehawkClientFactory(Protocol):
-    """The ``wirehawk_client`` fixture: ``client = await wirehawk_client(app_or_server, **client_options)``."""
+class WirehawkSyncServerFactory(Protocol):
+    """The ``wirehawk_sync_server`` fixture: ``server = wirehawk_sync_server(app, tls=..., mode=...)``."""
+
+    def __call__(self, app: Application, **kwargs: Unpack[ServerOptions]) -> SyncTestServer: ...
+
+
+class WirehawkAsyncClientFactory(Protocol):
+    """The ``wirehawk_async_client`` fixture: ``client = await wirehawk_async_client(app_or_server, **options)``."""
 
     async def __call__(
         self,
-        app: Application | TestServer,
+        app: Application | AsyncTestServer,
         *,
         server_kwargs: ServerOptions | None = None,
         config: ClientConfig | None = None,
         auth: AuthInput = None,
         cookies: Mapping[str, str] | None = None,
         **kwargs: Unpack[ClientOptions],
-    ) -> TestClient: ...
+    ) -> AsyncTestClient: ...
 
 
 class WirehawkSyncClientFactory(Protocol):
@@ -62,7 +69,7 @@ class WirehawkSyncClientFactory(Protocol):
 
     def __call__(
         self,
-        app: Application | TestServer,
+        app: Application | SyncTestServer,
         *,
         server_kwargs: ServerOptions | None = None,
         config: ClientConfig | None = None,

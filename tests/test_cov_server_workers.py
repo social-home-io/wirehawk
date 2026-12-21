@@ -17,7 +17,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import replace
 
 import pytest
-from wirehawk.web import Application, ListenConfig, Request, Response, Server, ServerConfig, WorkersConfig
+from wirehawk.web import Application, AsyncRequest, ListenConfig, Response, ServerConfig, SyncServer, WorkersConfig
 from wirehawk.web import server as server_mod
 from wirehawk.web.server import WorkerSupervisor
 
@@ -32,18 +32,18 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-def make_server(processes: int = 2, restart_on_crash: bool = True) -> Server:
+def make_server(processes: int = 2, restart_on_crash: bool = True) -> SyncServer:
     app = Application()
 
     @app.get("/")
-    async def index(request: Request) -> Response:
+    async def index(request: AsyncRequest) -> Response:
         return Response(text="ok")
 
     cfg = ServerConfig(
         listen=(ListenConfig(host="127.0.0.1", port=free_port()), ListenConfig(host="127.0.0.1", port=free_port())),
         workers=WorkersConfig(processes=processes, restart_on_crash=restart_on_crash),
     )
-    return Server(app, cfg)
+    return SyncServer(app, cfg)
 
 
 def exited(code: int) -> int:
@@ -134,7 +134,7 @@ def test_run_delegates_to_supervisor(monkeypatch: pytest.MonkeyPatch) -> None:
         calls.append(self)
 
     monkeypatch.setattr(WorkerSupervisor, "run", fake_run)
-    monkeypatch.setattr(Server, "run_single", lambda self: pytest.fail("run_single must not be called"))
+    monkeypatch.setattr(SyncServer, "_run_single", lambda self: pytest.fail("_run_single must not be called"))
     server = make_server(processes=2)
     server.run()
     assert len(calls) == 1 and calls[0].server is server
@@ -235,7 +235,7 @@ class FakeClock:
         self.now += seconds
 
 
-def _supervisor(server: Server, clock: FakeClock) -> WorkerSupervisor:
+def _supervisor(server: SyncServer, clock: FakeClock) -> WorkerSupervisor:
     sup = WorkerSupervisor(server)
     sup.clock = clock
     sup.sleep = clock.sleep
@@ -333,9 +333,9 @@ class _Exit(Exception):
 def test_child_branch_runs_single_server_and_exits(
     monkeypatch: pytest.MonkeyPatch, saved_signals: None, caplog: pytest.LogCaptureFixture, crash: bool
 ) -> None:
-    ran: list[Server] = []
+    ran: list[SyncServer] = []
 
-    def run_single(self: Server) -> None:
+    def _run_single(self: SyncServer) -> None:
         ran.append(self)
         if crash:
             raise OSError("bind failed")
@@ -345,7 +345,7 @@ def test_child_branch_runs_single_server_and_exits(
 
     monkeypatch.setattr(os, "fork", lambda: 0)
     monkeypatch.setattr(os, "_exit", fake_exit)
-    monkeypatch.setattr(Server, "run_single", run_single)
+    monkeypatch.setattr(SyncServer, "_run_single", _run_single)
     server = make_server(processes=2)
     sup = WorkerSupervisor(server)
     with caplog.at_level(logging.ERROR, logger="wirehawk.web"), pytest.raises(_Exit) as info:
@@ -449,7 +449,7 @@ def test_real_workers_share_port_restart_and_stop_on_sigterm() -> None:
 
 
 def test_server_module_exports() -> None:
-    assert set(server_mod.__all__) == {"BoundAddress", "Server", "run_app"}
+    assert set(server_mod.__all__) == {"AsyncServer", "BoundAddress", "Server", "SyncServer", "run_app"}
 
 
 @main_thread_only

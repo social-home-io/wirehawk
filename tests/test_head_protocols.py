@@ -4,20 +4,20 @@ from __future__ import annotations
 
 import pytest
 from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
-from wirehawk.web import Application, Request, Response
+from wirehawk.web import Application, AsyncRequest, Response
 
 
 def make_app() -> Application:
     app = Application()
 
     @app.get("/doc")  # HEAD falls back to the GET route
-    async def doc(request: Request) -> Response:
+    async def doc(request: AsyncRequest) -> Response:
         if request.method == "HEAD":
             return Response(status=200, headers={"Content-Length": "1234", "Alt-Svc": "clear"})
         return Response(body=b"x" * 1234)
 
     @app.get("/reason")
-    async def reason(request: Request) -> Response:
+    async def reason(request: AsyncRequest) -> Response:
         return Response(text="ok", status=203, reason="Fine")
 
     return app

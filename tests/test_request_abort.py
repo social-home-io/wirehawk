@@ -20,8 +20,9 @@ from wirehawk.exceptions import WirehawkError
 from wirehawk.web import (
     AccessLogConfig,
     Application,
+    AsyncRequest,
     AsyncStreamResponse,
-    BaseRequest,
+    AsyncView,
     ExecutionMode,
     HTTPForbidden,
     Request,
@@ -30,7 +31,6 @@ from wirehawk.web import (
     SyncRequest,
     SyncStreamResponse,
     SyncView,
-    View,
     format_access_log,
 )
 from wirehawk.web.exceptions import HTTPRequestEntityTooLarge
@@ -40,7 +40,7 @@ DECLARED = 1000
 
 
 def async_app() -> Application:
-    async def abort_mw(request: Request, handler: Callable[[Request], Awaitable[object]]) -> object:
+    async def abort_mw(request: AsyncRequest, handler: Callable[[AsyncRequest], Awaitable[object]]) -> object:
         if request.path == "/mw":
             request.abort()
             return None
@@ -53,12 +53,12 @@ def async_app() -> Application:
     app = Application(middlewares=[abort_mw])
 
     @app.get("/before")
-    async def before(request: Request) -> None:
+    async def before(request: AsyncRequest) -> None:
         request.abort()
         assert request.aborted
 
     @app.get("/mid")
-    async def mid(request: Request) -> StreamResponse:
+    async def mid(request: AsyncRequest) -> StreamResponse:
         resp = AsyncStreamResponse(headers={"Content-Length": str(DECLARED)})
         await resp.prepare(request)
         await resp.write(PARTIAL)
@@ -67,12 +67,12 @@ def async_app() -> Application:
         return resp  # ignored: never finished
 
     @app.get("/raise")
-    async def raise_after(request: Request) -> Response:
+    async def raise_after(request: AsyncRequest) -> Response:
         request.abort()
         raise HTTPForbidden()
 
     @app.get("/connection")
-    async def connection(request: Request) -> None:
+    async def connection(request: AsyncRequest) -> None:
         request.abort(connection=True)
 
     @app.get("/sync-before")
@@ -89,15 +89,15 @@ def async_app() -> Application:
         return StreamResponse(headers={"Content-Length": str(DECLARED)}, content=body())
 
     @app.get("/mw")
-    async def mw_target(request: Request) -> Response:
+    async def mw_target(request: AsyncRequest) -> Response:
         raise AssertionError("not reached")
 
     @app.get("/mw-after")
-    async def mw_after(request: Request) -> Response:
+    async def mw_after(request: AsyncRequest) -> Response:
         return Response(text="replaced")
 
     @app.get("/ok")
-    async def ok(request: Request) -> Response:
+    async def ok(request: AsyncRequest) -> Response:
         return Response(text="ok")
 
     @app.get("/sync-ok")
@@ -201,7 +201,7 @@ def test_http1_abort_closes_the_connection(serve, caplog, mode, custom):
     assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
 
 
-def _abort_in_view(request: BaseRequest) -> Response:
+def _abort_in_view(request: Request) -> Response:
     request.abort()
     if request.path == "/forbidden":
         raise HTTPForbidden()
@@ -224,7 +224,7 @@ class _AbortingSyncView(SyncView):
         return _abort_in_view(self.request)
 
 
-class _AbortingView(View):
+class _AbortingView(AsyncView):
     async def get(self) -> StreamResponse:
         if self.request.path == "/mid":
             response = AsyncStreamResponse(headers={"Content-Length": str(DECLARED)})
@@ -253,7 +253,7 @@ class _AbortingView(View):
     ids=["async", "sync-auto", "sync-threaded"],
 )
 def test_view_abort(serve, caplog, view, mode, middleware):
-    async def async_mw(request: Request, handler: Callable[[Request], Awaitable[object]]) -> object:
+    async def async_mw(request: AsyncRequest, handler: Callable[[AsyncRequest], Awaitable[object]]) -> object:
         return await handler(request)
 
     def sync_mw(request: SyncRequest, handler: Callable[[SyncRequest], object]) -> object:
@@ -264,14 +264,14 @@ def test_view_abort(serve, caplog, view, mode, middleware):
         app.middlewares.append(sync_mw if mode is ExecutionMode.THREADED else async_mw)
     prepared: list[str] = []
 
-    def hook(request: BaseRequest, response: StreamResponse) -> None:
+    def hook(request: Request, response: StreamResponse) -> None:
         prepared.append(request.path)
 
     app.on_response_prepare.append(hook)
     app.add_view("/{case}", view)
     seen: list[tuple[str, bool, bool]] = []
 
-    def formatter(request: BaseRequest, response: StreamResponse | None, duration: float) -> str:
+    def formatter(request: Request, response: StreamResponse | None, duration: float) -> str:
         seen.append((request.path, response is None, request.aborted))
         return format_access_log(request, response, duration)
 
@@ -311,10 +311,10 @@ def test_view_abort(serve, caplog, view, mode, middleware):
 def test_rejected_error_page_is_logged_as_aborted(serve, caplog, mode):
     app = Application()
 
-    def reject(request: BaseRequest, response: StreamResponse) -> None:
+    def reject(request: Request, response: StreamResponse) -> None:
         raise RuntimeError(f"refused {response.status}")
 
-    async def forbidden(request: Request) -> Response:
+    async def forbidden(request: AsyncRequest) -> Response:
         raise HTTPForbidden()
 
     def sync_forbidden(request: SyncRequest) -> Response:
@@ -337,10 +337,10 @@ def test_manual_send_after_abort_skips_prepare_hook(serve, caplog, mode, how):
     app = Application()
     prepared: list[str] = []
 
-    def hook(request: BaseRequest, response: StreamResponse) -> None:
+    def hook(request: Request, response: StreamResponse) -> None:
         prepared.append(request.path)
 
-    async def send(request: Request) -> None:
+    async def send(request: AsyncRequest) -> None:
         request.abort()
         await AsyncStreamResponse().prepare(request)
 
@@ -365,7 +365,7 @@ def test_manual_send_after_abort_skips_prepare_hook(serve, caplog, mode, how):
 def test_abort_after_native_body_rejection_keeps_413(serve, caplog, mode):
     app = Application()
 
-    async def upload(request: Request) -> None:
+    async def upload(request: AsyncRequest) -> None:
         try:
             await request.content.read()
         except HTTPRequestEntityTooLarge:
@@ -415,12 +415,12 @@ def test_rejected_body_after_the_response_started_drops_the_connection(serve, ca
     if mode is ExecutionMode.THREADED and middleware:
         pytest.skip("threaded mode takes SyncMiddleware, which shares the request")
 
-    async def passthrough(request: Request, handler: Callable[[Request], Awaitable[object]]) -> object:
+    async def passthrough(request: AsyncRequest, handler: Callable[[AsyncRequest], Awaitable[object]]) -> object:
         return await handler(request)
 
     app = Application(middlewares=[passthrough] if middleware else [])
 
-    async def upload(request: Request) -> StreamResponse:
+    async def upload(request: AsyncRequest) -> StreamResponse:
         resp = AsyncStreamResponse()
         await resp.prepare(request)
         await resp.write(b"started\n")
@@ -593,7 +593,7 @@ def test_a_bug_after_abort_is_logged_but_nothing_is_sent(serve, caplog, mode):
     if mode is ExecutionMode.AUTO:  # threaded mode has no async handlers
 
         @app.get("/abug")
-        async def abug(request: Request) -> Response:
+        async def abug(request: AsyncRequest) -> Response:
             request.abort()
             raise RuntimeError("bug after abort")
 
@@ -613,7 +613,7 @@ def errors(caplog: pytest.LogCaptureFixture) -> list[str]:
 
 # ------------------------------------------------------------------ edge cases
 def edge_app(seen: list[object]) -> Application:
-    async def mw(request: Request, handler: Callable[[Request], Awaitable[object]]) -> object:
+    async def mw(request: AsyncRequest, handler: Callable[[AsyncRequest], Awaitable[object]]) -> object:
         if request.path == "/mw-then-sync":
             request.abort()
             return await handler(request)  # the sync handler still runs, and sees the abort
@@ -622,7 +622,7 @@ def edge_app(seen: list[object]) -> Application:
     app = Application(middlewares=[mw])
 
     @app.get("/complete")
-    async def complete(request: Request) -> StreamResponse:
+    async def complete(request: AsyncRequest) -> StreamResponse:
         resp = AsyncStreamResponse(headers={"Content-Length": "2"})
         await resp.prepare(request)
         await resp.write(b"ok")
@@ -637,7 +637,7 @@ def edge_app(seen: list[object]) -> Application:
         return Response(text="ignored")
 
     @app.get("/http10")
-    async def http10(request: Request) -> StreamResponse:
+    async def http10(request: AsyncRequest) -> StreamResponse:
         resp = AsyncStreamResponse()  # no Content-Length: HTTP/1.0 delimits the body by closing
         await resp.prepare(request)
         await resp.write(PARTIAL)
@@ -645,7 +645,7 @@ def edge_app(seen: list[object]) -> Application:
         return resp
 
     @app.get("/foreign-thread")
-    async def foreign_thread(request: Request) -> StreamResponse:
+    async def foreign_thread(request: AsyncRequest) -> StreamResponse:
         resp = AsyncStreamResponse(headers={"Content-Length": str(DECLARED)})
         await resp.prepare(request)
         await resp.write(PARTIAL)
@@ -668,16 +668,16 @@ def edge_app(seen: list[object]) -> Application:
         seen.append(request.aborted)
 
     @app.get("/slow")
-    async def slow(request: Request) -> Response:
+    async def slow(request: AsyncRequest) -> Response:
         await asyncio.sleep(0.3)
         return Response(text="late")
 
     @app.get("/connection")
-    async def connection(request: Request) -> None:
+    async def connection(request: AsyncRequest) -> None:
         request.abort(connection=True)
 
     @app.get("/endless")
-    async def endless(request: Request) -> StreamResponse:
+    async def endless(request: AsyncRequest) -> StreamResponse:
         resp = AsyncStreamResponse()
         await resp.prepare(request)
         chunk = b"z" * 65536
@@ -685,7 +685,7 @@ def edge_app(seen: list[object]) -> Application:
             await resp.write(chunk)
 
     @app.get("/ok")
-    async def ok(request: Request) -> Response:
+    async def ok(request: AsyncRequest) -> Response:
         return Response(text="ok")
 
     return app

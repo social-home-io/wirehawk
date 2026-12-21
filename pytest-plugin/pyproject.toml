@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 license = "MPL-2.0"
 authors = [{ name = "Social Home" }]
-# The server helpers (TestServer, TestClient, wirehawk_server, ...) also need
+# The server helpers (AsyncTestServer, SyncTestClient, wirehawk_async_server, ...) also need
 # wirehawk-server; it is imported lazily, so mocking works with the client alone.
 dependencies = [
   "wirehawk-client==0.0.0.dev0",

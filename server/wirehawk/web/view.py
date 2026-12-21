@@ -9,34 +9,58 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 from .exceptions import HTTPMethodNotAllowed
 
 if TYPE_CHECKING:
-    from .request import BaseRequest, Request, SyncRequest
+    from .request import AsyncRequest, Request, SyncRequest
     from .response import StreamResponse
 
-__all__ = ["SyncView", "View"]
+__all__ = ["AsyncView", "SyncView", "View"]
 
 #: The methods a view can implement, as ``def get(self)``, ``def post(self)``, ...
 _VIEW_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE")
 
 
-class _ViewBase:
-    """What :class:`View` and :class:`SyncView` share: method discovery and selection."""
+class View:
+    """The common base of :class:`AsyncView` and :class:`SyncView`: method discovery and selection.
 
-    __slots__ = ()
+    It holds :attr:`request` and :attr:`allowed_methods`; ``dispatch()`` and
+    the method handlers are ``async def`` in an ``AsyncView`` and plain
+    ``def`` in a ``SyncView``. Use ``View`` in annotations that accept
+    either form (``type[View]``). Views subclass ``AsyncView`` or
+    ``SyncView``: subclassing or instantiating ``View`` itself is a
+    ``TypeError``.
+    """
+
+    __slots__ = ("request",)
+
+    #: The request being served.
+    request: Request
 
     #: The HTTP methods this class implements (upper case). Computed once, when
     #: the class is defined: method handlers assigned to the class later are ignored.
     allowed_methods: ClassVar[frozenset[str]] = frozenset()
-    #: True for :class:`View` (``async def`` handlers), False for :class:`SyncView`.
+    #: True for :class:`AsyncView` (``async def`` handlers), False for :class:`SyncView`.
     _async: ClassVar[bool]
+
+    def __init__(self, request: Request) -> None:
+        raise TypeError(
+            "View is the common base of the two view forms; subclass AsyncView (async def handlers) "
+            "or SyncView (def handlers)"
+        )
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
+        if getattr(cls, "_async", None) is None:
+            raise TypeError(
+                f"{cls.__qualname__}: views subclass AsyncView (async def handlers) or SyncView (def handlers), "
+                "not their common base View"
+            )
+        if len({base.__dict__["_async"] for base in cls.__mro__ if "_async" in base.__dict__}) > 1:
+            raise TypeError(f"{cls.__qualname__}: a view is an AsyncView or a SyncView, not both")
         kind = "an async def" if cls._async else "a plain def"
         other = (
             "subclass SyncView for blocking handlers; mark a decorated coroutine handler"
             " with inspect.markcoroutinefunction"
             if cls._async
-            else "subclass View for async handlers"
+            else "subclass AsyncView for async handlers"
         )
         if inspect.iscoroutinefunction(cast("Any", cls).dispatch) is not cls._async:
             raise TypeError(f"{cls.__qualname__}.dispatch() must be {kind} ({other})")
@@ -54,7 +78,7 @@ class _ViewBase:
         cls.allowed_methods = frozenset(methods)
 
     @classmethod
-    def _handler_name(cls, request: BaseRequest) -> str:
+    def _handler_name(cls, request: Request) -> str:
         """The attribute serving ``request``; raises :class:`HTTPMethodNotAllowed` (405) if there is none."""
         method = request.method
         websocket = method == "CONNECT" and request.is_websocket
@@ -65,7 +89,7 @@ class _ViewBase:
         return serving.lower()
 
 
-class View(_ViewBase):
+class AsyncView(View):
     """A class-based view with ``async def`` handlers: one instance per request, dispatched by method.
 
     Subclasses implement ``async def get(self)``, ``post``, ``put``,
@@ -84,7 +108,7 @@ class View(_ViewBase):
     :class:`SyncView` is the same with plain ``def`` handlers. The method
     names above are reserved for handlers, and a class cannot mix the two
     kinds: a plain ``def get(self)`` (or ``def dispatch(self)``) in a
-    ``View`` is a ``TypeError`` when the class is defined. A decorator that
+    ``AsyncView`` is a ``TypeError`` when the class is defined. A decorator that
     wraps an ``async def`` handler in a plain function must mark the wrapper
     with :func:`inspect.markcoroutinefunction`.
 
@@ -92,20 +116,21 @@ class View(_ViewBase):
     method (``app.post(path)(fn)`` next to ``app.add_view(path, V)``), on
     static and dynamic paths alike.
 
-    >>> class User(View):
+    >>> class User(AsyncView):
     ...     async def get(self) -> Response:
     ...         return json_response(await load(self.request.match_info["id"]))
     >>> app.add_view("/users/{id}", User)
     """
 
-    __slots__ = ("request",)
+    __slots__ = ()
     _async = True
+    request: AsyncRequest
 
-    def __init__(self, request: Request) -> None:
+    def __init__(self, request: AsyncRequest) -> None:
         self.request = request
 
     def __await__(self) -> Generator[Any, None, StreamResponse | None]:
-        """``await View(request)`` runs :meth:`dispatch` (how routes call a view class)."""
+        """``await AsyncView(request)`` runs :meth:`dispatch` (how routes call a view class)."""
         return self.dispatch().__await__()
 
     async def dispatch(self) -> StreamResponse | None:
@@ -118,8 +143,8 @@ class View(_ViewBase):
         return await cast("Callable[[], Awaitable[StreamResponse | None]]", handler)()
 
 
-class SyncView(_ViewBase):
-    """A class-based view with plain ``def`` handlers; otherwise exactly like :class:`View`.
+class SyncView(View):
+    """A class-based view with plain ``def`` handlers; otherwise exactly like :class:`AsyncView`.
 
     Handlers receive a :class:`~wirehawk.web.SyncRequest` as :attr:`request`
     and run where plain function handlers run: on the worker threads (in the
@@ -133,8 +158,9 @@ class SyncView(_ViewBase):
     >>> app.add_view("/report", Report)
     """
 
-    __slots__ = ("request",)
+    __slots__ = ()
     _async = False
+    request: SyncRequest
 
     def __init__(self, request: SyncRequest) -> None:
         self.request = request

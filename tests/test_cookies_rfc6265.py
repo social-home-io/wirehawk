@@ -171,7 +171,7 @@ def test_response_set_cookie_validates_and_replaces() -> None:
     r.set_cookie("k", "2")  # same name/domain/path: replaced
     r.set_cookie("k", "3", path="/other")
     r.set_cookie("p", "v", secure=True, partitioned=True, samesite="None")
-    values = [v for n, v in r.wire_headers() if n == "Set-Cookie"]
+    values = [v for n, v in r._wire_headers() if n == "Set-Cookie"]
     assert values == [
         "k=2; Path=/; SameSite=Lax",
         "k=3; Path=/other; SameSite=Lax",
@@ -183,7 +183,7 @@ def test_server_cookie_round_trip() -> None:
     """What the server writes, the client parses back unchanged."""
     r = Response()
     r.set_cookie("sid", "abc", max_age=60, path="/app", secure=True, httponly=True, samesite="Strict")
-    (header,) = [v for n, v in r.wire_headers() if n == "Set-Cookie"]
+    (header,) = [v for n, v in r._wire_headers() if n == "Set-Cookie"]
     parsed = SetCookie.parse(header)
     assert parsed == SetCookie(
         name="sid", value="abc", max_age=60, path="/app", secure=True, http_only=True, same_site="Strict"

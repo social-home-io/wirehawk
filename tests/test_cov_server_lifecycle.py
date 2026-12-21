@@ -20,16 +20,17 @@ from wirehawk._runtime.bridge import LoopBridge
 from wirehawk.exceptions import WirehawkError
 from wirehawk.web import (
     Application,
+    AsyncRequest,
+    AsyncServer,
     BoundAddress,
     ExecutionConfig,
     ExecutionMode,
     ListenConfig,
-    Request,
     Response,
-    Server,
     ServerConfig,
     ServerTimeouts,
     SyncRequest,
+    SyncServer,
     run_app,
 )
 from wirehawk.web._channel import AsyncChannel, SyncChannel
@@ -73,7 +74,7 @@ def async_app() -> Application:
     app = Application()
 
     @app.get("/")
-    async def index(request: Request) -> Response:
+    async def index(request: AsyncRequest) -> Response:
         return Response(text="ok")
 
     return app
@@ -105,9 +106,9 @@ def occupied_port() -> socket.socket:
 
 
 class RunThread:
-    """Runs the blocking ``Server.run()`` in a background thread."""
+    """Runs the blocking ``SyncServer.run()`` in a background thread."""
 
-    def __init__(self, server: Server, target: Callable[[], None] | None = None) -> None:
+    def __init__(self, server: SyncServer, target: Callable[[], None] | None = None) -> None:
         self.server = server
         self.error: BaseException | None = None
         self._target = target or server.run
@@ -147,15 +148,15 @@ def test_bound_address_url() -> None:
 def test_initial_state_and_config_override() -> None:
     app = async_app()
     cfg = config()
-    server = Server(app, cfg)
+    server = SyncServer(app, cfg)
     assert app.config is cfg
     assert not server.running
     assert server.connection_count == 0
     assert server.addresses == []
     assert server.mode is ExecutionMode.AUTO
-    assert Server(app, config(mode=ExecutionMode.THREADED)).mode is ExecutionMode.THREADED
+    assert SyncServer(app, config(mode=ExecutionMode.THREADED)).mode is ExecutionMode.THREADED
     # without explicit config the app's config is used
-    assert Server(app).config is app.config
+    assert SyncServer(app).config is app.config
     server.request_stop()  # nothing running: no-op
 
 
@@ -170,19 +171,19 @@ async def test_validation_errors() -> None:
 
     app.middlewares.append(amw)
     with pytest.raises(TypeError, match="blocking middlewares"):
-        Server(app, config(mode=ExecutionMode.THREADED)).start_threaded()
+        await AsyncServer(app, config(mode=ExecutionMode.THREADED)).start()
 
     app2 = async_app()
     app2.middlewares.append(smw)
     with pytest.raises(TypeError, match="async middlewares"):
-        await Server(app2, config()).start()
+        await AsyncServer(app2, config()).start()
 
-    with pytest.raises(RuntimeError, match="start_threaded"):
-        await Server(async_app(), config(mode=ExecutionMode.THREADED)).start()
+    with pytest.raises(TypeError, match=r"use ExecutionMode\.AUTO"):
+        await AsyncServer(async_app(), config(mode=ExecutionMode.THREADED)).start()
 
 
 async def test_start_without_routes_warns(caplog: pytest.LogCaptureFixture) -> None:
-    server = Server(Application(), config())
+    server = AsyncServer(Application(), config())
     with caplog.at_level("WARNING", logger="wirehawk.web"):
         await server.start()
     try:
@@ -197,7 +198,7 @@ async def test_start_without_routes_warns(caplog: pytest.LogCaptureFixture) -> N
 async def test_async_start_stop_multiple_addresses() -> None:
     app = async_app()
     calls = hooks(app)
-    server = Server(
+    server = AsyncServer(
         app,
         config(ListenConfig(host="127.0.0.1", port=0), ListenConfig(host="::1", port=0)),
     )
@@ -221,7 +222,7 @@ async def test_async_start_stop_multiple_addresses() -> None:
 
 
 async def test_connection_count_tracks_open_connections() -> None:
-    server = Server(async_app(), config())
+    server = AsyncServer(async_app(), config())
     await server.start()
     try:
         conn = http.client.HTTPConnection("127.0.0.1", server.addresses[0].port, timeout=DEADLINE)
@@ -246,7 +247,7 @@ async def test_connection_count_tracks_open_connections() -> None:
 async def test_bind_failure_cleans_up_and_allows_retry() -> None:
     blocker = occupied_port()
     port = blocker.getsockname()[1]
-    server = Server(async_app(), config(ListenConfig(host="127.0.0.1", port=port)))
+    server = AsyncServer(async_app(), config(ListenConfig(host="127.0.0.1", port=port)))
     try:
         with pytest.raises(WirehawkError, match=r"Address (already )?in use"):  # glibc vs musl strerror
             await server.start()
@@ -260,7 +261,7 @@ async def test_bind_failure_cleans_up_and_allows_retry() -> None:
 async def test_bind_failure_on_second_address() -> None:
     blocker = occupied_port()
     port = blocker.getsockname()[1]
-    server = Server(
+    server = AsyncServer(
         async_app(),
         config(ListenConfig(host="127.0.0.1", port=0), ListenConfig(host="127.0.0.1", port=port)),
     )
@@ -279,7 +280,7 @@ async def test_bind_failure_runs_cleanup_hooks() -> None:
     blocker = occupied_port()
     try:
         with pytest.raises(WirehawkError):
-            await Server(app, config(ListenConfig(host="127.0.0.1", port=blocker.getsockname()[1]))).start()
+            await AsyncServer(app, config(ListenConfig(host="127.0.0.1", port=blocker.getsockname()[1]))).start()
     finally:
         blocker.close()
     assert calls == ["startup", "shutdown", "cleanup"]
@@ -290,11 +291,11 @@ def test_threaded_bind_failure_runs_cleanup_hooks() -> None:
     calls = hooks(app)
     blocker = occupied_port()
     try:
-        server = Server(
+        server = SyncServer(
             app, config(ListenConfig(host="127.0.0.1", port=blocker.getsockname()[1]), mode=ExecutionMode.THREADED)
         )
         with pytest.raises(WirehawkError):
-            server.start_threaded()
+            server.start()
     finally:
         blocker.close()
     assert calls == ["startup", "shutdown", "cleanup"]
@@ -311,7 +312,7 @@ async def test_bind_failure_hook_errors_do_not_mask_the_bind_error(caplog: pytes
     blocker = occupied_port()
     try:
         with pytest.raises(WirehawkError):
-            await Server(app, config(ListenConfig(host="127.0.0.1", port=blocker.getsockname()[1]))).start()
+            await AsyncServer(app, config(ListenConfig(host="127.0.0.1", port=blocker.getsockname()[1]))).start()
     finally:
         blocker.close()
     assert calls == ["startup", "cleanup"]
@@ -321,7 +322,7 @@ async def test_bind_failure_hook_errors_do_not_mask_the_bind_error(caplog: pytes
 async def test_serve_forever_and_request_stop() -> None:
     app = async_app()
     calls = hooks(app)
-    server = Server(app, config())
+    server = AsyncServer(app, config())
     task = asyncio.create_task(server.serve_forever())
     deadline = time.monotonic() + DEADLINE
     while server._stop_event is None and time.monotonic() < deadline:
@@ -336,7 +337,7 @@ async def test_serve_forever_and_request_stop() -> None:
 
 
 async def test_serve_forever_cancellation_stops_server() -> None:
-    server = Server(async_app(), config())
+    server = AsyncServer(async_app(), config())
     await server.start()  # serve_forever() reuses an already started server
     task = asyncio.create_task(server.serve_forever())
     await asyncio.sleep(0.05)
@@ -351,7 +352,7 @@ def _slow_app(entered: threading.Event, release: float) -> Application:
     app = Application()
 
     @app.get("/slow")
-    async def slow(request: Request) -> Response:
+    async def slow(request: AsyncRequest) -> Response:
         entered.set()
         await asyncio.sleep(release)
         return Response(text="done")
@@ -368,7 +369,7 @@ def _slow_app(entered: threading.Event, release: float) -> Application:
 @pytest.mark.parametrize(("path", "body"), [("/slow", b"done"), ("/slow-sync", b"done-sync")])
 async def test_graceful_shutdown_lets_inflight_requests_finish(path: str, body: bytes) -> None:
     entered = threading.Event()
-    server = Server(_slow_app(entered, 0.3), config(timeouts=ServerTimeouts(shutdown_grace=3.0)))
+    server = AsyncServer(_slow_app(entered, 0.3), config(timeouts=ServerTimeouts(shutdown_grace=3.0)))
     await server.start()
     port = server.addresses[0].port
     req = asyncio.create_task(asyncio.to_thread(get, port, path))
@@ -384,7 +385,7 @@ async def test_graceful_shutdown_lets_inflight_requests_finish(path: str, body: 
 
 async def test_zero_shutdown_grace_drops_inflight_requests() -> None:
     entered = threading.Event()
-    server = Server(_slow_app(entered, 60.0), config(timeouts=ServerTimeouts(shutdown_grace=0)))
+    server = AsyncServer(_slow_app(entered, 60.0), config(timeouts=ServerTimeouts(shutdown_grace=0)))
     await server.start()
     req = asyncio.create_task(asyncio.to_thread(get, server.addresses[0].port, "/slow"))
     try:
@@ -404,7 +405,7 @@ async def test_stop_cancels_handlers_after_grace_then_runs_cleanup() -> None:
     app = Application()
 
     @app.get("/forever")
-    async def forever(request: Request) -> Response:
+    async def forever(request: AsyncRequest) -> Response:
         entered.set()
         try:
             await asyncio.sleep(60)
@@ -416,7 +417,7 @@ async def test_stop_cancels_handlers_after_grace_then_runs_cleanup() -> None:
 
     app.on_shutdown.append(lambda _app: events.append("shutdown"))
     app.on_cleanup.append(lambda _app: events.append("cleanup"))
-    server = Server(app, config(timeouts=ServerTimeouts(shutdown_grace=0.3)))
+    server = AsyncServer(app, config(timeouts=ServerTimeouts(shutdown_grace=0.3)))
     await server.start()
     port = server.addresses[0].port
     req = asyncio.create_task(asyncio.to_thread(get, port, "/forever"))
@@ -435,7 +436,7 @@ async def test_stop_cancels_handlers_after_grace_then_runs_cleanup() -> None:
 async def test_stop_closes_listeners_before_shutdown_hooks() -> None:
     app = async_app()
     refused: list[bool] = []
-    server = Server(app, config())
+    server = AsyncServer(app, config())
 
     async def probe(_app: Application) -> None:
         try:
@@ -466,7 +467,7 @@ async def test_stop_always_stops_native_server_when_a_hook_raises(failing: str) 
 
     app.on_shutdown.append(hook("shutdown"))
     app.on_cleanup.append(hook("cleanup"))
-    server = Server(app, config())
+    server = AsyncServer(app, config())
     await server.start()
     port = server.addresses[0].port
     with pytest.raises(RuntimeError, match=f"{failing} hook failed"):
@@ -487,11 +488,11 @@ def test_threaded_stop_runs_cleanup_when_shutdown_hook_raises() -> None:
 
     app.on_shutdown.append(bad)
     app.on_cleanup.append(lambda _app: calls.append("cleanup"))
-    server = Server(app, config(mode=ExecutionMode.THREADED))
-    server.start_threaded()
+    server = SyncServer(app, config(mode=ExecutionMode.THREADED))
+    server.start()
     port = server.addresses[0].port
     with pytest.raises(RuntimeError, match="boom"):
-        server.stop_threaded()
+        server.stop()
     assert calls == ["shutdown", "cleanup"]
     with pytest.raises(OSError):
         get(port, "/", "127.0.0.1", 1.0)
@@ -501,43 +502,44 @@ def test_threaded_stop_runs_cleanup_when_shutdown_hook_raises() -> None:
 def test_threaded_start_stop() -> None:
     app = sync_app()
     calls = hooks(app)
-    server = Server(app, config(mode=ExecutionMode.THREADED))
-    server.start_threaded()
+    server = SyncServer(app, config(mode=ExecutionMode.THREADED))
+    server.start()
     try:
         assert server.running
         assert get(server.addresses[0].port) == (200, b"ok")
         with pytest.raises(RuntimeError, match="already started"):
-            server.start_threaded()
+            server.start()
     finally:
-        server.stop_threaded()
+        server.stop()
     assert not server.running
     assert calls == ["startup", "shutdown", "cleanup"]
-    server.stop_threaded()  # no-op
+    server.stop()  # no-op
     assert calls == ["startup", "shutdown", "cleanup"]
 
 
-async def test_threaded_lifecycle_from_inside_a_running_loop() -> None:
-    # hooks are run in a helper thread when the calling thread already runs a loop
+@pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
+async def test_sync_server_lifecycle_from_inside_a_running_loop(mode: ExecutionMode) -> None:
+    # hooks run on the server's own loop thread even when the calling thread already runs a loop
     app = sync_app()
     calls = hooks(app)
-    server = Server(app, config(mode=ExecutionMode.THREADED))
-    server.start_threaded()
+    server = SyncServer(app, config(mode=mode))
+    server.start()
     try:
         assert await asyncio.to_thread(get, server.addresses[0].port) == (200, b"ok")
     finally:
-        server.stop_threaded()
+        server.stop()
     assert calls == ["startup", "shutdown", "cleanup"]
 
 
 def test_threaded_bind_failure() -> None:
     blocker = occupied_port()
     try:
-        server = Server(
+        server = SyncServer(
             sync_app(),
             config(ListenConfig(host="127.0.0.1", port=blocker.getsockname()[1]), mode=ExecutionMode.THREADED),
         )
         with pytest.raises(WirehawkError, match=r"Address (already )?in use"):  # glibc vs musl strerror
-            server.start_threaded()
+            server.start()
         assert not server.running
     finally:
         blocker.close()
@@ -547,7 +549,7 @@ def test_threaded_bind_failure() -> None:
 def test_run_async_in_thread_and_request_stop() -> None:
     app = async_app()
     calls = hooks(app)
-    server = Server(app, config())
+    server = SyncServer(app, config())
     with RunThread(server) as rt:
         assert server.running, rt.error
         assert get(server.addresses[0].port) == (200, b"ok")
@@ -559,7 +561,7 @@ def test_run_threaded_in_thread_and_request_stop(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(server_module, "_STOP_POLL", 0.02)
     app = sync_app()
     calls = hooks(app)
-    server = Server(app, config(mode=ExecutionMode.THREADED))
+    server = SyncServer(app, config(mode=ExecutionMode.THREADED))
     with RunThread(server) as rt:
         assert server.running, rt.error
         assert get(server.addresses[0].port) == (200, b"ok")
@@ -581,11 +583,11 @@ def test_run_with_loop_factory() -> None:
     seen: list[asyncio.AbstractEventLoop] = []
 
     @app.get("/")
-    async def index(request: Request) -> Response:
+    async def index(request: AsyncRequest) -> Response:
         seen.append(asyncio.get_running_loop())
         return Response(text="ok")
 
-    server = Server(app, config(loop_factory=factory))
+    server = SyncServer(app, config(loop_factory=factory))
     with RunThread(server):
         assert get(server.addresses[0].port) == (200, b"ok")
     assert len(created) == 1
@@ -596,7 +598,7 @@ def test_run_with_loop_factory() -> None:
 def test_run_propagates_bind_failure() -> None:
     blocker = occupied_port()
     try:
-        server = Server(async_app(), config(ListenConfig(host="127.0.0.1", port=blocker.getsockname()[1])))
+        server = SyncServer(async_app(), config(ListenConfig(host="127.0.0.1", port=blocker.getsockname()[1])))
         rt = RunThread(server)
         rt.thread.start()
         rt.thread.join(DEADLINE)
@@ -609,7 +611,7 @@ def test_run_propagates_bind_failure() -> None:
 
 def test_request_stop_during_startup_is_honoured() -> None:
     app = async_app()
-    server = Server(app, config())
+    server = SyncServer(app, config())
     app.on_startup.append(lambda _app: server.request_stop())
     rt = RunThread(server)
     rt.thread.start()
@@ -623,7 +625,7 @@ def test_request_stop_during_startup_is_honoured() -> None:
 
 def test_threaded_request_stop_during_startup_is_honoured() -> None:
     app = sync_app()
-    server = Server(app, config(mode=ExecutionMode.THREADED))
+    server = SyncServer(app, config(mode=ExecutionMode.THREADED))
     app.on_startup.append(lambda _app: server.request_stop())
     rt = RunThread(server)
     rt.thread.start()
@@ -636,7 +638,7 @@ def test_threaded_request_stop_during_startup_is_honoured() -> None:
 
 
 async def test_request_stop_before_serve_forever() -> None:
-    server = Server(async_app(), config())
+    server = AsyncServer(async_app(), config())
     server.request_stop()
     await asyncio.wait_for(server.serve_forever(), DEADLINE)
     assert not server.running
@@ -649,7 +651,7 @@ async def test_request_stop_before_serve_forever() -> None:
 
 
 # ---------------------------------------------------------------- blocking run() in the main thread with signals
-def _kill_when_running(server: Server, sig: int, errors: list[BaseException]) -> threading.Thread:
+def _kill_when_running(server: SyncServer, sig: int, errors: list[BaseException]) -> threading.Thread:
     def main() -> None:
         try:
             wait_for(lambda: server.running, what="server start")
@@ -672,7 +674,7 @@ def test_run_stops_on_signal_in_main_thread(sig: int, mode: ExecutionMode) -> No
     app = sync_app() if mode is ExecutionMode.THREADED else async_app()
     calls = hooks(app)
     before = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
-    server = Server(app, config(mode=mode))
+    server = SyncServer(app, config(mode=mode))
     errors: list[BaseException] = []
     helper = _kill_when_running(server, sig, errors)
     server.run()
@@ -688,15 +690,15 @@ def test_run_stops_on_signal_in_main_thread(sig: int, mode: ExecutionMode) -> No
 def test_run_app_convenience_wrapper() -> None:
     app = async_app()
     calls = hooks(app)
-    seen: list[Server] = []
-    orig_init = Server.__init__
+    seen: list[SyncServer] = []
+    orig_init = SyncServer.__init__
 
-    def spy(self: Server, *a: object, **kw: object) -> None:
+    def spy(self: SyncServer, *a: object, **kw: object) -> None:
         orig_init(self, *a, **kw)  # type: ignore[arg-type]
         seen.append(self)
 
     mp = pytest.MonkeyPatch()
-    mp.setattr(Server, "__init__", spy)
+    mp.setattr(SyncServer, "__init__", spy)
     errors: list[BaseException] = []
     try:
         app.config = replace(app.config, execution=ExecutionConfig(io_threads=1, handler_threads=2))
@@ -728,17 +730,17 @@ def test_run_app_convenience_wrapper() -> None:
 def test_run_app_with_explicit_config() -> None:
     app = async_app()
     cfg = config()
-    seen: list[Server] = []
-    orig_run = Server.run
+    seen: list[SyncServer] = []
+    orig_run = SyncServer.run
 
-    def run(self: Server) -> None:
+    def run(self: SyncServer) -> None:
         seen.append(self)
         orig_run(self)
 
     mp = pytest.MonkeyPatch()
-    mp.setattr(Server, "run", run)
+    mp.setattr(SyncServer, "run", run)
     try:
-        rt = RunThread(Server(app, cfg), target=lambda: run_app(app, config=cfg))
+        rt = RunThread(SyncServer(app, cfg), target=lambda: run_app(app, config=cfg))
         rt.thread.start()
         wait_for(lambda: bool(seen) and seen[0].running, what="run_app start")
         rt.server = seen[0]
@@ -750,18 +752,18 @@ def test_run_app_with_explicit_config() -> None:
     assert rt.error is None
 
 
-def test_app_run_uses_make_server() -> None:
+def test_app_run_uses_make_sync_server() -> None:
     app = async_app()
-    server = app.make_server(config())
-    assert isinstance(server, Server)
+    server = app.make_sync_server(config())
+    assert isinstance(server, SyncServer)
     assert server.app is app
 
 
 # ---------------------------------------------------------------- channel aborts (response already started)
 _ABORT_SCRIPT = r"""
 import socket, sys
-from wirehawk.web import (Application, ExecutionConfig, ExecutionMode, ListenConfig, Server, ServerConfig,
-                          StreamResponse)
+from wirehawk.web import (Application, AsyncServer, ExecutionConfig, ExecutionMode, ListenConfig, ServerConfig,
+                          StreamResponse, SyncServer)
 
 mode = ExecutionMode(sys.argv[1])
 app = Application()
@@ -776,7 +778,7 @@ def sync_fail(request):
 
 cfg = ServerConfig(listen=(ListenConfig(host="127.0.0.1", port=0),),
                    execution=ExecutionConfig(mode=mode, io_threads=1, handler_threads=2))
-server = Server(app, cfg)
+server = (SyncServer if mode is ExecutionMode.THREADED else AsyncServer)(app, cfg)
 
 def fetch():
     with socket.create_connection(("127.0.0.1", server.addresses[0].port), timeout=4) as s:
@@ -794,9 +796,9 @@ def fetch():
     assert not data.endswith(b"0\r\n\r\n"), data
 
 if mode is ExecutionMode.THREADED:
-    server.start_threaded()
+    server.start()
     fetch()
-    server.stop_threaded()
+    server.stop()
 else:
     import asyncio
 
@@ -840,8 +842,8 @@ def late_hook():
 
 atexit.register(late_hook)
 
-from wirehawk.web import (Application, ExecutionConfig, ExecutionMode, ListenConfig, Response, Server,
-                          ServerConfig, StreamResponse)
+from wirehawk.web import (Application, ExecutionConfig, ExecutionMode, ListenConfig, Response, ServerConfig,
+                          StreamResponse, SyncServer)
 
 app = Application()
 entered = threading.Event()
@@ -867,8 +869,8 @@ def fail(request):
 def serve():
     cfg = ServerConfig(listen=(ListenConfig(host="127.0.0.1", port=0),),
                        execution=ExecutionConfig(mode=ExecutionMode.THREADED, io_threads=2, handler_threads=2))
-    server = Server(app, cfg)
-    server.start_threaded()
+    server = SyncServer(app, cfg)
+    server.start()
     return server
 
 servers = [serve() for _ in range(2)]
@@ -940,7 +942,7 @@ def ws_upgrade(port: int) -> socket.socket:
 
 
 def test_threaded_stop_releases_handler_blocked_on_websocket() -> None:
-    """stop_threaded() reaches upgraded HTTP/1.1 connections: a handler blocked in receive() returns."""
+    """A THREADED SyncServer.stop() reaches upgraded HTTP/1.1 connections: a blocked receive() returns."""
     app = Application()
     receiving = threading.Event()
     seen: list[str] = []
@@ -952,15 +954,15 @@ def test_threaded_stop_releases_handler_blocked_on_websocket() -> None:
         seen.append(ws.receive().type.name)  # the peer never sends anything
         return ws
 
-    server = Server(app, config(mode=ExecutionMode.THREADED, timeouts=ServerTimeouts(shutdown_grace=0.5)))
-    server.start_threaded()
+    server = SyncServer(app, config(mode=ExecutionMode.THREADED, timeouts=ServerTimeouts(shutdown_grace=0.5)))
+    server.start()
     sock = ws_upgrade(server.addresses[0].port)
     try:
         assert receiving.wait(DEADLINE)
-        stopper = threading.Thread(target=server.stop_threaded, daemon=True)
+        stopper = threading.Thread(target=server.stop, daemon=True)
         stopper.start()
         stopper.join(DEADLINE)
-        assert not stopper.is_alive(), "stop_threaded() blocked on a handler waiting for a WebSocket message"
+        assert not stopper.is_alive(), "stop() blocked on a handler waiting for a WebSocket message"
         assert seen == ["CLOSE"]
         assert sock.recv(2)[:1] == b"\x88"  # the server's close frame (1001 Going Away)
     finally:
@@ -972,10 +974,10 @@ def test_informational_status_is_rejected() -> None:
     app = Application()
 
     @app.get("/")
-    async def index(request: Request) -> Response:
+    async def index(request: AsyncRequest) -> Response:
         return Response(status=103)
 
-    server = Server(app, config())
+    server = SyncServer(app, config())
     with RunThread(server):
         try:
             status: int | None = get(server.addresses[0].port)[0]
@@ -996,7 +998,7 @@ def test_sync_handler_finishing_after_stop() -> None:
         finished.set()
         return Response(text="late")  # answered after stop(): the exchange is closed
 
-    server = Server(app, config(timeouts=ServerTimeouts(shutdown_grace=0.1)))
+    server = SyncServer(app, config(timeouts=ServerTimeouts(shutdown_grace=0.1)))
     outcome: list[object] = []
 
     def call(port: int) -> None:
@@ -1030,7 +1032,7 @@ async def test_failing_startup_hook_runs_cleanup() -> None:
     app = async_app()
     calls = hooks(app)  # the first startup hook succeeds ...
     _failing_startup(app, calls)  # ... the second fails
-    server = Server(app, config())
+    server = AsyncServer(app, config())
     with pytest.raises(RuntimeError, match="startup failed"):
         await server.start()
     assert calls == ["startup", "boom", "shutdown", "cleanup"]
@@ -1041,11 +1043,11 @@ def test_threaded_failing_startup_hook_runs_cleanup() -> None:
     app = sync_app()
     calls = hooks(app)
     _failing_startup(app, calls)
-    server = Server(app, config(mode=ExecutionMode.THREADED))
+    server = SyncServer(app, config(mode=ExecutionMode.THREADED))
     with pytest.raises(RuntimeError, match="startup failed"):
-        server.start_threaded()
+        server.start()
     assert calls == ["startup", "boom", "shutdown", "cleanup"]
-    assert not server.running and server._hooks is None
+    assert not server.running and server._loop_thread is None
 
 
 def test_threaded_hooks_share_one_event_loop() -> None:
@@ -1068,18 +1070,18 @@ def test_threaded_hooks_share_one_event_loop() -> None:
     app.on_startup.append(startup)
     app.on_shutdown.append(shutdown)
     app.on_cleanup.append(cleanup)
-    server = Server(app, config(mode=ExecutionMode.THREADED))
-    server.start_threaded()
-    server.stop_threaded()
+    server = SyncServer(app, config(mode=ExecutionMode.THREADED))
+    server.start()
+    server.stop()
     assert seen["startup"] is seen["shutdown"] is seen["cleanup"]
     loop = seen["startup"]
     assert isinstance(loop, asyncio.AbstractEventLoop) and loop.is_closed()
 
 
 def test_hook_loop_cancels_leftover_tasks_on_close() -> None:
-    from wirehawk.web.server import _HookLoop
+    from wirehawk.web.server import _LoopThread
 
-    hook_loop = _HookLoop()
+    hook_loop = _LoopThread()
     cancelled: list[bool] = []
 
     async def leave_task() -> None:
@@ -1127,7 +1129,7 @@ def _raising_app(exc: BaseException, *, sync: bool) -> Application:
     else:
 
         @app.get("/")
-        async def ahandler(request: Request) -> Response:
+        async def ahandler(request: AsyncRequest) -> Response:
             raise exc
 
     return app
@@ -1160,14 +1162,14 @@ async def test_async_dispatch_reraises_fatal_exceptions(exc: BaseException) -> N
     with ThreadPoolExecutor(1) as executor:
         dispatcher = AsyncDispatcher(app, bridge, executor, workers)
         ex = _ScriptedExchange()
-        request = Request(AsyncChannel(ex, bridge), app, MatchInfo())  # type: ignore[arg-type]
+        request = AsyncRequest(AsyncChannel(ex, bridge), app, MatchInfo())  # type: ignore[arg-type]
         route = next(iter(app.router))
         with pytest.raises(type(exc)):
             await dispatcher._run(request, route.handler)
         assert ex.aborted == 1 and ex.responses == []
         sync_ex = _ScriptedExchange()
         sync_app_ = _raising_app(exc, sync=True)
-        sreq = Request(AsyncChannel(sync_ex, bridge), sync_app_, MatchInfo())  # type: ignore[arg-type]
+        sreq = AsyncRequest(AsyncChannel(sync_ex, bridge), sync_app_, MatchInfo())  # type: ignore[arg-type]
         with pytest.raises(type(exc)):
             dispatcher._run_sync(sreq, next(iter(sync_app_.router)))
         assert sync_ex.aborted == 1 and sync_ex.responses == []

@@ -22,10 +22,10 @@ import pytest
 from wirehawk import ConnectionClosedError, WirehawkError
 from wirehawk.web import (
     Application,
+    AsyncRequest,
     AsyncStreamResponse,
     EventSourceResponse,
     ExecutionMode,
-    Request,
     Response,
     StreamResponse,
     SyncRequest,
@@ -53,7 +53,7 @@ def make_app(probe: Probe, mode: ExecutionMode = ExecutionMode.AUTO) -> Applicat
     app = Application()
     threaded = mode is ExecutionMode.THREADED
 
-    async def async_handler(request: Request) -> Response:
+    async def async_handler(request: AsyncRequest) -> Response:
         probe.entered.set()
         try:
             await asyncio.sleep(HOLD)
@@ -70,7 +70,7 @@ def make_app(probe: Probe, mode: ExecutionMode = ExecutionMode.AUTO) -> Applicat
         probe.finished.set()
         return Response(text="done")
 
-    async def async_stream(request: Request) -> StreamResponse:
+    async def async_stream(request: AsyncRequest) -> StreamResponse:
         resp = AsyncStreamResponse()
         await resp.prepare(request)
         probe.entered.set()
@@ -101,7 +101,7 @@ def make_app(probe: Probe, mode: ExecutionMode = ExecutionMode.AUTO) -> Applicat
 
         return StreamResponse(content=body())
 
-    async def async_gen_stream(request: Request) -> StreamResponse:
+    async def async_gen_stream(request: AsyncRequest) -> StreamResponse:
         async def body() -> AsyncIterator[bytes]:
             probe.entered.set()
             await asyncio.sleep(HOLD)
@@ -126,7 +126,7 @@ def make_app(probe: Probe, mode: ExecutionMode = ExecutionMode.AUTO) -> Applicat
         probe.finished.set()
         return Response(text="done")
 
-    async def async_read(request: Request) -> Response:
+    async def async_read(request: AsyncRequest) -> Response:
         probe.entered.set()
         await asyncio.sleep(HOLD)
         try:
@@ -173,15 +173,15 @@ def make_app(probe: Probe, mode: ExecutionMode = ExecutionMode.AUTO) -> Applicat
         probe.sources.append(source := sync_events())
         return EventSourceResponse(source)
 
-    async def async_sse(request: Request) -> StreamResponse:
+    async def async_sse(request: AsyncRequest) -> StreamResponse:
         probe.sources.append(source := async_events())
         return EventSourceResponse(source)
 
-    async def async_sse_sync_source(request: Request) -> StreamResponse:
+    async def async_sse_sync_source(request: AsyncRequest) -> StreamResponse:
         probe.sources.append(source := sync_events())
         return EventSourceResponse(source)
 
-    async def async_sync_gen_stream(request: Request) -> StreamResponse:
+    async def async_sync_gen_stream(request: AsyncRequest) -> StreamResponse:
         probe.sources.append(source := sync_body())
         return StreamResponse(content=source)
 

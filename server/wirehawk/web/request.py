@@ -1,4 +1,4 @@
-"""Incoming requests: :class:`Request` (async handlers) and :class:`SyncRequest` (blocking handlers)."""
+"""Incoming requests: :class:`AsyncRequest` (async handlers) and :class:`SyncRequest` (blocking handlers)."""
 
 from __future__ import annotations
 
@@ -22,26 +22,36 @@ from .multipart import (
     DEFAULT_MAX_PART_HEADER_SIZE,
     DEFAULT_MAX_PART_HEADERS,
     DEFAULT_MAX_PARTS,
+    AsyncMultipartReader,
     MultipartError,
-    MultipartReader,
     SyncMultipartReader,
     _parse_content_type,
 )
 from .routing import MatchInfo, _check_body_size
-from .streams import BodyReader, SyncBodyReader, _BodyBuffer
+from .streams import AsyncBodyReader, BodyReader, SyncBodyReader
 from .websocket import WebSocketHandshake
 
 if TYPE_CHECKING:
     from .app import Application
 
-__all__ = ["BaseRequest", "Request", "SyncRequest"]
+__all__ = ["AsyncRequest", "Request", "SyncRequest"]
 
 T = TypeVar("T")
 D = TypeVar("D")
 
 
-class BaseRequest:
-    """Request metadata shared by the async and blocking request types."""
+class Request:
+    """The common base of :class:`AsyncRequest` and :class:`SyncRequest`.
+
+    It holds everything that doesn't depend on the form: the request line,
+    headers, cookies, query, :attr:`state`, :attr:`match_info`, body limits
+    and :meth:`abort`. Reading the body and accepting a WebSocket are awaited
+    on ``AsyncRequest`` and block on ``SyncRequest``, so they live only
+    there. Use ``Request`` in annotations that accept either form
+    (middlewares and helpers shared by both kinds of handlers, access log
+    formatters, ``on_response_prepare`` hooks); the server creates the
+    requests, and ``Request`` itself cannot be instantiated.
+    """
 
     __slots__ = (
         "_body",
@@ -61,6 +71,11 @@ class BaseRequest:
     )
 
     def __init__(self, channel: AsyncChannel | SyncChannel, app: Application, match_info: MatchInfo) -> None:
+        if type(self) is Request:
+            raise TypeError(
+                "Request is the common base of the two request forms; the server passes an AsyncRequest "
+                "to async def handlers and a SyncRequest to def handlers"
+            )
         self._channel = channel
         self.app = app
         self.match_info = match_info
@@ -71,7 +86,7 @@ class BaseRequest:
         self._query: dict[str, str] | None = None
         self._body: bytes | None = None  # request.read()'s result
         self._other_view_rejected = False
-        self._content: BodyReader | SyncBodyReader | None = None
+        self._content: AsyncBodyReader | SyncBodyReader | None = None
         #: The accepted WebSocket; the dispatcher closes it when the handler exits.
         self._websocket: AsyncWebSocket | SyncWebSocket | None = None
         target = channel.exchange.target
@@ -355,7 +370,7 @@ class BaseRequest:
         return WebSocketHandshake.is_request(self)
 
     # ------------------------------------------------------------ body
-    def _reader(self) -> _BodyBuffer:
+    def _reader(self) -> BodyReader:
         raise NotImplementedError
 
     @property
@@ -401,15 +416,15 @@ class BaseRequest:
         return f"<{type(self).__name__} {self.method} {self._channel.exchange.target}>"
 
 
-class Request(BaseRequest):
-    """Request passed to ``async def`` handlers."""
+class AsyncRequest(Request):
+    """The request passed to ``async def`` handlers."""
 
     __slots__ = ()
     _channel: AsyncChannel
-    _content: BodyReader | None
+    _content: AsyncBodyReader | None
 
     @property
-    def content(self) -> BodyReader:
+    def content(self) -> AsyncBodyReader:
         """The body as a cancel-safe stream: ``read(n)``, ``readexactly(n)``, ``readany()``, ``iter_chunked(n)``.
 
         Shared with :meth:`read`, :meth:`iter_chunks` and :meth:`multipart`:
@@ -417,10 +432,10 @@ class Request(BaseRequest):
         of the body and keeps it; the stream is then at its end).
         """
         if self._content is None:
-            self._content = BodyReader(self._channel)
+            self._content = AsyncBodyReader(self._channel)
         return self._content
 
-    def _reader(self) -> _BodyBuffer:
+    def _reader(self) -> BodyReader:
         return self.content
 
     async def read(self) -> bytes:
@@ -459,7 +474,7 @@ class Request(BaseRequest):
         max_parts: int = DEFAULT_MAX_PARTS,
         max_part_headers: int = DEFAULT_MAX_PART_HEADERS,
         max_part_header_size: int = DEFAULT_MAX_PART_HEADER_SIZE,
-    ) -> MultipartReader:
+    ) -> AsyncMultipartReader:
         """A streaming reader of a ``multipart/*`` body (``reader.next()`` → parts).
 
         :class:`MultipartError` (a 400 :class:`HTTPBadRequest`) for another
@@ -468,8 +483,8 @@ class Request(BaseRequest):
         headers or ``max_part_header_size`` header bytes in a part.
         """
         boundary = self._multipart_boundary()
-        stream = BodyReader._buffered(self._body) if self._body is not None else self.content
-        return MultipartReader(
+        stream = AsyncBodyReader._buffered(self._body) if self._body is not None else self.content
+        return AsyncMultipartReader(
             stream,
             boundary,
             max_parts=max_parts,
@@ -502,8 +517,8 @@ class Request(BaseRequest):
         return ws
 
 
-class SyncRequest(BaseRequest):
-    """Request passed to plain ``def`` handlers; all I/O blocks the calling thread."""
+class SyncRequest(Request):
+    """The request passed to plain ``def`` handlers; all I/O blocks the calling thread."""
 
     __slots__ = ()
     _channel: SyncChannel
@@ -511,12 +526,12 @@ class SyncRequest(BaseRequest):
 
     @property
     def content(self) -> SyncBodyReader:
-        """The body as a blocking stream (see :attr:`Request.content`)."""
+        """The body as a blocking stream (see :attr:`AsyncRequest.content`)."""
         if self._content is None:
             self._content = SyncBodyReader(self._channel)
         return self._content
 
-    def _reader(self) -> _BodyBuffer:
+    def _reader(self) -> BodyReader:
         return self.content
 
     def read(self) -> bytes:
@@ -547,7 +562,7 @@ class SyncRequest(BaseRequest):
         max_part_headers: int = DEFAULT_MAX_PART_HEADERS,
         max_part_header_size: int = DEFAULT_MAX_PART_HEADER_SIZE,
     ) -> SyncMultipartReader:
-        """A blocking streaming reader of a ``multipart/*`` body (see :meth:`Request.multipart`)."""
+        """A blocking streaming reader of a ``multipart/*`` body (see :meth:`AsyncRequest.multipart`)."""
         boundary = self._multipart_boundary()
         stream = SyncBodyReader._buffered(self._body) if self._body is not None else self.content
         return SyncMultipartReader(

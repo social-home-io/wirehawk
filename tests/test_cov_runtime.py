@@ -17,7 +17,7 @@ from wirehawk._runtime import bridge as bridge_mod
 from wirehawk._runtime import engine as engine_mod
 from wirehawk._runtime.bridge import LoopBridge
 from wirehawk._runtime.engine import EngineProvider
-from wirehawk.web import Application, ExecutionConfig, ListenConfig, Request, Response, Server, ServerConfig
+from wirehawk.web import Application, AsyncRequest, AsyncServer, ExecutionConfig, ListenConfig, Response, ServerConfig
 
 DEADLINE = 4.0
 
@@ -255,11 +255,11 @@ def _app() -> Application:
     app = Application()
 
     @app.get("/")
-    async def index(request: Request) -> Response:
+    async def index(request: AsyncRequest) -> Response:
         return Response(text="ok")
 
     @app.post("/echo")
-    async def echo(request: Request) -> Response:
+    async def echo(request: AsyncRequest) -> Response:
         return Response(body=await request.read())
 
     @app.get("/sync")
@@ -278,7 +278,7 @@ def _serve_on(loop_factory: Callable[[], asyncio.AbstractEventLoop], body: Calla
     )
 
     async def main() -> None:
-        server = Server(_app(), cfg)
+        server = AsyncServer(_app(), cfg)
         await server.start()
         try:
             assert server._bridge is not None

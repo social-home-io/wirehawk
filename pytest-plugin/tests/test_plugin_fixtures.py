@@ -15,13 +15,13 @@ asyncio_default_fixture_loop_scope = function
 APP = """
 import socket
 
-from wirehawk.web import Application, Request, Response, SyncRequest, json_response
+from wirehawk.web import Application, AsyncRequest, Response, SyncRequest, json_response
 
 app = Application()
 
 
 @app.get("/hello/{name}")
-async def hello(request: Request) -> Response:
+async def hello(request: AsyncRequest) -> Response:
     return Response(text=f"hello {request.match_info['name']}")
 
 
@@ -52,7 +52,14 @@ def run(pytester: pytest.Pytester, plugin_args: list[str]):
 def test_fixtures_are_registered(pytester: pytest.Pytester, plugin_args: list[str]) -> None:
     pytester.makeini(INI)
     result = pytester.runpytest_inprocess("--fixtures", *plugin_args)
-    for name in ("wirehawk_server", "wirehawk_client", "wirehawk_sync_client", "wirehawk_unused_port", "wirehawk_mock"):
+    for name in (
+        "wirehawk_async_server",
+        "wirehawk_sync_server",
+        "wirehawk_async_client",
+        "wirehawk_sync_client",
+        "wirehawk_unused_port",
+        "wirehawk_mock",
+    ):
         result.stdout.fnmatch_lines([f"{name}*"])
     result = pytester.runpytest_inprocess("--markers", *plugin_args)
     result.stdout.fnmatch_lines(["@pytest.mark.wirehawk_mock(assert_all_called=True*"])
@@ -66,15 +73,15 @@ from myapp import app, port_closed
 
 PORTS = []
 
-async def test_client(wirehawk_client):
-    client = await wirehawk_client(app)
+async def test_client(wirehawk_async_client):
+    client = await wirehawk_async_client(app)
     assert (await client.get("/hello/x")).text == "hello x"
     assert (await client.get("/sync")).json() == {"sync": True}
     PORTS.append(client.server.port)
 
-async def test_server(wirehawk_server, wirehawk_client):
-    server = await wirehawk_server(app)
-    client = await wirehawk_client(server)
+async def test_server(wirehawk_async_server, wirehawk_async_client):
+    server = await wirehawk_async_server(app)
+    client = await wirehawk_async_client(server)
     assert (await client.get("/hello/y")).status_code == 200
     PORTS.append(server.port)
 
@@ -83,12 +90,29 @@ def test_sync(wirehawk_sync_client):
     assert client.get("/hello/z").text == "hello z"
     PORTS.append(client.server.port)
 
+def test_sync_server(wirehawk_sync_server, wirehawk_sync_client):
+    server = wirehawk_sync_server(app)
+    client = wirehawk_sync_client(server)
+    assert client.get("/hello/w").text == "hello w"
+    PORTS.append(server.port)
+
+def test_sync_server_threaded(wirehawk_sync_server):
+    from wirehawk.client import SyncClient
+    from wirehawk.web import Application, Response
+
+    threaded = Application()
+    threaded.get("/")(lambda request: Response(text="threaded"))
+    server = wirehawk_sync_server(threaded, mode=ExecutionMode.THREADED)
+    with SyncClient(trust_env=False) as c:
+        assert c.get(server.url("/")).text == "threaded"
+    PORTS.append(server.port)
+
 def test_all_closed():
-    assert len(PORTS) == 3
+    assert len(PORTS) == 5
     assert all(port_closed(p) for p in PORTS)
 """
     )
-    result.assert_outcomes(passed=4)
+    result.assert_outcomes(passed=6)
 
 
 def test_mock_fixture_passes_and_records(run) -> None:
@@ -236,8 +260,8 @@ import pytest
 from myapp import app
 
 @pytest.mark.asyncio
-async def test_client(wirehawk_client):
-    client = await wirehawk_client(app)
+async def test_client(wirehawk_async_client):
+    client = await wirehawk_async_client(app)
     assert (await client.get("/hello/s")).text == "hello s"
 """
     )

@@ -8,7 +8,7 @@ from typing import TypeAlias
 
 # Runtime imports (no cycle: neither imports config or this module), so the
 # alias is a real type and typing.get_type_hints(AccessLogConfig) resolves.
-from .request import BaseRequest
+from .request import Request
 from .response import StreamResponse
 
 __all__ = ["DEFAULT_ACCESS_LOG_FORMAT", "AccessLogFormatter", "format_access_log", "log_safe"]
@@ -16,7 +16,7 @@ __all__ = ["DEFAULT_ACCESS_LOG_FORMAT", "AccessLogFormatter", "format_access_log
 #: ``formatter(request, response, duration) -> line``: ``response`` is ``None``
 #: for a WebSocket session or an aborted request (check ``request.aborted``). Duration is in
 #: seconds; returning ``None`` skips the line. See ``AccessLogConfig.formatter``.
-AccessLogFormatter: TypeAlias = Callable[[BaseRequest, StreamResponse | None, float], str | None]
+AccessLogFormatter: TypeAlias = Callable[[Request, StreamResponse | None, float], str | None]
 
 #: The built-in line: ``remote "METHOD raw_path HTTP/x" status duration_ms``.
 DEFAULT_ACCESS_LOG_FORMAT = '%s "%s %s %s" %d %.3fms'
@@ -50,7 +50,7 @@ def log_safe(text: str) -> str:
 
 
 def access_log_args(
-    request: BaseRequest, response: StreamResponse | None, duration: float
+    request: Request, response: StreamResponse | None, duration: float
 ) -> tuple[str, tuple[object, ...]]:
     """The built-in format string and its arguments (path escaped)."""
     fields = (
@@ -65,7 +65,7 @@ def access_log_args(
     return DEFAULT_ACCESS_LOG_FORMAT, (*fields, status, duration * 1000)
 
 
-def format_access_log(request: BaseRequest, response: StreamResponse | None, duration: float) -> str:
+def format_access_log(request: Request, response: StreamResponse | None, duration: float) -> str:
     """The built-in access log line, e.g. ``127.0.0.1 "GET /items/7 HTTP/1.1" 200 0.153ms``.
 
     The path is ``request.raw_path`` (escaped), which never includes the

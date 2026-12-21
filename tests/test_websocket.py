@@ -11,14 +11,14 @@ import time
 import pytest
 from wirehawk import WebSocketClosed, WirehawkError
 from wirehawk.client import AsyncClient, ClientConfig, SyncClient
-from wirehawk.web import Application, Request, SyncRequest, WebSocketConfig, WSMsgType
+from wirehawk.web import Application, AsyncRequest, SyncRequest, WebSocketConfig, WSMsgType
 
 
 def make_app() -> Application:
     app = Application()
 
     @app.websocket("/ws")
-    async def ws_echo(request: Request) -> None:
+    async def ws_echo(request: AsyncRequest) -> None:
         ws = await request.websocket(subprotocols=["chat", "other"])
         async for msg in ws:
             if msg.type is WSMsgType.TEXT:
@@ -37,7 +37,7 @@ def make_app() -> Application:
                 ws.send_json({"echo": msg.data, "ext": ws.extensions})
 
     @app.get("/plain")
-    async def plain(request: Request) -> None:
+    async def plain(request: AsyncRequest) -> None:
         await request.websocket()
 
     return app
@@ -91,7 +91,7 @@ async def test_failed_session_closes_although_peer_stopped_reading(serve):
     cfg = WebSocketConfig(write_timeout=None, close_timeout=0.3, ping_interval=0, compression=False)
 
     @app.websocket("/flood")
-    async def flood(request: Request) -> None:
+    async def flood(request: AsyncRequest) -> None:
         ws = await request.websocket(config=cfg)
         start = time.monotonic()
         try:

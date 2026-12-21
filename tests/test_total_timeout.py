@@ -19,7 +19,7 @@ import pytest
 from wirehawk import ConnectError, TimeoutException, TotalTimeout, _core
 from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion, Limits, RetryConfig, SyncClient, Timeout
 from wirehawk.client.interceptor import install_interceptor
-from wirehawk.web import Application, AsyncStreamResponse, HTTPFound, Request, Response, StreamResponse
+from wirehawk.web import Application, AsyncRequest, AsyncStreamResponse, HTTPFound, Response, StreamResponse
 
 # Generous per-phase timeouts: only `total` can fire in these tests.
 PHASES = {"connect": 5.0, "read": 5.0, "write": 5.0, "pool": 5.0}
@@ -30,7 +30,7 @@ def make_app(entered: threading.Event | None = None, release: threading.Event | 
     app = Application()
 
     @app.get("/trickle")
-    async def trickle(request: Request) -> StreamResponse:
+    async def trickle(request: AsyncRequest) -> StreamResponse:
         # A byte every 50 ms for 5 s: never idle long enough for a read timeout.
         resp = AsyncStreamResponse()
         await resp.prepare(request)
@@ -41,7 +41,7 @@ def make_app(entered: threading.Event | None = None, release: threading.Event | 
         return resp
 
     @app.get("/hop/{n:\\d+}")
-    async def hop(request: Request) -> Response:
+    async def hop(request: AsyncRequest) -> Response:
         # Each hop is quick; only the chain as a whole is slow.
         await asyncio.sleep(0.15)
         n = int(request.match_info["n"])
@@ -50,16 +50,16 @@ def make_app(entered: threading.Event | None = None, release: threading.Event | 
         raise HTTPFound(f"/hop/{n - 1}")
 
     @app.get("/slow")
-    async def slow(request: Request) -> Response:
+    async def slow(request: AsyncRequest) -> Response:
         await asyncio.sleep(0.3)
         return Response(text="late")
 
     @app.get("/fast")
-    async def fast(request: Request) -> Response:
+    async def fast(request: AsyncRequest) -> Response:
         return Response(text="ok")
 
     @app.get("/held")
-    async def held(request: Request) -> Response:
+    async def held(request: AsyncRequest) -> Response:
         assert entered is not None and release is not None
         entered.set()
         await asyncio.to_thread(release.wait, 10)

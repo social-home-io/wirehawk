@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, assert_type
 
 from wirehawk.client import AsyncClient, SyncClient
-from wirehawk.web import Application, Request, SyncRequest, WebSocketConfig, WSMessage, WSMsgType
+from wirehawk.web import Application, AsyncRequest, SyncRequest, WebSocketConfig, WSMessage, WSMsgType
 from wirehawk.websocket import AsyncWebSocket, CloseCode, SyncWebSocket, validate_close
 
 app = Application()
@@ -13,7 +13,7 @@ per_socket = WebSocketConfig(ping_interval=30, ping_timeout=15, max_message_size
 
 
 @app.websocket("/async")
-async def async_ws(request: Request) -> None:
+async def async_ws(request: AsyncRequest) -> None:
     ws = await request.websocket(config=per_socket)
     assert_type(await ws.receive(timeout=5), WSMessage)
     assert_type(await ws.receive_text(timeout=5), str)

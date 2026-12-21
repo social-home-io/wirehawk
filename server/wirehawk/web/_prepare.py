@@ -15,14 +15,14 @@ from .response import Response
 
 if TYPE_CHECKING:
     from .app import Application
-    from .request import BaseRequest, Request, SyncRequest
+    from .request import AsyncRequest, Request, SyncRequest
     from .response import StreamResponse
 
 __all__ = ["ResponsePrepare", "ResponsePrepareHook"]
 
 #: ``async def hook(request, response) -> None`` or a plain ``def`` (see
 #: :attr:`Application.on_response_prepare <wirehawk.web.Application.on_response_prepare>`).
-ResponsePrepareHook: TypeAlias = "Callable[[BaseRequest, StreamResponse], Awaitable[None] | None]"
+ResponsePrepareHook: TypeAlias = "Callable[[Request, StreamResponse], Awaitable[None] | None]"
 
 
 def _validate(response: StreamResponse, before: set[tuple[str, str]], reason_before: str) -> None:
@@ -96,11 +96,11 @@ class ResponsePrepare:
         if app._response_prepare is prep:
             app._response_prepare = None
 
-    def _compress(self, request: BaseRequest, response: StreamResponse) -> None:
+    def _compress(self, request: Request, response: StreamResponse) -> None:
         if self.compressor is not None and type(response) is Response:
             self.compressor.apply(response, request.headers.get("accept-encoding"))
 
-    async def run_async(self, request: Request, response: StreamResponse) -> None:
+    async def run_async(self, request: AsyncRequest, response: StreamResponse) -> None:
         """Run the hooks on the event loop (plain hooks are called directly), then compress."""
         if self.hooks:
             before, reason_before = set(response.headers.multi_items()), response.reason
@@ -135,7 +135,7 @@ class ResponsePrepare:
             raise RuntimeError(
                 "async on_response_prepare hook refused: a blocking send (SyncStreamResponse.prepare() with a "
                 "SyncRequest) runs on the event loop thread the hook needs; use AsyncStreamResponse and await "
-                "prepare() with an async Request there"
+                "prepare() with an AsyncRequest there"
             )
         # The hook sees the worker's context variables (JSON codec, the handler's own vars).
         ctx = contextvars.copy_context()

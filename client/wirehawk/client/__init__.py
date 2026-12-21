@@ -1,7 +1,7 @@
 """wirehawk HTTP client: requests-style sync and async APIs over HTTP/1.1, HTTP/2 and HTTP/3."""
 
 from wirehawk.tls import TLSConfig
-from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocketConfig
+from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocket, WebSocketConfig
 
 from ._base import USE_CLIENT_DEFAULT, AuthInput, Client, ClientOptions, RequestKwargs
 from .addresses import (
@@ -71,6 +71,7 @@ __all__ = [
     "TLSConfig",
     "Timeout",
     "TooManyRedirects",
+    "WebSocket",
     "WebSocketConfig",
     "delete",
     "get",

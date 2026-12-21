@@ -51,7 +51,7 @@ from .exceptions import (
 )
 from .http import URL, Headers
 from .tls import ClientAuth, TLSConfig, TLSInfo, TLSVersion
-from .websocket import WebSocketConfig, WSMessage, WSMsgType
+from .websocket import WebSocket, WebSocketConfig, WSMessage, WSMsgType
 
 _core.set_error_factory(error_from_native)
 
@@ -110,7 +110,7 @@ if TYPE_CHECKING:
     )
 
 #: ``wirehawk.client.__all__`` minus the names this module defines itself
-#: (``TLSConfig``, ``WebSocketConfig``); imported on first access.
+#: (``TLSConfig``, ``WebSocket``, ``WebSocketConfig``); imported on first access.
 _CLIENT_EXPORTS = frozenset(
     {
         "USE_CLIENT_DEFAULT",
@@ -208,6 +208,7 @@ __all__ = [
     "TransportError",
     "WSMessage",
     "WSMsgType",
+    "WebSocket",
     "WebSocketClosed",
     "WebSocketConfig",
     "WebSocketError",

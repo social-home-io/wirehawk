@@ -10,10 +10,10 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, NoReturn, TypeAlias, cast
 
-from .view import SyncView, View, _call_sync_view, _serving_method
+from .view import AsyncView, SyncView, View, _call_sync_view, _serving_method
 
 if TYPE_CHECKING:
-    from .request import Request, SyncRequest
+    from .request import AsyncRequest, SyncRequest
     from .response import StreamResponse
 
 __all__ = [
@@ -29,14 +29,14 @@ __all__ = [
     "SyncRouteHandler",
 ]
 
-#: ``async def h(request: Request) -> StreamResponse | None`` (``None``: a
+#: ``async def h(request: AsyncRequest) -> StreamResponse | None`` (``None``: a
 #: WebSocket handler), or an object with such an ``async def __call__``.
-AsyncRouteHandler: TypeAlias = "Callable[[Request], Awaitable[StreamResponse | None]]"
+AsyncRouteHandler: TypeAlias = "Callable[[AsyncRequest], Awaitable[StreamResponse | None]]"
 #: ``def h(request: SyncRequest) -> StreamResponse | None``: runs on a worker thread.
 SyncRouteHandler: TypeAlias = "Callable[[SyncRequest], StreamResponse | None]"
 #: A request handler. Which kind it is is decided at registration
-#: (:attr:`Route.is_async`): coroutine functions and :class:`View` classes
-#: get a :class:`Request`, anything else (:class:`SyncView` classes too) a
+#: (:attr:`Route.is_async`): coroutine functions and :class:`AsyncView` classes
+#: get an :class:`AsyncRequest`, anything else (:class:`SyncView` classes too) a
 #: :class:`SyncRequest`.
 Handler: TypeAlias = "AsyncRouteHandler | SyncRouteHandler | type[SyncView]"
 
@@ -58,7 +58,7 @@ class MatchInfo(dict[str, str]):
         # route (a view) the method routes beside it, which its own 405 includes.
         self.allowed = allowed
 
-    def raise_unmatched(self, method: str) -> NoReturn:
+    def _raise_unmatched(self, method: str) -> NoReturn:
         """Raise 404/405 for a request without a matching route."""
         from .exceptions import HTTPMethodNotAllowed, HTTPNotFound
 
@@ -135,15 +135,15 @@ class Route:
 
 def _check_view(cls: type, method: str) -> None:
     """Refuse classes other than views, and views that cannot serve ``method``."""
-    if issubclass(cls, View):
-        base: type[View | SyncView] = View
+    if issubclass(cls, AsyncView):
+        base: type[AsyncView | SyncView] = AsyncView
     elif issubclass(cls, SyncView):
         base = SyncView
     else:
         raise TypeError(
-            f"route handler {cls.__qualname__} is a class: class-based views subclass wirehawk.web.View or SyncView"
+            f"route handler {cls.__qualname__} is a class: class-based views subclass AsyncView or SyncView"
         )
-    kind = "async def" if base is View else "def"
+    kind = "async def" if base is AsyncView else "def"
     if not cls.allowed_methods:
         if cls.dispatch is base.dispatch:  # an own dispatch() may serve requests without method handlers
             raise TypeError(f"view {cls.__qualname__} implements no HTTP method ({kind} get(self), ...)")
@@ -164,8 +164,8 @@ def _check_body_size(size: object) -> int:
 
 
 def _is_async(handler: Handler) -> bool:
-    if isinstance(handler, type):  # a view class (checked by _check_view); calling a View returns an awaitable
-        return issubclass(handler, View)
+    if isinstance(handler, type):  # a view class (checked by _check_view); calling an AsyncView returns an awaitable
+        return issubclass(handler, AsyncView)
     while isinstance(handler, functools.partial):
         handler = handler.func
     if inspect.iscoroutinefunction(handler):
@@ -219,7 +219,7 @@ class Router:
         self._static: dict[str, dict[str, Route]] = {}
         self._dynamic: list[Route] = []
         # Dynamic routes by path and method: a method route beside a "*" route
-        # (a View) on the same pattern wins for its method, as on static paths.
+        # (an AsyncView) on the same pattern wins for its method, as on static paths.
         self._dynamic_methods: dict[str, dict[str, Route]] = {}
         # Per path (or pattern): its method routes, for the 405 of a "*" route (a view) beside them.
         self._siblings: dict[str, frozenset[str]] = {}
@@ -253,13 +253,19 @@ class Router:
         return self.add(Route(method, path, handler, name, max_body_size=max_body_size))
 
     def add_view(
-        self, path: str, view: type[View] | type[SyncView], *, name: str | None = None, max_body_size: int | None = None
+        self,
+        path: str,
+        view: type[View],
+        *,
+        name: str | None = None,
+        max_body_size: int | None = None,
     ) -> Route:
-        """Route every method at ``path`` to a :class:`~wirehawk.web.View` or :class:`~wirehawk.web.SyncView`.
+        """Route every method at ``path`` to a :class:`~wirehawk.web.AsyncView` or :class:`~wirehawk.web.SyncView`.
 
         The view answers 405 itself for methods it does not implement.
         """
-        return self.add(Route("*", path, view, name, max_body_size=max_body_size))
+        # A View is an AsyncView (an AsyncRouteHandler) or a SyncView: _check_view() verifies it.
+        return self.add(Route("*", path, cast("Handler", view), name, max_body_size=max_body_size))
 
     def freeze(self) -> None:
         self._frozen = True
@@ -399,7 +405,7 @@ class RouteDecorators(ABC):
     def view[H: Handler](
         self, path: str, *, name: str | None = None, max_body_size: int | None = None
     ) -> Callable[[H], H]:
-        """Every method (``*``): the handler dispatches on ``request.method`` itself (e.g. a :class:`View`)."""
+        """Every method (``*``): the handler dispatches on ``request.method`` itself (e.g. an :class:`AsyncView`)."""
         return self.route("*", path, name=name, max_body_size=max_body_size)
 
     def websocket[H: Handler](self, path: str, *, name: str | None = None) -> Callable[[H], H]:

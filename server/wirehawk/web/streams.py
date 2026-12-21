@@ -10,11 +10,16 @@ from wirehawk.exceptions import PayloadTooLargeError
 from ._channel import AsyncChannel, SyncChannel
 from .exceptions import HTTPRequestEntityTooLarge
 
-__all__ = ["BodyReader", "SyncBodyReader"]
+__all__ = ["AsyncBodyReader", "BodyReader", "SyncBodyReader"]
 
 
-class _BodyBuffer:
-    """Unread body bytes, shared by the async and blocking readers.
+class BodyReader:
+    """The common base of :class:`AsyncBodyReader` and :class:`SyncBodyReader` (``request.content``).
+
+    It holds the form-neutral part: :attr:`body_exists`, :meth:`at_eof` and
+    the unread body bytes. The reads are awaited on ``AsyncBodyReader`` and
+    block on ``SyncBodyReader``, so they live only there. Use ``BodyReader``
+    in annotations that accept either form; it cannot be instantiated.
 
     Holds at most the chunk the last read took from the connection (or the
     inline body) plus what a cancelled or failed read gave back: the next
@@ -26,6 +31,11 @@ class _BodyBuffer:
     _channel: AsyncChannel | SyncChannel | None
 
     def __init__(self) -> None:
+        if type(self) is BodyReader:
+            raise TypeError(
+                "BodyReader is the common base of the two body reader forms; request.content is an "
+                "AsyncBodyReader in async def handlers and a SyncBodyReader in def handlers"
+            )
         self._buf = b""
         self._pos = 0
         self._primed = False
@@ -120,16 +130,16 @@ class _BodyBuffer:
             raise ValueError("chunk size must be positive")
 
 
-class BodyReader(_BodyBuffer):
+class AsyncBodyReader(BodyReader):
     """The request body as a byte stream (``request.content``), aiohttp ``StreamReader``-like.
 
     Cancel-safe: a read cancelled while waiting for the peer (for example by
     ``asyncio.wait_for`` as a slow-sender guard) loses no data; bytes a
     cancelled ``readexactly`` / ``read()`` had collected are put back, so the
     next read returns them. Reads are bounded by ``request.max_body_size``
-    like :meth:`Request.read`. One reader per request; it is shared with
-    :meth:`Request.read`, :meth:`Request.iter_chunks` and
-    :meth:`Request.multipart`, which continue where it stopped.
+    like :meth:`AsyncRequest.read`. One reader per request; it is shared with
+    :meth:`AsyncRequest.read`, :meth:`AsyncRequest.iter_chunks` and
+    :meth:`AsyncRequest.multipart`, which continue where it stopped.
     """
 
     __slots__ = ("_channel",)
@@ -139,7 +149,7 @@ class BodyReader(_BodyBuffer):
         self._channel: AsyncChannel | None = channel
 
     @classmethod
-    def _buffered(cls, data: bytes) -> BodyReader:
+    def _buffered(cls, data: bytes) -> AsyncBodyReader:
         """A reader over bytes already read (``request.read()`` cached them)."""
         r = cls(None)
         r._primed, r._buf, r._eof, r._exists = True, data, True, bool(data)
@@ -221,10 +231,10 @@ class BodyReader(_BodyBuffer):
         return parts[0] if len(parts) == 1 else b"".join(parts)
 
 
-class SyncBodyReader(_BodyBuffer):
+class SyncBodyReader(BodyReader):
     """The request body as a blocking byte stream (``request.content`` in ``def`` handlers).
 
-    Same methods as :class:`BodyReader`, without ``await``; ``readexactly``
+    Same methods as :class:`AsyncBodyReader`, without ``await``; ``readexactly``
     raises :class:`asyncio.IncompleteReadError` too.
     """
 
