@@ -599,11 +599,13 @@ void Pool::on_connected(const std::string& key, const std::string& dial_pin, uin
     // for an address it never vetted, nor one queued later for a dial started
     // before it (perhaps for a request long gone, with another's timeout).
     // A dial that ran out its own time was bounded by some waiter's connect
-    // timeout. A waiter whose own deadline lies clearly later (by more than
-    // the slack for timers due together) keeps waiting, for another dial:
-    // that one is bounded by its own deadline, so it is spared at most once
-    // per dial and every dial fails or spares only waiters with time left.
-    // (A lookup that gave up earlier is a failure like any other.)
+    // timeout: it fails only a waiter a dial serves whose own deadline is up
+    // too (within the slack for timers due together). Any other waiter keeps
+    // waiting, for another dial: one no dial served yet (still in its pool
+    // wait), or one whose own deadline lies clearly later. A new dial is
+    // bounded by its waiter's own deadline, so each waiter is spared at most
+    // once per dial. (A lookup that gave up earlier is a failure like any
+    // other.)
     const auto slack = std::chrono::milliseconds(5);
     const bool timed_out = err.detail == ErrorDetail::connect_timeout && dial_until <= Clock::now() + slack;
     for (auto w = h.waiting.begin(); w != h.waiting.end();) {
@@ -616,7 +618,7 @@ void Pool::on_connected(const std::string& key, const std::string& dial_pin, uin
         ++w;
         continue;
       }
-      if (timed_out && pr->dialing && connect_timeout(*pr) > 0 && pr->wait_until > dial_until + slack) {
+      if (timed_out && (!pr->dialing || (connect_timeout(*pr) > 0 && pr->wait_until > dial_until + slack))) {
         ++w;  // its own time is not up: look for one whose is
         continue;
       }

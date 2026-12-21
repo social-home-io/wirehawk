@@ -446,6 +446,28 @@ async def test_connect_timeout_counts_from_when_a_dial_serves_the_request(kind: 
     assert 0.9 <= results[1][1] < 2.0
 
 
+async def test_timed_out_dial_fails_no_waiter_it_did_not_serve(kind: str) -> None:
+    """max_connections_per_host=1, three requests queued before the second dial
+    starts: A (connect=0.3), B (connect=0.3), C (connect=2.0). A's dial times out
+    and fails A; B's dial starts then and times out at 0.6 s. C, queued before
+    B's dial started but never served by a dial yet, is not failed by it: it gets
+    its own dial and its own 2 s (it used to get B's ConnectTimeout at 0.6 s)."""
+    with stalling_server() as port:
+        url = f"https://127.0.0.1:{port}/"
+        async with driver(kind, limits=Limits(max_connections_per_host=1)) as c:
+            started = time.monotonic()
+            a = c.start(url, timeout=Timeout(connect=0.3, pool=5))
+            await asyncio.sleep(0.05)
+            b = c.start(url, timeout=Timeout(connect=0.3, pool=5))
+            await asyncio.sleep(0.05)
+            c3 = c.start(url, timeout=Timeout(connect=2.0, pool=5))
+            results = await asyncio.gather(outcome(a, started), outcome(b, started), outcome(c3, started))
+    assert [r[0] for r in results] == [ConnectTimeout] * 3, results
+    assert 0.25 <= results[0][1] < 0.9, results
+    assert 0.55 <= results[1][1] < 1.4, results
+    assert 2.5 <= results[2][1] < 3.8, results
+
+
 async def test_pool_timeout_still_applies_while_no_dial_serves_the_request(kind: str) -> None:
     with stalling_server() as port:
         url = f"https://127.0.0.1:{port}/"
