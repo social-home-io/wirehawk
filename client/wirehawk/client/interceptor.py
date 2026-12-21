@@ -1,7 +1,7 @@
 """Process-wide request interception: the seam used by test doubles.
 
 An installed :class:`RequestInterceptor` sees every request that a
-:class:`~wirehawk.client.Client` or :class:`~wirehawk.client.AsyncClient`
+:class:`~wirehawk.client.SyncClient` or :class:`~wirehawk.client.AsyncClient`
 is about to hand to the network (after redirects, auth and cookies were
 applied, once per hop). It either declines (the request goes to the network
 as usual) or produces the response itself. The client then wraps that
@@ -61,15 +61,15 @@ class NativeResponseLike(Protocol):
 class RequestInterceptor(Protocol):
     """Decides about, and answers, outgoing client requests."""
 
-    def intercepts(self, client: object, request: Request) -> bool:
+    def _intercepts(self, client: object, request: Request) -> bool:
         """``False`` sends the request to the network unchanged."""
         ...
 
-    def send_sync(self, client: object, request: Request, stream: bool) -> NativeResponseLike:
-        """Answer a request from a blocking :class:`~wirehawk.client.Client` (may raise)."""
+    def _send_sync(self, client: object, request: Request, stream: bool) -> NativeResponseLike:
+        """Answer a request from a blocking :class:`~wirehawk.client.SyncClient` (may raise)."""
         ...
 
-    def send_async(self, client: object, request: Request, stream: bool) -> Awaitable[NativeResponseLike]:
+    def _send_async(self, client: object, request: Request, stream: bool) -> Awaitable[NativeResponseLike]:
         """Answer a request from an :class:`~wirehawk.client.AsyncClient` (may raise)."""
         ...
 

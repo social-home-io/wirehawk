@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 import pytest
-from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion, Limits, ProxyConfig
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, Limits, ProxyConfig, SyncClient
 from wirehawk.client.cookies import CookieJar
 from wirehawk.exceptions import WirehawkError
 from wirehawk.http import URL
@@ -171,7 +171,7 @@ def test_auth_not_sent_to_cross_origin_redirect(serve):
         async def go(request: Request) -> Response:
             raise HTTPFound(b.url() + "/")
 
-        with serve(origin) as a, Client(config=ClientConfig(trust_env=False)) as c:
+        with serve(origin) as a, SyncClient(config=ClientConfig(trust_env=False)) as c:
             assert c.get(a.url() + "/", auth=("alice", "s3cret")).text == "<none>"
             # same origin keeps working
             assert c.get(b.url() + "/", auth=("alice", "s3cret")).text.startswith("Basic ")
@@ -192,7 +192,7 @@ def test_decompression_limits(serve):
         )
 
     cfg = ClientConfig(trust_env=False, limits=Limits(max_decompressed_body=1024 * 1024))
-    with serve(app) as srv, Client(config=cfg) as c:
+    with serve(app) as srv, SyncClient(config=cfg) as c:
         with pytest.raises(WirehawkError):
             c.get(srv.url() + "/bomb")
         with pytest.raises(WirehawkError), c.stream("GET", srv.url() + "/bomb") as r:
@@ -209,7 +209,7 @@ def test_bytes_codec_charset_falls_back(serve):
     async def index(request: Request) -> Response:
         return Response(body=b"hi", headers={"content-type": "text/plain; charset=bz2"})
 
-    with serve(app) as srv, Client(config=ClientConfig(trust_env=False)) as c:
+    with serve(app) as srv, SyncClient(config=ClientConfig(trust_env=False)) as c:
         assert c.get(srv.url() + "/").text == "hi"
 
 
@@ -256,7 +256,7 @@ def test_forced_http3_through_proxy_is_refused():
     cfg = ClientConfig(
         trust_env=False, http3=True, http_version=HTTPVersion.HTTP_3, proxy=ProxyConfig("http://127.0.0.1:9")
     )
-    with Client(config=cfg) as c, pytest.raises(WirehawkError, match="proxy"):
+    with SyncClient(config=cfg) as c, pytest.raises(WirehawkError, match="proxy"):
         c.get("https://localhost:9/")
 
 
@@ -304,7 +304,7 @@ def test_client_connects_to_the_host_it_parsed(serve, spelling, path):
     async def echo(request: Request) -> Response:
         return Response(body=f"{request.host} {request.path}".encode())
 
-    with serve(app) as srv, Client(config=ClientConfig(trust_env=False)) as c:
+    with serve(app) as srv, SyncClient(config=ClientConfig(trust_env=False)) as c:
         port = srv.server.addresses[0].port
         url = "http://" + spelling.format(port=port) + "/x"
         assert URL.parse(url).host == "127.0.0.1"

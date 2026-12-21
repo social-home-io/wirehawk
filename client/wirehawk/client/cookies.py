@@ -136,7 +136,7 @@ class CookieJar:
     """Thread-safe cookie storage keyed by (domain, path, name).
 
     Cookies set without a domain (``CookieJar({"k": "v"})``, ``jar.set("k", "v")``,
-    ``Client(cookies=...)``) belong to one origin: the client's ``base_url``,
+    ``SyncClient(cookies=...)``) belong to one origin: the client's ``base_url``,
     otherwise the first URL a request goes to (see :meth:`bind`). They become
     host-only cookies for that host (``Secure`` when it is https), so they are
     never sent to another host, e.g. after a cross-origin redirect, nor over

@@ -10,7 +10,7 @@ from typing import Any, ClassVar
 
 import pytest
 from test_cov_web_websocket import _h2_connect
-from wirehawk.client import Client, ClientConfig, HTTPVersion
+from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
 from wirehawk.web import (
     Application,
     ExecutionMode,
@@ -138,7 +138,7 @@ def test_dispatch_by_method_and_one_instance_per_request(serve, sync, mode):
     assert (route.method, route.handler, route.is_async) == ("*", view, not sync)
     assert app.url_for("item", id="7") == "/items/7"
     Item.instances.clear()
-    with serve(app, mode=mode) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(app, mode=mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         assert c.get("/items/7").text == "get 7"
         assert c.get("/items/8").text == "get 8"
         assert c.post("/items/1", content=b"body").text == "post body"
@@ -158,7 +158,7 @@ def test_head_method_wins_over_get(serve, sync, mode):
     view = text_view(sync, get="get", head="")
     app = Application()
     app.router.add_view("/", view)
-    with serve(app, mode=mode) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(app, mode=mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         assert c.head("/").headers["content-length"] == "0"  # head(), not get() (3 bytes)
         assert c.get("/").text == "get"
         assert c.request("PUT", "/").headers["allow"] == "GET, HEAD"
@@ -185,7 +185,7 @@ def test_dispatch_override_maps_exceptions(serve, sync, mode, middleware):
     mw = smw if mode is ExecutionMode.THREADED else amw
     app = Application(middlewares=[mw] if middleware else [])
     app.add_view("/f", view)
-    with serve(app, mode=mode) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(app, mode=mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         r = c.get("/f")
         assert (r.status_code, r.json()) == (409, {"error": "taken"})
         r = c.post("/f")  # HTTP exceptions pass through the hook unchanged
@@ -208,7 +208,7 @@ def test_view_works_with_route_decorators_and_tables(serve, sync, mode):
     assert routes.view("/b")(b) is b
     assert app.get("/c")(c_) is c_  # a GET-only route: the router answers other methods
     app.add_routes(routes)
-    with serve(app, mode=mode) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(app, mode=mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         assert c.get("/a").text == "a"
         assert c.post("/b").text == "b"
         assert c.get("/b").status_code == 405
@@ -237,7 +237,7 @@ def test_websocket_view_over_http1_and_extended_connect(serve, sync, mode):
     app = Application()
     app.add_view("/h2ws", SyncWS if sync else WS)
     with serve(app, mode=mode) as srv:
-        with Client(config=CFG) as c, c.websocket(srv.url().replace("http", "ws") + "/h2ws") as ws:
+        with SyncClient(config=CFG) as c, c.websocket(srv.url().replace("http", "ws") + "/h2ws") as ws:
             assert ws.receive_text() == "hi"
         headers, data = _h2_connect(srv.server.addresses[0].port, "websocket")
         assert headers[0] == 0x88  # :status 200
@@ -394,7 +394,7 @@ def test_method_route_beside_a_view_wins_on_static_and_dynamic_paths(serve, sync
     app.add_view(path, text_view(sync, get="view"))
     app.post(path)(spost if mode is ExecutionMode.THREADED else apost)
     url = path.replace("{id}", "1")
-    with serve(app, mode=mode) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(app, mode=mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         assert c.get(url).text == "view"
         assert c.post(url).text == "fn"
         assert c.head(url).status_code == 200  # the view's get()
@@ -415,7 +415,7 @@ def test_head_goes_to_a_get_route_beside_a_view_without_get(serve, sync, mode, p
     app.add_view(path, text_view(sync, post="view"))
     app.get(path)(sget if mode is ExecutionMode.THREADED else aget)
     url = path.replace("{id}", "1")
-    with serve(app, mode=mode) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(app, mode=mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         r = c.head(url)  # exact method, then GET for HEAD, then the view
         assert (r.status_code, r.headers["content-length"]) == (200, "6")
         assert c.get(url).text == "fn-get"

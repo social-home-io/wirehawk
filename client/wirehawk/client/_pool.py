@@ -65,6 +65,6 @@ class PoolGroup:
         for p in self.pools:
             p.close_sync()
 
-    async def aclose(self) -> None:
+    async def close_async(self) -> None:
         """Close the shards concurrently in worker threads, keeping the event loop free."""
         await asyncio.gather(*(asyncio.to_thread(p.close_sync) for p in self.pools))

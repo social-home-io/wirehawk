@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 from wirehawk import ConnectError
-from wirehawk.client import AsyncClient, Client, ClientConfig
+from wirehawk.client import AsyncClient, ClientConfig, SyncClient
 from wirehawk.testing import (
     SyncTestClient,
     TestClient,
@@ -136,14 +136,18 @@ async def test_config_is_kept_but_listen_replaced() -> None:
         assert (await client.get("/sync")).headers["server"] == "test-server"
 
 
-async def test_aclose_stops_the_owned_server_like_close() -> None:
+async def test_close_stops_the_owned_server_and_is_idempotent() -> None:
     client = TestClient(make_app())
     await client.start()
     port = client.server.port
-    await client.aclose()  # the AsyncClient spelling stops the server too
+    await client.close()  # AsyncClient.close(), extended: stops the server this client started
     assert not client.server.started and port_closed(port)
-    await client.close()  # alias, idempotent
-    await client.aclose()
+    await client.close()  # idempotent
+    # Only the server helpers are added to AsyncClient's API: no second spelling of close().
+    added = {n for n in dir(TestClient) if not n.startswith("_")} - {
+        n for n in dir(AsyncClient) if not n.startswith("_")
+    }
+    assert added == {"app", "start", "url"}
 
 
 async def test_client_does_not_close_a_server_it_did_not_start() -> None:
@@ -192,7 +196,7 @@ def test_sync_test_client_threaded_mode() -> None:
 
 
 def test_sync_server_context_manager() -> None:
-    with TestServer(make_app()) as server, Client(trust_env=False) as c:
+    with TestServer(make_app()) as server, SyncClient(trust_env=False) as c:
         assert c.get(server.url("/sync")).status_code == 200
         port = server.port
     assert port_closed(port)
@@ -202,7 +206,7 @@ def test_sync_server_context_manager() -> None:
 def test_sync_server_with_shared_client_sees_closed_port() -> None:
     with TestServer(make_app()) as server:
         url = server.url("/sync")
-    with Client(trust_env=False) as c, pytest.raises(ConnectError):
+    with SyncClient(trust_env=False) as c, pytest.raises(ConnectError):
         c.get(url)
 
 

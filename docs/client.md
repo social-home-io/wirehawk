@@ -24,10 +24,10 @@ closes the connection pool when the block ends.
 :sync: sync
 
 ```python
-from wirehawk.client import Client
+from wirehawk.client import SyncClient
 
 base = "http://127.0.0.1:8080"
-with Client(base_url=base) as client:
+with SyncClient(base_url=base) as client:
     for name in ("Ada", "Lin"):
         response = client.get(f"/hello/{name}")
         response.raise_for_status()
@@ -59,6 +59,64 @@ asyncio.run(main())
 
 :::
 ::::
+
+## Sync and async forms
+
+The client comes in two forms with the same method names, arguments, errors
+and behaviour. `SyncClient` blocks and returns `SyncResponse` objects;
+`AsyncClient` is awaited and returns `AsyncResponse` objects. The async form
+awaits `read()` and `close()`, iterates `iter_bytes()`, `iter_text()` and
+`iter_lines()` with `async for`, and uses `async with` where the sync form
+uses `with`.
+
+| | `SyncClient` | `AsyncClient` |
+|---|---|---|
+| Send | `r = client.get(url)` | `r = await client.get(url)` |
+| Response class | `SyncResponse` | `AsyncResponse` |
+| Read a streamed body | `r.read()` | `await r.read()` |
+| Iterate a streamed body | `for chunk in r.iter_bytes():` | `async for chunk in r.iter_bytes():` |
+| Text and lines | `r.iter_text()`, `r.iter_lines()` | `r.iter_text()`, `r.iter_lines()` (with `async for`) |
+| Close a response | `r.close()` / `with r:` | `await r.close()` / `async with r:` |
+| Close the client | `client.close()` / `with SyncClient() as client:` | `await client.close()` / `async with AsyncClient() as client:` |
+
+Everything that doesn't depend on the form lives in the common bases
+`Client` and `Response`: status, headers, `url`, `request`, `history`,
+`elapsed`, `content` / `text` / `json()` once the body was read, and
+`raise_for_status()` on responses; `config`, `headers`, `cookies`,
+`base_url` and `build_request()` on clients. Use the bases in annotations
+that accept either form; `HTTPStatusError.response` is typed as `Response`
+and holds a `SyncResponse` or an `AsyncResponse`. `Client` itself cannot be
+instantiated.
+
+Using one form's response like the other fails with Python's usual
+`TypeError`: `for chunk in async_response.iter_bytes()` raises
+`'async_generator' object is not iterable`, and `with async_response:`
+raises that the object does not support the context manager protocol.
+`ResponseNotRead`, `StreamConsumed` and `StreamClosed` behave the same in
+both forms.
+
+(client-migration)=
+### Migration
+
+wirehawk is pre-1.0; these renames have no aliases or deprecation period.
+
+| Before | Now |
+|---|---|
+| `Client` (blocking client) | `SyncClient` (`Client` is now the common base) |
+| `Response` (both forms) | `SyncResponse` from `SyncClient`, `AsyncResponse` from `AsyncClient` (`Response` is now the common base) |
+| `await response.aread()` | `await response.read()` |
+| `async for ... in response.aiter_bytes()` | `async for ... in response.iter_bytes()` |
+| `response.aiter_text()` / `response.aiter_lines()` | `response.iter_text()` / `response.iter_lines()` (with `async for`) |
+| `await response.aclose()` | `await response.close()` |
+| `await async_client.aclose()` | `await async_client.close()` |
+| `await test_client.aclose()` (`wirehawk.testing.TestClient`) | `await test_client.close()` |
+| `AsyncResolver` | `NativeResolver` (works with both clients) |
+| Custom interceptors: `intercepts()` / `send_sync()` / `send_async()` on `RequestInterceptor` and `MockRouter` | Private (`_intercepts()` / `_send_sync()` / `_send_async()`); they are internal hooks |
+
+On an `AsyncResponse`, `response.close()` returns a coroutine and nothing
+happens until it is awaited. `contextlib.aclosing()` no longer applies to
+`AsyncClient` or `AsyncResponse` because they have no `aclose()` method: use
+`async with`, which closes them on exit.
 
 ### Keep-alive
 
@@ -115,10 +173,10 @@ the phases off: `ClientTimeout(total=600, sock_connect=15)` becomes
 Supply your CA bundle and the client certificate and key for your service.
 
 ```python
-from wirehawk.client import Client
+from wirehawk.client import SyncClient
 
 # Sync, connection-pooled, mutual TLS
-with Client(base_url="https://internal.example", verify="ca.pem", cert=("client.pem", "client.key")) as c:
+with SyncClient(base_url="https://internal.example", verify="ca.pem", cert=("client.pem", "client.key")) as c:
     c.post("/items", json={"name": "x"})
 ```
 
@@ -126,21 +184,52 @@ with Client(base_url="https://internal.example", verify="ca.pem", cert=("client.
 
 See [WebSockets](websockets.md) for receive timeouts, heartbeat settings and close codes.
 
-Inside an async function, use `AsyncClient` with your own endpoints.
+Both forms stream bodies, follow redirects, answer auth challenges and open
+WebSockets with the same calls.
+
+::::{tab-set}
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk.client import ClientConfig, DigestAuth, SyncClient
+
+with SyncClient(config=ClientConfig(http3=True)) as c:
+    r = c.get("https://example.com", auth=DigestAuth("user", "pw"))
+    with c.stream("GET", "https://example.com/big") as r:
+        for chunk in r.iter_bytes():
+            ...
+    with c.websocket("wss://example.com/ws") as ws:
+        ws.send_text("hi")
+        print(ws.receive_text())
+```
+
+:::
+
+:::{tab-item} Async
+:sync: async
 
 ```python
 from wirehawk.client import AsyncClient, ClientConfig, DigestAuth
 
-# Async (works on asyncio and uvloop event loops)
+# Works on asyncio and uvloop event loops
 async with AsyncClient(config=ClientConfig(http3=True)) as c:
     r = await c.get("https://example.com", auth=DigestAuth("user", "pw"))
     async with c.stream("GET", "https://example.com/big") as r:
-        async for chunk in r.aiter_bytes():
+        async for chunk in r.iter_bytes():
             ...
     async with await c.websocket("wss://example.com/ws") as ws:
         await ws.send_text("hi")
         print(await ws.receive_text())
 ```
+
+:::
+::::
+
+Custom `Auth` subclasses serve both forms: `auth_flow()` is a plain
+generator that receives a `SyncResponse` or an `AsyncResponse` (typed as
+`Response`) and only looks at its status and headers.
 
 Features: HTTP/2 via ALPN, HTTP/3 via Alt-Svc (or forced), Happy Eyeballs,
 HTTP CONNECT and SOCKS5 proxies (`HTTP(S)_PROXY`/`NO_PROXY`), Basic/Bearer/Digest
@@ -153,7 +242,8 @@ decoding with size limits, multipart uploads, timeouts and retries, and an
 Request bodies (`content=`, `data=`, `json=`, `files=`) are built in memory
 and sent from one buffer: there is no streaming upload yet, so a large file
 needs its size in RAM once (file objects are read completely). Response
-bodies can be streamed with `stream()`.
+bodies can be streamed with `stream()` and read with `read()` or the
+`iter_*()` methods (awaited / `async for` on an `AsyncResponse`).
 
 ## Forking
 

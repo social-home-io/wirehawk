@@ -7,7 +7,7 @@ import socket
 import time
 
 import pytest
-from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
 from wirehawk.web import Application, Request, Response, json_response
 
 
@@ -45,7 +45,7 @@ async def test_forced_http3(serve, pki):
 
 def test_alt_svc_upgrade_to_http3(serve, pki):
     cfg = ClientConfig(trust_env=False, tls=pki.client_tls(), http3=True)
-    with serve(make_app(), tls=pki.server_tls(), http3=True) as srv, Client(config=cfg) as c:
+    with serve(make_app(), tls=pki.server_tls(), http3=True) as srv, SyncClient(config=cfg) as c:
         base = srv.url(host="localhost")
         first = c.get(base + "/")
         assert first.http_version in ("HTTP/2", "HTTP/1.1")

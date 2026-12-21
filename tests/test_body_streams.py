@@ -12,7 +12,7 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
-from wirehawk.client import Client, ClientConfig, HTTPVersion
+from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
 from wirehawk.web import Application, BodyReader, Request, Response, SyncBodyReader, SyncRequest, json_response
 from wirehawk.web._channel import AsyncChannel
 
@@ -360,7 +360,7 @@ def make_app() -> Application:
 
 @pytest.mark.parametrize("side", ["a", "s"])
 def test_flags_without_and_with_body(serve: Callable[..., Any], side: str) -> None:
-    with serve(make_app()) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(make_app()) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         got = c.get(f"/{side}/flags").json()
         assert got == {"before": {"exists": False, "can": False}, "after": {"exists": False, "can": False}}
         got = c.post(f"/{side}/flags", content=b"").json()
@@ -405,7 +405,7 @@ def test_mixed_reads(serve: Callable[..., Any], side: str, size: int, chunked: b
             assert head.startswith(b"HTTP/1.1 200"), head
             got = json.loads(body)
         else:
-            with Client(config=CFG, base_url=srv.url()) as c:
+            with SyncClient(config=CFG, base_url=srv.url()) as c:
                 got = c.post(f"/{side}/mixed", content=payload).json()
     rest = size - 4
     expected = [1000] * (rest // 1000) + ([rest % 1000] if rest % 1000 else [])
@@ -415,7 +415,7 @@ def test_mixed_reads(serve: Callable[..., Any], side: str, size: int, chunked: b
 @pytest.mark.parametrize("side", ["a", "s"])
 @pytest.mark.parametrize("size", [10, 600 * 1024])
 def test_read_returns_the_rest_and_is_kept(serve: Callable[..., Any], side: str, size: int) -> None:
-    with serve(make_app()) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(make_app()) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         got = c.post(f"/{side}/head-then-read", content=os.urandom(size)).json()
         assert got == {"head": 3, "rest": size - 3, "chunks": [size - 3]}
         got = c.post("/a/chunks-then-content", content=os.urandom(size)).json()
@@ -440,7 +440,7 @@ def test_sync_content_from_threads(serve: Callable[..., Any]) -> None:
     with serve(make_app()) as srv:
 
         def send(i: int) -> None:
-            with Client(config=CFG, base_url=srv.url()) as c:
+            with SyncClient(config=CFG, base_url=srv.url()) as c:
                 results[i] = c.post("/s/mixed", content=payloads[i]).json()
 
         threads = [threading.Thread(target=send, args=(i,)) for i in range(len(payloads))]
@@ -454,7 +454,7 @@ def test_sync_content_from_threads(serve: Callable[..., Any]) -> None:
 @pytest.mark.parametrize("side", ["a", "s"])
 def test_over_http2(serve: Callable[..., Any], pki: Any, side: str) -> None:
     cfg = ClientConfig(trust_env=False, tls=pki.client_tls(), http_version=HTTPVersion.HTTP_2)
-    with serve(make_app(), tls=pki.server_tls()) as srv, Client(config=cfg) as c:
+    with serve(make_app(), tls=pki.server_tls()) as srv, SyncClient(config=cfg) as c:
         got = c.get(srv.url() + f"/{side}/flags").json()
         assert got["before"] == {"exists": False, "can": False}
         for size in (10, 1024 * 1024):  # inline, streamed
@@ -466,6 +466,6 @@ def test_over_http2(serve: Callable[..., Any], pki: Any, side: str) -> None:
 
 @pytest.mark.parametrize("side", ["a", "s"])
 def test_can_read_body_is_false_after_content_length_bytes(serve: Callable[..., Any], side: str) -> None:
-    with serve(make_app()) as srv, Client(config=CFG, base_url=srv.url()) as c:
+    with serve(make_app()) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         for size in (10, 1024 * 1024 + 3):  # inline, streamed
             assert c.post(f"/{side}/exact", content=os.urandom(size)).json() == {"can": False}
