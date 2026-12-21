@@ -330,6 +330,9 @@ class RouteDef:
     name: str | None = None
     max_body_size: int | None = None
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "method", self.method.upper())
+
 
 def _check_path(path: object) -> None:
     """Fail at decoration time on a non-``str`` path (e.g. aiohttp-style ``app.get(KEY)``)."""

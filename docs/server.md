@@ -36,6 +36,10 @@ For an explicit method, import `HTTPMethod` from `wirehawk.web` and use
 Standard method strings also work. For extension methods such as `"PROPFIND"`,
 register a wildcard route with `"*"` and check `request.method` in the handler.
 
+Route definitions and registered routes store uppercase method strings.
+`HTTPMethodNotAllowed.method` and the members of `.allowed` are plain strings
+even when you pass enum members.
+
 Also included: routing with `{param}` / `{param:regex}`, middlewares,
 `AsyncStreamResponse` / `SyncStreamResponse`, `FileResponse` (ETag,
 Last-Modified, Range), safe static
