@@ -40,7 +40,7 @@ class AsyncClient(Client):
     def default() -> AsyncClient:
         """Borrow the process-wide client used by ``wirehawk.aget()``.
 
-        Leave closing and configuration to the application.
+        Leave shutdown to the application. Avoid changing shared headers, auth or cookies.
         """
         from .async_api import DefaultAsyncClient
 
