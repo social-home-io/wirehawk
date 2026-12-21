@@ -332,12 +332,15 @@ void init_server(nb::module_& m) {
         check_status(status);
         wh::Headers h = response_headers(headers);
         wh::Payload p = to_payload(body);
+        if (!ex->try_claim_response()) return false;
         ex->respond(status, std::move(h), std::move(p), nullptr);
+        return true;
       }, nb::arg("status"), nb::arg("headers"), nb::arg("body").none(),
-         nb::sig("def respond(self, status: int, headers: " WH_HEADERS ", body: " WH_BODY " | None) -> None"))
+         nb::sig("def respond(self, status: int, headers: " WH_HEADERS ", body: " WH_BODY " | None) -> bool"))
       .def("start_response", [](ExPtr ex, int status, nb::handle headers, std::shared_ptr<Bridge> b, nb::handle fut) {
         check_status(status);
         wh::Headers h = response_headers(headers);
+        if (!ex->try_claim_response()) raise_error(wh::Error::make(wh::ErrorKind::invalid, "response already started"));
         op_async(b, fut, [&](wh::Exchange::DoneCb cb) { ex->start_response(status, std::move(h), std::move(cb)); });
       }, nb::arg("status"), nb::arg("headers"), nb::arg("bridge"), nb::arg("future").none(),
          nb::sig("def start_response(self, status: int, headers: " WH_HEADERS ", bridge: Bridge, future: "
@@ -345,6 +348,7 @@ void init_server(nb::module_& m) {
       .def("start_response_sync", [](ExPtr ex, int status, nb::handle headers) {
         check_status(status);
         wh::Headers h = response_headers(headers);
+        if (!ex->try_claim_response()) raise_error(wh::Error::make(wh::ErrorKind::invalid, "response already started"));
         op_sync([&](wh::Exchange::DoneCb cb) { ex->start_response(status, std::move(h), std::move(cb)); });
       }, nb::arg("status"), nb::arg("headers"),
          nb::sig("def start_response_sync(self, status: int, headers: " WH_HEADERS ") -> None"))

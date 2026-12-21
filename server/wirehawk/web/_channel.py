@@ -56,8 +56,10 @@ class AsyncChannel:
     def respond(self, status: int, headers: HeaderList, body: Any) -> None:
         """Send a complete response (fire-and-forget; errors surface as aborted connections)."""
         self.started = True
-        self._ex.respond(status, headers, body)  # raises on an invalid status / header: not finished
-        self.finished = True
+        if self._ex.respond(status, headers, body):
+            self.finished = True
+        elif not self.finished and not self.aborted:
+            self.abort()  # a worker claimed the stream after the dispatcher's last check
 
     async def read(self) -> bytes:
         if self._reading:
@@ -205,8 +207,10 @@ class SyncChannel:
 
     def respond(self, status: int, headers: HeaderList, body: Any) -> None:
         self.started = True
-        self._ex.respond(status, headers, body)  # raises on an invalid status / header: not finished
-        self.finished = True
+        if self._ex.respond(status, headers, body):
+            self.finished = True
+        elif not self.finished and not self.aborted:
+            self.abort()  # a worker claimed the stream after the dispatcher's last check
 
     def read(self) -> bytes:
         return self._ex.read_sync()

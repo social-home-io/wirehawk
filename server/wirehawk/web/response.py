@@ -439,7 +439,6 @@ class Response(StreamResponse):
             return
         self._prepared = self._eof = True
         ch = request._channel
-        ch.response = self
         ch.respond(self.status, self._wire_headers(), self.body)
 
     async def _send_async(self, request: AsyncRequest) -> None:
@@ -640,7 +639,6 @@ class FileResponse(StreamResponse):
         if self._abort_started(request):
             return False
         self._prepared = self._eof = True
-        request._channel.response = self
         return True
 
     async def _send_async(self, request: AsyncRequest) -> None:

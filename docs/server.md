@@ -441,7 +441,8 @@ Both classes behave the same:
   for the rest of the 200, and the access log shows `aborted`, not the
   replacement's status. This holds even when the stream starts while the
   replacement is still running its `on_response_prepare` hooks or reading its
-  file. If the stream was complete already (`write_eof()` returned), the
+  file, or when another thread starts the stream just as the server submits
+  the replacement. If the stream was complete already (`write_eof()` returned), the
   client has its whole response: nothing is aborted, the replacement is
   dropped and the access log shows the stream's status. Sync and async
   handlers and middlewares behave alike.
