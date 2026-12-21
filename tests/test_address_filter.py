@@ -827,7 +827,9 @@ def test_idle_lookup_threads_exit(monkeypatch) -> None:
 @pytest.mark.parametrize("total_first", [True, False])
 @pytest.mark.parametrize("system", [True, False])
 async def test_lookup_uses_earlier_deadline(kind: str, fake_dns, total_first: bool, system: bool) -> None:
-    timeout = Timeout(connect=1 if total_first else 0.05, total=0.05 if total_first else 1)
+    # Allow time to reach DNS even on slow runners. The elapsed bound must
+    # still beat both the later deadline and the 2 s DNS answer.
+    timeout = Timeout(connect=2 if total_first else 0.4, total=0.4 if total_first else 2)
     cancelled = False
 
     async def slow_async(host: str, port: int) -> list[str]:
@@ -840,7 +842,7 @@ async def test_lookup_uses_earlier_deadline(kind: str, fake_dns, total_first: bo
         return ["127.0.0.1"]
 
     def slow_sync(host: str, port: int) -> list[str]:
-        time.sleep(0.1)
+        time.sleep(0.6)  # A blocking resolver must return before its deadline is checked.
         return ["127.0.0.1"]
 
     fake_dns({"svc.test": ["127.0.0.1"]}, {"svc.test": 2})
@@ -849,7 +851,7 @@ async def test_lookup_uses_earlier_deadline(kind: str, fake_dns, total_first: bo
         start = time.monotonic()
         with pytest.raises(TotalTimeout if total_first else ConnectTimeout) as info:
             await c.get("http://svc.test/")
-        assert time.monotonic() - start < 0.8
+        assert time.monotonic() - start < 1.5
     if total_first:
         assert isinstance(info.value.__cause__, ConnectTimeout)
     if not system and kind == "async":
