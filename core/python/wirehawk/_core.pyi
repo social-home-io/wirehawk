@@ -625,6 +625,9 @@ class Exchange:
     def headers(self, /) -> list[tuple[str, str]]: ...
 
     @property
+    def empty_stream(self) -> bool: ...
+
+    @property
     def body_complete(self) -> bool: ...
 
     @property

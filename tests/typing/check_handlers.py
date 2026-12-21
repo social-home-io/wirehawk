@@ -365,3 +365,13 @@ not_sync: SyncStreamResponse = AsyncStreamResponse()  # type: ignore[assignment]
 not_streamed: AsyncStreamResponse = Response()  # type: ignore[assignment]
 Response().prepare(request=None)  # type: ignore[attr-defined]
 StreamResponse().write(b"x")  # type: ignore[attr-defined]
+
+
+@app.get("/async-error")
+async def async_error(request: AsyncRequest) -> HTTPBadRequest:
+    return HTTPBadRequest()
+
+
+@app.get("/sync-error")
+def sync_error(request: SyncRequest) -> HTTPBadRequest:
+    return HTTPBadRequest()
