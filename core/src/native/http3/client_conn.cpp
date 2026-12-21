@@ -928,7 +928,10 @@ struct H3Dialer : std::enable_shared_from_this<H3Dialer> {
         asio::error_code ec;
         auto addr = pinned_address(a, ec);
         if (ec) {
-          finish(nullptr, Error::make(ErrorKind::invalid, "invalid pinned address: " + printable(a, 64)));
+          // Posted, like the dial below: never from inside the caller's stack.
+          asio::post(io.context(), [self, e = Error::make(ErrorKind::invalid, "invalid pinned address: " + printable(a, 64))]() mutable {
+            self->finish(nullptr, std::move(e));
+          });
           return;
         }
         eps.emplace_back(addr, port);
