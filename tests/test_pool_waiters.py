@@ -10,7 +10,7 @@
 * Origins get connections in the order their requests were queued, and the
   pool forgets origins nobody waits for any more.
 
-Every behaviour is checked on both Client and AsyncClient (the ``kind`` fixture).
+Every behaviour is checked on both SyncClient and AsyncClient (the ``kind`` fixture).
 """
 
 from __future__ import annotations
@@ -30,13 +30,13 @@ from test_native_resolver import FakeDNSServer, fake_dns
 from wirehawk import ConnectError, ConnectTimeout, PoolTimeout, ProxyError, TotalTimeout, _core
 from wirehawk.client import (
     AsyncClient,
-    AsyncResolver,
-    Client,
     ClientConfig,
     HTTPVersion,
     Limits,
+    NativeResolver,
     ProxyConfig,
     Response,
+    SyncClient,
     Timeout,
 )
 from wirehawk.http import URL
@@ -50,17 +50,19 @@ def kind(request: pytest.FixtureRequest) -> str:
 
 
 class Driver:
-    """The same calls on a Client (each in its own worker thread) or an AsyncClient."""
+    """The same calls on a SyncClient (each in its own worker thread) or an AsyncClient."""
 
     def __init__(self, kind: str, config: ClientConfig) -> None:
-        self.client: Client | AsyncClient = Client(config=config) if kind == "sync" else AsyncClient(config=config)
+        self.client: SyncClient | AsyncClient = (
+            SyncClient(config=config) if kind == "sync" else AsyncClient(config=config)
+        )
 
     def start(self, url: str, **kw: Any) -> asyncio.Task[Response]:
         """Start a GET now."""
         c = self.client
 
         async def run() -> Response:
-            if isinstance(c, Client):
+            if isinstance(c, SyncClient):
                 return await asyncio.to_thread(c.get, url, **kw)
             return await c.get(url, **kw)
 
@@ -79,10 +81,10 @@ class Driver:
         return self.origins()
 
     async def close(self) -> None:
-        if isinstance(self.client, Client):
+        if isinstance(self.client, SyncClient):
             await asyncio.to_thread(self.client.close)
         else:
-            await self.client.aclose()
+            await self.client.close()
 
 
 @asynccontextmanager
@@ -333,7 +335,7 @@ async def test_stale_sibling_dial_fails_no_later_request(kind: str) -> None:
     the stale dial (it used to get the stale dial's ConnectTimeout instead of its
     own TotalTimeout)."""
     with fake_dns({"slow.test": "drop"}) as dns:
-        resolver = AsyncResolver(nameservers=[dns.address], timeout=0.1, tries=16)
+        resolver = NativeResolver(nameservers=[dns.address], timeout=0.1, tries=16)
         async with driver(kind, resolver=resolver) as c:
             url = "http://slow.test:1/"
             started = time.monotonic()
@@ -361,7 +363,7 @@ async def test_last_waiter_failed_ends_sibling_dial_lookups() -> None:
     zones: dict[str, Any] = {f"n{i}.test": "drop" for i in range(255)}
     zones.update({"slow.test": "drop", "late.test": {"a": ["192.0.2.7"]}})
     with fake_dns(zones) as dns:
-        resolver = AsyncResolver(nameservers=[dns.address], timeout=0.1, tries=16)
+        resolver = NativeResolver(nameservers=[dns.address], timeout=0.1, tries=16)
         async with driver("async", resolver=resolver) as c:
             client = c.client
             assert isinstance(client, AsyncClient)
@@ -398,7 +400,7 @@ def _stall_route(name: str, dns: FakeDNSServer) -> tuple[str, dict[str, Any]]:
         return "127.0.0.1", {}
     if name == "resolver":
         return "stall.test", {"resolver": pin_to_loopback}
-    return "stall.test", {"resolver": AsyncResolver(nameservers=[dns.address])}
+    return "stall.test", {"resolver": NativeResolver(nameservers=[dns.address])}
 
 
 @pytest.mark.parametrize("order", ["long_first", "short_first"])
