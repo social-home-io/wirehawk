@@ -10,7 +10,14 @@ session or an aborted request. Check `request.aborted` to distinguish them.
 Otherwise it is the response the client got: a stream the handler completed
 with `write_eof()`, not a response returned or raised after it (that one
 could not be sent any more).
-`duration` is in seconds. `format_access_log` is the built-in line,
+
+`duration` measures elapsed seconds from the start of dispatch in the
+handler task or worker through response handling, including time spent in
+middleware, the handler and response hooks. For streaming responses it
+includes the time spent producing the stream. For WebSockets it includes
+the session. The built-in formatter displays milliseconds.
+
+`format_access_log` is the built-in line,
 so it can be wrapped (e.g. to redact tokens carried in the path):
 
 ```python
@@ -28,9 +35,10 @@ config = ServerConfig(access_log=AccessLogConfig(enabled=True, formatter=with_ag
 ```
 
 For a plain HTTP/2 `Response`, the server logs the outcome of the header
-write. A failed write or a client cancellation before the write shows
-`aborted`. The handler can finish before that line appears, and the log
-does not wait for the client to consume the body.
+write. If the write is still pending when dispatch finishes, `duration`
+includes the wait until the completion callback runs. A failed write or
+a client cancellation before the write shows `aborted`. The server does
+not wait for the client to consume the body before logging.
 
 The formatter runs on the event loop or a handler thread. Keep it fast,
 thread-safe and non-blocking. It is responsible for

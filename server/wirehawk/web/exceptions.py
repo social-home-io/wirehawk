@@ -191,8 +191,8 @@ class HTTPMethodNotAllowed(HTTPClientError):
 
     def __init__(self, method: str, allowed: Iterable[str], **kw: Unpack[HTTPExceptionKwargs]) -> None:
         super().__init__(**kw)
-        self.method = method
-        self.allowed = frozenset(allowed)
+        self.method = str.__str__(method)
+        self.allowed = frozenset(str.__str__(item) for item in allowed)
         self.headers["Allow"] = ", ".join(sorted(self.allowed))
 
 

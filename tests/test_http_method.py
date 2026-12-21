@@ -115,3 +115,17 @@ def test_view_methods():
         app.add_route(HTTPMethod.POST, "/", Items)
     error = web.HTTPMethodNotAllowed(HTTPMethod.PUT, [HTTPMethod.POST, HTTPMethod.GET])
     assert error.headers["Allow"] == "GET, POST"
+    assert type(error.method) is str
+    assert all(type(method) is str for method in error.allowed)
+
+
+def test_route_def_normalizes_before_registration():
+    routes = web.RouteTableDef()
+
+    @routes.route(HTTPMethod.POST, "/")
+    @routes.route("get", "/")
+    def handler(request):
+        return web.Response()
+
+    assert [route.method for route in routes] == ["GET", "POST"]
+    assert all(type(route.method) is str for route in routes)
