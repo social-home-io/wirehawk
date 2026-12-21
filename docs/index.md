@@ -115,7 +115,6 @@ requests
 views
 logging
 defaults
-migration
 ```
 
 ```{toctree}

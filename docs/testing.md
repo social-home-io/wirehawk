@@ -50,8 +50,6 @@ execution modes (`AUTO` and `THREADED`).
 | Fixture type | `WirehawkAsyncServerFactory`, `WirehawkAsyncClientFactory` | `WirehawkSyncServerFactory`, `WirehawkSyncClientFactory` | |
 | Mocked request | `make_mocked_async_request()` → `AsyncRequest` | `make_mocked_sync_request()` → `SyncRequest` | `Request` |
 
-Renamed from earlier versions: see the [migration guide](migration.md).
-
 ### Clients
 
 ::::{tab-set}

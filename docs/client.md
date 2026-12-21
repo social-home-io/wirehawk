@@ -197,27 +197,9 @@ raises that the object does not support the context manager protocol.
 `ResponseNotRead`, `StreamConsumed` and `StreamClosed` behave the same in
 both forms.
 
-(client-migration)=
-### Migration
-
-wirehawk is pre-1.0; these renames have no aliases or deprecation period.
-
-| Before | Now |
-|---|---|
-| `Client` (blocking client) | `SyncClient` (`Client` is now the common base) |
-| `Response` (both forms) | `SyncResponse` from `SyncClient`, `AsyncResponse` from `AsyncClient` (`Response` is now the common base) |
-| `await response.aread()` | `await response.read()` |
-| `async for ... in response.aiter_bytes()` | `async for ... in response.iter_bytes()` |
-| `response.aiter_text()` / `response.aiter_lines()` | `response.iter_text()` / `response.iter_lines()` (with `async for`) |
-| `await response.aclose()` | `await response.close()` |
-| `await async_client.aclose()` | `await async_client.close()` |
-| `await test_client.aclose()` (`wirehawk.testing.TestClient`, now `AsyncTestClient`) | `await test_client.close()` |
-| `AsyncResolver` | `NativeResolver` (works with both clients) |
-| Custom interceptors: `intercepts()` / `send_sync()` / `send_async()` on `RequestInterceptor` and `MockRouter` | Private (`_intercepts()` / `_send_sync()` / `_send_async()`); they are internal hooks |
-
 On an `AsyncResponse`, `response.close()` returns a coroutine and nothing
-happens until it is awaited. `contextlib.aclosing()` no longer applies to
-`AsyncClient` or `AsyncResponse` because they have no `aclose()` method: use
+happens until it is awaited. `AsyncClient` and `AsyncResponse` have no
+`aclose()` method, so `contextlib.aclosing()` does not apply: use
 `async with`, which closes them on exit.
 
 ### Keep-alive
