@@ -410,3 +410,64 @@ def test_sync_start_error_in_auto_mode() -> None:
     with pytest.raises(TypeError, match="async middlewares"):
         server.start()
     assert server.server is None and not server.started
+
+
+def test_sync_test_server_concurrent_starts_start_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    import time
+
+    import wirehawk.testing.server as testing_server
+
+    class SlowSyncServer(SyncServer):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            time.sleep(0.2)  # widens the window between the started check and claiming the server
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(testing_server, "SyncServer", SlowSyncServer)
+    server = SyncTestServer(make_app(with_async=False))
+    barrier = threading.Barrier(2)
+    outcomes: list[BaseException | None] = []
+
+    def start() -> None:
+        barrier.wait(10)
+        try:
+            server.start()
+            outcomes.append(None)
+        except BaseException as exc:
+            outcomes.append(exc)
+
+    threads = [threading.Thread(target=start, daemon=True) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    try:
+        assert outcomes.count(None) == 1, outcomes
+        (error,) = [o for o in outcomes if o is not None]
+        assert isinstance(error, RuntimeError) and "already started" in str(error)
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
+def test_sync_test_server_start_times_out(monkeypatch: pytest.MonkeyPatch, mode: ExecutionMode) -> None:
+    import asyncio
+
+    import wirehawk.testing.server as testing_server
+
+    monkeypatch.setattr(testing_server, "_START_TIMEOUT", 0.3)
+    app = make_app(with_async=False)
+    hung = [True]
+
+    async def hang(a: Application) -> None:
+        if hung.pop() if hung else False:
+            await asyncio.sleep(60)
+
+    app.on_startup.append(hang)
+    server = SyncTestServer(app, mode=mode)
+    with pytest.raises(TimeoutError, match=r"within 0\.3 s"):
+        server.start()
+    assert not server.started and server.server is None
+    assert app.state["events"] == ["startup", "cleanup"]  # the hung hook was cancelled, cleanup ran
+    with server:  # usable again
+        assert server.started

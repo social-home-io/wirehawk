@@ -17,6 +17,7 @@ handlers) and ``THREADED`` (blocking handlers on native threads).
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Mapping
 from dataclasses import replace
 from types import TracebackType
@@ -45,6 +46,9 @@ except ImportError as exc:  # pragma: no cover - exercised only without wirehawk
     ) from exc
 
 __all__ = ["AsyncTestClient", "AsyncTestServer", "SyncTestClient", "SyncTestServer", "TestClient", "TestServer"]
+
+#: Seconds SyncTestServer.start() waits for the startup hooks before it cancels them.
+_START_TIMEOUT = 30.0
 
 
 class TestServer:
@@ -88,6 +92,8 @@ class TestServer:
         self.config: ServerConfig = replace(base, **changes)
         #: The running server (``None`` while not started).
         self.server: Server | None = None
+        #: Makes the started check and claiming the server one step (SyncTestServer: several threads).
+        self._lock = threading.Lock()
 
     # ------------------------------------------------------------ addresses
     @property
@@ -189,9 +195,15 @@ class SyncTestServer(TestServer):
     server: SyncServer | None
 
     def start(self) -> None:
-        """Start serving (returns once the server accepts connections)."""
-        self._claim()
-        server = self.server = SyncServer(self.app, self.config)
+        """Start serving (returns once the server accepts connections).
+
+        Startup hooks still running after 30 seconds are cancelled, and the
+        start fails with ``TimeoutError``.
+        """
+        with self._lock:
+            self._claim()
+            server = self.server = SyncServer(self.app, self.config)
+        server._start_timeout = _START_TIMEOUT
         try:
             server.start()
         except BaseException:

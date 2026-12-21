@@ -162,7 +162,11 @@ Where the server runs:
   loop, in `THREADED` mode on native worker threads (its lifecycle hooks on
   the server's own hook loop thread).
 - `SyncTestServer` runs a `SyncServer`: in `AUTO` mode on its own event loop
-  thread, in `THREADED` mode on native worker threads.
+  thread, in `THREADED` mode on native worker threads. Its `start()` cancels
+  startup hooks that are still running after 30 seconds and raises
+  `TimeoutError`, so a hung hook fails the test instead of hanging it.
+  `start()` calls from several threads start the server once; the others
+  raise `RuntimeError`.
 
 ### Without fixtures
 
