@@ -725,7 +725,7 @@ class Client:
     def _check_lifetime_control(self) -> None:
         if self._shared_default:
             raise RuntimeError(
-                "The shared default client is owned by wirehawk and is closed at interpreter exit. "
+                "The shared default client is owned by wirehawk, which releases its connections at interpreter exit. "
                 "Please create your own client if you need to control its lifetime."
             )
 

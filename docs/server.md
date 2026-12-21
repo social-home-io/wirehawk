@@ -63,8 +63,9 @@ For [class-based views](views.md), explicitly declare extensions on the
 view class, for example `extra_methods = frozenset({"PROPFIND", "MKCOL"})`,
 and define `propfind` and `mkcol` handlers. This applies to both view forms.
 
-`HTTPMethodNotAllowed.method` and the members of `.allowed` are plain strings
-even when you pass enum members.
+`HTTPMethodNotAllowed.method` and the members of `.allowed` are uppercase strings
+even when you pass enum members. The `Allow` header lists the normalized methods
+in sorted order.
 
 Also included: routing with `{param}` / `{param:regex}`, middlewares,
 `AsyncStreamResponse` / `SyncStreamResponse`, `FileResponse` (ETag,
@@ -377,9 +378,9 @@ compression are both disabled, the server skips this step entirely.
 - Changing `status` updates the reason phrase unless you set `reason=`
   explicitly. If requests share a `Response`, the hooks run once for each
   request that sends it and mutate the shared object.
-- If a hook is cancelled while preparing an error page, the server drops
-  the exchange and logs it as `aborted` without retrying the hooks. This
-  applies to both sync and async handlers.
+- If a hook is cancelled, the server drops the exchange and logs it as
+  `aborted` without retrying the hooks. This applies to normal responses and
+  error pages in both sync and async handlers.
 - If a hook raises an `Exception`, the server discards the response and all
   its changes.
   The resulting 500 or the hook's `HTTPException` goes through the hooks
@@ -468,7 +469,12 @@ Both classes behave the same:
   nothing while the handler is active. Once the dispatcher releases the
   exchange, `prepare()` raises `ConnectionClosedError` without running hooks.
   This can happen when a worker outlives a middleware timeout.
-  `write()` before `prepare()` and after `write_eof()` raise
+- If an async hook is cancelled, `await resp.prepare(request)` propagates
+  `asyncio.CancelledError`. In a `def` handler, calling `resp.prepare(request)`
+  on a `SyncStreamResponse` can raise a subclass of `asyncio.CancelledError`.
+  In both cases, `except Exception` misses cancellation.
+  Use `finally` for cleanup and let cancellation propagate.
+- `write()` before `prepare()` and after `write_eof()` raise
   `RuntimeError`; empty writes are skipped and `write_eof()` is idempotent.
 - Return the response from the handler. If the handler did not call
   `write_eof()`, the server writes any `content=` and finishes the response
@@ -567,3 +573,7 @@ streamed response (`AsyncStreamResponse.write()` or `SyncStreamResponse.write()`
 the request body raises `ConnectionClosedError`. A generator or async generator passed as
 `StreamResponse(content=...)` stops at the first failed write and is closed
 right away, so its `finally` blocks run.
+
+If shutdown cancels a handler after `write_eof()` returns or a WebSocket
+closes, the access log keeps the response status or the WebSocket handshake
+status (101). Cancellation during an unfinished exchange logs `aborted`.

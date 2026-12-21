@@ -131,6 +131,13 @@ def test_route_def_normalizes_before_registration():
     assert all(type(route.method) is str for route in routes)
 
 
+def test_method_not_allowed_normalizes_case():
+    error = web.HTTPMethodNotAllowed("get", ["post", "Post", HTTPMethod.PUT])
+    assert error.method == "GET"
+    assert error.allowed == {"POST", "PUT"}
+    assert error.headers["Allow"] == "POST, PUT"
+
+
 @pytest.mark.parametrize("method", ["", "A B", "A\rB", "GET\n", "A/B", "A:B", "A,B", "ß", "A\x00"])
 def test_invalid_route_method(method):
     with pytest.raises(ValueError, match="invalid HTTP method"):

@@ -304,8 +304,14 @@ class AsyncDispatcher(_DispatchBase):
                 else:  # WebSocket handler returned: end the session if it did not
                     await self._close_websocket(request, CloseCode.NORMAL)
         except asyncio.CancelledError:
-            request._channel.abort()
-            _release(request)
+            # A handler can outlive its stream or WebSocket during shutdown.
+            channel = request._channel
+            ws = request._websocket
+            if channel.finished:
+                response = channel.response
+            elif ws is None or not ws.closed:
+                channel.abort()
+            self.log_access(request, response, start)
             raise
         except Exception as exc:
             if request._channel.aborted:
