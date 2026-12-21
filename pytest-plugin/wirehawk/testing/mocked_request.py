@@ -81,7 +81,7 @@ class _MockExchange:
     ) -> None:
         h = Headers._from_list(headers)
         connection = {t.strip().lower() for t in ",".join(h.get_all("connection")).split(",")}
-        self.method = method
+        self.method = str.__str__(method)  # Match the plain str returned by a native exchange.
         self.target = target
         self.headers = headers
         self.scheme = scheme

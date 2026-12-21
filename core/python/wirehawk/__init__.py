@@ -20,6 +20,7 @@ from pkgutil import extend_path
 
 __path__ = extend_path(__path__, __name__)
 
+from http import HTTPMethod
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
@@ -124,7 +125,7 @@ if TYPE_CHECKING:
     )
 
 #: ``wirehawk.client.__all__`` minus the names this module defines itself
-#: (``TLSConfig``, ``WebSocket``, ``WebSocketConfig``); imported on first access.
+#: (``HTTPMethod``, ``TLSConfig``, ``WebSocket``, ``WebSocketConfig``); imported on first access.
 _CLIENT_EXPORTS = frozenset(
     {
         "USE_CLIENT_DEFAULT",
@@ -219,6 +220,7 @@ __all__ = [
     "ConnectTimeout",
     "ConnectionClosedError",
     "DecodingError",
+    "HTTPMethod",
     "Headers",
     "InvalidRequestError",
     "PayloadTooLargeError",

@@ -19,13 +19,15 @@ that handles either form. Shared types such as `Application` and the server's
 
 ## Server
 
+The wirehawk examples below use `from wirehawk import HTTPMethod`.
+
 The left column uses [aiohttp 3.x web](https://docs.aiohttp.org/en/stable/web_reference.html).
 Import the replacements from `wirehawk.web`.
 
 | aiohttp | wirehawk | Porting notes |
 | --- | --- | --- |
 | `web.Application()` | `Application()` | Pass server settings through `config=ServerConfig(...)`. |
-| `app.router.add_get(path, handler)` | `app.add_route("GET", path, handler)` | Or decorate the handler with `@app.get(path)`. Keep `{name}` and `{name:regex}` captures. |
+| `app.router.add_get(path, handler)` | `app.add_route(HTTPMethod.GET, path, handler)` | Or decorate the handler with `@app.get(path)`. Keep `{name}` and `{name:regex}` captures. |
 | `routes = web.RouteTableDef()`, `@routes.get(path)` | `routes = RouteTableDef()`, `@routes.get(path)` | Keep `app.add_routes(routes)`. There is no module-level `web.get` route factory. |
 | `web.Request` | `AsyncRequest` / `SyncRequest` | The handler determines the form. |
 | `web.Response`, `web.json_response` | `Response`, `json_response` | Keep `text=` for text, `body=` for bytes and `status=` for the HTTP status. |
@@ -115,7 +117,7 @@ def fetch_sync(url):
 | `await session.close()` | `await client.close()` / `client.close()` | The client context manager does this for you. |
 | `resp.status` | `resp.status_code` | Server responses still use `.status`. |
 | `await resp.read()`, `await resp.text()`, `await resp.json()` | `resp.content`, `resp.text`, `resp.json()` | All three are synchronous for buffered bodies, even with `AsyncClient`. |
-| `async for chunk in resp.content.iter_chunked(n)` | `async with client.stream("GET", url) as resp:` then `async for chunk in resp.iter_bytes():` | No size argument. Also available are `iter_text()` and `iter_lines()`. For sync use `with` and `for`. |
+| `async for chunk in resp.content.iter_chunked(n)` | `async with client.stream(HTTPMethod.GET, url) as resp:` then `async for chunk in resp.iter_bytes():` | No size argument. Also available are `iter_text()` and `iter_lines()`. For sync use `with` and `for`. |
 | `await resp.read()` on a stream | `await resp.read()` / `resp.read()` | Buffer the stream before accessing `.content`, `.text` or `.json()`. |
 | `resp.raise_for_status()`, `ClientResponseError` | `resp.raise_for_status()`, `wirehawk.HTTPStatusError` | Call explicitly for 4xx/5xx. There is no session-wide `raise_for_status=` option. |
 | `ClientError`, connection and timeout exceptions | `wirehawk.WirehawkError`, `wirehawk.TransportError`, `wirehawk.TimeoutException` | Update catch clauses. Specific failures include `wirehawk.ConnectTimeout` and `wirehawk.ReadTimeout`. |
@@ -158,7 +160,7 @@ manage teardown. Use a real test client for the WebSocket handshake.
 | `await aiohttp_server(app)` | `await wirehawk_async_server(app)` | `wirehawk_sync_server(app)` |
 | `TestServer(app)` | `AsyncTestServer(app)` | `SyncTestServer(app)` |
 | `TestClient(server)` | `AsyncTestClient(server)` | `SyncTestClient(server)` |
-| `make_mocked_request("GET", "/")` | `make_mocked_async_request("GET", "/")` | `make_mocked_sync_request("GET", "/")` |
+| `make_mocked_request("GET", "/")` | `make_mocked_async_request(HTTPMethod.GET, "/")` | `make_mocked_sync_request(HTTPMethod.GET, "/")` |
 
 Both mocked request factories are ordinary functions. Pair a test client
 with a server of the same form, regardless of how the handlers are written.

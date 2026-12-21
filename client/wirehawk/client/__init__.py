@@ -1,5 +1,6 @@
 """wirehawk HTTP client: requests-style sync and async APIs over HTTP/1.1, HTTP/2 and HTTP/3."""
 
+from wirehawk import HTTPMethod
 from wirehawk.tls import TLSConfig
 from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocket, WebSocketConfig
 
@@ -65,6 +66,7 @@ __all__ = [
     "CookieJar",
     "DigestAuth",
     "FunctionAuth",
+    "HTTPMethod",
     "HTTPStatusError",
     "HTTPVersion",
     "IPAddress",
