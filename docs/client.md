@@ -42,6 +42,11 @@ asyncio.run(main())
 
 This example uses the [local server](index.md). For URLs supplied by users, see [Destination filtering](destinations.md).
 
+When passing a method explicitly, use Python's `http.HTTPMethod` enum,
+available from `wirehawk`, `wirehawk.client` and `wirehawk.web`. Both sync
+and async clients also accept plain strings, including custom methods
+such as `"PROPFIND"`.
+
 The async helpers are the sync ones with an `a` prefix. This applies to all HTTP verbs,
 `arequest`, `astream` and `awebsocket_connect`.
 Sync and async helpers share one process-wide connection pool. They keep
@@ -56,7 +61,7 @@ import wirehawk
 
 
 async def main():
-    async with wirehawk.astream("GET", "http://127.0.0.1:8080/hello/Ada") as response:
+    async with wirehawk.astream(wirehawk.HTTPMethod.GET, "http://127.0.0.1:8080/hello/Ada") as response:
         response.raise_for_status()
         print(await response.read())
 
@@ -313,11 +318,11 @@ WebSockets with the same calls.
 :sync: sync
 
 ```python
-from wirehawk.client import ClientConfig, DigestAuth, SyncClient
+from wirehawk.client import ClientConfig, DigestAuth, HTTPMethod, SyncClient
 
 with SyncClient(config=ClientConfig(http3=True)) as c:
     r = c.get("https://example.com", auth=DigestAuth("user", "pw"))
-    with c.stream("GET", "https://example.com/big") as r:
+    with c.stream(HTTPMethod.GET, "https://example.com/big") as r:
         for chunk in r.iter_bytes():
             ...
     with c.websocket("wss://example.com/ws") as ws:
@@ -331,12 +336,12 @@ with SyncClient(config=ClientConfig(http3=True)) as c:
 :sync: async
 
 ```python
-from wirehawk.client import AsyncClient, ClientConfig, DigestAuth
+from wirehawk.client import AsyncClient, ClientConfig, DigestAuth, HTTPMethod
 
 # Works on asyncio and uvloop event loops
 async with AsyncClient(config=ClientConfig(http3=True)) as c:
     r = await c.get("https://example.com", auth=DigestAuth("user", "pw"))
-    async with c.stream("GET", "https://example.com/big") as r:
+    async with c.stream(HTTPMethod.GET, "https://example.com/big") as r:
         async for chunk in r.iter_bytes():
             ...
     async with await c.websocket("wss://example.com/ws") as ws:

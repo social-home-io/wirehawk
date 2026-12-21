@@ -1,5 +1,6 @@
 """wirehawk.web: HTTP/1.1, HTTP/2 and HTTP/3 server with async and blocking handlers."""
 
+from wirehawk import HTTPMethod
 from wirehawk.http import Headers, HTTPStatus
 from wirehawk.tls import ClientAuth, TLSConfig, TLSVersion
 from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocket, WebSocketConfig, WSMessage, WSMsgType
@@ -80,6 +81,7 @@ __all__ = [
     "HTTP1Config",
     "HTTP2Config",
     "HTTP3Config",
+    "HTTPMethod",
     "HTTPStatus",
     "Headers",
     "ListenConfig",

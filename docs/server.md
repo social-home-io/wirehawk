@@ -31,6 +31,11 @@ async def ws(request: AsyncRequest) -> None:  # HTTP/1.1 upgrade or HTTP/2 exten
 app.run()
 ```
 
+For an explicit method, import `HTTPMethod` from `wirehawk.web` and use
+`app.add_route(HTTPMethod.GET, path, handler)` or `@app.route(HTTPMethod.GET, path)`.
+Standard method strings also work. For extension methods such as `"PROPFIND"`,
+register a wildcard route with `"*"` and check `request.method` in the handler.
+
 Also included: routing with `{param}` / `{param:regex}`, middlewares,
 `AsyncStreamResponse` / `SyncStreamResponse`, `FileResponse` (ETag,
 Last-Modified, Range), safe static

@@ -253,11 +253,12 @@ a `SyncRequest`, same arguments).
 :sync: async
 
 ```python
+from wirehawk import HTTPMethod
 from wirehawk.testing import make_mocked_async_request
 
 
 async def test_middleware():
-    request = make_mocked_async_request("GET", "/api/x", {"X-Forwarded-For": "203.0.113.7"}, remote="10.0.0.1")
+    request = make_mocked_async_request(HTTPMethod.GET, "/api/x", {"X-Forwarded-For": "203.0.113.7"}, remote="10.0.0.1")
     assert (await my_middleware(request, handler)).status == 200
 ```
 
@@ -267,11 +268,12 @@ async def test_middleware():
 :sync: sync
 
 ```python
+from wirehawk import HTTPMethod
 from wirehawk.testing import make_mocked_sync_request
 
 
 def test_middleware():
-    request = make_mocked_sync_request("GET", "/api/x", {"X-Forwarded-For": "203.0.113.7"}, remote="10.0.0.1")
+    request = make_mocked_sync_request(HTTPMethod.GET, "/api/x", {"X-Forwarded-For": "203.0.113.7"}, remote="10.0.0.1")
     assert my_sync_middleware(request, handler).status == 200
 ```
 
@@ -281,12 +283,13 @@ def test_middleware():
 You can also pass an application, route parameters and a request body.
 
 ```python
+from wirehawk import HTTPMethod
 from wirehawk.testing import make_mocked_async_request, make_mocked_sync_request
 
 
 async def test_rate_limit() -> None:
     request = make_mocked_async_request(
-        "POST",
+        HTTPMethod.POST,
         "/api/items?page=2",  # the target as sent: path and query
         {"X-Forwarded-For": "203.0.113.7", "Content-Type": "application/json"},  # or (name, value) pairs
         match_info={"id": "42"},
@@ -300,7 +303,7 @@ async def test_rate_limit() -> None:
 
 
 def test_sync_view() -> None:
-    assert view(make_mocked_sync_request("GET", "/x", body=b"")).status == 200
+    assert view(make_mocked_sync_request(HTTPMethod.GET, "/x", body=b"")).status == 200
 ```
 
 Headers are passed as given (`Host` sets `request.host`, default `localhost`;
