@@ -443,7 +443,12 @@ Both classes behave the same:
   nothing while the handler is active. Once the dispatcher releases the
   exchange, `prepare()` raises `ConnectionClosedError` without running hooks.
   This can happen when a worker outlives a middleware timeout.
-  `write()` before `prepare()` and after `write_eof()` raise
+- If an async hook is cancelled, `await resp.prepare(request)` propagates
+  `asyncio.CancelledError`. In a `def` handler, calling `resp.prepare(request)`
+  on a `SyncStreamResponse` can raise `HookCancelled`, a subclass
+  of `asyncio.CancelledError`. In both cases, `except Exception` misses
+  cancellation. Use `finally` for cleanup and let cancellation propagate.
+- `write()` before `prepare()` and after `write_eof()` raise
   `RuntimeError`; empty writes are skipped and `write_eof()` is idempotent.
 - Return the response from the handler. If the handler did not call
   `write_eof()`, the server writes any `content=` and finishes the response
