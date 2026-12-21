@@ -90,8 +90,10 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   static std::shared_ptr<Pool> create(std::shared_ptr<Engine> engine, PoolOptions opts);
   ~Pool() override;
 
-  // Thread-safe. The callback runs on the pool's I/O thread. The handle
-  // cancels the operation (see RequestHandle).
+  // Thread-safe. The handle cancels the operation (see RequestHandle).
+  // Callbacks run on the pool's I/O thread, with one exception: dropping
+  // the last Pool reference can abandon a queued request. Its callback
+  // then runs synchronously on the dropping thread with ErrorKind::cancelled.
   RequestHandlePtr request(ClientRequest req, ResponseCb cb);
   RequestHandlePtr websocket(ClientRequest handshake, WsOptions opts, WsConnectCb cb);
   // Thread-safe. Resolve `host` with the native resolver (PoolOptions::dns;
@@ -193,6 +195,7 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   std::atomic<uint32_t> inflight_{0};
   IoThread& io_;
   PoolOptions opts_;
+  std::shared_ptr<const ProxyOptions> proxy_;  // shared by dials that can outlive this pool
   std::shared_ptr<DnsResolver> dns_;  // opts_.dns.enabled; I/O thread only
   std::unordered_map<std::string, Host> hosts_;
   std::unordered_map<std::string, AltSvc> alt_svc_;

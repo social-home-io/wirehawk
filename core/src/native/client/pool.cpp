@@ -42,6 +42,7 @@ std::shared_ptr<Pool> Pool::create(std::shared_ptr<Engine> engine, PoolOptions o
 
 Pool::Pool(std::shared_ptr<Engine> engine, PoolOptions opts)
     : engine_(std::move(engine)), io_(engine_->next()), opts_(std::move(opts)), reaper_(io_.context()) {
+  if (!opts_.proxy.scheme.empty()) proxy_ = std::make_shared<const ProxyOptions>(opts_.proxy);
   if (opts_.dns.enabled) dns_ = DnsResolver::create(io_, opts_.dns);
 }
 
@@ -500,8 +501,7 @@ void Pool::open_connection(Host& h, const Origin& dial, double timeout, int vers
   spec.timeout = timeout;
   spec.happy_eyeballs_delay = opts_.happy_eyeballs_delay;
   spec.local_address = opts_.local_address;
-  // The connector can outlive the pool.
-  if (!opts_.proxy.scheme.empty()) spec.proxy = std::make_shared<ProxyOptions>(opts_.proxy);
+  spec.proxy = proxy_;
   spec.dns = DnsUse{dns_, dial_dns_tag(key)};
   if (h.origin.secure()) spec.tls = (version == 1 || !opts_.http2) ? opts_.tls_h1 : opts_.tls;
   const bool via_proxy = spec.proxy != nullptr;
@@ -978,8 +978,8 @@ RequestHandlePtr Pool::websocket(ClientRequest req, WsOptions opts, WsConnectCb 
     spec.local_address = self->opts_.local_address;
     spec.dns = DnsUse{self->dns_, ws_dns_tag(*handle)};
     // Proxies tunnel WebSockets via CONNECT/SOCKS for both ws and wss.
-    if (!self->opts_.proxy.scheme.empty()) {
-      spec.proxy = std::make_shared<ProxyOptions>(self->opts_.proxy);
+    if (self->proxy_) {
+      spec.proxy = self->proxy_;
       spec.force_tunnel = true;
     }
     bool secure = req.origin.scheme == "wss" || req.origin.scheme == "https";

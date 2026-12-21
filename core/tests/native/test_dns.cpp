@@ -494,6 +494,53 @@ void test_connect_does_not_keep_the_resolver_alive(bool h3) {
   }
 }
 
+// Hold the proxy reply until the connector is the only owner of its settings.
+void test_proxy_auth_after_pool_destruction() {
+  using asio::ip::tcp;
+  asio::io_context ctx;
+  tcp::acceptor listener(ctx, {asio::ip::address_v4::loopback(), 0});
+  tcp::socket peer(ctx);
+  auto engine = Engine::create(1);
+  PoolOptions opts;
+  opts.proxy.scheme = "socks5";
+  opts.proxy.host = "127.0.0.1";
+  opts.proxy.port = listener.local_endpoint().port();
+  opts.proxy.username = "user";
+  opts.proxy.password = "secret";
+  auto pool = Pool::create(engine, std::move(opts));
+  std::weak_ptr<Pool> weak = pool;
+  ClientRequest req;
+  req.origin.scheme = "http";
+  req.origin.host = "target.test";
+  req.origin.port = 80;
+  auto abandoned = std::make_shared<std::promise<Error>>();
+  auto result = abandoned->get_future();
+  pool->request(std::move(req), [abandoned](std::shared_ptr<ClientResponse>, Error e) {
+    abandoned->set_value(std::move(e));
+  });
+
+  std::string greeting(4, '\0');
+  listener.async_accept(peer, [&](asio::error_code ec) {
+    if (!ec) asio::async_read(peer, asio::buffer(greeting), [](asio::error_code, size_t) {});
+  });
+  ctx.run_for(std::chrono::seconds(3));
+  CHECK(greeting == std::string("\x05\x02\x00\x02", 4));
+  if (!ctx.stopped() || !peer.is_open()) return;
+
+  pool.reset();
+  CHECK(weak.expired());
+  const bool ready = result.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+  CHECK(ready);
+  if (ready) CHECK(result.get().kind == ErrorKind::cancelled);
+
+  ctx.restart();
+  std::string auth(13, '\0');
+  asio::write(peer, asio::buffer("\x05\x02", 2));
+  asio::async_read(peer, asio::buffer(auth), [](asio::error_code, size_t) {});
+  ctx.run_for(std::chrono::seconds(3));
+  CHECK(auth == "\x01\x04user\x06secret");
+}
+
 void test_pool_stopped_mid_lookup(bool h3) {
   BlackHole hole;
   auto engine = Engine::create(1);
@@ -561,5 +608,6 @@ int main() {
     test_connect_does_not_keep_the_resolver_alive(h3);
     test_pool_stopped_mid_lookup(h3);
   }
+  test_proxy_auth_after_pool_destruction();
   return finish_tests("test_dns");
 }
