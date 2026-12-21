@@ -93,9 +93,8 @@ int cb_frame_send(nghttp2_session*, const nghttp2_frame* f, void* ud) {
   if (f->hd.type != NGHTTP2_HEADERS && f->hd.type != NGHTTP2_DATA) return 0;
   SStream* s = impl->find(f->hd.stream_id);
   if (!s) return 0;
-  // A moved-from std::function can still be callable (libc++). Clear
-  // each slot before nghttp2 closes the stream: only the write batch
-  // may complete these callbacks now.
+  // libc++ can leave a moved-from std::function callable. Clear both slots
+  // with std::exchange so stream cleanup cannot invoke either callback twice.
   if (f->hd.type == NGHTTP2_HEADERS && s->head_done) impl->batch.add_done(std::exchange(s->head_done, {}));
   if (f->hd.type == NGHTTP2_DATA) s->last_out = Clock::now();
   if (f->hd.flags & NGHTTP2_FLAG_END_STREAM) {

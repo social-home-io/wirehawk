@@ -32,8 +32,9 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/social-home-io/wirehawk"
-Documentation = "https://social-home-io.github.io/wirehawk/"
+Homepage = "https://wirehawk.net/"
+Repository = "https://github.com/social-home-io/wirehawk"
+Documentation = "https://wirehawk.net/"
 Issues = "https://github.com/social-home-io/wirehawk/issues"
 
 [tool.scikit-build]
@@ -74,7 +75,7 @@ build-verbosity = 1
 test-command = [
   'python -c "import wirehawk, wirehawk._core as c; print(wirehawk.__version__, c.tls_library)"',
   "python -m pip install {project}/client {project}/server {project}/pytest-plugin -r {project}/requirements-test.txt",
-  "python -m pytest {project}/tests {project}/pytest-plugin/tests -c {project}/pytest.ini --rootdir {project} -p no:cacheprovider -q -x --timeout 300",
+  "python -m pytest {project}/tests {project}/pytest-plugin/tests -c {project}/pytest.ini --rootdir {project} -p no:cacheprovider -q -x",
 ]
 
 [tool.cibuildwheel.linux]

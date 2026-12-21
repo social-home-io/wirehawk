@@ -927,7 +927,7 @@ async def test_invalid_names_never_reach_the_server(kind: str) -> None:
     with fake_dns({}) as dns:
         async with driver(kind, dns) as c:
             pool = c.client._pool_for(_url("http://a.test/"))
-            for bad in ("", "a b.test", "a\x00.test", "x" * 300, "é.test"):
+            for bad in ("", "localhost..", "a..localhost", ".localhost", "a b.test", "a\x00.test", "x" * 300, "é.test"):
                 if kind == "sync":
                     with pytest.raises(InvalidRequestError):
                         await asyncio.to_thread(pool.resolve_sync, bad, 1.0)

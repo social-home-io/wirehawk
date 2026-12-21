@@ -220,7 +220,9 @@ Differences from the system resolver:
   servers only; search domains and `ndots` still apply.
 * **Hosts file.** `/etc/hosts` is consulted before DNS unless
   `nsswitch.conf` orders otherwise (the `CARES_HOSTS` environment variable
-  is ignored), with and without `nameservers=`. For a name ending in a dot,
+  is ignored), with and without `nameservers=`. The resolver rejects names
+  with a leading dot or consecutive dots before consulting the hosts file
+  or DNS. For a name ending in a single dot,
   the resolver checks the dotted hosts-file entry first. If it finds no
   match, it retries without the final dot. DNS queries keep the dot so the
   name remains absolute. Each connection pool shard

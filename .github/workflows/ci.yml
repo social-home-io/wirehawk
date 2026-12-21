@@ -60,12 +60,20 @@ jobs:
       - run: pip install -r requirements-test.txt
       - name: Test
         if: ${{ !(matrix.os == 'ubuntu-latest' && matrix.python == '3.14') }}
-        run: python -m pytest -q --timeout=300
+        run: python -m pytest -q -n 4
       - name: Test with coverage (gate at 99%)
         if: ${{ matrix.os == 'ubuntu-latest' && matrix.python == '3.14' }}
         run: >-
-          python -m pytest -q --timeout=300 --cov=wirehawk
+          python -m pytest -q -n 4 --cov=wirehawk
           --cov-report=term-missing:skip-covered --cov-precision=6 --cov-fail-under=99
+      - name: Native HTTP/2 server tests with libc++
+        if: ${{ matrix.os == 'macos-15' && matrix.python == '3.14' }}
+        run: |
+          cmake -S core -B core/build/libcxx -G Ninja \
+            -DWIREHAWK_NATIVE_TESTS=ON -DWIREHAWK_PYTHON=OFF
+          cmake --build core/build/libcxx --target test_h2_server -j4
+          # Cleartext HTTP/2 exercises callback ownership without generating a TLS certificate.
+          core/build/libcxx/test_h2_server notls
       - name: _core.pyi matches the built extension
         if: ${{ matrix.os == 'ubuntu-latest' && matrix.python == '3.14' }}
         run: |
@@ -113,7 +121,7 @@ jobs:
           ln -sf "$PWD"/core/build/asan/_core*.so core/python/wirehawk/
           export PYTHONPATH="$PWD/core/python:$PWD/client:$PWD/server:$PWD/pytest-plugin"
           export LD_PRELOAD="$(gcc -print-file-name=libasan.so) $(gcc -print-file-name=libubsan.so)"
-          python -m pytest -q --timeout=600
+          python -m pytest -q
 
   fuzz-smoke:
     name: fuzz smoke

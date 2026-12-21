@@ -131,12 +131,15 @@ mypy -p wirehawk.client -p wirehawk.web -p wirehawk.http -p wirehawk.tls -p wire
 mypy tests/typing
 python scripts/check_version.py
 python scripts/sync_readme.py --check
-python -m pytest -q --timeout=300 --cov=wirehawk --cov-report=term-missing:skip-covered \
+python -m pytest -q -n 4 --cov=wirehawk --cov-report=term-missing:skip-covered \
     --cov-precision=6 --cov-fail-under=99
 ```
 
 Native changes (`core/src`, bindings):
 
+- Never rely on the state of a moved-from object. In particular, a moved-from
+  `std::function` can stay callable on libc++. Use `std::exchange(x, {})` or reset
+  the source explicitly. CI runs `test_h2_server` with libc++ on macOS.
 - Rebuild the extension (`pip install -e ./core` with the editable setup above).
 - Regenerate the stubs with `python scripts/gen_core_stubs.py`. CI checks them with `--check`.
 - CI also runs the C++ tests under ASan/UBSan and a fuzz smoke test. The `sanitizers` and `fuzz-smoke` jobs in `ci.yml` show how to run them locally.

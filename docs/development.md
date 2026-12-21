@@ -1,7 +1,7 @@
 # Development
 
 Test and tool dependencies are defined once, in `requirements-test.txt`
-(pytest, pytest-asyncio, pytest-timeout, pytest-cov, cryptography, aioquic, h2) and
+(pytest, pytest-asyncio, pytest-timeout, pytest-xdist, pytest-cov, cryptography, aioquic, h2) and
 `requirements-dev.txt` (adds ruff, mypy, build tools, h2/hypercorn interop
 peers); CI and the wheel builds install the same files.
 
@@ -9,8 +9,13 @@ peers); CI and the wheel builds install the same files.
 python -m venv .venv && . .venv/bin/activate
 pip install -r requirements-dev.txt
 pip install -e ./core -e ./client -e ./server -e ./pytest-plugin
-pytest
+python -m pytest -n 4
 ```
+
+The full suite runs on four workers in the command above and in the regular CI jobs.
+Omit `-n 4` for a serial run when debugging or running a few tests. Each test
+has a 10-second timeout including fixture setup and teardown. The sanitizer
+and wheel jobs run serially with the same timeout.
 
 Run `python -m pytest tests/test_api_parity.py` when changing the public API.
 It discovers pairs from both the `Async` and `Sync` exports and checks their
@@ -36,7 +41,9 @@ python scripts/sync_readme.py --check   # meta/README.md is generated: edit READ
 
 CI (`.github/workflows/`): `ci.yml` runs lint, the test suite on Linux
 x86_64/aarch64 and macOS for CPython 3.12–3.15 (with a 99% Python line coverage
-gate on Linux x86_64 with CPython 3.14), ASan/UBSan and fuzz smoke tests;
+gate on Linux x86_64 with CPython 3.14), ASan/UBSan and fuzz smoke tests.
+The macOS 3.14 job also runs the native HTTP/2 server tests without TLS
+against libc++ to check that response callbacks fire exactly once.
 `wheels.yml` builds the release artefacts (see above) with cibuildwheel and runs
 the full pytest suite against every `wirehawk-core` wheel, including musllinux;
 `native-deps.yml` checks the C/C++ libraries pinned in
