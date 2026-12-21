@@ -2,6 +2,11 @@
 
 ## Send a request
 
+::::{tab-set}
+
+:::{tab-item} Sync
+:sync: sync
+
 ```python
 import wirehawk
 
@@ -11,10 +16,34 @@ r.raise_for_status()
 print(r.http_version, r.json())
 ```
 
+:::
+
+:::{tab-item} Async
+:sync: async
+
+```python
+import asyncio
+
+import wirehawk
+
+
+async def main():
+    url = "http://127.0.0.1:8080/hello/Ada"
+    r = await wirehawk.aget(url)
+    r.raise_for_status()
+    print(r.http_version, r.json())
+
+
+asyncio.run(main())
+```
+
+:::
+::::
+
 This example uses the [local server](index.md). For URLs supplied by users, see [Destination filtering](destinations.md).
 
-For asyncio, prefix the module function with `a` (for example, `await wirehawk.aget(url)`).
-This applies to all HTTP verbs, `arequest`, `astream` and `awebsocket_connect`.
+The async helpers are the sync ones with an `a` prefix. This applies to all HTTP verbs,
+`arequest`, `astream` and `awebsocket_connect`.
 Sync and async helpers share one process-wide connection pool. They keep
 separate cookie jars. `wirehawk.close()` closes the sync client and
 `await wirehawk.aclose()` closes the async client. The last one to close
