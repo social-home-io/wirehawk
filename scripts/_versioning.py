@@ -101,7 +101,7 @@ def calver_key(version: str) -> tuple[int, int, int, int, int, int]:
 
 
 def release_tags(cwd: Path = ROOT) -> list[str]:
-    """CalVer versions of the git tags (``vYYYY.M.D[.PATCH][bN]``), oldest first."""
+    """CalVer versions of the git tags (including historical tags with a leading ``v``), oldest first."""
     out = subprocess.run(["git", "tag", "--list"], cwd=cwd, capture_output=True, text=True, check=True).stdout
     versions = [t.removeprefix("v") for t in out.split()]
     return sorted((v for v in versions if is_release(v)), key=calver_key)

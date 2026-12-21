@@ -2,7 +2,7 @@ name: Wheels
 
 # Release builds: publishing a GitHub release (normally the draft kept by
 # release-drafter.yml) runs this workflow; the version comes from the release
-# tag (vYYYY.M.D[.PATCH][bN]), is written into every package in each build job
+# tag (YYYY.M.D[.PATCH][bN]), is written into every package in each build job
 # (not committed) and the artefacts are uploaded to PyPI.
 # Manual runs build with the committed 0.0.0.dev0 placeholder and never publish.
 

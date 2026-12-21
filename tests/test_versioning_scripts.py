@@ -103,3 +103,13 @@ def test_check_release():
     assert any("future" in e for e in check_release("2026.12.20", today=TODAY, tags=[]))
     assert any("not newer" in e for e in check_release("2026.12.19", today=TODAY, tags=["2026.12.19.1"]))
     assert check_release("2026.12.0", today=TODAY, tags=[])  # the old YYYY.M.PATCH form is refused
+
+
+def test_release_draft_uses_plain_calver():
+    github = Path(__file__).resolve().parents[1] / ".github"
+    workflow = (github / "workflows/release-drafter.yml").read_text(encoding="utf-8")
+    config = (github / "release-drafter.yml").read_text(encoding="utf-8")
+    for key in ("name", "tag"):
+        assert f"{key}: " + "${{ steps.next.outputs.version }}" in workflow
+        assert f'{key}-template: "$RESOLVED_VERSION"' in config
+    assert "/compare/${previous}...${VERSION}" in workflow
