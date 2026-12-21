@@ -961,7 +961,9 @@ async def test_library_client_fallback(srv, default_client):
     assert await fetch_async() is None
 
 
-_SHARED_ERROR = "shared default client is owned by wirehawk.*interpreter exit.*create your own client"
+_SHARED_ERROR = (
+    "shared default client is owned by wirehawk.*releases its connections at interpreter exit.*create your own client"
+)
 
 
 def test_shared_sync_lifetime(srv, default_client):
