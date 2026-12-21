@@ -8,7 +8,7 @@ import sys
 import textwrap
 
 import pytest
-from wirehawk.web import Application, Request, Response
+from wirehawk.web import Application, AsyncRequest, Response
 
 pytestmark = pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
 
@@ -17,7 +17,7 @@ def make_app() -> Application:
     app = Application()
 
     @app.get("/")
-    async def index(request: Request) -> Response:
+    async def index(request: AsyncRequest) -> Response:
         return Response(text="ok")
 
     return app

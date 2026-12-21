@@ -9,10 +9,10 @@ defines `head` (`connect`). Override the public `dispatch()` to wrap every
 handler of a view family, e.g. to map domain errors to responses in one place:
 
 ```python
-from wirehawk.web import Response, StreamResponse, View, json_response
+from wirehawk.web import Response, StreamResponse, AsyncView, json_response
 
 
-class BaseView(View):
+class BaseView(AsyncView):
     async def dispatch(self) -> StreamResponse | None:
         try:
             return await super().dispatch()  # runs get(), post(), ... or raises 405
@@ -56,10 +56,15 @@ class Report(SyncView):
 app.add_view("/report", Report)
 ```
 
+`View` is the common base of `AsyncView` and `SyncView` (`self.request`,
+`allowed_methods`); annotate either kind with `type[View]`, as
+`app.add_view()` does. Subclass one of the two forms: subclassing or
+instantiating `View` itself is a `TypeError`.
+
 A class cannot mix the two kinds: a plain `def get` (or `def dispatch`) in a
-`View`, or an `async def` in a `SyncView`, is a `TypeError` when the class is
+`AsyncView`, or an `async def` in a `SyncView`, is a `TypeError` when the class is
 defined (a decorator wrapping an `async def` handler in a plain function
-must mark the wrapper with `inspect.markcoroutinefunction`). `View` needs
+must mark the wrapper with `inspect.markcoroutinefunction`). `AsyncView` needs
 the `AUTO` execution mode (`THREADED` refuses it at start). The method names
 are reserved for handlers, and `allowed_methods` is computed when the class
 is defined.
@@ -77,5 +82,5 @@ registered before it, HEAD goes to GET before `*` (on static paths too),
 and an explicit HEAD route beats GET even when registered after it.
 Middlewares see view routes like any other
 (`request.match_info.route.handler` is the class). Registering a class that
-is not a `View` or `SyncView` fails at registration, as does a view under a
+is not an `AsyncView` or `SyncView` fails at registration, as does a view under a
 method it does not implement (`app.post(path)(ViewWithoutPost)`).

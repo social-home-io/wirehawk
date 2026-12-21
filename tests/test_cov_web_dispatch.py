@@ -14,10 +14,10 @@ from wirehawk.json import JSONCodec, JSONEncodeError
 from wirehawk.web import (
     AccessLogConfig,
     Application,
+    AsyncMiddleware,
+    AsyncRequest,
     ExecutionMode,
     HTTPForbidden,
-    Middleware,
-    Request,
     Response,
     RouteTableDef,
     ServerConfig,
@@ -42,7 +42,7 @@ def method_app(sync: bool) -> Application:
 
         else:
 
-            async def h(request: Request) -> Response:
+            async def h(request: AsyncRequest) -> Response:
                 return Response(text=f"{tag}:{request.method}:{(await request.read()).decode()}")
 
         return h
@@ -83,7 +83,7 @@ def test_websocket_decorator_registers_get_and_connect():
     app = Application()
 
     @app.websocket("/ws", name="ws")
-    async def ws(request: Request) -> None:
+    async def ws(request: AsyncRequest) -> None:
         return None
 
     assert sorted(r.method for r in app.router) == ["CONNECT", "GET"]
@@ -96,7 +96,7 @@ def test_route_decorators_are_symmetric(kind):
     app = Application()
     target = app if kind == "app" else RouteTableDef()
 
-    async def h(request: Request) -> Response:
+    async def h(request: AsyncRequest) -> Response:
         return Response()
 
     for verb in ("get", "head", "post", "put", "patch", "delete", "options"):
@@ -135,7 +135,7 @@ def test_lifecycle_hooks_run_with_server(serve):
     app.on_cleanup.append(lambda a: events.append("cleanup"))
 
     @app.get("/")
-    async def index(request: Request) -> Response:
+    async def index(request: AsyncRequest) -> Response:
         return Response(text=request.app["db"])
 
     with serve(app) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
@@ -160,7 +160,7 @@ def test_lifecycle_hooks_threaded(serve):
 async def test_async_middlewares_order_short_circuit_and_unmatched(serve):
     order: list[str] = []
 
-    class Outer(Middleware):
+    class Outer(AsyncMiddleware):
         async def __call__(self, request, handler):
             order.append("outer>")
             if request.path == "/deny":
@@ -180,7 +180,7 @@ async def test_async_middlewares_order_short_circuit_and_unmatched(serve):
     app = Application(middlewares=[Outer(), inner])
 
     @app.get("/a")
-    async def a(request: Request) -> Response:
+    async def a(request: AsyncRequest) -> Response:
         order.append("handler")
         return Response(text=request.state["user"])
 
@@ -189,7 +189,7 @@ async def test_async_middlewares_order_short_circuit_and_unmatched(serve):
         return Response(text="sync:" + request.state["user"])
 
     @app.post("/only-post")
-    async def only_post(request: Request) -> Response:
+    async def only_post(request: AsyncRequest) -> Response:
         return Response(text="p")
 
     with serve(app) as srv:
@@ -260,15 +260,15 @@ def error_app() -> Application:
     app = Application()
 
     @app.get("/a/none")
-    async def a_none(request: Request) -> None:
+    async def a_none(request: AsyncRequest) -> None:
         return None
 
     @app.get("/a/str")
-    async def a_str(request: Request) -> str:
+    async def a_str(request: AsyncRequest) -> str:
         return "not a response"
 
     @app.get("/a/boom")
-    async def a_boom(request: Request) -> Response:
+    async def a_boom(request: AsyncRequest) -> Response:
         raise ValueError("async secret")
 
     @app.get("/s/none")
@@ -321,7 +321,7 @@ def test_abort_after_response_started_does_not_crash_process(scenario):
     script = textwrap.dedent(
         """
         import asyncio, socket, sys
-        from wirehawk.web import Application, ListenConfig, Server, ServerConfig, StreamResponse
+        from wirehawk.web import Application, AsyncServer, ListenConfig, ServerConfig, StreamResponse
 
         app = Application()
         scenario = sys.argv[1]
@@ -344,7 +344,7 @@ def test_abort_after_response_started_does_not_crash_process(scenario):
             return StreamResponse(content=body())
 
         async def main():
-            srv = Server(app, ServerConfig(listen=(ListenConfig(host="127.0.0.1", port=0),)))
+            srv = AsyncServer(app, ServerConfig(listen=(ListenConfig(host="127.0.0.1", port=0),)))
             await srv.start()
             port = srv.addresses[0].port
             path = "/s" if scenario == "sync-midstream" else "/a"
@@ -376,7 +376,7 @@ def ws_fail_app() -> Application:
     app = Application()
 
     @app.websocket("/a")
-    async def a(request: Request) -> None:
+    async def a(request: AsyncRequest) -> None:
         ws = await request.websocket()
         await ws.send_text("hello")
         raise RuntimeError("async ws handler failed")
@@ -388,12 +388,12 @@ def ws_fail_app() -> Application:
         raise RuntimeError("sync ws handler failed")
 
     @app.websocket("/ok")
-    async def ok(request: Request) -> None:
+    async def ok(request: AsyncRequest) -> None:
         ws = await request.websocket()
         await ws.close()
 
     @app.get("/plain")
-    async def plain(request: Request) -> Response:
+    async def plain(request: AsyncRequest) -> Response:
         return json_response({"ok": True})
 
     return app
@@ -434,7 +434,7 @@ def test_websocket_closed_when_handler_exits(serve, path, code):
     app = ws_fail_app()
 
     @app.websocket("/leak")
-    async def leak(request: Request) -> None:
+    async def leak(request: AsyncRequest) -> None:
         ws = await request.websocket()
         await ws.send_text("hello")
 
@@ -520,7 +520,7 @@ def test_access_and_error_logs_escape_the_path(serve, caplog):
     app = Application()
 
     @app.get("/{tail:.*}")
-    async def boom(request: Request) -> Response:
+    async def boom(request: AsyncRequest) -> Response:
         raise RuntimeError("boom")
 
     with caplog.at_level(logging.INFO), serve(app, access_log=AccessLogConfig(enabled=True)) as srv:
@@ -544,7 +544,7 @@ def _codec_app() -> Application:
     app = Application(config=ServerConfig(json=JSONCodec(default=lambda o: {"x": o.x})))
 
     @app.get("/async")
-    async def handle_async(request: Request) -> Response:
+    async def handle_async(request: AsyncRequest) -> Response:
         return json_response(_Point(1))
 
     @app.get("/sync")
@@ -552,7 +552,7 @@ def _codec_app() -> Application:
         return json_response(_Point(2))
 
     @app.get("/explicit")
-    async def explicit(request: Request) -> Response:
+    async def explicit(request: AsyncRequest) -> Response:
         return json_response([3], codec=JSONCodec())
 
     return app

@@ -15,7 +15,7 @@ from wirehawk.client.cookies import CookieJar
 from wirehawk.exceptions import WirehawkError
 from wirehawk.http import URL
 from wirehawk.http.url import encode_query
-from wirehawk.web import Application, HTTPFound, Request, Response, WebSocketConfig
+from wirehawk.web import Application, AsyncRequest, HTTPFound, Response, WebSocketConfig
 
 
 def raw(port: int, *chunks: bytes, timeout: float = 2.0) -> bytes:
@@ -44,20 +44,20 @@ def make_app() -> Application:
     app = Application()
 
     @app.get("/")
-    async def index(request: Request) -> Response:
+    async def index(request: AsyncRequest) -> Response:
         return Response(text="ok")
 
     @app.post("/headers")
-    async def headers(request: Request) -> Response:
+    async def headers(request: AsyncRequest) -> Response:
         await request.read()
         return Response(text=repr(sorted(k.lower() for k in request.headers)))
 
     @app.get("/where")
-    async def where(request: Request) -> Response:
+    async def where(request: AsyncRequest) -> Response:
         return Response(text=f"{request.host}|{request.path}|{request.secure}|{request.headers.get('host')}")
 
     @app.websocket("/ws")
-    async def ws(request: Request) -> None:
+    async def ws(request: AsyncRequest) -> None:
         sock = await request.websocket()
         await sock.close()
 
@@ -139,7 +139,7 @@ def test_tiny_chunks_are_coalesced(serve):
     app = Application()
 
     @app.post("/count")
-    async def count(request: Request) -> Response:
+    async def count(request: AsyncRequest) -> Response:
         n = 0
         async for _chunk in request.iter_chunks():
             n += 1
@@ -161,14 +161,14 @@ def test_auth_not_sent_to_cross_origin_redirect(serve):
     target = Application()
 
     @target.get("/")
-    async def show(request: Request) -> Response:
+    async def show(request: AsyncRequest) -> Response:
         return Response(text=request.headers.get("authorization", "<none>"))
 
     with serve(target) as b:
         origin = Application()
 
         @origin.get("/")
-        async def go(request: Request) -> Response:
+        async def go(request: AsyncRequest) -> Response:
             raise HTTPFound(b.url() + "/")
 
         with serve(origin) as a, SyncClient(config=ClientConfig(trust_env=False)) as c:
@@ -182,11 +182,11 @@ def test_decompression_limits(serve):
     zeros = gzip.compress(b"\0" * (4 * 1024 * 1024))
 
     @app.get("/bomb")
-    async def bomb(request: Request) -> Response:
+    async def bomb(request: AsyncRequest) -> Response:
         return Response(body=zeros, headers={"content-encoding": "gzip"})
 
     @app.get("/stacked")
-    async def stacked(request: Request) -> Response:
+    async def stacked(request: AsyncRequest) -> Response:
         return Response(
             body=gzip.compress(gzip.compress(gzip.compress(b"x"))), headers={"content-encoding": "gzip, gzip, gzip"}
         )
@@ -206,7 +206,7 @@ def test_bytes_codec_charset_falls_back(serve):
     app = Application()
 
     @app.get("/")
-    async def index(request: Request) -> Response:
+    async def index(request: AsyncRequest) -> Response:
         return Response(body=b"hi", headers={"content-type": "text/plain; charset=bz2"})
 
     with serve(app) as srv, SyncClient(config=ClientConfig(trust_env=False)) as c:
@@ -266,7 +266,7 @@ async def test_keepalive_survives_receive_backpressure(serve):
     app = Application()
 
     @app.websocket("/ws")
-    async def slow(request: Request) -> None:
+    async def slow(request: AsyncRequest) -> None:
         ws = await request.websocket()
         await asyncio.sleep(1.5)  # about twice ping_interval + ping_timeout while the inbox is full
         n = 0
@@ -301,7 +301,7 @@ def test_client_connects_to_the_host_it_parsed(serve, spelling, path):
     app = Application()
 
     @app.get("/{rest:.*}")
-    async def echo(request: Request) -> Response:
+    async def echo(request: AsyncRequest) -> Response:
         return Response(body=f"{request.host} {request.path}".encode())
 
     with serve(app) as srv, SyncClient(config=ClientConfig(trust_env=False)) as c:

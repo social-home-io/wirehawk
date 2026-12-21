@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any, assert_type
 
-from wirehawk.web import AppKey, Application, Request, RequestKey, Response, SyncRequest
+from wirehawk.web import AppKey, Application, AsyncRequest, RequestKey, Response, SyncRequest
 from wirehawk.web.keys import AppState, RequestState
 
 
@@ -65,7 +65,7 @@ app.get(DB)  # type: ignore[arg-type]
 
 # ------------------------------------------------------------------ requests
 @app.get("/")
-async def handler(request: Request) -> Response:
+async def handler(request: AsyncRequest) -> Response:
     request[USER] = "alice"
     request[IDS] = [1, 2]
     request["plain"] = 1

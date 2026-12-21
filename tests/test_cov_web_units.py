@@ -17,6 +17,7 @@ from wirehawk import WebSocketError
 from wirehawk.http import Headers
 from wirehawk.web import (
     Application,
+    AsyncMiddleware,
     CompressionConfig,
     ExecutionMode,
     FormData,
@@ -25,7 +26,6 @@ from wirehawk.web import (
     HTTP3Config,
     HTTPFound,
     ListenConfig,
-    Middleware,
     Response,
     Route,
     Router,
@@ -46,10 +46,10 @@ from wirehawk.web import (
 from wirehawk.web.compression import ResponseCompressor
 from wirehawk.web.config import ListenerTLS
 from wirehawk.web.forms import MultipartParser
-from wirehawk.web.middleware import is_async_middleware
+from wirehawk.web.middleware import _is_async_middleware
 from wirehawk.web.response import ByteRange, RangeNotSatisfiableError, _if_range_ok
 from wirehawk.web.routing import MatchInfo
-from wirehawk.web.server import Server
+from wirehawk.web.server import AsyncServer, SyncServer
 from wirehawk.web.static import StaticFiles
 
 
@@ -270,9 +270,9 @@ def test_match_info_raise_unmatched():
     from wirehawk.web import HTTPMethodNotAllowed, HTTPNotFound
 
     with pytest.raises(HTTPNotFound):
-        MatchInfo().raise_unmatched("GET")
+        MatchInfo()._raise_unmatched("GET")
     with pytest.raises(HTTPMethodNotAllowed) as info:
-        MatchInfo(allowed=frozenset({"POST"})).raise_unmatched("GET")
+        MatchInfo(allowed=frozenset({"POST"}))._raise_unmatched("GET")
     assert info.value.headers["allow"] == "POST"
 
 
@@ -334,7 +334,7 @@ def test_application_lifecycle_hooks_sync_and_async():
     assert calls == ["sync-start", "async-start", "shutdown", "cleanup2", "cleanup1"]
 
 
-def test_application_freeze_and_make_server(monkeypatch):
+def test_application_freeze_and_make_servers(monkeypatch):
     app = Application()
     app.get("/")(lambda r: Response())
     assert not app.frozen
@@ -344,10 +344,12 @@ def test_application_freeze_and_make_server(monkeypatch):
     with pytest.raises(RuntimeError):
         app.post("/")(lambda r: Response())
     cfg = ServerConfig(debug=True)
-    srv = app.make_server(cfg)
-    assert isinstance(srv, Server) and srv.config is cfg and app.config is cfg and not srv.running
+    srv = app.make_sync_server(cfg)
+    assert isinstance(srv, SyncServer) and srv.config is cfg and app.config is cfg and not srv.running
+    asrv = app.make_async_server(cfg)
+    assert isinstance(asrv, AsyncServer) and asrv.config is cfg and not asrv.running
     ran = []
-    monkeypatch.setattr(Server, "run", lambda self: ran.append(self.config))
+    monkeypatch.setattr(SyncServer, "run", lambda self: ran.append(self.config))
     app.run(cfg)
     assert ran == [cfg]
 
@@ -489,7 +491,7 @@ def test_compressor_apply_appends_vary():
 
 # ------------------------------------------------------------------ middleware
 def test_is_async_middleware():
-    class AMw(Middleware):
+    class AMw(AsyncMiddleware):
         async def __call__(self, request, handler):
             return await handler(request)
 
@@ -504,11 +506,11 @@ def test_is_async_middleware():
     async def afn(request, handler):
         return None
 
-    assert is_async_middleware(AMw())
-    assert not is_async_middleware(SMw())
-    assert is_async_middleware(Plain())
-    assert is_async_middleware(afn)
-    assert not is_async_middleware(lambda request, handler: None)
+    assert _is_async_middleware(AMw())
+    assert not _is_async_middleware(SMw())
+    assert _is_async_middleware(Plain())
+    assert _is_async_middleware(afn)
+    assert not _is_async_middleware(lambda request, handler: None)
 
 
 # ------------------------------------------------------------------ response helpers
@@ -559,13 +561,13 @@ def test_file_response_serves_compressed_files_as_archives(tmp_path, name, ctype
     r = FileResponse(tmp_path / name)
     request = SimpleNamespace(headers=Headers())
     r._plan(request)  # type: ignore[arg-type]
-    headers = dict(r.wire_headers())
+    headers = dict(r._wire_headers())
     assert headers["Content-Type"] == ctype and "Content-Encoding" not in headers
 
 
 def test_set_and_delete_cookie_attributes():
     r = StreamResponse()
-    assert r.wire_headers() == []
+    assert r._wire_headers() == []
     r.set_cookie(
         "a",
         "1",
@@ -579,7 +581,7 @@ def test_set_and_delete_cookie_attributes():
     )
     r.set_cookie("b", "2", samesite=None)
     r.del_cookie("c", path="/x", domain="d.test")
-    cookies = {v.split("=", 1)[0]: v for k, v in r.wire_headers() if k == "Set-Cookie"}
+    cookies = {v.split("=", 1)[0]: v for k, v in r._wire_headers() if k == "Set-Cookie"}
     a = cookies["a"]
     for part in (
         "a=1",

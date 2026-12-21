@@ -1,16 +1,19 @@
 """Test helpers for wirehawk (the ``pytest-wirehawk`` distribution).
 
-* Server testing (needs ``wirehawk-server``): :class:`TestServer`,
-  :class:`TestClient`, :class:`SyncTestClient` and the pytest fixtures
-  ``wirehawk_server``, ``wirehawk_client``, ``wirehawk_sync_client`` and
-  ``wirehawk_unused_port``.
+* Server testing (needs ``wirehawk-server``): :class:`AsyncTestServer` /
+  :class:`SyncTestServer` (base :class:`TestServer`),
+  :class:`AsyncTestClient` / :class:`SyncTestClient` (base
+  :class:`TestClient`) and the pytest fixtures ``wirehawk_async_server``,
+  ``wirehawk_sync_server``, ``wirehawk_async_client``,
+  ``wirehawk_sync_client`` and ``wirehawk_unused_port``.
 * Requests without a server (unit tests of middlewares and views):
-  :func:`make_mocked_request` (``Request``) and :func:`make_mocked_sync_request`
-  (``SyncRequest``).
+  :func:`make_mocked_async_request` (``AsyncRequest``) and
+  :func:`make_mocked_sync_request` (``SyncRequest``).
 * Client mocking: :class:`MockRouter` (the ``wirehawk_mock`` fixture),
   :class:`MockResponse`, :class:`MockRoute`, :class:`Call`.
-* Fixture types for annotations: :class:`WirehawkServerFactory`,
-  :class:`WirehawkClientFactory`, :class:`WirehawkSyncClientFactory`.
+* Fixture types for annotations: :class:`WirehawkAsyncServerFactory`,
+  :class:`WirehawkSyncServerFactory`, :class:`WirehawkAsyncClientFactory`,
+  :class:`WirehawkSyncClientFactory`.
 
 The pytest fixtures are registered automatically (``pytest11`` entry point).
 """
@@ -19,12 +22,18 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from .factories import ServerOptions, WirehawkClientFactory, WirehawkServerFactory, WirehawkSyncClientFactory
+from .factories import (
+    ServerOptions,
+    WirehawkAsyncClientFactory,
+    WirehawkAsyncServerFactory,
+    WirehawkSyncClientFactory,
+    WirehawkSyncServerFactory,
+)
 from .mock import UNSET, Call, MockResponse, MockRoute, MockRouter, UnmatchedRequestError
 
 if TYPE_CHECKING:
-    from .mocked_request import make_mocked_request, make_mocked_sync_request
-    from .server import SyncTestClient, TestClient, TestServer
+    from .mocked_request import make_mocked_async_request, make_mocked_sync_request
+    from .server import AsyncTestClient, AsyncTestServer, SyncTestClient, SyncTestServer, TestClient, TestServer
 
 __all__ = [
     "UNSET",
@@ -32,20 +41,26 @@ __all__ = [
     "MockResponse",
     "MockRouter",
     "MockRoute",
+    "AsyncTestClient",
+    "AsyncTestServer",
     "ServerOptions",
     "SyncTestClient",
+    "SyncTestServer",
     "TestClient",
     "TestServer",
     "UnmatchedRequestError",
-    "WirehawkClientFactory",
-    "WirehawkServerFactory",
+    "WirehawkAsyncClientFactory",
+    "WirehawkAsyncServerFactory",
     "WirehawkSyncClientFactory",
-    "make_mocked_request",
+    "WirehawkSyncServerFactory",
+    "make_mocked_async_request",
     "make_mocked_sync_request",
 ]
 
-_SERVER_NAMES = frozenset({"SyncTestClient", "TestClient", "TestServer"})
-_MOCKED_REQUEST_NAMES = frozenset({"make_mocked_request", "make_mocked_sync_request"})
+_SERVER_NAMES = frozenset(
+    {"AsyncTestClient", "AsyncTestServer", "SyncTestClient", "SyncTestServer", "TestClient", "TestServer"}
+)
+_MOCKED_REQUEST_NAMES = frozenset({"make_mocked_async_request", "make_mocked_sync_request"})
 
 
 def __getattr__(name: str) -> Any:

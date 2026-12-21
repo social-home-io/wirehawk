@@ -11,10 +11,10 @@ session or an aborted request. Check `request.aborted` to distinguish them.
 so it can be wrapped (e.g. to redact tokens carried in the path):
 
 ```python
-from wirehawk.web import AccessLogConfig, BaseRequest, ServerConfig, StreamResponse, format_access_log, log_safe
+from wirehawk.web import AccessLogConfig, Request, ServerConfig, StreamResponse, format_access_log, log_safe
 
 
-def with_agent(request: BaseRequest, response: StreamResponse | None, duration: float) -> str | None:
+def with_agent(request: Request, response: StreamResponse | None, duration: float) -> str | None:
     if request.path == "/health":
         return None  # not logged
     agent = log_safe(request.headers.get("user-agent", "-"))  # client-controlled: escape it

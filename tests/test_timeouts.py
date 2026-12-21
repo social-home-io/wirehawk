@@ -10,14 +10,14 @@ import time
 import pytest
 from wirehawk.client import AsyncClient, ClientConfig, Limits, Timeout
 from wirehawk.exceptions import PoolTimeout, ReadTimeout
-from wirehawk.web import Application, Request, Response, ServerTimeouts
+from wirehawk.web import Application, AsyncRequest, Response, ServerTimeouts
 
 
 def slow_app() -> Application:
     app = Application()
 
     @app.get("/slow")
-    async def slow(request: Request) -> Response:
+    async def slow(request: AsyncRequest) -> Response:
         await asyncio.sleep(1.0)
         return Response(text="late")
 
@@ -37,7 +37,7 @@ def held_app(entered: threading.Event, release: threading.Event) -> Application:
     app = Application()
 
     @app.get("/held")
-    async def held(request: Request) -> Response:
+    async def held(request: AsyncRequest) -> Response:
         entered.set()
         await asyncio.to_thread(release.wait, 10)
         return Response(text="late")
@@ -90,11 +90,11 @@ def big_app() -> Application:
     app = Application()
 
     @app.get("/big")
-    async def big(request: Request) -> Response:
+    async def big(request: AsyncRequest) -> Response:
         return Response(body=b"x" * BIG)  # one gathered write
 
     @app.post("/sink")
-    async def sink(request: Request) -> Response:
+    async def sink(request: AsyncRequest) -> Response:
         n = 0
         start = time.monotonic()
         async for chunk in request.iter_chunks():

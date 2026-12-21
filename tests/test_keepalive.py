@@ -12,7 +12,7 @@ import time
 
 import pytest
 from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, Limits, SyncClient
-from wirehawk.web import Application, Request, Response
+from wirehawk.web import Application, AsyncRequest, Response
 
 VERSIONS = [HTTPVersion.HTTP_1_1, HTTPVersion.HTTP_2]  # HTTP/2: h2c prior knowledge
 IDS = ["h1", "h2"]
@@ -22,7 +22,7 @@ def make_app() -> Application:
     app = Application()
 
     @app.get("/peer")
-    async def peer(request: Request) -> Response:
+    async def peer(request: AsyncRequest) -> Response:
         # The client's source port names the connection the request came on.
         return Response(text=f"{request.remote_address.port} {request.headers.get('connection', '-')}")
 

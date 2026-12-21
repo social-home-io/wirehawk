@@ -11,7 +11,7 @@ import time
 import pytest
 from wirehawk import ReadTimeout
 from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, Limits, Timeout
-from wirehawk.web import Application, Request, Response, ServerLimits
+from wirehawk.web import Application, AsyncRequest, Response, ServerLimits
 
 
 def _recv_all(sock: socket.socket, timeout: float) -> bytes:
@@ -37,7 +37,7 @@ def test_content_length_beyond_int64_rejected(serve, length: int, max_body_size:
     hits: list[int] = []
 
     @app.post("/")
-    async def upload(request: Request) -> Response:
+    async def upload(request: AsyncRequest) -> Response:
         hits.append(len(await request.read()))
         return Response(text="ok")
 

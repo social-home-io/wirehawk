@@ -2,11 +2,12 @@
 
 Fixtures
 --------
-``wirehawk_server``       async factory: ``server = await wirehawk_server(app, **TestServer_kwargs)``
-``wirehawk_client``       async factory: ``client = await wirehawk_client(app_or_server, **client_kwargs)``
-``wirehawk_sync_client``  sync factory:  ``client = wirehawk_sync_client(app_or_server, **client_kwargs)``
-``wirehawk_unused_port``  ``port = wirehawk_unused_port()``
-``wirehawk_mock``         an active :class:`~wirehawk.testing.MockRouter`
+``wirehawk_async_server``  async factory: ``server = await wirehawk_async_server(app, **server_options)``
+``wirehawk_sync_server``   sync factory:  ``server = wirehawk_sync_server(app, **server_options)``
+``wirehawk_async_client``  async factory: ``client = await wirehawk_async_client(app_or_server, **client_options)``
+``wirehawk_sync_client``   sync factory:  ``client = wirehawk_sync_client(app_or_server, **client_options)``
+``wirehawk_unused_port``   ``port = wirehawk_unused_port()``
+``wirehawk_mock``          an active :class:`~wirehawk.testing.MockRouter`
 
 Everything created through a fixture is closed at teardown. The async
 fixtures use pytest-asyncio (``@pytest.mark.asyncio`` or ``asyncio_mode = auto``).
@@ -27,7 +28,13 @@ from typing import TYPE_CHECKING, Any, Unpack
 import pytest
 import pytest_asyncio
 
-from .factories import ServerOptions, WirehawkClientFactory, WirehawkServerFactory, WirehawkSyncClientFactory
+from .factories import (
+    ServerOptions,
+    WirehawkAsyncClientFactory,
+    WirehawkAsyncServerFactory,
+    WirehawkSyncClientFactory,
+    WirehawkSyncServerFactory,
+)
 from .mock import MockRouter
 
 if TYPE_CHECKING:
@@ -36,13 +43,14 @@ if TYPE_CHECKING:
     from wirehawk.client import AuthInput, ClientConfig, ClientOptions
     from wirehawk.web import Application
 
-    from .server import SyncTestClient, TestClient, TestServer
+    from .server import AsyncTestClient, AsyncTestServer, SyncTestClient, SyncTestServer, TestServer
 
 __all__ = [
-    "wirehawk_client",
+    "wirehawk_async_client",
+    "wirehawk_async_server",
     "wirehawk_mock",
-    "wirehawk_server",
     "wirehawk_sync_client",
+    "wirehawk_sync_server",
     "wirehawk_unused_port",
 ]
 
@@ -85,17 +93,17 @@ def wirehawk_unused_port() -> Callable[[], int]:
 
 
 @pytest_asyncio.fixture
-async def wirehawk_server() -> AsyncIterator[WirehawkServerFactory]:
-    """Factory starting a :class:`~wirehawk.testing.TestServer` on the test's event loop.
+async def wirehawk_async_server() -> AsyncIterator[WirehawkAsyncServerFactory]:
+    """Factory starting an :class:`~wirehawk.testing.AsyncTestServer` from the test's event loop.
 
-    ``server = await wirehawk_server(app, tls=..., http3=..., mode=..., config=...)``
+    ``server = await wirehawk_async_server(app, tls=..., http3=..., mode=..., config=...)``
     """
-    from .server import TestServer
+    from .server import AsyncTestServer
 
-    servers: list[TestServer] = []
+    servers: list[AsyncTestServer] = []
 
-    async def factory(app: Application, **kwargs: Unpack[ServerOptions]) -> TestServer:
-        server = TestServer(app, **kwargs)
+    async def factory(app: Application, **kwargs: Unpack[ServerOptions]) -> AsyncTestServer:
+        server = AsyncTestServer(app, **kwargs)
         await server.start()
         servers.append(server)
         return server
@@ -107,32 +115,50 @@ async def wirehawk_server() -> AsyncIterator[WirehawkServerFactory]:
             await server.close()
 
 
-@pytest_asyncio.fixture
-async def wirehawk_client() -> AsyncIterator[WirehawkClientFactory]:
-    """Factory for a :class:`~wirehawk.testing.TestClient` (like ``aiohttp_client``).
+@pytest.fixture
+def wirehawk_sync_server() -> Iterator[WirehawkSyncServerFactory]:
+    """Factory starting a :class:`~wirehawk.testing.SyncTestServer` from a plain (blocking) test.
 
-    ``client = await wirehawk_client(app_or_test_server, server_kwargs={...}, **client_kwargs)``
+    ``server = wirehawk_sync_server(app, tls=..., http3=..., mode=..., config=...)``
     """
-    from .server import TestClient, TestServer  # clear ImportError without wirehawk-server
+    from .server import SyncTestServer
 
-    clients: list[TestClient] = []
+    servers: list[SyncTestServer] = []
+
+    def factory(app: Application, **kwargs: Unpack[ServerOptions]) -> SyncTestServer:
+        server = SyncTestServer(app, **kwargs)
+        server.start()
+        servers.append(server)
+        return server
+
+    try:
+        yield factory
+    finally:
+        for server in reversed(servers):
+            server.close()
+
+
+@pytest_asyncio.fixture
+async def wirehawk_async_client() -> AsyncIterator[WirehawkAsyncClientFactory]:
+    """Factory for an :class:`~wirehawk.testing.AsyncTestClient` (like ``aiohttp_client``).
+
+    ``client = await wirehawk_async_client(app_or_async_test_server, server_kwargs={...}, **client_kwargs)``
+    """
+    from .server import AsyncTestClient, AsyncTestServer  # clear ImportError without wirehawk-server
+
+    clients: list[AsyncTestClient] = []
 
     async def factory(
-        app: Application | TestServer,
+        app: Application | AsyncTestServer,
         *,
         server_kwargs: ServerOptions | None = None,
         config: ClientConfig | None = None,
         auth: AuthInput = None,
         cookies: Mapping[str, str] | None = None,
         **kwargs: Unpack[ClientOptions],
-    ) -> TestClient:
-        if isinstance(app, TestServer):
-            if server_kwargs:
-                raise TypeError("server_kwargs only apply when passing an Application")
-            server = app
-        else:
-            server = TestServer(app, **(server_kwargs or {}))
-        client = TestClient(server, config=config, auth=auth, cookies=cookies, **kwargs)
+    ) -> AsyncTestClient:
+        server = _test_server(app, AsyncTestServer, server_kwargs, "wirehawk_async_client", "wirehawk_sync_client")
+        client = AsyncTestClient(server, config=config, auth=auth, cookies=cookies, **kwargs)
         await client.start()
         clients.append(client)
         return client
@@ -146,16 +172,16 @@ async def wirehawk_client() -> AsyncIterator[WirehawkClientFactory]:
 
 @pytest.fixture
 def wirehawk_sync_client() -> Iterator[WirehawkSyncClientFactory]:
-    """Factory for a blocking :class:`~wirehawk.testing.SyncTestClient` (server on a background thread).
+    """Factory for a blocking :class:`~wirehawk.testing.SyncTestClient` (server on background threads).
 
-    ``client = wirehawk_sync_client(app_or_test_server, server_kwargs={...}, **client_kwargs)``
+    ``client = wirehawk_sync_client(app_or_sync_test_server, server_kwargs={...}, **client_kwargs)``
     """
-    from .server import SyncTestClient, TestServer  # clear ImportError without wirehawk-server
+    from .server import SyncTestClient, SyncTestServer  # clear ImportError without wirehawk-server
 
     clients: list[SyncTestClient] = []
 
     def factory(
-        app: Application | TestServer,
+        app: Application | SyncTestServer,
         *,
         server_kwargs: ServerOptions | None = None,
         config: ClientConfig | None = None,
@@ -163,12 +189,7 @@ def wirehawk_sync_client() -> Iterator[WirehawkSyncClientFactory]:
         cookies: Mapping[str, str] | None = None,
         **kwargs: Unpack[ClientOptions],
     ) -> SyncTestClient:
-        if isinstance(app, TestServer):
-            if server_kwargs:
-                raise TypeError("server_kwargs only apply when passing an Application")
-            server = app
-        else:
-            server = TestServer(app, **(server_kwargs or {}))
+        server = _test_server(app, SyncTestServer, server_kwargs, "wirehawk_sync_client", "wirehawk_async_client")
         client = SyncTestClient(server, config=config, auth=auth, cookies=cookies, **kwargs)
         client.start()
         clients.append(client)
@@ -179,6 +200,26 @@ def wirehawk_sync_client() -> Iterator[WirehawkSyncClientFactory]:
     finally:
         for client in reversed(clients):
             client.close()
+
+
+def _test_server[S: TestServer](
+    app: Application | TestServer, form: type[S], server_kwargs: ServerOptions | None, fixture: str, other: str
+) -> S:
+    """The test server a client fixture drives: ``app`` itself, or a new one of ``form`` for an Application."""
+    from wirehawk.web import Application
+
+    from .server import _article
+
+    if isinstance(app, Application):
+        return form(app, **(server_kwargs or {}))
+    if not isinstance(app, form):
+        raise TypeError(
+            f"{fixture} needs an Application or {_article(form.__name__)}, got {type(app).__name__}; "
+            f"use {other} for {_article(type(app).__name__)}"
+        )
+    if server_kwargs:
+        raise TypeError("server_kwargs only apply when passing an Application")
+    return app
 
 
 @pytest.fixture

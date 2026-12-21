@@ -14,10 +14,10 @@ import pytest
 from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
 from wirehawk.web import (
     Application,
+    AsyncRequest,
     AsyncStreamResponse,
     EventSourceResponse,
     FileResponse,
-    Request,
     Response,
     ServerSentEvent,
     StreamResponse,
@@ -44,7 +44,7 @@ def streaming_app() -> Application:
     app = Application()
 
     @app.get("/misuse")
-    async def misuse(request: Request) -> StreamResponse:
+    async def misuse(request: AsyncRequest) -> StreamResponse:
         resp = AsyncStreamResponse(content_type="text/plain")
         errors = []
         for op in (resp.write(b"x"), resp.write_eof()):
@@ -67,7 +67,7 @@ def streaming_app() -> Application:
         return resp
 
     @app.get("/trailers")
-    async def trailers(request: Request) -> StreamResponse:
+    async def trailers(request: AsyncRequest) -> StreamResponse:
         resp = AsyncStreamResponse(headers={"Trailer": "X-Checksum"})
         await resp.prepare(request)
         await resp.write(b"data")
@@ -75,7 +75,7 @@ def streaming_app() -> Application:
         return resp
 
     @app.get("/iter")
-    async def iter_body(request: Request) -> StreamResponse:
+    async def iter_body(request: AsyncRequest) -> StreamResponse:
         return StreamResponse(content=[b"a", "", "b", "c"], content_type="text/plain")
 
     @app.get("/sync-iter")
@@ -136,7 +136,7 @@ def test_iterable_bodies_and_sse(serve):
         r = c.get("/sync-async-iter")
         assert r.status_code == 500
         r = c.get("/sync-prepare")
-        assert r.text == "AsyncStreamResponse.prepare() needs an async Request; use SyncStreamResponse in sync handlers"
+        assert r.text == "AsyncStreamResponse.prepare() needs an AsyncRequest; use SyncStreamResponse in sync handlers"
         r = c.get("/sse-sync")
         assert r.headers["content-type"] == "text/event-stream"
         assert r.headers["cache-control"] == "x"  # caller's header kept
@@ -158,7 +158,7 @@ def file_app(root: Path) -> Application:
     app = Application()
 
     @app.route("*", "/a/{name}")
-    async def a_file(request: Request) -> FileResponse:
+    async def a_file(request: AsyncRequest) -> FileResponse:
         return _file_for(root, request)
 
     @app.route("*", "/s/{name}")
@@ -292,7 +292,7 @@ def test_json_response_from_sync_and_async(serve):
     app = Application()
 
     @app.get("/a")
-    async def a(request: Request) -> Response:
+    async def a(request: AsyncRequest) -> Response:
         return json_response({"x": [1, 2]}, status=202, headers={"X-A": "1"})
 
     @app.get("/s")

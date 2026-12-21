@@ -9,14 +9,14 @@ import pytest
 from wirehawk import ConnectError, TLSError
 from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
 from wirehawk.tls import ClientAuth
-from wirehawk.web import Application, Request, Response, json_response
+from wirehawk.web import Application, AsyncRequest, Response, json_response
 
 
 def make_app() -> Application:
     app = Application()
 
     @app.get("/")
-    async def index(request: Request) -> Response:
+    async def index(request: AsyncRequest) -> Response:
         tls = request.tls
         return json_response(
             {
@@ -28,7 +28,7 @@ def make_app() -> Application:
         )
 
     @app.post("/echo")
-    async def echo(request: Request) -> Response:
+    async def echo(request: AsyncRequest) -> Response:
         return Response(body=await request.read())
 
     @app.get("/sync")

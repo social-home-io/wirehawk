@@ -17,8 +17,8 @@ from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
 from wirehawk.exceptions import PayloadTooLargeError
 from wirehawk.web import (
     Application,
+    AsyncRequest,
     AsyncStreamResponse,
-    BaseRequest,
     CompressionConfig,
     ExecutionMode,
     FileResponse,
@@ -53,17 +53,17 @@ class Recorder:
         self.seen: list[tuple[str, str, int, str]] = []  # (kind, request type, status, path)
         self.lock = threading.Lock()
 
-    def _record(self, kind: str, request: BaseRequest, response: StreamResponse) -> None:
+    def _record(self, kind: str, request: Request, response: StreamResponse) -> None:
         assert not response.prepared  # nothing was sent yet
         with self.lock:
             self.seen.append((kind, type(request).__name__, response.status, request.path))
 
-    async def async_hook(self, request: BaseRequest, response: StreamResponse) -> None:
+    async def async_hook(self, request: Request, response: StreamResponse) -> None:
         self._record("async", request, response)
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers["X-Async-Hook"] = str(response.status)
 
-    def sync_hook(self, request: BaseRequest, response: StreamResponse) -> None:
+    def sync_hook(self, request: Request, response: StreamResponse) -> None:
         self._record("sync", request, response)
         response.headers["X-Sync-Hook"] = response.headers.get("content-type", "-")
 
@@ -79,7 +79,7 @@ def route_app(files: Path | None = None) -> Application:
     app = Application()
 
     @app.get("/async")
-    async def a(request: Request) -> Response:
+    async def a(request: AsyncRequest) -> Response:
         return Response(text="a", headers={"X-Frame-Options": "SAMEORIGIN"})
 
     @app.get("/sync")
@@ -87,7 +87,7 @@ def route_app(files: Path | None = None) -> Application:
         return Response(text="s")
 
     @app.get("/stream")
-    async def stream(request: Request) -> StreamResponse:
+    async def stream(request: AsyncRequest) -> StreamResponse:
         resp = AsyncStreamResponse(content_type="text/event-stream")
         await resp.prepare(request)
         # The hooks ran inside prepare(): their headers are already on the wire.
@@ -97,7 +97,7 @@ def route_app(files: Path | None = None) -> Application:
         return resp
 
     @app.get("/iter")
-    async def iter_(request: Request) -> StreamResponse:
+    async def iter_(request: AsyncRequest) -> StreamResponse:
         return StreamResponse(content=[b"i", b"j"], content_type="text/plain")
 
     @app.get("/sync-iter")
@@ -105,7 +105,7 @@ def route_app(files: Path | None = None) -> Application:
         return StreamResponse(content=[b"k"], content_type="text/x-sync")
 
     @app.get("/boom")
-    async def boom(request: Request) -> Response:
+    async def boom(request: AsyncRequest) -> Response:
         raise RuntimeError("handler failed")
 
     @app.get("/sync-boom")
@@ -113,17 +113,17 @@ def route_app(files: Path | None = None) -> Application:
         raise RuntimeError("handler failed")
 
     @app.get("/teapot")
-    async def teapot(request: Request) -> Response:
+    async def teapot(request: AsyncRequest) -> Response:
         raise HTTPConflict()
 
     @app.post("/only-post")
-    async def only_post(request: Request) -> Response:
+    async def only_post(request: AsyncRequest) -> Response:
         return Response(text="post")
 
     if files is not None:
 
         @app.get("/file/{name}")
-        async def file(request: Request) -> FileResponse:
+        async def file(request: AsyncRequest) -> FileResponse:
             return FileResponse(files / request.match_info["name"])
 
         @app.get("/sync-file/{name}")
@@ -147,7 +147,7 @@ async def test_every_response_path_async_mode(serve, files, middleware):
     app = route_app(files)
     if middleware:
 
-        async def passthrough(request: Request, handler):
+        async def passthrough(request: AsyncRequest, handler):
             return await handler(request)
 
         app.middlewares.append(passthrough)
@@ -189,17 +189,17 @@ async def test_every_response_path_async_mode(serve, files, middleware):
             # Sync handlers without middlewares send from a worker thread: hooks get the SyncRequest.
             rec.seen.clear()
             await c.get(base + "/sync")
-            assert {s[1] for s in rec.seen} == {"Request" if middleware else "SyncRequest"}
+            assert {s[1] for s in rec.seen} == {"AsyncRequest" if middleware else "SyncRequest"}
             rec.seen.clear()
             await c.get(base + "/async")
-            assert {s[1] for s in rec.seen} == {"Request"}
+            assert {s[1] for s in rec.seen} == {"AsyncRequest"}
 
 
 async def test_file_response_hooks_see_the_final_headers(serve, files):
     app = route_app(files)
     seen: list[dict[str, str | None]] = []
 
-    def hook(request: BaseRequest, response: StreamResponse) -> None:
+    def hook(request: Request, response: StreamResponse) -> None:
         seen.append({k: response.headers.get(k) for k in ("content-type", "etag", "content-length", "content-range")})
         seen[-1]["status"] = str(response.status)
 
@@ -233,10 +233,10 @@ async def test_middleware_short_circuits_and_exceptions(serve):
     app = Application()
 
     @app.get("/x")
-    async def x(request: Request) -> Response:
+    async def x(request: AsyncRequest) -> Response:
         return Response(text="handler")
 
-    async def guard(request: Request, handler):
+    async def guard(request: AsyncRequest, handler):
         if request.query.get("deny"):
             raise HTTPForbidden()
         if request.query.get("short"):
@@ -324,7 +324,7 @@ def test_threaded_mode_async_hooks_run_on_the_lifecycle_loop(serve):
     async def on_startup(app: Application) -> None:
         loops.append(asyncio.get_running_loop())
 
-    async def hook(request: BaseRequest, response: StreamResponse) -> None:
+    async def hook(request: Request, response: StreamResponse) -> None:
         loops.append(asyncio.get_running_loop())
         await asyncio.sleep(0)
         response.headers["X-Hook"] = "async"
@@ -348,11 +348,11 @@ def test_sync_and_async_hooks_have_the_same_semantics(serve, mode, handler_kind,
     if handler_kind == "async":
 
         @app.get("/")
-        async def index(request: Request) -> Response:
+        async def index(request: AsyncRequest) -> Response:
             return Response(text="ok", headers={"X-Keep": "handler"})
 
         @app.get("/fail")
-        async def fail(request: Request) -> Response:
+        async def fail(request: AsyncRequest) -> Response:
             raise RuntimeError("x")
 
     else:
@@ -365,7 +365,7 @@ def test_sync_and_async_hooks_have_the_same_semantics(serve, mode, handler_kind,
         def fail_sync(request: SyncRequest) -> Response:
             raise RuntimeError("x")
 
-    def apply(request: BaseRequest, response: StreamResponse) -> None:
+    def apply(request: Request, response: StreamResponse) -> None:
         response.headers.setdefault("X-Keep", "hook")
         response.headers["X-Status"] = str(response.status)
         if request.query.get("bad") and response.status == 200:
@@ -373,7 +373,7 @@ def test_sync_and_async_hooks_have_the_same_semantics(serve, mode, handler_kind,
 
     if hook_kind == "async":
 
-        async def hook(request: BaseRequest, response: StreamResponse) -> None:
+        async def hook(request: Request, response: StreamResponse) -> None:
             apply(request, response)
 
         app.on_response_prepare.append(hook)
@@ -398,12 +398,12 @@ async def test_hooks_run_before_compression(serve):
     body = "compress me " * 500
 
     @app.get("/")
-    async def index(request: Request) -> Response:
+    async def index(request: AsyncRequest) -> Response:
         return Response(text=body)
 
     seen = []
 
-    def hook(request: BaseRequest, response: StreamResponse) -> None:
+    def hook(request: Request, response: StreamResponse) -> None:
         assert isinstance(response, Response)
         seen.append((len(response.body), response.headers.get("content-encoding")))
         response.headers["Vary"] = "Origin"  # a CORS hook: compression still adds Accept-Encoding
@@ -423,11 +423,11 @@ async def test_failing_hook_answers_500_without_its_changes(serve, caplog):
     app = Application()
 
     @app.get("/")
-    async def index(request: Request) -> Response:
+    async def index(request: AsyncRequest) -> Response:
         return Response(text="secret body")
 
     @app.get("/stream")
-    async def stream(request: Request) -> StreamResponse:
+    async def stream(request: AsyncRequest) -> StreamResponse:
         resp = AsyncStreamResponse()
         try:
             await resp.prepare(request)
@@ -438,7 +438,7 @@ async def test_failing_hook_answers_500_without_its_changes(serve, caplog):
             await resp.prepare(request)
         raise HTTPForbidden(text="gave up")
 
-    def hook(request: BaseRequest, response: StreamResponse) -> None:
+    def hook(request: Request, response: StreamResponse) -> None:
         response.headers["X-Half"] = "1"
         if response.status == 200:
             raise RuntimeError("hook failed")
@@ -461,10 +461,10 @@ async def test_hook_may_answer_with_an_http_exception(serve):
     app = Application()
 
     @app.get("/")
-    async def index(request: Request) -> Response:
+    async def index(request: AsyncRequest) -> Response:
         return Response(text="ok")
 
-    async def deny(request: BaseRequest, response: StreamResponse) -> None:
+    async def deny(request: Request, response: StreamResponse) -> None:
         if response.status == 200 and request.query.get("deny"):
             raise HTTPForbidden(text="denied by hook")
 
@@ -484,7 +484,7 @@ def test_hook_failing_on_the_error_response_drops_the_connection(serve, caplog, 
     def index(request: SyncRequest) -> Response:
         return Response(text="ok")
 
-    def hook(request: BaseRequest, response: StreamResponse) -> None:
+    def hook(request: Request, response: StreamResponse) -> None:
         raise RuntimeError("always")
 
     app.on_response_prepare.append(hook)
@@ -520,10 +520,10 @@ async def test_hook_set_headers_are_validated(serve, name, value, sync):
     else:
 
         @app.get("/")
-        async def index(request: Request) -> Response:
+        async def index(request: AsyncRequest) -> Response:
             return Response(text="ok")
 
-    def hook(request: BaseRequest, response: StreamResponse) -> None:
+    def hook(request: Request, response: StreamResponse) -> None:
         if response.status == 200:
             response.headers[name] = value
 
@@ -538,10 +538,10 @@ async def test_hook_set_reason_is_validated(serve):
     app = Application()
 
     @app.get("/")
-    async def index(request: Request) -> Response:
+    async def index(request: AsyncRequest) -> Response:
         return Response(text="ok")
 
-    def hook(request: BaseRequest, response: StreamResponse) -> None:
+    def hook(request: Request, response: StreamResponse) -> None:
         if response.status == 200:
             response.reason = "OK\r\nInjected: 1"
 
@@ -556,10 +556,10 @@ async def test_hooks_may_change_status_cookies_and_body(serve):
     app = Application()
 
     @app.get("/")
-    async def index(request: Request) -> Response:
+    async def index(request: AsyncRequest) -> Response:
         return Response(text="original")
 
-    async def hook(request: BaseRequest, response: StreamResponse) -> None:
+    async def hook(request: Request, response: StreamResponse) -> None:
         response.set_cookie("seen", "1")
         if isinstance(response, Response):
             response.body = b"rewritten"
@@ -577,7 +577,7 @@ async def test_websocket_handshake_does_not_run_hooks(serve):
     app = Application()
 
     @app.websocket("/ws")
-    async def ws_handler(request: Request) -> None:
+    async def ws_handler(request: AsyncRequest) -> None:
         ws = await request.websocket()
         await ws.send_text("hi")
         await ws.close()
@@ -595,7 +595,7 @@ def test_hooks_are_snapshotted_at_startup_and_free_without_hooks(serve):
     app = Application()
 
     @app.get("/")
-    async def index(request: Request) -> Response:
+    async def index(request: AsyncRequest) -> Response:
         return Response(text="ok")
 
     with serve(app):
@@ -605,7 +605,7 @@ def test_hooks_are_snapshotted_at_startup_and_free_without_hooks(serve):
     app2.get("/")(index)
     calls: list[int] = []
 
-    async def late(request: BaseRequest, response: StreamResponse) -> None:
+    async def late(request: Request, response: StreamResponse) -> None:
         calls.append(2)
 
     async def on_startup(app: Application) -> None:
@@ -628,7 +628,7 @@ async def test_sync_handler_async_hook_runs_on_the_loop(serve):
 
     loops = []
 
-    async def hook(request: BaseRequest, response: StreamResponse) -> None:
+    async def hook(request: Request, response: StreamResponse) -> None:
         loops.append(asyncio.get_running_loop())
         await asyncio.sleep(0)
 
@@ -648,7 +648,7 @@ def error_headers_app() -> tuple[Application, list[int]]:
     calls: list[int] = []
 
     @app.post("/")
-    async def index(request: Request) -> Response:
+    async def index(request: AsyncRequest) -> Response:
         return Response(body=await request.read())
 
     app.on_response_prepare.append(lambda request, response: calls.append(response.status))
@@ -741,18 +741,18 @@ def test_reason_phrase_follows_the_status(serve, files, with_hook):
     app = route_app(files)
 
     @app.get("/to-404")
-    async def to_404(request: Request) -> Response:
+    async def to_404(request: AsyncRequest) -> Response:
         return Response(text="x")
 
     @app.get("/custom")
-    async def custom(request: Request) -> Response:
+    async def custom(request: AsyncRequest) -> Response:
         return Response(text="x", reason="Fine Indeed")
 
     @app.get("/http-exc")
-    async def http_exc(request: Request) -> Response:
+    async def http_exc(request: AsyncRequest) -> Response:
         raise HTTPForbidden()
 
-    def hook(request: BaseRequest, response: StreamResponse) -> None:
+    def hook(request: Request, response: StreamResponse) -> None:
         if request.path in ("/to-404", "/custom", "/http-exc"):
             response.status = 404
 
@@ -777,9 +777,9 @@ def test_reason_property():
     r = Response(status=200)
     assert r.reason == "OK"
     r.status = 404
-    assert r.reason == "Not Found" and all(k != ":reason" for k, _ in r.wire_headers())
+    assert r.reason == "Not Found" and all(k != ":reason" for k, _ in r._wire_headers())
     r.reason = "Gone Fishing"
-    assert r.reason == "Gone Fishing" and (":reason", "Gone Fishing") in r.wire_headers()
+    assert r.reason == "Gone Fishing" and (":reason", "Gone Fishing") in r._wire_headers()
     r.reason = None  # type: ignore[assignment]
     assert r.reason == "Not Found"
 
@@ -796,7 +796,7 @@ def test_shared_response_object_runs_the_hooks_per_request(serve, mode):
     counter = {"n": 0}
     lock = threading.Lock()
 
-    def hook(request: BaseRequest, response: StreamResponse) -> None:
+    def hook(request: Request, response: StreamResponse) -> None:
         with lock:
             counter["n"] += 1
         response.headers["X-Hooked"] = "1"
@@ -825,7 +825,7 @@ def test_hook_does_not_tighten_handler_headers(serve):
     app = Application()
 
     @app.get("/")
-    async def index(request: Request) -> Response:
+    async def index(request: AsyncRequest) -> Response:
         return Response(text="ok", headers={"X-Handler": "trailing "})
 
     app.on_response_prepare.append(lambda request, response: None)
@@ -845,7 +845,7 @@ def test_async_hook_for_a_worker_thread_sees_its_context(serve, mode):
         REQUEST_VAR.set(request.query.get("v", "none"))
         return Response(text="ok")
 
-    async def hook(request: BaseRequest, response: StreamResponse) -> None:
+    async def hook(request: Request, response: StreamResponse) -> None:
         response.headers["X-Var"] = REQUEST_VAR.get()
 
     app.on_response_prepare.append(hook)
@@ -864,7 +864,7 @@ def test_shutdown_cancels_a_hanging_async_hook_after_the_grace_period(serve, mod
     started = threading.Event()
     cancelled = threading.Event()
 
-    async def hook(request: BaseRequest, response: StreamResponse) -> None:
+    async def hook(request: Request, response: StreamResponse) -> None:
         if response.status != 200:
             return
         started.set()
@@ -894,7 +894,7 @@ def test_compression_only_keeps_the_unmatched_fast_path_and_stop_clears_the_snap
     app = Application()
 
     @app.get("/")
-    async def index(request: Request) -> Response:
+    async def index(request: AsyncRequest) -> Response:
         return Response(text="ok")
 
     with serve(app, compression=CompressionConfig(enabled=True)) as srv, SyncClient(config=CFG) as c:
@@ -932,7 +932,7 @@ async def test_largest_allowed_error_headers_work_on_every_protocol(serve, pki, 
     app = Application(config=ServerConfig(error_headers=MAX_ERROR_HEADERS))
 
     @app.post("/")
-    async def index(request: Request) -> Response:
+    async def index(request: AsyncRequest) -> Response:
         return Response(body=await request.read())
 
     http_version = {"1.1": HTTPVersion.HTTP_1_1, "2": HTTPVersion.HTTP_2, "3": HTTPVersion.HTTP_3}[version]
@@ -951,14 +951,14 @@ def test_route_body_cap_prepare(serve, mode, size, precheck):
     """A Python rejection runs hooks once. A read commits the native 413 before it raises."""
     app = Application()
 
-    def check(request: BaseRequest) -> None:
+    def check(request: Request) -> None:
         if precheck and (request.content_length or 0) > request.max_body_size:
             raise HTTPRequestEntityTooLarge()
 
     if mode is ExecutionMode.AUTO:
 
         @app.post("/", max_body_size=10)
-        async def upload(request: Request) -> Response:
+        async def upload(request: AsyncRequest) -> Response:
             check(request)
             return Response(body=await request.read())
 
@@ -976,7 +976,7 @@ def test_route_body_cap_prepare(serve, mode, size, precheck):
     assert response.status_code == 413
     if precheck:
         assert response.headers["x-async-hook"] == "413"
-        assert rec.seen == [("async", "Request" if mode is ExecutionMode.AUTO else "SyncRequest", 413, "/")]
+        assert rec.seen == [("async", "AsyncRequest" if mode is ExecutionMode.AUTO else "SyncRequest", 413, "/")]
     else:
         assert "x-async-hook" not in response.headers
         assert rec.seen == []
@@ -1005,7 +1005,7 @@ def capped_upload_app(sync: bool) -> Application:
     else:
 
         @app.post("/", max_body_size=10)
-        async def upload(request: Request) -> Response:
+        async def upload(request: AsyncRequest) -> Response:
             return Response(body=await request.read())
 
     return app
@@ -1058,7 +1058,7 @@ def test_chained_413_from_other_operation_runs_hooks(serve, mode, sync):
     else:
 
         @app.get("/")
-        async def index(request: Request) -> Response:
+        async def index(request: AsyncRequest) -> Response:
             raise HTTPRequestEntityTooLarge() from PayloadTooLargeError("upstream response too large")
 
     rec = hooked(app)
@@ -1094,7 +1094,7 @@ def test_streaming_413_prepare_hooks(serve, mode: ExecutionMode, sync: bool, ope
     app = Application(config=ServerConfig(error_headers={"X-E": "1"}))
     rec = hooked(app)
 
-    async def upload(request: Request) -> Response:
+    async def upload(request: AsyncRequest) -> Response:
         if operation == "multipart":
             reader = await request.multipart()
             async for part in reader:

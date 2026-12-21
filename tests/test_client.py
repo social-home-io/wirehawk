@@ -24,7 +24,7 @@ from wirehawk.client import (
     SyncClient,
     TooManyRedirects,
 )
-from wirehawk.web import Application, HTTPFound, Request, Response, json_response
+from wirehawk.web import Application, AsyncRequest, HTTPFound, Response, json_response
 
 REALM, NONCE, USER, PASSWORD = "test", "abc123nonce", "alice", "s3cret"
 
@@ -37,18 +37,18 @@ def make_app(other_origin: list[str]) -> Application:
     app = Application()
 
     @app.get("/headers")
-    async def headers(request: Request) -> Response:
+    async def headers(request: AsyncRequest) -> Response:
         return json_response({k.lower(): v for k, v in request.headers.items()})
 
     @app.get("/basic")
-    async def basic(request: Request) -> Response:
+    async def basic(request: AsyncRequest) -> Response:
         expected = "Basic " + base64.b64encode(f"{USER}:{PASSWORD}".encode()).decode()
         if request.headers.get("authorization") != expected:
             return Response(status=401, headers={"WWW-Authenticate": 'Basic realm="x"'})
         return Response(text="ok")
 
     @app.get("/digest")
-    async def digest(request: Request) -> Response:
+    async def digest(request: AsyncRequest) -> Response:
         auth = request.headers.get("authorization", "")
         challenge = f'Digest realm="{REALM}", nonce="{NONCE}", qop="auth", algorithm=MD5'
         if not auth.startswith("Digest "):
@@ -62,24 +62,24 @@ def make_app(other_origin: list[str]) -> Application:
         return Response(text="digest ok")
 
     @app.get("/to-other")
-    async def to_other(request: Request) -> Response:
+    async def to_other(request: AsyncRequest) -> Response:
         raise HTTPFound(other_origin[0] + "/headers")
 
     @app.get("/loop")
-    async def loop(request: Request) -> Response:
+    async def loop(request: AsyncRequest) -> Response:
         raise HTTPFound("/loop")
 
     @app.get("/slow")
-    async def slow(request: Request) -> Response:
+    async def slow(request: AsyncRequest) -> Response:
         await asyncio.sleep(2)
         return Response(text="late")
 
     @app.get("/status/{code}")
-    async def status(request: Request) -> Response:
+    async def status(request: AsyncRequest) -> Response:
         return Response(status=int(request.match_info["code"]))
 
     @app.get("/set")
-    async def set_cookie(request: Request) -> Response:
+    async def set_cookie(request: AsyncRequest) -> Response:
         r = Response(text="set")
         r.set_cookie("a", "1")
         r.set_cookie("scoped", "2", path="/headers")
@@ -127,7 +127,7 @@ def test_scheme_relative_redirect_spellings_strip_credentials(serve, cfg, prefix
     app = make_app([""])
 
     @app.get("/to-scheme-relative")
-    async def to_scheme_relative(request: Request) -> Response:
+    async def to_scheme_relative(request: AsyncRequest) -> Response:
         raise HTTPFound(location[0])
 
     with serve(app) as a, serve(make_app([""])) as b:

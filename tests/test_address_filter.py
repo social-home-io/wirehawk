@@ -37,7 +37,7 @@ from wirehawk.client import (
     public_address_only,
     sync_client,
 )
-from wirehawk.web import Application, Request, WSMsgType, json_response
+from wirehawk.web import Application, AsyncRequest, WSMsgType, json_response
 from wirehawk.web import Response as WebResponse
 
 IP = ipaddress.IPv4Address | ipaddress.IPv6Address
@@ -50,7 +50,7 @@ def make_app(hits: list[str] | None = None, alt_svc: str | None = None) -> Appli
     seen = hits if hits is not None else []
 
     @app.get("/")
-    async def index(request: Request) -> WebResponse:
+    async def index(request: AsyncRequest) -> WebResponse:
         seen.append("/")
         r = json_response({"host": request.host, "version": request.http_version})
         if alt_svc:
@@ -58,17 +58,17 @@ def make_app(hits: list[str] | None = None, alt_svc: str | None = None) -> Appli
         return r
 
     @app.get("/redirect")
-    async def redirect(request: Request) -> WebResponse:
+    async def redirect(request: AsyncRequest) -> WebResponse:
         seen.append("/redirect")
         return WebResponse(status=302, headers={"Location": request.query["to"]})
 
     @app.get("/target")
-    async def target(request: Request) -> WebResponse:
+    async def target(request: AsyncRequest) -> WebResponse:
         seen.append("/target")
         return WebResponse(text="reached")
 
     @app.websocket("/ws")
-    async def ws(request: Request) -> None:
+    async def ws(request: AsyncRequest) -> None:
         sock = await request.websocket()
         async for msg in sock:
             if msg.type is WSMsgType.TEXT:

@@ -10,7 +10,7 @@ from urllib.parse import unquote
 import pytest
 from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
 from wirehawk.http import URL
-from wirehawk.web import Application, Request, Response, SyncRequest, json_response
+from wirehawk.web import Application, AsyncRequest, Response, SyncRequest, json_response
 
 CFG = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_1_1)
 
@@ -57,7 +57,7 @@ def make_app() -> Application:
     app = Application()
 
     @app.route("GET", "/info/{name}")
-    async def info(request: Request) -> Response:
+    async def info(request: AsyncRequest) -> Response:
         return json_response(_info(request))
 
     @app.route("GET", "/sync-info/{name}")
@@ -66,26 +66,26 @@ def make_app() -> Application:
 
     # ---- async body helpers
     @app.post("/a/text")
-    async def a_text(request: Request) -> Response:
+    async def a_text(request: AsyncRequest) -> Response:
         return json_response({"text": await request.text(), "again": await request.text()})
 
     @app.post("/a/json")
-    async def a_json(request: Request) -> Response:
+    async def a_json(request: AsyncRequest) -> Response:
         return json_response(await request.json())
 
     @app.post("/a/form")
-    async def a_form(request: Request) -> Response:
+    async def a_form(request: AsyncRequest) -> Response:
         form = await request.post()
         return json_response({k: form.getall(k) for k in form})
 
     @app.post("/a/read-then-chunks")
-    async def a_read_then_chunks(request: Request) -> Response:
+    async def a_read_then_chunks(request: AsyncRequest) -> Response:
         body = await request.read()
         chunks = [c async for c in request.iter_chunks()]
         return json_response({"read": len(body), "chunks": [len(c) for c in chunks]})
 
     @app.post("/a/chunks-then-read")
-    async def a_chunks_then_read(request: Request) -> Response:
+    async def a_chunks_then_read(request: AsyncRequest) -> Response:
         total = sum([len(c) async for c in request.iter_chunks()])
         again = [c async for c in request.iter_chunks()]
         return json_response({"total": total, "again": len(again), "read": len(await request.read())})
@@ -157,7 +157,7 @@ def test_request_metadata(serve, prefix):
         "remote_ip": "127.0.0.1",
         "tls": None,
         "is_websocket": False,
-        "repr": f"<{'Request' if prefix == '/info' else 'SyncRequest'} GET {target}>",
+        "repr": f"<{'AsyncRequest' if prefix == '/info' else 'SyncRequest'} GET {target}>",
         "match": {"name": "a b"},
     }
 
@@ -176,7 +176,7 @@ def test_request_content_length_and_keep_alive_close(serve):
     app = Application()
 
     @app.post("/")
-    async def h(request: Request) -> Response:
+    async def h(request: AsyncRequest) -> Response:
         await request.read()
         return json_response({"len": request.content_length, "ka": request.keep_alive})
 
@@ -256,7 +256,7 @@ def test_request_url_host_comes_from_the_authority_only(serve, target, url):
     app = Application()
 
     @app.get("/{rest:.*}")
-    async def echo(request: Request) -> Response:
+    async def echo(request: AsyncRequest) -> Response:
         u = request.url
         return json_response({"url": str(u), "host": u.host, "port": u.port})
 
@@ -281,7 +281,7 @@ def test_request_url_without_host_does_not_serialise_a_host(serve, request_head,
     app = Application()
 
     @app.get("/{rest:.*}")
-    async def echo(request: Request) -> Response:
+    async def echo(request: AsyncRequest) -> Response:
         u = request.url
         return json_response({"url": str(u), "host": u.host})
 
@@ -299,12 +299,12 @@ def _url_echo_app() -> Application:
     app = Application()
 
     @app.get("/admin/{a}/{b}")
-    async def admin(request: Request) -> Response:
+    async def admin(request: AsyncRequest) -> Response:
         u = request.url
         return json_response({"route": "admin", "match": dict(request.match_info), "path": request.path, "url": u.path})
 
     @app.get("/{rest:.*}")
-    async def echo(request: Request) -> Response:
+    async def echo(request: AsyncRequest) -> Response:
         u = request.url
         return json_response({"route": "echo", "path": request.path, "url": u.path, "query": u.query, "host": u.host})
 
@@ -423,7 +423,7 @@ def test_absolute_form_target_authority_replaces_host(serve):
     app = Application()
 
     @app.get("/{rest:.*}")
-    async def echo(request: Request) -> Response:
+    async def echo(request: AsyncRequest) -> Response:
         u = request.url
         return json_response({"host": request.host, "header": request.headers["host"], "url": str(u)})
 
@@ -443,7 +443,7 @@ def _query_echo_app() -> Application:
     app = Application()
 
     @app.get("/{rest:.*}")
-    async def echo(request: Request) -> Response:
+    async def echo(request: AsyncRequest) -> Response:
         u = request.url
         return json_response(
             {
@@ -524,7 +524,7 @@ def test_request_target_that_is_no_origin_form_is_400_h2(serve, scheme, path, me
 
 
 def _asterisk_app() -> Application:
-    async def url_of(request: Request, handler) -> Response:  # sees requests no route matches
+    async def url_of(request: AsyncRequest, handler) -> Response:  # sees requests no route matches
         u = request.url
         return json_response({"method": request.method, "path": request.path, "url_path": u.path, "url": str(u)})
 

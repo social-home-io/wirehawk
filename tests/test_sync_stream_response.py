@@ -25,8 +25,8 @@ from wirehawk.exceptions import ConnectionClosedError, WirehawkError
 from wirehawk.web import (
     AccessLogConfig,
     Application,
+    AsyncRequest,
     AsyncStreamResponse,
-    BaseRequest,
     ExecutionMode,
     Request,
     Response,
@@ -72,7 +72,7 @@ class Seen:
 
 
 # ------------------------------------------------------------------ the scenarios, once per form
-async def async_handler(request: Request) -> StreamResponse | None:
+async def async_handler(request: AsyncRequest) -> StreamResponse | None:
     seen: Seen = request.app.state["seen"]
     case = request.match_info["case"]
     if case == "chunked":
@@ -259,7 +259,7 @@ def sync_handler(request: SyncRequest) -> StreamResponse | None:
 
 
 def make_app(kind: str, mode: ExecutionMode, middleware: bool) -> tuple[Application, Seen]:
-    async def async_mw(request: Request, handler: Callable[[Request], Awaitable[object]]) -> object:
+    async def async_mw(request: AsyncRequest, handler: Callable[[AsyncRequest], Awaitable[object]]) -> object:
         return await handler(request)
 
     def sync_mw(request: SyncRequest, handler: Callable[[SyncRequest], object]) -> object:
@@ -271,12 +271,12 @@ def make_app(kind: str, mode: ExecutionMode, middleware: bool) -> tuple[Applicat
     seen = Seen()
     app.state["seen"] = seen
 
-    def sync_hook(request: BaseRequest, response: StreamResponse) -> None:
+    def sync_hook(request: Request, response: StreamResponse) -> None:
         assert not response.prepared
         seen.add_hook("sync", request.path)
         response.headers["X-Sync-Hook"] = type(request).__name__
 
-    async def async_hook(request: BaseRequest, response: StreamResponse) -> None:
+    async def async_hook(request: Request, response: StreamResponse) -> None:
         seen.add_hook("async", request.path)
         response.headers["X-Async-Hook"] = "1"
 
@@ -337,7 +337,7 @@ def test_manual_streaming_scenarios(serve, caplog, kind, mode, middleware):
         assert head.startswith(b"HTTP/1.1 200") and b"transfer-encoding: chunked" in head.lower()
         assert dechunk(body) == (b"abcd", b"")
         # The hooks ran before the head was sent, in the handler's own form.
-        request_type = "SyncRequest" if sync else "Request"
+        request_type = "SyncRequest" if sync else "AsyncRequest"
         assert f"x-sync-hook: {request_type}\r\n".lower().encode() in head.lower() + b"\r\n"
         assert b"x-async-hook: 1" in head.lower()
 
@@ -373,7 +373,7 @@ def test_manual_streaming_scenarios(serve, caplog, kind, mode, middleware):
 
         _, out = http1(port, "/wrong-form")
         if sync:
-            text = "AsyncStreamResponse.prepare() needs an async Request; use SyncStreamResponse in sync handlers"
+            text = "AsyncStreamResponse.prepare() needs an AsyncRequest; use SyncStreamResponse in sync handlers"
         else:
             text = "SyncStreamResponse.prepare() needs a SyncRequest; use AsyncStreamResponse in async handlers"
         assert out.endswith(b"\r\n\r\n" + text.encode())
@@ -513,7 +513,7 @@ def test_sync_stream_behind_async_middleware_shares_the_exchange_state(serve, ca
     """The sync view's start, abort and completion are those of the async request around it."""
     observed: dict[str, tuple[bool, bool]] = {}
 
-    async def mw(request: Request, handler: Callable[[Request], Awaitable[object]]) -> object:
+    async def mw(request: AsyncRequest, handler: Callable[[AsyncRequest], Awaitable[object]]) -> object:
         response = await handler(request)
         observed[request.path] = (request.aborted, isinstance(response, SyncStreamResponse) and response.prepared)
         if request.path == "/finished-then-abort":
@@ -580,7 +580,7 @@ def test_a_failed_prepare_hook_is_not_retried(serve, kind, mode, middleware):
     calls: list[str] = []
     lock = threading.Lock()
 
-    def hook(request: BaseRequest, response: StreamResponse) -> None:
+    def hook(request: Request, response: StreamResponse) -> None:
         with lock:
             calls.append(type(request).__name__)
             n = len(calls)
@@ -588,7 +588,7 @@ def test_a_failed_prepare_hook_is_not_retried(serve, kind, mode, middleware):
         if n == 1:
             raise RuntimeError("hook failed once")
 
-    async def handler(request: Request) -> StreamResponse:
+    async def handler(request: AsyncRequest) -> StreamResponse:
         resp = AsyncStreamResponse()
         with pytest.raises(RuntimeError, match="hook failed once"):
             await resp.prepare(request)
@@ -600,7 +600,7 @@ def test_a_failed_prepare_hook_is_not_retried(serve, kind, mode, middleware):
             resp.prepare(request)
         return resp
 
-    async def async_mw(request: Request, handler: Callable[[Request], Awaitable[object]]) -> object:
+    async def async_mw(request: AsyncRequest, handler: Callable[[AsyncRequest], Awaitable[object]]) -> object:
         return await handler(request)
 
     def sync_mw(request: SyncRequest, handler: Callable[[SyncRequest], object]) -> object:

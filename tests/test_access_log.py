@@ -11,10 +11,10 @@ from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
 from wirehawk.web import (
     AccessLogConfig,
     Application,
-    BaseRequest,
+    AsyncMiddleware,
+    AsyncRequest,
     ExecutionMode,
     HTTPForbidden,
-    Middleware,
     Request,
     Response,
     StreamResponse,
@@ -37,7 +37,7 @@ class Recorder:
         self.calls: list[tuple[str, str, int | None, float]] = []
         self.lock = threading.Lock()
 
-    def __call__(self, request: BaseRequest, response: StreamResponse | None, duration: float) -> str | None:
+    def __call__(self, request: Request, response: StreamResponse | None, duration: float) -> str | None:
         with self.lock:
             self.calls.append(
                 (request.method, request.raw_path, None if response is None else response.status, duration)
@@ -69,26 +69,26 @@ def _app(sync: bool) -> Application:
     else:
 
         @app.get("/ok")
-        async def ok(request: Request) -> Response:
+        async def ok(request: AsyncRequest) -> Response:
             return Response(text="ok")
 
         @app.get("/boom")
-        async def boom(request: Request) -> Response:
+        async def boom(request: AsyncRequest) -> Response:
             raise RuntimeError("boom")
 
         @app.get("/forbidden")
-        async def forbidden(request: Request) -> Response:
+        async def forbidden(request: AsyncRequest) -> Response:
             raise HTTPForbidden()
 
         @app.websocket("/ws")
-        async def ws(request: Request) -> None:
+        async def ws(request: AsyncRequest) -> None:
             await (await request.websocket()).close()
 
     return app
 
 
-class _Passthrough(Middleware):
-    async def __call__(self, request: Request, handler: AsyncHandler) -> StreamResponse:
+class _Passthrough(AsyncMiddleware):
+    async def __call__(self, request: AsyncRequest, handler: AsyncHandler) -> StreamResponse:
         return await handler(request)
 
 
@@ -171,7 +171,7 @@ def test_format_access_log_matches_the_default_line(serve, caplog, sync, mode):
     app = _app(sync)
     seen: list[tuple[str, str]] = []
 
-    def wrap(request: BaseRequest, response: StreamResponse | None, duration: float) -> str:
+    def wrap(request: Request, response: StreamResponse | None, duration: float) -> str:
         if request.raw_path == "/ws":
             assert response is None and request.aborted is False
         line = format_access_log(request, response, duration)
@@ -220,7 +220,7 @@ def test_formatter_returning_none_skips_the_line(serve, caplog, sync, mode):
 
 @HANDLERS
 def test_formatter_line_is_not_percent_formatted(serve, caplog, sync, mode):
-    def fmt(request: BaseRequest, response: StreamResponse | None, duration: float) -> str:
+    def fmt(request: Request, response: StreamResponse | None, duration: float) -> str:
         return "100% %s %d done"
 
     with (
@@ -240,7 +240,7 @@ def test_formatter_line_is_not_percent_formatted(serve, caplog, sync, mode):
 def test_failing_formatter_does_not_break_requests(serve, caplog, sync, mode, bad):
     calls = 0
 
-    def fmt(request: BaseRequest, response: StreamResponse | None, duration: float) -> str:
+    def fmt(request: Request, response: StreamResponse | None, duration: float) -> str:
         nonlocal calls
         calls += 1
         if bad == "raises":
@@ -324,8 +324,8 @@ def test_access_log_config_type_hints_resolve_at_runtime():
     (callable_type, none_type) = typing.get_args(hints["formatter"])
     assert none_type is type(None)
     assert typing.get_origin(callable_type) is collections.abc.Callable
-    assert typing.get_args(callable_type)[0] == [BaseRequest, StreamResponse | None, float]
-    assert typing.get_type_hints(format_access_log)["request"] is BaseRequest
+    assert typing.get_args(callable_type)[0] == [Request, StreamResponse | None, float]
+    assert typing.get_type_hints(format_access_log)["request"] is Request
 
 
 @HANDLERS
@@ -341,10 +341,10 @@ def test_redacting_formatter_uses_the_decoded_route(serve, caplog, sync, mode):
     else:
 
         @app.get("/join/{token}")
-        async def join(request: Request) -> Response:
+        async def join(request: AsyncRequest) -> Response:
             return Response(text="joined")
 
-    def redact(request: BaseRequest, response: StreamResponse | None, duration: float) -> str:
+    def redact(request: Request, response: StreamResponse | None, duration: float) -> str:
         route = request.match_info.route
         if route is not None and "token" in request.match_info:
             path = route.path.replace("{token}", "***")

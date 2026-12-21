@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import ipaddress
-import threading
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -17,7 +16,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from wirehawk.client import ClientConfig
 from wirehawk.tls import ClientAuth, TLSConfig
-from wirehawk.web import Application, ExecutionConfig, ExecutionMode, ListenConfig, Server, ServerConfig
+from wirehawk.web import Application, ExecutionConfig, ExecutionMode, ListenConfig, ServerConfig, SyncServer
 
 
 @dataclass(frozen=True)
@@ -136,60 +135,28 @@ def pki(tmp_path_factory: pytest.TempPathFactory) -> PKI:
 
 
 class ServerThread:
-    """Runs an application on its own event loop thread (usable from sync and async tests)."""
+    """Runs an application on a :class:`SyncServer` (usable from sync and async tests)."""
 
     def __init__(self, app: Application, config: ServerConfig) -> None:
         self.app = app
         self.config = config
-        self.server: Server | None = None
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._ready = threading.Event()
-        self._error: BaseException | None = None
-        self._thread = threading.Thread(target=self._run, daemon=True)
+        self.server: SyncServer | None = None
 
-    def _run(self) -> None:
-        if self.config.execution.mode is ExecutionMode.THREADED:
-            try:
-                self.server = Server(self.app, self.config)
-                self.server.start_threaded()
-            except BaseException as exc:
-                self._error = exc
-            self._ready.set()
-            return
-        loop = asyncio.new_event_loop()
-        self._loop = loop
-
-        async def start() -> None:
-            self.server = Server(self.app, self.config)
-            await self.server.start()
-
-        try:
-            loop.run_until_complete(start())
-        except BaseException as exc:
-            self._error = exc
-            self._ready.set()
-            return
-        self._ready.set()
-        loop.run_forever()
-        loop.close()
+    @property
+    def _loop(self) -> asyncio.AbstractEventLoop | None:
+        """The server's event loop (AUTO mode)."""
+        assert self.server is not None
+        loop_thread = self.server._loop_thread
+        return loop_thread.loop if loop_thread is not None else None
 
     def __enter__(self) -> ServerThread:
-        self._thread.start()
-        if not self._ready.wait(30):
-            raise TimeoutError(f"test server did not start within 30 s ({self.config.execution.mode.value} mode)")
-        if self._error:
-            raise self._error
+        self.server = SyncServer(self.app, self.config)
+        self.server.start()
         return self
 
     def __exit__(self, *exc: object) -> None:
         assert self.server is not None
-        if self._loop is None:
-            self.server.stop_threaded()
-            return
-        fut = asyncio.run_coroutine_threadsafe(self.server.stop(), self._loop)
-        fut.result(30)
-        self._loop.call_soon_threadsafe(self._loop.stop)
-        self._thread.join(30)
+        self.server.stop()
 
     def url(self, index: int = 0, host: str | None = None) -> str:
         assert self.server is not None

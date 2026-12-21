@@ -23,7 +23,7 @@ from contextlib import contextmanager
 import pytest
 from wirehawk import WebSocketClosed, WebSocketError
 from wirehawk.client import AsyncClient, ClientConfig, SyncClient
-from wirehawk.web import Application, Request, SyncRequest, WebSocketConfig, WSMsgType
+from wirehawk.web import Application, AsyncRequest, SyncRequest, WebSocketConfig, WSMsgType
 from wirehawk.websocket import validate_close
 
 CFG = ClientConfig(trust_env=False)
@@ -132,7 +132,7 @@ def drip_app() -> Application:
     app = Application()
 
     @app.websocket("/drip")
-    async def drip(request: Request) -> None:
+    async def drip(request: AsyncRequest) -> None:
         async with await request.websocket() as ws:
             async for msg in ws:
                 n = int(msg.data)
@@ -144,7 +144,7 @@ def drip_app() -> Application:
                     await ws.send_json({"i": i})
 
     @app.websocket("/quiet")
-    async def quiet(request: Request) -> None:
+    async def quiet(request: AsyncRequest) -> None:
         async with await request.websocket() as ws:
             async for msg in ws:
                 await asyncio.sleep(0.5)  # well above the short client timeouts, even on slow CI runners
@@ -217,7 +217,7 @@ def timeout_handler_app(seen: list) -> Application:
     app = Application()
 
     @app.websocket("/async")
-    async def a(request: Request) -> None:
+    async def a(request: AsyncRequest) -> None:
         async with await request.websocket() as ws:
             for helper in ("receive", "receive_text", "receive_bytes", "receive_json"):
                 try:
@@ -270,7 +270,7 @@ def closer_app(events: list) -> Application:
     app = Application()
 
     @app.websocket("/close-async")
-    async def close_async(request: Request) -> None:
+    async def close_async(request: AsyncRequest) -> None:
         ws = await request.websocket()
         await ws.receive()
         await ws.close(4401, "auth-failed")
@@ -284,13 +284,13 @@ def closer_app(events: list) -> Application:
         events.append(("server", ws.close_code, ws.close_reason, ws.receive().type))
 
     @app.websocket("/hold")
-    async def hold(request: Request) -> None:
+    async def hold(request: AsyncRequest) -> None:
         async with await request.websocket() as ws:
             async for _ in ws:
                 pass
 
     @app.websocket("/closing-async")
-    async def closing_async(request: Request) -> None:
+    async def closing_async(request: AsyncRequest) -> None:
         ws = await request.websocket()
         reader = asyncio.create_task(ws.receive())
         await asyncio.sleep(0.05)
@@ -418,7 +418,7 @@ def failure_app(seen: dict) -> Application:
     cfg = WebSocketConfig(compression=False, ping_interval=None)
 
     @app.websocket("/async")
-    async def a(request: Request) -> None:
+    async def a(request: AsyncRequest) -> None:
         ws = await request.websocket(config=cfg)
         seen["before"] = (ws.exception(), ws.close_reason)
         await ws.send_text("ready")  # the peer misbehaves only after this
@@ -474,7 +474,7 @@ async def test_peer_drop_sets_exception(serve, kind):
     seen: dict[str, object] = {}
 
     @app.websocket("/async")
-    async def a(request: Request) -> None:
+    async def a(request: AsyncRequest) -> None:
         ws = await request.websocket()
         msg = await ws.receive(timeout=5)
         seen.update(type=msg.type, code=msg.close_code, exc=ws.exception())
@@ -548,7 +548,7 @@ def app_close_code_app(events: list) -> Application:
     app = Application()
 
     @app.websocket("/a")
-    async def a(request: Request) -> None:
+    async def a(request: AsyncRequest) -> None:
         ws = await request.websocket()
         msg = await ws.receive()
         events.append(("a", msg.close_code, msg.reason))
@@ -560,7 +560,7 @@ def app_close_code_app(events: list) -> Application:
         events.append(("s", msg.close_code, msg.reason))
 
     @app.websocket("/server-closes")
-    async def server_closes(request: Request) -> None:
+    async def server_closes(request: AsyncRequest) -> None:
         ws = await request.websocket()
         with pytest.raises(ValueError):
             await ws.close(1005)
@@ -619,7 +619,7 @@ def sink_app(results: dict) -> Application:
     app = Application()
 
     @app.websocket("/sink")
-    async def sink(request: Request) -> None:
+    async def sink(request: AsyncRequest) -> None:
         async with await request.websocket(config=WebSocketConfig(max_message_size=1 << 22)) as ws:
             bad = 0
             count = 0
@@ -702,7 +702,7 @@ async def test_server_fan_out_from_many_tasks(serve):
     tasks, per_task = 10, 30
 
     @app.websocket("/fan")
-    async def fan(request: Request) -> None:
+    async def fan(request: AsyncRequest) -> None:
         async with await request.websocket() as ws:
 
             async def pump(k: int) -> None:
@@ -757,7 +757,7 @@ async def test_server_heartbeat_closes_a_dead_peer(serve, kind):
     cfg = WebSocketConfig(ping_interval=0.1, ping_timeout=0.2, close_timeout=0.2, compression=False)
 
     @app.websocket("/async")
-    async def a(request: Request) -> None:
+    async def a(request: AsyncRequest) -> None:
         ws = await request.websocket(config=cfg)
         start = time.monotonic()
         msg = await ws.receive(timeout=10)
@@ -848,13 +848,13 @@ async def test_per_socket_max_message_size(serve):
     app = Application()
 
     @app.websocket("/small")
-    async def small(request: Request) -> None:
+    async def small(request: AsyncRequest) -> None:
         async with await request.websocket(config=WebSocketConfig(max_message_size=1024)) as ws:
             async for msg in ws:
                 await ws.send_bytes(msg.data * 4)  # 4 KiB answers to the client's 1 KiB
 
     @app.websocket("/big")
-    async def big(request: Request) -> None:
+    async def big(request: AsyncRequest) -> None:
         async with await request.websocket() as ws:
             async for _ in ws:
                 await ws.send_bytes(b"z" * 4096)
@@ -914,7 +914,7 @@ async def test_server_max_message_size_counts_fragments_and_inflated_size(serve,
     cfg = WebSocketConfig(max_message_size=1024, ping_interval=None)
 
     @app.websocket("/async")
-    async def a(request: Request) -> None:
+    async def a(request: AsyncRequest) -> None:
         ws = await request.websocket(config=cfg)
         msg = await ws.receive(timeout=5)
         seen.update(msg=msg, exc=ws.exception())
@@ -949,7 +949,7 @@ async def test_client_max_message_size_counts_inflated_size(serve, compression):
     app = Application()
 
     @app.websocket("/big")
-    async def big(request: Request) -> None:
+    async def big(request: AsyncRequest) -> None:
         async with await request.websocket() as ws:
             async for _ in ws:
                 await ws.send_bytes(b"z" * 4096)  # deflates to a few bytes
@@ -973,7 +973,7 @@ def gated_app(gate: threading.Event) -> Application:
     app = Application()
 
     @app.websocket("/gated")
-    async def gated(request: Request) -> None:
+    async def gated(request: AsyncRequest) -> None:
         async with await request.websocket() as ws:
             async for _ in ws:
                 await asyncio.to_thread(gate.wait, 30)

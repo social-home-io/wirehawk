@@ -12,7 +12,7 @@ from wirehawk.websocket import WebSocketConfig
 from .exceptions import HTTPBadRequest, HTTPForbidden
 
 if TYPE_CHECKING:
-    from .request import BaseRequest
+    from .request import Request
 
 __all__ = ["WebSocketHandshake"]
 
@@ -27,7 +27,7 @@ class WebSocketHandshake:
     extensions: str
 
     @staticmethod
-    def is_request(request: BaseRequest) -> bool:
+    def is_request(request: Request) -> bool:
         ex = request._channel.exchange
         if ex.method == "CONNECT":
             return ex.protocol.lower() == "websocket"
@@ -36,7 +36,7 @@ class WebSocketHandshake:
     @classmethod
     def negotiate(
         cls,
-        request: BaseRequest,
+        request: Request,
         subprotocols: Sequence[str],
         config: WebSocketConfig,
         extra_headers: Mapping[str, str] | None,

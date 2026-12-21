@@ -13,11 +13,11 @@ from .keys import AppKey, AppState
 from .middleware import MiddlewareFunc
 from .routing import Handler, Route, RouteDecorators, RouteDef, Router
 from .static import StaticFiles
-from .view import SyncView, View
+from .view import View
 
 if TYPE_CHECKING:
     from ._prepare import ResponsePrepare
-    from .server import Server
+    from .server import AsyncServer, SyncServer
 
 __all__ = ["Application", "LifecycleHook", "ResponsePrepareHook"]
 
@@ -29,7 +29,7 @@ T = TypeVar("T")
 class Application(RouteDecorators):
     """A web application.
 
-    Handlers may be ``async def`` (receive :class:`~wirehawk.web.Request`)
+    Handlers may be ``async def`` (receive :class:`~wirehawk.web.AsyncRequest`)
     or plain ``def`` (receive :class:`~wirehawk.web.SyncRequest`).
 
     Shared state lives in :attr:`state` (a ``dict``); ``app[key]`` item
@@ -114,9 +114,14 @@ class Application(RouteDecorators):
         return self.router.add_route(method, path, handler, name=name, max_body_size=max_body_size)
 
     def add_view(
-        self, path: str, view: type[View] | type[SyncView], *, name: str | None = None, max_body_size: int | None = None
+        self,
+        path: str,
+        view: type[View],
+        *,
+        name: str | None = None,
+        max_body_size: int | None = None,
     ) -> Route:
-        """Route every method at ``path`` to a :class:`~wirehawk.web.View` or :class:`~wirehawk.web.SyncView`."""
+        """Route every method at ``path`` to a :class:`~wirehawk.web.AsyncView` or :class:`~wirehawk.web.SyncView`."""
         return self.router.add_view(path, view, name=name, max_body_size=max_body_size)
 
     def add_routes(self, routes: Iterable[RouteDef]) -> None:
@@ -178,11 +183,23 @@ class Application(RouteDecorators):
                 await result
 
     # ------------------------------------------------------------ serving
-    def make_server(self, config: ServerConfig | None = None) -> Server:
-        from .server import Server
+    def make_async_server(self, config: ServerConfig | None = None) -> AsyncServer:
+        """An :class:`~wirehawk.web.AsyncServer` for this application (``config`` replaces :attr:`config`)."""
+        from .server import AsyncServer
 
-        return Server(self, config)
+        return AsyncServer(self, config)
+
+    def make_sync_server(self, config: ServerConfig | None = None) -> SyncServer:
+        """A :class:`~wirehawk.web.SyncServer` for this application (``config`` replaces :attr:`config`)."""
+        from .server import SyncServer
+
+        return SyncServer(self, config)
 
     def run(self, config: ServerConfig | None = None) -> None:
-        """Serve until SIGINT/SIGTERM (blocking)."""
-        self.make_server(config).run()
+        """Serve until SIGINT/SIGTERM (blocking; ``self.make_sync_server(config).run()``).
+
+        The process entry point: it forks worker processes when
+        ``WorkersConfig.processes > 1``. From asyncio code, use
+        ``await self.make_async_server(config).run()``.
+        """
+        self.make_sync_server(config).run()

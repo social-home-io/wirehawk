@@ -45,7 +45,7 @@ from wirehawk.client import (
     Timeout,
     public_address_only,
 )
-from wirehawk.web import Application, Request, WSMsgType, json_response
+from wirehawk.web import Application, AsyncRequest, WSMsgType, json_response
 from wirehawk.web import Response as WebResponse
 
 ip = ipaddress.ip_address
@@ -208,11 +208,11 @@ def make_app() -> Application:
     app = Application()
 
     @app.get("/")
-    async def index(request: Request) -> WebResponse:
+    async def index(request: AsyncRequest) -> WebResponse:
         return json_response({"host": request.host, "version": request.http_version})
 
     @app.websocket("/ws")
-    async def ws(request: Request) -> None:
+    async def ws(request: AsyncRequest) -> None:
         sock = await request.websocket()
         async for msg in sock:
             if msg.type is WSMsgType.TEXT:

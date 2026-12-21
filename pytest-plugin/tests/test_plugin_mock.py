@@ -489,10 +489,10 @@ def _server_app() -> Application:
 
 
 def test_loopback_passes_through_by_default(mock: MockRouter, client: SyncClient) -> None:
-    from wirehawk.testing import TestServer
+    from wirehawk.testing import SyncTestServer
 
     mock.get("http://127.0.0.1/mocked", text="mocked")  # explicit routes still win
-    with TestServer(_server_app()) as server:
+    with SyncTestServer(_server_app()) as server:
         assert client.get(server.url("/real")).json() == {"real": True}
         assert client.get(f"http://localhost:{server.port}/real").json() == {"real": True}
     assert client.get("http://127.0.0.1/mocked").text == "mocked"
@@ -500,9 +500,9 @@ def test_loopback_passes_through_by_default(mock: MockRouter, client: SyncClient
 
 
 def test_passthrough_options(client: SyncClient) -> None:
-    from wirehawk.testing import SyncTestClient, TestServer
+    from wirehawk.testing import SyncTestClient, SyncTestServer
 
-    with TestServer(_server_app()) as server:
+    with SyncTestServer(_server_app()) as server:
         with MockRouter(passthrough_loopback=False, assert_all_matched=False) as mock:
             with pytest.raises(UnmatchedRequestError):
                 client.get(server.url("/real"))
