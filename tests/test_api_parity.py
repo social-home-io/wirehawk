@@ -54,7 +54,7 @@ _UNPAIRED_ASYNC: dict[type, set[str]] = {web.Application: {"startup", "shutdown"
 # Immediate operations in both forms. Keep this explicit so moving a blocking
 # method onto the base cannot silently turn it into a shared helper.
 _IMMEDIATE = {
-    "Client": {"build_request", "clear_dns_cache"},  # Construct a request or invalidate local cache entries.
+    "Client": {"build_request", "clear_dns_cache", "default"},  # The shared client lookup performs no I/O.
     "Response": {"raise_for_status", "json"},  # Inspect status or decode already buffered bytes.
     "Request": {"get", "query_all", "set_max_body_size", "abort"},  # Local state and cancellation.
     "StreamResponse": {"set_cookie", "del_cookie"},  # Edit headers before sending.
@@ -64,7 +64,7 @@ _IMMEDIATE = {
     "BodyPartReader": {"at_eof"},
     "MultipartReader": {"at_eof"},
     "TestServer": {"url"},  # Both testing helpers build URLs locally.
-    "TestClient": {"url", "build_request", "clear_dns_cache"},  # Also inherits the Client helpers.
+    "TestClient": {"url", "build_request", "clear_dns_cache", "default"},  # Also inherits the Client helpers.
 }
 
 
@@ -333,3 +333,12 @@ def test_convenience_helpers(name: str) -> None:
         assert isinstance(right("GET", "/"), AbstractContextManager), "wirehawk.stream must support with"
     else:
         assert inspect.iscoroutinefunction(left), f"wirehawk.{async_name} must be a coroutine function"
+
+
+async def test_inherited_default_is_the_process_client():
+    try:
+        assert testing.SyncTestClient.default() is wirehawk.SyncClient.default()
+        assert testing.AsyncTestClient.default() is wirehawk.AsyncClient.default()
+    finally:
+        wirehawk.close()
+        await wirehawk.aclose()

@@ -21,6 +21,10 @@ client mocking only needs the client.
 
 ## Testing a server
 
+Pass the fixture client directly to code that accepts a client. The inherited
+`SyncTestClient.default()` and `AsyncTestClient.default()` methods return the
+ordinary process-wide clients, which have no connection to your test server.
+
 ```python
 from wirehawk.web import Application, AsyncRequest, Response, SyncRequest, json_response
 
