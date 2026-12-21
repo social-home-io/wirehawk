@@ -129,3 +129,10 @@ def test_route_def_normalizes_before_registration():
 
     assert [route.method for route in routes] == ["GET", "POST"]
     assert all(type(route.method) is str for route in routes)
+
+
+def test_method_not_allowed_normalizes_case():
+    error = web.HTTPMethodNotAllowed("get", ["post", "Post", HTTPMethod.PUT])
+    assert error.method == "GET"
+    assert error.allowed == {"POST", "PUT"}
+    assert error.headers["Allow"] == "POST, PUT"

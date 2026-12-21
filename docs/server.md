@@ -37,8 +37,9 @@ Standard method strings also work. For extension methods such as `"PROPFIND"`,
 register a wildcard route with `"*"` and check `request.method` in the handler.
 
 Route definitions and registered routes store uppercase method strings.
-`HTTPMethodNotAllowed.method` and the members of `.allowed` are plain strings
-even when you pass enum members.
+`HTTPMethodNotAllowed.method` and the members of `.allowed` are uppercase strings
+even when you pass enum members. The `Allow` header lists the normalized methods
+in sorted order.
 
 Also included: routing with `{param}` / `{param:regex}`, middlewares,
 `AsyncStreamResponse` / `SyncStreamResponse`, `FileResponse` (ETag,
