@@ -955,8 +955,10 @@ def test_charge_lookup_keeps_other_options() -> None:
 
 
 # ---------------------------------------------------------------- pool: several pins for one host
-class _PeerHTTP(socketserver.ThreadingMixIn, http.server.HTTPServer):
+class _PeerHTTP(socketserver.ThreadingTCPServer):
     daemon_threads = True
+    # HTTPServer resolves the host name on bind, which can stall on macOS.
+    allow_reuse_address = True
 
 
 class _PeerHTTP6(_PeerHTTP):
@@ -994,6 +996,15 @@ def peer_server(host: str, port: int = 0) -> Iterator[int]:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_peer_server_binds_without_reverse_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    def unexpected_lookup(host: str) -> str:
+        pytest.fail(f"unexpected reverse lookup for {host}")
+
+    monkeypatch.setattr(socket, "getfqdn", unexpected_lookup)
+    with peer_server("127.0.0.1") as port:
+        assert port > 0
 
 
 async def test_disjoint_rotation_with_one_connection_per_host(kind: str) -> None:
@@ -1049,7 +1060,7 @@ async def test_failed_dial_fails_only_requests_with_that_pin(kind: str) -> None:
             calls.append(1)
             return ["127.0.0.1"] if len(calls) == 1 else [other]  # only the first gets the dead one
 
-    # Reserve the refused endpoint without listening so another worker cannot serve it.
+    # Reserve the unused endpoint without listening so another worker cannot serve it.
     with socket.socket() as refused:
         refused.bind(("127.0.0.1", 0))
         with peer_server(other, refused.getsockname()[1]) as port:
@@ -1058,7 +1069,8 @@ async def test_failed_dial_fails_only_requests_with_that_pin(kind: str) -> None:
                 async def one() -> str:
                     try:
                         return (await c.get(f"http://mix.test:{port}/")).text
-                    except ConnectError:
+                    except (ConnectError, ConnectTimeout):
+                        # A bound, non-listening socket can time out instead of refusing the dial.
                         return "failed"
 
                 results = await asyncio.gather(*(one() for _ in range(3)))
