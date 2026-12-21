@@ -4,14 +4,34 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Sequence
+from concurrent.futures import Future
 from typing import Any
 
 from wirehawk import _core
 from wirehawk._runtime.bridge import LoopBridge
+from wirehawk.exceptions import ConnectionClosedError
 
 __all__ = ["AsyncChannel", "SyncChannel"]
 
 HeaderList = Sequence[tuple[str, str]]
+
+
+def _respond(channel: AsyncChannel | SyncChannel, status: int, headers: HeaderList, body: Any) -> None:
+    channel.started = True
+    bridge = channel.log_bridge
+    if bridge is None:
+        accepted = channel.exchange.respond(status, headers, body)
+    else:
+        # The dispatcher may run on a worker and the result arrives on the
+        # loop. Publish the future only for the caller that won the claim.
+        result: Future[bool] = Future()
+        accepted = channel.exchange.respond(status, headers, body, bridge, result.set_result)
+        if accepted:
+            channel.head_result = result
+    if accepted:
+        channel.finished = True
+    elif not channel.finished and not channel.aborted:
+        channel.abort()  # a worker claimed the stream after the dispatcher's last check
 
 
 class AsyncChannel:
@@ -26,6 +46,8 @@ class AsyncChannel:
         "_reading",
         "aborted",
         "finished",
+        "head_result",
+        "log_bridge",
         "prepare_state",
         "released",
         "response",
@@ -36,6 +58,8 @@ class AsyncChannel:
 
     def __init__(self, ex: _core.Exchange, bridge: LoopBridge) -> None:
         self._ex = ex
+        self.head_result: Future[bool] | None = None
+        self.log_bridge: _core.Bridge | None = None
         self._bridge = bridge
         self._native = bridge.native
         self._loop = bridge.loop
@@ -57,11 +81,7 @@ class AsyncChannel:
 
     def respond(self, status: int, headers: HeaderList, body: Any) -> None:
         """Send a complete response (fire-and-forget; errors surface as aborted connections)."""
-        self.started = True
-        if self._ex.respond(status, headers, body):
-            self.finished = True
-        elif not self.finished and not self.aborted:
-            self.abort()  # a worker claimed the stream after the dispatcher's last check
+        _respond(self, status, headers, body)
 
     async def read(self) -> bytes:
         if self._reading:
@@ -101,7 +121,12 @@ class AsyncChannel:
         fut: asyncio.Future[None] = self._loop.create_future()
         if not self._ex.start_response(status, headers, self._native, fut):
             return False
-        await fut
+        try:
+            await fut
+        except ConnectionClosedError:
+            if self._ex.version == "2":
+                self.aborted = True  # native reset or peer close, no error page
+            raise
         return True
 
     async def write(self, data: bytes) -> None:
@@ -129,15 +154,28 @@ class AsyncChannel:
 class SyncChannel:
     """Blocking exchange operations (any thread; the GIL is released while waiting)."""
 
-    __slots__ = ("_aborted", "_ex", "_finished", "_parent", "_prepare_state", "_released", "_response", "_started")
+    __slots__ = (
+        "_aborted",
+        "_ex",
+        "_finished",
+        "_parent",
+        "_prepare_state",
+        "_released",
+        "_response",
+        "_started",
+        "head_result",
+        "log_bridge",
+    )
 
     is_async = False
 
     def __init__(self, ex: _core.Exchange, parent: AsyncChannel | None = None) -> None:
         self._ex = ex
+        self.head_result: Future[bool] | None = None
         #: The async channel of the same exchange (a sync handler behind async
         #: middlewares): its start, abort and completion state is shared with it.
         self._parent = parent
+        self.log_bridge = parent.log_bridge if parent is not None else None
         self._started = False
         self._aborted = False
         self._finished = False
@@ -222,18 +260,19 @@ class SyncChannel:
             self._parent.finished = True
 
     def respond(self, status: int, headers: HeaderList, body: Any) -> None:
-        self.started = True
-        if self._ex.respond(status, headers, body):
-            self.finished = True
-        elif not self.finished and not self.aborted:
-            self.abort()  # a worker claimed the stream after the dispatcher's last check
+        _respond(self, status, headers, body)
 
     def read(self) -> bytes:
         return self._ex.read_sync()
 
     def start(self, status: int, headers: HeaderList) -> bool:
         self.started = True
-        return self._ex.start_response_sync(status, headers)
+        try:
+            return self._ex.start_response_sync(status, headers)
+        except ConnectionClosedError:
+            if self._ex.version == "2":
+                self.aborted = True
+            raise
 
     def write(self, data: bytes) -> None:
         self._ex.write_sync(data)

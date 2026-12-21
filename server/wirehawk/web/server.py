@@ -299,10 +299,20 @@ class Server:
         self._check_app()
         self.app.freeze()
         hooks = self._loop_thread = _LoopThread(self.config.execution.loop_factory)
+        log_bridge: _core.Bridge | None = None
+
+        async def startup() -> None:
+            nonlocal log_bridge
+            await self.app.startup()
+            # Register the completion bridge on the lifecycle loop itself.
+            if self.config.access_log.enabled:
+                log_bridge = LoopBridge.current().native
+
         try:
-            hooks.run(self.app.startup, timeout)
+            hooks.run(startup, timeout)
             # Async on_response_prepare hooks run on the lifecycle hook loop.
             self._dispatcher = ThreadedDispatcher(self.app, hooks.loop)
+            self._dispatcher.log_bridge = log_bridge
             native = _core.Server(
                 self._engine(),
                 self.config.to_native(),

@@ -24,6 +24,8 @@ struct State {
   std::atomic<int> never_done_errors{0};
   std::atomic<int> bad_header_rejected{0};
   std::atomic<int> stream_writes{0};
+  std::atomic<int> heads{0};
+  std::atomic<int> finishes{0};
 };
 State g;
 
@@ -68,6 +70,19 @@ void handler(std::shared_ptr<Exchange> ex) {
   const std::string path = ex->head.target.substr(0, ex->head.target.find('?'));
   if (path == "/hello") {
     ex->respond(200, {{"Content-Type", "text/plain"}}, Payload::from_string("hello"), [](Error) {});
+  } else if (path == "/finish") {
+    // Small callbacks can stay callable after a move on libc++. Stream
+    // cleanup must not fail a callback already handed to the write batch.
+    ex->start_response(200, {}, [ex](Error error) {
+      ++g.heads;
+      CHECK(!error);
+      if (!error) {
+        ex->finish({}, [](Error result) {
+          ++g.finishes;
+          CHECK(!result);
+        });
+      }
+    });
   } else if (path == "/info") {
     std::string s = ex->head.method + "|" + ex->head.scheme + "|" + ex->head.authority + "|" + ex->http_version() +
                     "|" + header(ex->head.headers, "x-test") + "|" + header(ex->head.headers, "cookie") + "|" +
@@ -198,6 +213,9 @@ void basic_suite(IoThread& cio, uint16_t port, std::shared_ptr<TlsContext> ctls)
       CHECK_EQ(header(r.resp->headers, "x-mode"), std::string("stream"));
     }
   }
+
+  r = request_async(cio, conn, make_req(port, "GET", "/finish", tls)).get();
+  CHECK(!r.err && r.resp && r.resp->status == 200 && r.resp->body.empty());
 
   // streaming response
   r = request_async(cio, conn, make_req(port, "GET", "/stream", tls)).get();
@@ -511,5 +529,7 @@ int main(int argc, char** argv) {
 
   cengine->stop();
   engine->stop();
+  CHECK_EQ(g.heads.load(), skip_tls ? 1 : 2);
+  CHECK_EQ(g.finishes.load(), skip_tls ? 1 : 2);
   return finish_tests("test_h2_server");
 }

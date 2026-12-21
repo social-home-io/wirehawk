@@ -2,6 +2,7 @@
 // nghttp2 glue and the request side. Responses and exchanges live in
 // server_exchange.cpp; design notes in server_session_impl.hpp.
 #include <algorithm>
+#include <utility>
 
 #include "http2/server_session_impl.hpp"
 
@@ -75,16 +76,31 @@ int cb_stream_close(nghttp2_session*, int32_t id, uint32_t code, void* ud) {
   return 0;
 }
 
+int cb_frame_not_send(nghttp2_session* ng, const nghttp2_frame* f, int, void* ud) {
+  // nghttp2 handles DATA failures separately and never reports them here.
+  if (f->hd.type != NGHTTP2_HEADERS) return 0;
+  // Submission can succeed but encoding can still fail (e.g. a large
+  // header block). Queue the reset in this send pass. on_stream_close
+  // releases the exchange and fails any pending application callbacks.
+  if (I(ud)->find(f->hd.stream_id) &&
+      nghttp2_submit_rst_stream(ng, NGHTTP2_FLAG_NONE, f->hd.stream_id, NGHTTP2_INTERNAL_ERROR) != 0)
+    return NGHTTP2_ERR_CALLBACK_FAILURE;
+  return 0;
+}
+
 int cb_frame_send(nghttp2_session*, const nghttp2_frame* f, void* ud) {
   auto* impl = I(ud);
   if (f->hd.type != NGHTTP2_HEADERS && f->hd.type != NGHTTP2_DATA) return 0;
   SStream* s = impl->find(f->hd.stream_id);
   if (!s) return 0;
-  if (f->hd.type == NGHTTP2_HEADERS && s->head_done) impl->batch.add_done(std::move(s->head_done));
+  // A moved-from std::function can still be callable (libc++). Clear
+  // each slot before nghttp2 closes the stream: only the write batch
+  // may complete these callbacks now.
+  if (f->hd.type == NGHTTP2_HEADERS && s->head_done) impl->batch.add_done(std::exchange(s->head_done, {}));
   if (f->hd.type == NGHTTP2_DATA) s->last_out = Clock::now();
   if (f->hd.flags & NGHTTP2_FLAG_END_STREAM) {
     s->end_sent = true;
-    if (s->finish_done) impl->batch.add_done(std::move(s->finish_done));
+    if (s->finish_done) impl->batch.add_done(std::exchange(s->finish_done, {}));
     if (!s->in_eof) {
       // Response complete before the request body: stop the upload.
       s->discard = true;
@@ -125,6 +141,7 @@ nghttp2_session_callbacks* Impl::callbacks() {
     nghttp2_session_callbacks_set_on_data_chunk_recv_callback(c, cb_data_chunk);
     nghttp2_session_callbacks_set_on_stream_close_callback(c, cb_stream_close);
     nghttp2_session_callbacks_set_on_frame_send_callback(c, cb_frame_send);
+    nghttp2_session_callbacks_set_on_frame_not_send_callback(c, cb_frame_not_send);
     nghttp2_session_callbacks_set_send_data_callback(c, cb_send_data);
     return c;
   }();
@@ -221,7 +238,10 @@ void Impl::do_read() {
 void Impl::on_read(const asio::error_code& ec, size_t n) {
   reading = false;
   if (lingering) {  // a read issued before the close: its bytes are drained input
-    on_linger_read(ec, n);
+    if (t->ssl())
+      linger_notify();  // cancelled or completed before cancel took effect
+    else
+      on_linger_read(ec, n);
     return;
   }
   if (closed) return;
@@ -355,34 +375,49 @@ void Impl::close_graceful() {
   timer.cancel();
   finish_streams(h2_closed_error("connection closed"));
   run_pending();
-  auto keep = self();
-  if (t->ssl()) {
-    // TLS: close_notify, then (bounded) wait for the peer's before closing.
-    t->shutdown([this, keep] { remove_once(); });
-    return;
-  }
-  // Plain TCP: half-close (FIN after the queued frames), then drain input
-  // until the client closes, bounded by kLingerSeconds / kLingerBytes. A
-  // close with unread input (a WINDOW_UPDATE, a request racing the GOAWAY)
-  // would send a RST that can discard the GOAWAY at the client.
-  asio::error_code ec;
-  t->socket().shutdown(tcp::socket::shutdown_send, ec);
-  if (ec) {
-    t->close();
-    remove_once();
-    return;
-  }
   lingering = true;
   linger_left = kLingerBytes;
-  timer.expire_after(kLingerSeconds);  // on_timer() ends the drain
-  if (!reading) linger_read();  // else the read in flight is the first drain read
+  timer.expire_after(kLingerSeconds);
+  if (!t->ssl()) {
+    linger_half_close();  // an outstanding TCP read becomes the first drain read
+  } else if (!reading) {
+    linger_notify();
+  } else {
+    // As in HTTP/1, finish the TLS read before initiating close_notify.
+    // No write is outstanding here. on_read resumes the close.
+    asio::error_code ec;
+    t->socket().cancel(ec);
+    if (ec) finish_linger();
+  }
+}
+
+void Impl::linger_notify() {
+  auto keep = self();
+  t->send_close_notify([this, keep] { linger_half_close(); });
+}
+
+void Impl::linger_half_close() {
+  if (!lingering) return;  // deadline or force_close during close_notify
+  asio::error_code ec;
+  linger_half_closed = true;
+  t->socket().shutdown(tcp::socket::shutdown_send, ec);
+  if (ec || stop_linger())
+    finish_linger();
+  else if (!reading)
+    linger_read();
+}
+
+// During stop, drain only input already queued. Never wait for the peer
+// to send more or close its side. Allow TLS shutdown to finish before closing.
+bool Impl::stop_linger() {
+  asio::error_code ec;
+  return linger_half_closed && core->draining.load() && t->socket().available(ec) == 0;
 }
 
 void Impl::linger_read() {
-  reading = true;
   auto keep = self();
-  t->read_some(asio::buffer(rbuf.get(), kReadBuf),
-               [this, keep](const asio::error_code& ec, size_t n) { on_read(ec, n); });
+  t->socket().async_read_some(asio::buffer(rbuf.get(), std::min(kReadBuf, linger_left)),
+                              [this, keep](const asio::error_code& ec, size_t n) { on_linger_read(ec, n); });
 }
 
 void Impl::on_linger_read(const asio::error_code& ec, size_t n) {
@@ -392,7 +427,10 @@ void Impl::on_linger_read(const asio::error_code& ec, size_t n) {
     return;
   }
   linger_left -= n;
-  linger_read();
+  if (stop_linger())
+    finish_linger();
+  else
+    linger_read();
 }
 
 void Impl::finish_linger() {
@@ -405,6 +443,10 @@ void Impl::finish_linger() {
 }
 
 void Impl::graceful_shutdown() {
+  if (lingering) {
+    if (stop_linger()) finish_linger();
+    return;
+  }
   if (closed) return;
   if (!ng) {
     close_now(h2_closed_error("server shutdown"));
@@ -663,7 +705,7 @@ void Impl::on_stream_close(int32_t id, uint32_t code) {
   if (s->head_done) dones.push_back(std::move(s->head_done));
   if (s->finish_done) dones.push_back(std::move(s->finish_done));
   Error err = code == NGHTTP2_NO_ERROR ? h2_closed_error("stream closed")
-                                       : Error::make(ErrorKind::closed, "stream reset by peer (" +
+                                       : Error::make(ErrorKind::closed, "stream reset (" +
                                                                             std::string(nghttp2_http2_strerror(code)) + ")");
   for (auto& d : dones) defer([d = std::move(d), err]() mutable { d(err); });
   if (auto ex = s->ex) {

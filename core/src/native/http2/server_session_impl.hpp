@@ -95,7 +95,7 @@ class H2Exchange final : public Exchange {
   int32_t id() const noexcept { return id_; }
 
  protected:
-  void do_respond(int status, Headers headers, Payload body, DoneCb done) override;
+  void do_respond(int status, Headers headers, Payload body, DoneCb done, bool notify_head) override;
   void do_start_response(int status, Headers headers, DoneCb done) override;
   void do_write(Payload chunk, DoneCb done) override;
   void do_finish(Headers trailers, DoneCb done) override;
@@ -115,7 +115,7 @@ class H2Exchange final : public Exchange {
 struct H2ServerSession::Impl {
   static constexpr size_t kReadBuf = 64 * 1024;
   static constexpr size_t kBatchCap = 512 * 1024;  // bytes per gathered write
-  // Lingering close (plain TCP): after the final frames (GOAWAY) and the
+  // Lingering close (TCP and TLS): after the final frames (GOAWAY) and the
   // FIN, input is drained and discarded for at most this long / this many
   // bytes before the socket is closed. Closing with unread input sends a
   // RST, and some stacks (macOS) then drop data the client has received
@@ -151,6 +151,7 @@ struct H2ServerSession::Impl {
   bool closed = false, removed = false, shutting = false, terminating = false;
   bool tick_armed = false;
   bool lingering = false;
+  bool linger_half_closed = false;
   size_t linger_left = 0;
   Clock::time_point write_started;
   Clock::time_point rst_window{};
@@ -178,6 +179,9 @@ struct H2ServerSession::Impl {
   void maybe_finish();
   void close_now(Error why);
   void close_graceful();
+  bool stop_linger();
+  void linger_notify();
+  void linger_half_close();
   void linger_read();
   void on_linger_read(const asio::error_code& ec, size_t n);
   void finish_linger();
@@ -223,7 +227,7 @@ struct H2ServerSession::Impl {
   bool build_head(const std::string& method, int status, const Headers& headers, int64_t body_size,
                   h2::NvList& nv, ResponseFraming& framing);
   void direct_response(SStream* s, int status, const char* msg);
-  void respond(int32_t id, int status, Headers headers, Payload body, h2::DoneFn done);
+  void respond(int32_t id, int status, Headers headers, Payload body, h2::DoneFn done, bool notify_head);
   void start_response(int32_t id, int status, Headers headers, h2::DoneFn done);
   void write(int32_t id, Payload chunk, h2::DoneFn done);
   void finish(int32_t id, Headers trailers, h2::DoneFn done);

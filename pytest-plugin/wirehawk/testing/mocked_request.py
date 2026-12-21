@@ -139,6 +139,8 @@ class _MockAsyncChannel(AsyncChannel):
         self._ex = cast("_core.Exchange", ex)
         self._bridge = cast("LoopBridge", None)
         self._native = cast("_core.Bridge", None)
+        self.log_bridge = None
+        self.head_result = None
         self._loop = cast("asyncio.AbstractEventLoop", None)
         self._pending_read = None
         self._reading = False

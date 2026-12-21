@@ -1,6 +1,7 @@
 // wirehawk core: HTTP/2 server exchanges and the response side of the
 // session (see server_session_impl.hpp).
 #include <charconv>
+#include <utility>
 
 #include "http2/server_session_impl.hpp"
 #include "server/exchange_stream.hpp"
@@ -11,9 +12,9 @@ namespace wh {
 // ================================================================ exchange
 // A hook may detach this exchange (dropping owner_, the session's last
 // owner) while the session is still working: each keeps its own reference.
-void H2Exchange::do_respond(int status, Headers headers, Payload body, DoneCb done) {
+void H2Exchange::do_respond(int status, Headers headers, Payload body, DoneCb done, bool notify_head) {
   auto keep = owner_;
-  impl_->respond(id_, status, std::move(headers), std::move(body), std::move(done));
+  impl_->respond(id_, status, std::move(headers), std::move(body), std::move(done), notify_head);
 }
 
 void H2Exchange::do_start_response(int status, Headers headers, DoneCb done) {
@@ -119,7 +120,7 @@ void Impl::direct_response(SStream* s, int status, const char* msg) {
   if (submit(s, nv, !f.no_content) != 0) reset_stream(id, NGHTTP2_INTERNAL_ERROR);
 }
 
-void Impl::respond(int32_t id, int status, Headers headers, Payload body, h2::DoneFn done) {
+void Impl::respond(int32_t id, int status, Headers headers, Payload body, h2::DoneFn done, bool notify_head) {
   SStream* s = find(id);
   if (closed || !s || !s->ex || s->resp_started) {
     if (done) done(Error::make(ErrorKind::invalid, "response already sent or stream closed"));
@@ -130,22 +131,24 @@ void Impl::respond(int32_t id, int status, Headers headers, Payload body, h2::Do
   if (!build_head(s->ex->head.method, status, headers, static_cast<int64_t>(body.size), nv, f)) {
     if (done)
       done(Error::make(ErrorKind::invalid, "invalid status or header (CR/LF/NUL or bad name)"));
-    else
-      reset_stream(id, NGHTTP2_INTERNAL_ERROR);  // nobody to tell: don't leave the stream hanging
+    // An access-log notification only observes the outcome. It cannot
+    // submit a replacement or reset a rejected response.
+    if (notify_head || !done) reset_stream(id, NGHTTP2_INTERNAL_ERROR);
     return;
   }
   s->head_only = f.no_content;
   s->resp_started = true;
-  s->finish_done = std::move(done);
+  (notify_head ? s->head_done : s->finish_done) = std::move(done);
   bool with_body = !s->head_only && body.size > 0;
   if (with_body) s->out.push(std::move(body), nullptr);
   s->out_eof = true;
   int rv = submit(s, nv, with_body);
   if (rv != 0) {
     // The stream may be gone (rst) by now; fail if we still own the callback.
-    if (SStream* s2 = find(id); s2 && s2->finish_done) {
-      auto d = std::move(s2->finish_done);
-      d(Error::make(ErrorKind::closed, "http2: " + h2::error_string(rv)));
+    if (SStream* s2 = find(id)) {
+      auto d = std::exchange(notify_head ? s2->head_done : s2->finish_done, {});
+      reset_stream(id, NGHTTP2_INTERNAL_ERROR);
+      if (d) d(Error::make(ErrorKind::closed, "http2: " + h2::error_string(rv)));
     }
   }
 }
@@ -172,9 +175,10 @@ void Impl::start_response(int32_t id, int status, Headers headers, h2::DoneFn do
   if (s->head_only) s->out_eof = true;
   int rv = submit(s, nv, !s->head_only);
   if (rv != 0) {
-    if (SStream* s2 = find(id); s2 && s2->head_done) {
-      auto d = std::move(s2->head_done);
-      d(Error::make(ErrorKind::closed, "http2: " + h2::error_string(rv)));
+    if (SStream* s2 = find(id)) {
+      auto d = std::exchange(s2->head_done, {});
+      reset_stream(id, NGHTTP2_INTERNAL_ERROR);
+      if (d) d(Error::make(ErrorKind::closed, "http2: " + h2::error_string(rv)));
     }
   }
 }

@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import socket
+import ssl
 import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator
+from pathlib import Path
 
 import h2.config
 import h2.connection
@@ -16,7 +18,7 @@ import h2.events
 import h2.settings
 import pytest
 from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
-from wirehawk.exceptions import WirehawkError
+from wirehawk.exceptions import ConnectionClosedError, WirehawkError
 from wirehawk.web import (
     AccessLogConfig,
     Application,
@@ -475,14 +477,19 @@ def access_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
 
 # ------------------------------------------------------------------ HTTP/2
 class H2Conn:
-    """A raw h2c (prior knowledge) connection that records stream resets and GOAWAY."""
+    """A raw h2c or TLS connection that records stream resets and GOAWAY."""
 
-    def __init__(self, port: int, *, rcvbuf: int = 0) -> None:
+    def __init__(self, port: int, *, rcvbuf: int = 0, ca: Path | None = None) -> None:
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         if rcvbuf:  # before connecting: the advertised TCP window follows it
             self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
         self.sock.settimeout(5)
         self.sock.connect(("127.0.0.1", port))
+        if ca:
+            ctx = ssl.create_default_context(cafile=str(ca))
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            ctx.set_alpn_protocols(["h2"])
+            self.sock = ctx.wrap_socket(self.sock, server_hostname="localhost", suppress_ragged_eofs=False)
         self.conn = h2.connection.H2Connection(config=h2.config.H2Configuration(client_side=True))
         self.conn.initiate_connection()
         self.sock.sendall(self.conn.data_to_send())
@@ -492,7 +499,14 @@ class H2Conn:
     def get(self, path: str) -> int:
         sid = self.conn.get_next_available_stream_id()
         self.conn.send_headers(
-            sid, [(":method", "GET"), (":path", path), (":scheme", "http"), (":authority", "x")], end_stream=True
+            sid,
+            [
+                (":method", "GET"),
+                (":path", path),
+                (":scheme", "https" if isinstance(self.sock, ssl.SSLSocket) else "http"),
+                (":authority", "x"),
+            ],
+            end_stream=True,
         )
         self.sock.sendall(self.conn.data_to_send())
         return sid
@@ -524,6 +538,212 @@ class H2Conn:
 
     def close(self) -> None:
         self.sock.close()
+
+
+@pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
+@pytest.mark.parametrize("streaming", [False, True])
+def test_http2_unsent_headers(serve, mode, caplog, streaming):
+    app = Application()
+    headers = {"x-large": "a" * (128 * 1024)}
+    failed = threading.Event()
+
+    if mode is ExecutionMode.AUTO:
+
+        @app.get("/large")
+        async def large(request: AsyncRequest) -> Response | None:
+            if not streaming:
+                return Response(headers=headers, text="too large")
+            try:
+                await AsyncStreamResponse(headers=headers).prepare(request)
+            except ConnectionClosedError:
+                failed.set()
+                raise
+    else:
+
+        @app.get("/large")
+        def large_sync(request: SyncRequest) -> Response | None:
+            if not streaming:
+                return Response(headers=headers, text="too large")
+            try:
+                SyncStreamResponse(headers=headers).prepare(request)
+            except ConnectionClosedError:
+                failed.set()
+                raise
+
+    @app.get("/ok")
+    def ok(request: SyncRequest) -> Response:
+        return Response(text="ok")
+
+    with caplog.at_level(logging.INFO), serve(app, mode=mode, access_log=AccessLogConfig(enabled=True)) as srv:
+        c = H2Conn(srv.server.addresses[0].port)
+        try:
+            sid = c.get("/large")
+            c.until(lambda: c.reset(sid) is not None or c.ended(sid))
+            reset = c.reset(sid)
+            assert reset and reset.error_code == h2.errors.ErrorCodes.INTERNAL_ERROR
+            if streaming:
+                assert failed.wait(2)
+            # A plain response must be logged once its head is sent, even
+            # when flow control prevents the server from sending its body.
+            c.conn.update_settings({h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: 0})
+            other = c.get("/ok")
+            c.until(lambda: any(isinstance(e, h2.events.ResponseReceived) for e in c.stream_events(other)))
+            assert not c.ended(other)
+            wait_for(lambda: len(access_lines(caplog)) >= 2)
+            assert len(access_lines(caplog)) == 2
+            assert any('"GET /large HTTP/2" aborted ' in line for line in access_lines(caplog))
+            assert any('"GET /ok HTTP/2" 200 ' in line for line in access_lines(caplog))
+            c.conn.increment_flow_control_window(2, stream_id=other)
+            c.sock.sendall(c.conn.data_to_send())
+            c.until(lambda: c.ended(other))
+            assert c.ended(other)
+        finally:
+            c.close()
+    assert len(access_lines(caplog)) == 2
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+@pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
+def test_http2_logged_responses_release_worker(serve, mode):
+    app = Application()
+    body = bytes(4 * 1024 * 1024)
+    started = threading.Event()
+    remaining = 12
+
+    @app.get("/large")
+    def large(request: SyncRequest) -> Response:
+        nonlocal remaining
+        remaining -= 1  # one worker
+        if remaining == 0:
+            started.set()
+        return Response(body=body)
+
+    @app.get("/ok")
+    def ok(request: SyncRequest) -> Response:
+        return Response(text="ok")
+
+    with serve(app, mode=mode, handler_threads=1, access_log=AccessLogConfig(enabled=True)) as srv:
+        port = srv.server.addresses[0].port
+        slow = H2Conn(port, rcvbuf=4096)
+        try:
+            slow.conn.update_settings({h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: 2**31 - 1})
+            slow.conn.increment_flow_control_window(2**30)
+            for _ in range(remaining):
+                slow.get("/large")
+            assert started.wait(2)
+            # The first connection never reads. Later HEADERS queue behind a stalled write.
+            other = H2Conn(port)
+            try:
+                other.sock.settimeout(2)
+                sid = other.get("/ok")
+                other.until(lambda: other.ended(sid))
+                assert other.ended(sid)
+            finally:
+                other.close()
+        finally:
+            slow.close()
+
+
+@pytest.mark.parametrize("form", ["async", "sync", "threaded"])
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_http2_cancel_before_logged_response(serve, caplog, form, disconnect):
+    app = Application()
+    started = threading.Event()
+    release = threading.Event()
+
+    async def async_handler(request: AsyncRequest) -> Response:
+        started.set()
+        assert await asyncio.to_thread(release.wait, 5)
+        return Response(text="late")
+
+    def sync_handler(request: SyncRequest) -> Response:
+        started.set()
+        assert release.wait(5)
+        return Response(text="late")
+
+    app.get("/")(async_handler if form == "async" else sync_handler)
+    mode = ExecutionMode.THREADED if form == "threaded" else ExecutionMode.AUTO
+    with caplog.at_level(logging.INFO), serve(app, mode=mode, access_log=AccessLogConfig(enabled=True)) as srv:
+        c = H2Conn(srv.server.addresses[0].port)
+        try:
+            sid = c.get("/")
+            assert started.wait(2)
+            if disconnect:
+                c.close()
+                wait_for(lambda: srv.server.connection_count == 0, timeout=2)
+                assert srv.server.connection_count == 0
+            else:
+                # The PING acknowledgement proves the server saw CANCEL.
+                c.conn.reset_stream(sid, h2.errors.ErrorCodes.CANCEL)
+                c.conn.ping(b"barrier!")
+                c.sock.sendall(c.conn.data_to_send())
+                c.until(lambda: any(isinstance(e, h2.events.PingAckReceived) for e in c.events))
+                assert not c.closed
+            release.set()
+            wait_for(lambda: bool(access_lines(caplog)))
+        finally:
+            release.set()
+            c.close()
+    lines = access_lines(caplog)
+    assert len(lines) == 1 and '"GET / HTTP/2" aborted ' in lines[0]
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+@pytest.mark.parametrize("tls", [False, True])
+def test_http2_stop_ignores_idle_peer(serve, pki, tls):
+    with serve(async_app(), tls=pki.server_tls() if tls else None) as srv:
+        c = H2Conn(srv.server.addresses[0].port, ca=pki.ca if tls else None)
+        try:
+            sid = c.get("/ok")
+            c.until(lambda: c.ended(sid))
+            start = time.monotonic()
+            srv.server.stop()
+            elapsed = time.monotonic() - start
+            c.until(lambda: c.closed)
+            assert c.goaway() is not None and c.goaway().error_code == h2.errors.ErrorCodes.NO_ERROR
+            assert elapsed < 1.0
+        finally:
+            c.close()
+
+
+@pytest.mark.parametrize("limit", ["time", "bytes", "stop"])
+def test_http2_tls_linger(serve, pki, limit):
+    with serve(async_app(), tls=pki.server_tls()) as srv:
+        c = H2Conn(srv.server.addresses[0].port, ca=pki.ca)
+        try:
+            sid = c.get("/ok")
+            c.until(lambda: c.ended(sid))
+            # A one-byte PING forces GOAWAY. Race the close with extra TLS
+            # records except when measuring the exact raw TCP drain budget.
+            bad_ping = b"\x00\x00\x01\x06" + bytes(6)
+            extra = b"" if limit == "bytes" else unknown_frames(64 * 1024)
+            c.sock.sendall(bad_ping + extra)
+            c.until(lambda: c.closed)
+            assert c.goaway() is not None
+            # close_notify must be followed by FIN without waiting for our alert.
+            with socket.socket(fileno=c.sock.detach()) as raw:
+                raw.settimeout(1)
+                assert raw.recv(1) == b""
+                assert srv.server.connection_count == 1
+                if limit == "stop":
+                    start = time.monotonic()
+                    srv.server.stop()
+                    assert time.monotonic() - start < 1
+                elif limit == "bytes":
+                    # Send exactly the cap. Excess bytes can trigger a reset
+                    # before sendall returns on systems with small send buffers.
+                    raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    start = time.monotonic()
+                    raw.sendall(bytes(256 * 1024 - 1))
+                    wait_for(lambda: srv.server.connection_count == 0, timeout=0.1)
+                    assert srv.server.connection_count == 1
+                    raw.sendall(b"x")
+                wait_for(lambda: srv.server.connection_count == 0, timeout=4 if limit == "time" else 1)
+                assert srv.server.connection_count == 0
+                if limit == "bytes":
+                    assert time.monotonic() - start < 1.5
+        finally:
+            c.close()
 
 
 def test_http2_abort_resets_only_the_stream(serve, caplog):

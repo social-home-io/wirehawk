@@ -545,19 +545,28 @@ def test_refused_respond_keeps_completed_stream_status(serve, caplog, monkeypatc
     assert '"GET / HTTP/1.1" 200 ' in access_lines(caplog)[0]
 
 
-def test_refused_respond_resets_http2(serve, caplog, monkeypatch):
-    app, started = racing_app(monkeypatch, "async", Response(status=504))
-    with caplog.at_level(logging.INFO), serve(app, access_log=AccessLogConfig(enabled=True)) as srv:
+@pytest.mark.parametrize("form", ["async", "sync", "threaded"])
+@pytest.mark.parametrize("finish", [False, True])
+def test_refused_respond_http2(serve, caplog, monkeypatch, form, finish):
+    app, started = racing_app(monkeypatch, form, Response(status=504), finish=finish)
+    mode = ExecutionMode.THREADED if form == "threaded" else ExecutionMode.AUTO
+    with caplog.at_level(logging.INFO), serve(app, mode=mode, access_log=AccessLogConfig(enabled=True)) as srv:
         c = H2Conn(srv.server.addresses[0].port)
         try:
             sid = c.get("/")
             c.until(lambda: c.reset(sid) is not None or c.ended(sid))
-            assert c.reset(sid).error_code == h2.errors.ErrorCodes.INTERNAL_ERROR
+            if finish:
+                assert c.ended(sid)
+            else:
+                assert c.reset(sid).error_code == h2.errors.ErrorCodes.INTERNAL_ERROR
         finally:
             c.close()
         wait_for(lambda: bool(access_lines(caplog)))
     assert started.is_set(), "worker did not start the stream"
-    assert '"GET / HTTP/2" aborted ' in access_lines(caplog)[0]
+    status = "200" if finish else "aborted"
+    assert len(access_lines(caplog)) == 1
+    assert f'"GET / HTTP/2" {status} ' in access_lines(caplog)[0]
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
 
 
 async def test_refused_respond_resets_http3(serve, caplog, monkeypatch, pki):

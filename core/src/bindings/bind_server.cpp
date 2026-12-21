@@ -29,6 +29,10 @@ void check_status(int status) {
 // The handler could not take the exchange: answer 500, or drop the
 // connection/stream when a response is already under way. Thread-safe.
 void fail_exchange(const ExPtr& ex) {
+  if (!ex->try_claim_response()) {
+    ex->abort();
+    return;
+  }
   ex->respond(500, {}, wh::Payload::from_string("Internal Server Error"), [ex](wh::Error e) {
     if (e) ex->abort();
   });
@@ -329,15 +333,27 @@ void init_server(nb::module_& m) {
         if (!e.peer.tls) return nb::none();
         return nb::cast(*e.peer.tls);
       }, nb::for_getter(nb::sig("def tls(self, /) -> TlsInfo | None")))
-      .def("respond", [](ExPtr ex, int status, nb::handle headers, nb::handle body) {
+      .def("respond", [](ExPtr ex, int status, nb::handle headers, nb::handle body,
+                         std::shared_ptr<Bridge> bridge, nb::handle on_head) {
         check_status(status);
         wh::Headers h = response_headers(headers);
         wh::Payload p = to_payload(body);
+        wh::Exchange::DoneCb done;
+        if (!on_head.is_none()) {
+          if (!bridge) throw nb::value_error("on_head requires a bridge");
+          // Report the head result on the loop, never on the I/O thread.
+          // Neither the handler nor a worker waits for socket writability.
+          done = [bridge, cb = ref(on_head)](wh::Error e) {
+            bridge->post([cb, sent = !e] { cb->get()(sent); });
+          };
+        }
         if (!ex->try_claim_response()) return false;
-        ex->respond(status, std::move(h), std::move(p), nullptr);
+        ex->respond(status, std::move(h), std::move(p), std::move(done), /*notify_head=*/true);
         return true;
       }, nb::arg("status"), nb::arg("headers"), nb::arg("body").none(),
-         nb::sig("def respond(self, status: int, headers: " WH_HEADERS ", body: " WH_BODY " | None) -> bool"))
+         nb::arg("bridge") = nb::none(), nb::arg("on_head") = nb::none(),
+         nb::sig("def respond(self, status: int, headers: " WH_HEADERS ", body: " WH_BODY
+                 " | None, bridge: Bridge | None = None, on_head: collections.abc.Callable[[bool], None] | None = None) -> bool"))
       .def("start_response", [](ExPtr ex, int status, nb::handle headers, std::shared_ptr<Bridge> b, nb::handle fut) {
         check_status(status);
         wh::Headers h = response_headers(headers);

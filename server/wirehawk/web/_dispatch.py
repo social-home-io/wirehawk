@@ -10,7 +10,7 @@ import threading
 import time
 import traceback
 from collections.abc import Awaitable, Callable
-from concurrent.futures import Executor
+from concurrent.futures import Executor, Future
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 from wirehawk import _core
@@ -161,9 +161,33 @@ class _DispatchBase:
         logger = self.access_log
         if logger is None:
             return
-        duration = time.perf_counter() - start
         if not logger.isEnabledFor(self.access_level):
             return
+        result = request._channel.head_result
+        if result is not None:
+            # Release dispatch state now. Only the access line depends on
+            # the write, and a refusal never installs a pending result.
+            request._channel.head_result = None
+
+            def completed(head: Future[bool]) -> None:
+                if not head.result():
+                    # The stream is already gone. Do not abort it a second time.
+                    request._channel.aborted = True
+                self._write_access(logger, request, response, sent, start)
+
+            result.add_done_callback(completed)
+            return
+        self._write_access(logger, request, response, sent, start)
+
+    def _write_access(
+        self,
+        logger: logging.Logger,
+        request: Request,
+        response: StreamResponse | None,
+        sent: StreamResponse | None,
+        start: float,
+    ) -> None:
+        duration = time.perf_counter() - start
         if request.aborted:
             response = None
         elif response is not None and sent is not None:
@@ -233,6 +257,8 @@ class AsyncDispatcher(_DispatchBase):
     # Called by the native bridge, on the loop thread, once per request.
     def __call__(self, ex: _core.Exchange) -> None:
         request = AsyncRequest(AsyncChannel(ex, self.bridge), self.app, MatchInfo())
+        if self.access_log is not None and ex.version == "2":
+            request._channel.log_bridge = self.bridge.native
         match = self.router.resolve(ex.method, request.path)
         route = match.route
         if route is not None and route.max_body_size is not None:
@@ -393,6 +419,7 @@ class ThreadedDispatcher(_DispatchBase):
 
     def __init__(self, app: Application, loop: asyncio.AbstractEventLoop | None = None) -> None:
         super().__init__(app, loop)
+        self.log_bridge: _core.Bridge | None = None
         handler: Callable[[SyncRequest], Any] = self._call_route
         for mw in reversed(app.middlewares):
             # Threaded mode: every middleware is blocking (the Server checks it).
@@ -411,6 +438,8 @@ class ThreadedDispatcher(_DispatchBase):
     def __call__(self, ex: _core.Exchange) -> None:
         _handler_thread.dispatcher = self
         request = SyncRequest(SyncChannel(ex), self.app, MatchInfo())
+        if self.log_bridge is not None and ex.version == "2":
+            request._channel.log_bridge = self.log_bridge
         start = time.perf_counter()
         response: StreamResponse | None = None
         token = request_json_codec.set(self.codec) if self.codec is not None else None

@@ -35,7 +35,7 @@ H3Exchange::~H3Exchange() {
 
 // The connection may close the stream (resetting `conn`) during a call:
 // each hook keeps its own reference.
-void H3Exchange::do_respond(int status, Headers headers, Payload body, DoneCb done) {
+void H3Exchange::do_respond(int status, Headers headers, Payload body, DoneCb done, bool /*notify_head*/) {
   auto c = conn;
   c->ex_respond(this, status, std::move(headers), std::move(body), std::move(done));
 }
