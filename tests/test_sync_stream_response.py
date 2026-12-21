@@ -430,7 +430,7 @@ async def test_manual_streaming_on_every_protocol(serve, pki, kind, mode):
                     async with c.stream("GET", base + path) as r:
                         assert r.status_code == 200
                         with pytest.raises(WirehawkError):
-                            await r.aread()
+                            await r.read()
                 assert (await c.get(base + "/ok")).text == "ok"
 
 

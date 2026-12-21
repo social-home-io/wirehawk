@@ -218,7 +218,7 @@ def test_sync_test_client_reads_a_sync_stream(mode: ExecutionMode) -> None:
 async def test_test_client_reads_a_sync_stream() -> None:
     async with TestClient(make_app()) as client:
         async with client.stream("GET", "/stream") as r:
-            assert b"".join([chunk async for chunk in r.aiter_bytes()]) == b"chunk0;chunk1;chunk2;"
+            assert b"".join([chunk async for chunk in r.iter_bytes()]) == b"chunk0;chunk1;chunk2;"
 
 
 def test_sync_server_context_manager() -> None:
