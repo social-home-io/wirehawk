@@ -37,6 +37,7 @@ class H1ClientConn final : public ClientConn {
  private:
   friend struct H1ClientCallbacks;
   void pull_upload();
+  void write_failed(Error e);
   void do_read();
   void on_read(const asio::error_code& ec, size_t n);
   void finish_response();
@@ -61,6 +62,7 @@ class H1ClientConn final : public ClientConn {
   bool writing_ = false;  // request bytes still being written (write vs read timeout)
   bool write_deadline_ = false;  // the armed deadline is the write (not the read) timeout
   bool got_bytes_ = false;
+  Error write_error_;  // sending the request failed; reported if no response arrived before
   uint64_t served_ = 0;
 
   std::string field_, value_, reason_;

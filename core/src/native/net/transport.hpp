@@ -30,6 +30,12 @@ class Transport : public ByteStream, public std::enable_shared_from_this<Transpo
   // socket open (the caller may still half-close and read it); `done` runs
   // once it was written or failed. Plain TCP: `done` runs at once.
   virtual void send_close_notify(std::function<void()> done) { done(); }
+  // A write failed, but what the peer sent before may still be read. Ends our
+  // side of the connection, so that a peer that is still there closes it too.
+  void stop_sending() {
+    asio::error_code ec;
+    socket().shutdown(tcp::socket::shutdown_send, ec);
+  }
 
   IoThread& io() noexcept override { return io_; }
   std::string remote_address();
