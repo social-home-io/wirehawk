@@ -48,7 +48,13 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   to the host of `base_url`, otherwise to the host of the first request the
   client sends (before any redirect), and are only sent there, over https only
   if that URL is https. The first request decides this even if the jar is
-  empty at that time, and `client.cookies.clear()` doesn't change it. With a
+  empty at that time, and `client.cookies.clear()` doesn't change it. It also
+  decides if it fails: the jar is bound when the headers are prepared, before
+  the lookup, the `address_filter` and the connection, so a refused or
+  unreachable URL still becomes the origin. If the first URL is not yours to
+  choose, bind the jar up front, with `base_url` or
+  `client.cookies.bind(URL.parse("https://api.example.com"))`, or name the host
+  with `domain=` (and `secure=True` for https only). With a
   client that talks to several hosts, such as the shared
   `SyncClient.default()` / `AsyncClient.default()`, set the cookies of other
   hosts with `domain=`:

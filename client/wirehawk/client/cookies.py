@@ -152,6 +152,11 @@ class CookieJar:
     otherwise the first URL a request goes to (before any redirect), whether or
     not the jar holds cookies by then. A jar used on its own is bound by
     :meth:`bind` or by the first lookup (:meth:`cookies_for`, :meth:`header_for`).
+    A client looks the cookies up when it prepares the headers, so a first
+    request that is then refused (``address_filter``) or fails (resolver,
+    connection) binds the jar as well. If others choose the first URL, use
+    ``base_url``, :meth:`bind` or ``domain=`` (with ``secure=True`` for https
+    only) before.
     The first binding stays, also after :meth:`clear`. Such cookies become
     host-only cookies for that host (``Secure`` when it is https), so they are
     never sent to another host, e.g. after a cross-origin redirect, nor over
@@ -189,8 +194,8 @@ class CookieJar:
         """Scheme, host and port of the URL domain-less cookies are bound to.
 
         ``None`` until the jar is bound: by :meth:`bind` (a client does so with
-        its ``base_url``), otherwise by the first request or lookup. Never
-        changes afterwards; :meth:`clear` keeps it. It holds no credentials,
+        its ``base_url``), otherwise by the first request, whether or not it
+        succeeds, or lookup. Never changes afterwards; :meth:`clear` keeps it. It holds no credentials,
         path, query or fragment of that URL.
         """
         return self._origin
