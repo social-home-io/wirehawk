@@ -103,10 +103,10 @@ def accepts(address: str, port: int) -> bool:
 
 
 @contextmanager
-def reserved_ipv4_port(address: str) -> Iterator[int]:
+def reserved_ipv4_port() -> Iterator[int]:
     """A port nothing listens on over IPv4: no parallel test can take it, nor can a server bind it."""
     with socket.socket() as s:
-        s.bind((address, 0))
+        s.bind(("127.0.0.1", 0))
         yield s.getsockname()[1]
 
 
@@ -191,7 +191,7 @@ def test_all_interfaces(host: str, ipv4_client: str) -> None:
 @needs_ipv6
 @pytest.mark.parametrize("host", ["", "::"])
 def test_ipv6_only_wildcard(host: str) -> None:
-    with reserved_ipv4_port("0.0.0.0") as port, running(config(ListenConfig(host=host, port=port, ipv6_only=True))):
+    with reserved_ipv4_port() as port, running(config(ListenConfig(host=host, port=port, ipv6_only=True))):
         assert accepts("::1", port)
         assert not accepts("127.0.0.1", port)
 
@@ -199,7 +199,7 @@ def test_ipv6_only_wildcard(host: str) -> None:
 @needs_ipv6
 def test_ipv6_only_name(names) -> None:
     names["both.test"] = ["127.0.0.1", "::1"]
-    with reserved_ipv4_port("127.0.0.1") as port:
+    with reserved_ipv4_port() as port:
         with running(config(ListenConfig(host="both.test", port=port, ipv6_only=True))):
             assert accepts("::1", port)
             assert not accepts("127.0.0.1", port)
