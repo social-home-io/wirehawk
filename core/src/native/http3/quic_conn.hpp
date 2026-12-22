@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "http3/quic_util.hpp"
+#include "tls/tls.hpp"
 
 namespace wh::h3 {
 
@@ -74,6 +75,9 @@ class QuicConnBase {
   IoThread& io_;
   ngtcp2_conn* conn_ = nullptr;
   nghttp3_conn* h3_ = nullptr;
+  // Outlives ssl_, whose callbacks point to it. A server listener may switch
+  // to another context meanwhile.
+  std::shared_ptr<TlsContext> tls_;
   SSL* ssl_ = nullptr;
   ngtcp2_crypto_conn_ref conn_ref_{};
   ngtcp2_ccerr last_error_{};

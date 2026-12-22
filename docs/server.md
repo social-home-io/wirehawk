@@ -217,9 +217,11 @@ server.stop()  # graceful: shutdown hooks, grace period, cleanup hooks
 | --- | --- | --- |
 | `start()` | `await server.start()` | `server.start()` |
 | `stop()` | `await server.stop()` (does nothing if not running) | `server.stop()` |
+| `reload_tls()` | `await server.reload_tls()` (see [below](renewing-tls-certificates)) | `server.reload_tls()` |
 | `serve_forever()` | starts if needed, serves until `request_stop()`, `stop()` or cancellation, then stops | starts if needed, serves until `request_stop()` or `stop()`, then stops |
 | `run()` | `serve_forever()` with SIGINT/SIGTERM handlers on the running loop | `serve_forever()` with SIGINT/SIGTERM handlers; forks worker processes when `WorkersConfig.processes > 1` |
 
+On SIGHUP, `run()` [reloads the TLS certificates](renewing-tls-certificates).
 Both `run()` methods restore the signal handlers they replaced when they
 return, including `SIG_IGN` and (`AsyncServer`) a handler the loop had for
 the signal.
@@ -303,6 +305,96 @@ Worker processes (`WorkersConfig.processes > 1`) are forked by
 `AsyncServer.run()` raises `TypeError` for them, because a process with a
 running event loop cannot fork safely; `start()` and `serve_forever()` of
 either class serve in the current process.
+
+(renewing-tls-certificates)=
+### Renewing TLS certificates
+
+`reload_tls()` replaces the certificate of a running server. It reads the
+files named in `ListenConfig.tls` again (certificate, key and client CAs) and
+uses them for new connections, on every TLS listener and for HTTP/3 too. Open
+connections and WebSockets carry on untouched, also those of clients whose CA
+is no longer in the file.
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+from wirehawk import TLSError
+
+try:
+    await server.reload_tls()
+except TLSError as exc:
+    print(f"still using the old certificate: {exc}")
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk import TLSError
+
+try:
+    server.reload_tls()
+except TLSError as exc:
+    print(f"still using the old certificate: {exc}")
+```
+
+:::
+::::
+
+- It is all or nothing: if any file is missing, unreadable or doesn't match
+  its key, it raises `TLSError` and every listener keeps what it has.
+- Replace the files before the reload, not during it. A certificate and key
+  that don't match yet are refused, and the old ones stay in use.
+- It raises `RuntimeError` if the server is not running or has no TLS
+  listener.
+- Handlers may call it. `run_app()` and `app.run()` use a `SyncServer`; to
+  call its `reload_tls()`, create the server yourself and use `run()`. From an
+  `async def` handler of that server, call it with
+  `await asyncio.to_thread(server.reload_tls)`, as it blocks while it reads the
+  files.
+- Certificates given as `cert_data`, `key_data` or `pkcs12_data` stay as they
+  are. Clients can't resume TLS sessions from before the reload; they make a
+  full handshake.
+
+**SIGHUP** does the same for a server started with `run()`, `app.run()` or
+`run_app()`, so an ACME client's deploy hook needs no code in the application:
+
+```bash
+certbot renew --deploy-hook "systemctl kill -s HUP --kill-whom=main my-app.service"
+```
+
+The result is logged to `wirehawk.web`; a failed reload keeps the old
+certificate. Every `run()` treats the signal alike, in each execution mode,
+with or without worker processes:
+
+- SIGHUP never ends the server, also not when its terminal is closed. Stop it
+  with SIGINT or SIGTERM. Without a TLS listener there is nothing to reload,
+  and the server only logs that.
+- If the application installed its own SIGHUP handler before `run()`, the
+  server starts the reload and then calls that handler. The exception is one
+  installed with `loop.add_signal_handler()` on uvloop, which doesn't let the
+  server call it: that handler stays, the server logs a warning, and the
+  handler has to call `reload_tls()`.
+- A handler installed later, such as in a startup hook, replaces the server's
+  in that process.
+- Before `run()` has started, SIGHUP does what it does in any Python process:
+  it ends it.
+
+As with SIGINT and SIGTERM, only a `run()` on the main thread can handle the
+signal. `start()` and `serve_forever()` don't touch signal handlers: call
+`reload_tls()` there. Windows has no SIGHUP.
+
+With worker processes, send SIGHUP to the main process, which tells every
+worker to reload. The application's own handler is called in each process that
+gets the signal, so only in the main process here. `SyncServer.reload_tls()` checks the files, then tells every worker, too,
+from the main process or from a handler in any worker. It returns without
+waiting for the workers, so for a moment some may still use the old
+certificate. A worker that is restarted reads the files as they are then.
 
 ## Sync and async classes
 

@@ -285,6 +285,7 @@ class H3Listener final : public Http3Listener {
   Error bind(const std::string& addr, uint16_t port, bool reuse_port);
   void start() override;
   void stop() override;
+  void set_tls(std::shared_ptr<TlsContext> t) override { tls.set(std::move(t)); }
   uint16_t port() const noexcept override { return port_; }
   bool stopping() const noexcept { return stopping_; }
 
@@ -301,7 +302,7 @@ class H3Listener final : public Http3Listener {
 
   std::shared_ptr<ServerCore> core;
   IoThread& io;
-  std::shared_ptr<TlsContext> tls;
+  TlsSlot tls;
   std::shared_ptr<UdpSocket> sock_holder;
   UdpSocket& sock;
   uint8_t reset_secret[32];

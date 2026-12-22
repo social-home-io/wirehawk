@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import itertools
 import logging
 import os
 import signal
@@ -26,6 +27,8 @@ from .config import ExecutionMode, ListenConfig, ServerConfig
 from .middleware import _is_async_middleware
 
 if TYPE_CHECKING:
+    from types import FrameType
+
     from .app import Application
 
 __all__ = ["AsyncServer", "BoundAddress", "Server", "SyncServer", "run_app"]
@@ -90,6 +93,12 @@ class Server:
         self._lifecycle_thread: int | None = None
         #: The task running an AsyncServer start()/stop() (it holds the lifecycle lock).
         self._lifecycle_task: asyncio.Task[Any] | None = None
+        #: One TLS reload at a time: a slow one must not put back files older than the last one read.
+        self._tls_lock = threading.Lock()
+        #: A SIGHUP reload asked for before the server runs (its start may have read the old files).
+        self._tls_reload_pending = False
+        #: A SIGHUP reload waits for its turn: it will read the files, so further signals need none.
+        self._tls_reload_queued = False
 
     @property
     def mode(self) -> ExecutionMode:
@@ -113,6 +122,16 @@ class Server:
         self._stop_requested = True
         self._wake()
 
+    def _signal_callbacks(self) -> dict[signal.Signals, Callable[[], None]]:
+        """What ``run()`` does on signals: stop on SIGINT/SIGTERM, reload the certificates on SIGHUP."""
+        callbacks: dict[signal.Signals, Callable[[], None]] = {
+            signal.SIGINT: self.request_stop,
+            signal.SIGTERM: self.request_stop,
+        }
+        if _SIGHUP is not None:
+            callbacks[_SIGHUP] = self._request_tls_reload
+        return callbacks
+
     def _wake(self) -> None:
         """Wake a waiting ``serve_forever()`` (a stop request, or the server was stopped)."""
         # serve_forever() sets the loop before the event and clears it after: read both once.
@@ -122,6 +141,59 @@ class Server:
                 loop.call_soon_threadsafe(event.set)
         elif isinstance(event, threading.Event):
             event.set()
+
+    # ------------------------------------------------------------ TLS reload
+    @property
+    def _has_tls(self) -> bool:
+        return any(spec.tls is not None for spec in self.config.listen)
+
+    def _build_tls(self) -> list[tuple[_core.TlsContext | None, _core.TlsContext | None]]:
+        """The TLS contexts of every listener, from the files as they are now."""
+        if not self._has_tls:
+            raise RuntimeError("the server has no TLS listener")
+        built = [self.config.build_tls(spec) for spec in self.config.listen]
+        return [(tls.tcp, tls.quic) for tls in built]
+
+    def _reload_tls(self) -> None:
+        """Blocking ``reload_tls()`` of the server in this process."""
+        with self._tls_lock:
+            self._tls_reload_queued = False  # the files are read from here on
+            native = self._native
+            if native is None:
+                raise RuntimeError("server is not running")
+            native.set_tls(self._build_tls())
+        log.info("reloaded the TLS certificates")
+
+    def _request_tls_reload(self) -> None:
+        """Reload on SIGHUP: on a thread of its own, never blocking; errors are logged."""
+        # Set before looking at _native, which a starting server sets before it looks at this.
+        self._tls_reload_pending = True
+        if self._native is not None:
+            self._run_pending_tls_reload()
+
+    def _run_pending_tls_reload(self) -> None:
+        if not self._tls_reload_pending:
+            return
+        self._tls_reload_pending = False
+        if self._tls_reload_queued:
+            return
+        self._tls_reload_queued = True
+        try:
+            threading.Thread(target=self._reload_tls_logged, name="wirehawk-tls-reload", daemon=True).start()
+        except RuntimeError as exc:  # no more threads: must not end the server from a signal handler
+            self._tls_reload_queued = False
+            log.error("TLS reload failed, keeping the current certificates: %s", exc)
+
+    def _reload_tls_logged(self) -> None:
+        if not self._has_tls:
+            self._tls_reload_queued = False
+            log.info("nothing to reload: the server has no TLS listener")
+            return
+        try:
+            self._reload_tls()
+        except Exception as exc:
+            if self._native is not None:  # not when it was stopped meanwhile
+                log.error("TLS reload failed, keeping the current certificates: %s", exc)
 
     # ------------------------------------------------------------ calls from the server's own code
     def _own_caller(self) -> bool:
@@ -197,6 +269,7 @@ class Server:
 
     def _listen(self, native: _core.Server) -> None:
         self.addresses.clear()
+        self._tls_reload_pending = False  # the files are read from here on
         for spec in self.config.listen:
             tls = self.config.build_tls(spec)
             port = native.listen(
@@ -252,6 +325,7 @@ class Server:
         self._native = native
         for addr in self.addresses:
             log.info("listening on %s%s", addr.url, " (+HTTP/3)" if addr.http3 else "")
+        self._run_pending_tls_reload()
 
     async def _stop_on_loop(self) -> None:
         """Graceful stop of an AUTO server, on its loop (see :meth:`AsyncServer.stop`)."""
@@ -334,6 +408,7 @@ class Server:
         self._native = native
         for addr in self.addresses:
             log.info("listening on %s (threaded)", addr.url)
+        self._run_pending_tls_reload()
 
     def _stop_threaded(self) -> None:
         """Run shutdown hooks, stop (waiting up to ``shutdown_grace``), run cleanup hooks (THREADED mode; blocks)."""
@@ -456,6 +531,22 @@ class AsyncServer(Server):
             finally:
                 self._stopping = False
 
+    async def reload_tls(self) -> None:
+        """Read the certificate files again and use them for new connections, without a restart.
+
+        Every TLS listener gets the certificate, key and client CAs that its
+        :class:`~wirehawk.TLSConfig` names, for HTTP/3 as well (files are read
+        again, ``*_data`` stays what it was). Open connections and WebSockets
+        carry on untouched. It is all or nothing: if a file is missing,
+        unreadable or doesn't match its key, :class:`~wirehawk.TLSError` is
+        raised and all listeners keep what they use now. Raises
+        ``RuntimeError`` if the server is not running or has no TLS listener.
+
+        Handlers and other tasks may call it at any time; the files are read
+        in a worker thread. :meth:`run` also reloads on SIGHUP.
+        """
+        await asyncio.to_thread(self._reload_tls)
+
     async def serve_forever(self) -> None:
         """Start (if needed) and serve until :meth:`request_stop`, :meth:`stop` or cancellation, then stop."""
         if self._native is None:
@@ -475,6 +566,7 @@ class AsyncServer(Server):
     async def run(self) -> None:
         """Serve until SIGINT/SIGTERM (or :meth:`request_stop`): :meth:`serve_forever` with signal handlers.
 
+        SIGHUP reloads the TLS certificates (:meth:`reload_tls`).
         The handlers are installed on the running loop where it supports them
         (the main thread, not on Windows); the previous signal handlers (also
         ``SIG_IGN`` and the loop's own) are restored afterwards. Worker
@@ -489,7 +581,7 @@ class AsyncServer(Server):
                 "use SyncServer(app).run() or app.run()"
             )
         self._stop_requested = False  # a fresh run: forget requests made before it
-        with _LoopSignalHandlers(self.request_stop):
+        with _LoopSignalHandlers(self._signal_callbacks()):
             await self.serve_forever()
 
 
@@ -534,6 +626,8 @@ class SyncServer(Server):
         self._run_stopped: threading.Event | None = None
         #: Wakes that run() (sets its own stop event): a foreign stop() hands the stop to it.
         self._run_wake: Callable[[], None] | None = None
+        #: While run() forks workers: their supervisor (set in the supervisor process and in the workers).
+        self._supervisor: WorkerSupervisor | None = None
 
     @contextlib.contextmanager
     def _lifecycle(self) -> Iterator[None]:
@@ -604,6 +698,34 @@ class SyncServer(Server):
         run_wake()
         run_stopped.wait()
 
+    def reload_tls(self) -> None:
+        """Read the certificate files again and use them for new connections, without a restart.
+
+        Every TLS listener gets the certificate, key and client CAs that its
+        :class:`~wirehawk.TLSConfig` names, for HTTP/3 as well (files are read
+        again, ``*_data`` stays what it was). Open connections and WebSockets
+        carry on untouched. It is all or nothing: if a file is missing,
+        unreadable or doesn't match its key, :class:`~wirehawk.TLSError` is
+        raised and all listeners keep what they use now. Raises
+        ``RuntimeError`` if the server is not running or has no TLS listener.
+
+        Handlers and other threads may call it at any time (it blocks while
+        it reads the files). :meth:`run` also reloads on SIGHUP.
+
+        With ``WorkersConfig.processes > 1`` it reloads every worker, called
+        in the supervisor or in a worker: it checks the files, then tells
+        the workers and returns without waiting for them.
+        """
+        supervisor = self._supervisor
+        if supervisor is None:
+            self._reload_tls()
+            return
+        self._build_tls()  # raises if the files are bad: the workers could only log it
+        with supervisor.pipes_lock:
+            if not supervisor.pipes:
+                raise RuntimeError("server is not running")
+            supervisor.reload_workers()
+
     def serve_forever(self) -> None:
         """Start (if needed) and serve until :meth:`request_stop` or :meth:`stop`, then stop."""
         event = threading.Event()
@@ -622,6 +744,7 @@ class SyncServer(Server):
     def run(self) -> None:
         """Serve until SIGINT/SIGTERM (or :meth:`request_stop`): :meth:`serve_forever` with signal handlers.
 
+        SIGHUP reloads the TLS certificates (:meth:`reload_tls`).
         The signal handlers are installed when called from the main thread
         and restored afterwards. Forks worker processes when
         ``WorkersConfig.processes > 1``. In ``AUTO`` mode the event loop runs
@@ -637,7 +760,7 @@ class SyncServer(Server):
         """One process: :meth:`serve_forever` with signal handlers (a worker process runs this)."""
         self._stop_requested = False  # a fresh blocking run: forget requests made before it
         if self.mode is ExecutionMode.THREADED:
-            with _SignalHandlers(self.request_stop):
+            with _SignalHandlers(self._signal_callbacks()):
                 self.serve_forever()
             return
         with asyncio.Runner(loop_factory=self.config.execution.loop_factory) as runner:
@@ -650,7 +773,7 @@ class SyncServer(Server):
         while ``run()`` serves, other threads' ``stop()`` calls hand the stop
         to it and never hold the lock while they wait for this loop.
         """
-        with _LoopSignalHandlers(self.request_stop):
+        with _LoopSignalHandlers(self._signal_callbacks()):
             event = asyncio.Event()
             self._stop_loop = asyncio.get_running_loop()
             self._stop_event = event
@@ -694,6 +817,10 @@ def _wake_loop_event(loop: asyncio.AbstractEventLoop, event: asyncio.Event) -> N
     """Set an asyncio ``event`` from another thread (a closed loop has nothing left to wake)."""
     with contextlib.suppress(RuntimeError):
         loop.call_soon_threadsafe(event.set)
+
+
+#: Not on Windows.
+_SIGHUP: signal.Signals | None = getattr(signal, "SIGHUP", None)
 
 
 def _running_loop() -> asyncio.AbstractEventLoop | None:
@@ -818,17 +945,35 @@ class _LoopThread:
         self._thread.join()
 
 
-class _SignalHandlers:
-    """Installs SIGINT/SIGTERM handlers in the main thread for blocking servers."""
+def _handler(
+    callback: Callable[[], None], previous: signal._HANDLER | None = None
+) -> Callable[[int, FrameType | None], None]:
+    """A signal handler that runs ``callback``, then a ``previous`` handler written in Python."""
 
-    def __init__(self, callback: Callable[[], None]) -> None:
-        self._callback = callback
+    def handle(signum: int, frame: FrameType | None) -> None:
+        callback()
+        if callable(previous):
+            previous(signum, frame)
+
+    return handle
+
+
+class _SignalHandlers:
+    """Installs signal handlers in the main thread for blocking servers.
+
+    SIGHUP also runs the handler that the application had installed before:
+    a reload doesn't replace what the application does on that signal.
+    """
+
+    def __init__(self, callbacks: dict[signal.Signals, Callable[[], None]]) -> None:
+        self._callbacks = callbacks
         self._previous: dict[int, signal._HANDLER] = {}
 
     def __enter__(self) -> _SignalHandlers:
         if threading.current_thread() is threading.main_thread():
-            for sig in (signal.SIGINT, signal.SIGTERM):
-                self._previous[sig] = signal.signal(sig, lambda *_: self._callback())
+            for sig, callback in self._callbacks.items():
+                chained = signal.getsignal(sig) if sig == _SIGHUP else None
+                self._previous[sig] = signal.signal(sig, _handler(callback, chained))
         return self
 
     def __exit__(self, *exc: object) -> None:
@@ -837,40 +982,57 @@ class _SignalHandlers:
                 signal.signal(sig, handler)
 
 
+def _loop_callback(handle: asyncio.Handle) -> Callable[[], None]:
+    """The callback of a loop's signal handler."""
+    # Handle has no public accessors; the Unix loops keep these attributes.
+    return functools.partial(getattr(handle, "_callback"), *handle._args)  # noqa: B009
+
+
 class _LoopSignalHandlers:
-    """Installs SIGINT/SIGTERM handlers on the running loop where it supports them; restores the previous ones.
+    """Installs signal handlers on the running loop where it supports them; restores the previous ones.
 
     Restored are the process-wide handlers (also ``SIG_IGN``) and handlers
     the loop had itself (when the loop shows them, as asyncio's Unix loops do).
+    SIGHUP also runs the handler that was there before, as in :class:`_SignalHandlers`.
+    A loop that hides its handlers (uvloop) keeps its own one for SIGHUP: it
+    could be neither called nor put back.
     """
 
-    def __init__(self, callback: Callable[[], None]) -> None:
-        self._callback = callback
+    def __init__(self, callbacks: dict[signal.Signals, Callable[[], None]]) -> None:
+        self._callbacks = callbacks
         self._loop: asyncio.AbstractEventLoop | None = None
         self._installed: list[tuple[signal.Signals, signal._HANDLER, asyncio.Handle | None]] = []
 
     def __enter__(self) -> _LoopSignalHandlers:
         loop = self._loop = asyncio.get_running_loop()
         loop_handlers = getattr(loop, "_signal_handlers", None)
-        for sig in (signal.SIGINT, signal.SIGTERM):
+        for sig, callback in self._callbacks.items():
             previous = signal.getsignal(sig)
             handle = loop_handlers.get(sig) if isinstance(loop_handlers, dict) else None
+            if not isinstance(handle, asyncio.Handle) or handle.cancelled():
+                handle = None
+            chained: signal._HANDLER = None
+            if sig == _SIGHUP:
+                if handle is None and getattr(previous, "__self__", None) is loop:
+                    log.warning("the event loop has a SIGHUP handler: call reload_tls() there to renew certificates")
+                    continue
+                chained = previous if handle is None else _handler(_loop_callback(handle))
             try:
-                loop.add_signal_handler(sig, self._callback)
+                loop.add_signal_handler(sig, _handler(callback, chained), sig, None)
             except (NotImplementedError, RuntimeError, ValueError):
                 continue  # not the main thread, or Windows: KeyboardInterrupt cancels the caller instead
-            self._installed.append((sig, previous, handle if isinstance(handle, asyncio.Handle) else None))
+            self._installed.append((sig, previous, handle))
         return self
 
     def __exit__(self, *exc: object) -> None:
         loop = self._loop
         assert loop is not None
         for sig, previous, handle in reversed(self._installed):
+            if handle is not None:
+                loop.add_signal_handler(sig, _loop_callback(handle))  # replaces ours
+                continue
             loop.remove_signal_handler(sig)
-            if handle is not None and not handle.cancelled():
-                # Handle has no public accessors; the Unix loops keep these attributes.
-                loop.add_signal_handler(sig, getattr(handle, "_callback"), *handle._args)  # noqa: B009
-            elif previous is not None:
+            if previous is not None:
                 signal.signal(sig, previous)
 
 
@@ -892,6 +1054,10 @@ class WorkerSupervisor:
 
     On SIGINT/SIGTERM the workers get SIGTERM; those still running
     ``shutdown_grace + WorkersConfig.kill_after`` seconds later get SIGKILL.
+    On SIGHUP all workers reload their TLS certificates. They are told
+    through one pipe per slot, which every process of the server can write to
+    and which outlives a worker: a reload asked for while a slot's worker is
+    being replaced reaches the new one.
     """
 
     server: SyncServer
@@ -904,6 +1070,12 @@ class WorkerSupervisor:
     sleep: Callable[[float], None] = field(init=False, default=time.sleep)
     #: Sends SIGKILL to the workers left after the shutdown deadline.
     killer: threading.Timer | None = field(init=False, default=None)
+    #: Per slot, the read and write end of the pipe that asks its worker to reload.
+    pipes: list[tuple[int, int]] = field(init=False, default_factory=list)
+    #: Keeps the pipes open while a ``reload_tls()`` call writes to them.
+    pipes_lock: threading.Lock = field(init=False, default_factory=threading.Lock)
+    #: The application's SIGHUP handler, which :meth:`run` replaced.
+    hangup: signal._HANDLER = field(init=False, default=None)
 
     def __post_init__(self) -> None:
         if not hasattr(os, "fork"):
@@ -919,7 +1091,16 @@ class WorkerSupervisor:
             try:
                 signal.signal(signal.SIGINT, signal.SIG_DFL)
                 signal.signal(signal.SIGTERM, signal.SIG_DFL)
-                SyncServer(self.server.app, self.config)._run_single()
+                if _SIGHUP is not None:
+                    # The application's own handler or, until the worker's is in place, none: it must not end here.
+                    signal.signal(_SIGHUP, self.hangup if callable(self.hangup) else signal.SIG_IGN)
+                self.pipes_lock = threading.Lock()  # a thread of the supervisor may have held it
+                worker = SyncServer(self.server.app, self.config)
+                worker._supervisor = self
+                threading.Thread(
+                    target=self._watch_pipe, args=(slot, worker), name="wirehawk-tls-reload-watch", daemon=True
+                ).start()
+                worker._run_single()
             except BaseException:
                 log.exception("worker %d crashed", os.getpid())
                 code = 1
@@ -929,6 +1110,29 @@ class WorkerSupervisor:
                 os._exit(code)
         self.children[pid] = slot
         self.slots.setdefault(slot, _SlotState()).started = self.clock()
+
+    def reload_workers(self) -> None:
+        """Ask every worker to reload its certificates (never blocks; for signal handlers, too)."""
+        for _, write_end in self.pipes:
+            with contextlib.suppress(BlockingIOError):  # full: its worker has not read earlier requests yet
+                os.write(write_end, b"r")
+
+    def _watch_pipe(self, slot: int, worker: SyncServer) -> None:
+        """In a worker: reload when asked to."""
+        read_end = self.pipes[slot][0]
+        while os.read(read_end, 65536):
+            worker._request_tls_reload()
+
+    def _open_pipes(self) -> None:
+        for _ in range(self.server.config.workers.processes):
+            self.pipes.append(os.pipe())
+            os.set_blocking(self.pipes[-1][1], False)
+
+    def _close_pipes(self) -> None:
+        with self.pipes_lock:
+            pipes, self.pipes = self.pipes, []
+            for fd in itertools.chain.from_iterable(pipes):
+                os.close(fd)
 
     def _restart_delay(self, slot: int) -> float | None:
         """Backoff before restarting ``slot``'s worker, or ``None`` to give the slot up."""
@@ -968,6 +1172,11 @@ class WorkerSupervisor:
 
         prev = {s: signal.signal(s, on_signal) for s in (signal.SIGINT, signal.SIGTERM)}
         try:
+            self._open_pipes()
+            self.server._supervisor = self
+            if _SIGHUP is not None:
+                self.hangup = prev[_SIGHUP] = signal.getsignal(_SIGHUP)
+                signal.signal(_SIGHUP, _handler(self.reload_workers, self.hangup))
             for slot in range(self.server.config.workers.processes):
                 self._spawn(slot)
             while self.children:
@@ -1000,8 +1209,11 @@ class WorkerSupervisor:
         finally:
             if self.killer is not None:
                 self.killer.cancel()
+            self.server._supervisor = None
             for s, h in prev.items():
-                signal.signal(s, h)
+                if h is not None:  # None: a handler not installed from Python (nothing to restore)
+                    signal.signal(s, h)
+            self._close_pipes()  # after the SIGHUP handler, which writes to them, is gone
 
     def _kill_stragglers(self) -> None:
         if self.children:

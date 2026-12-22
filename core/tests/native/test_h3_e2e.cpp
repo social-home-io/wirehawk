@@ -389,6 +389,43 @@ int main(int argc, char** argv) {
     if (c4.conn) c4.conn->close();
   }
 
+  // ---- set_tls: new connections get the new certificate, open ones and
+  // handshakes in progress keep the context they started with
+  {
+    TempCert renewed;
+    auto rtls = client_quic_tls(renewed.cert_pem());
+    H3CHECK(!server->server->set_tls({{nullptr, server_quic_tls(renewed)}}));
+    auto c2 = connect(cio, port, rtls, std::make_shared<Owner>());
+    H3CHECK(!c2.err && c2.conn);
+    if (c2.conn) c2.conn->close();
+    auto c3 = connect(cio, port, ctls, std::make_shared<Owner>());
+    H3CHECK(c3.err && c3.err.kind == ErrorKind::tls && !c3.conn);
+    auto r = request_async(cio, conn, make_req(port, "GET", "/hello")).get();
+    H3CHECK(!r.err && r.resp && r.resp->body == "hello");
+
+    // Refused as a whole: wrong number of listeners, TLS removed or added.
+    H3CHECK(server->server->set_tls({}));
+    H3CHECK(server->server->set_tls({{nullptr, nullptr}}));
+    H3CHECK(server->server->set_tls({{server_quic_tls(cert), server_quic_tls(cert)}}));
+
+    // Replaced contexts are freed while handshakes that use them are running.
+    std::atomic<bool> stop{false};
+    std::thread swapper([&] {
+      while (!stop.load()) H3CHECK(!server->server->set_tls({{nullptr, server_quic_tls(renewed)}}));
+    });
+    int ok = 0;
+    for (int i = 0; i < 100; ++i) {
+      auto c = connect(cio, port, rtls, std::make_shared<Owner>());
+      if (!c.err && c.conn) {
+        ++ok;
+        c.conn->close();
+      }
+    }
+    stop = true;
+    swapper.join();
+    H3CHECK(ok == 100);
+  }
+
   // ---- graceful stop: in-flight request completes, connection then closes
   {
     auto slow = request_async(cio, conn, make_req(port, "GET", "/slow?ms=400"));

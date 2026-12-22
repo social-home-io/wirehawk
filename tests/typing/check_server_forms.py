@@ -188,6 +188,7 @@ async def async_server() -> None:
     url_of(server)
     assert_type(await server.start(), None)
     assert_type(await server.stop(), None)
+    assert_type(await server.reload_tls(), None)
     assert_type(await server.serve_forever(), None)
     assert_type(await server.run(), None)
     server.start()  # type: ignore[unused-coroutine]
@@ -199,6 +200,7 @@ def sync_server() -> None:
     url_of(server)
     assert_type(server.start(), None)
     assert_type(server.stop(), None)
+    assert_type(server.reload_tls(), None)
     assert_type(server.serve_forever(), None)
     assert_type(server.run(), None)
     assert_type(app.make_sync_server(), SyncServer)

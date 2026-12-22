@@ -210,7 +210,7 @@ struct Server::TcpListener : std::enable_shared_from_this<TcpListener> {
       if (!self || ec == asio::error::operation_aborted || !self->acceptor.is_open()) return;
       if (!ec && !self->core->draining.load()) {
         auto sock = std::make_shared<tcp::socket>(std::move(s));
-        target->submit([self, target, sock] { self->core->serve_tcp(*target, std::move(*sock), self->tls); });
+        target->submit([self, target, sock] { self->core->serve_tcp(*target, std::move(*sock), self->tls.get()); });
       }
       if (ec && ec != asio::error::connection_aborted) {
         // EMFILE/ENFILE/ENOBUFS/ENOMEM and anything unexpected: back off
@@ -229,7 +229,8 @@ struct Server::TcpListener : std::enable_shared_from_this<TcpListener> {
   IoThread& io;
   tcp::acceptor acceptor;
   std::shared_ptr<ServerCore> core;
-  std::shared_ptr<TlsContext> tls;
+  TlsSlot tls;  // null: plaintext
+  std::shared_ptr<Http3Listener> h3;  // the QUIC listener on the same port, if any
 };
 
 Server::Server(std::shared_ptr<Engine> engine, ServerConfig cfg, RequestHandler handler)
@@ -292,6 +293,7 @@ Error Server::listen(const ListenSpec& spec, uint16_t& bound) {
     bound = port;
     listeners_.push_back(l);
     if (h3) {
+      l->h3 = h3;
       h3_listeners_.push_back(h3);
       // Advertise the first QUIC endpoint on h1/h2 responses (RFC 7838)
       // unless the application configured its own Alt-Svc value.
@@ -311,6 +313,24 @@ void Server::start() {
     l->io.submit([lp] { lp->accept(); });
   }
   for (auto& h : h3_listeners_) h->start();
+}
+
+Error Server::set_tls(const std::vector<ListenerTls>& contexts) {
+  if (contexts.size() != listeners_.size())
+    return Error::make(ErrorKind::invalid, "set_tls needs the TLS contexts of every listener");
+  for (size_t i = 0; i < contexts.size(); ++i) {
+    auto& l = *listeners_[i];
+    if (!contexts[i].tcp != !l.tls.get() || !contexts[i].quic != !l.h3)
+      return Error::make(ErrorKind::invalid, "TLS cannot be turned on or off on a running listener");
+    if (l.h3)
+      if (Error e = Http3Listener::prepare_tls(contexts[i].quic)) return e;
+  }
+  // Nothing below can fail.
+  for (size_t i = 0; i < contexts.size(); ++i) {
+    listeners_[i]->tls.set(contexts[i].tcp);
+    if (listeners_[i]->h3) listeners_[i]->h3->set_tls(contexts[i].quic);
+  }
+  return {};
 }
 
 void Server::stop(double grace, std::function<void()> done) {

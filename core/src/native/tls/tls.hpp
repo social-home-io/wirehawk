@@ -4,6 +4,7 @@
 #include <openssl/ssl.h>
 
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -55,7 +56,10 @@ struct TlsInfo {
   bool session_reused = false;
 };
 
-class TlsContext {
+// Shared ownership comes from the object itself (enable_shared_from_this), so
+// a reference taken from Python does not hold the Python object: the last one
+// may be dropped on an I/O thread, which must not wait for the GIL.
+class TlsContext : public std::enable_shared_from_this<TlsContext> {
  public:
   ~TlsContext();
   static std::shared_ptr<TlsContext> create(const TlsOptions& opts, Error& err);
@@ -80,6 +84,25 @@ class TlsContext {
 
   friend int alpn_select_cb(SSL*, const unsigned char**, unsigned char*, const unsigned char*,
                             unsigned int, void*);
+};
+
+// The context a listener gives to new connections. Replaced while the server
+// runs (any thread); every connection keeps the context it started with.
+class TlsSlot {
+ public:
+  explicit TlsSlot(std::shared_ptr<TlsContext> ctx) : ctx_(std::move(ctx)) {}
+  std::shared_ptr<TlsContext> get() const {
+    std::lock_guard lk(mu_);
+    return ctx_;
+  }
+  void set(std::shared_ptr<TlsContext> ctx) {
+    std::lock_guard lk(mu_);
+    ctx_.swap(ctx);  // the old context is released after the lock
+  }
+
+ private:
+  mutable std::mutex mu_;
+  std::shared_ptr<TlsContext> ctx_;
 };
 
 }  // namespace wh
