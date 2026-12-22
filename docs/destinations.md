@@ -131,18 +131,19 @@ else:
         r = client.get(url)
 ```
 
-Without `strict`, `URL.parse` repairs what a browser would. With it, such
-text raises `InvalidURL`, and `error` is the WHATWG validation error:
+Without `strict`, `URL.parse` repairs what a browser would. With it, text
+that leaves room for another destination or path raises `InvalidURL`, and
+`error` is the WHATWG validation error:
 
 | `error` | Refused, for example |
 | --- | --- |
-| `invalid-reverse-solidus` | `http://ex.com\@evil.com/` |
+| `invalid-reverse-solidus` | a backslash before the query or fragment: `http://ex.com\@evil.com/` |
 | `special-scheme-missing-following-solidus` | `http:ex.com/a`, `http:///ex.com/` |
 | `invalid-credentials` | any user-info, also an empty one: `http://@ex.com/` |
 | `host-missing` | `http://`, `http://:80/` |
 | `port-invalid`, `port-out-of-range` | `http://ex.com:8x/`, `http://ex.com:65536/` |
 | `missing-scheme-non-relative-URL` | relative references: `/a`, `//ex.com/` |
-| `invalid-URL-unit` | whitespace, control characters, `%` without two hex digits, and characters to be percent-encoded: `?a[]=1`, `/<x>` |
+| `invalid-URL-unit` | whitespace, ASCII control characters and lone surrogates, anywhere in the text |
 
 The remaining names are wirehawk's own, for text that the standard accepts
 without an error or that the parser refuses without saying why:
@@ -157,10 +158,17 @@ without an error or that the parser refuses without saying why:
 
 Letter case, internationalised host names (IDNA), an explicit default port,
 the notation of an IPv6 address and plain dot segments (`/a/../b`) are still
-normalised. So are a missing path (`/`), an empty `?` or `#` (dropped), and
-non-ASCII characters after the host and `'` in the query (percent-encoded). The message
-of `InvalidURL` quotes the start of the URL without its user-info but with
-its query, so log `error` if the query may hold a token.
+normalised. A missing path becomes `/`, and an empty `?` or `#` is dropped.
+
+Links often hold characters after the host that the standard calls invalid
+or that need percent-encoding. They can't change the destination, so they are
+accepted and sent as a browser sends them: `<` or `é` is percent-encoded,
+while `?x[]=1`, `a|b`, a stray `%` and a backslash in the query stay as they
+are. A check on the path must look at the returned `URL`, where dot segments
+are resolved.
+
+The message of `InvalidURL` quotes the start of the URL without its
+user-info but with its query, so log `error` if the query may hold a token.
 
 Strict parsing says nothing about where a host name leads: use
 `address_filter` for that. Redirects are resolved without `strict`, so vet
