@@ -169,6 +169,7 @@ async def test_large_answer_to_a_failed_upload_reaches_the_caller(sync) -> None:
     size = queued + (1 << 19)
 
     def refuse(conn: Any) -> None:
+        conn.settimeout(1)  # small socket buffers don't take it all: reset the connection anyway
         refuse_h1(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: %d\r\n\r\n" % size + b"x" * size)(conn)
         time.sleep(0.3)  # the client has paused reading when the reset comes
 
@@ -215,7 +216,12 @@ async def test_upload_failing_on_a_kept_alive_connection(sync, method, streamed,
         ok = refuse_h1(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
         ok(conn)
         if first:
-            refuse_h1(b"")(conn)  # the second request: reset while its body is sent
+            got = b""  # the second request: reset while its body is sent, so after some of it came
+            while not got.partition(b"\r\n\r\n")[2]:
+                data = conn.recv(4096)
+                if not data:
+                    return
+                got += data
 
     config = ClientConfig(trust_env=False, limits=Limits(pool_shards=1), timeout=Timeout(read=10, write=10))
 
