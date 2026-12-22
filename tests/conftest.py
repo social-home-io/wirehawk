@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import ipaddress
+import socket
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -189,6 +190,34 @@ def serve() -> ServeFn:
         return ServerThread(app, base)
 
     return make
+
+
+def _reserved_tcp_port(*, reuse_port: bool) -> Iterator[int]:
+    """Reserve a TCP port that refuses new connections on Linux and macOS."""
+    # XNU silently drops SYNs matching a bound, unconnected socket (TCPS_CLOSED).
+    # An established connection holds its source port against other pytest workers
+    # but only matches its own peer. New dials to that port get a reset.
+    with socket.create_server(("127.0.0.1", 0)) as listener, socket.socket() as client:
+        listener.settimeout(2)
+        client.settimeout(2)
+        if reuse_port:
+            client.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        client.bind(("127.0.0.1", 0))
+        client.connect(listener.getsockname())
+        with listener.accept()[0]:
+            yield int(client.getsockname()[1])
+
+
+@pytest.fixture
+def refused_port() -> Iterator[int]:
+    yield from _reserved_tcp_port(reuse_port=False)
+
+
+@pytest.fixture
+def worker_port() -> Iterator[int]:
+    # Only the workers (which also set SO_REUSEPORT) listen on this port.
+    # Before they start, connection probes should be refused immediately.
+    yield from _reserved_tcp_port(reuse_port=True)
 
 
 @pytest.fixture

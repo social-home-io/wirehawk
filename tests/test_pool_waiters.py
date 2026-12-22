@@ -16,6 +16,7 @@ Every behaviour is checked on both SyncClient and AsyncClient (the ``kind`` fixt
 from __future__ import annotations
 
 import asyncio
+import errno
 import resource
 import socket
 import threading
@@ -109,11 +110,14 @@ async def outcome(task: asyncio.Task[Response], started: float) -> tuple[type[Ba
     return r.status_code, time.monotonic() - started
 
 
-def refused_port() -> int:
-    """A local port nothing listens on (connects are refused at once)."""
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
+def test_refused_port_is_reserved(refused_port: int) -> None:
+    endpoint = ("127.0.0.1", refused_port)
+    with socket.socket() as competitor, pytest.raises(OSError) as error:
+        competitor.bind(endpoint)
+    assert error.value.errno == errno.EADDRINUSE
+    with socket.socket() as probe, pytest.raises(ConnectionRefusedError):
+        probe.settimeout(1)
+        probe.connect(endpoint)
 
 
 def pin_to_loopback(host: str, port: int) -> list[str]:
@@ -125,7 +129,7 @@ def allow_all(host: str, address: Any, port: int) -> bool:
 
 
 @contextmanager
-def stalling_server() -> Iterator[int]:
+def stalling_server(*, accepted: threading.Event | None = None) -> Iterator[int]:
     """Accepts TCP connections and never says a word: a TLS handshake to it hangs."""
     srv = socket.create_server(("127.0.0.1", 0))
     held: list[socket.socket] = []
@@ -136,6 +140,8 @@ def stalling_server() -> Iterator[int]:
         while not stop.is_set():
             try:
                 held.append(srv.accept()[0])
+                if accepted is not None:
+                    accepted.set()
             except OSError:
                 continue
 
@@ -153,29 +159,30 @@ def stalling_server() -> Iterator[int]:
 
 # ---------------------------------------------------------------- slots freed on another origin
 # How the two origins are reached: plain (IP literals, getaddrinfo), pinned by a
-# custom resolver, pinned through address_filter.
+# custom resolver, pinned through address_filter. The scheme and port already
+# distinguish the origins. Dial only the reserved address (localhost may try ::1).
 ROUTES: dict[str, tuple[tuple[str, str], dict[str, Any]]] = {
-    "plain": (("127.0.0.1", "localhost"), {}),
+    "plain": (("127.0.0.1", "127.0.0.1"), {}),
     "resolver": (("a.test", "b.test"), {"resolver": pin_to_loopback}),
-    "filter": (("127.0.0.1", "localhost"), {"address_filter": allow_all}),
+    "filter": (("127.0.0.1", "127.0.0.1"), {"address_filter": allow_all}),
 }
 
 
 @pytest.mark.parametrize("route", list(ROUTES))
-async def test_failed_dial_wakes_requests_for_other_origins(kind: str, route: str) -> None:
+async def test_failed_dial_wakes_requests_for_other_origins(kind: str, route: str, refused_port: int) -> None:
     """max_connections=1, two origins: the second origin's request waits for the
     slot held by the first one's dial, and gets it when that dial fails. (It used
     to stay queued until its pool timeout: only the failed dial's own origin was
     looked at again.)"""
     (first, second), extra = ROUTES[route]
-    refused = refused_port()
-    with stalling_server() as stall:
+    accepted = threading.Event()
+    with stalling_server(accepted=accepted) as stall:
         async with driver(kind, limits=Limits(max_connections=1), timeout=Timeout(connect=5, pool=5), **extra) as c:
             started = time.monotonic()
             # TLS handshake that never completes: the dial holds the slot until 0.3 s.
             a = c.start(f"https://{first}:{stall}/", timeout=Timeout(connect=0.3, pool=5))
-            await asyncio.sleep(0.1)
-            b = c.start(f"http://{second}:{refused}/")
+            assert await asyncio.to_thread(accepted.wait, 2)
+            b = c.start(f"http://{second}:{refused_port}/")
             results = await asyncio.gather(outcome(a, started), outcome(b, started))
     assert [r[0] for r in results] == [ConnectTimeout, ConnectError]
     assert results[1][1] < 3.0, results  # a hang lasts pool + connect = 10 s
@@ -200,7 +207,7 @@ async def test_many_origins_through_one_shard(kind: str) -> None:
 
 
 @pytest.mark.parametrize("target", ["refused", "stalled"])
-async def test_many_origins_with_default_shards(kind: str, target: str) -> None:
+async def test_many_origins_with_default_shards(kind: str, target: str, refused_port: int) -> None:
     """The reported scenario with the default pool shards (one per engine thread,
     each with its share of max_connections): 50 distinct origins pinned by a
     resolver that takes a moment, connects refused (or 16, stalled for 0.3 s). Every
@@ -218,7 +225,7 @@ async def test_many_origins_with_default_shards(kind: str, target: str) -> None:
 
     chosen = resolver if kind == "sync" else async_resolver  # the sync client takes no coroutine function
     with stalling_server() as stall:
-        url = f"http://priv{{}}.test:{refused_port()}/" if target == "refused" else f"https://priv{{}}.test:{stall}/"
+        url = f"http://priv{{}}.test:{refused_port}/" if target == "refused" else f"https://priv{{}}.test:{stall}/"
         async with driver(
             kind,
             one_shard=False,

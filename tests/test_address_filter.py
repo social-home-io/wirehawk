@@ -828,8 +828,7 @@ def test_idle_lookup_threads_exit(monkeypatch) -> None:
 @pytest.mark.parametrize("total_first", [True, False])
 @pytest.mark.parametrize("system", [True, False])
 async def test_lookup_uses_earlier_deadline(kind: str, fake_dns, total_first: bool, system: bool) -> None:
-    # Allow time to reach DNS even on slow runners. The elapsed bound must
-    # still beat both the later deadline and the 2 s DNS answer.
+    # The elapsed bound must beat both the later deadline and the 2 s DNS answer.
     timeout = Timeout(connect=2 if total_first else 0.4, total=0.4 if total_first else 2)
     cancelled = False
 
@@ -849,9 +848,13 @@ async def test_lookup_uses_earlier_deadline(kind: str, fake_dns, total_first: bo
     fake_dns({"svc.test": ["127.0.0.1"]}, {"svc.test": 2})
     resolver = None if system else slow_async if kind == "async" else slow_sync
     async with driver(kind, resolver=resolver, address_filter=lambda *_: True, timeout=timeout) as c:
+        # Build the pool before starting the clock. Otherwise a slow first use
+        # can exhaust total before DNS starts, with no lookup timeout as cause.
+        url = "http://svc.test/"
+        c.client._pool_for(c.client._merge_url(url))
         start = time.monotonic()
         with pytest.raises(TotalTimeout if total_first else ConnectTimeout) as info:
-            await c.get("http://svc.test/")
+            await c.get(url)
         assert time.monotonic() - start < 1.5
     if total_first:
         assert isinstance(info.value.__cause__, ConnectTimeout)
