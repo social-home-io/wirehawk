@@ -129,8 +129,8 @@ async def test_ring_wait_without_fd_watch(monkeypatch):
     assert await _files._completion(Pending()) == b"ok"
 
 
-@pytest.mark.parametrize("fail", [True, False])
-async def test_cancel_pending_ring_read(fail):
+@pytest.mark.parametrize("failure", ["read", "teardown", None])
+async def test_cancel_pending_ring_read(failure):
     import os
 
     read_fd, write_fd = os.pipe()
@@ -147,7 +147,10 @@ async def test_cancel_pending_ring_read(fail):
 
         def finish(self):
             loop.call_soon_threadsafe(drained.set)
-            if fail:
+            if failure == "teardown":
+                self.fd = -1
+                return None
+            if failure == "read":
                 raise OSError("read failed while cancelling")
             return b"ok"
 

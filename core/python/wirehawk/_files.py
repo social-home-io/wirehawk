@@ -65,17 +65,20 @@ async def _completion(ring: _core.FileRing) -> bytes | None:
         return ring.finish()
     loop = asyncio.get_running_loop()
     ready = asyncio.Event()
+    fd = ring.fd
     try:
-        loop.add_reader(ring.fd, ready.set)
+        loop.add_reader(fd, ready.set)
     except (NotImplementedError, OSError):
         return await _wait(loop.run_in_executor(None, ring.finish))
     try:
-        await ready.wait()
+        try:
+            await ready.wait()
+        finally:
+            # A failed drain can close the ring and make its fd reusable.
+            loop.remove_reader(fd)
     except asyncio.CancelledError:
         await asyncio.gather(loop.run_in_executor(None, ring.finish), return_exceptions=True)
         raise
-    finally:
-        loop.remove_reader(ring.fd)
     return ring.finish()
 
 
