@@ -2,6 +2,7 @@
 #include "bind_common.hpp"
 
 #include <fcntl.h>
+#include <utility>
 #include "server/server.hpp"
 #include "worker_pool.hpp"
 
@@ -181,16 +182,14 @@ void op_sync(Op&& op) {
   if (e) raise_error(e);
 }
 
-// Duplicates `fd`: the caller keeps (and closes) its own.
-std::shared_ptr<wh::FileBody> file_body(int fd, int64_t offset, int64_t length, size_t chunk) {
-  if (offset < 0 || length < 0 || chunk == 0) throw nb::value_error("invalid file range or chunk size");
-  int own = ::fcntl(fd, F_DUPFD_CLOEXEC, 0);
-  if (own < 0) {
-    PyErr_SetFromErrno(PyExc_OSError);
-    throw nb::python_error();
+// Part of a file to send; `body` is gone once a response took it.
+struct FileRange {
+  std::shared_ptr<wh::FileBody> body;
+  std::shared_ptr<wh::FileBody> take() {
+    if (!body) throw nb::value_error("the file range was sent already");
+    return std::exchange(body, nullptr);
   }
-  return std::make_shared<wh::FileBody>(own, offset, static_cast<uint64_t>(length), chunk);
-}
+};
 
 nb::bytes chunk_to_py(const wh::Payload& p, bool eof) {
   if (eof) return nb::bytes("", 0);
@@ -252,6 +251,17 @@ void init_server(nb::module_& m) {
       .def_rw("date_header", &wh::ServerConfig::date_header)
       .def_rw("file_threads", &wh::ServerConfig::file_threads)
       .def_rw("error_headers", &wh::ServerConfig::error_headers);
+
+  nb::class_<FileRange>(m, "FileRange", "Part of a file for Exchange.respond_file(), on its own duplicate of `fd`.")
+      .def("__init__", [](FileRange* self, int fd, int64_t offset, int64_t length, size_t chunk) {
+        if (offset < 0 || length < 0 || chunk == 0) throw nb::value_error("invalid file range or chunk size");
+        int own = ::fcntl(fd, F_DUPFD_CLOEXEC, 0);
+        if (own < 0) {
+          PyErr_SetFromErrno(PyExc_OSError);
+          throw nb::python_error();
+        }
+        new (self) FileRange{std::make_shared<wh::FileBody>(own, offset, static_cast<uint64_t>(length), chunk)};
+      }, nb::arg("fd"), nb::arg("offset"), nb::arg("length"), nb::arg("chunk_size"));
 
   // Held by shared_ptr so the exit hook can reach (and outlive) live pools.
   nb::class_<WorkerPool>(m, "WorkerPool")
@@ -395,34 +405,30 @@ void init_server(nb::module_& m) {
         op_sync([&](wh::Exchange::DoneCb cb) { ex->write(std::move(p), std::move(cb)); });
       }, nb::arg("data"), nb::sig("def write_sync(self, data: " WH_BODY ") -> None"))
       .def_prop_ro("can_send_file", &wh::Exchange::can_send_file)
-      .def("respond_file", [](ExPtr ex, int status, nb::handle headers, int fd, int64_t offset, int64_t length,
-                              size_t chunk, std::shared_ptr<Bridge> b, nb::handle fut) {
+      .def("respond_file", [](ExPtr ex, int status, nb::handle headers, FileRange& file, std::shared_ptr<Bridge> b,
+                              nb::handle fut) {
         check_status(status);
         wh::Headers h = response_headers(headers);
-        auto f = file_body(fd, offset, length, chunk);
         if (!ex->try_claim_response()) return false;
+        auto f = file.take();
         op_async(b, fut, [&](wh::Exchange::DoneCb cb) {
           ex->respond_file(status, std::move(h), std::move(f), std::move(cb));
         });
         return true;
-      }, nb::arg("status"), nb::arg("headers"), nb::arg("fd"), nb::arg("offset"), nb::arg("length"),
-         nb::arg("chunk_size"), nb::arg("bridge"), nb::arg("future"),
-         nb::sig("def respond_file(self, status: int, headers: " WH_HEADERS ", fd: int, offset: int, length: int, "
-                 "chunk_size: int, bridge: Bridge, future: " WH_FUTURE("None") ") -> bool"))
-      .def("respond_file_sync", [](ExPtr ex, int status, nb::handle headers, int fd, int64_t offset, int64_t length,
-                                   size_t chunk) {
+      }, nb::arg("status"), nb::arg("headers"), nb::arg("file"), nb::arg("bridge"), nb::arg("future"),
+         nb::sig("def respond_file(self, status: int, headers: " WH_HEADERS ", file: FileRange, bridge: Bridge, "
+                 "future: " WH_FUTURE("None") ") -> bool"))
+      .def("respond_file_sync", [](ExPtr ex, int status, nb::handle headers, FileRange& file) {
         check_status(status);
         wh::Headers h = response_headers(headers);
-        auto f = file_body(fd, offset, length, chunk);
         if (!ex->try_claim_response()) return false;
+        auto f = file.take();
         op_sync([&](wh::Exchange::DoneCb cb) {
           ex->respond_file(status, std::move(h), std::move(f), std::move(cb));
         });
         return true;
-      }, nb::arg("status"), nb::arg("headers"), nb::arg("fd"), nb::arg("offset"), nb::arg("length"),
-         nb::arg("chunk_size"),
-         nb::sig("def respond_file_sync(self, status: int, headers: " WH_HEADERS ", fd: int, offset: int, "
-                 "length: int, chunk_size: int) -> bool"))
+      }, nb::arg("status"), nb::arg("headers"), nb::arg("file"),
+         nb::sig("def respond_file_sync(self, status: int, headers: " WH_HEADERS ", file: FileRange) -> bool"))
       .def("finish", [](ExPtr ex, nb::handle trailers, std::shared_ptr<Bridge> b, nb::handle fut) {
         wh::Headers t = response_headers(trailers);
         op_async(b, fut, [&](wh::Exchange::DoneCb cb) { ex->finish(std::move(t), std::move(cb)); });

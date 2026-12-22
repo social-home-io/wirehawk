@@ -15,6 +15,7 @@ from email.utils import format_datetime, parsedate_to_datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO
 
+from wirehawk import _core
 from wirehawk._files import AsyncFileReader, SyncFileReader, validate_chunk_size
 from wirehawk.exceptions import ConnectionClosedError, InvalidRequestError
 from wirehawk.http import Headers, HeadersInput, reason_phrase
@@ -760,7 +761,9 @@ class FileResponse(StreamResponse):
                 return
             chunk_size = self._chunk_size(request)
             if self._sent_by_connection(ch, status, headers, plan.length):
-                if not await ch.respond_file(status, headers, file.fileno(), plan.offset, plan.length, chunk_size):
+                body = _core.FileRange(file.fileno(), plan.offset, plan.length, chunk_size)
+                file.close_soon()  # the connection has its own descriptor
+                if not await ch.respond_file(status, headers, body):
                     request.abort()
                 return
             if not await ch.start(status, headers):
@@ -798,7 +801,9 @@ class FileResponse(StreamResponse):
                 return
             chunk_size = self._chunk_size(request)
             if self._sent_by_connection(ch, status, headers, plan.length):
-                if not ch.respond_file(status, headers, file.fileno(), plan.offset, plan.length, chunk_size):
+                body = _core.FileRange(file.fileno(), plan.offset, plan.length, chunk_size)
+                file.close()  # the connection has its own descriptor
+                if not ch.respond_file(status, headers, body):
                     request.abort()
                 return
             if not ch.start(status, headers):

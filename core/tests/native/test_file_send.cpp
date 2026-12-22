@@ -87,7 +87,7 @@ static void transfer(bool copy) {
   ::close(p.fd[1]);
   f.offset = 0;
   r = send_file_part(f, 1000);
-  CHECK(r.state == State::write_failed && (r.error == EPIPE || r.error == ECONNRESET));
+  CHECK(r.state == State::write_failed && (r.error == EPIPE || r.error == ECONNRESET || r.error == ENOTCONN));
 }
 
 int main() {

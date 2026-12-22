@@ -1,6 +1,11 @@
 #include "http1/server_conn.hpp"
 
 #include <fcntl.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#if defined(__linux__)
+#include <linux/sockios.h>
+#endif
 
 #include <algorithm>
 #include <charconv>
@@ -23,7 +28,25 @@ constexpr size_t kMaxReadBuf = 64 * 1024;
 // Closing with unread input makes the kernel send RST, which can destroy
 // the response before the client read it (macOS discards it outright).
 constexpr double kLingerSeconds = 2.0;
+constexpr double kLingerStopSeconds = 0.05;  // between checks while the server stops
 constexpr size_t kLingerBytes = 256 * 1024;
+// Both bounds count from when the client's kernel has the whole response.
+// Until then the drain goes on, as long as the client keeps reading (the
+// write timeout): a file sent with sendfile() leaves megabytes in the socket.
+
+// Response bytes the peer's kernel has not acknowledged yet.
+size_t unsent_output(int fd) {
+  int n = 0;
+#if defined(__linux__)
+  if (::ioctl(fd, SIOCOUTQ, &n) != 0) return 0;
+#elif defined(__APPLE__)
+  socklen_t len = sizeof(n);
+  if (::getsockopt(fd, SOL_SOCKET, SO_NWRITE, &n, &len) != 0) return 0;
+#else
+  (void)fd;
+#endif
+  return n > 0 ? static_cast<size_t>(n) : 0;
+}
 
 
 // An HTTP/1.1 connection upgraded to a WebSocket stays registered with the
@@ -352,7 +375,7 @@ void H1ServerConn::set_deadline(double seconds) { deadline_.expire_after(seconds
 
 void H1ServerConn::on_deadline() {
   if (lingering_) {
-    finish_linger();
+    on_linger_deadline();
     return;
   }
   if (phase_ == Phase::closed || phase_ == Phase::upgraded) return;
@@ -1059,8 +1082,8 @@ bool H1ServerConn::has_unread_input() {
 }
 
 // Half-close, then drain and discard input (bounded by kLingerSeconds and
-// kLingerBytes) until the client closes, then close: the client reads the
-// whole response instead of a reset. TLS sends close_notify before the
+// kLingerBytes once the response left) until the client closes, then
+// close: the client reads the whole response instead of a reset. TLS sends close_notify before the
 // FIN, so even a close-delimited (HTTP/1.0) response ends cleanly; the
 // drain then reads the TCP socket itself (records discarded undecrypted).
 void H1ServerConn::linger_close() {
@@ -1074,7 +1097,9 @@ void H1ServerConn::linger_close() {
   }
   lingering_ = true;
   linger_left_ = kLingerBytes;
-  deadline_.expire_after(kLingerSeconds);  // on_deadline() ends the drain
+  linger_unsent_ = unsent_output(t_->socket().native_handle());
+  linger_stalled_ = 0;
+  deadline_.expire_after(kLingerSeconds);  // on_linger_deadline() ends the drain
   if (!reading_) {
     linger_read();
     return;
@@ -1132,13 +1157,29 @@ void H1ServerConn::linger_half_close() {
 
 void H1ServerConn::on_linger_read(const asio::error_code& ec, size_t n) {
   if (!lingering_) return;
-  if (ec || n >= linger_left_) {  // EOF (the client closed), an error, or enough
+  // EOF (the client closed), an error, or enough
+  if (ec || (n >= linger_left_ && !unsent_output(t_->socket().native_handle()))) {
     finish_linger();
     return;
   }
-  linger_left_ -= n;
+  linger_left_ -= std::min(n, linger_left_);
   rbeg_ = rend_ = 0;
   linger_read();
+}
+
+void H1ServerConn::on_linger_deadline() {
+  const double step = shutting_down_ ? kLingerStopSeconds : kLingerSeconds;
+  const size_t unsent = unsent_output(t_->socket().native_handle());
+  const bool was_sending = linger_unsent_ > 0;
+  linger_stalled_ = unsent < linger_unsent_ ? 0 : linger_stalled_ + step;
+  linger_unsent_ = unsent;
+  const double limit = cfg_.timeouts.write;
+  // The response just left: the client still gets its time to read and close.
+  if (unsent ? limit <= 0 || linger_stalled_ < limit : was_sending && !shutting_down_) {
+    deadline_.expire_after(step);
+    return;
+  }
+  finish_linger();
 }
 
 void H1ServerConn::finish_linger() {
@@ -1179,11 +1220,11 @@ void H1ServerConn::close_now() {
 }
 
 void H1ServerConn::graceful_shutdown() {
-  if (lingering_) {  // the response is out: stop() need not wait for the drain
-    finish_linger();
+  shutting_down_ = true;
+  if (lingering_) {  // once the response is out, stop() need not wait for the drain
+    on_linger_deadline();
     return;
   }
-  shutting_down_ = true;
   if (phase_ == Phase::idle) close_after_output();
 }
 

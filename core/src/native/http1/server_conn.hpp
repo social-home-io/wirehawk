@@ -74,6 +74,7 @@ class H1ServerConn final : public ServerConnection,
   void close_now();
   bool has_unread_input();
   void linger_close();
+  void on_linger_deadline();
   void linger_read();
   void linger_half_close();
   void on_linger_read(const asio::error_code& ec, size_t n);
@@ -135,6 +136,8 @@ class H1ServerConn final : public ServerConnection,
   bool closing_ = false;  // close once the output queue is flushed
   bool graceful_close_ = false;
   bool lingering_ = false;  // closing, draining unread input (linger_close)
+  size_t linger_unsent_ = 0;    // response bytes in the socket at the last check
+  double linger_stalled_ = 0;    // seconds since fewer were left
   bool linger_half_closed_ = false;  // close_notify (TLS) sent, then SHUT_WR
   size_t linger_left_ = 0;
   bool shutting_down_ = false;

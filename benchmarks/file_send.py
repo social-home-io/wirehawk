@@ -94,7 +94,7 @@ class Server:
 
     def run(self, clients: int, requests: int) -> tuple[float, float]:
         """Seconds taken and server CPU seconds used."""
-        ready = threading.Barrier(clients + 1)
+        ready = threading.Barrier(clients + 1, timeout=30)
 
         def client() -> None:
             buf = memoryview(bytearray(MIB))

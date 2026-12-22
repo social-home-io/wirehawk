@@ -139,17 +139,14 @@ class AsyncChannel:
         """The connection sends files itself (plaintext HTTP/1.x): :meth:`respond_file`."""
         return self._ex.can_send_file
 
-    async def respond_file(  # noqa: PLR0917
-        self, status: int, headers: HeaderList, fd: int, offset: int, length: int, chunk_size: int
-    ) -> bool:
+    async def respond_file(self, status: int, headers: HeaderList, file: _core.FileRange) -> bool:
         """Send a complete response with part of a file as its body; returns once it was written.
 
-        ``fd`` is duplicated: the caller closes its own at any time. Not
-        ``finished`` before the end: until then an abort drops the connection.
+        Not ``finished`` before the end: until then an abort drops the connection.
         """
         self.started = True
         fut: asyncio.Future[None] = self._loop.create_future()
-        if not self._ex.respond_file(status, headers, fd, offset, length, chunk_size, self._native, fut):
+        if not self._ex.respond_file(status, headers, file, self._native, fut):
             return False
         await fut
         self.finished = True
@@ -303,11 +300,9 @@ class SyncChannel:
         """The connection sends files itself (plaintext HTTP/1.x): :meth:`respond_file`."""
         return self._ex.can_send_file
 
-    def respond_file(  # noqa: PLR0917
-        self, status: int, headers: HeaderList, fd: int, offset: int, length: int, chunk_size: int
-    ) -> bool:
+    def respond_file(self, status: int, headers: HeaderList, file: _core.FileRange) -> bool:
         self.started = True
-        if not self._ex.respond_file_sync(status, headers, fd, offset, length, chunk_size):
+        if not self._ex.respond_file_sync(status, headers, file):
             return False
         self.finished = True
         return True

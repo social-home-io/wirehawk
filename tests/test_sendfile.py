@@ -7,6 +7,7 @@ import contextlib
 import gc
 import os
 import socket
+import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import replace
@@ -323,6 +324,63 @@ def test_threaded_mode_sends_files(serve, path, data, mode) -> None:
             c.sendall(b"GET /sync HTTP/1.1\r\nHost: x\r\n\r\n")
             assert c.recv(1000)
         assert eventually(lambda: open_files(path) == 0)
+
+
+def _upload(s: socket.socket, path: str) -> None:
+    """Most of a request body the handler never reads, more than a lingering close drains."""
+    s.sendall(f"POST {path} HTTP/1.1\r\nHost: x\r\nContent-Length: 30000000\r\n\r\n".encode())
+    with contextlib.suppress(ConnectionError):
+        s.sendall(b"y" * 3_000_000)
+
+
+def _app_ignoring_uploads(path: Path) -> Application:
+    app = Application()
+
+    @app.post("/async")
+    async def a(request: AsyncRequest) -> FileResponse:
+        return FileResponse(path)
+
+    @app.post("/sync")
+    def s(request: SyncRequest) -> FileResponse:
+        return FileResponse(path)
+
+    return app
+
+
+@pytest.mark.parametrize("pause", [0, 0.004], ids=["fast", "slow"])
+@pytest.mark.parametrize("handler", ["async", "sync"])
+def test_unread_upload_does_not_cut_the_response(serve, path, data, mode, handler, pause) -> None:
+    """The closing connection keeps draining input until the client has the file."""
+    with serve(_app_ignoring_uploads(path)) as srv, _connect(srv) as s:
+        uploading = threading.Thread(target=_upload, args=(s, f"/{handler}"))
+        uploading.start()
+        out = bytearray()
+        with contextlib.suppress(ConnectionError):
+            while chunk := s.recv(65536):
+                out += chunk
+                time.sleep(pause)
+        uploading.join()
+        assert len(out.partition(b"\r\n\r\n")[2]) == len(data)
+        assert out.endswith(data[-1000:])
+
+
+def test_unread_upload_and_a_stalled_client_end_with_the_write_timeout(serve, path, mode) -> None:
+    with serve(_app_ignoring_uploads(path), timeouts=ServerTimeouts(write=1)) as srv, _connect(srv) as s:
+        with contextlib.suppress(OSError):
+            s.settimeout(3)
+            _upload(s, "/async")
+        assert eventually(lambda: srv.server.connection_count == 0, 8)
+
+
+def test_a_transfer_uses_three_descriptors(serve, path) -> None:
+    """The socket, its duplicate and the file; Python's own file is closed at once."""
+    with serve(make_app(path)) as srv:
+        for handler in ("async", "sync"):
+            with _connect(srv) as s:
+                s.sendall(f"GET /{handler} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+                assert s.recv(1000)
+                assert eventually(lambda: open_files(path) == 1)
+            assert eventually(lambda: open_files(path) == 0)
 
 
 def test_missing_permission_is_an_error_page(serve, path, mode) -> None:
