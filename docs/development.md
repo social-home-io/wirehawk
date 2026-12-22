@@ -81,8 +81,11 @@ python scripts/sync_readme.py --check   # meta/README.md is generated: edit READ
 ```
 
 CI (`.github/workflows/`): `ci.yml` runs lint, the test suite on Linux
-x86_64/aarch64 and macOS for CPython 3.12–3.15 (with a 99% Python line coverage
+x86_64/aarch64 for CPython 3.12–3.15 (with a 99% Python line coverage
 gate on Linux x86_64 with CPython 3.14), ASan/UBSan and fuzz smoke tests.
+macOS runners are scarce: pull requests and pushes test macOS with CPython 3.14
+only, once lint and the Linux tests passed. The weekly run covers 3.12–3.15
+there, and so does a manual one: `gh workflow run ci.yml --ref <branch>`.
 The macOS 3.14 job also runs the native HTTP/2 server tests without TLS
 against libc++ to check that response callbacks fire exactly once.
 `wheels.yml` builds the release artefacts (see above) with cibuildwheel and runs
