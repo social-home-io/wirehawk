@@ -147,11 +147,15 @@ class CookieJar:
 
     Cookies set without a domain (``CookieJar({"k": "v"})``, ``jar.set("k", "v")``,
     ``SyncClient(cookies=...)``) belong to one origin: the client's ``base_url``,
-    otherwise the first URL a request goes to (see :meth:`bind`). They become
+    otherwise the first URL a request goes to (before any redirect), whether or
+    not the jar holds cookies by then. A jar used on its own is bound by
+    :meth:`bind` or by the first lookup (:meth:`cookies_for`, :meth:`header_for`).
+    The first binding stays, also after :meth:`clear`. Such cookies become
     host-only cookies for that host (``Secure`` when it is https), so they are
     never sent to another host, e.g. after a cross-origin redirect, nor over
-    plain http when they were given for an https origin. ``path`` and
-    ``secure`` apply in the same way before and after the jar is bound.
+    plain http when they were given for an https origin. For any other host,
+    pass ``domain=`` to :meth:`set`. ``path`` and ``secure`` apply in the same
+    way before and after the jar is bound.
     """
 
     #: RFC 6265 section 6.1 minimum capacities.
@@ -180,27 +184,33 @@ class CookieJar:
     # ------------------------------------------------------------ origin of domain-less cookies
     @property
     def origin(self) -> URL | None:
-        """The URL domain-less cookies are bound to (``None`` until the first request)."""
+        """Scheme, host and port of the URL domain-less cookies are bound to.
+
+        ``None`` until the jar is bound: by :meth:`bind` (a client does so with
+        its ``base_url``), otherwise by the first request or lookup. Never
+        changes afterwards; :meth:`clear` keeps it. It holds no credentials,
+        path, query or fragment of that URL.
+        """
         return self._origin
 
     def bind(self, url: URL) -> None:
-        """Bind domain-less cookies to ``url``'s host (first call wins)."""
+        """Bind domain-less cookies to the origin of ``url`` (the first binding wins)."""
         with self._lock:
             self._bind_locked(url)
 
     def _bind_locked(self, url: URL) -> None:
         if self._origin is not None:
             return
-        self._origin = url
+        origin = URL(scheme=url.scheme, host=url.host, port=url.port)  # nothing else: the rest may hold secrets
         pending, self._pending = self._pending, {}
         for cookie in pending.values():
-            self._store_at_origin(cookie)
+            self._store_at_origin(cookie, origin)
+        self._origin = origin  # last: cookies_for() reads it without the lock
 
-    def _store_at_origin(self, cookie: Cookie) -> None:
-        """Store a domain-less cookie as a host-only one of the origin (lock held)."""
-        assert self._origin is not None
-        cookie.domain = _canonical(self._origin.host)
-        cookie.secure = cookie.secure or _secure_scheme(self._origin)
+    def _store_at_origin(self, cookie: Cookie, origin: URL) -> None:
+        """Store a domain-less cookie as a host-only one of ``origin`` (lock held)."""
+        cookie.domain = _canonical(origin.host)
+        cookie.secure = cookie.secure or _secure_scheme(origin)
         self._store(cookie)
 
     def set(self, name: str, value: str, *, domain: str = "", path: str = "/", secure: bool = False) -> None:
@@ -214,7 +224,7 @@ class CookieJar:
             if self._origin is None:
                 _put(self._pending, cookie)
             else:
-                self._store_at_origin(cookie)
+                self._store_at_origin(cookie, self._origin)
 
     # ------------------------------------------------------------ Set-Cookie
     def extract(self, url: URL, set_cookie_headers: list[str]) -> None:
@@ -307,14 +317,16 @@ class CookieJar:
 
     # ------------------------------------------------------------ Cookie header
     def cookies_for(self, url: URL) -> list[Cookie]:
-        """The cookies to send to ``url`` in Cookie-header order (longest path first)."""
-        if not self._count and not self._pending:
+        """The cookies to send to ``url`` in Cookie-header order (longest path first).
+
+        Binds a jar without an :attr:`origin` to ``url``, also when it is empty.
+        """
+        if self._origin is not None and not self._count:  # bound: no cookie is pending
             return []
         now = time.time()
         matching: list[Cookie] = []
         with self._lock:
-            if self._pending:
-                self._bind_locked(url)
+            self._bind_locked(url)
             for domain in _domains_of(_canonical(url.host)):
                 bucket = self._domains.get(domain)
                 if bucket is None:
@@ -334,6 +346,7 @@ class CookieJar:
         return "; ".join(f"{c.name}={c.value}" for c in self.cookies_for(url)) or None
 
     def clear(self) -> None:
+        """Drop all cookies; the jar's :attr:`origin` stays."""
         with self._lock:
             self._domains.clear()
             self._count = 0

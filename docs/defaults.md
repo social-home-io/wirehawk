@@ -39,8 +39,18 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   per domain and 3000 in total. It has no Public Suffix List: other shared
   suffixes (`github.io`, ...) are not recognised. Cookies given without a
   domain (`SyncClient(cookies={...})` / `AsyncClient(cookies={...})`, `client.cookies.set(name, value)`) belong
-  to the host of `base_url` (or of the first request) and are only sent
-  there, over https only if that URL is https. The `path=` and `secure=True` of
+  to the host of `base_url`, otherwise to the host of the first request the
+  client sends (before any redirect), and are only sent there, over https only
+  if that URL is https. The first request decides this even if the jar is
+  empty at that time, and `client.cookies.clear()` doesn't change it. With a
+  client that talks to several hosts, such as the shared
+  `SyncClient.default()` / `AsyncClient.default()`, set the cookies of other
+  hosts with `domain=`:
+  `client.cookies.set(name, value, domain="other.example")` (its subdomains get
+  the cookie too).
+  `client.cookies.origin` holds the scheme, host and port of that URL, `None`
+  before the first request. A `CookieJar` used on its own is bound by `bind(url)`
+  or by its first lookup (`cookies_for(url)`, `header_for(url)`). The `path=` and `secure=True` of
   `client.cookies.set()` hold whether it is called before or after the first
   request. Cookies with the same name and different paths are separate;
   `client.cookies.get(name)` returns the first in the jar.

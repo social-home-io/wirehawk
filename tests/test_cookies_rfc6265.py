@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable
+from dataclasses import astuple
 from datetime import UTC, datetime
 
 import pytest
-from wirehawk.client import AsyncClient, ClientConfig, CookieJar, Response, SyncClient
+from wirehawk.client import AsyncClient, ClientConfig, Cookie, CookieJar, Response, SyncClient
 from wirehawk.http import URL
 from wirehawk.http.cookies import MAX_AGE_LIMIT, SetCookie, parse_cookie_date
 from wirehawk.testing import MockRouter
@@ -246,7 +248,7 @@ def test_loose_cookies_bind_to_first_url() -> None:
     jar = CookieJar({"sid": "s"})
     assert jar.origin is None and jar.get("sid") == "s"
     assert jar.header_for(U("https://api.example.com/x")) == "sid=s"
-    assert jar.origin == U("https://api.example.com/x")
+    assert jar.origin == U("https://api.example.com/")  # only scheme, host and port
     assert jar.header_for(U("https://attacker.example/")) is None  # another host
     assert jar.header_for(U("http://api.example.com/")) is None  # https origin: Secure
     assert jar.header_for(U("https://sub.api.example.com/")) is None  # host-only
@@ -268,7 +270,7 @@ def test_loose_cookies_for_http_origin_are_not_secure() -> None:
 
 def test_client_binds_loose_cookies_to_base_url() -> None:
     with SyncClient(base_url="https://api.example.com/v1", cookies={"sid": "s"}, trust_env=False) as c:
-        assert c.cookies.origin == U("https://api.example.com/v1")
+        assert c.cookies.origin == U("https://api.example.com/")
         assert c.cookies.header_for(U("https://elsewhere.example/")) is None
 
 
@@ -425,3 +427,177 @@ async def test_restrictions_of_cookies_set_before_the_first_request(
         mock.get(url, text="ok")
     await _get_each(form, fill, *urls)
     assert [call.request.headers.get("cookie") for call in mock.calls] == sent
+
+
+# ================================================================== the first request binds the jar, whatever it holds
+
+OTHER = "https://other.example"
+BOTH = pytest.mark.parametrize("form", [SyncClient, AsyncClient])
+Step = str | Callable[[CookieJar], None]
+
+
+def _set_sid(jar: CookieJar) -> None:
+    jar.set("sid", "s")
+
+
+def _set_for_other(jar: CookieJar) -> None:
+    jar.set("dom", "d", domain="other.example")
+
+
+async def _run(form: type[SyncClient | AsyncClient], *steps: Step, base_url: str | None = None) -> URL | None:
+    """One client's requests (URLs) and changes of its jar (callables), in order; the jar's origin afterwards."""
+    if issubclass(form, SyncClient):
+        with form(trust_env=False, base_url=base_url) as client:
+            for step in steps:
+                if isinstance(step, str):
+                    client.get(step)
+                else:
+                    step(client.cookies)
+            return client.cookies.origin
+    async with form(trust_env=False, base_url=base_url) as client:
+        for step in steps:
+            if isinstance(step, str):
+                await client.get(step)
+            else:
+                step(client.cookies)
+        return client.cookies.origin
+
+
+def _sent(mock: MockRouter) -> list[tuple[str, str | None]]:
+    return [(str(call.request.url), call.request.headers.get("cookie")) for call in mock.calls]
+
+
+@BOTH
+@pytest.mark.parametrize("prepare", [None, _set_for_other], ids=["empty", "explicit-domain-only"])
+@pytest.mark.parametrize("following", [f"{OTHER}/", "http://api.example.com/"], ids=["cross-host", "downgrade"])
+async def test_first_request_binds_a_jar_without_loose_cookies(
+    mock: MockRouter, form: type[SyncClient | AsyncClient], prepare: Step | None, following: str
+) -> None:
+    for url in (f"{API}/", following):
+        mock.get(url, text="ok")
+    before = [prepare] if prepare else []
+    origin = await _run(form, *before, f"{API}/", _set_sid, following, f"{API}/")
+    assert origin == U(f"{API}/")
+    other = "dom=d" if prepare and following.startswith(OTHER) else None
+    assert _sent(mock) == [(f"{API}/", None), (following, other), (f"{API}/", "sid=s")]
+
+
+@BOTH
+async def test_first_hop_binds_the_jar_when_the_first_request_is_redirected(
+    mock: MockRouter, form: type[SyncClient | AsyncClient]
+) -> None:
+    mock.get(f"{API}/", status=302, headers={"Location": f"{OTHER}/"})
+    mock.get(f"{API}/next", text="ok")
+    mock.get(f"{OTHER}/", text="ok")
+    origin = await _run(form, f"{API}/", _set_sid, f"{OTHER}/", f"{API}/next")
+    assert origin == U(f"{API}/")
+    assert _sent(mock) == [(f"{API}/", None), (f"{OTHER}/", None), (f"{OTHER}/", None), (f"{API}/next", "sid=s")]
+
+
+@BOTH
+async def test_first_response_with_set_cookie_keeps_the_origin(
+    mock: MockRouter, form: type[SyncClient | AsyncClient]
+) -> None:
+    mock.get(f"{API}/", headers={"Set-Cookie": "own=1"})
+    mock.get(f"{OTHER}/", text="ok")
+    await _run(form, f"{API}/", _set_sid, f"{OTHER}/", f"{API}/")
+    assert _sent(mock) == [(f"{API}/", None), (f"{OTHER}/", None), (f"{API}/", "own=1; sid=s")]
+
+
+@BOTH
+@pytest.mark.parametrize("prepare", [None, _set_sid], ids=["empty", "loose"])
+async def test_clear_keeps_the_origin(
+    mock: MockRouter, form: type[SyncClient | AsyncClient], prepare: Step | None
+) -> None:
+    mock.get(f"{API}/", text="ok")
+    mock.get(f"{OTHER}/", text="ok")
+    before = [prepare] if prepare else []
+    origin = await _run(form, *before, f"{API}/", CookieJar.clear, _set_sid, f"{OTHER}/", f"{API}/")
+    assert origin == U(f"{API}/")
+    assert _sent(mock)[1:] == [(f"{OTHER}/", None), (f"{API}/", "sid=s")]
+
+
+@BOTH
+@pytest.mark.parametrize("how", ["base_url", "bind"])
+async def test_base_url_or_an_earlier_bind_wins_over_the_first_request(
+    mock: MockRouter, form: type[SyncClient | AsyncClient], how: str
+) -> None:
+    mock.get(f"{API}/", text="ok")
+    mock.get(f"{OTHER}/", text="ok")
+    before: list[Step] = [] if how == "base_url" else [lambda jar: jar.bind(U(f"{API}/"))]
+    base_url = f"{API}/v1" if how == "base_url" else None
+    origin = await _run(form, *before, f"{OTHER}/", _set_sid, f"{OTHER}/", f"{API}/", base_url=base_url)
+    assert origin == U(f"{API}/")
+    assert _sent(mock) == [(f"{OTHER}/", None), (f"{OTHER}/", None), (f"{API}/", "sid=s")]
+
+
+@BOTH
+async def test_only_a_request_that_uses_the_jar_binds_it(
+    mock: MockRouter, form: type[SyncClient | AsyncClient]
+) -> None:
+    route = mock.get(f"{API}/", text="ok")
+    client = form(trust_env=False)
+    off = form(trust_env=False, cookie_jar=False)
+    try:
+        client.build_request("GET", f"{OTHER}/")
+        assert client.cookies.origin is None
+        for c in (client, off):
+            if isinstance(c, SyncClient):
+                c.get(f"{API}/")
+                _set_sid(c.cookies)
+                c.get(f"{API}/")
+            else:
+                await c.get(f"{API}/")
+                _set_sid(c.cookies)
+                await c.get(f"{API}/")
+        assert client.cookies.origin == U(f"{API}/") and off.cookies.origin is None
+    finally:
+        for c in (client, off):
+            if isinstance(c, SyncClient):
+                c.close()
+            else:
+                await c.close()
+    assert [call.request.headers.get("cookie") for call in route.calls] == [None, "sid=s", None, None]
+
+
+@pytest.mark.parametrize(
+    ("authority", "origin"),
+    [
+        ("api.example.com", U("https://api.example.com/")),
+        ("api.example.com:443", U("https://api.example.com/")),
+        ("api.example.com:8443", U("https://api.example.com:8443/")),
+        ("[2001:DB8::1]:8443", U("https://[2001:db8::1]:8443/")),
+    ],
+)
+@BOTH
+@pytest.mark.parametrize("how", ["base_url", "bind", "request"])
+async def test_origin_keeps_only_scheme_host_and_port(
+    mock: MockRouter, form: type[SyncClient | AsyncClient], how: str, authority: str, origin: URL
+) -> None:
+    url = f"https://MARKER:MARKER@{authority}/MARKER?q=MARKER"
+    if how == "base_url":
+        bound = await _run(form, base_url=url)
+    elif how == "bind":
+        bound = await _run(form, lambda jar: jar.bind(U(f"{url}#MARKER")))
+    else:
+        mock.get(f"https://{authority}/MARKER", text="ok")
+        bound = await _run(form, f"{url}#MARKER")
+    assert bound == origin
+    assert "MARKER" not in str(astuple(bound))  # nor in the text the URL was parsed from
+
+
+def test_lookup_during_the_binding_waits_for_the_loose_cookies(monkeypatch: pytest.MonkeyPatch) -> None:
+    jar = CookieJar({"sid": "s"})
+    store = CookieJar._store
+    found: list[str | None] = []
+    other = threading.Thread(target=lambda: found.append(jar.header_for(U(f"{API}/"))))
+
+    def slow_store(self: CookieJar, cookie: Cookie) -> None:
+        other.start()
+        other.join(0.2)  # it must not finish: no cookie is stored yet
+        store(self, cookie)
+
+    monkeypatch.setattr(CookieJar, "_store", slow_store)
+    assert jar.header_for(U(f"{API}/")) == "sid=s"
+    other.join(10)
+    assert found == ["sid=s"]
