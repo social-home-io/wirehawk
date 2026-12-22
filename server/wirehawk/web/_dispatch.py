@@ -64,6 +64,13 @@ class _ErrorRateLimit:
         log.error("Error in the access log formatter, line dropped%s", more, exc_info=exc)
 
 
+def _consists_of(exc: Exception, matches: Callable[[BaseException], bool]) -> bool:
+    """Whether ``exc`` matches or is an exception group that holds only matching errors."""
+    if isinstance(exc, ExceptionGroup):
+        return exc.split(matches)[1] is None
+    return matches(exc)
+
+
 class _DispatchBase:
     """Shared error handling, compression and access logging."""
 
@@ -114,10 +121,14 @@ class _DispatchBase:
 
         Anyone can cause that, so it is no error of the handler. An outbound
         connection of the handler's own that closed is one, and so is reading
-        the body after the response was completed.
+        the body after the response was completed. A ``TaskGroup`` wraps the
+        error in an exception group: nothing else may be in it.
         """
         channel = request._channel
-        if channel.lost is None or channel.lost() is not exc or channel.finished or request._websocket is not None:
+        lost = channel.lost() if channel.lost is not None else None
+        if lost is None or channel.finished or request._websocket is not None:
+            return False
+        if not _consists_of(exc, lambda e: e is lost):
             return False
         request.abort()
         return True
@@ -129,7 +140,7 @@ class _DispatchBase:
         # handler's own: debug level, not silence. Anything else is a bug.
         if isinstance(exc, HTTPException):
             return
-        if isinstance(exc, ConnectionClosedError):
+        if _consists_of(exc, lambda e: isinstance(e, ConnectionClosedError)):
             log.debug("Aborted %s %s: %s", request.method, _route_label(request), exc)
             return
         log.error("Error handling %s %s", request.method, _route_label(request), exc_info=exc)

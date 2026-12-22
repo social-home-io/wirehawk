@@ -101,9 +101,11 @@ async def test_error_after_the_caller_left_is_not_logged(make: Any) -> None:
     asyncio.get_running_loop().set_exception_handler(lambda _loop, context: logged.append(context))
     native = FakeNative()
     read, _raw, _expected = make(native)
-    for _ in range(2):  # a second cancelled call waits for the same native read
+    for _ in range(3):  # later calls wait for the same native read
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(read(), 0.01)
+    assert len(native.futs) == 1
+    assert len(native.futs[0]._callbacks) == 1  # polling with a timeout must not pile them up
     native.futs[0].set_exception(OSError("reset"))
     await asyncio.sleep(0)
     del read, native

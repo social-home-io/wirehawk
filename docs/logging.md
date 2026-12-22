@@ -72,6 +72,7 @@ exception itself may still contain request data.
 A client that disconnects while the handler reads the body or writes a stream
 is no error. If the handler lets that `ConnectionClosedError` pass, the
 request counts as aborted: `aborted` in the access log and one DEBUG line,
-without a traceback. A `ConnectionClosedError` from another connection, such
+without a traceback. The same goes for an exception group, as
+`asyncio.TaskGroup` raises, that holds nothing else. A `ConnectionClosedError` from another connection, such
 as an outgoing request of the handler, is logged as an error and answered with
 500 as usual.

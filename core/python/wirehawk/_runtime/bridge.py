@@ -50,6 +50,7 @@ async def wait_kept[T](fut: asyncio.Future[T]) -> T:
             if fut.done():
                 _mark_retrieved(fut)
             else:
+                fut.remove_done_callback(_mark_retrieved)  # once, however often a caller gives up
                 fut.add_done_callback(_mark_retrieved)
             raise
         finally:

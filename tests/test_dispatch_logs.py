@@ -95,6 +95,20 @@ def make_app(mode: ExecutionMode, *, middleware: bool = False) -> Application:
         await request.read()
         return resp
 
+    @app.post("/a/group/{token}")
+    async def a_group(request: AsyncRequest) -> Response:
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(request.read())
+        return Response()
+
+    @app.post("/a/mixed/{token}")
+    async def a_mixed(request: AsyncRequest) -> Response:
+        try:
+            await request.read()
+        except ConnectionClosedError as exc:
+            raise ExceptionGroup("two", [exc, ValueError("a bug")]) from None
+        return Response()
+
     @app.post("/a/timeout/{token}")
     async def a_timeout(request: AsyncRequest) -> Response:
         try:
@@ -191,6 +205,19 @@ def test_other_closed_connections_stay_errors(serve, caplog, side, mode, middlew
         f"Error handling POST /{side}/late/{{token}}",
     ]
     assert all(r.levelno == logging.ERROR and r.exc_info for r in records)
+
+
+@pytest.mark.parametrize(("what", "errors"), [("group", 0), ("mixed", 1)])
+def test_exception_groups(serve, caplog, what, errors):
+    with (
+        caplog.at_level(logging.DEBUG),
+        serve(make_app(ExecutionMode.AUTO), access_log=AccessLogConfig(enabled=True)) as srv,
+    ):
+        upload(srv, f"/a/{what}/secret").close()
+        wait_for_access_lines(caplog, 1)
+        records = web_records(caplog)
+    assert [r.levelno for r in records].count(logging.ERROR) == errors
+    assert len(records) == 1 and f"/a/{what}/{{token}}" in records[0].getMessage()
 
 
 def test_cancelled_body_read_leaves_no_unretrieved_error(serve, caplog):
