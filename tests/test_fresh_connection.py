@@ -60,11 +60,13 @@ def connections(c: SyncClient | AsyncClient) -> int:
     return sum(p.connection_count for group in c._pool._groups.values() for p in group.pools)
 
 
-def wait_connections(c: SyncClient | AsyncClient, n: int) -> None:
+def wait_connections(c: SyncClient | AsyncClient, least: int, most: int | None = None) -> None:
+    """Wait until ``least`` to ``most`` (default: exactly ``least``) connections are open."""
+    most = least if most is None else most
     deadline = time.monotonic() + 5
-    while connections(c) != n and time.monotonic() < deadline:
+    while not least <= connections(c) <= most and time.monotonic() < deadline:
         time.sleep(0.01)
-    assert connections(c) == n
+    assert least <= connections(c) <= most
 
 
 def port(text: str) -> str:
@@ -117,8 +119,11 @@ async def test_own_connection_async(serve, pki, version) -> None:
                 assert ordinary == {pooled}
             async with c.stream("GET", url, fresh_connection=True) as r:
                 assert port((await r.read()).decode()) not in fresh | ordinary | {pooled}
-            assert port((await c.get(url)).text) in ordinary | {pooled}
-            await asyncio.to_thread(wait_connections, c, len(ordinary | {pooled}))
+            # HTTP/1.1: the pool dials for each of the four ordinary requests, but one may be
+            # served by a connection that became free first. Its own then stays idle.
+            most = 4 if version is HTTPVersion.HTTP_1_1 else 1
+            await asyncio.to_thread(wait_connections, c, len(ordinary | {pooled}), most)
+            assert port((await c.get(url)).text) not in fresh
 
 
 def test_redirect_uses_a_fresh_connection_too(serve) -> None:
