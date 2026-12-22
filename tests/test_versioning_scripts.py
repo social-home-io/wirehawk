@@ -116,8 +116,8 @@ def test_release_draft_uses_plain_calver():
 
 
 def test_release_drafter_config_matches_v8():
-    # Unknown inputs and variables fail quietly in the action: a note would show a literal "$TITLE",
-    # an ignored "disable-releaser" would let the pull request job touch the draft release.
+    # The action doesn't reject unknown inputs and variables: a note would show a literal "$TITLE",
+    # and with an ignored "disable-releaser" the pull request job would run the drafter, not the autolabeler.
     github = Path(__file__).resolve().parents[1] / ".github"
     workflow = (github / "workflows/release-drafter.yml").read_text(encoding="utf-8")
     config = (github / "release-drafter.yml").read_text(encoding="utf-8")
