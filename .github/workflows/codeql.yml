@@ -24,6 +24,12 @@ jobs:
             build-mode: manual
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - if: matrix.build-mode == 'manual'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.14"
       - uses: github/codeql-action/init@107d1bed955603d0450c957e04541fd3660ec063  # v3.39.7
         with:
           languages: ${{ matrix.language }}
@@ -31,6 +37,9 @@ jobs:
       - if: matrix.build-mode == 'manual'
         run: |
           sudo apt-get update && sudo apt-get install -y ninja-build
-          cmake -S core -B core/build/codeql -G Ninja -DWIREHAWK_PYTHON=OFF
-          cmake --build core/build/codeql --target wh_core -j4
+          pip install "$(grep -oE '^nanobind[^ #]*' requirements-dev.txt)"
+          cmake -S core -B core/build/codeql -G Ninja -DWIREHAWK_PYTHON=ON \
+            -DPython_EXECUTABLE="$(which python)" -Dnanobind_DIR="$(python -m nanobind --cmake_dir)"
+          # The extension: the engine (wh_core) and its Python bindings.
+          cmake --build core/build/codeql --target _core -j4
       - uses: github/codeql-action/analyze@107d1bed955603d0450c957e04541fd3660ec063  # v3.39.7

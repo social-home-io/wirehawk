@@ -23,6 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
+          persist-credentials: false
           fetch-depth: 0  # all tags: a release must be newer than every earlier one
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
@@ -64,6 +65,8 @@ jobs:
           # Windows is not ported yet (no wheels until it builds and passes).
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
       # Must run before cibuildwheel: wirehawk-core's version is read from
       # core/python/wirehawk/_version.py at build time.
       - uses: ./.github/actions/set-version
@@ -93,6 +96,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/set-version
         with:
           version: ${{ needs.version.outputs.version }}
@@ -108,6 +113,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/set-version
         with:
           version: ${{ needs.version.outputs.version }}
