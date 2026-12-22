@@ -1099,7 +1099,8 @@ void H1ServerConn::linger_close() {
   linger_left_ = kLingerBytes;
   linger_unsent_ = unsent_output(t_->socket().native_handle());
   linger_stalled_ = 0;
-  deadline_.expire_after(kLingerSeconds);  // on_linger_deadline() ends the drain
+  // on_linger_deadline() ends the drain. stop() may have begun before it.
+  deadline_.expire_after(shutting_down_ ? kLingerStopSeconds : kLingerSeconds);
   if (!reading_) {
     linger_read();
     return;
