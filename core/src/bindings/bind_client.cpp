@@ -195,7 +195,7 @@ void init_client(nb::module_& m) {
           post_settle(b, f, [ready](nb::handle fu) { resolve(fu, nb::bool_(ready)); });
         });
       }, nb::sig("def wait(self, bridge: Bridge, future: " WH_FUTURE("bool") ") -> None"))
-      .def("feed", [](PyUpload& u, nb::bytes data) { u.feed(to_payload(data)); });
+      .def("feed", [](PyUpload& u, nb::bytes data) { u.feed(to_payload(data, /*borrow_small=*/true)); });
 
   nb::class_<RequestOptions>(m, "RequestOptions")
       .def(nb::init<>())
@@ -372,7 +372,7 @@ void init_client(nb::module_& m) {
                 upload->feed({});
                 break;
               }
-              upload->feed(to_payload(data));
+              upload->feed(to_payload(data, /*borrow_small=*/true));
             }
           } catch (...) {
             h->cancel();

@@ -34,6 +34,7 @@ MAX_PAGES = 5
 # with ".") is the version. Default: "v1.2.3" or "1.2.3"; pre-releases never match.
 DEFAULT_TAG_RE = r"v?(\d+(?:\.\d+)+)"
 TAG_RES = {
+    "axboe/liburing": r"liburing-(\d+(?:\.\d+)+)",
     "nodejs/llhttp": r"release/v(\d+(?:\.\d+)+)",
     "chriskohlhoff/asio": r"asio-(\d+)-(\d+)-(\d+)",
 }

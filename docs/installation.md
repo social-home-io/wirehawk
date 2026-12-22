@@ -22,6 +22,23 @@ and platform (manylinux_2_28, musllinux_1_2, macOS 11+); there is no
 abi3 wheel, and free-threaded builds are not shipped yet. The other packages
 are pure Python. All five are released together with the same version.
 
+(file-streaming)=
+## File streaming
+
+Linux wheels include a statically linked copy of liburing. No system
+liburing package or kernel setting is required. Wirehawk tries to create
+an io_uring queue for each eligible asynchronous regular-file stream. If the kernel,
+container policy or filesystem disallows it, wirehawk falls back to the
+file object's standard reads. macOS uses the same fallback. In asyncio
+code those reads run in the default executor. Blocking readers always use
+the file object directly.
+
+The native reader handles plain binary files opened for reading and
+unbuffered regular files. File wrappers, buffered files opened for both
+reading and writing, and non-seekable sources use their own read methods.
+Both paths respect the current position. The caller must avoid moving or
+closing the file while a transfer is active.
+
 ## Packages
 
 | Distribution | Contents |

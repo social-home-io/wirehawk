@@ -29,6 +29,25 @@ exception in the test and cover both forms in `tests/typing/`.
 Keep behaviour tests for each form too, since matching signatures cannot
 guarantee the same results or errors.
 
+## File streaming benchmarks
+
+Building the extension on Linux requires GNU Make for the pinned liburing
+archive. CMake downloads and verifies the archive along with the other
+native dependencies. The extension links it statically.
+
+Run `python benchmarks/file_bench.py` on Linux with io_uring permitted to
+compare executor reads and io_uring in async code. It measures a 32 MiB file in the page
+cache and HTTP/1.1 loopback transfers. Each pair alternates the order of
+the two readers. The report shows median MiB/s over 11 measured runs per
+reader after warm-up, with the fallback first. Pass `--evict` to request
+page-cache eviction before each transfer. This is advisory. Use
+`--chunk-kib 1024` to measure 1 MiB reads and downloads. Uploads still
+use 256 KiB chunks. These results depend on
+the kernel, storage and transport. For example, TLS encryption still needs
+its own buffers even when the transport borrows the original file chunk.
+
+## Checks
+
 Before pushing, run what the CI lint job runs:
 
 ```bash

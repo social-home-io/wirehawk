@@ -150,7 +150,7 @@ void reject_obj(nb::handle fut, nb::handle exc) {
 
 void reject(nb::handle fut, const wh::Error& e) { reject_obj(fut, make_exception(e)); }
 
-wh::Payload to_payload(nb::handle obj) {
+wh::Payload to_payload(nb::handle obj, bool borrow_small) {
   wh::Payload p;
   if (obj.is_none()) return p;
   if (PyBytes_Check(obj.ptr())) {
@@ -158,7 +158,7 @@ wh::Payload to_payload(nb::handle obj) {
     Py_ssize_t n = 0;
     PyBytes_AsStringAndSize(obj.ptr(), &data, &n);
     if (n == 0) return p;
-    if (n <= 4096) return wh::Payload::from_string(std::string(data, static_cast<size_t>(n)));
+    if (!borrow_small && n <= 4096) return wh::Payload::from_string(std::string(data, static_cast<size_t>(n)));
     p.owner = std::make_shared<PyHandle>(obj);  // zero-copy: bytes are immutable
     p.data = data;
     p.size = static_cast<size_t>(n);

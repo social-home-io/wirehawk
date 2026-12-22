@@ -372,12 +372,12 @@ void init_server(nb::module_& m) {
       }, nb::arg("status"), nb::arg("headers"),
          nb::sig("def start_response_sync(self, status: int, headers: " WH_HEADERS ") -> bool"))
       .def("write", [](ExPtr ex, nb::handle data, std::shared_ptr<Bridge> b, nb::handle fut) {
-        wh::Payload p = to_payload(data);
+        wh::Payload p = to_payload(data, /*borrow_small=*/true);
         op_async(b, fut, [&](wh::Exchange::DoneCb cb) { ex->write(std::move(p), std::move(cb)); });
       }, nb::arg("data"), nb::arg("bridge"), nb::arg("future").none(),
          nb::sig("def write(self, data: " WH_BODY ", bridge: Bridge, future: " WH_FUTURE("None") " | None) -> None"))
       .def("write_sync", [](ExPtr ex, nb::handle data) {
-        wh::Payload p = to_payload(data);
+        wh::Payload p = to_payload(data, /*borrow_small=*/true);
         op_sync([&](wh::Exchange::DoneCb cb) { ex->write(std::move(p), std::move(cb)); });
       }, nb::arg("data"), nb::sig("def write_sync(self, data: " WH_BODY ") -> None"))
       .def("finish", [](ExPtr ex, nb::handle trailers, std::shared_ptr<Bridge> b, nb::handle fut) {
