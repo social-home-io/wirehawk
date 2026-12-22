@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import logging
 import socket
 import time
 from collections.abc import Callable, Iterator
@@ -12,7 +13,7 @@ from typing import Any
 
 import pytest
 from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion
-from wirehawk.exceptions import ReadTimeout, WirehawkError
+from wirehawk.exceptions import ConnectionClosedError, ReadTimeout, WirehawkError
 from wirehawk.web import (
     Application,
     AsyncRequest,
@@ -125,7 +126,8 @@ async def paused_download(client: AsyncClient, url: str, headers: dict[str, str]
 
 @FORMS
 @VERSIONS
-async def test_response_write_timeout(serve, pki, big_file, version, sync, mode) -> None:
+async def test_response_write_timeout(serve, pki, big_file, caplog, version, sync, mode) -> None:
+    caplog.set_level(logging.DEBUG, logger="wirehawk.web")
     server, client = setup(version, pki)
     app = download_app(sync, big_file)
     with serve(app, mode=mode, timeouts=ServerTimeouts(write=SHORT), **server) as srv:
@@ -140,6 +142,9 @@ async def test_response_write_timeout(serve, pki, big_file, version, sync, mode)
             )
     assert got[:3] == [SIZE] * 3
     assert all(n < SIZE for n in got[3:]), got  # the others keep the server's timeout
+    # The handler sees a lost client (ConnectionClosedError): no error, no traceback.
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
+    assert "Aborted GET /stream" in caplog.text
 
 
 @VERSIONS
@@ -380,7 +385,7 @@ def test_http2_stalled_connection_ends_each_response_after_its_own_timeout(serve
             while True:
                 started[request.path] = time.monotonic()
                 await resp.write(b"x" * chunk)
-        except (WirehawkError, ConnectionError):
+        except ConnectionClosedError:
             failed[request.path] = time.monotonic() - started[request.path]
             raise
 
@@ -391,7 +396,7 @@ def test_http2_stalled_connection_ends_each_response_after_its_own_timeout(serve
             while True:
                 started[request.path] = time.monotonic()
                 resp.write(b"x" * chunk)
-        except (WirehawkError, ConnectionError):
+        except ConnectionClosedError:
             failed[request.path] = time.monotonic() - started[request.path]
             raise
 

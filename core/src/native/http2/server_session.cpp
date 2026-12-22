@@ -487,10 +487,11 @@ double Impl::stalled_write_limit() const {
   return limit > 0 ? limit : no_limit_if_off(cfg.timeouts.write);
 }
 
+// For the handler a write timeout is a lost client: the writes fail as closed.
 void Impl::expire_batched(Clock::time_point now) {
   std::vector<int32_t> ids;
   auto dones = batch.take_expired(since(write_started, now), ids);
-  for (auto& d : dones) defer([d = std::move(d)] { d(Error::make(ErrorKind::timeout, "response write timeout")); });
+  for (auto& d : dones) defer([d = std::move(d)] { d(Error::make(ErrorKind::closed, "response write timeout")); });
   for (int32_t id : ids)
     if (SStream* s = find(id)) write_timed_out(s);
 }
@@ -502,7 +503,7 @@ void Impl::write_timed_out(SStream* s) {
   s->out.fail_all(dones);
   if (s->head_done) dones.push_back(std::exchange(s->head_done, {}));
   if (s->finish_done) dones.push_back(std::exchange(s->finish_done, {}));
-  for (auto& d : dones) defer([d = std::move(d)] { d(Error::make(ErrorKind::timeout, "response write timeout")); });
+  for (auto& d : dones) defer([d = std::move(d)] { d(Error::make(ErrorKind::closed, "response write timeout")); });
   stream_timeout(s, "response write timeout");
 }
 
@@ -514,7 +515,7 @@ void Impl::on_timer() {
   if (closed) return;
   auto now = Clock::now();
   if (writing && since(write_started, now) > stalled_write_limit()) {
-    close_now(Error::make(ErrorKind::timeout, "write timeout"));
+    close_now(Error::make(ErrorKind::closed, "response write timeout"));
     return;
   }
   if (writing) {

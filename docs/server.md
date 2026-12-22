@@ -202,7 +202,13 @@ A client that stops reading keeps the response's file or memory, its handler
 if that still writes, and on HTTP/1.1 the connection for that long, so set
 long timeouts only where they are needed. On HTTP/2 a stalled connection stays
 open as long as the most patient response that waits for it; the others end
-after their own timeout.
+after their own timeout. A response that the server has already handed to the
+stalled connection still arrives if the client reads again, but is logged as
+`aborted`.
+
+For the handler, a write timeout is a lost client: its next write raises
+`ConnectionClosedError`, and if it lets that pass, the request is logged as
+aborted, without a traceback.
 
 Bodies up to `ServerLimits.inline_body_limit` with a declared length are
 received before the route is known: the server's `body_read` applies to them.

@@ -5,6 +5,7 @@
 
 #include <asio.hpp>
 
+#include <algorithm>
 #include <deque>
 #include <functional>
 #include <string>
@@ -76,12 +77,13 @@ class OutBatch {
   // their streams.
   std::vector<DoneFn> take_expired(double elapsed, std::vector<int32_t>& streams) {
     std::vector<DoneFn> out;
-    std::erase_if(dones_, [&](Done& d) {
-      if (d.timeout <= 0 || elapsed <= d.timeout) return false;
-      out.push_back(std::move(d.fn));
-      streams.push_back(d.stream);
-      return true;
-    });
+    auto expired = std::stable_partition(dones_.begin(), dones_.end(),
+                                         [&](const Done& d) { return d.timeout <= 0 || elapsed <= d.timeout; });
+    for (auto it = expired; it != dones_.end(); ++it) {
+      out.push_back(std::move(it->fn));
+      streams.push_back(it->stream);
+    }
+    dones_.erase(expired, dones_.end());
     return out;
   }
   void clear() {
