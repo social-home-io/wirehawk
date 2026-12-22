@@ -46,7 +46,7 @@ and iterate with `for`. See [request bodies and state](requests.md).
 
 | aiohttp | wirehawk | Porting notes |
 | --- | --- | --- |
-| `request.match_info["id"]` | Same | Captures are strings. |
+| `request.match_info["id"]` | Same | Captures are strings. An encoded slash (`%2F`) is part of its segment, so `{id}` may hold a `/`. |
 | `request.query["tag"]`, `request.query.getall("tag")` | `request.query["tag"]`, `request.query_all("tag")` | The dictionary holds the first value. The method returns all values or an empty list. |
 | `request.raw_path`, `request.path_qs` | `request.path_qs` | Path and query as sent. `request.raw_path` is the path only. |
 | `request.cookies.get("sid")` | Same | Read individual cookies by name. |

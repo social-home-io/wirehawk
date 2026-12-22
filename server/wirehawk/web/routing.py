@@ -45,6 +45,11 @@ Handler: TypeAlias = "AsyncRouteHandler | SyncRouteHandler | type[SyncView]"
 _PARAM = re.compile(r"\{(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?::(?P<regex>[^{}]*(?:\{[^{}]*\}[^{}]*)*))?\}")
 
 
+#: Stands for an encoded slash (``%2F``) in the path that routes match: data, not a separator
+#: (RFC 3986 2.2). A lone surrogate, which no decoded path can hold.
+_ENCODED_SLASH = "\udc2f"
+
+
 def _route_method(method: str) -> str:
     # Validate before uppercasing: some non-ASCII characters uppercase to ASCII.
     # The wildcard "*" is itself a valid token.
@@ -119,6 +124,8 @@ class Route:
 
     def match(self, path: str) -> dict[str, str] | None:
         if self.prefix:
+            if _ENCODED_SLASH in path:
+                return None  # no file name holds a slash
             base = self.path.rstrip("/")
             if path == base or path.startswith(base + "/"):
                 return {"tail": path[len(base) + 1 :]}
@@ -126,7 +133,12 @@ class Route:
         if self.regex is None:
             return {} if path == self.path else None
         m = self.regex.fullmatch(path)
-        return m.groupdict() if m else None
+        if m is None:
+            return None
+        params = m.groupdict()
+        if _ENCODED_SLASH in path:
+            return {k: v and v.replace(_ENCODED_SLASH, "/") for k, v in params.items()}
+        return params
 
     def url_for(self, **params: str) -> str:
         if self.regex is None:

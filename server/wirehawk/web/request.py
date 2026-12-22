@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, TypeVar, cast, overload
 from urllib.parse import parse_qsl, unquote
@@ -27,7 +28,7 @@ from .multipart import (
     SyncMultipartReader,
     _parse_content_type,
 )
-from .routing import MatchInfo, _check_body_size
+from .routing import _ENCODED_SLASH, MatchInfo, _check_body_size
 from .streams import AsyncBodyReader, BodyReader, SyncBodyReader
 from .websocket import WebSocketHandshake
 
@@ -36,8 +37,19 @@ if TYPE_CHECKING:
 
 __all__ = ["AsyncRequest", "Request", "SyncRequest"]
 
+_PERCENT_2F = re.compile("%2[Ff]")
+
 T = TypeVar("T")
 D = TypeVar("D")
+
+
+def _decode_path(raw: str) -> str:
+    if not raw.isascii():
+        # The engine passes the target's bytes as Latin-1: decode them as
+        # UTF-8, like percent-encoded bytes (request.url.path holds them
+        # percent-encoded, so unquote(request.url.path) == request.path).
+        return unquote(raw.encode("latin-1"))
+    return unquote(raw) if "%" in raw else raw
 
 
 class Request:
@@ -98,13 +110,13 @@ class Request:
             # request.url.query, so query values decode as UTF-8 like the path.
             qs = _escape_target(qs)
         self._query_string = qs if sep else ""
-        if not raw_path.isascii():
-            # The engine passes the target's bytes as Latin-1: decode them as
-            # UTF-8, like percent-encoded bytes (request.url.path holds them
-            # percent-encoded, so unquote(request.url.path) == request.path).
-            self._path = unquote(raw_path.encode("latin-1"))
-        else:
-            self._path = unquote(raw_path) if "%" in raw_path else raw_path
+        self._path = _decode_path(raw_path)
+
+    def _routing_path(self) -> str:
+        """:attr:`path` for the router, which tells an encoded slash from a separator."""
+        if "%2" not in self._raw_path:
+            return self._path
+        return _ENCODED_SLASH.join(map(_decode_path, _PERCENT_2F.split(self._raw_path)))
 
     # ------------------------------------------------------------ per-request state
     @property
@@ -171,7 +183,11 @@ class Request:
 
     @property
     def path(self) -> str:
-        """Percent-decoded path."""
+        """Percent-decoded path.
+
+        An encoded slash (``%2F``) can't be told from a separator here. Routes
+        can: ``/a%2Fb`` is one segment to them.
+        """
         return self._path
 
     @property

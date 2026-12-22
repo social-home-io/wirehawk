@@ -69,6 +69,8 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   without dot-segment or backslash normalisation, as routing sees them
   (`unquote(request.url.path) == request.path`; raw non-ASCII bytes are
   percent-encoded there and decoded as UTF-8 in `request.path`).
+  Routing also tells an encoded slash (`%2F`), which is part of its segment,
+  from a separator; `request.path` doesn't.
   The query views agree with it: `request.query_string` is
   `request.url.query` (a `#`, which any peer can send, and raw non-ASCII
   bytes, which HTTP/2 and HTTP/3 peers can send, percent-encoded) and `request.query` decodes values as
