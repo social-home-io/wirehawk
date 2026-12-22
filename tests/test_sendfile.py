@@ -161,6 +161,25 @@ def test_pipelined_files_stay_in_order(serve, path, data, mode) -> None:
 
 
 @pytest.mark.parametrize("handler", ["async", "sync"])
+def test_pipelined_files_open_one_at_a_time(serve, path, data, mode, handler) -> None:
+    """A client that pipelines and doesn't read must not hold a file per request."""
+    with serve(make_app(path)) as srv, _connect(srv) as s:
+        s.sendall(f"GET /{handler} HTTP/1.1\r\nHost: x\r\n\r\n".encode() * 16)
+        assert eventually(lambda: open_files(path) > 0)
+        most = open_files(path)
+        for _ in range(25):
+            time.sleep(0.02)
+            most = max(most, open_files(path))
+        assert most <= 2, most  # a transfer may use a duplicate
+        head = b""
+        while b"\r\n\r\n" not in head:
+            head += s.recv(1000)
+        got = len(head.partition(b"\r\n\r\n")[2])
+        while got < SIZE + 1000:  # the next response follows once the client reads
+            got += len(s.recv(1 << 20))
+
+
+@pytest.mark.parametrize("handler", ["async", "sync"])
 def test_disconnect_releases_everything(serve, path, mode, handler) -> None:
     with serve(make_app(path)) as srv:
         for _ in range(8):

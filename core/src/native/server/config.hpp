@@ -39,7 +39,8 @@ struct Http1Settings {
   // Pipelined requests are answered in order, one at a time; the next one is
   // parsed as soon as the current response is queued, while fewer than this
   // many responses are still being written (0 behaves like 1: the next
-  // request waits until the previous response was written).
+  // request waits until the previous response was written) and they are small
+  // (H1ServerConn::may_read_ahead).
   size_t max_pipelined = 16;
 };
 

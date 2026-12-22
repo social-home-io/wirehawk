@@ -22,6 +22,8 @@ namespace {
 // on demand for large heads/uploads, shrunk again between requests.
 constexpr size_t kInitialReadBuf = 4 * 1024;
 constexpr size_t kMaxReadBuf = 64 * 1024;
+// Pipelining: no further request is answered while more than this waits to be written.
+constexpr size_t kMaxReadAheadBytes = 64 * 1024;
 // Lingering close: after the last response, input the server did not read
 // (a refused or unread body, pipelined requests) is drained and discarded
 // for at most this long / this many bytes before the socket closes.
@@ -868,6 +870,8 @@ void H1ServerConn::abort_exchange(H1Exchange* ex) {
 }
 
 void H1ServerConn::queue_write(OutItem item) {
+  unwritten_bytes_ += item.size();
+  if (item.file) ++unwritten_files_;
   outq_.push_back(std::move(item));
   if (!writing_) flush();
 }
@@ -906,10 +910,12 @@ void H1ServerConn::on_written(const asio::error_code& ec) {
 }
 
 void H1ServerConn::on_output(const Error& err) {
+  if (writing_file_) --unwritten_files_;
   writing_ = writing_file_ = false;
   write_deadline_.clear();  // re-armed by flush() if more output is queued
   auto done_items = std::move(inflight_);
   inflight_.clear();
+  for (auto& it : done_items) unwritten_bytes_ -= it.size();
   size_t finished = 0;
   for (auto& it : done_items) {
     if (it.done) it.done(err);
@@ -921,7 +927,7 @@ void H1ServerConn::on_output(const Error& err) {
   }
   if (phase_ == Phase::closed || phase_ == Phase::upgraded) return;
   pending_responses_ -= std::min(pending_responses_, finished);
-  if (advance_waiting_ && pending_responses_ < max_pipelined()) {
+  if (advance_waiting_ && may_read_ahead()) {
     advance();
     if (phase_ == Phase::closed || writing_) return;
   }
@@ -940,8 +946,16 @@ void H1ServerConn::response_queued() {
   advance();
 }
 
+// Whether to answer another pipelined request before the queued responses are
+// written. They wait for as long as the peer doesn't read, so only small ones
+// may pile up: no file, and little memory.
+bool H1ServerConn::may_read_ahead() const noexcept {
+  return !pending_responses_ || (pending_responses_ < cfg_.http1.max_pipelined && !unwritten_files_ &&
+                                 unwritten_bytes_ <= kMaxReadAheadBytes);
+}
+
 // Move on to the next request once the current response is queued (or, past
-// the pipelining limit, once enough responses have been written).
+// the pipelining limits, once enough of the responses has been written).
 void H1ServerConn::advance() {
   advance_waiting_ = false;
   if (phase_ == Phase::upgraded || phase_ == Phase::closed) return;
@@ -949,7 +963,7 @@ void H1ServerConn::advance() {
   // be speaking the new protocol: never parse further bytes as HTTP/1.
   bool can_continue = keep_alive_ && message_done_ && !read_eof_ && !shutting_down_ &&
                       !(cur_ && cur_->head.upgrade) && !core_->draining.load(std::memory_order_relaxed);
-  if (can_continue && pending_responses_ >= max_pipelined()) {
+  if (can_continue && !may_read_ahead()) {
     advance_waiting_ = true;  // on_written() calls back
     return;
   }
