@@ -237,7 +237,11 @@ CompletionQueue::CompletionQueue() {
 CompletionQueue::~CompletionQueue() { close(); }
 
 void CompletionQueue::close() {
+  // The signal may own whatever owns this queue: release it, after the lock
+  // (destroying it can run arbitrary code).
+  std::function<void()> signal;
   std::lock_guard lk(mu_);
+  signal.swap(signal_);
   if (closed_) return;
   closed_ = true;
 #if !defined(_WIN32)
@@ -249,7 +253,7 @@ void CompletionQueue::close() {
 
 void CompletionQueue::set_signal(std::function<void()> fn) {
   std::lock_guard lk(mu_);
-  signal_ = std::move(fn);
+  if (!closed_) signal_.swap(fn);  // the old one is destroyed after the lock
 }
 
 void CompletionQueue::push(Fn fn) {

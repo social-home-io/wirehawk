@@ -9,6 +9,7 @@ import os
 import threading
 import weakref
 from collections.abc import Callable
+from types import FunctionType
 from typing import Any
 
 import pytest
@@ -351,6 +352,50 @@ def test_bridge_native_type() -> None:
     assert isinstance(b.fd, int)
     b.drain()  # nothing pending: no-op
     b.close()
+
+
+@pytest.mark.parametrize("how", ["close", "collect"])
+def test_bridge_without_reader_releases_its_native_queue(how: str) -> None:
+    """The wakeup function refers to the native bridge that owns it: closing must break the cycle."""
+    loop = NoReaderLoop()
+    bridge = LoopBridge(loop)
+    loop_ref = bridge._loop_ref
+
+    def signals() -> int:
+        gc.collect()
+        return sum(
+            any(cell.cell_contents is loop_ref for cell in f.__closure__ or ())
+            for f in gc.get_objects()
+            if isinstance(f, FunctionType) and f.__name__ == "signal"
+        )
+
+    assert signals() == 1
+    if how == "close":
+        bridge.close()
+    loop.close()
+    del loop, bridge
+    assert signals() == 0
+
+
+def test_native_bridge_drops_replaced_and_closed_signals() -> None:
+    def make() -> Callable[[], None]:
+        return lambda: None
+
+    b = _core.Bridge()
+    first, second = make(), make()
+    refs = [weakref.ref(first), weakref.ref(second)]
+    b.set_signal(first)
+    b.set_signal(second)
+    del first
+    assert refs[0]() is None
+    b.close()
+    del second
+    assert refs[1]() is None
+    late = make()
+    refs.append(weakref.ref(late))
+    b.set_signal(late)  # closed: not kept
+    del late
+    assert refs[2]() is None
 
 
 def test_late_signal_after_loop_collection(fake_core: type[FakeNative]) -> None:
