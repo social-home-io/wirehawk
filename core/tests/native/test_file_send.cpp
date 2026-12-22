@@ -46,6 +46,10 @@ struct Pair {
   Pair() {
     CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
     CHECK(::fcntl(fd[0], F_SETFL, O_NONBLOCK) == 0);
+    int size = 64 * 1024;  // macOS defaults to 8 KiB, less than the budget below
+    for (int end : fd)
+      for (int option : {SO_SNDBUF, SO_RCVBUF})
+        CHECK(::setsockopt(end, SOL_SOCKET, option, &size, sizeof(size)) == 0);
   }
   std::string take(size_t n) {
     std::string out(n, '\0');
