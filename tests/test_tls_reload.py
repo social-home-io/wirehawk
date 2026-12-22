@@ -583,6 +583,73 @@ def test_reload_signal_without_tls_is_logged(serve, caplog):
             wait_until(lambda n=n: caplog.text.count("nothing to reload") == n)
 
 
+@needs_sighup
+async def test_loop_that_hides_its_handler_keeps_it(monkeypatch, caplog):
+    """uvloop: the signal's process-wide handler is a method of the loop, the application's callback unknown."""
+
+    class Loop:
+        def __init__(self) -> None:
+            self.added: list[int] = []
+
+        def on_signal(self, signum: int, frame: object) -> None: ...
+
+        def add_signal_handler(self, sig: int, *_: object) -> None:
+            self.added.append(sig)
+
+        def remove_signal_handler(self, sig: int) -> None: ...
+
+    server = AsyncServer(make_app(), ServerConfig(listen=(listen(None),)))
+    loop = Loop()
+    previous = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    try:
+        signal.signal(signal.SIGHUP, loop.on_signal)
+        with monkeypatch.context() as m, caplog.at_level(logging.WARNING, logger="wirehawk.web"):
+            m.setattr(asyncio, "get_running_loop", lambda: loop)
+            with server_mod._LoopSignalHandlers(server._signal_callbacks()):
+                pass
+        assert loop.added == [signal.SIGINT, signal.SIGTERM]
+        assert signal.getsignal(signal.SIGHUP) == loop.on_signal
+        assert "the event loop has a SIGHUP handler" in caplog.text
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+@needs_sighup
+@pytest.mark.parametrize("own", ["none", "loop", "process"])
+def test_sighup_on_uvloop(own):
+    uvloop = pytest.importorskip("uvloop")
+    calls: list[str] = []
+    server = AsyncServer(make_app(), ServerConfig(listen=(listen(None),)))
+    reloads: list[str] = []
+    server._request_tls_reload = lambda: reloads.append("reload")  # type: ignore[method-assign]
+    before = signal.getsignal(signal.SIGHUP)
+
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+        if own == "loop":
+            loop.add_signal_handler(signal.SIGHUP, calls.append, "own")
+        with server_mod._LoopSignalHandlers(server._signal_callbacks()):
+            os.kill(os.getpid(), signal.SIGHUP)
+            await asyncio.sleep(0.1)
+            os.kill(os.getpid(), signal.SIGHUP)
+            await asyncio.sleep(0.1)
+        assert reloads == ([] if own == "loop" else ["reload"] * 2)
+        assert len(calls) == (0 if own == "none" else 2)
+        if own != "none":
+            os.kill(os.getpid(), signal.SIGHUP)  # the handler is back
+            await asyncio.sleep(0.1)
+            assert len(calls) == 3 and len(reloads) <= 2
+
+    try:
+        if own == "process":
+            signal.signal(signal.SIGHUP, lambda *_: calls.append("own"))
+        with asyncio.Runner(loop_factory=uvloop.new_event_loop) as runner:
+            runner.run(main())
+    finally:
+        signal.signal(signal.SIGHUP, before)
+
+
 def test_signals_during_a_reload_queue_one_more(serve, files, pki, caplog):
     with serve(make_app(), tls=files.tls()) as srv, caplog.at_level(logging.INFO, logger="wirehawk.web"):
         with srv.server._tls_lock:  # a reload is reading the files

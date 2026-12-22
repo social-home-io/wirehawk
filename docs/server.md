@@ -362,8 +362,12 @@ with or without worker processes:
   with SIGINT or SIGTERM. Without a TLS listener there is nothing to reload,
   and the server only logs that.
 - If the application installed its own SIGHUP handler before `run()`, the
-  server starts the reload and then calls that handler. A handler installed
-  later, such as in a startup hook, replaces the server's.
+  server starts the reload and then calls that handler. The exception is one
+  installed with `loop.add_signal_handler()` on uvloop, which doesn't let the
+  server call it: that handler stays, the server logs a warning, and the
+  handler has to call `reload_tls()`.
+- A handler installed later, such as in a startup hook, replaces the server's
+  in that process.
 - Before `run()` has started, SIGHUP does what it does in any Python process:
   it ends it.
 
@@ -372,8 +376,8 @@ signal. `start()` and `serve_forever()` don't touch signal handlers: call
 `reload_tls()` there. Windows has no SIGHUP.
 
 With worker processes, send SIGHUP to the main process, which tells every
-worker to reload. The application's own handler is called in the main process
-only. `SyncServer.reload_tls()` checks the files, then tells every worker, too,
+worker to reload. The application's own handler is called in each process that
+gets the signal, so only in the main process here. `SyncServer.reload_tls()` checks the files, then tells every worker, too,
 from the main process or from a handler in any worker. It returns without
 waiting for the workers, so for a moment some may still use the old
 certificate. A worker that is restarted reads the files as they are then.

@@ -566,6 +566,7 @@ class AsyncServer(Server):
     async def run(self) -> None:
         """Serve until SIGINT/SIGTERM (or :meth:`request_stop`): :meth:`serve_forever` with signal handlers.
 
+        SIGHUP reloads the TLS certificates (:meth:`reload_tls`).
         The handlers are installed on the running loop where it supports them
         (the main thread, not on Windows); the previous signal handlers (also
         ``SIG_IGN`` and the loop's own) are restored afterwards. Worker
@@ -743,6 +744,7 @@ class SyncServer(Server):
     def run(self) -> None:
         """Serve until SIGINT/SIGTERM (or :meth:`request_stop`): :meth:`serve_forever` with signal handlers.
 
+        SIGHUP reloads the TLS certificates (:meth:`reload_tls`).
         The signal handlers are installed when called from the main thread
         and restored afterwards. Forks worker processes when
         ``WorkersConfig.processes > 1``. In ``AUTO`` mode the event loop runs
@@ -992,6 +994,8 @@ class _LoopSignalHandlers:
     Restored are the process-wide handlers (also ``SIG_IGN``) and handlers
     the loop had itself (when the loop shows them, as asyncio's Unix loops do).
     SIGHUP also runs the handler that was there before, as in :class:`_SignalHandlers`.
+    A loop that hides its handlers (uvloop) keeps its own one for SIGHUP: it
+    could be neither called nor put back.
     """
 
     def __init__(self, callbacks: dict[signal.Signals, Callable[[], None]]) -> None:
@@ -1009,6 +1013,9 @@ class _LoopSignalHandlers:
                 handle = None
             chained: signal._HANDLER = None
             if sig == _SIGHUP:
+                if handle is None and getattr(previous, "__self__", None) is loop:
+                    log.warning("the event loop has a SIGHUP handler: call reload_tls() there to renew certificates")
+                    continue
                 chained = previous if handle is None else _handler(_loop_callback(handle))
             try:
                 loop.add_signal_handler(sig, _handler(callback, chained), sig, None)
@@ -1021,10 +1028,11 @@ class _LoopSignalHandlers:
         loop = self._loop
         assert loop is not None
         for sig, previous, handle in reversed(self._installed):
-            loop.remove_signal_handler(sig)
             if handle is not None:
-                loop.add_signal_handler(sig, _loop_callback(handle))
-            elif previous is not None:
+                loop.add_signal_handler(sig, _loop_callback(handle))  # replaces ours
+                continue
+            loop.remove_signal_handler(sig)
+            if previous is not None:
                 signal.signal(sig, previous)
 
 
@@ -1111,7 +1119,8 @@ class WorkerSupervisor:
 
     def _watch_pipe(self, slot: int, worker: SyncServer) -> None:
         """In a worker: reload when asked to."""
-        while os.read(self.pipes[slot][0], 65536):
+        read_end = self.pipes[slot][0]
+        while os.read(read_end, 65536):
             worker._request_tls_reload()
 
     def _open_pipes(self) -> None:
@@ -1121,9 +1130,9 @@ class WorkerSupervisor:
 
     def _close_pipes(self) -> None:
         with self.pipes_lock:
-            for fd in itertools.chain.from_iterable(self.pipes):
+            pipes, self.pipes = self.pipes, []
+            for fd in itertools.chain.from_iterable(pipes):
                 os.close(fd)
-            self.pipes = []
 
     def _restart_delay(self, slot: int) -> float | None:
         """Backoff before restarting ``slot``'s worker, or ``None`` to give the slot up."""
