@@ -179,7 +179,8 @@ class WebSocketConfig:
     write_timeout: float | None = 30.0
     #: Cap on inflated / compressed size per message (0 disables).
     max_decompressed_ratio: int = 0
-    #: Send a ping this often (seconds; ``None`` or 0 disables keepalive)...
+    #: Send a ping this long after the start and after each answered ping
+    #: (seconds; ``None`` or 0 disables keepalive)...
     ping_interval: float | None = 20.0
     #: ...and fail the session with close code 1011 when no pong follows
     #: within this many seconds (a dead peer). aiohttp's ``heartbeat=30``

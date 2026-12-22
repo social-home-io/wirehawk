@@ -159,12 +159,12 @@ one sender arrive in the order it sent them.
 `request.websocket(config=...)` and
 `client.websocket(url, config=...)` take a `WebSocketConfig` for that
 socket alone (otherwise `ServerConfig.websocket` / `ClientConfig.websocket`).
-The heartbeat sends a ping every `ping_interval` seconds (default 20,
-`None` disables it) and fails the session with close code 1011
-("keepalive ping timeout") when no pong arrives within `ping_timeout`
-(default 20): dead peers are closed. Inbound messages over
-`max_message_size` (default 4 MiB, 0 for no limit) close the session
-with 1009. A write that the peer takes nothing of for `write_timeout` seconds
-(default 30, `None` or 0 disables it) aborts the connection. `ping_timeout`
-must be above 0. NaN, infinity and negative durations raise `ValueError`, on
-the client and the server alike.
+The heartbeat sends a ping `ping_interval` seconds (default 20, `None`
+disables it) after the session opened and after each answered ping, and fails
+the session with close code 1011 ("keepalive ping timeout") when no pong
+arrives within `ping_timeout` (default 20): dead peers are closed. Inbound
+messages over `max_message_size` (default 4 MiB, 0 for no limit) close the
+session with 1009. A write that the peer takes nothing of for `write_timeout`
+seconds (default 30, `None` or 0 disables it) aborts the connection.
+`ping_timeout` must be above 0. NaN, infinity and negative
+durations raise `ValueError`, on the client and the server alike.

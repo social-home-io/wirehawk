@@ -296,6 +296,8 @@ void WebSocket::arm_ping() {
   ping_timer_.expires_after(timer_duration(awaiting_pong_ ? opts_.ping_timeout : opts_.ping_interval));
   ping_timer_.async_wait([self](const asio::error_code& ec) {
     if (ec || self->state_ != State::open) return;
+    // Re-armed by a pong after this wait had ended, before this callback ran.
+    if (self->ping_timer_.expiry() > Clock::now()) return;
     if (self->awaiting_pong_) {
       // Reads are paused by inbox backpressure, so a pong may simply be
       // waiting unread: that is the application being slow, not a dead peer.
@@ -428,7 +430,10 @@ bool WebSocket::handle_frame(int opcode, bool fin, bool rsv1, std::string_view p
       }
       return true;
     case WsMessage::pong:
-      awaiting_pong_ = false;
+      if (awaiting_pong_) {  // an unsolicited one changes nothing
+        awaiting_pong_ = false;
+        arm_ping();  // the next ping is due an interval from now, not at the end of the timeout
+      }
       return true;
     case WsMessage::close: {
       uint16_t code = 1005;
