@@ -119,7 +119,8 @@ bool H3ServerConn::init(const ngtcp2_pkt_hd& hd, const ngtcp2_cid* odcid, const 
   if (ngtcp2_conn_server_new(&conn_, &hd.scid, &scid, &path, hd.version, &callbacks, &settings, &params,
                              nullptr, static_cast<QuicConnBase*>(this)) != 0)
     return false;
-  ssl_ = SSL_new(listener->tls->native());
+  tls_ = listener->tls.get();
+  ssl_ = SSL_new(tls_->native());
   if (!ssl_) return false;
   SSL_set_app_data(ssl_, &conn_ref_);
   SSL_set_accept_state(ssl_);

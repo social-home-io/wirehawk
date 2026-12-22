@@ -17,6 +17,10 @@ class Http3Listener : public std::enable_shared_from_this<Http3Listener> {
                       uint16_t port, std::shared_ptr<TlsContext> tls, bool reuse_port,
                       std::shared_ptr<Http3Listener>& out);
   virtual ~Http3Listener() = default;
+  // Configure `tls` (as for create()) for ngtcp2; a listener needs that done.
+  static Error prepare_tls(const std::shared_ptr<TlsContext>& tls);
+  // Use `tls`, prepared, for new connections. Thread-safe.
+  virtual void set_tls(std::shared_ptr<TlsContext> tls) = 0;
   virtual void start() = 0;  // thread-safe
   virtual void stop() = 0;   // thread-safe; graceful (GOAWAY) then close
   virtual uint16_t port() const noexcept = 0;

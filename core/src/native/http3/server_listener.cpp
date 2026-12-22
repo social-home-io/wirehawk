@@ -291,13 +291,18 @@ void H3Listener::send_stateless_reset(const ngtcp2_version_cid& vc, const RxPack
 }  // namespace h3
 
 // ================================================== public entry point
-Error Http3Listener::create(std::shared_ptr<ServerCore> core, IoThread& io, const std::string& addr, uint16_t port,
-                            std::shared_ptr<TlsContext> tls, bool reuse_port, std::shared_ptr<Http3Listener>& out) {
+Error Http3Listener::prepare_tls(const std::shared_ptr<TlsContext>& tls) {
   if (!tls) return Error::make(ErrorKind::invalid, "HTTP/3 needs a TLS context");
-  if (!core) return Error::make(ErrorKind::invalid, "HTTP/3 listener without server core");
-  if (!core->config.http3.enabled) return Error::make(ErrorKind::invalid, "HTTP/3 is disabled (http3.enabled is false)");
   if (!h3::configure_quic_ctx(tls->native(), true))
     return Error::make(ErrorKind::tls, "cannot configure TLS context for QUIC");
+  return {};
+}
+
+Error Http3Listener::create(std::shared_ptr<ServerCore> core, IoThread& io, const std::string& addr, uint16_t port,
+                            std::shared_ptr<TlsContext> tls, bool reuse_port, std::shared_ptr<Http3Listener>& out) {
+  if (!core) return Error::make(ErrorKind::invalid, "HTTP/3 listener without server core");
+  if (!core->config.http3.enabled) return Error::make(ErrorKind::invalid, "HTTP/3 is disabled (http3.enabled is false)");
+  if (Error e = prepare_tls(tls)) return e;
   auto l = std::make_shared<h3::srv::H3Listener>(std::move(core), io, std::move(tls));
   if (Error e = l->bind(addr, port, reuse_port)) return e;
   out = l;

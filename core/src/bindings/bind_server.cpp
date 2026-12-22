@@ -138,6 +138,18 @@ class PyServer {
     return bound;
   }
   void start() { srv_->start(); }
+  void set_tls(const std::vector<std::pair<std::shared_ptr<wh::TlsContext>, std::shared_ptr<wh::TlsContext>>>& tls) {
+    std::vector<wh::ListenerTls> contexts;
+    contexts.reserve(tls.size());
+    for (auto& [tcp, quic] : tls) contexts.push_back({tcp, quic});
+    wh::Error e;
+    {
+      nb::gil_scoped_release r;
+      e = srv_->set_tls(contexts);
+      contexts.clear();
+    }
+    if (e) raise_error(e);
+  }
   void stop(double grace, std::shared_ptr<Bridge> b, nb::handle fut) {
     auto f = ref(fut);
     srv_->stop(grace, [b, f] {
@@ -306,6 +318,9 @@ void init_server(nb::module_& m) {
            nb::arg("reuse_port") = false, nb::arg("backlog") = 1024, nb::arg("http3") = false,
            nb::arg("quic_tls").none() = nb::none())
       .def("start", &PyServer::start)
+      .def("set_tls", &PyServer::set_tls, nb::arg("contexts"),
+           nb::sig("def set_tls(self, contexts: collections.abc.Sequence[tuple[TlsContext | None, "
+                   "TlsContext | None]]) -> None"))
       .def("stop", &PyServer::stop, nb::arg("grace"), nb::arg("bridge"), nb::arg("future"),
            nb::sig("def stop(self, grace: float, bridge: Bridge, future: " WH_FUTURE("None") ") -> None"))
       .def("stop_sync", &PyServer::stop_sync, nb::arg("grace"))

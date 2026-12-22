@@ -94,6 +94,12 @@ struct ListenSpec {
 
 class Http3Listener;
 
+// Replacement TLS contexts of one listener, as in its ListenSpec.
+struct ListenerTls {
+  std::shared_ptr<TlsContext> tcp;
+  std::shared_ptr<TlsContext> quic;
+};
+
 class Server {
  public:
   Server(std::shared_ptr<Engine> engine, ServerConfig cfg, RequestHandler handler);
@@ -102,6 +108,11 @@ class Server {
   // Bind a listener. Returns the bound TCP port through `bound`.
   Error listen(const ListenSpec& spec, uint16_t& bound);
   void start();
+  // Give new connections other TLS contexts: one entry per listener, in
+  // listen() order, null where the listener has none. All or nothing. Open
+  // connections and handshakes in progress keep their context. Thread-safe
+  // once every listen() call returned.
+  Error set_tls(const std::vector<ListenerTls>& contexts);
   // Stop accepting, let in-flight exchanges finish for up to `grace`
   // seconds, then force-close. `done` runs on an I/O thread.
   void stop(double grace, std::function<void()> done);
