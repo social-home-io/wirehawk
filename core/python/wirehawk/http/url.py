@@ -308,8 +308,8 @@ class URL:
 
         Letter case of scheme and host, IDNA, a default port, the notation of
         an IPv6 address, plain dot segments (``/a/../b``), and non-ASCII
-        characters and ``'`` (percent-encoded) are normalised as usual:
-        vet the returned URL and pass it, not the text, to the client.
+        characters and a query's ``'`` (percent-encoded) are normalised as
+        usual: vet the returned URL and pass it, not the text, to the client.
         A :class:`URL` raises :class:`TypeError` with ``strict=True``: it no
         longer tells what was repaired.
         """

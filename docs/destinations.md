@@ -158,7 +158,7 @@ without an error or that the parser refuses without saying why:
 Letter case, internationalised host names (IDNA), an explicit default port,
 the notation of an IPv6 address and plain dot segments (`/a/../b`) are still
 normalised. So are a missing path (`/`), an empty `?` or `#` (dropped), and
-non-ASCII characters and `'` after the host (percent-encoded). The message
+non-ASCII characters after the host and `'` in the query (percent-encoded). The message
 of `InvalidURL` quotes the start of the URL without its user-info but with
 its query, so log `error` if the query may hold a token.
 
