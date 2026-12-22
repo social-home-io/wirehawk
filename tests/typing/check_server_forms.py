@@ -7,8 +7,10 @@ annotations that accept either form.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, assert_type
 
+from wirehawk.http import SetCookie
 from wirehawk.testing import (
     AsyncTestClient,
     AsyncTestServer,
@@ -82,6 +84,11 @@ def url_of(server: Server) -> list[BoundAddress]:
     assert_type(server.running, bool)
     server.request_stop()
     return server.addresses
+
+
+def cookies_set(resp: StreamResponse) -> Mapping[str, SetCookie]:
+    assert_type(resp.cookies, Mapping[str, SetCookie])
+    return resp.cookies
 
 
 def test_url(server: TestServer, client: TestClient) -> str:

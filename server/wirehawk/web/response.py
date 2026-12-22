@@ -7,12 +7,13 @@ import contextlib
 import inspect
 import mimetypes
 import os
-from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator
+from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import format_datetime, parsedate_to_datetime
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, BinaryIO
 
 from wirehawk import _core
@@ -123,6 +124,20 @@ class StreamResponse:
     def prepared(self) -> bool:
         return self._prepared
 
+    @property
+    def cookies(self) -> Mapping[str, SetCookie]:
+        """The cookies set on this response so far, by name (read-only).
+
+        Those of :meth:`set_cookie`, :meth:`del_cookie` (``max_age=0``) and
+        ``Set-Cookie`` fields in :attr:`headers`. Of several cookies with one
+        name (another path or domain) the last one sent counts. One set after
+        ``prepare()`` is listed but not sent. Each access takes a new snapshot.
+        """
+        cookies = {c.name: c for c in map(SetCookie.parse, self.headers.get_all("set-cookie")) if c is not None}
+        if self._cookies:
+            cookies.update((c.name, c) for c in self._cookies.values())
+        return MappingProxyType(cookies)
+
     def set_cookie(
         self,
         name: str,
@@ -159,7 +174,9 @@ class StreamResponse:
         cookie.header_value()  # validate now, where the caller can see the error
         if self._cookies is None:
             self._cookies = {}
-        self._cookies[(name, domain or "", path)] = cookie
+        key = (name, domain or "", path)
+        self._cookies.pop(key, None)  # the cookie set last comes last
+        self._cookies[key] = cookie
 
     def del_cookie(
         self,

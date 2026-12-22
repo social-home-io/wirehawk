@@ -64,6 +64,7 @@ class H1ServerConn final : public ServerConnection,
     Exchange::DoneCb done;
     std::shared_ptr<FileBody> file;  // sent instead of the fields above
     bool last = false;  // completes a response
+    size_t size() const noexcept { return head.size() + body.size + tail.size(); }
   };
   void queue_write(OutItem item);
   void flush();
@@ -84,7 +85,7 @@ class H1ServerConn final : public ServerConnection,
   void on_deadline();
   void on_write_deadline();
   void release_exchange(H1Exchange& ex, const char* why);
-  size_t max_pipelined() const noexcept { return cfg_.http1.max_pipelined ? cfg_.http1.max_pipelined : 1; }
+  bool may_read_ahead() const noexcept;
 
   std::shared_ptr<ServerCore> core_;
   std::shared_ptr<Transport> t_;
@@ -142,10 +143,12 @@ class H1ServerConn final : public ServerConnection,
   size_t linger_left_ = 0;
   bool shutting_down_ = false;
 
-  // Pipelining: responses fully queued but not yet written. The next request
-  // is parsed while fewer than max_pipelined() are outstanding; otherwise
-  // parsing waits (advance_waiting_) until writes complete.
+  // Pipelining: responses fully queued but not yet written, and what they
+  // hold. The next request is parsed while may_read_ahead(); otherwise parsing
+  // waits (advance_waiting_) until writes complete.
   size_t pending_responses_ = 0;
+  size_t unwritten_bytes_ = 0;  // of outq_ and inflight_, without files
+  size_t unwritten_files_ = 0;
   bool advance_waiting_ = false;
 
   std::deque<OutItem> outq_;

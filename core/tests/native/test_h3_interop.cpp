@@ -122,7 +122,6 @@ int run_server(int argc, char** argv) {
   auto server_ptr = std::make_unique<Server>(engine, cfg, handler);
   Server& server = *server_ptr;
   ListenSpec spec;
-  spec.host = "127.0.0.1";
   spec.port = port;
   spec.http3 = true;
   spec.quic_tls = tls;

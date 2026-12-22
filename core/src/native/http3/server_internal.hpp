@@ -286,7 +286,7 @@ class H3Listener final : public Http3Listener {
   H3Listener(std::shared_ptr<ServerCore> c, IoThread& i, std::shared_ptr<TlsContext> t);
   ~H3Listener() override = default;
 
-  Error bind(const std::string& addr, uint16_t port, bool reuse_port);
+  Error bind(const std::string& addr, uint16_t port, bool reuse_port, bool v6_only);
   void start() override;
   void stop() override;
   void set_tls(std::shared_ptr<TlsContext> t) override { tls.set(std::move(t)); }

@@ -93,8 +93,9 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
 };
 
 struct ListenSpec {
-  std::string host = "127.0.0.1";
+  std::vector<std::string> addresses = {"127.0.0.1"};  // IP literals, all bound to one port
   uint16_t port = 0;
+  bool ipv6_only = false;  // an IPv6 wildcard address doesn't take IPv4 connections
   std::shared_ptr<TlsContext> tls;  // TCP listener TLS
   bool reuse_port = false;
   int backlog = 1024;
@@ -104,7 +105,7 @@ struct ListenSpec {
 
 class Http3Listener;
 
-// Replacement TLS contexts of one listener, as in its ListenSpec.
+// Replacement TLS contexts of the listeners of one listen() call, as in its ListenSpec.
 struct ListenerTls {
   std::shared_ptr<TlsContext> tcp;
   std::shared_ptr<TlsContext> quic;
@@ -116,7 +117,9 @@ class Server {
   ~Server();
 
   // Bind a listener. Returns the bound TCP port through `bound`.
-  Error listen(const ListenSpec& spec, uint16_t& bound);
+  // Binds every address of `spec`, or none if it fails. Of several, those the
+  // machine doesn't have go to `skipped`; one must be left.
+  Error listen(const ListenSpec& spec, uint16_t& bound, std::vector<std::string>* skipped = nullptr);
   void start();
   // Give new connections other TLS contexts: one entry per listener, in
   // listen() order, null where the listener has none. All or nothing. Open
@@ -131,8 +134,11 @@ class Server {
 
  private:
   struct TcpListener;
+  Error bind(const ListenSpec& spec, const asio::ip::address& addr, uint16_t port, IoThread& io, bool v6_only,
+             std::shared_ptr<TcpListener>& out);
   std::shared_ptr<ServerCore> core_;
   std::vector<std::shared_ptr<TcpListener>> listeners_;
+  size_t listen_calls_ = 0;  // successful ones; TcpListener::group counts them
   std::vector<std::shared_ptr<Http3Listener>> h3_listeners_;
   std::atomic<bool> stopped_{false};
 };

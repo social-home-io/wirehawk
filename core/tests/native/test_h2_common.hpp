@@ -108,7 +108,6 @@ struct TestServer {
       : engine(std::move(e)) {
     server = std::make_unique<Server>(engine, std::move(cfg), std::move(h));
     ListenSpec spec;
-    spec.host = "127.0.0.1";
     spec.tls = std::move(tls);
     Error err = server->listen(spec, port);
     if (err) std::fprintf(stderr, "listen: %s\n", err.message.c_str());

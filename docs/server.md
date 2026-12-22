@@ -205,6 +205,23 @@ ServerConfig(
 It is one port for the whole server. A response that sets its own `Alt-Svc`
 header keeps it.
 
+### Listen addresses
+
+`ListenConfig.host` is one of:
+
+| `host` | The server listens on |
+|---|---|
+| an IP address | that address |
+| a name such as `"localhost"` | every address the name resolves to; one that the machine doesn't have is skipped with a warning, but at least one must be left |
+| `"0.0.0.0"` | all IPv4 interfaces |
+| `""` | all interfaces, IPv6 and IPv4 |
+| `"::"` | the same on one IPv6 socket: `request.remote_address` of an IPv4 client is an address like `::ffff:192.0.2.1` |
+
+`ipv6_only=True` leaves out IPv4: `"::"` and `""` take IPv6 connections only,
+and a name stands for its IPv6 addresses. If one of the addresses can't be
+bound, for example because the port is in use, the start fails. All of them get the same port, also with `port=0`, and
+`server.addresses` has one entry per `ListenConfig`.
+
 ## Running the server
 
 `app.run()` (or `run_app(app)`) serves until SIGINT or SIGTERM and is the
@@ -688,6 +705,23 @@ with, or the browser keeps it. Browsers also ignore the deletion of a
 `partitioned=True` need `secure=True`, otherwise both methods raise
 `ValueError`. `set_cookie()` defaults to `samesite="Lax"`, `del_cookie()` sends
 no `SameSite`.
+
+`resp.cookies` tells what is set so far: a read-only mapping of name to
+`SetCookie` (from `wirehawk.http`), including deletions (`max_age` is 0) and
+`Set-Cookie` fields in `resp.headers`. A session middleware can use it to
+leave alone the cookie a login or logout handler has just set:
+
+```python
+async def extend_session(request, handler):
+    resp = await handler(request)
+    if "__Host-sid" not in resp.cookies and "__Host-sid" in request.cookies:
+        resp.set_cookie("__Host-sid", request.cookies["__Host-sid"], max_age=3600, secure=True, httponly=True)
+    return resp
+```
+
+If cookies with one name are set for several paths or domains, the mapping has
+the last one. A cookie set after `prepare()` is listed, too, but the head is
+already sent without it.
 
 ## Streaming responses
 
