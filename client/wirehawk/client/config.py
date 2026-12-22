@@ -260,8 +260,8 @@ class TLSContextCache:
 
     Building a context loads the CA store and key material, so a client
     shares its contexts between all of its pools (one per proxy) instead of
-    building two or three per pool. Not thread-safe: the client fills it
-    while holding its pool lock.
+    building two or three per pool. Not thread-safe: the client fills and
+    clears it while holding its pool lock.
     """
 
     __slots__ = ("_contexts", "tls")
@@ -276,6 +276,10 @@ class TLSContextCache:
         if ctx is None:
             ctx = self._contexts[key] = self.tls.build(server=False, alpn=alpn, quic=quic)
         return ctx
+
+    def clear(self) -> None:
+        """Drop the contexts; one that a native pool still uses lives until that pool has shut down."""
+        self._contexts.clear()
 
     def __len__(self) -> int:
         return len(self._contexts)

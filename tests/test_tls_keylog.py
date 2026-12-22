@@ -8,11 +8,12 @@ import re
 import stat
 import subprocess
 import sys
+import time
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from wirehawk import TLSError
+from wirehawk import ConnectionPool, TLSError
 from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
 from wirehawk.tls import TLSConfig
 from wirehawk.web import Application, Response
@@ -120,24 +121,36 @@ def test_no_file_is_created_for_an_invalid_config(tmp_path: Path) -> None:
     assert not path.exists()
 
 
-@pytest.mark.skipif(not Path("/proc/self/fd").exists(), reason="needs /proc")
+needs_proc = pytest.mark.skipif(not Path("/proc/self/fd").exists(), reason="needs /proc")
+
+
+def descriptors(path: Path) -> int:
+    """How many descriptors of this process are open on ``path``."""
+    links = []
+    for fd in os.listdir("/proc/self/fd"):
+        try:
+            links.append(os.readlink(f"/proc/self/fd/{fd}"))
+        except OSError:  # the listing's own descriptor
+            continue
+    return links.count(str(path))
+
+
+def wait_until_closed(path: Path, limit: float = 5.0) -> int:
+    """:func:`descriptors` once it is 0, or after ``limit`` seconds: native pools shut down on their I/O threads."""
+    deadline = time.monotonic() + limit
+    while (count := descriptors(path)) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return count
+
+
+@needs_proc
 def test_file_is_closed_with_the_context(tmp_path: Path) -> None:
     path = tmp_path / "keys.log"
-
-    def descriptors() -> int:
-        links = []
-        for fd in os.listdir("/proc/self/fd"):
-            try:
-                links.append(os.readlink(f"/proc/self/fd/{fd}"))
-            except OSError:  # the listing's own descriptor
-                continue
-        return links.count(str(path))
-
     context = build(path)
-    assert descriptors() == 1
+    assert descriptors(path) == 1
     del context
     gc.collect()
-    assert descriptors() == 0
+    assert descriptors(path) == 0
 
 
 def make_app() -> Application:
@@ -173,6 +186,91 @@ async def test_client_keys_are_appended(serve, pki, tmp_path: Path, form, http3:
     assert sizes[0] < sizes[1] < sizes[2]
     assert key_log_faults(path, earlier=b"# earlier\n", label=b"CLIENT_TRAFFIC_SECRET_0") == []
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+FORMS = pytest.mark.parametrize("form", [SyncClient, AsyncClient])
+VERSIONS = pytest.mark.parametrize("version", [HTTPVersion.AUTO, HTTPVersion.HTTP_3])
+
+
+@needs_proc
+@FORMS
+@VERSIONS
+async def test_closed_client_releases_the_file(serve, pki, tmp_path: Path, form, version: HTTPVersion) -> None:
+    path = tmp_path / "keys.log"
+    config = ClientConfig(trust_env=False, http_version=version, tls=replace(pki.client_tls(), keylog_file=path))
+    client = form(config)
+    assert not path.exists()  # no TLS context before the first request
+    with serve(make_app(), tls=pki.server_tls(), http3=version is HTTPVersion.HTTP_3) as srv:
+        url = srv.url(host="localhost") + "/"
+        response = client.get(url) if isinstance(client, SyncClient) else await client.get(url)
+        assert response.text == "ok"
+        assert descriptors(path) > 0
+        for _ in range(2):  # closing twice is fine
+            if isinstance(client, SyncClient):
+                client.close()
+            else:
+                await client.close()
+        assert wait_until_closed(path) == 0  # though the closed client and its response are still referenced
+    assert client.is_closed and response.status_code == 200
+    assert key_log_faults(path) == []
+
+
+@needs_proc
+@FORMS
+@VERSIONS
+async def test_shared_pool_keeps_the_file_until_it_is_closed(
+    serve, pki, tmp_path: Path, form, version: HTTPVersion
+) -> None:
+    path = tmp_path / "keys.log"
+    tls = replace(pki.client_tls(), keylog_file=path)
+    pool = ConnectionPool(trust_env=False, http_version=version, tls=tls)
+    borrowers = []
+    try:
+        with serve(make_app(), tls=pki.server_tls(), http3=version is HTTPVersion.HTTP_3) as srv:
+            url = srv.url(host="localhost") + "/"
+            for _ in range(2):  # the second one works after the first was closed
+                client = form(pool=pool)
+                borrowers.append(client)
+                if isinstance(client, SyncClient):
+                    with client:
+                        assert client.get(url).text == "ok"
+                else:
+                    async with client:
+                        assert (await client.get(url)).text == "ok"
+                assert client.is_closed and not pool.is_closed
+                assert descriptors(path) > 0 and len(pool._tls_contexts) > 0
+            last = form(pool=pool)
+            borrowers.append(last)
+            pool.close()
+            assert len(pool._tls_contexts) == 0
+            pool.close()
+            assert wait_until_closed(path) == 0
+            with pytest.raises(RuntimeError, match="closed"):
+                last.get(url) if isinstance(last, SyncClient) else await last.get(url)
+            assert len(pool._tls_contexts) == 0 and descriptors(path) == 0  # nothing was built again
+    finally:
+        pool.close()
+        for client in borrowers:
+            if isinstance(client, SyncClient):
+                client.close()
+            else:
+                await client.close()
+
+
+@FORMS
+@pytest.mark.parametrize("shared", [False, True])
+async def test_unused_client_creates_no_file(tmp_path: Path, form, shared: bool) -> None:
+    path = tmp_path / "keys.log"
+    tls = TLSConfig(verify=False, keylog_file=path)
+    pool = ConnectionPool(tls=tls) if shared else None
+    client = form(pool=pool) if shared else form(tls=tls)
+    if isinstance(client, SyncClient):
+        client.close()
+    else:
+        await client.close()
+    if pool is not None:
+        pool.close()
+    assert not path.exists()
 
 
 def test_server_keys_are_logged(serve, pki, tmp_path: Path) -> None:

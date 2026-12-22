@@ -167,9 +167,10 @@ class ConnectionPool:
     def _detach(self, *, at_exit: bool = False) -> list[PoolGroup]:
         with self._pool_lock:
             if at_exit:
-                self._released_at_exit = True
+                self._released_at_exit = True  # may still be used: keeps its TLS contexts
             else:
                 self._closed = True
+                self._tls_contexts.clear()  # key material and an open key log, even if the client stays referenced
             groups = list(self._groups.values())
             self._groups.clear()
             return groups
