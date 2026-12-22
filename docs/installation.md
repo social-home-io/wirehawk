@@ -26,8 +26,11 @@ are pure Python. All five are released together with the same version.
 ## File streaming
 
 Linux wheels include a statically linked copy of liburing. No system
-liburing package or kernel setting is required. Wirehawk tries to create
-an io_uring queue for each eligible asynchronous regular-file stream. If the kernel,
+liburing package or kernel setting is required. Concurrent async streams of regular files
+share one io_uring queue per event loop. Each stream has at most one
+outstanding read. When all 32 queue slots are occupied, additional reads
+use the executor until capacity is available. The queue is released when
+its last reader goes away. If the kernel,
 container policy or filesystem disallows it, wirehawk falls back to the
 file object's standard reads. macOS uses the same fallback. In asyncio
 code those reads run in the default executor. Blocking readers always use

@@ -49,6 +49,21 @@ Larger chunks use more memory per active transfer. Results depend on
 the kernel, storage and transport. For example, TLS encryption still needs
 its own buffers even when the transport borrows the original file chunk.
 
+Run `python benchmarks/file_paths.py` to compare the asyncio executor and
+a dedicated eight-thread native worker pool with one and eight concurrent
+readers. Linux also compares private and shared queues when io_uring is
+available. Each case reports the median of seven runs after warm-up using
+32 MiB cached files and 1 MiB reads.
+
+The last two cases isolate plaintext HTTP/1.1 writes over the same asyncio
+loopback transport, using chunked reads or native `sendfile()` with fallback
+disabled. They measure throughput and combined client and server process
+CPU time. This isolates the system call from Wirehawk's HTTP stack. A
+production implementation would have to preserve the native write queue,
+range offsets, partial writes, timeouts and cancellation, and bypass TLS
+and multiplexed connections. CI runs the comparison on macOS with Python
+3.14. Rates are informational and have no pass threshold.
+
 ## Checks
 
 Before pushing, run what the CI lint job runs:

@@ -34,16 +34,17 @@ async def test_file_reader(tmp_path, monkeypatch, native, blocking):
 
 async def test_unsupported_file_operation(tmp_path, monkeypatch):
     class Unsupported:
-        def submit(self, fd, offset, size):
-            return False
+        fd = 123
 
-    monkeypatch.setattr(_files, "_ring", Unsupported)
+        def submit(self, fd, offset, size):
+            return -1
+
+    monkeypatch.setattr(_files, "_ring", lambda: _files._Queue(Unsupported()))
     path = tmp_path / "input"
     path.write_bytes(b"abcdefgh")
     with path.open("rb") as f:
         reader = _files.AsyncFileReader(f)
         assert await reader.read(4) == b"abcd"
-        assert reader.ring is None
         assert await reader.read(4) == b"efgh"
 
 
@@ -64,7 +65,7 @@ async def test_short_final_read_has_bounded_allocation(tmp_path):
     path.write_bytes(b"x" * 65536)
     with path.open("rb") as file:
         reader = _files.AsyncFileReader(file)
-        if reader.ring is None:
+        if _files._ring() is None:
             pytest.skip("io_uring unavailable")
         if tracemalloc.is_tracing():
             pytest.skip("an external allocation tracer is running")
@@ -92,16 +93,18 @@ async def test_native_file_growth(tmp_path, blocking):
 
 async def test_unsupported_completion_retries_same_offset(tmp_path, monkeypatch):
     class Unsupported:
-        def submit(self, fd, offset, size):
-            return True
+        fd = 123
 
-        def ready(self):
-            return True
+        def submit(self, fd, offset, size):
+            return 0
+
+        def front(self):
+            return 0
 
         def finish(self):
             return None
 
-    monkeypatch.setattr(_files, "_ring", Unsupported)
+    monkeypatch.setattr(_files, "_ring", lambda: _files._Queue(Unsupported()))
     path = tmp_path / "input"
     path.write_bytes(b"abcdef")
     with path.open("rb") as file:
@@ -116,8 +119,8 @@ async def test_ring_wait_without_fd_watch(monkeypatch):
     class Pending:
         fd = 123
 
-        def ready(self):
-            return False
+        def front(self):
+            return -1
 
         def finish(self):
             return b"ok"
@@ -126,7 +129,7 @@ async def test_ring_wait_without_fd_watch(monkeypatch):
         raise NotImplementedError
 
     monkeypatch.setattr(asyncio.get_running_loop(), "add_reader", unsupported)
-    assert await _files._completion(Pending()) == b"ok"
+    assert await _files._Queue(Pending()).completion(0) == b"ok"
 
 
 @pytest.mark.parametrize("failure", ["read", "teardown", None])
@@ -141,9 +144,11 @@ async def test_cancel_pending_ring_read(failure):
     class Pending:
         fd = read_fd
 
-        def ready(self):
+        def front(self):
+            if started.is_set():
+                return 0
             started.set()
-            return False
+            return -1
 
         def finish(self):
             loop.call_soon_threadsafe(drained.set)
@@ -155,9 +160,10 @@ async def test_cancel_pending_ring_read(failure):
             return b"ok"
 
     try:
-        task = asyncio.create_task(_files._completion(Pending()))
+        task = asyncio.create_task(_files._Queue(Pending()).completion(0))
         await started.wait()
         task.cancel()
+        os.write(write_fd, b"x")
         with pytest.raises(asyncio.CancelledError):
             await task
         assert drained.is_set()
@@ -167,7 +173,7 @@ async def test_cancel_pending_ring_read(failure):
         os.close(write_fd)
 
 
-def test_unavailable_ring(monkeypatch):
+async def test_unavailable_ring(monkeypatch):
     class Unavailable:
         fd = -1
 
@@ -188,3 +194,106 @@ async def test_nonblocking_file_without_data_is_not_eof():
                 await _files.AsyncFileReader(source).read(16)
     finally:
         os.close(write_fd)
+
+
+async def test_shared_file_queue(tmp_path):
+    from contextlib import ExitStack
+
+    if _files._ring() is None:
+        pytest.skip("io_uring unavailable")
+    path = tmp_path / "concurrent"
+    path.write_bytes(bytes(range(64)) * 4096)
+    with ExitStack() as stack:
+        files = [stack.enter_context(path.open("rb")) for _ in range(48)]
+        readers = [_files.AsyncFileReader(file) for file in files]
+        for i, file in enumerate(files):
+            file.seek(i)
+        chunks = await asyncio.gather(*(reader.read(65536) for reader in readers))
+        assert [chunk[0] for chunk in chunks] == list(range(48))
+        assert [file.tell() for file in files] == [65536 + i for i in range(48)]
+        assert len({reader.ring for reader in readers if reader.ring is not None}) == 1
+
+
+def test_native_ring_capacity_and_completion_routing(tmp_path):
+    ring = _files._core.FileRing()
+    if ring.fd < 0:
+        pytest.skip("io_uring unavailable")
+    import select
+
+    path = tmp_path / "slots"
+    path.write_bytes(bytes(range(33)))
+    with path.open("rb") as file:
+        slots = {ring.submit(file.fileno(), i, 1): i for i in range(32)}
+        assert len(slots) == 32 and -1 not in slots
+        assert ring.submit(file.fileno(), 32, 1) == -1
+        while slots:
+            assert select.select([ring.fd], [], [], 2)[0]
+            i = slots.pop(ring.front())
+            assert ring.finish() == bytes([i])
+        assert ring.submit(file.fileno(), 32, 1) >= 0
+        assert ring.finish() == b" "
+
+
+async def test_reverse_completions_do_not_cross_streams(monkeypatch):
+    loop = asyncio.get_running_loop()
+    callbacks = []
+    monkeypatch.setattr(loop, "add_reader", lambda fd, callback: callbacks.append(callback))
+    monkeypatch.setattr(loop, "remove_reader", lambda fd: callbacks.pop())
+    ready = []
+
+    class Ring:
+        fd = 10
+
+        def front(self):
+            return ready[0] if ready else -1
+
+        def finish(self):
+            return bytes([ready.pop(0)])
+
+    queue = _files._Queue(Ring())
+    tasks = [asyncio.create_task(queue.completion(i)) for i in range(3)]
+    await asyncio.sleep(0)
+    assert len(callbacks) == 1
+    tasks[1].cancel()
+    ready.extend([2, 1, 0])
+    callbacks[0]()
+    assert not callbacks
+    assert await tasks[0] == bytes([0])
+    with pytest.raises(asyncio.CancelledError):
+        await tasks[1]
+    assert await tasks[2] == bytes([2])
+
+
+async def test_repeated_cancellation_does_not_cancel_shared_completion():
+    future = asyncio.get_running_loop().create_future()
+    task = asyncio.create_task(_files._wait(future))
+    await asyncio.sleep(0)
+    task.cancel()
+    await asyncio.sleep(0)
+    task.cancel()
+    await asyncio.sleep(0)
+    assert not future.cancelled()
+    future.set_result(b"ok")
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="io_uring is Linux-only")
+async def test_reader_reacquires_retired_queue(tmp_path, monkeypatch):
+    class Ring:
+        fd = 123
+
+        def submit(self, fd, offset, size):
+            assert self.fd >= 0
+            self.fd = -1
+            return -1
+
+    monkeypatch.setattr(_files, "_ring", lambda: _files._Queue(Ring()))
+    path = tmp_path / "input"
+    path.write_bytes(b"abcd")
+    with path.open("rb") as file:
+        reader = _files.AsyncFileReader(file)
+        assert await reader.read(2) == b"ab"
+        first = reader.ring
+        assert await reader.read(2) == b"cd"
+        assert reader.ring is not first
