@@ -24,7 +24,7 @@ from wirehawk._runtime.engine import EngineProvider
 from wirehawk.http import Address
 
 from ._dispatch import AsyncDispatcher, ThreadedDispatcher, _handler_thread
-from .config import ExecutionMode, ListenConfig, ServerConfig, ip_version
+from .config import ExecutionMode, ServerConfig, ip_version
 from .middleware import _is_async_middleware
 
 if TYPE_CHECKING:
@@ -1241,11 +1241,29 @@ class WorkerSupervisor:
             self._signal_children(signal.SIGKILL)
 
 
-def run_app(app: Application, *, host: str = "127.0.0.1", port: int = 8080, config: ServerConfig | None = None) -> None:
-    """Serve ``app`` until SIGINT/SIGTERM (blocking: :meth:`SyncServer.run`; pass ``config`` for full control).
+def run_app(
+    app: Application, *, host: str | None = None, port: int | None = None, config: ServerConfig | None = None
+) -> None:
+    """Serve ``app`` until SIGINT/SIGTERM (blocking: :meth:`SyncServer.run`).
+
+    Without further arguments it is ``app.run()``: the application's own
+    configuration counts. ``host`` and ``port`` change only the address of its
+    listener; TLS and the other settings stay. ``config`` replaces the whole
+    configuration. Either becomes ``app.config``. :class:`TypeError` for
+    ``host`` or ``port`` together with ``config``, or with several listeners.
 
     From asyncio code, ``await AsyncServer(app, config).run()`` does the same.
     """
-    if config is None:
-        config = replace(app.config, listen=(ListenConfig(host=host, port=port),))
+    if host is not None or port is not None:
+        if config is not None:
+            raise TypeError("run_app() takes either host and port or config: set the address in config.listen")
+        listen = app.config.listen
+        if len(listen) != 1:
+            raise TypeError(
+                f"run_app() cannot tell which of the {len(listen)} listeners in app.config host and port are for: "
+                "set them in ServerConfig.listen"
+            )
+        spec = listen[0]
+        spec = replace(spec, host=spec.host if host is None else host, port=spec.port if port is None else port)
+        config = replace(app.config, listen=(spec,))
     SyncServer(app, config).run()
