@@ -18,7 +18,7 @@ file(TO_CMAKE_PATH "$ENV{WIREHAWK_DEPS_CACHE}" WH_DEPS_CACHE)  # Windows: backsl
 function(wh_dep_url out name url sha256)
   # With WIREHAWK_DEPS_CACHE set, archives are downloaded into the cache
   # (hash-verified) on first use and read from it afterwards, so CI caches
-  # and per-Python wheel builds fetch each archive once.
+  # and repeated local builds fetch each archive once.
   if(WH_DEPS_CACHE)
     set(_f "${WH_DEPS_CACHE}/${name}")
     if(NOT EXISTS "${_f}")

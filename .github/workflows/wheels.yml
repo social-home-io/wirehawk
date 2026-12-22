@@ -14,9 +14,6 @@ on:
 permissions:
   contents: read
 
-env:
-  WIREHAWK_DEPS_CACHE: /tmp/wirehawk-deps
-
 jobs:
   version:
     name: version

@@ -81,6 +81,7 @@ test-command = [
 # Only the bindings depend on the CPython version. The libraries and the engine
 # are compiled once per job, from scratch, and linked into each wheel.
 before-all = [
+  "rm -rf /tmp/wirehawk-native",
   "cmake -S {package} -B $WIREHAWK_NATIVE_DIR -DWIREHAWK_PYTHON=OFF",
   "cmake --build $WIREHAWK_NATIVE_DIR --parallel 4",
 ]
