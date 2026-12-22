@@ -43,6 +43,9 @@ requests keep the server-wide cap; a handler that never reads the body is
 not affected by it. A server runs one `Application`, so the application-wide
 default is its `ServerLimits.max_body_size`.
 
+How long a read waits for a client that stops sending is
+[another setting](#timeouts) of the server, route or request.
+
 ## Streaming request bodies
 
 `await request.read()` / `text()` / `json()` / `post()` buffer the whole body

@@ -170,8 +170,15 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   void release_body(Error why);
   // Hand queued chunks / the error / EOF to a waiting reader.
   void pump();
-  // Idle limit for a waiting reader; <= 0 disables (tunnels, WebSockets).
-  void set_body_timeout(double seconds) noexcept { body_timeout_ = seconds; }
+
+  // ---- timeouts of this exchange in seconds, <= 0: none; thread-safe. The
+  // protocols start with the server's (ServerTimeouts).
+  // Idle limit for a waiting reader, from its next read on (none for tunnels, WebSockets).
+  void set_body_timeout(double seconds) noexcept { body_timeout_.store(seconds, std::memory_order_relaxed); }
+  double body_timeout() const noexcept { return body_timeout_.load(std::memory_order_relaxed); }
+  // How long the peer may take no output of the response. Set before the response starts.
+  void set_write_timeout(double seconds) noexcept { write_timeout_.store(seconds, std::memory_order_relaxed); }
+  double write_timeout() const noexcept { return write_timeout_.load(std::memory_order_relaxed); }
 
   // ---- body cap (see above); thread-safe
   // False (and no change) once the cap is committed.
@@ -259,7 +266,8 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   bool pumping_ = false;
   Error error_;
   ChunkCb waiter_;
-  double body_timeout_ = 0;
+  std::atomic<double> body_timeout_{0};
+  std::atomic<double> write_timeout_{0};
   std::unique_ptr<Deadline> deadline_;
 };
 

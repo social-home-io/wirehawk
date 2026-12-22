@@ -5,6 +5,7 @@
 
 #include <asio.hpp>
 
+#include <algorithm>
 #include <deque>
 #include <functional>
 #include <string>
@@ -45,8 +46,10 @@ class OutBatch {
     segs_.push_back(Seg{false, 0, n, std::move(slice)});
     bytes_ += n;
   }
-  void add_done(DoneFn fn) {
-    if (fn) dones_.push_back(std::move(fn));
+  // `stream` waits at most `timeout` seconds for the write (<= 0: no limit
+  // of its own), see take_expired().
+  void add_done(DoneFn fn, int32_t stream = 0, double timeout = 0) {
+    if (fn) dones_.push_back(Done{std::move(fn), stream, timeout});
   }
   size_t bytes() const noexcept { return bytes_; }
   bool empty() const noexcept { return bytes_ == 0; }
@@ -64,8 +67,23 @@ class OutBatch {
   }
   // Moves the completion callbacks out and resets the batch.
   std::vector<DoneFn> take_dones() {
-    std::vector<DoneFn> out = std::move(dones_);
+    std::vector<DoneFn> out;
+    out.reserve(dones_.size());
+    for (auto& d : dones_) out.push_back(std::move(d.fn));
     dones_.clear();
+    return out;
+  }
+  // Moves the callbacks out that do not wait `elapsed` seconds, and appends
+  // their streams.
+  std::vector<DoneFn> take_expired(double elapsed, std::vector<int32_t>& streams) {
+    std::vector<DoneFn> out;
+    auto expired = std::stable_partition(dones_.begin(), dones_.end(),
+                                         [&](const Done& d) { return d.timeout <= 0 || elapsed <= d.timeout; });
+    for (auto it = expired; it != dones_.end(); ++it) {
+      out.push_back(std::move(it->fn));
+      streams.push_back(it->stream);
+    }
+    dones_.erase(expired, dones_.end());
     return out;
   }
   void clear() {
@@ -77,6 +95,11 @@ class OutBatch {
   }
 
  private:
+  struct Done {
+    DoneFn fn;
+    int32_t stream;
+    double timeout;
+  };
   struct Seg {
     bool owned;
     size_t off;
@@ -86,7 +109,7 @@ class OutBatch {
   std::string owned_;
   std::vector<Seg> segs_;
   std::vector<asio::const_buffer> bufs_;
-  std::vector<DoneFn> dones_;
+  std::vector<Done> dones_;
   size_t bytes_ = 0;
 };
 
@@ -105,8 +128,8 @@ struct OutQueue {
     q.push_back(Chunk{std::move(p), 0, std::move(done)});
   }
   // Emits exactly `n` bytes into the batch, moving finished chunks'
-  // callbacks into it.
-  void emit(size_t n, OutBatch& b) {
+  // callbacks into it (see OutBatch::add_done).
+  void emit(size_t n, OutBatch& b, int32_t stream = 0, double timeout = 0) {
     while (n > 0 && !q.empty()) {
       auto& c = q.front();
       size_t take = std::min(n, c.data.size - c.off);
@@ -115,7 +138,7 @@ struct OutQueue {
       n -= take;
       bytes -= take;
       if (c.off == c.data.size) {
-        b.add_done(std::move(c.done));
+        b.add_done(std::move(c.done), stream, timeout);
         q.pop_front();
       }
     }

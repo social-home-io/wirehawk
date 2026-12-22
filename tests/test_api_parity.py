@@ -56,7 +56,13 @@ _UNPAIRED_ASYNC: dict[type, set[str]] = {web.Application: {"startup", "shutdown"
 _IMMEDIATE = {
     "Client": {"build_request", "clear_dns_cache", "default"},  # The shared client lookup performs no I/O.
     "Response": {"raise_for_status", "json"},  # Inspect status or decode already buffered bytes.
-    "Request": {"get", "query_all", "set_max_body_size", "abort"},  # Local state and cancellation.
+    "Request": {
+        "get",
+        "query_all",
+        "set_max_body_size",
+        "set_body_read_timeout",
+        "abort",
+    },  # Local state and cancellation.
     "StreamResponse": {"set_cookie", "del_cookie"},  # Edit headers before sending.
     "Server": {"request_stop"},  # Signal only, without waiting for shutdown.
     "WebSocket": {"exception", "abort"},  # Inspect failure or drop immediately without a handshake.

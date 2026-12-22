@@ -62,7 +62,7 @@ class FakeChannel:
     can_send_file = False
     started = False  # no response started yet: FileResponse sends this one
 
-    async def start(self, status: int, headers: Any) -> bool:
+    async def start(self, status: int, headers: Any, write_timeout: float | None = None) -> bool:
         return True
 
     async def write(self, data: bytes) -> None:

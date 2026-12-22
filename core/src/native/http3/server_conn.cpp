@@ -340,6 +340,7 @@ H3Exchange* H3ServerConn::open_request_stream(int64_t sid) {
   ex->head.version_major = 3;
   ex->head.version_minor = 0;
   ex->set_body_timeout(cfg_.timeouts.body_read);
+  ex->set_write_timeout(cfg_.timeouts.write);
   ex->init_body_limit(cfg_.limits.max_body_size);
   streams_.emplace(sid, ex);
   idle_.clear();
@@ -638,22 +639,38 @@ void H3ServerConn::on_stream_timer() {
   auto now = Clock::now();
   auto since = [now](Clock::time_point t) { return std::chrono::duration<double>(now - t).count(); };
   std::vector<std::pair<std::shared_ptr<H3Exchange>, const char*>> expired;
+  bool sending = false;
   for (auto& [sid, ex] : streams_) {
     if (ex->aborted || ex->closed) continue;
+    const bool unsent = ex->resp_started && (ex->unacked > 0 || !ex->outq.empty());
+    sending |= unsent;
     if (!ex->headers_done) {
       if (to.request_header > 0 && since(ex->begin_at) > to.request_header)
         expired.emplace_back(ex, "request header timeout");
     } else if (ex->inline_body && !ex->dispatched && !ex->req_fin && to.body_read > 0 &&
                since(ex->last_in) > to.body_read) {
       expired.emplace_back(ex, "request body read timeout");  // inline body stopped arriving
-    } else if (ex->resp_started && (ex->unacked > 0 || !ex->outq.empty()) && to.write > 0 &&
-               since(ex->last_out) > to.write) {
+    } else if (unsent && ex->write_timeout() > 0 && since(ex->last_out) > ex->write_timeout()) {
       expired.emplace_back(ex, "response write timeout");  // peer stopped reading / acking
     }
   }
   for (auto& [ex, why] : expired) stream_timeout(ex.get(), why);
   if (!expired.empty()) flush();
+  keep_alive(sending);
   arm_stream_timer();
+}
+
+// A client that takes no more of a response (a paused video) may send nothing
+// either: without PINGs the QUIC idle timeout would end the connection before
+// the response's write timeout. A client that is gone doesn't answer them.
+void H3ServerConn::keep_alive(bool on) {
+  if (on == keep_alive_ || !conn_ || !usable_state()) return;
+  keep_alive_ = on;
+  ngtcp2_duration idle = seconds_to_duration(cfg_.http3.idle_timeout);
+  const auto* peer = ngtcp2_conn_get_remote_transport_params2(conn_);
+  if (peer && peer->max_idle_timeout && (!idle || peer->max_idle_timeout < idle)) idle = peer->max_idle_timeout;
+  ngtcp2_conn_set_keep_alive_timeout(conn_, on && idle ? idle / 2 : UINT64_MAX);
+  update_timer();
 }
 
 void H3ServerConn::arm_idle() {

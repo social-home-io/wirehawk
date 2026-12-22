@@ -104,14 +104,35 @@ class Application(RouteDecorators):
 
     # ------------------------------------------------------------ routes
     def add_route(
-        self, method: str, path: str, handler: Handler, *, name: str | None = None, max_body_size: int | None = None
+        self,
+        method: str,
+        path: str,
+        handler: Handler,
+        *,
+        name: str | None = None,
+        max_body_size: int | None = None,
+        body_read_timeout: float | None = None,
+        write_timeout: float | None = None,
     ) -> Route:
         """Register ``handler``; ``max_body_size`` caps the route's request bodies.
 
         ``None`` (the default) keeps the server's ``ServerLimits.max_body_size``;
         0 means unlimited. The cap may be higher or lower than the server's.
+
+        ``body_read_timeout`` and ``write_timeout`` (seconds) replace the
+        server's ``ServerTimeouts.body_read`` and ``ServerTimeouts.write`` for
+        the route; a request or response may set its own
+        (:meth:`Request.set_body_read_timeout`, :attr:`StreamResponse.write_timeout`).
         """
-        return self.router.add_route(method, path, handler, name=name, max_body_size=max_body_size)
+        return self.router.add_route(
+            method,
+            path,
+            handler,
+            name=name,
+            max_body_size=max_body_size,
+            body_read_timeout=body_read_timeout,
+            write_timeout=write_timeout,
+        )
 
     def add_view(
         self,
@@ -120,18 +141,51 @@ class Application(RouteDecorators):
         *,
         name: str | None = None,
         max_body_size: int | None = None,
+        body_read_timeout: float | None = None,
+        write_timeout: float | None = None,
     ) -> Route:
         """Route every method at ``path`` to a :class:`~wirehawk.web.AsyncView` or :class:`~wirehawk.web.SyncView`."""
-        return self.router.add_view(path, view, name=name, max_body_size=max_body_size)
+        return self.router.add_view(
+            path,
+            view,
+            name=name,
+            max_body_size=max_body_size,
+            body_read_timeout=body_read_timeout,
+            write_timeout=write_timeout,
+        )
 
     def add_routes(self, routes: Iterable[RouteDef]) -> None:
         for r in routes:
-            self.add_route(r.method, r.path, r.handler, name=r.name, max_body_size=r.max_body_size)
+            self.add_route(
+                r.method,
+                r.path,
+                r.handler,
+                name=r.name,
+                max_body_size=r.max_body_size,
+                body_read_timeout=r.body_read_timeout,
+                write_timeout=r.write_timeout,
+            )
 
     def _register(
-        self, method: str, path: str, handler: Handler, name: str | None, *, max_body_size: int | None = None
+        self,
+        method: str,
+        path: str,
+        handler: Handler,
+        name: str | None,
+        *,
+        max_body_size: int | None = None,
+        body_read_timeout: float | None = None,
+        write_timeout: float | None = None,
     ) -> None:
-        self.add_route(method, path, handler, name=name, max_body_size=max_body_size)
+        self.add_route(
+            method,
+            path,
+            handler,
+            name=name,
+            max_body_size=max_body_size,
+            body_read_timeout=body_read_timeout,
+            write_timeout=write_timeout,
+        )
 
     def add_static(
         self,
@@ -143,8 +197,12 @@ class Application(RouteDecorators):
         follow_symlinks: bool = False,
         index: str | None = "index.html",
         chunk_size: int | None = None,
+        write_timeout: float | None = None,
     ) -> Route:
-        """Serve files below ``directory`` at ``prefix/...`` (options: see :class:`StaticFiles`)."""
+        """Serve files below ``directory`` at ``prefix/...`` (options: see :class:`StaticFiles`).
+
+        ``write_timeout`` as in :meth:`add_route`.
+        """
         files = StaticFiles(
             Path(directory),
             show_hidden=show_hidden,
@@ -152,7 +210,9 @@ class Application(RouteDecorators):
             index=index,
             chunk_size=chunk_size,
         )
-        return self.router.add(Route("GET", "/" + prefix.strip("/"), files, name, prefix=True))
+        return self.router.add(
+            Route("GET", "/" + prefix.strip("/"), files, name, prefix=True, write_timeout=write_timeout)
+        )
 
     def url_for(self, name: str, **params: str) -> str:
         return self.router.named(name).url_for(**params)

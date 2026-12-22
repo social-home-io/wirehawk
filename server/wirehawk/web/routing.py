@@ -8,9 +8,9 @@ import re
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, NoReturn, TypeAlias, cast
+from typing import TYPE_CHECKING, NoReturn, TypeAlias, TypedDict, Unpack, cast
 
-from ._fields import is_token
+from ._fields import check_timeout, is_token
 from .view import AsyncView, SyncView, View, _call_sync_view, _handler_attribute, _serving_method
 
 if TYPE_CHECKING:
@@ -101,11 +101,14 @@ class Route:
     #: limit is allowed: the native layer holds an oversized body back until
     #: the route is known.
     max_body_size: int | None = None
+    #: Seconds a body read may wait for the client; ``None``: the server's ``ServerTimeouts.body_read``.
+    body_read_timeout: float | None = None
+    #: Seconds the client may take none of the response; ``None``: the server's ``ServerTimeouts.write``.
+    write_timeout: float | None = None
 
     def __post_init__(self) -> None:
         self.method = _route_method(self.method)
-        if self.max_body_size is not None:
-            _check_body_size(self.max_body_size)
+        _check_options(self.max_body_size, self.body_read_timeout, self.write_timeout)
         if not self.path.startswith("/"):
             raise ValueError(f"route path must start with '/': {self.path!r}")
         if isinstance(self.handler, type):
@@ -182,6 +185,16 @@ def _check_body_size(size: object) -> int:
     if not 0 <= size <= _MAX_BODY_SIZE:
         raise ValueError(f"max_body_size must be between 0 and 2**63 - 1, got {size!r}")
     return size
+
+
+def _check_options(max_body_size: object, body_read_timeout: object, write_timeout: object) -> None:
+    """Validate the options of a route (``None``: the server's value)."""
+    if max_body_size is not None:
+        _check_body_size(max_body_size)
+    if body_read_timeout is not None:
+        check_timeout("body_read_timeout", body_read_timeout)
+    if write_timeout is not None:
+        check_timeout("write_timeout", write_timeout)
 
 
 def _is_async(handler: Handler) -> bool:
@@ -269,9 +282,27 @@ class Router:
         return route
 
     def add_route(
-        self, method: str, path: str, handler: Handler, *, name: str | None = None, max_body_size: int | None = None
+        self,
+        method: str,
+        path: str,
+        handler: Handler,
+        *,
+        name: str | None = None,
+        max_body_size: int | None = None,
+        body_read_timeout: float | None = None,
+        write_timeout: float | None = None,
     ) -> Route:
-        return self.add(Route(method, path, handler, name, max_body_size=max_body_size))
+        return self.add(
+            Route(
+                method,
+                path,
+                handler,
+                name,
+                max_body_size=max_body_size,
+                body_read_timeout=body_read_timeout,
+                write_timeout=write_timeout,
+            )
+        )
 
     def add_view(
         self,
@@ -280,13 +311,25 @@ class Router:
         *,
         name: str | None = None,
         max_body_size: int | None = None,
+        body_read_timeout: float | None = None,
+        write_timeout: float | None = None,
     ) -> Route:
         """Route every method at ``path`` to a :class:`~wirehawk.web.AsyncView` or :class:`~wirehawk.web.SyncView`.
 
         The view answers 405 itself for methods it does not implement.
         """
         # A View is an AsyncView (an AsyncRouteHandler) or a SyncView: _check_view() verifies it.
-        return self.add(Route("*", path, cast("Handler", view), name, max_body_size=max_body_size))
+        return self.add(
+            Route(
+                "*",
+                path,
+                cast("Handler", view),
+                name,
+                max_body_size=max_body_size,
+                body_read_timeout=body_read_timeout,
+                write_timeout=write_timeout,
+            )
+        )
 
     def freeze(self) -> None:
         self._frozen = True
@@ -349,6 +392,8 @@ class RouteDef:
     handler: Handler
     name: str | None = None
     max_body_size: int | None = None
+    body_read_timeout: float | None = None
+    write_timeout: float | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "method", _route_method(self.method))
@@ -362,6 +407,14 @@ def _check_path(path: object) -> None:
         )
 
 
+class RouteOptions(TypedDict, total=False):
+    """The options every route decorator takes, see :meth:`RouteDecorators.route`."""
+
+    max_body_size: int | None
+    body_read_timeout: float | None
+    write_timeout: float | None
+
+
 class RouteDecorators(ABC):
     """The route decorators of :class:`~wirehawk.web.Application` and :class:`RouteTableDef`.
 
@@ -373,64 +426,92 @@ class RouteDecorators(ABC):
 
     @abstractmethod
     def _register(
-        self, method: str, path: str, handler: Handler, name: str | None, *, max_body_size: int | None = None
+        self,
+        method: str,
+        path: str,
+        handler: Handler,
+        name: str | None,
+        *,
+        max_body_size: int | None = None,
+        body_read_timeout: float | None = None,
+        write_timeout: float | None = None,
     ) -> None: ...
 
     def route[H: Handler](
-        self, method: str, path: str, *, name: str | None = None, max_body_size: int | None = None
+        self,
+        method: str,
+        path: str,
+        *,
+        name: str | None = None,
+        max_body_size: int | None = None,
+        body_read_timeout: float | None = None,
+        write_timeout: float | None = None,
     ) -> Callable[[H], H]:
-        """Register a handler; ``max_body_size`` caps its request bodies (0 = unlimited, default: the server's)."""
+        """Register a handler.
+
+        ``max_body_size`` caps its request bodies (0 = unlimited),
+        ``body_read_timeout`` and ``write_timeout`` (seconds) bound a client
+        that stops sending the body or taking the response. ``None``: the
+        server's values.
+        """
         _check_path(path)
-        if max_body_size is not None:
-            _check_body_size(max_body_size)
+        _check_options(max_body_size, body_read_timeout, write_timeout)
 
         def decorator(handler: H) -> H:
-            self._register(method, path, handler, name, max_body_size=max_body_size)
+            self._register(
+                method,
+                path,
+                handler,
+                name,
+                max_body_size=max_body_size,
+                body_read_timeout=body_read_timeout,
+                write_timeout=write_timeout,
+            )
             return handler
 
         return decorator
 
     def get[H: Handler](
-        self, path: str, *, name: str | None = None, max_body_size: int | None = None
+        self, path: str, *, name: str | None = None, **options: Unpack[RouteOptions]
     ) -> Callable[[H], H]:
         """GET (HEAD requests are served by the GET route unless a HEAD route exists)."""
-        return self.route("GET", path, name=name, max_body_size=max_body_size)
+        return self.route("GET", path, name=name, **options)
 
     def head[H: Handler](
-        self, path: str, *, name: str | None = None, max_body_size: int | None = None
+        self, path: str, *, name: str | None = None, **options: Unpack[RouteOptions]
     ) -> Callable[[H], H]:
-        return self.route("HEAD", path, name=name, max_body_size=max_body_size)
+        return self.route("HEAD", path, name=name, **options)
 
     def post[H: Handler](
-        self, path: str, *, name: str | None = None, max_body_size: int | None = None
+        self, path: str, *, name: str | None = None, **options: Unpack[RouteOptions]
     ) -> Callable[[H], H]:
-        return self.route("POST", path, name=name, max_body_size=max_body_size)
+        return self.route("POST", path, name=name, **options)
 
     def put[H: Handler](
-        self, path: str, *, name: str | None = None, max_body_size: int | None = None
+        self, path: str, *, name: str | None = None, **options: Unpack[RouteOptions]
     ) -> Callable[[H], H]:
-        return self.route("PUT", path, name=name, max_body_size=max_body_size)
+        return self.route("PUT", path, name=name, **options)
 
     def patch[H: Handler](
-        self, path: str, *, name: str | None = None, max_body_size: int | None = None
+        self, path: str, *, name: str | None = None, **options: Unpack[RouteOptions]
     ) -> Callable[[H], H]:
-        return self.route("PATCH", path, name=name, max_body_size=max_body_size)
+        return self.route("PATCH", path, name=name, **options)
 
     def delete[H: Handler](
-        self, path: str, *, name: str | None = None, max_body_size: int | None = None
+        self, path: str, *, name: str | None = None, **options: Unpack[RouteOptions]
     ) -> Callable[[H], H]:
-        return self.route("DELETE", path, name=name, max_body_size=max_body_size)
+        return self.route("DELETE", path, name=name, **options)
 
     def options[H: Handler](
-        self, path: str, *, name: str | None = None, max_body_size: int | None = None
+        self, path: str, *, name: str | None = None, **options: Unpack[RouteOptions]
     ) -> Callable[[H], H]:
-        return self.route("OPTIONS", path, name=name, max_body_size=max_body_size)
+        return self.route("OPTIONS", path, name=name, **options)
 
     def view[H: Handler](
-        self, path: str, *, name: str | None = None, max_body_size: int | None = None
+        self, path: str, *, name: str | None = None, **options: Unpack[RouteOptions]
     ) -> Callable[[H], H]:
         """Every method (``*``): the handler dispatches on ``request.method`` itself (e.g. an :class:`AsyncView`)."""
-        return self.route("*", path, name=name, max_body_size=max_body_size)
+        return self.route("*", path, name=name, **options)
 
     def websocket[H: Handler](self, path: str, *, name: str | None = None) -> Callable[[H], H]:
         """Route for WebSocket handlers (GET upgrades and HTTP/2-3 extended CONNECT)."""
@@ -451,9 +532,17 @@ class RouteTableDef(RouteDecorators):
     routes: list[RouteDef] = field(default_factory=list)
 
     def _register(
-        self, method: str, path: str, handler: Handler, name: str | None, *, max_body_size: int | None = None
+        self,
+        method: str,
+        path: str,
+        handler: Handler,
+        name: str | None,
+        *,
+        max_body_size: int | None = None,
+        body_read_timeout: float | None = None,
+        write_timeout: float | None = None,
     ) -> None:
-        self.routes.append(RouteDef(method, path, handler, name, max_body_size))
+        self.routes.append(RouteDef(method, path, handler, name, max_body_size, body_read_timeout, write_timeout))
 
     def __iter__(self) -> Iterator[RouteDef]:
         return iter(self.routes)

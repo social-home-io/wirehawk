@@ -161,6 +161,59 @@ Execution modes: `AUTO` (asyncio loop; `async def` handlers on the loop, plain
 `def` handlers on native worker threads) or `THREADED` (no event loop, lowest
 overhead for blocking code).
 
+(timeouts)=
+### Timeouts
+
+`ServerTimeouts` holds the server-wide timeouts in seconds. Two of them can be
+changed for one route, request or response:
+
+| `ServerTimeouts` | Bounds | Route option | For one exchange |
+| --- | --- | --- | --- |
+| `write` (60) | a client that takes none of a response | `write_timeout` | `response.write_timeout` |
+| `body_read` (60) | a body read that waits for the client | `body_read_timeout` | `request.set_body_read_timeout()` |
+
+Both bound a stall, not the whole transfer: any progress starts them again.
+For example, a browser stops reading while a video is paused, and a phone
+stops sending while it changes networks:
+
+```python
+app.add_static("/videos", "videos", write_timeout=3600)
+
+
+@app.get("/recordings/{name}")
+async def recording(request: AsyncRequest) -> FileResponse:
+    resp = FileResponse(recording_path(request.match_info["name"]))
+    resp.write_timeout = 3600
+    return resp
+
+
+@app.post("/recordings", body_read_timeout=300)
+async def upload(request: AsyncRequest) -> Response: ...
+```
+
+The response's value wins over the route's, and the route's over the server's.
+Set `write_timeout` before the response is prepared; an `on_response_prepare`
+hook may still do it. A middleware or handler can call
+`request.set_body_read_timeout()` at any time; it applies from the next read
+that has to wait. A read that times out raises
+`wirehawk.exceptions.ReadTimeout`.
+
+A client that stops reading keeps the response's file or memory, its handler
+if that still writes, and on HTTP/1.1 the connection for that long, so set
+long timeouts only where they are needed. On HTTP/2 a stalled connection stays
+open as long as the most patient response that waits for it; the others end
+after their own timeout. A response that the server has already handed to the
+stalled connection still arrives if the client reads again, but is logged as
+`aborted`.
+
+For the handler, a write timeout is a lost client: its next write raises
+`ConnectionClosedError`, and if it lets that pass, the request is logged as
+aborted, without a traceback.
+
+Bodies up to `ServerLimits.inline_body_limit` with a declared length are
+received before the route is known: the server's `body_read` applies to them.
+WebSockets have their own timeouts.
+
 (connections-per-client)=
 ### Connections per client
 
@@ -804,7 +857,7 @@ Both classes behave the same:
 A blocked `SyncStreamResponse.write()` holds its worker thread, and the pool
 of handler threads is finite (`execution.handler_threads`, by default
 `min(32, CPU count + 4)`). A client that stops reading keeps the thread until
-`timeouts.write` expires (60 seconds by default), so a few stalled readers can
+the [write timeout](#timeouts) expires (60 seconds by default), so a few stalled readers can
 use up the pool and delay every other sync handler. For slow or untrusted
 readers, stream from an `async def` handler: a waiting `await write()` holds
 no thread.

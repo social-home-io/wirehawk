@@ -54,6 +54,7 @@ class _MockExchange:
         "_body_read",
         "authority",
         "body_complete",
+        "body_read_timeout",
         "content_length",
         "headers",
         "keep_alive",
@@ -101,12 +102,16 @@ class _MockExchange:
         self._body = body
         self._body_read = False
         self.max_body_size = 0
+        self.body_read_timeout = 60.0
 
     def set_max_body_size(self, size: int) -> bool:
         if self._body_read:
             return False
         self.max_body_size = size
         return True
+
+    def set_body_read_timeout(self, seconds: float) -> None:
+        self.body_read_timeout = seconds
 
     @property
     def has_inline_body(self) -> bool:
@@ -156,13 +161,13 @@ class _MockAsyncChannel(AsyncChannel):
     def can_send_file(self) -> bool:
         return False
 
-    def respond(self, status: int, headers: HeaderList, body: Any) -> None:
+    def respond(self, status: int, headers: HeaderList, body: Any, write_timeout: float | None = None) -> None:
         self.started = self.finished = True
 
     async def read(self) -> bytes:
         return b""  # the body is inline (taken by the request): EOF
 
-    async def start(self, status: int, headers: HeaderList) -> bool:
+    async def start(self, status: int, headers: HeaderList, write_timeout: float | None = None) -> bool:
         _check_open(self)
         self.started = True
         return True
@@ -193,13 +198,13 @@ class _MockSyncChannel(SyncChannel):
     def can_send_file(self) -> bool:
         return False
 
-    def respond(self, status: int, headers: HeaderList, body: Any) -> None:
+    def respond(self, status: int, headers: HeaderList, body: Any, write_timeout: float | None = None) -> None:
         self.started = self.finished = True
 
     def read(self) -> bytes:
         return b""
 
-    def start(self, status: int, headers: HeaderList) -> bool:
+    def start(self, status: int, headers: HeaderList, write_timeout: float | None = None) -> bool:
         _check_open(self)
         self.started = True
         return True
@@ -262,6 +267,7 @@ def make_mocked_async_request(
     app = app or Application()
     ex = _exchange(method, path, headers, remote=remote, body=body, http_version=http_version, scheme=scheme)
     ex.max_body_size = app.config.limits.max_body_size
+    ex.body_read_timeout = app.config.timeouts.body_read
     return AsyncRequest(_MockAsyncChannel(ex), app, MatchInfo(None, match_info))
 
 
@@ -284,6 +290,7 @@ def make_mocked_sync_request(
     app = app or Application()
     ex = _exchange(method, path, headers, remote=remote, body=body, http_version=http_version, scheme=scheme)
     ex.max_body_size = app.config.limits.max_body_size
+    ex.body_read_timeout = app.config.timeouts.body_read
     return SyncRequest(_MockSyncChannel(ex), app, MatchInfo(None, match_info))
 
 

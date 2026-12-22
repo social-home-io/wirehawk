@@ -279,8 +279,8 @@ class AsyncDispatcher(_DispatchBase):
             request._channel.log_bridge = self.bridge.native
         match = self.router.resolve(ex.method, request._routing_path())
         route = match.route
-        if route is not None and route.max_body_size is not None:
-            ex.set_max_body_size(route.max_body_size)  # before middlewares, which may change it again
+        if route is not None:
+            _apply_options(ex, route)  # before middlewares, which may change them again
         handler = self.chain
         if handler is None:  # no middlewares: answer unmatched requests and sync handlers right here
             if route is None:
@@ -470,8 +470,8 @@ class ThreadedDispatcher(_DispatchBase):
         try:
             match = self.router.resolve(ex.method, request._routing_path())
             request.match_info = MatchInfo(match.route, match.params, match.allowed)
-            if match.route is not None and match.route.max_body_size is not None:
-                ex.set_max_body_size(match.route.max_body_size)
+            if match.route is not None:
+                _apply_options(ex, match.route)
             result = self.chain(request)
             if not request._channel.aborted:
                 response = self.finalize(request, result)
@@ -490,6 +490,15 @@ class ThreadedDispatcher(_DispatchBase):
             if token is not None:
                 request_json_codec.reset(token)
         self.log_access(request, response, start)
+
+
+def _apply_options(ex: _core.Exchange, route: Route) -> None:
+    if route.max_body_size is not None:
+        ex.set_max_body_size(route.max_body_size)
+    if route.body_read_timeout is not None:
+        ex.set_body_read_timeout(route.body_read_timeout)
+    if route.write_timeout is not None:
+        ex.set_write_timeout(route.write_timeout)
 
 
 def _route_label(request: Request) -> str:

@@ -94,6 +94,7 @@ struct H1Callbacks {
     c->cur_->peer.tls = c->tls_;
     c->cur_->head.scheme = c->tls_ ? "https" : "http";
     c->cur_->set_body_timeout(c->cfg_.timeouts.body_read);
+    c->cur_->set_write_timeout(c->cfg_.timeouts.write);
     c->cur_->init_body_limit(c->cfg_.limits.max_body_size);
     return 0;
   }
@@ -360,7 +361,7 @@ void H1ServerConn::start(std::string initial) {
   // write: every bit of progress re-arms it.
   t_->set_write_progress([weak] {
     auto s = weak.lock();
-    if (s && s->writing_ && s->phase_ != Phase::upgraded) s->write_deadline_.expire_after(s->cfg_.timeouts.write);
+    if (s && s->writing_ && s->phase_ != Phase::upgraded) s->write_deadline_.expire_after(s->write_timeout_);
   });
   set_deadline(cfg_.timeouts.keepalive);
   if (!initial.empty()) {
@@ -816,7 +817,7 @@ void H1ServerConn::on_file_part(std::shared_ptr<FileBody> file, FileProgress pro
     case State::blocked:
       break;
   }
-  write_deadline_.expire_after(cfg_.timeouts.write);
+  write_deadline_.expire_after(write_timeout_);
   t_->socket().async_wait(tcp::socket::wait_write,
                           [self = shared_from_this(), file = std::move(file)](const asio::error_code& ec) mutable {
                             if (ec || self->phase_ == Phase::closed)
@@ -874,6 +875,7 @@ void H1ServerConn::abort_exchange(H1Exchange* ex) {
 }
 
 void H1ServerConn::queue_write(OutItem item) {
+  item.write_timeout = cur_ ? cur_->write_timeout() : cfg_.timeouts.write;
   unwritten_bytes_ += item.size();
   if (item.file) ++unwritten_files_;
   outq_.push_back(std::move(item));
@@ -884,7 +886,8 @@ void H1ServerConn::flush() {
   // A completion callback may have started the next write already.
   if (writing_ || outq_.empty() || phase_ == Phase::closed) return;
   writing_ = true;
-  if (phase_ != Phase::upgraded) write_deadline_.expire_after(cfg_.timeouts.write);
+  write_timeout_ = outq_.front().write_timeout;
+  if (phase_ != Phase::upgraded) write_deadline_.expire_after(write_timeout_);
   wbufs_.clear();
   inflight_.clear();
   if (outq_.front().file) {
@@ -895,8 +898,9 @@ void H1ServerConn::flush() {
     send_file_part(std::move(file));
     return;
   }
-  // Coalesce everything queued (up to a file) into one gathered write.
-  while (!outq_.empty() && !outq_.front().file && inflight_.size() < 64) {
+  // Coalesce everything queued (up to a file or another timeout) into one gathered write.
+  while (!outq_.empty() && !outq_.front().file && outq_.front().write_timeout == write_timeout_ &&
+         inflight_.size() < 64) {
     inflight_.push_back(std::move(outq_.front()));
     outq_.pop_front();
   }
@@ -1198,7 +1202,7 @@ void H1ServerConn::on_linger_deadline() {
   const bool was_sending = linger_unsent_ > 0;
   linger_stalled_ = unsent < linger_unsent_ ? 0 : linger_stalled_ + step;
   linger_unsent_ = unsent;
-  const double limit = cfg_.timeouts.write;
+  const double limit = write_timeout_;
   // The response just left: the client still gets its time to read and close.
   if (unsent ? limit <= 0 || linger_stalled_ < limit : was_sending && !shutting_down_) {
     deadline_.expire_after(step);

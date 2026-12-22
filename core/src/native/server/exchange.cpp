@@ -252,7 +252,8 @@ void Exchange::pump() {
 }
 
 void Exchange::arm_body_deadline() {
-  if (body_timeout_ <= 0) return;
+  const double timeout = body_timeout();
+  if (timeout <= 0) return;
   if (!deadline_) {
     deadline_ = std::make_unique<Deadline>(io_);
     std::weak_ptr<Exchange> weak = weak_from_this();
@@ -264,7 +265,7 @@ void Exchange::arm_body_deadline() {
       ex->pump();
     });
   }
-  deadline_->expire_after(body_timeout_);
+  deadline_->expire_after(timeout);
 }
 
 void Exchange::drop_deadline() {

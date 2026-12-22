@@ -64,6 +64,7 @@ class H1ServerConn final : public ServerConnection,
     Exchange::DoneCb done;
     std::shared_ptr<FileBody> file;  // sent instead of the fields above
     bool last = false;  // completes a response
+    double write_timeout = 0;  // the exchange's (queue_write())
     size_t size() const noexcept { return head.size() + body.size + tail.size(); }
   };
   void queue_write(OutItem item);
@@ -97,6 +98,7 @@ class H1ServerConn final : public ServerConnection,
   // Write side: armed while a write is in flight, cleared when the output
   // queue drains (a paused streamed response is not a stalled peer).
   Deadline write_deadline_;
+  double write_timeout_ = 0;  // of the output in flight, or written last
 
   llhttp_t parser_{};
   void resize_buffer(size_t cap);

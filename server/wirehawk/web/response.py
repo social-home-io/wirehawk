@@ -23,6 +23,7 @@ from wirehawk.http import Headers, HeadersInput, reason_phrase
 from wirehawk.http.cookies import SameSite, SetCookie
 from wirehawk.json import JSONCodec, default_codec
 
+from ._fields import check_timeout
 from .exceptions import HTTPNotFound, HTTPRequestRangeNotSatisfiable
 
 if TYPE_CHECKING:
@@ -78,7 +79,17 @@ class StreamResponse:
     ``headers`` already has one: an explicit header wins.
     """
 
-    __slots__ = ("_channel", "_content", "_cookies", "_eof", "_prepared", "_reason", "headers", "status")
+    __slots__ = (
+        "_channel",
+        "_content",
+        "_cookies",
+        "_eof",
+        "_prepared",
+        "_reason",
+        "_write_timeout",
+        "headers",
+        "status",
+    )
 
     def __init__(
         self,
@@ -101,6 +112,7 @@ class StreamResponse:
         self._channel: Any = None
         self._prepared = False
         self._eof = False
+        self._write_timeout: float | None = None
 
     # ------------------------------------------------------------ metadata
     @property
@@ -137,6 +149,23 @@ class StreamResponse:
         if self._cookies:
             cookies.update((c.name, c) for c in self._cookies.values())
         return MappingProxyType(cookies)
+
+    @property
+    def write_timeout(self) -> float | None:
+        """Seconds the client may take none of this response before the server drops it.
+
+        ``None`` (the default): the route's ``write_timeout``, else the
+        server's ``ServerTimeouts.write``. It bounds a stall, not the whole
+        response: progress starts it again. Set it before the response is
+        prepared (:class:`RuntimeError` afterwards).
+        """
+        return self._write_timeout
+
+    @write_timeout.setter
+    def write_timeout(self, seconds: float | None) -> None:
+        if self._prepared:
+            raise RuntimeError("write_timeout must be set before the response is prepared")
+        self._write_timeout = None if seconds is None else check_timeout("write_timeout", seconds)
 
     def set_cookie(
         self,
@@ -271,7 +300,7 @@ class StreamResponse:
             return False
         ch = self._channel = request._channel
         self._prepared = True
-        if not await ch.start(self.status, self._wire_headers()):
+        if not await ch.start(self.status, self._wire_headers(), self._write_timeout):
             if not send:
                 raise InvalidRequestError("response already started")
             request.abort()
@@ -290,7 +319,7 @@ class StreamResponse:
             return False
         ch = self._channel = request._channel
         self._prepared = True
-        if not ch.start(self.status, self._wire_headers()):
+        if not ch.start(self.status, self._wire_headers(), self._write_timeout):
             if not send:
                 raise InvalidRequestError("response already started")
             request.abort()
@@ -513,7 +542,7 @@ class Response(StreamResponse):
             return
         self._prepared = self._eof = True
         ch = request._channel
-        ch.respond(self.status, self._wire_headers(), self.body)
+        ch.respond(self.status, self._wire_headers(), self.body, self._write_timeout)
 
     async def _send_async(self, request: AsyncRequest) -> None:
         if self._abort_started(request):
@@ -774,16 +803,16 @@ class FileResponse(StreamResponse):
             if not self._claim(request):
                 return
             if file is None or status == 304:
-                ch.respond(status, headers, None if status == 304 else data)
+                ch.respond(status, headers, None if status == 304 else data, self._write_timeout)
                 return
             chunk_size = self._chunk_size(request)
             if self._sent_by_connection(ch, status, headers, plan.length):
                 body = _core.FileRange(file.fileno(), plan.offset, plan.length, chunk_size)
                 file.close_soon()  # the connection has its own descriptor
-                if not await ch.respond_file(status, headers, body):
+                if not await ch.respond_file(status, headers, body, self._write_timeout):
                     request.abort()
                 return
-            if not await ch.start(status, headers):
+            if not await ch.start(status, headers, self._write_timeout):
                 request.abort()
                 return
             remaining = plan.length
@@ -814,16 +843,16 @@ class FileResponse(StreamResponse):
             if not self._claim(request):
                 return
             if file is None or status == 304:
-                ch.respond(status, headers, None if status == 304 else data)
+                ch.respond(status, headers, None if status == 304 else data, self._write_timeout)
                 return
             chunk_size = self._chunk_size(request)
             if self._sent_by_connection(ch, status, headers, plan.length):
                 body = _core.FileRange(file.fileno(), plan.offset, plan.length, chunk_size)
                 file.close()  # the connection has its own descriptor
-                if not ch.respond_file(status, headers, body):
+                if not ch.respond_file(status, headers, body, self._write_timeout):
                     request.abort()
                 return
-            if not ch.start(status, headers):
+            if not ch.start(status, headers, self._write_timeout):
                 request.abort()
                 return
             remaining = plan.length

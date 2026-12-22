@@ -246,6 +246,7 @@ class H3ServerConn final : public QuicConnBase,
   void remove_from_core();
   void arm_stream_timer();
   void on_stream_timer();
+  void keep_alive(bool on);
   void arm_idle();
   void on_idle();
   void stream_timeout(H3Exchange* ex, const char* why);
@@ -271,6 +272,7 @@ class H3ServerConn final : public QuicConnBase,
   asio::steady_timer goaway_timer_;
   asio::steady_timer stream_timer_;
   bool stream_timer_armed_ = false;
+  bool keep_alive_ = false;
   Deadline idle_;  // no request streams for timeouts.keepalive
   bool idle_bound_ = false;
   Clock::time_point rst_window_{};

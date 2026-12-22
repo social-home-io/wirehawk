@@ -17,16 +17,18 @@ __all__ = ["AsyncChannel", "SyncChannel"]
 HeaderList = Sequence[tuple[str, str]]
 
 
-def _respond(channel: AsyncChannel | SyncChannel, status: int, headers: HeaderList, body: Any) -> None:
+def _respond(
+    channel: AsyncChannel | SyncChannel, status: int, headers: HeaderList, body: Any, write_timeout: float | None
+) -> None:
     channel.started = True
     bridge = channel.log_bridge
     if bridge is None:
-        accepted = channel.exchange.respond(status, headers, body)
+        accepted = channel.exchange.respond(status, headers, body, write_timeout=write_timeout)
     else:
         # The dispatcher may run on a worker and the result arrives on the
         # loop. Publish the future only for the caller that won the claim.
         result: Future[bool] = Future()
-        accepted = channel.exchange.respond(status, headers, body, bridge, result.set_result)
+        accepted = channel.exchange.respond(status, headers, body, bridge, result.set_result, write_timeout)
         if accepted:
             channel.head_result = result
     if accepted:
@@ -91,9 +93,9 @@ class AsyncChannel:
     def exchange(self) -> _core.Exchange:
         return self._ex
 
-    def respond(self, status: int, headers: HeaderList, body: Any) -> None:
+    def respond(self, status: int, headers: HeaderList, body: Any, write_timeout: float | None = None) -> None:
         """Send a complete response (fire-and-forget; errors surface as aborted connections)."""
-        _respond(self, status, headers, body)
+        _respond(self, status, headers, body, write_timeout)
 
     async def read(self) -> bytes:
         if self._reading:
@@ -126,10 +128,10 @@ class AsyncChannel:
         self._pending_read = None
         return chunk
 
-    async def start(self, status: int, headers: HeaderList) -> bool:
+    async def start(self, status: int, headers: HeaderList, write_timeout: float | None = None) -> bool:
         self.started = True
         fut: asyncio.Future[None] = self._loop.create_future()
-        if not self._ex.start_response(status, headers, self._native, fut):
+        if not self._ex.start_response(status, headers, self._native, fut, write_timeout):
             return False
         try:
             await fut
@@ -157,14 +159,16 @@ class AsyncChannel:
         """The connection sends files itself (plaintext HTTP/1.x): :meth:`respond_file`."""
         return self._ex.can_send_file
 
-    async def respond_file(self, status: int, headers: HeaderList, file: _core.FileRange) -> bool:
+    async def respond_file(
+        self, status: int, headers: HeaderList, file: _core.FileRange, write_timeout: float | None = None
+    ) -> bool:
         """Send a complete response with part of a file as its body; returns once it was written.
 
         Not ``finished`` before the end: until then an abort drops the connection.
         """
         self.started = True
         fut: asyncio.Future[None] = self._loop.create_future()
-        if not self._ex.respond_file(status, headers, file, self._native, fut):
+        if not self._ex.respond_file(status, headers, file, self._native, fut, write_timeout):
             return False
         await self._sent(fut)
         self.finished = True
@@ -309,8 +313,8 @@ class SyncChannel:
         if value and self._parent is not None:
             self._parent.finished = True
 
-    def respond(self, status: int, headers: HeaderList, body: Any) -> None:
-        _respond(self, status, headers, body)
+    def respond(self, status: int, headers: HeaderList, body: Any, write_timeout: float | None = None) -> None:
+        _respond(self, status, headers, body, write_timeout)
 
     def read(self) -> bytes:
         try:
@@ -319,10 +323,10 @@ class SyncChannel:
             _lost(self, exc)
             raise
 
-    def start(self, status: int, headers: HeaderList) -> bool:
+    def start(self, status: int, headers: HeaderList, write_timeout: float | None = None) -> bool:
         self.started = True
         try:
-            return self._ex.start_response_sync(status, headers)
+            return self._ex.start_response_sync(status, headers, write_timeout)
         except ConnectionClosedError as exc:
             _lost(self, exc)
             if self._ex.version == "2":
@@ -341,10 +345,12 @@ class SyncChannel:
         """The connection sends files itself (plaintext HTTP/1.x): :meth:`respond_file`."""
         return self._ex.can_send_file
 
-    def respond_file(self, status: int, headers: HeaderList, file: _core.FileRange) -> bool:
+    def respond_file(
+        self, status: int, headers: HeaderList, file: _core.FileRange, write_timeout: float | None = None
+    ) -> bool:
         self.started = True
         try:
-            if not self._ex.respond_file_sync(status, headers, file):
+            if not self._ex.respond_file_sync(status, headers, file, write_timeout):
                 return False
         except ConnectionClosedError as exc:
             _lost(self, exc)
