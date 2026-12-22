@@ -67,6 +67,17 @@ and define `propfind` and `mkcol` handlers. This applies to both view forms.
 even when you pass enum members. The `Allow` header lists the normalized methods
 in sorted order.
 
+Routes match the path segment by segment. `{param}` takes one segment,
+`{param:regex}` what the regular expression matches, also across slashes. Each
+segment is percent-decoded, and an encoded slash (`%2F`) is part of its
+segment, never a separator: `/admin%2Flogin` doesn't match `/admin/login`, and
+`/item/a%2Fb` gives `match_info["id"] == "a/b"` for `/item/{id}`. So **a
+parameter can hold any character, including `/`**: check it before you use it in
+a file path. In a regular expression, `/` stands for a separator; `.` and `[^/]`
+also match an encoded slash. Static file routes answer 404 to an encoded slash.
+`request.path` is decoded as a whole and doesn't show the difference;
+`request.raw_path` does.
+
 Also included: routing with `{param}` / `{param:regex}`, middlewares,
 `AsyncStreamResponse` / `SyncStreamResponse`, `FileResponse` (ETag,
 Last-Modified, Range), safe static

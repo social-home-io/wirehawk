@@ -259,7 +259,7 @@ class AsyncDispatcher(_DispatchBase):
         request = AsyncRequest(AsyncChannel(ex, self.bridge), self.app, MatchInfo())
         if self.access_log is not None and ex.version == "2":
             request._channel.log_bridge = self.bridge.native
-        match = self.router.resolve(ex.method, request.path)
+        match = self.router.resolve(ex.method, request._routing_path())
         route = match.route
         if route is not None and route.max_body_size is not None:
             ex.set_max_body_size(route.max_body_size)  # before middlewares, which may change it again
@@ -452,7 +452,7 @@ class ThreadedDispatcher(_DispatchBase):
         response: StreamResponse | None = None
         token = request_json_codec.set(self.codec) if self.codec is not None else None
         try:
-            match = self.router.resolve(ex.method, request.path)
+            match = self.router.resolve(ex.method, request._routing_path())
             request.match_info = MatchInfo(match.route, match.params, match.allowed)
             if match.route is not None and match.route.max_body_size is not None:
                 ex.set_max_body_size(match.route.max_body_size)
