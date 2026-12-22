@@ -10,6 +10,7 @@ import stat
 import sys
 from collections.abc import Callable
 from typing import Any
+from weakref import WeakValueDictionary
 
 from . import _core
 
@@ -30,11 +31,6 @@ def is_file(source: object) -> bool:
     return True
 
 
-def _ring() -> _core.FileRing | None:
-    ring = _core.FileRing()
-    return ring if ring.fd >= 0 else None
-
-
 class FileReader:
     """The caller owns the file. Only bypass plain unmodified regular-file reads."""
 
@@ -42,7 +38,7 @@ class FileReader:
 
     def __init__(self, file: Any) -> None:
         self._read: Callable[[int], bytes | None] = file.read
-        self.ring: _core.FileRing | None = None
+        self.ring: _Queue | None = None
 
     def _fallback(self, size: int) -> bytes:
         chunk = self._read(size)
@@ -63,37 +59,77 @@ async def _wait[T](pending: asyncio.Future[T]) -> T:
         return await asyncio.shield(pending)
     except asyncio.CancelledError:
         # Caller-owned files can be closed or reused immediately on return.
-        await asyncio.gather(pending, return_exceptions=True)
+        drained = asyncio.gather(pending, return_exceptions=True)
+        while not drained.done():
+            try:
+                await asyncio.shield(drained)
+            except asyncio.CancelledError:
+                continue
         raise
 
 
-async def _completion(ring: _core.FileRing) -> bytes | None:
-    if ring.ready():
-        return ring.finish()
+class _Queue:
+    """Dispatch completions only on the owning event loop."""
+
+    __slots__ = ("__weakref__", "busy", "fd", "loop", "pending", "ring")
+
+    def __init__(self, ring: _core.FileRing) -> None:
+        self.loop = asyncio.get_running_loop()
+        self.ring = ring
+        self.fd = ring.fd
+        self.busy = False
+        self.pending: dict[int, asyncio.Future[bytes | None]] = {}
+
+    def _drain(self) -> None:
+        while self.pending and (slot := self.ring.front()) >= 0:
+            future = self.pending.pop(slot)
+            if not self.pending:
+                self.loop.remove_reader(self.fd)
+            try:
+                data = self.ring.finish()
+            except Exception as exc:
+                future.set_exception(exc)
+            else:
+                future.set_result(data)
+
+    async def completion(self, slot: int) -> bytes | None:
+        if self.ring.front() == slot:
+            return self.ring.finish()
+        if not self.pending:
+            try:
+                self.loop.add_reader(self.fd, self._drain)
+            except (NotImplementedError, OSError):
+                # Without an fd watch only one thread may reap this queue.
+                self.busy = True
+                try:
+                    return await _wait(self.loop.run_in_executor(None, self.ring.finish))
+                finally:
+                    self.busy = False
+        future: asyncio.Future[bytes | None] = self.loop.create_future()
+        self.pending[slot] = future
+        return await _wait(future)
+
+
+_queues: WeakValueDictionary[asyncio.AbstractEventLoop, _Queue] = WeakValueDictionary()
+
+
+def _ring() -> _Queue | None:
     loop = asyncio.get_running_loop()
-    ready = asyncio.Event()
-    fd = ring.fd
-    try:
-        loop.add_reader(fd, ready.set)
-    except (NotImplementedError, OSError):
-        return await _wait(loop.run_in_executor(None, ring.finish))
-    try:
-        try:
-            await ready.wait()
-        finally:
-            # A failed drain can close the ring and make its fd reusable.
-            loop.remove_reader(fd)
-    except asyncio.CancelledError:
-        await asyncio.gather(loop.run_in_executor(None, ring.finish), return_exceptions=True)
-        raise
-    return ring.finish()
+    queue = _queues.get(loop)
+    if queue is None or queue.ring.fd < 0:
+        ring = _core.FileRing()
+        if ring.fd < 0:
+            return None
+        queue = _queues[loop] = _Queue(ring)
+    return queue
 
 
 class AsyncFileReader(FileReader):
-    __slots__ = ()
+    __slots__ = ("_eligible",)
 
     def __init__(self, file: Any) -> None:
         super().__init__(file)
+        self._eligible = False
         self._file: io.FileIO | io.BufferedReader
         if sys.platform != "linux" or not inspect.isbuiltin(self._read):
             return
@@ -105,10 +141,13 @@ class AsyncFileReader(FileReader):
         if stat.S_ISREG(info.st_mode):
             self._size = info.st_size
             self._file = file
-            self.ring = _ring()
+            self._eligible = True
 
-    def _submit(self, size: int) -> bool:
-        if self.ring is not None:
+    def _submit(self, size: int) -> int:
+        if self._eligible and (self.ring is None or self.ring.loop is not asyncio.get_running_loop()):
+            self.ring = _ring()
+            self._eligible = self.ring is not None
+        if self.ring is not None and not self.ring.busy:
             self._offset = self._file.tell()
             fd = self._file.fileno()
             # Size is only an allocation hint. Refresh near EOF for growing
@@ -117,22 +156,22 @@ class AsyncFileReader(FileReader):
                 self._size = os.fstat(fd).st_size
                 if self._size:
                     size = min(size, max(1, self._size - self._offset))
-            if 0 < size <= 16 * 1024 * 1024 and self.ring.submit(fd, self._offset, size):
-                return True
-            self.ring = None
-        return False
+            if 0 < size <= 16 * 1024 * 1024:
+                return self.ring.ring.submit(fd, self._offset, size)
+        return -1
 
     def _complete(self, data: bytes | None) -> bytes | None:
         if data is None:
+            self._eligible = False
             self.ring = None
         else:
             self._file.seek(self._offset + len(data))
         return data
 
     async def read(self, size: int) -> bytes:
-        if self._submit(size):
+        if (slot := self._submit(size)) >= 0:
             assert self.ring is not None
-            data = self._complete(await _completion(self.ring))
+            data = self._complete(await self.ring.completion(slot))
             if data is not None:
                 return data
         return await _wait(asyncio.get_running_loop().run_in_executor(None, self._fallback, size))
