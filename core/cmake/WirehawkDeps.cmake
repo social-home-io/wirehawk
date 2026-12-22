@@ -285,7 +285,7 @@ endif()
 
 # Linux file reads only. Do not switch Asio's socket reactor to io_uring:
 # even on a recent kernel a sandbox may refuse to create rings at runtime.
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND WIREHAWK_PYTHON)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   wh_dep_url(_u liburing-${WH_URING_VERSION}.tar.gz
     https://github.com/axboe/liburing/archive/refs/tags/liburing-${WH_URING_VERSION}.tar.gz ${WH_URING_SHA256})
   find_program(WH_MAKE NAMES gmake make REQUIRED)
@@ -298,6 +298,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND WIREHAWK_PYTHON)
   ExternalProject_Get_Property(ep_uring SOURCE_DIR)
   add_library(wh_uring INTERFACE)
   add_dependencies(wh_uring ep_uring)
+  add_dependencies(wh_deps ep_uring)  # built with the others, also without a user
   target_include_directories(wh_uring SYSTEM INTERFACE ${SOURCE_DIR}/src/include)
   target_link_libraries(wh_uring INTERFACE ${SOURCE_DIR}/src/liburing.a)
 endif()

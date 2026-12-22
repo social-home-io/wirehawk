@@ -89,7 +89,9 @@ there, and so does a manual one: `gh workflow run ci.yml --ref <branch>`.
 The macOS 3.14 job also runs the native HTTP/2 server tests without TLS
 against libc++ to check that response callbacks fire exactly once.
 `wheels.yml` builds the release artefacts (see above) with cibuildwheel and runs
-the full pytest suite against every `wirehawk-core` wheel, including musllinux;
+the full pytest suite against every `wirehawk-core` wheel, including musllinux.
+Each of its jobs compiles the libraries and the engine once and links them into
+the wheels of all CPython versions; no build cache is shared between runs.
 `native-deps.yml` checks the C/C++ libraries pinned in
 `core/cmake/WirehawkDeps.cmake` weekly (`python scripts/check_native_deps.py`)
 and keeps one issue listing outdated ones; `release-drafter.yml` keeps the
@@ -105,7 +107,10 @@ dependency tests check that the notices match the pins.
 Native options (CMake, `core/`): `WIREHAWK_SANITIZE` (ASan/UBSan),
 `WIREHAWK_NATIVE_TESTS`, `WIREHAWK_FUZZ`, `WIREHAWK_WERROR` (warnings in
 wirehawk's own code are errors; on in the CI sanitizer build). Set `WIREHAWK_DEPS_CACHE` to a
-directory to keep downloaded dependency archives between builds.
+directory to keep downloaded dependency archives between builds. To build the
+extension for several CPython versions, build `core/` once with
+`-DWIREHAWK_PYTHON=OFF` and set `WIREHAWK_NATIVE_DIR` to that build directory;
+it isn't updated when the sources change.
 
 ## Build the documentation
 

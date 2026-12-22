@@ -29,7 +29,15 @@ if(WIREHAWK_FUZZ)
   add_link_options(-fsanitize=address,undefined)
 endif()
 
-include(cmake/WirehawkDeps.cmake)
+# A finished build of this directory with WIREHAWK_PYTHON=OFF: link its
+# libraries instead of compiling everything again for each CPython (wheels.yml).
+file(TO_CMAKE_PATH "$ENV{WIREHAWK_NATIVE_DIR}" WH_NATIVE_DIR)
+if(WH_NATIVE_DIR AND WIREHAWK_PYTHON)
+  find_package(Threads REQUIRED)
+  include("${WH_NATIVE_DIR}/wirehawk-native.cmake")
+else()
+  include(cmake/WirehawkDeps.cmake)
+endif()
 
 # Warnings for our own code (third-party headers come in as SYSTEM includes).
 function(wh_warnings target)
@@ -39,12 +47,19 @@ function(wh_warnings target)
   endif()
 endfunction()
 
-file(GLOB_RECURSE WH_CORE_SOURCES CONFIGURE_DEPENDS src/native/*.cpp)
-add_library(wh_core STATIC ${WH_CORE_SOURCES})
-target_include_directories(wh_core PUBLIC src/native)
-target_link_libraries(wh_core PUBLIC wh_deps wh_llhttp wh_ada wh_asio)
-set_target_properties(wh_core PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
-wh_warnings(wh_core)
+if(NOT TARGET wh_core)
+  file(GLOB_RECURSE WH_CORE_SOURCES CONFIGURE_DEPENDS src/native/*.cpp)
+  add_library(wh_core STATIC ${WH_CORE_SOURCES})
+  target_include_directories(wh_core PUBLIC src/native)
+  target_link_libraries(wh_core PUBLIC wh_deps wh_llhttp wh_ada wh_asio)
+  set_target_properties(wh_core PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+  wh_warnings(wh_core)
+  set(WH_NATIVE_TARGETS wh_core wh_deps wh_llhttp wh_ada wh_asio)
+  if(TARGET wh_uring)
+    list(APPEND WH_NATIVE_TARGETS wh_uring)
+  endif()
+  export(TARGETS ${WH_NATIVE_TARGETS} FILE "${CMAKE_BINARY_DIR}/wirehawk-native.cmake")
+endif()
 
 if(WIREHAWK_PYTHON)
   # One extension per CPython version (full C API, no stable ABI / abi3).
