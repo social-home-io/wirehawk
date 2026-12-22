@@ -11,9 +11,17 @@ import struct
 import threading
 
 import pytest
-from wirehawk import WebSocketClosed, WebSocketError
+from wirehawk import ConnectionClosedError, WebSocketClosed, WebSocketError
 from wirehawk.client import AsyncClient, ClientConfig, SyncClient
-from wirehawk.web import Application, AsyncRequest, ExecutionMode, SyncRequest, WebSocketConfig, WSMsgType
+from wirehawk.web import (
+    Application,
+    AsyncRequest,
+    ExecutionMode,
+    ServerTimeouts,
+    SyncRequest,
+    WebSocketConfig,
+    WSMsgType,
+)
 
 CFG = ClientConfig(trust_env=False)
 KEY = "dGhlIHNhbXBsZSBub25jZQ=="  # RFC 6455 sample key
@@ -474,8 +482,8 @@ def _hpack_literal(name: str, value: str) -> bytes:
     return b"\x00" + bytes([len(n)]) + n + bytes([len(v)]) + v
 
 
-def _h2_connect(port: int, protocol: str) -> tuple[bytes, bytes]:
-    """Send an extended CONNECT on stream 1; return (response header block, first DATA payload)."""
+def _h2_open(protocol: str) -> bytes:
+    """The client's first bytes: preface, SETTINGS and an extended CONNECT on stream 1."""
     block = b"".join(
         _hpack_literal(k, v)
         for k, v in (
@@ -488,9 +496,14 @@ def _h2_connect(port: int, protocol: str) -> tuple[bytes, bytes]:
         )
     )
     preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+    return preface + _h2_frame(4, 0, 0) + _h2_frame(1, 0x4, 1, block)  # SETTINGS, HEADERS(END_HEADERS)
+
+
+def _h2_connect(port: int, protocol: str) -> tuple[bytes, bytes]:
+    """Send an extended CONNECT on stream 1; return (response header block, first DATA payload)."""
     headers = data = None
     with socket.create_connection(("127.0.0.1", port), timeout=2) as s:
-        s.sendall(preface + _h2_frame(4, 0, 0) + _h2_frame(1, 0x4, 1, block))  # SETTINGS, HEADERS(END_HEADERS)
+        s.sendall(_h2_open(protocol))
         buf = b""
         while data is None:
             chunk = s.recv(65536)
@@ -529,6 +542,25 @@ def test_extended_connect_websocket_over_h2c(serve):
         assert headers[0] == 0x8C  # HPACK static index 12 -> ":status: 400"
         assert data == b"not a WebSocket CONNECT request"
     assert seen == [("CONNECT", "HTTP/2", True), ("CONNECT", "HTTP/2", False)]
+
+
+def test_stalled_websocket_over_h2c_has_the_servers_write_timeout(serve):
+    """WebSocketConfig.write_timeout doesn't turn off ServerTimeouts.write, which guards the HTTP/2 stream."""
+    app = Application()
+    ended = threading.Event()
+
+    @app.websocket("/h2ws")
+    async def h2ws(request: AsyncRequest) -> None:
+        config = WebSocketConfig(write_timeout=None, ping_interval=None, compression=False)
+        ws = await request.websocket(config=config)
+        with pytest.raises(ConnectionClosedError):
+            await ws.send_bytes(bytes(1024 * 1024))
+        ended.set()
+
+    with serve(app, timeouts=ServerTimeouts(write=0.5)) as srv:
+        with socket.create_connection(("127.0.0.1", srv.server.addresses[0].port), timeout=5) as s:
+            s.sendall(_h2_open("websocket"))  # and no WINDOW_UPDATE: 64 KiB fit
+            assert ended.wait(8)
 
 
 # ------------------------------------------------ concurrent receive() (the only native ERROR message)

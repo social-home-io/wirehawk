@@ -23,6 +23,7 @@ from aioquic.h3.events import DataReceived, HeadersReceived  # noqa: E402
 from aioquic.h3.exceptions import InvalidConnectionStateError  # noqa: E402
 from aioquic.quic.configuration import QuicConfiguration  # noqa: E402
 from aioquic.quic.events import ConnectionTerminated, StreamReset  # noqa: E402
+from wirehawk import ConnectionClosedError  # noqa: E402
 from wirehawk.web import (  # noqa: E402
     Application,
     AsyncRequest,
@@ -32,6 +33,7 @@ from wirehawk.web import (  # noqa: E402
     Response,
     ServerLimits,
     ServerTimeouts,
+    WebSocketConfig,
     WSMsgType,
 )
 
@@ -372,6 +374,26 @@ def ws_texts(data: bytes) -> list[str]:
     return out
 
 
+async def open_websocket(p: Peer, path: str) -> int:
+    """The stream of an accepted extended CONNECT (RFC 9220)."""
+    sid = p._quic.get_next_available_stream_id()
+    hs = [
+        (b":method", b"CONNECT"),
+        (b":protocol", b"websocket"),
+        (b":scheme", b"https"),
+        (b":authority", b"localhost"),
+        (b":path", path.encode()),
+        (b"sec-websocket-version", b"13"),
+    ]
+    p.h3.send_headers(sid, hs, end_stream=False)
+    p.transmit()
+    deadline = time.monotonic() + 5
+    while p._s(sid)["headers"] is None and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    assert p._s(sid)["headers"] is not None and p._s(sid)["headers"][":status"] == "200"
+    return sid
+
+
 async def test_websocket_tunnel_not_limited_by_max_body_size(serve, pki):
     """max_body_size limits request bodies, not an extended-CONNECT tunnel (as on HTTP/2)."""
     app = Application()
@@ -386,21 +408,7 @@ async def test_websocket_tunnel_not_limited_by_max_body_size(serve, pki):
 
     with h3_server(serve, app, pki, limits=ServerLimits(max_body_size=1000)) as srv:
         async with peer(h3_port(srv), str(pki.ca)) as p:
-            sid = p._quic.get_next_available_stream_id()
-            hs = [
-                (b":method", b"CONNECT"),
-                (b":protocol", b"websocket"),
-                (b":scheme", b"https"),
-                (b":authority", b"localhost"),
-                (b":path", b"/ws"),
-                (b"sec-websocket-version", b"13"),
-            ]
-            p.h3.send_headers(sid, hs, end_stream=False)
-            p.transmit()
-            deadline = time.monotonic() + 5
-            while p._s(sid)["headers"] is None and time.monotonic() < deadline:
-                await asyncio.sleep(0.02)
-            assert p._s(sid)["headers"] is not None and p._s(sid)["headers"][":status"] == "200"
+            sid = await open_websocket(p, "/ws")
             for _ in range(4):  # 2400 bytes through the tunnel, max_body_size is 1000
                 p.h3.send_data(sid, ws_frame(b"y" * 600), end_stream=False)
                 p.transmit()
@@ -409,6 +417,31 @@ async def test_websocket_tunnel_not_limited_by_max_body_size(serve, pki):
                 await asyncio.sleep(0.02)
             assert ws_texts(p._s(sid)["data"]) == ["600"] * 4
             assert p._s(sid)["reset"] is None
+
+
+async def test_stalled_websocket_tunnel_has_the_servers_write_timeout(serve, pki):
+    """WebSocketConfig.write_timeout doesn't turn off ServerTimeouts.write, which guards the HTTP/3 stream."""
+    app = Application()
+    ended = threading.Event()
+
+    @app.websocket("/ws")
+    async def ws_handler(request: AsyncRequest) -> None:
+        config = WebSocketConfig(write_timeout=None, ping_interval=None, compression=False)
+        ws = await request.websocket(config=config)
+        with pytest.raises(ConnectionClosedError):
+            await ws.send_bytes(bytes(8 * 1024 * 1024))
+        ended.set()
+
+    with h3_server(serve, app, pki, timeouts=ServerTimeouts(write=0.5)) as srv:
+        async with peer(h3_port(srv), str(pki.ca)) as p:
+            # A peer that takes 1 MiB and never raises its flow control limits.
+            for limits in ("_write_connection_limits", "_write_stream_limits"):
+                assert hasattr(p._quic, limits)
+                setattr(p._quic, limits, lambda **kwargs: None)
+            sid = await open_websocket(p, "/ws")
+            assert (await p.wait(sid, 8))["reset"] == H3_REQUEST_CANCELLED
+            assert p.terminated is None
+        assert await asyncio.to_thread(ended.wait, 5)
 
 
 async def test_idle_connection_is_closed(serve, pki):

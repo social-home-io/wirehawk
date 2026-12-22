@@ -164,7 +164,25 @@ disables it) after the session opened and after each answered ping, and fails
 the session with close code 1011 ("keepalive ping timeout") when no pong
 arrives within `ping_timeout` (default 20): dead peers are closed. Inbound
 messages over `max_message_size` (default 4 MiB, 0 for no limit) close the
-session with 1009. A write that the peer takes nothing of for `write_timeout`
-seconds (default 30, `None` or 0 disables it) aborts the connection.
-`ping_timeout` must be above 0. NaN, infinity and negative
+session with 1009. `ping_timeout` must be above 0. NaN, infinity and negative
 durations raise `ValueError`, on the client and the server alike.
+
+(websocket-write-timeout)=
+### Write timeout
+
+A write that takes longer than `write_timeout` seconds (default 30, `None` or
+0 disables it) aborts the connection with close code 1006 ("write timeout").
+It is a deadline for the whole write, not for a pause in it: a peer that reads
+all the time, but too slowly, is cut off as well. One write takes a message
+or, if several are waiting, up to 64 of them at once. For large messages to
+slow peers, raise it or send smaller messages one after the other. For
+`ServerTimeouts.write`, on the other hand, any progress counts.
+
+What is left without a `write_timeout` depends on the HTTP version that
+carries a server's WebSocket:
+
+- On HTTP/1.1, nothing bounds a write to a peer that stopped reading, except
+  the heartbeat: a peer that doesn't read doesn't answer pings either.
+- On HTTP/2 and HTTP/3, the WebSocket is one stream of a connection, and the
+  server's [write timeout](#timeouts) (`ServerTimeouts.write`, 60 seconds by
+  default) still ends it when the peer takes nothing for that long.

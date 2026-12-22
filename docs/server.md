@@ -216,7 +216,10 @@ aborted, without a traceback.
 
 Bodies up to `ServerLimits.inline_body_limit` with a declared length are
 received before the route is known: the server's `body_read` applies to them.
-WebSockets have their own timeouts.
+WebSockets have their own timeouts. Over HTTP/2 and HTTP/3, `write` also ends
+one whose client takes nothing for that long, even without a
+[WebSocket write timeout](#websocket-write-timeout); on HTTP/1.1 it ends with
+the upgrade.
 
 (connections-per-client)=
 ### Connections per client

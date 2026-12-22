@@ -174,8 +174,13 @@ class WebSocketConfig:
     max_queue: int = 32
     #: Inbound bytes buffered ahead of ``receive()`` before reading pauses.
     max_queue_bytes: int = 4 * 1024 * 1024
-    #: Abort the connection when one write stalls this long (peer not reading);
-    #: ``None`` or 0: never. All durations must be finite.
+    #: Abort the connection when one write takes longer than this; ``None`` or
+    #: 0: no limit. It covers the whole write (one message, or up to 64 queued
+    #: ones at once), also while the peer reads some of it: allow enough time
+    #: for the largest messages on a slow connection. A server's WebSocket over
+    #: HTTP/2 or HTTP/3 also ends when the peer takes nothing for
+    #: ``ServerTimeouts.write``, whatever is set here. All durations must be
+    #: finite.
     write_timeout: float | None = 30.0
     #: Cap on inflated / compressed size per message (0 disables).
     max_decompressed_ratio: int = 0
