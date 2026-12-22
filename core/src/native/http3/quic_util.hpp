@@ -36,9 +36,14 @@ inline ngtcp2_tstamp now_ts() noexcept {
 inline Clock::time_point ts_to_time(ngtcp2_tstamp ts) noexcept {
   return Clock::time_point(std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(ts)));
 }
+// Like timer_duration(): NaN and values <= 0 are 0, and ten years is the most
+// (a cast that doesn't fit is undefined). A positive value is at least 1 ns,
+// as 0 can mean "no timeout".
 inline ngtcp2_duration seconds_to_duration(double s) noexcept {
-  if (s <= 0) return 0;
-  return static_cast<ngtcp2_duration>(s * static_cast<double>(NGTCP2_SECONDS));
+  if (!(s > 0)) return 0;
+  if (s > kMaxTimerSeconds) s = kMaxTimerSeconds;
+  const auto ns = static_cast<ngtcp2_duration>(s * static_cast<double>(NGTCP2_SECONDS));
+  return ns > 0 ? ns : 1;
 }
 
 // Cryptographically secure random bytes (aborts on RNG failure).

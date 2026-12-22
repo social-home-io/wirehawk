@@ -270,6 +270,12 @@ them). `Limits(keepalive=False)` turns keep-alive off, like aiohttp's
 is closed once its response ended (HTTP/1.1 requests say `Connection: close`;
 HTTP/2 and HTTP/3 connections carry one request each).
 
+An HTTP/3 connection also ends when there is no traffic on it for
+`Limits(h3_idle_timeout=30)` seconds, the QUIC idle timeout. Client and server
+each have one, and the shorter applies. The value is a finite number: `0` means
+that the client sets no idle timeout of its own, durations above ten years count
+as ten years, and negative numbers, NaN and infinity raise `ValueError`.
+
 A server may close an idle connection at the very moment the client sends the
 next request on it. The client repeats such a request itself if its method is
 idempotent (`GET`, `PUT`, `DELETE`, ...) and its body can be sent again;

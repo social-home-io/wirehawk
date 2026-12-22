@@ -167,8 +167,9 @@ overhead for blocking code).
 `ServerTimeouts` holds the server-wide timeouts in seconds. They are finite
 numbers above 0 (`shutdown_grace` may be 0), as are `HTTP3Config.idle_timeout`
 and the durations of `WorkersConfig` (which may be 0): NaN and infinity raise
-`ValueError`. For "practically never", use a large number. Two of the timeouts
-can be changed for one route, request or response:
+`ValueError`. For "practically never", use a large number; the native timers
+use ten years for anything longer. Two of the timeouts can be changed for one
+route, request or response:
 
 | `ServerTimeouts` | Bounds | Route option | For one exchange |
 | --- | --- | --- | --- |

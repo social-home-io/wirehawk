@@ -23,13 +23,15 @@ inline constexpr std::string_view kReasonField = ":reason";
 
 using Clock = std::chrono::steady_clock;
 
+// The longest duration given to a timer: ten years.
+inline constexpr double kMaxTimerSeconds = 10.0 * 365 * 24 * 3600;
+
 // Seconds (a configured timeout) as a timer duration. Clamped to [0, 10
 // years]: casting a larger double to the clock's nanosecond count overflows
 // (a deadline in the past, so an instant timeout), and NaN is undefined.
 inline Clock::duration timer_duration(double seconds) noexcept {
-  constexpr double kMaxSeconds = 10.0 * 365 * 24 * 3600;
   if (!(seconds > 0)) return Clock::duration::zero();
-  if (seconds > kMaxSeconds) seconds = kMaxSeconds;
+  if (seconds > kMaxTimerSeconds) seconds = kMaxTimerSeconds;
   return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(seconds));
 }
 

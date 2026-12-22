@@ -12,7 +12,7 @@ import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from wirehawk import InvalidRequestError, TransportError, _core
-from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, Limits, SyncClient
 from wirehawk.tls import ClientAuth
 from wirehawk.web import (
     Application,
@@ -194,6 +194,7 @@ DURATIONS = [
     (WebSocketConfig, "ping_interval", True),
     (WebSocketConfig, "ping_timeout", False),
     (WebSocketConfig, "close_timeout", True),
+    (Limits, "h3_idle_timeout", True),
 ]
 
 
@@ -210,7 +211,7 @@ def test_durations(cls, name, zero):
     else:
         with pytest.raises(ValueError, match=f"{name} must be > 0"):
             cls(**{name: 0})
-    for value in (1, 0.001, 10**9, 1.7e308):
+    for value in (1, 30, 0.001, 10**9, 1.7e308):
         assert getattr(cls(**{name: value}), name) == value
 
 
