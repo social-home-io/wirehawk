@@ -164,4 +164,7 @@ The heartbeat sends a ping every `ping_interval` seconds (default 20,
 ("keepalive ping timeout") when no pong arrives within `ping_timeout`
 (default 20): dead peers are closed. Inbound messages over
 `max_message_size` (default 4 MiB, 0 for no limit) close the session
-with 1009.
+with 1009. A write that the peer takes nothing of for `write_timeout` seconds
+(default 30, `None` or 0 disables it) aborts the connection. `ping_timeout`
+must be above 0. NaN, infinity and negative durations raise `ValueError`, on
+the client and the server alike.

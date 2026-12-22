@@ -637,6 +637,30 @@ void test_sniffing_connection_not_served_after_stop() {
   ::close(fd);
 }
 
+// Python refuses such a listener (ServerConfig); the engine doesn't fall back
+// to the disabled HTTP/1 either. With h2c on, only its preface is served.
+void test_disabled_http1_is_not_served(bool http2, bool cleartext) {
+  auto engine = Engine::create(1);
+  ServerConfig cfg;
+  cfg.http1.enabled = false;
+  cfg.http2.enabled = http2;
+  cfg.http2.cleartext = cleartext;
+  std::atomic<int> dispatched{0};
+  TestServer srv(engine, cfg, [&dispatched](std::shared_ptr<Exchange> ex) {
+    ++dispatched;
+    ex->respond(200, {}, Payload::from_string("fallback"), nullptr);
+  });
+  int fd = connect_to(srv.port);
+  send_all(fd, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+  bool eof = false;
+  CHECK(recv_to_eof(fd, 3000, &eof).empty());
+  CHECK(eof);
+  CHECK_EQ(dispatched.load(), 0);
+  CHECK_EQ(srv.server->connection_count(), size_t(0));
+  ::close(fd);
+  srv.stop();
+}
+
 // A streamed response finishing short of its Content-Length closes the
 // connection: the pipelined next request is not answered on it.
 void test_short_content_length_closes() {
@@ -804,6 +828,10 @@ int main() {
   test_objects_outlive_engine();
   std::fprintf(stderr, "[sniffing connection not served after stop]\n");
   test_sniffing_connection_not_served_after_stop();
+  std::fprintf(stderr, "[disabled HTTP/1 is not served]\n");
+  test_disabled_http1_is_not_served(true, false);
+  test_disabled_http1_is_not_served(false, true);
+  test_disabled_http1_is_not_served(true, true);
   std::fprintf(stderr, "[short Content-Length closes the connection]\n");
   test_short_content_length_closes();
   std::fprintf(stderr, "[Content-Length beyond int64]\n");

@@ -18,9 +18,14 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   that pipelines HTTP/1.1 requests without reading the responses makes the
   server hold at most 16 of them (`HTTP1Config.max_pipelined`), and the next
   request waits while a file or more than 64 KiB is still to be written.
+* **Server configuration** that could not work, or would silently not apply, is
+  refused with a `ValueError` when it is made: timeouts that are not finite, a
+  [listener without an HTTP version](http-versions), certificate pins on a
+  server, a `server_header` that is no valid header value.
 * **WebSocket:** per-message and per-connection inbound byte caps
   (`max_message_size`, `max_queue_bytes`), optional `max_decompressed_ratio`,
-  a `write_timeout`, and at most one pending pong. The server does **not**
+  a `write_timeout`, and at most one pending pong; durations must be finite,
+  and only `None` or 0 turn `write_timeout` and `ping_interval` off. The server does **not**
   check the `Origin` header by default. Browsers send cookies with
   cross-site WebSocket handshakes, so cookie-authenticated endpoints must set
   `WebSocketConfig(allowed_origins={"https://app.example"})` (a handshake

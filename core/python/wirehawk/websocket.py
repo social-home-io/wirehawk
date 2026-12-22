@@ -11,6 +11,7 @@ from enum import IntEnum
 from typing import TYPE_CHECKING, Any
 
 from . import _core
+from ._checks import check_duration
 from ._runtime.bridge import wait_kept
 from .exceptions import WebSocketClosed, WebSocketError
 from .json import JSONCodec, default_codec
@@ -173,7 +174,8 @@ class WebSocketConfig:
     max_queue: int = 32
     #: Inbound bytes buffered ahead of ``receive()`` before reading pauses.
     max_queue_bytes: int = 4 * 1024 * 1024
-    #: Abort the connection when one write stalls this long (peer not reading).
+    #: Abort the connection when one write stalls this long (peer not reading);
+    #: ``None`` or 0: never. All durations must be finite.
     write_timeout: float | None = 30.0
     #: Cap on inflated / compressed size per message (0 disables).
     max_decompressed_ratio: int = 0
@@ -213,8 +215,12 @@ class WebSocketConfig:
             raise ValueError("invalid max_message_size / max_queue / max_queue_bytes")
         if self.max_decompressed_ratio < 0:
             raise ValueError("max_decompressed_ratio must be >= 0")
-        if (self.ping_interval or 0) < 0 or self.ping_timeout <= 0 or self.close_timeout < 0:
-            raise ValueError("invalid ping_interval / ping_timeout / close_timeout")
+        for name in ("write_timeout", "ping_interval"):
+            value = getattr(self, name)
+            if value is not None:
+                check_duration(name, value, allow_zero=True)
+        check_duration("ping_timeout", self.ping_timeout)
+        check_duration("close_timeout", self.close_timeout, allow_zero=True)
 
     def origin_allowed(self, origin: str | None) -> bool:
         """Whether a handshake with this ``Origin`` header value may proceed."""

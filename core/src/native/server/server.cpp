@@ -123,7 +123,10 @@ void ServerCore::serve_tcp(IoThread& io, tcp::socket sock, std::shared_ptr<TlsCo
 
 void ServerCore::serve_plain(std::shared_ptr<Transport> t, ConnectionSlots slots) {
   if (!config.http2.enabled || !config.http2.cleartext) {
-    start_h1(std::move(t), nullptr, {}, std::move(slots));
+    if (config.http1.enabled)
+      start_h1(std::move(t), nullptr, {}, std::move(slots));
+    else
+      t->close();
     return;
   }
   // The sniff is bounded by the request-header timeout, like a partial

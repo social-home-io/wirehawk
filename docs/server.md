@@ -164,8 +164,11 @@ overhead for blocking code).
 (timeouts)=
 ### Timeouts
 
-`ServerTimeouts` holds the server-wide timeouts in seconds. Two of them can be
-changed for one route, request or response:
+`ServerTimeouts` holds the server-wide timeouts in seconds. They are finite
+numbers above 0 (`shutdown_grace` may be 0), as are `HTTP3Config.idle_timeout`
+and the durations of `WorkersConfig` (which may be 0): NaN and infinity raise
+`ValueError`. For "practically never", use a large number. Two of the timeouts
+can be changed for one route, request or response:
 
 | `ServerTimeouts` | Bounds | Route option | For one exchange |
 | --- | --- | --- | --- |
@@ -247,6 +250,19 @@ ServerLimits(max_connections=10_000, max_connections_per_client=100)
   moves to another one. QUIC clients must prove their address once half of the
   limit is used, so forged packets can't take all the slots of someone else.
   That costs one more round trip, with a limit of 1 on every QUIC connection.
+
+(http-versions)=
+### HTTP versions
+
+`HTTP1Config(enabled=False)` and `HTTP2Config(enabled=False)` turn a version off
+for the whole server, `ListenConfig(http3=True)` turns HTTP/3 on for one
+listener. Every listener needs a version it can serve, or `ServerConfig` raises
+a `ValueError` that names the listener:
+
+- without TLS: HTTP/1.1, or HTTP/2 with `HTTP2Config(cleartext=True)` (the
+  default; clients need prior knowledge),
+- with TLS: HTTP/1.1, HTTP/2 or its own `http3=True`. An HTTP/3-only listener
+  still takes the TCP port, but serves nothing there.
 
 ### HTTP/3 behind another port
 

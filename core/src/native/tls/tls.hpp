@@ -24,7 +24,7 @@ struct TlsOptions {
   std::string ca_file;           // PEM bundle path
   std::string ca_dir;            // hashed directory
   std::string ca_data;           // PEM text
-  std::vector<std::string> pins_sha256;  // base64(sha256(SPKI)) pins
+  std::vector<std::string> pins_sha256;  // base64(sha256(SPKI)) pins (client only)
 
   // ---- our own certificate (server cert, or client cert for mTLS)
   std::string cert_file;  // PEM chain
