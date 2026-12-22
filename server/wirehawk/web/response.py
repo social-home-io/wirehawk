@@ -130,8 +130,8 @@ class StreamResponse:
 
         Those of :meth:`set_cookie`, :meth:`del_cookie` (``max_age=0``) and
         ``Set-Cookie`` fields in :attr:`headers`. Of several cookies with one
-        name (another path or domain) the last one sent counts. Each access
-        takes a new snapshot.
+        name (another path or domain) the last one sent counts. One set after
+        ``prepare()`` is listed but not sent. Each access takes a new snapshot.
         """
         cookies = {c.name: c for c in map(SetCookie.parse, self.headers.get_all("set-cookie")) if c is not None}
         if self._cookies:

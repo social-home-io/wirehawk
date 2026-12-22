@@ -684,7 +684,8 @@ async def extend_session(request, handler):
 ```
 
 If cookies with one name are set for several paths or domains, the mapping has
-the last one.
+the last one. A cookie set after `prepare()` is listed, too, but the head is
+already sent without it.
 
 ## Streaming responses
 

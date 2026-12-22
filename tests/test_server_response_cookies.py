@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 
 import pytest
 from wirehawk.http import SetCookie
@@ -11,13 +12,16 @@ from wirehawk.web import (
     Application,
     AsyncRequest,
     AsyncStreamResponse,
+    EventSourceResponse,
     ExecutionConfig,
     ExecutionMode,
+    FileResponse,
     Response,
     ServerConfig,
     StreamResponse,
     SyncRequest,
     SyncStreamResponse,
+    json_response,
 )
 
 
@@ -40,7 +44,7 @@ def test_cookies_are_read_only() -> None:
     with pytest.raises(TypeError):
         resp.cookies["a"] = SetCookie(name="a", value="2")  # type: ignore[index]
     with pytest.raises(AttributeError):
-        resp.cookies = {}  # type: ignore[misc, assignment]
+        resp.cookies = {}  # type: ignore[misc]
 
 
 def test_the_last_cookie_of_a_name_counts() -> None:
@@ -117,6 +121,33 @@ def make_app(mode: ExecutionMode) -> Application:
 
         app.middlewares.append(sync_extend)
     return app
+
+
+def test_every_kind_of_response_has_cookies(tmp_path: Path) -> None:
+    path = tmp_path / "f"
+    path.write_bytes(b"x")
+    for resp in (json_response({}), FileResponse(path), EventSourceResponse([])):
+        resp.set_cookie("a", "1")
+        assert resp.cookies["a"].value == "1"
+
+
+def test_the_cookie_in_the_mapping_is_the_last_one_on_the_wire() -> None:
+    app = Application()
+    seen: list[str] = []
+
+    @app.get("/")
+    def index(request: SyncRequest) -> Response:
+        resp = Response(headers=[("Set-Cookie", "a=header")])
+        resp.set_cookie("a", "root")
+        resp.set_cookie("a", "app", path="/app")
+        resp.set_cookie("a", "again")
+        seen.append(resp.cookies["a"].value)
+        return resp
+
+    with SyncTestClient(app) as client:
+        sent = client.get("/").headers.get_all("set-cookie")
+    assert [c.partition(";")[0] for c in sent] == ["a=header", "a=app", "a=again"]
+    assert seen == ["again"]
 
 
 async def test_async_middleware_sees_the_handlers_cookie() -> None:
