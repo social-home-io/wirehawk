@@ -165,6 +165,7 @@ SPECS: list[ConfigSpec] = [
             "mode": "chooses the dispatcher",
             "io_threads": "native Engine constructor argument",
             "handler_threads": "native WorkerPool / Server constructor argument",
+            "file_threads": "ServerConfig.to_native() (native ServerConfig.file_threads)",
             "loop_factory": "asyncio.Runner argument",
         },
     ),

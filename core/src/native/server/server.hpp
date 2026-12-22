@@ -12,6 +12,7 @@
 #include "net/transport.hpp"
 #include "server/config.hpp"
 #include "server/exchange.hpp"
+#include "server/file_send.hpp"
 
 namespace wh {
 
@@ -28,12 +29,14 @@ class ServerConnection {
 class ServerCore : public std::enable_shared_from_this<ServerCore> {
  public:
   ServerCore(std::shared_ptr<Engine> e, ServerConfig c, RequestHandler h)
-      : config(std::move(c)), handler(std::move(h)), engine(std::move(e)) {}
+      : config(std::move(c)), handler(std::move(h)), engine(std::move(e)),
+        file_workers(std::make_shared<FileWorkers>(config.file_threads)) {}
 
   // Mutated only by Server::listen() before start(); read-only afterwards.
   ServerConfig config;
   const RequestHandler handler;
   const std::shared_ptr<Engine> engine;
+  const std::shared_ptr<FileWorkers> file_workers;
   std::atomic<bool> draining{false};
 
   // Registers `c`. Returns false (and does not register it) once stop() has

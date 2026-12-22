@@ -134,6 +134,24 @@ class AsyncChannel:
         self._ex.write(data, self._native, fut)
         await fut
 
+    @property
+    def can_send_file(self) -> bool:
+        """The connection sends files itself (plaintext HTTP/1.x): :meth:`respond_file`."""
+        return self._ex.can_send_file
+
+    async def respond_file(self, status: int, headers: HeaderList, file: _core.FileRange) -> bool:
+        """Send a complete response with part of a file as its body; returns once it was written.
+
+        Not ``finished`` before the end: until then an abort drops the connection.
+        """
+        self.started = True
+        fut: asyncio.Future[None] = self._loop.create_future()
+        if not self._ex.respond_file(status, headers, file, self._native, fut):
+            return False
+        await fut
+        self.finished = True
+        return True
+
     async def finish(self, trailers: HeaderList | None = None) -> None:
         fut: asyncio.Future[None] = self._loop.create_future()
         self._ex.finish(trailers or [], self._native, fut)
@@ -276,6 +294,18 @@ class SyncChannel:
 
     def write(self, data: bytes) -> None:
         self._ex.write_sync(data)
+
+    @property
+    def can_send_file(self) -> bool:
+        """The connection sends files itself (plaintext HTTP/1.x): :meth:`respond_file`."""
+        return self._ex.can_send_file
+
+    def respond_file(self, status: int, headers: HeaderList, file: _core.FileRange) -> bool:
+        self.started = True
+        if not self._ex.respond_file_sync(status, headers, file):
+            return False
+        self.finished = True
+        return True
 
     def finish(self, trailers: HeaderList | None = None) -> None:
         self._ex.finish_sync(trailers or [])

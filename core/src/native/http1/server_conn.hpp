@@ -31,6 +31,10 @@ class H1ServerConn final : public ServerConnection,
   void send_full(H1Exchange* ex, int status, Headers headers, Payload body, Exchange::DoneCb done);
   void send_head(H1Exchange* ex, int status, Headers headers, Exchange::DoneCb done);
   void send_chunk(H1Exchange* ex, Payload chunk, Exchange::DoneCb done);
+  void send_file(H1Exchange* ex, int status, Headers headers, std::shared_ptr<FileBody> file, Exchange::DoneCb done);
+  bool can_send_file() const noexcept { return FileBody::supported() && !tls_; }
+  // Close the connection unless the file was sent completely.
+  void abort_file(const std::weak_ptr<FileBody>& file);
   void send_end(H1Exchange* ex, Headers trailers, Exchange::DoneCb done);
   void body_wanted(H1Exchange* ex);
   void body_timed_out(H1Exchange* ex);
@@ -58,14 +62,19 @@ class H1ServerConn final : public ServerConnection,
     Payload body;
     std::string tail;
     Exchange::DoneCb done;
+    std::shared_ptr<FileBody> file;  // sent instead of the fields above
     bool last = false;  // completes a response
   };
   void queue_write(OutItem item);
   void flush();
+  void send_file_part(std::shared_ptr<FileBody> file);
+  void on_file_part(std::shared_ptr<FileBody> file, FileProgress progress);
   void on_written(const asio::error_code& ec);
+  void on_output(const Error& err);
   void close_now();
   bool has_unread_input();
   void linger_close();
+  void on_linger_deadline();
   void linger_read();
   void linger_half_close();
   void on_linger_read(const asio::error_code& ec, size_t n);
@@ -127,6 +136,8 @@ class H1ServerConn final : public ServerConnection,
   bool closing_ = false;  // close once the output queue is flushed
   bool graceful_close_ = false;
   bool lingering_ = false;  // closing, draining unread input (linger_close)
+  size_t linger_unsent_ = 0;    // response bytes in the socket at the last check
+  double linger_stalled_ = 0;    // seconds since fewer were left
   bool linger_half_closed_ = false;  // close_notify (TLS) sent, then SHUT_WR
   size_t linger_left_ = 0;
   bool shutting_down_ = false;
@@ -141,16 +152,18 @@ class H1ServerConn final : public ServerConnection,
   std::vector<OutItem> inflight_;
   std::vector<asio::const_buffer> wbufs_;
   bool writing_ = false;
+  bool writing_file_ = false;
 };
 
 class H1Exchange final : public Exchange {
  public:
   H1Exchange(IoThread& io, std::weak_ptr<Engine> engine, std::shared_ptr<H1ServerConn> conn)
-      : Exchange(io, std::move(engine)), conn_(std::move(conn)) {}
+      : Exchange(io, std::move(engine)), conn_(std::move(conn)), can_send_file_(conn_->can_send_file()) {}
 
   const char* http_version() const noexcept override { return head.version_minor == 0 ? "1.0" : "1.1"; }
   bool attached() const noexcept override { return conn_ != nullptr; }
   void detach() { conn_.reset(); }
+  bool can_send_file() const noexcept override { return can_send_file_; }
 
  protected:
   // The connection may release this exchange (and its last owner) while a
@@ -175,6 +188,15 @@ class H1Exchange final : public Exchange {
     auto c = conn_;
     c->abort_exchange(this);
   }
+  void do_respond_file(int status, Headers headers, std::shared_ptr<FileBody> file, DoneCb done) override {
+    auto c = conn_;
+    file_ = file;
+    file_conn_ = c;
+    c->send_file(this, status, std::move(headers), std::move(file), std::move(done));
+  }
+  void do_abort_detached() override {
+    if (auto c = file_conn_.lock()) c->abort_file(file_);
+  }
   void do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) override {
     auto c = conn_;
     c->upgrade_websocket(this, std::move(headers), opts, std::move(cb));
@@ -194,6 +216,10 @@ class H1Exchange final : public Exchange {
 
  private:
   std::shared_ptr<H1ServerConn> conn_;
+  const bool can_send_file_;
+  // The file this exchange sends; it outlives the attachment (see send_file).
+  std::weak_ptr<FileBody> file_;
+  std::weak_ptr<H1ServerConn> file_conn_;
 };
 
 }  // namespace wh

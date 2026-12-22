@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import socket
 import ssl
@@ -583,6 +584,31 @@ def test_http1_lingering_connection_does_not_delay_stop(serve) -> None:
         elapsed = time.monotonic() - start
     s.close()
     assert elapsed < 1.0
+
+
+def test_http1_close_during_stop_does_not_linger(serve) -> None:
+    """The same when the response, and so the drain, comes after stop() began."""
+    app = Application()
+    running = threading.Event()
+
+    @app.post("/slow")
+    async def slow(request: AsyncRequest) -> Response:
+        running.set()
+        await asyncio.sleep(0.3)
+        return Response(text="late")
+
+    srv = serve(app, limits=LIMITS)
+    srv.__enter__()
+    with socket.create_connection(("127.0.0.1", _port(srv))) as s:
+        try:
+            s.sendall(b"POST /slow HTTP/1.1\r\nHost: x\r\nContent-Length: 5000\r\n\r\n")
+            assert running.wait(5)
+        finally:
+            start = time.monotonic()
+            srv.__exit__(None, None, None)
+            elapsed = time.monotonic() - start
+        assert _recv_response(s).endswith(b"late")
+    assert elapsed < 1.5
 
 
 def test_http1_lingering_close_is_bounded(serve) -> None:

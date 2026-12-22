@@ -2,6 +2,7 @@ import pytest
 from wirehawk import _files
 from wirehawk.client import ClientConfig, SyncClient
 from wirehawk.web import Application, ExecutionMode, FileResponse, ServerConfig, StaticFiles
+from wirehawk.web._channel import AsyncChannel, SyncChannel
 
 
 @pytest.mark.parametrize("size", [0, -1, True, 1.5])
@@ -40,6 +41,9 @@ def test_server_chunk_size(serve, tmp_path, mode, monkeypatch):
         reads.append(size)
         return await async_read(self, size)
 
+    # Plaintext HTTP/1.1 connections send files natively: follow the path of the others.
+    monkeypatch.setattr(AsyncChannel, "can_send_file", False)
+    monkeypatch.setattr(SyncChannel, "can_send_file", False)
     monkeypatch.setattr(_files.SyncFileReader, "read", track_sync)
     monkeypatch.setattr(_files.AsyncFileReader, "read", track_async)
     with serve(app, mode=mode, file_chunk_size=65536) as srv, SyncClient(trust_env=False) as client:
