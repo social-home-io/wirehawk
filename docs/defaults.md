@@ -17,7 +17,9 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   kernel does not reset it before the client read the response; a client
   that pipelines HTTP/1.1 requests without reading the responses makes the
   server hold at most 16 of them (`HTTP1Config.max_pipelined`), and the next
-  request waits while a file or more than 64 KiB is still to be written.
+  request waits while a file or more than 64 KiB is still to be written;
+  `repr(request)` and the access log leave out the query, which often holds
+  secrets.
 * **Server configuration** that could not work, or would silently not apply, is
   refused with a `ValueError` when it is made: timeouts that are not finite, a
   [listener without an HTTP version](http-versions), certificate pins on a

@@ -33,6 +33,15 @@ from wirehawk.web.exceptions import HTTPRequestEntityTooLarge
 
 # ------------------------------------------------------------------ metadata (both kinds)
 @pytest.mark.parametrize("make", [make_mocked_async_request, make_mocked_sync_request])
+def test_repr_is_printable_and_has_no_query(make) -> None:
+    name = "AsyncRequest" if make is make_mocked_async_request else "SyncRequest"
+    req = make("GET", "/caf\xe9/\x9b/a%0Ab?token=hush")
+    assert repr(req) == f"<{name} GET /caf%C3%A9/%C2%9B/a%0Ab>"
+    assert req.path_qs == "/caf%C3%A9/%C2%9B/a%0Ab?token=hush" and "token=hush" in str(req.url)
+    assert repr(make("OPTIONS", "*")) == f"<{name} OPTIONS *>"
+
+
+@pytest.mark.parametrize("make", [make_mocked_async_request, make_mocked_sync_request])
 def test_request_line_headers_and_query(make) -> None:
     req = make(
         "POST",
@@ -55,7 +64,7 @@ def test_request_line_headers_and_query(make) -> None:
     assert req.content_length is None
     assert req.match_info == {} and req.match_info.route is None
     assert isinstance(req.app, Application) and req.state == {}
-    assert repr(req).endswith(" POST /api/x%20y?a=1&b=2&a=3&empty=>")
+    assert repr(req) == f"<{type(req).__name__} POST /api/x%20y>"  # no query: it may hold secrets
 
 
 @pytest.mark.parametrize("make", [make_mocked_async_request, make_mocked_sync_request])

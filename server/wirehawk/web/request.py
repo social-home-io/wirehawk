@@ -449,7 +449,8 @@ class Request:
             raise HTTPBadRequest(text="invalid JSON body") from exc
 
     def __repr__(self) -> str:
-        return f"<{type(self).__name__} {self.method} {self._channel.exchange.target}>"
+        # Without the query, like the access log: it often holds secrets.
+        return f"<{type(self).__name__} {self.method} {_escape_target(self._raw_path)}>"
 
 
 class AsyncRequest(Request):
