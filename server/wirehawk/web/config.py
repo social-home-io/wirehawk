@@ -24,6 +24,7 @@ import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
+from ipaddress import IPv4Network, IPv6Network, ip_network
 
 from wirehawk import _core
 from wirehawk._files import DEFAULT_FILE_CHUNK_SIZE, validate_chunk_size
@@ -105,6 +106,20 @@ def _positive(name: str, value: float, *, allow_zero: bool = False) -> None:
         raise ValueError(f"{name} must be {'>= 0' if allow_zero else '> 0'}, got {value!r}")
 
 
+def _network(value: str | IPv4Network | IPv6Network) -> IPv4Network | IPv6Network:
+    try:
+        network = ip_network(value)
+    except ValueError as exc:
+        raise ValueError(f"exempt_clients: {exc}") from None
+    if isinstance(network, IPv6Network):
+        if network.network_address.scope_id is not None:
+            raise ValueError(f"exempt_clients: a network has no zone: {value}")
+        mapped = network.network_address.ipv4_mapped
+        if mapped is not None and network.prefixlen >= 96:  # the server sees these peers as IPv4
+            return IPv4Network((mapped, network.prefixlen - 96))
+    return network
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ListenConfig:
     """One listening address. TLS enables HTTPS (h2 via ALPN); ``http3`` adds a QUIC listener on the same port."""
@@ -143,12 +158,25 @@ class ServerLimits:
     #: process; more are refused until some close. 0 = unlimited (then only
     #: the file descriptor limit applies).
     max_connections: int = 10_000
+    #: Open connections (counted as above) per client: one IPv4 address, or
+    #: one IPv6 network of ``client_ipv6_prefix`` bits. More are refused
+    #: before the TLS handshake. 0 = off.
+    max_connections_per_client: int = 0
+    client_ipv6_prefix: int = 64
+    #: Networks and addresses without a per-client limit, such as a reverse
+    #: proxy's, from whose address all of its clients connect.
+    exempt_clients: Sequence[str | IPv4Network | IPv6Network] = ()
 
     def __post_init__(self) -> None:
         for name in ("max_request_line", "max_header_size", "max_headers", "body_high_water"):
             _positive(name, getattr(self, name))
-        for name in ("max_body_size", "inline_body_limit", "max_connections"):
+        for name in ("max_body_size", "inline_body_limit", "max_connections", "max_connections_per_client"):
             _positive(name, getattr(self, name), allow_zero=True)
+        if not 1 <= self.client_ipv6_prefix <= 128:
+            raise ValueError(f"client_ipv6_prefix must be in [1, 128], got {self.client_ipv6_prefix!r}")
+        if isinstance(self.exempt_clients, str):
+            raise TypeError("exempt_clients must be a sequence of networks, not a string")
+        object.__setattr__(self, "exempt_clients", tuple(map(_network, self.exempt_clients)))
 
     def to_native(self) -> _core.ServerLimits:
         n = _core.ServerLimits()
@@ -159,6 +187,9 @@ class ServerLimits:
         n.inline_body_limit = self.inline_body_limit
         n.body_high_water = self.body_high_water
         n.max_connections = self.max_connections
+        n.max_connections_per_client = self.max_connections_per_client
+        n.client_ipv6_prefix = self.client_ipv6_prefix
+        n.exempt_clients = [str(network) for network in self.exempt_clients]
         return n
 
 
@@ -252,6 +283,9 @@ class HTTP3Config:
     initial_max_data: int = 16 * 1024 * 1024  # bounds buffered request-body bytes per connection
     initial_max_stream_data: int = 1024 * 1024
     alt_svc_max_age: int = 86400
+    #: The UDP port that ``Alt-Svc`` tells clients to use, if a container or
+    #: firewall publishes another one than the listener's. ``None``: the listener's.
+    alt_svc_port: int | None = None
     enable_connect_protocol: bool = True  # RFC 9220 WebSockets over HTTP/3
 
     def __post_init__(self) -> None:
@@ -263,6 +297,8 @@ class HTTP3Config:
                 raise ValueError(f"{name} must be < 2**62")
         if self.alt_svc_max_age > 2**32 - 1:
             raise ValueError("alt_svc_max_age must be < 2**32")
+        if self.alt_svc_port is not None and not 1 <= self.alt_svc_port <= 65535:
+            raise ValueError(f"alt_svc_port out of range: {self.alt_svc_port}")
 
     def to_native(self, enabled: bool) -> _core.Http3Settings:
         n = _core.Http3Settings()
@@ -272,6 +308,7 @@ class HTTP3Config:
         n.initial_max_data = self.initial_max_data
         n.initial_max_stream_data = self.initial_max_stream_data
         n.alt_svc_max_age = self.alt_svc_max_age
+        n.alt_svc_port = self.alt_svc_port or 0
         n.enable_connect_protocol = self.enable_connect_protocol
         return n
 

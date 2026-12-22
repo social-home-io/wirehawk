@@ -17,13 +17,13 @@ constexpr std::string_view kH2Preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 }
 
 // --------------------------------------------------------------- ServerCore
-bool ServerCore::add(const std::shared_ptr<ServerConnection>& c, bool always) {
+bool ServerCore::add(const std::shared_ptr<ServerConnection>& c, ClientLimiter::SlotPtr client, bool always) {
   std::lock_guard lk(mu_);
   // stop() sets `draining` before broadcast() takes this lock for its
   // snapshot: seeing it false here means the snapshot will include `c`.
   if (draining.load() && !always) return false;
   c->id = next_id_.fetch_add(1, std::memory_order_relaxed);
-  conns_.emplace(c->id, c);
+  conns_.emplace(c->id, Entry{c, std::move(client)});
   return true;
 }
 
@@ -32,7 +32,7 @@ void ServerCore::replace(uint64_t id, const std::shared_ptr<ServerConnection>& c
   auto it = conns_.find(id);
   if (it == conns_.end()) return;
   c->id = id;
-  it->second = c;
+  it->second.conn = c;
 }
 
 void ServerCore::remove(uint64_t id) {
@@ -59,8 +59,8 @@ void ServerCore::broadcast(bool force) {
   std::vector<std::shared_ptr<ServerConnection>> live;
   {
     std::lock_guard lk(mu_);
-    for (auto& [id, w] : conns_)
-      if (auto c = w.lock()) live.push_back(std::move(c));
+    for (auto& [id, e] : conns_)
+      if (auto c = e.conn.lock()) live.push_back(std::move(c));
   }
   for (auto& c : live) {
     c->io->submit([c, force] {
@@ -84,7 +84,15 @@ void ServerCore::serve_tcp(IoThread& io, tcp::socket sock, std::shared_ptr<TlsCo
     sock.close(ec);
     return;
   }
-  auto slot = std::make_shared<PendingSlot>(shared_from_this());
+  ClientLimiter::SlotPtr client;
+  if (clients->enabled()) {
+    auto peer = sock.remote_endpoint(ec);
+    if (ec || !clients->acquire(peer.address(), client)) {  // an error: the peer is gone already
+      sock.close(ec);
+      return;
+    }
+  }
+  auto slot = std::make_shared<PendingSlot>(shared_from_this(), std::move(client));
   if (!tls) {
     serve_plain(std::make_shared<TcpTransport>(io, std::move(sock)), std::move(slot));
     return;
@@ -105,9 +113,9 @@ void ServerCore::serve_tcp(IoThread& io, tcp::socket sock, std::shared_ptr<TlsCo
     }
     auto info = std::make_shared<TlsInfo>(TlsContext::info(t->ssl()));
     if (info->alpn == "h2" && self->config.http2.enabled)
-      self->start_h2(t, info, {});
+      self->start_h2(t, info, {}, slot->client);
     else if (self->config.http1.enabled)
-      self->start_h1(t, info, {});
+      self->start_h1(t, info, {}, slot->client);
     else
       t->close();
   });
@@ -115,7 +123,7 @@ void ServerCore::serve_tcp(IoThread& io, tcp::socket sock, std::shared_ptr<TlsCo
 
 void ServerCore::serve_plain(std::shared_ptr<Transport> t, std::shared_ptr<PendingSlot> slot) {
   if (!config.http2.enabled || !config.http2.cleartext) {
-    start_h1(std::move(t), nullptr, {});
+    start_h1(std::move(t), nullptr, {}, slot->client);
     return;
   }
   // The sniff is bounded by the request-header timeout, like a partial
@@ -156,9 +164,9 @@ void ServerCore::serve_plain(std::shared_ptr<Transport> t, std::shared_ptr<Pendi
       }
       timer->cancel();
       if (prefix_match)
-        core->start_h2(t, nullptr, std::move(buf));
+        core->start_h2(t, nullptr, std::move(buf), slot->client);
       else if (core->config.http1.enabled)
-        core->start_h1(t, nullptr, std::move(buf));
+        core->start_h1(t, nullptr, std::move(buf), slot->client);
       else
         t->close();
     }
@@ -172,10 +180,10 @@ void ServerCore::serve_plain(std::shared_ptr<Transport> t, std::shared_ptr<Pendi
 }
 
 void ServerCore::start_h1(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info,
-                          std::string initial) {
+                          std::string initial, ClientLimiter::SlotPtr client) {
   auto keep = t;
   auto c = std::make_shared<H1ServerConn>(shared_from_this(), std::move(t), std::move(info));
-  if (!add(c)) {  // stop() began after this socket was accepted
+  if (!add(c, std::move(client))) {  // stop() began after this socket was accepted
     keep->close();
     return;
   }
@@ -183,10 +191,10 @@ void ServerCore::start_h1(std::shared_ptr<Transport> t, std::shared_ptr<const Tl
 }
 
 void ServerCore::start_h2(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info,
-                          std::string initial) {
+                          std::string initial, ClientLimiter::SlotPtr client) {
   auto keep = t;
   auto c = std::make_shared<H2ServerSession>(shared_from_this(), std::move(t), std::move(info));
-  if (!add(c)) {  // stop() began after this socket was accepted
+  if (!add(c, std::move(client))) {  // stop() began after this socket was accepted
     keep->close();
     return;
   }
@@ -296,7 +304,9 @@ Error Server::listen(const ListenSpec& spec, uint16_t& bound) {
       // Advertise the first QUIC endpoint on h1/h2 responses (RFC 7838)
       // unless the application configured its own Alt-Svc value.
       if (core_->config.alt_svc.empty()) {
-        core_->config.alt_svc = "h3=\":" + std::to_string(bound) + "\"; ma=" +
+        const uint16_t alt = core_->config.http3.alt_svc_port;
+        const uint16_t public_port = alt ? alt : bound;
+        core_->config.alt_svc = "h3=\":" + std::to_string(public_port) + "\"; ma=" +
                                 std::to_string(core_->config.http3.alt_svc_max_age);
       }
     }

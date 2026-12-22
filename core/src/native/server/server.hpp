@@ -10,6 +10,7 @@
 
 #include "base/io.hpp"
 #include "net/transport.hpp"
+#include "server/client_limit.hpp"
 #include "server/config.hpp"
 #include "server/exchange.hpp"
 #include "server/file_send.hpp"
@@ -30,20 +31,24 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
  public:
   ServerCore(std::shared_ptr<Engine> e, ServerConfig c, RequestHandler h)
       : config(std::move(c)), handler(std::move(h)), engine(std::move(e)),
-        file_workers(std::make_shared<FileWorkers>(config.file_threads)) {}
+        file_workers(std::make_shared<FileWorkers>(config.file_threads)),
+        clients(std::make_shared<ClientLimiter>(config.limits)) {}
 
   // Mutated only by Server::listen() before start(); read-only afterwards.
   ServerConfig config;
   const RequestHandler handler;
   const std::shared_ptr<Engine> engine;
   const std::shared_ptr<FileWorkers> file_workers;
+  const std::shared_ptr<ClientLimiter> clients;
   std::atomic<bool> draining{false};
 
   // Registers `c`. Returns false (and does not register it) once stop() has
   // begun draining: checked under the registry lock, so a connection is
   // either in stop()'s shutdown broadcast or refused here. `always` registers
-  // it regardless (HTTP/3: the listener's own stop shuts it down).
-  [[nodiscard]] bool add(const std::shared_ptr<ServerConnection>& c, bool always = false);
+  // it regardless (HTTP/3: the listener's own stop shuts it down). `client`
+  // is held until the connection is removed.
+  [[nodiscard]] bool add(const std::shared_ptr<ServerConnection>& c, ClientLimiter::SlotPtr client,
+                         bool always = false);
   void remove(uint64_t id);
   // Let `c` answer for the registered connection `id` (an HTTP/1.1
   // connection that became a WebSocket). No-op if `id` is gone.
@@ -61,23 +66,28 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   struct PendingSlot;
   void serve_plain(std::shared_ptr<Transport> t, std::shared_ptr<PendingSlot> slot);
   void start_h1(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info,
-                std::string initial);
+                std::string initial, ClientLimiter::SlotPtr client);
   void start_h2(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info,
-                std::string initial);
+                std::string initial, ClientLimiter::SlotPtr client);
 
   // Sockets still in the TLS handshake or h2c preface sniff: they count
   // against max_connections before a ServerConnection exists.
   struct PendingSlot {
-    explicit PendingSlot(std::shared_ptr<ServerCore> c) : core(std::move(c)) {
+    PendingSlot(std::shared_ptr<ServerCore> c, ClientLimiter::SlotPtr s) : core(std::move(c)), client(std::move(s)) {
       core->pending_.fetch_add(1, std::memory_order_relaxed);
     }
     ~PendingSlot() { core->pending_.fetch_sub(1, std::memory_order_relaxed); }
     std::shared_ptr<ServerCore> core;
+    ClientLimiter::SlotPtr client;
   };
   std::atomic<size_t> pending_{0};
 
   std::mutex mu_;
-  std::unordered_map<uint64_t, std::weak_ptr<ServerConnection>> conns_;
+  struct Entry {
+    std::weak_ptr<ServerConnection> conn;
+    ClientLimiter::SlotPtr client;
+  };
+  std::unordered_map<uint64_t, Entry> conns_;
   std::atomic<uint64_t> next_id_{1};
   std::function<void()> on_idle_;
 };
