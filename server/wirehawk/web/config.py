@@ -459,7 +459,7 @@ class ServerConfig:
     debug: bool = False  # include tracebacks in 500 responses
     #: Headers added to the error responses the server sends itself, before
     #: the application sees the request (400, 408, 413, 414, 431, 501, 505;
-    #: see the README): ``Application.on_response_prepare`` does not run for
+    #: see the server guide): ``Application.on_response_prepare`` does not run for
     #: them. Normalized to a tuple of ``(name, value)`` pairs.
     error_headers: Mapping[str, str] | Sequence[tuple[str, str]] = ()
 

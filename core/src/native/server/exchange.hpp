@@ -71,10 +71,10 @@ struct PeerInfo {
 // enforce it on received bytes from then on (before the commit, bytes are
 // only buffered up to body_high_water / the flow-control window). A commit
 // that finds the body already over the cap (declared Content-Length, inline
-// body, or bytes received so far) fails the read with ErrorKind::too_large
-// and lets the protocol answer 413 (on_body_rejected), as for a body that
-// grows past the cap while streaming. Extended CONNECT tunnels are never
-// capped.
+// body, or bytes received so far) fails the read with ErrorKind::too_large,
+// as for a body that grows past the cap while streaming. The application
+// still answers: the protocol only stops taking the body (on_body_rejected).
+// Extended CONNECT tunnels are never capped.
 class Exchange : public std::enable_shared_from_this<Exchange> {
   // A copyable task that runs f(true) once, or f(false) when the last copy is
   // destroyed without having run (IoThread::stop drops queued tasks).
@@ -181,8 +181,8 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   // Commit the cap; true if the declared length or the inline body exceeds
   // it (the caller then rejects the body: reject_body()).
   bool commit_body_limit() noexcept;
-  // Fail the body with ErrorKind::too_large and let the protocol answer 413
-  // (or stop the upload once a response started).
+  // Fail the body with ErrorKind::too_large and let the protocol stop the
+  // upload. The application still answers.
   void reject_body();
   // Protocol side, before dispatch: the server-wide default cap.
   void init_body_limit(uint64_t n) noexcept { body_limit_.store(n, std::memory_order_relaxed); }
@@ -213,8 +213,9 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   // A reader waited the body timeout without data (the error is already
   // set): stop receiving the body.
   virtual void on_body_timeout() {}
-  // The body is over the cap (the error is already set): answer 413 like a
-  // body that grows past it, or stop the upload once a response started.
+  // The body is over the cap (the error is already set): take no more of it.
+  // The application answers, unless a response started. May run again for
+  // later reads of an inline body.
   virtual void on_body_rejected() {}
 
   // Run f(live) on the I/O thread: live == true. When the Engine owning

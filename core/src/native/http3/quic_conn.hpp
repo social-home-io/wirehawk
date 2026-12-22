@@ -69,6 +69,8 @@ class QuicConnBase {
   void update_timer();
   // Return flow-control credit for `n` consumed bytes of stream `sid`.
   void consume(int64_t sid, size_t n);
+  // The same for the connection only: the stream may send no more.
+  void extend_connection(size_t n);
   // Error to report when the connection ends; derived classes may refine.
   Error closing_error() const;
 

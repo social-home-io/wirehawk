@@ -94,12 +94,7 @@ class _DispatchBase:
         self.access_formatter = access.formatter
         self.formatter_errors = _ErrorRateLimit(_FORMATTER_ERROR_INTERVAL)
 
-    def error_response(self, request: Request, exc: BaseException) -> Response | None:
-        """None when the protocol already handles the 413 from a failed body read."""
-        if isinstance(exc, HTTPRequestEntityTooLarge) and request._body_rejected:
-            if request._channel.started:
-                request._channel.abort()
-            return None
+    def error_response(self, request: Request, exc: BaseException) -> Response:
         # Returned exceptions and automatic 404/405 responses enter through
         # the normal send path. A hook rejecting one gets the same single
         # fallback as a hook rejecting a raised HTTP exception.
@@ -265,7 +260,6 @@ class AsyncDispatcher(_DispatchBase):
                 return _route_response(await self.loop.run_in_executor(self.executor, ctx.run, sync_handler, sreq))
             finally:
                 request._channel.started |= sreq._channel.started
-                request._other_view_rejected |= sreq._body_rejected
                 if sreq._websocket is not None:
                     request._websocket = sreq._websocket
 
@@ -375,8 +369,6 @@ class AsyncDispatcher(_DispatchBase):
             await self._close_websocket(request, CloseCode.INTERNAL_ERROR)
             return None
         response = self.error_response(request, exc)
-        if response is None:
-            return Response(status=413)  # status for the access log only
         if request._channel.started:  # too late for an error page: drop the connection
             request.abort()
             return response
@@ -523,7 +515,6 @@ def _raise_unmatched(request: Request) -> NoReturn:
 def _sync_view(request: AsyncRequest) -> SyncRequest:
     """A blocking view of an async request (shares state and match info)."""
     sreq = SyncRequest(SyncChannel(request._channel.exchange, request._channel), request.app, request.match_info)
-    sreq._other_view_rejected = request._body_rejected
     sreq._state = request.state  # created here so both views share one dict
     return sreq
 
@@ -574,8 +565,6 @@ def _send_error_sync(d: _DispatchBase, request: SyncRequest, exc: Exception) -> 
         _close_websocket_sync(request, CloseCode.INTERNAL_ERROR)
         return None
     response = d.error_response(request, exc)
-    if response is None:
-        return Response(status=413)  # status for the access log only
     if request._channel.started:
         request.abort()
         return response

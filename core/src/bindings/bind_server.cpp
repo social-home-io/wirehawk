@@ -357,7 +357,7 @@ void init_server(nb::module_& m) {
       .def_prop_ro("has_inline_body", [](const wh::Exchange& e) { return !e.body.empty(); })
       .def("take_body", [](ExPtr ex) {
         // The first body access commits the cap: a declared length or inline
-        // body over it is answered 413 by the protocol and raises here.
+        // body over it is not read any further and raises here.
         if (ex->commit_body_limit()) {
           ex->reject_body();
           raise_error(wh::Error::make(wh::ErrorKind::too_large, "request body too large"));

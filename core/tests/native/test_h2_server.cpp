@@ -93,7 +93,7 @@ void handler(std::shared_ptr<Exchange> ex) {
     auto mode = std::string(ex->body_complete ? "inline" : "stream");
     read_all(ex, [ex, sum, mode](std::string body, Error err) {
       if (err) {
-        ex->respond(500, {}, Payload::from_string(err.message), [](Error) {});
+        ex->respond(err.kind == ErrorKind::too_large ? 413 : 500, {}, Payload::from_string(err.message), [](Error) {});
         return;
       }
       if (sum)
@@ -293,7 +293,7 @@ void test_limits(std::shared_ptr<Engine> engine, IoThread& cio) {
   for (int i = 0; i < 40; ++i) req.headers.emplace_back("x-h" + std::to_string(i), "v");
   auto r = request_async(cio, conn, req).get();
   CHECK(!r.err && r.resp && r.resp->status == 431);
-  // declared length too large -> 413
+  // declared length too large: the reader fails, the handler answers
   req = make_req(srv.port, "POST", "/sum");
   req.body = Payload::from_string(std::string(2 << 20, 'x'));
   req.has_body = true;

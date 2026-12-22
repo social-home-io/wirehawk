@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -27,6 +28,7 @@ from wirehawk.web import (  # noqa: E402
     AsyncRequest,
     HTTP2Config,
     HTTP3Config,
+    HTTPRequestEntityTooLarge,
     Response,
     ServerLimits,
     ServerTimeouts,
@@ -312,6 +314,44 @@ async def test_route_body_caps(serve, pki, declared: bool) -> None:
                 assert r["headers"][":status"] == status, (path, size, r["headers"])
                 if status == "200":
                     assert r["data"] == str(size).encode()
+            assert p.terminated is None
+
+
+async def test_no_stream_credit_while_the_handler_answers_an_oversized_body(serve, pki) -> None:
+    """A client cannot go on uploading to a handler that is slow to answer,
+    and the bytes it did send do not take the connection's window."""
+    app = Application()
+    rejected, release = threading.Event(), asyncio.Event()
+
+    @app.post("/wait", max_body_size=1000)
+    async def wait(request: AsyncRequest) -> Response:
+        with pytest.raises(HTTPRequestEntityTooLarge):
+            await request.read()
+        rejected.set()
+        await release.wait()
+        return Response(text="mine", status=413)
+
+    @app.post("/echo", max_body_size=0)
+    async def echo(request: AsyncRequest) -> Response:
+        release.set()
+        return Response(text=str(len(await request.read())))
+
+    h3 = HTTP3Config(initial_max_stream_data=65_536, initial_max_data=100_000)
+    with h3_server(serve, app, pki, h3) as srv:
+        async with peer(h3_port(srv), str(pki.ca)) as p:
+            slow = p.request("/wait", method="POST", end=False)
+            p.h3.send_data(slow, b"y" * 1_000_000, end_stream=False)
+            p.transmit()
+            assert await asyncio.to_thread(rejected.wait, 5)
+            await asyncio.sleep(0.3)
+            assert p._quic._streams[slow].max_stream_data_remote <= 2 * 65_536
+            other = p.request("/echo", method="POST", end=False)
+            p.h3.send_data(other, b"y" * 300_000, end_stream=True)  # more than the connection window
+            p.transmit()
+            r = await p.wait(other)
+            assert r["data"] == b"300000"
+            r = await p.wait(slow)
+            assert (r["headers"][":status"], r["data"], r["ended"]) == ("413", b"mine", True)
             assert p.terminated is None
 
 

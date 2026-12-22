@@ -19,12 +19,15 @@ from wirehawk.web import (
     AsyncStreamResponse,
     AsyncView,
     ExecutionMode,
+    HTTP2Config,
     Response,
     RouteTableDef,
     ServerLimits,
     StreamResponse,
     SyncRequest,
+    SyncStreamResponse,
     SyncView,
+    json_response,
 )
 from wirehawk.web._channel import AsyncChannel, SyncChannel
 from wirehawk.web.exceptions import HTTPRequestEntityTooLarge
@@ -80,7 +83,7 @@ def make_app(events: list[str] | None = None) -> Application:
                 await request.read()
             except HTTPRequestEntityTooLarge:
                 events.append("413")
-        return Response(text="unreachable")
+        return Response(text="answered", status=413)
 
     @app.post("/started", max_body_size=10)
     async def started(request: AsyncRequest) -> StreamResponse:
@@ -292,7 +295,7 @@ def test_sync_request_parity(serve, mode: ExecutionMode) -> None:
                 request.read()
             except HTTPRequestEntityTooLarge:
                 seen.append("413")
-        return Response(text="unreachable")
+        return Response(text="answered", status=413)
 
     @app.post("/late", max_body_size=100_000)
     def late(request: SyncRequest) -> Response:
@@ -315,7 +318,7 @@ def test_sync_request_parity(serve, mode: ExecutionMode) -> None:
         assert c.post(url + "/default", content=b"x" * 3000, headers={"x-cap": "4000"}).text == "4000 3000"
         assert c.post(url + "/default", content=b"x" * 20, headers={"x-cap": "10"}).status_code == 413
         assert c.post(url + "/default", content=b"x" * 5000, headers={"x-cap": "0"}).text == "0 5000"
-        assert c.post(url + "/twice", content=b"x" * 11).status_code == 413
+        assert c.post(url + "/twice", content=b"x" * 11).text == "answered"
         assert c.post(url + "/late", content=b"x" * 10).text == "refused"
         assert c.post(url + "/nope", content=b"x" * 2000).status_code == 413
         with socket.create_connection(("127.0.0.1", _port(srv))) as s:  # chunked, past the middleware's cap
@@ -623,7 +626,9 @@ def test_http1_lingering_close_is_bounded(serve) -> None:
             while srv.server.connection_count and time.monotonic() - start < 10:
                 time.sleep(0.05)
             assert srv.server.connection_count == 0
-            assert 1.5 < time.monotonic() - start < 4  # dropped by the 2 s bound
+            # Dropped by the 2 s bound. It starts over once if the kernel still
+            # held some of the response when the drain began.
+            assert 1.5 < time.monotonic() - start < 6
         with socket.create_connection(("127.0.0.1", _port(srv))) as s:  # keeps sending
             s.sendall(b"POST /ignore HTTP/1.1\r\nHost: x\r\nContent-Length: 100000000\r\n\r\n")
             assert _recv_response(s).startswith(b"HTTP/1.1 200 ")
@@ -715,14 +720,14 @@ def test_http1_over_cap_after_response_started(serve, size: int) -> None:
 
 
 def test_http1_inline_body_over_lowered_cap_with_pipelined_request(serve) -> None:
-    """An inline body over a lowered route cap: native 413 and close; every
-    read raises; the pipelined request is never dispatched."""
+    """An inline body over a lowered route cap: every read raises, the
+    handler's answer goes out and the connection closes; the pipelined request is never dispatched."""
     events: list[str] = []
     with serve(make_app(events), limits=LIMITS) as srv, socket.create_connection(("127.0.0.1", _port(srv))) as s:
         s.sendall(b"POST /twice HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n" + b"y" * 100 + GET_RECORD)
         out = _recv_all(s)
     assert out.startswith(b"HTTP/1.1 413 ") and out.count(b"HTTP/1.1 ") == 1, out
-    assert b"connection: close" in out.lower()
+    assert b"connection: close" in out.lower() and out.endswith(b"answered")
     assert events == ["413", "413"]
 
 
@@ -913,7 +918,7 @@ def test_stream_body_caps(
                 await request.content.readany()
             except HTTPRequestEntityTooLarge:
                 errors.append(413)
-        return Response(text="done")
+        return Response(text="done", status=413 if errors else 200)
 
     def sync_upload(request: SyncRequest) -> Response:
         if override is not None:
@@ -930,7 +935,7 @@ def test_stream_body_caps(
                 request.content.readany()
             except HTTPRequestEntityTooLarge:
                 errors.append(413)
-        return Response(text="done")
+        return Response(text="done", status=413 if errors else 200)
 
     app.post("/", max_body_size=route_cap)(sync_upload if sync else upload)
     body = b"--b\r\n\r\n" + b"x" * 684 + b"\r\n--b--\r\n"
@@ -1010,7 +1015,7 @@ def test_partial_read_then_413(serve, monkeypatch, sync: bool, mode: ExecutionMo
                     errors.append(413)
         state.append((stream._available(), request.can_read_body, retry.call_count))
         done.set()
-        return Response(text="done")
+        return Response(text="done", status=413)
 
     def sync_upload(request: SyncRequest) -> Response:
         stream = request.content
@@ -1029,7 +1034,7 @@ def test_partial_read_then_413(serve, monkeypatch, sync: bool, mode: ExecutionMo
                     errors.append(413)
         state.append((stream._available(), request.can_read_body, retry.call_count))
         done.set()
-        return Response(text="done")
+        return Response(text="done", status=413)
 
     app = Application()
     app.post("/")(sync_upload if sync else upload)
@@ -1076,3 +1081,209 @@ def test_empty_body_before_read(serve, pki, sync, mode, version):
                     b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n"
                 )
                 assert b"".join(iter(lambda: sock.recv(4096), b"")).endswith(b"True")
+
+
+# ------------------------------------------------------------------ the handler's own answer
+
+
+FORMS = pytest.mark.parametrize(
+    ("sync", "mode"),
+    [(False, ExecutionMode.AUTO), (True, ExecutionMode.AUTO), (True, ExecutionMode.THREADED)],
+    ids=["async", "sync", "threaded"],
+)
+
+
+def answering_app(sync: bool) -> tuple[Application, list[int]]:
+    """/json and /stream answer an oversized body themselves; the hooks' statuses are recorded."""
+    app = Application()
+    hooks: list[int] = []
+
+    def hook(request: Any, response: StreamResponse) -> None:
+        hooks.append(response.status)
+        response.headers["Access-Control-Allow-Origin"] = request.headers.get("origin", "none")
+
+    app.on_response_prepare.append(hook)
+
+    if sync:
+
+        @app.post("/json", max_body_size=1000)
+        def json_sync(request: SyncRequest) -> Response:
+            try:
+                return Response(text=str(len(request.read())))
+            except HTTPRequestEntityTooLarge:
+                return json_response({"error": "TOO_LARGE"}, status=413)
+
+        @app.post("/stream", max_body_size=1000)
+        def stream_sync(request: SyncRequest) -> StreamResponse:
+            with pytest.raises(HTTPRequestEntityTooLarge):
+                request.read()
+            resp = SyncStreamResponse(status=422)
+            resp.prepare(request)
+            for _ in range(3):
+                resp.write(b"z" * 100_000)
+            with pytest.raises(HTTPRequestEntityTooLarge):  # a later read does not disturb the response
+                request.read()
+            resp.write_eof()
+            return resp
+
+    else:
+
+        @app.post("/json", max_body_size=1000)
+        async def json_async(request: AsyncRequest) -> Response:
+            try:
+                return Response(text=str(len(await request.read())))
+            except HTTPRequestEntityTooLarge:
+                return json_response({"error": "TOO_LARGE"}, status=413)
+
+        @app.post("/stream", max_body_size=1000)
+        async def stream_async(request: AsyncRequest) -> StreamResponse:
+            with pytest.raises(HTTPRequestEntityTooLarge):
+                await request.read()
+            resp = AsyncStreamResponse(status=422)
+            await resp.prepare(request)
+            for _ in range(3):
+                await resp.write(b"z" * 100_000)
+            with pytest.raises(HTTPRequestEntityTooLarge):
+                await request.read()
+            await resp.write_eof()
+            return resp
+
+    return app, hooks
+
+
+@FORMS
+@pytest.mark.parametrize("declared", [True, False], ids=["length", "no-length"])
+@pytest.mark.parametrize("version", VERSIONS, ids=["h1", "h2", "h3"])
+def test_handler_answers_an_oversized_body(serve, pki, version, declared, sync, mode) -> None:
+    app, hooks = answering_app(sync)
+    limits = ServerLimits(max_body_size=1000, inline_body_limit=2000)  # 1500 bytes arrive inline
+    tls = {"tls": pki.server_tls(), "http3": True} if version is HTTPVersion.HTTP_3 else {}
+    with serve(app, limits=limits, mode=mode, **tls) as srv, SyncClient(config=client_config(version, pki)) as c:
+        url = base_url(srv, version)
+        for size in (1500, 100_000):
+            body = b"x" * size
+
+            def content(body: bytes = body) -> Any:
+                return body if declared else iter([body[:700], body[700:]])
+
+            r = c.post(url + "/json", content=content(), headers={"Origin": "https://app.example"}, timeout=5)
+            assert (r.status_code, r.json()) == (413, {"error": "TOO_LARGE"})
+            assert r.headers["access-control-allow-origin"] == "https://app.example"
+            r = c.post(url + "/stream", content=content(), timeout=5)
+            assert (r.status_code, r.content) == (422, b"z" * 300_000)
+            r = c.post(url + "/json", content=b"x" * 10, timeout=5)
+            assert (r.status_code, r.text) == (200, "10")
+    assert hooks == [413, 422, 200] * 2
+
+
+@FORMS
+@pytest.mark.parametrize("chunked", [False, True], ids=["length", "chunked"])
+def test_http1_closes_after_the_handlers_answer(serve, sync, mode, chunked: bool) -> None:
+    """The rest of the body, and what is pipelined behind it, is never read as a request."""
+    app, hooks = answering_app(sync)
+    body = b"y" * 1500
+    framing = b"Transfer-Encoding: chunked\r\n\r\n" + _chunked(body)
+    if not chunked:
+        framing = b"Content-Length: 1500\r\n\r\n" + body
+    request = b"POST /json HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\n" + framing
+    with (
+        serve(app, limits=LIMITS, mode=mode) as srv,
+        socket.create_connection(("127.0.0.1", _port(srv))) as s,
+    ):
+        s.sendall(request + b"POST /json HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")
+        out = _recv_all(s)
+    assert out.count(b"HTTP/1.1 ") - out.count(b"100 Continue") == 1, out
+    assert b"HTTP/1.1 413 " in out and out.endswith(b'"TOO_LARGE"}')
+    assert b"connection: close" in out.lower()
+    assert hooks == [413]
+
+
+def waiting_app() -> tuple[Application, threading.Event, asyncio.Event]:
+    """/wait answers an oversized body once released; /echo reads its body."""
+    app = Application()
+    rejected, release = threading.Event(), asyncio.Event()
+
+    @app.post("/wait", max_body_size=1000)
+    async def wait(request: AsyncRequest) -> Response:
+        try:
+            await request.read()
+        except HTTPRequestEntityTooLarge:
+            rejected.set()
+            await release.wait()
+            return Response(text="mine", status=413)
+        return Response(text="unexpected")
+
+    @app.post("/echo", max_body_size=0)
+    async def echo(request: AsyncRequest) -> Response:
+        if request.query.get("release"):
+            release.set()
+        return Response(text=str(len(await request.read())))
+
+    return app, rejected, release
+
+
+def test_http2_no_stream_credit_while_the_handler_answers(serve) -> None:
+    """A client cannot go on uploading to a handler that is slow to answer,
+    and the bytes it did send do not take the connection's window."""
+    import h2.config
+    import h2.connection
+    import h2.events
+
+    app, rejected, _ = waiting_app()
+    conn = h2.connection.H2Connection(config=h2.config.H2Configuration(client_side=True))
+    conn.initiate_connection()
+    ended: dict[int, bytes] = {}
+    data: dict[int, bytes] = {}
+    resets: dict[int, int] = {}
+
+    def head(path: str) -> int:
+        sid = conn.get_next_available_stream_id()
+        conn.send_headers(sid, [(":method", "POST"), (":scheme", "http"), (":authority", "x"), (":path", path)])
+        return sid
+
+    def pump(s: socket.socket) -> bool:
+        """Send what is queued and handle what arrives; False if nothing arrived for a while."""
+        s.sendall(conn.data_to_send())
+        try:
+            received = s.recv(65536)
+        except TimeoutError:
+            return False
+        assert received
+        for ev in conn.receive_data(received):
+            if isinstance(ev, h2.events.DataReceived):
+                data[ev.stream_id] = data.get(ev.stream_id, b"") + ev.data
+            elif isinstance(ev, h2.events.StreamEnded):
+                ended[ev.stream_id] = data.get(ev.stream_id, b"")
+            elif isinstance(ev, h2.events.StreamReset):
+                resets[ev.stream_id] = int(ev.error_code)
+        s.sendall(conn.data_to_send())
+        return True
+
+    with (
+        serve(app, limits=LIMITS, http2=HTTP2Config(initial_window_size=65_535, connection_window_size=100_000)) as srv,
+        socket.create_connection(("127.0.0.1", _port(srv)), timeout=0.3) as s,
+    ):
+        while pump(s):  # settings
+            pass
+        sid = head("/wait")
+        sent = 0
+        while True:  # as much as the server admits
+            while n := min(conn.local_flow_control_window(sid), 16_384):
+                conn.send_data(sid, b"y" * n)
+                sent += n
+            if not pump(s):
+                break
+        assert rejected.wait(5)
+        assert 1000 < sent <= 2 * 65_535
+        assert sid not in ended
+        other = head("/echo?release=1")
+        left = 300_000  # more than the connection window
+        while other not in ended:
+            while left and (n := min(conn.local_flow_control_window(other), 16_384, left)):
+                left -= n
+                conn.send_data(other, b"y" * n, end_stream=not left)
+            assert pump(s)
+        while sid not in resets:
+            assert pump(s)
+    assert ended == {other: b"300000", sid: b"mine"}
+    assert resets == {sid: 0}  # NO_ERROR: the rest of the upload is not wanted

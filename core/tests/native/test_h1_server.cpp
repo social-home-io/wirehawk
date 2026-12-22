@@ -135,17 +135,21 @@ void test_streamed_body_limits() {
         std::lock_guard lk(mu);
         errors.push_back(e);
       }
-      if (!e) ex->respond(200, {}, Payload::from_string(std::to_string(body.size())), nullptr);
+      if (e.kind == ErrorKind::too_large)
+        ex->respond(413, {}, Payload::from_string("mine"), nullptr);
+      else if (!e)
+        ex->respond(200, {}, Payload::from_string(std::to_string(body.size())), nullptr);
     });
   });
-  // Too large (chunked): the reader sees too_large, the client a 413.
+  // Too large (chunked): the reader sees too_large, its answer goes out and
+  // the connection closes.
   int fd = connect_to(srv.port);
   std::string req = "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n";
   for (int i = 0; i < 4; ++i) req += "1f4\r\n" + std::string(500, 'a') + "\r\n";
   req += "0\r\n\r\n";
   send_all(fd, req);
   auto r = read_responses(fd, 1);
-  CHECK(r.size() == 1 && r[0].rfind("413:", 0) == 0);
+  CHECK(r.size() == 1 && r[0] == "413:mine");
   ::close(fd);
   // A stalled upload: the waiting reader times out.
   fd = connect_to(srv.port);

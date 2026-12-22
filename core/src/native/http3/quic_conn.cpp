@@ -217,6 +217,11 @@ void QuicConnBase::consume(int64_t sid, size_t n) {
   ngtcp2_conn_extend_max_offset(conn_, n);
 }
 
+void QuicConnBase::extend_connection(size_t n) {
+  if (!conn_ || !usable_state() || n == 0) return;
+  ngtcp2_conn_extend_max_offset(conn_, n);
+}
+
 void QuicConnBase::schedule_flush() {
   if (flush_scheduled_ || !usable_state()) return;
   flush_scheduled_ = true;

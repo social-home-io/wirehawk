@@ -71,7 +71,6 @@ class Request:
         "_content",
         "_cookies",
         "_headers",
-        "_other_view_rejected",
         "_path",
         "_query",
         "_query_string",
@@ -97,7 +96,6 @@ class Request:
         self._cookies: dict[str, str] | None = None
         self._query: dict[str, str] | None = None
         self._body: bytes | None = None  # request.read()'s result
-        self._other_view_rejected = False
         self._content: AsyncBodyReader | SyncBodyReader | None = None
         #: The accepted WebSocket; the dispatcher closes it when the handler exits.
         self._websocket: AsyncWebSocket | SyncWebSocket | None = None
@@ -304,21 +302,14 @@ class Request:
 
         It may be lower or higher than the route's or the server's. It can
         only change before the body is first read (:class:`RuntimeError`
-        afterwards). The cap is enforced natively when the body is read: a
-        declared ``Content-Length`` above it is answered with 413 before the
-        body is handed to the handler, a body that grows past it while
-        streaming with 413 as well (or a reset once a response started); the
-        reading handler gets :class:`HTTPRequestEntityTooLarge` (also on every
-        later read).
+        afterwards). The cap is enforced natively when the body is read: the
+        read fails with :class:`HTTPRequestEntityTooLarge` (so does every
+        later one) if the declared ``Content-Length`` is above it, before a
+        byte is handed to the handler, or once the body grows past it. The
+        handler may answer that itself; otherwise the exception is the 413.
         """
         if not self._channel.exchange.set_max_body_size(_check_body_size(size)):
             raise RuntimeError("the body cap cannot change once the request body was read")
-
-    @property
-    def _body_rejected(self) -> bool:
-        """The protocol handled a 413 on this reader or the other request view."""
-        # All body APIs share this latch, including retries after a failed read.
-        return self._other_view_rejected or (self._content is not None and self._content._rejected)
 
     def _body_too_large(self) -> bool:
         """The declared ``Content-Length`` exceeds the body cap."""
@@ -369,10 +360,9 @@ class Request:
 
         Only the first call counts: a later ``abort(connection=True)`` does
         not escalate a stream reset. Once the complete response was handed
-        over (``Response`` sent, ``write_eof()`` returned), or the protocol has
-        rejected the body with a 413 before any response started, there is
-        nothing left to drop: ``abort()`` does nothing and :attr:`aborted`
-        stays ``False``. An abort racing the completion (from another thread while
+        over (``Response`` sent, ``write_eof()`` returned) there is nothing left
+        to drop: ``abort()`` does nothing and :attr:`aborted` stays ``False``.
+        An abort racing the completion (from another thread while
         ``write_eof()`` runs) is best effort: it may be reported as aborted
         although the client got the whole response. On HTTP/1.x with
         pipelining, an earlier response still queued for writing (or, when
@@ -382,8 +372,6 @@ class Request:
         channel = self._channel
         if channel.aborted or channel.finished:
             return
-        if self._body_rejected and not channel.started:
-            return  # the protocol sends (or sent) its 413; a started response still needs the abort
         if self._websocket is not None:
             self._websocket.abort()
         channel.abort(connection)

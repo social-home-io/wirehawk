@@ -224,7 +224,7 @@ struct H1Callbacks {
       h.content_length = static_cast<int64_t>(p->content_length);
       // Over the server-wide cap: the route or a middleware may still
       // raise it. Dispatch without reading a byte of the body; the first
-      // read decides (413 and close, or the body flows).
+      // read decides (it fails, or the body flows).
       uint64_t max_body = c->cfg_.limits.max_body_size;
       held = max_body && p->content_length > max_body;
     }
@@ -253,8 +253,8 @@ struct H1Callbacks {
     c->set_deadline(c->cfg_.timeouts.body_read);
     ex.body.reserve(static_cast<size_t>(h.content_length));
     // Within the server-wide cap and small: the go-ahead comes at once and
-    // the body is read inline (a route that lowered the cap answers 413
-    // once it reads it). A held body gets its 100 on the first read.
+    // the body is read inline (with a route that lowered the cap, the
+    // handler's read fails). A held body gets its 100 on the first read.
     if (h.expect_continue && !c->continue_sent_) {
       c->continue_sent_ = true;
       H1ServerConn::OutItem it;
@@ -285,7 +285,7 @@ struct H1Callbacks {
     if (max_body && c->total_streamed_ > max_body) {
       ex.body_fail(Error::make(ErrorKind::too_large, "request body too large"));
       c->keep_alive_ = false;
-      return -1;  // parse_once() answers 413 and reports it to the reader
+      return -1;  // parse_once() reports it to the reader; the handler answers
     }
     // Delivered by parse() once llhttp_execute has returned.
     ex.body_append(at, n);
@@ -527,25 +527,26 @@ void H1ServerConn::parse_once() {
     }
     if (phase_ == Phase::closed) return;
     const char* reason = llhttp_get_error_reason(&parser_);
-    bool too_large = false;
     if (streaming_ && cur_) {
+      if (cur_->body_error().kind == ErrorKind::too_large) {  // set by on_body
+        H1Exchange* ex = cur_.get();
+        body_rejected(ex);
+        ex->pump();
+        return;
+      }
       // A response is already under way, so no error response can be sent:
       // the body reader learns about the malformed body instead.
       if (response_started_ && !cur_->body_finished())
         cur_->body_fail(Error::make(ErrorKind::protocol, std::string("malformed request body: ") +
                                                              (reason ? reason : "parse error")));
       if (cur_->body_failed()) {
-        too_large = cur_->body_error().kind == ErrorKind::too_large;  // set by on_body
         cur_->pump();
         if (phase_ == Phase::closed) return;
       }
     }
     // Parse error: 400 unless a more specific failure was already sent.
     if (!response_started_) {
-      if (too_large)
-        fail_request(413, "request body too large");
-      else
-        fail_request(400, reason ? reason : "bad request");
+      fail_request(400, reason ? reason : "bad request");
     } else {
       keep_alive_ = false;  // close once the started response is complete
       paused_ = true;       // llhttp is in its error state: never parse further
@@ -570,10 +571,10 @@ void H1ServerConn::dispatch() {
 }
 
 void H1ServerConn::body_wanted(H1Exchange* ex) {
-  if (ex != cur_.get()) return;
-  // The read committed a cap the declared length fits in. Never after a
-  // rejection: fail_request() paused the parser for good.
-  if (held_ && !ex->body_failed()) {
+  // Never after a rejection (body_rejected()): no go-ahead, no more input.
+  if (ex != cur_.get() || ex->body_failed()) return;
+  // The read committed a cap the declared length fits in.
+  if (held_) {
     held_ = false;
     paused_ = false;
   }
@@ -592,9 +593,12 @@ void H1ServerConn::body_wanted(H1Exchange* ex) {
 }
 
 void H1ServerConn::body_rejected(H1Exchange* ex) {
-  // Over the committed cap: 413 and close, as for the server-wide limit
-  // (the rest of the body is never read).
-  if (ex == cur_.get()) fail_request(413, "request body too large");
+  // Over the committed cap. Only a handler that reads commits one, so it is
+  // running and answers (or finishes the response it started). The rest of
+  // the body is never read: the connection closes after that response.
+  if (ex != cur_.get()) return;
+  keep_alive_ = false;
+  paused_ = true;
 }
 
 void H1ServerConn::body_timed_out(H1Exchange* ex) {

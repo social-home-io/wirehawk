@@ -366,7 +366,7 @@ def test_manual_send_after_abort_skips_prepare_hook(serve, caplog, mode, how):
 
 
 @pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
-def test_abort_after_native_body_rejection_keeps_413(serve, caplog, mode):
+def test_abort_instead_of_answering_an_oversized_body(serve, caplog, mode):
     app = Application()
 
     async def upload(request: AsyncRequest) -> None:
@@ -386,8 +386,9 @@ def test_abort_after_native_body_rejection_keeps_413(serve, caplog, mode):
     app.post("/", max_body_size=1)(upload if mode is ExecutionMode.AUTO else upload_sync)
     with caplog.at_level(logging.INFO), serve(app, mode=mode, access_log=AccessLogConfig(enabled=True)) as srv:
         with SyncClient(config=ClientConfig(trust_env=False)) as client:
-            assert client.post(srv.url() + "/", content=b"ab").status_code == 413
-    assert any('"POST / HTTP/1.1" 413 ' in line for line in access_lines(caplog))
+            with pytest.raises(ConnectionClosedError):
+                client.post(srv.url() + "/", content=b"ab")
+    assert any('"POST / HTTP/1.1" aborted ' in line for line in access_lines(caplog))
 
 
 def post_oversized_raw(port: int, path: str, size: int = 5000) -> tuple[str, bytes]:
@@ -410,8 +411,8 @@ def post_oversized_raw(port: int, path: str, size: int = 5000) -> tuple[str, byt
 @pytest.mark.parametrize("handler", ["async", "sync", "sync-manual"])
 @pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
 def test_rejected_body_after_the_response_started_drops_the_connection(serve, caplog, mode, handler, how, middleware):
-    # Regression: once a response has started, the protocol cannot send its 413 any more,
-    # so an abort (explicit, or the dispatcher's after an error) must still drop the
+    # Regression: once a response has started, no 413 can be sent any more, so an
+    # abort (explicit, or the dispatcher's after an error) must drop the
     # exchange instead of hanging the connection or completing a truncated 200. With an
     # async middleware the sync handler's view must see the start on the async request.
     if mode is ExecutionMode.THREADED and handler == "async":
