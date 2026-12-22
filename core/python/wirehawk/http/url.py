@@ -205,7 +205,9 @@ def _same_label(given: str, parsed: str) -> bool:
         return given.lower() == parsed
     if not parsed.startswith("xn--"):
         return False
-    return unicodedata.normalize("NFC", given.lower()) == parsed[4:].encode("ascii").decode("punycode")
+    # Letter by letter: str.lower() makes a capital sigma at the end "\u03c2", IDNA "\u03c3".
+    lower = "".join(c.lower() for c in given)
+    return unicodedata.normalize("NFC", lower) == parsed[4:].encode("ascii").decode("punycode")
 
 
 def _stringify(v: object) -> str:
@@ -305,8 +307,9 @@ class URL:
           (``%65x.com``, ``127.1``, ``0x7f.0.0.1``, full-width letters).
 
         Letter case of scheme and host, IDNA, a default port, the notation of
-        an IPv6 address and plain dot segments (``/a/../b``) are normalised as
-        usual: vet the returned URL and pass it, not the text, to the client.
+        an IPv6 address, plain dot segments (``/a/../b``), and non-ASCII
+        characters and ``'`` (percent-encoded) are normalised as usual:
+        vet the returned URL and pass it, not the text, to the client.
         A :class:`URL` raises :class:`TypeError` with ``strict=True``: it no
         longer tells what was repaired.
         """
@@ -325,7 +328,7 @@ class URL:
     def _parse_strict(cls, url: str) -> URL:
         host = _check_strict(url)
         try:
-            parsed = cls.parse(url)
+            parsed = cls._parse(url)  # not cached: typically a peer's text
         except InvalidURL as exc:
             # Scheme, port and the rest were checked: only the host is left.
             raise _refused(url, "host-invalid") from exc

@@ -157,7 +157,12 @@ without an error or that the parser refuses without saying why:
 
 Letter case, internationalised host names (IDNA), an explicit default port,
 the notation of an IPv6 address and plain dot segments (`/a/../b`) are still
-normalised. Strict parsing says nothing about where a host name leads: use
+normalised. So are a missing path (`/`), an empty `?` or `#` (dropped), and
+non-ASCII characters and `'` after the host (percent-encoded). The message
+of `InvalidURL` quotes the start of the URL without its user-info but with
+its query, so log `error` if the query may hold a token.
+
+Strict parsing says nothing about where a host name leads: use
 `address_filter` for that. Redirects are resolved without `strict`, so vet
 each hop with `address_filter` or turn redirects off.
 

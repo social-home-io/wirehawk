@@ -165,7 +165,9 @@ class InvalidURL(InvalidRequestError):
     (``"invalid-reverse-solidus"``, ``"invalid-credentials"``, ...) or, for
     what the standard accepts without one, wirehawk's own name (listed at
     :meth:`wirehawk.URL.parse`). It is ``None`` when the parser does not say
-    why, which is always so for a URL refused without ``strict``.
+    why, which is always so for a URL refused without ``strict``. The
+    message quotes the start of the URL without its userinfo, but with its
+    query: log ``error`` instead if that may hold a token.
     """
 
     def __init__(self, message: str, *, error: str | None = None) -> None:

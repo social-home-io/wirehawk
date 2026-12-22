@@ -347,6 +347,9 @@ def test_url_strict_refuses_what_the_parser_repairs(raw, error):
         ("http://bu\u0308cher.example/", "http://xn--bcher-kva.example/"),  # NFD
         ("http://XN--BCHER-KVA.example/", "http://xn--bcher-kva.example/"),
         ("http://stra\u00dfe.example/", "http://xn--strae-oqa.example/"),
+        ("http://\u0391\u03a3.example/", "http://xn--mxa0b.example/"),  # capital sigma at the end
+        ("http://ex.com/?#", "http://ex.com/"),
+        ("http://ex.com?a='x'#\u00e9", "http://ex.com/?a=%27x%27#%C3%A9"),
         ("http://ex.com/a/../b/./c", "http://ex.com/b/c"),  # plain dot segments are no repair
         ("http://ex.com/a%2e%2e/..%2f/...", "http://ex.com/a%2e%2e/..%2f/..."),
         ("http://ex.com/@x:y//z?u=http://h/%2e%2e/&e=@#%2e/?", "http://ex.com/@x:y//z?u=http://h/%2e%2e/&e=@#%2e/?"),
@@ -366,11 +369,13 @@ def test_url_strict_needs_text():
         URL.parse(repaired, strict=True)  # type: ignore[call-overload]
 
 
-def test_url_strict_is_not_answered_from_the_cache():
+def test_url_strict_does_not_use_the_cache():
     raw = "http://cached.example/%2e%2e/x"
     assert URL.parse(raw) is URL.parse(raw)
     with pytest.raises(InvalidURL):
         URL.parse(raw, strict=True)
+    peer = "http://peer.example/uncached"
+    assert URL.parse(peer, strict=True) is not URL.parse(peer, strict=True)
 
 
 @pytest.mark.parametrize("raw", ["http://h:99999/", "http://h/ x", "http://a{b/"])
