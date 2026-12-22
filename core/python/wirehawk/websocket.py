@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import math
 import re
 from collections.abc import AsyncIterator, Collection, Iterator
 from dataclasses import dataclass
@@ -366,7 +365,7 @@ class WebSocket:
         """Validate a receive timeout; ``inf`` and anything beyond ~31 years mean no limit."""
         if timeout is None:
             return None
-        if math.isnan(timeout) or timeout < 0:
+        if not timeout >= 0:  # also true for NaN; an int beyond every float is compared without a conversion
             raise ValueError("timeout must be >= 0 or None")
         return None if timeout > _MAX_TIMEOUT else float(timeout)
 

@@ -25,7 +25,7 @@ import pytest
 from wirehawk import ConnectionClosedError, WebSocketClosed, WebSocketError
 from wirehawk.client import AsyncClient, ClientConfig, SyncClient
 from wirehawk.web import Application, AsyncRequest, ServerTimeouts, SyncRequest, WebSocketConfig, WSMsgType
-from wirehawk.websocket import validate_close
+from wirehawk.websocket import WebSocket, validate_close
 
 CFG = ClientConfig(trust_env=False)
 
@@ -1216,7 +1216,36 @@ async def test_async_receive_past_the_end_raises(serve):
             assert types == [WSMsgType.CLOSED] * 4
 
 
-@pytest.mark.parametrize("timeout", [math.inf, 1e10, 1e300])
+@pytest.mark.parametrize(
+    ("timeout", "native"),
+    [
+        (None, None),
+        (0, 0.0),
+        (3, 3.0),
+        (0.25, 0.25),
+        (10**9, 1e9),
+        (10**9 + 1, None),
+        (10**400, None),
+        (math.inf, None),
+        (sys.float_info.max, None),
+    ],
+    ids=lambda v: f"{v:.3g}" if isinstance(v, float) else str(v)[:12],
+)
+def test_receive_timeout_values(timeout, native):
+    got = WebSocket._timeout(timeout)
+    assert got == native
+    assert got is None or type(got) is float
+
+
+@pytest.mark.parametrize(
+    "timeout", [-1, -0.5, -(10**400), -math.inf, math.nan], ids=["-1", "-0.5", "-10**400", "-inf", "nan"]
+)
+def test_receive_timeout_refuses(timeout):
+    with pytest.raises(ValueError, match="timeout must be >= 0 or None"):
+        WebSocket._timeout(timeout)
+
+
+@pytest.mark.parametrize("timeout", [math.inf, 1e10, 1e300, 10**400], ids=["inf", "1e10", "1e300", "10**400"])
 async def test_huge_receive_timeouts_mean_no_timeout(serve, timeout):
     with serve(drip_app()) as srv:
         with SyncClient(config=CFG) as c, c.websocket(ws_url(srv, "/quiet")) as ws:
