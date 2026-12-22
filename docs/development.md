@@ -41,7 +41,8 @@ It measures a 32 MiB file in the page
 cache and HTTP/1.1 loopback transfers. Each pair alternates the order of
 the two readers. The report shows median MiB/s over 11 measured runs per
 reader after warm-up, with the fallback first. Pass `--evict` to request
-page-cache eviction before each transfer. This is advisory. Use
+page-cache eviction before each transfer. This is advisory. The benchmark
+uses the default file chunk size of 1 MiB unless overridden. Use
 `--chunk-kib 64 128 256 512 1024 2048 4096` to compare file reads,
 uploads and downloads with the same chunk size on the client and server.
 Larger chunks use more memory per active transfer. Results depend on

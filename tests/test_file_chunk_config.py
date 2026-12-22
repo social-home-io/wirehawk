@@ -53,4 +53,4 @@ def test_server_chunk_size(serve, tmp_path, mode, monkeypatch):
 
 
 def test_default_chunk_sizes():
-    assert ClientConfig().file_chunk_size == ServerConfig().file_chunk_size == 256 * 1024
+    assert ClientConfig().file_chunk_size == ServerConfig().file_chunk_size == 1024 * 1024

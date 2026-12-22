@@ -13,7 +13,7 @@ from typing import Any
 
 from . import _core
 
-DEFAULT_FILE_CHUNK_SIZE = 256 * 1024
+DEFAULT_FILE_CHUNK_SIZE = 1024 * 1024
 
 
 def validate_chunk_size(size: int, name: str = "chunk_size") -> None:

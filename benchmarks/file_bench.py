@@ -109,7 +109,7 @@ if __name__ == "__main__":
         type=int,
         nargs="+",
         choices=(16, 32, 64, 128, 256, 512, 1024, 2048, 4096),
-        default=[256],
+        default=[_files.DEFAULT_FILE_CHUNK_SIZE // 1024],
         help="file chunk sizes to benchmark in KiB",
     )
     args = parser.parse_args()

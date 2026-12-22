@@ -371,9 +371,10 @@ pass it directly to `content=`. This works with file wrappers whose
 synchronous `read(size)` returns bytes. Text-mode files raise `TypeError`
 before connecting. Both clients read from the file's current position
 and leave the file open. Use `ClientConfig(file_chunk_size=512 * 1024)`
-to read up to 512 KiB per chunk. The default is 256 KiB. The size is a
+to read up to 512 KiB per chunk. The default is 1 MiB. The size is a
 positive integer in bytes and applies only to file uploads. Iterables
-supply their own chunks. The sync client reads directly.
+supply their own chunks. Smaller chunks reduce buffer memory per active
+upload. The sync client reads directly.
 The async [file reader](file-streaming)
 uses io_uring on supported Linux systems and executor reads for the
 async fallback. Cancellation, timeouts and early responses

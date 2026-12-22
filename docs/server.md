@@ -77,9 +77,10 @@ Streamed `FileResponse` bodies, including static file ranges, share the
 [regular-file reader](file-streaming) with client uploads.
 It reads one chunk at a time and waits for the transport before requesting
 another. Set `ServerConfig(file_chunk_size=512 * 1024)` to read up to
-512 KiB at a time in both server forms. The default is 256 KiB. An explicit
+512 KiB at a time in both server forms. The default is 1 MiB. An explicit
 `chunk_size` on `FileResponse`, `StaticFiles` or `Application.add_static()`
 overrides the server setting. Sizes are positive integers in bytes.
+Smaller chunks reduce buffer memory per active file response.
 Responses of at most 256 KiB can be sent inline if they fit in one chunk.
 
 ## Configuration and execution modes
