@@ -298,7 +298,8 @@ either class serve in the current process.
 `reload_tls()` replaces the certificate of a running server. It reads the
 files named in `ListenConfig.tls` again (certificate, key and client CAs) and
 uses them for new connections, on every TLS listener and for HTTP/3 too. Open
-connections and WebSockets carry on untouched.
+connections and WebSockets carry on untouched, also those of clients whose CA
+is no longer in the file.
 
 ::::{tab-set}
 
@@ -333,6 +334,8 @@ except TLSError as exc:
 
 - It is all or nothing: if any file is missing, unreadable or doesn't match
   its key, it raises `TLSError` and every listener keeps what it has.
+- Replace the files before the reload, not during it. A certificate and key
+  that don't match yet are refused, and the old ones stay in use.
 - It raises `RuntimeError` if the server is not running or has no TLS
   listener.
 - Handlers may call it. `run_app()` and `app.run()` use a `SyncServer`; to
@@ -354,13 +357,16 @@ certbot renew --deploy-hook "systemctl kill -s HUP --kill-whom=main my-app.servi
 The result is logged to `wirehawk.web`; a failed reload keeps the old
 certificate. `run()` handles SIGHUP only if a listener has TLS and the
 application has no SIGHUP handler of its own. Such a server doesn't end when
-its terminal is closed.
+its terminal is closed. Before `run()` has started, SIGHUP still ends the
+process.
 
 With worker processes, send SIGHUP to the main process: it passes the signal
 on to every worker. `SyncServer.reload_tls()` checks the files, then does the
 same, from the main process or from a handler in any worker. It returns
 without waiting for the workers, so for a moment some may still use the old
 certificate. A worker that is restarted reads the files as they are then.
+Workers are reached through SIGHUP only: if the application handles that signal
+itself, `reload_tls()` raises `RuntimeError` and a renewal needs a restart.
 
 ## Sync and async classes
 

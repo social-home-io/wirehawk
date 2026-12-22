@@ -94,6 +94,8 @@ class Server:
         self._tls_lock = threading.Lock()
         #: A SIGHUP reload asked for before the server runs (its start may have read the old files).
         self._tls_reload_pending = False
+        #: A SIGHUP reload waits for its turn: it will read the files, so further signals need none.
+        self._tls_reload_queued = False
 
     @property
     def mode(self) -> ExecutionMode:
@@ -152,6 +154,7 @@ class Server:
     def _reload_tls(self) -> None:
         """Blocking ``reload_tls()`` of the server in this process."""
         with self._tls_lock:
+            self._tls_reload_queued = False  # the files are read from here on
             native = self._native
             if native is None:
                 raise RuntimeError("server is not running")
@@ -166,9 +169,17 @@ class Server:
             self._run_pending_tls_reload()
 
     def _run_pending_tls_reload(self) -> None:
-        if self._tls_reload_pending:
-            self._tls_reload_pending = False
+        if not self._tls_reload_pending:
+            return
+        self._tls_reload_pending = False
+        if self._tls_reload_queued:
+            return
+        self._tls_reload_queued = True
+        try:
             threading.Thread(target=self._reload_tls_logged, name="wirehawk-tls-reload", daemon=True).start()
+        except RuntimeError as exc:  # no more threads: must not end the server from a signal handler
+            self._tls_reload_queued = False
+            log.error("TLS reload failed, keeping the current certificates: %s", exc)
 
     def _reload_tls_logged(self) -> None:
         try:
@@ -695,7 +706,8 @@ class SyncServer(Server):
 
         With ``WorkersConfig.processes > 1`` it reloads every worker, called
         in the supervisor or in a worker: it checks the files, then signals
-        the workers and returns without waiting for them.
+        the workers and returns without waiting for them. That needs SIGHUP:
+        it raises ``RuntimeError`` if the application handles the signal itself.
         """
         supervisor = self._supervisor
         if supervisor is None:

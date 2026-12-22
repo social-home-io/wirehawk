@@ -259,9 +259,6 @@ class H3ServerConn final : public QuicConnBase,
   // period when the I/O thread stops cannot form a reference cycle. The UDP
   // socket is shared so packets can be sent without locking the listener.
   std::weak_ptr<H3Listener> listener_;
-  // The listener may switch to another context meanwhile; the callbacks of
-  // ssl_ point to this one.
-  std::shared_ptr<TlsContext> tls_;
   std::shared_ptr<UdpSocket> sock_;
   std::shared_ptr<ServerCore> core_;
   const ServerConfig& cfg_;

@@ -489,6 +489,33 @@ def test_supervisor_passes_sighup_on(files, monkeypatch):
     assert server._supervisor is None
 
 
+def test_signals_during_a_reload_queue_one_more(serve, files, pki, caplog):
+    with serve(make_app(), tls=files.tls()) as srv, caplog.at_level(logging.INFO, logger="wirehawk.web"):
+        with srv.server._tls_lock:  # a reload is reading the files
+            for _ in range(20):
+                srv.server._request_tls_reload()
+            names = [t.name for t in threading.enumerate()]
+            assert names.count("wirehawk-tls-reload") == 1
+            new = files.install("other")
+        wait_until(lambda: caplog.text.count("reloaded the TLS certificates") == 1)
+        assert seen(srv.url() + "/", pki) == new
+        srv.server._request_tls_reload()  # the next signal reloads again
+        wait_until(lambda: caplog.text.count("reloaded the TLS certificates") == 2)
+
+
+def test_signal_without_a_free_thread_is_logged(serve, files, monkeypatch, caplog):
+    def start(self: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    with serve(make_app(), tls=files.tls()) as srv, caplog.at_level(logging.INFO, logger="wirehawk.web"):
+        with monkeypatch.context() as m:
+            m.setattr(threading.Thread, "start", start)
+            srv.server._request_tls_reload()
+        assert "TLS reload failed, keeping the current certificates: can't start new thread" in caplog.text
+        srv.server._request_tls_reload()
+        wait_until(lambda: "reloaded the TLS certificates" in caplog.text)
+
+
 @pytest.mark.parametrize("mode", ExecutionMode)
 def test_reload_requested_while_starting_is_made_up_for(files, pki, mode, caplog):
     server = SyncServer(

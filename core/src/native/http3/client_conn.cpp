@@ -45,8 +45,9 @@ struct CStream {
 class H3ClientConn final : public QuicConnBase, public ClientConn {
  public:
   H3ClientConn(IoThread& io, std::shared_ptr<TlsContext> tls, const ClientConnLimits& limits)
-      : QuicConnBase(io), tls_(std::move(tls)), limits_(limits), sock_(io),
-        connect_timer_(io.context()) {}
+      : QuicConnBase(io), limits_(limits), sock_(io), connect_timer_(io.context()) {
+    tls_ = std::move(tls);
+  }
   ~H3ClientConn() override = default;
 
   std::shared_ptr<H3ClientConn> self() { return std::static_pointer_cast<H3ClientConn>(shared_from_this()); }
@@ -118,7 +119,6 @@ class H3ClientConn final : public QuicConnBase, public ClientConn {
   void maybe_finish_goaway();
   // Re-queue through the owner when safe, else fail.
 
-  std::shared_ptr<TlsContext> tls_;
   ClientConnLimits limits_;
   UdpSocket sock_;
   asio::steady_timer connect_timer_;
