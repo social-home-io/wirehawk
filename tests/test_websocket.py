@@ -98,7 +98,7 @@ async def test_failed_session_closes_although_peer_stopped_reading(serve):
             while True:
                 await ws.send_bytes(b"x" * 65536)
         except WirehawkError as exc:
-            state["error"] = exc
+            state["error"] = repr(exc)  # not the exception: its traceback keeps the session alive
         state["elapsed"] = time.monotonic() - start
 
     with serve(app) as srv:

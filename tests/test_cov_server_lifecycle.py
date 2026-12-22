@@ -1150,9 +1150,11 @@ def test_threaded_dispatch_reraises_fatal_exceptions(exc: BaseException) -> None
     assert ok.responses == [500] and ok.aborted == 0
 
 
-@pytest.mark.parametrize("exc", [KeyboardInterrupt(), SystemExit(3)], ids=["KeyboardInterrupt", "SystemExit"])
-async def test_async_dispatch_reraises_fatal_exceptions(exc: BaseException) -> None:
+@pytest.mark.parametrize("kind", [KeyboardInterrupt, SystemExit])
+async def test_async_dispatch_reraises_fatal_exceptions(kind: type[BaseException]) -> None:
     from concurrent.futures import ThreadPoolExecutor
+
+    exc = kind()  # not a parameter: its traceback would keep the pool alive until exit
 
     from wirehawk import _core
     from wirehawk.web._dispatch import AsyncDispatcher

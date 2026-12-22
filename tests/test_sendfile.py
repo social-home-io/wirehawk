@@ -353,21 +353,27 @@ def _app_ignoring_uploads(path: Path) -> Application:
     return app
 
 
-@pytest.mark.parametrize("pause", [0, 0.004], ids=["fast", "slow"])
+@pytest.mark.parametrize("slow", [False, True], ids=["fast", "slow"])
 @pytest.mark.parametrize("handler", ["async", "sync"])
-def test_unread_upload_does_not_cut_the_response(serve, path, data, mode, handler, pause) -> None:
+def test_unread_upload_does_not_cut_the_response(serve, path, data, mode, handler, slow) -> None:
     """The closing connection keeps draining input until the client has the file."""
+    size = SIZE // 3 if slow else SIZE  # more than the socket buffers hold
+    os.truncate(path, size)
     with serve(_app_ignoring_uploads(path)) as srv, _connect(srv) as s:
         uploading = threading.Thread(target=_upload, args=(s, f"/{handler}"))
         uploading.start()
         out = bytearray()
+        paused = 0
         with contextlib.suppress(ConnectionError):
             while chunk := s.recv(65536):
                 out += chunk
-                time.sleep(pause)
+                if slow and len(out) - paused >= 65536:  # by volume: the size of a read depends on the platform
+                    paused = len(out)
+                    time.sleep(0.004)
         uploading.join()
-        assert len(out.partition(b"\r\n\r\n")[2]) == len(data)
-        assert out.endswith(data[-1000:])
+        body = out.partition(b"\r\n\r\n")[2]
+        assert len(body) == size
+        assert body.endswith(data[size - 1000 : size])
 
 
 @pytest.mark.parametrize("size", [1_500_000, SIZE], ids=["fits-the-socket", "large"])
