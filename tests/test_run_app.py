@@ -76,7 +76,7 @@ def test_config_replaces_the_configuration(served) -> None:
 HTTPS_SCRIPT = """
 import sys
 from wirehawk.tls import TLSConfig
-from wirehawk.web import Application, AsyncRequest, ListenConfig, Response, ServerConfig, SyncServer, run_app
+from wirehawk.web import Application, ListenConfig, ServerConfig, SyncServer, run_app
 
 app = Application(config=ServerConfig(listen=(
     ListenConfig(host="127.0.0.1", port=1, tls=TLSConfig(cert_file=sys.argv[1], key_file=sys.argv[2])),)))
@@ -102,4 +102,8 @@ def test_a_changed_port_still_serves_https(pki) -> None:
             assert "BEGIN CERTIFICATE" in ssl.get_server_certificate(("127.0.0.1", port), ca_certs=str(pki.ca))
         finally:
             proc.send_signal(signal.SIGTERM)
-        assert proc.wait(8) == 0
+            try:
+                code = proc.wait(5)
+            finally:
+                proc.kill()  # does nothing once it ended
+        assert code == 0

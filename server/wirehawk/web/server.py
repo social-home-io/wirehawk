@@ -1229,7 +1229,8 @@ def run_app(
     Without further arguments it is ``app.run()``: the application's own
     configuration counts. ``host`` and ``port`` change only the address of its
     listener; TLS and the other settings stay. ``config`` replaces the whole
-    configuration.
+    configuration. Either becomes ``app.config``. :class:`TypeError` for
+    ``host`` or ``port`` together with ``config``, or with several listeners.
 
     From asyncio code, ``await AsyncServer(app, config).run()`` does the same.
     """
