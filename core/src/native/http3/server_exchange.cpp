@@ -78,7 +78,7 @@ void H3Exchange::on_body_timeout() {
 
 void H3Exchange::on_body_rejected() {
   auto c = conn;
-  c->ex_body_rejected(std::static_pointer_cast<H3Exchange>(shared_from_this()));
+  c->ex_body_rejected(this);
 }
 
 // ========================================================= response side
@@ -332,9 +332,13 @@ void H3ServerConn::send_error_response(const std::shared_ptr<H3Exchange>& ex, in
   stop_reading(ex.get());
 }
 
-void H3ServerConn::ex_body_rejected(const std::shared_ptr<H3Exchange>& ex) {
-  send_error_response(ex, 413, "request body too large");  // no-op once a response started
-  stop_reading(ex.get());
+void H3ServerConn::ex_body_rejected(H3Exchange* ex) {
+  if (ex->resp_started) {
+    stop_reading(ex);
+    return;
+  }
+  ex->over_cap = true;  // the handler answers
+  release_body_credit(ex);
 }
 
 void H3ServerConn::ex_websocket(const std::shared_ptr<H3Exchange>& ex, Headers headers, WsOptions opts,

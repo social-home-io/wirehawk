@@ -57,6 +57,10 @@ struct SStream {
   bool inline_body = false;
   bool tunnel = false;   // extended CONNECT
   bool discard = false;  // drop further request data
+  // The body is over the cap and the handler has yet to answer: further data
+  // is dropped without returning stream credit, so the client cannot go on
+  // uploading. The end of the response resets the stream.
+  bool over_cap = false;
 
   // request body
   bool in_eof = false;

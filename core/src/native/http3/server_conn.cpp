@@ -452,6 +452,10 @@ void H3ServerConn::on_req_data(H3Exchange* ex, const uint8_t* data, size_t len) 
     consume(ex->sid, len);
     return;
   }
+  if (ex->over_cap) {
+    extend_connection(len);
+    return;
+  }
   if (!ex->dispatched || ex->body_finished()) {
     consume(ex->sid, len);  // discarded
     return;
@@ -461,14 +465,15 @@ void H3ServerConn::on_req_data(H3Exchange* ex, const uint8_t* data, size_t len) 
   uint64_t max_body = ex->body_limit_committed() ? ex->body_limit() : 0;
   if (!ex->tunnel && max_body && ex->received > max_body) {
     ex->body_fail(Error::make(ErrorKind::too_large, "request body too large"));
-    consume(ex->sid, len);
+    ex->uncredited += len;
+    if (!ex->resp_started) ex->over_cap = true;
     release_body_credit(ex);
     auto it = streams_.find(ex->sid);
     if (it != streams_.end()) {
       auto sp = it->second;
       std::weak_ptr<H3ServerConn> w = shared_from_this();
       post(io_, [w, sp] {
-        if (auto c = w.lock()) c->ex_body_rejected(sp);
+        if (auto c = w.lock()) c->ex_body_rejected(sp.get());
         sp->pump();
       });
     }
@@ -524,8 +529,8 @@ void H3ServerConn::release_body_credit(H3Exchange* ex) {
   size_t n = ex->uncredited;
   ex->uncredited = ex->credit_owed = 0;
   if (n == 0 || !conn_ || !usable_state()) return;
-  if (ex->closed)  // the stream is gone: only the connection window matters
-    ngtcp2_conn_extend_max_offset(conn_, n);
+  if (ex->closed || ex->over_cap)  // the stream is gone or gets no more credit
+    extend_connection(n);
   else
     consume(ex->sid, n);
   schedule_flush();

@@ -643,6 +643,9 @@ async def test_sync_handler_async_hook_runs_on_the_loop(serve):
 SECURITY = {"X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff"}
 
 
+TOO_MANY = {f"x-h{i}": "v" for i in range(40)}  # refused with a native 431 on every protocol
+
+
 def error_headers_app() -> tuple[Application, list[int]]:
     app = Application(config=ServerConfig(error_headers=SECURITY))
     calls: list[int] = []
@@ -658,7 +661,7 @@ def error_headers_app() -> tuple[Application, list[int]]:
 @pytest.mark.parametrize(
     ("raw", "status"),
     [
-        (b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5000\r\n\r\n", 413),
+        (b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 9223372036854775808\r\n\r\n", 413),
         (b"GET / HTTP/1.1\r\nHost: x\r\nX-Big: " + b"a" * 2000 + b"\r\n\r\n", 431),
         (b"GET / HTTP/1.1\r\n\r\n", 400),  # no Host
         (b"GET / HTTP/2.0\r\nHost: x\r\n\r\n", 505),
@@ -674,16 +677,16 @@ def test_native_http1_errors_carry_error_headers(serve, raw, status):
     assert b"X-Frame-Options: DENY" in lines and b"X-Content-Type-Options: nosniff" in lines
     assert b"Content-Type: text/plain" in lines and b"Connection: close" in lines
     assert int(next(v for k, _, v in (ln.partition(b": ") for ln in lines) if k == b"Content-Length")) == len(body)
-    assert calls == []  # the protocol already sent the error, even when a body read triggered it
+    assert calls == []  # the application never saw the request
 
 
 async def test_native_http2_errors_carry_error_headers(serve):
     app, calls = error_headers_app()
     cfg = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_2)
-    with serve(app, limits=ServerLimits(max_body_size=1024)) as srv:
+    with serve(app, limits=ServerLimits(max_headers=20)) as srv:
         async with AsyncClient(config=cfg) as c:
-            r = await c.post(srv.url(), content=b"x" * 4096)
-    assert (r.http_version, r.status_code) == ("HTTP/2", 413)
+            r = await c.get(srv.url(), headers=TOO_MANY)
+    assert (r.http_version, r.status_code) == ("HTTP/2", 431)
     assert r.headers["x-frame-options"] == "DENY" and r.headers["x-content-type-options"] == "nosniff"
     assert calls == []
 
@@ -691,10 +694,10 @@ async def test_native_http2_errors_carry_error_headers(serve):
 async def test_native_http3_errors_carry_error_headers(serve, pki):
     app, calls = error_headers_app()
     cfg = ClientConfig(trust_env=False, tls=pki.client_tls(), http3=True, http_version=HTTPVersion.HTTP_3)
-    with serve(app, tls=pki.server_tls(), http3=True, limits=ServerLimits(max_body_size=1024)) as srv:
+    with serve(app, tls=pki.server_tls(), http3=True, limits=ServerLimits(max_headers=20)) as srv:
         async with AsyncClient(config=cfg) as c:
-            r = await c.post(srv.url(host="localhost"), content=b"x" * 4096)
-    assert (r.http_version, r.status_code) == ("HTTP/3", 413)
+            r = await c.get(srv.url(host="localhost"), headers=TOO_MANY)
+    assert (r.http_version, r.status_code) == ("HTTP/3", 431)
     assert r.headers["x-frame-options"] == "DENY"
     assert calls == []
 
@@ -937,10 +940,10 @@ async def test_largest_allowed_error_headers_work_on_every_protocol(serve, pki, 
 
     http_version = {"1.1": HTTPVersion.HTTP_1_1, "2": HTTPVersion.HTTP_2, "3": HTTPVersion.HTTP_3}[version]
     cfg = ClientConfig(trust_env=False, tls=pki.client_tls(), http3=version == "3", http_version=http_version)
-    with serve(app, tls=pki.server_tls(), http3=version == "3", limits=ServerLimits(max_body_size=1024)) as srv:
+    with serve(app, tls=pki.server_tls(), http3=version == "3", limits=ServerLimits(max_headers=20)) as srv:
         async with AsyncClient(config=cfg) as c:
-            r = await c.post(srv.url(host="localhost"), content=b"x" * 4096)
-    assert r.status_code == 413
+            r = await c.get(srv.url(host="localhost"), headers=TOO_MANY)
+    assert r.status_code == 431
     assert r.headers["x-sec-63"] == "v" * 100
 
 
@@ -948,7 +951,7 @@ async def test_largest_allowed_error_headers_work_on_every_protocol(serve, pki, 
 @pytest.mark.parametrize("size", [11, 4096])
 @pytest.mark.parametrize("precheck", [True, False])
 def test_route_body_cap_prepare(serve, mode, size, precheck):
-    """A Python rejection runs hooks once. A read commits the native 413 before it raises."""
+    """The 413 runs the hooks once, raised by the handler's own check or by its read."""
     app = Application()
 
     def check(request: Request) -> None:
@@ -974,12 +977,8 @@ def test_route_body_cap_prepare(serve, mode, size, precheck):
     with serve(app, mode=mode, limits=ServerLimits(inline_body_limit=512)) as srv, SyncClient(config=CFG) as c:
         response = c.post(srv.url(), content=b"x" * size)
     assert response.status_code == 413
-    if precheck:
-        assert response.headers["x-async-hook"] == "413"
-        assert rec.seen == [("async", "AsyncRequest" if mode is ExecutionMode.AUTO else "SyncRequest", 413, "/")]
-    else:
-        assert "x-async-hook" not in response.headers
-        assert rec.seen == []
+    assert response.headers["x-async-hook"] == "413"
+    assert rec.seen == [("async", "AsyncRequest" if mode is ExecutionMode.AUTO else "SyncRequest", 413, "/")]
 
 
 @pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
@@ -995,7 +994,7 @@ def test_unmatched_body_cap_runs_prepare_once(serve, mode):
 
 
 def capped_upload_app(sync: bool) -> Application:
-    app = Application(config=ServerConfig(error_headers={"X-E": "1"}))
+    app = Application()
     if sync:
 
         @app.post("/", max_body_size=10)
@@ -1013,8 +1012,8 @@ def capped_upload_app(sync: bool) -> Application:
 
 @pytest.mark.parametrize("sync", [False, True])
 @pytest.mark.parametrize("version", [HTTPVersion.HTTP_2, HTTPVersion.HTTP_3])
-def test_native_body_rejection_during_upload(serve, pki, sync, version):
-    """Incoming data can cross the cap before the I/O thread processes the reader's rejection."""
+def test_body_rejection_during_upload(serve, pki, sync, version):
+    """Incoming data can cross the cap before the I/O thread processes the reader's rejection: still one answer."""
     app = capped_upload_app(sync)
     rec = hooked(app)
     cfg = ClientConfig(trust_env=False, tls=pki.client_tls(), http3=True, http_version=version)
@@ -1024,12 +1023,12 @@ def test_native_body_rejection_during_upload(serve, pki, sync, version):
                 r = c.post(srv.url(host="localhost"), content=b"x" * 300_000)
             assert r.http_version == ("HTTP/3" if version is HTTPVersion.HTTP_3 else "HTTP/2")
             assert r.status_code == 413
-            assert r.headers.get("x-e") == "1"
-    assert rec.seen == []
+            assert r.headers["x-async-hook"] == "413"
+    assert [kind for kind, *_ in rec.seen] == ["async", "sync"] * 25
 
 
 @pytest.mark.parametrize("sync", [False, True])
-def test_native_chunked_body_rejection_skips_hooks(serve, sync):
+def test_chunked_body_rejection_runs_hooks(serve, sync):
     app = capped_upload_app(sync)
     rec = hooked(app)
     with serve(app) as srv:
@@ -1037,9 +1036,10 @@ def test_native_chunked_body_rejection_skips_hooks(serve, sync):
             srv.server.addresses[0].port,
             b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nb\r\n01234567890\r\n0\r\n\r\n",
         )
-    assert out.startswith(b"HTTP/1.1 413 ")
-    assert b"X-E: 1" in out.partition(b"\r\n\r\n")[0].split(b"\r\n")
-    assert rec.seen == []
+    head = out.partition(b"\r\n\r\n")[0].lower().split(b"\r\n")
+    assert head[0].startswith(b"http/1.1 413 ")
+    assert b"x-async-hook: 413" in head and b"connection: close" in head
+    assert [kind for kind, *_ in rec.seen] == ["async", "sync"]
 
 
 @pytest.mark.parametrize(
@@ -1070,7 +1070,7 @@ def test_chained_413_from_other_operation_runs_hooks(serve, mode, sync):
     assert [kind for kind, *_ in rec.seen] == ["async", "sync"]
 
 
-def test_native_body_rejection_in_sync_handler_behind_async_middleware(serve):
+def test_body_rejection_in_sync_handler_behind_async_middleware(serve):
     async def passthrough(request, handler):
         return await handler(request)
 
@@ -1080,8 +1080,8 @@ def test_native_body_rejection_in_sync_handler_behind_async_middleware(serve):
     with serve(app) as srv, SyncClient(config=CFG) as c:
         response = c.post(srv.url(), content=b"x" * 11)
     assert response.status_code == 413
-    assert response.headers["x-e"] == "1"
-    assert rec.seen == []
+    assert response.headers["x-async-hook"] == "413"
+    assert [kind for kind, *_ in rec.seen] == ["async", "sync"]
 
 
 @pytest.mark.parametrize(
@@ -1090,8 +1090,8 @@ def test_native_body_rejection_in_sync_handler_behind_async_middleware(serve):
 )
 @pytest.mark.parametrize("operation", ["content", "multipart", "retry", "upstream"])
 def test_streaming_413_prepare_hooks(serve, mode: ExecutionMode, sync: bool, operation: str) -> None:
-    """Only the incoming stream's own rejection suppresses Python's response."""
-    app = Application(config=ServerConfig(error_headers={"X-E": "1"}))
+    """A 413 from any way of reading, also a retried read, runs the hooks once."""
+    app = Application()
     rec = hooked(app)
 
     async def upload(request: AsyncRequest) -> Response:
@@ -1149,9 +1149,10 @@ def test_streaming_413_prepare_hooks(serve, mode: ExecutionMode, sync: bool, ope
             + body
             + b"\r\n0\r\n\r\n",
         )
-    assert out.startswith(b"HTTP/1.1 413 ")
-    assert b"X-E: 1" in out.partition(b"\r\n\r\n")[0].split(b"\r\n")
-    assert rec.seen == []
+    head = out.partition(b"\r\n\r\n")[0].lower().split(b"\r\n")
+    assert head[0].startswith(b"http/1.1 413 ")
+    assert b"x-async-hook: 413" in head and b"connection: close" in head
+    assert [kind for kind, *_ in rec.seen] == ["async", "sync"]
 
 
 @pytest.mark.parametrize(

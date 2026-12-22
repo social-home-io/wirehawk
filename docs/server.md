@@ -638,8 +638,8 @@ compression are both disabled, the server skips this step entirely.
 ### Native errors and static headers
 
 Hooks skip WebSocket handshakes (101) and native errors. These include
-400, 408, 413, 414, 431, 501 and 505 on HTTP/1, and 400, 413, 431 and 500
-on HTTP/2 and HTTP/3.
+400, 408, 413 (a `Content-Length` of 2^63 or more), 414, 431, 501 and 505 on
+HTTP/1, and 400, 431 and 500 on HTTP/2 and HTTP/3.
 
 Use `ServerConfig.error_headers` to set static headers on native errors.
 
@@ -655,17 +655,36 @@ or trailing whitespace. Omit fields the server sets and fields describing
 the body, such as `Content-Length`, `Content-Type`, `Content-Encoding`,
 `Content-Range`, `Connection` and `Transfer-Encoding`.
 
+(request-body-limits)=
 ### Request body limits and 413 responses
 
-When a body read exceeds the [request body limit](requests.md), the protocol
-sends a native 413 whether or not the request declared its length. No hooks
-run for that response. A handler cannot replace it. If the handler catches
-`HTTPRequestEntityTooLarge` from the read and returns its own response,
-the hooks and [access log](logging.md) see the handler's response, but the
-client still receives the native 413.
+When a body read exceeds the [request body limit](requests.md), it raises
+`HTTPRequestEntityTooLarge`, whether or not the request declared its length.
+If nothing catches the exception, the client gets a plain-text 413. A handler
+or middleware can answer in its own format instead:
 
-A 413 raised in Python before reading the body runs each hook once.
-This includes requests that exceed the server-wide limit and match no route.
+```python
+from wirehawk.web import AsyncRequest, HTTPRequestEntityTooLarge, Response, json_response
+
+
+@app.post("/items")
+async def create(request: AsyncRequest) -> Response:
+    try:
+        item = await request.json()
+    except HTTPRequestEntityTooLarge:
+        return json_response({"error": "TOO_LARGE"}, status=413)
+    return json_response(item, status=201)
+```
+
+Either response runs the `on_response_prepare` hooks once, like any other.
+So does the 413 for a request that exceeds the server-wide limit and matches
+no route.
+
+The server takes no more of the body. On HTTP/1.1 it closes the connection
+after the response. On HTTP/2 and HTTP/3 it ends only that request's stream;
+until the handler answers, the client gets no further flow-control credit for
+it. If the response had already started when the limit was hit, the handler
+can finish it on HTTP/1.1 and HTTP/3; HTTP/2 resets the stream.
 
 ## Response cookies
 

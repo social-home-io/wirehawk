@@ -617,6 +617,10 @@ void Impl::on_data(SStream* s, int32_t id, const uint8_t* data, size_t len) {
     nghttp2_session_consume(ng, id, len);
     return;
   }
+  if (s->over_cap) {
+    nghttp2_session_consume_connection(ng, len);
+    return;
+  }
   s->received += len;
   s->last_in = Clock::now();
   auto& ex = *s->ex;
@@ -624,15 +628,17 @@ void Impl::on_data(SStream* s, int32_t id, const uint8_t* data, size_t len) {
   // then, flow control bounds what is buffered.
   uint64_t max_body = ex.body_limit_committed() ? ex.body_limit() : 0;
   if (!s->tunnel && max_body && s->received > max_body) {
-    nghttp2_session_consume(ng, id, len);
     ex.body_fail(Error::make(ErrorKind::too_large, "request body too large"));
-    // Only dispatched exchanges have a committed cap.
+    // Only dispatched exchanges have a committed cap: the handler answers.
     defer_pump(s->ex);
-    s->discard = true;
-    settle(s);
+    s->unconsumed += len;
+    s->conn_owed += len;
     if (!s->resp_started) {
-      direct_response(s, 413, "request body too large");
+      s->over_cap = true;
+      settle(s);
     } else {
+      s->discard = true;
+      settle(s);
       int32_t sid = s->id;
       defer([this, sid] { reset_stream(sid, NGHTTP2_CANCEL); });
     }
@@ -652,8 +658,9 @@ void Impl::on_data(SStream* s, int32_t id, const uint8_t* data, size_t len) {
 
 void Impl::settle(SStream* s) {
   bool abandoned = !s->ex || s->discard;
-  if (abandoned) consume_connection(s, s->conn_owed);  // nobody will take the queued bytes
+  if (abandoned || s->over_cap) consume_connection(s, s->conn_owed);  // nobody will take the queued bytes
   if (s->unconsumed == 0) return;
+  if (!abandoned && s->over_cap) return;
   if (!abandoned && s->ex->body_queued() > cfg.limits.body_high_water) return;
   nghttp2_session_consume_stream(ng, s->id, s->unconsumed);
   s->unconsumed = 0;

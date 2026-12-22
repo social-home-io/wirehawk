@@ -28,10 +28,12 @@ async def per_user_cap(request: AsyncRequest, handler: AsyncHandler) -> StreamRe
 ```
 
 The cap is enforced natively when the body is read, on HTTP/1.1, HTTP/2 and
-HTTP/3 alike: a declared `Content-Length` above it is answered with 413
-before the body is handed to the handler (on HTTP/1.1 the connection then
-closes), a body that grows past it while streaming with 413 as well, and the
-reading handler gets `HTTPRequestEntityTooLarge`. On HTTP/1.1, a body whose
+HTTP/3 alike: the read raises `HTTPRequestEntityTooLarge`, for a declared
+`Content-Length` above the cap before a byte of the body is handed to the
+handler, otherwise once the body grows past it. Uncaught, it is the
+[413 response](#request-body-limits); a handler or
+middleware may also catch it and answer itself. On HTTP/1.1 the connection
+closes after the response, and a body whose
 declared length is over the server-wide cap is held back unread until the
 first read, with no `100 Continue` before it; if the handler never reads it,
 the connection closes after the response. Raising the cap never makes the
@@ -45,10 +47,8 @@ default is its `ServerLimits.max_body_size`.
 
 `await request.read()` / `text()` / `json()` / `post()` buffer the whole body
 (capped by `request.max_body_size`). The same cap applies to streaming reads.
-If a read through `request.content` or `request.multipart()` exceeds the cap,
-the protocol sends the [413 response](server.md)
-without running response preparation hooks. A handler that raises a 413
-for an unrelated error still runs those hooks once.
+A read through `request.content` or `request.multipart()` that exceeds the
+cap raises `HTTPRequestEntityTooLarge` too, and so does every later read.
 
 To stream the body, use `request.content`,
 an aiohttp-style reader shared with `read()` and `iter_chunks()` (each one
@@ -171,10 +171,7 @@ that completion from another thread is best effort (it may be reported as
 aborted although the client got the whole response).
 
 An abort before response preparation skips `on_response_prepare` hooks, even
-if the handler then tries to send a response. Once the protocol has rejected
-an oversized body before any response started, `abort()` does nothing and the
-access log keeps the 413; if the handler had already started a response, the
-413 can no longer be sent and `abort()` drops the exchange as usual.
+if the handler then tries to send a response.
 
 After an abort the handler's return value is ignored and `request.aborted` is
 true. The access log line has the word `aborted` where the numeric status

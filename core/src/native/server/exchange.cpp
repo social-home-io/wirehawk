@@ -126,7 +126,7 @@ void Exchange::read_body(ChunkCb cb) {
       bool over = self->declared_over_limit() || (lim && self->head.method != "CONNECT" && self->received_ > lim);
       if (over && self->fail_too_large()) {
         rejected = true;
-        self->on_body_rejected();  // queues the 413 before the reader learns why
+        self->on_body_rejected();
       }
     }
     self->pump();
