@@ -516,7 +516,7 @@ def test_log_safe_escapes_request_paths(raw, logged):
     assert log_safe(raw) == logged
 
 
-def test_access_and_error_logs_escape_the_path(serve, caplog):
+def test_access_log_escapes_and_error_log_omits_the_path(serve, caplog):
     app = Application()
 
     @app.get("/{tail:.*}")
@@ -531,7 +531,7 @@ def test_access_and_error_logs_escape_the_path(serve, caplog):
                 pass
     messages = [r.getMessage() for r in caplog.records if r.name in ("wirehawk.access", "wirehawk.web")]
     assert any(m.startswith('127.0.0.1 "GET /x\\"y\\\\z HTTP/1.1" 500 ') for m in messages), messages
-    assert 'Error handling GET /x\\"y\\\\z' in messages
+    assert "Error handling GET /{tail:.*}" in messages
 
 
 class _Point:

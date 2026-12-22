@@ -95,6 +95,26 @@ async def test_cancel_before_completion_does_not_cancel_native(make: Any) -> Non
 
 
 @KINDS
+async def test_error_after_the_caller_left_is_not_logged(make: Any) -> None:
+    """The read fails later, e.g. because the handler answered without the body."""
+    logged: list[dict[str, Any]] = []
+    asyncio.get_running_loop().set_exception_handler(lambda _loop, context: logged.append(context))
+    native = FakeNative()
+    read, _raw, _expected = make(native)
+    for _ in range(3):  # later calls wait for the same native read
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(read(), 0.01)
+    assert len(native.futs) == 1
+    assert len(native.futs[0]._callbacks) == 1  # polling with a timeout must not pile them up
+    native.futs[0].set_exception(OSError("reset"))
+    await asyncio.sleep(0)
+    del read, native
+    gc.collect()
+    await asyncio.sleep(0)
+    assert logged == []
+
+
+@KINDS
 async def test_error_reaches_caller_once(make: Any) -> None:
     native = FakeNative()
     read, _raw, _expected = make(native)

@@ -150,6 +150,7 @@ class _MockAsyncChannel(AsyncChannel):
         self.started = False
         self.aborted = False
         self.finished = False
+        self.lost = None
 
     @property
     def can_send_file(self) -> bool:

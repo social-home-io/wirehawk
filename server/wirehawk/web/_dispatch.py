@@ -21,7 +21,7 @@ from wirehawk.websocket import AsyncWebSocket, CloseCode, SyncWebSocket
 
 from ._channel import AsyncChannel, SyncChannel
 from ._prepare import HookCancelled, ResponsePrepare
-from .access_log import access_log_args, log_safe
+from .access_log import access_log_args
 from .exceptions import HTTPException, HTTPMethodNotAllowed, HTTPNotFound, HTTPRequestEntityTooLarge
 from .request import AsyncRequest, Request, SyncRequest
 from .response import Response, StreamResponse, request_json_codec
@@ -64,6 +64,13 @@ class _ErrorRateLimit:
         log.error("Error in the access log formatter, line dropped%s", more, exc_info=exc)
 
 
+def _consists_of(exc: Exception, matches: Callable[[BaseException], bool]) -> bool:
+    """Whether ``exc`` matches or is an exception group that holds only matching errors."""
+    if isinstance(exc, ExceptionGroup):
+        return exc.split(matches)[1] is None
+    return matches(exc)
+
+
 class _DispatchBase:
     """Shared error handling, compression and access logging."""
 
@@ -103,11 +110,28 @@ class _DispatchBase:
                 return _plain_error_page(request, exc)
         if isinstance(exc, HTTPException):
             return exc.to_response()
-        log.error("Error handling %s %s", request.method, log_safe(request.raw_path), exc_info=exc)
+        log.error("Error handling %s %s", request.method, _route_label(request), exc_info=exc)
         if self.config.debug:
             text = "".join(traceback.format_exception(exc))
             return Response(status=500, text=text)
         return Response(status=500, text="500: Internal Server Error")
+
+    def client_gone(self, request: Request, exc: Exception) -> bool:
+        """The handler let the error pass that told it its client is gone: nobody is left to answer.
+
+        Anyone can cause that, so it is no error of the handler. An outbound
+        connection of the handler's own that closed is one, and so is reading
+        the body after the response was completed. A ``TaskGroup`` wraps the
+        error in an exception group: nothing else may be in it.
+        """
+        channel = request._channel
+        lost = channel.lost() if channel.lost is not None else None
+        if lost is None or channel.finished or request._websocket is not None:
+            return False
+        if not _consists_of(exc, lambda e: e is lost):
+            return False
+        request.abort()
+        return True
 
     def aborted_failure(self, request: Request, exc: Exception) -> None:
         """A handler raised after its request was aborted: nothing is sent; only real failures are logged."""
@@ -116,10 +140,10 @@ class _DispatchBase:
         # handler's own: debug level, not silence. Anything else is a bug.
         if isinstance(exc, HTTPException):
             return
-        if isinstance(exc, ConnectionClosedError):
-            log.debug("Aborted %s %s: %s", request.method, log_safe(request.raw_path), exc)
+        if _consists_of(exc, lambda e: isinstance(e, ConnectionClosedError)):
+            log.debug("Aborted %s %s: %s", request.method, _route_label(request), exc)
             return
-        log.error("Error handling %s %s", request.method, log_safe(request.raw_path), exc_info=exc)
+        log.error("Error handling %s %s", request.method, _route_label(request), exc_info=exc)
 
     def no_route(self, request: Request, allowed: frozenset[str]) -> Response:
         if request._body_too_large():  # the server-wide cap applies to unrouted requests
@@ -133,7 +157,7 @@ class _DispatchBase:
         if response is None:
             if request._websocket is not None:
                 return None
-            raise TypeError(f"handler for {request.method} {request.path} returned None")
+            raise TypeError(f"handler for {request.method} {_route_label(request)} returned None")
         if isinstance(response, HTTPException):
             response = response.to_response()
         if not isinstance(response, StreamResponse):
@@ -314,7 +338,7 @@ class AsyncDispatcher(_DispatchBase):
             self.log_access(request, response, start)
             raise
         except Exception as exc:
-            if request._channel.aborted:
+            if request._channel.aborted or self.client_gone(request, exc):
                 self.aborted_failure(request, exc)
             else:
                 try:
@@ -476,6 +500,14 @@ class ThreadedDispatcher(_DispatchBase):
         self.log_access(request, response, start)
 
 
+def _route_label(request: Request) -> str:
+    """The route's pattern, for log lines: the path itself may hold secrets (``/join/{token}``)."""
+    route = request.match_info.route
+    if route is None:
+        return "(no route)"
+    return route.path.rstrip("/") + "/{tail}" if route.prefix else route.path
+
+
 def _route_response(result: StreamResponse | HTTPException | None) -> StreamResponse | None:
     """Middleware sees a returned HTTP exception as the response it represents."""
     return result.to_response() if isinstance(result, HTTPException) else result
@@ -534,7 +566,7 @@ def _fail_sync(d: _DispatchBase, request: SyncRequest, exc: Exception, start: fl
 
 
 def _send_error_sync(d: _DispatchBase, request: SyncRequest, exc: Exception) -> StreamResponse | None:
-    if request._channel.aborted:
+    if request._channel.aborted or d.client_gone(request, exc):
         d.aborted_failure(request, exc)
         return None
     if request._websocket is not None:
@@ -562,7 +594,7 @@ def _plain_error_page(request: Request, exc: BaseException) -> Response:
     log.error(
         "on_response_prepare hook failed on the error response for %s %s; trying 500",
         request.method,
-        log_safe(request.raw_path),
+        _route_label(request),
         exc_info=exc,
     )
     return Response(status=500, text="500: Internal Server Error")
@@ -576,7 +608,7 @@ def _error_page_failure(request: Request, response: Response, exc: Exception) ->
         log.error(
             "on_response_prepare hook failed on the error response for %s %s; connection dropped",
             request.method,
-            log_safe(request.raw_path),
+            _route_label(request),
             exc_info=exc,
         )
     request.abort()

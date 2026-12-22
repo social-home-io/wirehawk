@@ -7,12 +7,12 @@ import contextlib
 import threading
 import weakref
 from collections.abc import Callable
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from .. import _core
 from .engine import abandon_after_fork, on_fork_child
 
-__all__ = ["LoopBridge"]
+__all__ = ["LoopBridge", "wait_kept"]
 
 _LoopRef = Callable[[], asyncio.AbstractEventLoop | None]
 
@@ -27,6 +27,40 @@ class _StrongRef:
 
     def __call__(self) -> asyncio.AbstractEventLoop:
         return self._obj
+
+
+async def wait_kept[T](fut: asyncio.Future[T]) -> T:
+    """The result of a native operation's future, which outlives a cancelled caller.
+
+    Like ``asyncio.shield()``: cancelling the caller (``wait_for()``, ...)
+    leaves ``fut`` pending for the next call to pick up. But an error that
+    arrives when no caller waits any more is not logged as never retrieved.
+    """
+    if not fut.done():
+        waiter: asyncio.Future[None] = fut.get_loop().create_future()
+
+        def wake(_: asyncio.Future[T]) -> None:
+            if not waiter.done():
+                waiter.set_result(None)
+
+        fut.add_done_callback(wake)
+        try:
+            await waiter
+        except asyncio.CancelledError:
+            if fut.done():
+                _mark_retrieved(fut)
+            else:
+                fut.remove_done_callback(_mark_retrieved)  # once, however often a caller gives up
+                fut.add_done_callback(_mark_retrieved)
+            raise
+        finally:
+            fut.remove_done_callback(wake)
+    return fut.result()
+
+
+def _mark_retrieved(fut: asyncio.Future[Any]) -> None:
+    if not fut.cancelled():
+        fut.exception()
 
 
 def _release_native(native: _core.Bridge) -> None:
