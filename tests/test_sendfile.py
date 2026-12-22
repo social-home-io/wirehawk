@@ -166,11 +166,11 @@ def test_pipelined_files_open_one_at_a_time(serve, path, data, mode, handler) ->
     with serve(make_app(path)) as srv, _connect(srv) as s:
         s.sendall(f"GET /{handler} HTTP/1.1\r\nHost: x\r\n\r\n".encode() * 16)
         assert eventually(lambda: open_files(path) > 0)
-        one = most = open_files(path)
+        most = open_files(path)
         for _ in range(25):
             time.sleep(0.02)
             most = max(most, open_files(path))
-        assert most <= max(one, 2), most  # a transfer may use a duplicate
+        assert most <= 2, most  # a transfer may use a duplicate
         head = b""
         while b"\r\n\r\n" not in head:
             head += s.recv(1000)

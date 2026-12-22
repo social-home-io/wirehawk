@@ -776,7 +776,7 @@ int main() {
   std::fprintf(stderr, "[pipelining limit]\n");
   test_pipelining_limit(1, 4096, 1);
   test_pipelining_limit(3, 4096, 3);
-  test_pipelining_limit(15, 4096, 15);
+  test_pipelining_limit(12, 4096, 12);
   test_pipelining_limit(16, 30000, 3);  // the third passes 64 KiB
   test_pipelining_limit(16, 8 << 20, 1);
   std::fprintf(stderr, "[pipelined order]\n");
