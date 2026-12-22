@@ -388,8 +388,9 @@ class Client:
             extra = "; ".join(f"{k}={v}" for k, v in cookies.items())
             existing = merged.get("cookie")
             merged["Cookie"] = f"{existing}; {extra}" if existing else extra
-        if (target.username or target.password) and "authorization" not in merged:
-            merged["Authorization"] = BasicAuth(target.username, target.password).header
+        if target.username or target.password:
+            if "authorization" not in merged:  # an explicit header wins
+                merged["Authorization"] = BasicAuth(target.username, target.password).header
             target = target.without_credentials()
         return Request(
             method=method,
@@ -611,7 +612,9 @@ class Client:
     @staticmethod
     def _redirect_request(request: Request, response: Response) -> Request:
         location = response.headers["location"]
-        url = request.url.join(location)
+        # Neither the server's userinfo nor what a relative Location inherits
+        # from a hand-built URL is ever used or kept.
+        url = request.url.join(location).without_credentials()
         if url.scheme not in ("http", "https"):
             raise InvalidRequestError(f"refusing redirect to {url.scheme!r} URL")
         method = request.method

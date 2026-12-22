@@ -72,6 +72,38 @@ def _shown(url: str) -> str:
     return shown if len(shown) <= _SHOWN_MAX else shown[:_SHOWN_MAX] + "..."
 
 
+#: ``scheme://`` or ``//`` at the start of a URL's text ("user:pw@h" has no scheme).
+_SHOWN_SCHEME = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]*:)?//")
+#: A host and an optional port, as :func:`_display_url` shows them.
+_SHOWN_HOST = re.compile(r"(?:\[[0-9A-Fa-f:.]*\]|[^\s:\[\]\\%]*)(?::[0-9]*)?")
+
+
+def _display_url(url: object) -> str:
+    """``url`` for messages and representations: without userinfo, query and fragment. Never raises.
+
+    Text (a configuration value) is not parsed, as it may be malformed:
+    userinfo becomes ``***``, and so does whatever could be a part of it or of
+    the query. The path is shown.
+    """
+    if isinstance(url, URL):
+        return str(replace(url, username="", password="", query="", fragment=""))
+    if not isinstance(url, str):
+        return f"<{type(url).__name__}>"
+    match = _SHOWN_SCHEME.match(url)
+    scheme = match[0] if match else ""
+    rest = url[len(scheme) :]
+    end = _PATH_END.search(rest)
+    if end is not None:
+        if "@" in rest[end.start() :]:
+            return f"{scheme}***"  # an unencoded "?" or "#" in a password, or "@" in the query
+        rest = rest[: end.start()]
+    _, at, rest = rest.rpartition("@")
+    host, slash, path = rest.partition("/")
+    if not _SHOWN_HOST.fullmatch(host):
+        return f"{scheme}***"  # "user:pw" without a host, for example
+    return f"{scheme}{'***@' if at else ''}{host}{slash}{path}"
+
+
 def _same_authority(authority: str, origin: URL) -> bool:
     """Whether ``authority`` names exactly ``origin``'s host and port as written.
 

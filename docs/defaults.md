@@ -26,7 +26,10 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   with another `Origin` gets 403; one without `Origin`, from a non-browser
   client, is accepted) or check `request.headers["Origin"]` themselves.
 * **Client:** credentials and cookies never follow a redirect to another
-  origin; request method, target and host are validated for every protocol;
+  origin; credentials in a request URL (`https://user:pw@host/`) are removed
+  from it and sent as Basic auth, unless the request has its own
+  `Authorization` header; those in a redirect's `Location` are ignored;
+  request method, target and host are validated for every protocol;
   buffered response bodies are capped by `Limits.max_response_body` and
   decompressed bodies by `Limits.max_decompressed_body` (256 MiB each by
   default; stream larger downloads). The cookie jar parses `Set-Cookie` per RFC 6265
@@ -42,6 +45,9 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   request. Cookies with the same name and different paths are separate;
   `client.cookies.get(name)` returns the first in the jar.
   `cookie_jar=False` turns the jar off.
+* **Secrets in output:** error messages of `raise_for_status()` and the
+  `repr()` of requests, headers, cookies and configuration leave out
+  credentials; see [what is hidden](secrets-in-output).
 * **URLs** are parsed as browsers parse them (the WHATWG URL Standard, with
   the bundled [ada](https://github.com/ada-url/ada) parser), so a URL reaches
   the host a browser would: `\` reads as `/` in http(s) URLs

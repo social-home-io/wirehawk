@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import format_datetime
 from typing import Literal
@@ -111,7 +111,7 @@ class SetCookie:
     """
 
     name: str
-    value: str
+    value: str = field(repr=False)  # often a session token: compared, never shown
     expires: datetime | None = None
     max_age: int | None = None
     domain: str | None = None

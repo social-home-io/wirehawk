@@ -62,7 +62,7 @@ class TLSConfig:
     cert_file: StrPath | None = None
     key_file: StrPath | None = None
     key_password: str | None = field(default=None, repr=False)
-    cert_data: str | None = None
+    cert_data: str | None = field(default=None, repr=False)  # may hold the private key too
     key_data: str | None = field(default=None, repr=False)
     pkcs12_file: StrPath | None = None
     pkcs12_data: bytes | None = field(default=None, repr=False)

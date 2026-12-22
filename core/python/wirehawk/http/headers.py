@@ -9,6 +9,9 @@ __all__ = ["Headers", "HeadersInput"]
 
 HeadersInput: TypeAlias = "Headers | Mapping[str, str] | Iterable[tuple[str, str]] | None"
 
+#: Fields whose values ``repr()`` never shows (lower case).
+_SECRET_FIELDS = frozenset({"authorization", "cookie", "proxy-authorization", "set-cookie"})
+
 
 class Headers(MutableMapping[str, str]):
     """An ordered multi-map of header fields with case-insensitive names.
@@ -16,6 +19,10 @@ class Headers(MutableMapping[str, str]):
     ``headers["Name"]`` returns the first value (all values joined with
     ``", "`` would change semantics for ``Set-Cookie``; use :meth:`get_all`).
     Original name casing is preserved for HTTP/1.1 output.
+
+    ``repr()`` shows ``***`` for the values of ``Authorization``,
+    ``Proxy-Authorization``, ``Cookie`` and ``Set-Cookie``. Any other field is
+    shown as it is, also one that holds a secret (``X-Api-Key``).
     """
 
     __slots__ = ("_items",)
@@ -84,7 +91,7 @@ class Headers(MutableMapping[str, str]):
         return NotImplemented
 
     def __repr__(self) -> str:
-        return f"Headers({self._items!r})"
+        return f"Headers({[(n, '***' if n.lower() in _SECRET_FIELDS else v) for n, v in self._items]!r})"
 
     @overload  # type: ignore[override]  # narrower than MutableMapping.get: values are always str
     def get(self, key: str) -> str | None: ...

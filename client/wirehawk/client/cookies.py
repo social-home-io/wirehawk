@@ -34,7 +34,7 @@ __all__ = ["Cookie", "CookieJar"]
 @dataclass(slots=True)
 class Cookie:
     name: str
-    value: str
+    value: str = field(repr=False)  # often a session token: compared, never shown
     domain: str
     path: str = "/"
     host_only: bool = True
