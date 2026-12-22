@@ -323,9 +323,12 @@ async def test_http3_waiting_for_producer_only_uses_total_timeout(serve, pki):
 
 
 @pytest.mark.parametrize("use_async", [False, True])
-async def test_file_upload_reads_bounded_chunks(peer, tmp_path, use_async):
+@pytest.mark.parametrize("kind", ["raw", "named", "spooled"])
+async def test_file_upload_reads_bounded_chunks(peer, tmp_path, use_async, kind, monkeypatch):
     import io
+    import tempfile
     import threading
+    from functools import partial
 
     path = tmp_path / "data"
     payload = b"x" * (512 * 1024 + 17)
@@ -333,15 +336,21 @@ async def test_file_upload_reads_bounded_chunks(peer, tmp_path, use_async):
     reads = []
     caller = threading.get_ident()
 
-    class File(io.FileIO):
-        def read(self, size=-1):
+    factory = {
+        "raw": partial(io.FileIO, path, "rb"),
+        "named": tempfile.NamedTemporaryFile,
+        "spooled": partial(tempfile.SpooledTemporaryFile, max_size=1024),
+    }[kind]
+    with factory() as file:
+        if kind != "raw":
+            file.write(payload)
+        read = file.read
+
+        def tracked_read(size=-1):
             reads.append((size, threading.get_ident()))
-            return super().read(size)
+            return read(size)
 
-        def __iter__(self):
-            raise AssertionError("binary files must not be read line by line")
-
-    with File(path, "rb") as file:
+        monkeypatch.setattr(file, "read", tracked_read)
         file.seek(3)
         if use_async:
             async with AsyncClient(CFG) as ac:
@@ -375,10 +384,22 @@ async def test_cancel_file_upload_waits_for_read(peer):
             try:
                 await asyncio.wait_for(entered.wait(), 1)
                 task.cancel()
-                await asyncio.sleep(0)
-                assert not task.done()
+                done, _ = await asyncio.wait([task], timeout=0.05)
+                assert not done
             finally:
                 release.set()
             with pytest.raises(asyncio.CancelledError):
                 await task
             assert not file.closed and file.tell() == 5
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_text_upload_requires_binary_mode(tmp_path, use_async):
+    url = "http://127.0.0.1:1/"
+    with (tmp_path / "example").open("w+") as file, pytest.raises(TypeError, match="rb"):
+        if use_async:
+            async with AsyncClient(CFG) as ac:
+                await ac.post(url, content=file)
+        else:
+            with SyncClient(CFG) as sc:
+                sc.post(url, content=file)

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import io
 import time
-from collections.abc import AsyncGenerator, AsyncIterable, Generator, Iterable
-from dataclasses import dataclass
+from collections.abc import AsyncGenerator, AsyncIterable, Callable, Generator, Iterable
+from dataclasses import dataclass, field
 from typing import TypeAlias
 
 from wirehawk import _core
@@ -15,17 +16,18 @@ from wirehawk.exceptions import InvalidRequestError, TotalTimeout
 from wirehawk.http import Headers
 
 _FILE_CHUNK = 256 * 1024
+_FileRead: TypeAlias = Callable[[int], bytes | None]
 
 
-def _read_file(file: io.BufferedIOBase | io.RawIOBase) -> bytes:
-    chunk = file.read(_FILE_CHUNK)
+def _read_file(read: _FileRead) -> bytes:
+    chunk = read(_FILE_CHUNK)
     if chunk is None:
         raise BlockingIOError("non-blocking file is not ready")
     return chunk
 
 
-async def _read_file_async(file: io.BufferedIOBase | io.RawIOBase) -> bytes:
-    pending = asyncio.get_running_loop().run_in_executor(None, _read_file, file)
+async def _read_file_async(read: _FileRead) -> bytes:
+    pending = asyncio.get_running_loop().run_in_executor(None, _read_file, read)
     try:
         return await asyncio.shield(pending)
     except asyncio.CancelledError:
@@ -44,6 +46,16 @@ class UploadBody:
     used: bool = False
     started: bool = False
     remaining: int | None = None
+    _read: _FileRead | None = field(default=None, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        # File wrappers such as NamedTemporaryFile need not inherit IOBase.
+        # Preserve async iteration for sources with a coroutine read method.
+        read = getattr(self.source, "read", None)
+        if callable(read) and not inspect.iscoroutinefunction(read):
+            if isinstance(self.source, io.TextIOBase) or getattr(self.source, "encoding", None) is not None:
+                raise TypeError("open the upload file in binary mode ('rb')")
+            self._read = read
 
     def prepare(self, headers: Headers) -> None:
         if self.used:
@@ -71,17 +83,17 @@ class UploadBody:
             raise InvalidRequestError("stream shorter than Content-Length")
 
     def check_sync(self) -> None:
-        if not isinstance(self.source, Iterable):
+        if self._read is None and not isinstance(self.source, Iterable):
             raise TypeError("SyncClient needs an iterable of bytes, use AsyncClient for async iterables")
 
     def chunks(self) -> Generator[bytes]:
-        assert isinstance(self.source, Iterable)
         self.started = True
-        if isinstance(self.source, (io.BufferedIOBase, io.RawIOBase)):
-            while chunk := _read_file(self.source):
+        if self._read is not None:
+            while chunk := _read_file(self._read):
                 yield self.check(chunk)
             self.finish()
             return
+        assert isinstance(self.source, Iterable)
         iterator = iter(self.source)
         try:
             for chunk in iterator:
@@ -93,9 +105,9 @@ class UploadBody:
                 close()
 
     async def async_chunks(self) -> AsyncGenerator[bytes]:
-        if isinstance(self.source, (io.BufferedIOBase, io.RawIOBase)):
+        if self._read is not None:
             self.started = True
-            while chunk := await _read_file_async(self.source):
+            while chunk := await _read_file_async(self._read):
                 yield self.check(chunk)
             self.finish()
         elif isinstance(self.source, AsyncIterable):
