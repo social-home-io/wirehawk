@@ -1,14 +1,14 @@
 # Everything needed to run the pytest suite against installed wirehawk packages.
 # Used by CI (ci.yml test jobs), by cibuildwheel's wheel tests (core/pyproject.toml)
 # and, through requirements-dev.txt, by local development.
-pytest>=8.0
-pytest-asyncio>=0.24
-pytest-timeout>=2.3
-pytest-xdist>=3.5
-pytest-cov>=6.1  # CI uses --cov-precision for the gate and terminal report.
+pytest>=9.2.0
+pytest-asyncio>=1.5.0
+pytest-timeout>=2.4.0
+pytest-xdist>=3.9.0
+pytest-cov>=7.1.0  # CI uses --cov-precision for the gate and terminal report.
 # Test certificates (tests/conftest.py); also pulled in by aioquic.
-cryptography>=43
+cryptography>=51.0.1
 # Raw HTTP/3 peer for tests/test_http3_hardening.py (skipped if missing, so keep it here).
-aioquic>=1.2
+aioquic>=1.10.0
 # Raw HTTP/2 peer for tests/test_h2_retry.py (skipped if missing).
-h2>=4.1
+h2>=4.4.1
