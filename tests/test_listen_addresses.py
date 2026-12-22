@@ -239,6 +239,7 @@ def test_empty_host_without_ipv6(monkeypatch: pytest.MonkeyPatch, caplog: pytest
 
 def _certificate(address: str, port: int) -> bytes:
     ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     with socket.create_connection((address, port), timeout=5) as raw, ctx.wrap_socket(raw) as s:
