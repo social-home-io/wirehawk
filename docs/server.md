@@ -214,6 +214,12 @@ asyncio code, `SyncServer` from blocking code. Both have the same methods
 (awaited on `AsyncServer`, blocking on `SyncServer`) and both serve every
 execution mode.
 
+Both calls use the configuration of the application. `run_app(app, host=...,
+port=...)` changes only the address of its listener and keeps TLS, HTTP/3 and
+everything else; with several listeners, or together with `config=`, it raises
+`TypeError`. `app.run(config)` and `run_app(app, config=config)` replace the
+whole configuration.
+
 ::::{tab-set}
 
 :::{tab-item} Async

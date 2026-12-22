@@ -58,7 +58,7 @@ and iterate with `for`. See [request bodies and state](requests.md).
 
 | aiohttp | wirehawk | Porting notes |
 | --- | --- | --- |
-| `web.run_app(app)` | `run_app(app)` or `app.run()` | Defaults to `127.0.0.1:8080`. Set the host explicitly for external traffic. |
+| `web.run_app(app)` | `run_app(app)` or `app.run()` | Listens where `ServerConfig.listen` says, by default on `127.0.0.1:8080`. `run_app(app, host=..., port=...)` changes the address only. |
 | `AppRunner` and `TCPSite` | `server = AsyncServer(app)` / `SyncServer(app)` | One object owns binding and lifecycle. Call `await server.start()`, then put `await server.stop()` in a `finally` block. Omit both awaits for sync. |
 | `OSError` when a port is taken | Same | `wirehawk.BindError` is an `OSError` with `errno` set. |
 | `app[key]`, `web.AppKey("db", Database)` | `app[key]`, `AppKey("db", Database)` | Reuse the same key object. `app.state` exposes the underlying mapping. |
