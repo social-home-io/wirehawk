@@ -149,7 +149,10 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   // Returns false when the request has been failed (e.g. bad encoding).
   bool deliver_head(int status, Headers headers, const char* version,
                     std::shared_ptr<const TlsInfo> tls, const std::string& addr, uint16_t port, std::string reason = {});
+  // No more of the body will be sent: a streamed response may go to the caller.
   void upload_complete();
+  // About to be sent again, body included.
+  void restart_upload() { upload_complete_ = false; }
   bool deliver_data(const char* data, size_t n);
   void deliver_end(Error err);
   void fail(Error err);

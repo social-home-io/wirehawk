@@ -40,7 +40,7 @@ class H2ClientConn final : public ClientConn {
     uint32_t v = nghttp2_session_get_remote_settings(ng_, NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS);
     return std::min<size_t>(v, 1u << 20);
   }
-  bool usable() const noexcept override { return ng_ && !closed_ && !goaway_ && !terminating_; }
+  bool usable() const noexcept override { return ng_ && !closed_ && !goaway_ && !terminating_ && !write_error_; }
   void submit(std::shared_ptr<PendingRequest> pr) override;
   void close() override;
 
@@ -108,6 +108,7 @@ class H2ClientConn final : public ClientConn {
   bool reading_ = false, writing_ = false, in_ng_ = false;
   bool closed_ = false, goaway_ = false, terminating_ = false, peer_settings_ = false;
   bool closed_notified_ = false;
+  Error write_error_;  // nothing more can be sent; reported once the read side ends
 };
 
 // ============================================================ nghttp2 glue
@@ -260,7 +261,8 @@ void H2ClientConn::on_read(const asio::error_code& ec, size_t n) {
   reading_ = false;
   if (closed_) return;
   if (ec) {
-    close_now(Error::make(ErrorKind::closed, "connection closed by peer: " + ec.message()));
+    close_now(write_error_ ? write_error_
+                           : Error::make(ErrorKind::closed, "connection closed by peer: " + ec.message()));
     return;
   }
   in_ng_ = true;
@@ -278,7 +280,7 @@ void H2ClientConn::on_read(const asio::error_code& ec, size_t n) {
 }
 
 void H2ClientConn::flush() {
-  if (closed_ || !ng_ || writing_ || in_ng_) return;
+  if (closed_ || !ng_ || writing_ || in_ng_ || write_error_) return;
   in_ng_ = true;
   for (;;) {
     if (batch_.bytes() >= kBatchCap) break;
@@ -308,7 +310,11 @@ void H2ClientConn::on_written(const asio::error_code& ec) {
   for (auto& d : dones) d(ec ? Error::make(ErrorKind::closed, ec.message()) : Error{});
   if (closed_) return;
   if (ec) {
-    close_now(Error::make(ErrorKind::closed, "write failed: " + ec.message()));
+    // The server may have answered and closed: what it sent can still be read.
+    write_error_ = Error::make(ErrorKind::closed, "write failed: " + ec.message());
+    t_->stop_sending();
+    run_pending();
+    maybe_finish();
     return;
   }
   run_pending();
@@ -329,8 +335,8 @@ void H2ClientConn::run_pending() {
 
 void H2ClientConn::maybe_finish() {
   if (closed_ || writing_ || in_ng_ || !ng_) return;
-  if ((goaway_ || terminating_) && streams_.empty()) {
-    close_now(Error::make(ErrorKind::closed, "connection closed (GOAWAY)"));
+  if ((goaway_ || terminating_ || write_error_) && streams_.empty()) {
+    close_now(write_error_ ? write_error_ : Error::make(ErrorKind::closed, "connection closed (GOAWAY)"));
     return;
   }
   if (!nghttp2_session_want_read(ng_) && !nghttp2_session_want_write(ng_))

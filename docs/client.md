@@ -420,6 +420,11 @@ with open("recording.wav", "rb") as audio:
     response = client.post(url, content=audio)
 ```
 
+A server may answer before it has read the whole body, for example with 413 or
+401, and close the connection. The client then returns that answer, also if
+sending the rest failed. It raises `ConnectionClosedError` only if no complete
+answer arrived.
+
 With an async client, use `await client.post(url, content=audio)` inside
 the same file context. For other synchronous iterables, the async client
 calls `next()` on the event loop. Use an async generator for slow sources.

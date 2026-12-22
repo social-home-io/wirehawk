@@ -256,7 +256,8 @@ void H1ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
     auto s = std::static_pointer_cast<H1ClientConn>(weak.lock());
     auto p = wpr.lock();
     if (!s || !p || s->cur_ != p) return;
-    s->fail_current(s->write_deadline_ ? Error::make(ErrorKind::timeout, "write timeout", ErrorDetail::write_timeout)
+    s->fail_current(s->write_error_ && !s->got_bytes_ ? s->write_error_
+                    : s->write_deadline_              ? Error::make(ErrorKind::timeout, "write timeout", ErrorDetail::write_timeout)
                                : Error::make(ErrorKind::timeout, "read timeout", ErrorDetail::read_timeout),
                     true);
   });
@@ -283,9 +284,7 @@ void H1ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
     self->writing_ = false;
     if (self->cur_ != pr_keep) return;
     if (ec) {
-      // The server may have answered early and closed; if a response is
-      // already being parsed let the read side finish it.
-      if (!self->got_bytes_) self->fail_current(Error::make(ErrorKind::closed, "write failed: " + ec.message()), true);
+      self->write_failed(Error::make(ErrorKind::closed, "write failed: " + ec.message()));
       return;
     }
     if (pr_keep->req.upload && !pr_keep->done()) {
@@ -315,12 +314,7 @@ void H1ClientConn::pull_upload() {
     auto done = [s, pr, eof, chunk](const asio::error_code& ec, size_t) {
       if (s->cur_ != pr || pr->done()) return;
       if (ec) {
-        if (s->got_bytes_) {
-          pr->deadline.expire_after(pr->req.read_timeout);
-          s->write_deadline_ = false;
-          return;
-        }
-        s->fail_current(Error::make(ErrorKind::closed, "upload failed: " + ec.message()), true);
+        s->write_failed(Error::make(ErrorKind::closed, "upload failed: " + ec.message()));
       } else if (eof) {
         s->writing_ = s->write_deadline_ = false;
         pr->upload_complete();
@@ -342,6 +336,23 @@ void H1ClientConn::pull_upload() {
     if (chunked) bufs.emplace_back("\r\n", 2);
     s->t_->write(bufs, std::move(done));
   });
+}
+
+void H1ClientConn::write_failed(Error e) {
+  // The server may have answered early (413, 401) and closed. Its answer can
+  // still be in the socket's receive buffer: read until it is complete, or
+  // until the read side ends as well, which fails the request.
+  writing_ = false;
+  keep_alive_ = false;
+  write_error_ = std::move(e);
+  t_->stop_sending();
+  write_deadline_ = false;
+  auto pr = cur_;
+  if (pr->done()) return;
+  pr->deadline.expire_after(pr->req.read_timeout);
+  // A streamed response held back for the upload: the caller has to read it,
+  // or reading would pause for good once enough of it is queued.
+  pr->upload_complete();
 }
 
 void H1ClientConn::do_read() {
@@ -378,11 +389,15 @@ void H1ClientConn::on_read(const asio::error_code& ec, size_t n) {
       closed_ = true;
       t_->close();
       auto o = owner.lock();
-      retry_or_fail(pr, Error::make(ErrorKind::closed, "connection closed before response"), false);
+      retry_or_fail(pr, write_error_ ? write_error_ : Error::make(ErrorKind::closed, "connection closed before response"),
+                    false);
       if (o) o->conn_closed(this);
       return;
     }
-    fail_current(Error::make(ErrorKind::closed, "connection closed before response completed"), true);
+    fail_current(write_error_ && !got_bytes_
+                     ? write_error_
+                     : Error::make(ErrorKind::closed, "connection closed before response completed"),
+                 true);
     return;
   }
   if (!cur_) {

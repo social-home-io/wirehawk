@@ -816,6 +816,7 @@ bool Pool::retry(std::shared_ptr<PendingRequest> pr) {
   if (pr->req.upload && !pr->req.upload->detach_for_retry()) return false;
   ++pr->retries;
   pr->sent_any = false;
+  pr->restart_upload();
   io_.submit([self = shared_from_this(), pr] { self->enqueue(pr); });
   return true;
 }
