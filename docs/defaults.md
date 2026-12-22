@@ -47,7 +47,8 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   `cookie_jar=False` turns the jar off.
 * **Secrets in output:** error messages of `raise_for_status()` and the
   `repr()` of requests, headers, cookies and configuration leave out
-  credentials; see [what is hidden](secrets-in-output).
+  credentials; see [what is hidden](secrets-in-output). `TLSConfig.keylog_file`
+  is off by default and only writes to a [private file](tls-key-log).
 * **URLs** are parsed as browsers parse them (the WHATWG URL Standard, with
   the bundled [ada](https://github.com/ada-url/ada) parser), so a URL reaches
   the host a browser would: `\` reads as `/` in http(s) URLs

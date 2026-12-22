@@ -42,7 +42,8 @@ struct TlsOptions {
   int max_version = 0;  // 0 = highest supported
   std::string ciphers;  // TLS <= 1.2 cipher list; TLS 1.3 suites are fixed
   std::vector<std::string> alpn;  // preference order
-  std::string keylog_file;        // NSS key log (debugging only)
+  // NSS key log (debugging only): a private regular file, see open_keylog().
+  std::string keylog_file;
   bool quic = false;              // configure for QUIC (ngtcp2)
 };
 
@@ -72,6 +73,9 @@ class TlsContext : public std::enable_shared_from_this<TlsContext> {
   // Post-handshake checks (certificate pinning).
   bool verify_peer(SSL* ssl, Error& err) const;
 
+  // Append one line to the key log, if there is one. Any thread, never throws.
+  void write_keylog(const char* line) const noexcept;
+
   static TlsInfo info(SSL* ssl);
   static std::string last_error_string();
 
@@ -79,6 +83,7 @@ class TlsContext : public std::enable_shared_from_this<TlsContext> {
   TlsContext() = default;
   SSL_CTX* ctx_ = nullptr;
   TlsOptions opts_;
+  int keylog_fd_ = -1;  // open as long as the context lives
   std::vector<std::string> alpn_wire_;
   std::vector<std::string> pins_raw_;  // decoded 32-byte digests
 

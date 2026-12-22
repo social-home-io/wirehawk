@@ -339,6 +339,37 @@ with SyncClient(base_url="https://internal.example", verify="ca.pem", cert=("cli
     c.post("/items", json={"name": "x"})
 ```
 
+(tls-key-log)=
+### TLS key log
+
+To decrypt captured traffic with a tool such as Wireshark, set
+`TLSConfig.keylog_file`. The secrets of every TLS session, HTTP/3 included, are
+appended to that file. It is off by default. Use it for debugging only: whoever
+reads the file can decrypt the traffic. It works the same with `SyncClient`,
+`AsyncClient` and the `TLSConfig` of a server listener.
+
+```python
+from wirehawk.client import SyncClient
+from wirehawk.tls import TLSConfig
+
+# mkdir -m 700 ~/tls-debug
+with SyncClient(tls=TLSConfig(keylog_file="/home/me/tls-debug/keys.log")) as c:
+    c.get("https://example.com/")
+```
+
+Put the file in a folder that only you can access, and delete it afterwards. A
+new file is created with mode 0600, whatever the umask. An existing one is
+appended to. It must be a regular file that belongs to the user of the process,
+without access for group or others (`chmod 600 keys.log`) and without other hard
+links. A symbolic link, directory, FIFO or device is refused. Wirehawk
+never changes the permissions of an existing file or truncates it.
+
+A file that is refused or can't be opened raises `TLSError`: in a client on the
+first request, in a server when it starts or reloads its certificates. The file
+stays open as long as its TLS settings are in use, so a file moved or deleted
+meanwhile still gets the secrets. A failed write, such as on a full disk, doesn't affect the
+connection.
+
 ## Async requests, downloads and WebSockets
 
 See [WebSockets](websockets.md) for receive timeouts, heartbeat settings and close codes.

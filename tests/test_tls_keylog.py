@@ -1,0 +1,191 @@
+"""``TLSConfig.keylog_file``: only a private regular file of ours is used, and it gets every session's keys."""
+
+from __future__ import annotations
+
+import gc
+import os
+import re
+import stat
+import subprocess
+import sys
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from wirehawk import TLSError
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
+from wirehawk.tls import TLSConfig
+from wirehawk.web import Application, Response
+
+#: NSS key log lines (label, client random, secret); the test never prints them.
+LINES = re.compile(rb"(?:[A-Z0-9_]+ [0-9a-f]{64} [0-9a-f]+\n)+")
+
+
+def build(path: Path) -> object:
+    return TLSConfig(verify=False, keylog_file=path).build(server=False)
+
+
+def refused(path: Path, reason: str) -> None:
+    with pytest.raises(TLSError, match=reason) as info:
+        build(path)
+    assert "keylog_file" in str(info.value) and str(path) in str(info.value)
+
+
+def private_file(path: Path, content: bytes = b"") -> Path:
+    path.write_bytes(content)
+    path.chmod(0o600)
+    return path
+
+
+def test_new_file_is_private_whatever_the_umask(tmp_path: Path) -> None:
+    path = tmp_path / "keys.log"
+    code = (
+        "import sys; from wirehawk.tls import TLSConfig; "
+        "TLSConfig(verify=False, keylog_file=sys.argv[1]).build(server=False)"
+    )
+    # A child process: the umask belongs to the whole process, its threads included.
+    subprocess.run([sys.executable, "-c", code, str(path)], umask=0o022, check=True, timeout=60)
+    info = path.stat()
+    assert stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size == 0
+
+
+def test_existing_private_file_is_kept(tmp_path: Path) -> None:
+    path = private_file(tmp_path / "keys.log", b"# earlier\n")
+    build(path)
+    assert path.read_bytes() == b"# earlier\n" and stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("mode", [0o644, 0o640, 0o620, 0o601])
+def test_file_open_to_others_is_refused_unchanged(tmp_path: Path, mode: int) -> None:
+    path = private_file(tmp_path / "keys.log", b"# earlier\n")
+    path.chmod(mode)
+    refused(path, "chmod 600")
+    assert path.read_bytes() == b"# earlier\n" and stat.S_IMODE(path.stat().st_mode) == mode
+
+
+def test_links_are_refused(tmp_path: Path) -> None:
+    target = private_file(tmp_path / "target", b"data")
+    symlink, dangling, hardlink = tmp_path / "symlink", tmp_path / "dangling", tmp_path / "hardlink"
+    symlink.symlink_to(target)
+    dangling.symlink_to(tmp_path / "missing")
+    refused(symlink, "cannot open")
+    refused(dangling, "cannot open")
+    assert not (tmp_path / "missing").exists()
+    hardlink.hardlink_to(target)
+    refused(hardlink, "hard link")
+    refused(target, "hard link")
+    assert target.read_bytes() == b"data"
+
+
+def test_directory_and_missing_folder_are_refused(tmp_path: Path) -> None:
+    refused(tmp_path, "cannot open")
+    refused(tmp_path / "missing" / "keys.log", "cannot open")
+
+
+def test_fifo_is_refused_without_waiting_for_a_reader(tmp_path: Path) -> None:
+    path = tmp_path / "fifo"
+    os.mkfifo(path, 0o600)
+    refused(path, "cannot open")  # no reader: a blocking open would wait for one
+    reader = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        refused(path, "regular file")
+    finally:
+        os.close(reader)
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason="only root can create a file of another user")
+def test_file_of_another_user_is_refused(tmp_path: Path) -> None:
+    path = private_file(tmp_path / "keys.log")
+    os.chown(path, 12345, -1)
+    refused(path, "not owned by")
+
+
+def test_no_file_is_created_for_an_invalid_config(tmp_path: Path) -> None:
+    path = tmp_path / "keys.log"
+    with pytest.raises(TLSError):
+        TLSConfig(cert_data="not a certificate", keylog_file=path).build(server=False)
+    assert not path.exists()
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").exists(), reason="needs /proc")
+def test_file_is_closed_with_the_context(tmp_path: Path) -> None:
+    path = tmp_path / "keys.log"
+
+    def descriptors() -> int:
+        links = []
+        for fd in os.listdir("/proc/self/fd"):
+            try:
+                links.append(os.readlink(f"/proc/self/fd/{fd}"))
+            except OSError:  # the listing's own descriptor
+                continue
+        return links.count(str(path))
+
+    context = build(path)
+    assert descriptors() == 1
+    del context
+    gc.collect()
+    assert descriptors() == 0
+
+
+def make_app() -> Application:
+    app = Application()
+
+    @app.get("/")
+    async def index(request: object) -> Response:
+        return Response(text="ok")
+
+    return app
+
+
+async def _get(form: type[SyncClient | AsyncClient], config: ClientConfig, url: str) -> str:
+    if issubclass(form, SyncClient):
+        with form(config) as client:
+            return client.get(url).text
+    async with form(config) as client:
+        return (await client.get(url)).text
+
+
+@pytest.mark.parametrize("form", [SyncClient, AsyncClient])
+@pytest.mark.parametrize("http3", [False, True])
+async def test_client_keys_are_appended(serve, pki, tmp_path: Path, form, http3: bool) -> None:
+    path = private_file(tmp_path / "keys.log", b"# earlier\n")
+    config = ClientConfig(trust_env=False, tls=replace(pki.client_tls(), keylog_file=path))
+    if http3:
+        config = replace(config, http_version=HTTPVersion.HTTP_3)
+    with serve(make_app(), tls=pki.server_tls(), http3=http3) as srv:
+        sizes = [path.stat().st_size]
+        for _ in range(2):  # a new context each time: it appends too
+            assert await _get(form, config, srv.url(host="localhost") + "/") == "ok"
+            sizes.append(path.stat().st_size)
+    assert sizes[0] < sizes[1] < sizes[2]
+    content = path.read_bytes()
+    assert content.startswith(b"# earlier\n") and LINES.fullmatch(content, len(b"# earlier\n"))
+    assert b"\nCLIENT_TRAFFIC_SECRET_0 " in content
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_server_keys_are_logged(serve, pki, tmp_path: Path) -> None:
+    path = tmp_path / "server.log"
+    with serve(make_app(), tls=replace(pki.server_tls(), keylog_file=path)) as srv:
+        with SyncClient(trust_env=False, tls=pki.client_tls()) as client:
+            assert client.get(srv.url(host="localhost") + "/").text == "ok"
+    assert LINES.fullmatch(path.read_bytes()) and stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("form", [SyncClient, AsyncClient])
+async def test_client_reports_a_refused_file(serve, pki, tmp_path: Path, form) -> None:
+    path = private_file(tmp_path / "keys.log")
+    path.chmod(0o644)
+    config = ClientConfig(trust_env=False, tls=replace(pki.client_tls(), keylog_file=path))
+    with serve(make_app(), tls=pki.server_tls()) as srv:
+        with pytest.raises(TLSError, match="keylog_file"):
+            await _get(form, config, srv.url(host="localhost") + "/")
+    assert path.read_bytes() == b""
+
+
+def test_server_with_a_refused_file_does_not_start(serve, pki, tmp_path: Path) -> None:
+    path = private_file(tmp_path / "keys.log")
+    path.chmod(0o644)
+    with pytest.raises(TLSError, match="keylog_file"):
+        with serve(make_app(), tls=replace(pki.server_tls(), keylog_file=path)):
+            pass
