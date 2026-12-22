@@ -162,7 +162,7 @@ void UdpSocket::setup_options() {
 Error UdpSocket::open_bind(const asio::ip::udp::endpoint& ep, bool reuse_port) {
   asio::error_code ec;
   sock_.open(ep.protocol(), ec);
-  if (ec) return Error::make(ErrorKind::invalid, "udp socket: " + ec.message());
+  if (ec) return Error::make_bind("udp socket", ec);
   v6_ = ep.address().is_v6();
   wildcard_ = ep.address().is_unspecified();
   if (v6_) sock_.set_option(asio::ip::v6_only(false), ec);
@@ -178,8 +178,7 @@ Error UdpSocket::open_bind(const asio::ip::udp::endpoint& ep, bool reuse_port) {
   sock_.bind(ep, ec);
   if (ec) {
     close();
-    return Error::make(ErrorKind::invalid, "udp bind " + ep.address().to_string() + ":" +
-                                               std::to_string(ep.port()) + ": " + ec.message());
+    return Error::make_bind("udp bind " + ep.address().to_string() + ":" + std::to_string(ep.port()), ec);
   }
   local_ = SockAddr::from(sock_.local_endpoint(ec));
   setup_options();

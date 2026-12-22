@@ -28,6 +28,7 @@ from . import _core as _core  # explicit re-export: sub-packages use `from wireh
 from ._version import __version__
 from .exceptions import (
     AddressBlockedError,
+    BindError,
     ConnectError,
     ConnectionClosedError,
     ConnectTimeout,
@@ -211,6 +212,7 @@ if not TYPE_CHECKING:
 __all__ = [
     "URL",
     "AddressBlockedError",
+    "BindError",
     "ClientAuth",
     "ConnectError",
     "ConnectTimeout",

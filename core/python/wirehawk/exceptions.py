@@ -12,6 +12,7 @@ from enum import IntEnum
 
 __all__ = [
     "AddressBlockedError",
+    "BindError",
     "ConnectError",
     "ConnectionClosedError",
     "ConnectTimeout",
@@ -49,6 +50,7 @@ class ErrorKind(IntEnum):
     INVALID = 8
     PROXY = 9
     INTERNAL = 10
+    BIND = 11
 
 
 class ErrorDetail(IntEnum):
@@ -155,6 +157,16 @@ class InvalidRequestError(WirehawkError, ValueError):
     """The caller supplied an invalid argument (URL, header, method...)."""
 
 
+class BindError(WirehawkError, OSError):
+    """A server could not listen on a configured address.
+
+    An :class:`OSError` with ``errno`` (``EADDRINUSE``, ``EACCES``, ...) and
+    ``strerror`` (the address and the system's message) set. For a missing
+    permission too it is this class, not :class:`PermissionError`: check
+    ``errno``.
+    """
+
+
 class WebSocketError(WirehawkError):
     """WebSocket protocol error."""
 
@@ -202,12 +214,14 @@ _BY_DETAIL: dict[ErrorDetail, type[WirehawkError]] = {
 }
 
 
-def error_from_native(kind: int, message: str, detail: int = 0) -> WirehawkError:
+def error_from_native(kind: int, message: str, detail: int = 0, os_errno: int = 0) -> WirehawkError:
     """Build the Python exception for a native error (registered with ``_core``)."""
     try:
         k = ErrorKind(kind)
     except ValueError:
         return WirehawkError(message)
+    if k is ErrorKind.BIND:
+        return BindError(os_errno, message)
     try:
         exc_type = _BY_DETAIL.get(ErrorDetail(detail))
     except ValueError:

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import errno
+
 import pytest
 import wirehawk.json as wjson
 from wirehawk.exceptions import (
+    BindError,
     ConnectError,
     ConnectionClosedError,
     ConnectTimeout,
@@ -671,6 +674,13 @@ def test_error_from_native(kind, detail, message, cls):
     err = error_from_native(int(kind), message, int(detail))
     assert type(err) is cls
     assert str(err) == message
+
+
+def test_native_os_error_keeps_errno():
+    err = error_from_native(int(ErrorKind.BIND), "bind h:1: in use", 0, errno.EADDRINUSE)
+    assert type(err) is BindError
+    assert isinstance(err, OSError)
+    assert (err.errno, err.strerror) == (errno.EADDRINUSE, "bind h:1: in use")
 
 
 def test_timeout_errors_are_builtin_timeouts():

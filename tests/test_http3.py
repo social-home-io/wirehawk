@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import socket
 import time
@@ -66,7 +67,7 @@ def test_busy_udp_port_fails_with_a_clear_error(pki):
     (With port 0 the server retries another ephemeral port instead; that race
     cannot be forced from a test.)
     """
-    from wirehawk import WirehawkError
+    from wirehawk import BindError
     from wirehawk.web import ListenConfig, ServerConfig, SyncServer
 
     udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -77,8 +78,9 @@ def test_busy_udp_port_fails_with_a_clear_error(pki):
         server = SyncServer(Application(), cfg)
         # The TCP port of the same number may be taken too (it is not reserved
         # here): either way start must fail and leave nothing running.
-        with pytest.raises(WirehawkError, match="bind"):
+        with pytest.raises(BindError, match="bind") as info:
             server.start()
+        assert info.value.errno == errno.EADDRINUSE
         assert not server.running
     finally:
         udp.close()

@@ -14,9 +14,9 @@ from collections.abc import (
 
 tls_library: str
 
-def set_error_factory(factory: Callable[[int, str, int], BaseException]) -> None:
+def set_error_factory(factory: Callable[[int, str, int, int], BaseException]) -> None:
     """
-    Register factory(kind: int, message: str, detail: int) -> Exception used for native errors.
+    Register factory(kind: int, message: str, detail: int, os_errno: int) -> Exception used for native errors.
     """
 
 class Engine:

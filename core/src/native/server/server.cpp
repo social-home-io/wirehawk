@@ -265,7 +265,7 @@ Error Server::listen(const ListenSpec& spec, uint16_t& bound) {
     auto& io = core_->engine->at(listeners_.size());
     auto l = std::make_shared<TcpListener>(io, core_, spec.tls);
     l->acceptor.open(ep.protocol(), ec);
-    if (ec) return Error::make(ErrorKind::invalid, "socket: " + ec.message());
+    if (ec) return Error::make_bind("socket", ec);
     l->acceptor.set_option(tcp::acceptor::reuse_address(true), ec);
 #if defined(SO_REUSEPORT) && !defined(_WIN32)
     if (spec.reuse_port) {
@@ -275,10 +275,9 @@ Error Server::listen(const ListenSpec& spec, uint16_t& bound) {
 #endif
     if (addr.is_v6()) l->acceptor.set_option(asio::ip::v6_only(false), ec);
     l->acceptor.bind(ep, ec);
-    if (ec)
-      return Error::make(ErrorKind::invalid, "bind " + spec.host + ":" + std::to_string(spec.port) + ": " + ec.message());
+    if (ec) return Error::make_bind("bind " + spec.host + ":" + std::to_string(spec.port), ec);
     l->acceptor.listen(spec.backlog > 0 ? spec.backlog : asio::socket_base::max_listen_connections, ec);
-    if (ec) return Error::make(ErrorKind::invalid, "listen: " + ec.message());
+    if (ec) return Error::make_bind("listen " + spec.host + ":" + std::to_string(spec.port), ec);
     uint16_t port = l->acceptor.local_endpoint().port();
 
     std::shared_ptr<Http3Listener> h3;

@@ -32,6 +32,7 @@ Import the replacements from `wirehawk.web`.
 | `web.Response`, `web.json_response` | `Response`, `json_response` | Keep `text=` for text, `body=` for bytes and `status=` for the HTTP status. |
 | `web.StreamResponse` | `AsyncStreamResponse` / `SyncStreamResponse` | Use these for `prepare(request)`, `write(data)` and `write_eof()`. For an iterable body return `StreamResponse(content=chunks)`. |
 | `web.FileResponse(path)` | `FileResponse(path)` | Return it directly. Only the explicit streaming classes have `prepare()`. |
+| `resp.set_cookie(...)`, `resp.del_cookie(...)` | Same | Both take `secure=`, `httponly=` and `samesite=`. `set_cookie()` defaults to `samesite="Lax"`. |
 | `raise web.HTTPNotFound(text="missing")` | `raise HTTPNotFound(text="missing")` | Common 4xx, 5xx and redirect exceptions keep their names. For success use a response, e.g. `Response(status=204)`. |
 | `@web.middleware` | `Application(middlewares=[check])` | Drop the decorator. Use an async callable in `AUTO`, even around `def` handlers. Use a blocking callable in `THREADED`. Class bases are `AsyncMiddleware` and `SyncMiddleware`. |
 | `web.View` | `AsyncView` / `SyncView` | Register with `app.add_view(path, Item)` or `@app.view(path)`. Methods use `self.request`. See [views](views.md). |
@@ -58,6 +59,7 @@ and iterate with `for`. See [request bodies and state](requests.md).
 | --- | --- | --- |
 | `web.run_app(app)` | `run_app(app)` or `app.run()` | Defaults to `127.0.0.1:8080`. Set the host explicitly for external traffic. |
 | `AppRunner` and `TCPSite` | `server = AsyncServer(app)` / `SyncServer(app)` | One object owns binding and lifecycle. Call `await server.start()`, then put `await server.stop()` in a `finally` block. Omit both awaits for sync. |
+| `OSError` when a port is taken | Same | `wirehawk.BindError` is an `OSError` with `errno` set. |
 | `app[key]`, `web.AppKey("db", Database)` | `app[key]`, `AppKey("db", Database)` | Reuse the same key object. `app.state` exposes the underlying mapping. |
 | `app.on_startup.append(open_db)` | Same | Hooks take the app and may be async or plain functions. |
 | `app.on_shutdown`, `app.on_cleanup` | Same lists of callbacks | Shutdown precedes draining. Cleanup runs in reverse registration order. |
@@ -115,6 +117,7 @@ def fetch_sync(url):
 | --- | --- | --- |
 | `await session.close()` | `await client.close()` / `client.close()` | The client context manager does this for you. |
 | `resp.status` | `resp.status_code` | Server responses still use `.status`. |
+| `resp.cookies["sid"].value`, `morsel["httponly"]` | `resp.cookies["sid"].value`, `cookie.http_only` | Attributes are typed fields: `secure`, `http_only`, `same_site`, `max_age`, `expires`, `path`, `domain`. |
 | `await resp.read()`, `await resp.text()`, `await resp.json()` | `resp.content`, `resp.text`, `resp.json()` | All three are synchronous for buffered bodies, even with `AsyncClient`. |
 | `async for chunk in resp.content.iter_chunked(n)` | `async with client.stream(HTTPMethod.GET, url) as resp:` then `async for chunk in resp.iter_bytes():` | No size argument. Also available are `iter_text()` and `iter_lines()`. For sync use `with` and `for`. |
 | `await resp.read()` on a stream | `await resp.read()` / `resp.read()` | Buffer the stream before accessing `.content`, `.text` or `.json()`. |

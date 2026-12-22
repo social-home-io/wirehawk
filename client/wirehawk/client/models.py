@@ -5,13 +5,14 @@ from __future__ import annotations
 import codecs
 import re
 import warnings
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import timedelta
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Self
 
 from wirehawk.exceptions import WirehawkError
-from wirehawk.http import URL, Address, Headers, http_version_label, reason_phrase
+from wirehawk.http import URL, Address, Headers, SetCookie, http_version_label, reason_phrase
 from wirehawk.http.charset import text_codec
 from wirehawk.json import JSONCodec, default_codec
 from wirehawk.tls import TLSInfo
@@ -142,6 +143,18 @@ class Response:
         if self._headers is None:
             self._headers = Headers._from_list(self._native.headers)
         return self._headers
+
+    @property
+    def cookies(self) -> Mapping[str, SetCookie]:
+        """The cookies this response sets, by name (read-only), parsed from its ``Set-Cookie`` headers.
+
+        Only this response's own: the client's jar is ``client.cookies``, and
+        each redirect in :attr:`history` has its own. Includes cookies the
+        jar refuses and deletions (``max_age=0``). Headers without a usable
+        cookie are skipped; of several cookies with one name the last wins.
+        """
+        parsed = map(SetCookie.parse, self.headers.get_all("set-cookie"))
+        return MappingProxyType({cookie.name: cookie for cookie in parsed if cookie is not None})
 
     @property
     def url(self) -> URL:

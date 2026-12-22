@@ -74,7 +74,7 @@ nb::object make_exception(const wh::Error& e) {
   if (!msg) throw nb::python_error();
   if (g_error_factory) {
     nb::handle f(g_error_factory);
-    return f(static_cast<int>(e.kind), msg, static_cast<int>(e.detail));
+    return f(static_cast<int>(e.kind), msg, static_cast<int>(e.detail), e.os_errno);
   }
   nb::object exc = nb::steal(PyObject_CallFunctionObjArgs(PyExc_RuntimeError, msg.ptr(), nullptr));
   if (!exc) throw nb::python_error();
