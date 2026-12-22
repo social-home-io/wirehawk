@@ -101,7 +101,14 @@ def _same(cls: type[Any], *skip: str) -> dict[str, str]:
 
 SPECS: list[ConfigSpec] = [
     # ----------------------------------------------------------------- server
-    ConfigSpec(ServerLimits, lambda c: c.to_native(), _core.ServerLimits, _same(ServerLimits)),
+    ConfigSpec(
+        ServerLimits,
+        lambda c: c.to_native(),
+        _core.ServerLimits,
+        _same(ServerLimits),
+        convert={"exempt_clients": lambda v: [str(n) for n in v]},
+        values={"client_ipv6_prefix": 56, "exempt_clients": ("10.0.0.0/8",)},
+    ),
     ConfigSpec(
         ServerTimeouts,
         lambda c: c.to_native(),
@@ -117,7 +124,14 @@ SPECS: list[ConfigSpec] = [
         _same(HTTP2Config),
         values={"max_frame_size": 32 * 1024},
     ),
-    ConfigSpec(HTTP3Config, lambda c: c.to_native(False), _core.Http3Settings, _same(HTTP3Config)),
+    ConfigSpec(
+        HTTP3Config,
+        lambda c: c.to_native(False),
+        _core.Http3Settings,
+        _same(HTTP3Config),
+        convert={"alt_svc_port": lambda v: v or 0},
+        values={"alt_svc_port": 443},
+    ),
     ConfigSpec(
         ServerConfig,
         lambda c: c.to_native(),

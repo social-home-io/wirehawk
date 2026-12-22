@@ -219,7 +219,10 @@ void init_server(nb::module_& m) {
       .def_rw("max_body_size", &wh::ServerLimits::max_body_size)
       .def_rw("inline_body_limit", &wh::ServerLimits::inline_body_limit)
       .def_rw("body_high_water", &wh::ServerLimits::body_high_water)
-      .def_rw("max_connections", &wh::ServerLimits::max_connections);
+      .def_rw("max_connections", &wh::ServerLimits::max_connections)
+      .def_rw("max_connections_per_client", &wh::ServerLimits::max_connections_per_client)
+      .def_rw("client_ipv6_prefix", &wh::ServerLimits::client_ipv6_prefix)
+      .def_rw("exempt_clients", &wh::ServerLimits::exempt_clients);
   nb::class_<wh::ServerTimeouts>(m, "ServerTimeouts")
       .def(nb::init<>())
       .def_rw("keepalive", &wh::ServerTimeouts::keepalive)
@@ -251,6 +254,7 @@ void init_server(nb::module_& m) {
       .def_rw("initial_max_data", &wh::Http3Settings::initial_max_data)
       .def_rw("initial_max_stream_data", &wh::Http3Settings::initial_max_stream_data)
       .def_rw("alt_svc_max_age", &wh::Http3Settings::alt_svc_max_age)
+      .def_rw("alt_svc_port", &wh::Http3Settings::alt_svc_port)
       .def_rw("enable_connect_protocol", &wh::Http3Settings::enable_connect_protocol);
   nb::class_<wh::ServerConfig>(m, "ServerConfig")
       .def(nb::init<>())

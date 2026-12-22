@@ -391,6 +391,11 @@ def test_add_static_validates_directory(tmp_path):
         (lambda: HTTP3Config(alt_svc_max_age=-1), "alt_svc_max_age must be >= 0"),
         (lambda: HTTP3Config(initial_max_data=2**62), r"initial_max_data must be < 2\*\*62"),
         (lambda: HTTP3Config(alt_svc_max_age=2**32), r"alt_svc_max_age must be < 2\*\*32"),
+        (lambda: HTTP3Config(alt_svc_port=0), "alt_svc_port out of range: 0"),
+        (lambda: HTTP3Config(alt_svc_port=65536), "alt_svc_port out of range: 65536"),
+        (lambda: ServerLimits(max_connections_per_client=-1), "max_connections_per_client must be >= 0"),
+        (lambda: ServerLimits(client_ipv6_prefix=0), r"client_ipv6_prefix must be in \[1, 128\], got 0"),
+        (lambda: ServerLimits(client_ipv6_prefix=129), r"client_ipv6_prefix must be in \[1, 128\]"),
         (lambda: CompressionConfig(codings=("gzip", "lz4")), r"unsupported codings: \['lz4'\]"),
         (lambda: ServerConfig(listen=()), "at least one ListenConfig"),
         (

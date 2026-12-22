@@ -217,8 +217,16 @@ void H3Listener::accept(const RxPacket& p) {
     tokenlen = hd.tokenlen;
     tt = NGTCP2_TOKEN_TYPE_RETRY;
   }
-  if (!have_odcid && handshaking >= retry_threshold()) {
+  const auto peer = p.remote.endpoint().address();
+  // Without a token the address may be forged: such connections get at most
+  // half of a client's slots, so nobody can use up the slots of another.
+  ClientLimiter::SlotPtr client;
+  if (!have_odcid && (handshaking >= retry_threshold() || !core->clients->acquire(peer, client, true))) {
     send_retry(hd, p);
+    return;
+  }
+  if (have_odcid && !core->clients->acquire(peer, client)) {
+    send_close(hd, p, NGTCP2_CONNECTION_REFUSED);
     return;
   }
   auto c = std::make_shared<H3ServerConn>(shared(), core, io);
@@ -229,7 +237,7 @@ void H3Listener::accept(const RxPacket& p) {
   ++handshaking;
   // Registered even if stop() just began: H3Listener::stop(), queued on this
   // thread, shuts it down like every other connection in `conns`.
-  (void)core->add(c, true);
+  (void)core->add(c, std::move(client), true);
   c->on_datagram(p);
   mark_dirty(c);
 }

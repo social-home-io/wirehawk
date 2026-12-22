@@ -161,6 +161,50 @@ Execution modes: `AUTO` (asyncio loop; `async def` handlers on the loop, plain
 `def` handlers on native worker threads) or `THREADED` (no event loop, lowest
 overhead for blocking code).
 
+(connections-per-client)=
+### Connections per client
+
+`max_connections` is one limit for everybody, so a single client could use it
+up. A server that faces the internet directly should also limit each client:
+
+```python
+ServerLimits(max_connections=10_000, max_connections_per_client=100)
+```
+
+- It counts open TCP and QUIC connections together, including those still in
+  their handshake. One more is refused before the TLS handshake. 0, the default,
+  turns the limit off.
+- A client is one IPv4 address or one IPv6 `/64`, the smallest network that
+  providers usually hand out (`client_ipv6_prefix` changes the size). Many
+  people can share an address, such as those behind a company's NAT, so don't
+  set the limit too low.
+- **Behind a reverse proxy**, all connections come from the proxy's address.
+  Exempt it, or leave the limit off:
+  `exempt_clients=["10.0.0.0/8", "2001:db8::/32"]`. IPv4 clients only match
+  IPv4 networks, also on a listener for both.
+- With several worker processes, each one counts for itself, as for
+  `max_connections`.
+- The address that opened a connection counts, also if a QUIC client later
+  moves to another one. QUIC clients must prove their address once half of the
+  limit is used, so forged packets can't take all the slots of someone else.
+  That costs one more round trip, with a limit of 1 on every QUIC connection.
+
+### HTTP/3 behind another port
+
+Over HTTP/1.1 and HTTP/2, a server with an `http3=True` listener announces
+HTTP/3 in the `Alt-Svc` header, on the port it listens on. If a container or
+firewall publishes another UDP port, name that one, or clients never find it:
+
+```python
+ServerConfig(
+    listen=[ListenConfig(host="0.0.0.0", port=8765, tls=tls, http3=True)],
+    http3=HTTP3Config(alt_svc_port=443),  # published as 443 (TCP and UDP)
+)
+```
+
+It is one port for the whole server. A response that sets its own `Alt-Svc`
+header keeps it.
+
 ## Running the server
 
 `app.run()` (or `run_app(app)`) serves until SIGINT or SIGTERM and is the
