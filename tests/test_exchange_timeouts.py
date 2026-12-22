@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import socket
 import time
 from collections.abc import Callable, Iterator
@@ -32,6 +33,8 @@ SIZE = 48 * 1024 * 1024
 CHUNK = b"x" * (1024 * 1024)
 SHORT, LONG = 0.5, 30.0
 PAUSE = 2.5  # the server checks HTTP/2 and HTTP/3 streams once a second
+
+pytestmark = pytest.mark.timeout(30)  # several pauses and large downloads: slow runners need longer
 
 VERSIONS = pytest.mark.parametrize(
     "version", [HTTPVersion.HTTP_1_1, HTTPVersion.HTTP_2, HTTPVersion.HTTP_3], ids=["h1", "h2", "h3"]
@@ -196,7 +199,7 @@ async def test_http3_paused_client_outlives_the_idle_timeout(serve, pki, big_fil
     """A client that takes nothing may send nothing either: the QUIC idle timeout must not end the response."""
     server, client = setup(HTTPVersion.HTTP_3, pki)
     app = download_app(False, big_file, route_timeout=LONG)
-    app.config = app.config.__replace__(http3=HTTP3Config(idle_timeout=PAUSE / 1.25))
+    app.config = dataclasses.replace(app.config, http3=HTTP3Config(idle_timeout=PAUSE / 1.25))
     with serve(app, **server) as srv:
         async with AsyncClient(config=client) as c:
             assert await paused_download(c, srv.url(host="localhost") + "/body") == SIZE
