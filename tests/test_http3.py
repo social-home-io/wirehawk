@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import os
 import socket
@@ -84,3 +85,36 @@ def test_busy_udp_port_fails_with_a_clear_error(pki):
         assert not server.running
     finally:
         udp.close()
+
+
+# More than the client queues before it stops returning credit (1 MiB), less than a stream's window.
+UNREAD = 3 * 1024 * 1024
+
+
+def _unread_app() -> Application:
+    app = Application()
+
+    @app.get("/")
+    async def index(request: AsyncRequest) -> Response:
+        return Response(body=b"x" * UNREAD)
+
+    return app
+
+
+async def test_unread_responses_do_not_use_up_the_connection_window(serve, pki) -> None:
+    """A response that ends before the caller reads it gives its flow-control credit back."""
+    with serve(_unread_app(), tls=pki.server_tls(), http3=True) as srv:
+        async with AsyncClient(tls=pki.client_tls(), http3=True, http_version=HTTPVersion.HTTP_3) as client:
+            for _ in range(10):  # 30 MiB; the connection's window is 16 MiB
+                async with client.stream("GET", srv.url(host="localhost"), timeout=3) as r:
+                    await asyncio.sleep(0.2)  # all of it arrives
+                    assert sum([len(chunk) async for chunk in r.iter_bytes()]) == UNREAD
+
+
+def test_unread_responses_do_not_use_up_the_connection_window_sync(serve, pki) -> None:
+    with serve(_unread_app(), tls=pki.server_tls(), http3=True) as srv:
+        with SyncClient(tls=pki.client_tls(), http3=True, http_version=HTTPVersion.HTTP_3) as client:
+            for _ in range(10):
+                with client.stream("GET", srv.url(host="localhost"), timeout=3) as r:
+                    time.sleep(0.2)
+                    assert sum(len(chunk) for chunk in r.iter_bytes()) == UNREAD
