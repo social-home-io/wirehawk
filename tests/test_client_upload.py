@@ -297,3 +297,88 @@ async def test_early_response_stops_upload_and_releases_stream(serve, pki, versi
             assert (await client.post(base, content=chunks(), timeout=2)).status_code == 413
             assert stopped.is_set()
             assert (await client.get(base)).content == b"ok"
+
+
+async def test_http3_waiting_for_producer_only_uses_total_timeout(serve, pki):
+    from wirehawk.client import Timeout
+
+    app = Application()
+
+    @app.post("/")
+    async def echo(request):
+        return Response(body=await request.read())
+
+    async def chunks():
+        yield b"a"
+        # The next pull follows the ACK. Pause longer than both phase budgets combined.
+        await asyncio.sleep(0.8)
+        yield b"b"
+
+    cfg = ClientConfig(trust_env=False, tls=pki.client_tls(), http3=True, http_version=HTTPVersion.HTTP_3)
+    with serve(app, tls=pki.server_tls(), http3=True, timeouts=ServerTimeouts(shutdown_grace=0.3)) as srv:
+        async with AsyncClient(cfg) as client:
+            timeout = Timeout(read=0.25, write=0.25, total=5)
+            response = await client.post(srv.url(host="localhost"), content=chunks(), timeout=timeout)
+            assert response.content == b"ab"
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_file_upload_reads_bounded_chunks(peer, tmp_path, use_async):
+    import io
+    import threading
+
+    path = tmp_path / "data"
+    payload = b"x" * (512 * 1024 + 17)
+    path.write_bytes(payload)
+    reads = []
+    caller = threading.get_ident()
+
+    class File(io.FileIO):
+        def read(self, size=-1):
+            reads.append((size, threading.get_ident()))
+            return super().read(size)
+
+        def __iter__(self):
+            raise AssertionError("binary files must not be read line by line")
+
+    with File(path, "rb") as file:
+        file.seek(3)
+        if use_async:
+            async with AsyncClient(CFG) as ac:
+                response = await ac.post(peer, content=file)
+        else:
+            with SyncClient(CFG) as sc:
+                response = sc.post(peer, content=file)
+        assert response.content == payload[3:]
+        assert not file.closed and file.tell() == len(payload)
+    assert [size for size, _ in reads] == [256 * 1024] * 4
+    assert all((thread != caller) == use_async for _, thread in reads)
+
+
+async def test_cancel_file_upload_waits_for_read(peer):
+    import io
+    import threading
+
+    entered = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    release = threading.Event()
+
+    class File(io.BytesIO):
+        def read(self, size=-1):
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(3)
+            return super().read(size)
+
+    async with AsyncClient(CFG) as c:
+        with File(b"hello") as file:
+            task = asyncio.create_task(c.post(peer, content=file))
+            try:
+                await asyncio.wait_for(entered.wait(), 1)
+                task.cancel()
+                await asyncio.sleep(0)
+                assert not task.done()
+            finally:
+                release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert not file.closed and file.tell() == 5

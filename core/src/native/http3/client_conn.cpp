@@ -405,6 +405,10 @@ int H3ClientConn::cb_acked_stream_data_offset(ngtcp2_conn*, int64_t sid, uint64_
     auto& cs = *it->second;
     if (!cs.finished && !cs.head_delivered && !cs.body.empty()) {
       const auto& req = cs.pr->req;
+      // add_ack_offset can synchronously acknowledge the last byte and
+      // request another chunk. Only the total deadline runs while waiting
+      // for the producer, even though cs.body still owns the previous chunk.
+      if (req.upload && !cs.unacked) return 0;
       if (req.read_timeout > 0) cs.pr->deadline.expire_after(req.read_timeout + req.write_timeout);
     }
   }

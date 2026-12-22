@@ -10,7 +10,7 @@ either form.
 from __future__ import annotations
 
 from collections.abc import AsyncIterable
-from typing import assert_type
+from typing import BinaryIO, assert_type
 
 from wirehawk.client import (
     AsyncClient,
@@ -49,11 +49,12 @@ class TokenRefresh(Auth):
             yield request
 
 
-def sync_form() -> None:
+def sync_form(file: BinaryIO) -> None:
     with SyncClient(auth=TokenRefresh()) as client:
         base_url_of(client)
         r = client.get("https://example.com")
         assert_type(r, SyncResponse)
+        assert_type(client.post("https://example.com", content=file), SyncResponse)
         assert_type(client.post("https://example.com", content=iter([b"data"])), SyncResponse)
         assert_type(client.post("https://example.com", json={}), SyncResponse)
         assert_type(client.request("GET", "https://example.com"), SyncResponse)
@@ -82,11 +83,12 @@ def sync_form() -> None:
         client.close()
 
 
-async def async_form(source: AsyncIterable[bytes]) -> None:
+async def async_form(source: AsyncIterable[bytes], file: BinaryIO) -> None:
     async with AsyncClient(auth=TokenRefresh()) as client:
         base_url_of(client)
         r = await client.get("https://example.com")
         assert_type(r, AsyncResponse)
+        assert_type(await client.post("https://example.com", content=file), AsyncResponse)
         assert_type(await client.post("https://example.com", content=source), AsyncResponse)
         assert_type(await client.post("https://example.com", json={}), AsyncResponse)
         assert_type(await client.request("GET", "https://example.com"), AsyncResponse)

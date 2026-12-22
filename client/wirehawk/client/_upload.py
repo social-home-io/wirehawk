@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import time
 from collections.abc import AsyncGenerator, AsyncIterable, Generator, Iterable
 from dataclasses import dataclass
@@ -12,6 +13,27 @@ from wirehawk import _core
 from wirehawk._runtime import LoopBridge
 from wirehawk.exceptions import InvalidRequestError, TotalTimeout
 from wirehawk.http import Headers
+
+_FILE_CHUNK = 256 * 1024
+
+
+def _read_file(file: io.BufferedIOBase | io.RawIOBase) -> bytes:
+    chunk = file.read(_FILE_CHUNK)
+    if chunk is None:
+        raise BlockingIOError("non-blocking file is not ready")
+    return chunk
+
+
+async def _read_file_async(file: io.BufferedIOBase | io.RawIOBase) -> bytes:
+    pending = asyncio.get_running_loop().run_in_executor(None, _read_file, file)
+    try:
+        return await asyncio.shield(pending)
+    except asyncio.CancelledError:
+        # The caller may close or reposition its file as soon as we return.
+        # Wait for the one outstanding read to leave the executor first.
+        await asyncio.gather(pending, return_exceptions=True)
+        raise
+
 
 Content: TypeAlias = bytes | str | Iterable[bytes] | AsyncIterable[bytes]
 
@@ -55,6 +77,11 @@ class UploadBody:
     def chunks(self) -> Generator[bytes]:
         assert isinstance(self.source, Iterable)
         self.started = True
+        if isinstance(self.source, (io.BufferedIOBase, io.RawIOBase)):
+            while chunk := _read_file(self.source):
+                yield self.check(chunk)
+            self.finish()
+            return
         iterator = iter(self.source)
         try:
             for chunk in iterator:
@@ -66,7 +93,12 @@ class UploadBody:
                 close()
 
     async def async_chunks(self) -> AsyncGenerator[bytes]:
-        if isinstance(self.source, AsyncIterable):
+        if isinstance(self.source, (io.BufferedIOBase, io.RawIOBase)):
+            self.started = True
+            while chunk := await _read_file_async(self.source):
+                yield self.check(chunk)
+            self.finish()
+        elif isinstance(self.source, AsyncIterable):
             self.started = True
             iterator = aiter(self.source)
             try:
