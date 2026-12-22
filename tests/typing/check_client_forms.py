@@ -10,8 +10,10 @@ either form.
 from __future__ import annotations
 
 from collections.abc import AsyncIterable, Mapping
+from pathlib import Path
 from typing import BinaryIO, assert_type
 
+from wirehawk import ConnectionPool
 from wirehawk.client import (
     AsyncClient,
     AsyncResponse,
@@ -123,3 +125,14 @@ def misuse(async_response: AsyncResponse) -> None:
 async def async_misuse(sync_response: SyncResponse) -> None:
     async for _chunk in sync_response.iter_bytes():  # type: ignore[attr-defined]
         pass
+
+
+def verify_option(ca: Path) -> None:
+    """``verify=`` is a bool or the path of a CA file."""
+    for value in (True, "ca.pem", ca):
+        SyncClient(verify=value)
+        AsyncClient(verify=value)
+        ConnectionPool(verify=value)
+    SyncClient(verify=None)  # type: ignore[arg-type]
+    AsyncClient(verify=b"ca.pem")  # type: ignore[arg-type]
+    ConnectionPool(verify=1.5)  # type: ignore[arg-type]

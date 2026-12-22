@@ -339,6 +339,19 @@ with SyncClient(base_url="https://internal.example", verify="ca.pem", cert=("cli
     c.post("/items", json={"name": "x"})
 ```
 
+`verify=` takes the path of a CA file (a string or `Path`), `True` or `False`, on
+both clients and `ConnectionPool`. It changes the TLS settings of `config=` or
+`tls=`, whichever the client uses:
+
+| `verify=` | Certificate verification | CA file |
+|---|---|---|
+| a path | On, also if the settings turn it off | This one |
+| `True` | On | As in the settings |
+| `False` | Off | Kept, but not used |
+
+The other settings, such as `check_hostname`, `use_system_store` and
+`pinned_sha256`, stay as they are. Any other value raises `TypeError`.
+
 (tls-key-log)=
 ### TLS key log
 

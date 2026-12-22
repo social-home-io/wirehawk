@@ -29,6 +29,8 @@ class PKI:
     client_key: Path
     other_cert: Path  # valid chain, but only for DNS:other.test
     other_key: Path
+    foreign_cert: Path  # for the same names as server_cert, but not from the CA (self-signed)
+    foreign_key: Path
 
     def server_tls(self, *, client_auth: ClientAuth = ClientAuth.NONE, other_host: bool = False) -> TLSConfig:
         return TLSConfig(
@@ -123,7 +125,7 @@ def pki(tmp_path_factory: pytest.TempPathFactory) -> PKI:
     ca_path, _ = _write(d, "ca", ca_cert, ca_key)
     issuer = (ca_cert, ca_key)
     local = [x509.DNSName("localhost"), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]
-    server, client, other = _key(), _key(), _key()
+    server, client, other, foreign = _key(), _key(), _key(), _key()
     paths = {
         "server": _write(d, "server", _issue("server", server, issuer, san=local, usage=SERVER_AUTH), server),
         "client": _write(d, "client", _issue("client", client, issuer, usage=CLIENT_AUTH), client),
@@ -131,8 +133,9 @@ def pki(tmp_path_factory: pytest.TempPathFactory) -> PKI:
         "other": _write(
             d, "other", _issue("other", other, issuer, san=[x509.DNSName("other.test")], usage=SERVER_AUTH), other
         ),
+        "foreign": _write(d, "foreign", _issue("foreign", foreign, None, san=local, usage=SERVER_AUTH), foreign),
     }
-    return PKI(ca_path, *paths["server"], *paths["client"], *paths["other"])
+    return PKI(ca_path, *paths["server"], *paths["client"], *paths["other"], *paths["foreign"])
 
 
 class ServerThread:

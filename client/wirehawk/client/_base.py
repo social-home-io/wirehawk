@@ -120,9 +120,10 @@ class ClientOptions(ConnectionPoolOptions, total=False):
     """Keyword options of ``SyncClient(...)`` / ``AsyncClient(...)``.
 
     Every :class:`~wirehawk.client.ClientConfig` field (overriding the
-    ``config`` argument), plus requests-style shortcuts: ``verify`` (bool or
-    a CA file), ``cert`` (a file or ``(cert, key[, password])``), ``timeout``
-    as seconds, ``proxy`` as a URL, ``follow_redirects`` and ``max_redirects``.
+    ``config`` argument), plus requests-style shortcuts: ``verify`` (bool, or
+    a CA file, which also turns verification on), ``cert`` (a file or
+    ``(cert, key[, password])``), ``timeout`` as seconds, ``proxy`` as a URL,
+    ``follow_redirects`` and ``max_redirects``.
     """
 
     base_url: str | None

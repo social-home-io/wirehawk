@@ -10,7 +10,7 @@ from typing import TypedDict, Unpack
 
 from wirehawk import _core
 from wirehawk._runtime import EngineProvider, abandon_after_fork, on_fork_child
-from wirehawk.tls import TLSConfig
+from wirehawk.tls import StrPath, TLSConfig
 
 from .addresses import AddressFilter, Resolver
 from .config import ClientConfig, HTTPVersion, Limits, ProxyConfig, TLSContextCache, resolve_config
@@ -96,7 +96,7 @@ class ConnectionPoolOptions(TypedDict, total=False):
     io_threads: int | None
     address_filter: AddressFilter | None
     resolver: Resolver | NativeResolver | None
-    verify: bool | str
+    verify: bool | StrPath
     cert: str | tuple[str, str] | tuple[str, str, str]
 
 
