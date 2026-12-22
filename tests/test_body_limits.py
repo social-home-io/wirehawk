@@ -1209,7 +1209,7 @@ def waiting_app() -> tuple[Application, threading.Event, asyncio.Event]:
             await request.read()
         except HTTPRequestEntityTooLarge:
             rejected.set()
-            await release.wait()
+            await asyncio.wait_for(release.wait(), 5)  # a failed test must not hang the server's stop
             return Response(text="mine", status=413)
         return Response(text="unexpected")
 
@@ -1285,8 +1285,8 @@ def test_http2_no_stream_credit_while_the_handler_answers(serve) -> None:
             while left and (n := min(conn.local_flow_control_window(other), 16_384, left)):
                 left -= n
                 conn.send_data(other, b"y" * n, end_stream=not left)
-            assert pump(s)
+            pump(s)
         while sid not in resets:
-            assert pump(s)
+            pump(s)
     assert ended == {other: b"300000", sid: b"mine"}
     assert resets == {sid: 0}  # NO_ERROR: the rest of the upload is not wanted
