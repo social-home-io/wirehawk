@@ -594,3 +594,58 @@ async def test_idle_connection_of_another_version_makes_room(serve, kind: str) -
     assert got == 200, (got, took)
     assert took < 1.5
     assert used < 1.0  # no busy loop while it waits
+
+
+def make_hold_app(release: threading.Event) -> Application:
+    app = Application()
+
+    @app.get("/")
+    async def index(request: AsyncRequest) -> WebResponse:
+        return WebResponse(text=request.http_version)
+
+    @app.get("/hold")
+    async def hold(request: AsyncRequest) -> WebResponse:
+        while not release.is_set():
+            await asyncio.sleep(0.01)
+        return WebResponse(text=request.http_version)
+
+    @app.get("/short")
+    async def short(request: AsyncRequest) -> WebResponse:
+        await asyncio.sleep(0.5)
+        return WebResponse(text=request.http_version, headers={"Connection": "close"})
+
+    return app
+
+
+@pytest.mark.parametrize("version", [None, HTTPVersion.HTTP_1_1], ids=["auto", "h1"])
+async def test_origin_that_spoke_http2_still_dials_http1_one_by_one(serve, kind: str, version: Any) -> None:
+    """Over cleartext these requests get HTTP/1.1: one dial does not serve (or time out) all of them."""
+    release = threading.Event()
+    with serve(make_hold_app(release)) as srv:
+        async with driver(kind, limits=Limits(max_connections=1), timeout=Timeout(connect=0.5, pool=8)) as c:
+            await c.start(srv.url(), http_version=HTTPVersion.HTTP_2)
+            tasks = [c.start(srv.url() + "/short", http_version=HTTPVersion.HTTP_1_1)]  # in place of the HTTP/2 one
+            await asyncio.sleep(0.1)
+            tasks += [c.start(srv.url() + "/hold", http_version=version) for _ in range(4)]
+            await asyncio.sleep(1.5)  # /short closed its connection, the next one is held
+            release.set()
+            assert [(await t).http_version for t in tasks] == ["HTTP/1.1"] * 5
+
+
+async def test_dial_starts_no_connect_timeout_of_another_version(serve, pki, kind: str) -> None:
+    """The HTTP/2 dial of an older request cannot serve HTTP/1.1 ones: they still wait for a slot."""
+    release = threading.Event()
+    config: dict[str, Any] = {"http3": False, "tls": pki.client_tls(), "timeout": Timeout(connect=0.7, pool=8)}
+    h1 = {"http_version": HTTPVersion.HTTP_1_1}
+    with serve(make_hold_app(release), tls=pki.server_tls()) as srv:
+        url = srv.url(host="localhost")
+        async with driver(kind, limits=Limits(max_connections=2), **config) as c:
+            assert (await c.start(url)).http_version == "HTTP/2"
+            tasks = [c.start(url + "/hold", **h1), c.start(url + "/short", **h1)]  # no slot left
+            await asyncio.sleep(0.2)
+            tasks.append(c.start(url + "/hold"))  # dials once /short closed its connection
+            await asyncio.sleep(0.1)
+            tasks += [c.start(url, **h1) for _ in range(2)]
+            await asyncio.sleep(1.5)
+            release.set()
+            assert [(await t).http_version for t in tasks] == ["HTTP/1.1", "HTTP/1.1", "HTTP/2", "HTTP/1.1", "HTTP/1.1"]

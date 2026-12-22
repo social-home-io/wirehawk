@@ -107,7 +107,9 @@ RequestHandlePtr Pool::request(ClientRequest req, ResponseCb user_cb) {
       cb(nullptr, Error::make(ErrorKind::invalid, "no TLS context configured"));
       return;
     }
-    // Grouped apart: its dials serve only such requests, and no other dial serves it.
+    // Grouped apart: a dial for another version, or for a request of the other
+    // kind, may not serve it, so it must not count (nor time out) as its dial.
+    if (req.version) req.origin.pin_id.insert(0, "v" + std::to_string(req.version) + ",");
     if (req.fresh_connection) req.origin.pin_id.insert(0, "fresh,");
     auto pr = std::make_shared<PendingRequest>(self->io_, std::move(req), std::move(cb));
     handle->pr_ = pr;
@@ -334,8 +336,10 @@ void Pool::dispatch(Host& h) {
     const bool pinned = !front.origin.pin.empty();
     auto cit = h.connecting_by_pin.find(g.pin);
     const size_t connecting = cit == h.connecting_by_pin.end() ? 0 : cit->second;
+    // An origin that spoke HTTP/2 once does so again only if the dial offers it.
+    const bool dials_h2 = front.version == 2 || (front.version == 0 && h.origin.secure() && opts_.http2);
     const bool multiplexed = !opts_.force_close && !front.fresh_connection &&
-                             (h.h2_known || (mode == Dial::auto_ && use_h3(h, front.version, pinned)));
+                             ((h.h2_known && dials_h2) || (mode == Dial::auto_ && use_h3(h, front.version, pinned)));
     size_t want_new;
     if (multiplexed)
       want_new = connecting == 0 ? 1 : 0;  // one multiplexed connection is enough
