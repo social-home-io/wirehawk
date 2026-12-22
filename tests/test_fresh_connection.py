@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import random
 import socket
 import threading
 import time
@@ -180,15 +181,59 @@ def test_limits_evict_an_idle_connection(serve, pki, version, limit) -> None:
 
 @pytest.mark.parametrize("limit", ["max_connections", "max_connections_per_host"])
 async def test_limits_wait_for_a_busy_connection(serve, limit) -> None:
+    app, hold = make_app(), threading.Event()
+
+    @app.get("/hold")
+    async def held(request: AsyncRequest) -> Response:
+        while not hold.is_set():
+            await asyncio.sleep(0.01)
+        return Response(text=f"{request.remote_address.port}")
+
     config = ClientConfig(trust_env=False, limits=Limits(pool_shards=1, **{limit: 1}))
-    with serve(make_app()) as srv:
+    with serve(app) as srv:
         async with AsyncClient(config=config) as c:
-            slow = asyncio.create_task(c.get(srv.url() + "/slow"))
+            busy = asyncio.create_task(c.get(srv.url() + "/hold"))
             await asyncio.sleep(0.1)
             with pytest.raises(PoolTimeout):
                 await c.get(srv.url() + "/peer", fresh_connection=True, timeout=Timeout(pool=0.1))
-            fresh = await c.get(srv.url() + "/peer", fresh_connection=True)
-            assert port(fresh.text) != (await slow).text
+            fresh = asyncio.create_task(c.get(srv.url() + "/peer", fresh_connection=True))
+            await asyncio.sleep(0.1)
+            hold.set()
+            assert port((await fresh).text) != (await busy).text
+
+
+@pytest.mark.parametrize(
+    "special",
+    [{"fresh_connection": True}, {"http_version": HTTPVersion.HTTP_2}],
+    ids=["fresh", "h2"],
+)
+async def test_origins_do_not_wait_for_each_other(serve, special) -> None:
+    """The oldest request cannot use the connection that becomes idle; a younger one leaves it to another origin."""
+    config = ClientConfig(trust_env=False, limits=Limits(pool_shards=1, max_connections=1), timeout=Timeout(pool=3))
+    with serve(make_app()) as one, serve(make_app()) as two:
+        async with AsyncClient(config=config) as c:
+            tasks = []
+            for url, options in (
+                (one.url() + "/slow", {}),
+                (one.url() + "/peer", special),
+                (two.url() + "/peer", {}),
+                (one.url() + "/peer", {}),
+            ):
+                tasks.append(asyncio.create_task(c.get(url, **options)))
+                await asyncio.sleep(0.05)
+            assert [r.status_code for r in await asyncio.gather(*tasks)] == [200] * 4
+
+
+async def test_mixed_requests_at_the_limit(serve) -> None:
+    config = ClientConfig(trust_env=False, limits=Limits(pool_shards=1, max_connections=2), timeout=Timeout(pool=8))
+    rng = random.Random(104)
+    with serve(make_app()) as a, serve(make_app()) as b, serve(make_app()) as d:
+        async with AsyncClient(config=config) as c:
+            got = await asyncio.gather(
+                *(c.get(rng.choice([a, b, d]).url() + "/peer", fresh_connection=rng.random() < 0.5) for _ in range(200))
+            )
+            assert {r.status_code for r in got} == {200}
+            assert connections(c) <= 2
 
 
 async def test_cancelled_request_leaves_no_connection(serve, pki) -> None:

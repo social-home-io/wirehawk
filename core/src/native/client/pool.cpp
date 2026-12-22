@@ -107,7 +107,7 @@ RequestHandlePtr Pool::request(ClientRequest req, ResponseCb user_cb) {
       cb(nullptr, Error::make(ErrorKind::invalid, "no TLS context configured"));
       return;
     }
-    // Its dials serve no other request, and no other dial serves it.
+    // Grouped apart: its dials serve only such requests, and no other dial serves it.
     if (req.fresh_connection) req.origin.pin_id.insert(0, "fresh,");
     auto pr = std::make_shared<PendingRequest>(self->io_, std::move(req), std::move(cb));
     handle->pr_ = pr;
@@ -314,11 +314,8 @@ void Pool::dispatch(Host& h) {
     ++progress_;
     best->submit(std::move(pr));
   }
-  if (yielded) {
-    mark_starved(h);
-    wake_starved();
-    return;
-  }
+  // (Not empty after a yield. An older request here that cannot use the idle
+  // connection still gets its dial below, else both origins wait for each other.)
   if (h.waiting.empty()) return;
 
   // Need more connections: sized per pin, since a connection dialled for one
@@ -459,6 +456,10 @@ void Pool::dispatch(Host& h) {
       wake_starved();  // in case the slot is left for an origin queued earlier
       return;
     }
+  }
+  if (yielded) {
+    mark_starved(h);
+    wake_starved();
   }
 }
 

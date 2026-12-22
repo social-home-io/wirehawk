@@ -273,7 +273,8 @@ HTTP/2 and HTTP/3 connections carry one request each).
 A server may close an idle connection at the very moment the client sends the
 next request on it. The client repeats such a request itself if its method is
 idempotent (`GET`, `PUT`, `DELETE`, ...) and its body can be sent again;
-otherwise it raises `ConnectionClosedError`. If the caller cannot repeat it
+otherwise it raises `ConnectionClosedError`, unless the server never got the
+request. If the caller cannot repeat it
 either, as with live audio, use a connection of its own:
 
 ```python
