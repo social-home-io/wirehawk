@@ -1,7 +1,9 @@
 // ClientLimiter: which addresses are one client, and which are exempt.
+#include <atomic>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "server/client_limit.hpp"
@@ -69,25 +71,48 @@ int main() {
     auto l = limiter(3);
     const auto a = ip("192.0.2.1");
     ClientLimiter::SlotPtr s[4];
-    CHECK(!l->crowded(a));
     CHECK(l->acquire(a, s[0]) && l->acquire(a, s[1]) && l->acquire(a, s[2]) && !l->acquire(a, s[3]) && !s[3]);
     s[1].reset();
     CHECK(l->acquire(a, s[3]));
+    s[0].reset();
+    CHECK(l->acquire(a, s[2]));  // replaces the slot it held, which is given back
+    CHECK(l->acquire(a, s[0]) && !l->acquire(a, s[1]));
     l.reset();
   }
-  {
+  {  // Unverified addresses get half of the slots, counting all connections.
     auto l = limiter(4);
     const auto a = ip("192.0.2.1");
-    ClientLimiter::SlotPtr s1, s2;
-    CHECK(!l->crowded(a) && l->acquire(a, s1));
-    CHECK(!l->crowded(a) && l->acquire(a, s2));
-    CHECK(l->crowded(a) && !l->crowded(ip("192.0.2.2")));
+    ClientLimiter::SlotPtr s[5];
+    CHECK(l->acquire(a, s[0]) && l->acquire(a, s[1], true) && !l->acquire(a, s[2], true) && !s[2]);
+    CHECK(l->acquire(ip("192.0.2.2"), s[4], true));
+    CHECK(l->acquire(a, s[2]) && l->acquire(a, s[3]));
+    ClientLimiter::SlotPtr one;
+    CHECK(!limiter(1)->acquire(a, one, true));
+    CHECK(limiter(1, {"192.0.2.0/24"})->acquire(a, one, true) && !one);
   }
-  CHECK(limiter(1)->crowded(ip("192.0.2.1")));
+  {  // Several listeners at once don't take more than that either.
+    auto l = limiter(4);
+    std::atomic<int> held{0}, most{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t)
+      threads.emplace_back([&] {
+        for (int i = 0; i < 20000; ++i) {
+          ClientLimiter::SlotPtr s;
+          if (!l->acquire(ip("192.0.2.1"), s, true)) continue;
+          int now = ++held, seen = most.load();
+          while (now > seen && !most.compare_exchange_weak(seen, now)) {
+          }
+          std::this_thread::yield();
+          --held;
+        }
+      });
+    for (auto& t : threads) t.join();
+    CHECK(most.load() <= 2);
+  }
   {
     auto l = limiter(0);
-    ClientLimiter::SlotPtr s1;
-    CHECK(!l->enabled() && !l->crowded(ip("192.0.2.1")) && l->acquire(ip("192.0.2.1"), s1) && !s1);
+    ClientLimiter::SlotPtr s;
+    CHECK(!l->enabled() && l->acquire(ip("192.0.2.1"), s) && l->acquire(ip("192.0.2.1"), s, true) && !s);
   }
 
   for (const char* bad : {"", "10.0.0.0", "10.0.0.0/", "10.0.0.0/33", "::/129", "10.0.0.0/8x", "x/8", "10.0.0.0/-1"}) {

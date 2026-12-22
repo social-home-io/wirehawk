@@ -19,6 +19,7 @@ from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
 from wirehawk.web import (
     Application,
     AsyncRequest,
+    ExecutionConfig,
     ExecutionMode,
     HTTP3Config,
     ListenConfig,
@@ -198,7 +199,7 @@ def test_forged_quic_addresses_take_at_most_half_of_the_slots(serve, pki):
             udp.send(initial(port))
             kinds.append(pull_quic_header(Buffer(data=udp.recv(65536)), host_cid_length=8).packet_type)
         wait_until(lambda: srv.server.connection_count == 2)
-        assert QuicPacketType.RETRY in kinds
+        assert kinds.count(QuicPacketType.RETRY) >= 1 and set(kinds) <= {QuicPacketType.INITIAL, QuicPacketType.RETRY}
         # The client itself still gets in, over HTTP/3 (after a Retry) and TCP.
         for version in (HTTPVersion.HTTP_3, HTTPVersion.HTTP_2):
             cfg = ClientConfig(
@@ -206,6 +207,32 @@ def test_forged_quic_addresses_take_at_most_half_of_the_slots(serve, pki):
             )
             with SyncClient(config=cfg) as c:
                 assert c.get(srv.url(host="localhost") + "/").status_code == 200
+
+
+def test_forged_quic_addresses_on_two_listeners(pki):
+    """Each listener has its own I/O thread: together they still accept only half of the slots."""
+    listener = ListenConfig(port=0, tls=pki.server_tls(), http3=True)
+    config = ServerConfig(
+        listen=(listener, listener),
+        limits=ServerLimits(max_connections_per_client=2),
+        execution=ExecutionConfig(io_threads=2),
+    )
+    for _ in range(10):
+        server = SyncServer(make_app(), config)
+        server.start()
+        try:
+            ports = [a.port for a in server.addresses]
+            packets = [(initial(port), port) for port in ports]
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                udp.settimeout(5)
+                for data, port in packets:
+                    udp.sendto(data, ("127.0.0.1", port))
+                answered = set()
+                while len(answered) < 2:
+                    answered.add(udp.recvfrom(65536)[1][1])
+            assert server.connection_count == 1
+        finally:
+            server.stop()
 
 
 def test_http3_is_refused_at_the_limit(serve, pki):
@@ -230,6 +257,9 @@ def test_config():
             ServerLimits(exempt_clients=[bad])
     with pytest.raises(TypeError, match="not a string"):
         ServerLimits(exempt_clients="10.0.0.0/8")
+    for wrong in (5, b"\x0a\x00\x00\x00", ("10.0.0.0", 8)):
+        with pytest.raises(TypeError, match="expected a network"):
+            ServerLimits(exempt_clients=[wrong])
 
 
 # ---------------------------------------------------------------- Alt-Svc

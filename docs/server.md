@@ -166,12 +166,14 @@ ServerLimits(max_connections=10_000, max_connections_per_client=100)
   set the limit too low.
 - **Behind a reverse proxy**, all connections come from the proxy's address.
   Exempt it, or leave the limit off:
-  `exempt_clients=["10.0.0.0/8", "2001:db8::/32"]`.
+  `exempt_clients=["10.0.0.0/8", "2001:db8::/32"]`. IPv4 clients only match
+  IPv4 networks, also on a listener for both.
 - With several worker processes, each one counts for itself, as for
   `max_connections`.
 - The address that opened a connection counts, also if a QUIC client later
   moves to another one. QUIC clients must prove their address once half of the
   limit is used, so forged packets can't take all the slots of someone else.
+  That costs one more round trip, with a limit of 1 on every QUIC connection.
 
 ### HTTP/3 behind another port
 
@@ -185,6 +187,9 @@ ServerConfig(
     http3=HTTP3Config(alt_svc_port=443),  # published as 443 (TCP and UDP)
 )
 ```
+
+It is one port for the whole server. A response that sets its own `Alt-Svc`
+header keeps it.
 
 ## Running the server
 

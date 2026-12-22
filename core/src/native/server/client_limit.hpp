@@ -52,24 +52,22 @@ class ClientLimiter : public std::enable_shared_from_this<ClientLimiter> {
 
   bool enabled() const noexcept { return limit_ != 0; }
 
-  // False: `a` has as many connections as it may. An unlimited client gets no slot.
-  [[nodiscard]] bool acquire(const asio::ip::address& a, SlotPtr& slot) {
-    if (unlimited(a)) return true;
-    const Client c = client(a);
-    std::lock_guard lk(mu_);
-    size_t& n = counts_[c];  // a full client has an entry already
-    if (n >= limit_) return false;
-    slot = std::make_shared<Slot>(shared_from_this(), c);
-    ++n;
+  // False: `a` has as many connections as it may; `slot` is left alone. An
+  // unlimited client gets no slot. `unverified`: the address may be forged,
+  // so this connection may not take `a` past half of its limit.
+  [[nodiscard]] bool acquire(const asio::ip::address& a, SlotPtr& slot, bool unverified = false) {
+    SlotPtr taken;
+    if (!unlimited(a)) {
+      const Client c = client(a);
+      std::lock_guard lk(mu_);
+      auto it = counts_.find(c);
+      if ((it == counts_.end() ? 0 : it->second) >= (unverified ? limit_ / 2 : limit_)) return false;
+      if (it == counts_.end()) it = counts_.emplace(c, 0).first;
+      taken = std::make_shared<Slot>(shared_from_this(), c);
+      ++it->second;
+    }
+    slot = std::move(taken);  // unlocked: this may give back the slot it held
     return true;
-  }
-
-  // Another connection would take `a` past half of its limit.
-  bool crowded(const asio::ip::address& a) {
-    if (unlimited(a)) return false;
-    std::lock_guard lk(mu_);
-    auto it = counts_.find(client(a));
-    return ((it == counts_.end() ? 0 : it->second) + 1) > limit_ / 2;
   }
 
  private:

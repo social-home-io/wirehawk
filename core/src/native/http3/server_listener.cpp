@@ -220,12 +220,12 @@ void H3Listener::accept(const RxPacket& p) {
   const auto peer = p.remote.endpoint().address();
   // Without a token the address may be forged: such connections get at most
   // half of a client's slots, so nobody can use up the slots of another.
-  if (!have_odcid && (handshaking >= retry_threshold() || core->clients->crowded(peer))) {
+  ClientLimiter::SlotPtr client;
+  if (!have_odcid && (handshaking >= retry_threshold() || !core->clients->acquire(peer, client, true))) {
     send_retry(hd, p);
     return;
   }
-  ClientLimiter::SlotPtr client;
-  if (!core->clients->acquire(peer, client)) {
+  if (have_odcid && !core->clients->acquire(peer, client)) {
     send_close(hd, p, NGTCP2_CONNECTION_REFUSED);
     return;
   }

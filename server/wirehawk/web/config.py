@@ -107,6 +107,8 @@ def _positive(name: str, value: float, *, allow_zero: bool = False) -> None:
 
 
 def _network(value: str | IPv4Network | IPv6Network) -> IPv4Network | IPv6Network:
+    if not isinstance(value, (str, IPv4Network, IPv6Network)):  # ip_network() also takes numbers and bytes
+        raise TypeError(f"exempt_clients: expected a network such as '10.0.0.0/8', got {value!r}")
     try:
         network = ip_network(value)
     except ValueError as exc:
@@ -284,7 +286,8 @@ class HTTP3Config:
     initial_max_stream_data: int = 1024 * 1024
     alt_svc_max_age: int = 86400
     #: The UDP port that ``Alt-Svc`` tells clients to use, if a container or
-    #: firewall publishes another one than the listener's. ``None``: the listener's.
+    #: firewall publishes another one than the listener's. ``None``: that of the
+    #: first HTTP/3 listener. One port for the whole server.
     alt_svc_port: int | None = None
     enable_connect_protocol: bool = True  # RFC 9220 WebSockets over HTTP/3
 
