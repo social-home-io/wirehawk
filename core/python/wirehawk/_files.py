@@ -144,7 +144,9 @@ class AsyncFileReader(FileReader):
             self._eligible = True
 
     def _submit(self, size: int) -> int:
-        if self._eligible and (self.ring is None or self.ring.loop is not asyncio.get_running_loop()):
+        if self._eligible and (
+            self.ring is None or self.ring.ring.fd < 0 or self.ring.loop is not asyncio.get_running_loop()
+        ):
             self.ring = _ring()
             self._eligible = self.ring is not None
         if self.ring is not None and not self.ring.busy:

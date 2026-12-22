@@ -58,6 +58,7 @@ class FileRing {
     if (io_uring_submit(&ring_) != 1) {
       // Never resubmit the rejected SQE. Let earlier submissions finish.
       failed_ = true;
+      retire_if_idle();
       return -1;
     }
     pending_[slot] = std::move(buffer);
@@ -98,6 +99,7 @@ class FileRing {
       }
     }
     int n = consume();
+    retire_if_idle();
     auto buffer = std::exchange(pending_[slot], nb::bytes());
     if (n >= 0) {
       if (static_cast<size_t>(n) == buffer.size()) return buffer;
@@ -129,6 +131,13 @@ class FileRing {
     front_ = nullptr;
     --count_;
     return n;
+  }
+
+  void retire_if_idle() {
+    if (failed_ && count_ == 0) {
+      io_uring_queue_exit(&ring_);
+      active_ = false;
+    }
   }
 
   void abandon() {

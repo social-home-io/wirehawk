@@ -276,3 +276,24 @@ async def test_repeated_cancellation_does_not_cancel_shared_completion():
     future.set_result(b"ok")
     with pytest.raises(asyncio.CancelledError):
         await task
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="io_uring is Linux-only")
+async def test_reader_reacquires_retired_queue(tmp_path, monkeypatch):
+    class Ring:
+        fd = 123
+
+        def submit(self, fd, offset, size):
+            assert self.fd >= 0
+            self.fd = -1
+            return -1
+
+    monkeypatch.setattr(_files, "_ring", lambda: _files._Queue(Ring()))
+    path = tmp_path / "input"
+    path.write_bytes(b"abcd")
+    with path.open("rb") as file:
+        reader = _files.AsyncFileReader(file)
+        assert await reader.read(2) == b"ab"
+        first = reader.ring
+        assert await reader.read(2) == b"cd"
+        assert reader.ring is not first

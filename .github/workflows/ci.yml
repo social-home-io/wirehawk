@@ -76,6 +76,7 @@ jobs:
           core/build/libcxx/test_h2_server notls
       - name: File I/O measurements on macOS
         if: ${{ matrix.os == 'macos-15' && matrix.python == '3.14' }}
+        shell: bash
         run: python benchmarks/file_paths.py | tee -a "$GITHUB_STEP_SUMMARY"
       - name: _core.pyi matches the built extension
         if: ${{ matrix.os == 'ubuntu-latest' && matrix.python == '3.14' }}
