@@ -9,6 +9,7 @@ import itertools
 import logging
 import os
 import signal
+import socket
 import sys
 import threading
 import time
@@ -17,13 +18,13 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
-from wirehawk import _core
+from wirehawk import InvalidRequestError, _core
 from wirehawk._runtime.bridge import LoopBridge
 from wirehawk._runtime.engine import EngineProvider
 from wirehawk.http import Address
 
 from ._dispatch import AsyncDispatcher, ThreadedDispatcher, _handler_thread
-from .config import ExecutionMode, ListenConfig, ServerConfig
+from .config import ExecutionMode, ListenConfig, ServerConfig, ip_version
 from .middleware import _is_async_middleware
 
 if TYPE_CHECKING:
@@ -34,6 +35,20 @@ if TYPE_CHECKING:
 __all__ = ["AsyncServer", "BoundAddress", "Server", "SyncServer", "run_app"]
 
 log = logging.getLogger("wirehawk.web")
+
+
+def _listen_addresses(host: str, *, ipv6_only: bool) -> list[str]:
+    """The IP addresses of a :attr:`ListenConfig.host`: itself, all interfaces, or all a name resolves to."""
+    if not host:
+        return ["::"] if ipv6_only else ["::", "0.0.0.0"]
+    if ip_version(host):
+        return [host]
+    family = socket.AF_INET6 if ipv6_only else socket.AF_UNSPEC
+    try:
+        found = socket.getaddrinfo(host, None, family, socket.SOCK_STREAM)
+    except (OSError, UnicodeError) as exc:  # UnicodeError: not a host name at all
+        raise InvalidRequestError(f"cannot resolve listen host {host}: {exc}") from exc
+    return [str(sockaddr[0]) for *_, sockaddr in found]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -272,16 +287,21 @@ class Server:
         self._tls_reload_pending = False  # the files are read from here on
         for spec in self.config.listen:
             tls = self.config.build_tls(spec)
-            port = native.listen(
-                spec.host,
+            port, skipped = native.listen(
+                _listen_addresses(spec.host, ipv6_only=spec.ipv6_only),
                 spec.port,
                 tls.tcp,
                 reuse_port=spec.reuse_port,
                 backlog=spec.backlog,
                 http3=spec.http3,
                 quic_tls=tls.quic,
+                ipv6_only=spec.ipv6_only,
             )
-            self.addresses.append(BoundAddress(spec.host, port, scheme=spec.scheme, http3=spec.http3))
+            host = spec.host or ("0.0.0.0" if "::" in skipped else "::")
+            if spec.host:  # without a host, a machine without IPv6 is fine
+                for address in skipped:
+                    log.warning("not listening on %s (%s): this machine does not have the address", address, host)
+            self.addresses.append(BoundAddress(host, port, scheme=spec.scheme, http3=spec.http3))
 
     def _engine(self) -> _core.Engine:
         return EngineProvider.dedicated(self.config.execution.resolved_io_threads)

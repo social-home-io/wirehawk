@@ -118,10 +118,14 @@ class PyServer {
     if (pool_) pool_->stop();
   }
 
-  uint16_t listen(const std::string& host, uint16_t port, std::shared_ptr<wh::TlsContext> tls, bool reuse_port,
-                  int backlog, bool http3, std::shared_ptr<wh::TlsContext> quic_tls) {
+  // The port, and the addresses the machine doesn't have.
+  std::pair<uint16_t, std::vector<std::string>> listen(std::vector<std::string> addresses, uint16_t port,
+                                                       std::shared_ptr<wh::TlsContext> tls, bool reuse_port,
+                                                       int backlog, bool http3,
+                                                       std::shared_ptr<wh::TlsContext> quic_tls, bool ipv6_only) {
     wh::ListenSpec spec;
-    spec.host = host;
+    spec.addresses = std::move(addresses);
+    spec.ipv6_only = ipv6_only;
     spec.port = port;
     spec.tls = std::move(tls);
     spec.reuse_port = reuse_port;
@@ -129,13 +133,14 @@ class PyServer {
     spec.http3 = http3;
     spec.quic_tls = std::move(quic_tls);
     uint16_t bound = 0;
+    std::vector<std::string> skipped;
     wh::Error e;
     {
       nb::gil_scoped_release r;
-      e = srv_->listen(spec, bound);
+      e = srv_->listen(spec, bound, &skipped);
     }
     if (e) raise_error(e);
-    return bound;
+    return {bound, std::move(skipped)};
   }
   void start() { srv_->start(); }
   void set_tls(const std::vector<std::pair<std::shared_ptr<wh::TlsContext>, std::shared_ptr<wh::TlsContext>>>& tls) {
@@ -318,9 +323,9 @@ void init_server(nb::module_& m) {
            nb::sig("def __init__(self, engine: Engine, config: ServerConfig, "
                    "handler: collections.abc.Callable[[Exchange], object], bridge: Bridge | None, "
                    "workers: int = 0) -> None"))
-      .def("listen", &PyServer::listen, nb::arg("host"), nb::arg("port"), nb::arg("tls").none(),
+      .def("listen", &PyServer::listen, nb::arg("addresses"), nb::arg("port"), nb::arg("tls").none(),
            nb::arg("reuse_port") = false, nb::arg("backlog") = 1024, nb::arg("http3") = false,
-           nb::arg("quic_tls").none() = nb::none())
+           nb::arg("quic_tls").none() = nb::none(), nb::arg("ipv6_only") = false)
       .def("start", &PyServer::start)
       .def("set_tls", &PyServer::set_tls, nb::arg("contexts"),
            nb::sig("def set_tls(self, contexts: collections.abc.Sequence[tuple[TlsContext | None, "

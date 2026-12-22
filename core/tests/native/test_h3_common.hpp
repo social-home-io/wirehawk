@@ -113,7 +113,7 @@ struct TestServer {
     cfg.http3.enabled = true;
     server = std::make_unique<Server>(engine, std::move(cfg), std::move(h));
     ListenSpec spec;
-    spec.host = host;
+    spec.addresses = {host};
     spec.http3 = true;
     spec.quic_tls = std::move(quic_tls);
     Error err = server->listen(spec, port);
