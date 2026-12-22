@@ -17,7 +17,7 @@ from aioquic.h3.connection import H3_ALPN, FrameType, H3Connection, encode_frame
 from aioquic.h3.events import HeadersReceived
 from aioquic.quic.configuration import QuicConfiguration
 from wirehawk import ReadTimeout
-from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient, Timeout
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, Limits, SyncClient, Timeout
 
 # RFC 9204: set the table's capacity to 4096, insert "x-late: yes" with a literal name.
 INSERT = b"\x3f\xe1\x1f" + b"\x46x-late" + b"\x03yes"
@@ -40,8 +40,11 @@ class Encoder:
 class Server(QuicConnectionProtocol):
     """``/blocked/<n>``: the response is complete before the header fields it refers to are inserted.
 
-    They follow after n / 10 seconds. Anything else gets an ordinary response.
+    They follow after n / 10 seconds, for ``/blocked`` with the next ``/insert``.
+    Anything else gets an ordinary response.
     """
+
+    connections = 0
 
     h3: H3Connection | None = None
     inserted = False
@@ -50,14 +53,17 @@ class Server(QuicConnectionProtocol):
         if self.h3 is None:
             self.h3 = H3Connection(self._quic)
             self.h3._encoder = Encoder()
+            Server.connections += 1
         for ev in self.h3.handle_event(event):
             if isinstance(ev, HeadersReceived):
                 path = dict(ev.headers)[b":path"].decode()
-                blocked = re.fullmatch(r"/blocked/(\d+)", path)
+                blocked = re.fullmatch(r"/blocked(?:/(\d+))?", path)
                 block = BLOCKED if blocked else PLAIN
                 frames = encode_frame(FrameType.HEADERS, block) + encode_frame(FrameType.DATA, BODY)
                 self._quic.send_stream_data(ev.stream_id, frames, end_stream=True)
-                if blocked:
+                if path == "/insert":
+                    self.insert()
+                elif blocked and blocked[1]:
                     asyncio.get_running_loop().call_later(int(blocked[1]) / 10, self.insert)
         self.transmit()
 
@@ -79,8 +85,14 @@ async def server(pki) -> AsyncIterator[str]:
         srv.close()
 
 
-def client_config(pki) -> ClientConfig:
-    return ClientConfig(trust_env=False, tls=pki.client_tls(), http3=True, http_version=HTTPVersion.HTTP_3)
+def client_config(pki, **limits: int) -> ClientConfig:
+    return ClientConfig(
+        trust_env=False,
+        tls=pki.client_tls(),
+        http3=True,
+        http_version=HTTPVersion.HTTP_3,
+        limits=Limits(**limits),
+    )
 
 
 async def test_blocked_response_is_delivered_after_its_stream_closed(pki) -> None:
@@ -105,12 +117,40 @@ async def test_given_up_blocked_response(pki) -> None:
     """Timed out or cancelled while blocked: the late header fields find nothing, the connection goes on."""
     async with server(pki) as url, AsyncClient(config=client_config(pki)) as c:
         assert (await c.get(url + "/")).content == BODY
-        cancelled = asyncio.create_task(c.get(f"{url}/blocked/8"))
+        cancelled = asyncio.create_task(c.get(url + "/blocked"))
         with pytest.raises(ReadTimeout):
-            await c.get(f"{url}/blocked/8", timeout=Timeout(read=0.3))
+            await c.get(url + "/blocked", timeout=Timeout(read=0.3))
         cancelled.cancel()
         with pytest.raises(asyncio.CancelledError):
             await cancelled
-        await asyncio.sleep(0.8)
-        r = await c.get(f"{url}/blocked/0")
+        assert (await c.get(url + "/insert")).content == BODY
+        r = await c.get(url + "/blocked")
         assert (r.content, r.headers["x-late"]) == (BODY, "yes")
+
+
+@pytest.mark.parametrize("upload", [False, True], ids=["closed", "open"])
+async def test_given_up_blocked_responses_do_not_add_up(pki, upload) -> None:
+    """The fields never arrive: more requests than streams may be blocked (100) are given up on one connection.
+
+    With an unfinished upload the stream itself is still open at that time.
+    """
+
+    async def stalled() -> AsyncIterator[bytes]:
+        yield b"x"
+        await asyncio.sleep(60)
+
+    Server.connections = 0
+    config = client_config(pki, pool_shards=1, max_connections=1)
+    async with server(pki) as url, AsyncClient(config=config) as c:
+        assert (await c.get(url + "/")).content == BODY
+        for _ in range(3):
+            tasks = [
+                asyncio.create_task(c.post(url + "/blocked", content=stalled() if upload else None)) for _ in range(50)
+            ]
+            await asyncio.sleep(0.4)
+            for task in tasks:
+                task.cancel()
+            got = await asyncio.gather(*tasks, return_exceptions=True)
+            assert {type(e) for e in got} == {asyncio.CancelledError}
+            assert (await c.get(url + "/")).content == BODY
+        assert Server.connections == 1
