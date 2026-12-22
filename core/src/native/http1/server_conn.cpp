@@ -1157,12 +1157,18 @@ void H1ServerConn::linger_half_close() {
 
 void H1ServerConn::on_linger_read(const asio::error_code& ec, size_t n) {
   if (!lingering_) return;
-  // EOF (the client closed), an error, or enough
-  if (ec || (n >= linger_left_ && !unsent_output(t_->socket().native_handle()))) {
+  if (ec) {  // EOF (the client closed) or an error
     finish_linger();
     return;
   }
-  linger_left_ -= std::min(n, linger_left_);
+  // Input counts once the response has left (on_linger_deadline() bounds the time until then).
+  if (!unsent_output(t_->socket().native_handle())) {
+    if (n >= linger_left_) {
+      finish_linger();
+      return;
+    }
+    linger_left_ -= n;
+  }
   rbeg_ = rend_ = 0;
   linger_read();
 }

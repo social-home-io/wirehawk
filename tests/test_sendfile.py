@@ -76,12 +76,18 @@ def make_app(path: Path) -> Application:
 def open_files(path: Path) -> int:
     """How many descriptors of this process refer to `path`."""
     want = path.stat()
-    n = 0
-    for fd in os.listdir("/dev/fd"):  # Linux and macOS
-        with contextlib.suppress(OSError):
-            st = os.fstat(int(fd))
-            n += (st.st_dev, st.st_ino) == (want.st_dev, want.st_ino)
-    return n
+
+    def scan() -> int:
+        n = 0
+        for fd in os.listdir("/dev/fd"):  # Linux and macOS
+            with contextlib.suppress(OSError):
+                st = os.fstat(int(fd))
+                n += (st.st_dev, st.st_ino) == (want.st_dev, want.st_ino)
+        return n
+
+    # One scan misses a file handed over meanwhile: its duplicate is not in
+    # the listing yet and the listed descriptor is closed already.
+    return max(scan(), scan())
 
 
 def eventually(cond: Callable[[], bool], timeout: float = 5.0) -> bool:
@@ -364,7 +370,9 @@ def test_unread_upload_does_not_cut_the_response(serve, path, data, mode, handle
         assert out.endswith(data[-1000:])
 
 
-def test_unread_upload_and_a_stalled_client_end_with_the_write_timeout(serve, path, mode) -> None:
+@pytest.mark.parametrize("size", [1_500_000, SIZE], ids=["fits-the-socket", "large"])
+def test_unread_upload_and_a_stalled_client_end_with_the_write_timeout(serve, path, mode, size) -> None:
+    os.truncate(path, size)
     with serve(_app_ignoring_uploads(path), timeouts=ServerTimeouts(write=1)) as srv, _connect(srv) as s:
         with contextlib.suppress(OSError):
             s.settimeout(3)
