@@ -217,7 +217,11 @@ class ServerTimeouts:
 
     keepalive: float = 75.0
     request_header: float = 30.0
+    #: A body read waits this long for the client; also per route (``body_read_timeout``)
+    #: and request (``Request.set_body_read_timeout()``).
     body_read: float = 60.0
+    #: The client may take none of a response for this long; also per route
+    #: (``write_timeout``) and response (``StreamResponse.write_timeout``).
     write: float = 60.0
     tls_handshake: float = 10.0
     shutdown_grace: float = 10.0  # time in-flight requests get on shutdown

@@ -81,6 +81,7 @@ struct SStream {
   h2::DoneFn head_done, finish_done;
 
   Clock::time_point begin_at, last_in, last_out;
+  double write_timeout = 0;  // the exchange's, once the response starts; <= 0: none
 };
 
 // --------------------------------------------------------------- exchange
@@ -158,6 +159,8 @@ struct H2ServerSession::Impl {
   bool linger_half_closed = false;
   size_t linger_left = 0;
   Clock::time_point write_started;
+  // The most patient response with data in `batch` (<= 0: none has any).
+  double batch_write_timeout = 0;
   Clock::time_point rst_window{};
   uint32_t rst_count = 0;
 
@@ -198,6 +201,7 @@ struct H2ServerSession::Impl {
   }
   void update_timer();
   void on_timer();
+  double stalled_write_limit() const;
   // GOAWAY (INTERNAL_ERROR), then close once it is written: an application
   // dropping the whole connection (Exchange::abort(true)). A peer that does
   // not read is cut off by the write timeout like any stalled connection.

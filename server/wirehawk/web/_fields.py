@@ -1,10 +1,11 @@
-"""RFC 9110 field syntax checks for headers the server is told to send."""
+"""Checks of what applications set: RFC 9110 field syntax of headers, timeouts."""
 
 from __future__ import annotations
 
+import math
 import re
 
-__all__ = ["is_token", "valid_field_value", "valid_reason"]
+__all__ = ["check_timeout", "is_token", "valid_field_value", "valid_reason"]
 
 #: RFC 9110 5.6.2 token (a field name).
 _TOKEN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
@@ -18,6 +19,15 @@ _FIELD_VALUE = re.compile(
 _ASCII_FIELD_VALUE = re.compile(r"(?:[\x21-\x7e](?:[\t\x20-\x7e]*[\x21-\x7e])?)?")
 #: Reason phrase (RFC 9112 4): HTAB, SP, VCHAR, obs-text.
 _BAD_REASON = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f]")
+
+
+def check_timeout(name: str, seconds: object) -> float:
+    """Validate a timeout: a finite number of seconds above 0."""
+    if not isinstance(seconds, (int, float)) or isinstance(seconds, bool):
+        raise TypeError(f"{name} must be a number of seconds, got {type(seconds).__name__}")
+    if not 0 < seconds < math.inf:
+        raise ValueError(f"{name} must be a finite number of seconds > 0, got {seconds!r}")
+    return float(seconds)
 
 
 def is_token(name: object) -> bool:

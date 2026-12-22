@@ -1112,7 +1112,7 @@ class _ScriptedExchange:
         self.aborted = 0
         self.responses: list[int] = []
 
-    def respond(self, status: int, headers: object, body: object) -> bool:
+    def respond(self, status: int, headers: object, body: object, write_timeout: float | None = None) -> bool:
         self.responses.append(status)
         return True
 
@@ -1181,7 +1181,7 @@ async def test_async_dispatch_reraises_fatal_exceptions(kind: type[BaseException
 
 
 class _DisconnectedExchange(_ScriptedExchange):
-    def respond(self, status: int, headers: object, body: object) -> bool:
+    def respond(self, status: int, headers: object, body: object, write_timeout: float | None = None) -> bool:
         super().respond(status, headers, body)
         raise BrokenPipeError
 

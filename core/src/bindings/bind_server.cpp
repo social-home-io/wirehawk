@@ -2,6 +2,8 @@
 #include "bind_common.hpp"
 
 #include <fcntl.h>
+#include <nanobind/stl/optional.h>
+#include <optional>
 #include <utility>
 #include "server/server.hpp"
 #include "worker_pool.hpp"
@@ -191,6 +193,13 @@ void op_async(std::shared_ptr<Bridge> b, nb::handle fut, Op&& op) {
   });
 }
 
+// Claims the response for this caller; only then does its write timeout count.
+bool claim_response(wh::Exchange& ex, std::optional<double> write_timeout) {
+  if (!ex.try_claim_response()) return false;
+  if (write_timeout) ex.set_write_timeout(*write_timeout);
+  return true;
+}
+
 template <class Op>
 void op_sync(Op&& op) {
   auto slot = std::make_shared<wh::SyncSlot<wh::Error>>();
@@ -375,6 +384,11 @@ void init_server(nb::module_& m) {
       .def_prop_ro("max_body_size", [](const wh::Exchange& e) { return e.body_limit(); })
       .def("set_max_body_size", [](wh::Exchange& e, uint64_t n) { return e.set_body_limit(n); }, nb::arg("size"),
            "Change the body cap (0 = unlimited); False once the body was taken or read.")
+      // Timeouts in seconds; the exchange starts with the server's.
+      .def_prop_ro("body_read_timeout", [](const wh::Exchange& e) { return e.body_timeout(); })
+      .def("set_body_read_timeout", [](wh::Exchange& e, double s) { e.set_body_timeout(s); }, nb::arg("seconds"))
+      .def("set_write_timeout", [](wh::Exchange& e, double s) { e.set_write_timeout(s); }, nb::arg("seconds"),
+           "For a response that brings no write timeout of its own.")
       .def_prop_ro("remote", [](const wh::Exchange& e) { return nb::make_tuple(e.peer.address, e.peer.port); },
                    nb::for_getter(nb::sig("def remote(self, /) -> tuple[str, int]")))
       .def_prop_ro("tls", [](const wh::Exchange& e) -> nb::object {
@@ -382,7 +396,7 @@ void init_server(nb::module_& m) {
         return nb::cast(*e.peer.tls);
       }, nb::for_getter(nb::sig("def tls(self, /) -> TlsInfo | None")))
       .def("respond", [](ExPtr ex, int status, nb::handle headers, nb::handle body,
-                         std::shared_ptr<Bridge> bridge, nb::handle on_head) {
+                         std::shared_ptr<Bridge> bridge, nb::handle on_head, std::optional<double> write_timeout) {
         check_status(status);
         wh::Headers h = response_headers(headers);
         wh::Payload p = to_payload(body);
@@ -395,30 +409,34 @@ void init_server(nb::module_& m) {
             bridge->post([cb, sent = !e] { cb->get()(sent); });
           };
         }
-        if (!ex->try_claim_response()) return false;
+        if (!claim_response(*ex, write_timeout)) return false;
         ex->respond(status, std::move(h), std::move(p), std::move(done), /*notify_head=*/true);
         return true;
       }, nb::arg("status"), nb::arg("headers"), nb::arg("body").none(),
-         nb::arg("bridge") = nb::none(), nb::arg("on_head") = nb::none(),
+         nb::arg("bridge") = nb::none(), nb::arg("on_head") = nb::none(), nb::arg("write_timeout") = nb::none(),
          nb::sig("def respond(self, status: int, headers: " WH_HEADERS ", body: " WH_BODY
-                 " | None, bridge: Bridge | None = None, on_head: collections.abc.Callable[[bool], None] | None = None) -> bool"))
-      .def("start_response", [](ExPtr ex, int status, nb::handle headers, std::shared_ptr<Bridge> b, nb::handle fut) {
+                 " | None, bridge: Bridge | None = None, on_head: collections.abc.Callable[[bool], None] | None = None, "
+                 "write_timeout: float | None = None) -> bool"))
+      .def("start_response", [](ExPtr ex, int status, nb::handle headers, std::shared_ptr<Bridge> b, nb::handle fut,
+                                std::optional<double> write_timeout) {
         check_status(status);
         wh::Headers h = response_headers(headers);
-        if (!ex->try_claim_response()) return false;
+        if (!claim_response(*ex, write_timeout)) return false;
         op_async(b, fut, [&](wh::Exchange::DoneCb cb) { ex->start_response(status, std::move(h), std::move(cb)); });
         return true;
       }, nb::arg("status"), nb::arg("headers"), nb::arg("bridge"), nb::arg("future").none(),
+         nb::arg("write_timeout") = nb::none(),
          nb::sig("def start_response(self, status: int, headers: " WH_HEADERS ", bridge: Bridge, future: "
-                 WH_FUTURE("None") " | None) -> bool"))
-      .def("start_response_sync", [](ExPtr ex, int status, nb::handle headers) {
+                 WH_FUTURE("None") " | None, write_timeout: float | None = None) -> bool"))
+      .def("start_response_sync", [](ExPtr ex, int status, nb::handle headers, std::optional<double> write_timeout) {
         check_status(status);
         wh::Headers h = response_headers(headers);
-        if (!ex->try_claim_response()) return false;
+        if (!claim_response(*ex, write_timeout)) return false;
         op_sync([&](wh::Exchange::DoneCb cb) { ex->start_response(status, std::move(h), std::move(cb)); });
         return true;
-      }, nb::arg("status"), nb::arg("headers"),
-         nb::sig("def start_response_sync(self, status: int, headers: " WH_HEADERS ") -> bool"))
+      }, nb::arg("status"), nb::arg("headers"), nb::arg("write_timeout") = nb::none(),
+         nb::sig("def start_response_sync(self, status: int, headers: " WH_HEADERS
+                 ", write_timeout: float | None = None) -> bool"))
       .def("write", [](ExPtr ex, nb::handle data, std::shared_ptr<Bridge> b, nb::handle fut) {
         wh::Payload p = to_payload(data, /*borrow_small=*/true);
         op_async(b, fut, [&](wh::Exchange::DoneCb cb) { ex->write(std::move(p), std::move(cb)); });
@@ -430,29 +448,32 @@ void init_server(nb::module_& m) {
       }, nb::arg("data"), nb::sig("def write_sync(self, data: " WH_BODY ") -> None"))
       .def_prop_ro("can_send_file", &wh::Exchange::can_send_file)
       .def("respond_file", [](ExPtr ex, int status, nb::handle headers, FileRange& file, std::shared_ptr<Bridge> b,
-                              nb::handle fut) {
+                              nb::handle fut, std::optional<double> write_timeout) {
         check_status(status);
         wh::Headers h = response_headers(headers);
-        if (!ex->try_claim_response()) return false;
+        if (!claim_response(*ex, write_timeout)) return false;
         auto f = file.take();
         op_async(b, fut, [&](wh::Exchange::DoneCb cb) {
           ex->respond_file(status, std::move(h), std::move(f), std::move(cb));
         });
         return true;
       }, nb::arg("status"), nb::arg("headers"), nb::arg("file"), nb::arg("bridge"), nb::arg("future"),
+         nb::arg("write_timeout") = nb::none(),
          nb::sig("def respond_file(self, status: int, headers: " WH_HEADERS ", file: FileRange, bridge: Bridge, "
-                 "future: " WH_FUTURE("None") ") -> bool"))
-      .def("respond_file_sync", [](ExPtr ex, int status, nb::handle headers, FileRange& file) {
+                 "future: " WH_FUTURE("None") ", write_timeout: float | None = None) -> bool"))
+      .def("respond_file_sync", [](ExPtr ex, int status, nb::handle headers, FileRange& file,
+                                   std::optional<double> write_timeout) {
         check_status(status);
         wh::Headers h = response_headers(headers);
-        if (!ex->try_claim_response()) return false;
+        if (!claim_response(*ex, write_timeout)) return false;
         auto f = file.take();
         op_sync([&](wh::Exchange::DoneCb cb) {
           ex->respond_file(status, std::move(h), std::move(f), std::move(cb));
         });
         return true;
-      }, nb::arg("status"), nb::arg("headers"), nb::arg("file"),
-         nb::sig("def respond_file_sync(self, status: int, headers: " WH_HEADERS ", file: FileRange) -> bool"))
+      }, nb::arg("status"), nb::arg("headers"), nb::arg("file"), nb::arg("write_timeout") = nb::none(),
+         nb::sig("def respond_file_sync(self, status: int, headers: " WH_HEADERS
+                 ", file: FileRange, write_timeout: float | None = None) -> bool"))
       .def("finish", [](ExPtr ex, nb::handle trailers, std::shared_ptr<Bridge> b, nb::handle fut) {
         wh::Headers t = response_headers(trailers);
         op_async(b, fut, [&](wh::Exchange::DoneCb cb) { ex->finish(std::move(t), std::move(cb)); });

@@ -138,6 +138,7 @@ void Impl::respond(int32_t id, int status, Headers headers, Payload body, h2::Do
   }
   s->head_only = f.no_content;
   s->resp_started = true;
+  s->write_timeout = s->ex->write_timeout();
   (notify_head ? s->head_done : s->finish_done) = std::move(done);
   bool with_body = !s->head_only && body.size > 0;
   if (with_body) s->out.push(std::move(body), nullptr);
@@ -170,6 +171,7 @@ void Impl::start_response(int32_t id, int status, Headers headers, h2::DoneFn do
   }
   s->head_only = f.no_content;
   s->resp_started = true;
+  s->write_timeout = s->ex->write_timeout();
   s->out_remaining = f.no_content ? -1 : f.content_length;
   s->head_done = std::move(done);
   if (s->head_only) s->out_eof = true;

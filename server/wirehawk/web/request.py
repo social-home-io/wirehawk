@@ -16,6 +16,7 @@ from wirehawk.tls import TLSInfo
 from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocketConfig
 
 from ._channel import AsyncChannel, SyncChannel
+from ._fields import check_timeout
 from .exceptions import HTTPBadRequest, HTTPUnsupportedMediaType
 from .forms import FormData
 from .keys import RequestKey, RequestState
@@ -310,6 +311,25 @@ class Request:
         """
         if not self._channel.exchange.set_max_body_size(_check_body_size(size)):
             raise RuntimeError("the body cap cannot change once the request body was read")
+
+    # ------------------------------------------------------------ body read timeout
+    @property
+    def body_read_timeout(self) -> float:
+        """Seconds a body read waits for the client before it fails.
+
+        The route's ``body_read_timeout`` if it has one, else the server's
+        ``ServerTimeouts.body_read``, unless changed by :meth:`set_body_read_timeout`.
+        """
+        return self._channel.exchange.body_read_timeout
+
+    def set_body_read_timeout(self, seconds: float) -> None:
+        """Change how long a body read of this request waits for the client.
+
+        It bounds a stall, not the whole upload: every received piece starts
+        it again. It applies from the next read on that has to wait. A read
+        that times out raises :class:`wirehawk.exceptions.ReadTimeout`.
+        """
+        self._channel.exchange.set_body_read_timeout(check_timeout("body_read_timeout", seconds))
 
     def _body_too_large(self) -> bool:
         """The declared ``Content-Length`` exceeds the body cap."""
