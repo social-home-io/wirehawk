@@ -33,6 +33,7 @@ Import the replacements from `wirehawk.web`.
 | `web.StreamResponse` | `AsyncStreamResponse` / `SyncStreamResponse` | Use these for `prepare(request)`, `write(data)` and `write_eof()`. For an iterable body return `StreamResponse(content=chunks)`. |
 | `web.FileResponse(path)` | `FileResponse(path)` | Return it directly. Only the explicit streaming classes have `prepare()`. |
 | `resp.set_cookie(...)`, `resp.del_cookie(...)` | Same | Both take `secure=`, `httponly=` and `samesite=`. `set_cookie()` defaults to `samesite="Lax"`. |
+| `resp.cookies["sid"]["max-age"]` | `resp.cookies["sid"].max_age` | Read-only mapping of name to `SetCookie`; change cookies with `set_cookie()` and `del_cookie()`. |
 | `raise web.HTTPNotFound(text="missing")` | `raise HTTPNotFound(text="missing")` | Common 4xx, 5xx and redirect exceptions keep their names. For success use a response, e.g. `Response(status=204)`. |
 | `@web.middleware` | `Application(middlewares=[check])` | Drop the decorator. Use an async callable in `AUTO`, even around `def` handlers. Use a blocking callable in `THREADED`. Class bases are `AsyncMiddleware` and `SyncMiddleware`. |
 | `web.View` | `AsyncView` / `SyncView` | Register with `app.add_view(path, Item)` or `@app.view(path)`. Methods use `self.request`. See [views](views.md). |
@@ -60,6 +61,7 @@ and iterate with `for`. See [request bodies and state](requests.md).
 | --- | --- | --- |
 | `web.run_app(app)` | `run_app(app)` or `app.run()` | Listens where `ServerConfig.listen` says, by default on `127.0.0.1:8080`. `run_app(app, host=..., port=...)` changes the address only. |
 | `AppRunner` and `TCPSite` | `server = AsyncServer(app)` / `SyncServer(app)` | One object owns binding and lifecycle. Call `await server.start()`, then put `await server.stop()` in a `finally` block. Omit both awaits for sync. |
+| `TCPSite(runner, "::", port)` | `ListenConfig(host="::", port=port, ipv6_only=True)` | Without `ipv6_only`, `"::"` also takes IPv4 connections. For IPv6 and IPv4 use `host=""`, like `host=None` in aiohttp. |
 | `OSError` when a port is taken | Same | `wirehawk.BindError` is an `OSError` with `errno` set. |
 | `app[key]`, `web.AppKey("db", Database)` | `app[key]`, `AppKey("db", Database)` | Reuse the same key object. `app.state` exposes the underlying mapping. |
 | `app.on_startup.append(open_db)` | Same | Hooks take the app and may be async or plain functions. |

@@ -159,13 +159,13 @@ void UdpSocket::setup_options() {
 #endif
 }
 
-Error UdpSocket::open_bind(const asio::ip::udp::endpoint& ep, bool reuse_port) {
+Error UdpSocket::open_bind(const asio::ip::udp::endpoint& ep, bool reuse_port, bool v6_only) {
   asio::error_code ec;
   sock_.open(ep.protocol(), ec);
   if (ec) return Error::make_bind("udp socket", ec);
   v6_ = ep.address().is_v6();
   wildcard_ = ep.address().is_unspecified();
-  if (v6_) sock_.set_option(asio::ip::v6_only(false), ec);
+  if (v6_) sock_.set_option(asio::ip::v6_only(v6_only), ec);
   sock_.set_option(asio::socket_base::reuse_address(true), ec);
 #if defined(SO_REUSEPORT) && !defined(_WIN32)
   if (reuse_port) {

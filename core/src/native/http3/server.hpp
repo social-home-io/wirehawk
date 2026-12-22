@@ -14,7 +14,7 @@ class Http3Listener : public std::enable_shared_from_this<Http3Listener> {
   // Bind a UDP socket on addr:port. `tls` was created with TlsOptions.quic = true
   // and ALPN {"h3"}; the listener configures it for ngtcp2.
   static Error create(std::shared_ptr<ServerCore> core, IoThread& io, const std::string& addr,
-                      uint16_t port, std::shared_ptr<TlsContext> tls, bool reuse_port,
+                      uint16_t port, std::shared_ptr<TlsContext> tls, bool reuse_port, bool v6_only,
                       std::shared_ptr<Http3Listener>& out);
   virtual ~Http3Listener() = default;
   // Configure `tls` (as for create()) for ngtcp2; a listener needs that done.

@@ -162,12 +162,13 @@ SPECS: list[ConfigSpec] = [
         ListenConfig,
         {},
         python_only={
-            "host": "native Server.listen() argument",
+            "host": "resolved to the addresses of the native Server.listen() call",
             "port": "native Server.listen() argument",
             "tls": "native Server.listen() argument (ServerConfig.build_tls)",
             "http3": "native Server.listen() argument",
             "reuse_port": "native Server.listen() argument",
             "backlog": "native Server.listen() argument",
+            "ipv6_only": "native Server.listen() argument",
         },
     ),
     ConfigSpec(
