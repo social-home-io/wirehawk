@@ -83,13 +83,14 @@ def try_once(srv) -> bool:
 @pytest.mark.parametrize("mode", ExecutionMode)
 def test_limit_per_address(serve, mode):
     limits = ServerLimits(max_connections_per_client=3)
-    with serve(make_app(mode), mode=mode, limits=limits) as srv:
+    # One I/O thread takes the connections in the order they were opened.
+    with serve(make_app(mode), mode=mode, limits=limits, io_threads=1) as srv:
         # One has made a request, the others are idle and have not sent anything.
         held = [dial(srv) for _ in range(3)]
         try:
             assert answers(held[0])
-            wait_until(lambda: not try_once(srv))
-            assert not try_once(srv)
+            for _ in range(3):
+                assert not try_once(srv)
             assert answers(held[1]) and answers(held[2])  # those it has are not affected
             if sys.platform == "linux":  # all of 127.0.0.0/8 is local there
                 with dial(srv, "127.0.0.2") as other:
@@ -134,9 +135,8 @@ def test_websocket_keeps_its_slot(serve):
 
 def test_refused_before_the_tls_handshake(serve, pki):
     limits = ServerLimits(max_connections_per_client=1)
-    with serve(make_app(), tls=pki.server_tls(), limits=limits) as srv, dial(srv) as held:
+    with serve(make_app(), tls=pki.server_tls(), limits=limits, io_threads=1) as srv, dial(srv) as held:
         # The first is still in its handshake, and counts.
-        time.sleep(0.1)
         with dial(srv) as s:
             assert not answers(s, b"\x16\x03\x01")  # closed, not waiting for the rest of a ClientHello
         held.close()
@@ -166,12 +166,10 @@ def test_exempt_clients(network, host):
             pytest.skip("needs IPv6")
         try:
             port = server.addresses[0].port
-            with (
-                socket.create_connection(("127.0.0.1", port), timeout=5) as first,
-                socket.create_connection(("127.0.0.1", port), timeout=5) as second,
-            ):
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as first:
                 assert answers(first)
-                assert answers(second) is bool(exempt)
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as second:
+                    assert answers(second) is bool(exempt)
         finally:
             server.stop()
 
