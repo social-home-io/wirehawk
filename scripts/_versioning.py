@@ -100,11 +100,20 @@ def calver_key(version: str) -> tuple[int, int, int, int, int, int]:
     )
 
 
+def tag_version(tag: str) -> str:
+    """The version a tag names: historical tags have a leading ``v``."""
+    return tag.removeprefix("v")
+
+
+def raw_release_tags(cwd: Path = ROOT) -> list[str]:
+    """The git tags that name a release, as they are spelled, oldest version first."""
+    out = subprocess.run(["git", "tag", "--list"], cwd=cwd, capture_output=True, text=True, check=True).stdout
+    return sorted((t for t in out.split() if is_release(tag_version(t))), key=lambda t: calver_key(tag_version(t)))
+
+
 def release_tags(cwd: Path = ROOT) -> list[str]:
     """CalVer versions of the git tags (including historical tags with a leading ``v``), oldest first."""
-    out = subprocess.run(["git", "tag", "--list"], cwd=cwd, capture_output=True, text=True, check=True).stdout
-    versions = [t.removeprefix("v") for t in out.split()]
-    return sorted((v for v in versions if is_release(v)), key=calver_key)
+    return [tag_version(t) for t in raw_release_tags(cwd)]
 
 
 def format_calver(day: dt.date, patch: int = 0) -> str:

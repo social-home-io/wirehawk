@@ -5,7 +5,9 @@
 
 With ``--tag`` the tag must match VERSION. With ``--release`` the version must
 also be publishable: CalVer (final or beta, no .devN, not the 0.0.0.dev0
-placeholder), not a future date, and newer than every other release tag.
+placeholder), not a future date, and newer than every other release tag. Only
+the exact ``--tag`` is the release's own: ``v2026.12.19`` next to
+``2026.12.19`` is another release of the same version, which is refused.
 """
 
 from __future__ import annotations
@@ -28,10 +30,11 @@ from _versioning import (
     VERSION_PY_RE,
     calver_key,
     is_release,
+    raw_release_tags,
     read_version,
     rel,
     release_date,
-    release_tags,
+    tag_version,
 )
 
 _NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
@@ -44,14 +47,25 @@ def _requirements(project: dict[str, Any]) -> list[str]:
     return reqs
 
 
-def check_release(version: str, today: dt.date | None = None, tags: list[str] | None = None) -> list[str]:
+def check_release(
+    version: str, today: dt.date | None = None, tags: list[str] | None = None, tag: str | None = None
+) -> list[str]:
+    """Why ``version`` may not be released.
+
+    ``tags``: every release tag as spelled in git, oldest first. ``tag``: the
+    release's own one, which may exist already; by default ``version`` itself.
+    """
     if not is_release(version):
         return [f"{version!r} is not a releasable CalVer version ({CALVER_FORMAT}, a real date)"]
     errors = []
     today = today or dt.datetime.now(dt.UTC).date()
     if release_date(version) > today:
         errors.append(f"{version} names a future date (today is {today.isoformat()} UTC)")
-    older = [t for t in (release_tags() if tags is None else tags) if t != version]
+    if tags is None:
+        tags = raw_release_tags()
+    own = version if tag is None else tag
+    errors += [f"{version} is already tagged as {t}" for t in tags if t != own and tag_version(t) == version]
+    older = [v for v in map(tag_version, tags) if v != version]
     if older and calver_key(version) <= calver_key(older[-1]):
         errors.append(f"{version} is not newer than the latest release tag v{older[-1]}")
     return errors
@@ -92,10 +106,11 @@ def check(tag: str | None = None, release: bool = False) -> list[str]:
             elif pin.group(2) != version:
                 errors.append(f"{rel(path)}: {req!r} pins {pin.group(2)}, expected {version}")
 
-    if tag is not None and tag.removeprefix("refs/tags/").removeprefix("v") != version:
+    raw_tag = None if tag is None else tag.removeprefix("refs/tags/")
+    if raw_tag is not None and tag_version(raw_tag) != version:
         errors.append(f"git tag {tag!r} does not match VERSION {version!r}")
     if release:
-        errors.extend(check_release(version))
+        errors.extend(check_release(version, tag=raw_tag))
     return errors
 
 
