@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import weakref
 from collections.abc import Sequence
 from concurrent.futures import Future
 from typing import Any
 
 from wirehawk import _core
-from wirehawk._runtime.bridge import LoopBridge
+from wirehawk._runtime.bridge import LoopBridge, wait_kept
 from wirehawk.exceptions import ConnectionClosedError
 
 __all__ = ["AsyncChannel", "SyncChannel"]
@@ -34,6 +35,14 @@ def _respond(channel: AsyncChannel | SyncChannel, status: int, headers: HeaderLi
         channel.abort()  # a worker claimed the stream after the dispatcher's last check
 
 
+def _lost(channel: AsyncChannel | SyncChannel, exc: ConnectionClosedError) -> None:
+    """Remember that ``exc`` reports the end of the request's own connection (or stream).
+
+    Weakly: its traceback refers to the channel.
+    """
+    channel.lost = weakref.ref(exc)
+
+
 class AsyncChannel:
     """Exchange operations completing on the event loop."""
 
@@ -48,6 +57,7 @@ class AsyncChannel:
         "finished",
         "head_result",
         "log_bridge",
+        "lost",
         "prepare_state",
         "released",
         "response",
@@ -67,6 +77,8 @@ class AsyncChannel:
         self.aborted = False  # dropped without (finishing) a response: nothing more is sent
         self.released = False  # dispatch is over, including access logging cleanup
         self.finished = False  # the complete response was handed over: too late to abort
+        #: The error that told the handler its client is gone (see :func:`_lost`).
+        self.lost: weakref.ref[ConnectionClosedError] | None = None
         #: A native body read whose caller was cancelled: the next read() takes its chunk.
         self._pending_read: asyncio.Future[bytes] | None = None
         self._reading = False  # a caller is awaiting ``_pending_read``
@@ -93,23 +105,21 @@ class AsyncChannel:
         if fut is None:
             fut = self._pending_read = self._loop.create_future()
             self._ex.read(self._native, fut)
-        # Shielded: cancelling the caller (wait_for, ...) must not lose the
+        # Kept: cancelling the caller (wait_for, ...) must not lose the
         # chunk the native read delivers; the next read() picks it up.
         self._reading = True
         try:
-            chunk = await asyncio.shield(fut)
+            chunk = await wait_kept(fut)
         except asyncio.CancelledError:
             # The caller was cancelled; a chunk delivered in the same loop
             # iteration reached no one, so it stays for the next read().
             if fut.cancelled():
                 self._pending_read = None
-            elif fut.done():
-                # Kept for the next call, which re-raises a failure; mark it
-                # retrieved so asyncio does not log it if no call follows.
-                fut.exception()
             raise
-        except BaseException:
+        except BaseException as exc:
             self._pending_read = None  # the read's error reached this caller
+            if isinstance(exc, ConnectionClosedError):
+                _lost(self, exc)
             raise
         finally:
             self._reading = False
@@ -123,7 +133,8 @@ class AsyncChannel:
             return False
         try:
             await fut
-        except ConnectionClosedError:
+        except ConnectionClosedError as exc:
+            _lost(self, exc)
             if self._ex.version == "2":
                 self.aborted = True  # native reset or peer close, no error page
             raise
@@ -132,7 +143,14 @@ class AsyncChannel:
     async def write(self, data: bytes) -> None:
         fut: asyncio.Future[None] = self._loop.create_future()
         self._ex.write(data, self._native, fut)
-        await fut
+        await self._sent(fut)
+
+    async def _sent(self, fut: asyncio.Future[None]) -> None:
+        try:
+            await fut
+        except ConnectionClosedError as exc:
+            _lost(self, exc)
+            raise
 
     @property
     def can_send_file(self) -> bool:
@@ -148,14 +166,14 @@ class AsyncChannel:
         fut: asyncio.Future[None] = self._loop.create_future()
         if not self._ex.respond_file(status, headers, file, self._native, fut):
             return False
-        await fut
+        await self._sent(fut)
         self.finished = True
         return True
 
     async def finish(self, trailers: HeaderList | None = None) -> None:
         fut: asyncio.Future[None] = self._loop.create_future()
         self._ex.finish(trailers or [], self._native, fut)
-        await fut
+        await self._sent(fut)
         self.finished = True
 
     async def accept_websocket(self, headers: HeaderList, options: _core.WsOptions) -> _core.WebSocket:
@@ -176,6 +194,7 @@ class SyncChannel:
         "_aborted",
         "_ex",
         "_finished",
+        "_lost",
         "_parent",
         "_prepare_state",
         "_released",
@@ -197,6 +216,7 @@ class SyncChannel:
         self._started = False
         self._aborted = False
         self._finished = False
+        self._lost: weakref.ref[ConnectionClosedError] | None = None
         self._released = False
         self._prepare_state: tuple[Any, int] | None = None
         self._response: Any = None
@@ -204,6 +224,18 @@ class SyncChannel:
     @property
     def exchange(self) -> _core.Exchange:
         return self._ex
+
+    @property
+    def lost(self) -> weakref.ref[ConnectionClosedError] | None:
+        """The error that told the handler its client is gone (see :func:`_lost`), shared with the async request."""
+        return self._lost if self._parent is None else self._parent.lost
+
+    @lost.setter
+    def lost(self, value: weakref.ref[ConnectionClosedError] | None) -> None:
+        if self._parent is None:
+            self._lost = value
+        else:
+            self._parent.lost = value
 
     @property
     def released(self) -> bool:
@@ -281,19 +313,28 @@ class SyncChannel:
         _respond(self, status, headers, body)
 
     def read(self) -> bytes:
-        return self._ex.read_sync()
+        try:
+            return self._ex.read_sync()
+        except ConnectionClosedError as exc:
+            _lost(self, exc)
+            raise
 
     def start(self, status: int, headers: HeaderList) -> bool:
         self.started = True
         try:
             return self._ex.start_response_sync(status, headers)
-        except ConnectionClosedError:
+        except ConnectionClosedError as exc:
+            _lost(self, exc)
             if self._ex.version == "2":
                 self.aborted = True
             raise
 
     def write(self, data: bytes) -> None:
-        self._ex.write_sync(data)
+        try:
+            self._ex.write_sync(data)
+        except ConnectionClosedError as exc:
+            _lost(self, exc)
+            raise
 
     @property
     def can_send_file(self) -> bool:
@@ -302,13 +343,21 @@ class SyncChannel:
 
     def respond_file(self, status: int, headers: HeaderList, file: _core.FileRange) -> bool:
         self.started = True
-        if not self._ex.respond_file_sync(status, headers, file):
-            return False
+        try:
+            if not self._ex.respond_file_sync(status, headers, file):
+                return False
+        except ConnectionClosedError as exc:
+            _lost(self, exc)
+            raise
         self.finished = True
         return True
 
     def finish(self, trailers: HeaderList | None = None) -> None:
-        self._ex.finish_sync(trailers or [])
+        try:
+            self._ex.finish_sync(trailers or [])
+        except ConnectionClosedError as exc:
+            _lost(self, exc)
+            raise
         self.finished = True
 
     def accept_websocket(self, headers: HeaderList, options: _core.WsOptions) -> _core.WebSocket:

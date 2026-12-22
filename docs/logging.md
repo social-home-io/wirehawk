@@ -1,4 +1,6 @@
-# Access logging
+# Logging
+
+## Access log
 
 Access log: `AccessLogConfig(enabled=True)` logs one line per exchange on
 the `wirehawk.access` logger, e.g. `127.0.0.1 "GET /items HTTP/1.1" 200
@@ -57,3 +59,19 @@ with its traceback, at most once a minute (with a count of the suppressed
 failures); the response is never affected. With the access log disabled (the
 default) the formatter is never called, nor while the logger filters the
 configured `level` out.
+
+(error-log)=
+## Error log
+
+Unhandled exceptions of handlers are logged on `wirehawk.web` with their
+traceback. The message names the matched route, not the path, which can hold a
+token or a name: `Error handling GET /join/{token}` (or `GET (no route)`, if
+a middleware fails on a 404 or 405). The access log has the path. The
+exception itself may still contain request data.
+
+A client that disconnects while the handler reads the body or writes a stream
+is no error. If the handler lets that `ConnectionClosedError` pass, the
+request counts as aborted: `aborted` in the access log and one DEBUG line,
+without a traceback. A `ConnectionClosedError` from another connection, such
+as an outgoing request of the handler, is logged as an error and answered with
+500 as usual.

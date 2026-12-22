@@ -11,6 +11,7 @@ from enum import IntEnum
 from typing import TYPE_CHECKING, Any
 
 from . import _core
+from ._runtime.bridge import wait_kept
 from .exceptions import WebSocketClosed, WebSocketError
 from .json import JSONCodec, default_codec
 
@@ -421,25 +422,21 @@ class AsyncWebSocket(WebSocket):
         if fut is None:
             fut = self._pending = self._future()
             self._native.receive(self._bridge.native, fut)
-        # Shielded: cancelling the caller must not cancel the native receive,
+        # Kept: cancelling the caller must not cancel the native receive,
         # whose message would otherwise be lost (it stays for the next call).
         self._waiting = True
         try:
             if timeout is None:
-                raw = await asyncio.shield(fut)
+                raw = await wait_kept(fut)
             else:
                 async with asyncio.timeout(timeout):
-                    raw = await asyncio.shield(fut)
+                    raw = await wait_kept(fut)
         except (asyncio.CancelledError, TimeoutError):
             # The caller was cancelled or timed out. The native receive may
             # have completed in the same loop iteration: its message was not
             # delivered to anyone, so it stays pending for the next receive().
             if fut.cancelled():
                 self._pending = None
-            elif fut.done():
-                # Kept for the next call, which re-raises a failure; mark it
-                # retrieved so asyncio does not log it if no call follows.
-                fut.exception()
             raise
         except BaseException:
             self._pending = None  # the receive's error reached this caller

@@ -663,7 +663,8 @@ no `CancelledError`) and a `def` handler is not interrupted. Both run to
 completion and their response is discarded; only server shutdown cancels
 handlers. There is no disconnect event: a handler notices when writing a
 streamed response (`AsyncStreamResponse.write()` or `SyncStreamResponse.write()`) or reading
-the request body raises `ConnectionClosedError`. A generator or async generator passed as
+the request body raises `ConnectionClosedError`. The handler need not catch it:
+it isn't [logged as an error](error-log). A generator or async generator passed as
 `StreamResponse(content=...)` stops at the first failed write and is closed
 right away, so its `finally` blocks run.
 

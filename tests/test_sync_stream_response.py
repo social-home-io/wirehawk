@@ -404,7 +404,7 @@ def test_manual_streaming_scenarios(serve, caplog, kind, mode, middleware):
     ):
         assert any(f'"GET {path} HTTP/1.1" 200 ' in line for line in lines), (path, lines)
     errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
-    assert [r.getMessage() for r in errors] == ["Error handling GET /late-error"]
+    assert [r.getMessage() for r in errors] == ["Error handling GET /{case}"]
 
 
 # ------------------------------------------------------------------ HTTP/1.1, HTTP/2 and HTTP/3
@@ -566,7 +566,7 @@ def test_sync_stream_behind_async_middleware_shares_the_exchange_state(serve, ca
     for path in ("/started-then-abort", "/started-then-fail", "/aborted"):
         assert any(f'"GET {path} HTTP/1.1" aborted ' in line for line in lines), (path, lines)
     errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
-    assert errors == ["Error handling GET /started-then-fail"]
+    assert errors == ["Error handling GET /{case}"]
 
 
 # ------------------------------------------------------------------ a failed prepare hook

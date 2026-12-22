@@ -306,7 +306,7 @@ def test_view_abort(serve, caplog, view, mode, middleware):
         assert any(f'"GET {path} HTTP/1.1" aborted ' in line for line in lines)
     assert any('"GET /late HTTP/1.1" 200 ' in line for line in lines)
     errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
-    assert [r.getMessage() for r in errors] == ["Error handling GET /bug"]
+    assert [r.getMessage() for r in errors] == ["Error handling GET /{case}"]
     assert errors[0].exc_info and isinstance(errors[0].exc_info[1], RuntimeError)
 
 
