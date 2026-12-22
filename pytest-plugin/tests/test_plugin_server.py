@@ -5,10 +5,11 @@ from __future__ import annotations
 import socket
 import sys
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 import pytest
-from wirehawk import ConnectError
+from wirehawk import URL, ConnectError
 from wirehawk.client import AsyncClient, ClientConfig, SyncClient
 from wirehawk.testing import (
     AsyncTestClient,
@@ -94,6 +95,36 @@ async def test_test_client_async_and_sync_handlers() -> None:
         port = client.server.port
     assert app.state["events"] == ["startup", "cleanup"]
     assert not client.server.started and port_closed(port)
+
+
+def raw_target_app() -> Application:
+    app = Application()
+
+    @app.get("/{rest:.*}")
+    def target(request: SyncRequest) -> Response:
+        return Response(text=request.path_qs)
+
+    return app
+
+
+RAW_PATH = "/static/%2e%2e/../app.py"
+
+
+async def test_replaced_url_path_is_sent_as_is_async() -> None:
+    """The documented way to a raw request target: a URL with its path replaced is not parsed again."""
+    async with AsyncTestClient(raw_target_app()) as client:
+        base = URL.parse(client.url("/"))
+        assert (await client.get(replace(base, path=RAW_PATH, query="a=[b]"))).text == f"{RAW_PATH}?a=[b]"
+        assert (await client.get(replace(base, path=RAW_PATH), params={"n": 1})).text == f"{RAW_PATH}?n=1"
+        assert (await client.get(client.url(RAW_PATH))).text == "/app.py"
+
+
+def test_replaced_url_path_is_sent_as_is_sync() -> None:
+    with SyncTestClient(raw_target_app()) as client:
+        base = URL.parse(client.url("/"))
+        assert client.get(replace(base, path=RAW_PATH, query="a=[b]")).text == f"{RAW_PATH}?a=[b]"
+        assert client.get(replace(base, path=RAW_PATH), params={"n": 1}).text == f"{RAW_PATH}?n=1"
+        assert client.get(client.url(RAW_PATH)).text == "/app.py"
 
 
 async def test_test_client_websocket() -> None:

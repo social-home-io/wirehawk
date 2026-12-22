@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import pickle
 
 import pytest
 import wirehawk.json as wjson
@@ -15,6 +16,7 @@ from wirehawk.exceptions import (
     ErrorDetail,
     ErrorKind,
     InvalidRequestError,
+    InvalidURL,
     PayloadTooLargeError,
     PoolTimeout,
     ProtocolError,
@@ -249,6 +251,141 @@ def test_url_other_schemes_parse_but_are_not_absolute_network_urls(raw, scheme, 
     u = URL.parse(raw)
     assert (u.scheme, u.host, u.path, u.port) == (scheme, host, path, None)
     assert str(u) == raw.replace(":21", "")
+
+
+STRICT_REFUSED = [
+    ("http://ex.com\\@evil.com/", "invalid-reverse-solidus"),
+    ("http:\\\\ex.com/", "invalid-reverse-solidus"),
+    ("http://\\/user:pw@example.com:6379/", "invalid-reverse-solidus"),
+    ("http://ex.com/a\\b", "invalid-reverse-solidus"),
+    ("http:ex.com/a", "special-scheme-missing-following-solidus"),
+    ("http:/ex.com/a", "special-scheme-missing-following-solidus"),
+    ("http:///ex.com/a", "special-scheme-missing-following-solidus"),
+    ("http:", "special-scheme-missing-following-solidus"),
+    ("http://@ex.com/", "invalid-credentials"),
+    ("http://:@ex.com/", "invalid-credentials"),
+    ("http://user:secret@ex.com/", "invalid-credentials"),
+    ("http://a@b:secret@ex.com?x", "invalid-credentials"),
+    ("http://", "host-missing"),
+    ("http://?q", "host-missing"),
+    ("http://:80/", "host-missing"),
+    ("http://ex.com:0443/", "port-not-canonical"),
+    ("http://ex.com:00/", "port-not-canonical"),
+    ("http://ex.com:/", "port-not-canonical"),
+    ("http://ex.com:" + "0" * 10_000 + "80/", "port-not-canonical"),
+    ("http://ex.com:65536/", "port-out-of-range"),
+    ("http://ex.com:" + "9" * 10_000 + "/", "port-out-of-range"),
+    ("http://ex.com:8x/", "port-invalid"),
+    ("http://ex.com:-1/", "port-invalid"),
+    ("http://ex.com:80:81/", "port-invalid"),
+    ("http://ex.com:\u0668\u0660/", "port-invalid"),  # str.isdigit() digits
+    ("/path", "missing-scheme-non-relative-URL"),
+    ("//ex.com/", "missing-scheme-non-relative-URL"),
+    ("ex.com", "missing-scheme-non-relative-URL"),
+    ("", "missing-scheme-non-relative-URL"),
+    ("ex.com:80/", "unsupported-scheme"),
+    ("ftp://ex.com/", "unsupported-scheme"),
+    ("file:///etc/passwd", "unsupported-scheme"),
+    ("http://ex.com/%2e%2e/x", "percent-encoded-dot-segment"),
+    ("http://ex.com/a/.%2E", "percent-encoded-dot-segment"),
+    ("http://ex.com/a/%2e?q", "percent-encoded-dot-segment"),
+    ("http://ex.com/%2e#f", "percent-encoded-dot-segment"),
+    (" http://ex.com/", "invalid-URL-unit"),
+    ("http://ex.com/\n", "invalid-URL-unit"),
+    ("http://ex\t.com/", "invalid-URL-unit"),
+    ("http://ex.com/100%", "invalid-URL-unit"),
+    ("http://ex.com/?a=%zz", "invalid-URL-unit"),
+    ("http://ex.com/?a[]=1", "invalid-URL-unit"),
+    ("http://ex.com/?a=\\b", "invalid-URL-unit"),
+    ("http://ex.com/<x>", "invalid-URL-unit"),
+    ("http://ex.com/#a#b", "invalid-URL-unit"),
+    ("http://ex.com/\x85", "invalid-URL-unit"),
+    ("http://ex.com/\ud800", "invalid-URL-unit"),
+    ("http://ex.com/\ufdd0", "invalid-URL-unit"),
+    ("http://ex.com/\U0001ffff", "invalid-URL-unit"),
+    ("http://[::1/", "host-invalid"),
+    ("http://[::1]x/", "host-invalid"),
+    ("http://[fe80::1%25eth0]/", "host-invalid"),
+    ("http://ex<.com/", "host-invalid"),
+    ("http://e`x.com/", "host-invalid"),
+    ("http://256.0.0.1/", "host-invalid"),
+    ("http://%65x.com/", "host-not-canonical"),
+    ("http://127.1/", "host-not-canonical"),
+    ("http://127.0.0.1./", "host-not-canonical"),
+    ("http://0x7f.0.0.1/", "host-not-canonical"),
+    ("http://0177.0.0.1/", "host-not-canonical"),
+    ("http://2130706433/", "host-not-canonical"),
+    ("http://\uff45x.com/", "host-not-canonical"),  # full-width "e"
+    ("http://\uff11\uff12\uff17.0.0.1/", "host-not-canonical"),
+    ("http://ex\u3002com/", "host-not-canonical"),  # ideographic full stop
+    ("http://e\u00adx.com/", "host-not-canonical"),  # soft hyphen
+    ("http://b\u00fc\u00adcher.de/", "host-not-canonical"),
+    ("http://\u212a.com/", "host-not-canonical"),  # Kelvin sign
+]
+
+
+@pytest.mark.parametrize(("raw", "error"), STRICT_REFUSED, ids=lambda v: ascii(v)[:40])
+def test_url_strict_refuses_what_the_parser_repairs(raw, error):
+    with pytest.raises(InvalidURL) as exc:
+        URL.parse(raw, strict=True)
+    assert exc.value.error == error
+    assert f"({error})" in str(exc.value) and "secret" not in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    ("raw", "text"),
+    [
+        ("http://ex.com", "http://ex.com/"),
+        ("HTTPS://Ex.COM:443/A?q=1#f", "https://ex.com/A?q=1#f"),
+        ("ws://ex.com:0/", "ws://ex.com:0/"),
+        ("wss://ex.com.:8443?q", "wss://ex.com.:8443/?q"),
+        ("http://ex.com:65535/", "http://ex.com:65535/"),
+        ("http://127.0.0.1/", "http://127.0.0.1/"),
+        ("http://[2001:DB8:0:0::1]:81/", "http://[2001:db8::1]:81/"),
+        ("http://[::ffff:127.0.0.1]/", "http://[::ffff:7f00:1]/"),
+        ("http://B\u00dcCHER.example/\u00e4", "http://xn--bcher-kva.example/%C3%A4"),
+        ("http://bu\u0308cher.example/", "http://xn--bcher-kva.example/"),  # NFD
+        ("http://XN--BCHER-KVA.example/", "http://xn--bcher-kva.example/"),
+        ("http://stra\u00dfe.example/", "http://xn--strae-oqa.example/"),
+        ("http://\u0391\u03a3.example/", "http://xn--mxa0b.example/"),  # capital sigma at the end
+        ("http://ex.com/?#", "http://ex.com/"),
+        ("http://ex.com?a='x'#\u00e9", "http://ex.com/?a=%27x%27#%C3%A9"),
+        ("http://ex.com/a/../b/./c", "http://ex.com/b/c"),  # plain dot segments are no repair
+        ("http://ex.com/a%2e%2e/..%2f/...", "http://ex.com/a%2e%2e/..%2f/..."),
+        ("http://ex.com/@x:y//z?u=http://h/%2e%2e/&e=@#%2e/?", "http://ex.com/@x:y//z?u=http://h/%2e%2e/&e=@#%2e/?"),
+    ],
+)
+def test_url_strict_returns_the_url_the_client_requests(raw, text):
+    u = URL.parse(raw, strict=True)
+    assert u == URL.parse(raw) == URL.parse(raw, strict=False)
+    assert str(u) == text
+    assert URL.parse(text, strict=True) == u
+
+
+def test_url_strict_needs_text():
+    repaired = URL.parse("http://ex.com\\@evil.com/")
+    assert URL.parse(repaired) is repaired
+    with pytest.raises(TypeError, match="needs the URL's text"):
+        URL.parse(repaired, strict=True)  # type: ignore[call-overload]
+
+
+def test_url_strict_does_not_use_the_cache():
+    raw = "http://cached.example/%2e%2e/x"
+    assert URL.parse(raw) is URL.parse(raw)
+    with pytest.raises(InvalidURL):
+        URL.parse(raw, strict=True)
+    peer = "http://peer.example/uncached"
+    assert URL.parse(peer, strict=True) is not URL.parse(peer, strict=True)
+
+
+@pytest.mark.parametrize("raw", ["http://h:99999/", "http://h/ x", "http://a{b/"])
+def test_url_errors_are_invalid_url(raw):
+    for parse in (URL.parse, URL.parse("http://base/").join):
+        with pytest.raises(InvalidURL) as exc:
+            parse(raw)
+        assert exc.value.error is None
+    copy = pickle.loads(pickle.dumps(InvalidURL("m", error="host-missing")))
+    assert (str(copy), copy.error) == ("m", "host-missing")
 
 
 def test_url_rejects_bad_port():

@@ -98,6 +98,29 @@ def test_hello(wirehawk_sync_client):
 everything the client can do works: `client.stream(...)`,
 `client.websocket("/ws")`, cookies, auth, `raise_for_status()`.
 
+### Raw request targets
+
+The client resolves dot segments, so `client.get("/static/%2e%2e/app.py")`
+requests `/app.py`. To test how a server treats such a path, replace the
+path of a parsed `URL`: it is then sent as it is. It works the same with
+`AsyncTestClient` (`await` the call):
+
+```python
+from dataclasses import replace
+
+from wirehawk import URL
+
+
+def test_path_traversal(wirehawk_sync_client):
+    client = wirehawk_sync_client(app)
+    base = URL.parse(client.url("/"))
+    r = client.get(replace(base, path="/static/%2e%2e/app.py"))
+    assert r.status_code == 404
+```
+
+The path must start with `/`, and whitespace and control characters are
+still refused.
+
 ### Servers
 
 The server fixtures start a test server and return it; use any client with

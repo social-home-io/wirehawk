@@ -51,6 +51,10 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   for references that depend on the base (`"https:x"` is relative to an
   https base, though `URL.parse("https:x")` alone is `https://x/`), and a
   scheme-relative `//h:80/x` keeps its port.
+* **Strict URLs:** `URL.parse(text, strict=True)` is for guards that vet a URL
+  before the client requests it. It gives the URL the client requests, or
+  raises `InvalidURL` (an `InvalidRequestError`) where the parser would
+  repair the text; see [vetting URLs](destinations.md#vetting-a-url).
 * **Server URLs:** `request.url` takes its host and port from the `Host`
   header (HTTP/1) or `:authority` (HTTP/2, HTTP/3), never from an
   origin-form target such as `//evil/x` or `/\evil`. For an absolute-form
@@ -68,7 +72,8 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   The query views agree with it: `request.query_string` is
   `request.url.query` (a `#`, which any peer can send, and raw non-ASCII
   bytes, which HTTP/2 and HTTP/3 peers can send, percent-encoded) and `request.query` decodes values as
-  UTF-8. A request target must be origin-form (`/p?q`) or, for `OPTIONS`
+  UTF-8. `request.path_qs` is the path and query in one string (also `*`),
+  with the same escaping; `request.raw_path` is the path alone. A request target must be origin-form (`/p?q`) or, for `OPTIONS`
   only, `*`: any other target (`GET ftp://h/x`, `GET * HTTP/1.1`, an HTTP/2
   or HTTP/3 `:path` such as `x://h/x` sent with a non-http `:scheme`) is
   answered 400 before routing; plain `CONNECT` is answered 405. (An HTTP/2

@@ -32,6 +32,7 @@ def _info(request) -> dict:
         "method": request.method,
         "path": request.path,
         "raw_path": request.raw_path,
+        "path_qs": request.path_qs,
         "query_string": request.query_string,
         "query": request.query,
         "x_all": request.query_all("x"),
@@ -141,6 +142,7 @@ def test_request_metadata(serve, prefix):
         "method": "GET",
         "path": f"{prefix}/a b",
         "raw_path": f"{prefix}/a%20b",
+        "path_qs": target,
         "query_string": "x=1&y=&x=2&z=%26",
         "query": {"x": "1", "y": "", "z": "&"},
         "x_all": ["1", "2"],
@@ -448,6 +450,8 @@ def _query_echo_app() -> Application:
         return json_response(
             {
                 "path": request.path,
+                "path_qs": request.path_qs,
+                "url_target": u.target,
                 "url_path": u.path,
                 "query_string": request.query_string,
                 "url_query": u.query,
@@ -483,6 +487,7 @@ def test_request_query_agrees_with_request_url_h2(serve, path, query_string, que
     got = json.loads(body)
     assert (got["query_string"], got["query"], got["k_all"]) == (query_string, query, k_all)
     assert got["query_string"] == got["url_query"]
+    assert got["path_qs"] == got["url_target"]
     assert unquote(got["url_path"]) == got["path"]
 
 
@@ -493,6 +498,15 @@ def test_request_query_hash_is_escaped_h1(serve):
     assert head.startswith(b"HTTP/1.1 200"), head
     got = json.loads(body)
     assert (got["query_string"], got["url_query"], got["query"]) == ("k=a%23b", "k=a%23b", {"k": "a#b"})
+    assert got["path_qs"] == "/s?k=a%23b"
+
+
+@pytest.mark.parametrize("target", ["/a/%2e%2e/b?n=../c&u=%26", "/a/../b", "//evil.example/x?y", "/a?", "/a?b?c"])
+def test_path_qs_is_the_target_as_sent(serve, target):
+    with serve(_query_echo_app()) as srv:
+        head, body = raw_request(srv, f"GET {target} HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n".encode())
+    assert head.startswith(b"HTTP/1.1 200"), head
+    assert json.loads(body)["path_qs"] == target
 
 
 @pytest.mark.parametrize(
@@ -526,6 +540,7 @@ def test_request_target_that_is_no_origin_form_is_400_h2(serve, scheme, path, me
 def _asterisk_app() -> Application:
     async def url_of(request: AsyncRequest, handler) -> Response:  # sees requests no route matches
         u = request.url
+        assert request.path_qs == request.path
         return json_response({"method": request.method, "path": request.path, "url_path": u.path, "url": str(u)})
 
     return Application(middlewares=[url_of])

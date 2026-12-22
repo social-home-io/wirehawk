@@ -109,6 +109,63 @@ the waiting requests may not use are closed to make room.
 * Requests answered by a `wirehawk.testing` interceptor make no connection
   and are not filtered.
 
+(vetting-a-url)=
+## Vetting a URL
+
+A guard that checks the URL itself (scheme, port, an allowlist of hosts)
+must read it as the client does. `urllib.parse` and other parsers don't:
+they disagree on backslashes, missing slashes and odd host spellings. Use
+`URL.parse` with `strict=True`, check the result, and pass that `URL` (not
+the text) to the client. It works the same for `SyncClient` and
+`AsyncClient`:
+
+```python
+from wirehawk import URL, InvalidURL
+
+try:
+    url = URL.parse(user_supplied_url, strict=True)
+except InvalidURL as exc:
+    print("refused", exc.error)  # e.g. "invalid-reverse-solidus"
+else:
+    if url.scheme == "https" and url.effective_port == 443:
+        r = client.get(url)
+```
+
+Without `strict`, `URL.parse` repairs what a browser would. With it, such
+text raises `InvalidURL`, and `error` is the WHATWG validation error:
+
+| `error` | Refused, for example |
+| --- | --- |
+| `invalid-reverse-solidus` | `http://ex.com\@evil.com/` |
+| `special-scheme-missing-following-solidus` | `http:ex.com/a`, `http:///ex.com/` |
+| `invalid-credentials` | any user-info, also an empty one: `http://@ex.com/` |
+| `host-missing` | `http://`, `http://:80/` |
+| `port-invalid`, `port-out-of-range` | `http://ex.com:8x/`, `http://ex.com:65536/` |
+| `missing-scheme-non-relative-URL` | relative references: `/a`, `//ex.com/` |
+| `invalid-URL-unit` | whitespace, control characters, `%` without two hex digits, and characters to be percent-encoded: `?a[]=1`, `/<x>` |
+
+The remaining names are wirehawk's own, for text that the standard accepts
+without an error or that the parser refuses without saying why:
+
+| `error` | Refused, for example |
+| --- | --- |
+| `unsupported-scheme` | anything but http, https, ws and wss |
+| `percent-encoded-dot-segment` | `http://ex.com/%2e%2e/x` |
+| `port-not-canonical` | `http://ex.com:0443/`, `http://ex.com:/` |
+| `host-not-canonical` | `http://127.1/`, `http://0x7f.0.0.1/`, `http://%65x.com/`, full-width letters |
+| `host-invalid` | `http://256.0.0.1/`, `http://[::1/` |
+
+Letter case, internationalised host names (IDNA), an explicit default port,
+the notation of an IPv6 address and plain dot segments (`/a/../b`) are still
+normalised. So are a missing path (`/`), an empty `?` or `#` (dropped), and
+non-ASCII characters after the host and `'` in the query (percent-encoded). The message
+of `InvalidURL` quotes the start of the URL without its user-info but with
+its query, so log `error` if the query may hold a token.
+
+Strict parsing says nothing about where a host name leads: use
+`address_filter` for that. Redirects are resolved without `strict`, so vet
+each hop with `address_filter` or turn redirects off.
+
 (native-dns-resolver)=
 ## Native DNS resolver
 
