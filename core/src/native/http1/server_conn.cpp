@@ -1,5 +1,7 @@
 #include "http1/server_conn.hpp"
 
+#include <fcntl.h>
+
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
@@ -705,6 +707,95 @@ void H1ServerConn::send_chunk(H1Exchange* ex, Payload chunk, Exchange::DoneCb do
   queue_write(std::move(it));
 }
 
+// As with send_full(), the application is done with the exchange once the
+// response is queued; an abort until the file is out goes to abort_file().
+void H1ServerConn::send_file(H1Exchange* ex, int status, Headers headers, std::shared_ptr<FileBody> file,
+                             Exchange::DoneCb done) {
+  auto fail = [&](Error e) {
+    if (done) done(std::move(e));
+  };
+  if (!can_send_file()) return fail(Error::make(ErrorKind::invalid, "this connection cannot send files directly"));
+  // asio passes MSG_DONTWAIT and may leave the socket itself blocking.
+  asio::error_code ec;
+  t_->socket().native_non_blocking(true, ec);
+  file->sock = ec ? -1 : ::fcntl(t_->socket().native_handle(), F_DUPFD_CLOEXEC, 0);
+  if (file->sock < 0) return fail(Error::make(ErrorKind::internal, "cannot duplicate the socket"));
+  file->workers = core_->file_workers;
+  // send_head() reports a refused head at once, through this callback.
+  auto refused = std::make_shared<Error>();
+  send_head(ex, status, std::move(headers), [refused](Error e) { *refused = std::move(e); });
+  if (*refused) return fail(*refused);
+  if (phase_ == Phase::closed) return fail(Error::make(ErrorKind::closed, "connection closed"));
+  if (response_head_only_) return send_end(ex, {}, std::move(done));
+  if (response_remaining_ < 0 || static_cast<uint64_t>(response_remaining_) != file->remaining) {
+    keep_alive_ = false;
+    return fail(Error::make(ErrorKind::invalid, "a file response needs its exact Content-Length"));
+  }
+  response_remaining_ = 0;
+  response_ending_ = true;
+  OutItem it;
+  it.file = std::move(file);
+  it.done = std::move(done);
+  it.last = true;
+  queue_write(std::move(it));
+  response_queued();
+}
+
+void H1ServerConn::abort_file(const std::weak_ptr<FileBody>& file) {
+  if (!file.expired()) close_now();
+}
+
+// The file item is in flight (writing_): a worker sends until the socket is
+// full, then the I/O thread waits for it to drain, and so on.
+void H1ServerConn::send_file_part(std::shared_ptr<FileBody> file) {
+  constexpr uint64_t kBudget = 4 * 1024 * 1024;  // then it is another file's turn
+  // The write timeout bounds a peer that stopped reading, not a slow disk.
+  write_deadline_.clear();
+  auto workers = file->workers;
+  bool queued = workers->post([self = shared_from_this(), file]() mutable {
+    auto progress = wh::send_file_part(*file, kBudget);
+    auto engine = self->core_->engine;  // keeps the I/O thread while submitting
+    auto& thread = self->t_->io();
+    thread.submit([self = std::move(self), file = std::move(file), progress]() mutable {
+      self->on_file_part(std::move(file), progress);
+    });
+  });
+  if (!queued) {
+    // Not from here: flush() runs inside send_file().
+    asio::post(t_->io().context(), [self = shared_from_this()] {
+      self->on_output(Error::make(ErrorKind::internal, "cannot start a file worker thread"));
+    });
+  }
+}
+
+void H1ServerConn::on_file_part(std::shared_ptr<FileBody> file, FileProgress progress) {
+  using State = FileProgress::State;
+  if (phase_ == Phase::closed) return on_written(asio::error::operation_aborted);
+  switch (progress.state) {
+    case State::more:
+      return send_file_part(std::move(file));
+    case State::done:
+      file.reset();  // before the callbacks: nothing is left to abort
+      return on_written({});
+    case State::truncated:
+      return on_output(Error::make(ErrorKind::invalid, "response ended before the declared Content-Length was sent"));
+    case State::read_failed:
+      return on_output(Error::make(ErrorKind::internal, "file read failed: " +
+                                                            asio::error_code(progress.error, asio::system_category()).message()));
+    case State::write_failed:
+      return on_written(asio::error_code(progress.error, asio::system_category()));
+    case State::blocked:
+      break;
+  }
+  write_deadline_.expire_after(cfg_.timeouts.write);
+  t_->socket().async_wait(tcp::socket::wait_write,
+                          [self = shared_from_this(), file = std::move(file)](const asio::error_code& ec) mutable {
+                            if (ec || self->phase_ == Phase::closed)
+                              return self->on_written(ec ? ec : asio::error::operation_aborted);
+                            self->send_file_part(std::move(file));
+                          });
+}
+
 void H1ServerConn::send_end(H1Exchange* ex, Headers trailers, Exchange::DoneCb done) {
   if (ex != cur_.get() || !response_started_ || response_ending_ || phase_ == Phase::closed) {
     if (done) done(Error::make(ErrorKind::closed, "response not writable"));
@@ -765,8 +856,16 @@ void H1ServerConn::flush() {
   if (phase_ != Phase::upgraded) write_deadline_.expire_after(cfg_.timeouts.write);
   wbufs_.clear();
   inflight_.clear();
-  // Coalesce everything queued into one gathered write.
-  while (!outq_.empty() && inflight_.size() < 64) {
+  if (outq_.front().file) {
+    writing_file_ = true;
+    auto file = std::move(outq_.front().file);
+    inflight_.push_back(std::move(outq_.front()));
+    outq_.pop_front();
+    send_file_part(std::move(file));
+    return;
+  }
+  // Coalesce everything queued (up to a file) into one gathered write.
+  while (!outq_.empty() && !outq_.front().file && inflight_.size() < 64) {
     inflight_.push_back(std::move(outq_.front()));
     outq_.pop_front();
   }
@@ -780,17 +879,20 @@ void H1ServerConn::flush() {
 }
 
 void H1ServerConn::on_written(const asio::error_code& ec) {
-  writing_ = false;
+  on_output(ec ? Error::make(ErrorKind::closed, "write failed: " + ec.message()) : Error{});
+}
+
+void H1ServerConn::on_output(const Error& err) {
+  writing_ = writing_file_ = false;
   write_deadline_.clear();  // re-armed by flush() if more output is queued
   auto done_items = std::move(inflight_);
   inflight_.clear();
   size_t finished = 0;
-  Error err = ec ? Error::make(ErrorKind::closed, "write failed: " + ec.message()) : Error{};
   for (auto& it : done_items) {
     if (it.done) it.done(err);
     if (it.last) ++finished;
   }
-  if (ec) {
+  if (err) {
     close_now();
     return;
   }
@@ -1066,6 +1168,12 @@ void H1ServerConn::close_now() {
   for (auto& it : outq_)
     if (it.done) it.done(Error::make(ErrorKind::closed, "connection closed"));
   outq_.clear();
+  if (writing_file_) {
+    // The worker's duplicate would keep the connection open until its call
+    // returns: end it now, which also makes that call fail.
+    asio::error_code ec;
+    t_->socket().shutdown(tcp::socket::shutdown_both, ec);
+  }
   t_->close();
   core_->remove(id);
 }

@@ -1,6 +1,7 @@
 #include "server/exchange.hpp"
 
 #include "net/deadline.hpp"
+#include "server/file_send.hpp"
 
 namespace wh {
 
@@ -53,9 +54,28 @@ void Exchange::finish(Headers trailers, DoneCb done) {
   });
 }
 
+void Exchange::respond_file(int status, Headers headers, std::shared_ptr<FileBody> file, DoneCb done) {
+  on_io([self = shared_from_this(), status, headers = std::move(headers), file = std::move(file),
+         done = std::move(done)](bool live) mutable {
+    if (!live || !self->attached()) {
+      if (done) done(closed_error());
+      return;
+    }
+    self->do_respond_file(status, std::move(headers), std::move(file), std::move(done));
+  });
+}
+
+void Exchange::do_respond_file(int, Headers, std::shared_ptr<FileBody>, DoneCb done) {
+  if (done) done(Error::make(ErrorKind::invalid, "this connection cannot send files directly"));
+}
+
 void Exchange::abort(bool connection) {
   on_io([self = shared_from_this(), connection](bool live) {
-    if (live && self->attached()) self->do_abort(connection);
+    if (!live) return;
+    if (self->attached())
+      self->do_abort(connection);
+    else
+      self->do_abort_detached();
   });
 }
 

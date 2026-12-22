@@ -69,6 +69,7 @@ struct ServerConfig {
   Http3Settings http3;
   std::string server_header = "wirehawk";  // empty: omit
   bool date_header = true;
+  unsigned file_threads = 4;  // see FileWorkers
   std::string alt_svc;  // computed when HTTP/3 listeners exist
   // Added to the error responses the server answers itself, before (or
   // without) the application seeing the request: 400, 408, 413, 414, 431,

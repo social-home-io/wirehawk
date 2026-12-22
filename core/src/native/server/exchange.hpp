@@ -17,6 +17,7 @@
 namespace wh {
 
 class Deadline;
+struct FileBody;
 class WebSocket;
 
 struct RequestHead {
@@ -133,6 +134,12 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   void start_response(int status, Headers headers, DoneCb done);
   void write(Payload chunk, DoneCb done);
   void finish(Headers trailers, DoneCb done);
+  // The whole response with `file` as its body, sent without copying it
+  // through the process. Only if can_send_file(), with a Content-Length
+  // header of exactly file->remaining; `done` runs once it was written.
+  void respond_file(int status, Headers headers, std::shared_ptr<FileBody> file, DoneCb done);
+  // Constant for the exchange; any thread.
+  virtual bool can_send_file() const noexcept { return false; }
   void read_body(ChunkCb cb);
   // A nonblocking EOF probe from the application thread. Only publish an
   // empty stream: nonempty chunks may still be queued or in flight.
@@ -194,6 +201,9 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   virtual void do_write(Payload chunk, DoneCb done) = 0;
   virtual void do_finish(Headers trailers, DoneCb done) = 0;
   virtual void do_abort(bool connection) = 0;
+  // Abort after the exchange left its connection (e.g. while its file is sent).
+  virtual void do_abort_detached() {}
+  virtual void do_respond_file(int status, Headers headers, std::shared_ptr<FileBody> file, DoneCb done);
   virtual void do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) = 0;
   // A reader registered (after queued data was offered): e.g. send
   // 100-continue, resume reading the socket.

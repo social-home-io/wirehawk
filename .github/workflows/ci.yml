@@ -77,7 +77,10 @@ jobs:
       - name: File I/O measurements on macOS
         if: ${{ matrix.os == 'macos-15' && matrix.python == '3.14' }}
         shell: bash
-        run: python benchmarks/file_paths.py | tee -a "$GITHUB_STEP_SUMMARY"
+        run: |
+          python benchmarks/file_paths.py | tee -a "$GITHUB_STEP_SUMMARY"
+          echo | tee -a "$GITHUB_STEP_SUMMARY"
+          python benchmarks/file_send.py | tee -a "$GITHUB_STEP_SUMMARY"
       - name: _core.pyi matches the built extension
         if: ${{ matrix.os == 'ubuntu-latest' && matrix.python == '3.14' }}
         run: |

@@ -151,6 +151,10 @@ class _MockAsyncChannel(AsyncChannel):
         self.aborted = False
         self.finished = False
 
+    @property
+    def can_send_file(self) -> bool:
+        return False
+
     def respond(self, status: int, headers: HeaderList, body: Any) -> None:
         self.started = self.finished = True
 
@@ -183,6 +187,10 @@ class _MockSyncChannel(SyncChannel):
 
     def __init__(self, ex: _MockExchange) -> None:
         super().__init__(cast("_core.Exchange", ex))
+
+    @property
+    def can_send_file(self) -> bool:
+        return False
 
     def respond(self, status: int, headers: HeaderList, body: Any) -> None:
         self.started = self.finished = True

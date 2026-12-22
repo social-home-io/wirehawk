@@ -59,6 +59,7 @@ class Gate:
 
 
 class FakeChannel:
+    can_send_file = False
     started = False  # no response started yet: FileResponse sends this one
 
     async def start(self, status: int, headers: Any) -> bool:
@@ -122,8 +123,7 @@ async def test_cancel_while_close_is_queued_still_closes(big_file):
     from wirehawk.web.response import _ExecutorFile
 
     loop = asyncio.get_running_loop()
-    file = _ExecutorFile(loop, big_file)
-    await file.open(0)
+    file = _ExecutorFile(loop, big_file.open("rb"))
     f = file._file
     assert f is not None
     busy = threading.Event()

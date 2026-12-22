@@ -295,7 +295,12 @@ class ExecutionConfig:
     mode: ExecutionMode = ExecutionMode.AUTO
     io_threads: int = 0  # native I/O threads; 0 = min(4, cpu count)
     handler_threads: int = 0  # sync-handler threads; 0 = min(32, cpu + 4)
+    file_threads: int = 4  # native threads sending files (plaintext HTTP/1.x), started on demand
     loop_factory: Callable[[], asyncio.AbstractEventLoop] | None = None  # e.g. uvloop.new_event_loop
+
+    def __post_init__(self) -> None:
+        if not 1 <= self.file_threads <= 1024:
+            raise ValueError("file_threads must be in [1, 1024]")
 
     @property
     def resolved_io_threads(self) -> int:
@@ -446,6 +451,7 @@ class ServerConfig:
         n.http3 = self.http3.to_native(self.uses_http3)
         n.server_header = self.server_header
         n.date_header = self.date_header
+        n.file_threads = self.execution.file_threads
         n.error_headers = list(_error_headers(self.error_headers))
         return n
 

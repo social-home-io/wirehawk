@@ -7,7 +7,7 @@ import contextlib
 import inspect
 import mimetypes
 import os
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Iterator
+from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -24,6 +24,7 @@ from wirehawk.json import JSONCodec, default_codec
 from .exceptions import HTTPNotFound, HTTPRequestRangeNotSatisfiable
 
 if TYPE_CHECKING:
+    from ._channel import AsyncChannel, HeaderList, SyncChannel
     from ._prepare import ResponsePrepare
     from .request import AsyncRequest, Request, SyncRequest
 
@@ -698,37 +699,73 @@ class FileResponse(StreamResponse):
         self._prepared = self._eof = True
         return True
 
+    def _chunk_size(self, request: Request) -> int:
+        return self.chunk_size or request.app.config.file_chunk_size
+
+    def _prepare_file(self, request: Request) -> tuple[_FilePlan, bytes | None, BinaryIO | None]:
+        """The plan with its small body read, or with the file opened at its offset (one trip to a worker thread)."""
+        plan = self._plan(request)
+        if plan.status == 304 or request.method == "HEAD":
+            return plan, None, None
+        if plan.length <= min(self.INLINE_LIMIT, self._chunk_size(request)):
+            return plan, self._read(plan.offset, plan.length), None
+        file = self.path.open("rb")
+        try:
+            file.seek(plan.offset)
+        except BaseException:
+            file.close()
+            raise
+        return plan, None, file
+
+    @staticmethod
+    def _sent_by_connection(ch: AsyncChannel | SyncChannel, status: int, headers: HeaderList, length: int) -> bool:
+        """Whether the connection can send the file itself.
+
+        Not when an on_response_prepare hook changed the framing: the
+        ordinary stream then applies its rules for such a response.
+        """
+        if not ch.can_send_file or status in {204, 304}:
+            return False
+        framing = [(k.lower(), v) for k, v in headers if k.lower() in {"content-length", "transfer-encoding"}]
+        return framing == [("content-length", str(length))]
+
     async def _send_async(self, request: AsyncRequest) -> None:
         if self._abort_started(request):
             return
         # File system calls (stat, open, read) run in the default executor:
         # on a slow or network file system they would stall the event loop.
         loop = asyncio.get_running_loop()
-        plan = await loop.run_in_executor(None, self._plan, request)
-        self.status = plan.status
-        prep = request.app._response_prepare
-        if prep is not None:  # the hooks see the final metadata (type, ETag, length, range)
-            await self._arun_hooks(prep, request)
-        status, headers = self.status, self._wire_headers()
-        ch = request._channel
-        if status == 304 or request.method == "HEAD":
-            if self._claim(request):
-                ch.respond(status, headers, None)
-            return
-        chunk_size = self.chunk_size or request.app.config.file_chunk_size
-        if plan.length <= min(self.INLINE_LIMIT, chunk_size):
-            data = await loop.run_in_executor(None, self._read, plan.offset, plan.length)
-            if self._claim(request):
-                ch.respond(status, headers, data)
-            return
-        if not self._claim(request):
-            return
-        if not await ch.start(status, headers):
-            request.abort()
-            return
-        file = _ExecutorFile(loop, self.path)
+
+        def prepare() -> tuple[_FilePlan, bytes | None, _ExecutorFile | None]:
+            plan, data, opened = self._prepare_file(request)
+            return plan, data, _ExecutorFile(loop, opened) if opened is not None else None
+
+        preparing = loop.run_in_executor(None, prepare)
         try:
-            await file.open(plan.offset)
+            plan, data, file = await asyncio.shield(preparing)
+        except asyncio.CancelledError:
+            preparing.add_done_callback(_discard_prepared)
+            raise
+        try:
+            self.status = plan.status
+            prep = request.app._response_prepare
+            if prep is not None:  # the hooks see the final metadata (type, ETag, length, range)
+                await self._arun_hooks(prep, request)
+            status, headers = self.status, self._wire_headers()
+            ch = request._channel
+            if not self._claim(request):
+                return
+            if file is None or status == 304:
+                ch.respond(status, headers, None if status == 304 else data)
+                return
+            chunk_size = self._chunk_size(request)
+            if self._sent_by_connection(ch, status, headers, plan.length):
+                if not await ch.respond_file(status, headers, file.fileno(), plan.offset, plan.length, chunk_size):
+                    request.abort()
+                return
+            if not await ch.start(status, headers):
+                request.abort()
+                return
             remaining = plan.length
             while remaining > 0:
                 chunk = await file.read(min(chunk_size, remaining))
@@ -737,46 +774,49 @@ class FileResponse(StreamResponse):
                 remaining -= len(chunk)
                 await ch.write(chunk)
                 del chunk
-        except BaseException:
-            file.close_soon()  # cancelled or failed: never wait here
-            raise
-        await file.close()
-        await ch.finish(None)
+            await file.close()
+            await ch.finish(None)
+        finally:
+            if file is not None:
+                file.close_soon()  # never waits; does nothing once closed
 
     def _send_sync(self, request: SyncRequest) -> None:
         if self._abort_started(request):
             return
-        plan = self._plan(request)
-        self.status = plan.status
-        prep = request.app._response_prepare
-        if prep is not None:  # the hooks see the final metadata (type, ETag, length, range)
-            self._run_hooks(prep, request)
-        status, headers = self.status, self._wire_headers()
-        ch = request._channel
-        if status == 304 or request.method == "HEAD":
-            if self._claim(request):
-                ch.respond(status, headers, None)
-            return
-        chunk_size = self.chunk_size or request.app.config.file_chunk_size
-        if plan.length <= min(self.INLINE_LIMIT, chunk_size):
-            data = self._read(plan.offset, plan.length)
-            if self._claim(request):
-                ch.respond(status, headers, data)
-            return
-        if not self._claim(request):
-            return
-        if not ch.start(status, headers):
-            request.abort()
-            return
-        with self.path.open("rb") as f:
-            f.seek(plan.offset)
+        plan, data, file = self._prepare_file(request)
+        with file if file is not None else contextlib.nullcontext():
+            self.status = plan.status
+            prep = request.app._response_prepare
+            if prep is not None:  # the hooks see the final metadata (type, ETag, length, range)
+                self._run_hooks(prep, request)
+            status, headers = self.status, self._wire_headers()
+            ch = request._channel
+            if not self._claim(request):
+                return
+            if file is None or status == 304:
+                ch.respond(status, headers, None if status == 304 else data)
+                return
+            chunk_size = self._chunk_size(request)
+            if self._sent_by_connection(ch, status, headers, plan.length):
+                if not ch.respond_file(status, headers, file.fileno(), plan.offset, plan.length, chunk_size):
+                    request.abort()
+                return
+            if not ch.start(status, headers):
+                request.abort()
+                return
             remaining = plan.length
-            reader = SyncFileReader(f)
+            reader = SyncFileReader(file)
             while remaining > 0 and (chunk := reader.read(min(chunk_size, remaining))):
                 remaining -= len(chunk)
                 ch.write(chunk)
                 del chunk
-        ch.finish(None)
+            ch.finish(None)
+
+
+def _discard_prepared(preparing: asyncio.Future[tuple[_FilePlan, bytes | None, _ExecutorFile | None]]) -> None:
+    """The response was cancelled while its file was opened: close it."""
+    if not preparing.cancelled() and preparing.exception() is None and (file := preparing.result()[2]) is not None:
+        file.close_soon()
 
 
 def _close_quietly(f: BinaryIO) -> None:
@@ -785,37 +825,24 @@ def _close_quietly(f: BinaryIO) -> None:
 
 
 class _ExecutorFile:
-    """Own the file and defer close until the pending open or read completes.
+    """Own an open file and defer its close until the pending read completes.
 
-    Operations run one at a time and are not abandoned when the awaiting task
-    is cancelled: the file is closed after the running open or read returned
-    (in the executor), so a cancelled open does not leak the file until
-    garbage collection and close never races a read.
+    A read is not abandoned when the awaiting task is cancelled: the file is
+    closed after the running read returned (in the executor), so close never
+    races a read.
     """
 
-    __slots__ = ("_file", "_loop", "_path", "_pending", "_reader")
+    __slots__ = ("_file", "_loop", "_pending", "_reader")
 
-    def __init__(self, loop: asyncio.AbstractEventLoop, path: Path) -> None:
+    def __init__(self, loop: asyncio.AbstractEventLoop, file: BinaryIO) -> None:
         self._loop = loop
-        self._path = path
-        self._file: BinaryIO | None = None
-        self._pending: asyncio.Future[Any] | None = None  # the operation running in the executor
+        self._file: BinaryIO | None = file
+        self._reader = AsyncFileReader(file)
+        self._pending: asyncio.Future[Any] | None = None  # the running read
 
-    def _open(self, offset: int) -> None:
-        # Runs in the executor: the file is recorded even if the awaiting task
-        # was cancelled meanwhile, so close_soon() still closes it.
-        f = self._file = self._path.open("rb")
-        f.seek(offset)
-        self._reader = AsyncFileReader(f)
-
-    async def _run(self, fn: Callable[[int], Any], arg: int) -> Any:
-        fut = self._pending = self._loop.run_in_executor(None, fn, arg)
-        result = await asyncio.shield(fut)  # cancelling us must not detach the running operation
-        self._pending = None
-        return result
-
-    async def open(self, offset: int) -> None:
-        await self._run(self._open, offset)
+    def fileno(self) -> int:
+        assert self._file is not None
+        return self._file.fileno()
 
     async def read(self, n: int) -> bytes:
         # A cancelled response must defer close until the outstanding read ends.

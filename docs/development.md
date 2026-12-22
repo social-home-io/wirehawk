@@ -58,11 +58,15 @@ available. Each case reports the median of seven runs after warm-up using
 The last two cases isolate plaintext HTTP/1.1 writes over the same asyncio
 loopback transport, using chunked reads or native `sendfile()` with fallback
 disabled. They measure throughput and combined client and server process
-CPU time. This isolates the system call from Wirehawk's HTTP stack. A
-production implementation would have to preserve the native write queue,
-range offsets, partial writes, timeouts and cancellation, and bypass TLS
-and multiplexed connections. CI runs the comparison on macOS with Python
-3.14. Rates are informational and have no pass threshold.
+CPU time. This isolates the system call from Wirehawk's HTTP stack.
+
+Run `python benchmarks/file_send.py` to measure `FileResponse` over plaintext
+HTTP/1.1 with the server in its own process: sent with `sendfile()` on the
+file threads, and streamed as over TLS. It reports throughput and server
+CPU time for a cached 32 MiB file with one and eight clients.
+
+CI runs both on macOS with Python 3.14. Rates are informational and have no
+pass threshold.
 
 ## Checks
 
