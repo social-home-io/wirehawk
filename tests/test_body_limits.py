@@ -1266,15 +1266,18 @@ def test_http2_no_stream_credit_while_the_handler_answers(serve) -> None:
         while pump(s):  # settings
             pass
         sid = head("/wait")
-        sent = 0
+        # Until the handler reads, no cap applies and the server returns credit.
+        sent = 2000
+        conn.send_data(sid, b"y" * sent)
+        pump(s)
+        assert rejected.wait(5)
         while True:  # as much as the server admits
             while n := min(conn.local_flow_control_window(sid), 16_384):
                 conn.send_data(sid, b"y" * n)
                 sent += n
             if not pump(s):
                 break
-        assert rejected.wait(5)
-        assert 1000 < sent <= 2 * 65_535
+        assert sent == 65_535  # the stream's window, once
         assert sid not in ended
         other = head("/echo?release=1")
         left = 300_000  # more than the connection window
