@@ -66,13 +66,53 @@ async def test_bool_keeps_the_inherited_ca(form, value: bool, before: bool, over
     assert await _tls(form, config, verify=value, **options) == replace(base, verify=value)
 
 
-class BytesPath(os.PathLike):  # type: ignore[type-arg]
-    def __fspath__(self) -> bytes:
-        return b"ca.pem"
+class AnyPath(os.PathLike):  # type: ignore[type-arg]
+    def __init__(self, path: str | bytes) -> None:
+        self.path = path
+        self.calls = 0
+
+    def __fspath__(self) -> str | bytes:
+        self.calls += 1
+        return self.path
 
 
 @ALL
-@pytest.mark.parametrize("value", [None, 1, 0, 1.5, b"ca.pem", ["ca.pem"], object(), BytesPath()])
+@pytest.mark.parametrize("make", [str, AnyPath])
+@pytest.mark.parametrize("verify", [True, False])
+@pytest.mark.parametrize("source", ["none", "config", "tls first", "verify first"])
+async def test_empty_path_is_refused(form, make: Callable[[str], str | AnyPath], verify: bool, source: str) -> None:
+    """It is no CA file: taken for "unset", it would replace a private CA by the system's trust store."""
+    base = TLSConfig(verify=verify, ca_file="private.pem")
+    value = make("")
+    config, options = None, {"verify": value}
+    if source == "config":
+        config = ClientConfig(tls=base)
+    elif source == "tls first":
+        options = {"tls": base, "verify": value}
+    elif source == "verify first":
+        options = {"verify": value, "tls": base}
+    with pytest.raises(ValueError, match="verify must not be an empty path"):
+        await _tls(form, config, **options)
+
+
+@ALL
+@pytest.mark.parametrize("value", [" ", " ca.pem ", Path(""), AnyPath("ca.pem")])
+async def test_other_paths_are_kept_as_given(form, value: str | os.PathLike[str]) -> None:
+    calls = value.calls if isinstance(value, AnyPath) else 0
+    tls = await _tls(form, None, verify=value)
+    assert tls.verify and tls.ca_file is value
+    if isinstance(value, AnyPath):
+        assert value.calls == calls + 1  # what was checked is not asked for again
+
+
+def test_empty_ca_file_of_tls_config_is_unset() -> None:
+    TLSConfig(ca_file="", cert_file="", key_file="", verify=False).build(server=False)
+
+
+@ALL
+@pytest.mark.parametrize(
+    "value", [None, 1, 0, 1.5, b"ca.pem", b"", ["ca.pem"], object(), AnyPath(b"ca.pem"), AnyPath(b"")]
+)
 @pytest.mark.parametrize("config", [None, ClientConfig(tls=TLSConfig(verify=False, ca_file="old.pem"))])
 async def test_other_values_are_refused(form, value: object, config: ClientConfig | None) -> None:
     with pytest.raises(TypeError, match="verify must be"):

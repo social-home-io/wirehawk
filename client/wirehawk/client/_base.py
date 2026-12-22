@@ -121,9 +121,9 @@ class ClientOptions(ConnectionPoolOptions, total=False):
 
     Every :class:`~wirehawk.client.ClientConfig` field (overriding the
     ``config`` argument), plus requests-style shortcuts: ``verify`` (bool, or
-    a CA file, which also turns verification on), ``cert`` (a file or
-    ``(cert, key[, password])``), ``timeout`` as seconds, ``proxy`` as a URL,
-    ``follow_redirects`` and ``max_redirects``.
+    a CA file, which also turns verification on and must not be an empty
+    path), ``cert`` (a file or ``(cert, key[, password])``), ``timeout`` as
+    seconds, ``proxy`` as a URL, ``follow_redirects`` and ``max_redirects``.
     """
 
     base_url: str | None

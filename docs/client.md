@@ -350,7 +350,8 @@ both clients and `ConnectionPool`. It changes the TLS settings of `config=` or
 | `False` | Off | Kept, but not used |
 
 The other settings, such as `check_hostname`, `use_system_store` and
-`pinned_sha256`, stay as they are. Any other value raises `TypeError`.
+`pinned_sha256`, stay as they are. An empty path, such as from an unset
+environment variable, raises `ValueError`, and any other value `TypeError`.
 
 A CA, certificate or key file that can't be used raises `TLSError` on the first
 request. So does any path in `TLSConfig` that contains a NUL byte, in a server

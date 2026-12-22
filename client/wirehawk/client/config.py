@@ -457,14 +457,17 @@ def resolve_config(config: ClientConfig | None, overrides: Mapping[str, Any]) ->
         if key == "verify":
             if isinstance(value, bool):
                 tls_changes["verify"] = value
-            elif isinstance(value, str) or (isinstance(value, os.PathLike) and isinstance(os.fspath(value), str)):
-                tls_changes["ca_file"] = value
-                tls_changes["verify"] = True  # a CA is there to be checked: the base may have turned it off
-            else:
+                continue
+            path = os.fspath(value) if isinstance(value, str | os.PathLike) else None
+            if not isinstance(path, str):
                 raise TypeError(
                     "verify must be True, False or the path of a CA file (str or os.PathLike[str]), "
                     f"not {type(value).__name__}"
                 )
+            if not path:  # TLSConfig takes it for "unset": the system store would replace an inherited CA
+                raise ValueError("verify must not be an empty path; use True to verify without a CA file of your own")
+            tls_changes["ca_file"] = value
+            tls_changes["verify"] = True  # a CA is there to be checked: the base may have turned it off
         elif key == "cert":
             if isinstance(value, tuple):
                 tls_changes["cert_file"] = value[0]
