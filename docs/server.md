@@ -227,8 +227,11 @@ the upgrade.
 `max_connections` counts all open connections of a server process, on every
 listener: TCP and QUIC together, including those still in their handshake. At
 the limit, a new TCP connection is closed at once and a QUIC one is refused
-with `CONNECTION_REFUSED`. `server.connection_count` leaves out TCP connections
-that are still in their TLS handshake or have not sent anything yet.
+with `CONNECTION_REFUSED`. `server.connection_count` leaves out only TCP
+connections that are still in their TLS handshake and, on a plaintext listener
+with `HTTP2Config(cleartext=True)` (the default), those that have not sent
+enough yet to tell HTTP/2 from HTTP/1.1. Without cleartext HTTP/2, a plaintext
+connection counts at once, even if it stays silent.
 
 It is one limit for everybody, so a single client could use it
 up. A server that faces the internet directly should also limit each client:
@@ -260,8 +263,10 @@ ServerLimits(max_connections=10_000, max_connections_per_client=100)
 
 `HTTP1Config(enabled=False)` and `HTTP2Config(enabled=False)` turn a version off
 for the whole server, `ListenConfig(http3=True)` turns HTTP/3 on for one
-listener. Every listener needs a version it can serve, or `ServerConfig` raises
-a `ValueError` that names the listener:
+listener. If all versions are off everywhere, `ServerConfig` raises a
+`ValueError` ("all HTTP versions are disabled") that names no listener.
+Otherwise every listener needs a version it can serve, or the `ValueError`
+names the listener:
 
 - without TLS: HTTP/1.1, or HTTP/2 with `HTTP2Config(cleartext=True)` (the
   default; clients need prior knowledge),

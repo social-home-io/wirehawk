@@ -18,6 +18,7 @@ from wirehawk.web import (
     Application,
     AsyncRequest,
     ExecutionMode,
+    HTTP2Config,
     Response,
     ServerLimits,
     ServerTimeouts,
@@ -185,6 +186,24 @@ def test_every_way_to_end_a_connection_gives_the_slot_back(serve, pki):
             held.pop().close()
             wait_until(lambda: served(srv, config(pki, HTTPVersion.HTTP_2)))
             assert not held[0].closed
+
+
+@pytest.mark.parametrize("http2", [HTTP2Config(cleartext=False), HTTP2Config(enabled=False)])
+def test_a_silent_plaintext_connection_counts_without_h2c(serve, http2):
+    """Nothing to tell apart: it is an HTTP/1.1 connection from its accept on."""
+    with serve(make_app(), http2=http2) as srv, dial(srv):
+        wait_until(lambda: srv.server.connection_count == 1)
+
+
+def test_a_silent_plaintext_connection_does_not_count_with_h2c(serve):
+    with serve(make_app(), limits=ServerLimits(max_connections=1), io_threads=1) as srv, dial(srv) as silent:
+        assert refused(srv)  # so the first one has the slot by now
+        assert srv.server.connection_count == 0
+        silent.sendall(b"PRI")  # still either version
+        assert refused(srv)
+        assert srv.server.connection_count == 0
+        silent.sendall(b"X")
+        wait_until(lambda: srv.server.connection_count == 1)
 
 
 def test_plaintext_sniff_and_websocket_hold_one_slot(serve):
