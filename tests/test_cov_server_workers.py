@@ -18,7 +18,16 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from wirehawk.web import Application, AsyncRequest, ListenConfig, Response, ServerConfig, SyncServer, WorkersConfig
+from wirehawk.web import (
+    Application,
+    AsyncRequest,
+    ListenConfig,
+    Response,
+    ServerConfig,
+    ServerTimeouts,
+    SyncServer,
+    WorkersConfig,
+)
 from wirehawk.web import server as server_mod
 from wirehawk.web.server import WorkerSupervisor
 
@@ -526,3 +535,43 @@ def test_supervisor_cancels_kill_timer_when_workers_exit(monkeypatch: pytest.Mon
     assert sup.killer is not None
     sup.killer.join(1)
     assert not sup.killer.is_alive()  # cancelled, not waiting for the 20 s deadline
+
+
+@main_thread_only
+@pytest.mark.parametrize(
+    ("grace", "kill_after", "delay"),
+    [
+        (10.0, 5.0, 15.0),
+        (0, 0.0, 0.0),
+        (threading.TIMEOUT_MAX - 1, 1, threading.TIMEOUT_MAX),
+        (threading.TIMEOUT_MAX, 1, threading.TIMEOUT_MAX),
+        (1.7e308, 1.7e308, threading.TIMEOUT_MAX),  # their sum is inf
+        (10**308, 10**308, threading.TIMEOUT_MAX),  # and this one beyond every float
+        (10**308, 1.7e308, threading.TIMEOUT_MAX),
+    ],
+    ids=["ordinary", "zero", "largest", "beyond", "huge-floats", "huge-ints", "huge-mixed"],
+)
+def test_supervisor_kill_timer_takes_every_deadline(
+    monkeypatch: pytest.MonkeyPatch, saved_signals: None, grace: float, kill_after: float, delay: float
+) -> None:
+    errors: list[object] = []
+    monkeypatch.setattr(threading, "excepthook", lambda args: errors.append(args.exc_value))
+
+    def stop(fake: FakeOS) -> tuple[int, int]:
+        fake.deliver(signal.SIGTERM)
+        return fake.forked[0], exited(0)
+
+    FakeOS(monkeypatch, [stop, lambda f: (f.forked[1], exited(0))])
+    server = make_server(processes=2)
+    server.config = replace(
+        server.config,
+        timeouts=ServerTimeouts(shutdown_grace=grace),
+        workers=replace(server.config.workers, kill_after=kill_after),
+    )
+    sup = WorkerSupervisor(server)
+    sup.run()
+    assert sup.killer is not None
+    assert sup.killer.interval == delay
+    sup.killer.join(5)
+    assert not sup.killer.is_alive()
+    assert errors == []

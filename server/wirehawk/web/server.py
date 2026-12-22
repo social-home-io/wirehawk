@@ -1064,6 +1064,11 @@ class _SlotState:
     failures: int = 0  # consecutive exits of short-lived workers
 
 
+def _kill_delay(grace: float, kill_after: float) -> float:
+    """Seconds until the workers left get SIGKILL: at most what a :class:`threading.Timer` can wait."""
+    return min(grace + kill_after, threading.TIMEOUT_MAX)
+
+
 @dataclass(slots=True)
 class WorkerSupervisor:
     """Forks ``processes`` workers that share the listening ports via SO_REUSEPORT.
@@ -1185,7 +1190,7 @@ class WorkerSupervisor:
             if self.killer is None:
                 cfg = self.server.config
                 self.killer = threading.Timer(
-                    cfg.timeouts.shutdown_grace + cfg.workers.kill_after, self._kill_stragglers
+                    _kill_delay(cfg.timeouts.shutdown_grace, cfg.workers.kill_after), self._kill_stragglers
                 )
                 self.killer.daemon = True
                 self.killer.start()
