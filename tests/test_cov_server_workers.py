@@ -354,11 +354,11 @@ def test_child_branch_runs_single_server_and_exits(
     sup._open_pipes()
     with caplog.at_level(logging.ERROR, logger="wirehawk.web"), pytest.raises(_Exit) as info:
         sup._spawn(0)
+    (watcher,) = [t for t in threading.enumerate() if t.name == "wirehawk-tls-reload-watch"]
     sup.reload_workers()
     assert asked.wait(5)  # the child watches its pipe
     for _, write_end in sup.pipes:
         os.close(write_end)
-    (watcher,) = [t for t in threading.enumerate() if t.name == "wirehawk-tls-reload-watch"]
     watcher.join(5)
     for read_end, _ in sup.pipes:
         os.close(read_end)

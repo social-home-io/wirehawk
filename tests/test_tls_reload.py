@@ -337,7 +337,7 @@ cfg = ServerConfig(
 )
 server = SyncServer(app, cfg)
 def handler(*_):
-    print("own handler", flush=True)
+    os.write(1, b"own handler\n")  # one write: several processes share the output
 if own and form != "loop":
     signal.signal(signal.SIGHUP, handler)
 if form == "loop":
