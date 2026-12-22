@@ -132,6 +132,16 @@ def _secure_scheme(url: URL) -> bool:
 _Bucket = dict[tuple[str, str], Cookie]  # (path, name) -> cookie, one domain
 
 
+def _put(bucket: _Bucket, cookie: Cookie) -> bool:
+    """Add ``cookie`` as the last one of ``bucket``; ``True`` when it replaced one."""
+    key = (cookie.path, cookie.name)
+    old = bucket.pop(key, None)
+    if old is not None:
+        cookie.created = old.created  # RFC 6265 5.3 step 11.3
+    bucket[key] = cookie
+    return old is not None
+
+
 class CookieJar:
     """Thread-safe cookie storage keyed by (domain, path, name).
 
@@ -140,7 +150,8 @@ class CookieJar:
     otherwise the first URL a request goes to (see :meth:`bind`). They become
     host-only cookies for that host (``Secure`` when it is https), so they are
     never sent to another host, e.g. after a cross-origin redirect, nor over
-    plain http when they were given for an https origin.
+    plain http when they were given for an https origin. ``path`` and
+    ``secure`` apply in the same way before and after the jar is bound.
     """
 
     #: RFC 6265 section 6.1 minimum capacities.
@@ -160,8 +171,8 @@ class CookieJar:
         #: domain -> that domain's cookies.
         self._domains: dict[str, _Bucket] = {}
         self._count = 0
-        #: Domain-less cookies waiting for :meth:`bind`.
-        self._pending: dict[str, str] = dict(cookies or {})
+        #: Domain-less cookies waiting for :meth:`bind` (their ``domain`` is empty until then).
+        self._pending: _Bucket = {("/", name): Cookie(name, value, "") for name, value in (cookies or {}).items()}
         self._origin: URL | None = None
         self.max_per_domain = max_per_domain
         self.max_total = max_total
@@ -182,13 +193,15 @@ class CookieJar:
             return
         self._origin = url
         pending, self._pending = self._pending, {}
-        for name, value in pending.items():
-            self._store(self._origin_cookie(name, value, "/"))
+        for cookie in pending.values():
+            self._store_at_origin(cookie)
 
-    def _origin_cookie(self, name: str, value: str, path: str) -> Cookie:
+    def _store_at_origin(self, cookie: Cookie) -> None:
+        """Store a domain-less cookie as a host-only one of the origin (lock held)."""
         assert self._origin is not None
-        host = _canonical(self._origin.host)
-        return Cookie(name, value, host, path, host_only=True, secure=_secure_scheme(self._origin))
+        cookie.domain = _canonical(self._origin.host)
+        cookie.secure = cookie.secure or _secure_scheme(self._origin)
+        self._store(cookie)
 
     def set(self, name: str, value: str, *, domain: str = "", path: str = "/", secure: bool = False) -> None:
         """Store a cookie; without ``domain`` it belongs to the jar's :attr:`origin` (see the class doc)."""
@@ -196,12 +209,12 @@ class CookieJar:
             if domain:
                 domain = _canonical(domain.lstrip(".").lower())
                 self._store(Cookie(name, value, domain, path, host_only=False, secure=secure))
-            elif self._origin is None:
-                self._pending[name] = value
+                return
+            cookie = Cookie(name, value, "", path, secure=secure)
+            if self._origin is None:
+                _put(self._pending, cookie)
             else:
-                cookie = self._origin_cookie(name, value, path)
-                cookie.secure = cookie.secure or secure
-                self._store(cookie)
+                self._store_at_origin(cookie)
 
     # ------------------------------------------------------------ Set-Cookie
     def extract(self, url: URL, set_cookie_headers: list[str]) -> None:
@@ -267,13 +280,8 @@ class CookieJar:
     def _store(self, cookie: Cookie) -> None:
         """Insert or replace ``cookie`` and enforce the caps (lock held)."""
         bucket = self._domains.setdefault(cookie.domain, {})
-        key = (cookie.path, cookie.name)
-        old = bucket.pop(key, None)
-        if old is not None:
-            cookie.created = old.created  # RFC 6265 5.3 step 11.3
-        else:
+        if not _put(bucket, cookie):
             self._count += 1
-        bucket[key] = cookie
         if len(bucket) > self.max_per_domain:
             self._evict(list(bucket.values()), len(bucket) - self.max_per_domain)
         if self._count > self.max_total:  # rare: the only whole-jar scan
@@ -350,11 +358,10 @@ class CookieJar:
             return self._count + len(self._pending)
 
     def get(self, name: str, default: str | None = None) -> str | None:
+        """The value of the cookie called ``name``; of several (other paths or domains) the first in the jar."""
         with self._lock:
             self._purge_expired_locked()
-            if name in self._pending:
-                return self._pending[name]
-            for bucket in self._domains.values():
+            for bucket in (self._pending, *self._domains.values()):
                 for c in bucket.values():
                     if c.name == name:
                         return c.value

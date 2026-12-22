@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 
 import pytest
-from wirehawk.client import ClientConfig, CookieJar, SyncClient
+from wirehawk.client import AsyncClient, ClientConfig, CookieJar, Response, SyncClient
 from wirehawk.http import URL
 from wirehawk.http.cookies import MAX_AGE_LIMIT, SetCookie, parse_cookie_date
 from wirehawk.testing import MockRouter
-from wirehawk.web import Response
+from wirehawk.web import Response as ServerResponse
 
 
 def U(s: str) -> URL:
@@ -162,7 +163,7 @@ def test_set_cookie_serialize_rejects(kwargs: dict[str, object], message: str) -
 
 
 def test_response_set_cookie_validates_and_replaces() -> None:
-    r = Response()
+    r = ServerResponse()
     with pytest.raises(ValueError, match="cookie-octets"):
         r.set_cookie("k", "has space")
     with pytest.raises(ValueError, match="secure"):
@@ -181,7 +182,7 @@ def test_response_set_cookie_validates_and_replaces() -> None:
 
 def test_server_cookie_round_trip() -> None:
     """What the server writes, the client parses back unchanged."""
-    r = Response()
+    r = ServerResponse()
     r.set_cookie("sid", "abc", max_age=60, path="/app", secure=True, httponly=True, samesite="Strict")
     (header,) = [v for n, v in r._wire_headers() if n == "Set-Cookie"]
     parsed = SetCookie.parse(header)
@@ -271,6 +272,54 @@ def test_client_binds_loose_cookies_to_base_url() -> None:
         assert c.cookies.header_for(U("https://elsewhere.example/")) is None
 
 
+def _scoped(jar: CookieJar) -> list[tuple[object, ...]]:
+    return sorted((c.domain, c.path, c.name, c.value, c.host_only, c.secure) for c in jar)
+
+
+@pytest.mark.parametrize("scheme", ["http", "https"])
+def test_cookies_set_before_and_after_binding_are_the_same(scheme: str) -> None:
+    origin = U(f"{scheme}://api.example.com/")
+
+    def fill(jar: CookieJar) -> None:
+        jar.set("sid", "root")
+        jar.set("sid", "replaced", path="/app")
+        jar.set("dom", "d", domain="example.com", path="/app", secure=True)
+        jar.set("only", "s", secure=True)
+        jar.set("sid", "app", path="/app", secure=True)
+
+    before, after = CookieJar(), CookieJar()
+    fill(before)
+    assert before.origin is None and len(before) == 4
+    unbound = before.get("sid")
+    before.bind(origin)
+    after.bind(origin)
+    fill(after)
+
+    tls = scheme == "https"
+    host = "api.example.com"
+    assert _scoped(before) == [
+        (host, "/", "only", "s", True, True),
+        (host, "/", "sid", "root", True, tls),
+        (host, "/app", "sid", "app", True, True),
+        ("example.com", "/app", "dom", "d", False, True),
+    ]
+    assert _scoped(after) == _scoped(before)
+    assert len(before) == len(after) == 4
+    assert unbound == before.get("sid") == after.get("sid") == "root"  # the first one stored
+    for url in ("http://api.example.com/app", "https://api.example.com/app/x", "https://api.example.com/application"):
+        assert before.header_for(U(url)) == after.header_for(U(url))
+    assert before.header_for(U("https://api.example.com/app")) == "sid=app; dom=d; sid=root; only=s"
+
+
+def test_clear_drops_cookies_that_wait_for_an_origin() -> None:
+    jar = CookieJar({"a": "1"})
+    jar.set("a", "2", path="/app", secure=True)
+    assert len(jar) == 2
+    jar.clear()
+    assert len(jar) == 0 and jar.get("a") is None
+    assert jar.header_for(U("https://api.example.com/app")) is None
+
+
 API = "https://api.example.com"
 
 
@@ -340,3 +389,39 @@ def test_cookie_jar_constructor_is_unambiguous() -> None:
     with pytest.raises(ValueError, match="cookie jar"):
         SyncClient(cookies={"a": "1"}, cookie_jar=False)
     assert ClientConfig(cookie_jar=False).cookie_jar is False
+
+
+async def _get_each(
+    form: type[SyncClient | AsyncClient], fill: Callable[[CookieJar], None], *urls: str
+) -> list[Response]:
+    """The responses to ``urls``, requested in order by one client whose jar ``fill`` prepared."""
+    if issubclass(form, SyncClient):
+        with form(trust_env=False) as client:
+            fill(client.cookies)
+            return [client.get(url) for url in urls]
+    async with form(trust_env=False) as client:
+        fill(client.cookies)
+        return [await client.get(url) for url in urls]
+
+
+@pytest.mark.parametrize("form", [SyncClient, AsyncClient])
+@pytest.mark.parametrize(
+    ("first", "sent"),
+    [
+        # The first request's host owns the cookies, whichever scheme it used.
+        ("http://api.example.com/app", ["root=r", "root=r", "app=a; root=r", "root=r", None]),
+        ("https://api.example.com/app", ["app=a; root=r", None, "app=a; root=r", "root=r", None]),
+    ],
+)
+async def test_restrictions_of_cookies_set_before_the_first_request(
+    mock: MockRouter, form: type[SyncClient | AsyncClient], first: str, sent: list[str | None]
+) -> None:
+    def fill(jar: CookieJar) -> None:
+        jar.set("app", "a", path="/app", secure=True)
+        jar.set("root", "r")
+
+    urls = [first, "http://api.example.com/app", f"{API}/app/x", f"{API}/other", "https://other.example/app"]
+    for url in dict.fromkeys(urls):
+        mock.get(url, text="ok")
+    await _get_each(form, fill, *urls)
+    assert [call.request.headers.get("cookie") for call in mock.calls] == sent

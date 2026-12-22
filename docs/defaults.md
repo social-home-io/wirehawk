@@ -37,7 +37,11 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   suffixes (`github.io`, ...) are not recognised. Cookies given without a
   domain (`SyncClient(cookies={...})` / `AsyncClient(cookies={...})`, `client.cookies.set(name, value)`) belong
   to the host of `base_url` (or of the first request) and are only sent
-  there; `cookie_jar=False` turns the jar off.
+  there, over https only if that URL is https. The `path=` and `secure=True` of
+  `client.cookies.set()` hold whether it is called before or after the first
+  request. Cookies with the same name and different paths are separate;
+  `client.cookies.get(name)` returns the first in the jar.
+  `cookie_jar=False` turns the jar off.
 * **URLs** are parsed as browsers parse them (the WHATWG URL Standard, with
   the bundled [ada](https://github.com/ada-url/ada) parser), so a URL reaches
   the host a browser would: `\` reads as `/` in http(s) URLs
