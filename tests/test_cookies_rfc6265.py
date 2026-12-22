@@ -670,3 +670,66 @@ def test_lookup_during_the_binding_waits_for_the_loose_cookies(monkeypatch: pyte
     assert jar.header_for(U(f"{API}/")) == "sid=s"
     other.join(10)
     assert found == ["sid=s"]
+
+
+# ================================================================== the caps count from the binding on
+
+
+@BOTH
+@pytest.mark.parametrize("base_url", [None, API])
+async def test_supplied_cookies_are_capped_once_bound(
+    mock: MockRouter, form: type[SyncClient | AsyncClient], base_url: str | None
+) -> None:
+    """All cookies given without a domain wait for the origin; then the host keeps the 50 newest."""
+    mock.get(f"{API}/x", text="ok")
+    names = [f"c{i}" for i in range(60)]
+    client = form(trust_env=False, base_url=base_url, cookies=dict.fromkeys(names, "v"))
+    assert len(client.cookies) == (60 if base_url is None else 50)
+    assert client.cookies.get("c0") == ("v" if base_url is None else None)
+    if isinstance(client, SyncClient):
+        with client:
+            client.get(f"{API}/x")
+    else:
+        async with client:
+            await client.get(f"{API}/x")
+    assert len(client.cookies) == 50
+    ((_, sent),) = _sent(mock)
+    assert sent == "; ".join(f"{name}=v" for name in names[10:])
+
+
+@pytest.mark.parametrize("scheme", ["http", "https"])
+@pytest.mark.parametrize(
+    ("caps", "waiting", "host_only", "with_domain"),
+    [
+        # One name with two paths is two cookies, for the caps as well. The oldest go first.
+        ({"max_per_domain": 3}, 5 + 3, {"/ c", "/app a", "/app b"}, {"y", "z", "w"}),
+        # The total cap takes them from any domain; it doesn't count those that wait either.
+        ({"max_per_domain": 3, "max_total": 4}, 5 + 3, {"/ c"}, {"y", "z", "w"}),
+        ({"max_total": 2}, 5 + 2, set(), {"z", "w"}),
+    ],
+)
+def test_small_caps_before_and_after_the_binding(
+    scheme: str, caps: dict[str, int], waiting: int, host_only: set[str], with_domain: set[str]
+) -> None:
+    def fill(jar: CookieJar) -> None:
+        jar.set("a", "1")
+        jar.set("b", "1", secure=True)
+        jar.set("a", "2", path="/app")
+        jar.set("b", "2", path="/app", secure=True)
+        jar.set("c", "1")
+        for name in ("x", "y", "z", "w"):  # these have a domain: stored, and capped, at once
+            jar.set(name, "1", domain="example.com", secure=name == "z")
+
+    origin = U(f"{scheme}://api.example.com/")
+    before, after = CookieJar(**caps), CookieJar(**caps)
+    fill(before)
+    assert len(before) == waiting
+    before.bind(origin)
+    after.bind(origin)
+    fill(after)
+    assert _scoped(before) == _scoped(after)
+    own = [c for c in before if c.host_only]
+    assert {f"{c.path} {c.name}" for c in own} == host_only
+    assert {c.name for c in own if c.secure} == {c.name for c in own if scheme == "https" or c.name == "b"}
+    assert {c.name for c in before if not c.host_only} == with_domain
+    assert {c.name for c in before if not c.host_only and c.secure} == {"z"}  # as given, whatever the origin

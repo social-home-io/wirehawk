@@ -10,6 +10,8 @@ Limitations, by design (no bundled Public Suffix List):
   one such suffix should use one jar per tenant, or ``cookie_jar=False``.
 * Storage is capped (RFC 6265 section 6.1 minimums): 50 cookies per domain
   and 3000 in total by default; the least recently used cookies are evicted.
+  Cookies set without a domain are not capped while they wait for the jar's
+  origin; binding the jar stores them one after another, caps included.
 
 Cookies are indexed by domain: storing or looking up a cookie touches the
 request host's own domains (``a.b.example.com``, ``b.example.com``, ...),

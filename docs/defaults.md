@@ -72,6 +72,12 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   subdomains. If a service on another port must not see the cookies, turn the
   jar off, or turn redirects off (`follow_redirects=False`) and use a separate
   client for that service. Both clients do the same.
+
+  *Caps:* the limits of 50 and 3000 cookies count stored cookies. Cookies given
+  without a domain wait, in any number, until the jar is bound to its host;
+  then they are stored one after another and the caps apply: of 60, the 50
+  newest are kept and sent. With `base_url` they are bound from the start.
+  Cookies set with `domain=` are stored, and capped, at once.
 * **Secrets in output:** error messages of `raise_for_status()` and the
   `repr()` of requests, headers, cookies and configuration leave out
   credentials; see [what is hidden](secrets-in-output). `TLSConfig.keylog_file`
