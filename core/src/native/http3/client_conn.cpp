@@ -795,20 +795,24 @@ void H3ClientConn::fail_stream(const std::shared_ptr<CStream>& cs, Error err) {
 
 void H3ClientConn::reset_stream(int64_t sid, uint64_t code) {
   if (!conn_ || !usable_state()) return;
-  if (auto it = streams_.find(sid); it != streams_.end() && it->second->quic_closed) {
-    // Only nghttp3 still knows the stream. Posted: this may run in one of its callbacks.
-    auto s = self();
-    post(io_, [s, sid] {
-      if (!s->h3_ || !s->usable_state() || !s->streams_.count(sid)) return;
-      nghttp3_conn_shutdown_stream_read(s->h3_, sid);  // no longer waits for the encoder stream
-      nghttp3_conn_close_stream2(s->h3_, 0, sid, 0, 0);
-      s->schedule_flush();
-    });
-    return;
+  auto it = streams_.find(sid);
+  if (it == streams_.end() || !it->second->quic_closed) {
+    ngtcp2_conn_shutdown_stream(conn_, 0, sid, code);
+    if (h3_) nghttp3_conn_shutdown_stream_write(h3_, sid);
+    schedule_flush();
   }
-  ngtcp2_conn_shutdown_stream(conn_, 0, sid, code);
-  if (h3_) nghttp3_conn_shutdown_stream_write(h3_, sid);
-  schedule_flush();
+  // The response may wait for the QPACK encoder stream: without this nghttp3
+  // would keep the stream until the missing entries arrive, maybe for ever.
+  // Posted: this may run in one of its callbacks.
+  auto s = self();
+  post(io_, [s, sid] {
+    if (!s->h3_ || !s->usable_state()) return;
+    auto cs = s->streams_.find(sid);
+    if (cs == s->streams_.end()) return;
+    nghttp3_conn_shutdown_stream_read(s->h3_, sid);
+    if (cs->second->quic_closed) nghttp3_conn_close_stream2(s->h3_, 0, sid, 0, 0);  // only nghttp3 still knows it
+    s->schedule_flush();
+  });
 }
 
 void H3ClientConn::on_stream_closed(int64_t sid, bool rx_error, uint64_t rx_code) {
