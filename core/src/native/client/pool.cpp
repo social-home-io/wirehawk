@@ -174,12 +174,6 @@ double Pool::dial_timeout(const PendingRequest& pr) {
   return std::max(0.0, std::chrono::duration<double>(pr.wait_until - Clock::now()).count());
 }
 
-uint64_t Pool::oldest_waiter(const Host& h) {
-  for (auto& pr : h.waiting)
-    if (!pr->done()) return pr->queue_seq;
-  return UINT64_MAX;
-}
-
 void Pool::enqueue(std::shared_ptr<PendingRequest> pr) {
   if (pr->done()) return;  // failed (e.g. total timeout) while a retry was being scheduled
   const std::string key = pr->req.origin.key();
@@ -272,7 +266,7 @@ void Pool::dispatch(Host& h) {
   // later ones (another pin, another version) may still be served.
   // Index-based: submit() may run callbacks that touch the queue.
   std::vector<std::pair<int, const std::string*>> stuck;  // (version, pin) no connection can take
-  bool yielded = false;  // an idle connection was left to an origin queued earlier
+  uint64_t short_seq = UINT64_MAX;  // the oldest request here that needs a slot and gets none
   for (size_t i = 0; i < h.waiting.size();) {
     auto pr = h.waiting[i];
     if (pr->done()) {
@@ -296,10 +290,11 @@ void Pool::dispatch(Host& h) {
       if (!best || rank(c.get()) > rank(best)) best = c.get();
       if (rank(best) == 2) break;
     }
-    if (best && best->active() == 0 && older_starved(pr->queue_seq, h)) {
+    if (best && best->active() == 0 && !best->single_use && older_starved(pr->queue_seq, h)) {
       // An idle connection is a slot: an origin queued earlier and waiting
       // for one gets it first (evicting it), this request waits its turn.
-      yielded = true;
+      // (Not one dialled for a single request: that is this one's slot.)
+      short_seq = std::min(short_seq, pr->queue_seq);
       best = nullptr;
     }
     if (!best) {
@@ -314,8 +309,6 @@ void Pool::dispatch(Host& h) {
     ++progress_;
     best->submit(std::move(pr));
   }
-  // (Not empty after a yield. An older request here that cannot use the idle
-  // connection still gets its dial below, else both origins wait for each other.)
   if (h.waiting.empty()) return;
 
   // Need more connections: sized per pin, since a connection dialled for one
@@ -360,8 +353,18 @@ void Pool::dispatch(Host& h) {
     // HTTP/1.1 connection for HTTP/2-only requests), or one that carries no
     // more requests: whatever the hand-out above rejects for the group.
     auto unusable = [this, &front](const ClientConn& c) { return !serves(front, c); };
+    // The dial serves the next waiter no dial serves yet; a multiplexed one
+    // all of them.
+    auto next_waiter = [&]() -> size_t {
+      auto served = h.connecting_by_pin.find(g.pin);
+      return multiplexed || served == h.connecting_by_pin.end() ? 0 : served->second;
+    };
+    auto next_seq = [&] {
+      const size_t next = next_waiter();
+      return next < members.size() ? members[next]->queue_seq : g.front->queue_seq;
+    };
     while (want_new-- > 0) {
-      if (opts_.max_connections && older_starved(g.front->queue_seq, h)) {
+      if (opts_.max_connections && older_starved(next_seq(), h)) {
         full = true;  // a slot goes to the origin queued earlier first
         break;
       }
@@ -422,10 +425,8 @@ void Pool::dispatch(Host& h) {
         }
       }
       close_evicted();
-      // The dial serves (and is bounded by the connect timeout of) the next
-      // waiter no dial serves yet; a multiplexed one all of them.
-      auto served = h.connecting_by_pin.find(g.pin);
-      const size_t next = served == h.connecting_by_pin.end() ? 0 : served->second;
+      // Bounded by the connect timeout of the waiters it serves.
+      const size_t next = next_waiter();
       double timeout = front.connect_timeout;
       if (multiplexed) {
         timeout = 0.0;
@@ -450,16 +451,13 @@ void Pool::dispatch(Host& h) {
       --serving;
       if (!pr->dialing) start_connect_clock(*pr);
     }
-    if (full) {
-      // Woken when a slot frees up or a connection elsewhere goes idle.
-      mark_starved(h);
-      wake_starved();  // in case the slot is left for an origin queued earlier
-      return;
-    }
+    // (A later group may hold an older request that is still to get its dial.)
+    if (full) short_seq = std::min(short_seq, next_seq());
   }
-  if (yielded) {
-    mark_starved(h);
-    wake_starved();
+  if (short_seq != UINT64_MAX) {
+    // Woken when a slot frees up or a connection elsewhere goes idle.
+    mark_starved(h, short_seq);
+    wake_starved();  // in case the slot is left for an origin queued earlier
   }
 }
 
@@ -661,8 +659,7 @@ void Pool::on_connected(const std::string& key, const std::string& dial_pin, uin
   list_idle(*c);
   h.conns.push_back(c);
   dispatch(h);
-  // Its request is gone, or waits for an origin queued earlier: a connection
-  // kept for later would not be fresh.
+  // Its request is gone: a connection kept for later would not be fresh.
   if (c->single_use && c->dispatched == 0) c->close();
   if (!reaper_armed_ && opts_.keepalive_expiry > 0) reap_idle();
 }
@@ -719,9 +716,7 @@ void Pool::forget_if_unused(const std::string& key) {
   count_origins();
 }
 
-void Pool::mark_starved(const Host& h) {
-  const uint64_t seq = oldest_waiter(h);
-  if (seq == UINT64_MAX) return;
+void Pool::mark_starved(const Host& h, uint64_t seq) {
   std::string key = h.origin.key();
   auto [at, inserted] = starved_at_.try_emplace(key, seq);
   if (!inserted) {

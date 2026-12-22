@@ -44,6 +44,18 @@ def make_app() -> Application:
     return app
 
 
+def make_hold_app(release: threading.Event) -> Application:
+    app = make_app()
+
+    @app.get("/hold")
+    async def held(request: AsyncRequest) -> Response:
+        while not release.is_set():
+            await asyncio.sleep(0.01)
+        return Response(text=f"{request.remote_address.port}")
+
+    return app
+
+
 def setup(version: HTTPVersion, pki: Any, **limits: Any) -> tuple[dict[str, Any], ClientConfig]:
     """Server options and the client's config; HTTP/2 is h2c with prior knowledge."""
     http3 = version is HTTPVersion.HTTP_3
@@ -181,16 +193,9 @@ def test_limits_evict_an_idle_connection(serve, pki, version, limit) -> None:
 
 @pytest.mark.parametrize("limit", ["max_connections", "max_connections_per_host"])
 async def test_limits_wait_for_a_busy_connection(serve, limit) -> None:
-    app, hold = make_app(), threading.Event()
-
-    @app.get("/hold")
-    async def held(request: AsyncRequest) -> Response:
-        while not hold.is_set():
-            await asyncio.sleep(0.01)
-        return Response(text=f"{request.remote_address.port}")
-
+    hold = threading.Event()
     config = ClientConfig(trust_env=False, limits=Limits(pool_shards=1, **{limit: 1}))
-    with serve(app) as srv:
+    with serve(make_hold_app(hold)) as srv:
         async with AsyncClient(config=config) as c:
             busy = asyncio.create_task(c.get(srv.url() + "/hold"))
             await asyncio.sleep(0.1)
@@ -222,6 +227,46 @@ async def test_origins_do_not_wait_for_each_other(serve, special) -> None:
                 tasks.append(asyncio.create_task(c.get(url, **options)))
                 await asyncio.sleep(0.05)
             assert [r.status_code for r in await asyncio.gather(*tasks)] == [200] * 4
+
+
+@pytest.mark.parametrize("fresh", [True, False], ids=["fresh", "pooled"])
+@pytest.mark.parametrize("blocked_by", ["per_host_limit", "dial"])
+async def test_idle_connection_is_left_only_to_a_request_that_needs_it(serve, pki, blocked_by, fresh) -> None:
+    """Another origin's oldest request waits, but not for a slot: a younger one that does has no claim on this one's."""
+    release_other, release = threading.Event(), threading.Event()
+    per_host = blocked_by == "per_host_limit"
+    limits = {"max_connections": 3, "max_connections_per_host": 2} if per_host else {"max_connections": 2}
+    config = ClientConfig(
+        trust_env=False,
+        http3=False,
+        tls=pki.client_tls(),
+        limits=Limits(pool_shards=1, **limits),
+        timeout=Timeout(pool=3, connect=10),
+    )
+    with (
+        serve(make_hold_app(release_other)) as other,
+        serve(make_hold_app(release)) as srv,
+        socket.create_server(("127.0.0.1", 0)) as silent,  # never answers the TLS handshake
+    ):
+        url = other.url() if per_host else f"https://localhost:{silent.getsockname()[1]}"
+        async with AsyncClient(config=config) as c:
+            tasks = [asyncio.create_task(c.get(other.url() + "/hold")) for _ in range(2 if per_host else 0)]
+            busy = asyncio.create_task(c.get(srv.url() + "/hold"))
+            await asyncio.sleep(0.2)
+            tasks.append(asyncio.create_task(c.get(url + "/peer")))  # held by its limit, or being dialled
+            await asyncio.sleep(0.05)
+            waiting = asyncio.create_task(c.get(srv.url() + "/peer"))
+            await asyncio.sleep(0.05)
+            tasks.append(asyncio.create_task(c.get(url + "/peer", fresh_connection=fresh)))  # younger than `waiting`
+            await asyncio.sleep(0.05)
+            release.set()
+            assert port((await waiting).text) == (await busy).text
+            release_other.set()
+            if not per_host:
+                for task in tasks:
+                    task.cancel()
+            got = await asyncio.gather(*tasks, return_exceptions=True)
+            assert not per_host or [r.status_code for r in got] == [200] * 4
 
 
 async def test_mixed_requests_at_the_limit(serve) -> None:
