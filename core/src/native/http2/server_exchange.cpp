@@ -187,7 +187,7 @@ void Impl::start_response(int32_t id, int status, Headers headers, h2::DoneFn do
 
 void Impl::write(int32_t id, Payload chunk, h2::DoneFn done) {
   SStream* s = find(id);
-  if (closed || !s || !s->resp_started || (s->out_eof && !s->head_only)) {
+  if (closed || !s || !s->resp_started || s->write_expired || (s->out_eof && !s->head_only)) {
     if (done) done(h2_closed_error("response not writable"));
     return;
   }
@@ -201,13 +201,15 @@ void Impl::write(int32_t id, Payload chunk, h2::DoneFn done) {
     return;
   }
   if (s->out_remaining >= 0) s->out_remaining -= static_cast<int64_t>(chunk.size);
+  if (!s->awaits_output()) s->last_out = Clock::now();  // the wait for the client starts now
   s->out.push(std::move(chunk), std::move(done));
   resume(s);
 }
 
 void Impl::finish(int32_t id, Headers trailers, h2::DoneFn done) {
   SStream* s = find(id);
-  if (closed || !s || !s->resp_started || (s->out_eof && !s->head_only) || s->finish_done) {
+  if (closed || !s || !s->resp_started || s->write_expired || (s->out_eof && !s->head_only) ||
+      s->finish_done) {
     if (done) done(h2_closed_error("response not writable"));
     return;
   }
@@ -225,6 +227,7 @@ void Impl::finish(int32_t id, Headers trailers, h2::DoneFn done) {
     if (done) done(Error::make(ErrorKind::invalid, "response ended before the declared Content-Length was sent"));
     return;
   }
+  if (!s->awaits_output()) s->last_out = Clock::now();
   s->out_eof = true;
   s->trailers = std::move(trailers);
   s->finish_done = std::move(done);

@@ -161,7 +161,6 @@ Execution modes: `AUTO` (asyncio loop; `async def` handlers on the loop, plain
 `def` handlers on native worker threads) or `THREADED` (no event loop, lowest
 overhead for blocking code).
 
-(connections-per-client)=
 (timeouts)=
 ### Timeouts
 
@@ -202,12 +201,14 @@ that has to wait. A read that times out raises
 A client that stops reading keeps the response's file or memory, its handler
 if that still writes, and on HTTP/1.1 the connection for that long, so set
 long timeouts only where they are needed. On HTTP/2 a stalled connection stays
-open as long as the most patient response that waits for it.
+open as long as the most patient response that waits for it; the others end
+after their own timeout.
 
 Bodies up to `ServerLimits.inline_body_limit` with a declared length are
 received before the route is known: the server's `body_read` applies to them.
 WebSockets have their own timeouts.
 
+(connections-per-client)=
 ### Connections per client
 
 `max_connections` is one limit for everybody, so a single client could use it

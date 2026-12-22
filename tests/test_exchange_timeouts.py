@@ -295,6 +295,7 @@ def registrations(path: str, **options: Any) -> Iterator[Callable[[], object]]:
         (-1, ValueError),
         (float("inf"), ValueError),
         (float("nan"), ValueError),
+        (10**400, ValueError),
         ("5", TypeError),
         (True, TypeError),
     ],
@@ -358,3 +359,60 @@ def test_write_timeout_is_set_before_the_response_starts(serve, sync: bool) -> N
         while s.recv(65536):
             pass
     assert len(seen) == 1
+
+
+@pytest.mark.parametrize("chunk", [16 * 1024, 1024 * 1024])
+@FORMS
+def test_http2_stalled_connection_ends_each_response_after_its_own_timeout(serve, sync, mode, chunk) -> None:
+    """A patient response keeps the connection open, not the handlers of the others."""
+    import h2.config
+    import h2.connection
+    import h2.settings
+
+    app = Application()
+    failed: dict[str, float] = {}
+    started: dict[str, float] = {}
+
+    async def stream_async(request: AsyncRequest) -> StreamResponse:
+        resp = AsyncStreamResponse()
+        await resp.prepare(request)
+        try:
+            while True:
+                started[request.path] = time.monotonic()
+                await resp.write(b"x" * chunk)
+        except (WirehawkError, ConnectionError):
+            failed[request.path] = time.monotonic() - started[request.path]
+            raise
+
+    def stream_sync(request: SyncRequest) -> StreamResponse:
+        resp = SyncStreamResponse()
+        resp.prepare(request)
+        try:
+            while True:
+                started[request.path] = time.monotonic()
+                resp.write(b"x" * chunk)
+        except (WirehawkError, ConnectionError):
+            failed[request.path] = time.monotonic() - started[request.path]
+            raise
+
+    stream = stream_sync if sync else stream_async
+    app.get("/patient", write_timeout=6)(stream)
+    app.get("/short")(stream)
+    conn = h2.connection.H2Connection(config=h2.config.H2Configuration(client_side=True))
+    conn.initiate_connection()
+    conn.update_settings({h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: 2**30})
+    conn.increment_flow_control_window(2**30)
+    with (
+        serve(app, mode=mode, timeouts=ServerTimeouts(write=1)) as srv,
+        socket.create_connection(("127.0.0.1", int(srv.url().rsplit(":", 1)[1]))) as s,
+    ):
+        for path in ("/patient", "/short"):
+            sid = conn.get_next_available_stream_id()
+            head = [(":method", "GET"), (":scheme", "http"), (":authority", "x"), (":path", path)]
+            conn.send_headers(sid, head, end_stream=True)
+        s.sendall(conn.data_to_send())  # and never read
+        deadline = time.monotonic() + 20
+        while len(failed) < 2 and time.monotonic() < deadline:
+            time.sleep(0.05)
+    assert 0.9 < failed["/short"] < 4.5
+    assert failed["/patient"] > 5.5

@@ -25,9 +25,13 @@ def check_timeout(name: str, seconds: object) -> float:
     """Validate a timeout: a finite number of seconds above 0."""
     if not isinstance(seconds, (int, float)) or isinstance(seconds, bool):
         raise TypeError(f"{name} must be a number of seconds, got {type(seconds).__name__}")
-    if not 0 < seconds < math.inf:
-        raise ValueError(f"{name} must be a finite number of seconds > 0, got {seconds!r}")
-    return float(seconds)
+    try:
+        value = float(seconds)
+    except OverflowError:  # an int beyond every float
+        value = math.inf
+    if not 0 < value < math.inf:
+        raise ValueError(f"{name} must be a finite number of seconds > 0, got {value!r}")
+    return value
 
 
 def is_token(name: object) -> bool:

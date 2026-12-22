@@ -82,6 +82,10 @@ struct SStream {
 
   Clock::time_point begin_at, last_in, last_out;
   double write_timeout = 0;  // the exchange's, once the response starts; <= 0: none
+  bool write_expired = false;  // the application was told so: no more output
+
+  // The application or its data waits for the client to take output.
+  bool awaits_output() const { return out.bytes > 0 || head_done || finish_done; }
 };
 
 // --------------------------------------------------------------- exchange
@@ -202,6 +206,12 @@ struct H2ServerSession::Impl {
   void update_timer();
   void on_timer();
   double stalled_write_limit() const;
+  // The write in flight stalls: responses that waited their own write timeout
+  // for it end, although the connection waits for a more patient one.
+  void expire_batched(Clock::time_point now);
+  // Fails what the application waits for, and resets the stream. (While a
+  // write stalls, the reset itself waits: nothing else would tell it.)
+  void write_timed_out(SStream* s);
   // GOAWAY (INTERNAL_ERROR), then close once it is written: an application
   // dropping the whole connection (Exchange::abort(true)). A peer that does
   // not read is cut off by the write timeout like any stalled connection.

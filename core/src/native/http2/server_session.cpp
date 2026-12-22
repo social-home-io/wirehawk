@@ -98,11 +98,13 @@ int cb_frame_send(nghttp2_session*, const nghttp2_frame* f, void* ud) {
   if (!s) return 0;
   // libc++ can leave a moved-from std::function callable. Clear both slots
   // with std::exchange so stream cleanup cannot invoke either callback twice.
-  if (f->hd.type == NGHTTP2_HEADERS && s->head_done) impl->batch.add_done(std::exchange(s->head_done, {}));
+  if (f->hd.type == NGHTTP2_HEADERS && s->head_done) {
+    impl->batch.add_done(std::exchange(s->head_done, {}), s->id, s->write_timeout);
+  }
   if (f->hd.type == NGHTTP2_DATA) s->last_out = Clock::now();
   if (f->hd.flags & NGHTTP2_FLAG_END_STREAM) {
     s->end_sent = true;
-    if (s->finish_done) impl->batch.add_done(std::exchange(s->finish_done, {}));
+    if (s->finish_done) impl->batch.add_done(std::exchange(s->finish_done, {}), s->id, s->write_timeout);
     if (!s->in_eof) {
       // Response complete before the request body: stop the upload.
       s->discard = true;
@@ -124,7 +126,7 @@ int cb_send_data(nghttp2_session*, nghttp2_frame* f, const uint8_t* framehd, siz
     uint8_t b = static_cast<uint8_t>(padlen - 1);
     impl->batch.append(&b, 1);
   }
-  s->out.emit(length, impl->batch);
+  s->out.emit(length, impl->batch, s->id, s->write_timeout);
   if (padlen > 1) {
     static const uint8_t zeros[256] = {};
     impl->batch.append(zeros, padlen - 1);
@@ -298,6 +300,7 @@ void Impl::flush() {
   if (!batch.empty()) {
     writing = true;
     write_started = Clock::now();
+    if (streams.empty() && batch.has_dones()) update_timer();  // a handler still waits for this write
     auto keep = self();
     t->write(batch.buffers(), [this, keep](const asio::error_code& ec, size_t) { on_written(ec); });
   } else if (batch.has_dones()) {
@@ -318,6 +321,7 @@ void Impl::on_written(const asio::error_code& ec) {
     close_now(err);
     return;
   }
+  if (streams.empty() && tick_armed) update_timer();  // idle from now on
   run_pending();
   flush();
   maybe_finish();
@@ -465,7 +469,7 @@ void Impl::graceful_shutdown() {
 
 void Impl::update_timer() {
   if (closed) return;
-  if (streams.empty()) {
+  if (streams.empty() && !writing) {
     tick_armed = false;
     timer.expire_after(cfg.timeouts.keepalive);
   } else if (!tick_armed) {
@@ -483,6 +487,25 @@ double Impl::stalled_write_limit() const {
   return limit > 0 ? limit : no_limit_if_off(cfg.timeouts.write);
 }
 
+void Impl::expire_batched(Clock::time_point now) {
+  std::vector<int32_t> ids;
+  auto dones = batch.take_expired(since(write_started, now), ids);
+  for (auto& d : dones) defer([d = std::move(d)] { d(Error::make(ErrorKind::timeout, "response write timeout")); });
+  for (int32_t id : ids)
+    if (SStream* s = find(id)) write_timed_out(s);
+}
+
+void Impl::write_timed_out(SStream* s) {
+  if (s->write_expired) return;
+  s->write_expired = true;
+  std::vector<h2::DoneFn> dones;
+  s->out.fail_all(dones);
+  if (s->head_done) dones.push_back(std::exchange(s->head_done, {}));
+  if (s->finish_done) dones.push_back(std::exchange(s->finish_done, {}));
+  for (auto& d : dones) defer([d = std::move(d)] { d(Error::make(ErrorKind::timeout, "response write timeout")); });
+  stream_timeout(s, "response write timeout");
+}
+
 void Impl::on_timer() {
   if (lingering) {  // the drain took too long: close (a late RST is the client's doing)
     finish_linger();
@@ -493,6 +516,11 @@ void Impl::on_timer() {
   if (writing && since(write_started, now) > stalled_write_limit()) {
     close_now(Error::make(ErrorKind::timeout, "write timeout"));
     return;
+  }
+  if (writing) {
+    expire_batched(now);
+    run_pending();
+    if (closed) return;
   }
   if (streams.empty()) {
     if (writing) {  // keep watching the stalled write
@@ -532,7 +560,7 @@ void Impl::on_timer() {
     if (!s->dispatched && !s->dispatch_queued && !s->in_eof && !s->discard && cfg.timeouts.body_read > 0 &&
              since(s->last_in, now) > cfg.timeouts.body_read)
       expired_body.push_back(s->id);  // inline body that stopped arriving before dispatch
-    else if (s->resp_started && !s->end_sent && s->out.bytes > 0 && s->write_timeout > 0 &&
+    else if (s->resp_started && !s->end_sent && !s->write_expired && s->awaits_output() && s->write_timeout > 0 &&
              since(s->last_out, now) > s->write_timeout)
       expired_write.push_back(s->id);
   }
@@ -542,7 +570,7 @@ void Impl::on_timer() {
   }
   for (int32_t id : expired_write) {
     if (closed) return;
-    if (SStream* s = find(id)) stream_timeout(s, "response write timeout");
+    if (SStream* s = find(id)) write_timed_out(s);
   }
   run_pending();
   update_timer();
