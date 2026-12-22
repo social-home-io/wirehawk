@@ -13,7 +13,7 @@ from aioquic.quic.connection import QuicConnection
 from aioquic.quic.events import ConnectionTerminated
 from aioquic.quic.packet import QuicPacketType, pull_quic_header
 from wirehawk import TransportError
-from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient, SyncWebSocket
 from wirehawk.web import (
     Application,
     AsyncRequest,
@@ -164,9 +164,27 @@ def test_every_way_to_end_a_connection_gives_the_slot_back(serve, pki):
                 assert s.recv(1) == b""
             with dial(srv):  # one that the client gives up
                 pass
-        wait_until(lambda: srv.server.connection_count == 0)
-        with dial(srv), dial(srv):  # and none was given back twice
-            wait_until(lambda: refused(srv))
+        # And none was given back twice. Open connections, which no handshake timeout ends.
+        with SyncClient(config=config(pki, HTTPVersion.HTTP_1_1)) as c:
+            held: list[SyncWebSocket] = []
+
+            def hold() -> bool:
+                try:
+                    held.append(c.websocket(srv.url(host="localhost") + "/ws"))
+                except TransportError:  # the last handshake may still have its slot
+                    return False
+                return True
+
+            wait_until(hold)
+            wait_until(hold)
+            assert srv.server.connection_count == 2
+            assert not served(srv, config(pki, HTTPVersion.HTTP_2))
+            with QuicPeer(srv) as peer:
+                assert peer.close_code() == CONNECTION_REFUSED
+            assert srv.server.connection_count == 2
+            held.pop().close()
+            wait_until(lambda: served(srv, config(pki, HTTPVersion.HTTP_2)))
+            assert not held[0].closed
 
 
 def test_plaintext_sniff_and_websocket_hold_one_slot(serve):
