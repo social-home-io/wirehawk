@@ -219,8 +219,7 @@ header keeps it.
 
 `ipv6_only=True` leaves out IPv4: `"::"` and `""` take IPv6 connections only,
 and a name stands for its IPv6 addresses. If one of the addresses can't be
-bound, for example because the port is in use, the start fails and no address
-stays bound. All of them get the same port, also with `port=0`, and
+bound, for example because the port is in use, the start fails. All of them get the same port, also with `port=0`, and
 `server.addresses` has one entry per `ListenConfig`.
 
 ## Running the server
