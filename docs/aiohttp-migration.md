@@ -138,7 +138,7 @@ exported by `wirehawk.client`.
 | `ClientTimeout(total=600, sock_connect=15)` | `timeout=Timeout(total=600, connect=15, read=None, write=None, pool=None)` | The connect budget includes DNS. Pool waits have their own timeout. |
 | `TCPConnector(limit=100, limit_per_host=8)` | `limits=Limits(max_connections=100, max_connections_per_host=8)` | Each client owns its pool by default. |
 | `connector=connector, connector_owner=False` | `pool=pool` | {ref}`Share a ConnectionPool <shared-connection-pool>` across sync and async clients. Call `pool.close()` when all clients are done. |
-| `TCPConnector(force_close=True)` | `limits=Limits(keepalive=False)` | Disables connection reuse. |
+| `TCPConnector(force_close=True)` | `limits=Limits(keepalive=False)` | Disables connection reuse. For one request: `fresh_connection=True`. |
 | `TCPConnector(resolver=...)` | `resolver=NativeResolver()` or a callable `resolver(host, port)` | Return addresses in preference order. Only the async client accepts an async callable. |
 | `ttl_dns_cache=`, `connector.clear_dns_cache(host, port)` | `dns_cache_ttl=`, `client.clear_dns_cache(host)` | Clear by host alone, or omit the argument to clear all. This is a synchronous call on both clients. |
 | `ssl=` with a custom CA | `verify="ca.pem"` or `tls=TLSConfig(...)` | Move trust settings to the client. An aiohttp `ssl.SSLContext` cannot be passed through directly. |

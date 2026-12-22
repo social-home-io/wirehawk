@@ -35,6 +35,8 @@ with wirehawk.SyncClient(base_url="https://internal.example", timeout=wirehawk.T
 client: SyncClient = SyncClient(config=ClientConfig(http3=False), timeout=Timeout(1.0))
 SyncClient(timeout=Timeout(total=60))  # aiohttp ClientTimeout(total=60)
 SyncClient(limits=wirehawk.Limits(keepalive=False))  # aiohttp TCPConnector(force_close=True)
+wirehawk.post("https://example.com", content=b"x", fresh_connection=True)
+wirehawk.post("https://example.com", fresh_connection="yes")  # type: ignore[arg-type]
 wirehawk.Limits(keepalive="no")  # type: ignore[arg-type]
 SyncClient(timeout=Timeout(total="60"))  # type: ignore[arg-type]
 total_timeout: type[wirehawk.TimeoutException] = wirehawk.TotalTimeout

@@ -107,6 +107,8 @@ RequestHandlePtr Pool::request(ClientRequest req, ResponseCb user_cb) {
       cb(nullptr, Error::make(ErrorKind::invalid, "no TLS context configured"));
       return;
     }
+    // Its dials serve no other request, and no other dial serves it.
+    if (req.fresh_connection) req.origin.pin_id.insert(0, "fresh,");
     auto pr = std::make_shared<PendingRequest>(self->io_, std::move(req), std::move(cb));
     handle->pr_ = pr;
     if (pr->req.total_timeout > 0) {
@@ -228,7 +230,8 @@ bool Pool::use_h3(const Host& h, int version, bool pinned) const {
 }
 
 bool Pool::serves(const ClientRequest& req, const ClientConn& c) const {
-  if (opts_.force_close && c.dispatched > 0) return false;  // one request per connection
+  if (one_request(c) && c.dispatched > 0) return false;
+  if (req.fresh_connection != c.single_use) return false;
   const std::string_view v = c.version();
   if (req.version == 1 && v != "1.1") return false;
   if (req.version == 2 && v != "2") return false;
@@ -262,7 +265,7 @@ void Pool::dispatch(Host& h) {
       std::none_of(h.conns.begin(), h.conns.end(), [](auto& c) { return std::string_view(c->version()) == "3"; })) {
     h.h3_racing = true;
     const auto& front = h.waiting.front()->req;
-    open_connection(h, front.origin, front.connect_timeout, 0, Dial::race);
+    open_connection(h, front.origin, front.connect_timeout, 0, false, Dial::race);
   }
   // Hand out connections in queue order. A request no connection can take
   // now (all busy, or none to one of its vetted addresses) stays queued;
@@ -341,8 +344,8 @@ void Pool::dispatch(Host& h) {
     const bool pinned = !front.origin.pin.empty();
     auto cit = h.connecting_by_pin.find(g.pin);
     const size_t connecting = cit == h.connecting_by_pin.end() ? 0 : cit->second;
-    const bool multiplexed =
-        !opts_.force_close && (h.h2_known || (mode == Dial::auto_ && use_h3(h, front.version, pinned)));
+    const bool multiplexed = !opts_.force_close && !front.fresh_connection &&
+                             (h.h2_known || (mode == Dial::auto_ && use_h3(h, front.version, pinned)));
     size_t want_new;
     if (multiplexed)
       want_new = connecting == 0 ? 1 : 0;  // one multiplexed connection is enough
@@ -437,7 +440,7 @@ void Pool::dispatch(Host& h) {
         if (!members[next]->dialing) start_connect_clock(*members[next]);
         timeout = dial_timeout(*members[next]);
       }
-      open_connection(h, front.origin, timeout, front.version, mode);
+      open_connection(h, front.origin, timeout, front.version, front.fresh_connection, mode);
     }
     // The dials in flight for this pin serve its oldest waiters (a
     // multiplexed one serves them all): their connect timeouts run.
@@ -459,7 +462,7 @@ void Pool::dispatch(Host& h) {
   }
 }
 
-void Pool::open_connection(Host& h, const Origin& dial, double timeout, int version, Dial mode) {
+void Pool::open_connection(Host& h, const Origin& dial, double timeout, int version, bool fresh, Dial mode) {
   const bool race = mode == Dial::race;
   ++progress_;
   if (!race) {
@@ -484,12 +487,13 @@ void Pool::open_connection(Host& h, const Origin& dial, double timeout, int vers
     // would mark the Alt-Svc endpoint broken): no tag.
     connect_h3(io_, dial, port, opts_.quic_tls, opts_.limits, timeout, owner,
                DnsUse{dns_, race ? std::string() : dial_dns_tag(key)},
-               [weak, key, dial_pin, dial_seq, dial_until, version, race](std::shared_ptr<ClientConn> c, Error e) {
+               [weak, key, dial_pin, dial_seq, dial_until, version, fresh, race](std::shared_ptr<ClientConn> c, Error e) {
                  auto self = weak.lock();
                  if (!self) {
                    if (c) c->close();
                    return;
                  }
+                 if (c) c->single_use = fresh;
                  // 3 = HTTP/3 forced by the request, 13 = chosen via Alt-Svc
                  self->on_connected(key, dial_pin, dial_seq, dial_until, std::move(c), std::move(e), version == 3 ? 3 : 13, race);
                });
@@ -509,7 +513,7 @@ void Pool::open_connection(Host& h, const Origin& dial, double timeout, int vers
   // Through a proxy the peer that matters is the tunnel target (pinned: pin[0]).
   std::string tunnel_peer = via_proxy && pinned ? dial.pin.front() : std::string();
   connect_transport(io_, std::move(spec),
-                    [weak, key, dial_pin, dial_seq, dial_until, version, owner, via_proxy, pinned, tunnel_peer](
+                    [weak, key, dial_pin, dial_seq, dial_until, version, fresh, owner, via_proxy, pinned, tunnel_peer](
                         std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info, Error e) {
                       auto self = weak.lock();
                       if (!self) {
@@ -544,7 +548,7 @@ void Pool::open_connection(Host& h, const Origin& dial, double timeout, int vers
                       } else {
                         H1ClientOptions o;
                         o.limits = self->opts_.limits;
-                        o.force_close = self->opts_.force_close;
+                        o.force_close = self->opts_.force_close || fresh;
                         // (A pinned origin is tunnelled: see connect_transport.)
                         if (!self->opts_.proxy.scheme.empty() && self->opts_.proxy.scheme == "http" && !origin.secure() &&
                             !pinned) {
@@ -555,6 +559,7 @@ void Pool::open_connection(Host& h, const Origin& dial, double timeout, int vers
                         c1->start();
                         conn = c1;
                       }
+                      conn->single_use = fresh;
                       if (via_proxy) {
                         conn->peer = tunnel_peer;
                       } else {
@@ -653,15 +658,18 @@ void Pool::on_connected(const std::string& key, const std::string& dial_pin, uin
   }
   if (std::string_view(c->version()) == "2") h.h2_known = true;
   list_idle(*c);
-  h.conns.push_back(std::move(c));
+  h.conns.push_back(c);
   dispatch(h);
+  // Its request is gone, or waits for an origin queued earlier: a connection
+  // kept for later would not be fresh.
+  if (c->single_use && c->dispatched == 0) c->close();
   if (!reaper_armed_ && opts_.keepalive_expiry > 0) reap_idle();
 }
 
 void Pool::conn_available(ClientConn* c) {
   auto it = hosts_.find(c->origin.key());
   if (it == hosts_.end()) return;
-  if (opts_.force_close && c->dispatched > 0) {
+  if (one_request(*c) && c->dispatched > 0) {
     // No keep-alive: HTTP/2 and HTTP/3 connections close once their only
     // request ended (HTTP/1.1 closes itself after "Connection: close").
     if (c->active() == 0) c->close();

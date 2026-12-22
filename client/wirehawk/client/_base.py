@@ -113,6 +113,7 @@ class RequestKwargs(TypedDict, total=False):
     timeout: TimeoutArg
     follow_redirects: FollowArg
     http_version: HTTPVersion | None
+    fresh_connection: bool
 
 
 class ClientOptions(ConnectionPoolOptions, total=False):
@@ -369,6 +370,7 @@ class Client:
         cookies: Mapping[str, str] | None = None,
         timeout: Timeout | float | None | UseClientDefault = USE_CLIENT_DEFAULT,
         http_version: HTTPVersion | None = None,
+        fresh_connection: bool = False,
     ) -> Request:
         """Create a :class:`Request` with client defaults merged in."""
         target = self._merge_url(url)
@@ -396,6 +398,7 @@ class Client:
             content=body.content,
             timeout=None if isinstance(timeout, UseClientDefault) else Timeout.of(timeout),
             http_version=http_version,
+            fresh_connection=fresh_connection,
         )
 
     # ----------------------------------------------------------- transport
@@ -448,7 +451,7 @@ class Client:
         return replace(request, headers=Headers._from_list(wire))
 
     def _options(self, request: Request, stream: bool) -> _core.RequestOptions:
-        if request.timeout is None and request.http_version is None:
+        if request.timeout is None and request.http_version is None and not request.fresh_connection:
             opts = self._default_options[stream]
             if opts is not None:
                 return opts
@@ -464,6 +467,7 @@ class Client:
             timeout,
             stream,
             int(version),
+            request.fresh_connection,
             self.config.decompress,
             limits.max_response_body,
             limits.max_decompressed_body,
@@ -477,6 +481,7 @@ class Client:
             opts.max_body_size = limits.max_response_body
             opts.max_decoded_size = limits.max_decompressed_body
             opts.version = int(version)
+            opts.fresh_connection = request.fresh_connection
             if len(self._options_cache) < 64:
                 self._options_cache[key] = opts
         return opts
@@ -624,7 +629,7 @@ class Client:
             # origin; jar cookies are matched against the new URL when it is sent.
             for h in _STRIP_ON_REDIRECT:
                 headers.pop(h, None)
-        return Request(method, url.without_fragment(), headers, content, request.timeout, request.http_version)
+        return replace(request, method=method, url=url.without_fragment(), headers=headers, content=content)
 
     def _flow(self, request: Request, auth: Auth, redirects: RedirectConfig) -> Generator[Request, Response, Response]:
         """Sans-I/O driver: yields requests to send, receives responses (all of the client's form)."""
@@ -673,6 +678,7 @@ class Client:
             cookies=options.get("cookies"),
             timeout=options.get("timeout", USE_CLIENT_DEFAULT),
             http_version=options.get("http_version"),
+            fresh_connection=options.get("fresh_connection", False),
         )
 
     def _begin_send(self, request: Request, auth: AuthArg, follow_redirects: FollowArg) -> SendFlow:

@@ -1,0 +1,218 @@
+"""``fresh_connection=True``: a connection opened for one request alone."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import socket
+import threading
+import time
+from collections.abc import AsyncIterator, Iterator
+from typing import Any
+
+import pytest
+from wirehawk import ConnectionClosedError, PoolTimeout
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, Limits, SyncClient, Timeout
+from wirehawk.web import Application, AsyncRequest, Response
+
+VERSIONS = pytest.mark.parametrize(
+    "version", [HTTPVersion.HTTP_1_1, HTTPVersion.HTTP_2, HTTPVersion.HTTP_3], ids=["h1", "h2", "h3"]
+)
+
+
+def make_app() -> Application:
+    app = Application()
+
+    @app.post("/peer")
+    @app.get("/peer")
+    async def peer(request: AsyncRequest) -> Response:
+        # The client's source port names the connection the request came on.
+        body = await request.read()
+        return Response(text=f"{request.remote_address.port} {request.headers.get('connection', '-')} {len(body)}")
+
+    @app.get("/slow")
+    async def slow(request: AsyncRequest) -> Response:
+        await asyncio.sleep(0.4)
+        return Response(text=f"{request.remote_address.port}")
+
+    @app.get("/redirect")
+    async def redirect(request: AsyncRequest) -> Response:
+        headers = {"Location": "/peer", "X-Port": str(request.remote_address.port)}
+        return Response(status=302, headers=headers)
+
+    return app
+
+
+def setup(version: HTTPVersion, pki: Any, **limits: Any) -> tuple[dict[str, Any], ClientConfig]:
+    """Server options and the client's config; HTTP/2 is h2c with prior knowledge."""
+    http3 = version is HTTPVersion.HTTP_3
+    config = ClientConfig(
+        trust_env=False,
+        http_version=version,
+        http3=http3,
+        tls=pki.client_tls(),
+        limits=Limits(pool_shards=1, **limits),
+    )
+    return {"tls": pki.server_tls(), "http3": True} if http3 else {}, config
+
+
+def connections(c: SyncClient | AsyncClient) -> int:
+    return sum(p.connection_count for group in c._pool._groups.values() for p in group.pools)
+
+
+def wait_connections(c: SyncClient | AsyncClient, n: int) -> None:
+    deadline = time.monotonic() + 5
+    while connections(c) != n and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert connections(c) == n
+
+
+def port(text: str) -> str:
+    return text.split(maxsplit=1)[0]
+
+
+def chunks() -> Iterator[bytes]:
+    yield b"live "
+    yield b"audio"
+
+
+async def achunks() -> AsyncIterator[bytes]:
+    for chunk in chunks():
+        yield chunk
+
+
+@VERSIONS
+def test_own_connection_sync(serve, pki, version) -> None:
+    options, config = setup(version, pki)
+    with serve(make_app(), **options) as srv, SyncClient(config=config) as c:
+        url = srv.url(host="localhost") + "/peer" if options else srv.url() + "/peer"
+        pooled = port(c.get(url).text)
+        fresh = [c.post(url, content=chunks(), fresh_connection=True).text for _ in range(3)]
+        assert len({pooled, *map(port, fresh)}) == 4
+        assert [t.split()[2] for t in fresh] == ["10"] * 3
+        if version is HTTPVersion.HTTP_1_1:
+            assert [t.split()[1] for t in fresh] == ["close"] * 3
+        assert port(c.get(url).text) == pooled  # the pooled one stays
+        with c.stream("GET", url, fresh_connection=True) as r:
+            assert port(r.read().decode()) not in {pooled, *map(port, fresh)}
+        wait_connections(c, 1)
+
+
+@VERSIONS
+async def test_own_connection_async(serve, pki, version) -> None:
+    options, config = setup(version, pki)
+    with serve(make_app(), **options) as srv:
+        async with AsyncClient(config=config) as c:
+            url = srv.url(host="localhost") + "/peer" if options else srv.url() + "/peer"
+            pooled = port((await c.get(url)).text)
+            # Together with ordinary requests: those share the pooled connection where they can.
+            got = await asyncio.gather(
+                *(c.post(url, content=achunks(), fresh_connection=True) for _ in range(4)),
+                *(c.get(url) for _ in range(4)),
+            )
+            fresh, ordinary = {port(r.text) for r in got[:4]}, {port(r.text) for r in got[4:]}
+            assert len(fresh) == 4
+            assert not fresh & (ordinary | {pooled})
+            if version is not HTTPVersion.HTTP_1_1:
+                assert ordinary == {pooled}
+            async with c.stream("GET", url, fresh_connection=True) as r:
+                assert port((await r.read()).decode()) not in fresh | ordinary | {pooled}
+            assert port((await c.get(url)).text) in ordinary | {pooled}
+            await asyncio.to_thread(wait_connections, c, len(ordinary | {pooled}))
+
+
+def test_redirect_uses_a_fresh_connection_too(serve) -> None:
+    with serve(make_app()) as srv, SyncClient(trust_env=False) as c:
+        pooled = port(c.get(srv.url() + "/peer").text)
+        r = c.get(srv.url() + "/redirect", fresh_connection=True)
+        assert len({pooled, r.history[0].headers["x-port"], port(r.text)}) == 3
+
+
+@contextlib.contextmanager
+def closing_server() -> Iterator[int]:
+    """Answers the first request of a connection, offers keep-alive, and closes when a second one arrives."""
+
+    def handle(s: socket.socket) -> None:
+        with s:
+            data = b""
+            while not data.endswith((b"\r\n\r\n", b"0\r\n\r\n")) or (b"chunked" in data and b"0\r\n\r\n" not in data):
+                data += s.recv(65536)
+            s.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            s.recv(1)
+
+    def accept() -> None:
+        with contextlib.suppress(OSError):
+            while True:
+                threading.Thread(target=handle, args=(listener.accept()[0],), daemon=True).start()
+
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        threading.Thread(target=accept, daemon=True).start()
+        yield listener.getsockname()[1]
+        listener.shutdown(socket.SHUT_RDWR)
+
+
+async def test_streamed_body_survives_a_closing_keepalive_connection() -> None:
+    with closing_server() as p:
+        async with AsyncClient(trust_env=False) as c:
+            url = f"http://127.0.0.1:{p}/"
+            assert (await c.get(url)).text == "ok"
+            with pytest.raises(ConnectionClosedError):
+                await c.post(url, content=achunks())  # on the pooled connection
+            assert (await c.get(url)).text == "ok"
+            assert (await c.post(url, content=achunks(), fresh_connection=True)).text == "ok"
+
+
+@pytest.mark.parametrize("limit", ["max_connections", "max_connections_per_host"])
+@VERSIONS
+def test_limits_evict_an_idle_connection(serve, pki, version, limit) -> None:
+    options, config = setup(version, pki, **{limit: 1})
+    with serve(make_app(), **options) as srv, SyncClient(config=config) as c:
+        url = srv.url(host="localhost") + "/peer" if options else srv.url() + "/peer"
+        ports = [port(c.get(url, fresh_connection=i % 2 == 1).text) for i in range(5)]
+        assert len(set(ports)) == 5
+        assert connections(c) == 1
+
+
+@pytest.mark.parametrize("limit", ["max_connections", "max_connections_per_host"])
+async def test_limits_wait_for_a_busy_connection(serve, limit) -> None:
+    config = ClientConfig(trust_env=False, limits=Limits(pool_shards=1, **{limit: 1}))
+    with serve(make_app()) as srv:
+        async with AsyncClient(config=config) as c:
+            slow = asyncio.create_task(c.get(srv.url() + "/slow"))
+            await asyncio.sleep(0.1)
+            with pytest.raises(PoolTimeout):
+                await c.get(srv.url() + "/peer", fresh_connection=True, timeout=Timeout(pool=0.1))
+            fresh = await c.get(srv.url() + "/peer", fresh_connection=True)
+            assert port(fresh.text) != (await slow).text
+
+
+async def test_cancelled_request_leaves_no_connection(serve, pki) -> None:
+    """The connection dialled for a request that is gone is closed, not pooled."""
+    with serve(make_app(), tls=pki.server_tls()) as srv, socket.create_server(("127.0.0.1", 0)) as listener:
+        target = int(srv.url().rsplit(":", 1)[1])
+        release = asyncio.Event()
+
+        async def pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            while data := await reader.read(65536):
+                writer.write(data)
+            writer.close()
+
+        async def relay(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            await release.wait()  # holds the TLS handshake back
+            up_reader, up_writer = await asyncio.open_connection("127.0.0.1", target)
+            await asyncio.gather(pipe(reader, up_writer), pipe(up_reader, writer), return_exceptions=True)
+            closed.set()
+
+        closed = asyncio.Event()
+        server = await asyncio.start_server(relay, sock=listener)
+        async with server, AsyncClient(trust_env=False, tls=pki.client_tls()) as c:
+            url = f"https://localhost:{listener.getsockname()[1]}/peer"
+            task = asyncio.create_task(c.get(url, fresh_connection=True))
+            await asyncio.sleep(0.2)
+            assert connections(c) == 1  # dialling
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            release.set()
+            await asyncio.wait_for(closed.wait(), 5)
+            await asyncio.to_thread(wait_connections, c, 0)

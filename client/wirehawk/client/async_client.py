@@ -241,8 +241,14 @@ class AsyncClient(Client):
         timeout: TimeoutArg = USE_CLIENT_DEFAULT,
         follow_redirects: FollowArg = USE_CLIENT_DEFAULT,
         http_version: HTTPVersion | None = None,
+        fresh_connection: bool = False,
     ) -> AsyncResponse:
-        """Build and send a request (the verb helpers take the same keyword arguments)."""
+        """Build and send a request (the verb helpers take the same keyword arguments).
+
+        ``fresh_connection=True`` opens a new connection for this request alone
+        and closes it afterwards. A pooled connection may be one the server is
+        just closing; a body that can be sent only once is then lost.
+        """
         request = self.build_request(
             method,
             url,
@@ -255,6 +261,7 @@ class AsyncClient(Client):
             cookies=cookies,
             timeout=timeout,
             http_version=http_version,
+            fresh_connection=fresh_connection,
         )
         return await self.send(request, auth=auth, follow_redirects=follow_redirects)
 
