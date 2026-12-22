@@ -176,7 +176,19 @@ class Request:
 
     @property
     def raw_path(self) -> str:
+        """The path as sent (not decoded), without the query: see :attr:`path_qs`."""
         return self._raw_path
+
+    @property
+    def path_qs(self) -> str:
+        """The request target: path and query as sent (``*`` for ``OPTIONS *``).
+
+        For links back to this request, e.g. a login redirect's ``?next=``
+        (quote it there). Raw non-ASCII bytes and ``#`` are percent-encoded as
+        in :attr:`url`. The peer chooses it: a target such as ``//evil.example/``
+        is another host's URL when used as a ``Location``.
+        """
+        return _escape_target(self._channel.exchange.target)
 
     @property
     def query_string(self) -> str:

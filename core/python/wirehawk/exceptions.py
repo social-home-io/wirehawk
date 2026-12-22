@@ -18,6 +18,7 @@ __all__ = [
     "ConnectTimeout",
     "DecodingError",
     "InvalidRequestError",
+    "InvalidURL",
     "PayloadTooLargeError",
     "PoolTimeout",
     "ProtocolError",
@@ -155,6 +156,21 @@ class RequestCancelledError(WirehawkError):
 
 class InvalidRequestError(WirehawkError, ValueError):
     """The caller supplied an invalid argument (URL, header, method...)."""
+
+
+class InvalidURL(InvalidRequestError):
+    """A URL that does not parse, or that ``URL.parse(url, strict=True)`` refuses.
+
+    ``error`` names what is wrong: the WHATWG URL Standard's validation error
+    (``"invalid-reverse-solidus"``, ``"invalid-credentials"``, ...) or, for
+    what the standard accepts without one, wirehawk's own name (listed at
+    :meth:`wirehawk.URL.parse`). It is ``None`` when the parser does not say
+    why, which is always so for a URL refused without ``strict``.
+    """
+
+    def __init__(self, message: str, *, error: str | None = None) -> None:
+        super().__init__(message)
+        self.error = error
 
 
 class BindError(WirehawkError, OSError):

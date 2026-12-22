@@ -5,13 +5,14 @@ from __future__ import annotations
 import functools
 import ipaddress
 import re
+import unicodedata
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
-from typing import TypeAlias
+from typing import Literal, TypeAlias, overload
 from urllib.parse import quote, unquote, urlencode
 
 from .. import _core
-from ..exceptions import InvalidRequestError
+from ..exceptions import InvalidRequestError, InvalidURL
 
 __all__ = ["URL", "QueryParams", "encode_query"]
 
@@ -45,6 +46,19 @@ _HOST_REFUSED = re.compile(r'["`{}]')
 _TARGET_ESCAPE = re.compile(r"[^\x21-\x22\x24-\x7e]")
 #: Printable ASCII except "#": left as sent in a request target.
 _TARGET_SAFE = "".join(chr(c) for c in range(0x21, 0x7F) if c != 0x23)
+#: Ends the authority (strict parsing; "\\" was refused before).
+_AUTHORITY_END = re.compile(r"[/?#]")
+#: An authority without userinfo: host (an IPv6 literal in brackets) and port.
+_HOST_PORT = re.compile(r"(\[[^\]]*\]|[^:\[]*)(?::(.*))?", re.DOTALL)
+#: A path segment that WHATWG reads as "." or ".." though a dot is encoded.
+_ENCODED_DOTS = re.compile(r"/(?=[^/]*%)(?:\.|%2[Ee]){1,2}(?:/|\Z)")
+#: Anything but a WHATWG URL unit (a URL code point or a "%XX" escape), which
+#: is what the parser percent-encodes or, for a stray "%", keeps as it is.
+_NOT_URL_UNIT = re.compile(
+    r"%(?![0-9A-Fa-f]{2})"
+    r"|[^%A-Za-z0-9!$&'()*+,\-./:;=?@_~\u00a0-\ud7ff\ue000-\ufdcf\ufdf0-\ufffd\U00010000-\U0010fffd]"
+    r"|[" + "".join(f"{chr(p | 0xFFFE)}{chr(p | 0xFFFF)}" for p in range(0x10000, 0x110000, 0x10000)) + "]"
+)
 #: Longest (escaped) input quoted in an error message.
 _SHOWN_MAX = 200
 
@@ -120,7 +134,78 @@ def _escape_target(part: str) -> str:
 
 def _check(url: str) -> None:
     if _FORBIDDEN.search(url):
-        raise InvalidRequestError("URL contains whitespace or control characters")
+        raise InvalidURL("URL contains whitespace or control characters")
+
+
+def _refused(url: str, error: str) -> InvalidURL:
+    return InvalidURL(f"invalid URL ({error}): {_shown(url)}", error=error)
+
+
+def _check_strict(url: str) -> str:
+    """Refuse text the WHATWG parser would repair; returns the host as written.
+
+    What is left has one reading: ``scheme://host[:port]`` followed by a path,
+    query and fragment. The host is compared with the parser's by
+    :func:`_same_host`.
+    """
+    if _FORBIDDEN.search(url):
+        raise _refused(url, "invalid-URL-unit")
+    match = _SCHEME.match(url)
+    if match is None:
+        raise _refused(url, "missing-scheme-non-relative-URL")
+    if match[0][:-1].lower() not in DEFAULT_PORTS:
+        raise _refused(url, "unsupported-scheme")
+    rest = url[match.end() :]
+    if "\\" in _PATH_END.split(rest, 1)[0]:
+        raise _refused(url, "invalid-reverse-solidus")
+    if rest[:2] != "//" or rest[2:3] == "/":
+        raise _refused(url, "special-scheme-missing-following-solidus")
+    end = _AUTHORITY_END.search(rest, 2)
+    authority, tail = (rest[2:], "") if end is None else (rest[2 : end.start()], rest[end.start() :])
+    if "@" in authority:
+        raise _refused(url, "invalid-credentials")
+    host_port = _HOST_PORT.fullmatch(authority)
+    if host_port is None:  # "[::1", "[::1]x"
+        raise _refused(url, "host-invalid")
+    host, port = host_port[1], host_port[2]
+    if not host:
+        raise _refused(url, "host-missing")
+    if port is not None:
+        if port and not (port.isascii() and port.isdigit()):
+            raise _refused(url, "port-invalid")
+        digits = port.lstrip("0")
+        if len(digits) > 5 or int(digits or "0") > 65535:
+            raise _refused(url, "port-out-of-range")
+        if not port or (port[0] == "0" and port != "0"):
+            raise _refused(url, "port-not-canonical")
+    before_fragment, _, fragment = tail.partition("#")
+    if _NOT_URL_UNIT.search(before_fragment) or _NOT_URL_UNIT.search(fragment):
+        raise _refused(url, "invalid-URL-unit")
+    if _ENCODED_DOTS.search(before_fragment.partition("?")[0]):
+        raise _refused(url, "percent-encoded-dot-segment")
+    return host
+
+
+def _same_host(written: str, host: str) -> bool:
+    """Whether the parser's ``host`` is the host ``written`` in a URL, letter case and Unicode form (NFC) aside.
+
+    Not when the parser had to map it: percent-encoded characters, IPv4 other
+    than four decimal numbers, characters IDNA drops or replaces (soft
+    hyphens, full-width letters, ideographic full stops). An IPv6 literal is
+    the same address however it is written.
+    """
+    if written[0] == "[":
+        return True  # brackets hold an IPv6 address, or the parser refused them
+    given, parsed = written.split("."), host.split(".")
+    return len(given) == len(parsed) and all(map(_same_label, given, parsed))
+
+
+def _same_label(given: str, parsed: str) -> bool:
+    if given.isascii():  # before lower(): it makes the Kelvin sign a "k"
+        return given.lower() == parsed
+    if not parsed.startswith("xn--"):
+        return False
+    return unicodedata.normalize("NFC", given.lower()) == parsed[4:].encode("ascii").decode("punycode")
 
 
 def _stringify(v: object) -> str:
@@ -184,14 +269,69 @@ class URL:
     #: carries it: a derived URL (replace, with_query, ...) joins as str().
     _ref: str = field(default="", init=False, repr=False, compare=False)
 
+    @overload
     @classmethod
-    def parse(cls, url: str | URL) -> URL:
+    def parse(cls, url: str | URL, *, strict: Literal[False] = ...) -> URL: ...
+    @overload
+    @classmethod
+    def parse(cls, url: str, *, strict: bool) -> URL: ...
+    @classmethod
+    def parse(cls, url: str | URL, *, strict: bool = False) -> URL:
+        """Parse ``url`` (a :class:`URL` is returned as it is).
+
+        ``strict=True`` is for text that is vetted before a client requests
+        it (SSRF guards, peer URLs). It returns the same URL as without
+        ``strict``, or raises :class:`~wirehawk.exceptions.InvalidURL` where
+        the parser would repair the text or read it differently from other
+        parsers. ``InvalidURL.error`` is the WHATWG validation error:
+
+        * ``invalid-reverse-solidus``: a backslash read as ``/``;
+        * ``special-scheme-missing-following-solidus``: not exactly two
+          slashes after the scheme;
+        * ``invalid-credentials``: userinfo, also an empty one (``http://@h/``);
+        * ``host-missing``, ``port-invalid``, ``port-out-of-range``;
+        * ``missing-scheme-non-relative-URL``: a relative reference;
+        * ``invalid-URL-unit``: whitespace, control characters, a ``%``
+          without two hex digits and characters that must be
+          percent-encoded (``"<>[]^`{|}``, ``\\`` in a query, a second ``#``);
+
+        or, where the standard has no error (or the parser does not name it):
+
+        * ``unsupported-scheme``: not http, https, ws or wss;
+        * ``percent-encoded-dot-segment``: ``%2e%2e`` and the like;
+        * ``port-not-canonical``: leading zeros, or ``:`` without a port;
+        * ``host-invalid``: refused by the parser;
+        * ``host-not-canonical``: a host the parser maps to another one
+          (``%65x.com``, ``127.1``, ``0x7f.0.0.1``, full-width letters).
+
+        Letter case of scheme and host, IDNA, a default port, the notation of
+        an IPv6 address and plain dot segments (``/a/../b``) are normalised as
+        usual: vet the returned URL and pass it, not the text, to the client.
+        A :class:`URL` raises :class:`TypeError` with ``strict=True``: it no
+        longer tells what was repaired.
+        """
+        if strict:
+            if not isinstance(url, str):
+                raise TypeError(f"strict parsing needs the URL's text (str), not {type(url).__name__}")
+            return cls._parse_strict(url)
         if isinstance(url, URL):
             return url
         if len(url) > _CACHE_MAX_LENGTH or "@" in url:
             # Long URLs would pin memory in the cache, credentials must not linger there.
             return cls._parse(url)
         return _parse_cached(cls, url)  # type: ignore[arg-type]  # a class object is hashable; mypy checks it as an instance
+
+    @classmethod
+    def _parse_strict(cls, url: str) -> URL:
+        host = _check_strict(url)
+        try:
+            parsed = cls.parse(url)
+        except InvalidURL as exc:
+            # Scheme, port and the rest were checked: only the host is left.
+            raise _refused(url, "host-invalid") from exc
+        if not _same_host(host, parsed.host):
+            raise _refused(url, "host-not-canonical")
+        return parsed
 
     @classmethod
     def _parse(cls, url: str) -> URL:
@@ -209,7 +349,7 @@ class URL:
         # placeholder's own scheme would make it one.
         parts = None if _SCHEME.match(url) else _core.parse_url(url, _RELATIVE_BASE)
         if parts is None:
-            raise InvalidRequestError(f"invalid URL: {_shown(url)}")
+            raise InvalidURL(f"invalid URL: {_shown(url)}")
         if url[:1] in _SLASHES and url[1:2] in _SLASHES:
             # Scheme-relative ("//host/path"): keeps its host, has no scheme.
             port = parts[2]
@@ -233,7 +373,7 @@ class URL:
         scheme, host, port, path, query, fragment, username, password = parts
         if _HOST_REFUSED.search(host):
             # WHATWG allows these in a host name, RFC 3986 (and the connection pool) does not.
-            raise InvalidRequestError(f"invalid host name: {_shown(host)}")
+            raise InvalidURL(f"invalid host name: {_shown(host)}")
         if host[:1] == "[" or username or password:
             if host[:1] == "[":
                 host = host[1:-1]  # IPv6: stored bare, netloc adds the brackets
@@ -321,7 +461,7 @@ class URL:
         _check(ref)
         parts = _core.parse_url(ref, str(self))
         if parts is None:
-            raise InvalidRequestError(f"invalid URL: {_shown(ref)}")  # not the base: it may hold credentials
+            raise InvalidURL(f"invalid URL: {_shown(ref)}")  # not the base: it may hold credentials
         return URL._from_parts(parts)
 
     def with_query(self, params: QueryParams, *, merge: bool = True) -> URL:

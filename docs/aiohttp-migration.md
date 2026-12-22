@@ -48,6 +48,7 @@ and iterate with `for`. See [request bodies and state](requests.md).
 | --- | --- | --- |
 | `request.match_info["id"]` | Same | Captures are strings. |
 | `request.query["tag"]`, `request.query.getall("tag")` | `request.query["tag"]`, `request.query_all("tag")` | The dictionary holds the first value. The method returns all values or an empty list. |
+| `request.raw_path`, `request.path_qs` | `request.path_qs` | Path and query as sent. `request.raw_path` is the path only. |
 | `request.cookies.get("sid")` | Same | Read individual cookies by name. |
 | `await request.read()`, `await request.text()`, `await request.json()` | Same | These buffer the body. Use `request.iter_chunks()` for streaming. |
 | `await request.post()` | `form = await request.post()` | Returns `FormData`. Use `form.getall(name)` for repeats. An `UploadedFile` holds bytes in `.data`. |

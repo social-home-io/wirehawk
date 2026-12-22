@@ -40,6 +40,10 @@ SyncClient(timeout=Timeout(total="60"))  # type: ignore[arg-type]
 total_timeout: type[wirehawk.TimeoutException] = wirehawk.TotalTimeout
 client.get("https://example.com", timeout=Timeout(connect=5, total=30))
 url: URL = wirehawk.URL("https://example.com")
+strict_url: URL = URL.parse("https://example.com", strict=True)
+lenient_url: URL = URL.parse(strict_url)
+URL.parse(strict_url, strict=True)  # type: ignore[call-overload]  # strict parsing needs the text
+url_error: str | None = wirehawk.InvalidURL("bad", error="host-missing").error
 version: str = wirehawk.__version__
 
 
