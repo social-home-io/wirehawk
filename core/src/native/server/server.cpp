@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <cstring>
 
+#include "base/unwind.hpp"
 #include "http1/server_conn.hpp"
 #include "http2/server_session.hpp"
 #include "http3/server.hpp"
@@ -75,18 +76,13 @@ void ServerCore::broadcast(bool force) {
   }
 }
 
-void ServerCore::serve_tcp(IoThread& io, tcp::socket sock, std::shared_ptr<TlsContext> tls) {
+void ServerCore::serve_tcp(IoThread& io, tcp::socket sock, std::shared_ptr<TlsContext> tls, ConnectionSlots slots) {
   asio::error_code ec;
   if (draining.load()) {  // stop() ran since the accept
     sock.close(ec);
     return;
   }
   sock.set_option(tcp::no_delay(true), ec);
-  ConnectionSlots slots;  // every return below gives back what it took
-  if (!connections->acquire(slots.total)) {
-    sock.close(ec);
-    return;
-  }
   if (clients->enabled()) {
     auto peer = sock.remote_endpoint(ec);
     if (ec || !clients->acquire(peer.address(), slots.client)) {  // an error: the peer is gone already
@@ -221,8 +217,12 @@ struct Server::TcpListener : std::enable_shared_from_this<TcpListener> {
       auto self = weak.lock();
       if (!self || ec == asio::error::operation_aborted || !self->acceptor.is_open()) return;
       if (!ec && !self->core->draining.load()) {
-        auto sock = std::make_shared<tcp::socket>(std::move(s));
-        target->submit([self, target, sock] { self->core->serve_tcp(*target, std::move(*sock), self->tls.get()); });
+        try {
+          self->admit(target, std::move(s));
+        }
+        WH_RETHROW_FORCED_UNWIND
+        catch (...) {  // out of memory: this connection is lost, the listener goes on
+        }
       }
       if (ec && ec != asio::error::connection_aborted) {
         // EMFILE/ENFILE/ENOBUFS/ENOMEM and anything unexpected: back off
@@ -235,6 +235,21 @@ struct Server::TcpListener : std::enable_shared_from_this<TcpListener> {
         return;
       }
       self->accept();
+    });
+  }
+
+  // The connection counts from here on, not only once `target` has time for
+  // it: a busy thread must not queue more sockets than the limit allows.
+  void admit(IoThread* target, tcp::socket s) {
+    ConnectionSlots slots;  // given back by whoever has it last, also if `target` never runs the task
+    if (!core->connections->acquire(slots.total)) {
+      asio::error_code ec;
+      s.close(ec);
+      return;
+    }
+    auto sock = std::make_shared<tcp::socket>(std::move(s));
+    target->submit([self = shared_from_this(), target, sock, slots = std::move(slots)]() mutable {
+      self->core->serve_tcp(*target, std::move(*sock), self->tls.get(), std::move(slots));
     });
   }
 

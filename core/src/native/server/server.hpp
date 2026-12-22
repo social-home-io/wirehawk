@@ -29,8 +29,8 @@ class ServerConnection {
 };
 
 // What a connection holds from its admission, before any handshake, until it is
-// gone: handed from the handshake to the registry (ServerCore::add), never
-// taken a second time. Copies share the slots.
+// gone: handed from the listener to the handshake and from there to the
+// registry (ServerCore::add), never taken a second time. Copies share the slots.
 struct ConnectionSlots {
   ConnectionLimiter::SlotPtr total;  // null without a limit
   ClientLimiter::SlotPtr client;     // null without a limit for this client
@@ -72,7 +72,8 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   void set_idle_callback(std::function<void()> cb);
 
   // Start serving an accepted socket (runs on the socket's I/O thread).
-  void serve_tcp(IoThread& io, tcp::socket sock, std::shared_ptr<TlsContext> tls);
+  // `slots.total` was taken when it was accepted; the per-client slot is taken here.
+  void serve_tcp(IoThread& io, tcp::socket sock, std::shared_ptr<TlsContext> tls, ConnectionSlots slots);
 
  private:
   void serve_plain(std::shared_ptr<Transport> t, ConnectionSlots slots);
