@@ -129,7 +129,7 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
     std::vector<std::shared_ptr<ClientConn>> conns;
     std::deque<std::shared_ptr<PendingRequest>> waiting;
     size_t connecting = 0;
-    // Dials in flight per pin (pin_key(); "" = unpinned), counted in `connecting`.
+    // Dials in flight per Origin::pin_id ("" = unpinned, any version), counted in `connecting`.
     std::unordered_map<std::string, size_t> connecting_by_pin;
     bool h2_known = false;  // previous ALPN said h2: don't open parallel conns
     bool h3_racing = false;  // Alt-Svc upgrade dialling next to a TCP connection

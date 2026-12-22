@@ -28,7 +28,7 @@ struct Origin {
   // pool hands a pinned request only a connection whose peer is in `pin`.
   std::vector<std::string> pin;
   // pin joined with ',' (set_pin): groups the dials that may serve a request.
-  // The pool prefixes it for ClientRequest::fresh_connection.
+  // The pool prefixes it for ClientRequest::version and ::fresh_connection.
   std::string pin_id;
   std::string key() const { return scheme + "://" + host + ":" + std::to_string(port); }
   // A connection to `peer` (canonical address; "" = unknown) may carry this request.
