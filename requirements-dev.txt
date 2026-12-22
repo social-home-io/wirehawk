@@ -8,8 +8,8 @@ ruff>=0.17.8
 mypy>=2.5.0
 nbjson>=2026.12.12
 
-# Building core/ outside pip (CMake presets, sanitizer builds); keep in step
-# with [build-system] requires in core/pyproject.toml.
+# Building core/ outside pip (CMake presets, sanitizer builds). The versions must
+# satisfy [build-system] requires in core/pyproject.toml, which may allow older ones.
 scikit-build-core>=1.2.1
 nanobind==3.1.0  # also generates core/python/wirehawk/_core.pyi (scripts/gen_core_stubs.py)
 ninja

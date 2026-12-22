@@ -113,3 +113,18 @@ def test_release_draft_uses_plain_calver():
         assert f"{key}: " + "${{ steps.next.outputs.version }}" in workflow
         assert f'{key}-template: "$RESOLVED_VERSION"' in config
     assert "/compare/${previous}...${VERSION}" in workflow
+
+
+def test_release_drafter_config_matches_v8():
+    # The action doesn't reject unknown inputs and variables: a note would show a literal "$TITLE",
+    # and with an ignored "disable-releaser" the pull request job would run the drafter, not the autolabeler.
+    github = Path(__file__).resolve().parents[1] / ".github"
+    workflow = (github / "workflows/release-drafter.yml").read_text(encoding="utf-8")
+    config = (github / "release-drafter.yml").read_text(encoding="utf-8")
+    draft, autolabel = workflow.split("\n  autolabel:\n")
+    assert "uses: release-drafter/release-drafter@" in draft
+    assert "uses: release-drafter/release-drafter/autolabeler@" in autolabel
+    assert "uses: release-drafter/release-drafter@" not in autolabel
+    assert "disable-" not in workflow
+    assert 'change-template: "- $CHANGE_TITLE ($CHANGE_REFERENCE) @$CHANGE_AUTHOR"' in config
+    assert "- type: pre-exclude\n    when:\n      label: skip-changelog\n" in config
