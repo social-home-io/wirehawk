@@ -33,6 +33,7 @@ Import the replacements from `wirehawk.web`.
 | `web.StreamResponse` | `AsyncStreamResponse` / `SyncStreamResponse` | Use these for `prepare(request)`, `write(data)` and `write_eof()`. For an iterable body return `StreamResponse(content=chunks)`. |
 | `web.FileResponse(path)` | `FileResponse(path)` | Return it directly. Only the explicit streaming classes have `prepare()`. |
 | `resp.set_cookie(...)`, `resp.del_cookie(...)` | Same | Both take `secure=`, `httponly=` and `samesite=`. `set_cookie()` defaults to `samesite="Lax"`. |
+| `resp.cookies["sid"]["max-age"]` | `resp.cookies["sid"].max_age` | Read-only mapping of name to `SetCookie`; change cookies with `set_cookie()` and `del_cookie()`. |
 | `raise web.HTTPNotFound(text="missing")` | `raise HTTPNotFound(text="missing")` | Common 4xx, 5xx and redirect exceptions keep their names. For success use a response, e.g. `Response(status=204)`. |
 | `@web.middleware` | `Application(middlewares=[check])` | Drop the decorator. Use an async callable in `AUTO`, even around `def` handlers. Use a blocking callable in `THREADED`. Class bases are `AsyncMiddleware` and `SyncMiddleware`. |
 | `web.View` | `AsyncView` / `SyncView` | Register with `app.add_view(path, Item)` or `@app.view(path)`. Methods use `self.request`. See [views](views.md). |

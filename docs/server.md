@@ -670,6 +670,22 @@ with, or the browser keeps it. Browsers also ignore the deletion of a
 `ValueError`. `set_cookie()` defaults to `samesite="Lax"`, `del_cookie()` sends
 no `SameSite`.
 
+`resp.cookies` tells what is set so far: a read-only mapping of name to
+`SetCookie` (from `wirehawk.http`), including deletions (`max_age` is 0) and
+`Set-Cookie` fields in `resp.headers`. A session middleware can use it to
+leave alone the cookie a login or logout handler has just set:
+
+```python
+async def extend_session(request, handler):
+    resp = await handler(request)
+    if "__Host-sid" not in resp.cookies and "__Host-sid" in request.cookies:
+        resp.set_cookie("__Host-sid", request.cookies["__Host-sid"], max_age=3600, secure=True, httponly=True)
+    return resp
+```
+
+If cookies with one name are set for several paths or domains, the mapping has
+the last one.
+
 ## Streaming responses
 
 A streamed response sends its body in pieces. Pass `content=` (an iterable,
