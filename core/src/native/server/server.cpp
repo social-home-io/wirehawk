@@ -1,5 +1,7 @@
 #include "server/server.hpp"
 
+#include <algorithm>
+#include <cerrno>
 #include <cstring>
 
 #include "http1/server_conn.hpp"
@@ -239,6 +241,7 @@ struct Server::TcpListener : std::enable_shared_from_this<TcpListener> {
   std::shared_ptr<ServerCore> core;
   TlsSlot tls;  // null: plaintext
   std::shared_ptr<Http3Listener> h3;  // the QUIC listener on the same port, if any
+  size_t group = 0;                   // the listen() call it belongs to
 };
 
 Server::Server(std::shared_ptr<Engine> engine, ServerConfig cfg, RequestHandler handler)
@@ -254,63 +257,95 @@ Server::~Server() {
   }
 }
 
-Error Server::listen(const ListenSpec& spec, uint16_t& bound) {
-  asio::error_code ec;
-  auto addr = asio::ip::make_address(spec.host.empty() ? "0.0.0.0" : spec.host, ec);
-  if (ec) {
-    // Resolve hostnames such as "localhost".
-    asio::io_context tmp;
-    tcp::resolver r(tmp);
-    auto res = r.resolve(spec.host, std::to_string(spec.port), ec);
-    if (ec || res.empty()) return Error::make(ErrorKind::invalid, "cannot resolve listen host " + spec.host);
-    addr = res.begin()->endpoint().address();
+namespace {
+// The machine doesn't have the address, or not its family.
+bool no_such_address(int err) { return err == EADDRNOTAVAIL || err == EAFNOSUPPORT; }
+}  // namespace
+
+// One address and port, for TCP and (HTTP/3) UDP.
+Error Server::bind(const ListenSpec& spec, const asio::ip::address& addr, uint16_t port, IoThread& io, bool v6_only,
+                   std::shared_ptr<TcpListener>& out) {
+  asio::error_code ec, ignored;
+  const std::string where = addr.to_string() + ":" + std::to_string(port);
+  auto l = std::make_shared<TcpListener>(io, core_, spec.tls);
+  l->group = listen_calls_;
+  tcp::endpoint ep(addr, port);
+  l->acceptor.open(ep.protocol(), ec);
+  if (ec) return Error::make_bind("socket", ec);
+  l->acceptor.set_option(tcp::acceptor::reuse_address(true), ignored);
+#if defined(SO_REUSEPORT) && !defined(_WIN32)
+  if (spec.reuse_port) {
+    int one = 1;
+    ::setsockopt(l->acceptor.native_handle(), SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
   }
-  // With port 0 and HTTP/3, the UDP socket must take the ephemeral port the
-  // kernel gave the TCP listener; if that UDP port is busy, try another one.
-  const int attempts = (spec.port == 0 && spec.http3) ? 16 : 1;
+#endif
+  if (addr.is_v6()) l->acceptor.set_option(asio::ip::v6_only(v6_only), ignored);
+  l->acceptor.bind(ep, ec);
+  if (ec) return Error::make_bind("bind " + where, ec);
+  l->acceptor.listen(spec.backlog > 0 ? spec.backlog : asio::socket_base::max_listen_connections, ec);
+  if (ec) return Error::make_bind("listen " + where, ec);
+  if (spec.http3) {
+    if (Error e = Http3Listener::create(core_, io, addr.to_string(), l->acceptor.local_endpoint().port(),
+                                        spec.quic_tls, spec.reuse_port, v6_only, l->h3))
+      return e;
+  }
+  out = std::move(l);
+  return {};
+}
+
+Error Server::listen(const ListenSpec& spec, uint16_t& bound, std::vector<std::string>* skipped) {
+  asio::error_code ec;
+  std::vector<asio::ip::address> addrs;
+  for (auto& a : spec.addresses) {
+    auto addr = asio::ip::make_address(a, ec);
+    if (ec) return Error::make(ErrorKind::invalid, "not an IP address to listen on: " + a);
+    if (std::find(addrs.begin(), addrs.end(), addr) == addrs.end()) addrs.push_back(addr);
+  }
+  if (addrs.empty()) return Error::make(ErrorKind::invalid, "no address to listen on");
+  // Next to other addresses, "::" must leave the IPv4 ones to them.
+  const bool v6_only = spec.ipv6_only || addrs.size() > 1;
+  // With port 0, the first socket gets a port from the kernel that the others
+  // (more addresses, UDP for HTTP/3) must take, too; if one can't, try again.
+  const int attempts = spec.port == 0 ? 16 : 1;
+  std::vector<std::shared_ptr<TcpListener>> group;
   Error last;
   for (int attempt = 0; attempt < attempts; ++attempt) {
-    tcp::endpoint ep(addr, spec.port);
-    auto& io = core_->engine->at(listeners_.size());
-    auto l = std::make_shared<TcpListener>(io, core_, spec.tls);
-    l->acceptor.open(ep.protocol(), ec);
-    if (ec) return Error::make_bind("socket", ec);
-    l->acceptor.set_option(tcp::acceptor::reuse_address(true), ec);
-#if defined(SO_REUSEPORT) && !defined(_WIN32)
-    if (spec.reuse_port) {
-      int one = 1;
-      ::setsockopt(l->acceptor.native_handle(), SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
-    }
-#endif
-    if (addr.is_v6()) l->acceptor.set_option(asio::ip::v6_only(false), ec);
-    l->acceptor.bind(ep, ec);
-    if (ec) return Error::make_bind("bind " + spec.host + ":" + std::to_string(spec.port), ec);
-    l->acceptor.listen(spec.backlog > 0 ? spec.backlog : asio::socket_base::max_listen_connections, ec);
-    if (ec) return Error::make_bind("listen " + spec.host + ":" + std::to_string(spec.port), ec);
-    uint16_t port = l->acceptor.local_endpoint().port();
-
-    std::shared_ptr<Http3Listener> h3;
-    if (spec.http3) {
-      last = Http3Listener::create(core_, io, addr.to_string(), port, spec.quic_tls, spec.reuse_port, h3);
-      if (last) {
-        asio::error_code ignored;
-        l->acceptor.close(ignored);  // not registered yet: nothing else refers to it
+    group.clear();  // closes them: nothing else refers to them yet
+    if (skipped) skipped->clear();
+    uint16_t port = spec.port;
+    bool busy = false;
+    for (auto& addr : addrs) {
+      std::shared_ptr<TcpListener> l;
+      Error e = bind(spec, addr, port, core_->engine->at(listeners_.size() + group.size()), v6_only, l);
+      if (!e) {
+        port = l->acceptor.local_endpoint().port();
+        group.push_back(std::move(l));
         continue;
       }
-    }
-    bound = port;
-    listeners_.push_back(l);
-    if (h3) {
-      l->h3 = h3;
-      h3_listeners_.push_back(h3);
-      // Advertise the first QUIC endpoint on h1/h2 responses (RFC 7838)
-      // unless the application configured its own Alt-Svc value.
-      if (core_->config.alt_svc.empty()) {
-        const uint16_t alt = core_->config.http3.alt_svc_port;
-        const uint16_t public_port = alt ? alt : bound;
-        core_->config.alt_svc = "h3=\":" + std::to_string(public_port) + "\"; ma=" +
-                                std::to_string(core_->config.http3.alt_svc_max_age);
+      last = std::move(e);
+      if (last.kind == ErrorKind::bind && no_such_address(last.os_errno)) {
+        if (skipped) skipped->push_back(addr.to_string());
+        continue;
       }
+      if (last.kind != ErrorKind::bind || last.os_errno != EADDRINUSE) return last;
+      busy = true;
+      break;
+    }
+    if (busy) continue;
+    if (group.empty()) return last;
+    bound = port;
+    ++listen_calls_;
+    for (auto& l : group) {
+      listeners_.push_back(l);
+      if (l->h3) h3_listeners_.push_back(l->h3);
+    }
+    // Advertise the first QUIC endpoint on h1/h2 responses (RFC 7838)
+    // unless the application configured its own Alt-Svc value.
+    if (spec.http3 && core_->config.alt_svc.empty()) {
+      const uint16_t alt = core_->config.http3.alt_svc_port;
+      const uint16_t public_port = alt ? alt : bound;
+      core_->config.alt_svc =
+          "h3=\":" + std::to_string(public_port) + "\"; ma=" + std::to_string(core_->config.http3.alt_svc_max_age);
     }
     return {};
   }
@@ -326,19 +361,19 @@ void Server::start() {
 }
 
 Error Server::set_tls(const std::vector<ListenerTls>& contexts) {
-  if (contexts.size() != listeners_.size())
+  if (contexts.size() != listen_calls_)
     return Error::make(ErrorKind::invalid, "set_tls needs the TLS contexts of every listener");
-  for (size_t i = 0; i < contexts.size(); ++i) {
-    auto& l = *listeners_[i];
-    if (!contexts[i].tcp != !l.tls.get() || !contexts[i].quic != !l.h3)
+  for (auto& l : listeners_) {
+    auto& c = contexts[l->group];
+    if (!c.tcp != !l->tls.get() || !c.quic != !l->h3)
       return Error::make(ErrorKind::invalid, "TLS cannot be turned on or off on a running listener");
-    if (l.h3)
-      if (Error e = Http3Listener::prepare_tls(contexts[i].quic)) return e;
+    if (l->h3)
+      if (Error e = Http3Listener::prepare_tls(c.quic)) return e;
   }
   // Nothing below can fail.
-  for (size_t i = 0; i < contexts.size(); ++i) {
-    listeners_[i]->tls.set(contexts[i].tcp);
-    if (listeners_[i]->h3) listeners_[i]->h3->set_tls(contexts[i].quic);
+  for (auto& l : listeners_) {
+    l->tls.set(contexts[l->group].tcp);
+    if (l->h3) l->h3->set_tls(contexts[l->group].quic);
   }
   return {};
 }

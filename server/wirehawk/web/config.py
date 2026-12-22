@@ -24,7 +24,7 @@ import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from ipaddress import IPv4Network, IPv6Network, ip_network
+from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
 
 from wirehawk import _core
 from wirehawk._files import DEFAULT_FILE_CHUNK_SIZE, validate_chunk_size
@@ -106,6 +106,14 @@ def _positive(name: str, value: float, *, allow_zero: bool = False) -> None:
         raise ValueError(f"{name} must be {'>= 0' if allow_zero else '> 0'}, got {value!r}")
 
 
+def ip_version(host: str) -> int | None:
+    """4 or 6 for an IP address, None for a name."""
+    try:
+        return ip_address(host).version
+    except ValueError:
+        return None
+
+
 def _network(value: str | IPv4Network | IPv6Network) -> IPv4Network | IPv6Network:
     if not isinstance(value, (str, IPv4Network, IPv6Network)):  # ip_network() also takes numbers and bytes
         raise TypeError(f"exempt_clients: expected a network such as '10.0.0.0/8', got {value!r}")
@@ -124,10 +132,16 @@ def _network(value: str | IPv4Network | IPv6Network) -> IPv4Network | IPv6Networ
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ListenConfig:
-    """One listening address. TLS enables HTTPS (h2 via ALPN); ``http3`` adds a QUIC listener on the same port."""
+    """One host and port to listen on. TLS enables HTTPS (h2 via ALPN); ``http3`` adds a QUIC listener on the port."""
 
+    #: An IP address, or a name: every address it resolves to. ``"0.0.0.0"``
+    #: is all IPv4 interfaces, ``""`` all of IPv6 and IPv4. So is ``"::"``, but
+    #: there an IPv4 client has an address like ``::ffff:192.0.2.1``.
     host: str = "127.0.0.1"
     port: int = 8080
+    #: No IPv4: ``"::"`` and ``""`` take IPv6 connections only, and a name
+    #: stands for its IPv6 addresses.
+    ipv6_only: bool = False
     tls: TLSConfig | None = None
     http3: bool = False
     reuse_port: bool = False
@@ -136,6 +150,8 @@ class ListenConfig:
     def __post_init__(self) -> None:
         if not 0 <= self.port <= 65535:
             raise ValueError(f"port out of range: {self.port}")
+        if self.ipv6_only and ip_version(self.host) == 4:
+            raise ValueError(f"ipv6_only: {self.host} is an IPv4 address")
         if self.http3 and self.tls is None:
             raise ValueError("HTTP/3 requires TLS (set ListenConfig.tls)")
         if self.tls is not None and not self.tls.has_identity:

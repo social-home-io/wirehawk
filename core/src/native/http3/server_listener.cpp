@@ -24,11 +24,11 @@ H3Listener::H3Listener(std::shared_ptr<ServerCore> c, IoThread& i, std::shared_p
   random_bytes(token_secret, sizeof(token_secret));
 }
 
-Error H3Listener::bind(const std::string& addr, uint16_t port, bool reuse_port) {
+Error H3Listener::bind(const std::string& addr, uint16_t port, bool reuse_port, bool v6_only) {
   asio::error_code ec;
-  auto a = asio::ip::make_address(addr.empty() ? "0.0.0.0" : addr, ec);
+  auto a = asio::ip::make_address(addr, ec);
   if (ec) return Error::make(ErrorKind::invalid, "invalid HTTP/3 listen address " + addr);
-  Error e = sock.open_bind(asio::ip::udp::endpoint(a, port), reuse_port);
+  Error e = sock.open_bind(asio::ip::udp::endpoint(a, port), reuse_port, v6_only);
   if (e) return e;
   port_ = sock.local_addr().port();
   return {};
@@ -307,12 +307,13 @@ Error Http3Listener::prepare_tls(const std::shared_ptr<TlsContext>& tls) {
 }
 
 Error Http3Listener::create(std::shared_ptr<ServerCore> core, IoThread& io, const std::string& addr, uint16_t port,
-                            std::shared_ptr<TlsContext> tls, bool reuse_port, std::shared_ptr<Http3Listener>& out) {
+                            std::shared_ptr<TlsContext> tls, bool reuse_port, bool v6_only,
+                            std::shared_ptr<Http3Listener>& out) {
   if (!core) return Error::make(ErrorKind::invalid, "HTTP/3 listener without server core");
   if (!core->config.http3.enabled) return Error::make(ErrorKind::invalid, "HTTP/3 is disabled (http3.enabled is false)");
   if (Error e = prepare_tls(tls)) return e;
   auto l = std::make_shared<h3::srv::H3Listener>(std::move(core), io, std::move(tls));
-  if (Error e = l->bind(addr, port, reuse_port)) return e;
+  if (Error e = l->bind(addr, port, reuse_port, v6_only)) return e;
   out = l;
   return {};
 }
