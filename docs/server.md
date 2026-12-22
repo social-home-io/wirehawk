@@ -217,7 +217,13 @@ WebSockets have their own timeouts.
 (connections-per-client)=
 ### Connections per client
 
-`max_connections` is one limit for everybody, so a single client could use it
+`max_connections` counts all open connections of a server process, on every
+listener: TCP and QUIC together, including those still in their handshake. At
+the limit, a new TCP connection is closed at once and a QUIC one is refused
+with `CONNECTION_REFUSED`. `server.connection_count` leaves out TCP connections
+that are still in their TLS handshake or have not sent anything yet.
+
+It is one limit for everybody, so a single client could use it
 up. A server that faces the internet directly should also limit each client:
 
 ```python

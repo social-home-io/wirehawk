@@ -12,6 +12,7 @@
 #include "net/transport.hpp"
 #include "server/client_limit.hpp"
 #include "server/config.hpp"
+#include "server/connection_limit.hpp"
 #include "server/exchange.hpp"
 #include "server/file_send.hpp"
 
@@ -27,11 +28,20 @@ class ServerConnection {
   uint64_t id = 0;
 };
 
+// What a connection holds from its admission, before any handshake, until it is
+// gone: handed from the handshake to the registry (ServerCore::add), never
+// taken a second time. Copies share the slots.
+struct ConnectionSlots {
+  ConnectionLimiter::SlotPtr total;  // null without a limit
+  ClientLimiter::SlotPtr client;     // null without a limit for this client
+};
+
 class ServerCore : public std::enable_shared_from_this<ServerCore> {
  public:
   ServerCore(std::shared_ptr<Engine> e, ServerConfig c, RequestHandler h)
       : config(std::move(c)), handler(std::move(h)), engine(std::move(e)),
         file_workers(std::make_shared<FileWorkers>(config.file_threads)),
+        connections(std::make_shared<ConnectionLimiter>(config.limits.max_connections)),
         clients(std::make_shared<ClientLimiter>(config.limits)) {}
 
   // Mutated only by Server::listen() before start(); read-only afterwards.
@@ -39,20 +49,22 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   const RequestHandler handler;
   const std::shared_ptr<Engine> engine;
   const std::shared_ptr<FileWorkers> file_workers;
+  const std::shared_ptr<ConnectionLimiter> connections;
   const std::shared_ptr<ClientLimiter> clients;
   std::atomic<bool> draining{false};
 
   // Registers `c`. Returns false (and does not register it) once stop() has
   // begun draining: checked under the registry lock, so a connection is
   // either in stop()'s shutdown broadcast or refused here. `always` registers
-  // it regardless (HTTP/3: the listener's own stop shuts it down). `client`
-  // is held until the connection is removed.
-  [[nodiscard]] bool add(const std::shared_ptr<ServerConnection>& c, ClientLimiter::SlotPtr client,
-                         bool always = false);
+  // it regardless (HTTP/3: the listener's own stop shuts it down). `slots`
+  // are held until the connection is removed.
+  [[nodiscard]] bool add(const std::shared_ptr<ServerConnection>& c, ConnectionSlots slots, bool always = false);
   void remove(uint64_t id);
   // Let `c` answer for the registered connection `id` (an HTTP/1.1
   // connection that became a WebSocket). No-op if `id` is gone.
   void replace(uint64_t id, const std::shared_ptr<ServerConnection>& c);
+  // Registered connections: not those in a TLS handshake or h2c preface sniff,
+  // which `connections` counts, too.
   size_t connection_count();
   void broadcast(bool force);
 
@@ -63,29 +75,16 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   void serve_tcp(IoThread& io, tcp::socket sock, std::shared_ptr<TlsContext> tls);
 
  private:
-  struct PendingSlot;
-  void serve_plain(std::shared_ptr<Transport> t, std::shared_ptr<PendingSlot> slot);
+  void serve_plain(std::shared_ptr<Transport> t, ConnectionSlots slots);
   void start_h1(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info,
-                std::string initial, ClientLimiter::SlotPtr client);
+                std::string initial, ConnectionSlots slots);
   void start_h2(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info,
-                std::string initial, ClientLimiter::SlotPtr client);
-
-  // Sockets still in the TLS handshake or h2c preface sniff: they count
-  // against max_connections before a ServerConnection exists.
-  struct PendingSlot {
-    PendingSlot(std::shared_ptr<ServerCore> c, ClientLimiter::SlotPtr s) : core(std::move(c)), client(std::move(s)) {
-      core->pending_.fetch_add(1, std::memory_order_relaxed);
-    }
-    ~PendingSlot() { core->pending_.fetch_sub(1, std::memory_order_relaxed); }
-    std::shared_ptr<ServerCore> core;
-    ClientLimiter::SlotPtr client;
-  };
-  std::atomic<size_t> pending_{0};
+                std::string initial, ConnectionSlots slots);
 
   std::mutex mu_;
   struct Entry {
     std::weak_ptr<ServerConnection> conn;
-    ClientLimiter::SlotPtr client;
+    ConnectionSlots slots;
   };
   std::unordered_map<uint64_t, Entry> conns_;
   std::atomic<uint64_t> next_id_{1};
