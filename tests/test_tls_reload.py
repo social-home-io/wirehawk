@@ -310,7 +310,7 @@ from wirehawk.web import (
     WorkersConfig, run_app,
 )
 
-form, port, cert, key = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+form, port, cert, key, own = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
 logging.basicConfig(level=logging.INFO, stream=sys.stdout, format="%(message)s")
 app = Application()
 
@@ -328,7 +328,7 @@ if form == "workers":
     app.on_startup.append(lambda app: os.kill(os.getpid(), signal.SIGHUP))
 cfg = ServerConfig(
     listen=(ListenConfig(
-        host="127.0.0.1", port=port, reuse_port=True, tls=TLSConfig(cert_file=cert, key_file=key)
+        host="127.0.0.1", port=port, reuse_port=True, tls=TLSConfig(cert_file=cert, key_file=key) if cert else None
     ),),
     execution=ExecutionConfig(
         mode=ExecutionMode.THREADED if form == "threaded" else ExecutionMode.AUTO, io_threads=1, handler_threads=1
@@ -336,7 +336,19 @@ cfg = ServerConfig(
     workers=WorkersConfig(processes=2 if form == "workers" else 1),
 )
 server = SyncServer(app, cfg)
-if form == "async":
+def handler(*_):
+    print("own handler", flush=True)
+if own and form != "loop":
+    signal.signal(signal.SIGHUP, handler)
+if form == "loop":
+    import asyncio
+    async def main():
+        asyncio.get_running_loop().add_signal_handler(signal.SIGHUP, handler)
+        await AsyncServer(app, cfg).run()
+        assert asyncio.get_running_loop().remove_signal_handler(signal.SIGHUP)
+        signal.signal(signal.SIGHUP, handler)
+    asyncio.run(main())
+elif form == "async":
     import asyncio
     asyncio.run(AsyncServer(app, cfg).run())
 elif form == "run_app":
@@ -344,16 +356,19 @@ elif form == "run_app":
 else:
     server.run()
 print("ended", flush=True)
+if own and signal.getsignal(signal.SIGHUP) is handler:
+    print("restored", flush=True)
 """
 
 
 class Process:
     """A server process whose output is collected."""
 
-    def __init__(self, form: str, port: int, files: Files) -> None:
+    def __init__(self, form: str, port: int, files: Files | None, own: str = "") -> None:
         self.lines: list[str] = []
+        cert, key = (str(files.cert), str(files.key)) if files else ("", "")
         self.proc = subprocess.Popen(
-            [sys.executable, "-u", "-c", _RUN_SCRIPT, form, str(port), str(files.cert), str(files.key)],
+            [sys.executable, "-u", "-c", _RUN_SCRIPT, form, str(port), cert, key, own],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -427,66 +442,145 @@ def test_every_worker_reloads(files, pki, worker_port):
 
 
 @needs_sighup
-def test_sighup_is_only_taken_with_tls_and_when_unused(files):
-    tls_server = SyncServer(make_app(), ServerConfig(listen=(listen(files.tls()),)))
-    plain = SyncServer(make_app(), ServerConfig(listen=(listen(None),)))
-    previous = signal.getsignal(signal.SIGHUP)
-    try:
-        for unused in (signal.SIG_DFL, signal.SIG_IGN):
-            signal.signal(signal.SIGHUP, unused)
-            assert signal.SIGHUP in tls_server._signal_callbacks()
-            assert signal.SIGHUP not in plain._signal_callbacks()
-            with server_mod._SignalHandlers(tls_server._signal_callbacks()):
-                assert callable(signal.getsignal(signal.SIGHUP))
-            assert signal.getsignal(signal.SIGHUP) is unused
-        signal.signal(signal.SIGHUP, lambda *_: None)  # the application's own
-        assert signal.SIGHUP not in tls_server._signal_callbacks()
-    finally:
-        signal.signal(signal.SIGHUP, previous)
+@pytest.mark.parametrize("form", ["threaded", "async", "run_app", "workers"])
+def test_sighup_without_tls_does_not_end_the_server(worker_port, form):
+    with Process(form, worker_port, None) as p, SyncClient(config=ClientConfig(trust_env=False)) as c:
+        # Each worker also sends itself a SIGHUP while it starts.
+        started = 2 if form == "workers" else 0
+        p.wait_for("nothing to reload", started)
+        p.wait_for("listening on")
+        p.proc.send_signal(signal.SIGHUP)
+        p.wait_for("nothing to reload", started * 2 or 1)
+        assert c.get(f"http://127.0.0.1:{worker_port}/").status_code == 200
+        p.proc.send_signal(signal.SIGTERM)
+        assert p.proc.wait(DEADLINE) == 0
+        assert p.count("exited with") == 0
 
 
 @needs_sighup
-def test_supervisor_passes_sighup_on(files, monkeypatch):
-    """The supervisor's side, without processes: who is signalled, and which calls are refused."""
+@pytest.mark.parametrize("form", ["threaded", "async", "run_app", "workers", "loop"])
+def test_sighup_also_calls_the_applications_handler(files, pki, worker_port, form):
+    with Process(form, worker_port, files, "own-handler") as p:
+        workers = 2 if form == "workers" else 0
+        p.wait_for("listening on")
+        p.wait_for("reloaded the TLS certificates", workers)
+        p.wait_for("own handler", workers)
+        new = files.install("other")
+        p.proc.send_signal(signal.SIGHUP)
+        p.wait_for("reloaded the TLS certificates", workers * 2 or 1)
+        p.wait_for("own handler", workers + 1)  # once, in the process that got the signal
+        assert seen(f"https://127.0.0.1:{worker_port}/", pki) == new
+        p.proc.send_signal(signal.SIGTERM)
+        assert p.proc.wait(DEADLINE) == 0
+        p.wait_for("restored")
+        assert p.count("own handler") == workers + 1
+
+
+@needs_sighup
+def test_restarted_worker_reloads_too(files, pki, worker_port):
+    with Process("workers", worker_port, files) as p, SyncClient(config=client_config(pki)) as c:
+        p.wait_for("reloaded the TLS certificates", 2)
+        pid = int(c.get(f"https://127.0.0.1:{worker_port}/").text)
+        os.kill(pid, signal.SIGKILL)
+        p.wait_for("exited with")
+        p.wait_for("reloaded the TLS certificates", 3)
+        new = files.install("other")
+        p.proc.send_signal(signal.SIGHUP)
+        p.wait_for("reloaded the TLS certificates", 5)
+        assert {seen(f"https://127.0.0.1:{worker_port}/", pki) for _ in range(8)} == {new}
+
+
+@needs_sighup
+@pytest.mark.parametrize("own", [signal.SIG_DFL, signal.SIG_IGN, None, "callable"])
+def test_supervisor_tells_the_workers(files, monkeypatch, own):
+    """The supervisor's side, without processes."""
     config = ServerConfig(
         listen=(replace(listen(files.tls()), port=1),), workers=WorkersConfig(processes=2, restart_on_crash=False)
     )
     server = SyncServer(make_app(), config)
-    kills: list[tuple[int, int]] = []
+    called: list[int] = []
     pids = iter((1001, 1002))
-    me = os.getpid()
+    supervisor = WorkerSupervisor(server)
 
-    def kill(pid: int, sig: int) -> None:
-        kills.append((pid, sig))
-        if pid == me:
-            signal.getsignal(sig)(sig, None)
+    def requests() -> list[int]:
+        counts = []
+        for read_end, _ in supervisor.pipes:
+            os.set_blocking(read_end, False)
+            try:
+                counts.append(len(os.read(read_end, 1 << 20)))
+            except BlockingIOError:
+                counts.append(0)
+        return counts
 
     def wait() -> tuple[int, int]:
         server.reload_tls()  # as from another thread of the supervisor process
-        assert kills == [(me, signal.SIGHUP), (1001, signal.SIGHUP), (1002, signal.SIGHUP)]
+        assert requests() == [1, 1]
         files.key.unlink()
         with pytest.raises(TLSError):
             server.reload_tls()
+        assert requests() == [0, 0]
         files.install("server")
-        sup = server._supervisor
-        assert sup is not None
-        monkeypatch.setattr(sup, "pid", -1)
-        signal.getsignal(signal.SIGHUP)(signal.SIGHUP, None)  # a worker just forked: not its children
-        with pytest.raises(RuntimeError, match="supervisor of this worker process is gone"):
-            server.reload_tls()
-        monkeypatch.setattr(sup, "reloads", False)
-        with pytest.raises(RuntimeError, match="handles SIGHUP itself"):
-            server.reload_tls()
-        assert len(kills) == 3
+        os.kill(os.getpid(), signal.SIGHUP)
+        assert requests() == [1, 1]
+        for _ in range(100_000):  # more than a pipe holds: a worker that hangs must not block the others
+            supervisor.reload_workers()
+        assert min(requests()) > 0
         raise ChildProcessError
 
     monkeypatch.setattr(os, "fork", lambda: next(pids))
-    monkeypatch.setattr(os, "kill", kill)
     monkeypatch.setattr(os, "wait", wait)
     previous = signal.getsignal(signal.SIGHUP)
-    WorkerSupervisor(server).run()
-    assert signal.getsignal(signal.SIGHUP) == previous
+    handler = (lambda signum, frame: called.append(signum)) if own == "callable" else own
+    try:
+        if handler is None:  # one not installed from Python
+            real = signal.getsignal
+            monkeypatch.setattr(signal, "getsignal", lambda s: None if s == signal.SIGHUP else real(s))
+        else:
+            signal.signal(signal.SIGHUP, handler)
+        supervisor.run()
+        assert called == ([signal.SIGHUP] if own == "callable" else [])
+        if handler is not None:
+            assert signal.getsignal(signal.SIGHUP) is handler
+    finally:
+        signal.signal(signal.SIGHUP, previous)
     assert server._supervisor is None
+    server._supervisor = supervisor  # a call that was under way when the supervisor ended
+    with pytest.raises(RuntimeError, match="not running"):
+        server.reload_tls()
+
+
+@needs_sighup
+async def test_loop_handlers_run_and_come_back(serve):
+    """AsyncServer.run() on a loop that has a SIGHUP handler."""
+    loop = asyncio.get_running_loop()
+    calls: list[object] = []
+    server = AsyncServer(make_app(), ServerConfig(listen=(listen(None),)))
+    monitor = asyncio.Event()
+
+    def own(arg: str) -> None:
+        calls.append(arg)
+        monitor.set()
+
+    loop.add_signal_handler(signal.SIGHUP, own, "own")
+    try:
+        with server_mod._LoopSignalHandlers(server._signal_callbacks()):
+            os.kill(os.getpid(), signal.SIGHUP)
+            await asyncio.wait_for(monitor.wait(), DEADLINE)
+            assert server._tls_reload_pending
+        monitor.clear()
+        server._tls_reload_pending = False
+        os.kill(os.getpid(), signal.SIGHUP)
+        await asyncio.wait_for(monitor.wait(), DEADLINE)
+        assert calls == ["own", "own"] and not server._tls_reload_pending
+    finally:
+        loop.remove_signal_handler(signal.SIGHUP)
+
+
+def test_reload_signal_without_tls_is_logged(serve, caplog):
+    with serve(make_app()) as srv, caplog.at_level(logging.INFO, logger="wirehawk.web"):
+        for n in (1, 2):
+            srv.server._request_tls_reload()
+            wait_until(lambda n=n: caplog.text.count("nothing to reload") == n)
 
 
 def test_signals_during_a_reload_queue_one_more(serve, files, pki, caplog):

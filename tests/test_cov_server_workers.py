@@ -89,7 +89,7 @@ class FakeOS:
 
 @pytest.fixture
 def saved_signals() -> Iterator[None]:
-    before = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
+    before = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
     try:
         yield
     finally:
@@ -349,8 +349,19 @@ def test_child_branch_runs_single_server_and_exits(
     monkeypatch.setattr(SyncServer, "_run_single", _run_single)
     server = make_server(processes=2)
     sup = WorkerSupervisor(server)
+    asked = threading.Event()
+    monkeypatch.setattr(SyncServer, "_request_tls_reload", lambda self: asked.set())
+    sup._open_pipes()
     with caplog.at_level(logging.ERROR, logger="wirehawk.web"), pytest.raises(_Exit) as info:
         sup._spawn(0)
+    sup.reload_workers()
+    assert asked.wait(5)  # the child watches its pipe
+    for _, write_end in sup.pipes:
+        os.close(write_end)
+    (watcher,) = [t for t in threading.enumerate() if t.name == "wirehawk-tls-reload-watch"]
+    watcher.join(5)
+    for read_end, _ in sup.pipes:
+        os.close(read_end)
     assert info.value.code == (1 if crash else 0)
     assert ("crashed" in caplog.text) is crash
     assert len(ran) == 1
