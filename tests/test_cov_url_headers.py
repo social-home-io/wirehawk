@@ -332,7 +332,7 @@ STRICT_REFUSED = [
 
 
 @pytest.mark.parametrize(("raw", "error"), STRICT_REFUSED, ids=lambda v: ascii(v)[:40])
-def test_url_strict_refuses_what_the_parser_repairs(raw, error):
+def test_url_strict_refuses_an_ambiguous_destination(raw, error):
     with pytest.raises(InvalidURL) as exc:
         URL.parse(raw, strict=True)
     assert exc.value.error == error

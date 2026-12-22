@@ -143,7 +143,7 @@ that leaves room for another destination or path raises `InvalidURL`, and
 | `host-missing` | `http://`, `http://:80/` |
 | `port-invalid`, `port-out-of-range` | `http://ex.com:8x/`, `http://ex.com:65536/` |
 | `missing-scheme-non-relative-URL` | relative references: `/a`, `//ex.com/` |
-| `invalid-URL-unit` | whitespace and ASCII control characters, anywhere in the text |
+| `invalid-URL-unit` | whitespace, ASCII control characters and lone surrogates, anywhere in the text |
 
 The remaining names are wirehawk's own, for text that the standard accepts
 without an error or that the parser refuses without saying why:
@@ -163,8 +163,9 @@ normalised. A missing path becomes `/`, and an empty `?` or `#` is dropped.
 Links often hold characters after the host that the standard calls invalid
 or that need percent-encoding. They can't change the destination, so they are
 accepted and sent as a browser sends them: `<` or `é` is percent-encoded,
-while `?x[]=1`, `a|b` and a stray `%` stay as they are. A check on the path
-must look at the returned `URL`, where dot segments are resolved.
+while `?x[]=1`, `a|b`, a stray `%` and a backslash in the query stay as they
+are. A check on the path must look at the returned `URL`, where dot segments
+are resolved.
 
 The message of `InvalidURL` quotes the start of the URL without its
 user-info but with its query, so log `error` if the query may hold a token.

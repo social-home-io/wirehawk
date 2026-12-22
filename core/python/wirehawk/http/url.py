@@ -323,7 +323,7 @@ class URL:
         try:
             parsed = cls._parse(url)  # not cached: typically a peer's text
         except InvalidURL as exc:
-            # Scheme, port and the rest were checked: only the host is left.
+            # Scheme and port were checked, and no path, query or fragment fails to parse: it is the host.
             raise _refused(url, "host-invalid") from exc
         if not _same_host(host, parsed.host):
             raise _refused(url, "host-not-canonical")
