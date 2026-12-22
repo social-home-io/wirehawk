@@ -17,8 +17,21 @@ from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
 from wirehawk.tls import TLSConfig
 from wirehawk.web import Application, Response
 
-#: NSS key log lines (label, client random, secret); the test never prints them.
+#: NSS key log lines (label, client random, secret).
 LINES = re.compile(rb"(?:[A-Z0-9_]+ [0-9a-f]{64} [0-9a-f]+\n)+")
+
+
+def key_log_faults(path: Path, *, earlier: bytes = b"", label: bytes = b"") -> list[str]:
+    """What is wrong with a written key log, without its content: a failed assertion would print the secrets."""
+    content = path.read_bytes()
+    faults = []
+    if not content.startswith(earlier):
+        faults.append("the earlier content is gone")
+    if not LINES.fullmatch(content, len(earlier)):
+        faults.append("not only key log lines")
+    if label and not re.search(rb"^" + label + rb" ", content, re.MULTILINE):
+        faults.append(f"no {label.decode()} line")
+    return faults
 
 
 def build(path: Path) -> object:
@@ -158,9 +171,7 @@ async def test_client_keys_are_appended(serve, pki, tmp_path: Path, form, http3:
             assert await _get(form, config, srv.url(host="localhost") + "/") == "ok"
             sizes.append(path.stat().st_size)
     assert sizes[0] < sizes[1] < sizes[2]
-    content = path.read_bytes()
-    assert content.startswith(b"# earlier\n") and LINES.fullmatch(content, len(b"# earlier\n"))
-    assert b"\nCLIENT_TRAFFIC_SECRET_0 " in content
+    assert key_log_faults(path, earlier=b"# earlier\n", label=b"CLIENT_TRAFFIC_SECRET_0") == []
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
@@ -169,7 +180,8 @@ def test_server_keys_are_logged(serve, pki, tmp_path: Path) -> None:
     with serve(make_app(), tls=replace(pki.server_tls(), keylog_file=path)) as srv:
         with SyncClient(trust_env=False, tls=pki.client_tls()) as client:
             assert client.get(srv.url(host="localhost") + "/").text == "ok"
-    assert LINES.fullmatch(path.read_bytes()) and stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert key_log_faults(path) == []
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
 @pytest.mark.parametrize("form", [SyncClient, AsyncClient])
@@ -180,7 +192,7 @@ async def test_client_reports_a_refused_file(serve, pki, tmp_path: Path, form) -
     with serve(make_app(), tls=pki.server_tls()) as srv:
         with pytest.raises(TLSError, match="keylog_file"):
             await _get(form, config, srv.url(host="localhost") + "/")
-    assert path.read_bytes() == b""
+    assert path.stat().st_size == 0  # not its content: that would be secrets
 
 
 def test_server_with_a_refused_file_does_not_start(serve, pki, tmp_path: Path) -> None:

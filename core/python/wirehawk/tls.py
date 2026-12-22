@@ -75,9 +75,10 @@ class TLSConfig:
     ciphers: str | None = None
     #: Debugging only: append the secrets of every session to this file (NSS key
     #: log format, for Wireshark). Whoever reads it can decrypt the traffic. It
-    #: is created with mode 0600; an existing one must be a regular file of
-    #: this user, without other hard links and access for group or others.
-    #: Anything else raises TLSError when the TLS context is created.
+    #: is created with mode 0600, which the umask can only restrict further. An
+    #: existing one must be a regular file of this user that has no other hard
+    #: links and gives neither group nor others any access. Anything else
+    #: raises TLSError when the TLS context is created.
     keylog_file: StrPath | None = None
 
     def __post_init__(self) -> None:

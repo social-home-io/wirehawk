@@ -358,11 +358,12 @@ with SyncClient(tls=TLSConfig(keylog_file="/home/me/tls-debug/keys.log")) as c:
 ```
 
 Put the file in a folder that only you can access, and delete it afterwards. A
-new file is created with mode 0600, whatever the umask. An existing one is
-appended to. It must be a regular file that belongs to the user of the process,
-without access for group or others (`chmod 600 keys.log`) and without other hard
-links. A symbolic link, directory, FIFO or device is refused. Wirehawk
-never changes the permissions of an existing file or truncates it.
+new file is created with mode 0600; the umask can only restrict that further. An
+existing one is appended to. It must be a regular file that belongs to the user
+of the process, has no other hard links and gives neither group nor others any
+access (`chmod 600 keys.log`). A symbolic link, directory, FIFO or device is
+refused. Wirehawk never changes the permissions of an existing file or truncates
+it.
 
 A file that is refused or can't be opened raises `TLSError`: in a client on the
 first request, in a server when it starts or reloads its certificates. The file
