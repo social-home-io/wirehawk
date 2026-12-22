@@ -321,3 +321,58 @@ def test_fork_with_explicit_shared_pool(serve):
                 srv.url(),
             )
         )
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/fd"), reason="needs /proc")
+def test_tls_key_log_is_closed_per_process(serve, pki, tmp_path):
+    """The child inherits the key log's descriptor. Closing its client releases that one, not the parent's."""
+    path = tmp_path / "keys.log"
+    with serve(make_app(), tls=pki.server_tls()) as srv:
+        proc = run_script(
+            f"PATH, CA = {str(path)!r}, {str(pki.ca)!r}"
+            + textwrap.dedent(
+                """
+                from wirehawk.client import SyncClient
+                from wirehawk.tls import TLSConfig
+
+                def descriptors():
+                    count = 0
+                    for fd in os.listdir("/proc/self/fd"):
+                        try:
+                            count += os.readlink("/proc/self/fd/" + fd) == PATH
+                        except OSError:
+                            pass
+                    return count
+
+                def logs(client):
+                    before = os.path.getsize(PATH) if os.path.exists(PATH) else 0
+                    assert client.get(URL, timeout=10, fresh_connection=True).text == "ok"
+                    return os.path.getsize(PATH) > before
+
+                tls = TLSConfig(ca_file=CA, use_system_store=False, keylog_file=PATH)
+                client = SyncClient(trust_env=False, tls=tls)
+                assert logs(client)
+                parents = descriptors()
+
+                def unused():
+                    assert descriptors() == parents
+                    client.close()
+                    assert descriptors() == 0
+
+                def used():
+                    assert logs(client)
+                    client.close()
+                    assert descriptors() == 0
+
+                for child in (unused, used):
+                    in_child(child)
+                    assert descriptors() == parents
+                    assert logs(client)
+                client.close()
+                assert descriptors() == 0
+                print("done")
+                """
+            ),
+            srv.url(host="localhost") + "/",
+        )
+        check(proc)

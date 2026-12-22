@@ -16,7 +16,7 @@ import pytest
 from wirehawk import ConnectionPool, TLSError
 from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
 from wirehawk.tls import TLSConfig
-from wirehawk.web import Application, Response
+from wirehawk.web import Application, AsyncRequest, Response
 
 #: NSS key log lines (label, client random, secret).
 LINES = re.compile(rb"(?:[A-Z0-9_]+ [0-9a-f]{64} [0-9a-f]+\n)+")
@@ -160,6 +160,12 @@ def make_app() -> Application:
     async def index(request: object) -> Response:
         return Response(text="ok")
 
+    @app.websocket("/ws")
+    async def ws(request: AsyncRequest) -> None:
+        sock = await request.websocket()
+        await sock.send_text("hello")
+        await sock.receive()  # until the client closes it
+
     return app
 
 
@@ -257,6 +263,112 @@ async def test_shared_pool_keeps_the_file_until_it_is_closed(
                 await client.close()
 
 
+async def _keep_error(client: SyncClient | AsyncClient, url: str) -> TLSError:
+    """The error of a rejected request. Its traceback keeps the frames, and they the native pool."""
+    try:
+        client.get(url) if isinstance(client, SyncClient) else await client.get(url)
+    except TLSError as exc:
+        assert exc.__traceback__ is not None
+        return exc
+    raise AssertionError("the certificate was accepted")
+
+
+async def _close(client: SyncClient | AsyncClient) -> None:
+    client.close() if isinstance(client, SyncClient) else await client.close()
+
+
+@needs_proc
+@FORMS
+@VERSIONS
+async def test_a_kept_error_does_not_keep_the_file(serve, pki, tmp_path: Path, form, version: HTTPVersion) -> None:
+    path = tmp_path / "keys.log"
+    client = form(trust_env=False, http_version=version, tls=replace(pki.client_tls(), keylog_file=path))
+    with serve(make_app(), tls=pki.server_tls(other_host=True), http3=version is HTTPVersion.HTTP_3) as srv:
+        error = await _keep_error(client, srv.url(host="localhost") + "/")
+        assert descriptors(path) > 0
+        await _close(client)
+        assert descriptors(path) == 0  # at once: nothing was deleted or collected
+    assert error.__traceback__ is not None
+
+
+@needs_proc
+@FORMS
+async def test_a_kept_websocket_does_not_keep_the_file(serve, pki, tmp_path: Path, form) -> None:
+    path = tmp_path / "keys.log"
+    client = form(trust_env=False, tls=replace(pki.client_tls(), keylog_file=path))
+    with serve(make_app(), tls=pki.server_tls()) as srv:
+        url = srv.url(host="localhost").replace("https", "wss") + "/ws"
+        if isinstance(client, SyncClient):
+            ws = client.websocket(url)
+            assert ws.receive_text(timeout=5) == "hello"
+            ws.close()
+        else:
+            ws = await client.websocket(url)
+            assert await ws.receive_text(timeout=5) == "hello"
+            await ws.close()
+        assert descriptors(path) > 0 and key_log_faults(path) == []
+        await _close(client)
+        assert descriptors(path) == 0
+    assert ws.closed
+
+
+@needs_proc
+@FORMS
+@VERSIONS
+async def test_only_closing_the_shared_pool_stops_the_log(
+    serve, pki, tmp_path: Path, form, version: HTTPVersion
+) -> None:
+    path = tmp_path / "keys.log"
+    tls = replace(pki.client_tls(), keylog_file=path)
+    pool = ConnectionPool(trust_env=False, http_version=version, tls=tls)
+    http3 = version is HTTPVersion.HTTP_3
+    try:
+        with (
+            serve(make_app(), tls=pki.server_tls(), http3=http3) as good,
+            serve(make_app(), tls=pki.server_tls(other_host=True), http3=http3) as bad,
+        ):
+            borrower, other = form(pool=pool), form(pool=pool)
+            error = await _keep_error(borrower, bad.url(host="localhost") + "/")
+            await _close(borrower)
+            before, url = path.stat().st_size, good.url(host="localhost") + "/"
+            response = other.get(url) if isinstance(other, SyncClient) else await other.get(url)
+            assert response.text == "ok"
+            assert path.stat().st_size > before and descriptors(path) > 0  # still logged
+            pool.close()
+            assert descriptors(path) == 0
+            await _close(other)
+    finally:
+        pool.close()
+    assert error.__traceback__ is not None
+    assert key_log_faults(path) == []
+
+
+@needs_proc
+@FORMS
+@VERSIONS
+async def test_tls_works_without_the_log_after_a_stop(serve, pki, tmp_path: Path, form, version: HTTPVersion) -> None:
+    """Connections of a pool that is being closed may still be in their handshake."""
+    path = tmp_path / "keys.log"
+    client = form(trust_env=False, http_version=version, tls=replace(pki.client_tls(), keylog_file=path))
+    with serve(make_app(), tls=pki.server_tls(), http3=version is HTTPVersion.HTTP_3) as srv:
+        url = srv.url(host="localhost") + "/"
+        sizes = []
+        for stop in (False, True):
+            if stop:
+                for context in client._pool._tls_contexts._contexts.values():
+                    context._stop_keylog()
+                    context._stop_keylog()  # idempotent
+                assert descriptors(path) == 0
+            if isinstance(client, SyncClient):
+                response = client.get(url, fresh_connection=True)
+            else:
+                response = await client.get(url, fresh_connection=True)
+            assert response.text == "ok"
+            sizes.append(path.stat().st_size)
+        assert 0 < sizes[0] == sizes[1]
+        await _close(client)
+
+
 @FORMS
 @pytest.mark.parametrize("shared", [False, True])
 async def test_unused_client_creates_no_file(tmp_path: Path, form, shared: bool) -> None:
@@ -264,10 +376,7 @@ async def test_unused_client_creates_no_file(tmp_path: Path, form, shared: bool)
     tls = TLSConfig(verify=False, keylog_file=path)
     pool = ConnectionPool(tls=tls) if shared else None
     client = form(pool=pool) if shared else form(tls=tls)
-    if isinstance(client, SyncClient):
-        client.close()
-    else:
-        await client.close()
+    await _close(client)
     if pool is not None:
         pool.close()
     assert not path.exists()

@@ -289,20 +289,32 @@ int alpn_select_cb(SSL*, const unsigned char** out, unsigned char* outlen,
 
 TlsContext::~TlsContext() {
   if (ctx_) SSL_CTX_free(ctx_);
+  close_keylog();  // nobody writes any more
+}
+
+void TlsContext::close_keylog() const noexcept {
 #if !defined(_WIN32)
-  if (keylog_fd_ >= 0) ::close(keylog_fd_);
+  const int fd = keylog_fd_.exchange(-1);
+  if (fd >= 0) ::close(fd);
 #endif
+}
+
+void TlsContext::stop_keylog() noexcept {
+  if ((keylog_state_.fetch_or(1) >> 1) == 0) close_keylog();  // else the last writer does it
 }
 
 void TlsContext::write_keylog(const char* line) const noexcept {
 #if !defined(_WIN32)
-  if (keylog_fd_ < 0) return;
-  // One write per line: with O_APPEND, lines of other threads, contexts and
-  // processes never mix with it. A failure (disk full) must not break the handshake.
-  char newline = '\n';
-  const iovec parts[] = {{const_cast<char*>(line), std::strlen(line)}, {&newline, 1}};
-  while (::writev(keylog_fd_, parts, 2) < 0 && errno == EINTR) {
+  if ((keylog_state_.fetch_add(2) & 1) == 0) {  // not stopped: the file stays open until we leave
+    const int fd = keylog_fd_.load();
+    // One write per line: with O_APPEND, lines of other threads, contexts and
+    // processes never mix with it. A failure (disk full) must not break the handshake.
+    char newline = '\n';
+    const iovec parts[] = {{const_cast<char*>(line), std::strlen(line)}, {&newline, 1}};
+    while (::writev(fd, parts, 2) < 0 && errno == EINTR) {
+    }
   }
+  if (keylog_state_.fetch_sub(2) == 3) close_keylog();  // stopped meanwhile, and we were the last
 #else
   (void)line;
 #endif
@@ -436,8 +448,9 @@ std::shared_ptr<TlsContext> TlsContext::create(const TlsOptions& o, Error& err) 
   }
 
   if (!o.keylog_file.empty()) {  // last: a context that fails creates no file
-    tc->keylog_fd_ = open_keylog(o.keylog_file, err);
-    if (tc->keylog_fd_ < 0) return nullptr;
+    const int fd = open_keylog(o.keylog_file, err);
+    if (fd < 0) return nullptr;
+    tc->keylog_fd_ = fd;
     SSL_CTX_set_keylog_callback(ctx, keylog_cb);
   }
   return tc;

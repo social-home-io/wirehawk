@@ -278,7 +278,15 @@ class TLSContextCache:
         return ctx
 
     def clear(self) -> None:
-        """Drop the contexts; one that a native pool still uses lives until that pool has shut down."""
+        """Drop the contexts for good, and end their key logs.
+
+        A context lives on while a native pool, a connection, or an object that
+        refers to one (a WebSocket, the traceback of an error) needs it, but
+        it logs nothing any more and has closed its ``keylog_file``. A
+        handshake that is still running may therefore not be logged.
+        """
+        for context in self._contexts.values():
+            context._stop_keylog()
         self._contexts.clear()
 
     def __len__(self) -> int:

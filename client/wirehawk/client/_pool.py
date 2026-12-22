@@ -170,7 +170,10 @@ class ConnectionPool:
                 self._released_at_exit = True  # may still be used: keeps its TLS contexts
             else:
                 self._closed = True
-                self._tls_contexts.clear()  # key material and an open key log, even if the client stays referenced
+                # Permanent: ends the key logs and closes their files now, whatever still refers to a
+                # context (connections shutting down, a kept WebSocket or traceback), and drops the key
+                # material of the unused ones. Not for borrowers, nor at exit: the pool goes on there.
+                self._tls_contexts.clear()
             groups = list(self._groups.values())
             self._groups.clear()
             return groups

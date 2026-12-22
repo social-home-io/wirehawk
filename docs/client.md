@@ -386,10 +386,15 @@ it.
 A file that is refused or can't be opened raises `TLSError`: in a client on the
 first request, in a server when it starts or reloads its certificates. The file
 stays open as long as its TLS settings are in use, so a file moved or deleted
-meanwhile still gets the secrets. Closing a client releases it; with a shared
-`ConnectionPool` it is released shortly after `pool.close()`, which doesn't wait
-for the connections to end. A failed write, such as on a full disk, doesn't
+meanwhile still gets the secrets. A failed write, such as on a full disk, doesn't
 affect the connection.
+
+Closing a client ends its log and closes the file, even if you keep a closed
+WebSocket or the traceback of an error. With a shared `ConnectionPool`,
+`pool.close()` does that; closing one of its clients doesn't. A handshake that is
+still running then may not be logged. After `fork()`, the child has its own
+write-only reference to the file. It is released when the child closes its copy of
+the client or pool, exits or starts another program (`exec`).
 
 ## Async requests, downloads and WebSockets
 
