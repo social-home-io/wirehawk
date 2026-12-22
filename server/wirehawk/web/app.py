@@ -142,7 +142,7 @@ class Application(RouteDecorators):
         show_hidden: bool = False,
         follow_symlinks: bool = False,
         index: str | None = "index.html",
-        chunk_size: int = 256 * 1024,
+        chunk_size: int | None = None,
     ) -> Route:
         """Serve files below ``directory`` at ``prefix/...`` (options: see :class:`StaticFiles`)."""
         files = StaticFiles(

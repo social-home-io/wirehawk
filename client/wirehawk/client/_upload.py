@@ -9,12 +9,10 @@ from dataclasses import dataclass, field
 from typing import TypeAlias
 
 from wirehawk import _core
-from wirehawk._files import AsyncFileReader, SyncFileReader, is_file
+from wirehawk._files import DEFAULT_FILE_CHUNK_SIZE, AsyncFileReader, SyncFileReader, is_file
 from wirehawk._runtime import LoopBridge
 from wirehawk.exceptions import InvalidRequestError, TotalTimeout
 from wirehawk.http import Headers
-
-_FILE_CHUNK = 256 * 1024
 
 Content: TypeAlias = bytes | str | Iterable[bytes] | AsyncIterable[bytes]
 
@@ -25,12 +23,14 @@ class UploadBody:
     used: bool = False
     started: bool = False
     remaining: int | None = None
+    _chunk_size: int = field(default=DEFAULT_FILE_CHUNK_SIZE, init=False, repr=False)
     _file: bool = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         self._file = is_file(self.source)
 
-    def prepare(self, headers: Headers) -> None:
+    def prepare(self, headers: Headers, chunk_size: int) -> None:
+        self._chunk_size = chunk_size
         if self.used:
             raise InvalidRequestError("cannot replay a streamed request body")
         lengths = headers.get_all("content-length")
@@ -63,7 +63,7 @@ class UploadBody:
         self.started = True
         if self._file:
             reader = SyncFileReader(self.source)
-            while chunk := reader.read(_FILE_CHUNK):
+            while chunk := reader.read(self._chunk_size):
                 yield self.check(chunk)
                 del chunk
             self.finish()
@@ -83,7 +83,7 @@ class UploadBody:
         if self._file:
             self.started = True
             reader = AsyncFileReader(self.source)
-            while chunk := await reader.read(_FILE_CHUNK):
+            while chunk := await reader.read(self._chunk_size):
                 yield self.check(chunk)
                 del chunk
             self.finish()

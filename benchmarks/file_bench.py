@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from wirehawk import _files
-from wirehawk.client import AsyncClient, ClientConfig
+from wirehawk.client import AsyncClient, ClientConfig, SyncClient
 from wirehawk.web import Application, AsyncRequest, FileResponse, ListenConfig, Response, ServerConfig
 
 MIB = 32
@@ -33,15 +33,38 @@ async def run(path: Path, evict: bool, chunk_size: int) -> None:
 
     @app.get("/")
     async def download(request: AsyncRequest) -> FileResponse:
-        return FileResponse(path, chunk_size=chunk_size)
+        return FileResponse(path)
 
-    server = app.make_async_server(ServerConfig(listen=(ListenConfig(port=0),)))
+    server = app.make_async_server(ServerConfig(file_chunk_size=chunk_size, listen=(ListenConfig(port=0),)))
     await server.start()
     url = server.addresses[0].url
-    cfg = ClientConfig(trust_env=False)
+    cfg = ClientConfig(trust_env=False, file_chunk_size=chunk_size)
     default = _files._ring
     samples: dict[tuple[str, bool], list[float]] = {}
+
+    def before_transfer() -> None:
+        if evict:
+            with path.open("rb") as source:
+                os.posix_fadvise(source.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+
+    def sync_upload() -> float:
+        rates = []
+        with SyncClient(cfg) as client:
+            for i in range(ROUNDS + 1):
+                before_transfer()
+                start = time.perf_counter()
+                with path.open("rb") as file:
+                    received = int(client.post(url, content=file).text)
+                elapsed = time.perf_counter() - start
+                if received != size:
+                    raise RuntimeError(f"expected {size}, received {received}")
+                if i:
+                    rates.append(MIB / elapsed)
+        return statistics.median(rates)
+
     try:
+        print(f"{chunk_size // 1024} KiB      fallback  io_uring")
+        print(f"sync upload    {await asyncio.to_thread(sync_upload):8.1f} MiB/s (direct)")
         async with AsyncClient(cfg) as ac:
 
             async def transfer(case: str, native: bool) -> int:
@@ -64,9 +87,7 @@ async def run(path: Path, evict: bool, chunk_size: int) -> None:
                 for i in range(ROUNDS + 1):
                     for native in (bool(i % 2), not bool(i % 2)):
                         with patch.object(_files, "_ring", default if native else lambda: None):
-                            if evict:
-                                with path.open("rb") as source:
-                                    os.posix_fadvise(source.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                            before_transfer()
                             start = time.perf_counter()
                             received = await transfer(case, native)
                             elapsed = time.perf_counter() - start
@@ -86,9 +107,10 @@ if __name__ == "__main__":
     parser.add_argument(
         "--chunk-kib",
         type=int,
-        choices=(256, 1024),
-        default=256,
-        help="read and download chunk size (uploads always use 256 KiB)",
+        nargs="+",
+        choices=(16, 32, 64, 128, 256, 512, 1024, 2048, 4096),
+        default=[_files.DEFAULT_FILE_CHUNK_SIZE // 1024],
+        help="file chunk sizes to benchmark in KiB",
     )
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
@@ -99,4 +121,5 @@ if __name__ == "__main__":
                 output.write(block)
             output.flush()
             os.fsync(output.fileno())
-        asyncio.run(run(path, args.evict, args.chunk_kib * 1024))
+        for kib in args.chunk_kib:
+            asyncio.run(run(path, args.evict, kib * 1024))

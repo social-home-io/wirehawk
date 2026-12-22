@@ -324,7 +324,8 @@ async def test_http3_waiting_for_producer_only_uses_total_timeout(serve, pki):
 
 @pytest.mark.parametrize("use_async", [False, True])
 @pytest.mark.parametrize("kind", ["raw", "named", "spooled"])
-async def test_file_upload_reads_bounded_chunks(peer, tmp_path, use_async, kind, monkeypatch):
+@pytest.mark.parametrize("chunk_size", [65536, 256 * 1024])
+async def test_file_upload_reads_bounded_chunks(peer, tmp_path, use_async, kind, monkeypatch, chunk_size):
     import io
     import tempfile
     import threading
@@ -353,14 +354,14 @@ async def test_file_upload_reads_bounded_chunks(peer, tmp_path, use_async, kind,
         monkeypatch.setattr(file, "read", tracked_read)
         file.seek(3)
         if use_async:
-            async with AsyncClient(CFG) as ac:
+            async with AsyncClient(ClientConfig(trust_env=False, file_chunk_size=chunk_size)) as ac:
                 response = await ac.post(peer, content=file)
         else:
-            with SyncClient(CFG) as sc:
+            with SyncClient(ClientConfig(trust_env=False, file_chunk_size=chunk_size)) as sc:
                 response = sc.post(peer, content=file)
         assert response.content == payload[3:]
         assert not file.closed and file.tell() == len(payload)
-    assert [size for size, _ in reads] == [256 * 1024] * 4
+    assert [size for size, _ in reads] == [chunk_size] * (len(payload) // chunk_size + 2)
     assert all((thread != caller) == use_async for _, thread in reads)
 
 

@@ -135,6 +135,7 @@ class ClientOptions(ConnectionPoolOptions, total=False):
     websocket: WebSocketConfig
     json: JSONCodec
     dns_cache_ttl: float | None
+    file_chunk_size: int
     # shortcuts
     follow_redirects: bool
     max_redirects: int
@@ -486,7 +487,7 @@ class Client:
         url = request.url
         content = request.content
         if isinstance(content, UploadBody):
-            content.prepare(request.headers)
+            content.prepare(request.headers, self.config.file_chunk_size)
         return (
             request.method,
             url.scheme,
