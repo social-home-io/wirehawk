@@ -74,9 +74,12 @@ segment, never a separator: `/admin%2Flogin` doesn't match `/admin/login`, and
 `/item/a%2Fb` gives `match_info["id"] == "a/b"` for `/item/{id}`. So **a
 parameter can hold any character, including `/`**: check it before you use it in
 a file path. In a regular expression, `/` stands for a separator; `.` and `[^/]`
-also match an encoded slash. Static file routes answer 404 to an encoded slash.
-`request.path` is decoded as a whole and doesn't show the difference;
-`request.raw_path` does.
+also match an encoded slash. Static file routes never match a path with one.
+
+`request.path` is decoded as a whole and doesn't show the difference:
+`/public%2Fx/secrets` reads `/public/x/secrets` there, but can match
+`/{tenant}/secrets`. A middleware that decides by path, such as one that skips
+authentication, should look at `request.match_info.route` instead.
 
 Also included: routing with `{param}` / `{param:regex}`, middlewares,
 `AsyncStreamResponse` / `SyncStreamResponse`, `FileResponse` (ETag,
