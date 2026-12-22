@@ -40,6 +40,10 @@ struct CStream {
   bool finished = false;  // pr has been completed or failed
   size_t credit_owed = 0;
   bool drain_hooked = false;
+  // The QUIC stream is closed, but nghttp3 still holds the response: it waits
+  // for the QPACK encoder stream. nghttp3 keeps a pointer to this object until
+  // its stream_close callback.
+  bool quic_closed = false;
 };
 
 class H3ClientConn final : public QuicConnBase, public ClientConn {
@@ -274,6 +278,10 @@ bool H3ClientConn::setup_h3() {
     cb.stop_sending = h3_stop_sending;
     cb.end_stream = h3_end_stream;
     cb.reset_stream = h3_reset_stream;
+    cb.stream_close2 = [](nghttp3_conn*, uint32_t flags, int64_t sid, uint64_t rx, uint64_t, void* ud, void*) {
+      C(ud)->on_stream_closed(sid, (flags & NGHTTP3_STREAM_CLOSE_FLAG_RX_APP_ERROR_CODE_SET) != 0, rx);
+      return 0;
+    };
     cb.shutdown = h3_shutdown;
     cb.rand = nghttp3_rand_cb;
     return cb;
@@ -419,8 +427,10 @@ int H3ClientConn::cb_acked_stream_data_offset(ngtcp2_conn*, int64_t sid, uint64_
 int H3ClientConn::cb_stream_close(ngtcp2_conn*, uint32_t flags, int64_t sid, uint64_t rx, uint64_t tx, void* ud,
                                   void*) {
   auto* c = C(ud);
+  int rv = NGHTTP3_ERR_STREAM_NOT_FOUND;
   if (c->h3_) {
-    int rv = nghttp3_conn_close_stream2(c->h3_, flags, sid, rx, tx);
+    // Calls on_stream_closed(), now or once the response is no longer blocked.
+    rv = nghttp3_conn_close_stream2(c->h3_, flags, sid, rx, tx);
     if (rv != 0 && rv != NGHTTP3_ERR_STREAM_NOT_FOUND) {
       ngtcp2_ccerr_set_application_error(&c->last_error_, nghttp3_err_infer_quic_app_error_code(rv), nullptr, 0);
       return NGTCP2_ERR_CALLBACK_FAILURE;
@@ -428,8 +438,10 @@ int H3ClientConn::cb_stream_close(ngtcp2_conn*, uint32_t flags, int64_t sid, uin
   }
   if (!ngtcp2_conn_is_local_stream2(c->conn_, sid) && !ngtcp2_is_bidi_stream(sid))
     ngtcp2_conn_extend_max_streams_uni(c->conn_, 1);
-  if (ngtcp2_is_bidi_stream(sid))
+  if (rv != 0)
     c->on_stream_closed(sid, (flags & NGTCP2_STREAM_CLOSE2_FLAG_RX_APP_ERROR_CODE_SET) != 0, rx);
+  else if (auto it = c->streams_.find(sid); it != c->streams_.end())
+    it->second->quic_closed = true;
   return 0;
 }
 
@@ -783,6 +795,17 @@ void H3ClientConn::fail_stream(const std::shared_ptr<CStream>& cs, Error err) {
 
 void H3ClientConn::reset_stream(int64_t sid, uint64_t code) {
   if (!conn_ || !usable_state()) return;
+  if (auto it = streams_.find(sid); it != streams_.end() && it->second->quic_closed) {
+    // Only nghttp3 still knows the stream. Posted: this may run in one of its callbacks.
+    auto s = self();
+    post(io_, [s, sid] {
+      if (!s->h3_ || !s->usable_state() || !s->streams_.count(sid)) return;
+      nghttp3_conn_shutdown_stream_read(s->h3_, sid);  // no longer waits for the encoder stream
+      nghttp3_conn_close_stream2(s->h3_, 0, sid, 0, 0);
+      s->schedule_flush();
+    });
+    return;
+  }
   ngtcp2_conn_shutdown_stream(conn_, 0, sid, code);
   if (h3_) nghttp3_conn_shutdown_stream_write(h3_, sid);
   schedule_flush();
