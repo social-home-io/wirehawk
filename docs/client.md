@@ -352,6 +352,10 @@ both clients and `ConnectionPool`. It changes the TLS settings of `config=` or
 The other settings, such as `check_hostname`, `use_system_store` and
 `pinned_sha256`, stay as they are. Any other value raises `TypeError`.
 
+A CA, certificate or key file that can't be used raises `TLSError` on the first
+request. So does any path in `TLSConfig` that contains a NUL byte, in a server
+when it starts, even if the setting isn't used otherwise.
+
 (tls-key-log)=
 ### TLS key log
 

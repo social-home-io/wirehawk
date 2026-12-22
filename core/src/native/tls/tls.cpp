@@ -17,6 +17,7 @@
 #include <fstream>
 #include <sstream>
 #include <system_error>
+#include <utility>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -252,6 +253,18 @@ std::string wire_alpn(const std::vector<std::string>& protos) {
   return w;
 }
 
+// The option whose path has an embedded NUL, or nullptr. The C API would open
+// the file named by the part before it, one the caller did not name.
+const char* path_with_nul(const TlsOptions& o) {
+  const std::pair<const char*, const std::string&> paths[] = {
+      {"ca_file", o.ca_file},   {"ca_path", o.ca_dir},           {"cert_file", o.cert_file},
+      {"key_file", o.key_file}, {"pkcs12_file", o.pkcs12_file}, {"keylog_file", o.keylog_file},
+  };
+  for (const auto& [name, path] : paths)
+    if (path.find('\0') != std::string::npos) return name;
+  return nullptr;
+}
+
 }  // namespace
 
 int alpn_select_cb(SSL*, const unsigned char** out, unsigned char* outlen,
@@ -309,6 +322,11 @@ std::string TlsContext::last_error_string() {
 
 std::shared_ptr<TlsContext> TlsContext::create(const TlsOptions& o, Error& err) {
   ERR_clear_error();
+  // First, and also for options this context does not use: no file is opened before.
+  if (const char* name = path_with_nul(o)) {
+    err = Error::make(ErrorKind::tls, std::string("invalid ") + name + ": the path contains a NUL byte");
+    return nullptr;
+  }
   std::shared_ptr<TlsContext> tc(new TlsContext());
   tc->opts_ = o;
   SSL_CTX* ctx = SSL_CTX_new(TLS_method());
