@@ -52,6 +52,8 @@ set(WH_LLHTTP_VERSION  9.5.0)
 set(WH_LLHTTP_SHA256   956d68fbe263eecd774aadc4e8880fdb380526f712745ab4ee1402d251a3b362)
 set(WH_ADA_VERSION     4.1.1)
 set(WH_ADA_SHA256      d87de673260243306f2a20d3a761de7cca8119b9491ac6b4ccdb3c88d731ef5c)
+set(WH_URING_VERSION 2.12)
+set(WH_URING_SHA256 f1d10cb058c97c953b4c0c446b11e9177e8c8b32a5a88b309f23fdd389e26370)
 set(WH_ASIO_VERSION    1.40.0)
 set(WH_ASIO_SHA256     804a4650416f63be74d429ce1ce72d39df9409ed8af4ab23346193561ff5bb97)
 set(WH_ZLIBNG_VERSION  2.3.3)
@@ -279,4 +281,23 @@ elseif(APPLE)
 else()
   find_package(Threads REQUIRED)
   target_link_libraries(wh_deps INTERFACE Threads::Threads)
+endif()
+
+# Linux file reads only. Do not switch Asio's socket reactor to io_uring:
+# even on a recent kernel a sandbox may refuse to create rings at runtime.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND WIREHAWK_PYTHON)
+  wh_dep_url(_u liburing-${WH_URING_VERSION}.tar.gz
+    https://github.com/axboe/liburing/archive/refs/tags/liburing-${WH_URING_VERSION}.tar.gz ${WH_URING_SHA256})
+  find_program(WH_MAKE NAMES gmake make REQUIRED)
+  ExternalProject_Add(ep_uring URL ${_u} URL_HASH SHA256=${WH_URING_SHA256}
+    DOWNLOAD_EXTRACT_TIMESTAMP ON BUILD_IN_SOURCE ON
+    CONFIGURE_COMMAND <SOURCE_DIR>/configure --cc=${CMAKE_C_COMPILER}
+    BUILD_COMMAND ${WH_MAKE} -C src liburing.a LIBURING_CFLAGS=-fPIC
+    INSTALL_COMMAND ""
+    BUILD_BYPRODUCTS <SOURCE_DIR>/src/liburing.a)
+  ExternalProject_Get_Property(ep_uring SOURCE_DIR)
+  add_library(wh_uring INTERFACE)
+  add_dependencies(wh_uring ep_uring)
+  target_include_directories(wh_uring SYSTEM INTERFACE ${SOURCE_DIR}/src/include)
+  target_link_libraries(wh_uring INTERFACE ${SOURCE_DIR}/src/liburing.a)
 endif()

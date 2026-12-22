@@ -805,6 +805,7 @@ bool Pool::retry(std::shared_ptr<PendingRequest> pr) {
   // Never sent (or the peer guaranteed it did not process them): a few
   // attempts whatever the method.
   if (pr->sent_any ? (!idempotent(pr->req.method) || pr->retries > 0) : pr->retries >= 3) return false;
+  if (pr->req.upload && !pr->req.upload->detach_for_retry()) return false;
   ++pr->retries;
   pr->sent_any = false;
   io_.submit([self = shared_from_this(), pr] { self->enqueue(pr); });

@@ -329,6 +329,8 @@ class MockRoute:
         if self.match_content is not None and (request.content or b"") != self.match_content:
             return False
         if self.match_json is not UNSET:
+            if request.content is not None and not isinstance(request.content, bytes):
+                return False
             try:
                 body = _stdjson.loads(request.content or b"")
             except ValueError:

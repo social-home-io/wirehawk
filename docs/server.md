@@ -73,6 +73,11 @@ Last-Modified, Range), safe static
 files, Server-Sent Events, multipart forms, cookies, lifecycle hooks and
 graceful shutdown.
 
+Streamed `FileResponse` bodies, including static file ranges, share the
+[regular-file reader](file-streaming) with client uploads.
+It reads one chunk at a time and waits for the transport before requesting
+another. Small responses can be sent inline.
+
 ## Configuration and execution modes
 
 Everything is configurable through dataclasses:

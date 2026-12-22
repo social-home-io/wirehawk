@@ -175,7 +175,7 @@ void settle_error(nb::handle fut, const wh::Error& e, V&& value) {
 }
 
 // ---- conversions
-wh::Payload to_payload(nb::handle obj);  // bytes (zero-copy), bytearray/memoryview/str (copy)
+wh::Payload to_payload(nb::handle obj, bool borrow_small = false);  // bytes (zero-copy), bytearray/memoryview/str (copy)
 wh::Headers to_headers(nb::handle seq);  // iterable of (name, value) str/bytes pairs
 nb::list headers_to_list(const wh::Headers& h);
 inline nb::bytes to_bytes(std::string_view s) { return nb::bytes(s.data(), s.size()); }

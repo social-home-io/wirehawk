@@ -6,6 +6,83 @@ namespace whpy {
 
 namespace {
 
+// A single rendezvous between the connection and the Python producer.
+// Never run Python on an I/O thread or hold the mutex across a Python call.
+struct PyUpload final : wh::Upload {
+  std::mutex mutex;
+  std::function<void(bool)> waiter;
+  std::function<void(wh::Payload)> consumer;
+  wh::IoThread* thread = nullptr;
+  bool stopped = false;
+  bool supplied = false;
+  // A retry may detach the old connection while the iterator is running.
+  // Hold at most its first chunk until the new connection asks for it.
+  wh::Payload pending;
+  bool buffered = false;
+
+  bool detach_for_retry() override {
+    std::lock_guard lock(mutex);
+    if (supplied) return false;
+    consumer = {};
+    return true;
+  }
+
+  PyRef iterator;
+
+  void pull(wh::IoThread& io, std::function<void(wh::Payload)> consume) override {
+    std::unique_lock lock(mutex);
+    if (stopped) return;
+    consumer = std::move(consume);
+    thread = &io;
+    if (buffered) {
+      buffered = false;
+      dispatch(std::exchange(pending, {}));
+      return;
+    }
+    auto notify = std::exchange(waiter, {});
+    lock.unlock();
+    if (notify) notify(true);
+  }
+
+  void wait(std::function<void(bool)> ready) {
+    std::unique_lock lock(mutex);
+    if (!stopped && !consumer) {
+      waiter = std::move(ready);
+      return;
+    }
+    bool want = !stopped;
+    lock.unlock();
+    ready(want);
+  }
+
+  void feed(wh::Payload data) {
+    std::unique_lock lock(mutex);
+    if (stopped) return;
+    supplied = true;
+    if (!consumer) {
+      pending = std::move(data);
+      buffered = true;
+      return;
+    }
+    dispatch(std::move(data));
+  }
+
+  void dispatch(wh::Payload data) {
+    thread->submit([fn = std::exchange(consumer, {}), data = std::move(data)]() mutable {
+      fn(std::move(data));
+    });
+  }
+
+  void stop() {
+    std::unique_lock lock(mutex);
+    stopped = true;
+    consumer = {};
+    auto notify = std::exchange(waiter, {});
+    lock.unlock();
+    if (notify) notify(false);
+  }
+};
+
 struct RequestOptions {
   double connect_timeout = 10.0;
   double read_timeout = 30.0;
@@ -34,7 +111,12 @@ wh::ClientRequest build(const std::string& method, const std::string& scheme, co
     if (wh::Error e = wh::set_pin(r.origin, connect_to)) raise_error(e);
   r.target = target;
   r.headers = to_headers(headers);
-  if (!body.is_none()) {
+  if (nb::isinstance<PyUpload>(body)) {
+    r.upload = nb::cast<std::shared_ptr<PyUpload>>(body);
+    r.has_body = true;
+    for (auto& [k, v] : r.headers)
+      if (wh::iequals(k, "content-length")) r.upload->length = v;
+  } else if (!body.is_none()) {
     r.body = to_payload(body);
     r.has_body = true;
   }
@@ -104,6 +186,17 @@ T wait_or_cancel(const std::shared_ptr<wh::SyncSlot<T>>& slot, const wh::Request
 }  // namespace
 
 void init_client(nb::module_& m) {
+  nb::class_<PyUpload>(m, "Upload")
+      .def(nb::init<>())
+      .def("set_iterator", [](PyUpload& u, nb::handle it) { u.iterator = ref(it); },
+           nb::sig("def set_iterator(self, it: collections.abc.Iterator[bytes]) -> None"))
+      .def("wait", [](PyUpload& u, std::shared_ptr<Bridge> b, nb::handle fut) {
+        u.wait([b, f = ref(fut)](bool ready) {
+          post_settle(b, f, [ready](nb::handle fu) { resolve(fu, nb::bool_(ready)); });
+        });
+      }, nb::sig("def wait(self, bridge: Bridge, future: " WH_FUTURE("bool") ") -> None"))
+      .def("feed", [](PyUpload& u, nb::bytes data) { u.feed(to_payload(data, /*borrow_small=*/true)); });
+
   nb::class_<RequestOptions>(m, "RequestOptions")
       .def(nb::init<>())
       .def("copy", [](const RequestOptions& o) { return o; }, "A copy with every field.")
@@ -210,6 +303,7 @@ void init_client(nb::module_& m) {
 
   nb::class_<wh::ClientResponse>(m, "Response")
       .def_ro("status", &wh::ClientResponse::status)
+      .def_prop_ro("reason", [](const wh::ClientResponse& r) { return latin1(r.reason); })
       .def_ro("version", &wh::ClientResponse::version)
       .def_prop_ro("headers", [](const wh::ClientResponse& r) { return headers_to_list(r.headers); },
                    nb::for_getter(nb::sig("def headers(self, /) -> list[tuple[str, str]]")))
@@ -243,7 +337,9 @@ void init_client(nb::module_& m) {
                          const std::vector<std::string>& connect_to) {
         auto req = build(method, scheme, host, port, target, headers, body, o, connect_to);
         auto f = ref(fut);
-        return pool->request(std::move(req), [b, f](RespPtr r, wh::Error e) {
+        auto upload = std::static_pointer_cast<PyUpload>(req.upload);
+        return pool->request(std::move(req), [b, f, upload](RespPtr r, wh::Error e) {
+          if (upload) upload->stop();
           post_settle(b, f, [r = std::move(r), e = std::move(e)](nb::handle fu) {
             settle_error(fu, e, [&] { return nb::cast(r); });
           });
@@ -252,15 +348,37 @@ void init_client(nb::module_& m) {
          nb::arg("headers"), nb::arg("body").none(), nb::arg("options"), nb::arg("bridge"), nb::arg("future"),
          nb::arg("connect_to") = std::vector<std::string>(),
          nb::sig("def request(self, method: str, scheme: str, host: str, port: int, target: str, headers: " WH_HEADERS
-                 ", body: " WH_BODY " | None, options: RequestOptions, bridge: Bridge, future: "
+                 ", body: " WH_BODY " | Upload | None, options: RequestOptions, bridge: Bridge, future: "
                  WH_FUTURE("Response") ", connect_to: collections.abc.Sequence[str] = ...) -> RequestHandle"))
       .def("request_sync", [](PoolPtr pool, const std::string& method, const std::string& scheme,
                               const std::string& host, uint16_t port, const std::string& target, nb::handle headers,
                               nb::handle body, const RequestOptions& o, const std::vector<std::string>& connect_to) {
         auto req = build(method, scheme, host, port, target, headers, body, o, connect_to);
         auto slot = std::make_shared<wh::SyncSlot<ReqResult>>();
-        auto h = pool->request(std::move(req),
-                               [slot](RespPtr r, wh::Error e) { slot->set(ReqResult{std::move(r), std::move(e)}); });
+        auto upload = std::static_pointer_cast<PyUpload>(req.upload);
+        auto h = pool->request(std::move(req), [slot, upload](RespPtr r, wh::Error e) {
+          if (upload) upload->stop();
+          slot->set(ReqResult{std::move(r), std::move(e)});
+        });
+        if (upload) {
+          try {
+            for (;;) {
+              auto ready = std::make_shared<wh::SyncSlot<bool>>();
+              upload->wait([ready](bool want) { ready->set(want); });
+              if (!wait_slot(ready)) break;
+              nb::object data = nb::steal<nb::object>(PyIter_Next(upload->iterator->get().ptr()));
+              if (!data.is_valid()) {
+                if (PyErr_Occurred()) throw nb::python_error();
+                upload->feed({});
+                break;
+              }
+              upload->feed(to_payload(data, /*borrow_small=*/true));
+            }
+          } catch (...) {
+            h->cancel();
+            throw;
+          }
+        }
         ReqResult r = wait_or_cancel(slot, h);
         if (r.err) raise_error(r.err);
         return r.resp;
@@ -268,7 +386,7 @@ void init_client(nb::module_& m) {
          nb::arg("headers"), nb::arg("body").none(), nb::arg("options"),
          nb::arg("connect_to") = std::vector<std::string>(),
          nb::sig("def request_sync(self, method: str, scheme: str, host: str, port: int, target: str, headers: "
-                 WH_HEADERS ", body: " WH_BODY " | None, options: RequestOptions, connect_to: collections.abc.Sequence[str] = ...) "
+                 WH_HEADERS ", body: " WH_BODY " | Upload | None, options: RequestOptions, connect_to: collections.abc.Sequence[str] = ...) "
                  "-> Response"))
       .def("websocket", [](PoolPtr pool, const std::string& scheme, const std::string& host, uint16_t port,
                            const std::string& target, nb::handle headers, const RequestOptions& o,
@@ -284,6 +402,8 @@ void init_client(nb::module_& m) {
                 r.ws->abort();
                 return;
               }
+              if (r.response && r.response->status != 101)
+                return settle_error(f->get(), {}, [&] { return ws_result_to_py(r); });
               settle_error(f->get(), e, [&] { return ws_result_to_py(r); });
             });
           });
@@ -304,7 +424,7 @@ void init_client(nb::module_& m) {
           slot->set(WsResult{std::move(r), std::move(e)});
         });
         WsResult r = wait_or_cancel(slot, h);
-        if (r.err) raise_error(r.err);
+        if (r.err && (!r.r.response || r.r.response->status == 101)) raise_error(r.err);
         return ws_result_to_py(r.r);
       }, nb::arg("scheme"), nb::arg("host"), nb::arg("port"), nb::arg("target"), nb::arg("headers"),
          nb::arg("options"), nb::arg("ws_options"), nb::arg("connect_to") = std::vector<std::string>(),

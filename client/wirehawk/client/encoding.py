@@ -12,6 +12,8 @@ from urllib.parse import urlencode
 
 from wirehawk.json import JSONCodec
 
+from ._upload import Content, UploadBody
+
 __all__ = ["EncodedBody", "FileField", "FilesInput", "RequestBodyEncoder"]
 
 FileContent: TypeAlias = "bytes | str | IO[bytes]"
@@ -21,7 +23,7 @@ FilesInput: TypeAlias = "Mapping[str, FileContent | FileTuple] | Iterable[tuple[
 
 @dataclass(frozen=True, slots=True)
 class EncodedBody:
-    content: bytes | None
+    content: bytes | UploadBody | None
     content_type: str | None
 
 
@@ -79,7 +81,7 @@ class RequestBodyEncoder:
     def encode(
         self,
         *,
-        content: bytes | str | None = None,
+        content: Content | None = None,
         data: Mapping[str, Any] | None = None,
         json: Any = None,
         files: FilesInput | None = None,
@@ -93,6 +95,8 @@ class RequestBodyEncoder:
         if files is not None:
             return self.multipart(data or {}, files)
         if content is not None:
+            if not isinstance(content, (str, bytes, bytearray, memoryview)):
+                return EncodedBody(UploadBody(content), None)
             return EncodedBody(content.encode("utf-8") if isinstance(content, str) else bytes(content), None)
         if json_given:
             return EncodedBody(self._json.dumps(json), "application/json")

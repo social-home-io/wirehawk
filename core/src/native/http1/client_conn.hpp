@@ -36,6 +36,7 @@ class H1ClientConn final : public ClientConn {
 
  private:
   friend struct H1ClientCallbacks;
+  void pull_upload();
   void do_read();
   void on_read(const asio::error_code& ec, size_t n);
   void finish_response();
@@ -62,7 +63,7 @@ class H1ClientConn final : public ClientConn {
   bool got_bytes_ = false;
   uint64_t served_ = 0;
 
-  std::string field_, value_;
+  std::string field_, value_, reason_;
   Headers headers_;
   size_t head_bytes_ = 0;
   std::shared_ptr<PendingRequest> cur_;

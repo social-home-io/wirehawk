@@ -8,6 +8,15 @@ semantics. Their common base `WebSocket` holds the form-neutral state
 `exception()`) for annotations that accept either form; it cannot be
 instantiated.
 
+Closing a client, including on context manager exit, closes its open
+WebSockets with code 1001 (going away). This applies to both client forms.
+
+When the server refuses an upgrade, catch `wirehawk.WebSocketHandshakeError`
+(a `ProtocolError`). Its `status_code` and `headers` identify the HTTP
+response, and `body` contains up to the first 16 KiB of response bytes.
+For a handshake error without an HTTP refusal these fields default to
+`None`, `None` and `b""`.
+
 ## Server handlers
 
 Save this example as `echo.py` and run `python echo.py`. Both handlers echo

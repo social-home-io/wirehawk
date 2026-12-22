@@ -577,3 +577,14 @@ def test_passthrough_prefix_mismatch(client: SyncClient) -> None:
     with MockRouter(assert_all_called=False, assert_all_matched=False, passthrough=["https://elsewhere.test/"]):
         with pytest.raises(UnmatchedRequestError):
             client.get(f"{API}/x")
+
+
+async def test_streamed_request_matchers(mock: MockRouter, client: SyncClient) -> None:
+    async def chunks():
+        yield b"ra"
+        yield b"w"
+
+    mock.post(f"{API}/upload", match_content=b"raw", text="ok")
+    assert client.post(f"{API}/upload", content=iter([b"ra", b"w"])).text == "ok"
+    async with AsyncClient(trust_env=False) as ac:
+        assert (await ac.post(f"{API}/upload", content=chunks())).text == "ok"

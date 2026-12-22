@@ -25,10 +25,11 @@ from wirehawk.http import URL, Headers, HeadersInput, QueryParams
 from wirehawk.http.cookies import iter_cookie_pairs
 from wirehawk.http.url import _shown
 from wirehawk.json import JSONCodec
-from wirehawk.websocket import WebSocketConfig
+from wirehawk.websocket import WebSocket, WebSocketConfig
 
 from ._dns import DNSCache
 from ._pool import ConnectionPool, ConnectionPoolOptions, PoolGroup
+from ._upload import Content, UploadBody
 from .addresses import (
     IPAddress,
     check_resolver_result,
@@ -103,7 +104,7 @@ class RequestKwargs(TypedDict, total=False):
 
     params: QueryParams
     headers: HeadersInput
-    content: bytes | str | None
+    content: Content | None
     data: Mapping[str, Any] | None
     files: FilesInput | None
     json: Any
@@ -303,6 +304,8 @@ class Client:
         self._options_cache: dict[tuple[Any, ...], _core.RequestOptions] = {}
         self._shared_default = False
         self._closed = False
+        self._sockets: set[WebSocket] = set()
+        self._socket_lock = threading.Lock()
         self._env_proxies: dict[tuple[str, str, int], ProxyConfig | None] = {}
         self._bridge: LoopBridge | None = None  # last event loop bridge (async client)
         self._default_options: list[_core.RequestOptions | None] = [None, None]  # [stream=False, True]
@@ -315,6 +318,9 @@ class Client:
         _clients.add(self)
 
     def _after_fork(self) -> None:
+        abandon_after_fork(self._sockets)
+        self._sockets = set()
+        self._socket_lock = threading.Lock()
         abandon_after_fork(self._bridge)
         self._bridge = None
 
@@ -354,7 +360,7 @@ class Client:
         *,
         params: QueryParams = None,
         headers: HeadersInput = None,
-        content: bytes | str | None = None,
+        content: Content | None = None,
         data: Mapping[str, Any] | None = None,
         files: FilesInput | None = None,
         json: Any = None,
@@ -476,8 +482,11 @@ class Client:
 
     def _native_call(
         self, request: Request, stream: bool
-    ) -> tuple[str, str, str, int, str, list[tuple[str, str]], bytes | None, _core.RequestOptions]:
+    ) -> tuple[str, str, str, int, str, list[tuple[str, str]], bytes | _core.Upload | None, _core.RequestOptions]:
         url = request.url
+        content = request.content
+        if isinstance(content, UploadBody):
+            content.prepare(request.headers)
         return (
             request.method,
             url.scheme,
@@ -485,7 +494,7 @@ class Client:
             url.effective_port,
             url.target,
             self._wire_headers(request),
-            request.content,
+            _core.Upload() if isinstance(content, UploadBody) else content,
             self._options(request, stream),
         )
 
@@ -569,9 +578,9 @@ class Client:
 
     @staticmethod
     def _with_total(
-        args: tuple[str, str, str, int, str, list[tuple[str, str]], bytes | None, _core.RequestOptions],
+        args: tuple[str, str, str, int, str, list[tuple[str, str]], bytes | _core.Upload | None, _core.RequestOptions],
         remaining: float,
-    ) -> tuple[str, str, str, int, str, list[tuple[str, str]], bytes | None, _core.RequestOptions]:
+    ) -> tuple[str, str, str, int, str, list[tuple[str, str]], bytes | _core.Upload | None, _core.RequestOptions]:
         """``args`` of :meth:`_native_call` with the native deadline set to ``remaining`` seconds.
 
         The options are copied (natively, every field): the cached ones are
@@ -690,6 +699,31 @@ class Client:
         parsed = self._merge_url(parsed if parsed.is_absolute else url)
         return replace(parsed, scheme="wss" if parsed.scheme == "https" else "ws")
 
+    def _register_socket(self, ws: WebSocket) -> None:
+        with self._socket_lock:
+            if self.is_closed:
+                ws._native.abort()
+                raise RuntimeError("client is closed")
+            # The native read keeps the session alive even if the caller
+            # drops the Python wrapper. Retain open sessions until close.
+            self._sockets = {s for s in self._sockets if not s.closed}
+            self._sockets.add(ws)
+
+    def _take_sockets(self) -> set[WebSocket]:
+        with self._socket_lock:
+            sockets, self._sockets = self._sockets, set()
+            return sockets
+
+    @staticmethod
+    def _check_upgrade(response: _core.Response) -> None:
+        if response.status != 101:
+            raise WebSocketHandshakeError(
+                f"websocket handshake rejected with status {response.status}",
+                status_code=response.status,
+                headers=Headers._from_list(response.headers),
+                body=response.take_body(),
+            )
+
     def _websocket_open(
         self,
         url: str | URL,
@@ -751,7 +785,13 @@ class Client:
             _Defaults.lock.release()
         return self._pool._detach()
 
+    def _abort_sockets(self) -> None:
+        for ws in self._sockets:
+            ws._native.abort()
+        self._sockets.clear()
+
     def _release_at_exit(self) -> None:
+        self._abort_sockets()
         # Earlier-registered atexit callbacks run later and may still use either
         # default. Drain connections on the last release without closing the clients.
         with _Defaults.lock:
@@ -771,6 +811,7 @@ class Client:
         try:
             if self._closed or (self._shared_default and self._pool._released_at_exit):
                 return
+            self._abort_sockets()
             for group in self._detach_pools(blocking=False):
                 group.close_nowait()
             warnings.warn(f"unclosed {type(self).__name__} {self!r}", ResourceWarning, source=self, stacklevel=1)

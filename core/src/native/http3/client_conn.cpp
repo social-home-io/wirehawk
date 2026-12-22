@@ -31,6 +31,8 @@ struct CStream {
   std::shared_ptr<PendingRequest> pr;
   Payload body;
   bool body_handed = false;
+  size_t unacked = 0;
+  bool upload_eof = false;
   Headers headers;
   int status = 0;
   size_t hdr_bytes = 0;
@@ -77,6 +79,7 @@ class H3ClientConn final : public QuicConnBase, public ClientConn {
   static int cb_handshake_completed(ngtcp2_conn*, void* ud);
   static int cb_recv_stream_data(ngtcp2_conn*, uint32_t flags, int64_t sid, uint64_t, const uint8_t* data,
                                  size_t len, void* ud, void*);
+  void pull_upload(int64_t sid);
   static int cb_acked_stream_data_offset(ngtcp2_conn*, int64_t sid, uint64_t, uint64_t datalen, void* ud, void*);
   static int cb_stream_close(ngtcp2_conn*, uint32_t flags, int64_t sid, uint64_t rx, uint64_t tx, void* ud, void*);
   static int cb_stream_reset(ngtcp2_conn*, int64_t sid, uint64_t, uint64_t, void* ud, void*);
@@ -254,6 +257,17 @@ bool H3ClientConn::setup_h3() {
   static constexpr nghttp3_callbacks callbacks = [] {
     nghttp3_callbacks cb{};
     cb.recv_data = h3_recv_data;
+    cb.acked_stream_data = [](nghttp3_conn*, int64_t sid, uint64_t n, void* ud, void* sud) {
+      auto* cs = static_cast<CStream*>(sud);
+      if (cs && !cs->finished && cs->unacked) {
+        cs->unacked -= std::min<uint64_t>(n, cs->unacked);
+        if (!cs->unacked) {
+          cs->body = {};  // no retransmissions need this buffer after the final ACK
+          C(ud)->pull_upload(sid);
+        }
+      }
+      return 0;
+    };
     cb.deferred_consume = h3_deferred_consume;
     cb.recv_header = h3_recv_header;
     cb.end_headers = h3_end_headers;
@@ -394,6 +408,8 @@ int H3ClientConn::cb_acked_stream_data_offset(ngtcp2_conn*, int64_t sid, uint64_
     auto& cs = *it->second;
     if (!cs.finished && !cs.head_delivered && !cs.body.empty()) {
       const auto& req = cs.pr->req;
+      // Header ACKs must not extend the deadline before a chunk is handed off.
+      if (req.upload && !cs.unacked) return 0;
       if (req.read_timeout > 0) cs.pr->deadline.expire_after(req.read_timeout + req.write_timeout);
     }
   }
@@ -575,7 +591,7 @@ int H3ClientConn::h3_deferred_consume(nghttp3_conn*, int64_t sid, size_t n, void
   return 0;
 }
 
-int H3ClientConn::h3_end_stream(nghttp3_conn*, int64_t, void*, void* sud) {
+int H3ClientConn::h3_end_stream(nghttp3_conn*, int64_t sid, void* ud, void* sud) {
   auto* cs = static_cast<CStream*>(sud);
   if (!cs || cs->finished) return 0;
   cs->finished = true;
@@ -583,6 +599,10 @@ int H3ClientConn::h3_end_stream(nghttp3_conn*, int64_t, void*, void* sud) {
     cs->pr->deliver_end(Error::make(ErrorKind::protocol, "HTTP/3 response ended without a final header section"));
   else
     cs->pr->deliver_end({});
+  if (cs->pr->req.upload && !cs->upload_eof) {
+    auto s = C(ud)->self();
+    post(s->io_, [s, sid] { s->reset_stream(sid, NGHTTP3_H3_REQUEST_CANCELLED); });
+  }
   return 0;
 }
 
@@ -607,12 +627,38 @@ int H3ClientConn::h3_shutdown(nghttp3_conn*, int64_t id, void* ud) {
 nghttp3_ssize H3ClientConn::h3_read_data(nghttp3_conn*, int64_t, nghttp3_vec* vec, size_t veccnt, uint32_t* pflags,
                                          void*, void* sud) {
   auto* cs = static_cast<CStream*>(sud);
-  *pflags |= NGHTTP3_DATA_FLAG_EOF;
+  if (cs && cs->pr->req.upload && !cs->upload_eof) {
+    if (cs->body_handed || cs->body.empty()) return NGHTTP3_ERR_WOULDBLOCK;
+    cs->unacked = cs->body.size;
+  } else {
+    *pflags |= NGHTTP3_DATA_FLAG_EOF;
+  }
   if (!cs || cs->body_handed || cs->body.empty() || veccnt == 0) return 0;
   cs->body_handed = true;
   vec[0].base = reinterpret_cast<uint8_t*>(const_cast<char*>(cs->body.data));
   vec[0].len = cs->body.size;
   return 1;
+}
+
+void H3ClientConn::pull_upload(int64_t sid) {
+  auto it = streams_.find(sid);
+  if (it == streams_.end() || it->second->finished) return;
+  std::weak_ptr<H3ClientConn> weak = self();
+  it->second->pr->deadline.clear();
+  it->second->pr->req.upload->pull(io_, [weak, sid](Payload chunk) {
+    auto s = weak.lock();
+    if (!s || !s->h3_) return;
+    auto it = s->streams_.find(sid);
+    if (it == s->streams_.end() || it->second->finished) return;
+    auto& cs = *it->second;
+    cs.body = std::move(chunk);
+    cs.body_handed = false;
+    cs.upload_eof = cs.body.empty();
+    cs.pr->deadline.expire_after(cs.upload_eof ? cs.pr->req.read_timeout : cs.pr->req.write_timeout);
+    if (cs.upload_eof) cs.pr->upload_complete();
+    nghttp3_conn_resume_stream(s->h3_, sid);
+    s->schedule_flush();
+  });
 }
 
 // ---- requests
@@ -665,13 +711,13 @@ void H3ClientConn::open_stream(std::shared_ptr<PendingRequest> pr) {
     if (is_connection_specific(name) || name == "host") continue;
     if (name == "te" && !iequals(v, "trailers")) continue;
     if (name == "content-length") {
-      if (req.has_body) continue;
+      if (req.has_body && !req.upload) continue;
       has_cl = true;
     }
     nv.add(name, v);
   }
   (void)has_cl;
-  if (req.has_body) nv.add("content-length", std::to_string(req.body.size));
+  if (req.has_body && !req.upload) nv.add("content-length", std::to_string(req.body.size));
 
   int64_t sid = -1;
   int rv = ngtcp2_conn_open_bidi_stream(conn_, &sid, nullptr);
@@ -688,7 +734,7 @@ void H3ClientConn::open_stream(std::shared_ptr<PendingRequest> pr) {
   cs->pr = pr;
   if (req.has_body) cs->body = req.body;
   nghttp3_data_reader dr{h3_read_data};
-  rv = nghttp3_conn_submit_request(h3_, sid, nv.nv.data(), nv.nv.size(), cs->body.empty() ? nullptr : &dr, cs.get());
+  rv = nghttp3_conn_submit_request(h3_, sid, nv.nv.data(), nv.nv.size(), cs->body.empty() && !req.upload ? nullptr : &dr, cs.get());
   if (rv != 0) {
     ngtcp2_conn_shutdown_stream(conn_, 0, sid, NGHTTP3_H3_REQUEST_CANCELLED);
     pr->fail(Error::make(ErrorKind::invalid, std::string("cannot submit request: ") + nghttp3_strerror(rv)));
@@ -719,6 +765,7 @@ void H3ClientConn::open_stream(std::shared_ptr<PendingRequest> pr) {
     it->second->finished = true;  // the caller fails the request
     s->reset_stream(sid, NGHTTP3_H3_REQUEST_CANCELLED);
   });
+  if (req.upload) pull_upload(sid);
   idle_since = Clock::now();
   schedule_flush();
 }

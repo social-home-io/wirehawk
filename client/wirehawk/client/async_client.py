@@ -7,6 +7,7 @@ import inspect
 import time
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from typing import Any, Self, Unpack, cast
 
 from wirehawk import _core
@@ -17,6 +18,7 @@ from wirehawk.websocket import AsyncWebSocket, WebSocketConfig
 
 from ._base import USE_CLIENT_DEFAULT, AuthArg, Client, FollowArg, RequestKwargs, TimeoutArg
 from ._dns import system_resolver
+from ._upload import Content, UploadBody
 from .config import HTTPVersion
 from .encoding import FilesInput
 from .interceptor import NativeResponseLike, RequestInterceptor, _state
@@ -85,6 +87,11 @@ class AsyncClient(Client):
             args = self._native_call(request, stream)
         else:
             request = self._intercepted_request(request)
+            if isinstance(request.content, UploadBody):
+                request.content.prepare(request.headers)
+                data = b"".join([part async for part in request.content.async_chunks()])
+                request = replace(request, content=data)
+        native: NativeResponseLike
         backoff: Iterator[float] | None = None
         last: ConnectError | None = None  # kept as the cause when the deadline ends the retries
         while True:
@@ -105,8 +112,13 @@ class AsyncClient(Client):
                         call = args if deadline is None else self._with_total(args, remaining)
                         handle = pool.request(*call, bridge.native, fut)
                     try:
-                        native = await fut
-                    except asyncio.CancelledError:
+                        if isinstance(request.content, UploadBody):
+                            upload = args[-2]
+                            assert isinstance(upload, _core.Upload)
+                            native = await request.content.exchange(upload, bridge, fut, deadline)
+                        else:
+                            native = await fut
+                    except BaseException:
                         handle.cancel()  # abandon it on the wire and free its pool slot
                         raise
                 elif deadline is None:
@@ -121,6 +133,8 @@ class AsyncClient(Client):
             except AddressBlockedError:
                 raise  # a policy decision: retrying cannot change it
             except ConnectError as exc:
+                if isinstance(request.content, UploadBody) and request.content.started:
+                    raise
                 last = exc
                 if backoff is None:
                     backoff = self._connect_backoff()
@@ -129,6 +143,11 @@ class AsyncClient(Client):
                     raise
                 if deadline is not None:
                     delay = min(delay, max(0.0, deadline - time.monotonic()))
+                if isinstance(request.content, UploadBody):
+                    # A failed dial settles the native channel. The source
+                    # has not been touched, so retry with a fresh channel.
+                    request.content.used = False
+                    args = self._native_call(request, stream)
                 await asyncio.sleep(delay)
         response = AsyncResponse(
             native, request, elapsed=time.perf_counter() - start, bridge=bridge, codec=self.config.json
@@ -213,7 +232,7 @@ class AsyncClient(Client):
         *,
         params: QueryParams = None,
         headers: HeadersInput = None,
-        content: bytes | str | None = None,
+        content: Content | None = None,
         data: Mapping[str, Any] | None = None,
         files: FilesInput | None = None,
         json: Any = None,
@@ -303,10 +322,25 @@ class AsyncClient(Client):
         except asyncio.CancelledError:
             handle.cancel()
             raise
+        self._check_upgrade(_response)
         handshake.check_subprotocol(native_ws, protocol)
-        return AsyncWebSocket(native_ws, bridge, subprotocol=protocol, extensions=extensions, codec=self.config.json)
+        ws = AsyncWebSocket(native_ws, bridge, subprotocol=protocol, extensions=extensions, codec=self.config.json)
+        self._register_socket(ws)
+        return ws
 
     # ------------------------------------------------------------ lifecycle
+    async def _close_socket(self, ws: AsyncWebSocket) -> None:
+        if ws.closed:
+            return
+        # A client may be reused between asyncio.run() calls. The original
+        # event loop may already have shut down by the time close() runs.
+        ws._bridge = self._loop_bridge()
+        try:
+            await ws.close(1001)
+        except BaseException:
+            ws.abort()
+            raise
+
     async def close(self) -> None:
         """Close this client and any owned pools without blocking the event loop.
 
@@ -315,8 +349,19 @@ class AsyncClient(Client):
         """
         self._check_lifetime_control()
         groups = self._detach_pools()
-        if groups:
-            await asyncio.gather(*(group.close_async() for group in groups))
+        try:
+            sockets = self._take_sockets()
+            if sockets:
+                results = await asyncio.gather(
+                    *(self._close_socket(ws) for ws in sockets if isinstance(ws, AsyncWebSocket)),
+                    return_exceptions=True,
+                )
+                for result in results:
+                    if isinstance(result, BaseException):
+                        raise result
+        finally:
+            if groups:
+                await asyncio.gather(*(group.close_async() for group in groups))
 
     async def __aenter__(self) -> Self:
         self._check_lifetime_control()

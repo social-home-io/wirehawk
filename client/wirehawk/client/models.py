@@ -16,6 +16,7 @@ from wirehawk.http.charset import text_codec
 from wirehawk.json import JSONCodec, default_codec
 from wirehawk.tls import TLSInfo
 
+from ._upload import UploadBody
 from .config import HTTPVersion, Timeout
 
 if TYPE_CHECKING:
@@ -47,7 +48,7 @@ class Request:
     method: str
     url: URL
     headers: Headers = field(default_factory=Headers)
-    content: bytes | None = None
+    content: bytes | UploadBody | None = None
     timeout: Timeout | None = None
     http_version: HTTPVersion | None = None
 
@@ -153,7 +154,7 @@ class Response:
 
     @property
     def reason_phrase(self) -> str:
-        return reason_phrase(self.status_code)
+        return getattr(self._native, "reason", "") or reason_phrase(self.status_code)
 
     @property
     def tls(self) -> TLSInfo | None:

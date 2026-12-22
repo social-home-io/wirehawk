@@ -365,11 +365,57 @@ decoding with size limits, multipart uploads, timeouts and retries, and an
 
 ## Request and response bodies
 
-Request bodies (`content=`, `data=`, `json=`, `files=`) are built in memory
-and sent from one buffer: there is no streaming upload yet, so a large file
-needs its size in RAM once (file objects are read completely). Response
+Pass an iterable of bytes to `content=` to stream an upload. An
+`AsyncClient` also accepts an async iterable. To upload a binary file,
+pass it directly to `content=`. This works with file wrappers whose
+synchronous `read(size)` returns bytes. Text-mode files raise `TypeError`
+before connecting. Both clients read from the file's current position
+in chunks of up to 256 KiB and leave the file open. The sync client reads directly.
+The async [file reader](file-streaming)
+uses io_uring on supported Linux systems and executor reads for the
+async fallback. Cancellation, timeouts and early responses
+wait for the outstanding read to finish so the caller can safely close or
+reuse the file. A blocking pipe can therefore delay return past the total
+timeout. For live input, prefer an async generator.
+
+```python
+with open("recording.wav", "rb") as audio:
+    response = client.post(url, content=audio)
+```
+
+With an async client, use `await client.post(url, content=audio)` inside
+the same file context. For other synchronous iterables, the async client
+calls `next()` on the event loop. Use an async generator for slow sources.
+
+For live audio, use `await client.post(url, content=audio_chunks())` with
+an async generator that yields bytes. The client waits for each write before
+pulling another chunk. Empty chunks are ignored. HTTP/3 waits for the
+peer to acknowledge each chunk, so use larger chunks when throughput
+matters. Set `Timeout.total` to bound time spent waiting for an async
+producer between chunks.
+
+HTTP/1.1 uses chunked transfer encoding and HTTP/2 and HTTP/3 use DATA
+frames. If you set `Content-Length`, the stream must produce exactly that
+many bytes or the request raises `InvalidRequestError`. Streams are single
+use. A redirect or authentication challenge that requires replay raises
+`InvalidRequestError`. Connect retries are allowed until iteration starts.
+Producer exceptions abort the upload and propagate to the caller. When
+a mock intercepts the request, it buffers the stream for body matching.
+Auth flows and hooks should treat a streamed `Request.content` as opaque.
+If a signature requires the complete body, pass buffered bytes instead.
+
+When combining a streamed upload with `client.stream()`, the client waits
+for the upload to finish or the peer to complete its response before
+returning the response. Avoid protocols that require both sides to drain
+large bodies simultaneously. They can stall when receive buffers fill.
+
+Strings, bytes, forms, JSON and multipart files are buffered. Response
 bodies can be streamed with `stream()` and read with `read()` or the
 `iter_*()` methods (awaited / `async for` on an `AsyncResponse`).
+
+On HTTP/1.x, `response.reason_phrase` uses the peer's reason phrase with
+control characters removed and a limit of 256 characters. An empty phrase
+and HTTP/2 or HTTP/3 responses use the standard phrase for the status.
 
 ## Forking
 

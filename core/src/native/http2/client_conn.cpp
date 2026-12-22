@@ -82,6 +82,7 @@ class H2ClientConn final : public ClientConn {
   }
   void do_read();
   void on_read(const asio::error_code& ec, size_t n);
+  void pull_upload(int32_t id);
   void flush();
   void on_written(const asio::error_code& ec);
   void run_pending();
@@ -193,7 +194,8 @@ nghttp2_ssize cb_read(nghttp2_session*, int32_t id, uint8_t*, size_t length, uin
   if (!s) return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
   size_t n = std::min(length, s->out.bytes);
   if (n > 0) *flags |= NGHTTP2_DATA_FLAG_NO_COPY;
-  if (n == s->out.bytes) *flags |= NGHTTP2_DATA_FLAG_EOF;
+  if (!n && !s->out_eof) return NGHTTP2_ERR_DEFERRED;
+  if (s->out_eof && n == s->out.bytes) *flags |= NGHTTP2_DATA_FLAG_EOF;
   return static_cast<nghttp2_ssize>(n);
 }
 
@@ -428,14 +430,15 @@ void H2ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
     }
     nv.add(std::move(name), v);
   }
-  if (r.has_body && !has_cl) nv.add("content-length", std::to_string(r.body.size));
+  if (r.has_body && !r.upload && !has_cl) nv.add("content-length", std::to_string(r.body.size));
 
   auto s = std::make_unique<CStream>();
   s->pr = pr;
   nghttp2_data_provider2 prd{};
   prd.read_callback = cb_read;
-  bool with_body = r.has_body && r.body.size > 0;
-  if (with_body) s->out.push(r.body, nullptr);
+  s->out_eof = !r.upload;
+  bool with_body = r.upload || (r.has_body && r.body.size > 0);
+  if (with_body && !r.upload) s->out.push(r.body, nullptr);
   int32_t id = nghttp2_submit_request2(ng_, nullptr, nv.data(), nv.size(), with_body ? &prd : nullptr, nullptr);
   if (id < 0) {
     retry_or_fail(pr, Error::make(ErrorKind::closed, "http2 submit failed: " + h2::error_string(id)), true);
@@ -453,7 +456,31 @@ void H2ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
   pr->set_abort([weak, id] {
     if (auto c = weak.lock()) c->cancel_stream(id);
   });
+  if (r.upload) pull_upload(id);
   flush();
+}
+
+void H2ClientConn::pull_upload(int32_t id) {
+  auto* stream = find(id);
+  if (!stream || !stream->pr || stream->pr->done()) return;
+  std::weak_ptr<H2ClientConn> weak = self();
+  stream->pr->deadline.clear();
+  stream->pr->req.upload->pull(stream->pr->io, [weak, id](Payload chunk) {
+    auto c = weak.lock();
+    if (!c || c->closed_) return;
+    auto* s = c->find(id);
+    if (!s || !s->pr || s->pr->done()) return;
+    s->out_eof = chunk.empty();
+    s->pr->deadline.expire_after(s->out_eof ? s->pr->req.read_timeout : s->pr->req.write_timeout);
+    if (s->out_eof) s->pr->upload_complete();
+    if (!s->out_eof) {
+      s->out.push(std::move(chunk), [weak, id](Error err) {
+        if (auto conn = weak.lock(); conn && !err) conn->pull_upload(id);
+      });
+    }
+    nghttp2_session_resume_data(c->ng_, id);
+    c->flush();
+  });
 }
 
 void H2ClientConn::cancel_stream(int32_t id) {
@@ -592,8 +619,10 @@ void H2ClientConn::release(int32_t id) {
 void H2ClientConn::on_end_stream(CStream* s) {
   auto pr = s->pr;
   if (!pr) return;
-  defer([pr] {
+  defer([this, pr, id = s->id] {
     if (!pr->done()) pr->deliver_end({});
+    // An early response stops the producer. End the deferred send side too.
+    if (auto* stream = find(id); stream && !stream->out_eof) reset_stream(id, NGHTTP2_CANCEL);
   });
 }
 

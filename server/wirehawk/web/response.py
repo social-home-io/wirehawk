@@ -15,6 +15,7 @@ from email.utils import format_datetime, parsedate_to_datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO
 
+from wirehawk._files import AsyncFileReader, SyncFileReader
 from wirehawk.exceptions import ConnectionClosedError, InvalidRequestError
 from wirehawk.http import Headers, HeadersInput, reason_phrase
 from wirehawk.http.cookies import SameSite, SetCookie
@@ -706,6 +707,7 @@ class FileResponse(StreamResponse):
                     break
                 remaining -= len(chunk)
                 await ch.write(chunk)
+                del chunk
         except BaseException:
             file.close_soon()  # cancelled or failed: never wait here
             raise
@@ -739,9 +741,11 @@ class FileResponse(StreamResponse):
         with self.path.open("rb") as f:
             f.seek(plan.offset)
             remaining = plan.length
-            while remaining > 0 and (chunk := f.read(min(self.chunk_size, remaining))):
+            reader = SyncFileReader(f)
+            while remaining > 0 and (chunk := reader.read(min(self.chunk_size, remaining))):
                 remaining -= len(chunk)
                 ch.write(chunk)
+                del chunk
         ch.finish(None)
 
 
@@ -751,7 +755,7 @@ def _close_quietly(f: BinaryIO) -> None:
 
 
 class _ExecutorFile:
-    """A file read from the event loop, its I/O running in the default executor.
+    """Own the file and defer close until the pending open or read completes.
 
     Operations run one at a time and are not abandoned when the awaiting task
     is cancelled: the file is closed after the running open or read returned
@@ -759,7 +763,7 @@ class _ExecutorFile:
     garbage collection and close never races a read.
     """
 
-    __slots__ = ("_file", "_loop", "_path", "_pending")
+    __slots__ = ("_file", "_loop", "_path", "_pending", "_reader")
 
     def __init__(self, loop: asyncio.AbstractEventLoop, path: Path) -> None:
         self._loop = loop
@@ -772,10 +776,7 @@ class _ExecutorFile:
         # was cancelled meanwhile, so close_soon() still closes it.
         f = self._file = self._path.open("rb")
         f.seek(offset)
-
-    def _read(self, n: int) -> bytes:
-        assert self._file is not None
-        return self._file.read(n)
+        self._reader = AsyncFileReader(f)
 
     async def _run(self, fn: Callable[[int], Any], arg: int) -> Any:
         fut = self._pending = self._loop.run_in_executor(None, fn, arg)
@@ -787,7 +788,11 @@ class _ExecutorFile:
         await self._run(self._open, offset)
 
     async def read(self, n: int) -> bytes:
-        chunk: bytes = await self._run(self._read, n)
+        # A cancelled response must defer close until the outstanding read ends.
+        task = self._loop.create_task(self._reader.read(n))
+        self._pending = task
+        chunk = await asyncio.shield(task)
+        self._pending = None
         return chunk
 
     async def close(self) -> None:

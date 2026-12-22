@@ -60,6 +60,8 @@ if(WIREHAWK_PYTHON)
     # Keep AWS-LC & friends private so they never clash with the OpenSSL
     # that Python's own ssl module loads into the same process.
     target_link_options(_core PRIVATE -Wl,--exclude-libs,ALL)
+    target_link_libraries(_core PRIVATE wh_uring)
+    target_compile_definitions(_core PRIVATE WH_HAVE_LIBURING)
   endif()
   install(TARGETS _core LIBRARY DESTINATION wirehawk)
 endif()
