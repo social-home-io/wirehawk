@@ -8,8 +8,8 @@ namespace whpy {
 
 void init_core(nb::module_& m) {
   m.def("set_error_factory", &set_error_factory, nb::arg("factory"),
-        nb::sig("def set_error_factory(factory: collections.abc.Callable[[int, str, int], BaseException]) -> None"),
-        "Register factory(kind: int, message: str, detail: int) -> Exception used for native errors.");
+        nb::sig("def set_error_factory(factory: collections.abc.Callable[[int, str, int, int], BaseException]) -> None"),
+        "Register factory(kind: int, message: str, detail: int, os_errno: int) -> Exception used for native errors.");
 
   nb::class_<wh::Engine>(m, "Engine")
       .def_prop_ro("threads", &wh::Engine::size)

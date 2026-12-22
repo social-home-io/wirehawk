@@ -8,6 +8,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -45,6 +46,7 @@ enum class ErrorKind : int {
   invalid = 8,      // invalid argument supplied by the caller
   proxy = 9,        // proxy negotiation failure
   internal = 10,
+  bind = 11,        // a listening socket could not be opened (os_errno is set)
 };
 
 // Finer classification where Python maps one kind onto several exception
@@ -64,9 +66,14 @@ struct Error {
   ErrorKind kind = ErrorKind::none;
   std::string message;
   ErrorDetail detail = ErrorDetail::none;
+  int os_errno = 0;  // the failed system call's errno (ErrorKind::bind only)
   explicit operator bool() const noexcept { return kind != ErrorKind::none; }
   static Error make(ErrorKind k, std::string m, ErrorDetail d = ErrorDetail::none) {
     return Error{k, std::move(m), d};
+  }
+  // A failed socket(), bind() or listen(): the error code's value is the errno.
+  static Error make_bind(const std::string& what, const std::error_code& ec) {
+    return Error{ErrorKind::bind, what + ": " + ec.message(), ErrorDetail::none, ec.value()};
   }
 };
 

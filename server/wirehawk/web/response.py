@@ -159,9 +159,35 @@ class StreamResponse:
             self._cookies = {}
         self._cookies[(name, domain or "", path)] = cookie
 
-    def del_cookie(self, name: str, *, path: str = "/", domain: str | None = None) -> None:
+    def del_cookie(
+        self,
+        name: str,
+        *,
+        path: str = "/",
+        domain: str | None = None,
+        secure: bool = False,
+        httponly: bool = False,
+        samesite: SameSite | None = None,
+        partitioned: bool = False,
+    ) -> None:
+        """Add a ``Set-Cookie`` header that makes the client drop the cookie.
+
+        ``path``, ``domain`` and ``partitioned`` select the cookie, so pass
+        the values it was set with. Browsers ignore the header for a
+        ``__Secure-`` or ``__Host-`` cookie without ``secure``. Raises
+        ``ValueError`` like :meth:`set_cookie`.
+        """
         self.set_cookie(
-            name, "", max_age=0, path=path, domain=domain, expires=datetime(1970, 1, 1, tzinfo=UTC), samesite=None
+            name,
+            "",
+            max_age=0,
+            expires=datetime(1970, 1, 1, tzinfo=UTC),
+            path=path,
+            domain=domain,
+            secure=secure,
+            httponly=httponly,
+            samesite=samesite,
+            partitioned=partitioned,
         )
 
     def _wire_headers(self) -> list[tuple[str, str]]:

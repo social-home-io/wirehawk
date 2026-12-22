@@ -18,6 +18,7 @@ from wirehawk.http import Headers
 from wirehawk.web import (
     Application,
     AsyncMiddleware,
+    AsyncStreamResponse,
     CompressionConfig,
     ExecutionMode,
     FormData,
@@ -36,6 +37,7 @@ from wirehawk.web import (
     ServerTimeouts,
     StreamResponse,
     SyncMiddleware,
+    SyncStreamResponse,
     UploadedFile,
     WebSocketConfig,
     WorkersConfig,
@@ -597,6 +599,26 @@ def test_set_and_delete_cookie_attributes():
     assert "SameSite" not in cookies["b"]
     c = cookies["c"]
     assert c.startswith("c=;") and "Max-Age=0" in c and "1970" in c and "Domain=d.test" in c and "Path=/x" in c
+    assert not any(a in c for a in ("Secure", "HttpOnly", "SameSite", "Partitioned"))
+
+
+@pytest.mark.parametrize("cls", [Response, AsyncStreamResponse, SyncStreamResponse])
+def test_del_cookie_attributes(cls):
+    r = cls()
+    r.del_cookie("__Host-sid", secure=True, httponly=True, samesite="Strict", partitioned=True)
+    r.del_cookie("cross", secure=True, samesite="None")
+    values = [v for k, v in r._wire_headers() if k == "Set-Cookie"]
+    expired = "Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; Path=/; Secure"
+    assert values == [
+        f"__Host-sid=; {expired}; HttpOnly; SameSite=Strict; Partitioned",
+        f"cross=; {expired}; SameSite=None",
+    ]
+
+
+@pytest.mark.parametrize("attributes", [{"samesite": "None"}, {"partitioned": True}])
+def test_del_cookie_needs_secure(attributes):
+    with pytest.raises(ValueError, match="secure=True"):
+        Response().del_cookie("c", **attributes)
 
 
 _UNSATISFIABLE = object()

@@ -224,7 +224,7 @@ uses `with`.
 | Close your own client | `client.close()` / `with SyncClient() as client:` | `await client.close()` / `async with AsyncClient() as client:` |
 
 Everything that doesn't depend on the form lives in the common bases
-`Client` and `Response`: status, headers, `url`, `request`, `history`,
+`Client` and `Response`: status, headers, `cookies`, `url`, `request`, `history`,
 `elapsed`, `content` / `text` / `json()` once the body was read, and
 `raise_for_status()` on responses; `config`, `headers`, `cookies`,
 `base_url` and `build_request()` on clients. Use the bases in annotations
@@ -243,6 +243,23 @@ On an `AsyncResponse`, `response.close()` returns a coroutine and nothing
 happens until it is awaited. `AsyncClient` and `AsyncResponse` have no
 `aclose()` method, so `contextlib.aclosing()` does not apply: use
 `async with`, which closes them on exit.
+
+### Response cookies
+
+`response.cookies` maps the name of each cookie the response sets to a
+`wirehawk.http.SetCookie`. It works the same in both forms:
+
+```python
+cookie = response.cookies["sid"]
+cookie.value, cookie.secure, cookie.http_only, cookie.same_site, cookie.max_age
+```
+
+The mapping is read-only and holds this response's `Set-Cookie` headers only,
+including deletions (`max_age` is `0`) and cookies the jar refuses. The cookies
+the client sends are in `client.cookies`; those set by a redirect are on its
+response in `response.history`. Headers are parsed as browsers do: malformed
+ones are skipped, `max_age` is capped at 400 days, and the last of several
+cookies with the same name wins.
 
 ### Keep-alive
 

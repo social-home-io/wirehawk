@@ -9,7 +9,7 @@ either form.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterable
+from collections.abc import AsyncIterable, Mapping
 from typing import BinaryIO, assert_type
 
 from wirehawk.client import (
@@ -24,11 +24,13 @@ from wirehawk.client import (
     SyncResponse,
 )
 from wirehawk.client.auth import AuthFlow
+from wirehawk.http import SetCookie
 
 
 def status_of(response: Response) -> int:
     """Accepts either form."""
     assert_type(response.reason_phrase, str)
+    assert_type(response.cookies, Mapping[str, SetCookie])
     response.raise_for_status()
     return response.status_code
 

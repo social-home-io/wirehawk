@@ -221,6 +221,48 @@ server. To fail the start, raise from the startup hook. A `stop()` from a
 shutdown or cleanup hook does nothing, since the server is stopping already.
 Likewise, a `start()` from a handler or lifecycle hook raises `RuntimeError`.
 
+If an address cannot be bound, `start()`, `serve_forever()`, `run()` and
+`run_app()` raise `wirehawk.BindError`, an `OSError` with `errno` and
+`strerror` set. The server is not running then and can be started again:
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+import errno
+
+try:
+    await server.start()
+except OSError as exc:
+    if exc.errno != errno.EADDRINUSE:
+        raise
+    print(f"port in use: {exc.strerror}")
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+import errno
+
+try:
+    server.start()
+except OSError as exc:
+    if exc.errno != errno.EADDRINUSE:
+        raise
+    print(f"port in use: {exc.strerror}")
+```
+
+:::
+::::
+
+Worker processes bind for themselves: a failure there is logged and the
+worker restarted, as after any other crash. `run()` does not raise it.
+
 Worker processes (`WorkersConfig.processes > 1`) are forked by
 `SyncServer.run()` (and so `app.run()` and `run_app()`) only.
 `AsyncServer.run()` raises `TypeError` for them, because a process with a
@@ -436,6 +478,26 @@ client still receives the native 413.
 
 A 413 raised in Python before reading the body runs each hook once.
 This includes requests that exceed the server-wide limit and match no route.
+
+## Response cookies
+
+Every response class has `set_cookie()` and `del_cookie()`, for both handler
+forms. They take the same attributes:
+
+```python
+resp = Response(text="signed in")
+resp.set_cookie("__Host-sid", token, max_age=3600, secure=True, httponly=True, samesite="Strict")
+
+resp = Response(text="signed out")
+resp.del_cookie("__Host-sid", secure=True, httponly=True, samesite="Strict")
+```
+
+Delete a cookie with the `path`, `domain` and `partitioned` values it was set
+with, or the browser keeps it. Browsers also ignore the deletion of a
+`__Secure-` or `__Host-` cookie without `secure=True`. `samesite="None"` and
+`partitioned=True` need `secure=True`, otherwise both methods raise
+`ValueError`. `set_cookie()` defaults to `samesite="Lax"`, `del_cookie()` sends
+no `SameSite`.
 
 ## Streaming responses
 
