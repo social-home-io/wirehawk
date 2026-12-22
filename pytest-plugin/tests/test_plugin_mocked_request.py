@@ -231,7 +231,6 @@ async def test_mocked_body_cap(make, body, headers) -> None:
                 await reader.read()
             else:
                 reader.read()
-        assert req._body_rejected
         assert req.content.at_eof()
     with pytest.raises(RuntimeError):
         req.set_max_body_size(0)

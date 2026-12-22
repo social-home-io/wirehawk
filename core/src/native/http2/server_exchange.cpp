@@ -249,13 +249,15 @@ void Impl::body_timeout(int32_t id) {
 void Impl::body_rejected(int32_t id) {
   // Over the committed cap: as for a body that grows past it (on_data).
   SStream* s = find(id);
-  if (!s || closed) return;
-  s->discard = true;
-  settle(s);
-  if (!s->resp_started)
-    direct_response(s, 413, "request body too large");
-  else
+  if (!s || closed || s->over_cap) return;
+  if (!s->resp_started) {
+    s->over_cap = true;  // the handler answers
+    settle(s);
+  } else {
+    s->discard = true;
+    settle(s);
     reset_stream(id, NGHTTP2_CANCEL);
+  }
   flush();
 }
 

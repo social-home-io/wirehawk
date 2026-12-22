@@ -793,6 +793,10 @@ void H3ClientConn::on_stream_closed(int64_t sid, bool rx_error, uint64_t rx_code
   if (it == streams_.end()) return;
   auto cs = it->second;
   streams_.erase(it);
+  // The caller may still read what is queued, but on_drain no longer finds the
+  // stream: without this the connection's window would shrink for good.
+  if (conn_ && cs->credit_owed) ngtcp2_conn_extend_max_offset(conn_, cs->credit_owed);
+  cs->credit_owed = 0;
   if (!cs->finished) {
     cs->finished = true;
     if (rx_error && rx_code == NGHTTP3_H3_REQUEST_REJECTED) {
