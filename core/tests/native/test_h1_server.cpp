@@ -71,29 +71,43 @@ std::vector<std::string> read_responses(int fd, size_t n, int timeout_ms = 5000)
   return bodies;
 }
 
-void test_pipelining_limit(size_t limit, size_t expect_dispatched) {
+// Responses that wait for a client that doesn't read: at most `limit`, and
+// only small ones pile up.
+void test_pipelining_limit(size_t limit, size_t body_size, int expect_waiting) {
   auto engine = Engine::create(1);
   ServerConfig cfg;
   cfg.http1.max_pipelined = limit;
-  std::atomic<int> dispatched{0};
-  const std::string big(8 << 20, 'x');  // stalls the socket: the client does not read yet
+  std::atomic<int> dispatched{0}, written{0};
+  const std::string body(body_size, 'x');
   TestServer srv(engine, cfg, [&](std::shared_ptr<Exchange> ex) {
     int i = dispatched++;
-    ex->respond(200, {}, Payload::from_string(std::to_string(i) + big), nullptr);
+    ex->respond(200, {}, Payload::from_string(std::to_string(i) + "." + body), [&](Error e) {
+      if (!e) ++written;
+    });
   });
   int fd = connect_to(srv.port);
   CHECK(fd >= 0);
-  std::string reqs;
-  for (int i = 0; i < 10; ++i) reqs += "GET /" + std::to_string(i) + " HTTP/1.1\r\nHost: x\r\n\r\n";
-  send_all(fd, reqs);
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
-  std::fprintf(stderr, "  max_pipelined=%zu: %d dispatched while the client is not reading\n", limit,
-               dispatched.load());
-  CHECK_EQ(static_cast<size_t>(dispatched.load()), expect_dispatched);
-  auto bodies = read_responses(fd, 10, 90000);  // ~80 MiB; slow under sanitizers
-  CHECK_EQ(bodies.size(), size_t(10));
+  // More than the socket buffers take.
+  const int total = static_cast<int>(std::max<size_t>(10, (24u << 20) / body_size));
+  std::thread sender([&] {
+    std::string reqs;
+    for (int i = 0; i < total; ++i) reqs += "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+    send_all(fd, reqs);
+  });
+  int before = -1;
+  for (int i = 0; i < 100 && (written.load() != before || dispatched.load() == 0); ++i) {
+    before = written.load();
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  }
+  std::fprintf(stderr, "  max_pipelined=%zu, %zu bytes each: %d of %d dispatched, %d waiting\n", limit, body_size,
+               dispatched.load(), total, dispatched.load() - written.load());
+  CHECK(dispatched.load() < total);
+  CHECK_EQ(dispatched.load() - written.load(), expect_waiting);
+  auto bodies = read_responses(fd, static_cast<size_t>(total), 90000);  // slow under sanitizers
+  sender.join();
+  CHECK_EQ(bodies.size(), static_cast<size_t>(total));
   for (size_t i = 0; i < bodies.size(); ++i)  // in request order
-    CHECK(bodies[i].rfind("200:" + std::to_string(i) + "x", 0) == 0);
+    CHECK(bodies[i].rfind("200:" + std::to_string(i) + ".", 0) == 0);
   ::close(fd);
   srv.stop();
 }
@@ -246,19 +260,29 @@ void test_pipelined_dispatch_keeps_write_timeout() {
   cfg.timeouts.write = 0.4;
   std::mutex mu;
   std::vector<std::shared_ptr<Exchange>> held;
-  std::atomic<int> dispatched{0};
-  TestServer srv(engine, cfg, [&](std::shared_ptr<Exchange> ex) {
-    ++dispatched;
-    if (ex->head.target == "/big") {
-      ex->respond(200, {}, Payload::from_string(std::string(16 << 20, 'x')), nullptr);
-    } else {
-      std::lock_guard lk(mu);
-      held.push_back(ex);  // never answered
-    }
+  std::atomic<int> written{0};
+  std::atomic<bool> holding{false};
+  // Small responses (large ones would hold back the next request) until the
+  // socket is full; the request dispatched then is never answered.
+  TestServer srv(engine, cfg, [&, answered = 0](std::shared_ptr<Exchange> ex) mutable {
+    const int before = answered++;
+    std::thread([&, ex, before] {
+      if (!wait_for([&] { return written.load() == before; }, 100)) {
+        std::lock_guard lk(mu);
+        held.push_back(ex);
+        holding = true;
+        return;
+      }
+      ex->respond(200, {}, Payload::from_string(std::string(60000, 'x')), [&](Error e) {
+        if (!e) ++written;
+      });
+    }).detach();
   });
   int fd = connect_to(srv.port);
-  send_all(fd, "GET /big HTTP/1.1\r\nHost: x\r\n\r\nGET /hold HTTP/1.1\r\nHost: x\r\n\r\n");
-  CHECK(wait_for([&] { return dispatched.load() == 2; }, 2000));
+  std::string reqs;
+  for (int i = 0; i < 400; ++i) reqs += "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+  send_all(fd, reqs);
+  CHECK(wait_for([&] { return holding.load(); }, 10000));
   // The client never reads: the write timeout must close the connection.
   bool closed = wait_for([&] { return srv.server->connection_count() == 0; }, 3000);
   if (!closed) std::fprintf(stderr, "  connection still open after the write timeout\n");
@@ -750,8 +774,11 @@ void test_h1_request_target_forms() {
 
 int main() {
   std::fprintf(stderr, "[pipelining limit]\n");
-  test_pipelining_limit(1, 1);
-  test_pipelining_limit(3, 3);
+  test_pipelining_limit(1, 4096, 1);
+  test_pipelining_limit(3, 4096, 3);
+  test_pipelining_limit(15, 4096, 15);
+  test_pipelining_limit(16, 30000, 3);  // the third passes 64 KiB
+  test_pipelining_limit(16, 8 << 20, 1);
   std::fprintf(stderr, "[pipelined order]\n");
   test_pipelined_order();
   std::fprintf(stderr, "[streamed body limits]\n");

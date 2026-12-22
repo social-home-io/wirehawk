@@ -227,7 +227,10 @@ class HTTP1Config:
 
     enabled: bool = True
     keepalive: bool = True
-    max_pipelined: int = 16  # requests read ahead on one connection
+    #: Pipelined requests answered while earlier responses still wait for the
+    #: client to read them. Fewer if those are large: with a file or more than
+    #: 64 KiB waiting, the next request waits, too.
+    max_pipelined: int = 16
 
     def __post_init__(self) -> None:
         _positive("max_pipelined", self.max_pipelined)
