@@ -53,8 +53,8 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   scheme-relative `//h:80/x` keeps its port.
 * **Strict URLs:** `URL.parse(text, strict=True)` is for guards that vet a URL
   before the client requests it. It gives the URL the client requests, or
-  raises `InvalidURL` (an `InvalidRequestError`) where the parser would
-  repair the text; see [vetting URLs](destinations.md#vetting-a-url).
+  raises `InvalidURL` (an `InvalidRequestError`) where the text leaves room
+  for another destination or path; see [vetting URLs](destinations.md#vetting-a-url).
 * **Server URLs:** `request.url` takes its host and port from the `Host`
   header (HTTP/1) or `:authority` (HTTP/2, HTTP/3), never from an
   origin-form target such as `//evil/x` or `/\evil`. For an absolute-form

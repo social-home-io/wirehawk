@@ -25,6 +25,8 @@ DEFAULT_PORTS: dict[str, int] = {"http": 80, "https": 443, "ws": 80, "wss": 443}
 #: WHATWG drops tab/newline anywhere and trims spaces/controls at the ends;
 #: a client library refuses them instead (header injection, ambiguous input).
 _FORBIDDEN = re.compile(r"[\x00-\x20\x7f]")
+#: The same for strict parsing, with lone surrogates: no UTF-8, so the parser refuses them anywhere.
+_FORBIDDEN_STRICT = re.compile(r"[\x00-\x20\x7f\ud800-\udfff]")
 # Characters left unescaped in raw query strings we normalise (RFC 3986 query)
 _SAFE_QUERY = "/?:@!$&'()*+,;=-._~%"
 #: Placeholder base a relative URL is resolved against; its scheme and host are dropped again.
@@ -52,13 +54,6 @@ _AUTHORITY_END = re.compile(r"[/?#]")
 _HOST_PORT = re.compile(r"(\[[^\]]*\]|[^:\[]*)(?::(.*))?", re.DOTALL)
 #: A path segment that WHATWG reads as "." or ".." though a dot is encoded.
 _ENCODED_DOTS = re.compile(r"/(?=[^/]*%)(?:\.|%2[Ee]){1,2}(?:/|\Z)")
-#: Anything but a WHATWG URL unit (a URL code point or a "%XX" escape), which
-#: is what the parser percent-encodes or, for a stray "%", keeps as it is.
-_NOT_URL_UNIT = re.compile(
-    r"%(?![0-9A-Fa-f]{2})"
-    r"|[^%A-Za-z0-9!$&'()*+,\-./:;=?@_~\u00a0-\ud7ff\ue000-\ufdcf\ufdf0-\ufffd\U00010000-\U0010fffd]"
-    r"|[" + "".join(f"{chr(p | 0xFFFE)}{chr(p | 0xFFFF)}" for p in range(0x10000, 0x110000, 0x10000)) + "]"
-)
 #: Longest (escaped) input quoted in an error message.
 _SHOWN_MAX = 200
 
@@ -141,14 +136,14 @@ def _refused(url: str, error: str) -> InvalidURL:
     return InvalidURL(f"invalid URL ({error}): {_shown(url)}", error=error)
 
 
-def _check_strict(url: str) -> str:
-    """Refuse text the WHATWG parser would repair; returns the host as written.
+def _check_strict(url: str) -> tuple[str, str]:
+    """Refuse text whose destination the WHATWG parser would repair; returns the host and path as written.
 
     What is left has one reading: ``scheme://host[:port]`` followed by a path,
-    query and fragment. The host is compared with the parser's by
-    :func:`_same_host`.
+    query and fragment. The caller compares the host with the parser's
+    (:func:`_same_host`), then checks the path's dot segments.
     """
-    if _FORBIDDEN.search(url):
+    if _FORBIDDEN_STRICT.search(url):
         raise _refused(url, "invalid-URL-unit")
     match = _SCHEME.match(url)
     if match is None:
@@ -178,12 +173,7 @@ def _check_strict(url: str) -> str:
             raise _refused(url, "port-out-of-range")
         if not port or (port[0] == "0" and port != "0"):
             raise _refused(url, "port-not-canonical")
-    before_fragment, _, fragment = tail.partition("#")
-    if _NOT_URL_UNIT.search(before_fragment) or _NOT_URL_UNIT.search(fragment):
-        raise _refused(url, "invalid-URL-unit")
-    if _ENCODED_DOTS.search(before_fragment.partition("?")[0]):
-        raise _refused(url, "percent-encoded-dot-segment")
-    return host
+    return host, _PATH_END.split(tail, 1)[0]
 
 
 def _same_host(written: str, host: str) -> bool:
@@ -284,18 +274,19 @@ class URL:
         ``strict=True`` is for text that is vetted before a client requests
         it (SSRF guards, peer URLs). It returns the same URL as without
         ``strict``, or raises :class:`~wirehawk.exceptions.InvalidURL` where
-        the parser would repair the text or read it differently from other
-        parsers. ``InvalidURL.error`` is the WHATWG validation error:
+        the text leaves room for another destination or path: the parser
+        would repair it, or other parsers read it differently.
+        ``InvalidURL.error`` is the WHATWG validation error:
 
-        * ``invalid-reverse-solidus``: a backslash read as ``/``;
+        * ``invalid-reverse-solidus``: a backslash read as ``/`` (one in the
+          query or fragment is accepted);
         * ``special-scheme-missing-following-solidus``: not exactly two
           slashes after the scheme;
         * ``invalid-credentials``: userinfo, also an empty one (``http://@h/``);
         * ``host-missing``, ``port-invalid``, ``port-out-of-range``;
         * ``missing-scheme-non-relative-URL``: a relative reference;
-        * ``invalid-URL-unit``: whitespace, control characters, a ``%``
-          without two hex digits and characters that must be
-          percent-encoded (``"<>[]^`{|}``, ``\\`` in a query, a second ``#``);
+        * ``invalid-URL-unit``: whitespace, ASCII control characters and
+          lone surrogates;
 
         or, where the standard has no error (or the parser does not name it):
 
@@ -307,9 +298,11 @@ class URL:
           (``%65x.com``, ``127.1``, ``0x7f.0.0.1``, full-width letters).
 
         Letter case of scheme and host, IDNA, a default port, the notation of
-        an IPv6 address, plain dot segments (``/a/../b``), and non-ASCII
-        characters and a query's ``'`` (percent-encoded) are normalised as
-        usual: vet the returned URL and pass it, not the text, to the client.
+        an IPv6 address and plain dot segments (``/a/../b``) are normalised
+        as usual. Characters after the host are taken as a browser takes
+        them, also those the standard calls invalid: ``<`` or a non-ASCII
+        character is percent-encoded, ``[]``, ``|`` or a stray ``%`` stays as
+        it is. Vet the returned URL and pass it, not the text, to the client.
         A :class:`URL` raises :class:`TypeError` with ``strict=True``: it no
         longer tells what was repaired.
         """
@@ -326,7 +319,7 @@ class URL:
 
     @classmethod
     def _parse_strict(cls, url: str) -> URL:
-        host = _check_strict(url)
+        host, path = _check_strict(url)
         try:
             parsed = cls._parse(url)  # not cached: typically a peer's text
         except InvalidURL as exc:
@@ -334,6 +327,8 @@ class URL:
             raise _refused(url, "host-invalid") from exc
         if not _same_host(host, parsed.host):
             raise _refused(url, "host-not-canonical")
+        if _ENCODED_DOTS.search(path):
+            raise _refused(url, "percent-encoded-dot-segment")
         return parsed
 
     @classmethod
