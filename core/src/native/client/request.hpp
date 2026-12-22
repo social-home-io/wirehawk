@@ -27,7 +27,9 @@ struct Origin {
   // SOCKS5) is opened to pin[0] instead of the name. Not part of key(): the
   // pool hands a pinned request only a connection whose peer is in `pin`.
   std::vector<std::string> pin;
-  std::string pin_id;  // pin joined with ',' (set_pin): groups dials per pin
+  // pin joined with ',' (set_pin): groups the dials that may serve a request.
+  // The pool prefixes it for ClientRequest::fresh_connection.
+  std::string pin_id;
   std::string key() const { return scheme + "://" + host + ":" + std::to_string(port); }
   // A connection to `peer` (canonical address; "" = unknown) may carry this request.
   bool allows_peer(const std::string& peer) const;
@@ -79,6 +81,10 @@ struct ClientRequest {
   uint64_t max_body_size = 0;   // buffered mode limit (0 = unlimited)
   uint64_t max_decoded_size = 256ull * 1024 * 1024;  // decompressed output cap, both modes (0 = unlimited)
   int version = 0;              // 0 = negotiate, 1 = HTTP/1.1 only, 2 = require h2, 3 = h3
+  // A connection opened for this request alone, closed once it ended: never
+  // a pooled one, which the server may be closing (bodies that can be sent
+  // only once).
+  bool fresh_connection = false;
 };
 
 class ResponseBody;

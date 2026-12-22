@@ -52,6 +52,8 @@ class Request:
     content: bytes | UploadBody | None = None
     timeout: Timeout | None = None
     http_version: HTTPVersion | None = None
+    #: Open a new connection for this request alone and close it afterwards.
+    fresh_connection: bool = False
 
     def __post_init__(self) -> None:
         self.method = self.method.upper()

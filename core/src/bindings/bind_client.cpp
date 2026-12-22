@@ -94,6 +94,7 @@ struct RequestOptions {
   uint64_t max_body_size = 0;
   uint64_t max_decoded_size = 256ull * 1024 * 1024;
   int version = 0;
+  bool fresh_connection = false;
 };
 
 using RespPtr = std::shared_ptr<wh::ClientResponse>;
@@ -130,6 +131,7 @@ wh::ClientRequest build(const std::string& method, const std::string& scheme, co
   r.max_body_size = o.max_body_size;
   r.max_decoded_size = o.max_decoded_size;
   r.version = o.version;
+  r.fresh_connection = o.fresh_connection;
   return r;
 }
 
@@ -209,7 +211,8 @@ void init_client(nb::module_& m) {
       .def_rw("decompress", &RequestOptions::decompress)
       .def_rw("max_body_size", &RequestOptions::max_body_size)
       .def_rw("max_decoded_size", &RequestOptions::max_decoded_size)
-      .def_rw("version", &RequestOptions::version);
+      .def_rw("version", &RequestOptions::version)
+      .def_rw("fresh_connection", &RequestOptions::fresh_connection);
 
   nb::class_<wh::ProxyOptions>(m, "ProxyOptions")
       .def(nb::init<>())

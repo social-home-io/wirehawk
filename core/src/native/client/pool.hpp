@@ -148,7 +148,8 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   // Alt-Svc dial next to TCP (not counted in Host::connecting); tcp: never QUIC.
   enum class Dial { auto_, race, tcp };
   // Dial for `dial` (a waiting request's origin: its pin decides the addresses).
-  void open_connection(Host& h, const Origin& dial, double timeout, int version, Dial mode = Dial::auto_);
+  // `fresh`: the connection is for one request with fresh_connection.
+  void open_connection(Host& h, const Origin& dial, double timeout, int version, bool fresh, Dial mode);
   // `dial_seq`: requests queued when the dial started; `dial_until`: its deadline.
   void on_connected(const std::string& key, const std::string& dial_pin, uint64_t dial_seq,
                     Clock::time_point dial_until, std::shared_ptr<ClientConn> c, Error err, int version,
@@ -160,14 +161,13 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   static double connect_timeout(const PendingRequest& pr);
   // The timeout for a dial serving `pr`: what is left of its connect timeout.
   static double dial_timeout(const PendingRequest& pr);
-  // queue_seq of the oldest live waiter of `h` (UINT64_MAX: none).
-  static uint64_t oldest_waiter(const Host& h);
   // Nobody waits for `h` any more: its dials still resolving give up.
   void abandon_lookups_if_unwanted(const std::string& key, const Host& h);
-  // `h` needs a connection but max_connections is reached: remember it, so
-  // that a slot freed on another origin (or an idle connection there that
-  // can be evicted) wakes it.
-  void mark_starved(const Host& h);
+  // The request `seq` of `h` needs a connection but max_connections is
+  // reached: remember it, so that a slot freed on another origin (or an idle
+  // connection there that can be evicted) wakes `h`. It must be the oldest
+  // request that really lacks a slot: others leave their slot to it.
+  void mark_starved(const Host& h, uint64_t seq);
   void forget_starved(const std::string& key);
   // An origin other than `h` waits for a slot with a request queued before `seq`.
   bool older_starved(uint64_t seq, const Host& h) const;
@@ -177,6 +177,8 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   // dispatch the starved origins (posted, never re-entrant).
   void wake_starved();
   void wake_pass();
+  // `c` closes once its first request ended.
+  bool one_request(const ClientConn& c) const noexcept { return opts_.force_close || c.single_use; }
   // `c` may carry `req` (version, pin, keep-alive), capacity aside.
   bool serves(const ClientRequest& req, const ClientConn& c) const;
   bool any_idle();
@@ -207,7 +209,7 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   bool closed_ = false;
   uint64_t queue_seq_ = 0;  // PendingRequest::queue_seq
   // Origins waiting for a slot under max_connections, by the queue_seq of
-  // their oldest waiter when marked (an origin's waiters only get younger).
+  // their oldest request that lacked one when marked.
   std::set<std::pair<uint64_t, std::string>> starved_;
   std::unordered_map<std::string, uint64_t> starved_at_;
   // Idle connections, least recently idle first: eviction candidates

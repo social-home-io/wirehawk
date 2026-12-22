@@ -270,6 +270,22 @@ them). `Limits(keepalive=False)` turns keep-alive off, like aiohttp's
 is closed once its response ended (HTTP/1.1 requests say `Connection: close`;
 HTTP/2 and HTTP/3 connections carry one request each).
 
+A server may close an idle connection at the very moment the client sends the
+next request on it. The client repeats such a request itself if its method is
+idempotent (`GET`, `PUT`, `DELETE`, ...) and its body can be sent again;
+otherwise it raises `ConnectionClosedError`, unless the server never got the
+request. If the caller cannot repeat it
+either, as with live audio, use a connection of its own:
+
+```python
+await client.post(url, content=audio_chunks(), fresh_connection=True)
+```
+
+`fresh_connection=True` works for every request and HTTP version. It costs one
+connection setup, counts towards `max_connections` and
+`max_connections_per_host`, and applies to redirects too. The connection is
+closed after the response; pooled ones stay open for other requests.
+
 ## Timeouts
 
 `Timeout(connect=10, read=30, write=30, pool=30)` sets a limit for each phase
@@ -419,7 +435,8 @@ HTTP/1.1 uses chunked transfer encoding and HTTP/2 and HTTP/3 use DATA
 frames. If you set `Content-Length`, the stream must produce exactly that
 many bytes or the request raises `InvalidRequestError`. Streams are single
 use. A redirect or authentication challenge that requires replay raises
-`InvalidRequestError`. Connect retries are allowed until iteration starts.
+`InvalidRequestError`. [`fresh_connection=True`](#keep-alive) avoids losing one to a
+pooled connection that the server is closing. Connect retries are allowed until iteration starts.
 Producer exceptions abort the upload and propagate to the caller. When
 a mock intercepts the request, it buffers the stream for body matching.
 Auth flows and hooks should treat a streamed `Request.content` as opaque.
