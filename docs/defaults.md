@@ -28,7 +28,10 @@ Defaults are chosen for internet-facing use; every limit is a config field.
 * **Client:** credentials and cookies never follow a redirect to another
   origin; credentials in a request URL (`https://user:pw@host/`) are removed
   from it and sent as Basic auth, unless the request has its own
-  `Authorization` header; those in a redirect's `Location` are ignored;
+  `Authorization` header; those in a redirect's `Location` are ignored; a
+  relative URL with credentials (`//user:pw@host/x`) is refused with
+  `InvalidRequestError`, as `base_url` is a prefix and they would become part
+  of the path;
   request method, target and host are validated for every protocol;
   buffered response bodies are capped by `Limits.max_response_body` and
   decompressed bodies by `Limits.max_decompressed_body` (256 MiB each by

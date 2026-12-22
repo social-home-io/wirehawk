@@ -348,6 +348,11 @@ class Client:
         if not parsed.is_absolute:
             if self.base_url is None:
                 raise InvalidRequestError(f"relative URL {_shown(str(url))} without base_url")
+            if parsed.username or parsed.password:  # "//user:pw@host/x": they would end up in the path
+                raise InvalidRequestError(
+                    "a relative URL must not hold credentials (//user:password@host/...); "
+                    "pass them in an Authorization header or with auth="
+                )
             # base_url acts as a prefix: base "/api" + "users" -> "/api/users"
             base = self.base_url
             joined = base.path.rstrip("/") + "/" + str(url).lstrip("/")
