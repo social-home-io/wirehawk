@@ -370,10 +370,10 @@ Pass an iterable of bytes to `content=` to stream an upload. An
 pass it directly to `content=`. This works with file wrappers whose
 synchronous `read(size)` returns bytes. Text-mode files raise `TypeError`
 before connecting. Both clients read from the file's current position
-in chunks of up to 256 KiB and leave the file open. The sync client reads directly.
-The async [file reader](file-streaming)
-uses io_uring on supported Linux systems and executor reads for the
-async fallback. Cancellation, timeouts and early responses
+in chunks of up to 256 KiB and leave the file open. Both use the
+[io_uring reader](file-streaming) for eligible files on supported Linux
+systems. Otherwise the sync client reads directly and the async client
+uses the default executor. Cancellation, timeouts and early responses
 wait for the outstanding read to finish so the caller can safely close or
 reuse the file. A blocking pipe can therefore delay return past the total
 timeout. For live input, prefer an async generator.

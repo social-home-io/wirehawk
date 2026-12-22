@@ -28,7 +28,7 @@ async def test_file_reader(tmp_path, monkeypatch, native, blocking):
             assert await reader.read(100) == b"56789"
             assert await reader.read(4) == b""
         assert f.tell() == 10 and not f.closed
-        if blocking or not native or sys.platform != "linux":
+        if not native or sys.platform != "linux":
             assert reader.ring is None
 
 
@@ -188,3 +188,29 @@ async def test_nonblocking_file_without_data_is_not_eof():
                 await _files.AsyncFileReader(source).read(16)
     finally:
         os.close(write_fd)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="io_uring is Linux-only")
+def test_sync_ring_uses_logical_offset_and_retries_rejected_read(tmp_path, monkeypatch):
+    calls = []
+
+    class Ring:
+        def submit(self, fd, offset, size):
+            calls.append((fd, offset, size))
+            return True
+
+        def finish(self):
+            return b"bc" if len(calls) == 1 else None
+
+    monkeypatch.setattr(_files, "_ring", Ring)
+    path = tmp_path / "input"
+    path.write_bytes(b"abcdef")
+    with path.open("rb") as file:
+        assert file.read(1) == b"a"
+        reader = _files.SyncFileReader(file)
+        assert reader.read(2) == b"bc"
+        assert file.tell() == 3
+        assert reader.read(2) == b"de"
+        assert reader.ring is None
+        assert reader.read(2) == b"f"
+        assert calls == [(file.fileno(), 1, 2), (file.fileno(), 3, 2)]

@@ -27,11 +27,11 @@ are pure Python. All five are released together with the same version.
 
 Linux wheels include a statically linked copy of liburing. No system
 liburing package or kernel setting is required. Wirehawk tries to create
-an io_uring queue for each eligible asynchronous regular-file stream. If the kernel,
+an io_uring queue for each eligible sync or async regular-file stream. If the kernel,
 container policy or filesystem disallows it, wirehawk falls back to the
 file object's standard reads. macOS uses the same fallback. In asyncio
-code those reads run in the default executor. Blocking readers always use
-the file object directly.
+code those reads run in the default executor. Blocking readers call the
+file object directly on fallback.
 
 The native reader handles plain binary files opened for reading and
 unbuffered regular files. File wrappers, buffered files opened for both

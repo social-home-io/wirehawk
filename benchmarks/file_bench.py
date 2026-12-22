@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from wirehawk import _files
-from wirehawk.client import AsyncClient, ClientConfig
+from wirehawk.client import AsyncClient, ClientConfig, SyncClient
 from wirehawk.web import Application, AsyncRequest, FileResponse, ListenConfig, Response, ServerConfig
 
 MIB = 32
@@ -43,39 +43,53 @@ async def run(path: Path, evict: bool, chunk_size: int) -> None:
     samples: dict[tuple[str, bool], list[float]] = {}
     try:
         async with AsyncClient(cfg) as ac:
+            with SyncClient(cfg) as sc:
 
-            async def transfer(case: str, native: bool) -> int:
-                if case == "download":
-                    async with ac.stream("GET", url) as response:
-                        return sum([len(chunk) async for chunk in response.iter_bytes()])
-                with path.open("rb") as file:
-                    if case == "async upload":
-                        return int((await ac.post(url, content=file)).text)
-                    total = 0
-                    reader = _files.AsyncFileReader(file)
-                    while data := await reader.read(chunk_size):
-                        total += len(data)
-                        del data
-                    if (reader.ring is not None) != native:
-                        raise RuntimeError("io_uring unavailable for this file")
-                    return total
+                def sync_upload() -> int:
+                    with path.open("rb") as file:
+                        return int(sc.post(url, content=file).text)
 
-            for case in ("async read", "async upload", "download"):
-                for i in range(ROUNDS + 1):
-                    for native in (bool(i % 2), not bool(i % 2)):
-                        with patch.object(_files, "_ring", default if native else lambda: None):
-                            if evict:
-                                with path.open("rb") as source:
-                                    os.posix_fadvise(source.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
-                            start = time.perf_counter()
-                            received = await transfer(case, native)
-                            elapsed = time.perf_counter() - start
-                            if received != size:
-                                raise RuntimeError(f"expected {size}, received {received}")
-                            if i:
-                                samples.setdefault((case, native), []).append(MIB / elapsed)
-                old, new = (statistics.median(samples[case, key]) for key in (False, True))
-                print(f"{case:14} {old:8.1f} {new:8.1f} MiB/s {new / old - 1:+.1%}", flush=True)
+                async def transfer(case: str, native: bool) -> int:
+                    if case == "sync upload":
+                        return await asyncio.to_thread(sync_upload)
+                    if case == "download":
+                        async with ac.stream("GET", url) as response:
+                            return sum([len(chunk) async for chunk in response.iter_bytes()])
+                    with path.open("rb") as file:
+                        if case == "async upload":
+                            return int((await ac.post(url, content=file)).text)
+                        total = 0
+                        reader: _files.SyncFileReader | _files.AsyncFileReader
+                        if case == "sync read":
+                            reader = _files.SyncFileReader(file)
+                            while data := reader.read(chunk_size):
+                                total += len(data)
+                                del data
+                        else:
+                            reader = _files.AsyncFileReader(file)
+                            while data := await reader.read(chunk_size):
+                                total += len(data)
+                                del data
+                        if (reader.ring is not None) != native:
+                            raise RuntimeError("io_uring unavailable for this file")
+                        return total
+
+                for case in ("sync read", "async read", "sync upload", "async upload", "download"):
+                    for i in range(ROUNDS + 1):
+                        for native in (bool(i % 2), not bool(i % 2)):
+                            with patch.object(_files, "_ring", default if native else lambda: None):
+                                if evict:
+                                    with path.open("rb") as source:
+                                        os.posix_fadvise(source.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                                start = time.perf_counter()
+                                received = await transfer(case, native)
+                                elapsed = time.perf_counter() - start
+                                if received != size:
+                                    raise RuntimeError(f"expected {size}, received {received}")
+                                if i:
+                                    samples.setdefault((case, native), []).append(MIB / elapsed)
+                    old, new = (statistics.median(samples[case, key]) for key in (False, True))
+                    print(f"{case:14} {old:8.1f} {new:8.1f} MiB/s {new / old - 1:+.1%}", flush=True)
     finally:
         await server.stop()
 

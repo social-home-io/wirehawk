@@ -36,7 +36,8 @@ archive. CMake downloads and verifies the archive along with the other
 native dependencies. The extension links it statically.
 
 Run `python benchmarks/file_bench.py` on Linux with io_uring permitted to
-compare executor reads and io_uring in async code. It measures a 32 MiB file in the page
+compare io_uring with direct blocking reads and async executor reads.
+It measures a 32 MiB file in the page
 cache and HTTP/1.1 loopback transfers. Each pair alternates the order of
 the two readers. The report shows median MiB/s over 11 measured runs per
 reader after warm-up, with the fallback first. Pass `--evict` to request

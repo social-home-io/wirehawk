@@ -36,6 +36,40 @@ class FileReader:
     def __init__(self, file: Any) -> None:
         self._read: Callable[[int], bytes | None] = file.read
         self.ring: _core.FileRing | None = None
+        self._file: io.FileIO | io.BufferedReader
+        if sys.platform != "linux" or not inspect.isbuiltin(self._read):
+            return
+        if not (type(file) is io.FileIO or (type(file) is io.BufferedReader and type(file.raw) is io.FileIO)):
+            return
+        if not file.readable() or not file.seekable():
+            return
+        info = os.fstat(file.fileno())
+        if stat.S_ISREG(info.st_mode):
+            self._size = info.st_size
+            self._file = file
+            self.ring = _ring()
+
+    def _submit(self, size: int) -> bool:
+        if self.ring is not None:
+            self._offset = self._file.tell()
+            fd = self._file.fileno()
+            # Size is only an allocation hint. Refresh near EOF for growing
+            # files and still issue a read for virtual files reporting zero.
+            if self._offset + size > self._size:
+                self._size = os.fstat(fd).st_size
+                if self._size:
+                    size = min(size, max(1, self._size - self._offset))
+            if 0 < size <= 16 * 1024 * 1024 and self.ring.submit(fd, self._offset, size):
+                return True
+            self.ring = None
+        return False
+
+    def _complete(self, data: bytes | None) -> bytes | None:
+        if data is None:
+            self.ring = None
+        else:
+            self._file.seek(self._offset + len(data))
+        return data
 
     def _fallback(self, size: int) -> bytes:
         chunk = self._read(size)
@@ -48,6 +82,11 @@ class SyncFileReader(FileReader):
     __slots__ = ()
 
     def read(self, size: int) -> bytes:
+        if self._submit(size):
+            assert self.ring is not None
+            data = self._complete(self.ring.finish())
+            if data is not None:
+                return data
         return self._fallback(size)
 
 
@@ -84,43 +123,6 @@ async def _completion(ring: _core.FileRing) -> bytes | None:
 
 class AsyncFileReader(FileReader):
     __slots__ = ()
-
-    def __init__(self, file: Any) -> None:
-        super().__init__(file)
-        self._file: io.FileIO | io.BufferedReader
-        if sys.platform != "linux" or not inspect.isbuiltin(self._read):
-            return
-        if not (type(file) is io.FileIO or (type(file) is io.BufferedReader and type(file.raw) is io.FileIO)):
-            return
-        if not file.readable() or not file.seekable():
-            return
-        info = os.fstat(file.fileno())
-        if stat.S_ISREG(info.st_mode):
-            self._size = info.st_size
-            self._file = file
-            self.ring = _ring()
-
-    def _submit(self, size: int) -> bool:
-        if self.ring is not None:
-            self._offset = self._file.tell()
-            fd = self._file.fileno()
-            # Size is only an allocation hint. Refresh near EOF for growing
-            # files and still issue a read for virtual files reporting zero.
-            if self._offset + size > self._size:
-                self._size = os.fstat(fd).st_size
-                if self._size:
-                    size = min(size, max(1, self._size - self._offset))
-            if 0 < size <= 16 * 1024 * 1024 and self.ring.submit(fd, self._offset, size):
-                return True
-            self.ring = None
-        return False
-
-    def _complete(self, data: bytes | None) -> bytes | None:
-        if data is None:
-            self.ring = None
-        else:
-            self._file.seek(self._offset + len(data))
-        return data
 
     async def read(self, size: int) -> bytes:
         if self._submit(size):
