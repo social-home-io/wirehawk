@@ -9,6 +9,8 @@
 #include <cstdlib>
 #include <mutex>
 
+#include "net/v6_only.hpp"
+
 #if !defined(_WIN32)
 #include <arpa/inet.h>
 #include <netinet/ip.h>
@@ -165,7 +167,12 @@ Error UdpSocket::open_bind(const asio::ip::udp::endpoint& ep, bool reuse_port, b
   if (ec) return Error::make_bind("udp socket", ec);
   v6_ = ep.address().is_v6();
   wildcard_ = ep.address().is_unspecified();
-  if (v6_) sock_.set_option(asio::ip::v6_only(v6_only), ec);
+  if (v6_) {
+    if (Error e = set_v6_only(sock_, v6_only)) {
+      close();
+      return e;
+    }
+  }
   sock_.set_option(asio::socket_base::reuse_address(true), ec);
 #if defined(SO_REUSEPORT) && !defined(_WIN32)
   if (reuse_port) {

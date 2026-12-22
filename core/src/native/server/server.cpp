@@ -7,6 +7,7 @@
 #include "http1/server_conn.hpp"
 #include "http2/server_session.hpp"
 #include "http3/server.hpp"
+#include "net/v6_only.hpp"
 
 #if !defined(_WIN32)
 #include <sys/socket.h>
@@ -280,7 +281,8 @@ Error Server::bind(const ListenSpec& spec, const asio::ip::address& addr, uint16
     ::setsockopt(l->acceptor.native_handle(), SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
   }
 #endif
-  if (addr.is_v6()) l->acceptor.set_option(asio::ip::v6_only(v6_only), ignored);
+  if (addr.is_v6())
+    if (Error e = set_v6_only(l->acceptor, v6_only)) return e;
   l->acceptor.bind(ep, ec);
   if (ec) return Error::make_bind("bind " + where, ec);
   l->acceptor.listen(spec.backlog > 0 ? spec.backlog : asio::socket_base::max_listen_connections, ec);
@@ -324,6 +326,7 @@ Error Server::listen(const ListenSpec& spec, uint16_t& bound, std::vector<std::s
         continue;
       }
       last = std::move(e);
+      if (last.fatal) return last;
       if (last.kind == ErrorKind::bind && no_such_address(last.os_errno)) {
         if (skipped) skipped->push_back(addr.to_string());
         continue;

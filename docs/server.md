@@ -293,7 +293,8 @@ header keeps it.
 | `"::"` | the same on one IPv6 socket: `request.remote_address` of an IPv4 client is an address like `::ffff:192.0.2.1` |
 
 `ipv6_only=True` leaves out IPv4: `"::"` and `""` take IPv6 connections only,
-and a name stands for its IPv6 addresses. If one of the addresses can't be
+and a name stands for its IPv6 addresses. That holds for TCP and HTTP/3; if the
+system can't do it, the start fails with a `BindError`. If one of the addresses can't be
 bound, for example because the port is in use, the start fails. All of them get the same port, also with `port=0`, and
 `server.addresses` has one entry per `ListenConfig`.
 

@@ -67,6 +67,7 @@ struct Error {
   std::string message;
   ErrorDetail detail = ErrorDetail::none;
   int os_errno = 0;  // the failed system call's errno (ErrorKind::bind only)
+  bool fatal = false;  // ErrorKind::bind only: whatever os_errno is, don't go on with another address or port
   explicit operator bool() const noexcept { return kind != ErrorKind::none; }
   static Error make(ErrorKind k, std::string m, ErrorDetail d = ErrorDetail::none) {
     return Error{k, std::move(m), d};
