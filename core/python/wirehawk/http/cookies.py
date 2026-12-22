@@ -98,7 +98,8 @@ def _parse_max_age(value: str) -> int | None:
         return None
     if value[0] == "-":
         return 0  # "expire now"; any non-positive age means the same
-    # Never convert hundreds of digits: anything this long is over the limit.
+    # Never convert hundreds of digits: anything this long is over the limit. Leading zeros don't count.
+    digits = digits.lstrip("0") or "0"
     return MAX_AGE_LIMIT if len(digits) > 9 else min(int(digits), MAX_AGE_LIMIT)
 
 

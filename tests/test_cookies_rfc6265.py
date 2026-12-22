@@ -7,9 +7,11 @@ import time
 from collections.abc import Callable
 from dataclasses import astuple
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 from wirehawk.client import AsyncClient, ClientConfig, Cookie, CookieJar, Response, SyncClient
+from wirehawk.client import cookies as cookies_module
 from wirehawk.http import URL
 from wirehawk.http.cookies import MAX_AGE_LIMIT, SetCookie, parse_cookie_date
 from wirehawk.testing import MockRouter
@@ -81,6 +83,45 @@ def test_set_cookie_parse(header: str, expected: dict[str, object]) -> None:
 )
 def test_set_cookie_parse_ignored(header: str) -> None:
     assert SetCookie.parse(header) is None
+
+
+@pytest.mark.parametrize(
+    ("value", "max_age"),
+    [
+        ("0", 0),
+        ("00", 0),
+        ("0" * 10, 0),
+        ("0" * 1024, 0),
+        ("0000000001", 1),
+        ("-0", 0),
+        ("-1", 0),
+        ("-0000000001", 0),
+        ("-" + "0" * 10, 0),
+        ("-" + "9" * 1000, 0),
+        (str(MAX_AGE_LIMIT), MAX_AGE_LIMIT),
+        (str(MAX_AGE_LIMIT - 1).zfill(20), MAX_AGE_LIMIT - 1),
+        (str(MAX_AGE_LIMIT + 1), MAX_AGE_LIMIT),
+        ("999999999", MAX_AGE_LIMIT),
+        ("1000000000", MAX_AGE_LIMIT),
+        ("0" * 1000 + "5", 5),
+        ("9" * 1000, MAX_AGE_LIMIT),
+        ("0" * 1023 + "5", 5),  # 1024 octets: the longest value that counts
+        ("0" * 1024 + "5", None),
+        ("-", None),
+        ("--1", None),
+        ("+1", None),
+        ("+0000000001", None),
+        ("0x1", None),
+        ("0 1", None),
+        ("\u0660", None),  # a digit, but not an ASCII one
+        ("", None),
+    ],
+    ids=lambda v: v if isinstance(v, str) and len(v) <= 20 else None,
+)
+def test_max_age_counts_the_number_not_its_digits(value: str, max_age: int | None) -> None:
+    assert MAX_AGE_LIMIT == 34_560_000
+    parsed = SetCookie.parse(f"k=v; Max-Age={value}")
+    assert parsed is not None and parsed.max_age == max_age
 
 
 def test_set_cookie_parse_allows_tab_in_value() -> None:
@@ -461,6 +502,34 @@ async def _run(form: type[SyncClient | AsyncClient], *steps: Step, base_url: str
             else:
                 step(client.cookies)
         return client.cookies.origin
+
+
+@BOTH
+@pytest.mark.parametrize("zero", ["0", "0" * 10, "0" * 1000, "-0", "-0000000001"])
+async def test_padded_zero_max_age_deletes_the_cookie(
+    mock: MockRouter, form: type[SyncClient | AsyncClient], zero: str
+) -> None:
+    mock.get(f"{API}/login", headers={"Set-Cookie": "sid=s; Path=/"})
+    mock.get(f"{API}/logout", headers={"Set-Cookie": f"sid=gone; Path=/; Max-Age={zero}"})
+    mock.get(f"{API}/x", text="ok")
+    _, logout, _ = await _get_each(form, lambda jar: None, f"{API}/login", f"{API}/logout", f"{API}/x")
+    assert logout.cookies["sid"].max_age == 0
+    assert _sent(mock) == [(f"{API}/login", None), (f"{API}/logout", "sid=s"), (f"{API}/x", None)]
+
+
+@BOTH
+async def test_padded_one_max_age_lasts_one_second(
+    mock: MockRouter, form: type[SyncClient | AsyncClient], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = time.time()
+
+    def at(offset: float) -> Step:
+        return lambda jar: monkeypatch.setattr(cookies_module, "time", SimpleNamespace(time=lambda: now + offset))
+
+    mock.get(f"{API}/set", headers={"Set-Cookie": "sid=s; Path=/; Max-Age=0000000001"})
+    mock.get(f"{API}/x", text="ok")
+    await _run(form, at(0), f"{API}/set", at(0.9), f"{API}/x", at(1.1), f"{API}/x")
+    assert [cookie for _, cookie in _sent(mock)] == [None, "sid=s", None]
 
 
 def _sent(mock: MockRouter) -> list[tuple[str, str | None]]:
