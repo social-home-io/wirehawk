@@ -346,8 +346,13 @@ void H1ClientConn::write_failed(Error e) {
   keep_alive_ = false;
   write_error_ = std::move(e);
   t_->stop_sending();
-  if (!cur_->done()) cur_->deadline.expire_after(cur_->req.read_timeout);
   write_deadline_ = false;
+  auto pr = cur_;
+  if (pr->done()) return;
+  pr->deadline.expire_after(pr->req.read_timeout);
+  // A streamed response held back for the upload: the caller has to read it,
+  // or reading would pause for good once enough of it is queued.
+  pr->upload_complete();
 }
 
 void H1ClientConn::do_read() {

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
 import socket
 import ssl
 import threading
@@ -159,3 +160,81 @@ async def test_partial_answer_is_an_error() -> None:
     with server(refuse_h1(ANSWER[:-4])) as port:
         got = await post_all(f"http://127.0.0.1:{port}/", config, False, False)
     assert set(got) == {"connection closed before response completed"}
+
+
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+async def test_large_answer_to_a_failed_upload_reaches_the_caller(sync) -> None:
+    """It is longer than the client queues (1 MiB) while the caller waits for the upload to end."""
+    queued = 1 << 20
+    size = queued + (1 << 19)
+
+    def refuse(conn: Any) -> None:
+        refuse_h1(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: %d\r\n\r\n" % size + b"x" * size)(conn)
+        time.sleep(0.3)  # the client has paused reading when the reset comes
+
+    config = ClientConfig(trust_env=False, timeout=Timeout(read=5, write=5))
+
+    # The reset discards what the server could not send yet, so the end of the body may be missing.
+    def run(url: str) -> tuple[int, int]:
+        got = 0
+        with (
+            SyncClient(config=config) as client,
+            client.stream("POST", url, content=content(True, True)) as r,
+            contextlib.suppress(ConnectionClosedError),
+        ):
+            for chunk in r.iter_bytes():
+                got += len(chunk)
+        return r.status_code, got
+
+    async def arun(url: str) -> tuple[int, int]:
+        got = 0
+        async with AsyncClient(config=config) as client, client.stream("POST", url, content=content(True, False)) as r:
+            with contextlib.suppress(ConnectionClosedError):
+                async for chunk in r.iter_bytes():
+                    got += len(chunk)
+        return r.status_code, got
+
+    with server(refuse) as port:
+        url = f"http://127.0.0.1:{port}/"
+        outcomes = await asyncio.gather(*(asyncio.to_thread(run, url) if sync else arun(url) for _ in range(4)))
+    assert all(status == 413 and got >= queued for status, got in outcomes), outcomes
+
+
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+@pytest.mark.parametrize(
+    ("method", "streamed", "repeated"), [("PUT", False, True), ("PUT", True, False), ("POST", False, False)]
+)
+async def test_upload_failing_on_a_kept_alive_connection(sync, method, streamed, repeated) -> None:
+    """Repeated on a new connection if the method and the body allow it, like after a failed read."""
+    connections = 0
+
+    def serve(conn: Any) -> None:
+        nonlocal connections
+        connections += 1
+        first = connections == 1
+        ok = refuse_h1(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        ok(conn)
+        if first:
+            refuse_h1(b"")(conn)  # the second request: reset while its body is sent
+
+    config = ClientConfig(trust_env=False, limits=Limits(pool_shards=1), timeout=Timeout(read=10, write=10))
+
+    def run(url: str) -> int:
+        with SyncClient(config=config) as client:
+            assert client.get(url).status_code == 200
+            return client.request(method, url, content=content(streamed, True)).status_code
+
+    async def arun(url: str) -> int:
+        async with AsyncClient(config=config) as client:
+            assert (await client.get(url)).status_code == 200
+            return (await client.request(method, url, content=content(streamed, False))).status_code
+
+    with server(serve) as port:
+        url = f"http://127.0.0.1:{port}/"
+        outcome = asyncio.to_thread(run, url) if sync else arun(url)
+        if repeated:
+            assert await outcome == 200
+        else:
+            with pytest.raises(ConnectionClosedError):
+                await outcome
+    assert connections == (2 if repeated else 1)
