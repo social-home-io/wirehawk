@@ -15,7 +15,7 @@ from email.utils import format_datetime, parsedate_to_datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO
 
-from wirehawk._files import AsyncFileReader, SyncFileReader
+from wirehawk._files import AsyncFileReader, SyncFileReader, validate_chunk_size
 from wirehawk.exceptions import ConnectionClosedError, InvalidRequestError
 from wirehawk.http import Headers, HeadersInput, reason_phrase
 from wirehawk.http.cookies import SameSite, SetCookie
@@ -598,13 +598,15 @@ class FileResponse(StreamResponse):
         self,
         path: str | os.PathLike[str],
         *,
-        chunk_size: int = 256 * 1024,
+        chunk_size: int | None = None,
         status: int = 200,
         headers: HeadersInput = None,
         content_type: str | None = None,
     ) -> None:
         super().__init__(status=status, headers=headers, content_type=content_type)
         self.path = Path(path)
+        if chunk_size is not None:
+            validate_chunk_size(chunk_size)
         self.chunk_size = chunk_size
 
     def _plan(self, request: Request) -> _FilePlan:
@@ -687,7 +689,8 @@ class FileResponse(StreamResponse):
             if self._claim(request):
                 ch.respond(status, headers, None)
             return
-        if plan.length <= self.INLINE_LIMIT:
+        chunk_size = self.chunk_size or request.app.config.file_chunk_size
+        if plan.length <= min(self.INLINE_LIMIT, chunk_size):
             data = await loop.run_in_executor(None, self._read, plan.offset, plan.length)
             if self._claim(request):
                 ch.respond(status, headers, data)
@@ -702,7 +705,7 @@ class FileResponse(StreamResponse):
             await file.open(plan.offset)
             remaining = plan.length
             while remaining > 0:
-                chunk = await file.read(min(self.chunk_size, remaining))
+                chunk = await file.read(min(chunk_size, remaining))
                 if not chunk:
                     break
                 remaining -= len(chunk)
@@ -728,7 +731,8 @@ class FileResponse(StreamResponse):
             if self._claim(request):
                 ch.respond(status, headers, None)
             return
-        if plan.length <= self.INLINE_LIMIT:
+        chunk_size = self.chunk_size or request.app.config.file_chunk_size
+        if plan.length <= min(self.INLINE_LIMIT, chunk_size):
             data = self._read(plan.offset, plan.length)
             if self._claim(request):
                 ch.respond(status, headers, data)
@@ -742,7 +746,7 @@ class FileResponse(StreamResponse):
             f.seek(plan.offset)
             remaining = plan.length
             reader = SyncFileReader(f)
-            while remaining > 0 and (chunk := reader.read(min(self.chunk_size, remaining))):
+            while remaining > 0 and (chunk := reader.read(min(chunk_size, remaining))):
                 remaining -= len(chunk)
                 ch.write(chunk)
                 del chunk

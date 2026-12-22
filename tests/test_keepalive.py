@@ -335,6 +335,7 @@ def test_client_config_classification():
         "websocket",
         "json",
         "dns_cache_ttl",
+        "file_chunk_size",
     }
     assert _TRANSPORT_FIELDS.isdisjoint(per_client)
     assert _TRANSPORT_FIELDS | per_client == {f.name for f in fields(ClientConfig)}

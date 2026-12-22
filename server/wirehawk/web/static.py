@@ -6,6 +6,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from wirehawk._files import validate_chunk_size
+
 from .exceptions import HTTPForbidden, HTTPNotFound
 from .request import Request
 from .response import FileResponse
@@ -26,9 +28,11 @@ class StaticFiles:
     show_hidden: bool = False
     follow_symlinks: bool = False
     index: str | None = "index.html"
-    chunk_size: int = 256 * 1024
+    chunk_size: int | None = None
 
     def __post_init__(self) -> None:
+        if self.chunk_size is not None:
+            validate_chunk_size(self.chunk_size)
         root = Path(self.directory).resolve(strict=True)
         if not root.is_dir():
             raise ValueError(f"not a directory: {self.directory}")

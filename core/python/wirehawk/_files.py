@@ -13,6 +13,13 @@ from typing import Any
 
 from . import _core
 
+DEFAULT_FILE_CHUNK_SIZE = 256 * 1024
+
+
+def validate_chunk_size(size: int, name: str = "chunk_size") -> None:
+    if isinstance(size, bool) or not isinstance(size, int) or not 0 < size <= sys.maxsize:
+        raise ValueError(f"{name} must be a positive integer no larger than {sys.maxsize}")
+
 
 def is_file(source: object) -> bool:
     read = getattr(source, "read", None)

@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 from wirehawk import _core
+from wirehawk._files import DEFAULT_FILE_CHUNK_SIZE, validate_chunk_size
 from wirehawk.json import JSONCodec, default_codec
 from wirehawk.tls import TLSConfig
 from wirehawk.websocket import WebSocketConfig
@@ -417,7 +418,11 @@ class ServerConfig:
     #: them. Normalized to a tuple of ``(name, value)`` pairs.
     error_headers: Mapping[str, str] | Sequence[tuple[str, str]] = ()
 
+    #: Default bytes per file response chunk, including static files.
+    file_chunk_size: int = DEFAULT_FILE_CHUNK_SIZE
+
     def __post_init__(self) -> None:
+        validate_chunk_size(self.file_chunk_size, "file_chunk_size")
         object.__setattr__(self, "error_headers", _error_headers(self.error_headers))
         if not self.listen:
             raise ValueError("at least one ListenConfig is required")

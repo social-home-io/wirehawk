@@ -88,7 +88,7 @@ class AsyncClient(Client):
         else:
             request = self._intercepted_request(request)
             if isinstance(request.content, UploadBody):
-                request.content.prepare(request.headers)
+                request.content.prepare(request.headers, self.config.file_chunk_size)
                 data = b"".join([part async for part in request.content.async_chunks()])
                 request = replace(request, content=data)
         native: NativeResponseLike

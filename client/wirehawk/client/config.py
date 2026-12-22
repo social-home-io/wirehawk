@@ -13,6 +13,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from wirehawk import _core
+from wirehawk._files import DEFAULT_FILE_CHUNK_SIZE, validate_chunk_size
 from wirehawk.http import Headers, HeadersInput
 from wirehawk.json import JSONCodec, default_codec
 from wirehawk.tls import TLSConfig
@@ -348,7 +349,11 @@ class ClientConfig:
     #: still runs on every request, cached answer or not.
     dns_cache_ttl: float | None = 10.0
 
+    #: Maximum bytes read per file upload chunk.
+    file_chunk_size: int = DEFAULT_FILE_CHUNK_SIZE
+
     def __post_init__(self) -> None:
+        validate_chunk_size(self.file_chunk_size, "file_chunk_size")
         ttl = self.dns_cache_ttl
         if ttl is not None and (
             isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not math.isfinite(ttl) or ttl < 0
