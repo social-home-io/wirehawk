@@ -286,9 +286,9 @@ ServerLimits(max_connections=10_000, max_connections_per_client=100)
   people can share an address, such as those behind a company's NAT, so don't
   set the limit too low.
 - **Behind a reverse proxy**, all connections come from the proxy's address.
-  Exempt it, or leave the limit off:
-  `exempt_clients=["10.0.0.0/8", "2001:db8::/32"]`. IPv4 clients only match
-  IPv4 networks, also on a listener for both.
+  Proxies in [`trusted_proxies`](behind-a-reverse-proxy) have no limit. For
+  others, use `exempt_clients=["10.0.0.0/8", "2001:db8::/32"]`. IPv4 clients
+  only match IPv4 networks, also on a listener for both.
 - With several worker processes, each one counts for itself, as for
   `max_connections`.
 - The address that opened a connection counts, also if a QUIC client later

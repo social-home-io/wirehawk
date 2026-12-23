@@ -8,6 +8,7 @@ annotations that accept either form.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
 from typing import Any, assert_type
 
 from wirehawk.http import SetCookie
@@ -61,6 +62,8 @@ app = Application()
 def describe(request: Request) -> str:
     """Accepts either request form: only the form-neutral parts."""
     request.abort  # noqa: B018
+    assert_type(request.client_ip, IPv4Address | IPv6Address)
+    assert_type(request.client_network, IPv4Network | IPv6Network)
     return f"{request.method} {request.path} {request.content_length} {request.body_exists}"
 
 

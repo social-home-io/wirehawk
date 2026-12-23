@@ -5,7 +5,8 @@
 Access log: `AccessLogConfig(enabled=True)` logs one line per exchange on
 the `wirehawk.access` logger, e.g. `127.0.0.1 "GET /items HTTP/1.1" 200
 0.153ms`. The query string is omitted. WebSocket sessions show 101 and
-aborted requests show `aborted` in place of the status.
+aborted requests show `aborted` in place of the status. The address is the peer's, or
+the client's if the server has [`trusted_proxies`](behind-a-reverse-proxy).
 `formatter=` replaces the line: a callable `(request, response, duration)`
 returning the text, or `None` to skip it. `response` is `None` for a WebSocket
 session or an aborted request. Check `request.aborted` to distinguish them.

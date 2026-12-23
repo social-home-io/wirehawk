@@ -74,7 +74,8 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
 
   // Start serving an accepted socket (runs on the socket's I/O thread).
   // `slots` were taken when it was accepted; no limit is checked here.
-  void serve_tcp(IoThread& io, tcp::socket sock, std::shared_ptr<TlsContext> tls, ConnectionSlots slots);
+  void serve_tcp(IoThread& io, tcp::socket sock, const tcp::endpoint& peer, std::shared_ptr<TlsContext> tls,
+                 ConnectionSlots slots);
 
  private:
   void serve_plain(std::shared_ptr<Transport> t, ConnectionSlots slots);

@@ -193,6 +193,7 @@ def test_format_access_log_matches_the_default_line(serve, caplog, sync, mode):
 
 def test_format_access_log_escapes_the_path():
     class FakeRequest:
+        app = Application()
         aborted = False
         method = "GET"
         raw_path = '/a"\r\nforged'

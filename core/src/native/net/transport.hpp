@@ -6,6 +6,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -19,7 +20,9 @@ using tcp = asio::ip::tcp;
 
 class Transport : public ByteStream, public std::enable_shared_from_this<Transport> {
  public:
-  explicit Transport(IoThread& io) : io_(io) {}
+  // `peer`: its address, if known already (accept() reports it). Without it
+  // the socket is asked, which fails once the peer has reset the connection.
+  explicit Transport(IoThread& io, std::optional<tcp::endpoint> peer = {}) : io_(io), peer_(std::move(peer)) {}
   ~Transport() override = default;
 
   // shutdown(): graceful close (TLS close_notify, then TCP shutdown),
@@ -70,12 +73,14 @@ class Transport : public ByteStream, public std::enable_shared_from_this<Transpo
   }
 
   IoThread& io_;
+  const std::optional<tcp::endpoint> peer_;
   std::shared_ptr<std::function<void()>> progress_;
 };
 
 class TcpTransport final : public Transport {
  public:
-  TcpTransport(IoThread& io, tcp::socket s) : Transport(io), sock_(std::move(s)) {}
+  TcpTransport(IoThread& io, tcp::socket s, std::optional<tcp::endpoint> peer = {})
+      : Transport(io, std::move(peer)), sock_(std::move(s)) {}
   void read_some(asio::mutable_buffer buf, IoCallback cb) override {
     sock_.async_read_some(buf, std::move(cb));
   }
@@ -101,7 +106,7 @@ class TcpTransport final : public Transport {
 
 class TlsTransport final : public Transport {
  public:
-  TlsTransport(IoThread& io, tcp::socket s, std::shared_ptr<TlsContext> ctx);
+  TlsTransport(IoThread& io, tcp::socket s, std::shared_ptr<TlsContext> ctx, std::optional<tcp::endpoint> peer = {});
   void handshake(asio::ssl::stream_base::handshake_type type,
                  std::function<void(const asio::error_code&)> cb);
   void read_some(asio::mutable_buffer buf, IoCallback cb) override {

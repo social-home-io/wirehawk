@@ -3,12 +3,14 @@
 namespace wh {
 
 std::string Transport::remote_address() {
+  if (peer_) return peer_->address().to_string();
   asio::error_code ec;
   auto ep = socket().remote_endpoint(ec);
   return ec ? std::string() : ep.address().to_string();
 }
 
 uint16_t Transport::remote_port() {
+  if (peer_) return peer_->port();
   asio::error_code ec;
   auto ep = socket().remote_endpoint(ec);
   return ec ? 0 : ep.port();
@@ -27,8 +29,9 @@ SSL_CTX* up_ref(SSL_CTX* c) {
 }
 }  // namespace
 
-TlsTransport::TlsTransport(IoThread& io, tcp::socket s, std::shared_ptr<TlsContext> ctx)
-    : Transport(io),
+TlsTransport::TlsTransport(IoThread& io, tcp::socket s, std::shared_ptr<TlsContext> ctx,
+                           std::optional<tcp::endpoint> peer)
+    : Transport(io, std::move(peer)),
       ctx_(std::move(ctx)),
       asio_ctx_(up_ref(ctx_->native())),
       stream_(std::move(s), asio_ctx_) {}

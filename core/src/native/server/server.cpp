@@ -77,7 +77,8 @@ void ServerCore::broadcast(bool force) {
   }
 }
 
-void ServerCore::serve_tcp(IoThread& io, tcp::socket sock, std::shared_ptr<TlsContext> tls, ConnectionSlots slots) {
+void ServerCore::serve_tcp(IoThread& io, tcp::socket sock, const tcp::endpoint& peer,
+                           std::shared_ptr<TlsContext> tls, ConnectionSlots slots) {
   asio::error_code ec;
   if (draining.load()) {  // stop() ran since the accept
     sock.close(ec);
@@ -85,10 +86,10 @@ void ServerCore::serve_tcp(IoThread& io, tcp::socket sock, std::shared_ptr<TlsCo
   }
   sock.set_option(tcp::no_delay(true), ec);
   if (!tls) {
-    serve_plain(std::make_shared<TcpTransport>(io, std::move(sock)), std::move(slots));
+    serve_plain(std::make_shared<TcpTransport>(io, std::move(sock), peer), std::move(slots));
     return;
   }
-  auto t = std::make_shared<TlsTransport>(io, std::move(sock), std::move(tls));
+  auto t = std::make_shared<TlsTransport>(io, std::move(sock), std::move(tls), peer);
   auto timer = std::make_shared<asio::steady_timer>(io.context());
   timer->expires_after(timer_duration(config.timeouts.tls_handshake));
   timer->async_wait([t](const asio::error_code& e) {
@@ -207,12 +208,14 @@ struct Server::TcpListener : std::enable_shared_from_this<TcpListener> {
     // it the core and engine) alive; Server::listeners_ owns it. `target` is
     // only used once `self` is locked: self->core->engine owns that thread.
     std::weak_ptr<TcpListener> weak = shared_from_this();
-    acceptor.async_accept(target->context(), [weak, target](const asio::error_code& ec, tcp::socket s) {
+    // Taken by accept() itself: the socket no longer tells once the peer has reset it.
+    auto peer = std::make_shared<tcp::endpoint>();
+    acceptor.async_accept(target->context(), *peer, [weak, target, peer](const asio::error_code& ec, tcp::socket s) {
       auto self = weak.lock();
       if (!self || ec == asio::error::operation_aborted || !self->acceptor.is_open()) return;
       if (!ec && !self->core->draining.load()) {
         try {
-          self->admit(target, std::move(s));
+          self->admit(target, std::move(s), *peer);
         }
         WH_RETHROW_FORCED_UNWIND
         catch (...) {  // out of memory: this connection is lost, the listener goes on
@@ -234,15 +237,14 @@ struct Server::TcpListener : std::enable_shared_from_this<TcpListener> {
 
   // The connection counts from here on, not only once `target` has time for
   // it: a busy thread must not queue more sockets than the limits allow.
-  void admit(IoThread* target, tcp::socket s) {
+  void admit(IoThread* target, tcp::socket s, const tcp::endpoint& peer) {
     ConnectionSlots slots;  // given back by whoever has it last, also if `target` never runs the task
     asio::error_code ec;
-    if (core->clients->enabled()) {
-      auto peer = s.remote_endpoint(ec);
-      if (ec || !core->clients->acquire(peer.address(), slots.client)) {  // an error: the peer is gone already
-        s.close(ec);
-        return;
-      }
+    // No address (some systems, for a connection reset while queued): the peer is gone already.
+    if (peer.address().is_unspecified() ||
+        (core->clients->enabled() && !core->clients->acquire(peer.address(), slots.client))) {
+      s.close(ec);
+      return;
     }
     if (!core->connections->acquire(slots.total)) {
       s.close(ec);
@@ -251,8 +253,8 @@ struct Server::TcpListener : std::enable_shared_from_this<TcpListener> {
     auto sock = std::make_shared<tcp::socket>(std::move(s));
     // Refused if `target` was told to stop: the socket closes and the slots are
     // free again, instead of waiting there with the listener (see start()).
-    target->try_submit([self = shared_from_this(), target, sock, slots = std::move(slots)]() mutable {
-      self->core->serve_tcp(*target, std::move(*sock), self->tls.get(), std::move(slots));
+    target->try_submit([self = shared_from_this(), target, sock, peer, slots = std::move(slots)]() mutable {
+      self->core->serve_tcp(*target, std::move(*sock), peer, self->tls.get(), std::move(slots));
     });
   }
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
 from typing import TYPE_CHECKING, Any, TypeVar, cast, overload
 from urllib.parse import parse_qsl, unquote
 
@@ -17,6 +18,7 @@ from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocketConfig
 
 from ._channel import AsyncChannel, SyncChannel
 from ._fields import check_timeout
+from ._forwarded import client_ip
 from .exceptions import HTTPBadRequest, HTTPUnsupportedMediaType
 from .forms import FormData
 from .keys import RequestKey, RequestState
@@ -347,8 +349,35 @@ class Request:
     # ------------------------------------------------------------ connection
     @property
     def remote_address(self) -> Address:
-        """The peer (client or proxy) address."""
+        """The peer's address: the client's or a proxy's, see :attr:`client_ip`."""
         return Address.from_native(self._channel.exchange.remote)
+
+    @property
+    def client_ip(self) -> IPv4Address | IPv6Address:
+        """The client's address, also behind the reverse proxies in ``ServerConfig.trusted_proxies``.
+
+        The peer, unless that is a trusted proxy: then the last address in
+        ``X-Forwarded-For`` that is no trusted proxy. IPv4-mapped IPv6
+        addresses are IPv4 here, and a zone (``%eth0``) is left out.
+        """
+        trusted = self.app.config.trusted_proxies
+        forwarded = self.headers.get_all("x-forwarded-for") if trusted else ()
+        return client_ip(
+            self._channel.exchange.remote[0], forwarded, cast("Sequence[IPv4Network | IPv6Network]", trusted)
+        )
+
+    @property
+    def client_network(self) -> IPv4Network | IPv6Network:
+        """The client to count or refuse by: its IPv4 address, or its IPv6 network.
+
+        One IPv6 client usually has a whole ``/64`` and can use any address in
+        it. ``ServerLimits.client_ipv6_prefix`` sets the size, as for
+        ``max_connections_per_client``.
+        """
+        ip = self.client_ip
+        if isinstance(ip, IPv4Address):
+            return IPv4Network(ip)
+        return IPv6Network((ip, self.app.config.limits.client_ipv6_prefix), strict=False)
 
     @property
     def tls(self) -> TLSInfo | None:
