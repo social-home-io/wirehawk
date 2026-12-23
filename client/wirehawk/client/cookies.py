@@ -150,10 +150,11 @@ class CookieJar:
     Cookies set without a domain belong to a single host. Both
     ``SyncClient`` and ``AsyncClient`` bind the jar to their ``base_url``
     or to the first request when preparing its headers, even if the jar is
-    empty. This happens before redirects, name resolution, ``address_filter``
-    and connection setup, so even a failed attempt binds the jar. If others
-    choose the first URL, use ``base_url``, :meth:`bind` or an explicit
-    ``domain=`` (with ``secure=True`` for https only) in advance.
+    empty. Redirects do not change the binding. The jar also stays bound if
+    ``address_filter`` then refuses the request, or if name resolution or the
+    connection fails. If others choose the first URL, use ``base_url``,
+    :meth:`bind` or an explicit ``domain=`` (with ``secure=True`` for https
+    only) in advance.
 
     A standalone jar binds on :meth:`bind` or the first lookup with a
     nonempty host after stripping one trailing dot. Looking up ``http://./``

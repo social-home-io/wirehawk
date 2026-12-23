@@ -100,9 +100,10 @@ async def test_refused_first_request_binds(server: Server, form: Form, initial, 
 
 @BOTH
 @pytest.mark.parametrize("initial", [None, {"early": "1"}])
-@pytest.mark.parametrize("failure", ["connection", "resolver"])
+@pytest.mark.parametrize("failure", ["connection", "resolver", "dot"])
 async def test_failed_first_request_binds(server: Server, refused_port: int, form: Form, initial, failure: str) -> None:
-    host, port = ("missing.test", 80) if failure == "resolver" else ("127.0.0.1", refused_port)
+    # "." names no host for a cookie lookup, but the first request to it still binds the jar.
+    host, port = {"connection": (BLOCKED, refused_port), "resolver": ("missing.test", 80), "dot": (".", 80)}[failure]
     client = form(CFG, address_filter=None, cookies=initial)
     try:
         error = await _try(client, f"http://{host}:{port}/")
@@ -110,6 +111,7 @@ async def test_failed_first_request_binds(server: Server, refused_port: int, for
         client.cookies.set("late", "2")
         origin = client.cookies.origin
         assert origin is not None and (origin.scheme, origin.host, origin.effective_port) == ("http", host, port)
+        assert [c.domain for c in client.cookies] == [host.removesuffix(".")] * (2 if initial else 1)
         assert await _try(client, server.url("localhost")) is None
         assert server.cookies == [None]
     finally:
