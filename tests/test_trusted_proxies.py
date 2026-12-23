@@ -236,16 +236,19 @@ def test_a_client_that_resets_the_connection_keeps_its_address(
     """The socket has no peer address after an RST: requests sent before it ran without an access log line."""
     app = Application()
     seen: list[tuple[str, str]] = []
+    begun: list[int] = []  # client_ip may raise
     if mode is ExecutionMode.AUTO:
 
         @app.get("/")
         async def index(request: AsyncRequest) -> Response:
+            begun.append(1)
             seen.append((request.remote_address.host, str(request.client_ip)))
             return Response()
     else:
 
         @app.get("/")
         def sync_index(request: SyncRequest) -> Response:
+            begun.append(1)
             seen.append((request.remote_address.host, str(request.client_ip)))
             return Response()
 
@@ -264,4 +267,4 @@ def test_a_client_that_resets_the_connection_keeps_its_address(
     client_ip = "203.0.113.7" if proxied else "127.0.0.1"
     assert set(seen) == {("127.0.0.1", client_ip)}
     lines = [r.getMessage() for r in caplog.records if r.name == "wirehawk.access"]
-    assert [line.split()[0] for line in lines] == [client_ip] * len(seen)
+    assert [line.split()[0] for line in lines] == [client_ip] * len(begun)
