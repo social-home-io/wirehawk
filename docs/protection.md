@@ -69,6 +69,10 @@ seconds. The key is whatever you count by: the client, a user name, an API key.
 - `retry_after(key)` returns the same without counting.
 - `refund(key)` takes the newest hit back, and `reset(key)` all of them.
 
+`hit()` and `retry_after()` take a `limit` that replaces the limiter's for that
+call. Use it for a limit that changes, such as the share of one node in a cluster
+(`logins.hit(client, limit=max(1, 100 // nodes))`): the hits counted before stay.
+
 For a login, count every attempt *before* the password check and take it back
 if the password was right. Then only failures add up, and many guesses sent at
 once can't all pass while the first is still being checked:
@@ -166,6 +170,11 @@ def login(request: SyncRequest) -> Response:
   number of keys an attacker can create in a window: with more, the hits of a
   key below its limit can be pushed out. In the example, the limit per client
   bounds how many user names one client can add. Keep keys short.
+- If all keys have reached their limit, the one hit longest ago is forgotten, and
+  a lockout can end early. With `when_full="refuse"` it never does: `hit()`
+  refuses *new* keys instead, and returns the seconds until the first of the
+  others may pass again. While an attacker keeps the limiter full, that locks out everyone
+  who isn't in it yet, so choose it where guessing is the greater danger.
 
 (bans)=
 ## Banning clients

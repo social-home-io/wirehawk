@@ -135,28 +135,123 @@ def test_expired_keys_go(clock: Clock) -> None:
     assert size(limiter) == 0
 
 
-def test_against_a_plain_model(clock: Clock) -> None:
+def test_a_limit_per_call(clock: Clock) -> None:
+    limiter = RateLimiter(2, 10, clock=clock)
+    for want in (0, 0, 0):
+        assert limiter.hit("a", 3) == want
+        clock.now += 1
+    assert limiter.retry_after("a", limit=3) == limiter.hit("a", limit=3) == 7
+    # Fewer: more than one hit has to leave the window.
+    assert limiter.retry_after("a", 1) == limiter.hit("a", 1) == 9
+    assert limiter.retry_after("a") == limiter.hit("a") == 8  # its own limit again
+    # More: the hits counted before stay.
+    assert [limiter.hit("a", 5) for _ in range(3)] == [0, 0, 7]
+    clock.now += 7
+    assert limiter.hit("a", 5) == 0
+
+
+@pytest.mark.parametrize(("limit", "error"), [(0, ValueError), (-1, ValueError), (1.5, TypeError), (True, TypeError)])
+def test_a_limit_per_call_is_checked(limit, error: type[Exception]) -> None:
+    limiter = RateLimiter(1, 1)
+    for method in (limiter.hit, limiter.retry_after):
+        with pytest.raises(error, match="limit"):
+            method("a", limit)
+
+
+def test_a_key_over_a_lower_limit_is_not_flushed(clock: Clock) -> None:
+    limiter = RateLimiter(4, 10, max_keys=5, clock=clock)
+    for _ in range(3):
+        limiter.hit("victim")
+    assert limiter.hit("victim", 1) > 0
+    limiter.refund("victim")  # two hits: still over the limit of 1
+    for i in range(100):
+        limiter.hit(i)
+    assert limiter.retry_after("victim", 1) > 0
+
+
+def test_when_full_refuse_keeps_every_lockout(clock: Clock) -> None:
+    limiter = RateLimiter(2, 10, max_keys=3, when_full="refuse", clock=clock)
+    for key in "abc":
+        limiter.hit(key)
+        clock.now += 1
+    for key in "cab":
+        limiter.hit(key)
+    # All used up. The first that may pass again is "a", not the one hit longest ago.
+    assert limiter.retry_after("new") == limiter.hit("new") == limiter.retry_after("a") == 7
+    assert [limiter.retry_after(key) for key in "bc"] == [8, 9]
+    assert size(limiter) == 3
+    clock.now += 7
+    assert limiter.retry_after("new") == 0 == limiter.hit("new")  # in place of "a"
+    assert [limiter.retry_after(key) for key in "bc"] == [1, 2]
+    limiter.hit("new")
+    assert limiter.hit("newer") == 1
+    limiter.reset("c")
+    assert limiter.hit("newer") == 0
+
+
+def test_when_full_refuse_forgets_keys_that_are_not_used_up(clock: Clock) -> None:
+    limiter = RateLimiter(2, 10, max_keys=3, when_full="refuse", clock=clock)
+    for key in ("a", "a", "b", "c", "d"):
+        assert limiter.hit(key) == 0
+    assert size(limiter) == 3 and limiter.retry_after("a") == 10
+
+
+def test_when_full_refuse_uses_no_memory_for_keys_that_are_gone(clock: Clock) -> None:
+    limiter = RateLimiter(1, 10, when_full="refuse", clock=clock)
+    for i in range(5000):
+        limiter.hit(i % 7)
+        limiter.refund(i % 7)
+        limiter.hit("a", 1 + i % 2)
+    assert len(limiter._frees) < 100
+
+
+@pytest.mark.parametrize("max_keys", [2, 5])
+@pytest.mark.parametrize("when_full", ["forget", "refuse"])
+def test_against_a_plain_model(clock: Clock, when_full, max_keys: int) -> None:
+    """Five keys: with room for all, both options are the same."""
     rng = random.Random(7)
-    limiter = RateLimiter(3, 10, clock=clock)
+    limiter = RateLimiter(3, 10, max_keys=max_keys, when_full=when_full, clock=clock)
     model: dict[int, list[float]] = defaultdict(list)
+    held: dict[int, int] = {}  # the limit each key was last held to
+    refused = 0
+
+    def wait(key: int, limit: int) -> float:
+        over = len(model[key]) - limit
+        return model[key][over] + 10 - clock.now if over >= 0 else 0
+
     for _ in range(20_000):
-        clock.now += rng.choice([0, 0.25, 1, 5])
-        key = rng.randrange(5)
-        live = model[key] = [t for t in model[key] if clock.now - t < 10]
-        want = live[0] + 10 - clock.now if len(live) == 3 else 0
+        clock.now += rng.choice([0, 0.25, 1, 5] if max_keys == 5 else [0, 0.25])
+        for k in range(5):
+            model[k] = [t for t in model[k] if clock.now - t < 10]
+        key, limit = rng.randrange(5), rng.choice([1, 2, 3, 3, 3, 4])
+        want = wait(key, limit)
+        others = [k for k in model if model[k]]
+        if when_full == "refuse" and not model[key] and len(others) == max_keys:
+            want = min(wait(k, held[k]) for k in others)
+            refused += want > 0
         match rng.randrange(6):
             case 0:
                 limiter.refund(key)
-                del live[-1:]
+                del model[key][-1:]
             case 1:
-                assert limiter.retry_after(key) == want
+                assert limiter.retry_after(key, limit) == want
             case 2 if rng.random() < 0.1:
                 limiter.reset(key)
-                live.clear()
+                model[key].clear()
             case _:
-                assert limiter.hit(key) == want
+                assert limiter.hit(key, limit) == want
                 if not want:
-                    live.append(clock.now)
+                    model[key].append(clock.now)
+                if model[key]:
+                    held[key] = limit
+        if max_keys < 5:  # which key is forgotten has its own tests: here, never a used-up one with "refuse"
+            for k in range(5):
+                tables = limiter._free.get(k) or limiter._used_up.get(k)
+                if model[k] and tables is None:
+                    assert when_full == "forget" or not wait(k, held[k])
+                    model[k].clear()
+    assert size(limiter) <= max_keys
+    assert (refused > 100) == (when_full == "refuse" and max_keys < 5)
 
 
 def test_threads_share_the_limit() -> None:
@@ -194,6 +289,8 @@ def test_limiter_arguments(args, error: type[Exception]) -> None:
         RateLimiter(*args)
     with pytest.raises(ValueError, match="max_keys"):
         RateLimiter(1, 1, max_keys=0)
+    with pytest.raises(ValueError, match="when_full"):
+        RateLimiter(1, 1, when_full="drop")  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------- BanList
