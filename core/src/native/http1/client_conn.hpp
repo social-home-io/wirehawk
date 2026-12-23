@@ -39,6 +39,7 @@ class H1ClientConn final : public ClientConn {
   void pull_upload();
   void write_failed(Error e);
   void do_read();
+  void expect_response();
   void on_read(const asio::error_code& ec, size_t n);
   void finish_response();
   void fail_current(Error e, bool close_conn);

@@ -61,6 +61,19 @@ struct H1ClientCallbacks {
     int status = p->status_code;
     if (!c->cur_) return -1;
     if (status >= 100 && status < 200) return 0;  // informational: skipped
+    // Only "chunked" is implemented; anything else (gzip, chunked) would hand
+    // out a body that is still encoded.
+    size_t codings = 0;
+    for (auto& [k, v] : c->headers_) {
+      if (!iequals(k, "transfer-encoding")) continue;
+      std::string_view tv = v;
+      while (!tv.empty() && (tv.front() == ' ' || tv.front() == '\t')) tv.remove_prefix(1);
+      while (!tv.empty() && (tv.back() == ' ' || tv.back() == '\t')) tv.remove_suffix(1);
+      if (++codings > 1 || !iequals(tv, "chunked")) {
+        c->fail_current(Error::make(ErrorKind::protocol, "invalid HTTP response: unsupported transfer coding"), true);
+        return -1;
+      }
+    }
     c->head_done_ = true;
     if (auto owner = c->owner.lock()) {
       for (auto& [k, v] : c->headers_)
@@ -77,6 +90,7 @@ struct H1ClientCallbacks {
         if (auto s = std::static_pointer_cast<H1ClientConn>(weak.lock())) {
           if (s->paused_for_backpressure_) {
             s->paused_for_backpressure_ = false;
+            if (s->cur_ && !s->writing_) s->expect_response();
             s->do_read();
           }
         }
@@ -293,7 +307,7 @@ void H1ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
       return;
     }
     if (!pr_keep->done()) {
-      pr_keep->deadline.expire_after(pr_keep->req.read_timeout);
+      self->expect_response();
       self->write_deadline_ = false;
     }
   });
@@ -303,11 +317,12 @@ void H1ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
 void H1ClientConn::pull_upload() {
   std::weak_ptr<ClientConn> weak = shared_from_this();
   std::weak_ptr<PendingRequest> request = cur_;
-  cur_->deadline.clear();  // only the total deadline bounds the producer
+  cur_->await_producer();
   cur_->req.upload->pull(t_->io(), [weak, request](Payload chunk) {
     auto s = std::static_pointer_cast<H1ClientConn>(weak.lock());
     auto pr = request.lock();
     if (!s || !pr || s->cur_ != pr || pr->done()) return;
+    pr->producing = false;
     pr->deadline.expire_after(pr->req.write_timeout);
     bool eof = chunk.empty();
     bool chunked = s->cur_->req.upload->length.empty();
@@ -318,7 +333,7 @@ void H1ClientConn::pull_upload() {
       } else if (eof) {
         s->writing_ = s->write_deadline_ = false;
         pr->upload_complete();
-        s->cur_->deadline.expire_after(s->cur_->req.read_timeout);
+        s->expect_response();
       } else {
         s->pull_upload();
       }
@@ -349,16 +364,26 @@ void H1ClientConn::write_failed(Error e) {
   write_deadline_ = false;
   auto pr = cur_;
   if (pr->done()) return;
-  pr->deadline.expire_after(pr->req.read_timeout);
+  expect_response();
   // A streamed response held back for the upload: the caller has to read it,
   // or reading would pause for good once enough of it is queued.
   pr->upload_complete();
+}
+
+// The read timeout bounds the server's silence. While reading is paused
+// because the caller is slow, nothing can arrive: that is not the server's.
+void H1ClientConn::expect_response() {
+  if (paused_for_backpressure_)
+    cur_->deadline.clear();
+  else
+    cur_->deadline.expire_after(cur_->req.read_timeout);
 }
 
 void H1ClientConn::do_read() {
   if (reading_ || closed_) return;
   if (cur_ && cur_->head_delivered() && !cur_->wants_more()) {
     paused_for_backpressure_ = true;
+    if (!writing_) expect_response();
     return;
   }
   reading_ = true;
@@ -375,9 +400,11 @@ void H1ClientConn::on_read(const asio::error_code& ec, size_t n) {
       shutdown(Error::make(ErrorKind::closed, "connection closed by peer"));
       return;
     }
-    // EOF may legitimately terminate a close-delimited body.
-    if (got_bytes_ && llhttp_finish(&parser_) == HPE_OK && head_done_ &&
-        llhttp_get_errno(&parser_) == HPE_OK) {
+    // EOF may legitimately terminate a close-delimited body (a reset never
+    // does, nor TLS without close_notify). llhttp then completes the message:
+    // on_message_complete pauses.
+    if (ec == asio::error::eof && got_bytes_ && head_done_ && llhttp_get_errno(&parser_) == HPE_OK &&
+        llhttp_finish(&parser_) == HPE_PAUSED) {
       keep_alive_ = false;
       finish_response();
       return;
@@ -407,7 +434,7 @@ void H1ClientConn::on_read(const asio::error_code& ec, size_t n) {
   got_bytes_ = true;
   if (!cur_->done()) {
     // The server answers, possibly before the upload finished.
-    cur_->deadline.expire_after(cur_->req.read_timeout);
+    cur_->server_spoke();
     write_deadline_ = false;
   }
   llhttp_errno_t err = llhttp_execute(&parser_, rbuf_.get(), n);

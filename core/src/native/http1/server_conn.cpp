@@ -452,10 +452,10 @@ void H1ServerConn::on_read(const asio::error_code& ec, size_t n) {
       cur_->pump();
       if (phase_ == Phase::closed) return;
     }
-    // Peer went away (or half-closed): no request is in progress, so close
-    // once queued responses are written; otherwise finish the current
-    // response and close afterwards.
-    if (!cur_ || phase_ == Phase::idle || phase_ == Phase::head)
+    // Peer went away (or half-closed). A request that reached the handler gets
+    // its response first; one that didn't (its inline body is incomplete now)
+    // never will: close once queued responses are written.
+    if (!cur_ || phase_ == Phase::idle || phase_ == Phase::head || phase_ == Phase::body_inline)
       close_after_output();
     else
       keep_alive_ = false;

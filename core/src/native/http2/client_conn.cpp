@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <charconv>
 #include <unordered_map>
+#include <utility>
 
 #include "http2/h2_util.hpp"
 
@@ -54,9 +55,20 @@ class H2ClientConn final : public ClientConn {
     size_t hdr_count = 0;
     bool too_large = false;
     bool final_seen = false;  // final (non-1xx) response head received
-    size_t held = 0;          // received but not yet returned to the peer
+    size_t held = 0;          // received, but not yet returned to the stream's window
     h2::OutQueue out;         // request body
     bool out_eof = true;
+    bool paused = false;  // the caller is slow: the server may be out of credit
+
+    bool request_sent() const noexcept { return out_eof && !out.bytes; }
+    // The read timeout bounds the server's silence. While the caller holds
+    // the server back, that silence is not the server's.
+    void expect_response() {
+      if (paused)
+        pr->deadline.clear();
+      else
+        pr->deadline.expire_after(pr->req.read_timeout);
+    }
   };
   CStream* find(int32_t id) {
     auto it = streams_.find(id);
@@ -470,15 +482,20 @@ void H2ClientConn::pull_upload(int32_t id) {
   auto* stream = find(id);
   if (!stream || !stream->pr || stream->pr->done()) return;
   std::weak_ptr<H2ClientConn> weak = self();
-  stream->pr->deadline.clear();
+  stream->pr->await_producer();
   stream->pr->req.upload->pull(stream->pr->io, [weak, id](Payload chunk) {
     auto c = weak.lock();
     if (!c || c->closed_) return;
     auto* s = c->find(id);
     if (!s || !s->pr || s->pr->done()) return;
+    s->pr->producing = false;
     s->out_eof = chunk.empty();
-    s->pr->deadline.expire_after(s->out_eof ? s->pr->req.read_timeout : s->pr->req.write_timeout);
-    if (s->out_eof) s->pr->upload_complete();
+    if (s->out_eof) {
+      s->expect_response();
+      s->pr->upload_complete();
+    } else {
+      s->pr->deadline.expire_after(s->pr->req.write_timeout);
+    }
     if (!s->out_eof) {
       s->out.push(std::move(chunk), [weak, id](Error err) {
         if (auto conn = weak.lock(); conn && !err) conn->pull_upload(id);
@@ -511,7 +528,10 @@ void H2ClientConn::on_frame_send(const nghttp2_frame* f) {
   auto* s = find(f->hd.stream_id);
   if (!s || !s->pr) return;
   if (f->hd.type == NGHTTP2_HEADERS) s->pr->sent_any = true;
-  if (f->hd.type == NGHTTP2_DATA && !s->pr->done())
+  if (f->hd.type != NGHTTP2_DATA || s->pr->done()) return;
+  if (s->paused && s->request_sent())
+    s->pr->deadline.clear();
+  else
     s->pr->deadline.expire_after(std::max(s->pr->req.read_timeout, s->pr->req.write_timeout));
 }
 
@@ -520,7 +540,7 @@ void H2ClientConn::on_begin_headers(CStream* s) {
   s->headers.clear();
   s->hdr_bytes = 0;
   s->hdr_count = 0;
-  if (s->pr && !s->pr->done()) s->pr->deadline.expire_after(s->pr->req.read_timeout);
+  if (s->pr && !s->pr->done()) s->pr->server_spoke();
 }
 
 int H2ClientConn::on_header(CStream* s, std::string_view name, std::string_view value) {
@@ -596,6 +616,9 @@ void H2ClientConn::on_data(int32_t id, const uint8_t* data, size_t len) {
     nghttp2_session_consume(ng_, id, len);
     return;
   }
+  // The connection's window is shared: a stream whose caller is slow holds
+  // back only its own, or a few of them would stop every other request.
+  nghttp2_session_consume_connection(ng_, len);
   s->held += len;
   auto pr = s->pr;
   defer([this, pr, id, buf = std::string(reinterpret_cast<const char*>(data), len)] {
@@ -603,21 +626,31 @@ void H2ClientConn::on_data(int32_t id, const uint8_t* data, size_t len) {
       release(id);
       return;
     }
-    pr->deadline.expire_after(pr->req.read_timeout);
+    pr->server_spoke();
     if (!pr->deliver_data(buf.data(), buf.size())) {
       reset_stream(id, NGHTTP2_CANCEL);
       release(id);
       return;
     }
-    if (pr->wants_more()) release(id);
+    if (pr->wants_more()) {
+      release(id);
+      return;
+    }
+    if (auto* st = find(id); st && st->pr) {
+      st->paused = true;  // until release()
+      if (st->request_sent()) st->expect_response();
+    }
   });
 }
 
 void H2ClientConn::release(int32_t id) {
   if (closed_ || !ng_) return;
   auto* s = find(id);
-  if (!s || s->held == 0) return;
-  nghttp2_session_consume(ng_, id, s->held);
+  if (!s) return;
+  // Not only with bytes held: those may have been returned before the pause.
+  if (std::exchange(s->paused, false) && s->pr && !s->pr->done() && s->request_sent()) s->expect_response();
+  if (s->held == 0) return;
+  nghttp2_session_consume_stream(ng_, id, s->held);
   s->held = 0;
   flush();
 }
@@ -637,7 +670,6 @@ void H2ClientConn::on_stream_close(int32_t id, uint32_t code) {
   if (it == streams_.end()) return;
   auto s = std::move(it->second);
   streams_.erase(it);
-  if (s->held) nghttp2_session_consume(ng_, id, s->held);
   if (auto pr = s->pr) {
     defer([this, pr, code] {
       if (pr->done()) return;

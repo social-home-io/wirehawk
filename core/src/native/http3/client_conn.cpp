@@ -14,6 +14,7 @@
 #include <deque>
 #include <optional>
 #include <unordered_map>
+#include <utility>
 
 #include "http3/h3_fields.hpp"
 #include "http3/quic_conn.hpp"
@@ -38,7 +39,7 @@ struct CStream {
   size_t hdr_bytes = 0;
   bool head_delivered = false;
   bool finished = false;  // pr has been completed or failed
-  size_t credit_owed = 0;
+  size_t credit_owed = 0;  // received, but not yet returned to the stream's window
   bool drain_hooked = false;
   // The QUIC stream is closed, but nghttp3 still holds the response: it waits
   // for the QPACK encoder stream. nghttp3 keeps a pointer to this object until
@@ -526,7 +527,7 @@ int H3ClientConn::h3_end_headers(nghttp3_conn*, int64_t sid, int, void* ud, void
   if (cs->head_delivered) return 0;  // trailers are ignored
   cs->head_delivered = true;
   auto& pr = cs->pr;
-  if (pr->req.read_timeout > 0) pr->deadline.expire_after(pr->req.read_timeout);
+  if (pr->req.read_timeout > 0) pr->server_spoke();
   // Alt-Svc on an HTTP/3 response refreshes (or `clear`s) the alternative.
   if (auto o = c->owner.lock())
     for (auto& [k, v] : cs->headers)
@@ -565,7 +566,7 @@ int H3ClientConn::h3_recv_data(nghttp3_conn*, int64_t sid, const uint8_t* data, 
     return 0;
   }
   auto& pr = cs->pr;
-  if (pr->req.read_timeout > 0) pr->deadline.expire_after(pr->req.read_timeout);
+  if (pr->req.read_timeout > 0) pr->server_spoke();
   if (!pr->deliver_data(reinterpret_cast<const char*>(data), len)) {
     cs->finished = true;
     c->consume(sid, len);
@@ -574,11 +575,17 @@ int H3ClientConn::h3_recv_data(nghttp3_conn*, int64_t sid, const uint8_t* data, 
     return 0;
   }
   if (pr->wants_more()) {
-    c->consume(sid, len + cs->credit_owed);
-    cs->credit_owed = 0;
+    c->consume(sid, len);
+    ngtcp2_conn_extend_max_stream_offset(c->conn_, sid, std::exchange(cs->credit_owed, 0));
     return 0;
   }
+  // The connection's window is shared: a stream whose caller is slow holds
+  // back only its own, or a few of them would stop every other request.
+  ngtcp2_conn_extend_max_offset(c->conn_, len);
   cs->credit_owed += len;
+  // The caller is slow: soon the server may send no more. That silence is not
+  // the server's (the drain hook starts the clock again).
+  if (!pr->req.upload || cs->upload_eof) pr->deadline.clear();
   if (!cs->drain_hooked) {
     cs->drain_hooked = true;
     std::weak_ptr<H3ClientConn> w = c->self();
@@ -589,8 +596,10 @@ int H3ClientConn::h3_recv_data(nghttp3_conn*, int64_t sid, const uint8_t* data, 
       if (it == s->streams_.end()) return;
       auto& sp = it->second;
       if (sp->credit_owed && sp->pr->wants_more()) {
-        s->consume(sid, sp->credit_owed);
+        if (s->conn_) ngtcp2_conn_extend_max_stream_offset(s->conn_, sid, sp->credit_owed);
         sp->credit_owed = 0;
+        if (!sp->pr->done() && (!sp->pr->req.upload || sp->upload_eof))
+          sp->pr->deadline.expire_after(sp->pr->req.read_timeout);
         s->schedule_flush();
       }
     });
@@ -656,17 +665,21 @@ void H3ClientConn::pull_upload(int64_t sid) {
   auto it = streams_.find(sid);
   if (it == streams_.end() || it->second->finished) return;
   std::weak_ptr<H3ClientConn> weak = self();
-  it->second->pr->deadline.clear();
+  it->second->pr->await_producer();
   it->second->pr->req.upload->pull(io_, [weak, sid](Payload chunk) {
     auto s = weak.lock();
     if (!s || !s->h3_) return;
     auto it = s->streams_.find(sid);
     if (it == s->streams_.end() || it->second->finished) return;
     auto& cs = *it->second;
+    cs.pr->producing = false;
     cs.body = std::move(chunk);
     cs.body_handed = false;
     cs.upload_eof = cs.body.empty();
-    cs.pr->deadline.expire_after(cs.upload_eof ? cs.pr->req.read_timeout : cs.pr->req.write_timeout);
+    if (cs.upload_eof && cs.credit_owed)
+      cs.pr->deadline.clear();  // the caller holds the server back (h3_recv_data)
+    else
+      cs.pr->deadline.expire_after(cs.upload_eof ? cs.pr->req.read_timeout : cs.pr->req.write_timeout);
     if (cs.upload_eof) cs.pr->upload_complete();
     nghttp3_conn_resume_stream(s->h3_, sid);
     s->schedule_flush();
@@ -820,10 +833,6 @@ void H3ClientConn::on_stream_closed(int64_t sid, bool rx_error, uint64_t rx_code
   if (it == streams_.end()) return;
   auto cs = it->second;
   streams_.erase(it);
-  // The caller may still read what is queued, but on_drain no longer finds the
-  // stream: without this the connection's window would shrink for good.
-  if (conn_ && cs->credit_owed) ngtcp2_conn_extend_max_offset(conn_, cs->credit_owed);
-  cs->credit_owed = 0;
   if (!cs->finished) {
     cs->finished = true;
     if (rx_error && rx_code == NGHTTP3_H3_REQUEST_REJECTED) {

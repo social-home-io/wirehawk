@@ -152,7 +152,22 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   // No more of the body will be sent: a streamed response may go to the caller.
   void upload_complete();
   // About to be sent again, body included.
-  void restart_upload() { upload_complete_ = false; }
+  void restart_upload() { upload_complete_ = producing = false; }
+  // The producer of the upload was asked for a chunk and hasn't answered yet.
+  bool producing = false;
+  // Only the total deadline bounds the producer.
+  void await_producer() {
+    producing = true;
+    deadline.clear();
+  }
+  // Bytes of the response arrived: wait this long for the next ones. Not while
+  // the caller gets the response only after the upload: the producer decides.
+  void server_spoke() {
+    if (producing)
+      deadline.clear();
+    else
+      deadline.expire_after(req.read_timeout);
+  }
   bool deliver_data(const char* data, size_t n);
   void deliver_end(Error err);
   void fail(Error err);
