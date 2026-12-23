@@ -229,7 +229,8 @@ void test_refused_connection_takes_no_slot() {
     Client excess(srv.port);
     CHECK(wait_for([&] { return excess.refused(); }));
   }
-  CHECK(client_slot_free(clients));
+  // The listener closes the socket before it gives back the slot.
+  CHECK(wait_for([&] { return client_slot_free(clients); }));
   srv.stop(0);
 }
 

@@ -26,6 +26,16 @@ bool runs(IoThread& io) {
   return f.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
 }
 
+template <class Pred>
+bool wait_for(Pred pred, int timeout_ms = 5000) {
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  while (!pred()) {
+    if (std::chrono::steady_clock::now() >= deadline) return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  return true;
+}
+
 struct Counts {
   std::atomic<int> run{0}, released{0}, cleanup{0};
 };
@@ -78,7 +88,10 @@ void test_each_allocation(bool new_queues) {
       CHECK_EQ(counts.released.load(), 1);  // at once, and without the lock
     }
     CHECK(runs(io));
-    CHECK(runs(io));  // also what the cleanup submitted
+    // The thread releases a task that ran only after its whole batch, so the
+    // cleanup may be queued after the task above.
+    CHECK(wait_for([&] { return counts.cleanup.load() >= 1; }));
+    CHECK(runs(io));  // whatever would run a second time had its turn
     CHECK_EQ(counts.run.load(), ok ? 1 : 0);
     CHECK_EQ(counts.released.load(), 1);
     CHECK_EQ(counts.cleanup.load(), 1);
