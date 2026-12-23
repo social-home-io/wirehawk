@@ -16,7 +16,7 @@ Limitations, by design (no bundled Public Suffix List):
 Cookies are indexed by domain: storing or looking up a cookie touches the
 request host's own domains (``a.b.example.com``, ``b.example.com``, ...),
 not the whole jar. A fully qualified host or domain (``example.com.``) is
-matched without its trailing dot; a host that is only the dot counts as none.
+matched without its trailing dot. A dot on its own matches no cookies.
 """
 
 from __future__ import annotations
@@ -147,25 +147,23 @@ def _put(bucket: _Bucket, cookie: Cookie) -> bool:
 class CookieJar:
     """Thread-safe cookie storage keyed by (domain, path, name).
 
-    Cookies set without a domain (``CookieJar({"k": "v"})``, ``jar.set("k", "v")``,
-    ``SyncClient(cookies=...)``) belong to one origin: the client's ``base_url``,
-    otherwise the first URL a request goes to (before any redirect), whether or
-    not the jar holds cookies by then. A jar used on its own is bound by
-    :meth:`bind` or by the first lookup (:meth:`cookies_for`, :meth:`header_for`)
-    of a URL with a host. A host that is only a dot (``http://./``) is empty
-    without its trailing dot: a lookup of it binds nothing, but a client's first
-    request to it binds the jar, which then sends such cookies nowhere.
-    A client looks the cookies up when it prepares the headers, so a first
-    request that is then refused (``address_filter``) or fails (resolver,
-    connection) binds the jar as well. If others choose the first URL, use
-    ``base_url``, :meth:`bind` or ``domain=`` (with ``secure=True`` for https
-    only) before.
-    The first binding stays, also after :meth:`clear`. Such cookies become
-    host-only cookies for that host (``Secure`` when it is https), so they are
-    never sent to another host, e.g. after a cross-origin redirect, nor over
-    plain http when they were given for an https origin. For any other host,
-    pass ``domain=`` to :meth:`set`. ``path`` and ``secure`` apply in the same
-    way before and after the jar is bound.
+    Cookies set without a domain belong to a single host. Both
+    ``SyncClient`` and ``AsyncClient`` bind the jar to their ``base_url``
+    or to the first request when preparing its headers, even if the jar is
+    empty. This happens before redirects, name resolution, ``address_filter``
+    and connection setup, so even a failed attempt binds the jar. If others
+    choose the first URL, use ``base_url``, :meth:`bind` or an explicit
+    ``domain=`` (with ``secure=True`` for https only) in advance.
+
+    A standalone jar binds on :meth:`bind` or the first lookup with a
+    nonempty host after stripping one trailing dot. Looking up ``http://./``
+    leaves the binding unchanged. A client's first request to that URL
+    binds the jar to ``.``, which matches no cookies.
+
+    The first binding survives :meth:`clear`. Cookies set without a domain
+    become host-only cookies (``Secure`` for an https origin). For other
+    hosts, pass ``domain=`` to :meth:`set`. The same ``path`` and ``secure``
+    restrictions apply before and after binding.
     """
 
     #: RFC 6265 section 6.1 minimum capacities.
@@ -196,21 +194,20 @@ class CookieJar:
     def origin(self) -> URL | None:
         """Scheme, host and port of the URL domain-less cookies are bound to.
 
-        ``None`` until :meth:`bind` or the first lookup for a URL with a host.
-        A client binds the jar to its ``base_url`` or on the first request that
-        uses the jar, even if that request fails. The binding survives
-        :meth:`clear`. It keeps no credentials, path, query or fragment.
-        The host is the one in the URL, a trailing dot included; cookies are
-        matched without that dot, so for ``http://./`` with an empty host.
+        ``None`` until the jar is bound. The binding survives :meth:`clear`.
+        It keeps the host as parsed, including a trailing dot, and omits
+        credentials, path, query and fragment. Cookie matching ignores the
+        trailing dot.
         """
         return self._origin
 
     def bind(self, url: URL) -> None:
         """Bind domain-less cookies to the origin of ``url`` (the first binding wins).
 
-        Pass a URL with a host. An explicit binding to a path such as
-        ``URL.parse("api.example.com")``, or to ``http://./``, permanently binds
-        the jar to an empty host, so it never sends its domain-less cookies.
+        Pass a full URL with a host. Binding to a path such as
+        ``URL.parse("api.example.com")`` or to ``URL.parse("http://./")``
+        leaves no host for matching. The binding is permanent, so the jar
+        never sends cookies set without a domain.
         """
         with self._lock:
             self._bind_locked(url)
@@ -336,9 +333,10 @@ class CookieJar:
     def cookies_for(self, url: URL) -> list[Cookie]:
         """The cookies to send to ``url`` in Cookie-header order (longest path first).
 
-        Binds a jar without an :attr:`origin` to ``url``, also when it is empty.
-        A URL without a host (``/path``, or ``http://./``, whose host is only the
-        trailing dot) gets no cookies and binds nothing.
+        The first lookup binds the jar even if it holds no cookies.
+        If removing one trailing dot leaves the host empty (as in
+        ``/path`` or ``http://./``), the lookup returns no cookies and
+        leaves the binding unchanged.
         """
         host = _canonical(url.host)
         if not host:
