@@ -1070,7 +1070,7 @@ def test_silence_after_an_early_answer(serve, form, pki, early, version):
     assert not out.endswith(b"0\r\n\r\n")
 
 
-@pytest.mark.parametrize(("read", "write"), [(0.5, 1.3), (1.3, 0.5)])
+@pytest.mark.parametrize(("read", "write"), [(0.5, 1.6), (1.6, 1.0)])
 @pytest.mark.parametrize("version", ["h1", "h2", "h3"])
 @pytest.mark.parametrize("path", ["/silent", "/stuck"])
 def test_an_upstream_that_neither_reads_nor_speaks_after_an_early_answer(

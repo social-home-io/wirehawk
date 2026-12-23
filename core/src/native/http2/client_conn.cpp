@@ -320,6 +320,11 @@ void H2ClientConn::on_written(const asio::error_code& ec) {
     // The server may have answered and closed: what it sent can still be read.
     write_error_ = Error::make(ErrorKind::closed, "write failed: " + ec.message());
     t_->stop_sending();
+    for (auto& [id, s] : streams_) {
+      if (!s->pr || s->pr->done()) continue;
+      s->pr->body_sent();  // the rest never goes out
+      if (!s->pr->held_back()) s->pr->arm_read_deadline();
+    }
     run_pending();
     maybe_finish();
     return;
@@ -461,7 +466,7 @@ void H2ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
   std::weak_ptr<H2ClientConn> weak = self();
   if (whole) {
     pr->body_starts();
-    // The end of the body was written, or can't be: the server speaks next.
+    // The end of the body was written: the server speaks next.
     s->out.push(r.body, [weak, id](Error) {
       auto c = weak.lock();
       auto* st = c && !c->closed_ ? c->find(id) : nullptr;
@@ -476,7 +481,7 @@ void H2ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
   pr->deadline.on_expire([weak, id] {
     if (auto c = weak.lock()) c->on_timeout(id);
   });
-  pr->deadline.expire_after(with_body ? std::max(r.read_timeout, r.write_timeout) : r.read_timeout);
+  pr->arm_read_deadline();  // the write timeout while the body goes out
   pr->set_abort([weak, id] {
     if (auto c = weak.lock()) c->cancel_stream(id);
   });
@@ -524,7 +529,7 @@ void H2ClientConn::on_timeout(int32_t id) {
   if (!s || !s->pr || s->pr->done()) return;
   auto pr = s->pr;
   s->pr = nullptr;
-  pr->fail(Error::make(ErrorKind::timeout, "read timeout", ErrorDetail::read_timeout));
+  pr->fail(pr->timeout_error());
   reset_stream(id, NGHTTP2_CANCEL);
 }
 
@@ -540,7 +545,7 @@ void H2ClientConn::on_frame_send(const nghttp2_frame* f) {
   if (s->request_sent() || (s->pr->held_back() && s->pr->producing()))
     s->pr->arm_read_deadline();
   else
-    s->pr->deadline.expire_after(std::max(s->pr->req.read_timeout, s->pr->req.write_timeout));
+    s->pr->arm_write_deadline();
 }
 
 void H2ClientConn::on_begin_headers(CStream* s) {

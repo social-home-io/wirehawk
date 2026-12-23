@@ -189,6 +189,7 @@ bool PendingRequest::deliver_head(int status, Headers headers, const char* versi
       fire({});
     }
   }
+  if (sending_ && !finished_ && !held_back_) arm_write_deadline();  // the longer timeout from now on
   return true;
 }
 

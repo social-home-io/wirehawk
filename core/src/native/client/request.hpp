@@ -176,12 +176,12 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   // The server speaks next, or nobody has to. Only the total deadline bounds
   // the producer, unless the caller already has the response
   // (Upload::early_response()) and waits for the server. While a part of the
-  // body goes out the exchange is a write as well: the longer timeout holds.
+  // body goes out, that is what the deadline bounds.
   void arm_read_deadline() {
     if (held_back_ || (producing_ && !(req.stream && req.upload->early_response() && head_delivered())))
       deadline.clear();
-    else if (sending_ && req.read_timeout > 0)
-      deadline.expire_after(std::max(req.read_timeout, req.write_timeout));
+    else if (sending_)
+      arm_write_deadline();
     else
       deadline.expire_after(req.read_timeout);
   }
@@ -198,12 +198,21 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   }
   // The upload has ended: the server speaks next.
   void producer_done() { producing_ = sending_ = false; }
-  // A chunk of the upload goes out now. After an early answer the exchange is
-  // a read as well, and the longer one of the two timeouts holds.
+  // A part of the body goes out. After an early answer the exchange is a read
+  // as well, and the longer one of the two timeouts holds.
+  void arm_write_deadline() {
+    deadline.expire_after(head_delivered() ? std::max(req.read_timeout, req.write_timeout) : req.write_timeout);
+  }
+  // A chunk of the upload goes out now.
   void await_write() {
     producing_ = false;
     sending_ = true;
-    deadline.expire_after(head_delivered() ? std::max(req.read_timeout, req.write_timeout) : req.write_timeout);
+    arm_write_deadline();
+  }
+  // What an expired deadline of this request means.
+  Error timeout_error() const {
+    if (sending_ && !head_delivered()) return Error::make(ErrorKind::timeout, "write timeout", ErrorDetail::write_timeout);
+    return Error::make(ErrorKind::timeout, "read timeout", ErrorDetail::read_timeout);
   }
   bool deliver_data(const char* data, size_t n);
   void deliver_end(Error err);

@@ -94,6 +94,7 @@ class H3ClientConn final : public QuicConnBase, public ClientConn {
   static int cb_stream_close(ngtcp2_conn*, uint32_t flags, int64_t sid, uint64_t rx, uint64_t tx, void* ud, void*);
   static int cb_stream_reset(ngtcp2_conn*, int64_t sid, uint64_t, uint64_t, void* ud, void*);
   static int cb_stream_stop_sending(ngtcp2_conn*, int64_t sid, uint64_t, void* ud, void*);
+  static int cb_recv_stop_sending(ngtcp2_conn*, int64_t sid, uint64_t, void* ud, void*);
   static int cb_extend_max_local_streams_bidi(ngtcp2_conn*, uint64_t, void* ud);
   static int cb_extend_max_stream_data(ngtcp2_conn*, int64_t sid, uint64_t, void* ud, void*);
   static int cb_get_new_connection_id(ngtcp2_conn*, ngtcp2_cid* cid, ngtcp2_stateless_reset_token* token,
@@ -207,6 +208,7 @@ bool H3ClientConn::init_quic(const asio::ip::udp::endpoint& ep, Error& err) {
     cb.delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb;
     cb.delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
     cb.stream_stop_sending = cb_stream_stop_sending;
+    cb.recv_stop_sending = cb_recv_stop_sending;
     cb.version_negotiation = ngtcp2_crypto_version_negotiation_cb;
     cb.get_new_connection_id2 = cb_get_new_connection_id;
     cb.get_path_challenge_data2 = ngtcp2_crypto_get_path_challenge_data2_cb;
@@ -460,6 +462,17 @@ int H3ClientConn::cb_stream_reset(ngtcp2_conn*, int64_t sid, uint64_t, uint64_t,
 int H3ClientConn::cb_stream_stop_sending(ngtcp2_conn*, int64_t sid, uint64_t, void* ud, void*) {
   auto* c = C(ud);
   if (c->h3_ && nghttp3_conn_shutdown_stream_read(c->h3_, sid) != 0) return NGTCP2_ERR_CALLBACK_FAILURE;
+  return 0;
+}
+
+int H3ClientConn::cb_recv_stop_sending(ngtcp2_conn*, int64_t sid, uint64_t, void* ud, void*) {
+  auto* c = C(ud);
+  // The server wants no more of the body, and the rest never goes out.
+  if (auto it = c->streams_.find(sid); it != c->streams_.end() && !it->second->finished) {
+    auto& pr = *it->second->pr;
+    pr.body_sent();
+    if (!pr.held_back()) pr.arm_read_deadline();
+  }
   return 0;
 }
 
@@ -783,7 +796,7 @@ void H3ClientConn::open_stream(std::shared_ptr<PendingRequest> pr) {
     if (it == s->streams_.end()) return;
     auto sp = it->second;
     if (sp->finished) return;
-    s->fail_stream(sp, Error::make(ErrorKind::timeout, "HTTP/3 read timeout", ErrorDetail::read_timeout));
+    s->fail_stream(sp, sp->pr->timeout_error());
     s->reset_stream(sid, NGHTTP3_H3_REQUEST_CANCELLED);
   });
   if (!cs->body.empty()) pr->body_starts();

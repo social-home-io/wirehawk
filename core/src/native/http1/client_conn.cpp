@@ -161,8 +161,7 @@ void H1ClientConn::start() {
   // answer) the exchange is a read as well: until the body is out, reads and
   // upload progress re-arm max(read, write) timeout, so a server that answered
   // early and is still consuming the body is not timed out for its silence;
-  // when both directions stall the read timeout is reported. A disabled read
-  // timeout stays disabled.
+  // when both directions stall the read timeout is reported.
   std::weak_ptr<ClientConn> weak = shared_from_this();
   t_->set_write_progress([weak] {
     auto s = std::static_pointer_cast<H1ClientConn>(weak.lock());
@@ -171,8 +170,8 @@ void H1ClientConn::start() {
     if (!s->head_done_) {
       s->cur_->deadline.expire_after(req.write_timeout);
       s->write_deadline_ = true;
-    } else if (req.read_timeout > 0) {
-      s->cur_->deadline.expire_after(std::max(req.read_timeout, req.write_timeout));
+    } else {
+      s->cur_->arm_write_deadline();
     }
   });
   do_read();

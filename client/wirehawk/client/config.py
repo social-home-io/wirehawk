@@ -78,10 +78,10 @@ class Timeout:
     """Timeouts in seconds. ``None`` disables a timeout.
 
     ``read`` bounds each gap between response bytes and ``write`` each stall
-    of the request upload; neither bounds the whole request. When an HTTP/1.1
-    server sends its response head before it consumed the request body, upload
-    progress also extends the read deadline (by ``max(read, write)``), so a
-    server that is still reading the body is not timed out for its silence.
+    of the request upload; neither bounds the whole request. If the server
+    answers before it has taken the whole request body, the longer one of the
+    two bounds each stall until the body is sent: a server that is still
+    reading the body is not timed out for its silence.
 
     ``total`` (off by default, like aiohttp's ``ClientTimeout(total=)``) is one
     deadline for the whole request: waiting for a connection, connecting,
