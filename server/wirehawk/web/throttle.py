@@ -10,7 +10,7 @@ from array import array
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Sequence
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
-from typing import TYPE_CHECKING, Any, Self, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, Literal, Self, TypeAlias, cast
 
 from .config import networks
 from .exceptions import HTTPForbidden
@@ -38,6 +38,22 @@ def _count(name: str, value: int) -> None:
         raise ValueError(f"{name} must be >= 1, got {value!r}")
 
 
+class _Hits:
+    """The hits of a key, oldest first, and the limit it was last held to."""
+
+    __slots__ = ("limit", "times")
+
+    def __init__(self) -> None:
+        self.times = array("d")
+        self.limit = 0
+
+    @property
+    def frees(self) -> float | None:
+        """The hit that has to leave the window before the next one passes, ``None`` if the key isn't used up."""
+        over = len(self.times) - self.limit
+        return self.times[over] if over >= 0 else None
+
+
 class RateLimiter:
     """At most ``limit`` hits per key in any ``window`` seconds.
 
@@ -50,97 +66,197 @@ class RateLimiter:
     >>> if wait := attempts.hit(request.client_network):
     ...     raise HTTPTooManyRequests(headers={"Retry-After": str(math.ceil(wait))})
 
-    It keeps up to ``limit`` timestamps for each of up to ``max_keys`` keys, in
+    It keeps up to ``limit`` timestamps (the largest one used) for each of up to ``max_keys`` keys, in
     the memory of this process. Beyond ``max_keys`` it forgets the key hit
-    longest ago, and one that is used up only if all are. The methods never
+    longest ago that isn't used up. If all are, ``when_full`` decides:
+    ``"forget"`` the one hit longest ago, or ``"refuse"`` new keys until one
+    isn't, so that no key is let go before its time. A key is used up by the
+    limit of the last call that refused it or counted a hit. The methods never
     block, and any thread may call them.
     """
 
-    __slots__ = ("_clock", "_free", "_lock", "_used_up", "limit", "max_keys", "window")
+    __slots__ = (
+        "_clock",
+        "_free",
+        "_frees",
+        "_lock",
+        "_now",
+        "_order",
+        "_used_up",
+        "_when_full",
+        "limit",
+        "max_keys",
+        "window",
+    )
 
     def __init__(
-        self, limit: int, window: float, *, max_keys: int = 50_000, clock: Callable[[], float] = time.monotonic
+        self,
+        limit: int,
+        window: float,
+        *,
+        max_keys: int = 50_000,
+        when_full: Literal["forget", "refuse"] = "forget",
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         _count("limit", limit)
         _count("max_keys", max_keys)
         _seconds("window", window)
+        if when_full not in ("forget", "refuse"):
+            raise ValueError(f"when_full must be 'forget' or 'refuse', got {when_full!r}")
         self.limit = limit
         self.window = window
         self.max_keys = max_keys
+        self._when_full: Literal["forget", "refuse"] = when_full
         self._clock = clock
+        self._now = -math.inf
         self._lock = threading.Lock()
-        # The times of each key's hits, oldest first; keys by their last hit. A
-        # key with ``limit`` of them is in the second table, for the eviction.
-        self._free: OrderedDict[Hashable, array[float]] = OrderedDict()
-        self._used_up: OrderedDict[Hashable, array[float]] = OrderedDict()
+        # Keys by their last hit. One that is used up is in the second table, for the eviction.
+        self._free: OrderedDict[Hashable, _Hits] = OrderedDict()
+        self._used_up: OrderedDict[Hashable, _Hits] = OrderedDict()
+        # when_full="refuse": the used-up keys by the hit that frees them. Entries with another one are stale.
+        self._frees: list[tuple[float, int, Hashable]] = []
+        self._order = 0  # breaks ties: keys don't compare
 
-    def hit(self, key: Hashable) -> float:
-        """Count a hit and return 0, or return the seconds to wait and count nothing."""
+    @property
+    def when_full(self) -> Literal["forget", "refuse"]:
+        return self._when_full
+
+    def hit(self, key: Hashable, limit: int | None = None) -> float:
+        """Count a hit and return 0, or return the seconds to wait and count nothing.
+
+        ``limit`` replaces that of the limiter for this call, for one that
+        changes: the hits counted before stay.
+        """
+        limit = self._limit(limit)
         with self._lock:
-            now = self._clock()
-            times = self._live(key, now)
-            if times is not None and len(times) >= self.limit:
-                return self.window - (now - times[0])
-            if times is None:
+            now = self._time()
+            hits = self._live(key, now)
+            if hits is None:
+                if wait := self._refuses_new_keys(now):
+                    return wait
                 self._make_room(now)
-                times = array("d")
-            else:
-                del self._free[key]
-            times.append(now)
-            (self._used_up if len(times) >= self.limit else self._free)[key] = times
+                hits = _Hits()
+            elif wait := self._over(key, hits, limit, now):
+                return wait
+            hits.times.append(now)
+            hits.limit = limit
+            self._file(key, hits)
             return 0.0
 
-    def retry_after(self, key: Hashable) -> float:
+    def retry_after(self, key: Hashable, limit: int | None = None) -> float:
         """What :meth:`hit` would return, without counting a hit."""
+        limit = self._limit(limit)
         with self._lock:
-            now = self._clock()
-            times = self._live(key, now)
-            return self.window - (now - times[0]) if times is not None and len(times) >= self.limit else 0.0
+            now = self._time()
+            hits = self._live(key, now)
+            if hits is None:
+                return self._refuses_new_keys(now)
+            return self._over(key, hits, limit, now)
 
     def refund(self, key: Hashable) -> None:
         """Take back the newest hit of ``key``, if there is one."""
         with self._lock:
-            times = self._live(key, self._clock())
-            if times is None:
+            hits = self._live(key, self._time())
+            if hits is None:
                 return
-            times.pop()
-            table = self._free if key in self._free else self._used_up
-            if not times:
-                del table[key]
-            elif table is self._used_up:
-                self._free[key] = self._used_up.pop(key)
+            hits.times.pop()
+            if not hits.times:
+                self._forget(key)
+            elif key in self._used_up:
+                self._file(key, hits)
 
     def reset(self, key: Hashable) -> None:
         """Forget all hits of ``key``."""
         with self._lock:
-            self._free.pop(key, None)
-            self._used_up.pop(key, None)
+            self._forget(key)
 
-    def _live(self, key: Hashable, now: float) -> array[float] | None:
+    def _limit(self, limit: int | None) -> int:
+        if limit is None:
+            return self.limit
+        _count("limit", limit)
+        return limit
+
+    def _time(self) -> float:
+        """The clock, but never backwards: the hits have to be in order."""
+        self._now = max(self._now, self._clock())
+        return self._now
+
+    def _over(self, key: Hashable, hits: _Hits, limit: int, now: float) -> float:
+        """The seconds until a key has fewer hits than ``limit``, 0 if it has. If not, it is held to that limit."""
+        over = len(hits.times) - limit
+        if over < 0:
+            return 0.0
+        if hits.limit != limit:
+            hits.limit = limit
+            self._file(key, hits)
+        return self._until(hits.times[over], now)
+
+    def _until(self, hit: float, now: float) -> float:
+        """The seconds until ``hit`` leaves the window."""
+        return self.window - (now - hit)
+
+    def _forget(self, key: Hashable) -> None:
+        self._free.pop(key, None)
+        self._used_up.pop(key, None)
+
+    def _file(self, key: Hashable, hits: _Hits) -> None:
+        """Put a key into the table it belongs to, as the one hit last."""
+        self._forget(key)
+        frees = hits.frees
+        if frees is None:
+            self._free[key] = hits
+            return
+        self._used_up[key] = hits
+        if self._when_full == "refuse":
+            self._order += 1
+            heapq.heappush(self._frees, (frees, self._order, key))
+            if len(self._frees) > 2 * len(self._used_up) + 64:  # mostly stale or double
+                self._frees = [
+                    (hits.frees, n, key)
+                    for n, (key, hits) in enumerate(self._used_up.items())
+                    if hits.frees is not None
+                ]
+                heapq.heapify(self._frees)
+                self._order = len(self._frees)
+
+    def _is_current(self, entry: tuple[float, int, Hashable]) -> bool:
+        hits = self._used_up.get(entry[2])
+        return hits is not None and hits.frees == entry[0]
+
+    def _live(self, key: Hashable, now: float) -> _Hits | None:
         """The hits of ``key`` in the window, ``None`` if there are none."""
-        times = self._free.get(key)
-        used_up = times is None
-        if times is None:
-            times = self._used_up.get(key)
-            if times is None:
-                return None
+        hits = self._free.get(key) or self._used_up.get(key)
+        if hits is None:
+            return None
+        times = hits.times
         expired = 0
         while expired < len(times) and now - times[expired] >= self.window:
             expired += 1
         if expired:
             del times[:expired]
-            if used_up:
-                del self._used_up[key]
-                if times:
-                    self._free[key] = times
-            elif not times:
-                del self._free[key]
-        return times or None
+            if not times:
+                self._forget(key)
+                return None
+            if hits.frees is None and key in self._used_up:
+                self._file(key, hits)
+        return hits
+
+    def _refuses_new_keys(self, now: float) -> float:
+        """``when_full="refuse"``: the seconds until a new key may come, 0 if it may now."""
+        if self._when_full != "refuse":
+            return 0.0
+        while len(self._used_up) >= self.max_keys:  # else there is room, or a key to forget
+            entry = self._frees[0]
+            if now - entry[0] < self.window and self._is_current(entry):
+                return self._until(entry[0], now)
+            heapq.heappop(self._frees)
+            self._live(entry[2], now)  # moves a key that isn't used up any more
+        return 0.0
 
     def _make_room(self, now: float) -> None:
         for table in (self._free, self._used_up):
             for _ in range(2):  # more than one per new key: the tables shrink again after a flood
-                if table and now - next(iter(table.values()))[-1] >= self.window:
+                if table and now - next(iter(table.values())).times[-1] >= self.window:
                     table.popitem(last=False)
         if len(self._free) + len(self._used_up) >= self.max_keys:
             (self._free or self._used_up).popitem(last=False)

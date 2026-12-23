@@ -117,6 +117,8 @@ def throttled(request: Request, limiter: RateLimiter, bans: BanList, mw: BanMidd
     """The same calls in both forms: nothing here is awaited."""
     assert_type(limiter.hit(request.client_network), float)
     assert_type(limiter.retry_after(("login", "ada")), float)
+    assert_type(limiter.hit("ada", limit=3) + limiter.retry_after("ada", 3), float)
+    assert_type(RateLimiter(1, 1, when_full="refuse"), RateLimiter)
     assert_type(bans.strike(request.client_network), bool)
     bans.ban("198.51.100.0/24", 60)
     bans.ban(request.client_ip)
