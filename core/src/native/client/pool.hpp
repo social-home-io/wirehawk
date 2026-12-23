@@ -108,6 +108,10 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   IoThread& io() noexcept { return io_; }
   // Requests submitted whose response head has not arrived yet (any thread).
   uint32_t inflight() const noexcept { return inflight_.load(std::memory_order_relaxed); }
+  // How busy the I/O thread is with this pool (any thread): a response that
+  // moves much data weighs as much as eight requests that wait for theirs
+  // (PoolGroup.SPILL).
+  uint32_t load() const noexcept { return inflight() + 8 * bulk_->load(std::memory_order_relaxed); }
   const PoolOptions& options() const noexcept { return opts_; }
 
   // ConnOwner
@@ -195,6 +199,7 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   std::shared_ptr<Engine> engine_;
 
   std::atomic<uint32_t> inflight_{0};
+  const BulkCounter bulk_ = std::make_shared<std::atomic<uint32_t>>(0);
   IoThread& io_;
   PoolOptions opts_;
   std::shared_ptr<const ProxyOptions> proxy_;  // shared by dials that can outlive this pool

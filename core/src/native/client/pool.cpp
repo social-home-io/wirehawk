@@ -112,6 +112,7 @@ RequestHandlePtr Pool::request(ClientRequest req, ResponseCb user_cb) {
     if (req.version) req.origin.pin_id.insert(0, "v" + std::to_string(req.version) + ",");
     if (req.fresh_connection) req.origin.pin_id.insert(0, "fresh,");
     auto pr = std::make_shared<PendingRequest>(self->io_, std::move(req), std::move(cb));
+    pr->bulk = self->bulk_;
     handle->pr_ = pr;
     if (pr->req.total_timeout > 0) {
       // One deadline for the whole exchange: queueing, connecting, retries,

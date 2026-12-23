@@ -25,9 +25,8 @@ def _share(limit: int, shards: int, index: int) -> int:
     return q + (1 if index < r else 0)
 
 
-def _inflight(pool: _core.Pool) -> int:
-    inflight: int = pool.inflight
-    return inflight
+def _load(pool: _core.Pool) -> int:
+    return pool.load
 
 
 class PoolGroup:
@@ -55,15 +54,15 @@ class PoolGroup:
                 options.max_connections_per_host = _share(per_host, shards, i)
             self.pools.append(_core.Pool.create(engine, options))
 
-    SPILL = 8  # in-flight requests on a shard before spreading to the others
+    SPILL = 8  # load of the first shard before spreading to the others: 8 waiting requests or one large body
 
     def pick(self) -> _core.Pool:
-        """Light use stays on the first shard (fewer connections); concurrency spreads out."""
+        """Light use stays on the first shard (fewer connections); concurrency and large bodies spread out."""
         pools = self.pools
         first = pools[0]
-        if len(pools) == 1 or first.inflight < self.SPILL:
+        if len(pools) == 1 or first.load < self.SPILL:
             return first
-        return min(pools, key=_inflight)
+        return min(pools, key=_load)
 
     def close_nowait(self) -> None:
         """Ask every shard to close its connections without waiting (finalizers, any thread)."""
