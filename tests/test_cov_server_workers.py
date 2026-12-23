@@ -497,10 +497,10 @@ def test_server_module_exports() -> None:
 def test_supervisor_kills_workers_that_ignore_sigterm(monkeypatch: pytest.MonkeyPatch, saved_signals: None) -> None:
     def stuck(fake: FakeOS) -> tuple[int, int]:
         fake.deliver(signal.SIGTERM)
-        end = time.monotonic() + DEADLINE
-        while not any(sig == signal.SIGKILL for _, sig in fake.killed):  # the kill timer fires
-            assert time.monotonic() < end, "no SIGKILL"
-            time.sleep(0.01)
+        # The timer thread must be done, not just have sent its first SIGKILL, before the test reads what it did.
+        assert sup.killer is not None
+        sup.killer.join(DEADLINE)
+        assert not sup.killer.is_alive(), "the kill timer did not finish"
         return fake.forked[0], 9
 
     fake = FakeOS(monkeypatch, [stuck, lambda f: (f.forked[1], 9)])
