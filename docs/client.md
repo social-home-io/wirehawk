@@ -396,10 +396,17 @@ affect the connection.
 
 Closing a client ends its log and closes the file, even if you keep a closed
 WebSocket or the traceback of an error. With a shared `ConnectionPool`,
-`pool.close()` does that; closing one of its clients doesn't. A handshake that is
-still running then may not be logged. After `fork()`, the child has its own
-write-only reference to the file. It is released when the child closes its copy of
-the client or pool, exits or starts another program (`exec`).
+`pool.close()` does that; closing one of its clients doesn't. A line that is being
+written at that moment is still finished, and the file is closed right after it. A
+handshake that is still running then may not be logged.
+
+After `fork()`, the child has its own write-only reference to the file. It is
+released when the child closes its copy of the client or pool, exits or starts
+another program (`exec`). There is one exception: if the parent was writing a line
+at the moment of the fork, closing the client or pool ends the log in the child,
+but the reference can stay open until the TLS settings are no longer in use there
+(a kept WebSocket or traceback also uses them), or until the child exits or calls
+`exec`.
 
 ## Async requests, downloads and WebSockets
 
