@@ -1,0 +1,478 @@
+"""``RateLimiter``, ``BanList`` and the ban middlewares."""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import random
+import threading
+from collections import defaultdict
+from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
+
+import pytest
+from wirehawk.client import AsyncClient, ClientConfig, SyncClient
+from wirehawk.web import (
+    Application,
+    AsyncBanMiddleware,
+    AsyncRequest,
+    BanList,
+    BanMiddleware,
+    ExecutionMode,
+    HTTPTooManyRequests,
+    HTTPUnauthorized,
+    RateLimiter,
+    Response,
+    SyncBanMiddleware,
+    SyncRequest,
+)
+
+CFG = ClientConfig(trust_env=False)
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock() -> Clock:
+    return Clock()
+
+
+# ---------------------------------------------------------------- RateLimiter
+def test_sliding_window(clock: Clock) -> None:
+    limiter = RateLimiter(2, 10, clock=clock)
+    assert limiter.wait("a") == 0
+    assert limiter.hit("a") == 0
+    clock.now += 4
+    assert limiter.hit("a") == 0
+    assert limiter.wait("a") == limiter.hit("a") == 6  # when the first hit leaves the window
+    assert limiter.hit("b") == 0  # another key
+    clock.now += 5.5
+    assert limiter.hit("a") == 0.5
+    clock.now += 0.5  # exactly then; refused hits didn't count
+    assert limiter.hit("a") == 0
+    assert limiter.hit("a") == 4
+    clock.now += 100
+    assert limiter.wait("a") == 0
+
+
+def test_refund_and_reset(clock: Clock) -> None:
+    limiter = RateLimiter(2, 10, clock=clock)
+    for key in ("a", "never hit"):
+        limiter.refund(key)
+        limiter.reset(key)
+    limiter.hit("a")
+    clock.now += 1
+    limiter.hit("a")
+    limiter.refund("a")  # the newest
+    assert limiter.wait("a") == 0
+    assert limiter.hit("a") == 0
+    assert limiter.hit("a") == 9
+    limiter.reset("a")
+    assert [limiter.hit("a") for _ in range(3)] == [0, 0, 10]
+
+
+def test_a_limit_of_one(clock: Clock) -> None:
+    limiter = RateLimiter(1, 10, clock=clock)
+    assert [limiter.hit("a"), limiter.hit("a")] == [0, 10]
+    limiter.refund("a")
+    assert limiter.hit("a") == 0
+
+
+def test_only_failures_add_up(clock: Clock) -> None:
+    limiter = RateLimiter(3, 10, clock=clock)
+    for _ in range(50):
+        assert limiter.hit("a") == 0
+        limiter.refund("a")
+    assert [limiter.hit("a") for _ in range(4)] == [0, 0, 0, 10]
+
+
+def size(limiter: RateLimiter) -> int:
+    return len(limiter._free) + len(limiter._used_up)
+
+
+def test_max_keys_forgets_the_key_hit_longest_ago(clock: Clock) -> None:
+    limiter = RateLimiter(2, 10, max_keys=3, clock=clock)
+    for key in "abcad":  # b is the one hit longest ago
+        limiter.hit(key)
+    assert size(limiter) == 3
+    assert limiter.wait("a") > 0
+    limiter.hit("b")
+    assert limiter.wait("b") == 0  # its first hit was forgotten
+
+
+def test_a_flood_of_new_keys_does_not_free_a_key_that_is_used_up(clock: Clock) -> None:
+    limiter = RateLimiter(2, 10, max_keys=10, clock=clock)
+    limiter.hit("victim")
+    limiter.hit("victim")
+    for i in range(1000):
+        limiter.hit(i)
+    assert limiter.wait("victim") > 0
+    assert size(limiter) == 10
+
+
+def test_newcomers_are_never_refused_for_a_full_table(clock: Clock) -> None:
+    limiter = RateLimiter(1, 10, max_keys=3, clock=clock)
+    assert [limiter.hit(i) for i in range(10)] == [0] * 10  # all used up: the oldest goes
+    assert size(limiter) == 3
+    assert limiter.wait(9) > 0 and limiter.wait(0) == 0
+
+
+def test_expired_keys_go(clock: Clock) -> None:
+    limiter = RateLimiter(2, 10, clock=clock)
+    for i in range(100):
+        limiter.hit(i)
+        limiter.hit(-i)
+    clock.now += 10
+    for i in range(100):
+        limiter.hit(1000 + i % 2)
+        limiter.reset(1000 + i % 2)
+    assert size(limiter) == 0
+
+
+def test_against_a_plain_model(clock: Clock) -> None:
+    rng = random.Random(7)
+    limiter = RateLimiter(3, 10, clock=clock)
+    model: dict[int, list[float]] = defaultdict(list)
+    for _ in range(20_000):
+        clock.now += rng.choice([0, 0.25, 1, 5])
+        key = rng.randrange(5)
+        live = model[key] = [t for t in model[key] if clock.now - t < 10]
+        want = live[0] + 10 - clock.now if len(live) == 3 else 0
+        match rng.randrange(6):
+            case 0:
+                limiter.refund(key)
+                del live[-1:]
+            case 1:
+                assert limiter.wait(key) == want
+            case 2 if rng.random() < 0.1:
+                limiter.reset(key)
+                live.clear()
+            case _:
+                assert limiter.hit(key) == want
+                if not want:
+                    live.append(clock.now)
+
+
+def test_threads_share_the_limit() -> None:
+    limiter = RateLimiter(500, 600)
+    passed: list[float] = []
+    start = threading.Barrier(8)
+
+    def worker() -> None:
+        start.wait()
+        passed.extend(w for w in [limiter.hit("a") for _ in range(200)] if w == 0)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(passed) == 500
+
+
+@pytest.mark.parametrize(
+    ("args", "error"),
+    [
+        ((0, 1), ValueError),
+        ((-1, 1), ValueError),
+        ((1.5, 1), TypeError),
+        ((True, 1), TypeError),
+        ((1, 0), ValueError),
+        ((1, -1), ValueError),
+        ((1, math.inf), ValueError),
+        ((1, math.nan), ValueError),
+    ],
+)
+def test_limiter_arguments(args, error: type[Exception]) -> None:
+    with pytest.raises(error):
+        RateLimiter(*args)
+    with pytest.raises(ValueError, match="max_keys"):
+        RateLimiter(1, 1, max_keys=0)
+
+
+# ---------------------------------------------------------------- BanList
+CLIENT = ip_network("203.0.113.7/32")
+
+
+def test_strikes_ban_for_a_while(clock: Clock) -> None:
+    bans = BanList(strikes=3, window=10, duration=100, clock=clock)
+    assert [bans.strike(CLIENT) for _ in range(5)] == [False, False, True, False, False]  # True once
+    assert bans.is_banned(CLIENT)
+    assert not bans.is_banned("203.0.113.8")
+    clock.now += 99.5
+    assert bans.active() == {CLIENT: 0.5}
+    clock.now += 0.5
+    assert not bans.is_banned(CLIENT) and bans.active() == {}
+    assert [bans.strike(CLIENT) for _ in range(3)] == [False, False, True]  # starts afresh
+
+
+def test_old_and_forgiven_strikes_do_not_count(clock: Clock) -> None:
+    bans = BanList(strikes=2, window=10, clock=clock)
+    assert not bans.strike(CLIENT)
+    clock.now += 10
+    assert not bans.strike(CLIENT)
+    bans.forgive(CLIENT)
+    assert not bans.strike(CLIENT)
+    assert bans.strike(CLIENT)
+    bans.forgive(CLIENT)
+    assert bans.is_banned(CLIENT)
+
+
+def test_ban_and_unban(clock: Clock) -> None:
+    bans = BanList(duration=100, clock=clock)
+    bans.ban("203.0.113.7")
+    bans.ban("2001:db8:1::/48", 5)
+    bans.ban("198.51.100.0/24", math.inf)
+    assert bans.active() == {
+        IPv6Network("2001:db8:1::/48"): 5,
+        IPv4Network("203.0.113.7/32"): 100,
+        IPv4Network("198.51.100.0/24"): math.inf,
+    }
+    for client in ("203.0.113.7", "2001:db8:1:2::3", ip_network("2001:db8:1:2::/64"), ip_address("198.51.100.9")):
+        assert bans.is_banned(client), client
+    for client in ("203.0.113.6", "2001:db8:2::1", "2001:db8::/32", "198.51.101.1"):  # the /32 is only partly banned
+        assert not bans.is_banned(client), client
+    clock.now += 1e9
+    assert bans.active() == {IPv4Network("198.51.100.0/24"): math.inf}
+    assert not bans.unban("198.51.100.9")  # part of a banned network
+    assert bans.unban("198.51.100.0/24")
+    assert not bans.unban("198.51.100.0/24")
+    assert not bans.is_banned("198.51.100.9")
+
+
+def test_a_ban_replaces_the_one_before(clock: Clock) -> None:
+    bans = BanList(clock=clock)
+    bans.ban(CLIENT, 100)
+    bans.ban(CLIENT, 10)
+    clock.now += 10
+    assert not bans.is_banned(CLIENT)
+    bans.ban(CLIENT, 10)
+    bans.ban(CLIENT, 200)
+    clock.now += 100
+    assert bans.is_banned(CLIENT)
+
+
+def test_unban_forgets_the_strikes(clock: Clock) -> None:
+    bans = BanList(strikes=2, clock=clock)
+    bans.strike(CLIENT)
+    assert not bans.unban(CLIENT)
+    assert not bans.strike(CLIENT)
+
+
+def test_restore(clock: Clock) -> None:
+    bans = BanList(clock=clock)
+    bans.ban(CLIENT, 50)
+    bans.ban("2001:db8::/64", math.inf)
+    clock.now += 20
+    restored = BanList(clock=clock)
+    for network, left in bans.active().items():
+        restored.ban(str(network), left)
+    assert restored.active() == {CLIENT: 30, IPv6Network("2001:db8::/64"): math.inf}
+
+
+@pytest.mark.parametrize(
+    ("ban", "client"),
+    [
+        ("::ffff:203.0.113.7", "203.0.113.7"),
+        ("203.0.113.7", "::ffff:203.0.113.7"),
+        ("203.0.113.7", ip_address("::ffff:203.0.113.7")),
+        ("fe80::1", ip_address("fe80::1%eth0")),
+    ],
+)
+def test_spellings_of_a_client(ban: str, client) -> None:
+    bans = BanList()
+    bans.ban(ban)
+    assert bans.is_banned(client)
+
+
+def test_exempt_clients_are_never_banned() -> None:
+    bans = BanList(strikes=1)
+    for client in ("127.0.0.1", "127.9.9.9", "::1", "::/64"):  # ::/64: request.client_network of ::1
+        assert not bans.strike(client) and not bans.strike(client)
+    bans.ban("0.0.0.0/0")
+    assert not bans.is_banned("127.0.0.1")
+    assert bans.is_banned("203.0.113.7")
+    assert bans.active() == {IPv4Network("0.0.0.0/0"): pytest.approx(3600, abs=60)}
+
+    bans = BanList(strikes=1, exempt=["2001:db8::1", "10.0.0.0/8"])
+    assert not bans.strike("10.1.2.3") and not bans.strike("2001:db8::/64")
+    assert bans.strike("127.0.0.1")  # the default is replaced
+
+
+def test_max_bans_drops_the_one_that_ends_first(clock: Clock) -> None:
+    bans = BanList(max_bans=3, clock=clock)
+    bans.ban("198.51.100.0/24", math.inf)
+    bans.ban("203.0.113.1", 30)
+    bans.ban("203.0.113.2", 10)
+    bans.ban("203.0.113.3", 20)
+    assert not bans.is_banned("203.0.113.2")
+    bans.ban("203.0.113.3", 25)  # already there: nothing has to go
+    assert sorted(map(str, bans.active())) == ["198.51.100.0/24", "203.0.113.1/32", "203.0.113.3/32"]
+
+
+def test_replaced_and_lifted_bans_use_no_memory(clock: Clock) -> None:
+    bans = BanList(clock=clock)
+    for i in range(5000):
+        bans.ban(CLIENT, 1000 + i)
+        bans.ban("203.0.113.8", math.inf)
+        bans.unban("203.0.113.8")
+    assert len(bans._expiry) < 100 and list(bans.active()) == [CLIENT]
+    assert bans._sizes == {(4, 32): 1}
+
+
+def test_bans_against_a_plain_model(clock: Clock) -> None:
+    rng = random.Random(3)
+    bans = BanList(clock=clock)
+    model: dict[IPv4Network | IPv6Network, float] = {}
+    pool = [ip_network(n) for n in ("192.0.2.0/24", "192.0.2.0/25", "192.0.2.1/32", "2001:db8::/32", "2001:db8::/64")]
+    clients = [ip_address(a) for a in ("192.0.2.1", "192.0.2.200", "192.0.3.1", "2001:db8::1", "2001:db8:1::1")]
+    for _ in range(5000):
+        clock.now += rng.choice([0, 1, 3])
+        model = {n: end for n, end in model.items() if end > clock.now}
+        network = rng.choice(pool)
+        if rng.random() < 0.3:
+            duration = rng.choice([1, 5, 20, math.inf])
+            bans.ban(network, duration)
+            model[network] = clock.now + duration
+        elif rng.random() < 0.2:
+            assert bans.unban(network) == (model.pop(network, None) is not None)
+        for client in clients:
+            assert bans.is_banned(client) == any(client in n for n in model)
+
+
+def test_parallel_strikes_ban_once() -> None:
+    bans = BanList(strikes=100, window=600)
+    banned: list[bool] = []
+    start = threading.Barrier(8)
+
+    def worker() -> None:
+        start.wait()
+        banned.extend(bans.strike(CLIENT) for _ in range(50))
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert banned.count(True) == 1 and bans.is_banned(CLIENT)
+
+
+def test_ban_list_arguments() -> None:
+    for kwargs in ({"strikes": 0}, {"window": 0}, {"window": math.inf}, {"duration": 0}, {"max_bans": 0}):
+        with pytest.raises(ValueError):
+            BanList(**kwargs)
+    with pytest.raises(ValueError, match="exempt: "):
+        BanList(exempt=["proxy.example"])
+    with pytest.raises(TypeError, match="exempt must be a sequence"):
+        BanList(exempt="10.0.0.0/8")
+    assert BanList(duration=math.inf).duration == math.inf
+    bans = BanList()
+    for duration in (0, -1, math.nan):
+        with pytest.raises(ValueError, match="duration"):
+            bans.ban(CLIENT, duration)
+    with pytest.raises(ValueError, match="client: "):
+        bans.strike("example.org")
+    with pytest.raises(TypeError, match="client: "):
+        bans.ban(7)  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------- in a server
+def test_the_base_has_no_form() -> None:
+    with pytest.raises(TypeError, match=r"AsyncBanMiddleware.*SyncBanMiddleware"):
+        BanMiddleware(BanList())
+    for cls in (AsyncBanMiddleware, SyncBanMiddleware):
+        assert isinstance(cls(BanList()), BanMiddleware)
+
+
+def login_app(mode: ExecutionMode, bans: BanList, attempts: RateLimiter) -> Application:
+    """``POST /login`` with a slow password check, throttled and with strikes; ``GET /`` for everyone."""
+    app = Application()
+
+    def begin(request: AsyncRequest | SyncRequest) -> None:
+        if wait := attempts.hit(request.client_network):
+            raise HTTPTooManyRequests(headers={"Retry-After": str(math.ceil(wait))})
+
+    def finish(request: AsyncRequest | SyncRequest, password: str) -> Response:
+        if password != "right":
+            bans.strike(request.client_network)
+            raise HTTPUnauthorized()
+        attempts.refund(request.client_network)
+        bans.forgive(request.client_network)
+        return Response(text="in")
+
+    if mode is ExecutionMode.AUTO:
+        app.middlewares.append(AsyncBanMiddleware(bans))
+
+        @app.post("/login")
+        async def login(request: AsyncRequest) -> Response:
+            begin(request)
+            password = await request.text()
+            await asyncio.sleep(0.2)
+            return finish(request, password)
+
+        @app.get("/")
+        async def index(request: AsyncRequest) -> Response:
+            return Response(text="hi")
+    else:
+        app.middlewares.append(SyncBanMiddleware(bans))
+
+        @app.post("/login")
+        def sync_login(request: SyncRequest) -> Response:
+            begin(request)
+            password = request.text()
+            threading.Event().wait(0.2)
+            return finish(request, password)
+
+        @app.get("/")
+        def sync_index(request: SyncRequest) -> Response:
+            return Response(text="hi")
+
+    return app
+
+
+def via(client: str) -> dict[str, str]:
+    return {"X-Forwarded-For": client}
+
+
+@pytest.mark.parametrize("mode", ExecutionMode)
+def test_banned_clients_get_403_everywhere(serve, mode: ExecutionMode) -> None:
+    bans = BanList(strikes=3)
+    app = login_app(mode, bans, RateLimiter(100, 60))
+    with serve(app, mode=mode, trusted_proxies=["127.0.0.1"]) as srv, SyncClient(config=CFG) as client:
+
+        def status(ip: str, path: str = "/") -> int:
+            return client.get(srv.url() + path, headers=via(ip)).status_code
+
+        # Other addresses of the same /64 count as the same client.
+        for i in range(3):
+            r = client.post(srv.url() + "/login", content="wrong", headers=via(f"2001:db8:0:1::{i}"))
+            assert r.status_code == 401
+        assert status("2001:db8:0:1::99") == status("2001:db8:0:1::", "/no-such-route") == 403
+        assert status("2001:db8:0:2::1") == status("203.0.113.7") == 200
+        bans.ban("2001:db8:0:2::1")  # less than a client network
+        assert (status("2001:db8:0:2::1"), status("2001:db8:0:2::2")) == (403, 200)
+        assert bans.unban("2001:db8:0:1::/64")
+        assert status("2001:db8:0:1::99") == 200
+
+
+@pytest.mark.parametrize("mode", ExecutionMode)
+async def test_parallel_guesses_do_not_slip_through(serve, mode: ExecutionMode) -> None:
+    """All of them arrive while the first password is still being checked."""
+    app = login_app(mode, BanList(strikes=1000), RateLimiter(3, 60))
+    with serve(app, mode=mode, trusted_proxies=["127.0.0.1"], handler_threads=16) as srv:
+        async with AsyncClient(config=CFG, base_url=srv.url()) as client:
+
+            async def login(password: str, ip: str = "203.0.113.7") -> tuple[int, str | None]:
+                r = await client.post("/login", content=password, headers=via(ip))
+                return r.status_code, r.headers.get("retry-after")
+
+            answers = await asyncio.gather(*(login("wrong") for _ in range(10)))
+            assert sorted(status for status, _ in answers) == [401] * 3 + [429] * 7
+            assert all(retry is not None and 1 <= int(retry) <= 60 for status, retry in answers if status == 429)
+            for _ in range(5):  # successes don't add up
+                assert await login("right", "203.0.113.8") == (200, None)

@@ -58,3 +58,155 @@ any client, and has no limit on its connections.
 `X-Forwarded-Proto`, `X-Forwarded-Host` and `Forwarded` are not evaluated:
 `request.scheme`, `request.secure` and `request.host` describe the connection
 to the proxy.
+
+(rate-limits)=
+## Limiting attempts
+
+`RateLimiter(limit, window)` allows `limit` hits per key in any `window`
+seconds. The key is whatever you count by: the client, a user name, an API key.
+
+- `hit(key)` counts an attempt and returns 0, or returns the seconds to wait and counts nothing.
+- `wait(key)` returns the same without counting.
+- `refund(key)` takes the newest hit back, and `reset(key)` all of them.
+
+For a login, count every attempt *before* the password check and take it back
+if the password was right. Then only failures add up, and many guesses sent at
+once can't all pass while the first is still being checked:
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+import math
+
+from wirehawk.web import (
+    Application,
+    AsyncRequest,
+    HTTPTooManyRequests,
+    HTTPUnauthorized,
+    RateLimiter,
+    Response,
+    ServerConfig,
+)
+
+app = Application(config=ServerConfig(trusted_proxies=["10.0.0.0/8"]))
+by_client = RateLimiter(20, 15 * 60)
+by_user = RateLimiter(5, 15 * 60)
+
+
+@app.post("/login")
+async def login(request: AsyncRequest) -> Response:
+    client = request.client_network
+    if wait := by_client.hit(client):
+        raise HTTPTooManyRequests(headers={"Retry-After": str(math.ceil(wait))})
+    form = await request.post()
+    user = str(form.get("user", ""))[:200].casefold()
+    if wait := by_user.hit(user):
+        raise HTTPTooManyRequests(headers={"Retry-After": str(math.ceil(wait))})
+    if not await check_password(user, form.get("password")):
+        raise HTTPUnauthorized()
+    by_client.refund(client)
+    by_user.reset(user)
+    return Response(text="welcome")
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+import math
+
+from wirehawk.web import (
+    Application,
+    HTTPTooManyRequests,
+    HTTPUnauthorized,
+    RateLimiter,
+    Response,
+    ServerConfig,
+    SyncRequest,
+)
+
+app = Application(config=ServerConfig(trusted_proxies=["10.0.0.0/8"]))
+by_client = RateLimiter(20, 15 * 60)
+by_user = RateLimiter(5, 15 * 60)
+
+
+@app.post("/login")
+def login(request: SyncRequest) -> Response:
+    client = request.client_network
+    if wait := by_client.hit(client):
+        raise HTTPTooManyRequests(headers={"Retry-After": str(math.ceil(wait))})
+    form = request.post()
+    user = str(form.get("user", ""))[:200].casefold()
+    if wait := by_user.hit(user):
+        raise HTTPTooManyRequests(headers={"Retry-After": str(math.ceil(wait))})
+    if not check_password(user, form.get("password")):
+        raise HTTPUnauthorized()
+    by_client.refund(client)
+    by_user.reset(user)
+    return Response(text="welcome")
+```
+
+:::
+::::
+
+- Use `request.client_network` as the key, not `client_ip`: an IPv6 client can
+  switch between more addresses than you can count.
+- Behind a proxy that is not in [`trusted_proxies`](behind-a-reverse-proxy), all
+  clients share one key and lock each other out.
+- A limit per user name stops guesses from many addresses. It also lets anyone
+  lock that user out for the window, so keep it short.
+- The limiter stores up to `limit` timestamps (8 bytes each) for each of up to `max_keys` keys
+  (50,000). Beyond that it forgets the key hit longest ago; keys that have
+  reached their limit go only when no others are left. Keep keys short.
+
+(bans)=
+## Banning clients
+
+A `BanList` refuses clients on every route for a while, as fail2ban does. The
+application reports failures with `strike()`, and `AsyncBanMiddleware`, or
+`SyncBanMiddleware` in the `THREADED` mode, answers banned clients with 403.
+Put it first in `middlewares`.
+
+```python
+from wirehawk.web import Application, AsyncBanMiddleware, AsyncRequest, BanList, ServerConfig
+
+bans = BanList(strikes=30, window=3600, duration=6 * 3600)
+app = Application(
+    config=ServerConfig(trusted_proxies=["10.0.0.0/8"]),
+    middlewares=[AsyncBanMiddleware(bans)],
+)
+
+
+async def wrong_password(request: AsyncRequest) -> None:
+    if bans.strike(request.client_network):
+        await notify_admin(f"banned {request.client_network}")
+```
+
+| | |
+| --- | --- |
+| `strike(client)` | Records a failure. `strikes` of them in `window` seconds ban the client for `duration` seconds. Returns `True` for the one that did: the moment to log, notify or save it. |
+| `forgive(client)` | Forgets the strikes, for example after a login. A ban stays. |
+| `ban(client, duration)`, `unban(client)` | For a client or a network such as `"198.51.100.0/24"`. `math.inf` bans until `unban()`. |
+| `is_banned(client)` | Also true for a part of a banned network |
+| `active()` | The bans with the seconds left of each. To keep them over a restart, save them and pass them to `ban()` again. |
+
+A ban hits everyone behind the address, such as a household or a company. A rate limit
+on logins stops guessing just as well and only affects logins, so prefer it, and
+set `strikes` well above what people reach by mistake.
+
+Clients in `exempt` are never banned. By default that is the machine itself:
+without `trusted_proxies`, a reverse proxy on it stands for all clients. A ban
+refuses new requests; WebSockets and responses under way continue. Errors the
+server answers itself never reach the middleware.
+
+:::{note}
+`RateLimiter` and `BanList` live in the memory of one process. With several
+[worker processes](server.md) each one counts for itself, and a restart
+forgets everything. Their methods never block, and async and blocking handlers
+can share an instance.
+:::

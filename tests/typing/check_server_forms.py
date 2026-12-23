@@ -24,6 +24,7 @@ from wirehawk.testing import (
 )
 from wirehawk.web import (
     Application,
+    AsyncBanMiddleware,
     AsyncBodyPartReader,
     AsyncBodyReader,
     AsyncMiddleware,
@@ -32,16 +33,20 @@ from wirehawk.web import (
     AsyncServer,
     AsyncView,
     AsyncWebSocket,
+    BanList,
+    BanMiddleware,
     BodyPartReader,
     BodyReader,
     BoundAddress,
     ExecutionMode,
     Middleware,
     MultipartReader,
+    RateLimiter,
     Request,
     Response,
     Server,
     StreamResponse,
+    SyncBanMiddleware,
     SyncBodyPartReader,
     SyncBodyReader,
     SyncMiddleware,
@@ -106,6 +111,20 @@ def view_class(view: type[View]) -> frozenset[str]:
 
 def is_middleware(obj: object) -> bool:
     return isinstance(obj, Middleware)
+
+
+def throttled(request: Request, limiter: RateLimiter, bans: BanList, mw: BanMiddleware) -> None:
+    """The same calls in both forms: nothing here is awaited."""
+    assert_type(limiter.hit(request.client_network), float)
+    assert_type(limiter.wait(("login", "ada")), float)
+    assert_type(bans.strike(request.client_network), bool)
+    bans.ban("198.51.100.0/24", 60)
+    bans.ban(request.client_ip)
+    assert_type(bans.active(), dict[IPv4Network | IPv6Network, float])
+    assert_type(mw.bans, BanList)
+
+
+Application(middlewares=[AsyncBanMiddleware(BanList()), SyncBanMiddleware(BanList())])
 
 
 def base_has_no_form_methods(request: Request, reader: BodyReader, server: Server, ws: WebSocket) -> None:

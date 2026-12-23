@@ -52,6 +52,7 @@ from .routing import MatchInfo, Route, Router, RouteTableDef
 from .server import AsyncServer, BoundAddress, Server, SyncServer, run_app
 from .static import StaticFiles
 from .streams import AsyncBodyReader, BodyReader, SyncBodyReader
+from .throttle import AsyncBanMiddleware, BanList, BanMiddleware, RateLimiter, SyncBanMiddleware
 from .view import AsyncView, SyncView, View
 
 __all__ = [
@@ -59,6 +60,7 @@ __all__ = [
     "AccessLogFormatter",
     "AppKey",
     "Application",
+    "AsyncBanMiddleware",
     "AsyncBodyPartReader",
     "AsyncBodyReader",
     "AsyncMiddleware",
@@ -68,6 +70,8 @@ __all__ = [
     "AsyncStreamResponse",
     "AsyncView",
     "AsyncWebSocket",
+    "BanList",
+    "BanMiddleware",
     "BodyPartReader",
     "BodyReader",
     "BoundAddress",
@@ -89,6 +93,7 @@ __all__ = [
     "Middleware",
     "MultipartError",
     "MultipartReader",
+    "RateLimiter",
     "Request",
     "RequestKey",
     "Response",
@@ -103,6 +108,7 @@ __all__ = [
     "ServerTimeouts",
     "StaticFiles",
     "StreamResponse",
+    "SyncBanMiddleware",
     "SyncBodyPartReader",
     "SyncBodyReader",
     "SyncMiddleware",
