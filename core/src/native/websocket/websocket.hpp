@@ -115,6 +115,7 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
                    bool keepalive = false);
   void flush();
   void write_timed_out();
+  void end_write_timeout();
   // `aborted`: without a wait for the write in flight.
   void finish_close(bool aborted = false);
   void arm_ping();
@@ -170,6 +171,7 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   std::vector<Out> inflight_;
   std::vector<asio::const_buffer> wbufs_;
   bool writing_ = false;
+  uint64_t write_id_ = 0;  // of the write that write_timer_ bounds
 
   std::unique_ptr<ws::Deflater> deflater_;
   std::unique_ptr<ws::Inflater> inflater_;

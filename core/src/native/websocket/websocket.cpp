@@ -739,14 +739,14 @@ void WebSocket::flush() {
   if (opts_.write_timeout > 0) {
     write_timer_.expires_after(timer_duration(opts_.write_timeout));
     std::weak_ptr<WebSocket> w = self;
-    write_timer_.async_wait([w](const asio::error_code& ec) {
+    write_timer_.async_wait([w, id = write_id_](const asio::error_code& ec) {
       if (ec) return;
-      if (auto s = w.lock(); s && s->writing_) s->write_timed_out();  // peer stopped reading
+      if (auto s = w.lock(); s && s->write_id_ == id) s->write_timed_out();  // peer stopped reading
     });
   }
   stream_->write(wbufs_, [self](const asio::error_code& ec, size_t) {
     self->writing_ = false;
-    self->write_timer_.cancel();
+    self->end_write_timeout();
     auto items = std::move(self->inflight_);
     self->inflight_.clear();
     Error err = ec ? Error::make(ErrorKind::closed, "websocket write failed") : Error{};
@@ -759,6 +759,14 @@ void WebSocket::flush() {
     }
     self->flush();
   });
+}
+
+// cancel() does not reach a timeout that expired already and whose callback is
+// queued: its id tells it that it no longer counts (the write is over, or the
+// session is closed).
+void WebSocket::end_write_timeout() {
+  ++write_id_;
+  write_timer_.cancel();
 }
 
 // An HTTP/2 or HTTP/3 stream may report the write in flight long after its
@@ -844,7 +852,7 @@ void WebSocket::finish_close(bool aborted) {
   state_ = State::closed;
   ping_timer_.cancel();
   close_timer_.cancel();
-  write_timer_.cancel();
+  end_write_timeout();
   if (close_code_ == 0) close_code_ = 1006;
   {
     std::lock_guard lk(info_mu_);

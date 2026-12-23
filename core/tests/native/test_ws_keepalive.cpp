@@ -33,6 +33,7 @@ class FakeStream final : public ByteStream {
     std::memcpy(buf_.data(), data.data(), data.size());
     std::exchange(read_, {})({}, data.size());
   }
+  void lose_read() { std::exchange(read_, {})(asio::error::connection_reset, 0); }
   void read_some(asio::mutable_buffer buf, IoCallback cb) override {
     buf_ = asio::buffer(buf);
     read_ = std::move(cb);
@@ -291,6 +292,70 @@ void test_only_the_write_timeout_aborts_the_stream() {
   CHECK_EQ(s.stream->aborts, 0);
 }
 
+// Runs `first`, then the callback of the write timeout that expired for the
+// write in flight. The loop collects both in one pass, in the order of their
+// expiry: whatever `first` does, it can no longer cancel the second one. No
+// later timer is collected, however slow the test runs.
+void overtake_expired_write(Session& s, std::function<void()> first) {
+  asio::steady_timer before(s.io.context(), Clock::time_point{});
+  before.async_wait([&](const asio::error_code& ec) {
+    CHECK(!ec);
+    first();
+  });
+  std::this_thread::sleep_for(kPast);
+  CHECK_EQ(s.io.context().poll_one(), 1u);
+  CHECK_EQ(s.io.context().poll_one(), 1u);
+}
+
+// A write completes when its timeout has expired, but before the callback
+// runs: the next write, started in between, has its own whole timeout.
+void test_expired_write_timeout_spares_the_next_write() {
+  std::vector<ErrorKind> first, second;
+  Session s(/*ping_interval=*/0, kNever, 16, /*write_timeout=*/kSoon);
+  s.stream->hold = true;
+  s.ws->send(WsMessage::text, Payload::from_string("first"), [&](Error e) { first.push_back(e.kind); });
+  s.ws->send(WsMessage::text, Payload::from_string("second"), [&](Error e) { second.push_back(e.kind); });
+  CHECK_EQ(s.io.context().poll_one(), 1u);  // both sends, no timer
+  CHECK_EQ(s.stream->writes.size(), 1u);
+  overtake_expired_write(s, [&] {
+    s.stream->complete();
+    CHECK_EQ(s.stream->writes.size(), 2u);
+  });
+  CHECK(first == std::vector<ErrorKind>{ErrorKind::none});
+  CHECK(second.empty());
+  CHECK(!s.ws->closed());
+  CHECK(!s.ws->failure());
+  CHECK_EQ(s.stream->aborts, 0);
+
+  s.turn(kPast);  // the second one's own timeout
+  CHECK(second == std::vector<ErrorKind>{ErrorKind::closed});
+  CHECK_EQ(s.ws->failure().value_or(""), "write timeout");
+  CHECK_EQ(s.stream->aborts, 1);
+  s.stream->complete();  // checks the buffers
+  s.turn();
+  CHECK_EQ(first.size(), 1u);
+  CHECK_EQ(second.size(), 1u);
+}
+
+// The session ends when the timeout of the write in flight has expired, but
+// before the callback runs: the stream still tells how that write ended.
+void test_expired_write_timeout_spares_a_closed_session() {
+  std::vector<ErrorKind> sent;
+  Session s(/*ping_interval=*/0, kNever, 16, /*write_timeout=*/kSoon);
+  s.stream->hold = true;
+  s.ws->send(WsMessage::text, Payload::from_string("last words"), [&](Error e) { sent.push_back(e.kind); });
+  CHECK_EQ(s.io.context().poll_one(), 1u);
+  overtake_expired_write(s, [&] { s.stream->lose_read(); });
+  CHECK(s.ws->closed());
+  CHECK(sent.empty());
+  CHECK_EQ(s.stream->closes, 1);
+  CHECK_EQ(s.stream->aborts, 0);
+  s.stream->complete();
+  s.turn();
+  CHECK(sent == std::vector<ErrorKind>{ErrorKind::none});
+  CHECK_EQ(s.ws->failure().value_or(""), "connection lost");
+}
+
 }  // namespace
 
 int main() {
@@ -302,5 +367,7 @@ int main() {
   test_write_timeout_does_not_wait_for_the_stream({});
   test_write_timeout_does_not_wait_for_the_stream(asio::error::operation_aborted);
   test_only_the_write_timeout_aborts_the_stream();
+  test_expired_write_timeout_spares_the_next_write();
+  test_expired_write_timeout_spares_a_closed_session();
   return finish_tests("test_ws_keepalive");
 }
