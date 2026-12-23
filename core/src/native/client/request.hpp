@@ -162,19 +162,15 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   void restart_upload() { upload_complete_ = producing = false; }
   // The producer of the upload was asked for a chunk and hasn't answered yet.
   bool producing = false;
-  // Only the total deadline bounds the producer.
+  // Only the total deadline bounds the producer, unless the caller already has
+  // the response (Upload::early_response()) and waits for the server.
   void await_producer() {
     producing = true;
-    deadline.clear();
+    arm_read_deadline();
   }
   // Bytes of the response arrived: wait this long for the next ones. Not while
   // the caller gets the response only after the upload: the producer decides.
-  void server_spoke() {
-    if (producing)
-      deadline.clear();
-    else
-      deadline.expire_after(req.read_timeout);
-  }
+  void server_spoke() { arm_read_deadline(); }
   bool deliver_data(const char* data, size_t n);
   void deliver_end(Error err);
   void fail(Error err);
@@ -221,6 +217,12 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   static constexpr uint64_t kBulkBytes = 256 * 1024;
   static constexpr double kBulkInterval = 1;  // seconds
 
+  void arm_read_deadline() {
+    if (producing && !(req.upload->early_response() && head_delivered()))
+      deadline.clear();
+    else
+      deadline.expire_after(req.read_timeout);
+  }
   void fire(Error err);
   void count_bulk(size_t n);
   void leave_bulk() noexcept;

@@ -854,6 +854,24 @@ def test_an_invalid_header_frees_the_upstream(serve, form, browser):
             assert closed.wait(3)
 
 
+def test_silence_after_an_early_answer(serve, form):
+    """The client may send on for as long as it likes: that doesn't excuse the upstream."""
+
+    def answer(conn: socket.socket) -> None:
+        read_head(conn)
+        conn.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nfirst\r\n")
+        while conn.recv(65536):
+            pass
+
+    config = ClientConfig(trust_env=False, timeout=Timeout(read=0.4))
+    with raw_upstream(answer) as url, proxied(serve, form, url, client=config, server=UNBUFFERED) as srv:
+        start = time.monotonic()
+        out = raw_request(srv, b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nhalf")
+        assert time.monotonic() - start < 3
+    assert b"first" in out
+    assert not out.endswith(b"0\r\n\r\n")
+
+
 def test_a_silent_body_times_out(serve, form, up, browser):
     make = lambda c, r: ProxyResponse(c, up.url(), timeout=Timeout(read=0.3))  # noqa: E731
     with proxied(serve, form, "", make) as srv, pytest.raises(ConnectionClosedError):
@@ -963,7 +981,7 @@ def test_leaving_after_the_application_read_the_body(serve, form, pki, version, 
             app.middlewares.append(passing)
         app.route("*", "/")(async_handler if form == "async" else sync_handler)
         mode = ExecutionMode.THREADED if form == "threaded" else ExecutionMode.AUTO
-        config = replace(protocol(pki, version), timeout=Timeout(read=0.5))
+        config = replace(protocol(pki, version), timeout=Timeout(read=0.5, write=0.5))
         with serve(app, mode=mode, tls=pki.server_tls(), http3=True, timeouts=ServerTimeouts(shutdown_grace=1)) as srv:
             with SyncClient(config=config) as c, pytest.raises(ReadTimeout):
                 c.request("POST" if body else "GET", srv.url() + "/", content=body or None)
