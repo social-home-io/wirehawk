@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import socket
+import struct
 from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
 
 import pytest
@@ -73,6 +74,9 @@ def test_client_behind_a_trusted_proxy(make, forwarded: list[str], client: str) 
         "unknown",
         "_hidden",
         "203.0.113.7.",
+        "203.0.113.7%eth0",  # only IPv6 has zones
+        "[203.0.113.7%a:b]:1",
+        "203.0.113.7:123456",
         "203.0.113.07",
         "0x7f.1",
         "3405803783",
@@ -174,7 +178,7 @@ def make_app(mode: ExecutionMode) -> Application:
 
 @pytest.mark.parametrize("mode", ExecutionMode)
 async def test_served_in_every_mode(serve, caplog: pytest.LogCaptureFixture, mode: ExecutionMode) -> None:
-    headers = [("X-Forwarded-For", "1.1.1.1"), ("X-Forwarded-For", "2001:db8::7")]
+    headers = {"X-Forwarded-For": "1.1.1.1, 2001:db8::7"}
     want = "2001:db8::7 2001:db8::/64 127.0.0.1"
     options = {"trusted_proxies": ["127.0.0.0/8"], "access_log": AccessLogConfig(enabled=True)}
     with caplog.at_level(logging.INFO, "wirehawk.access"), serve(make_app(mode), mode=mode, **options) as srv:
@@ -209,3 +213,55 @@ def test_connections_of_a_trusted_proxy_are_not_limited(serve) -> None:
         assert accepted(srv) == 3
     with serve(make_app(ExecutionMode.AUTO), limits=limits) as srv:
         assert accepted(srv) == 1
+
+
+def test_two_header_lines_on_the_wire(serve) -> None:
+    with (
+        serve(make_app(ExecutionMode.AUTO), trusted_proxies=["127.0.0.1"]) as srv,
+        socket.create_connection(("127.0.0.1", srv.server.addresses[0].port), timeout=5) as conn,
+    ):
+        conn.sendall(
+            b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n"
+            b"X-Forwarded-For: 1.1.1.1\r\nX-Forwarded-For: 203.0.113.7\r\n\r\n"
+        )
+        with conn.makefile("rb") as response:
+            assert response.read().endswith(b"203.0.113.7 203.0.113.7/32 127.0.0.1")
+
+
+@pytest.mark.parametrize("proxied", [True, False])
+@pytest.mark.parametrize("mode", ExecutionMode)
+def test_a_client_that_resets_the_connection_keeps_its_address(
+    serve, caplog: pytest.LogCaptureFixture, mode: ExecutionMode, proxied: bool
+) -> None:
+    """The socket has no peer address after an RST: requests sent before it ran without an access log line."""
+    app = Application()
+    seen: list[tuple[str, str]] = []
+    if mode is ExecutionMode.AUTO:
+
+        @app.get("/")
+        async def index(request: AsyncRequest) -> Response:
+            seen.append((request.remote_address.host, str(request.client_ip)))
+            return Response()
+    else:
+
+        @app.get("/")
+        def sync_index(request: SyncRequest) -> Response:
+            seen.append((request.remote_address.host, str(request.client_ip)))
+            return Response()
+
+    options = {
+        "trusted_proxies": ["127.0.0.1"] if proxied else (),
+        "access_log": AccessLogConfig(enabled=True),
+        "limits": ServerLimits(max_connections_per_client=1000),
+    }
+    with caplog.at_level(logging.INFO, "wirehawk.access"), serve(app, mode=mode, **options) as srv:
+        for _ in range(100):
+            with socket.create_connection(("127.0.0.1", srv.server.addresses[0].port), timeout=5) as conn:
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))  # close() sends an RST
+                conn.sendall(b"GET / HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: 203.0.113.7\r\n\r\n")
+        with SyncClient(config=ClientConfig(trust_env=False)) as client:  # at least one that surely arrives
+            client.get(srv.url(), headers={"X-Forwarded-For": "203.0.113.7"})
+    client_ip = "203.0.113.7" if proxied else "127.0.0.1"
+    assert set(seen) == {("127.0.0.1", client_ip)}
+    lines = [r.getMessage() for r in caplog.records if r.name == "wirehawk.access"]
+    assert [line.split()[0] for line in lines] == [client_ip] * len(seen)
