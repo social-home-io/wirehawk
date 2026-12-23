@@ -7,6 +7,7 @@ import datetime as dt
 import errno
 import ipaddress
 import socket
+import warnings
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, replace
@@ -224,6 +225,8 @@ def _retry_port_in_use[T](setup: Callable[[ExitStack], T]) -> Iterator[T]:
             except OSError as exc:
                 if exc.errno != errno.EADDRINUSE or not attempts_left:
                     raise
+                # Shown in the pytest summary: many of these would point at a bug in the setup.
+                warnings.warn(f"port taken, trying another one: {exc}", stacklevel=1)
                 continue
             yield value
             return

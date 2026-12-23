@@ -1053,7 +1053,7 @@ async def test_blocked_pin_group_does_not_stop_later_groups(serve, pki, kind: st
             assert c.connections() == 1
 
 
-def test_retry_port_in_use(retry_port_in_use) -> None:
+def test_retry_port_in_use(retry_port_in_use, recwarn: pytest.WarningsRecorder) -> None:
     """A port that another process has on the second address costs an attempt, not the test."""
     other = second_loopback()
     family = socket.AF_INET6 if ":" in other else socket.AF_INET
@@ -1071,23 +1071,28 @@ def test_retry_port_in_use(retry_port_in_use) -> None:
 
     with socket.socket(family, socket.SOCK_STREAM) as competitor:
         with retry_port_in_use(setup) as port:
-            assert len(tried) == 2
-            assert tried[0].fileno() == -1  # the failed attempt is undone
-            assert tried[1].getsockname()[1] == port != competitor.getsockname()[1]
-        assert tried[1].fileno() == -1
+            # At least one more attempt: a parallel test may have the next port as well.
+            *failed, last = tried
+            assert failed and all(s.fileno() == -1 for s in failed)  # failed attempts are undone
+            assert last.getsockname()[1] == port != competitor.getsockname()[1]
+            assert sum("port taken" in str(w.message) for w in recwarn) == len(failed)
+        assert last.fileno() == -1
 
 
 @pytest.mark.parametrize(("code", "attempts"), [(errno.EADDRINUSE, 16), (errno.EACCES, 1)])
-def test_retry_port_in_use_reports_a_lasting_error(retry_port_in_use, code: int, attempts: int) -> None:
+def test_retry_port_in_use_reports_a_lasting_error(
+    retry_port_in_use, recwarn: pytest.WarningsRecorder, code: int, attempts: int
+) -> None:
     calls: list[int] = []
 
     def setup(stack: ExitStack) -> None:
         calls.append(1)
-        raise OSError(code, "bind")
+        raise OSError(code, f"attempt {len(calls)}")  # recwarn drops repeated texts
 
     with pytest.raises(OSError) as info, retry_port_in_use(setup):
         pytest.fail("the setup never succeeded")
     assert info.value.errno == code and len(calls) == attempts
+    assert sum("port taken" in str(w.message) for w in recwarn) == attempts - 1
 
 
 def test_retry_port_in_use_leaves_errors_of_the_test_alone(retry_port_in_use) -> None:

@@ -9,6 +9,7 @@ import socket
 import ssl
 from collections.abc import Iterator
 from contextlib import ExitStack, closing, contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -183,14 +184,22 @@ def test_no_address_left_is_an_error(names) -> None:
 
 
 @needs_ipv6
-def test_a_busy_address_fails_the_start_and_frees_the_others(names) -> None:
+def test_a_busy_address_fails_the_start_and_frees_the_others(retry_port_in_use, names) -> None:
     names["both.test"] = ["::1", "127.0.0.1"]
-    with closing(socket.create_server(("127.0.0.1", 0))) as busy:
-        port = busy.getsockname()[1]
+
+    def setup(stack: ExitStack) -> tuple[int, BindError]:
+        port = stack.enter_context(closing(socket.create_server(("127.0.0.1", 0)))).getsockname()[1]
         server = SyncServer(make_app(), config(ListenConfig(host="both.test", port=port)))
-        with pytest.raises(BindError, match=rf"bind 127\.0\.0\.1:{port}") as info:
+        stack.callback(server.stop)
+        with pytest.raises(BindError) as info:
             server.start()
-        assert info.value.errno == errno.EADDRINUSE
+        if f"bind ::1:{port}" in str(info.value):  # a parallel test has the port there
+            raise info.value
+        return port, info.value
+
+    with retry_port_in_use(setup) as (port, error):
+        assert f"bind 127.0.0.1:{port}" in str(error)
+        assert error.errno == errno.EADDRINUSE
         assert not accepts("::1", port)
 
 
@@ -228,13 +237,14 @@ def test_ipv6_only_covers_http3(retry_port_in_use, pki, ipv6_only: bool) -> None
         tls=TLSConfig(verify=False, check_hostname=False),
         timeout=Timeout(connect=1),
     )
+    listen = ListenConfig(host="::", port=0, tls=pki.server_tls(), http3=True, ipv6_only=ipv6_only)
 
     def setup(stack: ExitStack) -> SyncServer:
-        reserved = stack.enter_context(reserved_ipv4_quic_port()) if ipv6_only else 0
-        listen = ListenConfig(host="::", port=reserved, tls=pki.server_tls(), http3=True, ipv6_only=ipv6_only)
-        return stack.enter_context(running(config(listen)))
+        reserved = stack.enter_context(reserved_ipv4_quic_port())
+        return stack.enter_context(running(config(replace(listen, port=reserved))))
 
-    with retry_port_in_use(setup) as server, SyncClient(config=cfg) as client:
+    # With port 0 the server itself finds a port that is free everywhere: no retry may hide a failure.
+    with retry_port_in_use(setup) if ipv6_only else running(config(listen)) as server, SyncClient(config=cfg) as client:
         port = server.addresses[0].port
         assert client.get(f"https://[::1]:{port}/").text == "::1"
         assert accepts("127.0.0.1", port) is not ipv6_only
