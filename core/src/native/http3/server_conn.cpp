@@ -453,7 +453,7 @@ void H3ServerConn::on_req_data(H3Exchange* ex, const uint8_t* data, size_t len) 
     consume(ex->sid, len);
     return;
   }
-  if (ex->over_cap) {
+  if (ex->body_refused) {
     extend_connection(len);
     return;
   }
@@ -467,7 +467,7 @@ void H3ServerConn::on_req_data(H3Exchange* ex, const uint8_t* data, size_t len) 
   if (!ex->tunnel && max_body && ex->received > max_body) {
     ex->body_fail(Error::make(ErrorKind::too_large, "request body too large"));
     ex->uncredited += len;
-    if (!ex->resp_started) ex->over_cap = true;
+    if (!ex->resp_started) ex->body_refused = true;
     release_body_credit(ex);
     auto it = streams_.find(ex->sid);
     if (it != streams_.end()) {
@@ -530,7 +530,7 @@ void H3ServerConn::release_body_credit(H3Exchange* ex) {
   size_t n = ex->uncredited;
   ex->uncredited = ex->credit_owed = 0;
   if (n == 0 || !conn_ || !usable_state()) return;
-  if (ex->closed || ex->over_cap)  // the stream is gone or gets no more credit
+  if (ex->closed || ex->body_refused)  // the stream is gone or gets no more credit
     extend_connection(n);
   else
     consume(ex->sid, n);

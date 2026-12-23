@@ -57,10 +57,11 @@ struct SStream {
   bool inline_body = false;
   bool tunnel = false;   // extended CONNECT
   bool discard = false;  // drop further request data
-  // The body is over the cap and the handler has yet to answer: further data
-  // is dropped without returning stream credit, so the client cannot go on
-  // uploading. The end of the response resets the stream.
-  bool over_cap = false;
+  // The body is over the cap, or a read of it timed out, and the handler has
+  // yet to answer: further data is dropped without returning stream credit,
+  // so the client cannot go on uploading. The end of the response resets the
+  // stream.
+  bool body_refused = false;
 
   // request body
   bool in_eof = false;
@@ -111,7 +112,6 @@ class H2Exchange final : public Exchange {
   void do_abort(bool connection) override;
   void do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) override;
   void on_body_consumed(size_t n) override;
-  void on_body_timeout() override;
   void on_body_rejected() override;
 
  private:
@@ -250,7 +250,6 @@ struct H2ServerSession::Impl {
   void write(int32_t id, Payload chunk, h2::DoneFn done);
   void finish(int32_t id, Headers trailers, h2::DoneFn done);
   void body_taken(int32_t id, size_t n);
-  void body_timeout(int32_t id);
   void body_rejected(int32_t id);
   void accept_websocket(const std::shared_ptr<H2Exchange>& ex, Headers headers, WsOptions opts,
                         Exchange::WsCb cb);

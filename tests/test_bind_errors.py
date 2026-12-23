@@ -8,7 +8,7 @@ import socket
 from collections.abc import Iterator
 
 import pytest
-from wirehawk import BindError, InvalidRequestError, WirehawkError
+from wirehawk import BindError, WirehawkError
 from wirehawk.web import (
     Application,
     AsyncServer,
@@ -89,7 +89,52 @@ def test_server_starts_once_the_port_is_free() -> None:
         server.stop()
 
 
-def test_unresolvable_host_stays_a_configuration_error() -> None:
-    server = SyncServer(Application(), _config("no such host", 0))
-    with pytest.raises(InvalidRequestError, match="cannot resolve listen host"):
+def _check_unresolved(exc: OSError, host: str) -> None:
+    assert type(exc) is BindError
+    assert not isinstance(exc, ValueError)
+    assert exc.errno == errno.EADDRNOTAVAIL
+    assert exc.strerror.startswith(f"cannot resolve listen host {host}: ")
+    assert isinstance(exc.__cause__, (socket.gaierror, UnicodeError))
+
+
+UNRESOLVABLE = pytest.mark.parametrize("host", ["no such host", "a" * 64 + ".test"], ids=["unknown", "no-host-name"])
+
+
+@UNRESOLVABLE
+@pytest.mark.parametrize("mode", MODES)
+async def test_async_server_unresolvable_host(host: str, mode: ExecutionMode) -> None:
+    server = AsyncServer(Application(), _config(host, 0, mode))
+    with pytest.raises(OSError) as info:
+        await server.start()
+    _check_unresolved(info.value, host)
+    assert not server.running
+
+
+@UNRESOLVABLE
+@pytest.mark.parametrize("mode", MODES)
+def test_sync_server_unresolvable_host(host: str, mode: ExecutionMode) -> None:
+    server = SyncServer(Application(), _config(host, 0, mode))
+    with pytest.raises(OSError) as info:
         server.start()
+    _check_unresolved(info.value, host)
+    assert not server.running
+
+
+def test_server_starts_once_the_host_resolves(monkeypatch: pytest.MonkeyPatch) -> None:
+    """DNS may not be up yet at boot: the same server can be started again."""
+    failure = socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+
+    def unavailable(*args: object, **kwargs: object) -> object:
+        raise failure
+
+    server = SyncServer(Application(), _config("localhost", 0))
+    with monkeypatch.context() as patch:
+        patch.setattr(socket, "getaddrinfo", unavailable)
+        with pytest.raises(BindError, match="Temporary failure") as info:
+            server.start()
+    assert info.value.__cause__ is failure
+    server.start()
+    try:
+        assert server.running
+    finally:
+        server.stop()

@@ -662,7 +662,7 @@ void Impl::on_data(SStream* s, int32_t id, const uint8_t* data, size_t len) {
     nghttp2_session_consume(ng, id, len);
     return;
   }
-  if (s->over_cap) {
+  if (s->body_refused) {
     nghttp2_session_consume_connection(ng, len);
     return;
   }
@@ -679,7 +679,7 @@ void Impl::on_data(SStream* s, int32_t id, const uint8_t* data, size_t len) {
     s->unconsumed += len;
     s->conn_owed += len;
     if (!s->resp_started) {
-      s->over_cap = true;
+      s->body_refused = true;
       settle(s);
     } else {
       s->discard = true;
@@ -703,9 +703,9 @@ void Impl::on_data(SStream* s, int32_t id, const uint8_t* data, size_t len) {
 
 void Impl::settle(SStream* s) {
   bool abandoned = !s->ex || s->discard;
-  if (abandoned || s->over_cap) consume_connection(s, s->conn_owed);  // nobody will take the queued bytes
+  if (abandoned || s->body_refused) consume_connection(s, s->conn_owed);  // nobody will take the queued bytes
   if (s->unconsumed == 0) return;
-  if (!abandoned && s->over_cap) return;
+  if (!abandoned && s->body_refused) return;
   if (!abandoned && s->ex->body_queued() > cfg.limits.body_high_water) return;
   nghttp2_session_consume_stream(ng, s->id, s->unconsumed);
   s->unconsumed = 0;

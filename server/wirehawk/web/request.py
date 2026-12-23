@@ -327,7 +327,8 @@ class Request:
 
         It bounds a stall, not the whole upload: every received piece starts
         it again. It applies from the next read on that has to wait. A read
-        that times out raises :class:`wirehawk.exceptions.ReadTimeout`.
+        that times out raises :class:`wirehawk.exceptions.ReadTimeout`; the
+        handler can still answer, and gets a 408 sent if it lets the error pass.
         """
         self._channel.exchange.set_body_read_timeout(check_timeout("body_read_timeout", seconds))
 

@@ -37,7 +37,6 @@ class H1ServerConn final : public ServerConnection,
   void abort_file(const std::weak_ptr<FileBody>& file);
   void send_end(H1Exchange* ex, Headers trailers, Exchange::DoneCb done);
   void body_wanted(H1Exchange* ex);
-  void body_timed_out(H1Exchange* ex);
   void body_rejected(H1Exchange* ex);
   void abort_exchange(H1Exchange* ex);
   void upgrade_websocket(H1Exchange* ex, Headers headers, WsOptions opts, Exchange::WsCb cb);
@@ -209,10 +208,6 @@ class H1Exchange final : public Exchange {
   void on_body_read() override {
     auto c = conn_;
     c->body_wanted(this);
-  }
-  void on_body_timeout() override {
-    auto c = conn_;
-    c->body_timed_out(this);
   }
   void on_body_rejected() override {
     auto c = conn_;

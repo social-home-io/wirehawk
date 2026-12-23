@@ -176,12 +176,13 @@ class InvalidURL(InvalidRequestError):
 
 
 class BindError(WirehawkError, OSError):
-    """A server could not listen on a configured address.
+    """A server could not listen on a configured address, or not resolve its host name.
 
     An :class:`OSError` with ``errno`` (``EADDRINUSE``, ``EACCES``, ...) and
     ``strerror`` (the address and the system's message) set. For a missing
     permission too it is this class, not :class:`PermissionError`: check
-    ``errno``.
+    ``errno``. A name that doesn't resolve has ``EADDRNOTAVAIL`` and the
+    resolver's error as ``__cause__``.
     """
 
 

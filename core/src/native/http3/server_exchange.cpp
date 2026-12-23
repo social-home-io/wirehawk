@@ -71,11 +71,6 @@ void H3Exchange::on_body_consumed(size_t n) {
   c->ex_body_consumed(this, n);
 }
 
-void H3Exchange::on_body_timeout() {
-  auto c = conn;
-  c->stop_reading(this);
-}
-
 void H3Exchange::on_body_rejected() {
   auto c = conn;
   c->ex_body_rejected(this);
@@ -337,7 +332,7 @@ void H3ServerConn::ex_body_rejected(H3Exchange* ex) {
     stop_reading(ex);
     return;
   }
-  ex->over_cap = true;  // the handler answers
+  ex->body_refused = true;  // the handler answers
   release_body_credit(ex);
 }
 
