@@ -1,0 +1,57 @@
+"""The client's address behind trusted reverse proxies (``X-Forwarded-For``)."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address
+
+__all__ = ["client_ip"]
+
+
+def _parse(text: str) -> IPv4Address | IPv6Address | None:
+    """An address without its zone, an IPv4-mapped one as IPv4; ``None`` if it is none."""
+    try:
+        ip = ip_address(text.partition("%")[0])
+    except ValueError:
+        return None
+    return (ip.ipv4_mapped or ip) if isinstance(ip, IPv6Address) else ip
+
+
+def _parse_entry(entry: str) -> IPv4Address | IPv6Address | None:
+    """An entry of the header: an address, or as some proxies write it ``IPv4:port`` or ``[IPv6]:port``."""
+    entry = entry.strip(" \t")
+    if entry.startswith("["):
+        host, bracket, port = entry[1:].partition("]")
+        if not bracket or ":" not in host or (port and not port.startswith(":")):
+            return None
+        port = port[1:] if port else "0"
+    elif entry.count(":") == 1:
+        host, _, port = entry.partition(":")
+    else:
+        return _parse(entry)
+    return _parse(host) if port.isascii() and port.isdigit() else None
+
+
+def client_ip(
+    peer: str, forwarded: Sequence[str], trusted: Sequence[IPv4Network | IPv6Network]
+) -> IPv4Address | IPv6Address:
+    """The first address that is no trusted proxy, seen from this server.
+
+    Each proxy appends the address it was called from, so only the right end
+    of the list is reliable: everything left of the first untrusted address is
+    what that client claimed.
+    """
+    ip = _parse(peer)
+    if ip is None:  # not reachable: the engine reports numeric addresses
+        raise ValueError(f"not an IP address: {peer!r}")
+    if not any(ip in network for network in trusted):
+        return ip
+    # Several header lines are one list (RFC 9110, section 5.3).
+    for entry in reversed(",".join(forwarded).split(",")) if forwarded else ():
+        hop = _parse_entry(entry)
+        if hop is None:
+            break  # nothing beyond it can be trusted: the last proxy stands for the client
+        ip = hop
+        if not any(ip in network for network in trusted):
+            break
+    return ip

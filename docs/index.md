@@ -113,6 +113,7 @@ aiohttp-migration
 destinations
 requests
 views
+protection
 logging
 defaults
 ```

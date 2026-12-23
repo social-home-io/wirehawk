@@ -305,6 +305,9 @@ def test_middleware():
 :::
 ::::
 
+For a middleware that uses `request.client_ip`, also pass
+`app=Application(config=ServerConfig(trusted_proxies=["10.0.0.0/8"]))`.
+
 You can also pass an application, route parameters and a request body.
 
 ```python

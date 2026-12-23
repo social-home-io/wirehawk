@@ -115,20 +115,27 @@ def ip_version(host: str) -> int | None:
         return None
 
 
-def _network(value: str | IPv4Network | IPv6Network) -> IPv4Network | IPv6Network:
+def _network(name: str, value: str | IPv4Network | IPv6Network) -> IPv4Network | IPv6Network:
     if not isinstance(value, (str, IPv4Network, IPv6Network)):  # ip_network() also takes numbers and bytes
-        raise TypeError(f"exempt_clients: expected a network such as '10.0.0.0/8', got {value!r}")
+        raise TypeError(f"{name}: expected a network such as '10.0.0.0/8', got {value!r}")
     try:
         network = ip_network(value)
     except ValueError as exc:
-        raise ValueError(f"exempt_clients: {exc}") from None
+        raise ValueError(f"{name}: {exc}") from None
     if isinstance(network, IPv6Network):
         if network.network_address.scope_id is not None:
-            raise ValueError(f"exempt_clients: a network has no zone: {value}")
+            raise ValueError(f"{name}: a network has no zone: {value}")
         mapped = network.network_address.ipv4_mapped
         if mapped is not None and network.prefixlen >= 96:  # the server sees these peers as IPv4
             return IPv4Network((mapped, network.prefixlen - 96))
     return network
+
+
+def networks(name: str, values: Sequence[str | IPv4Network | IPv6Network]) -> tuple[IPv4Network | IPv6Network, ...]:
+    """The networks of the option ``name``, IPv4-mapped ones as IPv4."""
+    if isinstance(values, str):
+        raise TypeError(f"{name} must be a sequence of networks, not a string")
+    return tuple(_network(name, value) for value in values)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -184,8 +191,8 @@ class ServerLimits:
     #: before the TLS handshake. 0 = off.
     max_connections_per_client: int = 0
     client_ipv6_prefix: int = 64
-    #: Networks and addresses without a per-client limit, such as a reverse
-    #: proxy's, from whose address all of its clients connect.
+    #: Networks and addresses without a per-client limit. The
+    #: ``ServerConfig.trusted_proxies`` have none either.
     exempt_clients: Sequence[str | IPv4Network | IPv6Network] = ()
 
     def __post_init__(self) -> None:
@@ -195,9 +202,7 @@ class ServerLimits:
             _positive(name, getattr(self, name), allow_zero=True)
         if not 1 <= self.client_ipv6_prefix <= 128:
             raise ValueError(f"client_ipv6_prefix must be in [1, 128], got {self.client_ipv6_prefix!r}")
-        if isinstance(self.exempt_clients, str):
-            raise TypeError("exempt_clients must be a sequence of networks, not a string")
-        object.__setattr__(self, "exempt_clients", tuple(map(_network, self.exempt_clients)))
+        object.__setattr__(self, "exempt_clients", networks("exempt_clients", self.exempt_clients))
 
     def to_native(self) -> _core.ServerLimits:
         n = _core.ServerLimits()
@@ -488,12 +493,18 @@ class ServerConfig:
     #: them. Normalized to a tuple of ``(name, value)`` pairs.
     error_headers: Mapping[str, str] | Sequence[tuple[str, str]] = ()
 
+    #: Reverse proxies whose ``X-Forwarded-For`` counts for
+    #: ``Request.client_ip``: networks and addresses. Only list proxies that
+    #: set or extend the header themselves. Empty: nobody's is believed.
+    trusted_proxies: Sequence[str | IPv4Network | IPv6Network] = ()
+
     #: Default bytes per file response chunk, including static files.
     file_chunk_size: int = DEFAULT_FILE_CHUNK_SIZE
 
     def __post_init__(self) -> None:
         validate_chunk_size(self.file_chunk_size, "file_chunk_size")
         object.__setattr__(self, "error_headers", _error_headers(self.error_headers))
+        object.__setattr__(self, "trusted_proxies", networks("trusted_proxies", self.trusted_proxies))
         if not self.listen:
             raise ValueError("at least one ListenConfig is required")
         if not (self.http1.enabled or self.http2.enabled or self.uses_http3):
@@ -529,7 +540,10 @@ class ServerConfig:
 
     def to_native(self) -> _core.ServerConfig:
         n = _core.ServerConfig()
-        n.limits = self.limits.to_native()
+        limits = self.limits.to_native()
+        # All clients of a proxy connect from its address.
+        limits.exempt_clients = [*limits.exempt_clients, *map(str, self.trusted_proxies)]
+        n.limits = limits
         n.timeouts = self.timeouts.to_native()
         n.http1 = self.http1.to_native()
         n.http2 = self.http2.to_native()
