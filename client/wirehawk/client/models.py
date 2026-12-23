@@ -14,11 +14,12 @@ from typing import TYPE_CHECKING, Any, Literal, Self
 from wirehawk.exceptions import WirehawkError
 from wirehawk.http import URL, Address, Headers, SetCookie, http_version_label, reason_phrase
 from wirehawk.http.charset import text_codec
+from wirehawk.http.url import _display_url
 from wirehawk.json import JSONCodec, default_codec
 from wirehawk.tls import TLSInfo
 
 from ._upload import UploadBody
-from .config import HTTPVersion, Timeout
+from .config import HTTPVersion, Timeout, _repr_with_url
 
 if TYPE_CHECKING:
     from wirehawk._runtime import LoopBridge
@@ -44,12 +45,16 @@ _CHARSET_RE = re.compile(r"charset\s*=\s*\"?([\w.:-]+)\"?", re.IGNORECASE)
 
 @dataclass(slots=True)
 class Request:
-    """A request about to be sent (mutable until it is sent)."""
+    """A request about to be sent (mutable until it is sent).
+
+    ``repr()`` shows ``url`` without credentials, query and fragment, masks
+    credentials and cookies in ``headers`` and leaves ``content`` out.
+    """
 
     method: str
-    url: URL
+    url: URL = field(repr=False)  # shown by __repr__
     headers: Headers = field(default_factory=Headers)
-    content: bytes | UploadBody | None = None
+    content: bytes | UploadBody | None = field(default=None, repr=False)
     timeout: Timeout | None = None
     http_version: HTTPVersion | None = None
     #: Open a new connection for this request alone and close it afterwards.
@@ -57,6 +62,9 @@ class Request:
 
     def __post_init__(self) -> None:
         self.method = self.method.upper()
+
+    def __repr__(self) -> str:
+        return _repr_with_url(self, "url")
 
 
 class HTTPStatusError(WirehawkError):
@@ -213,10 +221,15 @@ class Response:
         return self.status_code < 400
 
     def raise_for_status(self) -> Self:
+        """Raise :class:`HTTPStatusError` for a 4xx or 5xx status, otherwise return the response.
+
+        The message shows the URL without credentials, query and fragment;
+        the error's ``request.url`` has all of it.
+        """
         if self.status_code >= 400:
             kind = "Client error" if self.status_code < 500 else "Server error"
             raise HTTPStatusError(
-                f"{kind} '{self.status_code} {self.reason_phrase}' for url '{self.url}'",
+                f"{kind} '{self.status_code} {self.reason_phrase}' for url '{_display_url(self.url)}'",
                 request=self.request,
                 response=self,
             )

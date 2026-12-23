@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import format_datetime
 from typing import Literal
@@ -98,7 +98,8 @@ def _parse_max_age(value: str) -> int | None:
         return None
     if value[0] == "-":
         return 0  # "expire now"; any non-positive age means the same
-    # Never convert hundreds of digits: anything this long is over the limit.
+    # Never convert hundreds of digits: anything this long is over the limit. Leading zeros don't count.
+    digits = digits.lstrip("0") or "0"
     return MAX_AGE_LIMIT if len(digits) > 9 else min(int(digits), MAX_AGE_LIMIT)
 
 
@@ -111,7 +112,7 @@ class SetCookie:
     """
 
     name: str
-    value: str
+    value: str = field(repr=False)  # often a session token: compared, never shown
     expires: datetime | None = None
     max_age: int | None = None
     domain: str | None = None

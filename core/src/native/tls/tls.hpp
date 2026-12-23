@@ -3,6 +3,8 @@
 
 #include <openssl/ssl.h>
 
+#include <atomic>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -42,7 +44,8 @@ struct TlsOptions {
   int max_version = 0;  // 0 = highest supported
   std::string ciphers;  // TLS <= 1.2 cipher list; TLS 1.3 suites are fixed
   std::vector<std::string> alpn;  // preference order
-  std::string keylog_file;        // NSS key log (debugging only)
+  // NSS key log (debugging only): a private regular file, see open_keylog().
+  std::string keylog_file;
   bool quic = false;              // configure for QUIC (ngtcp2)
 };
 
@@ -72,6 +75,12 @@ class TlsContext : public std::enable_shared_from_this<TlsContext> {
   // Post-handshake checks (certificate pinning).
   bool verify_peer(SSL* ssl, Error& err) const;
 
+  // Append one line to the key log, if there is one. Any thread, never throws.
+  void write_keylog(const char* line) const noexcept;
+  // End the key log for good and close its file, though connections or Python
+  // objects may keep the context alive. TLS works on, unlogged. Any thread, idempotent.
+  void stop_keylog() noexcept;
+
   static TlsInfo info(SSL* ssl);
   static std::string last_error_string();
 
@@ -79,6 +88,16 @@ class TlsContext : public std::enable_shared_from_this<TlsContext> {
   TlsContext() = default;
   SSL_CTX* ctx_ = nullptr;
   TlsOptions opts_;
+  void close_keylog() const noexcept;
+  // Set once in create(), back to -1 when closed.
+  mutable std::atomic<int> keylog_fd_{-1};
+  // Bit 0: stopped. Above it: how many threads are in write_keylog(). The file
+  // is closed when it is stopped and nobody writes, by stop_keylog() or by the
+  // last writer, so a line never goes to a descriptor that was closed and
+  // reused. No lock: one held by another thread at fork() would stay locked in
+  // the child. A writer counted at fork() stays counted there, which only
+  // leaves the child's descriptor open until the context goes.
+  mutable std::atomic<uint32_t> keylog_state_{0};
   std::vector<std::string> alpn_wire_;
   std::vector<std::string> pins_raw_;  // decoded 32-byte digests
 

@@ -10,7 +10,7 @@ from typing import TypedDict, Unpack
 
 from wirehawk import _core
 from wirehawk._runtime import EngineProvider, abandon_after_fork, on_fork_child
-from wirehawk.tls import TLSConfig
+from wirehawk.tls import StrPath, TLSConfig
 
 from .addresses import AddressFilter, Resolver
 from .config import ClientConfig, HTTPVersion, Limits, ProxyConfig, TLSContextCache, resolve_config
@@ -96,7 +96,7 @@ class ConnectionPoolOptions(TypedDict, total=False):
     io_threads: int | None
     address_filter: AddressFilter | None
     resolver: Resolver | NativeResolver | None
-    verify: bool | str
+    verify: bool | StrPath
     cert: str | tuple[str, str] | tuple[str, str, str]
 
 
@@ -167,9 +167,13 @@ class ConnectionPool:
     def _detach(self, *, at_exit: bool = False) -> list[PoolGroup]:
         with self._pool_lock:
             if at_exit:
-                self._released_at_exit = True
+                self._released_at_exit = True  # may still be used: keeps its TLS contexts
             else:
                 self._closed = True
+                # Permanent: ends the key logs and closes their files now, whatever still refers to a
+                # context (connections shutting down, a kept WebSocket or traceback), and drops the key
+                # material of the unused ones. Not for borrowers, nor at exit: the pool goes on there.
+                self._tls_contexts.clear()
             groups = list(self._groups.values())
             self._groups.clear()
             return groups

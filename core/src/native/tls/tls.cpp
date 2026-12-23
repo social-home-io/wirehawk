@@ -11,16 +11,22 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
-#include <cstdio>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <mutex>
 #include <sstream>
+#include <system_error>
+#include <utility>
 
 #if defined(_WIN32)
 #include <windows.h>
 #include <wincrypt.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
+#include <unistd.h>
 #endif
 
 namespace wh {
@@ -129,15 +135,49 @@ int ctx_index() {
   return idx;
 }
 
-std::mutex g_keylog_mu;
 void keylog_cb(const SSL* ssl, const char* line) {
   auto* tc = static_cast<const TlsContext*>(SSL_CTX_get_ex_data(SSL_get_SSL_CTX(ssl), ctx_index()));
-  if (!tc || tc->options().keylog_file.empty()) return;
-  std::lock_guard lk(g_keylog_mu);
-  if (FILE* f = std::fopen(tc->options().keylog_file.c_str(), "a")) {
-    std::fprintf(f, "%s\n", line);
-    std::fclose(f);
+  if (tc) tc->write_keylog(line);
+}
+
+// Open the key log for appending; -1 and `err` when it is refused. Whoever
+// reads the file can decrypt the traffic, so it must be a regular file that
+// only we can access. The checks look at the opened file, not at the path,
+// which could name another file by then. An existing file is never changed. A
+// new one that is refused (a file system may report access for others whatever
+// the mode) stays, empty: we could only remove it by its path.
+int open_keylog(const std::string& path, Error& err) {
+  auto refuse = [&](const std::string& why) {
+    err = Error::make(ErrorKind::tls, "cannot use keylog_file " + path + ": " + why);
+    return -1;
+  };
+#if defined(_WIN32)
+  return refuse("not supported on Windows");
+#else
+  // O_NONBLOCK: opening a FIFO must not wait for a reader (no effect on regular files).
+  constexpr int kFlags = O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+  int fd;
+  do {
+    fd = ::open(path.c_str(), kFlags, S_IRUSR | S_IWUSR);
+  } while (fd < 0 && errno == EINTR);
+  if (fd < 0) return refuse("cannot open: " + std::generic_category().message(errno));
+  struct stat st {};
+  const char* why = nullptr;
+  if (::fstat(fd, &st) != 0) {
+    why = "cannot check its permissions";
+  } else if (!S_ISREG(st.st_mode)) {
+    why = "not a regular file";
+  } else if (st.st_uid != ::geteuid()) {
+    why = "not owned by the user of this process";
+  } else if (st.st_nlink != 1) {
+    why = "it has another hard link";
+  } else if ((st.st_mode & (S_IRWXG | S_IRWXO)) != 0) {
+    why = "group or others have access to it (chmod 600)";
   }
+  if (!why) return fd;
+  ::close(fd);
+  return refuse(why);
+#endif
 }
 
 bool use_cert_and_key(SSL_CTX* ctx, X509* leaf, STACK_OF(X509)* chain, EVP_PKEY* key, Error& err) {
@@ -215,6 +255,18 @@ std::string wire_alpn(const std::vector<std::string>& protos) {
   return w;
 }
 
+// The option whose path has an embedded NUL, or nullptr. The C API would open
+// the file named by the part before it, one the caller did not name.
+const char* path_with_nul(const TlsOptions& o) {
+  const std::pair<const char*, const std::string&> paths[] = {
+      {"ca_file", o.ca_file},   {"ca_path", o.ca_dir},           {"cert_file", o.cert_file},
+      {"key_file", o.key_file}, {"pkcs12_file", o.pkcs12_file}, {"keylog_file", o.keylog_file},
+  };
+  for (const auto& [name, path] : paths)
+    if (path.find('\0') != std::string::npos) return name;
+  return nullptr;
+}
+
 }  // namespace
 
 int alpn_select_cb(SSL*, const unsigned char** out, unsigned char* outlen,
@@ -239,6 +291,35 @@ int alpn_select_cb(SSL*, const unsigned char** out, unsigned char* outlen,
 
 TlsContext::~TlsContext() {
   if (ctx_) SSL_CTX_free(ctx_);
+  close_keylog();  // nobody writes any more
+}
+
+void TlsContext::close_keylog() const noexcept {
+#if !defined(_WIN32)
+  const int fd = keylog_fd_.exchange(-1);
+  if (fd >= 0) ::close(fd);
+#endif
+}
+
+void TlsContext::stop_keylog() noexcept {
+  if ((keylog_state_.fetch_or(1) >> 1) == 0) close_keylog();  // else the last writer does it
+}
+
+void TlsContext::write_keylog(const char* line) const noexcept {
+#if !defined(_WIN32)
+  if ((keylog_state_.fetch_add(2) & 1) == 0) {  // not stopped: the file stays open until we leave
+    const int fd = keylog_fd_.load();
+    // One write per line: with O_APPEND, lines of other threads, contexts and
+    // processes never mix with it. A failure (disk full) must not break the handshake.
+    char newline = '\n';
+    const iovec parts[] = {{const_cast<char*>(line), std::strlen(line)}, {&newline, 1}};
+    while (::writev(fd, parts, 2) < 0 && errno == EINTR) {
+    }
+  }
+  if (keylog_state_.fetch_sub(2) == 3) close_keylog();  // stopped meanwhile, and we were the last
+#else
+  (void)line;
+#endif
 }
 
 std::string TlsContext::last_error_string() {
@@ -255,6 +336,11 @@ std::string TlsContext::last_error_string() {
 
 std::shared_ptr<TlsContext> TlsContext::create(const TlsOptions& o, Error& err) {
   ERR_clear_error();
+  // First, and also for options this context does not use: no file is opened before.
+  if (const char* name = path_with_nul(o)) {
+    err = Error::make(ErrorKind::tls, std::string("invalid ") + name + ": the path contains a NUL byte");
+    return nullptr;
+  }
   std::shared_ptr<TlsContext> tc(new TlsContext());
   tc->opts_ = o;
   SSL_CTX* ctx = SSL_CTX_new(TLS_method());
@@ -271,7 +357,6 @@ std::shared_ptr<TlsContext> TlsContext::create(const TlsOptions& o, Error& err) 
     err = tls_err("invalid cipher list");
     return nullptr;
   }
-  if (!o.keylog_file.empty()) SSL_CTX_set_keylog_callback(ctx, keylog_cb);
 
   // ---- trust anchors
   bool need_trust = o.server ? (o.client_auth != "none") : o.verify;
@@ -362,6 +447,13 @@ std::shared_ptr<TlsContext> TlsContext::create(const TlsOptions& o, Error& err) 
       return nullptr;
     }
     tc->pins_raw_.emplace_back(reinterpret_cast<char*>(out), outlen);
+  }
+
+  if (!o.keylog_file.empty()) {  // last: a context that fails creates no file
+    const int fd = open_keylog(o.keylog_file, err);
+    if (fd < 0) return nullptr;
+    tc->keylog_fd_ = fd;
+    SSL_CTX_set_keylog_callback(ctx, keylog_cb);
   }
   return tc;
 }

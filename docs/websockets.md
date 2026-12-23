@@ -87,6 +87,11 @@ async def main():
 asyncio.run(main())
 ```
 
+The handshake never takes credentials from the URL, neither from `ws://` or
+`wss://` nor from `http://` or `https://` ones: `user:password@` is left out and
+no `Authorization` header is made from it. Pass the header yourself:
+`client.websocket(url, headers={"Authorization": "Bearer ..."})`.
+
 For longer sessions, use `async for msg in ws` or `for msg in ws`. Iteration
 ends on `CLOSE`, `CLOSING`, `CLOSED` or `ERROR`. Check `ws.exception()` and
 `ws.close_code` afterward to diagnose failures.

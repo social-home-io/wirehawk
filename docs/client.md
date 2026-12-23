@@ -339,6 +339,82 @@ with SyncClient(base_url="https://internal.example", verify="ca.pem", cert=("cli
     c.post("/items", json={"name": "x"})
 ```
 
+`verify=` takes the path of a CA file (a string or `Path`), `True` or `False`, on
+both clients and `ConnectionPool`. It changes the TLS settings of `config=` or
+`tls=`, whichever the client uses:
+
+| `verify=` | Certificate verification | CA file |
+|---|---|---|
+| a path | On, also if the settings turn it off | This one |
+| `True` | On | As in the settings |
+| `False` | Off | Kept, but not used |
+
+The other settings, such as `check_hostname`, `use_system_store` and
+`pinned_sha256`, stay as they are. An empty path, such as from an unset
+environment variable, raises `ValueError`, and any other value `TypeError`.
+
+The path is used as given, without trimming spaces. A string or `Path` ends up
+unchanged in `config.tls.ca_file`. Any other path object (`os.PathLike[str]`,
+including your own subclass of `Path`) is asked for its path once, when the client
+or pool is created, and is stored as that string.
+
+A CA, certificate or key file that can't be used raises `TLSError` on the first
+request. So does any path in `TLSConfig` that contains a NUL byte, in a server
+when it starts, even if the setting isn't used otherwise.
+
+(tls-key-log)=
+### TLS key log
+
+To decrypt captured traffic with a tool such as Wireshark, set
+`TLSConfig.keylog_file`. The secrets of every TLS session, HTTP/3 included, are
+appended to that file. It is off by default. Use it for debugging only: whoever
+reads the file can decrypt the traffic. It works the same with `SyncClient`,
+`AsyncClient` and the `TLSConfig` of a server listener.
+
+```python
+from wirehawk.client import SyncClient
+from wirehawk.tls import TLSConfig
+
+# mkdir -m 700 ~/tls-debug
+with SyncClient(tls=TLSConfig(keylog_file="/home/me/tls-debug/keys.log")) as c:
+    c.get("https://example.com/")
+```
+
+Put the file in a folder that only you can access, and delete it afterwards. A
+new file is created with mode 0600; the umask can only restrict that further. An
+existing one is appended to. It must be a regular file that belongs to the user
+of the process, has no other hard links and gives neither group nor others any
+access (`chmod 600 keys.log`). A symbolic link, directory, FIFO or device is
+refused. Wirehawk never changes the permissions of an existing file or truncates
+it.
+
+Some file systems report group or other access even when Wirehawk requests
+mode 0600, or a different owner for a file it has just created. Wirehawk
+refuses the file before writing any secrets. A newly created file can remain
+empty on disk. Wirehawk leaves it in place because the path could already
+refer to a different file. Choose a private directory on a file system that
+enforces owner-only access.
+
+A file that is refused or can't be opened raises `TLSError`: in a client on the
+first request, in a server when it starts or reloads its certificates. The file
+stays open as long as its TLS settings are in use, so a file moved or deleted
+meanwhile still gets the secrets. A failed write, such as on a full disk, doesn't
+affect the connection.
+
+Closing a client ends its log even if you keep a closed WebSocket or an
+exception's traceback. With a shared `ConnectionPool`, logging ends when you
+call `pool.close()`. Closing a single borrower leaves the pool running. The
+file closes as soon as any line already being written is finished. A handshake
+in progress at close may go unlogged.
+
+After `fork()`, the child inherits a write-only file descriptor for any open
+log. Closing the child's copy of the client or pool normally releases it.
+If another thread was writing a line during the fork, the descriptor can stay
+open until the child releases the TLS context. If the fork happened while
+that thread was creating a context, the pool may not yet know about the
+descriptor. In either case the child can retain the descriptor until it exits
+or calls `exec`. To avoid inheriting log files, start TLS logging after the fork.
+
 ## Async requests, downloads and WebSockets
 
 See [WebSockets](websockets.md) for receive timeouts, heartbeat settings and close codes.

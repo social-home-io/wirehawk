@@ -20,7 +20,7 @@ def generate() -> str:
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "_core.pyi"
         subprocess.run(
-            [sys.executable, "-m", "nanobind.stubgen", "-q", "-m", "wirehawk._core", "-o", str(out)], check=True
+            [sys.executable, "-m", "nanobind.stubgen", "-q", "-P", "-m", "wirehawk._core", "-o", str(out)], check=True
         )
         text = out.read_text()
     # Build-specific values must not end up in the committed stub.

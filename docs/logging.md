@@ -76,3 +76,31 @@ without a traceback. The same goes for an exception group, as
 `asyncio.TaskGroup` raises, that holds nothing else. A `ConnectionClosedError` from another connection, such
 as an outgoing request of the handler, is logged as an error and answered with
 500 as usual.
+
+(secrets-in-output)=
+## Secrets in messages and representations
+
+Objects end up in logs through `repr()`, f-strings and tracebacks. These leave
+secrets out, for both the sync and the async form:
+
+| Output | Shown | Hidden |
+|---|---|---|
+| Message of `raise_for_status()` | Status and URL | Credentials, query and fragment of the URL |
+| `repr()` of a client `Request` | Method, URL, headers and options | The same parts of the URL, the values of the header fields below, `content` |
+| `repr()` of `Headers` (client and server) | All names, other values | Values of `Authorization`, `Proxy-Authorization`, `Cookie` and `Set-Cookie`, as `***` |
+| `repr()` of `Cookie` and `SetCookie` | Name and attributes | `value` |
+| `repr()` of `ClientConfig` | `base_url` and other options | Credentials, query and fragment of `base_url`, all `headers` |
+| `repr()` of `ProxyConfig` | `url` | Credentials, query and fragment of `url`, all `headers` |
+| `repr()` of `TLSConfig` | File names and options | Passwords, `key_data`, `pkcs12_data` and `cert_data`, which can hold a private key |
+
+If a configured URL is malformed, more of it may be hidden. Only the output
+changes: the attributes, `dataclasses.asdict()`, comparisons and what is sent
+have the full values, so `error.request.url` is the complete URL.
+
+This doesn't make an object safe to log in every case. Still shown are:
+
+- the path of a URL, which can hold a token;
+- header fields with other names, such as `X-Api-Key`;
+- the query in the `repr()` of a `URL` and of a server request, and everything
+  in `str(url)`;
+- anything you log yourself, such as `dict(headers)` or `headers.multi_items()`.

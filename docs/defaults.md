@@ -25,9 +25,23 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   `WebSocketConfig(allowed_origins={"https://app.example"})` (a handshake
   with another `Origin` gets 403; one without `Origin`, from a non-browser
   client, is accepted) or check `request.headers["Origin"]` themselves.
-* **Client:** credentials and cookies never follow a redirect to another
-  origin; request method, target and host are validated for every protocol;
-  buffered response bodies are capped by `Limits.max_response_body` and
+* **Client:** credentials and cookies passed with a request (`auth=`,
+  `cookies=`, the `Authorization` and `Cookie` headers) are dropped on a
+  redirect to another origin (scheme, host or port), while the cookie jar
+  chooses its [cookies for the new URL](cookies-across-redirects). Other
+  headers, such as `X-Api-Key`, are sent there too.
+  The client removes credentials from a request URL (`https://user:pw@host/`)
+  and uses them for Basic auth unless the request has its own `Authorization`
+  header. It ignores credentials in a redirect's `Location`.
+
+  With `base_url`, a relative reference that parses with credentials
+  (`//user:pw@host/x`) raises `InvalidRequestError`. Text that looks like
+  credentials in a path is sent as part of the path. For example, with
+  `base_url="https://api.example.com/v1"`, the input `user:pw@host/x` requests
+  `https://api.example.com/v1/user:pw@host/x`. Keep secrets out of paths.
+
+  The request method, target and host are validated for every protocol.
+  Buffered response bodies are capped by `Limits.max_response_body` and
   decompressed bodies by `Limits.max_decompressed_body` (256 MiB each by
   default; stream larger downloads). The cookie jar parses `Set-Cookie` per RFC 6265
   (unknown attributes ignored, lifetimes capped at 400 days), refuses
@@ -36,8 +50,63 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   per domain and 3000 in total. It has no Public Suffix List: other shared
   suffixes (`github.io`, ...) are not recognised. Cookies given without a
   domain (`SyncClient(cookies={...})` / `AsyncClient(cookies={...})`, `client.cookies.set(name, value)`) belong
-  to the host of `base_url` (or of the first request) and are only sent
-  there; `cookie_jar=False` turns the jar off.
+  to the host of `base_url`, otherwise to the host of the first request the
+  client sends (before any redirect), and are only sent there, over https only
+  if that URL is https. The first request decides this even if the jar is
+  empty at that time, and `client.cookies.clear()` doesn't change it. It also
+  decides if it fails: the jar is bound when the headers are prepared, before
+  the lookup, the `address_filter` and the connection, so a refused or
+  unreachable URL still becomes the origin. If the first URL is not yours to
+  choose, bind the jar up front, with `base_url` or
+  `client.cookies.bind(URL.parse("https://api.example.com"))`, or name the host
+  with `domain=` (and `secure=True` for https only). With a
+  client that talks to several hosts, such as the shared
+  `SyncClient.default()` / `AsyncClient.default()`, set the cookies of other
+  hosts with `domain=`:
+  `client.cookies.set(name, value, domain="other.example")` (its subdomains get
+  the cookie too).
+
+  `client.cookies.origin` is `None` until the jar is bound. It then holds
+  the scheme, host and port of the original URL. It preserves a trailing
+  dot in the host. Cookie matching ignores that dot, so `example.com.` and
+  `example.com` match the same cookies.
+
+  A standalone `CookieJar` binds when you call `bind(url)` or first look up
+  a URL with a usable host. For `/path` and `http://./`, the host is empty
+  after removing a trailing dot. Both `cookies_for(url)` and `header_for(url)`
+  return no cookies and leave the binding unchanged in these cases.
+
+  A client's first request to `http://./` binds the jar to `.` before any
+  redirect. The jar then never sends cookies set without a domain. The same
+  applies if you explicitly bind to `http://./` or to a path such as
+  `URL.parse("api.example.com")`. Pass a full URL to `bind()`.
+
+  The `path=` and `secure=True` arguments to `client.cookies.set()` apply
+  before and after the first request. Cookies with the same name and
+  different paths are separate. `client.cookies.get(name)` returns the
+  first in the jar.
+  `cookie_jar=False` turns the jar off.
+
+  (cookies-across-redirects)=
+  *Cookies across redirects:* for every request, redirects included, the jar
+  selects cookies by host (or `Domain`), path and `Secure`. As in browsers
+  (RFC 6265), the port doesn't count: another port of the same host gets the
+  jar's cookies, also those given without a domain, although it is another
+  origin and gets no credentials. A `Secure` cookie is not sent over http, a
+  cookie without a domain not to other hosts, and one with a domain also to its
+  subdomains. If a service on another port must not see the cookies, turn the
+  jar off, or turn redirects off (`follow_redirects=False`) and use a separate
+  client for that service. Both clients do the same.
+
+  *Caps:* the limits of 50 and 3000 cookies count stored cookies. Cookies given
+  without a domain wait, in any number, until the jar is bound to its host;
+  then they are stored one after another and the caps apply: of 60, the 50
+  newest are kept and sent. With `base_url` they are bound from the start.
+  Cookies set with `domain=` are stored, and capped, at once.
+* **Secrets in output:** error messages of `raise_for_status()` and the
+  `repr()` of requests, headers, cookies and configuration leave out
+  credentials; see [what is hidden](secrets-in-output). `TLSConfig.keylog_file`
+  is off by default and only writes to a [private file](tls-key-log).
 * **URLs** are parsed as browsers parse them (the WHATWG URL Standard, with
   the bundled [ada](https://github.com/ada-url/ada) parser), so a URL reaches
   the host a browser would: `\` reads as `/` in http(s) URLs

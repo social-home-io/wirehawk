@@ -9,18 +9,23 @@ import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from enum import IntEnum
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlsplit
 
 from wirehawk import _core
 from wirehawk._files import DEFAULT_FILE_CHUNK_SIZE, validate_chunk_size
 from wirehawk.http import Headers, HeadersInput
+from wirehawk.http.url import _display_url
 from wirehawk.json import JSONCodec, default_codec
 from wirehawk.tls import TLSConfig
 from wirehawk.websocket import WebSocketConfig
 
 from .addresses import AddressFilter, Resolver
 from .resolver import NativeResolver
+
+if TYPE_CHECKING:
+    from _typeshed import DataclassInstance
 
 __all__ = [
     "ClientConfig",
@@ -45,6 +50,22 @@ class HTTPVersion(IntEnum):
 
 #: The longest timeout sent to the native layer; ``None`` (no timeout) means this too.
 NO_TIMEOUT = 365 * 24 * 3600.0
+
+
+def _repr_with_url(obj: DataclassInstance, url_field: str) -> str:
+    """The ``repr()`` a dataclass generates, with the URL in ``url_field`` as :func:`_display_url` shows it.
+
+    Mark that field ``repr=False``: the ``__repr__`` generated for a dataclass
+    that inherits it then leaves it out.
+    """
+    shown = []
+    for f in fields(obj):
+        if f.name == url_field:
+            url = getattr(obj, f.name)
+            shown.append(f"{f.name}={None if url is None else _display_url(url)!r}")
+        elif f.repr:
+            shown.append(f"{f.name}={getattr(obj, f.name)!r}")
+    return f"{type(obj).__qualname__}({', '.join(shown)})"
 
 
 def _phase(seconds: float | None) -> float:
@@ -162,12 +183,16 @@ class ProxyConfig:
 
     A URL without a scheme (``proxy.local:3128``) means ``http://``. TLS to the
     proxy itself (``https://``) is not supported and raises ``ValueError``.
+    ``repr()`` shows ``url`` without credentials and leaves ``headers`` out.
     """
 
-    url: str
+    url: str = field(repr=False)  # shown by __repr__
     #: Extra headers for the proxy. Only ``Proxy-Authorization`` is supported
     #: (it overrides credentials in ``url``); anything else raises ``ValueError``.
-    headers: Mapping[str, str] = field(default_factory=dict)
+    headers: Mapping[str, str] = field(default_factory=dict, repr=False)
+
+    def __repr__(self) -> str:
+        return _repr_with_url(self, "url")
 
     def __post_init__(self) -> None:
         unsupported = sorted(k for k in self.headers if k.lower() != "proxy-authorization")
@@ -236,8 +261,8 @@ class TLSContextCache:
 
     Building a context loads the CA store and key material, so a client
     shares its contexts between all of its pools (one per proxy) instead of
-    building two or three per pool. Not thread-safe: the client fills it
-    while holding its pool lock.
+    building two or three per pool. Not thread-safe: the client fills and
+    clears it while holding its pool lock.
     """
 
     __slots__ = ("_contexts", "tls")
@@ -252,6 +277,18 @@ class TLSContextCache:
         if ctx is None:
             ctx = self._contexts[key] = self.tls.build(server=False, alpn=alpn, quic=quic)
         return ctx
+
+    def clear(self) -> None:
+        """Drop the contexts for good, and end their key logs.
+
+        A context lives on while a native pool, a connection, or an object that
+        refers to one (a WebSocket, the traceback of an error) needs it, but
+        it logs nothing any more and has closed its ``keylog_file``. A
+        handshake that is still running may therefore not be logged.
+        """
+        for context in self._contexts.values():
+            context._stop_keylog()
+        self._contexts.clear()
 
     def __len__(self) -> int:
         return len(self._contexts)
@@ -291,11 +328,13 @@ class ClientConfig:
     """Everything a :class:`~wirehawk.client.SyncClient` needs.
 
     All fields have production-ready defaults; pass a ``ClientConfig`` or the
-    same names as keyword arguments to the client constructor.
+    same names as keyword arguments to the client constructor. ``repr()``
+    shows ``base_url`` without credentials, query and fragment and leaves
+    ``headers`` out.
     """
 
-    base_url: str | None = None
-    headers: HeadersInput = None
+    base_url: str | None = field(default=None, repr=False)  # shown by __repr__
+    headers: HeadersInput = field(default=None, repr=False)
     timeout: Timeout = field(default_factory=Timeout)
     limits: Limits = field(default_factory=Limits)
     tls: TLSConfig = field(default_factory=TLSConfig)
@@ -359,6 +398,9 @@ class ClientConfig:
             isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not math.isfinite(ttl) or ttl < 0
         ):
             raise ValueError(f"dns_cache_ttl must be None or a finite number >= 0, not {ttl!r}")
+
+    def __repr__(self) -> str:
+        return _repr_with_url(self, "base_url")
 
     def default_headers(self) -> Headers:
         h = Headers(self.headers)
@@ -424,8 +466,18 @@ def resolve_config(config: ClientConfig | None, overrides: Mapping[str, Any]) ->
         if key == "verify":
             if isinstance(value, bool):
                 tls_changes["verify"] = value
-            else:
-                tls_changes["ca_file"] = value
+                continue
+            path = os.fspath(value) if isinstance(value, str | os.PathLike) else None
+            if not isinstance(path, str):
+                raise TypeError(
+                    "verify must be True, False or the path of a CA file (str or os.PathLike[str]), "
+                    f"not {type(value).__name__}"
+                )
+            if not path:  # TLSConfig takes it for "unset": the system store would replace an inherited CA
+                raise ValueError("verify must not be an empty path; use True to verify without a CA file of your own")
+            # Only a plain Path is kept as given: any other object could give another path, or none, later.
+            tls_changes["ca_file"] = value if type(value) is type(Path()) else path
+            tls_changes["verify"] = True  # a CA is there to be checked: the base may have turned it off
         elif key == "cert":
             if isinstance(value, tuple):
                 tls_changes["cert_file"] = value[0]

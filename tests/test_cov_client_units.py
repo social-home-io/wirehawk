@@ -559,6 +559,13 @@ def test_tls_contexts_are_built_once_per_client():
         client._pool_for(URL.parse("http://a.test/"))
         client._pool_for(URL.parse("http://b.test/"))  # same pool group
         assert len(client._pool._tls_contexts) == 2
+        # Released at interpreter exit, the pool may still be used: it keeps its contexts.
+        for group in client._pool._detach(at_exit=True):
+            group.close_sync()
+        assert len(client._pool._tls_contexts) == 2
+        client._pool_for(URL.parse("http://a.test/"))
+        assert len(client._pool._tls_contexts) == 2
+    assert len(client._pool._tls_contexts) == 0  # closed for good
 
 
 # =================================================================== config

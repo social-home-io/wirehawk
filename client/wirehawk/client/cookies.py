@@ -10,11 +10,13 @@ Limitations, by design (no bundled Public Suffix List):
   one such suffix should use one jar per tenant, or ``cookie_jar=False``.
 * Storage is capped (RFC 6265 section 6.1 minimums): 50 cookies per domain
   and 3000 in total by default; the least recently used cookies are evicted.
+  Cookies set without a domain are not capped while they wait for the jar's
+  origin; binding the jar stores them one after another, caps included.
 
 Cookies are indexed by domain: storing or looking up a cookie touches the
 request host's own domains (``a.b.example.com``, ``b.example.com``, ...),
 not the whole jar. A fully qualified host or domain (``example.com.``) is
-matched without its trailing dot.
+matched without its trailing dot. A dot on its own matches no cookies.
 """
 
 from __future__ import annotations
@@ -34,7 +36,7 @@ __all__ = ["Cookie", "CookieJar"]
 @dataclass(slots=True)
 class Cookie:
     name: str
-    value: str
+    value: str = field(repr=False)  # often a session token: compared, never shown
     domain: str
     path: str = "/"
     host_only: bool = True
@@ -132,15 +134,37 @@ def _secure_scheme(url: URL) -> bool:
 _Bucket = dict[tuple[str, str], Cookie]  # (path, name) -> cookie, one domain
 
 
+def _put(bucket: _Bucket, cookie: Cookie) -> bool:
+    """Add ``cookie`` as the last one of ``bucket``; ``True`` when it replaced one."""
+    key = (cookie.path, cookie.name)
+    old = bucket.pop(key, None)
+    if old is not None:
+        cookie.created = old.created  # RFC 6265 5.3 step 11.3
+    bucket[key] = cookie
+    return old is not None
+
+
 class CookieJar:
     """Thread-safe cookie storage keyed by (domain, path, name).
 
-    Cookies set without a domain (``CookieJar({"k": "v"})``, ``jar.set("k", "v")``,
-    ``SyncClient(cookies=...)``) belong to one origin: the client's ``base_url``,
-    otherwise the first URL a request goes to (see :meth:`bind`). They become
-    host-only cookies for that host (``Secure`` when it is https), so they are
-    never sent to another host, e.g. after a cross-origin redirect, nor over
-    plain http when they were given for an https origin.
+    Cookies set without a domain belong to a single host. Both
+    ``SyncClient`` and ``AsyncClient`` bind the jar to their ``base_url``
+    or to the first request when preparing its headers, even if the jar is
+    empty. Redirects do not change the binding. The jar also stays bound if
+    ``address_filter`` then refuses the request, or if name resolution or the
+    connection fails. If others choose the first URL, use ``base_url``,
+    :meth:`bind` or an explicit ``domain=`` (with ``secure=True`` for https
+    only) in advance.
+
+    A standalone jar binds on :meth:`bind` or the first lookup with a
+    nonempty host after stripping one trailing dot. Looking up ``http://./``
+    leaves the binding unchanged. A client's first request to that URL
+    binds the jar to ``.``, which matches no cookies.
+
+    The first binding survives :meth:`clear`. Cookies set without a domain
+    become host-only cookies (``Secure`` for an https origin). For other
+    hosts, pass ``domain=`` to :meth:`set`. The same ``path`` and ``secure``
+    restrictions apply before and after binding.
     """
 
     #: RFC 6265 section 6.1 minimum capacities.
@@ -160,8 +184,8 @@ class CookieJar:
         #: domain -> that domain's cookies.
         self._domains: dict[str, _Bucket] = {}
         self._count = 0
-        #: Domain-less cookies waiting for :meth:`bind`.
-        self._pending: dict[str, str] = dict(cookies or {})
+        #: Domain-less cookies waiting for :meth:`bind` (their ``domain`` is empty until then).
+        self._pending: _Bucket = {("/", name): Cookie(name, value, "") for name, value in (cookies or {}).items()}
         self._origin: URL | None = None
         self.max_per_domain = max_per_domain
         self.max_total = max_total
@@ -169,26 +193,40 @@ class CookieJar:
     # ------------------------------------------------------------ origin of domain-less cookies
     @property
     def origin(self) -> URL | None:
-        """The URL domain-less cookies are bound to (``None`` until the first request)."""
+        """Scheme, host and port of the URL domain-less cookies are bound to.
+
+        ``None`` until the jar is bound. The binding survives :meth:`clear`.
+        It keeps the host as parsed, including a trailing dot, and omits
+        credentials, path, query and fragment. Cookie matching ignores the
+        trailing dot.
+        """
         return self._origin
 
     def bind(self, url: URL) -> None:
-        """Bind domain-less cookies to ``url``'s host (first call wins)."""
+        """Bind domain-less cookies to the origin of ``url`` (the first binding wins).
+
+        Pass a full URL with a host. Binding to a path such as
+        ``URL.parse("api.example.com")`` or to ``URL.parse("http://./")``
+        leaves no host for matching. The binding is permanent, so the jar
+        never sends cookies set without a domain.
+        """
         with self._lock:
             self._bind_locked(url)
 
     def _bind_locked(self, url: URL) -> None:
         if self._origin is not None:
             return
-        self._origin = url
+        origin = URL(scheme=url.scheme, host=url.host, port=url.port)  # nothing else: the rest may hold secrets
         pending, self._pending = self._pending, {}
-        for name, value in pending.items():
-            self._store(self._origin_cookie(name, value, "/"))
+        for cookie in pending.values():
+            self._store_at_origin(cookie, origin)
+        self._origin = origin  # last: cookies_for() reads it without the lock
 
-    def _origin_cookie(self, name: str, value: str, path: str) -> Cookie:
-        assert self._origin is not None
-        host = _canonical(self._origin.host)
-        return Cookie(name, value, host, path, host_only=True, secure=_secure_scheme(self._origin))
+    def _store_at_origin(self, cookie: Cookie, origin: URL) -> None:
+        """Store a domain-less cookie as a host-only one of ``origin`` (lock held)."""
+        cookie.domain = _canonical(origin.host)
+        cookie.secure = cookie.secure or _secure_scheme(origin)
+        self._store(cookie)
 
     def set(self, name: str, value: str, *, domain: str = "", path: str = "/", secure: bool = False) -> None:
         """Store a cookie; without ``domain`` it belongs to the jar's :attr:`origin` (see the class doc)."""
@@ -196,12 +234,12 @@ class CookieJar:
             if domain:
                 domain = _canonical(domain.lstrip(".").lower())
                 self._store(Cookie(name, value, domain, path, host_only=False, secure=secure))
-            elif self._origin is None:
-                self._pending[name] = value
+                return
+            cookie = Cookie(name, value, "", path, secure=secure)
+            if self._origin is None:
+                _put(self._pending, cookie)
             else:
-                cookie = self._origin_cookie(name, value, path)
-                cookie.secure = cookie.secure or secure
-                self._store(cookie)
+                self._store_at_origin(cookie, self._origin)
 
     # ------------------------------------------------------------ Set-Cookie
     def extract(self, url: URL, set_cookie_headers: list[str]) -> None:
@@ -267,13 +305,8 @@ class CookieJar:
     def _store(self, cookie: Cookie) -> None:
         """Insert or replace ``cookie`` and enforce the caps (lock held)."""
         bucket = self._domains.setdefault(cookie.domain, {})
-        key = (cookie.path, cookie.name)
-        old = bucket.pop(key, None)
-        if old is not None:
-            cookie.created = old.created  # RFC 6265 5.3 step 11.3
-        else:
+        if not _put(bucket, cookie):
             self._count += 1
-        bucket[key] = cookie
         if len(bucket) > self.max_per_domain:
             self._evict(list(bucket.values()), len(bucket) - self.max_per_domain)
         if self._count > self.max_total:  # rare: the only whole-jar scan
@@ -299,15 +332,23 @@ class CookieJar:
 
     # ------------------------------------------------------------ Cookie header
     def cookies_for(self, url: URL) -> list[Cookie]:
-        """The cookies to send to ``url`` in Cookie-header order (longest path first)."""
-        if not self._count and not self._pending:
+        """The cookies to send to ``url`` in Cookie-header order (longest path first).
+
+        The first lookup binds the jar even if it holds no cookies.
+        If removing one trailing dot leaves the host empty (as in
+        ``/path`` or ``http://./``), the lookup returns no cookies and
+        leaves the binding unchanged.
+        """
+        host = _canonical(url.host)
+        if not host:
+            return []
+        if self._origin is not None and not self._count:  # bound: no cookie is pending
             return []
         now = time.time()
         matching: list[Cookie] = []
         with self._lock:
-            if self._pending:
-                self._bind_locked(url)
-            for domain in _domains_of(_canonical(url.host)):
+            self._bind_locked(url)
+            for domain in _domains_of(host):
                 bucket = self._domains.get(domain)
                 if bucket is None:
                     continue
@@ -322,10 +363,11 @@ class CookieJar:
         return matching
 
     def header_for(self, url: URL) -> str | None:
-        """The Cookie header value for a request to ``url``."""
+        """The Cookie header value for a request to ``url``; it binds the jar as :meth:`cookies_for` does."""
         return "; ".join(f"{c.name}={c.value}" for c in self.cookies_for(url)) or None
 
     def clear(self) -> None:
+        """Drop all cookies; the jar's :attr:`origin` stays."""
         with self._lock:
             self._domains.clear()
             self._count = 0
@@ -350,11 +392,10 @@ class CookieJar:
             return self._count + len(self._pending)
 
     def get(self, name: str, default: str | None = None) -> str | None:
+        """The value of the cookie called ``name``; of several (other paths or domains) the first in the jar."""
         with self._lock:
             self._purge_expired_locked()
-            if name in self._pending:
-                return self._pending[name]
-            for bucket in self._domains.values():
+            for bucket in (self._pending, *self._domains.values()):
                 for c in bucket.values():
                     if c.name == name:
                         return c.value

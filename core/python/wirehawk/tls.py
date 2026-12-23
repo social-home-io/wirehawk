@@ -62,7 +62,7 @@ class TLSConfig:
     cert_file: StrPath | None = None
     key_file: StrPath | None = None
     key_password: str | None = field(default=None, repr=False)
-    cert_data: str | None = None
+    cert_data: str | None = field(default=None, repr=False)  # may hold the private key too
     key_data: str | None = field(default=None, repr=False)
     pkcs12_file: StrPath | None = None
     pkcs12_data: bytes | None = field(default=None, repr=False)
@@ -73,6 +73,12 @@ class TLSConfig:
     minimum_version: TLSVersion = TLSVersion.TLSv1_2
     maximum_version: TLSVersion | None = None
     ciphers: str | None = None
+    #: Debugging only: append the secrets of every session to this file (NSS key
+    #: log format, for Wireshark). Whoever reads it can decrypt the traffic. It
+    #: is created with mode 0600, which the umask can only restrict further. An
+    #: existing one must be a regular file of this user that has no other hard
+    #: links and gives neither group nor others any access. Anything else
+    #: raises TLSError when the TLS context is created.
     keylog_file: StrPath | None = None
 
     def __post_init__(self) -> None:

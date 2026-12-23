@@ -64,6 +64,12 @@ def test_cookies_in_the_headers_count() -> None:
     assert resp.cookies["a"].value == "3"
 
 
+@pytest.mark.parametrize("zero", ["0", "0" * 10, "-0000000001"])
+def test_any_zero_max_age_is_a_deletion(zero: str) -> None:
+    resp = Response(headers=[("Set-Cookie", f"a=1; Max-Age={zero}"), ("Set-Cookie", "b=2; Max-Age=0000000001")])
+    assert (resp.cookies["a"].max_age, resp.cookies["b"].max_age) == (0, 1)
+
+
 # A session middleware that extends its cookie unless the handler set or deleted it.
 def make_app(mode: ExecutionMode) -> Application:
     app = Application(config=ServerConfig(execution=ExecutionConfig(mode=mode)))

@@ -86,8 +86,10 @@ gate on Linux x86_64 with CPython 3.14), ASan/UBSan and fuzz smoke tests.
 macOS runners are scarce: pull requests and pushes test macOS with CPython 3.14
 only, once lint and the Linux tests passed. The weekly run covers 3.12–3.15
 there, and so does a manual one: `gh workflow run ci.yml --ref <branch>`.
-The macOS 3.14 job also runs the native HTTP/2 server tests without TLS
-against libc++ to check that response callbacks fire exactly once.
+The macOS 3.14 job also runs three native tests against libc++: the HTTP/2
+server without TLS (`test_h2_server notls`), to check that response callbacks
+fire exactly once, file sending (`test_file_send`) and the TLS key log
+(`test_keylog`).
 `wheels.yml` builds the release artefacts (see above) with cibuildwheel and runs
 the full pytest suite against every `wirehawk-core` wheel, including musllinux.
 Each of its jobs compiles the libraries and the engine once and links them into

@@ -70,7 +70,9 @@ void init_core(nb::module_& m) {
         }
         if (!ctx) raise_error(err);
         return ctx;
-      }, nb::arg("options"));
+      }, nb::arg("options"))
+      // For the client's TLSContextCache only.
+      .def("_stop_keylog", &wh::TlsContext::stop_keylog);
 
   nb::class_<wh::TlsInfo>(m, "TlsInfo")
       .def_ro("version", &wh::TlsInfo::version)

@@ -120,9 +120,10 @@ class ClientOptions(ConnectionPoolOptions, total=False):
     """Keyword options of ``SyncClient(...)`` / ``AsyncClient(...)``.
 
     Every :class:`~wirehawk.client.ClientConfig` field (overriding the
-    ``config`` argument), plus requests-style shortcuts: ``verify`` (bool or
-    a CA file), ``cert`` (a file or ``(cert, key[, password])``), ``timeout``
-    as seconds, ``proxy`` as a URL, ``follow_redirects`` and ``max_redirects``.
+    ``config`` argument), plus requests-style shortcuts: ``verify`` (bool, or
+    a CA file, which also turns verification on and must not be an empty
+    path), ``cert`` (a file or ``(cert, key[, password])``), ``timeout`` as
+    seconds, ``proxy`` as a URL, ``follow_redirects`` and ``max_redirects``.
     """
 
     base_url: str | None
@@ -347,6 +348,11 @@ class Client:
         if not parsed.is_absolute:
             if self.base_url is None:
                 raise InvalidRequestError(f"relative URL {_shown(str(url))} without base_url")
+            if parsed.username or parsed.password:  # "//user:pw@host/x": they would end up in the path
+                raise InvalidRequestError(
+                    "a relative URL must not hold credentials (//user:password@host/...); "
+                    "pass them in an Authorization header or with auth="
+                )
             # base_url acts as a prefix: base "/api" + "users" -> "/api/users"
             base = self.base_url
             joined = base.path.rstrip("/") + "/" + str(url).lstrip("/")
@@ -388,8 +394,9 @@ class Client:
             extra = "; ".join(f"{k}={v}" for k, v in cookies.items())
             existing = merged.get("cookie")
             merged["Cookie"] = f"{existing}; {extra}" if existing else extra
-        if (target.username or target.password) and "authorization" not in merged:
-            merged["Authorization"] = BasicAuth(target.username, target.password).header
+        if target.username or target.password:
+            if "authorization" not in merged:  # an explicit header wins
+                merged["Authorization"] = BasicAuth(target.username, target.password).header
             target = target.without_credentials()
         return Request(
             method=method,
@@ -426,11 +433,15 @@ class Client:
         """The header list to send: ``request.headers`` plus the jar's cookies (``request`` is not modified).
 
         Cookies given explicitly (``cookies=`` / a ``Cookie`` header) come
-        first and win over jar cookies of the same name.
+        first and win over jar cookies of the same name. The first request
+        binds the jar, before any redirect. ``http://./`` does so too, although
+        a lookup of it doesn't.
         """
         raw = request.headers.raw()
         if not self.config.cookie_jar:
             return raw
+        if self.cookies.origin is None and request.url.host:  # once bound, no lock is taken here
+            self.cookies.bind(request.url)
         jar = self.cookies.cookies_for(request.url)
         if not jar:
             return raw
@@ -611,7 +622,9 @@ class Client:
     @staticmethod
     def _redirect_request(request: Request, response: Response) -> Request:
         location = response.headers["location"]
-        url = request.url.join(location)
+        # Neither the server's userinfo nor what a relative Location inherits
+        # from a hand-built URL is ever used or kept.
+        url = request.url.join(location).without_credentials()
         if url.scheme not in ("http", "https"):
             raise InvalidRequestError(f"refusing redirect to {url.scheme!r} URL")
         method = request.method
