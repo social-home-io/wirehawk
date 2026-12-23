@@ -1,6 +1,6 @@
 // WebSocket keepalive: a pong that arrives after the ping timer expired, but
 // before its callback runs (the I/O thread was busy).
-#include <latch>
+#include <future>
 
 #include "test_h2_common.hpp"
 #include "websocket/websocket.hpp"
@@ -45,6 +45,25 @@ class FakeStream final : public ByteStream {
   IoCallback read_;
 };
 
+constexpr std::chrono::seconds kGuard{20};  // for what takes milliseconds
+
+// Ends the session on its I/O thread and waits, while the engine runs, until
+// nothing owns it any more: the engine's end drops queued callbacks, and the
+// session would stay in a cycle with the read its stream still holds.
+bool released(IoThread& io, std::shared_ptr<WebSocket> ws, std::shared_ptr<FakeStream> stream) {
+  std::weak_ptr<WebSocket> session = ws;
+  std::weak_ptr<FakeStream> peer = stream;
+  asio::post(io.context(), [ws = std::move(ws), stream = std::move(stream)] {
+    stream->on_ping = nullptr;
+    ws->abort();
+  });
+  for (const auto end = Clock::now() + kGuard; !session.expired() || !peer.expired();) {
+    if (Clock::now() > end) return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  return true;
+}
+
 void test_pong_overtakes_the_expired_timer() {
   constexpr std::string_view kPong("\x8a\x80\0\0\0\0", 6);
   auto engine = Engine::create(1);
@@ -54,29 +73,38 @@ void test_pong_overtakes_the_expired_timer() {
   opts.ping_interval = 1.0;
   opts.ping_timeout = 0.05;
   auto ws = WebSocket::create(stream, opts, "");
-  std::latch done(1);
-  int pings = 0;
-  bool closed = true;
-  stream->on_ping = [&] {
-    asio::post(io.context(), [&] {
+  // Shared with the callbacks: they may run after a wait that gave up.
+  struct Seen {
+    std::promise<void> done;
+    int pings = 0;
+    bool closed = true;
+  };
+  auto seen = std::make_shared<Seen>();
+  auto done = seen->done.get_future();
+  stream->on_ping = [&io, seen, peer = std::weak_ptr(stream), session = std::weak_ptr(ws)] {
+    asio::post(io.context(), [&io, seen, stream = peer.lock(), ws = session.lock()] {
       // Busy past the ping timeout. The loop then queues, in this order, the
       // pong, the callback of the expired timer and the check.
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
-      asio::post(io.context(), [&] {
+      asio::post(io.context(), [&io, seen, stream, ws] {
         stream->feed(kPong);
-        asio::post(io.context(), [&] {
-          pings = stream->pings;
-          closed = ws->closed();
-          done.count_down();
+        asio::post(io.context(), [seen, stream, ws] {
+          seen->pings = stream->pings;
+          seen->closed = ws->closed();
+          ws->abort();
+          seen->done.set_value();
         });
       });
     });
   };
   ws->start();
-  done.wait();
-  CHECK_EQ(pings, 1);  // the next one is due a whole interval after the pong
-  CHECK(!closed);
-  ws->abort();
+  const bool finished = done.wait_for(kGuard) == std::future_status::ready;
+  CHECK(finished);
+  if (finished) {
+    CHECK_EQ(seen->pings, 1);  // the next one is due a whole interval after the pong
+    CHECK(!seen->closed);
+  }
+  CHECK(released(io, std::move(ws), std::move(stream)));
 }
 
 }  // namespace
