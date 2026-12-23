@@ -59,6 +59,9 @@ struct Upload {
   virtual ~Upload() = default;
   virtual void pull(IoThread& io, std::function<void(Payload)> consume) = 0;
   virtual bool detach_for_retry() = 0;
+  // The producer needs nobody waiting for the response: hand its head over at
+  // once, also while the body is still being sent.
+  virtual bool early_response() const noexcept { return false; }
   std::string length;  // empty for unknown size
 };
 

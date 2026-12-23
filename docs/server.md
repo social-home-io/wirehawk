@@ -745,6 +745,7 @@ instantiated.
 
 See [rate limits and bans](protection.md), [request limits and state](requests.md), [class-based views](views.md) and [access logging](logging.md).
 
+(response-hooks)=
 ## Response hooks
 
 Register hooks on `app.on_response_prepare` to set security or CORS headers.
@@ -1048,7 +1049,7 @@ A client that disconnects does not cancel its handler (aiohttp's
 or an HTTP/2 stream is reset, an `async def` handler keeps running (it gets
 no `CancelledError`) and a `def` handler is not interrupted. Both run to
 completion and their response is discarded; only server shutdown cancels
-handlers. There is no disconnect event: a handler notices when writing a
+handlers. ([`ProxyResponse`](proxying.md) does stop asking the other server.) There is no disconnect event: a handler notices when writing a
 streamed response (`AsyncStreamResponse.write()` or `SyncStreamResponse.write()`) or reading
 the request body raises `ConnectionClosedError`. The handler need not catch it:
 it isn't [logged as an error](error-log). A generator or async generator passed as

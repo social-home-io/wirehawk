@@ -10,7 +10,7 @@ from typing import Any
 
 from wirehawk import _core
 from wirehawk._runtime.bridge import LoopBridge, wait_kept
-from wirehawk.exceptions import ConnectionClosedError, ReadTimeout
+from wirehawk.exceptions import ConnectionClosedError, ReadTimeout, WirehawkError
 
 __all__ = ["AsyncChannel", "SyncChannel"]
 
@@ -182,6 +182,27 @@ class AsyncChannel:
             return False
         await self._sent(fut)
         self.finished = True
+        return True
+
+    async def relay(
+        self, status: int, headers: HeaderList, body: _core.ResponseStream, write_timeout: float | None = None
+    ) -> bool:
+        """Send a client response's body as this response; returns once all of it was written.
+
+        ``False``: another response was started. A body that breaks off raises
+        the upstream's error; the exchange is then aborted, as it is without
+        an error when the client goes away.
+        """
+        self.started = True
+        fut: asyncio.Future[bool] = self._loop.create_future()
+        if not self._ex.relay(status, headers, body, self._native, fut, write_timeout):
+            return False
+        try:
+            self.finished = await fut
+        except WirehawkError:
+            self.aborted = True
+            raise
+        self.aborted |= not self.finished
         return True
 
     async def finish(self, trailers: HeaderList | None = None) -> None:
@@ -380,6 +401,23 @@ class SyncChannel:
             _lost(self, exc)
             raise
         self.finished = True
+        return True
+
+    def relay(
+        self, status: int, headers: HeaderList, body: _core.ResponseStream, write_timeout: float | None = None
+    ) -> bool:
+        self.started = True
+        try:
+            complete = self._ex.relay_sync(status, headers, body, write_timeout)
+        except WirehawkError:
+            self.aborted = True
+            raise
+        if complete is None:
+            return False
+        if complete:
+            self.finished = True
+        else:
+            self.aborted = True
         return True
 
     def finish(self, trailers: HeaderList | None = None) -> None:

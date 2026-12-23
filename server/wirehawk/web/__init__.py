@@ -37,6 +37,7 @@ from .multipart import (
     SyncMultipartReader,
     parse_content_disposition,
 )
+from .proxy import ProxyResponse
 from .request import AsyncRequest, Request, SyncRequest
 from .response import (
     AsyncStreamResponse,
@@ -93,6 +94,7 @@ __all__ = [
     "Middleware",
     "MultipartError",
     "MultipartReader",
+    "ProxyResponse",
     "RateLimiter",
     "Request",
     "RequestKey",

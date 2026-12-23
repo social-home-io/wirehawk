@@ -11,6 +11,7 @@ from datetime import timedelta
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Self
 
+from wirehawk import _core
 from wirehawk.exceptions import WirehawkError
 from wirehawk.http import URL, Address, Headers, SetCookie, http_version_label, reason_phrase
 from wirehawk.http.charset import text_codec
@@ -65,6 +66,21 @@ class Request:
 
     def __repr__(self) -> str:
         return _repr_with_url(self, "url")
+
+
+@dataclass(slots=True, repr=False)
+class _ForwardRequest(Request):
+    """A request a server passes on (``wirehawk.web.ProxyResponse``), sent as it is.
+
+    No client defaults, cookies, auth or redirects are applied to it, and the
+    body of its response is not decompressed.
+    """
+
+    #: The body, straight from the server's exchange; instead of ``content``.
+    forward_body: _core.ForwardBody | None = None
+
+    def __post_init__(self) -> None:
+        pass  # the method as received: it is case-sensitive
 
 
 class HTTPStatusError(WirehawkError):

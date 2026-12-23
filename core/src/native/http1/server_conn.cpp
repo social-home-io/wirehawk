@@ -452,6 +452,12 @@ void H1ServerConn::on_read(const asio::error_code& ec, size_t n) {
       cur_->pump();
       if (phase_ == Phase::closed) return;
     }
+    if (cur_ && cur_->peer_watched()) {
+      keep_alive_ = false;
+      auto keep = cur_;
+      keep->peer_lost();  // may end the exchange
+      if (phase_ == Phase::closed) return;
+    }
     // Peer went away (or half-closed). A request that reached the handler gets
     // its response first; one that didn't (its inline body is incomplete now)
     // never will: close once queued responses are written.
@@ -517,6 +523,7 @@ void H1ServerConn::parse_once() {
           dispatch();
         else
           cur_->pump();  // remaining body + EOF
+        if (cur_ && phase_ != Phase::closed) watch_peer(cur_.get());
         return;
       }
       // paused at headers_complete in streaming mode
@@ -593,6 +600,18 @@ void H1ServerConn::body_wanted(H1Exchange* ex) {
     else
       do_read();
   }
+}
+
+void H1ServerConn::watch_peer(H1Exchange* ex) {
+  if (ex != cur_.get() || !ex->peer_watched()) return;
+  if (read_eof_) {
+    ex->peer_lost();
+    return;
+  }
+  // The rest of the body is read as the application asks for it, which finds
+  // the end, too. After that, one read stays pending. Bytes it gets are the
+  // next request's: parsed after this one, and nothing is read beyond them.
+  if (message_done_ && rbeg_ == rend_) do_read();
 }
 
 void H1ServerConn::body_rejected(H1Exchange* ex) {

@@ -184,7 +184,7 @@ bool PendingRequest::deliver_head(int status, Headers headers, const char* versi
     resp_->stream = std::make_shared<ResponseBody>(io);
     // The caller drives the producer until this callback fires. An early
     // head must not end an upload while the peer still wants its body.
-    if (!req.upload || upload_complete_) fire({});
+    if (!req.upload || upload_complete_ || req.upload->early_response()) fire({});
   }
   return true;
 }

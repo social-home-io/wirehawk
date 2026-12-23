@@ -11,7 +11,8 @@ from collections.abc import Mapping
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
 from typing import Any, assert_type
 
-from wirehawk.http import SetCookie
+from wirehawk.client import AsyncClient, Client, SyncClient, Timeout
+from wirehawk.http import URL, SetCookie
 from wirehawk.testing import (
     AsyncTestClient,
     AsyncTestServer,
@@ -41,6 +42,7 @@ from wirehawk.web import (
     ExecutionMode,
     Middleware,
     MultipartReader,
+    ProxyResponse,
     RateLimiter,
     Request,
     Response,
@@ -103,6 +105,25 @@ def test_url(server: TestServer, client: TestClient) -> str:
     assert_type(client.server, TestServer)
     assert_type(client.app, Application)
     return server.url("/") + client.url("/")
+
+
+def proxied(client: Client, sync_client: SyncClient, async_client: AsyncClient) -> StreamResponse:
+    """One class for both forms: it takes either client."""
+    ProxyResponse(sync_client, "http://up", path="/a", set_headers={"X-User": "1"}, remove_headers=("Cookie",))
+    ProxyResponse(async_client, URL.parse("http://up"), set_headers=[("X-User", "1")], timeout=Timeout(read=None))
+    ProxyResponse(client, "http://up", timeout=None)
+    ProxyResponse("http://up", client)  # type: ignore[arg-type]
+    return ProxyResponse(client, "http://up", timeout=5)
+
+
+@app.route("*", "/async-proxy")
+async def async_proxy(request: AsyncRequest) -> ProxyResponse:
+    return ProxyResponse(AsyncClient.default(), "http://up")
+
+
+@app.route("*", "/sync-proxy")
+def sync_proxy(request: SyncRequest) -> ProxyResponse:
+    return ProxyResponse(SyncClient.default(), "http://up")
 
 
 def view_class(view: type[View]) -> frozenset[str]:

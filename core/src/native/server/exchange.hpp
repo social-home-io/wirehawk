@@ -151,6 +151,12 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   // CONNECTION_CLOSE with INTERNAL_ERROR), failing its other exchanges.
   void abort(bool connection = false);
   void accept_websocket(Headers headers, WsOptions opts, WsCb cb);
+  // Call `lost` once (on the I/O thread) when the peer goes away: the
+  // connection or stream ends, or on HTTP/1.x the peer closes its side, which
+  // is only noticed while watched: a peer that half-closes after its request
+  // counts as gone. Replaces the former watcher. May also run after the
+  // response was completed.
+  void watch_peer(std::function<void()> lost);
   virtual const char* http_version() const noexcept = 0;
   // False once the connection/stream carrying the exchange is gone (I/O thread).
   virtual bool attached() const noexcept = 0;
@@ -194,6 +200,9 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   // Protocol side, before dispatch: the server-wide default cap.
   void init_body_limit(uint64_t n) noexcept { body_limit_.store(n, std::memory_order_relaxed); }
 
+  bool peer_watched() const noexcept { return static_cast<bool>(lost_); }  // I/O thread
+  void peer_lost();  // I/O thread, outside any protocol-library callback
+
   size_t body_queued() const noexcept { return queued_; }
   bool body_eof() const noexcept { return eof_; }
   bool body_failed() const noexcept { return static_cast<bool>(error_); }
@@ -215,6 +224,8 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   // A reader registered (after queued data was offered): e.g. send
   // 100-continue, resume reading the socket.
   virtual void on_body_read() {}
+  // The application wants to know when the peer goes away.
+  virtual void on_watch_peer() {}
   // `n` body bytes were handed to the reader: return flow-control credit.
   virtual void on_body_consumed(size_t) {}
   // The body is over the cap, or a reader waited the body timeout without
@@ -264,6 +275,7 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   bool pumping_ = false;
   Error error_;
   ChunkCb waiter_;
+  std::function<void()> lost_;  // watch_peer()
   std::atomic<double> body_timeout_{0};
   std::atomic<double> write_timeout_{0};
   std::unique_ptr<Deadline> deadline_;
