@@ -357,14 +357,18 @@ class Request:
         """The client's address, also behind the reverse proxies in ``ServerConfig.trusted_proxies``.
 
         The peer, unless that is a trusted proxy: then the last address in
-        ``X-Forwarded-For`` that is no trusted proxy. IPv4-mapped IPv6
+        ``X-Forwarded-For`` that is no trusted proxy, at most
+        ``ServerConfig.proxy_hops`` entries from its end. IPv4-mapped IPv6
         addresses are IPv4 here, and a zone (``%eth0``) is left out.
         """
-        trusted = self.app.config.trusted_proxies
+        return self._find_client()[0]
+
+    def _find_client(self) -> tuple[IPv4Address | IPv6Address, bool]:
+        """:attr:`client_ip`, and False if that is only a proxy standing for a client it didn't name."""
+        config = self.app.config
+        trusted = cast("Sequence[IPv4Network | IPv6Network]", config.trusted_proxies)
         forwarded = self.headers.get_all("x-forwarded-for") if trusted else ()
-        return client_ip(
-            self._channel.exchange.remote[0], forwarded, cast("Sequence[IPv4Network | IPv6Network]", trusted)
-        )
+        return client_ip(self._channel.exchange.remote[0], forwarded, trusted, config.proxy_hops)
 
     @property
     def client_network(self) -> IPv4Network | IPv6Network:

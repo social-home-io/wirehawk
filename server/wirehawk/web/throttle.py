@@ -10,7 +10,7 @@ from array import array
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Sequence
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
-from typing import TYPE_CHECKING, Any, Self, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, Self, TypeAlias
 
 from .config import networks
 from .exceptions import HTTPForbidden
@@ -332,14 +332,10 @@ class BanMiddleware(Middleware):
 
     def _check(self, request: Request) -> None:
         # The address, not client_network: a ban may be smaller than that.
-        ip = request.client_ip
-        if self.bans.is_banned(ip) and not self._is_proxy(ip, request):
+        ip, named = request._find_client()
+        # Not named: a trusted proxy stands for this client and all others it doesn't name.
+        if named and self.bans.is_banned(ip):
             raise HTTPForbidden()
-
-    @staticmethod
-    def _is_proxy(ip: _Address, request: Request) -> bool:
-        """The client is unknown and a trusted proxy stands for it, and for everybody else in the same case."""
-        return any(ip in network for network in cast("Sequence[_Network]", request.app.config.trusted_proxies))
 
 
 class AsyncBanMiddleware(BanMiddleware, AsyncMiddleware):

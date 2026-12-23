@@ -538,3 +538,17 @@ async def test_a_ban_refuses_new_websockets_and_leaves_open_ones(serve) -> None:
             assert await ws.receive_text() == "still here"
             with pytest.raises(WebSocketHandshakeError):
                 await client.websocket(url)
+
+
+@pytest.mark.parametrize("mode", ExecutionMode)
+def test_a_client_in_a_trusted_network_is_banned_with_proxy_hops(serve, mode: ExecutionMode) -> None:
+    bans = BanList(exempt=())
+    bans.ban("10.0.0.9")
+    bans.ban("127.0.0.1")
+    for hops, status in ((None, 200), (1, 403)):  # None: it may be another proxy that names no client
+        app = login_app(mode, bans, RateLimiter(100, 60))
+        options = {"trusted_proxies": ["127.0.0.0/8", "10.0.0.0/8"], "proxy_hops": hops}
+        with serve(app, mode=mode, **options) as srv, SyncClient(config=CFG) as client:
+            assert client.get(srv.url() + "/", headers=via("10.0.0.9")).status_code == status
+            assert client.get(srv.url() + "/", headers=via("1.2.3.4, 10.0.0.9")).status_code == status
+            assert client.get(srv.url() + "/").status_code == 200  # the proxy, for a client it doesn't name

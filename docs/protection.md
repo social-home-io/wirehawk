@@ -55,6 +55,20 @@ private networks, if others can connect from there: every host in it can name
 any client, and has no limit on its connections.
 :::
 
+If you can't name the proxies exactly, for example because their addresses
+change in a container network, say with `proxy_hops` how many there are:
+
+```python
+config = ServerConfig(trusted_proxies=["127.0.0.0/8", "172.16.0.0/12"], proxy_hops=1)
+```
+
+At most that many entries are read, and the last of them is the client, whatever
+network it is in. Without the bound, a client that reaches the proxy from one of
+these networks, for example through Docker's NAT, is taken for another proxy, and
+the address it wrote into the header itself for the client. Set the exact
+number: with a higher one that can still happen, with a lower one `client_ip`
+is a proxy's address. The peer still has to be in `trusted_proxies`.
+
 `X-Forwarded-Proto`, `X-Forwarded-Host` and `Forwarded` are not evaluated:
 `request.scheme`, `request.secure` and `request.host` describe the connection
 to the proxy.
@@ -237,8 +251,9 @@ Clients in `exempt` are never banned. By default that is the machine itself:
 without `trusted_proxies`, a reverse proxy on it stands for all clients. An
 exempt address also protects the network around it from strikes, for IPv6 its
 whole `client_network`. The middlewares never refuse a proxy in
-`trusted_proxies`, which stands for the clients it doesn't name, even if strikes
-put it on the list.
+`trusted_proxies` that stands for clients it doesn't name, even if strikes
+put it on the list. A client in one of these networks can only be banned with
+[`proxy_hops`](behind-a-reverse-proxy), which tells it from a proxy.
 
 :::{warning}
 A proxy on another host or in another container has to be in

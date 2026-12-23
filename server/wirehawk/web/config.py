@@ -498,6 +498,12 @@ class ServerConfig:
     #: set or extend the header themselves. Empty: nobody's is believed.
     trusted_proxies: Sequence[str | IPv4Network | IPv6Network] = ()
 
+    #: How many proxies a request passes at most: ``Request.client_ip`` reads
+    #: that many entries of ``X-Forwarded-For``, from the right, and the last
+    #: of them is the client even if it is in ``trusted_proxies``. Set it if
+    #: that has networks in which clients can be, too. ``None``: no bound.
+    proxy_hops: int | None = None
+
     #: Answer 404, before middlewares and handlers, to a path with an encoded
     #: slash, a backslash (encoded or not), an empty segment (``//``) or a
     #: ``.`` or ``..`` segment (encoded or not).
@@ -510,6 +516,10 @@ class ServerConfig:
         validate_chunk_size(self.file_chunk_size, "file_chunk_size")
         object.__setattr__(self, "error_headers", _error_headers(self.error_headers))
         object.__setattr__(self, "trusted_proxies", networks("trusted_proxies", self.trusted_proxies))
+        if self.proxy_hops is not None:
+            if isinstance(self.proxy_hops, bool) or not isinstance(self.proxy_hops, int):
+                raise TypeError(f"proxy_hops must be an int or None, not {type(self.proxy_hops).__name__}")
+            _positive("proxy_hops", self.proxy_hops)
         if not self.listen:
             raise ValueError("at least one ListenConfig is required")
         if not (self.http1.enabled or self.http2.enabled or self.uses_http3):
