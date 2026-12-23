@@ -16,7 +16,7 @@ from wirehawk.exceptions import AddressBlockedError, ConnectError, ConnectTimeou
 from wirehawk.http import URL, HeadersInput, QueryParams
 from wirehawk.websocket import AsyncWebSocket, WebSocketConfig
 
-from ._base import USE_CLIENT_DEFAULT, AuthArg, Client, FollowArg, RequestKwargs, TimeoutArg
+from ._base import USE_CLIENT_DEFAULT, AuthArg, Client, FollowArg, RequestKwargs, TimeoutArg, WebSocketOpen
 from ._dns import system_resolver
 from ._upload import Content, UploadBody
 from .config import HTTPVersion
@@ -317,25 +317,30 @@ class AsyncClient(Client):
         timeout: TimeoutArg = USE_CLIENT_DEFAULT,
     ) -> AsyncWebSocket:
         """Open a WebSocket (``ws://`` / ``wss://``, or an http(s) URL)."""
-        handshake = self._websocket_open(url, headers, subprotocols, config, timeout)
+        ws, _response = await self._connect_websocket(self._websocket_open(url, headers, subprotocols, config, timeout))
+        return ws
+
+    async def _connect_websocket(self, handshake: WebSocketOpen) -> tuple[AsyncWebSocket, _core.Response]:
         bridge = self._loop_bridge()
         if self._pinning:
             pin, opts = await self._connect_to(handshake.pool, handshake.url, handshake.options)
             fut = bridge.loop.create_future()
-            handle = handshake.pool.websocket(*handshake.with_options(opts), bridge.native, fut, connect_to=pin)
+            handle = handshake.pool.websocket(
+                *handshake.with_options(opts), bridge.native, fut, connect_to=pin, forward=handshake.forward
+            )
         else:
             fut = bridge.loop.create_future()
-            handle = handshake.pool.websocket(*handshake.native_args, bridge.native, fut)
+            handle = handshake.pool.websocket(*handshake.native_args, bridge.native, fut, forward=handshake.forward)
         try:
-            native_ws, _response, protocol, extensions = await fut
+            native_ws, response, protocol, extensions = await fut
         except asyncio.CancelledError:
             handle.cancel()
             raise
-        self._check_upgrade(_response)
+        self._check_upgrade(response)
         handshake.check_subprotocol(native_ws, protocol)
         ws = AsyncWebSocket(native_ws, bridge, subprotocol=protocol, extensions=extensions, codec=self.config.json)
         self._register_socket(ws)
-        return ws
+        return ws, response
 
     # ------------------------------------------------------------ lifecycle
     async def _close_socket(self, ws: AsyncWebSocket) -> None:

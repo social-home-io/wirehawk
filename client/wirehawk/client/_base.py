@@ -228,6 +228,8 @@ class WebSocketOpen:
     options: _core.RequestOptions
     ws_options: _core.WsOptions
     subprotocols: Sequence[str]
+    #: Of a handshake a server passes on: ends it when the client of that server leaves.
+    forward: _core.ForwardBody | None = None
 
     @property
     def native_args(self) -> tuple[str, str, int, str, list[tuple[str, str]], _core.RequestOptions, _core.WsOptions]:
@@ -796,15 +798,32 @@ class Client:
         http_url = replace(target, scheme="https" if target.scheme == "wss" else "http")
         req_timeout = None if isinstance(timeout, UseClientDefault) else Timeout.of(timeout)
         req = Request("GET", http_url, hdrs, timeout=req_timeout)
-        pool = self._pool_for(http_url)
+        return self._handshake(req, target, subprotocols, config)
+
+    def _websocket_forward(
+        self, request: _ForwardRequest, subprotocols: Sequence[str], config: WebSocketConfig | None
+    ) -> WebSocketOpen:
+        """The handshake a server passes on: no headers, cookies or auth of this client."""
+        if self.is_closed:
+            raise RuntimeError("client is closed")
+        url = request.url
+        target = replace(url, scheme="wss" if url.scheme == "https" else "ws")
+        if subprotocols:
+            request.headers["Sec-WebSocket-Protocol"] = ", ".join(subprotocols)
+        return self._handshake(request, target, subprotocols, config)
+
+    def _handshake(
+        self, request: Request, target: URL, subprotocols: Sequence[str], config: WebSocketConfig | None
+    ) -> WebSocketOpen:
         return WebSocketOpen(
-            pool=pool,
+            pool=self._pool_for(request.url),
             target=target,
-            url=http_url,
-            headers=self._wire_headers(req),
-            options=self._options(req, False),
+            url=request.url,
+            headers=self._wire_headers(request),
+            options=self._options(request, False),
             ws_options=(config or self.config.websocket).to_native(),
             subprotocols=tuple(subprotocols),
+            forward=request.forward_body if isinstance(request, _ForwardRequest) else None,
         )
 
     # ------------------------------------------------------------ lifecycle

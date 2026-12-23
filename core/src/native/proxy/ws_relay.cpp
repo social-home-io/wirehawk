@@ -1,0 +1,126 @@
+#include "proxy/ws_relay.hpp"
+
+#include <atomic>
+#include <mutex>
+#include <utility>
+
+namespace wh {
+namespace {
+
+// Handed to the other session, but not written yet: above one of these limits
+// the next message waits in the inbox of the session it came from.
+constexpr size_t kMaxBytes = 256 * 1024;
+constexpr size_t kMaxMessages = 32;
+
+// Called once by each of the two directions.
+struct Both {
+  explicit Both(std::function<void()> done) : done_(std::move(done)) {}
+  void ended() {
+    if (left_.fetch_sub(1, std::memory_order_acq_rel) == 1) done_();
+  }
+
+ private:
+  std::atomic<int> left_{2};
+  const std::function<void()> done_;
+};
+
+// The messages from one session to the other.
+class Direction : public std::enable_shared_from_this<Direction> {
+ public:
+  Direction(std::shared_ptr<WebSocket> from, std::shared_ptr<WebSocket> to, std::shared_ptr<Both> both)
+      : from_(std::move(from)), to_(std::move(to)), both_(std::move(both)) {}
+
+  void start() {
+    from_->io().submit([self = shared_from_this()] { self->pump(); });
+  }
+
+ private:
+  // On from_'s I/O thread, as on_message(). A queued message is delivered
+  // before receive() returns: the loop takes the next one, not a recursion.
+  void pump() {
+    if (pumping_) {
+      again_ = true;
+      return;
+    }
+    pumping_ = true;
+    do {
+      again_ = false;
+      from_->receive([self = shared_from_this()](WsMessage m) { self->on_message(std::move(m)); });
+    } while (again_);
+    pumping_ = false;
+  }
+
+  void on_message(WsMessage m) {
+    if (m.type != WsMessage::text && m.type != WsMessage::binary) {
+      end(m);
+      return;
+    }
+    const size_t n = m.data.size();
+    bool more;
+    {
+      std::lock_guard lk(mu_);
+      bytes_ += n;
+      ++messages_;
+      more = !full();
+      paused_ = !more;
+    }
+    // A failed send needs no answer: `to_` has ended, and the other direction
+    // sees that. What still comes from here is read and dropped until then.
+    to_->send(m.type, Payload::from_string(std::move(m.data)),
+              [self = shared_from_this(), n](Error) { self->on_sent(n); });
+    if (more) pump();
+  }
+
+  // On to_'s I/O thread.
+  void on_sent(size_t n) {
+    bool resume, drop;
+    {
+      std::lock_guard lk(mu_);
+      bytes_ -= n;
+      --messages_;
+      resume = paused_ && !full();
+      if (resume) paused_ = false;
+      drop = drop_ && !messages_;
+    }
+    if (drop) to_->abort();
+    if (resume) from_->io().submit([self = shared_from_this()] { self->pump(); });
+  }
+
+  void end(const WsMessage& m) {
+    if (m.type == WsMessage::closing) {  // our side closes `from_`: its client or server stops
+      to_->close(1001, "", nullptr);
+    } else if (m.type != WsMessage::close || m.close_code == 1006 || from_->failure()) {
+      bool idle;
+      {
+        std::lock_guard lk(mu_);
+        drop_ = true;
+        idle = !messages_;
+      }
+      if (idle) to_->abort();
+    } else {
+      to_->close(m.close_code, m.reason, nullptr);  // after the messages queued before
+    }
+    both_->ended();
+  }
+
+  bool full() const noexcept { return bytes_ >= kMaxBytes || messages_ >= kMaxMessages; }
+
+  const std::shared_ptr<WebSocket> from_, to_;
+  const std::shared_ptr<Both> both_;
+  bool pumping_ = false, again_ = false;
+  std::mutex mu_;  // guards the fields below
+  size_t bytes_ = 0;
+  size_t messages_ = 0;
+  bool paused_ = false;  // no receive() waits
+  bool drop_ = false;    // abort `to_` after the last send
+};
+
+}  // namespace
+
+void relay_websockets(std::shared_ptr<WebSocket> a, std::shared_ptr<WebSocket> b, std::function<void()> done) {
+  auto both = std::make_shared<Both>(std::move(done));
+  std::make_shared<Direction>(a, b, both)->start();
+  std::make_shared<Direction>(std::move(b), std::move(a), std::move(both))->start();
+}
+
+}  // namespace wh

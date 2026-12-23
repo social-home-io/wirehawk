@@ -18,10 +18,12 @@ from wirehawk.exceptions import (
     PayloadTooLargeError,
     ReadTimeout,
     TimeoutException,
+    WebSocketHandshakeError,
     WirehawkError,
 )
 from wirehawk.http import URL, Headers, HeadersInput
 from wirehawk.http.url import _escape_target
+from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocket, WebSocketConfig
 
 from ._fields import is_token, valid_field_value, valid_reason
 from ._forwarded import peer_ip
@@ -35,9 +37,11 @@ from .exceptions import (
 )
 from .request import AsyncRequest, Request, SyncRequest, _decode_path
 from .response import StreamResponse
+from .websocket import WebSocketHandshake
 
 if TYPE_CHECKING:
     from wirehawk.client import AsyncClient, Client, SyncClient, Timeout
+    from wirehawk.client._base import WebSocketOpen
     from wirehawk.client.models import Response as ClientResponse
     from wirehawk.client.models import SyncResponse, _ForwardRequest
 
@@ -75,6 +79,9 @@ _REQUEST_DROPPED = _HOP_BY_HOP | {
 _RESPONSE_DROPPED = _HOP_BY_HOP | {"alt-svc", "proxy-authenticate"}
 #: What frames the message: never the application's to set.
 _FRAMING = _HOP_BY_HOP | {"content-length"}
+
+#: The client keeps this much of the body of a refused WebSocket handshake.
+_REFUSAL_CAP = 16 * 1024
 
 #: "/" as it stands in a raw path, encoded or not: each is one "/" in the decoded path.
 _RAW_SLASH = re.compile(r"/|%2[Ff]")
@@ -161,6 +168,9 @@ class ProxyResponse(StreamResponse):
       Text outside ASCII is sent as UTF-8.
     * ``remove_headers``: names of headers not to send upstream.
     * ``timeout``: as in the client's methods; by default the client's.
+    * ``websocket``: limits, pings and compression of both sides of a
+      WebSocket; by default those of the application's and the client's
+      configuration.
 
     ``X-Forwarded-For``, ``X-Forwarded-Host`` and ``X-Forwarded-Proto`` are
     set. What a client claims in them counts only if it is one of
@@ -173,10 +183,13 @@ class ProxyResponse(StreamResponse):
 
     An upstream that can't be reached or breaks the protocol is a 502, one
     that takes too long a 504. If its body breaks off, so does the response.
-    WebSockets are refused with a 501.
+
+    A WebSocket handshake is passed on as well. Once the upstream has accepted
+    it, messages and the closing go in both directions until both sides have
+    closed. An upstream that refuses it answers with its own status.
     """
 
-    __slots__ = ("_client", "_path", "_remove", "_sent", "_set", "_timeout", "_upstream")
+    __slots__ = ("_client", "_path", "_remove", "_sent", "_set", "_timeout", "_upstream", "_websocket")
 
     def __init__(
         self,
@@ -187,6 +200,7 @@ class ProxyResponse(StreamResponse):
         set_headers: HeadersInput = None,
         remove_headers: Iterable[str] = (),
         timeout: Timeout | float | None | EllipsisType = ...,
+        websocket: WebSocketConfig | None = None,
     ) -> None:
         super().__init__()
         if not isinstance(client, _client_type()):
@@ -200,9 +214,12 @@ class ProxyResponse(StreamResponse):
             raise TypeError(f"path must be a str or None, not {type(path).__name__}")
         if isinstance(remove_headers, str):
             raise TypeError("remove_headers takes several names, not a str")
+        if websocket is not None and not isinstance(websocket, WebSocketConfig):
+            raise TypeError(f"websocket must be a WebSocketConfig or None, not {type(websocket).__name__}")
         self._client = client
         self._upstream = base
         self._path = path
+        self._websocket = websocket
         self._set: list[tuple[str, str]] = Headers(set_headers).multi_items() if set_headers else []
         for name, value in self._set:
             _header_name(name, "set_headers")
@@ -310,8 +327,8 @@ class ProxyResponse(StreamResponse):
         if self._sent:
             raise RuntimeError("a ProxyResponse answers one request: create one for each")
         self._sent = True
-        if request.is_websocket or request.method == "CONNECT":
-            raise HTTPNotImplemented(text="501: WebSockets are not proxied")
+        if request.method == "CONNECT" and not request.is_websocket:
+            raise HTTPNotImplemented(text="501: CONNECT is not proxied")
         if request._body_too_large():
             raise HTTPRequestEntityTooLarge()
         return _ForwardRequest(
@@ -354,17 +371,18 @@ class ProxyResponse(StreamResponse):
         )
 
     def _take_head(self, upstream: ClientResponse) -> None:
-        """Status and headers of ``upstream``, below those the application set on this response."""
         if upstream.status_code < 200:
             raise HTTPBadGateway()
+        self._set_head(upstream.status_code, upstream.headers.raw(), upstream.reason_phrase)
+
+    def _set_head(self, status: int, items: list[tuple[str, str]], reason: str = "") -> None:
+        """Status and headers of the upstream, below those the application set on this response."""
         own = [(name, value) for name, value in self.headers.multi_items() if _key(name) not in _FRAMING]
-        items = upstream.headers.raw()
         dropped = _RESPONSE_DROPPED | _connection_options(items)
         dropped |= {_key(name) for name, _ in own} - {"set-cookie"}
         self.headers = Headers._from_list([(name, value) for name, value in items if _key(name) not in dropped] + own)
-        self.status = upstream.status_code
+        self.status = status
         if self._reason is None:
-            reason = upstream.reason_phrase
             self._reason = reason if valid_reason(reason) else None
 
     @staticmethod
@@ -376,10 +394,156 @@ class ProxyResponse(StreamResponse):
         upstream._stream = None
         return stream
 
+    # ------------------------------------------------------------ WebSockets
+    def _open_websocket(self, request: Request, outgoing: _ForwardRequest) -> WebSocketOpen:
+        """The handshake to send upstream; refuses one that this server would not accept."""
+        WebSocketHandshake.negotiate(request, (), self._server_websocket(request), None)
+        offered = [p.strip() for v in request.headers.get_all("sec-websocket-protocol") for p in v.split(",")]
+        outgoing.headers = Headers._from_list(
+            [(name, value) for name, value in outgoing.headers.raw() if not _key(name).startswith("sec-websocket-")]
+        )
+        outgoing.forward_body = _core.ForwardBody(request._channel.exchange, b"")  # notices when the client leaves
+        return self._client._websocket_forward(outgoing, [p for p in offered if p], self._websocket)
+
+    def _server_websocket(self, request: Request) -> WebSocketConfig:
+        return self._websocket or request.app.config.websocket
+
+    def _handshake_failed(self, request: Request, outgoing: _ForwardRequest, exc: WirehawkError) -> bytes | None:
+        """Take over the upstream's refusal and return its body; raises if it didn't answer.
+
+        ``None``: the client has left, nobody is there to answer.
+        """
+        if outgoing.forward_body is not None and outgoing.forward_body.failure is not None:
+            request.abort()
+            return None
+        status = exc.status_code if isinstance(exc, WebSocketHandshakeError) else None
+        # Over HTTP/2 and HTTP/3 a 2xx would accept the WebSocket.
+        if status is None or status < 300:
+            self._report(request, exc)
+            if isinstance(exc, TimeoutException):
+                raise HTTPGatewayTimeout() from exc
+            raise HTTPBadGateway() from exc
+        refusal = cast(WebSocketHandshakeError, exc)
+        headers, body = refusal.headers or Headers(), refusal.body
+        declared = headers.get("content-length")
+        dropped = {"content-length"}
+        if len(body) >= _REFUSAL_CAP if declared is None else declared.strip() != str(len(body)):
+            body = b""  # only its beginning is there
+            dropped |= {"content-type", "content-encoding"}
+        self._set_head(status, [(name, value) for name, value in headers.raw() if name.lower() not in dropped])
+        return body
+
+    def _accept(self, request: Request, upstream: WebSocket) -> WebSocketHandshake:
+        """The answer to the client, as the upstream answered."""
+        protocols = (upstream.subprotocol,) if upstream.subprotocol else ()
+        handshake = WebSocketHandshake.negotiate(request, protocols, self._server_websocket(request), None)
+        self._prepared = self._eof = True
+        handshake.response_headers.extend(
+            (name, value)
+            for name, value in self._wire_headers()
+            if name != ":reason" and not _key(name).startswith("sec-websocket-")
+        )
+        return handshake
+
+    async def _join_async(self, request: AsyncRequest, outgoing: _ForwardRequest) -> None:
+        opening = self._open_websocket(request, outgoing)
+        client = self._client
+        prep = request.app._response_prepare
+        upstream: WebSocket
+        try:
+            if client._is_async:
+                upstream, head = await cast("AsyncClient", client)._connect_websocket(opening)
+            else:
+                upstream, head = await self._connect_in_thread(cast("SyncClient", client), opening)
+        except WirehawkError as exc:
+            body = self._handshake_failed(request, outgoing, exc)
+            if body is None:
+                return
+            if prep is not None:
+                await self._arun_hooks(prep, request)
+            if not self._abort_started(request):
+                self._prepared = self._eof = True
+                request._channel.respond(self.status, self._wire_headers(), body, self._write_timeout)
+            return
+        try:
+            self._set_head(101, head.headers)
+            if prep is not None:
+                await self._arun_hooks(prep, request)
+            if self._abort_started(request):
+                return
+            handshake = self._accept(request, upstream)
+            ch = request._channel
+            try:
+                native = await ch.accept_websocket(handshake.response_headers, handshake.options)
+            except ConnectionClosedError:  # the client is gone
+                request.abort()
+                return
+            request._websocket = AsyncWebSocket(
+                native, ch._bridge, subprotocol=handshake.subprotocol, extensions=handshake.extensions
+            )
+            try:
+                done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+                _core.relay_websockets(native, upstream._native, ch._native, done)
+                await done
+            finally:
+                native.abort()  # nothing to do if it has ended
+        finally:
+            upstream._native.abort()
+
+    @staticmethod
+    async def _connect_in_thread(client: SyncClient, opening: WebSocketOpen) -> tuple[SyncWebSocket, _core.Response]:
+        connecting = asyncio.get_running_loop().run_in_executor(None, client._connect_websocket, opening)
+        try:
+            return await asyncio.shield(connecting)
+        except asyncio.CancelledError:
+            connecting.add_done_callback(_abort_websocket)
+            raise
+
+    def _join_sync(self, request: SyncRequest, outgoing: _ForwardRequest) -> None:
+        opening = self._open_websocket(request, outgoing)
+        prep = request.app._response_prepare
+        try:
+            upstream, head = cast("SyncClient", self._client)._connect_websocket(opening)
+        except WirehawkError as exc:
+            body = self._handshake_failed(request, outgoing, exc)
+            if body is None:
+                return
+            if prep is not None:
+                self._run_hooks(prep, request)
+            if not self._abort_started(request):
+                self._prepared = self._eof = True
+                request._channel.respond(self.status, self._wire_headers(), body, self._write_timeout)
+            return
+        try:
+            self._set_head(101, head.headers)
+            if prep is not None:
+                self._run_hooks(prep, request)
+            if self._abort_started(request):
+                return
+            handshake = self._accept(request, upstream)
+            try:
+                native = request._channel.accept_websocket(handshake.response_headers, handshake.options)
+            except ConnectionClosedError:
+                request.abort()
+                return
+            request._websocket = SyncWebSocket(
+                native, subprotocol=handshake.subprotocol, extensions=handshake.extensions
+            )
+            try:
+                _core.relay_websockets_sync(native, upstream._native)
+            finally:
+                native.abort()
+        finally:
+            upstream._native.abort()
+
+    # ------------------------------------------------------------ sending
     async def _send_async(self, request: AsyncRequest) -> None:
         if self._abort_started(request):
             return
         outgoing = self._begin(request)
+        if request.is_websocket:
+            await self._join_async(request, outgoing)
+            return
         client = self._client
         body = self._body_read(request)
         intercepted = client._intercepts(outgoing)
@@ -438,6 +602,9 @@ class ProxyResponse(StreamResponse):
         if client._is_async:
             raise TypeError("a ProxyResponse from a def handler needs a SyncClient, not an AsyncClient")
         outgoing = self._begin(request)
+        if request.is_websocket:
+            self._join_sync(request, outgoing)
+            return
         body = self._body_read(request)
         intercepted = client._intercepts(outgoing)
         if body is None and intercepted:
@@ -473,6 +640,11 @@ class ProxyResponse(StreamResponse):
         if not request._channel.started:
             raise exc
         self._report(request, exc)
+
+
+def _abort_websocket(connecting: asyncio.Future[tuple[SyncWebSocket, _core.Response]]) -> None:
+    if not connecting.cancelled() and connecting.exception() is None:
+        connecting.result()[0].abort()
 
 
 def _close_response(fetching: asyncio.Future[SyncResponse]) -> None:

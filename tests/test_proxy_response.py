@@ -1390,17 +1390,6 @@ def test_a_partly_read_body_is_refused(serve, form, up, seen, browser, caplog):
     client._close_pools()
 
 
-def test_websockets_are_refused(serve, form, up, seen):
-    with proxied(serve, form, up.url()) as srv:
-        answer = raw_request(
-            srv,
-            b"GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
-            b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
-            b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
-        )
-    assert answer.startswith(b"HTTP/1.1 501 ")
-
-
 def test_access_log(serve, form, up, browser, caplog):
     logged = {"access_log": AccessLogConfig(enabled=True)}
     with caplog.at_level(logging.INFO, "wirehawk.access"), proxied(serve, form, up.url(), server=logged) as srv:

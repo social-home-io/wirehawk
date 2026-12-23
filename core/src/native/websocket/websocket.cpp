@@ -788,14 +788,18 @@ void WebSocket::close(uint16_t code, std::string reason, DoneCb done) {
       if (done) done({});
       return;
     }
-    if (!valid_close_code(code) || reason.size() > 123 || !ws::valid_utf8(reason)) {
+    // 1005: without a code, as the peer of a relayed session did it.
+    const bool bare = code == 1005 && reason.empty();
+    if ((!bare && !valid_close_code(code)) || reason.size() > 123 || !ws::valid_utf8(reason)) {
       if (done) done(Error::make(ErrorKind::invalid, "invalid close code or reason too long"));
       return;
     }
     std::string pl;
-    pl.push_back(static_cast<char>(code >> 8));
-    pl.push_back(static_cast<char>(code & 0xff));
-    pl += reason;
+    if (!bare) {
+      pl.push_back(static_cast<char>(code >> 8));
+      pl.push_back(static_cast<char>(code & 0xff));
+      pl += reason;
+    }
     self->close_sent_ = true;
     self->state_ = State::closing;
     self->close_code_ = code;

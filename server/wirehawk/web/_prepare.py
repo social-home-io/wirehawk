@@ -25,7 +25,7 @@ __all__ = ["ResponsePrepare", "ResponsePrepareHook"]
 ResponsePrepareHook: TypeAlias = "Callable[[Request, StreamResponse], Awaitable[None] | None]"
 
 
-def _validate(response: StreamResponse, before: set[tuple[str, str]], reason_before: str) -> None:
+def _validate(response: StreamResponse, before: set[tuple[str, str]], reason_before: str, status_before: int) -> None:
     """Refuse a head the hooks left invalid: never send it half-mutated.
 
     Only fields the hooks added or changed are checked (``before``: the
@@ -43,6 +43,10 @@ def _validate(response: StreamResponse, before: set[tuple[str, str]], reason_bef
     reason = response.reason
     if reason != reason_before and not valid_reason(reason):
         raise ValueError("on_response_prepare hook set an invalid reason phrase")
+    if status_before == 101:  # a ProxyResponse: the upstream has accepted a WebSocket
+        if response.status != 101:
+            raise ValueError("on_response_prepare hook changed the status of a WebSocket")
+        return
     if not isinstance(response.status, int) or not 200 <= response.status <= 999:
         raise ValueError(f"on_response_prepare hook set an invalid status: {response.status!r}")
 
@@ -108,22 +112,24 @@ class ResponsePrepare:
         """Run the hooks on the event loop (plain hooks are called directly), then compress."""
         if self.hooks:
             before, reason_before = set(response.headers.multi_items()), response.reason
+            status_before = response.status
             for hook in self.hooks:
                 result = hook(request, response)
                 if result is not None and inspect.isawaitable(result):
                     await result
-            _validate(response, before, reason_before)
+            _validate(response, before, reason_before, status_before)
         self._compress(request, response)
 
     def run_sync(self, request: SyncRequest, response: StreamResponse) -> None:
         """Run the hooks in a worker thread; async hooks run on :attr:`loop` while it waits."""
         if self.hooks:
             before, reason_before = set(response.headers.multi_items()), response.reason
+            status_before = response.status
             for hook in self.hooks:
                 result = hook(request, response)
                 if result is not None and inspect.isawaitable(result):
                     self._wait(result)
-            _validate(response, before, reason_before)
+            _validate(response, before, reason_before, status_before)
         self._compress(request, response)
 
     def _wait(self, awaitable: Awaitable[Any]) -> None:
