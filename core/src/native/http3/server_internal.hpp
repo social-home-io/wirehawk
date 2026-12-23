@@ -107,10 +107,11 @@ class H3Exchange final : public Exchange {
   uint64_t received = 0;
   size_t uncredited = 0;   // queued bytes whose flow-control credit was not returned yet
   size_t credit_owed = 0;  // of those, consumed by the application (<= uncredited)
-  // The body is over the cap and the handler has yet to answer: further data
-  // is dropped without returning stream credit, so the client cannot go on
-  // uploading. The end of the response stops the stream (stop_reading()).
-  bool over_cap = false;
+  // The body is over the cap, or a read of it timed out, and the handler has
+  // yet to answer: further data is dropped without returning stream credit,
+  // so the client cannot go on uploading. The end of the response stops the
+  // stream (stop_reading()).
+  bool body_refused = false;
   // response
   bool resp_started = false;
   bool head_only = false;
@@ -144,7 +145,6 @@ class H3Exchange final : public Exchange {
   void do_abort(bool connection) override;
   void do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) override;
   void on_body_consumed(size_t n) override;
-  void on_body_timeout() override;
   void on_body_rejected() override;
 };
 
@@ -179,8 +179,8 @@ class H3ServerConn final : public QuicConnBase,
   void ex_websocket(const std::shared_ptr<H3Exchange>& ex, Headers headers, WsOptions opts, Exchange::WsCb cb);
   // Send STOP_SENDING for the request side (body no longer wanted).
   void stop_reading(H3Exchange* ex);
-  // The body is over the exchange's committed cap: take no more of it. The
-  // handler answers, unless its response started.
+  // The body is over the exchange's committed cap, or a read of it timed out:
+  // take no more of it. The handler answers, unless its response started.
   void ex_body_rejected(H3Exchange* ex);
   // An exchange that held back its stream credit was released.
   void return_stream_credit();

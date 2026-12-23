@@ -261,7 +261,7 @@ void Exchange::arm_body_deadline() {
       auto ex = weak.lock();
       if (!ex || !ex->waiter_ || ex->body_finished()) return;
       ex->body_fail(Error::make(ErrorKind::timeout, "request body read timeout"));
-      if (ex->attached()) ex->on_body_timeout();
+      if (ex->attached()) ex->on_body_rejected();
       ex->pump();
     });
   }

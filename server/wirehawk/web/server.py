@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import functools
 import itertools
 import logging
@@ -19,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
-from wirehawk import InvalidRequestError, _core
+from wirehawk import BindError, _core
 from wirehawk._runtime.bridge import LoopBridge
 from wirehawk._runtime.engine import EngineProvider
 from wirehawk.http import Address
@@ -48,7 +49,8 @@ def _listen_addresses(host: str, *, ipv6_only: bool) -> list[str]:
     try:
         found = socket.getaddrinfo(host, None, family, socket.SOCK_STREAM)
     except (OSError, UnicodeError) as exc:  # UnicodeError: not a host name at all
-        raise InvalidRequestError(f"cannot resolve listen host {host}: {exc}") from exc
+        # The resolver's own codes (EAI_*) are no errno values and share numbers with them.
+        raise BindError(errno.EADDRNOTAVAIL, f"cannot resolve listen host {host}: {exc}") from exc
     return [str(sockaddr[0]) for *_, sockaddr in found]
 
 

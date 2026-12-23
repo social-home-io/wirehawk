@@ -50,11 +50,6 @@ void H2Exchange::on_body_consumed(size_t n) {
   impl_->body_taken(id_, n);
 }
 
-void H2Exchange::on_body_timeout() {
-  auto keep = owner_;
-  impl_->body_timeout(id_);
-}
-
 void H2Exchange::on_body_rejected() {
   auto keep = owner_;
   impl_->body_rejected(id_);
@@ -243,20 +238,12 @@ void Impl::body_taken(int32_t id, size_t n) {
   flush();
 }
 
-void Impl::body_timeout(int32_t id) {
-  SStream* s = find(id);
-  if (!s || closed) return;
-  s->discard = true;
-  settle(s);
-  reset_stream(id, NGHTTP2_CANCEL);
-}
-
 void Impl::body_rejected(int32_t id) {
-  // Over the committed cap: as for a body that grows past it (on_data).
+  // Over the committed cap, as for a body that grows past it (on_data), or a read timed out.
   SStream* s = find(id);
-  if (!s || closed || s->over_cap) return;
+  if (!s || closed || s->body_refused) return;
   if (!s->resp_started) {
-    s->over_cap = true;  // the handler answers
+    s->body_refused = true;  // the handler answers
     settle(s);
   } else {
     s->discard = true;

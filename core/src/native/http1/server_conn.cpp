@@ -596,17 +596,13 @@ void H1ServerConn::body_wanted(H1Exchange* ex) {
 }
 
 void H1ServerConn::body_rejected(H1Exchange* ex) {
-  // Over the committed cap. Only a handler that reads commits one, so it is
-  // running and answers (or finishes the response it started). The rest of
-  // the body is never read: the connection closes after that response.
+  // Over the committed cap, or a read timed out. Either takes a handler that
+  // reads, so it is running and answers (or finishes the response it
+  // started). The rest of the body is never read: the connection closes
+  // after that response.
   if (ex != cur_.get()) return;
   keep_alive_ = false;
   paused_ = true;
-}
-
-void H1ServerConn::body_timed_out(H1Exchange* ex) {
-  // The body cannot be skipped on HTTP/1: the connection is unusable.
-  if (ex == cur_.get()) close_now();
 }
 
 bool H1ServerConn::build_head(int status, const Headers& headers, int64_t body_size, bool& keep_alive,

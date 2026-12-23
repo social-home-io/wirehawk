@@ -199,8 +199,30 @@ The response's value wins over the route's, and the route's over the server's.
 Set `write_timeout` before the response is prepared; an `on_response_prepare`
 hook may still do it. A middleware or handler can call
 `request.set_body_read_timeout()` at any time; it applies from the next read
-that has to wait. A read that times out raises
-`wirehawk.exceptions.ReadTimeout`.
+that has to wait.
+
+A body read that times out raises `wirehawk.exceptions.ReadTimeout`. If nothing
+catches it, the client gets a plain-text 408, without a traceback in the log. A
+handler or middleware can answer in its own format instead:
+
+```python
+from wirehawk.exceptions import ReadTimeout
+from wirehawk.web import AsyncRequest, Response, json_response
+
+
+@app.post("/items")
+async def create(request: AsyncRequest) -> Response:
+    try:
+        item = await request.json()
+    except ReadTimeout:
+        return json_response({"error": "TIMEOUT"}, status=408)
+    return json_response(item, status=201)
+```
+
+A plain `def` handler does the same without `await`. The server takes no more
+of the body and ends the connection or stream as
+[after a 413](#request-body-limits). A `ReadTimeout` of an outgoing request
+that the handler makes is an error like any other: a logged 500.
 
 For a WebSocket over HTTP/3, the route's `write_timeout` replaces the server's
 as well. One over HTTP/2 always has the server's `write` timeout. See
@@ -219,7 +241,9 @@ For the handler, a write timeout is a lost client: its next write raises
 aborted, without a traceback.
 
 Bodies up to `ServerLimits.inline_body_limit` with a declared length are
-received before the route is known: the server's `body_read` applies to them.
+received before the route is known: the server's `body_read` applies to them,
+and the server closes the connection (HTTP/1.1) or resets the stream without a
+response when it runs out.
 WebSockets have their own timeouts. Over HTTP/2 and HTTP/3, `write` also ends
 one whose client takes nothing for that long, even without a
 [WebSocket write timeout](#websocket-write-timeout); on HTTP/1.1 it ends with
@@ -310,7 +334,7 @@ header keeps it.
 | `host` | The server listens on |
 |---|---|
 | an IP address | that address |
-| a name such as `"localhost"` | every address the name resolves to; one that the machine doesn't have is skipped with a warning, but at least one must be left |
+| a name such as `"localhost"` | every address the name resolves to; one that the machine doesn't have is skipped with a warning, but at least one must be left. A name that doesn't resolve fails the start with a `BindError` |
 | `"0.0.0.0"` | all IPv4 interfaces |
 | `""` | all interfaces, IPv6 and IPv4 |
 | `"::"` | the same on one IPv6 socket: `request.remote_address` of an IPv4 client is an address like `::ffff:192.0.2.1` |
@@ -413,6 +437,33 @@ Where the code runs:
   the calling loop keeps running; a cancelled `start()` waits for the step
   to finish and then stops the server again.
 
+(shutdown-in-containers)=
+### Shutdown in containers and services
+
+On SIGTERM the server gives requests in flight up to
+`ServerTimeouts.shutdown_grace` (10 seconds by default) to finish, and runs the
+`on_cleanup` hooks after that. One stuck client is enough to use up the whole
+grace. Container runtimes and service managers kill the process some time after
+SIGTERM: `docker stop` after 10 seconds by default. The hooks may then never
+run, so a database isn't closed or a queue not flushed.
+
+The grace and the time your cleanup needs must fit into that stop timeout
+together. Either raise the stop timeout (`docker stop -t 30`,
+`stop_grace_period: 30s` in Compose, `terminationGracePeriodSeconds` in
+Kubernetes, `TimeoutStopSec=` in systemd), or lower the grace:
+
+```python
+from wirehawk.web import Application, ServerConfig, ServerTimeouts
+
+app = Application(config=ServerConfig(timeouts=ServerTimeouts(shutdown_grace=5)))
+```
+
+With several worker processes, the main process kills a worker that still runs
+`shutdown_grace + WorkersConfig.kill_after` seconds (20 by default) after the
+signal.
+
+### Starting and stopping again
+
 `start()` and `stop()` run one at a time, in both classes: a `start()` made
 while a `stop()` runs waits for it to finish and then starts the server
 again, and a second `stop()` returns once the server is stopped.
@@ -436,7 +487,9 @@ Likewise, a `start()` from a handler or lifecycle hook raises `RuntimeError`.
 
 If an address cannot be bound, `start()`, `serve_forever()`, `run()` and
 `run_app()` raise `wirehawk.BindError`, an `OSError` with `errno` and
-`strerror` set. The server is not running then and can be started again:
+`strerror` set. That includes a host name that doesn't resolve: `errno` is
+`EADDRNOTAVAIL` and `__cause__` the resolver's error. The server is not running
+then and can be started again:
 
 ::::{tab-set}
 
@@ -799,7 +852,8 @@ The server takes no more of the body. On HTTP/1.1 it closes the connection
 after the response. On HTTP/2 and HTTP/3 it ends only that request's stream;
 until the handler answers, the client gets no further flow-control credit for
 it. If the response had already started when the limit was hit, the handler
-can finish it on HTTP/1.1 and HTTP/3; HTTP/2 resets the stream.
+can finish it on HTTP/1.1 and HTTP/3; HTTP/2 resets the stream. All this also
+holds for a body read that [times out](#timeouts).
 
 ## Response cookies
 

@@ -22,7 +22,13 @@ from wirehawk.websocket import AsyncWebSocket, CloseCode, SyncWebSocket
 from ._channel import AsyncChannel, SyncChannel
 from ._prepare import HookCancelled, ResponsePrepare
 from .access_log import access_log_args
-from .exceptions import HTTPException, HTTPMethodNotAllowed, HTTPNotFound, HTTPRequestEntityTooLarge
+from .exceptions import (
+    HTTPException,
+    HTTPMethodNotAllowed,
+    HTTPNotFound,
+    HTTPRequestEntityTooLarge,
+    HTTPRequestTimeout,
+)
 from .request import AsyncRequest, Request, SyncRequest
 from .response import Response, StreamResponse, request_json_codec
 from .routing import AsyncRouteHandler, MatchInfo, Route, SyncRouteHandler
@@ -64,7 +70,7 @@ class _ErrorRateLimit:
         log.error("Error in the access log formatter, line dropped%s", more, exc_info=exc)
 
 
-def _consists_of(exc: Exception, matches: Callable[[BaseException], bool]) -> bool:
+def _consists_of(exc: BaseException, matches: Callable[[BaseException], bool]) -> bool:
     """Whether ``exc`` matches or is an exception group that holds only matching errors."""
     if isinstance(exc, ExceptionGroup):
         return exc.split(matches)[1] is None
@@ -105,6 +111,8 @@ class _DispatchBase:
                 return _plain_error_page(request, exc)
         if isinstance(exc, HTTPException):
             return exc.to_response()
+        if self.body_timed_out(request, exc):
+            return HTTPRequestTimeout().to_response()
         log.error("Error handling %s %s", request.method, _route_label(request), exc_info=exc)
         if self.config.debug:
             text = "".join(traceback.format_exception(exc))
@@ -128,12 +136,25 @@ class _DispatchBase:
         request.abort()
         return True
 
+    def body_timed_out(self, request: Request, exc: BaseException) -> bool:
+        """The handler let the error of its own body read pass: the client stopped sending, which is a 408.
+
+        As in :meth:`client_gone`, anyone can cause that, so it is no error of
+        the handler. The timeout of an outgoing call of the handler's own is
+        one, and so is reading the body after the response was completed.
+        """
+        channel = request._channel
+        timeout = channel.body_timeout() if channel.body_timeout is not None else None
+        if timeout is None or channel.finished or request._websocket is not None:
+            return False
+        return _consists_of(exc, lambda e: e is timeout)
+
     def aborted_failure(self, request: Request, exc: Exception) -> None:
         """A handler raised after its request was aborted: nothing is sent; only real failures are logged."""
         # An HTTP error cannot be sent any more. A write to the dropped
         # exchange fails as closed, but so may an outbound connection of the
         # handler's own: debug level, not silence. Anything else is a bug.
-        if isinstance(exc, HTTPException):
+        if isinstance(exc, HTTPException) or self.body_timed_out(request, exc):
             return
         if _consists_of(exc, lambda e: isinstance(e, ConnectionClosedError)):
             log.debug("Aborted %s %s: %s", request.method, _route_label(request), exc)

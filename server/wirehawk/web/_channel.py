@@ -10,7 +10,7 @@ from typing import Any
 
 from wirehawk import _core
 from wirehawk._runtime.bridge import LoopBridge, wait_kept
-from wirehawk.exceptions import ConnectionClosedError
+from wirehawk.exceptions import ConnectionClosedError, ReadTimeout
 
 __all__ = ["AsyncChannel", "SyncChannel"]
 
@@ -45,6 +45,14 @@ def _lost(channel: AsyncChannel | SyncChannel, exc: ConnectionClosedError) -> No
     channel.lost = weakref.ref(exc)
 
 
+def _read_failed(channel: AsyncChannel | SyncChannel, exc: BaseException) -> None:
+    """Remember a failed read of the request's own body: the client is gone, or stopped sending."""
+    if isinstance(exc, ConnectionClosedError):
+        _lost(channel, exc)
+    elif isinstance(exc, ReadTimeout):
+        channel.body_timeout = weakref.ref(exc)
+
+
 class AsyncChannel:
     """Exchange operations completing on the event loop."""
 
@@ -56,6 +64,7 @@ class AsyncChannel:
         "_pending_read",
         "_reading",
         "aborted",
+        "body_timeout",
         "finished",
         "head_result",
         "log_bridge",
@@ -81,6 +90,8 @@ class AsyncChannel:
         self.finished = False  # the complete response was handed over: too late to abort
         #: The error that told the handler its client is gone (see :func:`_lost`).
         self.lost: weakref.ref[ConnectionClosedError] | None = None
+        #: The error of a read of the request body that waited too long (weakly, as ``lost``).
+        self.body_timeout: weakref.ref[ReadTimeout] | None = None
         #: A native body read whose caller was cancelled: the next read() takes its chunk.
         self._pending_read: asyncio.Future[bytes] | None = None
         self._reading = False  # a caller is awaiting ``_pending_read``
@@ -120,8 +131,7 @@ class AsyncChannel:
             raise
         except BaseException as exc:
             self._pending_read = None  # the read's error reached this caller
-            if isinstance(exc, ConnectionClosedError):
-                _lost(self, exc)
+            _read_failed(self, exc)
             raise
         finally:
             self._reading = False
@@ -196,6 +206,7 @@ class SyncChannel:
 
     __slots__ = (
         "_aborted",
+        "_body_timeout",
         "_ex",
         "_finished",
         "_lost",
@@ -221,6 +232,7 @@ class SyncChannel:
         self._aborted = False
         self._finished = False
         self._lost: weakref.ref[ConnectionClosedError] | None = None
+        self._body_timeout: weakref.ref[ReadTimeout] | None = None
         self._released = False
         self._prepare_state: tuple[Any, int] | None = None
         self._response: Any = None
@@ -240,6 +252,18 @@ class SyncChannel:
             self._lost = value
         else:
             self._parent.lost = value
+
+    @property
+    def body_timeout(self) -> weakref.ref[ReadTimeout] | None:
+        """The error of a read of the request body that waited too long, shared with the async request."""
+        return self._body_timeout if self._parent is None else self._parent.body_timeout
+
+    @body_timeout.setter
+    def body_timeout(self, value: weakref.ref[ReadTimeout] | None) -> None:
+        if self._parent is None:
+            self._body_timeout = value
+        else:
+            self._parent.body_timeout = value
 
     @property
     def released(self) -> bool:
@@ -319,8 +343,8 @@ class SyncChannel:
     def read(self) -> bytes:
         try:
             return self._ex.read_sync()
-        except ConnectionClosedError as exc:
-            _lost(self, exc)
+        except (ConnectionClosedError, ReadTimeout) as exc:
+            _read_failed(self, exc)
             raise
 
     def start(self, status: int, headers: HeaderList, write_timeout: float | None = None) -> bool:

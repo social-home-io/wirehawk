@@ -217,12 +217,10 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   virtual void on_body_read() {}
   // `n` body bytes were handed to the reader: return flow-control credit.
   virtual void on_body_consumed(size_t) {}
-  // A reader waited the body timeout without data (the error is already
-  // set): stop receiving the body.
-  virtual void on_body_timeout() {}
-  // The body is over the cap (the error is already set): take no more of it.
-  // The application answers, unless a response started. May run again for
-  // later reads of an inline body.
+  // The body is over the cap, or a reader waited the body timeout without
+  // data (the error is already set): take no more of it. The application
+  // answers, unless a response started. May run again for later reads of an
+  // inline body.
   virtual void on_body_rejected() {}
 
   // Run f(live) on the I/O thread: live == true. When the Engine owning

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from wirehawk import BindError, InvalidRequestError, TransportError, _core
+from wirehawk import BindError, TransportError, _core
 from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient, Timeout
 from wirehawk.tls import TLSConfig
 from wirehawk.web import (
@@ -253,7 +253,7 @@ def test_ipv6_only_name(names) -> None:
 
 def test_ipv6_only_name_without_ipv6(names) -> None:
     names["v4.test"] = ["127.0.0.1"]
-    with pytest.raises(InvalidRequestError, match=r"cannot resolve listen host v4\.test"):
+    with pytest.raises(BindError, match=r"cannot resolve listen host v4\.test"):
         SyncServer(make_app(), config(ListenConfig(host="v4.test", port=0, ipv6_only=True))).start()
 
 

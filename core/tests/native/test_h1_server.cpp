@@ -151,6 +151,8 @@ void test_streamed_body_limits() {
       }
       if (e.kind == ErrorKind::too_large)
         ex->respond(413, {}, Payload::from_string("mine"), nullptr);
+      else if (e.kind == ErrorKind::timeout)
+        ex->respond(408, {}, Payload::from_string("mine"), nullptr);
       else if (!e)
         ex->respond(200, {}, Payload::from_string(std::to_string(body.size())), nullptr);
     });
@@ -165,10 +167,11 @@ void test_streamed_body_limits() {
   auto r = read_responses(fd, 1);
   CHECK(r.size() == 1 && r[0] == "413:mine");
   ::close(fd);
-  // A stalled upload: the waiting reader times out.
+  // A stalled upload: the waiting reader times out, and its answer goes out too.
   fd = connect_to(srv.port);
   send_all(fd, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 500\r\n\r\nabc");
-  std::this_thread::sleep_for(std::chrono::milliseconds(700));
+  r = read_responses(fd, 1);
+  CHECK(r.size() == 1 && r[0] == "408:mine");
   ::close(fd);
   // Within the limits: EOF after the whole body.
   fd = connect_to(srv.port);
