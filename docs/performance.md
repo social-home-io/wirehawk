@@ -39,11 +39,11 @@ each over 4 connections. CPU time is that of the proxy process.
 
 | Proxy | req/s | CPU per request | download | CPU per GiB |
 |---|---|---|---|---|
-| none (direct) | 137k | 19 µs | 9.4 GB/s | 0.27 s |
-| aiohttp server and client | 12.9k | 78 µs | 2.1 GB/s | 0.51 s |
-| wirehawk, body passed on in Python | 14.5k | 125 µs | 1.8 GB/s | 1.34 s |
-| wirehawk, `ProxyResponse`, `async def` handler | 17.8k | 106 µs | 2.9 GB/s | 0.72 s |
-| wirehawk, `ProxyResponse`, `def` handler | 9.5k | 168 µs | 2.9 GB/s | 0.71 s |
+| none (direct) | 138k | 19 µs | 8.2 GB/s | 0.28 s |
+| aiohttp server and client | 12.6k | 80 µs | 2.1 GB/s | 0.51 s |
+| wirehawk, body passed on in Python | 14.2k | 127 µs | 1.6 GB/s | 1.78 s |
+| wirehawk, `ProxyResponse`, `async def` handler | 16.6k | 116 µs | 5.5 GB/s | 0.86 s |
+| wirehawk, `ProxyResponse`, `def` handler | 9.2k | 177 µs | 5.2 GB/s | 0.90 s |
 
 wirehawk's I/O threads work beside the event loop. That raises throughput and costs more CPU
 time per request and per GiB than aiohttp's single thread. With `io_threads=1` for the server
