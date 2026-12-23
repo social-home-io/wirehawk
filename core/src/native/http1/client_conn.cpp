@@ -317,11 +317,12 @@ void H1ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
 void H1ClientConn::pull_upload() {
   std::weak_ptr<ClientConn> weak = shared_from_this();
   std::weak_ptr<PendingRequest> request = cur_;
-  cur_->deadline.clear();  // only the total deadline bounds the producer
+  cur_->await_producer();
   cur_->req.upload->pull(t_->io(), [weak, request](Payload chunk) {
     auto s = std::static_pointer_cast<H1ClientConn>(weak.lock());
     auto pr = request.lock();
     if (!s || !pr || s->cur_ != pr || pr->done()) return;
+    pr->producing = false;
     pr->deadline.expire_after(pr->req.write_timeout);
     bool eof = chunk.empty();
     bool chunked = s->cur_->req.upload->length.empty();
@@ -363,7 +364,7 @@ void H1ClientConn::write_failed(Error e) {
   write_deadline_ = false;
   auto pr = cur_;
   if (pr->done()) return;
-  pr->deadline.expire_after(pr->req.read_timeout);
+  expect_response();
   // A streamed response held back for the upload: the caller has to read it,
   // or reading would pause for good once enough of it is queued.
   pr->upload_complete();
@@ -433,7 +434,7 @@ void H1ClientConn::on_read(const asio::error_code& ec, size_t n) {
   got_bytes_ = true;
   if (!cur_->done()) {
     // The server answers, possibly before the upload finished.
-    cur_->deadline.expire_after(cur_->req.read_timeout);
+    cur_->server_spoke();
     write_deadline_ = false;
   }
   llhttp_errno_t err = llhttp_execute(&parser_, rbuf_.get(), n);

@@ -7,10 +7,11 @@ no byte can arrive. That pause must not count as the server being silent.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import socket
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
 
 import h2.config
@@ -33,6 +34,10 @@ def make_app() -> Application:
     @app.get("/big")
     async def big(request: AsyncRequest) -> Response:
         return Response(body=b"x" * SIZE)
+
+    @app.get("/small")
+    async def small(request: AsyncRequest) -> Response:
+        return Response(text="small")
 
     @app.post("/early")
     async def early(request: AsyncRequest) -> AsyncStreamResponse:
@@ -118,6 +123,86 @@ def test_an_upload_that_ends_while_the_reader_pauses(target):
         got = len(next(chunks))
         time.sleep(READ * 6)
         assert got + sum(map(len, chunks)) == SIZE
+
+
+def test_slow_readers_do_not_stop_the_others(target):
+    """Streams of one connection share its window: unread ones must not use it up."""
+    url, config = target
+    with SyncClient(config=config) as c, contextlib.ExitStack() as stack:
+        parked = [stack.enter_context(c.stream("GET", url + "/big")) for _ in range(6)]
+        time.sleep(READ * 2)
+        for _ in range(3):
+            assert c.get(url + "/small").text == "small"
+        for r in parked:
+            assert sum(map(len, r.iter_bytes())) == SIZE
+
+
+async def test_slow_readers_do_not_stop_the_others_async(target):
+    url, config = target
+    async with AsyncClient(config=config) as c, contextlib.AsyncExitStack() as stack:
+        parked = [await stack.enter_async_context(c.stream("GET", url + "/big")) for _ in range(6)]
+        await asyncio.sleep(READ * 2)
+        for _ in range(3):
+            assert (await c.get(url + "/small")).text == "small"
+        for r in parked:
+            assert sum([len(chunk) async for chunk in r.iter_bytes()]) == SIZE
+
+
+def test_a_slow_upload_after_an_early_answer(target):
+    """The caller gets the answer after the upload: a pause of its producer is not the server's silence."""
+    url, config = target
+
+    def body() -> Iterator[bytes]:
+        yield b"y"
+        for _ in range(2):
+            time.sleep(READ * 2)
+            yield b"y"
+
+    with SyncClient(config=config) as c, c.stream("POST", url + "/early", content=body()) as r:
+        assert sum(map(len, r.iter_bytes())) == SIZE
+
+
+async def test_a_slow_upload_after_an_early_answer_async(target):
+    url, config = target
+
+    async def body() -> AsyncIterator[bytes]:
+        yield b"y"
+        for _ in range(2):
+            await asyncio.sleep(READ * 2)
+            yield b"y"
+
+    async with AsyncClient(config=config) as c, c.stream("POST", url + "/early", content=body()) as r:
+        assert sum([len(chunk) async for chunk in r.iter_bytes()]) == SIZE
+
+
+def test_an_upload_that_fails_while_the_reader_pauses():
+    """The server answers early, in full, and closes: the answer waits for the caller."""
+    size = 1024 * 1024 + 100_000  # over the mark; the rest fits the socket buffer
+
+    def run() -> None:
+        sock, _ = listener.accept()
+        with sock:
+            sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % size + b"x" * size)
+            sock.settimeout(0.05)
+            end = time.monotonic() + READ / 2
+            while time.monotonic() < end:
+                with contextlib.suppress(TimeoutError):
+                    sock.recv(1 << 20)
+
+    def body() -> Iterator[bytes]:
+        for _ in range(100):
+            yield b"y" * 65536
+            time.sleep(0.01)
+
+    config = ClientConfig(trust_env=False, timeout=Timeout(read=READ))
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        thread = threading.Thread(target=run)
+        thread.start()
+        url = f"http://127.0.0.1:{listener.getsockname()[1]}/"
+        with SyncClient(config=config) as c, c.stream("POST", url, content=body()) as r:
+            time.sleep(READ * 3)
+            assert sum(map(len, r.iter_bytes())) == size
+        thread.join()
 
 
 MARK = 1024 * 1024  # what the client queues before it stops asking for more

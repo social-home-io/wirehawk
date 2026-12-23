@@ -34,6 +34,13 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   `WebSocketConfig(allowed_origins={"https://app.example"})` (a handshake
   with another `Origin` gets 403; one without `Origin`, from a non-browser
   client, is accepted) or check `request.headers["Origin"]` themselves.
+* **Client, responses:** an HTTP/1 body without a length ends with its connection.
+  If the connection is reset, or a TLS connection ends without `close_notify`, the
+  body may be cut short and the request fails. So does a response with a transfer
+  coding other than `chunked`. A streamed body whose reader is slow is
+  held back once 1 MiB is queued, plus the HTTP/2 or HTTP/3 window of its stream
+  (`Limits.h2_initial_window_size` and `Limits.h3_initial_max_stream_data`, 4 MiB); it
+  doesn't hold back other requests on the same connection.
 * **Client:** credentials and cookies passed with a request (`auth=`,
   `cookies=`, the `Authorization` and `Cookie` headers) are dropped on a
   redirect to another origin (scheme, host or port), while the cookie jar
