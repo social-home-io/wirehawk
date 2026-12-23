@@ -537,7 +537,12 @@ def slowly(conn: socket.socket) -> Iterator[bytes]:
 def steady_h2(conn: socket.socket) -> None:
     """Opens windows for the whole body at once and takes it slowly from the socket."""
     h2 = H2Connection(H2Configuration(client_side=False))
-    h2.local_settings = Settings(client=False, initial_values={SettingCodes.INITIAL_WINDOW_SIZE: 2**24})
+    values = {
+        SettingCodes.INITIAL_WINDOW_SIZE: 2**24,
+        SettingCodes.MAX_CONCURRENT_STREAMS: 1000,
+        SettingCodes.MAX_HEADER_LIST_SIZE: 2**22,
+    }
+    h2.local_settings = Settings(client=False, initial_values=values)
     h2.initiate_connection()
     h2.increment_flow_control_window(2**24)
     conn.sendall(h2.data_to_send())
@@ -593,6 +598,35 @@ async def test_uploads_that_share_a_slow_connection_async() -> None:
             assert [r.status_code for r in answers] == [200] * 4
 
 
+#: Large enough that the server takes the requests in several steps.
+PAD = {"x-pad": "p" * 57344}
+#: Heads that take the server a second.
+MANY = 120
+
+
+def test_an_upload_behind_many_requests() -> None:
+    """HTTP/2: heads go out first. While the server takes them the body waits for its turn, not for a window."""
+    with (
+        raw_server(steady_h2) as url,
+        SyncClient(config=H2C, timeout=Timeout(read=10, write=0.6)) as c,
+        ThreadPoolExecutor(MANY + 1) as threads,
+    ):
+        upload = threads.submit(c.post, url, content=bytes(STEADY))
+        time.sleep(0.5)
+        assert [r.status_code for r in threads.map(lambda _: c.get(url, headers=PAD), range(MANY))] == [200] * MANY
+        assert upload.result().status_code == 200
+
+
+async def test_an_upload_behind_many_requests_async() -> None:
+    with raw_server(steady_h2) as url:
+        async with AsyncClient(config=H2C, timeout=Timeout(read=10, write=0.6)) as c:
+            upload = asyncio.create_task(c.post(url, content=bytes(STEADY)))
+            await asyncio.sleep(0.5)
+            answers = await asyncio.gather(*(c.get(url, headers=PAD) for _ in range(MANY)))
+            assert [r.status_code for r in answers] == [200] * MANY
+            assert (await upload).status_code == 200
+
+
 def busy_h2(conn: socket.socket) -> None:
     """Never returns the connection window, though each stream has a large one. Answers requests without a body."""
     h2 = H2Connection(H2Configuration(client_side=False))
@@ -607,10 +641,6 @@ def busy_h2(conn: socket.socket) -> None:
             if isinstance(event, RequestReceived) and dict(event.headers)[b":method"] == b"GET":
                 h2.send_headers(event.stream_id, [(":status", "200")], end_stream=True)
         conn.sendall(h2.data_to_send())
-
-
-#: Large enough that the server takes the requests of a round in several steps.
-PAD = {"x-pad": "p" * 57344}
 
 
 def test_a_stuck_body_on_a_busy_connection() -> None:
@@ -628,7 +658,7 @@ def test_a_stuck_body_on_a_busy_connection() -> None:
             return time.monotonic() - start
 
         stuck = threads.submit(upload)
-        for _ in range(8):
+        while not stuck.done():
             time.sleep(0.25)
             assert [r.status_code for r in threads.map(lambda _: c.get(url, headers=PAD), range(8))] == [200] * 8
         assert 0.7 < stuck.result() < 1.8
@@ -645,7 +675,7 @@ async def test_a_stuck_body_on_a_busy_connection_async() -> None:
                 return time.monotonic() - start
 
             stuck = asyncio.create_task(upload())
-            for _ in range(8):
+            while not stuck.done():
                 await asyncio.sleep(0.25)
                 answers = await asyncio.gather(*(c.get(url, headers=PAD) for _ in range(8)))
                 assert [r.status_code for r in answers] == [200] * 8
