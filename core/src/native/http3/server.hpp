@@ -22,7 +22,9 @@ class Http3Listener : public std::enable_shared_from_this<Http3Listener> {
   // Use `tls`, prepared, for new connections. Thread-safe.
   virtual void set_tls(std::shared_ptr<TlsContext> tls) = 0;
   virtual void start() = 0;  // thread-safe
-  virtual void stop() = 0;   // thread-safe; graceful (GOAWAY) then close
+  // Thread-safe; graceful (GOAWAY) then close. The socket closes with the last
+  // connection; `token` is released then, or at once if the I/O thread is stopped.
+  virtual void stop(std::shared_ptr<void> token) = 0;
   virtual uint16_t port() const noexcept = 0;
 };
 

@@ -158,26 +158,16 @@ def closing_server() -> Iterator[int]:
             s.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
             s.recv(1)
 
-    stop = threading.Event()
-
     def accept() -> None:
-        while not stop.is_set():
-            try:
-                s = listener.accept()[0]  # blocking, unlike the listener
-            except TimeoutError:
-                continue
-            threading.Thread(target=handle, args=(s,), daemon=True).start()
+        with contextlib.suppress(OSError):
+            while True:
+                threading.Thread(target=handle, args=(listener.accept()[0],), daemon=True).start()
 
     with socket.create_server(("127.0.0.1", 0)) as listener:
-        listener.settimeout(0.05)  # to see the flag: macOS cannot shut a listener down to wake accept()
-        acceptor = threading.Thread(target=accept, daemon=True)
-        acceptor.start()
-        try:
-            yield listener.getsockname()[1]
-        finally:
-            stop.set()
-            acceptor.join(5)
-            assert not acceptor.is_alive()
+        threading.Thread(target=accept, daemon=True).start()
+        yield listener.getsockname()[1]
+        with contextlib.suppress(OSError):  # wakes accept() on Linux; macOS refuses it and close() does
+            listener.shutdown(socket.SHUT_RDWR)
 
 
 async def test_streamed_body_survives_a_closing_keepalive_connection() -> None:

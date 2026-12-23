@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <utility>
 
 #include "http1/server_conn.hpp"
 #include "http2/server_session.hpp"
@@ -65,7 +66,7 @@ void ServerCore::broadcast(bool force) {
       if (auto c = e.conn.lock()) live.push_back(std::move(c));
   }
   for (auto& c : live) {
-    c->io->submit([c, force] {
+    c->io->try_submit([c, force] {
       if (force)
         c->force_close();
       else
@@ -248,9 +249,10 @@ Server::Server(std::shared_ptr<Engine> engine, ServerConfig cfg, RequestHandler 
     : core_(std::make_shared<ServerCore>(std::move(engine), std::move(cfg), std::move(handler))) {}
 
 Server::~Server() {
+  // If the I/O thread is stopped, the sockets close with listeners_ instead.
   for (auto& l : listeners_) {
     auto lp = l;
-    l->io.submit([lp] {
+    l->io.try_submit([lp = std::move(lp)] {
       asio::error_code e;
       lp->acceptor.close(e);
     });
@@ -353,10 +355,12 @@ Error Server::listen(const ListenSpec& spec, uint16_t& bound, std::vector<std::s
 }
 
 void Server::start() {
-  for (auto& l : listeners_) {
-    auto lp = l;
-    l->io.submit([lp] { lp->accept(); });
-  }
+  // Weak: left in the queue of a halted I/O thread, the task must not keep the
+  // listener (and through it the core and engine) alive.
+  for (auto& l : listeners_)
+    l->io.submit([weak = std::weak_ptr<TcpListener>(l)] {
+      if (auto lp = weak.lock()) lp->accept();
+    });
   for (auto& h : h3_listeners_) h->start();
 }
 
@@ -384,23 +388,39 @@ void Server::stop(double grace, std::function<void()> done) {
     return;
   }
   core_->draining.store(true);
+  // `done` runs when the last holder lets go of this: each listener's thread
+  // once it closed its socket (at once if the thread is stopped and refuses the
+  // task: ~Server closes the socket then), and `fire` below.
+  struct Finish {
+    explicit Finish(std::function<void()> f) : done(std::move(f)) {}
+    void release() {
+      if (left.fetch_sub(1) == 1 && done) std::exchange(done, {})();
+    }
+    std::function<void()> done;
+    std::atomic<size_t> left{1};  // `fire`
+  };
+  auto finish = std::make_shared<Finish>(std::move(done));
+  auto listener_token = [&]() -> std::shared_ptr<void> {
+    if (core_->engine->inherited()) return nullptr;  // fork() child: no thread to wait for
+    finish->left.fetch_add(1);
+    return {finish.get(), [finish](void*) { finish->release(); }};
+  };
   for (auto& l : listeners_) {
-    auto lp = l;
-    l->io.submit([lp] {
+    l->io.try_submit([lp = l, token = listener_token()]() mutable {
       asio::error_code ec;
       lp->acceptor.close(ec);
+      lp.reset();
+      token.reset();  // last: what `done` wakes up may destroy the server
     });
   }
-  for (auto& h : h3_listeners_) h->stop();
+  for (auto& h : h3_listeners_) h->stop(listener_token());
 
   struct StopState {
     std::mutex mu;
     bool fired = false;
-    std::function<void()> done;
     std::shared_ptr<asio::steady_timer> timer;
   };
   auto st = std::make_shared<StopState>();
-  st->done = std::move(done);
   auto& io = core_->engine->at(0);
   std::weak_ptr<ServerCore> weak_core = core_;
   std::weak_ptr<Engine> weak_engine = core_->engine;
@@ -408,20 +428,18 @@ void Server::stop(double grace, std::function<void()> done) {
   // Cancels the grace timer and clears the idle callback so nothing keeps
   // the ServerCore (and through it the Engine) alive afterwards. It may run
   // after the core is gone (grace timer), so it holds nothing by reference.
-  auto fire = [st, weak_core, weak_engine] {
-    std::function<void()> d;
+  auto fire = [st, finish, weak_core, weak_engine] {
     std::shared_ptr<asio::steady_timer> timer;
     {
       std::lock_guard lk(st->mu);
       if (st->fired) return;
       st->fired = true;
-      d = std::move(st->done);
       timer = std::move(st->timer);
     }
     if (timer)
       if (auto engine = weak_engine.lock()) engine->at(0).submit([timer] { timer->cancel(); });
     if (auto core = weak_core.lock()) core->set_idle_callback(nullptr);
-    if (d) d();
+    finish->release();
   };
   core_->set_idle_callback(fire);
   core_->broadcast(false);
@@ -436,7 +454,7 @@ void Server::stop(double grace, std::function<void()> done) {
     st->timer = timer;
   }
   timer->expires_after(timer_duration(grace));
-  io.submit([timer, weak_core, fire] {
+  const bool armed = io.try_submit([timer, weak_core, fire] {
     timer->async_wait([weak_core, fire](const asio::error_code& e) {
       if (e == asio::error::operation_aborted) return;
       auto core = weak_core.lock();
@@ -450,6 +468,7 @@ void Server::stop(double grace, std::function<void()> done) {
       t2->async_wait([t2, fire](const asio::error_code&) { fire(); });
     });
   });
+  if (!armed) fire();  // the threads are stopped: no connection makes progress any more
 }
 
 }  // namespace wh
