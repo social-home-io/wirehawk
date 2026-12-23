@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from typing import Any
 
 import pytest
 from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
@@ -18,8 +20,14 @@ VERSIONS = [HTTPVersion.HTTP_1_1, HTTPVersion.HTTP_2]
 IDS = ["h1", "h2"]
 
 
-def make_app() -> Application:
+@contextmanager
+def running(serve: Any) -> Iterator[Any]:
     app = Application()
+    left = threading.Event()  # the client is gone: quiet handlers end
+
+    async def until_left() -> None:
+        while not left.is_set():
+            await asyncio.sleep(0.02)
 
     @app.get("/")
     async def small(request: AsyncRequest) -> Response:
@@ -37,18 +45,31 @@ def make_app() -> Application:
         resp = AsyncStreamResponse()
         await resp.prepare(request)
         await resp.write(b"x" * MIB)
-        await asyncio.sleep(4)
+        await until_left()
         return resp
+
+    @app.get("/trickle")
+    async def trickle(request: AsyncRequest) -> AsyncStreamResponse:
+        resp = AsyncStreamResponse()
+        await resp.prepare(request)
+        await resp.write(b"x" * MIB)
+        while True:
+            await resp.write(b"event")
+            await asyncio.sleep(0.05)
 
     @app.get("/events")
     async def events(request: AsyncRequest) -> AsyncStreamResponse:
         resp = AsyncStreamResponse()
         await resp.prepare(request)
         await resp.write(b"first")
-        await asyncio.sleep(4)
+        await until_left()
         return resp
 
-    return app
+    with serve(app) as srv:
+        try:
+            yield srv
+        finally:
+            left.set()
 
 
 def config(version: HTTPVersion = HTTPVersion.HTTP_1_1) -> ClientConfig:
@@ -82,7 +103,7 @@ def test_large_bodies_spread_sync(serve, version):
                 if stop.is_set():
                     return
 
-    with serve(make_app()) as srv, SyncClient(config=config(version)) as c:
+    with running(serve) as srv, SyncClient(config=config(version)) as c:
         threads: list[threading.Thread] = []
         try:
             for n in range(1, THREADS + 1):
@@ -105,7 +126,7 @@ async def test_large_bodies_spread_async(serve, version):
             async for _ in r.iter_bytes():
                 pass
 
-    with serve(make_app()) as srv:
+    with running(serve) as srv:
         async with AsyncClient(config=config(version)) as c, asyncio.timeout(8):
             tasks = []
             for n in range(1, THREADS + 1):
@@ -121,24 +142,43 @@ async def test_large_bodies_spread_async(serve, version):
                 await asyncio.sleep(0.01)
 
 
+QUIET = ["/burst", "/trickle", "/endless"]  # goes silent, goes on with little, has a reader that pauses
+
+
+@pytest.mark.parametrize("path", QUIET)
 @pytest.mark.parametrize("version", VERSIONS, ids=IDS)
-def test_a_quiet_body_no_longer_counts(serve, version):
+def test_a_quiet_body_no_longer_counts_sync(serve, version, path):
     """Neither a stream that was busy once nor a reader that pauses is work for the thread."""
-    with serve(make_app()) as srv, SyncClient(config=config(version)) as c:
-        for path in ("/burst", "/endless"):
-            with c.stream("GET", srv.url() + path) as r:
+    with running(serve) as srv, SyncClient(config=config(version)) as c:
+        with c.stream("GET", srv.url() + path) as r:
+            chunks, got = r.iter_bytes(), 0
+            while got < MIB:
+                got += len(next(chunks))
+            assert loads(c)[0] == PoolGroup.SPILL
+            wait_for(lambda: not any(loads(c)))
+            assert c.get(srv.url() + "/").text == "small"
+            assert connections(c)[1:] == [0] * (THREADS - 1)
+
+
+@pytest.mark.parametrize("path", QUIET)
+@pytest.mark.parametrize("version", VERSIONS, ids=IDS)
+async def test_a_quiet_body_no_longer_counts_async(serve, version, path):
+    with running(serve) as srv:
+        async with AsyncClient(config=config(version)) as c, asyncio.timeout(8):
+            async with c.stream("GET", srv.url() + path) as r:
                 chunks, got = r.iter_bytes(), 0
                 while got < MIB:
-                    got += len(next(chunks))
-                assert c._pool._groups
-                wait_for(lambda: not any(loads(c)))
-                assert c.get(srv.url() + "/").text == "small"
+                    got += len(await anext(chunks))
+                assert loads(c)[0] == PoolGroup.SPILL
+                while any(loads(c)):
+                    await asyncio.sleep(0.01)
+                assert (await c.get(srv.url() + "/")).text == "small"
                 assert connections(c)[1:] == [0] * (THREADS - 1)
 
 
 @pytest.mark.parametrize("version", VERSIONS, ids=IDS)
-def test_a_body_left_early_no_longer_counts(serve, version):
-    with serve(make_app()) as srv, SyncClient(config=config(version)) as c:
+def test_a_body_left_early_no_longer_counts_sync(serve, version):
+    with running(serve) as srv, SyncClient(config=config(version)) as c:
         with c.stream("GET", srv.url() + "/endless") as r:
             for _ in r.iter_bytes():
                 if loads(c)[0] == PoolGroup.SPILL:
@@ -149,9 +189,23 @@ def test_a_body_left_early_no_longer_counts(serve, version):
         assert time.monotonic() - start < 0.8  # at once, not after a quiet interval
 
 
+@pytest.mark.parametrize("version", VERSIONS, ids=IDS)
+async def test_a_body_left_early_no_longer_counts_async(serve, version):
+    with running(serve) as srv:
+        async with AsyncClient(config=config(version)) as c:
+            async with c.stream("GET", srv.url() + "/endless") as r:
+                async for _ in r.iter_bytes():
+                    if loads(c)[0] == PoolGroup.SPILL:
+                        break
+                assert loads(c)[0] == PoolGroup.SPILL
+            async with asyncio.timeout(0.8):
+                while any(loads(c)):
+                    await asyncio.sleep(0.01)
+
+
 def test_light_use_stays_on_one_thread(serve):
     """Quiet event streams and small answers don't open connections on other threads."""
-    with serve(make_app()) as srv, SyncClient(config=config()) as c:
+    with running(serve) as srv, SyncClient(config=config()) as c:
         with c.stream("GET", srv.url() + "/events") as r:
             assert next(r.iter_bytes()) == b"first"
             for _ in range(20):

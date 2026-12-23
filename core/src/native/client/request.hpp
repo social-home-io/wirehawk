@@ -136,11 +136,11 @@ class ResponseBody : public std::enable_shared_from_this<ResponseBody> {
   std::function<void()> on_cancel_;
 };
 
-// A request in flight. Connections drive it through deliver_* calls on the
-// I/O thread; it handles decompression, buffering, limits and the callback.
 // A pool's responses that move much data right now (any thread reads it).
 using BulkCounter = std::shared_ptr<std::atomic<uint32_t>>;
 
+// A request in flight. Connections drive it through deliver_* calls on the
+// I/O thread; it handles decompression, buffering, limits and the callback.
 class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
  public:
   PendingRequest(IoThread& io, ClientRequest r, ResponseCb cb);

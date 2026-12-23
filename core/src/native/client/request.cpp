@@ -301,12 +301,12 @@ void PendingRequest::count_bulk(size_t n) {
   }
   interval_bytes_ += n;
   if (!in_bulk_ && interval_bytes_ >= kBulkBytes) {
-    in_bulk_ = true;
-    bulk->fetch_add(1, std::memory_order_relaxed);
     if (!bulk_quiet_) {
       bulk_quiet_ = std::make_unique<Deadline>(io);
       bulk_quiet_->on_expire([this] { leave_bulk(); });  // a member: it doesn't outlive this
     }
+    in_bulk_ = true;
+    bulk->fetch_add(1, std::memory_order_relaxed);
   }
   if (in_bulk_) bulk_quiet_->expire_after(kBulkInterval);
 }
@@ -314,7 +314,7 @@ void PendingRequest::count_bulk(size_t n) {
 void PendingRequest::leave_bulk() noexcept {
   if (!std::exchange(in_bulk_, false)) return;
   bulk->fetch_sub(1, std::memory_order_relaxed);
-  bulk_quiet_->clear();
+  bulk_quiet_->cancel();
 }
 
 void PendingRequest::fire(Error err) {
