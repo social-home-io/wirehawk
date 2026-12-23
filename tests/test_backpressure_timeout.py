@@ -26,6 +26,7 @@ VERSIONS = [HTTPVersion.HTTP_1_1, HTTPVersion.HTTP_2, HTTPVersion.HTTP_3]
 IDS = ["h1", "h2", "h3"]
 SIZE = 24 * 1024 * 1024  # beyond the client's queue, its flow-control windows and the socket buffers
 READ = 0.4
+MARK = 1024 * 1024  # what the client queues before it stops asking for more
 
 
 def make_app() -> Application:
@@ -177,12 +178,17 @@ async def test_a_slow_upload_after_an_early_answer_async(target):
 
 def test_an_upload_that_fails_while_the_reader_pauses():
     """The server answers early, in full, and closes: the answer waits for the caller."""
-    size = 1024 * 1024 + 100_000  # over the mark; the rest fits the socket buffer
+    # The client has read all of MARK when it pauses. So the tail fits its socket
+    # buffer, and the server has nothing left to send that its reset would drop.
+    tail = 1000
+    size = MARK + tail
 
     def run() -> None:
         sock, _ = listener.accept()
         with sock:
-            sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % size + b"x" * size)
+            sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % size + b"x" * MARK)
+            time.sleep(READ / 4)
+            sock.sendall(b"x" * tail)
             sock.settimeout(0.05)
             end = time.monotonic() + READ / 2
             while time.monotonic() < end:
@@ -203,9 +209,6 @@ def test_an_upload_that_fails_while_the_reader_pauses():
             time.sleep(READ * 3)
             assert sum(map(len, r.iter_bytes())) == size
         thread.join()
-
-
-MARK = 1024 * 1024  # what the client queues before it stops asking for more
 
 
 @contextmanager
