@@ -309,7 +309,8 @@ void WebSocket::arm_ping() {
       return;
     }
     self->awaiting_pong_ = true;
-    self->queue_frame(WsMessage::ping, "wh", {}, false, nullptr);
+    self->ping_queued_ = true;
+    self->queue_frame(WsMessage::ping, "wh", {}, false, nullptr, /*keepalive=*/true);
     self->arm_ping();
   });
 }
@@ -430,7 +431,9 @@ bool WebSocket::handle_frame(int opcode, bool fin, bool rsv1, std::string_view p
       }
       return true;
     case WsMessage::pong:
-      if (awaiting_pong_) {  // an unsolicited one changes nothing
+      // An unsolicited one changes nothing, nor does one that overtakes the
+      // ping: the next ping would be queued behind it.
+      if (awaiting_pong_ && !ping_queued_) {
         awaiting_pong_ = false;
         arm_ping();  // the next ping is due an interval from now, not at the end of the timeout
       }
@@ -679,8 +682,10 @@ void WebSocket::send(int opcode, Payload data, DoneCb done) {
   });
 }
 
-void WebSocket::queue_frame(int opcode, std::string_view payload, Payload keep, bool rsv1, DoneCb done) {
+void WebSocket::queue_frame(int opcode, std::string_view payload, Payload keep, bool rsv1, DoneCb done,
+                            bool keepalive) {
   Out o;
+  o.keepalive = keepalive;
   uint8_t h[14];
   size_t hl = 0;
   h[hl++] = static_cast<uint8_t>(0x80 | (rsv1 ? 0x40 : 0) | (opcode & 0x0f));
@@ -721,6 +726,7 @@ void WebSocket::flush() {
   inflight_.clear();
   wbufs_.clear();
   while (!outq_.empty() && inflight_.size() < 64) {
+    if (outq_.front().keepalive) ping_queued_ = false;
     inflight_.push_back(std::move(outq_.front()));
     outq_.pop_front();
   }

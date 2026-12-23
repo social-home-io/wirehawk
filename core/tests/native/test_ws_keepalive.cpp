@@ -1,5 +1,6 @@
 // WebSocket keepalive: a pong that arrives after the ping timer expired, but
-// before its callback runs (the I/O thread was busy).
+// before its callback runs (the I/O thread was busy), and pings that wait
+// behind a write the peer does not take.
 #include <future>
 
 #include "test_h2_common.hpp"
@@ -16,6 +17,16 @@ class FakeStream final : public ByteStream {
   explicit FakeStream(IoThread& io) : io_(io) {}
   std::function<void()> on_ping;  // the next one
   int pings = 0;
+  bool hold = false;                // writes complete with complete()
+  std::vector<std::string> writes;  // the bytes of each
+
+  void complete(asio::error_code ec = {}) {
+    CHECK_EQ(joined(held_), writes.back());  // the session kept the buffers
+    held_.clear();
+    std::exchange(write_, {})(ec, ec ? 0 : writes.back().size());
+  }
+  bool writing() const { return static_cast<bool>(write_); }
+  bool reading() const { return static_cast<bool>(read_); }
 
   void feed(std::string_view data) {
     std::memcpy(buf_.data(), data.data(), data.size());
@@ -30,6 +41,12 @@ class FakeStream final : public ByteStream {
       ++pings;
       if (on_ping) std::exchange(on_ping, {})();
     }
+    writes.push_back(joined(bufs));
+    if (hold) {
+      held_ = bufs;
+      write_ = std::move(cb);
+      return;
+    }
     asio::post(io_.context(), [cb = std::move(cb), n = asio::buffer_size(bufs)] { cb({}, n); });
   }
   void close() override {
@@ -40,10 +57,60 @@ class FakeStream final : public ByteStream {
   IoThread& io() noexcept override { return io_; }
 
  private:
+  static std::string joined(const std::vector<asio::const_buffer>& bufs) {
+    std::string s;
+    for (auto& b : bufs) s.append(static_cast<const char*>(b.data()), b.size());
+    return s;
+  }
+
   IoThread& io_;
   asio::mutable_buffer buf_;
-  IoCallback read_;
+  IoCallback read_, write_;
+  std::vector<asio::const_buffer> held_;
 };
+
+constexpr std::string_view kPong("\x8a\x80\0\0\0\0", 6);
+constexpr std::string_view kAutoPing("\x89\x02wh", 4), kAppPing("\x89\x03" "app", 5);
+
+size_t count(std::string_view data, std::string_view frame) {
+  size_t n = 0;
+  for (size_t at = 0; (at = data.find(frame, at)) != data.npos; at += frame.size()) ++n;
+  return n;
+}
+
+// A session whose I/O loop the test runs itself, on its own thread: a timer
+// fires in the first turn() after it expired, never in between.
+struct Session {
+  IoThread io;  // never started
+  std::shared_ptr<FakeStream> stream = std::make_shared<FakeStream>(io);
+  std::shared_ptr<WebSocket> ws;
+
+  Session(double ping_interval, double ping_timeout, uint32_t max_queue = 16) {
+    WsOptions opts;
+    opts.ping_interval = ping_interval;
+    opts.ping_timeout = ping_timeout;
+    opts.max_queue = max_queue;
+    ws = WebSocket::create(stream, opts, "");
+    ws->start();
+    turn();
+  }
+  ~Session() {
+    ws->abort();
+    turn();
+    if (stream->writing()) stream->complete(asio::error::operation_aborted);
+    std::weak_ptr<WebSocket> session = ws;
+    ws.reset();
+    turn();
+    CHECK(session.expired());
+  }
+  void turn(std::chrono::milliseconds pause = {}) {
+    std::this_thread::sleep_for(pause);
+    for (int i = 0; i < 4; ++i) io.context().poll();
+  }
+};
+
+constexpr double kSoon = 0.02, kNever = 3600;
+constexpr std::chrono::milliseconds kPast{50};  // kSoon is over
 
 constexpr std::chrono::seconds kGuard{20};  // for what takes milliseconds
 
@@ -65,7 +132,6 @@ bool released(IoThread& io, std::shared_ptr<WebSocket> ws, std::shared_ptr<FakeS
 }
 
 void test_pong_overtakes_the_expired_timer() {
-  constexpr std::string_view kPong("\x8a\x80\0\0\0\0", 6);
   auto engine = Engine::create(1);
   auto& io = engine->at(0);
   auto stream = std::make_shared<FakeStream>(io);
@@ -107,9 +173,82 @@ void test_pong_overtakes_the_expired_timer() {
   CHECK(released(io, std::move(ws), std::move(stream)));
 }
 
+// Pongs that come while the ping still waits behind another write answer
+// something else: they must not schedule one more ping each.
+void test_one_ping_waits_behind_a_stalled_write() {
+  Session s(kSoon, kNever);
+  s.stream->hold = true;
+  s.ws->send(WsMessage::text, Payload::from_string("stalled"), nullptr);
+  int app_pings = 0;
+  s.turn(kPast);  // the ping is due, and queued
+  for (int i = 0; i < 5; ++i) {
+    s.ws->send(WsMessage::ping, Payload::from_string("app"), [&](Error e) { app_pings += !e; });
+    s.turn();
+    s.stream->feed(kPong);
+    s.turn(kPast);
+  }
+  CHECK_EQ(s.stream->writes.size(), 1u);
+  s.stream->complete();
+  s.turn();
+  CHECK_EQ(s.stream->writes.size(), 2u);
+  CHECK_EQ(count(s.stream->writes.back(), kAutoPing), 1u);
+  CHECK_EQ(count(s.stream->writes.back(), kAppPing), 5u);  // the application's go out as they are
+  CHECK_EQ(app_pings, 0);
+
+  // Handed to the stream: the peer may answer before the write is reported complete.
+  s.stream->feed(kPong);
+  s.turn(kPast);  // the next one is due
+  s.stream->complete();
+  s.turn();
+  CHECK_EQ(app_pings, 5);
+  CHECK_EQ(s.stream->writes.size(), 3u);
+  CHECK_EQ(count(s.stream->writes.back(), kAutoPing), 1u);
+  CHECK(!s.ws->closed());
+}
+
+// The timeout runs from the moment the ping is due, also while it waits.
+void test_missed_pong_closes(bool stalled) {
+  Session s(kSoon, kSoon);
+  WsMessage last;
+  s.ws->receive([&](WsMessage m) { last = std::move(m); });
+  if (stalled) {
+    s.stream->hold = true;
+    s.ws->send(WsMessage::text, Payload::from_string("stalled"), nullptr);
+  }
+  s.turn(kPast);  // the ping is due
+  if (stalled && s.stream->reading()) s.stream->feed(kPong);  // not its answer
+  s.turn(kPast);
+  s.turn(kPast);
+  CHECK_EQ(int(last.type), int(WsMessage::close));
+  CHECK_EQ(last.close_code, 1011);
+  CHECK_EQ(s.ws->failure().value_or(""), "keepalive ping timeout");
+  if (!stalled) CHECK_EQ(count(s.stream->writes.front(), kAutoPing), 1u);
+}
+
+// While the application is behind, nothing is read: the pong may be waiting.
+void test_backpressure_suspends_the_ping_timeout() {
+  Session s(kSoon, kSoon, /*max_queue=*/1);
+  s.stream->feed(std::string_view("\x81\x81\0\0\0\0x", 7));  // a text message: the inbox is full
+  CHECK(!s.stream->reading());
+  for (int i = 0; i < 5; ++i) s.turn(kPast);
+  CHECK_EQ(s.stream->pings, 1);
+  CHECK(!s.ws->failure());
+  std::string got;
+  s.ws->receive([&](WsMessage m) { got = m.data; });
+  asio::post(s.io.context(), [&] { s.stream->feed(kPong); });  // right after the read went on
+  s.io.context().poll();
+  CHECK_EQ(got, "x");
+  s.turn(kPast);
+  CHECK_EQ(s.stream->pings, 2);  // the keepalive goes on
+}
+
 }  // namespace
 
 int main() {
   test_pong_overtakes_the_expired_timer();
+  test_one_ping_waits_behind_a_stalled_write();
+  test_missed_pong_closes(/*stalled=*/false);
+  test_missed_pong_closes(/*stalled=*/true);
+  test_backpressure_suspends_the_ping_timeout();
   return finish_tests("test_ws_keepalive");
 }

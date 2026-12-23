@@ -111,7 +111,8 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   bool handle_frame(int opcode, bool fin, bool rsv1, std::string_view payload);
   void deliver(WsMessage m);
   void fail(uint16_t code, std::string reason);
-  void queue_frame(int opcode, std::string_view payload, Payload keep, bool rsv1, DoneCb done);
+  void queue_frame(int opcode, std::string_view payload, Payload keep, bool rsv1, DoneCb done,
+                   bool keepalive = false);
   void flush();
   void finish_close();
   void arm_ping();
@@ -157,6 +158,7 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
 
   struct Out {
     int opcode = 0;
+    bool keepalive = false;  // the ping of arm_ping(), not one of the application
     std::string head;
     Payload body;
     std::string owned;  // masked / compressed copy
@@ -173,7 +175,8 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   asio::steady_timer ping_timer_;
   asio::steady_timer close_timer_;
   asio::steady_timer write_timer_;
-  bool awaiting_pong_ = false;
+  bool awaiting_pong_ = false;  // a keepalive ping is due an answer, or still queued
+  bool ping_queued_ = false;    // it waits in outq_: no pong can answer it yet
   std::function<void()> on_close_;
 };
 
