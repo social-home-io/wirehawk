@@ -277,9 +277,15 @@ async def test_websocket_config_async(serve):
                 assert await session.receive_text(timeout=5) == "hi"
 
 
+def test_negative_websocket_write_timeout():
+    """Refused when the config is made, so before any client or server uses it."""
+    with pytest.raises(ValueError, match=r"^write_timeout must be >= 0, got -1$"):
+        WebSocketConfig(write_timeout=-1)
+
+
 @pytest.mark.parametrize("off", [None, 0])
 async def test_websocket_write_timeout_of_both_client_forms(serve, off):
-    """A negative one is refused for a client as for a server; ``None`` and 0 turn it off."""
+    """``None`` and 0 turn it off, in the client's config and in the socket's own."""
     ws = WebSocketConfig(write_timeout=off)
     app = Application()
 
@@ -291,8 +297,6 @@ async def test_websocket_write_timeout_of_both_client_forms(serve, off):
 
     def echo_sync(url: str) -> None:
         with SyncClient(config=ClientConfig(trust_env=False, websocket=ws)) as c:
-            with pytest.raises(ValueError, match=r"^write_timeout must be >= 0, got -1$"):
-                c.websocket(url, config=replace(ws, write_timeout=-1))
             for config in (None, ws):  # the client's, and the socket's own
                 with c.websocket(url, config=config) as session:
                     session.send_text("hi")
@@ -302,8 +306,6 @@ async def test_websocket_write_timeout_of_both_client_forms(serve, off):
         url = srv.url() + "/ws"
         await asyncio.to_thread(echo_sync, url)
         async with AsyncClient(config=ClientConfig(trust_env=False, websocket=ws)) as c:
-            with pytest.raises(ValueError, match=r"^write_timeout must be >= 0, got -1$"):
-                await c.websocket(url, config=replace(ws, write_timeout=-1))
             for config in (None, ws):
                 async with await c.websocket(url, config=config) as session:
                     await session.send_text("hi")

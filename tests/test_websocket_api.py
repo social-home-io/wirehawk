@@ -856,11 +856,13 @@ def test_sync_client_heartbeat_closes_a_dead_peer():
 
 
 # An answered ping: the next one is due ping_interval after the pong, whatever ping_timeout is.
+# The long interval's ping_timeout leaves a busy host time to schedule the peer that answers; it stays
+# well below ping_interval, so a ping that is due after ping_timeout still comes too early.
 PINGS = pytest.mark.parametrize(
     ("config", "count", "least", "most"),
     [
         (WebSocketConfig(ping_interval=0.1, ping_timeout=5), 3, 0.2, 3),
-        (WebSocketConfig(ping_interval=1, ping_timeout=0.2), 2, 1, 5),
+        (WebSocketConfig(ping_interval=1, ping_timeout=0.5), 2, 1, 5),
     ],
     ids=["short-interval", "long-interval"],
 )
