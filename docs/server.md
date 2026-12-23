@@ -86,10 +86,12 @@ If your application has no use for such paths, refuse them all with
 `ServerConfig(strict_paths=True)`. A request is then answered with 404, before
 any middleware or handler runs, if its path has
 
-- an encoded slash or a backslash (`%2F`, `%5C`, `\`), or
+- an encoded slash or a backslash (`%2F`, `%5C`, `\`),
+- an empty segment (`//`), which static file routes skip, or
 - a `.` or `..` segment, also percent-encoded (`%2e%2e`).
 
-The query is not checked. Like any 404, it goes through `on_response_prepare`
+The path is decoded once for this, as for routing, and the query is not
+checked. Like any 404, it goes through `on_response_prepare`
 and the access log. The option is off by default, because a path such as
 `/files/a%2Fb` is valid and some APIs use it.
 

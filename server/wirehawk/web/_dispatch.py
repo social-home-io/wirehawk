@@ -44,8 +44,8 @@ log = logging.getLogger("wirehawk.web")
 #: ``dispatcher``: the dispatcher whose plain handler this thread runs (a server's stop() must not wait there).
 _handler_thread = threading.local()
 
-#: What ServerConfig.strict_paths refuses in a raw path: separators inside a segment, dot segments.
-_AMBIGUOUS_PATH = re.compile(r"\\|%2[Ff]|%5[Cc]|/(?:\.|%2[Ee]){1,2}(?:/|\Z)")
+#: What ServerConfig.strict_paths refuses in a raw path: separators inside a segment, empty and dot segments.
+_AMBIGUOUS_PATH = re.compile(r"//|\\|%2[Ff]|%5[Cc]|/(?:\.|%2[Ee]){1,2}(?:/|\Z)")
 _REFUSED = RouteMatch(None, {})
 
 #: At most one "access log formatter failed" error per this many seconds.
@@ -315,7 +315,7 @@ class AsyncDispatcher(_DispatchBase):
         route = match.route
         if route is not None:
             _apply_options(ex, route)  # before middlewares, which may change them again
-        if handler is None:  # no middlewares: answer unmatched requests and sync handlers right here
+        if handler is None:  # no middlewares, or a refused path: answer unmatched requests and sync handlers right here
             if route is None:
                 if not self.hooked:  # (compression: 404/405 bodies are tiny)
                     start = time.perf_counter() if self.access_log is not None else 0.0

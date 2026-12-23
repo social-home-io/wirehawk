@@ -27,6 +27,9 @@ REFUSED = [
     "/a%5Cb",
     "/a%5cb",
     "/a\\b",
+    "/a//b",
+    "//a/b",
+    "/a//",
     "/..",
     "/../x",
     "/a/../b",
@@ -42,7 +45,7 @@ REFUSED = [
 ACCEPTED = [
     "/",
     "/a/b",
-    "/a//b",
+    "/a/b/",
     "/...",
     "/..a",
     "/a..",
@@ -53,7 +56,7 @@ ACCEPTED = [
     "/a%252Fb",  # decodes to the text "%2F", once
     "/%2",
     "/%C3%A9",
-    "/a?next=/x%2Fy/../z\\",  # the query is not checked
+    "/a?next=//x%2Fy/../z\\",  # the query is not checked
 ]
 
 
@@ -149,6 +152,38 @@ def test_other_http_versions(serve, pki, version: HTTPVersion) -> None:
         serve(app, tls=pki.server_tls(), http3=True, strict_paths=True) as srv,
         SyncClient(config=cfg) as client,
     ):
-        assert client.get(target(srv, "/a%2Fb", "localhost")).status_code == 404
+        for path in ("/a%2Fb", "/a/../b", "/a//b"):
+            assert (path, client.get(target(srv, path, "localhost")).status_code) == (path, 404)
         assert not seen
         assert client.get(target(srv, "/a/b", "localhost")).status_code == 200
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_static_files_behind_a_check_by_path(serve, tmp_path, strict: bool) -> None:
+    """Static file routes skip empty segments, a middleware that compares prefixes doesn't."""
+    (tmp_path / "private").mkdir()
+    (tmp_path / "private" / "key").write_text("secret")
+    app = Application()
+    app.add_static("/static", tmp_path)
+
+    async def guard(request: AsyncRequest, handler) -> StreamResponse:
+        return Response(status=403) if request.path.startswith("/static/private/") else await handler(request)
+
+    app.middlewares.append(guard)
+    with serve(app, strict_paths=strict) as srv, SyncClient(config=CFG) as client:
+        assert client.get(target(srv, "/static/private/key")).status_code == 403
+        assert client.get(target(srv, "/static//private/key")).status_code == (404 if strict else 200)
+
+
+@MODES
+def test_websocket_upgrade_is_refused(serve, mode: ExecutionMode) -> None:
+    seen: list[str] = []
+    upgrade = {
+        "Connection": "Upgrade",
+        "Upgrade": "websocket",
+        "Sec-WebSocket-Version": "13",
+        "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+    }
+    with serve(make_app(mode, seen), mode=mode, strict_paths=True) as srv, SyncClient(config=CFG) as client:
+        assert client.get(target(srv, "/a/../b"), headers=upgrade).status_code == 404
+    assert not seen
