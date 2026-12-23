@@ -36,10 +36,8 @@ def _parse_entry(entry: str) -> IPv4Address | IPv6Address | None:
 
 def client_ip(
     peer: str, forwarded: Sequence[str], trusted: Sequence[IPv4Network | IPv6Network], hops: int | None = None
-) -> tuple[IPv4Address | IPv6Address, bool]:
+) -> IPv4Address | IPv6Address:
     """The first address that is no trusted proxy, seen from this server, or the one ``hops`` proxies away.
-
-    False with it: no proxy named the client, and the last one found stands for it.
 
     Each proxy appends the address it was called from, so only the right end
     of the list is reliable: everything left of the first untrusted address is
@@ -48,10 +46,8 @@ def client_ip(
     ip = _parse(peer)
     if ip is None:  # the server records every peer's address when it accepts the connection
         raise ValueError(f"not an IP address: {peer!r}")
-    if not any(ip in network for network in trusted):
-        return ip, True
-    if not forwarded:
-        return ip, False
+    if not forwarded or not any(ip in network for network in trusted):
+        return ip
     # Several header lines are one list (RFC 9110, section 5.3).
     for n, entry in enumerate(reversed(",".join(forwarded).split(",")), 1):
         hop = _parse_entry(entry)
@@ -59,5 +55,5 @@ def client_ip(
             break  # nothing beyond it can be trusted: the last proxy stands for the client
         ip = hop
         if n == hops or not any(ip in network for network in trusted):
-            return ip, True
-    return ip, False
+            break
+    return ip

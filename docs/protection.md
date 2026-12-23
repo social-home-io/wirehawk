@@ -35,7 +35,8 @@ with the address it was called from:
   empty by default, so nobody's is believed.
 - It is read from the right. The first address that is no trusted proxy is the
   client; what stands left of it is only what that client claimed. If all are
-  trusted proxies, the leftmost is the client.
+  trusted proxies, the leftmost is the client, unless `proxy_hops` (below) ends
+  the search before.
 - An entry may carry a port (`192.0.2.1:4711`, `[2001:db8::1]:4711`), which is
   ignored. One that is no IP address ends the search, and the last trusted proxy
   found stands for the client.
@@ -67,7 +68,8 @@ network it is in. Without the bound, a client that reaches the proxy from one of
 these networks, for example through Docker's NAT, is taken for another proxy, and
 the address it wrote into the header itself for the client. Set the exact
 number: with a higher one that can still happen, with a lower one `client_ip`
-is a proxy's address. The peer still has to be in `trusted_proxies`.
+is a proxy's address. The peer still has to be in `trusted_proxies`, and a host
+in there that reaches the server directly can still name any client.
 
 `X-Forwarded-Proto`, `X-Forwarded-Host` and `Forwarded` are not evaluated:
 `request.scheme`, `request.secure` and `request.host` describe the connection
@@ -251,9 +253,10 @@ Clients in `exempt` are never banned. By default that is the machine itself:
 without `trusted_proxies`, a reverse proxy on it stands for all clients. An
 exempt address also protects the network around it from strikes, for IPv6 its
 whole `client_network`. The middlewares never refuse a proxy in
-`trusted_proxies` that stands for clients it doesn't name, even if strikes
-put it on the list. A client in one of these networks can only be banned with
-[`proxy_hops`](behind-a-reverse-proxy), which tells it from a proxy.
+`trusted_proxies`, which stands for the clients it doesn't name, even if strikes
+put it on the list. That goes for every address in there, also with
+[`proxy_hops`](behind-a-reverse-proxy): it can be a gateway that many clients
+share. Use a rate limit for clients in these networks.
 
 :::{warning}
 A proxy on another host or in another container has to be in

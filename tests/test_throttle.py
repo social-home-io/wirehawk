@@ -541,14 +541,14 @@ async def test_a_ban_refuses_new_websockets_and_leaves_open_ones(serve) -> None:
 
 
 @pytest.mark.parametrize("mode", ExecutionMode)
-def test_a_client_in_a_trusted_network_is_banned_with_proxy_hops(serve, mode: ExecutionMode) -> None:
-    bans = BanList(exempt=())
-    bans.ban("10.0.0.9")
-    bans.ban("127.0.0.1")
-    for hops, status in ((None, 200), (1, 403)):  # None: it may be another proxy that names no client
-        app = login_app(mode, bans, RateLimiter(100, 60))
-        options = {"trusted_proxies": ["127.0.0.0/8", "10.0.0.0/8"], "proxy_hops": hops}
-        with serve(app, mode=mode, **options) as srv, SyncClient(config=CFG) as client:
-            assert client.get(srv.url() + "/", headers=via("10.0.0.9")).status_code == status
-            assert client.get(srv.url() + "/", headers=via("1.2.3.4, 10.0.0.9")).status_code == status
-            assert client.get(srv.url() + "/").status_code == 200  # the proxy, for a client it doesn't name
+@pytest.mark.parametrize("hops", [None, 1])
+def test_a_shared_gateway_in_a_trusted_network_is_never_refused(serve, mode: ExecutionMode, hops: int | None) -> None:
+    """Docker's NAT, for example: the proxy sees all clients come from one address."""
+    bans = BanList(strikes=2)
+    app = login_app(mode, bans, RateLimiter(100, 60))
+    options = {"trusted_proxies": ["127.0.0.0/8", "172.16.0.0/12"], "proxy_hops": hops}
+    with serve(app, mode=mode, **options) as srv, SyncClient(config=CFG) as client:
+        for _ in range(3):
+            assert client.post(srv.url() + "/login", content="wrong", headers=via("172.17.0.1")).status_code == 401
+        assert bans.is_banned("172.17.0.1")
+        assert client.get(srv.url() + "/", headers=via("172.17.0.1")).status_code == 200

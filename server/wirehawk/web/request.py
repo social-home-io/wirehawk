@@ -361,10 +361,6 @@ class Request:
         ``ServerConfig.proxy_hops`` entries from its end. IPv4-mapped IPv6
         addresses are IPv4 here, and a zone (``%eth0``) is left out.
         """
-        return self._find_client()[0]
-
-    def _find_client(self) -> tuple[IPv4Address | IPv6Address, bool]:
-        """:attr:`client_ip`, and False if that is only a proxy standing for a client it didn't name."""
         config = self.app.config
         trusted = cast("Sequence[IPv4Network | IPv6Network]", config.trusted_proxies)
         forwarded = self.headers.get_all("x-forwarded-for") if trusted else ()
