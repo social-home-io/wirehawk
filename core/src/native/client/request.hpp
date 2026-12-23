@@ -2,11 +2,13 @@
 // and HTTP/3 client connections.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <deque>
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "base/common.hpp"
@@ -59,6 +61,9 @@ struct Upload {
   virtual ~Upload() = default;
   virtual void pull(IoThread& io, std::function<void(Payload)> consume) = 0;
   virtual bool detach_for_retry() = 0;
+  // The producer needs nobody waiting for the response: hand its head over at
+  // once, also while the body is still being sent.
+  virtual bool early_response() const noexcept { return false; }
   std::string length;  // empty for unknown size
 };
 
@@ -156,21 +161,40 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   // No more of the body will be sent: a streamed response may go to the caller.
   void upload_complete();
   // About to be sent again, body included.
-  void restart_upload() { upload_complete_ = producing = false; }
+  void restart_upload() { upload_complete_ = producing_ = held_back_ = false; }
   // The producer of the upload was asked for a chunk and hasn't answered yet.
-  bool producing = false;
-  // Only the total deadline bounds the producer.
-  void await_producer() {
-    producing = true;
-    deadline.clear();
-  }
-  // Bytes of the response arrived: wait this long for the next ones. Not while
-  // the caller gets the response only after the upload: the producer decides.
-  void server_spoke() {
-    if (producing)
+  bool producing() const noexcept { return producing_; }
+  // The caller is slow, so the server may be unable to send more: its silence
+  // doesn't count until the caller takes more. release() tells if it was held.
+  void hold_back() noexcept { held_back_ = true; }
+  bool release() noexcept { return std::exchange(held_back_, false); }
+  bool held_back() const noexcept { return held_back_; }
+  // The server speaks next, or nobody has to. Only the total deadline bounds
+  // the producer, unless the caller already has the response
+  // (Upload::early_response()) and waits for the server.
+  void arm_read_deadline() {
+    if (held_back_ || (producing_ && !(req.stream && req.upload->early_response() && head_delivered())))
       deadline.clear();
     else
       deadline.expire_after(req.read_timeout);
+  }
+  void await_producer() {
+    producing_ = true;
+    arm_read_deadline();
+  }
+  // Bytes of the response arrived: wait this long for the next ones. Not while
+  // the caller gets the response only after the upload: the producer decides.
+  // What arrives while the caller is slow changes nothing.
+  void server_spoke() {
+    if (!held_back_) arm_read_deadline();
+  }
+  // The upload has ended: the server speaks next.
+  void producer_done() { producing_ = false; }
+  // A chunk of the upload goes out now. After an early answer the exchange is
+  // a read as well, and the longer one of the two timeouts holds.
+  void await_write() {
+    producing_ = false;
+    deadline.expire_after(head_delivered() ? std::max(req.read_timeout, req.write_timeout) : req.write_timeout);
   }
   bool deliver_data(const char* data, size_t n);
   void deliver_end(Error err);
@@ -231,6 +255,8 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   std::unique_ptr<Deadline> bulk_quiet_;  // made for the first large body
   bool finished_ = false;
   bool upload_complete_ = false;
+  bool producing_ = false;
+  bool held_back_ = false;
   bool fired_ = false;
   bool cancelled_ = false;
   std::function<void()> abort_;

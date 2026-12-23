@@ -89,6 +89,24 @@ void Exchange::accept_websocket(Headers headers, WsOptions opts, WsCb cb) {
   });
 }
 
+void Exchange::watch_peer(std::function<void()> lost) {
+  on_io([self = shared_from_this(), lost = std::move(lost)](bool live) mutable {
+    if (!live) {
+      lost();
+      return;
+    }
+    self->lost_ = std::move(lost);
+    if (self->attached())
+      self->on_watch_peer();
+    else
+      self->peer_lost();
+  });
+}
+
+void Exchange::peer_lost() {
+  if (auto lost = std::exchange(lost_, {})) lost();
+}
+
 void Exchange::read_body(ChunkCb cb) {
   on_io([self = shared_from_this(), cb = std::move(cb)](bool live) mutable {
     if (self->body_complete) {
@@ -222,6 +240,10 @@ void Exchange::release_body(Error why) {
 void Exchange::pump() {
   // A reader usually asks for the next chunk from inside its callback; the
   // loop below serves it instead of recursing once per queued chunk.
+  if (lost_ && !attached()) {
+    auto self = shared_from_this();  // the callback may drop the last reference
+    peer_lost();
+  }
   if (pumping_ || !waiter_) return;
   auto keep = shared_from_this();  // a callback may drop the last reference
   pumping_ = true;

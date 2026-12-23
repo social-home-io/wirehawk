@@ -116,6 +116,7 @@ aiohttp-migration
 
 destinations
 requests
+proxying
 views
 protection
 logging

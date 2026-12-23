@@ -1,6 +1,9 @@
 // Native client: connection pool, responses, response streams, WebSocket connect.
+#include <nanobind/stl/optional.h>
+
 #include "bind_common.hpp"
 #include "client/pool.hpp"
+#include "proxy/forward.hpp"
 
 namespace whpy {
 
@@ -117,6 +120,8 @@ wh::ClientRequest build(const std::string& method, const std::string& scheme, co
     r.has_body = true;
     for (auto& [k, v] : r.headers)
       if (wh::iequals(k, "content-length")) r.upload->length = v;
+  } else if (nb::isinstance<wh::ForwardBody>(body)) {
+    if (wh::Error e = nb::cast<std::shared_ptr<wh::ForwardBody>>(body)->attach(r)) raise_error(e);
   } else if (!body.is_none()) {
     r.body = to_payload(body);
     r.has_body = true;
@@ -133,6 +138,18 @@ wh::ClientRequest build(const std::string& method, const std::string& scheme, co
   r.version = o.version;
   r.fresh_connection = o.fresh_connection;
   return r;
+}
+
+std::shared_ptr<PyUpload> py_upload(nb::handle body) {
+  return nb::isinstance<PyUpload>(body) ? nb::cast<std::shared_ptr<PyUpload>>(body) : nullptr;
+}
+
+wh::RequestHandlePtr submit(const PoolPtr& pool, wh::ClientRequest req, nb::handle body, wh::ResponseCb cb) {
+  std::shared_ptr<wh::ForwardBody> forwarded;
+  if (nb::isinstance<wh::ForwardBody>(body)) forwarded = nb::cast<std::shared_ptr<wh::ForwardBody>>(body);
+  auto h = pool->request(std::move(req), std::move(cb));
+  if (forwarded) forwarded->bind(h);
+  return h;
 }
 
 struct ReqResult {
@@ -198,6 +215,20 @@ void init_client(nb::module_& m) {
         });
       }, nb::sig("def wait(self, bridge: Bridge, future: " WH_FUTURE("bool") ") -> None"))
       .def("feed", [](PyUpload& u, nb::bytes data) { u.feed(to_payload(data, /*borrow_small=*/true)); });
+
+  nb::class_<wh::ForwardBody>(m, "ForwardBody", "A server request's body as the body of a client request.")
+      // Shared from the start: a watcher of the exchange refers to it weakly.
+      .def(nb::new_([](std::shared_ptr<wh::Exchange> ex, std::optional<nb::bytes> body) {
+             return body ? std::make_shared<wh::ForwardBody>(std::move(ex), to_payload(*body))
+                         : std::make_shared<wh::ForwardBody>(std::move(ex));
+           }),
+           nb::arg("exchange"), nb::arg("body") = nb::none(),
+           "`body`: the complete body if the application has read it, None if it is still with the exchange.")
+      .def_prop_ro("failure", [](const wh::ForwardBody& f) -> nb::object {
+        wh::Error e = f.failure();
+        return e ? make_exception(e) : nb::none();
+      }, nb::for_getter(nb::sig("def failure(self, /) -> Exception | None")),
+         "Why the server's side ended the request (its client went away, the body is too large, ...), if it did.");
 
   nb::class_<RequestOptions>(m, "RequestOptions")
       .def(nb::init<>())
@@ -340,8 +371,8 @@ void init_client(nb::module_& m) {
                          const std::vector<std::string>& connect_to) {
         auto req = build(method, scheme, host, port, target, headers, body, o, connect_to);
         auto f = ref(fut);
-        auto upload = std::static_pointer_cast<PyUpload>(req.upload);
-        return pool->request(std::move(req), [b, f, upload](RespPtr r, wh::Error e) {
+        auto upload = py_upload(body);
+        return submit(pool, std::move(req), body, [b, f, upload](RespPtr r, wh::Error e) {
           if (upload) upload->stop();
           post_settle(b, f, [r = std::move(r), e = std::move(e)](nb::handle fu) {
             settle_error(fu, e, [&] { return nb::cast(r); });
@@ -351,15 +382,15 @@ void init_client(nb::module_& m) {
          nb::arg("headers"), nb::arg("body").none(), nb::arg("options"), nb::arg("bridge"), nb::arg("future"),
          nb::arg("connect_to") = std::vector<std::string>(),
          nb::sig("def request(self, method: str, scheme: str, host: str, port: int, target: str, headers: " WH_HEADERS
-                 ", body: " WH_BODY " | Upload | None, options: RequestOptions, bridge: Bridge, future: "
+                 ", body: " WH_BODY " | Upload | ForwardBody | None, options: RequestOptions, bridge: Bridge, future: "
                  WH_FUTURE("Response") ", connect_to: collections.abc.Sequence[str] = ...) -> RequestHandle"))
       .def("request_sync", [](PoolPtr pool, const std::string& method, const std::string& scheme,
                               const std::string& host, uint16_t port, const std::string& target, nb::handle headers,
                               nb::handle body, const RequestOptions& o, const std::vector<std::string>& connect_to) {
         auto req = build(method, scheme, host, port, target, headers, body, o, connect_to);
         auto slot = std::make_shared<wh::SyncSlot<ReqResult>>();
-        auto upload = std::static_pointer_cast<PyUpload>(req.upload);
-        auto h = pool->request(std::move(req), [slot, upload](RespPtr r, wh::Error e) {
+        auto upload = py_upload(body);
+        auto h = submit(pool, std::move(req), body, [slot, upload](RespPtr r, wh::Error e) {
           if (upload) upload->stop();
           slot->set(ReqResult{std::move(r), std::move(e)});
         });
@@ -389,7 +420,7 @@ void init_client(nb::module_& m) {
          nb::arg("headers"), nb::arg("body").none(), nb::arg("options"),
          nb::arg("connect_to") = std::vector<std::string>(),
          nb::sig("def request_sync(self, method: str, scheme: str, host: str, port: int, target: str, headers: "
-                 WH_HEADERS ", body: " WH_BODY " | Upload | None, options: RequestOptions, connect_to: collections.abc.Sequence[str] = ...) "
+                 WH_HEADERS ", body: " WH_BODY " | Upload | ForwardBody | None, options: RequestOptions, connect_to: collections.abc.Sequence[str] = ...) "
                  "-> Response"))
       .def("websocket", [](PoolPtr pool, const std::string& scheme, const std::string& host, uint16_t port,
                            const std::string& target, nb::handle headers, const RequestOptions& o,

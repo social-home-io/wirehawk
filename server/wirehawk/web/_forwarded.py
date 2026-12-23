@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Sequence
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address
 
-__all__ = ["client_ip"]
+__all__ = ["client_ip", "peer_ip"]
 
 
 def _parse(text: str) -> IPv4Address | IPv6Address | None:
@@ -34,6 +35,15 @@ def _parse_entry(entry: str) -> IPv4Address | IPv6Address | None:
     return _parse(host) if port.isascii() and port.isdigit() and len(port) <= 5 else None
 
 
+@functools.lru_cache(maxsize=1024)
+def peer_ip(peer: str) -> IPv4Address | IPv6Address:
+    """The address of a connection's peer."""
+    ip = _parse(peer)
+    if ip is None:  # the server records every peer's address when it accepts the connection
+        raise ValueError(f"not an IP address: {peer!r}")
+    return ip
+
+
 def client_ip(
     peer: str, forwarded: Sequence[str], trusted: Sequence[IPv4Network | IPv6Network], hops: int | None = None
 ) -> IPv4Address | IPv6Address:
@@ -43,9 +53,7 @@ def client_ip(
     of the list is reliable: everything left of the first untrusted address is
     what that client claimed.
     """
-    ip = _parse(peer)
-    if ip is None:  # the server records every peer's address when it accepts the connection
-        raise ValueError(f"not an IP address: {peer!r}")
+    ip = peer_ip(peer)
     if not forwarded or not any(ip in network for network in trusted):
         return ip
     # Several header lines are one list (RFC 9110, section 5.3).

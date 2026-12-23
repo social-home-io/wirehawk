@@ -39,6 +39,7 @@ class H1ClientConn final : public ClientConn {
   void pull_upload();
   void write_failed(Error e);
   void do_read();
+  // Not while a write is under way: its deadline runs.
   void expect_response();
   void on_read(const asio::error_code& ec, size_t n);
   void finish_response();
@@ -58,7 +59,6 @@ class H1ClientConn final : public ClientConn {
   bool reading_ = false;
   bool closed_ = false;
   bool keep_alive_ = true;
-  bool paused_for_backpressure_ = false;
   bool head_done_ = false;
   bool writing_ = false;  // request bytes still being written (write vs read timeout)
   bool write_deadline_ = false;  // the armed deadline is the write (not the read) timeout

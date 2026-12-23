@@ -42,6 +42,7 @@ class SyncClient(Client):
     """
 
     _awaits_resolver = False
+    _is_async = False
 
     @staticmethod
     def default() -> SyncClient:

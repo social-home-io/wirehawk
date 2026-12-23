@@ -5,6 +5,7 @@
 #include <nanobind/stl/optional.h>
 #include <optional>
 #include <utility>
+#include "proxy/forward.hpp"
 #include "server/server.hpp"
 #include "worker_pool.hpp"
 
@@ -366,6 +367,8 @@ void init_server(nb::module_& m) {
       .def_prop_ro("headers", [](const wh::Exchange& e) { return headers_to_list(e.head.headers); },
                    nb::for_getter(nb::sig("def headers(self, /) -> list[tuple[str, str]]")))
       .def_prop_ro("empty_stream", &wh::Exchange::empty_stream)
+      .def_prop_ro("body_touched", [](const wh::Exchange& e) { return e.body_limit_committed(); },
+                   "Whether anything read (part of) the body.")
       .def_prop_ro("body_complete", [](const wh::Exchange& e) { return e.body_complete; })
       // Inspect an inline body without taking it or committing the request cap.
       .def_prop_ro("has_inline_body", [](const wh::Exchange& e) { return !e.body.empty(); })
@@ -474,6 +477,38 @@ void init_server(nb::module_& m) {
       }, nb::arg("status"), nb::arg("headers"), nb::arg("file"), nb::arg("write_timeout") = nb::none(),
          nb::sig("def respond_file_sync(self, status: int, headers: " WH_HEADERS
                  ", file: FileRange, write_timeout: float | None = None) -> bool"))
+      .def("relay", [](ExPtr ex, int status, nb::handle headers, std::shared_ptr<wh::ResponseBody> body,
+                       std::shared_ptr<Bridge> b, nb::handle fut, std::optional<double> write_timeout) {
+        check_status(status);
+        wh::Headers h = response_headers(headers);
+        if (!claim_response(*ex, write_timeout)) return false;
+        auto f = ref(fut);
+        wh::relay_response(ex, status, std::move(h), std::move(body), [b, f](wh::RelayResult r) {
+          post_settle(b, f, [r = std::move(r)](nb::handle fu) {
+            settle_error(fu, r.error, [&] { return nb::bool_(!r.peer_gone); });
+          });
+        });
+        return true;
+      }, nb::arg("status"), nb::arg("headers"), nb::arg("body"), nb::arg("bridge"), nb::arg("future"),
+         nb::arg("write_timeout") = nb::none(),
+         nb::sig("def relay(self, status: int, headers: " WH_HEADERS ", body: ResponseStream, bridge: Bridge, "
+                 "future: " WH_FUTURE("bool") ", write_timeout: float | None = None) -> bool"),
+         "Send a client response's body as this response. The future: False if the peer went away; an error if the "
+         "upstream's body broke off (the exchange is then aborted).")
+      .def("relay_sync", [](ExPtr ex, int status, nb::handle headers, std::shared_ptr<wh::ResponseBody> body,
+                            std::optional<double> write_timeout) -> std::optional<bool> {
+        check_status(status);
+        wh::Headers h = response_headers(headers);
+        if (!claim_response(*ex, write_timeout)) return std::nullopt;
+        auto slot = std::make_shared<wh::SyncSlot<wh::RelayResult>>();
+        wh::relay_response(ex, status, std::move(h), std::move(body), [slot](wh::RelayResult r) { slot->set(std::move(r)); });
+        wh::RelayResult r = wait_slot(slot);
+        if (r.error) raise_error(r.error);
+        return !r.peer_gone;
+      }, nb::arg("status"), nb::arg("headers"), nb::arg("body"), nb::arg("write_timeout") = nb::none(),
+         nb::sig("def relay_sync(self, status: int, headers: " WH_HEADERS ", body: ResponseStream, "
+                 "write_timeout: float | None = None) -> bool | None"),
+         "Blocking :meth:`relay`; ``None``: the response was already started.")
       .def("finish", [](ExPtr ex, nb::handle trailers, std::shared_ptr<Bridge> b, nb::handle fut) {
         wh::Headers t = response_headers(trailers);
         op_async(b, fut, [&](wh::Exchange::DoneCb cb) { ex->finish(std::move(t), std::move(cb)); });

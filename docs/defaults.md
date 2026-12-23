@@ -40,7 +40,8 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   coding other than `chunked`. A streamed body whose reader is slow is
   held back once 1 MiB is queued, plus the HTTP/2 or HTTP/3 window of its stream
   (`Limits.h2_initial_window_size` and `Limits.h3_initial_max_stream_data`, 4 MiB); it
-  doesn't hold back other requests on the same connection.
+  doesn't hold back other requests on the same connection. Each response that isn't
+  read can take up that much memory, about 5 MiB with the defaults.
 * **Client:** credentials and cookies passed with a request (`auth=`,
   `cookies=`, the `Authorization` and `Cookie` headers) are dropped on a
   redirect to another origin (scheme, host or port), while the cookie jar

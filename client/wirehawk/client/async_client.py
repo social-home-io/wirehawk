@@ -38,6 +38,8 @@ class AsyncClient(Client):
     ...     r = await client.get("https://example.com")
     """
 
+    _is_async = True
+
     @staticmethod
     def default() -> AsyncClient:
         """Borrow the process-wide client used by ``wirehawk.aget()``.

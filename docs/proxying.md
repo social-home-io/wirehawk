@@ -1,0 +1,198 @@
+# Passing requests on to another server
+
+`ProxyResponse` answers a request with the answer of another HTTP server. Use it
+to put applications behind yours: under one address, one TLS certificate and one
+login.
+
+::::{tab-set}
+:::{tab-item} Async
+:sync: async
+
+```python
+from wirehawk.client import AsyncClient
+from wirehawk.web import Application, AsyncRequest, HTTPNotFound, ProxyResponse
+
+app = Application()
+client = AsyncClient(trust_env=False)
+ADDONS = {"notes": "http://127.0.0.1:8099", "music": "http://127.0.0.1:8100/ui"}
+
+
+@app.route("*", "/addon/{name}/{path:.*}")
+async def addon(request: AsyncRequest) -> ProxyResponse:
+    url = ADDONS.get(request.match_info["name"])
+    if url is None:
+        raise HTTPNotFound()
+    return ProxyResponse(
+        client,
+        url,
+        path=request.match_info["path"],
+        set_headers={"X-Remote-User": "ada"},
+        remove_headers=["Cookie"],
+    )
+
+
+app.run()
+```
+:::
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk.client import SyncClient
+from wirehawk.web import Application, HTTPNotFound, ProxyResponse, SyncRequest
+
+app = Application()
+client = SyncClient(trust_env=False)
+ADDONS = {"notes": "http://127.0.0.1:8099", "music": "http://127.0.0.1:8100/ui"}
+
+
+@app.route("*", "/addon/{name}/{path:.*}")
+def addon(request: SyncRequest) -> ProxyResponse:
+    url = ADDONS.get(request.match_info["name"])
+    if url is None:
+        raise HTTPNotFound()
+    return ProxyResponse(
+        client,
+        url,
+        path=request.match_info["path"],
+        set_headers={"X-Remote-User": "ada"},
+        remove_headers=["Cookie"],
+    )
+
+
+app.run()
+```
+:::
+::::
+
+Your handler decides where a request goes and what is added to it. The bodies
+then move from connection to connection on the native I/O threads, in both
+directions, without passing through Python. At most a few chunks are held: if
+one side is slow, the other is slowed down.
+
+`ProxyResponse` works the same in both kinds of handlers. A `def` handler needs
+a `SyncClient`, and one thread waits until the response was sent. An upstream that
+is slow, or an event stream, keeps that thread: once all are taken, requests to
+other upstreams wait, too. Prefer `async def` with an `AsyncClient` for such upstreams
+and for those you don't trust. Create the
+client once and share it: it keeps the connections to the upstream open. Its
+TLS, proxy, HTTP version, retry and
+[address](destinations.md) settings apply. Its default headers, cookies, `auth`
+and redirects don't: those belong to the browser and the upstream.
+
+## Arguments
+
+| | |
+| --- | --- |
+| `client` | An `AsyncClient` or a `SyncClient` |
+| `url` | Where to: `http://` or `https://`, a host, and a path to put before `path` |
+| `path` | The path to ask for, decoded, as in `request.match_info`. Default: the path of the request |
+| `set_headers` | Headers to send upstream, in place of the client's. Text outside ASCII is sent as UTF-8 |
+| `remove_headers` | Names of headers not to send upstream |
+| `timeout` | As in the client's methods. Default: the client's |
+
+The query is always passed on as it came. If the request's path ends with
+`path`, that part is sent as the client encoded it, so `%2F` stays `%2F`. A path
+with a `.` or `..` segment is answered with a 400, also if it is encoded or
+separated by backslashes: the upstream could leave the path of `url` with it.
+One leading `/` in `path` is ignored.
+
+## Headers
+
+Everything is passed on in both directions, repeated `Set-Cookie` headers and
+compressed bodies included, except:
+
+- Headers about one connection only: `Connection` and what it names,
+  `Keep-Alive`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`, and `Alt-Svc` from
+  the upstream. Trailers are not passed on.
+- `Host` is that of `url`. HTTP/1.1 upstreams can be sent another one with
+  `set_headers={"Host": ...}`.
+- `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto` tell the upstream
+  about the client. If the peer is one of your
+  [`trusted_proxies`](behind-a-reverse-proxy), its values are kept and its address is appended to
+  `X-Forwarded-For`. From anybody else these headers, any other `X-Forwarded-*` and
+  `X-Real-IP` are dropped. `Forwarded` is always dropped.
+
+An upstream that trusts a header such as `X-Remote-User` must get it only from
+you. A header in `set_headers` or `remove_headers` replaces or removes every
+spelling the client may send: case doesn't matter, and `X_Remote_User`, which
+some servers read as the same name, is dropped, too. If you don't always set
+such a header, list it in `remove_headers`. Also make sure that the upstream
+can't be reached around your server.
+
+The upstream gets the browser's cookies and `Authorization` header, including
+those of your own application. Remove them if it shouldn't see them. In the
+other direction, the upstream's `Set-Cookie` headers set cookies for your address:
+an upstream you don't trust can replace your own cookies, the login included. Use
+an [`on_response_prepare` hook](response-hooks) to remove them from the response.
+
+Headers and cookies you set on the `ProxyResponse` are added to the upstream's.
+A header replaces the upstream's header of that name. The upstream is asked
+when the response is sent, after your middlewares ran: they see neither its
+status nor its headers. Use an [`on_response_prepare` hook](response-hooks) for that.
+
+`Location` headers and links in the body are not rewritten. Tell the upstream
+which path it is served under, for example with `X-Forwarded-Prefix` in
+`set_headers` if it supports that.
+
+## Timeouts
+
+The client's `Timeout` applies. `read` is how long the upstream may be silent,
+before its answer and in the middle of it. Server-sent events and long polls can
+be silent for longer:
+
+```python
+from wirehawk.client import Timeout
+
+ProxyResponse(client, url, timeout=Timeout(read=None))
+```
+
+A client that is slow to read the answer doesn't count as silence of the
+upstream, and until the upstream answers, neither does one that is slow to send
+its body. Once the upstream has answered, `read` bounds each stretch in which it
+sends nothing and the client sends no more of its body either. So if both sides
+of a stream may pause for longer than `read`, set `Timeout(read=None)` there as
+well. If the upstream has answered but doesn't take the rest of the body, the
+longer one of `read` and `write` applies. The server's
+[`body_read` and `write` timeouts](timeouts) bound the client's side.
+
+## Failures
+
+| What happened | The client gets |
+| --- | --- |
+| The upstream can't be reached, breaks the protocol, or `address_filter` refuses it | 502 |
+| A client timeout ran out before the upstream's answer | 504 |
+| The request body is over `max_body_size` | 413 |
+| The client stopped sending its body | 408 |
+| A WebSocket handshake | 501: WebSockets are not passed on |
+| The upstream's body breaks off, or times out | The connection or stream is aborted, so that part of a body never looks complete |
+
+Failures of the upstream are logged as warnings on `wirehawk.web`, without path
+and query.
+
+If the client goes away, the request to the upstream is cancelled at once, also
+while the upstream is silent. HTTP/1.1 can't tell a client that is gone from one
+that only closed its sending side. Both count as gone.
+
+A pooled connection may be closed by the upstream just when a request is sent
+on it. Requests that are safe to repeat are then sent again. Others get a 502,
+because the upstream may have processed them.
+
+A `ProxyResponse` answers one request.
+
+## Bodies
+
+A body is sent on as it arrives, with its `Content-Length` if it has one. Your
+handler can also read it first, with `request.read()`. It is then sent as a
+whole, always with a `Content-Length`: some small web servers understand nothing
+else. After a partial read there is nothing complete to send, which is an error
+(500).
+
+## WebSockets
+
+`ProxyResponse` refuses them. Check `request.is_websocket` first if the
+applications behind yours use them, and connect both sides yourself: open
+`client.websocket()`, accept with `request.websocket()`, and pass the messages on
+in both directions. See [WebSockets](websockets.md).
+
+[`wirehawk_mock`](testing.md) answers these requests, too, so tests need no upstream.

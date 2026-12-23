@@ -15,7 +15,7 @@ import warnings
 import weakref
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Self, TypedDict, Unpack
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Self, TypeAlias, TypedDict, Unpack
 from urllib.parse import urlsplit
 
 from wirehawk import _core
@@ -50,7 +50,8 @@ from .config import (
 )
 from .cookies import CookieJar
 from .encoding import FilesInput, RequestBodyEncoder
-from .models import REDIRECT_STATUSES, Request, Response, TooManyRedirects
+from .interceptor import _state
+from .models import REDIRECT_STATUSES, Request, Response, TooManyRedirects, _ForwardRequest
 from .resolver import NativeResolver
 
 if TYPE_CHECKING:
@@ -165,6 +166,19 @@ def _coerce_auth(auth: AuthInput) -> Auth:
     raise TypeError("auth must be an Auth instance, a (username, password) tuple or a callable")
 
 
+#: Positional arguments of the native ``Pool.request[_sync]`` call.
+NativeCall: TypeAlias = tuple[
+    str,
+    str,
+    str,
+    int,
+    str,
+    list[tuple[str, str]],
+    "bytes | _core.Upload | _core.ForwardBody | None",
+    _core.RequestOptions,
+]
+
+
 @dataclass(slots=True)
 class SendFlow:
     """Drives :meth:`Client._flow` for one ``send()``: the client only performs the I/O.
@@ -269,6 +283,8 @@ class Client:
 
     #: Whether ``ClientConfig.resolver`` may be a coroutine function (only the async client awaits it).
     _awaits_resolver: ClassVar[bool] = True
+    #: Which form sends requests; for code that takes either one.
+    _is_async: ClassVar[bool]
 
     def __init__(
         self,
@@ -424,6 +440,11 @@ class Client:
                 return proxy
         return None
 
+    def _intercepts(self, request: Request) -> bool:
+        """An interceptor (a mock) answers ``request``: it needs the complete body as ``content``."""
+        interceptor = _state.active
+        return interceptor is not None and interceptor._intercepts(self, request)
+
     def _pool_for(self, url: URL) -> _core.Pool:
         if self.is_closed:
             raise RuntimeError("client is closed")
@@ -438,7 +459,7 @@ class Client:
         a lookup of it doesn't.
         """
         raw = request.headers.raw()
-        if not self.config.cookie_jar:
+        if not self.config.cookie_jar or isinstance(request, _ForwardRequest):
             return raw
         if self.cookies.origin is None and request.url.host:  # once bound, no lock is taken here
             self.cookies.bind(request.url)
@@ -462,7 +483,12 @@ class Client:
         return replace(request, headers=Headers._from_list(wire))
 
     def _options(self, request: Request, stream: bool) -> _core.RequestOptions:
-        if request.timeout is None and request.http_version is None and not request.fresh_connection:
+        if (
+            request.timeout is None
+            and request.http_version is None
+            and not request.fresh_connection
+            and not isinstance(request, _ForwardRequest)
+        ):
             opts = self._default_options[stream]
             if opts is not None:
                 return opts
@@ -474,12 +500,13 @@ class Client:
         timeout = request.timeout or self.config.timeout
         version = request.http_version if request.http_version is not None else self.config.http_version
         limits = self.config.limits
+        decompress = self.config.decompress and not isinstance(request, _ForwardRequest)
         key = (
             timeout,
             stream,
             int(version),
             request.fresh_connection,
-            self.config.decompress,
+            decompress,
             limits.max_response_body,
             limits.max_decompressed_body,
         )
@@ -488,7 +515,7 @@ class Client:
             opts = _core.RequestOptions()
             timeout.apply(opts)
             opts.stream = stream
-            opts.decompress = self.config.decompress
+            opts.decompress = decompress
             opts.max_body_size = limits.max_response_body
             opts.max_decoded_size = limits.max_decompressed_body
             opts.version = int(version)
@@ -497,13 +524,17 @@ class Client:
                 self._options_cache[key] = opts
         return opts
 
-    def _native_call(
-        self, request: Request, stream: bool
-    ) -> tuple[str, str, str, int, str, list[tuple[str, str]], bytes | _core.Upload | None, _core.RequestOptions]:
+    def _native_call(self, request: Request, stream: bool) -> NativeCall:
         url = request.url
         content = request.content
+        body: bytes | _core.Upload | _core.ForwardBody | None
         if isinstance(content, UploadBody):
             content.prepare(request.headers, self.config.file_chunk_size)
+            body = _core.Upload()
+        elif isinstance(request, _ForwardRequest) and request.forward_body is not None:
+            body = request.forward_body
+        else:
+            body = content
         return (
             request.method,
             url.scheme,
@@ -511,7 +542,7 @@ class Client:
             url.effective_port,
             url.target,
             self._wire_headers(request),
-            _core.Upload() if isinstance(content, UploadBody) else content,
+            body,
             self._options(request, stream),
         )
 
@@ -594,10 +625,7 @@ class Client:
         return remaining
 
     @staticmethod
-    def _with_total(
-        args: tuple[str, str, str, int, str, list[tuple[str, str]], bytes | _core.Upload | None, _core.RequestOptions],
-        remaining: float,
-    ) -> tuple[str, str, str, int, str, list[tuple[str, str]], bytes | _core.Upload | None, _core.RequestOptions]:
+    def _with_total(args: NativeCall, remaining: float) -> NativeCall:
         """``args`` of :meth:`_native_call` with the native deadline set to ``remaining`` seconds.
 
         The options are copied (natively, every field): the cached ones are
@@ -608,7 +636,11 @@ class Client:
         return (*args[:7], options)
 
     def _store_cookies(self, response: Response) -> None:
-        if self.config.cookie_jar and response._native.has_header("set-cookie"):
+        if (
+            self.config.cookie_jar
+            and response._native.has_header("set-cookie")
+            and not isinstance(response.request, _ForwardRequest)
+        ):
             set_cookie = response.headers.get_all("set-cookie")
             if set_cookie:
                 self.cookies.extract(response.request.url, set_cookie)

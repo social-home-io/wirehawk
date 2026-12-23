@@ -291,6 +291,8 @@ class AsyncDispatcher(_DispatchBase):
                 return _route_response(await self.loop.run_in_executor(self.executor, ctx.run, sync_handler, sreq))
             finally:
                 request._channel.started |= sreq._channel.started
+                if request._body is None:
+                    request._body = sreq._body  # a ProxyResponse sends it on
                 if sreq._websocket is not None:
                     request._websocket = sreq._websocket
 

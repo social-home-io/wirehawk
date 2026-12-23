@@ -687,6 +687,10 @@ class Exchange:
     def empty_stream(self) -> bool: ...
 
     @property
+    def body_touched(self) -> bool:
+        """Whether anything read (part of) the body."""
+
+    @property
     def body_complete(self) -> bool: ...
 
     @property
@@ -733,6 +737,14 @@ class Exchange:
 
     def respond_file_sync(self, status: int, headers: Iterable[tuple[str | bytes, str | bytes]], file: FileRange, write_timeout: float | None = None) -> bool: ...
 
+    def relay(self, status: int, headers: Iterable[tuple[str | bytes, str | bytes]], body: ResponseStream, bridge: Bridge, future: asyncio.Future[bool], write_timeout: float | None = None) -> bool:
+        """
+        Send a client response's body as this response. The future: False if the peer went away; an error if the upstream's body broke off (the exchange is then aborted).
+        """
+
+    def relay_sync(self, status: int, headers: Iterable[tuple[str | bytes, str | bytes]], body: ResponseStream, write_timeout: float | None = None) -> bool | None:
+        """Blocking :meth:`relay`; ``None``: the response was already started."""
+
     def finish(self, trailers: Iterable[tuple[str | bytes, str | bytes]] | None, bridge: Bridge, future: asyncio.Future[None] | None) -> None: ...
 
     def finish_sync(self, trailers: Iterable[tuple[str | bytes, str | bytes]] | None) -> None: ...
@@ -755,6 +767,20 @@ class Upload:
     def wait(self, bridge: Bridge, future: asyncio.Future[bool]) -> None: ...
 
     def feed(self, arg: bytes, /) -> None: ...
+
+class ForwardBody:
+    """A server request's body as the body of a client request."""
+
+    def __init__(self, exchange: Exchange, body: bytes | None = None) -> None:
+        """
+        `body`: the complete body if the application has read it, None if it is still with the exchange.
+        """
+
+    @property
+    def failure(self, /) -> Exception | None:
+        """
+        Why the server's side ended the request (its client went away, the body is too large, ...), if it did.
+        """
 
 class RequestOptions:
     def __init__(self) -> None: ...
@@ -1085,9 +1111,9 @@ class Pool:
     @staticmethod
     def create(engine: Engine, options: PoolOptions) -> Pool: ...
 
-    def request(self, method: str, scheme: str, host: str, port: int, target: str, headers: Iterable[tuple[str | bytes, str | bytes]], body: Buffer | str | Upload | None, options: RequestOptions, bridge: Bridge, future: asyncio.Future[Response], connect_to: Sequence[str] = ...) -> RequestHandle: ...
+    def request(self, method: str, scheme: str, host: str, port: int, target: str, headers: Iterable[tuple[str | bytes, str | bytes]], body: Buffer | str | Upload | ForwardBody | None, options: RequestOptions, bridge: Bridge, future: asyncio.Future[Response], connect_to: Sequence[str] = ...) -> RequestHandle: ...
 
-    def request_sync(self, method: str, scheme: str, host: str, port: int, target: str, headers: Iterable[tuple[str | bytes, str | bytes]], body: Buffer | str | Upload | None, options: RequestOptions, connect_to: Sequence[str] = ...) -> Response: ...
+    def request_sync(self, method: str, scheme: str, host: str, port: int, target: str, headers: Iterable[tuple[str | bytes, str | bytes]], body: Buffer | str | Upload | ForwardBody | None, options: RequestOptions, connect_to: Sequence[str] = ...) -> Response: ...
 
     def websocket(self, scheme: str, host: str, port: int, target: str, headers: Iterable[tuple[str | bytes, str | bytes]], options: RequestOptions, ws_options: WsOptions, bridge: Bridge, future: asyncio.Future[tuple[WebSocket, Response, str, str]], connect_to: Sequence[str] = ...) -> RequestHandle: ...
 
