@@ -30,6 +30,10 @@ Error ForwardBody::attach(ClientRequest& r) {
     r.has_body = declared >= 0 || !inline_.empty();
     return {};
   }
+  {
+    std::lock_guard lk(mu_);
+    if (supplied_) return Error::make(ErrorKind::invalid, "a part of the request body was already sent");
+  }
   r.upload = shared_from_this();
   r.has_body = true;
   if (declared >= 0) {

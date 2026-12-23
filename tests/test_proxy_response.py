@@ -1566,7 +1566,7 @@ def test_a_retried_connect_sends_the_body(serve, form, up, browser, server):
 
     def resolver(host: str, port: int) -> list[str]:
         attempts.append(host)
-        return ["127.0.0.2"] if len(attempts) == 1 else ["127.0.0.1"]  # refused, then the upstream
+        return ["::1"] if len(attempts) == 1 else ["127.0.0.1"]  # refused, then the upstream
 
     config = ClientConfig(
         trust_env=False,

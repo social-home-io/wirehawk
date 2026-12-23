@@ -7,6 +7,7 @@ import gc
 import logging
 import os
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -14,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from wirehawk import InvalidRequestError, WebSocketHandshakeError, _core
+from wirehawk import InvalidRequestError, WebSocketHandshakeError, WirehawkError, _core
 from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
 from wirehawk.testing import make_mocked_async_request, make_mocked_sync_request
 from wirehawk.web import (
@@ -25,6 +26,7 @@ from wirehawk.web import (
     FileResponse,
     HTTPForbidden,
     Response,
+    ServerTimeouts,
     StreamResponse,
     SyncRequest,
     SyncStreamResponse,
@@ -288,7 +290,9 @@ async def test_a_mocked_async_request_refuses_it(head):
     await good.write(b"good")
     with pytest.raises(ValueError):
         await good.write_eof(trailers=BAD)
+    assert not request._channel.finished
     await good.write_eof(trailers={"X-Sum": "1"})
+    assert request._channel.finished
     with pytest.raises(ValueError):
         await Response(body=b"x", **head)._send_async(make_mocked_async_request("GET", "/"))
 
@@ -305,7 +309,9 @@ def test_a_mocked_sync_request_refuses_it(head):
     good.write(b"good")
     with pytest.raises(ValueError):
         good.write_eof(trailers=BAD)
+    assert not request._channel.finished
     good.write_eof(trailers={"X-Sum": "1"})
+    assert request._channel.finished
     with pytest.raises(ValueError):
         Response(body=b"x", **head)._send_sync(make_mocked_sync_request("GET", "/"))
 
@@ -333,8 +339,50 @@ def test_after_invalid_trailers(serve, form):
             resp.write_eof(trailers=BAD)
         return resp
 
-    with serve(app) as srv, SyncClient(trust_env=False, timeout=3) as c:
+    timeouts = ServerTimeouts(shutdown_grace=0.2)
+    with serve(app, timeouts=timeouts) as srv, SyncClient(trust_env=False, timeout=2) as c:
         assert c.get(f"{srv.url()}/{form}").content == b"x"
+
+
+@pytest.mark.parametrize("form", ["async", "sync"])
+def test_a_short_body_ends_the_response(serve, form):
+    """That is a ValueError as well, but the response is over: the client did not leave."""
+    app = Application()
+    seen: list[Any] = []
+    done = threading.Event()
+    length = {"Content-Length": "10"}
+
+    @app.get("/async")
+    async def ahandler(request: AsyncRequest) -> None:
+        resp = AsyncStreamResponse(headers=length)
+        await resp.prepare(request)
+        await resp.write(b"short")
+        for step in (resp.write_eof(), resp.write(b"more")):
+            try:
+                await step
+            except Exception as exc:
+                seen.append(type(exc))
+        seen.append(request.aborted)
+        done.set()
+
+    @app.get("/sync")
+    def handler(request: SyncRequest) -> None:
+        resp = SyncStreamResponse(headers=length)
+        resp.prepare(request)
+        resp.write(b"short")
+        for step in (resp.write_eof, lambda: resp.write(b"more")):
+            try:
+                step()
+            except Exception as exc:
+                seen.append(type(exc))
+        seen.append(request.aborted)
+        done.set()
+
+    with serve(app) as srv, SyncClient(trust_env=False, timeout=2) as c:
+        with pytest.raises(WirehawkError):
+            c.get(f"{srv.url()}/{form}")
+        assert done.wait(5)
+    assert seen == [InvalidRequestError, RuntimeError, False]
 
 
 async def test_the_exchange_refuses_after_the_claim(monkeypatch):

@@ -477,7 +477,9 @@ class AsyncStreamResponse(StreamResponse):
         self._eof = True
         try:
             await self._channel.finish(fields)
-        except ValueError:  # invalid trailers: nothing was sent
+        except WirehawkError:  # some are a ValueError as well: the response is over
+            raise
+        except (TypeError, ValueError):  # invalid trailers: nothing was sent
             self._eof = False
             raise
 
@@ -522,7 +524,9 @@ class SyncStreamResponse(StreamResponse):
         self._eof = True
         try:
             self._channel.finish(fields)
-        except ValueError:
+        except WirehawkError:
+            raise
+        except (TypeError, ValueError):
             self._eof = False
             raise
 

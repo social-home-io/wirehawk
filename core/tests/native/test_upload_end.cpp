@@ -83,6 +83,8 @@ void test_a_forwarded_body_after_the_end(bool between) {
   run(io, [] {});
   check(__LINE__, *connection, 0);
   check(__LINE__, got == "ab.", 1);
+  ClientRequest third;  // it would get a part as the whole
+  check(__LINE__, static_cast<bool>(body->attach(third)), 1);
   run(io, [&] {
     ex->release_body(Error::make(ErrorKind::closed, "over"));
     second.upload->ended();
