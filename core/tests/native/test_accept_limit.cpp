@@ -271,6 +271,31 @@ void test_queued_connection_is_dropped() {
   CHECK(wait_for([&] { return c.refused(); }));
 }
 
+// One whose thread was stopped before the accept: it is refused and gives back
+// its slots at once, and nothing in that thread's queue keeps the server alive.
+void test_connection_for_a_stopped_thread(bool halt) {
+  auto engine = Engine::create(2);
+  engine->next();  // the first connection goes to thread 1
+  std::weak_ptr<ServerCore> core;
+  {
+    TestServer srv(engine, limited(1, 1), ok);
+    core = srv.server->core();
+    auto& connections = *srv.server->core()->connections;
+    auto& clients = *srv.server->core()->clients;
+    if (halt)
+      engine->at(1).halt();
+    else
+      engine->at(1).stop();
+    Client lost(srv.port);  // for thread 1
+    CHECK(wait_for([&] { return lost.refused(); }));
+    CHECK(wait_for([&] { return !connections.full() && client_slot_free(clients); }));
+    Client next(srv.port);  // for thread 0
+    CHECK(next.served());
+    srv.stop(0);
+  }
+  CHECK(wait_for([&] { return core.expired(); }));
+}
+
 // Without memory for the slot, the connection is lost, but not the listener.
 void test_out_of_memory() {
   auto engine = Engine::create(2);
@@ -312,6 +337,9 @@ int main() {
   test_queued_connection_at_stop();
   std::fprintf(stderr, "[queued connection is dropped]\n");
   test_queued_connection_is_dropped();
+  std::fprintf(stderr, "[connection for a stopped thread]\n");
+  test_connection_for_a_stopped_thread(false);
+  test_connection_for_a_stopped_thread(true);
   std::fprintf(stderr, "[out of memory]\n");
   test_out_of_memory();
   return finish_tests("test_accept_limit");

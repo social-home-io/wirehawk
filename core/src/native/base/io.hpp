@@ -32,6 +32,11 @@ class IoThread {
   // thread is busy are coalesced into a single wakeup. If it throws (out of
   // memory), `fn` is gone and never runs; later submissions are not affected.
   void submit(std::function<void()> fn);
+  // submit(), unless the loop was told to stop: then `fn` is destroyed here,
+  // unrun, and the result is false. For a task that owns the engine (in the
+  // queue of a stopped loop it would keep it alive) or that somebody waits for.
+  // Throws like submit().
+  bool try_submit(std::function<void()> fn);
   // Relaxed is enough: only the I/O thread itself can observe its own id
   // (any other thread sees the default id or the I/O thread's, never its own).
   bool in_thread() const noexcept { return std::this_thread::get_id() == thread_id_.load(std::memory_order_relaxed); }
@@ -46,6 +51,8 @@ class IoThread {
 
  private:
   void drain();
+  void refuse_tasks();
+  void enqueue(std::function<void()>& fn);  // with mu_ held; takes `fn` unless it throws
 
   asio::io_context ctx_;
   asio::executor_work_guard<asio::io_context::executor_type> guard_;
@@ -56,6 +63,7 @@ class IoThread {
   std::vector<std::function<void()>> pending_;
   std::vector<std::function<void()>> running_;
   bool scheduled_ = false;
+  bool refusing_ = false;  // the loop was told to stop, see try_submit()
 };
 
 class Engine : public std::enable_shared_from_this<Engine> {

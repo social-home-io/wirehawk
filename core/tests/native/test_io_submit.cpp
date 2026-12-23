@@ -1,5 +1,6 @@
-// IoThread::submit() without memory: it throws and forgets the task, and later
-// submissions still run, each exactly once.
+// IoThread::submit() and try_submit() without memory: they throw and forget the
+// task, and later submissions still run, each exactly once. A task that
+// try_submit() refuses is released at once, too.
 #include <unistd.h>
 
 #include <atomic>
@@ -55,13 +56,18 @@ std::function<void()> make_task(IoThread& io, Counts& counts) {
   return [o = std::make_shared<Owned>(io, counts)] { ++o->counts.run; };
 }
 
-// Submits `task`, whose `nth` allocation in submit() fails. False: it threw.
-bool submit_failing(IoThread& io, std::function<void()> task, size_t nth) {
+enum class Via { submit, try_submit };
+
+// Submits `task`; the `nth` allocation in there fails. False: it threw.
+bool submit_failing(IoThread& io, Via via, std::function<void()> task, size_t nth) {
   t_fail_in = nth;
   bool ok = true;
   try {
     // Not std::move(): with libc++, `task` could keep a copy of the captures.
-    io.submit(std::exchange(task, {}));
+    if (via == Via::submit)
+      io.submit(std::exchange(task, {}));
+    else
+      CHECK(io.try_submit(std::exchange(task, {})));
   } catch (const std::bad_alloc&) {
     ok = false;
   }
@@ -69,9 +75,9 @@ bool submit_failing(IoThread& io, std::function<void()> task, size_t nth) {
   return ok;
 }
 
-// Every allocation in submit() fails once: the one of the wakeup and, with
-// new queues, the one that grows the queue.
-void test_each_allocation(bool new_queues) {
+// Every allocation in there fails once: the one of the wakeup and, with new
+// queues, the one that grows the queue.
+void test_each_allocation(Via via, bool new_queues) {
   size_t failed = 0;
   for (size_t nth = 1;; ++nth) {
     CHECK(nth < 10);
@@ -81,7 +87,7 @@ void test_each_allocation(bool new_queues) {
     io.start();
     if (!new_queues)
       for (int i = 0; i < 4; ++i) CHECK(runs(io));
-    const bool ok = submit_failing(io, make_task(io, counts), nth);
+    const bool ok = submit_failing(io, via, make_task(io, counts), nth);
     if (!ok) {
       ++failed;
       CHECK_EQ(counts.run.load(), 0);
@@ -113,7 +119,7 @@ void test_concurrent_failures() {
   for (int t = 0; t < kThreads; ++t)
     threads.emplace_back([&, t] {
       for (int i = t * kTasks; i < (t + 1) * kTasks; ++i) {
-        accepted[i] = submit_failing(io, [&ran, i] { ++ran[i]; }, i % 3 ? 0 : 1);
+        accepted[i] = submit_failing(io, t % 2 ? Via::try_submit : Via::submit, [&ran, i] { ++ran[i]; }, i % 3 ? 0 : 1);
         if (!accepted[i]) ++refused;
       }
     });
@@ -125,15 +131,38 @@ void test_concurrent_failures() {
   std::fprintf(stderr, "%d of %d submissions failed\n", refused.load(), kThreads * kTasks);
 }
 
+// A loop that was told to stop refuses the task and releases it at once, without
+// the lock: the cleanup submits another one.
+void test_refused(bool halt) {
+  Counts counts;  // outlives the thread
+  IoThread io;
+  io.start();
+  CHECK(runs(io));
+  if (halt)
+    io.halt();
+  else
+    io.stop();
+  CHECK(!io.try_submit(make_task(io, counts)));
+  CHECK_EQ(counts.run.load(), 0);
+  CHECK_EQ(counts.released.load(), 1);
+  CHECK_EQ(counts.cleanup.load(), 0);  // queued, for no thread
+}
+
 }  // namespace
 
 int main() {
   ::alarm(120);  // a cleanup that ran under the lock would wait forever
-  std::fprintf(stderr, "[failed wakeup]\n");
-  test_each_allocation(false);
-  std::fprintf(stderr, "[failed wakeup or queue]\n");
-  test_each_allocation(true);
+  for (Via via : {Via::submit, Via::try_submit}) {
+    const char* name = via == Via::submit ? "submit" : "try_submit";
+    std::fprintf(stderr, "[%s: failed wakeup]\n", name);
+    test_each_allocation(via, false);
+    std::fprintf(stderr, "[%s: failed wakeup or queue]\n", name);
+    test_each_allocation(via, true);
+  }
   std::fprintf(stderr, "[concurrent failures]\n");
   test_concurrent_failures();
+  std::fprintf(stderr, "[refused]\n");
+  test_refused(false);
+  test_refused(true);
   return finish_tests("test_io_submit");
 }

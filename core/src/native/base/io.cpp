@@ -40,6 +40,7 @@ void IoThread::start() {
 }
 
 void IoThread::halt() {
+  refuse_tasks();
   guard_.reset();
   ctx_.stop();
   if (thread_.joinable()) {
@@ -51,12 +52,14 @@ void IoThread::halt() {
 }
 
 void IoThread::abandon() {
+  refuse_tasks();
   guard_.reset();
   ctx_.stop();
   if (thread_.joinable()) thread_.detach();
 }
 
 void IoThread::stop() {
+  refuse_tasks();
   guard_.reset();
   ctx_.stop();
   if (thread_.joinable()) {
@@ -75,16 +78,33 @@ void IoThread::stop() {
   }
 }
 
+// In both, `fn` outlives the lock: if it is refused or enqueue() throws, its
+// captures are released unlocked. Their cleanup may submit again.
 void IoThread::submit(std::function<void()> fn) {
-  // Without memory, either step throws and leaves `fn` with this call: its
-  // captures, whose cleanup may submit again, are released after the lock.
   std::lock_guard lk(mu_);
+  enqueue(fn);
+}
+
+bool IoThread::try_submit(std::function<void()> fn) {
+  std::lock_guard lk(mu_);
+  if (refusing_) return false;
+  enqueue(fn);
+  return true;
+}
+
+void IoThread::enqueue(std::function<void()>& fn) {
+  // Without memory, either step throws and leaves `fn` with the caller.
   if (!scheduled_) {
     asio::post(ctx_, [this] { drain(); });  // drain() waits for the lock
     scheduled_ = true;                      // only now: a wakeup is on its way
   }
   pending_.emplace_back();  // if this throws, the wakeup finds nothing, or later tasks
   pending_.back().swap(fn);
+}
+
+void IoThread::refuse_tasks() {
+  std::lock_guard lk(mu_);
+  refusing_ = true;
 }
 
 void IoThread::drain() {

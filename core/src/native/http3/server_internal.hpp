@@ -291,7 +291,7 @@ class H3Listener final : public Http3Listener {
 
   Error bind(const std::string& addr, uint16_t port, bool reuse_port, bool v6_only);
   void start() override;
-  void stop() override;
+  void stop(std::shared_ptr<void> token) override;
   void set_tls(std::shared_ptr<TlsContext> t) override { tls.set(std::move(t)); }
   uint16_t port() const noexcept override { return port_; }
   bool stopping() const noexcept { return stopping_; }
@@ -334,6 +334,7 @@ class H3Listener final : public Http3Listener {
   uint16_t port_ = 0;
   bool started_ = false;
   bool stopping_ = false;
+  std::shared_ptr<void> stop_token_;  // see stop(); released when the socket is closed
   bool read_armed_ = false;
   bool write_armed_ = false;
   std::vector<std::weak_ptr<H3ServerConn>> blocked_;

@@ -3,6 +3,7 @@
 // Http3Listener::create entry point. See server_internal.hpp.
 #include <atomic>
 #include <new>
+#include <utility>
 
 #include "http3/h3_config.hpp"
 #include "http3/server_internal.hpp"
@@ -36,19 +37,21 @@ Error H3Listener::bind(const std::string& addr, uint16_t port, bool reuse_port, 
 }
 
 void H3Listener::start() {
-  auto self = shared();
-  io.submit([self] {
-    if (self->started_ || self->stopping_) return;
+  // Weak: see Server::start().
+  io.submit([weak = std::weak_ptr<H3Listener>(shared())] {
+    auto self = weak.lock();
+    if (!self || self->started_ || self->stopping_) return;
     self->started_ = true;
     self->arm_read();
   });
 }
 
-void H3Listener::stop() {
-  auto self = shared();
-  io.submit([self] {
+void H3Listener::stop(std::shared_ptr<void> token) {
+  io.try_submit([listener = shared(), token = std::move(token)]() mutable {
+    auto self = std::move(listener);
     if (self->stopping_) return;
     self->stopping_ = true;
+    self->stop_token_ = std::move(token);
     std::vector<std::shared_ptr<H3ServerConn>> live;
     for (auto& [p, c] : self->conns) live.push_back(c);
     for (auto& c : live) c->graceful_shutdown();
@@ -116,7 +119,9 @@ void H3Listener::send_raw(const RxPacket& p, const uint8_t* data, size_t len) {
 }
 
 void H3Listener::maybe_close_socket() {
-  if (stopping_ && conns.empty() && sock.is_open()) sock.close();
+  if (!stopping_ || !conns.empty()) return;
+  if (sock.is_open()) sock.close();
+  auto token = std::exchange(stop_token_, nullptr);  // released on return
 }
 
 void H3Listener::arm_read() {

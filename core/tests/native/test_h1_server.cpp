@@ -798,6 +798,48 @@ void test_h1_request_target_forms() {
   CHECK(seen == (std::vector<std::string>{"GET /p?q", "GET /p?q", "GET /?q", "OPTIONS *"}));
 }
 
+// stop() is done only when the port is closed, also if the listener's thread is
+// busy while no connection is open; a stopped engine has no thread to wait for.
+void test_stop_waits_for_the_listener() {
+  auto engine = Engine::create(2);
+  TestServer srv(engine, ServerConfig{}, [](std::shared_ptr<Exchange>) {});
+  std::promise<void> busy;
+  engine->at(0).submit([&busy] {
+    busy.set_value();
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  });
+  busy.get_future().wait();
+  srv.stop(5.0);
+  int fd = connect_to(srv.port);
+  CHECK(fd < 0);
+  if (fd >= 0) ::close(fd);
+}
+
+// The threads of a stopped or halted (process exit) engine close nothing: stop()
+// must not wait for them. ~Server closes the port, and nothing keeps the engine.
+void test_stop_after_the_engine(bool halt) {
+  auto engine = Engine::create(2);
+  std::weak_ptr<Engine> weak = engine;
+  uint16_t port = 0;
+  {
+    TestServer srv(engine, ServerConfig{}, [](std::shared_ptr<Exchange>) {});
+    port = srv.port;
+    if (halt)
+      engine->halt();
+    else
+      engine->stop();
+    std::promise<void> stopped;
+    auto done = stopped.get_future();
+    srv.server->stop(5.0, [&stopped] { stopped.set_value(); });
+    CHECK(done.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+  }
+  engine.reset();
+  CHECK(weak.expired());
+  int late = connect_to(port);
+  CHECK(late < 0);
+  if (late >= 0) ::close(late);
+}
+
 }  // namespace
 
 int main() {
@@ -839,5 +881,9 @@ int main() {
   std::fprintf(stderr, "[request-target forms]\n");
   test_check_request_target();
   test_h1_request_target_forms();
+  std::fprintf(stderr, "[stop waits for the listener]\n");
+  test_stop_waits_for_the_listener();
+  test_stop_after_the_engine(false);
+  test_stop_after_the_engine(true);
   return finish_tests("test_h1_server");
 }

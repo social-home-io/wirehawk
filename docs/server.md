@@ -408,6 +408,10 @@ Where the code runs:
 `start()` and `stop()` run one at a time, in both classes: a `start()` made
 while a `stop()` runs waits for it to finish and then starts the server
 again, and a second `stop()` returns once the server is stopped.
+When `stop()` returns, the listening sockets are closed: new connections are
+refused and another server can bind the port. Don't rely on this while the
+interpreter exits: a `stop()` from a late `atexit` handler may raise, and the
+port can stay open until the process ends.
 
 A handler or startup hook cannot stop its own server with `stop()`: the stop
 would wait for that handler or hook, so the call raises `RuntimeError`. Call

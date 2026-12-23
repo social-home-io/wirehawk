@@ -444,6 +444,25 @@ int main(int argc, char** argv) {
     auto cr2 = connect(cio, port, ctls, std::make_shared<Owner>(), "127.0.0.1", 1.0);
     H3CHECK(cr2.err && !cr2.conn);
   }
+  // ---- stop() is done only when the UDP port is free, also if the listener's thread is busy
+  {
+    auto engine = Engine::create(2);
+    TestServer srv(engine, ServerConfig{}, [](std::shared_ptr<Exchange>) {}, server_quic_tls(cert));
+    std::promise<void> busy;
+    engine->at(0).submit([&busy] {
+      busy.set_value();
+      std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    });
+    busy.get_future().wait();
+    srv.stop(5.0);
+    int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(srv.port);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    H3CHECK(::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0);
+    ::close(fd);
+  }
   conn.reset();
   server.reset();
   client_engine->stop();
