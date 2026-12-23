@@ -313,12 +313,22 @@ connections on one thread.
 
 ## Timeouts
 
-`Timeout(connect=10, read=30, write=30, pool=30)` sets a limit for each phase
-(`read` is the longest gap between response bytes, not the whole download, and
-it doesn't run while a slow reader of a streamed body holds the server back.
-Neither `read` nor `write` runs while the client waits for the next chunk of an
-iterator passed as `content=`; only `total` does);
-`None` turns a phase off, and so does anything over a year. `total`
+`Timeout(connect=10, read=30, write=30, pool=30)` sets a limit for each phase.
+
+- `write` is the longest time in which the server takes nothing of the request,
+  not the whole upload. Then `WriteTimeout` is raised.
+- `read` is the longest gap between response bytes, not the whole download. It
+  starts once the request with its body is sent. Then `ReadTimeout` is raised.
+- If the server answers before it has taken the whole body, each stall until the
+  body is sent may last for the longer one of the two. Then `ReadTimeout` is raised.
+  If one of them is off, there is no limit.
+
+Neither of the two runs while you are the slow one: while the client waits for the
+next chunk of an iterator passed as `content=`, or while your code doesn't read a
+streamed response. Only `total` does.
+
+`None` or `0` turns `read` and `write` off. `None` also turns off the other phases, and
+so does anything over a year. `total`
 (off by default) is one deadline for the whole request: waiting for a
 connection, connecting, connect retries, redirects and auth round trips, the
 upload and the response body, streamed bodies included (a `stream()` body

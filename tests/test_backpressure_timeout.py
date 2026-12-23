@@ -126,6 +126,7 @@ def test_an_upload_that_ends_while_the_reader_pauses(target):
         assert got + sum(map(len, chunks)) == SIZE
 
 
+@pytest.mark.timeout(30)  # 144 MiB, which take several seconds over HTTP/3 with sanitizers
 def test_slow_readers_do_not_stop_the_others(target):
     """Streams of one connection share its window: unread ones must not use it up."""
     url, config = target
@@ -138,6 +139,7 @@ def test_slow_readers_do_not_stop_the_others(target):
             assert sum(map(len, r.iter_bytes())) == SIZE
 
 
+@pytest.mark.timeout(30)  # 144 MiB, which take several seconds over HTTP/3 with sanitizers
 async def test_slow_readers_do_not_stop_the_others_async(target):
     url, config = target
     async with AsyncClient(config=config) as c, contextlib.AsyncExitStack() as stack:

@@ -30,6 +30,10 @@ Error ForwardBody::attach(ClientRequest& r) {
     r.has_body = declared >= 0 || !inline_.empty();
     return {};
   }
+  {
+    std::lock_guard lk(mu_);
+    if (supplied_) return Error::make(ErrorKind::invalid, "a part of the request body was already sent");
+  }
   r.upload = shared_from_this();
   r.has_body = true;
   if (declared >= 0) {
@@ -85,6 +89,15 @@ bool ForwardBody::detach_for_retry() {
   if (supplied_ || failure_) return false;
   consumer_ = {};
   return true;
+}
+
+void ForwardBody::ended() {
+  std::function<void(Payload)> consumer;  // destroyed without the lock
+  std::lock_guard lk(mu_);
+  consumer.swap(consumer_);
+  io_ = nullptr;
+  // What was read and not sent stays: after a failed connect the caller may
+  // send the same body in a new request.
 }
 
 void ForwardBody::on_chunk(Payload chunk, bool eof, Error err) {

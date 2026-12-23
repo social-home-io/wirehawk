@@ -143,6 +143,7 @@ PendingRequest::PendingRequest(IoThread& io_thread, ClientRequest r, ResponseCb 
 
 PendingRequest::~PendingRequest() {
   leave_counters();
+  if (!finished_) end_upload();
   if (!fired_ && cb_) {
     // Never drop a callback: the caller (and Python) is waiting on it.
     auto cb = std::move(cb_);
@@ -189,15 +190,17 @@ bool PendingRequest::deliver_head(int status, Headers headers, const char* versi
     // The caller drives the producer until this callback fires. An early
     // head must not end an upload while the peer still wants its body.
     if (!req.upload || upload_complete_ || req.upload->early_response()) {
-      if (producing_) arm_read_deadline();  // from now on the caller waits for the server
+      if (producing_) arm_deadline();  // from now on the caller waits for the server
       fire({});
     }
   }
+  if (sending_ && !finished_) arm_deadline();  // the longer timeout from now on
   return true;
 }
 
 void PendingRequest::upload_complete() {
   upload_complete_ = true;
+  sending_ = false;
   if (resp_ && req.stream && !finished_) fire({});
 }
 
@@ -253,6 +256,7 @@ void PendingRequest::deliver_end(Error err) {
   }
   finished_ = true;
   leave_counters();
+  end_upload();
   abort_ = nullptr;
   deadline.cancel();
   total_deadline.cancel();
@@ -286,6 +290,7 @@ void PendingRequest::fail(Error err) {
   if (finished_) return;
   finished_ = true;
   leave_counters();
+  end_upload();
   abort_ = nullptr;
   deadline.cancel();
   total_deadline.cancel();
@@ -327,6 +332,10 @@ void PendingRequest::leave_bulk() noexcept {
 void PendingRequest::leave_counters() noexcept {
   leave_bulk();
   if (std::exchange(in_streams_, false)) counters->streams.fetch_sub(1, std::memory_order_relaxed);
+}
+
+void PendingRequest::end_upload() {
+  if (req.upload) req.upload->ended();
 }
 
 void PendingRequest::fire(Error err) {

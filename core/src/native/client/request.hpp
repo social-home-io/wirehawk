@@ -64,6 +64,9 @@ struct Upload {
   // The producer needs nobody waiting for the response: hand its head over at
   // once, also while the body is still being sent.
   virtual bool early_response() const noexcept { return false; }
+  // The request has ended, successfully or not: the connection and its I/O
+  // thread may go away. On that thread, or where the request is dropped.
+  virtual void ended() {}
   std::string length;  // empty for unknown size
 };
 
@@ -164,7 +167,7 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   // No more of the body will be sent: a streamed response may go to the caller.
   void upload_complete();
   // About to be sent again, body included.
-  void restart_upload() { upload_complete_ = producing_ = held_back_ = false; }
+  void restart_upload() { upload_complete_ = producing_ = sending_ = held_back_ = false; }
   // The producer of the upload was asked for a chunk and hasn't answered yet.
   bool producing() const noexcept { return producing_; }
   // The caller is slow, so the server may be unable to send more: its silence
@@ -172,32 +175,55 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   void hold_back() noexcept { held_back_ = true; }
   bool release() noexcept { return std::exchange(held_back_, false); }
   bool held_back() const noexcept { return held_back_; }
-  // The server speaks next, or nobody has to. Only the total deadline bounds
-  // the producer, unless the caller already has the response
-  // (Upload::early_response()) and waits for the server.
-  void arm_read_deadline() {
-    if (held_back_ || (producing_ && !(req.stream && req.upload->early_response() && head_delivered())))
+  // The request starts to go out, or has gone out, with its body if that is
+  // complete. Chunks of an upload are tracked by await_write() and
+  // await_producer().
+  void request_starts() noexcept { sending_ = true; }
+  void request_sent() noexcept { sending_ = false; }
+  bool sending() const noexcept { return sending_; }
+  // Arms the deadline for what the exchange waits for now. While a part of the
+  // body goes out, that is the server taking it. Otherwise the server speaks
+  // next, or nobody has to: only the total deadline bounds the producer, unless
+  // the caller already has the response and waits for the server.
+  void arm_deadline() {
+    if (sending_)
+      arm_write_deadline();
+    else if (held_back_ || (producing_ && !with_caller()))
       deadline.clear();
     else
       deadline.expire_after(req.read_timeout);
   }
   void await_producer() {
     producing_ = true;
-    arm_read_deadline();
+    sending_ = false;
+    arm_deadline();
   }
   // Bytes of the response arrived: wait this long for the next ones. Not while
   // the caller gets the response only after the upload: the producer decides.
   // What arrives while the caller is slow changes nothing.
   void server_spoke() {
-    if (!held_back_) arm_read_deadline();
+    if (!held_back_) arm_deadline();
   }
   // The upload has ended: the server speaks next.
-  void producer_done() { producing_ = false; }
-  // A chunk of the upload goes out now. After an early answer the exchange is
-  // a read as well, and the longer one of the two timeouts holds.
+  void producer_done() { producing_ = sending_ = false; }
+  // The server takes no more of the body, and the rest never goes out.
+  void upload_dropped() {
+    producer_done();
+    arm_deadline();
+    // A streamed response held back for the upload: the caller has to read it,
+    // or reading would pause for good once enough of it is queued.
+    upload_complete();
+  }
+  // A chunk of the upload goes out now.
   void await_write() {
     producing_ = false;
-    deadline.expire_after(head_delivered() ? std::max(req.read_timeout, req.write_timeout) : req.write_timeout);
+    sending_ = true;
+    arm_deadline();
+  }
+  // What an expired deadline of this request means.
+  Error timeout_error() const {
+    if (sending_ && !head_delivered()) return Error::make(ErrorKind::timeout, "write timeout", ErrorDetail::write_timeout);
+    return Error::make(ErrorKind::timeout, "read timeout", ErrorDetail::read_timeout);
   }
   bool deliver_data(const char* data, size_t n);
   void deliver_end(Error err);
@@ -245,10 +271,25 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   static constexpr uint64_t kBulkBytes = 256 * 1024;
   static constexpr double kBulkInterval = 1;  // seconds
 
+  // The caller was given the response, which is not held back for the upload.
+  bool with_caller() const {
+    return req.stream && head_delivered() && (!req.upload || upload_complete_ || req.upload->early_response());
+  }
+  void arm_write_deadline() {
+    const double read = req.read_timeout, write = req.write_timeout;
+    if (!head_delivered())
+      deadline.expire_after(write);
+    else if ((held_back_ && with_caller()) || read <= 0 || write <= 0)
+      deadline.clear();  // the caller is slow, or one of the two is off
+    else
+      deadline.expire_after(std::max(read, write));  // the exchange is a read as well
+  }
+
   void fire(Error err);
   void count_bulk(size_t n);
   void leave_bulk() noexcept;
   void leave_counters() noexcept;  // the response has ended; before the caller learns of it
+  void end_upload();
   ResponseCb cb_;
   std::shared_ptr<ClientResponse> resp_;
   std::unique_ptr<ContentDecoder> decoder_;
@@ -261,6 +302,7 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   bool finished_ = false;
   bool upload_complete_ = false;
   bool producing_ = false;
+  bool sending_ = false;
   bool held_back_ = false;
   bool fired_ = false;
   bool cancelled_ = false;
