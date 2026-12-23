@@ -13,6 +13,7 @@
 
 #include <cerrno>
 #include <new>
+#include <utility>
 
 namespace wh {
 
@@ -40,6 +41,7 @@ void IoThread::start() {
 }
 
 void IoThread::halt() {
+  refuse_tasks();
   guard_.reset();
   ctx_.stop();
   if (thread_.joinable()) {
@@ -51,12 +53,14 @@ void IoThread::halt() {
 }
 
 void IoThread::abandon() {
+  refuse_tasks();
   guard_.reset();
   ctx_.stop();
   if (thread_.joinable()) thread_.detach();
 }
 
 void IoThread::stop() {
+  refuse_tasks();
   guard_.reset();
   ctx_.stop();
   if (thread_.joinable()) {
@@ -75,17 +79,25 @@ void IoThread::stop() {
   }
 }
 
-void IoThread::submit(std::function<void()> fn) {
-  bool need_post = false;
-  {
-    std::lock_guard lk(mu_);
-    pending_.push_back(std::move(fn));
-    if (!scheduled_) {
-      scheduled_ = true;
-      need_post = true;
-    }
-  }
+void IoThread::submit(std::function<void()> fn) { enqueue(std::unique_lock(mu_), std::move(fn)); }
+
+bool IoThread::try_submit(std::function<void()> fn) {
+  std::unique_lock lk(mu_);
+  if (refusing_) return false;  // `fn` outlives the lock: destroying it can run arbitrary code
+  enqueue(std::move(lk), std::move(fn));
+  return true;
+}
+
+void IoThread::enqueue(std::unique_lock<std::mutex> lk, std::function<void()> fn) {
+  pending_.push_back(std::move(fn));
+  const bool need_post = !std::exchange(scheduled_, true);
+  lk.unlock();
   if (need_post) asio::post(ctx_, [this] { drain(); });
+}
+
+void IoThread::refuse_tasks() {
+  std::lock_guard lk(mu_);
+  refusing_ = true;
 }
 
 void IoThread::drain() {

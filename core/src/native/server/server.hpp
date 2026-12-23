@@ -127,7 +127,9 @@ class Server {
   // once every listen() call returned.
   Error set_tls(const std::vector<ListenerTls>& contexts);
   // Stop accepting, let in-flight exchanges finish for up to `grace`
-  // seconds, then force-close. `done` runs on an I/O thread.
+  // seconds, then force-close. `done` runs once the listening sockets are
+  // closed too, on an I/O thread or, if the engine is or gets stopped, on the
+  // calling thread or the one that stops it.
   void stop(double grace, std::function<void()> done);
   size_t connection_count() { return core_->connection_count(); }
   const std::shared_ptr<ServerCore>& core() const { return core_; }

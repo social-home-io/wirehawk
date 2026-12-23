@@ -166,7 +166,8 @@ def closing_server() -> Iterator[int]:
     with socket.create_server(("127.0.0.1", 0)) as listener:
         threading.Thread(target=accept, daemon=True).start()
         yield listener.getsockname()[1]
-        listener.shutdown(socket.SHUT_RDWR)
+        with contextlib.suppress(OSError):  # wakes accept() on Linux; macOS refuses it and close() does
+            listener.shutdown(socket.SHUT_RDWR)
 
 
 async def test_streamed_body_survives_a_closing_keepalive_connection() -> None:
