@@ -143,6 +143,7 @@ PendingRequest::PendingRequest(IoThread& io_thread, ClientRequest r, ResponseCb 
 
 PendingRequest::~PendingRequest() {
   leave_bulk();
+  if (!finished_) end_upload();
   if (!fired_ && cb_) {
     // Never drop a callback: the caller (and Python) is waiting on it.
     auto cb = std::move(cb_);
@@ -249,6 +250,7 @@ void PendingRequest::deliver_end(Error err) {
   }
   finished_ = true;
   leave_bulk();
+  end_upload();
   abort_ = nullptr;
   deadline.cancel();
   total_deadline.cancel();
@@ -282,6 +284,7 @@ void PendingRequest::fail(Error err) {
   if (finished_) return;
   finished_ = true;
   leave_bulk();
+  end_upload();
   abort_ = nullptr;
   deadline.cancel();
   total_deadline.cancel();
@@ -318,6 +321,10 @@ void PendingRequest::leave_bulk() noexcept {
   if (!std::exchange(in_bulk_, false)) return;
   bulk->fetch_sub(1, std::memory_order_relaxed);
   bulk_quiet_->cancel();
+}
+
+void PendingRequest::end_upload() {
+  if (req.upload) req.upload->ended();
 }
 
 void PendingRequest::fire(Error err) {

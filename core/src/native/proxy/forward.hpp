@@ -39,6 +39,7 @@ class ForwardBody final : public Upload, public std::enable_shared_from_this<For
   void pull(IoThread& io, std::function<void(Payload)> consume) override;
   bool detach_for_retry() override;
   bool early_response() const noexcept override { return true; }
+  void ended() override;
 
  private:
   void on_chunk(Payload chunk, bool eof, Error err);
@@ -51,6 +52,7 @@ class ForwardBody final : public Upload, public std::enable_shared_from_this<For
   std::shared_ptr<RequestHandle> request_;
   std::function<void(Payload)> consumer_;
   IoThread* io_ = nullptr;
+  bool ended_ = false;     // the client request: `consumer_` and `io_` are gone for good
   bool attached_ = false;
   bool whole_ = false;     // `inline_` is the body, not (only) the upload
   bool reading_ = false;
