@@ -167,11 +167,22 @@ messages over `max_message_size` (default 4 MiB, 0 for no limit) close the
 session with 1009. `ping_timeout` must be above 0. NaN, infinity and negative
 durations raise `ValueError`, on the client and the server alike.
 
+`ping_timeout` counts from the moment the ping is due, even if the ping can't
+go out yet because an earlier write stalls. A pong that arrives before the
+ping was handed to the connection doesn't answer it, whether the peer sent it
+unasked or in reply to a `ping()` of yours. So a session whose write stalls
+for longer than `ping_timeout` after a ping came due ends with 1011, although
+the peer still sends pongs. That is intended: they show that the peer sends,
+not that it takes anything. With the defaults this can happen before the
+[write timeout](#websocket-write-timeout) (20 and 30 seconds). While your side
+is behind with `receive()` and reading is paused, the session doesn't end this
+way: the pong may be waiting unread.
+
 (websocket-write-timeout)=
 ### Write timeout
 
 A write that takes longer than `write_timeout` seconds (default 30, `None` or
-0 disables it) ends the WebSocket with close code 1006 ("write timeout"). Every
+0 disables it, a negative value raises `ValueError`) ends the WebSocket with close code 1006 ("write timeout"). Every
 `send_*()` that still waits then raises `ConnectionClosedError`. On HTTP/1.1
 the connection is closed. On HTTP/2 and HTTP/3 only the WebSocket's stream is
 reset, and the other requests on the connection go on.
@@ -180,14 +191,35 @@ It is a deadline for the whole write, not for a pause in it: a peer that reads
 all the time, but too slowly, is cut off as well. One write takes a message
 or, if several are waiting, up to 64 of them at once, and they share one
 deadline. Messages sent meanwhile wait for the next write, which has its own.
-For large messages to slow peers, raise it or send smaller messages one after
-the other. For `ServerTimeouts.write`, on the other hand, any progress counts.
+For large messages to slow peers, raise it, and `ping_timeout` with it, or send
+smaller messages one after the other. For `ServerTimeouts.write`, on the other
+hand, any progress counts.
+
+The timeout bounds how long your code waits, not how long the memory is in use.
+Every waiting `send_*()` fails and a waiting `receive()` returns at once, and
+messages that were still queued are dropped. The write that timed out keeps its
+buffers, up to 64 messages, and the session's internal state until the
+connection reports that it is done with them, because it may still read them:
+
+- On HTTP/1.1 that is at once, since the connection is closed.
+- On HTTP/2 it is when the stream's reset has been sent. If the connection
+  itself is stuck, because the peer reads nothing at all, that waits until the
+  peer reads again or the server closes the connection: after
+  `ServerTimeouts.write`, or later if another response on the connection has a
+  longer `write_timeout`.
+- On HTTP/3 it is when the peer has acknowledged the reset or the connection
+  ends. A peer that vanished acknowledges nothing, so this can take until the
+  QUIC idle timeout (`HTTP3Config.idle_timeout`, 30 seconds by default, or the
+  peer's if that is shorter).
+
+Take this into account when you size `max_message_size`, your own messages and
+`max_connections` for peers that may stall.
 
 What is left without a `write_timeout` depends on the HTTP version that
 carries a server's WebSocket:
 
 - On HTTP/1.1, nothing bounds a write to a peer that stopped reading, except
-  the heartbeat: a peer that doesn't read doesn't answer pings either.
+  the heartbeat: the next ping waits behind that write and gets no answer.
 - On HTTP/2 and HTTP/3, the WebSocket is one stream of a connection, and the
   server's [write timeout](#timeouts) (`ServerTimeouts.write`, 60 seconds by
   default) still ends it when the peer takes nothing for that long. On HTTP/3,

@@ -999,6 +999,42 @@ async def test_http1_has_no_other_write_timeout(serve, kind, off):
             await wait_until(lambda: ended == [None])
 
 
+@pytest.mark.parametrize("form", ["async", "sync"])
+async def test_write_timeout_of_a_client(serve, form):
+    """It bounds a client's writes as it does a server's: here to a handler that receives nothing."""
+    app = Application()
+    done = threading.Event()
+
+    @app.websocket("/ws")
+    def s(request: SyncRequest) -> None:
+        request.websocket(config=WebSocketConfig(max_queue=1, ping_interval=None, compression=False))
+        done.wait(8)
+
+    config = WebSocketConfig(write_timeout=0.5, ping_interval=None, compression=False)
+
+    def send_sync(url: str) -> tuple[int | None, str | None]:
+        with SyncClient(config=CFG) as c, c.websocket(url, config=config) as ws:
+            ws.send_text("fills the queue")
+            with pytest.raises(ConnectionClosedError):
+                ws.send_bytes(bytes(BULK))
+            return ws.close_code, ws.close_reason
+
+    async def send_async(url: str) -> tuple[int | None, str | None]:
+        async with AsyncClient(config=CFG) as c, await c.websocket(url, config=config) as ws:
+            await ws.send_text("fills the queue")
+            with pytest.raises(ConnectionClosedError):
+                await ws.send_bytes(bytes(BULK))
+            return ws.close_code, ws.close_reason
+
+    with serve(app) as srv:
+        url = ws_url(srv, "/ws")
+        try:
+            ended = await (asyncio.to_thread(send_sync, url) if form == "sync" else send_async(url))
+        finally:
+            done.set()
+        assert ended == (1006, "write timeout")
+
+
 async def test_per_socket_max_message_size(serve):
     app = Application()
 

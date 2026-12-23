@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import math
@@ -274,6 +275,39 @@ async def test_websocket_config_async(serve):
             async with await c.websocket(srv.url() + "/ws", config=ws) as session:
                 await session.send_text("hi")
                 assert await session.receive_text(timeout=5) == "hi"
+
+
+@pytest.mark.parametrize("off", [None, 0])
+async def test_websocket_write_timeout_of_both_client_forms(serve, off):
+    """A negative one is refused for a client as for a server; ``None`` and 0 turn it off."""
+    ws = WebSocketConfig(write_timeout=off)
+    app = Application()
+
+    @app.websocket("/ws")
+    async def echo(request: AsyncRequest) -> None:
+        session = await request.websocket()
+        async for message in session:
+            await session.send_text(message.data)
+
+    def echo_sync(url: str) -> None:
+        with SyncClient(config=ClientConfig(trust_env=False, websocket=ws)) as c:
+            with pytest.raises(ValueError, match=r"^write_timeout must be >= 0, got -1$"):
+                c.websocket(url, config=replace(ws, write_timeout=-1))
+            for config in (None, ws):  # the client's, and the socket's own
+                with c.websocket(url, config=config) as session:
+                    session.send_text("hi")
+                    assert session.receive_text(timeout=5) == "hi"
+
+    with serve(app) as srv:
+        url = srv.url() + "/ws"
+        await asyncio.to_thread(echo_sync, url)
+        async with AsyncClient(config=ClientConfig(trust_env=False, websocket=ws)) as c:
+            with pytest.raises(ValueError, match=r"^write_timeout must be >= 0, got -1$"):
+                await c.websocket(url, config=replace(ws, write_timeout=-1))
+            for config in (None, ws):
+                async with await c.websocket(url, config=config) as session:
+                    await session.send_text("hi")
+                    assert await session.receive_text(timeout=5) == "hi"
 
 
 # ----------------------------------------------------------------- server_header

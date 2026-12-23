@@ -178,7 +178,9 @@ class WebSocketConfig:
     #: ones at once), also while the peer reads some of it: allow enough time
     #: for the largest messages on a slow connection. A server's WebSocket over
     #: HTTP/2 or HTTP/3 also ends when the peer takes nothing for
-    #: ``ServerTimeouts.write``, whatever is set here. All durations must be
+    #: ``ServerTimeouts.write``, whatever is set here. Every waiting send fails
+    #: at once; over HTTP/2 and HTTP/3 the connection may keep the buffers of
+    #: that write until it has done with the stream. All durations must be
     #: finite.
     write_timeout: float | None = 30.0
     #: Cap on inflated / compressed size per message (0 disables).
@@ -187,7 +189,9 @@ class WebSocketConfig:
     #: (seconds; ``None`` or 0 disables keepalive)...
     ping_interval: float | None = 20.0
     #: ...and fail the session with close code 1011 when no pong follows
-    #: within this many seconds (a dead peer). aiohttp's ``heartbeat=30``
+    #: within this many seconds (a dead peer). They count from the moment the
+    #: ping is due, also while it waits behind a stalled write; pongs that
+    #: arrive before it went out don't answer it. aiohttp's ``heartbeat=30``
     #: is ``ping_interval=30, ping_timeout=15``.
     ping_timeout: float = 20.0
     close_timeout: float = 5.0
