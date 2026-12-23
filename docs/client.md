@@ -394,6 +394,12 @@ access (`chmod 600 keys.log`). A symbolic link, directory, FIFO or device is
 refused. Wirehawk never changes the permissions of an existing file or truncates
 it.
 
+Some file systems report group or other access even when Wirehawk requests
+mode 0600. Wirehawk refuses the file before writing any secrets. A newly
+created file can remain empty on disk. Wirehawk leaves it in place because
+the path could already refer to a different file. Choose a private directory
+on a file system that enforces owner-only access.
+
 A file that is refused or can't be opened raises `TLSError`: in a client on the
 first request, in a server when it starts or reloads its certificates. The file
 stays open as long as its TLS settings are in use, so a file moved or deleted

@@ -151,7 +151,8 @@ class CookieJar:
     ``SyncClient(cookies=...)``) belong to one origin: the client's ``base_url``,
     otherwise the first URL a request goes to (before any redirect), whether or
     not the jar holds cookies by then. A jar used on its own is bound by
-    :meth:`bind` or by the first lookup (:meth:`cookies_for`, :meth:`header_for`).
+    :meth:`bind` or by the first lookup (:meth:`cookies_for`, :meth:`header_for`)
+    of a URL with a host.
     A client looks the cookies up when it prepares the headers, so a first
     request that is then refused (``address_filter``) or fails (resolver,
     connection) binds the jar as well. If others choose the first URL, use
@@ -193,15 +194,20 @@ class CookieJar:
     def origin(self) -> URL | None:
         """Scheme, host and port of the URL domain-less cookies are bound to.
 
-        ``None`` until the jar is bound: by :meth:`bind` (a client does so with
-        its ``base_url``), otherwise by the first request, whether or not it
-        succeeds, or lookup. Never changes afterwards; :meth:`clear` keeps it. It holds no credentials,
-        path, query or fragment of that URL.
+        ``None`` until :meth:`bind` or the first lookup for a URL with a host.
+        A client binds the jar to its ``base_url`` or on the first request that
+        uses the jar, even if that request fails. The binding survives
+        :meth:`clear`. It keeps no credentials, path, query or fragment.
         """
         return self._origin
 
     def bind(self, url: URL) -> None:
-        """Bind domain-less cookies to the origin of ``url`` (the first binding wins)."""
+        """Bind domain-less cookies to the origin of ``url`` (the first binding wins).
+
+        Pass a URL with a host. An explicit binding to a path such as
+        ``URL.parse("api.example.com")`` permanently binds the jar to an
+        empty host, so it never sends its domain-less cookies.
+        """
         with self._lock:
             self._bind_locked(url)
 
@@ -327,7 +333,10 @@ class CookieJar:
         """The cookies to send to ``url`` in Cookie-header order (longest path first).
 
         Binds a jar without an :attr:`origin` to ``url``, also when it is empty.
+        A URL without a host (``/path``) gets no cookies and binds nothing.
         """
+        if not url.host:
+            return []
         if self._origin is not None and not self._count:  # bound: no cookie is pending
             return []
         now = time.time()
@@ -349,7 +358,7 @@ class CookieJar:
         return matching
 
     def header_for(self, url: URL) -> str | None:
-        """The Cookie header value for a request to ``url``."""
+        """The Cookie header value for a request to ``url``; it binds the jar as :meth:`cookies_for` does."""
         return "; ".join(f"{c.name}={c.value}" for c in self.cookies_for(url)) or None
 
     def clear(self) -> None:

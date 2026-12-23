@@ -36,15 +36,20 @@ Defaults are chosen for internet-facing use; every limit is a config field.
 * **Client:** credentials and cookies passed with a request (`auth=`,
   `cookies=`, the `Authorization` and `Cookie` headers) are dropped on a
   redirect to another origin (scheme, host or port), while the cookie jar
-  chooses its [cookies for the new URL](cookies-across-redirects); other
-  headers, such as an `X-Api-Key`, are sent there too; credentials in a
-  request URL (`https://user:pw@host/`) are removed from it and sent as Basic
-  auth, unless the request has its own `Authorization` header; those in a redirect's `Location` are ignored; a
-  relative URL with credentials (`//user:pw@host/x`) is refused with
-  `InvalidRequestError`, as `base_url` is a prefix and they would become part
-  of the path;
-  request method, target and host are validated for every protocol;
-  buffered response bodies are capped by `Limits.max_response_body` and
+  chooses its [cookies for the new URL](cookies-across-redirects). Other
+  headers, such as `X-Api-Key`, are sent there too.
+  The client removes credentials from a request URL (`https://user:pw@host/`)
+  and uses them for Basic auth unless the request has its own `Authorization`
+  header. It ignores credentials in a redirect's `Location`.
+
+  With `base_url`, a relative reference that parses with credentials
+  (`//user:pw@host/x`) raises `InvalidRequestError`. Text that looks like
+  credentials in a path is sent as part of the path. For example, with
+  `base_url="https://api.example.com/v1"`, the input `user:pw@host/x` requests
+  `https://api.example.com/v1/user:pw@host/x`. Keep secrets out of paths.
+
+  The request method, target and host are validated for every protocol.
+  Buffered response bodies are capped by `Limits.max_response_body` and
   decompressed bodies by `Limits.max_decompressed_body` (256 MiB each by
   default; stream larger downloads). The cookie jar parses `Set-Cookie` per RFC 6265
   (unknown attributes ignored, lifetimes capped at 400 days), refuses
@@ -70,7 +75,11 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   the cookie too).
   `client.cookies.origin` holds the scheme, host and port of that URL, `None`
   before the first request. A `CookieJar` used on its own is bound by `bind(url)`
-  or by its first lookup (`cookies_for(url)`, `header_for(url)`). The `path=` and `secure=True` of
+  or by its first lookup (`cookies_for(url)`, `header_for(url)`) of a URL with a
+  host. Looking up a URL without a host, such as `/path`, returns no cookies
+  and leaves the binding unchanged. Pass a full URL to `bind()`. An explicit
+  `bind(URL.parse("api.example.com"))` permanently binds the jar to an empty
+  host, so it never sends its domain-less cookies. The `path=` and `secure=True` of
   `client.cookies.set()` hold whether it is called before or after the first
   request. Cookies with the same name and different paths are separate;
   `client.cookies.get(name)` returns the first in the jar.
