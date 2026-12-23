@@ -292,6 +292,20 @@ connection setup, counts towards `max_connections` and
 `max_connections_per_host`, and applies to redirects too. The connection is
 closed after the response; pooled ones stay open for other requests.
 
+## I/O threads
+
+A client's connections are spread over up to four native I/O threads
+(`io_threads` sets another number). Requests use the first thread until eight of them wait for
+their response there, or a response keeps it busy with a large body. The next
+ones then go to the least busy thread. So a client can have one HTTP/2 or HTTP/3
+connection per thread to the same server. Downloads that start at the same
+moment may share a thread, because their size isn't known yet.
+
+`max_connections` and `max_connections_per_host` hold for the client as a whole
+and are split between the threads. A request may therefore wait for a connection on its
+thread while another thread has one to spare. With a small limit, set
+`Limits(pool_shards=1)` to keep all connections on one thread.
+
 ## Timeouts
 
 `Timeout(connect=10, read=30, write=30, pool=30)` sets a limit for each phase

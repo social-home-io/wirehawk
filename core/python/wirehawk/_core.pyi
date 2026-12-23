@@ -1114,7 +1114,7 @@ class Pool:
     @property
     def load(self) -> int:
         """
-        Requests waiting for a response, plus 8 for each large body on the way.
+        Requests waiting for a response, plus 8 for each response that moves much data right now.
         """
 
     @property

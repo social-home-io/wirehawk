@@ -197,10 +197,7 @@ void PendingRequest::upload_complete() {
 bool PendingRequest::deliver_data(const char* data, size_t n) {
   if (finished_ || !resp_) return false;
   received_ += n;
-  if (bulk && !in_bulk_ && received_ >= kBulkBytes) {
-    in_bulk_ = true;
-    bulk->fetch_add(1, std::memory_order_relaxed);
-  }
+  if (bulk) count_bulk(n);
   if (!req.stream) {
     if (decoder_) {
       if (Error e = decoder_->feed(std::string_view(data, n), resp_->body)) {
@@ -295,8 +292,29 @@ void PendingRequest::fail(Error err) {
   }
 }
 
+void PendingRequest::count_bulk(size_t n) {
+  const auto now = Clock::now();
+  if (now - interval_start_ >= timer_duration(kBulkInterval)) {
+    if (interval_bytes_ < kBulkBytes) leave_bulk();
+    interval_start_ = now;
+    interval_bytes_ = 0;
+  }
+  interval_bytes_ += n;
+  if (!in_bulk_ && interval_bytes_ >= kBulkBytes) {
+    in_bulk_ = true;
+    bulk->fetch_add(1, std::memory_order_relaxed);
+    if (!bulk_quiet_) {
+      bulk_quiet_ = std::make_unique<Deadline>(io);
+      bulk_quiet_->on_expire([this] { leave_bulk(); });  // a member: it doesn't outlive this
+    }
+  }
+  if (in_bulk_) bulk_quiet_->expire_after(kBulkInterval);
+}
+
 void PendingRequest::leave_bulk() noexcept {
-  if (std::exchange(in_bulk_, false)) bulk->fetch_sub(1, std::memory_order_relaxed);
+  if (!std::exchange(in_bulk_, false)) return;
+  bulk->fetch_sub(1, std::memory_order_relaxed);
+  bulk_quiet_->clear();
 }
 
 void PendingRequest::fire(Error err) {
