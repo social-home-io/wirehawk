@@ -515,24 +515,28 @@ class AsyncWebSocket(WebSocket):
         """
         text = validate_close(int(code), reason)
         if self._closing or self._native.closed:
+            if self._native.closed:
+                self._ended()
             return
         self._closing = True
         # Wake a receive() waiting in another task first (I/O-thread order):
         # it answers CLOSING, and the peer's close frame comes to the drain below.
         self._native.interrupt_receive()
-        fut = self._future()
-        self._native.close(int(code), text, self._bridge.native, fut)
-        await fut
-        # Drain until the peer's close frame (bounded natively by close_timeout).
-        while self._closed_msg is None:
-            drain = self._future()
-            self._native.receive(self._bridge.native, drain, drain=True)
-            msg = WSMessage._from_native(await drain)
-            if msg.type is WSMsgType.CLOSE:
-                self._closed_msg = msg
-            elif msg.type is WSMsgType.ERROR:
-                break
-        self._ended()
+        try:
+            fut = self._future()
+            self._native.close(int(code), text, self._bridge.native, fut)
+            await fut
+            # Drain until the peer's close frame (bounded natively by close_timeout).
+            while self._closed_msg is None:
+                drain = self._future()
+                self._native.receive(self._bridge.native, drain, drain=True)
+                msg = WSMessage._from_native(await drain)
+                if msg.type is WSMsgType.CLOSE:
+                    self._closed_msg = msg
+                elif msg.type is WSMsgType.ERROR:
+                    break
+        finally:
+            self._ended()
 
     def abort(self) -> None:
         """Drop the connection at once (no closing handshake)."""
@@ -624,21 +628,25 @@ class SyncWebSocket(WebSocket):
         """
         text = validate_close(int(code), reason)
         if self._closing or self._native.closed:
+            if self._native.closed:
+                self._ended()
             return
         self._closing = True
         # Wake a receive() waiting in another thread first (I/O-thread order):
         # it answers CLOSING, and the peer's close frame comes to the drain below.
         self._native.interrupt_receive()
-        self._native.close_sync(int(code), text)
-        while self._closed_msg is None:
-            raw = self._native.receive_sync(None, drain=True)
-            assert raw is not None
-            msg = WSMessage._from_native(raw)
-            if msg.type is WSMsgType.CLOSE:
-                self._closed_msg = msg
-            elif msg.type is WSMsgType.ERROR:
-                break
-        self._ended()
+        try:
+            self._native.close_sync(int(code), text)
+            while self._closed_msg is None:
+                raw = self._native.receive_sync(None, drain=True)
+                assert raw is not None
+                msg = WSMessage._from_native(raw)
+                if msg.type is WSMsgType.CLOSE:
+                    self._closed_msg = msg
+                elif msg.type is WSMsgType.ERROR:
+                    break
+        finally:
+            self._ended()
 
     def abort(self) -> None:
         """Drop the connection at once (no closing handshake)."""

@@ -605,7 +605,7 @@ def test_another_response_started_meanwhile(serve, up, upstream):
 
 
 def test_a_blocking_clients_late_answer(serve):
-    """The server stops while a thread waits for the upstream: its WebSocket is closed, not leaked."""
+    """The client leaves and the server stops while a thread waits for the upstream."""
     asked, gone = threading.Event(), threading.Event()
 
     def reply(conn: socket.socket) -> None:
@@ -632,6 +632,62 @@ def test_a_blocking_clients_late_answer(serve):
             s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n" + UPGRADE + b"\r\n")
             assert asked.wait(5)
         assert gone.wait(5)
+
+
+async def test_a_blocking_client_connects_for_nobody():
+    """The handler is cancelled while a thread connects: the late WebSocket is closed, not leaked."""
+    asked, go, gone = threading.Event(), threading.Event(), threading.Event()
+
+    def reply(conn: socket.socket) -> None:
+        head = read_head(conn)
+        asked.set()
+        go.wait(5)
+        conn.sendall(accepting(head))
+        with contextlib.suppress(OSError):
+            while conn.recv(1000):
+                pass
+        gone.set()
+
+    with raw_upstream(reply) as url, SyncClient(trust_env=False) as client:
+        opening = client._websocket_open(url, None, (), None, 5)
+        connecting = asyncio.create_task(ProxyResponse._connect_in_thread(client, opening))
+        assert await asyncio.to_thread(asked.wait, 5)
+        connecting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await connecting
+        go.set()
+        assert await asyncio.to_thread(gone.wait, 5)
+        async with asyncio.timeout(5):
+            while client._sockets:
+                await asyncio.sleep(0.01)
+
+
+def test_the_client_leaves_before_it_is_told(serve, form, up, upstream):
+    """After the upstream has accepted, while a hook runs."""
+    prepared, left = threading.Event(), threading.Event()
+
+    def sync_hook(request: Any, response: StreamResponse) -> None:
+        prepared.set()
+        assert left.wait(5)
+        time.sleep(0.2)  # until the server has noticed
+
+    async def hook(request: Any, response: StreamResponse) -> None:
+        await asyncio.to_thread(sync_hook, request, response)
+
+    def setup(app: Application) -> None:
+        app.on_response_prepare.append(sync_hook if form in ("sync", "threaded") else hook)
+
+    with proxied(serve, form, up, setup=setup) as srv:
+        with socket.create_connection(("127.0.0.1", srv.server.addresses[0].port)) as s:
+            s.sendall(b"GET /echo HTTP/1.1\r\nHost: x\r\n" + UPGRADE + b"\r\n")
+            assert prepared.wait(5)
+        left.set()
+        assert upstream.ended.wait(5)
+        until = time.monotonic() + 5
+        while srv.outgoing._sockets:
+            assert time.monotonic() < until
+            time.sleep(0.01)
+    assert upstream.closed[0][0] == 1006
 
 
 @contextlib.contextmanager

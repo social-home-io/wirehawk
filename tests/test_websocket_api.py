@@ -21,6 +21,7 @@ import time
 import zlib
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from typing import Any
 
 import pytest
 from wirehawk import ConnectionClosedError, WebSocketClosed, WebSocketError
@@ -1457,9 +1458,17 @@ def test_websockets_that_nobody_reads_do_not_pile_up(serve):
     with serve(ending_app()) as srv, SyncClient(config=CFG) as c:
         for _ in range(40):
             ws = c.websocket(ws_url(srv, "/bye"))
+            until = time.monotonic() + 5
             while not ws.closed:
+                assert time.monotonic() < until
                 time.sleep(0.001)
         assert len(c._sockets) <= 17
+        ws.close()  # has ended, but now somebody tells
+        assert ws not in c._sockets
+        first = [c.websocket(ws_url(srv, "/echo")) for _ in range(40)]
+        for ws in first:
+            ws.close()
+        assert c._sockets_prune_at < 40  # not that of the burst
 
 
 async def test_websockets_that_nobody_reads_do_not_pile_up_async(serve):
@@ -1467,9 +1476,52 @@ async def test_websockets_that_nobody_reads_do_not_pile_up_async(serve):
         async with AsyncClient(config=CFG) as c:
             for _ in range(40):
                 ws = await c.websocket(ws_url(srv, "/bye"))
-                while not ws.closed:
-                    await asyncio.sleep(0.001)
+                async with asyncio.timeout(5):
+                    while not ws.closed:
+                        await asyncio.sleep(0.001)
             assert len(c._sockets) <= 17
+            await ws.close()
+            assert ws not in c._sockets
+            first = [await c.websocket(ws_url(srv, "/echo")) for _ in range(40)]
+            for ws in first:
+                await ws.close()
+            assert c._sockets_prune_at < 40
+
+
+async def test_a_cancelled_close_lets_go(serve):
+    async with AsyncClient(config=CFG) as c:
+        peer = EchoLessPeer("silent")
+        try:
+            ws = await c.websocket(f"ws://127.0.0.1:{peer.port}/", config=WebSocketConfig(close_timeout=3))
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(0.1):
+                    await ws.close()
+            assert not c._sockets
+        finally:
+            peer.close()
+
+
+class EndsMeanwhile:
+    """A WebSocket whose abort() by the finalizer comes together with its end in another thread."""
+
+    def __init__(self, client: Any, others: list[EndsMeanwhile]) -> None:
+        self.client, self.others, self.aborted, self._native = client, others, 0, self
+
+    def abort(self) -> None:
+        self.aborted += 1
+        for ws in self.others:
+            self.client._forget_socket(ws)
+
+
+@pytest.mark.parametrize("kind", [SyncClient, AsyncClient])
+def test_the_finalizer_ends_every_websocket(kind):
+    c = kind(config=CFG)
+    sockets: list[EndsMeanwhile] = []
+    sockets += [EndsMeanwhile(c, sockets) for _ in range(5)]
+    c._sockets = set(sockets)
+    c._abort_sockets()
+    assert [ws.aborted for ws in sockets] == [1] * 5
+    c._close_pools()
 
 
 def test_a_websocket_does_not_keep_its_client(serve):
@@ -1479,4 +1531,4 @@ def test_a_websocket_does_not_keep_its_client(serve):
         with pytest.warns(ResourceWarning, match="unclosed SyncClient"):
             del c
             gc.collect()
-        ws.close()
+        ws.abort()

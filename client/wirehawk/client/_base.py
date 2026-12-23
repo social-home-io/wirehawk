@@ -771,6 +771,7 @@ class Client:
     def _forget_socket(self, ws: WebSocket) -> None:
         with self._socket_lock:
             self._sockets.discard(ws)
+            self._sockets_prune_at = min(self._sockets_prune_at, 16 + len(self._sockets) * 5 // 4)
 
     def _take_sockets(self) -> set[WebSocket]:
         with self._socket_lock:
@@ -866,7 +867,7 @@ class Client:
         return self._pool._detach()
 
     def _abort_sockets(self) -> None:
-        for ws in self._sockets:
+        for ws in list(self._sockets):  # another thread may take one out meanwhile
             ws._native.abort()
         self._sockets.clear()
 
