@@ -202,6 +202,10 @@ hook may still do it. A middleware or handler can call
 that has to wait. A read that times out raises
 `wirehawk.exceptions.ReadTimeout`.
 
+For a WebSocket over HTTP/3, the route's `write_timeout` replaces the server's
+as well. One over HTTP/2 always has the server's `write` timeout. See
+[the WebSocket's own write timeout](#websocket-write-timeout).
+
 A client that stops reading keeps the response's file or memory, its handler
 if that still writes, and on HTTP/1.1 the connection for that long, so set
 long timeouts only where they are needed. On HTTP/2 a stalled connection stays

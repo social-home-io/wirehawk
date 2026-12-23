@@ -185,4 +185,7 @@ carries a server's WebSocket:
   the heartbeat: a peer that doesn't read doesn't answer pings either.
 - On HTTP/2 and HTTP/3, the WebSocket is one stream of a connection, and the
   server's [write timeout](#timeouts) (`ServerTimeouts.write`, 60 seconds by
-  default) still ends it when the peer takes nothing for that long.
+  default) still ends it when the peer takes nothing for that long. On HTTP/3,
+  the `write_timeout` of the WebSocket's route, if it has one
+  (`app.add_route("*", path, handler, write_timeout=...)`), replaces the
+  server's. On HTTP/2 the server's applies in any case.
