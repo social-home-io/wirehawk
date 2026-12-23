@@ -301,7 +301,7 @@ def test_loose_cookies_bind_to_first_url() -> None:
 
 @pytest.mark.parametrize("cookies", [None, {"sid": "s"}])
 @pytest.mark.parametrize("lookup", [CookieJar.cookies_for, CookieJar.header_for])
-@pytest.mark.parametrize("url", ["", "/x", "api.example.com", "file:///x", "mailto:a@b.example"])
+@pytest.mark.parametrize("url", ["", "/x", "api.example.com", "file:///x", "mailto:a@b.example", "http://./"])
 def test_lookup_without_a_host_does_not_bind(cookies: dict[str, str] | None, lookup, url: str) -> None:
     jar = CookieJar(cookies)
     jar.set("app", "a", path="/app", secure=True)
@@ -320,15 +320,26 @@ def test_lookup_without_a_host_does_not_bind(cookies: dict[str, str] | None, loo
     assert not lookup(jar, U(url)) and jar.origin == U("http://api.example.com/")
 
 
-def test_bind_without_a_host_sends_the_cookies_nowhere() -> None:
-    """The scheme was forgotten: the first request must not choose the host instead."""
+@pytest.mark.parametrize("url", ["api.example.com", "http://./"])
+def test_bind_without_a_host_sends_the_cookies_nowhere(url: str) -> None:
+    """E.g. the scheme was forgotten: the first request must not choose the host instead."""
     jar = CookieJar({"sid": "s"})
-    jar.bind(U("api.example.com"))
+    jar.bind(U(url))
     jar.set("late", "l")
     assert jar.header_for(U("https://attacker.example/")) is None
     jar.bind(U("https://attacker.example/"))  # the first binding stays
     assert jar.header_for(U("https://attacker.example/")) is None
     assert jar.header_for(U("api.example.com")) is None
+    assert jar.header_for(U("http://./")) is None
+
+
+def test_lookup_of_a_fully_qualified_host_binds() -> None:
+    """Only a host that is nothing but the trailing dot counts as none."""
+    jar = CookieJar({"sid": "s"})
+    assert jar.header_for(U("http://api.example.com./")) == "sid=s"
+    assert jar.origin == U("http://api.example.com./")
+    assert jar.header_for(U("http://api.example.com/")) == "sid=s"
+    assert jar.header_for(U("http://./")) is None
 
 
 def test_loose_cookies_for_http_origin_are_not_secure() -> None:

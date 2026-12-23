@@ -16,7 +16,7 @@ Limitations, by design (no bundled Public Suffix List):
 Cookies are indexed by domain: storing or looking up a cookie touches the
 request host's own domains (``a.b.example.com``, ``b.example.com``, ...),
 not the whole jar. A fully qualified host or domain (``example.com.``) is
-matched without its trailing dot.
+matched without its trailing dot; a host that is only the dot counts as none.
 """
 
 from __future__ import annotations
@@ -205,8 +205,8 @@ class CookieJar:
         """Bind domain-less cookies to the origin of ``url`` (the first binding wins).
 
         Pass a URL with a host. An explicit binding to a path such as
-        ``URL.parse("api.example.com")`` permanently binds the jar to an
-        empty host, so it never sends its domain-less cookies.
+        ``URL.parse("api.example.com")``, or to ``http://./``, permanently binds
+        the jar to an empty host, so it never sends its domain-less cookies.
         """
         with self._lock:
             self._bind_locked(url)
@@ -333,9 +333,11 @@ class CookieJar:
         """The cookies to send to ``url`` in Cookie-header order (longest path first).
 
         Binds a jar without an :attr:`origin` to ``url``, also when it is empty.
-        A URL without a host (``/path``) gets no cookies and binds nothing.
+        A URL without a host (``/path``, or ``http://./``, whose host is only the
+        trailing dot) gets no cookies and binds nothing.
         """
-        if not url.host:
+        host = _canonical(url.host)
+        if not host:
             return []
         if self._origin is not None and not self._count:  # bound: no cookie is pending
             return []
@@ -343,7 +345,7 @@ class CookieJar:
         matching: list[Cookie] = []
         with self._lock:
             self._bind_locked(url)
-            for domain in _domains_of(_canonical(url.host)):
+            for domain in _domains_of(host):
                 bucket = self._domains.get(domain)
                 if bucket is None:
                     continue

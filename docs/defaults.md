@@ -69,9 +69,11 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   before the first request. A `CookieJar` used on its own is bound by `bind(url)`
   or by its first lookup (`cookies_for(url)`, `header_for(url)`) of a URL with a
   host. Looking up a URL without a host, such as `/path`, returns no cookies
-  and leaves the binding unchanged. Pass a full URL to `bind()`. An explicit
-  `bind(URL.parse("api.example.com"))` permanently binds the jar to an empty
-  host, so it never sends its domain-less cookies. The `path=` and `secure=True` of
+  and leaves the binding unchanged. A host that is only a dot (`http://./`)
+  counts as none; `example.com.` is the same host as `example.com`. Pass a full
+  URL to `bind()`. An explicit `bind(URL.parse("api.example.com"))` or
+  `bind(URL.parse("http://./"))` permanently binds the jar to an empty host, so
+  it never sends its domain-less cookies. The `path=` and `secure=True` of
   `client.cookies.set()` hold whether it is called before or after the first
   request. Cookies with the same name and different paths are separate;
   `client.cookies.get(name)` returns the first in the jar.
