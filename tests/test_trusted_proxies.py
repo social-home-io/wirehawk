@@ -27,8 +27,10 @@ PROXY = "10.0.0.1"
 FORMS = pytest.mark.parametrize("make", [make_mocked_async_request, make_mocked_sync_request], ids=["async", "sync"])
 
 
-def mocked(make, forwarded: list[str] | None = None, remote: str = PROXY, trusted=("10.0.0.0/8",), **limits) -> Request:
-    app = Application(config=ServerConfig(trusted_proxies=trusted, limits=ServerLimits(**limits)))
+def mocked(
+    make, forwarded: list[str] | None = None, remote: str = PROXY, trusted=("10.0.0.0/8",), hops=None, **limits
+) -> Request:
+    app = Application(config=ServerConfig(trusted_proxies=trusted, proxy_hops=hops, limits=ServerLimits(**limits)))
     return make("GET", "/", [("X-Forwarded-For", v) for v in forwarded or []], app=app, remote=remote)
 
 
@@ -174,6 +176,43 @@ def make_app(mode: ExecutionMode) -> Application:
             return Response(text=f"{request.client_ip} {request.client_network} {request.remote_address.host}")
 
     return app
+
+
+@FORMS
+@pytest.mark.parametrize(
+    ("hops", "forwarded", "client"),
+    [
+        (None, ["1.2.3.4, 10.0.0.9"], "1.2.3.4"),  # the client at 10.0.0.9 wrote 1.2.3.4
+        (1, ["1.2.3.4, 10.0.0.9"], "10.0.0.9"),
+        (1, ["1.2.3.4", "10.0.0.9"], "10.0.0.9"),
+        (1, ["203.0.113.7"], "203.0.113.7"),
+        (1, [], PROXY),
+        (1, ["1.2.3.4, unknown"], PROXY),
+        (1, ["1.2.3.4,"], PROXY),
+        (2, ["1.2.3.4, 10.0.0.9, 10.0.0.2"], "10.0.0.9"),
+        (2, ["1.2.3.4, 203.0.113.7"], "203.0.113.7"),  # fewer proxies than that: still no further
+        (2, ["1.2.3.4, unknown, 10.0.0.2"], "10.0.0.2"),
+        (3, ["10.0.0.9, 10.0.0.2"], "10.0.0.9"),
+    ],
+)
+def test_proxy_hops(make, hops: int | None, forwarded: list[str], client: str) -> None:
+    assert mocked(make, forwarded, hops=hops).client_ip == ip_address(client)
+
+
+@FORMS
+def test_proxy_hops_need_a_trusted_peer(make) -> None:
+    assert mocked(make, ["1.2.3.4"], remote="203.0.113.7", hops=1).client_ip == ip_address("203.0.113.7")
+    assert mocked(make, ["1.2.3.4"], trusted=(), hops=1).client_ip == ip_address(PROXY)
+
+
+def test_proxy_hops_config() -> None:
+    assert ServerConfig().proxy_hops is None
+    for bad in (0, -1):
+        with pytest.raises(ValueError, match="proxy_hops must be > 0"):
+            ServerConfig(proxy_hops=bad)
+    for wrong in (True, 1.0, "1"):
+        with pytest.raises(TypeError, match="proxy_hops must be an int or None"):
+            ServerConfig(proxy_hops=wrong)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("mode", ExecutionMode)

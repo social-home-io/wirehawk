@@ -672,3 +672,17 @@ async def test_a_ban_refuses_new_websockets_and_leaves_open_ones(serve) -> None:
             assert await ws.receive_text() == "still here"
             with pytest.raises(WebSocketHandshakeError):
                 await client.websocket(url)
+
+
+@pytest.mark.parametrize("mode", ExecutionMode)
+@pytest.mark.parametrize("hops", [None, 1])
+def test_a_shared_gateway_in_a_trusted_network_is_never_refused(serve, mode: ExecutionMode, hops: int | None) -> None:
+    """Docker's NAT, for example: the proxy sees all clients come from one address."""
+    bans = BanList(strikes=2)
+    app = login_app(mode, bans, RateLimiter(100, 60))
+    options = {"trusted_proxies": ["127.0.0.0/8", "172.16.0.0/12"], "proxy_hops": hops}
+    with serve(app, mode=mode, **options) as srv, SyncClient(config=CFG) as client:
+        for _ in range(3):
+            assert client.post(srv.url() + "/login", content="wrong", headers=via("172.17.0.1")).status_code == 401
+        assert bans.is_banned("172.17.0.1")
+        assert client.get(srv.url() + "/", headers=via("172.17.0.1")).status_code == 200

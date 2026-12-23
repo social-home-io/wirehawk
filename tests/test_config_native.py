@@ -152,6 +152,7 @@ SPECS: list[ConfigSpec] = [
             "json": "Python codec",
             "file_chunk_size": "FileResponse read size",
             "trusted_proxies": "Request.client_ip; also added to the native exempt_clients (test_trusted_proxies.py)",
+            "proxy_hops": "Request.client_ip (test_trusted_proxies.py)",
             "strict_paths": "checked by the dispatcher before routing",
             "debug": "error pages in the dispatcher",
         },
