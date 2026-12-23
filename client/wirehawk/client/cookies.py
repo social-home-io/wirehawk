@@ -151,7 +151,8 @@ class CookieJar:
     ``SyncClient(cookies=...)``) belong to one origin: the client's ``base_url``,
     otherwise the first URL a request goes to (before any redirect), whether or
     not the jar holds cookies by then. A jar used on its own is bound by
-    :meth:`bind` or by the first lookup (:meth:`cookies_for`, :meth:`header_for`).
+    :meth:`bind` or by the first lookup (:meth:`cookies_for`, :meth:`header_for`)
+    of a URL with a host.
     A client looks the cookies up when it prepares the headers, so a first
     request that is then refused (``address_filter``) or fails (resolver,
     connection) binds the jar as well. If others choose the first URL, use
@@ -201,7 +202,11 @@ class CookieJar:
         return self._origin
 
     def bind(self, url: URL) -> None:
-        """Bind domain-less cookies to the origin of ``url`` (the first binding wins)."""
+        """Bind domain-less cookies to the origin of ``url`` (the first binding wins).
+
+        ``url`` needs a host: ``URL.parse("api.example.com")`` has none, only a
+        path. Such a binding stays as well, and the cookies are sent nowhere.
+        """
         with self._lock:
             self._bind_locked(url)
 
@@ -327,7 +332,10 @@ class CookieJar:
         """The cookies to send to ``url`` in Cookie-header order (longest path first).
 
         Binds a jar without an :attr:`origin` to ``url``, also when it is empty.
+        A URL without a host (``/path``) gets no cookies and binds nothing.
         """
+        if not url.host:
+            return []
         if self._origin is not None and not self._count:  # bound: no cookie is pending
             return []
         now = time.time()
@@ -349,7 +357,7 @@ class CookieJar:
         return matching
 
     def header_for(self, url: URL) -> str | None:
-        """The Cookie header value for a request to ``url``."""
+        """The Cookie header value for a request to ``url``; it binds the jar as :meth:`cookies_for` does."""
         return "; ".join(f"{c.name}={c.value}" for c in self.cookies_for(url)) or None
 
     def clear(self) -> None:

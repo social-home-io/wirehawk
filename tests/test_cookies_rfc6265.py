@@ -299,6 +299,38 @@ def test_loose_cookies_bind_to_first_url() -> None:
     assert jar.header_for(U("https://other.example/")) is None
 
 
+@pytest.mark.parametrize("cookies", [None, {"sid": "s"}])
+@pytest.mark.parametrize("lookup", [CookieJar.cookies_for, CookieJar.header_for])
+@pytest.mark.parametrize("url", ["", "/x", "api.example.com", "file:///x", "mailto:a@b.example"])
+def test_lookup_without_a_host_does_not_bind(cookies: dict[str, str] | None, lookup, url: str) -> None:
+    jar = CookieJar(cookies)
+    jar.set("app", "a", path="/app", secure=True)
+    jar.set("dom", "d", domain="example.com")
+    for _ in range(2):
+        assert not lookup(jar, U(url))
+        assert jar.origin is None and len(jar) == 2 + len(cookies or {})
+    jar.set("late", "l")
+    # The first URL with a host binds the jar, as if nothing had been looked up before.
+    assert jar.header_for(U("http://api.example.com/")) == ("sid=s; " if cookies else "") + "dom=d; late=l"
+    assert jar.origin == U("http://api.example.com/")
+    assert jar.header_for(U("https://api.example.com/app/x")).startswith("app=a; ")  # its path and Secure were kept
+    assert jar.header_for(U("http://api.example.com/app/x")) == jar.header_for(U("http://api.example.com/"))
+    assert jar.header_for(U("https://other.example/app")) is None
+    # Nor does such a lookup change or show anything in a bound jar.
+    assert not lookup(jar, U(url)) and jar.origin == U("http://api.example.com/")
+
+
+def test_bind_without_a_host_sends_the_cookies_nowhere() -> None:
+    """The scheme was forgotten: the first request must not choose the host instead."""
+    jar = CookieJar({"sid": "s"})
+    jar.bind(U("api.example.com"))
+    jar.set("late", "l")
+    assert jar.header_for(U("https://attacker.example/")) is None
+    jar.bind(U("https://attacker.example/"))  # the first binding stays
+    assert jar.header_for(U("https://attacker.example/")) is None
+    assert jar.header_for(U("api.example.com")) is None
+
+
 def test_loose_cookies_for_http_origin_are_not_secure() -> None:
     jar = CookieJar()
     jar.bind(U("http://h.test:8080/"))
@@ -627,6 +659,31 @@ async def test_only_a_request_that_uses_the_jar_binds_it(
             else:
                 await c.close()
     assert [call.request.headers.get("cookie") for call in route.calls] == [None, "sid=s", None, None]
+
+
+@BOTH
+@pytest.mark.parametrize("cookies", [None, {"sid": "s"}])
+async def test_client_binds_after_a_lookup_without_a_host(
+    mock: MockRouter, form: type[SyncClient | AsyncClient], cookies: dict[str, str] | None
+) -> None:
+    mock.get(f"{API}/", text="ok")
+    mock.get(f"{OTHER}/", text="ok")
+    client = form(trust_env=False, cookies=cookies)
+    try:
+        assert client.cookies.header_for(U("/x")) is None
+        client.cookies.set("late", "l")
+        for url in (f"{API}/", f"{OTHER}/"):
+            if isinstance(client, SyncClient):
+                client.get(url)
+            else:
+                await client.get(url)
+        assert client.cookies.origin == U(f"{API}/")
+    finally:
+        if isinstance(client, SyncClient):
+            client.close()
+        else:
+            await client.close()
+    assert _sent(mock) == [(f"{API}/", "sid=s; late=l" if cookies else "late=l"), (f"{OTHER}/", None)]
 
 
 @pytest.mark.parametrize(

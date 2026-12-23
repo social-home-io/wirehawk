@@ -62,7 +62,11 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   the cookie too).
   `client.cookies.origin` holds the scheme, host and port of that URL, `None`
   before the first request. A `CookieJar` used on its own is bound by `bind(url)`
-  or by its first lookup (`cookies_for(url)`, `header_for(url)`). The `path=` and `secure=True` of
+  or by its first lookup (`cookies_for(url)`, `header_for(url)`) of a URL with a
+  host. Looking up a URL without one, such as `/path`, returns no cookies and
+  leaves the jar unbound. `bind()` needs the full URL: a jar bound to
+  `api.example.com`, a path without a scheme, stays bound to no host and sends
+  those cookies nowhere. The `path=` and `secure=True` of
   `client.cookies.set()` hold whether it is called before or after the first
   request. Cookies with the same name and different paths are separate;
   `client.cookies.get(name)` returns the first in the jar.
