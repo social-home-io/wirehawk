@@ -194,18 +194,19 @@ class CookieJar:
     def origin(self) -> URL | None:
         """Scheme, host and port of the URL domain-less cookies are bound to.
 
-        ``None`` until the jar is bound: by :meth:`bind` (a client does so with
-        its ``base_url``), otherwise by the first request, whether or not it
-        succeeds, or lookup. Never changes afterwards; :meth:`clear` keeps it. It holds no credentials,
-        path, query or fragment of that URL.
+        ``None`` until :meth:`bind` or the first lookup for a URL with a host.
+        A client binds the jar to its ``base_url`` or on the first request that
+        uses the jar, even if that request fails. The binding survives
+        :meth:`clear`. It keeps no credentials, path, query or fragment.
         """
         return self._origin
 
     def bind(self, url: URL) -> None:
         """Bind domain-less cookies to the origin of ``url`` (the first binding wins).
 
-        ``url`` needs a host: ``URL.parse("api.example.com")`` has none, only a
-        path. Such a binding stays as well, and the cookies are sent nowhere.
+        Pass a URL with a host. An explicit binding to a path such as
+        ``URL.parse("api.example.com")`` permanently binds the jar to an
+        empty host, so it never sends its domain-less cookies.
         """
         with self._lock:
             self._bind_locked(url)
