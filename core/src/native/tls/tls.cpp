@@ -143,7 +143,9 @@ void keylog_cb(const SSL* ssl, const char* line) {
 // Open the key log for appending; -1 and `err` when it is refused. Whoever
 // reads the file can decrypt the traffic, so it must be a regular file that
 // only we can access. The checks look at the opened file, not at the path,
-// which could name another file by then. An existing file is never changed.
+// which could name another file by then. An existing file is never changed. A
+// new one that is refused (a file system may report access for others whatever
+// the mode) stays, empty: we could only remove it by its path.
 int open_keylog(const std::string& path, Error& err) {
   auto refuse = [&](const std::string& why) {
     err = Error::make(ErrorKind::tls, "cannot use keylog_file " + path + ": " + why);

@@ -121,29 +121,47 @@ def test_no_file_is_created_for_an_invalid_config(tmp_path: Path) -> None:
     assert not path.exists()
 
 
-needs_proc = pytest.mark.skipif(not Path("/proc/self/fd").exists(), reason="needs /proc")
-
-
 def descriptors(path: Path) -> int:
-    """How many descriptors of this process are open on ``path``."""
-    links = []
-    for fd in os.listdir("/proc/self/fd"):
+    """How many descriptors of this process are open on ``path``, which must exist."""
+    want, count = path.stat(), 0
+    for fd in os.listdir("/dev/fd"):  # Linux and macOS, which has no /proc
         try:
-            links.append(os.readlink(f"/proc/self/fd/{fd}"))
+            count += os.path.samestat(os.fstat(int(fd)), want)
         except OSError:  # the listing's own descriptor
             continue
-    return links.count(str(path))
+    return count
+
+
+def test_descriptors_are_counted_by_file(tmp_path: Path) -> None:
+    path, other, alias = private_file(tmp_path / "keys.log"), private_file(tmp_path / "other"), tmp_path / "alias"
+    alias.symlink_to(path)
+    assert descriptors(path) == 0
+    with path.open("ab") as first, alias.open("rb"), other.open("rb"):
+        duplicate = os.dup(first.fileno())
+        try:
+            assert (descriptors(path), descriptors(alias), descriptors(other)) == (3, 3, 1)
+        finally:
+            os.close(duplicate)
+        assert descriptors(path) == 2
+        path.rename(tmp_path / "moved")
+        private_file(path)  # another file of the same name
+        assert (descriptors(path), descriptors(tmp_path / "moved")) == (0, 2)
+    assert descriptors(tmp_path / "moved") == 0
+    with pytest.raises(FileNotFoundError):  # not 0: that would pass for closed
+        descriptors(tmp_path / "missing")
 
 
 def wait_until_closed(path: Path, limit: float = 5.0) -> int:
-    """:func:`descriptors` once it is 0, or after ``limit`` seconds: native pools shut down on their I/O threads."""
+    """:func:`descriptors` once it is 0, or after ``limit`` seconds.
+
+    Native pools shut down on their I/O threads, and a thread that is writing a line closes the file itself.
+    """
     deadline = time.monotonic() + limit
     while (count := descriptors(path)) and time.monotonic() < deadline:
         time.sleep(0.01)
     return count
 
 
-@needs_proc
 def test_file_is_closed_with_the_context(tmp_path: Path) -> None:
     path = tmp_path / "keys.log"
     context = build(path)
@@ -198,7 +216,6 @@ FORMS = pytest.mark.parametrize("form", [SyncClient, AsyncClient])
 VERSIONS = pytest.mark.parametrize("version", [HTTPVersion.AUTO, HTTPVersion.HTTP_3])
 
 
-@needs_proc
 @FORMS
 @VERSIONS
 async def test_closed_client_releases_the_file(serve, pki, tmp_path: Path, form, version: HTTPVersion) -> None:
@@ -221,7 +238,6 @@ async def test_closed_client_releases_the_file(serve, pki, tmp_path: Path, form,
     assert key_log_faults(path) == []
 
 
-@needs_proc
 @FORMS
 @VERSIONS
 async def test_shared_pool_keeps_the_file_until_it_is_closed(
@@ -277,7 +293,6 @@ async def _close(client: SyncClient | AsyncClient) -> None:
     client.close() if isinstance(client, SyncClient) else await client.close()
 
 
-@needs_proc
 @FORMS
 @VERSIONS
 async def test_a_kept_error_does_not_keep_the_file(serve, pki, tmp_path: Path, form, version: HTTPVersion) -> None:
@@ -287,11 +302,10 @@ async def test_a_kept_error_does_not_keep_the_file(serve, pki, tmp_path: Path, f
         error = await _keep_error(client, srv.url(host="localhost") + "/")
         assert descriptors(path) > 0
         await _close(client)
-        assert descriptors(path) == 0  # at once: nothing was deleted or collected
+        assert wait_until_closed(path) == 0  # though the error, and with it the native pool, is still referenced
     assert error.__traceback__ is not None
 
 
-@needs_proc
 @FORMS
 async def test_a_kept_websocket_does_not_keep_the_file(serve, pki, tmp_path: Path, form) -> None:
     path = tmp_path / "keys.log"
@@ -308,11 +322,10 @@ async def test_a_kept_websocket_does_not_keep_the_file(serve, pki, tmp_path: Pat
             await ws.close()
         assert descriptors(path) > 0 and key_log_faults(path) == []
         await _close(client)
-        assert descriptors(path) == 0
+        assert wait_until_closed(path) == 0
     assert ws.closed
 
 
-@needs_proc
 @FORMS
 @VERSIONS
 async def test_only_closing_the_shared_pool_stops_the_log(
@@ -335,7 +348,7 @@ async def test_only_closing_the_shared_pool_stops_the_log(
             assert response.text == "ok"
             assert path.stat().st_size > before and descriptors(path) > 0  # still logged
             pool.close()
-            assert descriptors(path) == 0
+            assert wait_until_closed(path) == 0
             await _close(other)
     finally:
         pool.close()
@@ -343,7 +356,6 @@ async def test_only_closing_the_shared_pool_stops_the_log(
     assert key_log_faults(path) == []
 
 
-@needs_proc
 @FORMS
 @VERSIONS
 async def test_tls_works_without_the_log_after_a_stop(serve, pki, tmp_path: Path, form, version: HTTPVersion) -> None:
@@ -358,7 +370,7 @@ async def test_tls_works_without_the_log_after_a_stop(serve, pki, tmp_path: Path
                 for context in client._pool._tls_contexts._contexts.values():
                     context._stop_keylog()
                     context._stop_keylog()  # idempotent
-                assert descriptors(path) == 0
+                assert wait_until_closed(path) == 0
             if isinstance(client, SyncClient):
                 response = client.get(url, fresh_connection=True)
             else:

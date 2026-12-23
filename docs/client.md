@@ -388,6 +388,14 @@ access (`chmod 600 keys.log`). A symbolic link, directory, FIFO or device is
 refused. Wirehawk never changes the permissions of an existing file or truncates
 it.
 
+Some file systems have no Unix permissions and report access for group or others
+whatever the mode, for example FAT or some network shares. A key log there is
+refused, also a new one, and the file just created stays behind, empty. No
+secret was written to it. Wirehawk doesn't remove it, because by then the path
+could name another file. Delete it yourself and choose a path on a file system
+with Unix permissions, or mount this one so that only you have access (such as
+`umask=077` for FAT).
+
 A file that is refused or can't be opened raises `TLSError`: in a client on the
 first request, in a server when it starts or reloads its certificates. The file
 stays open as long as its TLS settings are in use, so a file moved or deleted

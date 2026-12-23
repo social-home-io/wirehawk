@@ -1,5 +1,7 @@
 // The TLS key log ends with stop_keylog(): its file is closed at once, and a
 // line written meanwhile never goes to a file that got the same descriptor.
+// A file whose file system reports access for others is refused, new or not.
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/mman.h>
@@ -27,6 +29,17 @@ static int g_failures = 0;
       std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); \
     }                                                                   \
   } while (0)
+
+// Stands in for the C library's fstat(). While set, it adds these bits, like a
+// file system without Unix permissions, which ignores the mode given to open().
+static std::atomic<mode_t> g_reported_bits{0};
+extern "C" int fstat(int fd, struct stat* st) {
+  static const auto real = reinterpret_cast<int (*)(int, struct stat*)>(::dlsym(RTLD_NEXT, "fstat"));
+  if (!real) ::abort();
+  const int rc = real(fd, st);
+  if (rc == 0) st->st_mode |= g_reported_bits;
+  return rc;
+}
 
 static const std::string kLine = "DUMMY 00 11";  // no real secret
 
@@ -102,6 +115,28 @@ static void test_without_stop(const std::string& dir) {
   none->write_keylog(kLine.c_str());
   none->stop_keylog();
   none->stop_keylog();
+}
+
+static void test_reported_access_for_others(const std::string& dir) {
+  const std::string fresh = dir + "/bits.new", existing = dir + "/bits.old";
+  const int fd = ::open(existing.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+  CHECK(fd >= 0 && ::write(fd, "# earlier\n", 10) == 10);
+  ::close(fd);
+  for (const mode_t bits : {S_IRGRP, S_IROTH, S_IWGRP | S_IWOTH, S_IRWXG | S_IRWXO})
+    for (const std::string& path : {fresh, existing}) {  // from the second round on, `fresh` is the refused file
+      TlsOptions o;
+      o.verify = false;
+      o.keylog_file = path;
+      Error err;
+      g_reported_bits = bits;
+      const auto tc = TlsContext::create(o, err);
+      g_reported_bits = 0;
+      CHECK(!tc && err.message.find("group or others have access") != std::string::npos);
+      CHECK(descriptors(path) == 0);
+      struct stat st {};
+      CHECK(::stat(path.c_str(), &st) == 0 && (st.st_mode & 07777) == 0600);  // it stays as it is ...
+      CHECK(read_all(path) == (path == fresh ? "" : "# earlier\n"));  // ... and a new one stays empty
+    }
 }
 
 // A line on a page that cannot be read until release(): write_keylog() stops in
@@ -227,9 +262,12 @@ int main() {
   const std::string dir = tmpl;
   test_stop(dir);
   test_without_stop(dir);
+  test_reported_access_for_others(dir);
   test_stop_during_a_write(dir);
   test_concurrent(dir, 500);
-  for (const char* name : {"/stop.log", "/stop.canary", "/plain.log", "/held.log", "/held.canary"}) ::unlink((dir + name).c_str());
+  for (const char* name :
+       {"/stop.log", "/stop.canary", "/plain.log", "/bits.new", "/bits.old", "/held.log", "/held.canary"})
+    ::unlink((dir + name).c_str());
   ::rmdir(dir.c_str());
   std::fprintf(stderr, "keylog: %d failure(s)\n", g_failures);
   return g_failures ? 1 : 0;

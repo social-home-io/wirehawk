@@ -323,7 +323,6 @@ def test_fork_with_explicit_shared_pool(serve):
         )
 
 
-@pytest.mark.skipif(not os.path.exists("/proc/self/fd"), reason="needs /proc")
 def test_tls_key_log_is_closed_per_process(serve, pki, tmp_path):
     """The child inherits the key log's descriptor. Closing its client releases that one, not the parent's."""
     path = tmp_path / "keys.log"
@@ -336,10 +335,10 @@ def test_tls_key_log_is_closed_per_process(serve, pki, tmp_path):
                 from wirehawk.tls import TLSConfig
 
                 def descriptors():
-                    count = 0
-                    for fd in os.listdir("/proc/self/fd"):
+                    want, count = os.stat(PATH), 0
+                    for fd in os.listdir("/dev/fd"):  # Linux and macOS
                         try:
-                            count += os.readlink("/proc/self/fd/" + fd) == PATH
+                            count += os.path.samestat(os.fstat(int(fd)), want)
                         except OSError:
                             pass
                     return count

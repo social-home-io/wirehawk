@@ -126,10 +126,10 @@ def test_other_settings_are_as_before(pki, server: bool) -> None:
 
 
 def descriptors(path: Path) -> int:
-    count = 0
-    for fd in os.listdir("/proc/self/fd"):
+    want, count = path.stat(), 0
+    for fd in os.listdir("/dev/fd"):  # Linux and macOS
         try:
-            count += os.readlink(f"/proc/self/fd/{fd}") == str(path)
+            count += os.path.samestat(os.fstat(int(fd)), want)
         except OSError:  # the listing's own descriptor
             continue
     return count
@@ -148,8 +148,7 @@ def test_key_log_named_before_the_nul_byte_is_untouched(
         refused(tls, "keylog_file", server=server, quic=quic)
     assert path.read_bytes() == b"# earlier\n" and stat.S_IMODE(path.stat().st_mode) == 0o600
     assert os.listdir(tmp_path) == ["keys.log"]
-    if Path("/proc/self/fd").exists():
-        assert descriptors(path) == 0
+    assert descriptors(path) == 0
 
 
 # ================================================================== clients and servers
