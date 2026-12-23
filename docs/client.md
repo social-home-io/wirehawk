@@ -394,19 +394,19 @@ stays open as long as its TLS settings are in use, so a file moved or deleted
 meanwhile still gets the secrets. A failed write, such as on a full disk, doesn't
 affect the connection.
 
-Closing a client ends its log and closes the file, even if you keep a closed
-WebSocket or the traceback of an error. With a shared `ConnectionPool`,
-`pool.close()` does that; closing one of its clients doesn't. A line that is being
-written at that moment is still finished, and the file is closed right after it. A
-handshake that is still running then may not be logged.
+Closing a client ends its log even if you keep a closed WebSocket or an
+exception's traceback. With a shared `ConnectionPool`, logging ends when you
+call `pool.close()`. Closing a single borrower leaves the pool running. The
+file closes as soon as any line already being written is finished. A handshake
+in progress at close may go unlogged.
 
-After `fork()`, the child has its own write-only reference to the file. It is
-released when the child closes its copy of the client or pool, exits or starts
-another program (`exec`). There is one exception: if the parent was writing a line
-at the moment of the fork, closing the client or pool ends the log in the child,
-but the reference can stay open until the TLS settings are no longer in use there
-(a kept WebSocket or traceback also uses them), or until the child exits or calls
-`exec`.
+After `fork()`, the child inherits a write-only file descriptor for any open
+log. Closing the child's copy of the client or pool normally releases it.
+If another thread was writing a line during the fork, the descriptor can stay
+open until the child releases the TLS context. If the fork happened while
+that thread was creating a context, the pool may not yet know about the
+descriptor. In either case the child can retain the descriptor until it exits
+or calls `exec`. To avoid inheriting log files, start TLS logging after the fork.
 
 ## Async requests, downloads and WebSockets
 
