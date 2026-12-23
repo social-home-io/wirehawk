@@ -26,8 +26,8 @@ def _share(limit: int, shards: int, index: int) -> int:
     return q + (1 if index < r else 0)
 
 
-def _full(pool: _core.Pool, url: URL) -> bool:
-    return pool.crowded and pool.full(url.scheme, url.host, url.effective_port)
+def _shortage(pool: _core.Pool, url: URL) -> int:
+    return pool.shortage(url.scheme, url.host, url.effective_port) if pool.crowded else 0
 
 
 class PoolGroup:
@@ -61,25 +61,14 @@ class PoolGroup:
         """Light use stays on the first shard (fewer connections); concurrency and large bodies spread out.
 
         So do streamed responses that start together: they may be large, which only shows later.
-        Shards without a connection to spare for ``url`` come last.
+        Shards without a connection to spare for ``url`` come after the others, and last of all those
+        whose connections all belong to streamed responses, which may last.
         """
         pools = self.pools
         first = pools[0]
-        if len(pools) == 1:
+        if len(pools) == 1 or (first.load < (1 if stream else self.SPILL) and not _shortage(first, url)):
             return first
-        if first.load < (1 if stream else self.SPILL) and not _full(first, url):
-            return first
-
-        def cost(pool: _core.Pool) -> tuple[bool, bool, int, int]:
-            load = pool.load
-            if not _full(pool, url):
-                return False, False, 0, load
-            # Streams may have the connections for long. One is free sooner where other requests
-            # wait for their answer, or where fewer streams are: a response reaches the caller
-            # just before its connection counts as free.
-            return True, not load, pool.streams, load
-
-        return min(pools, key=cost)
+        return min(pools, key=lambda pool: (_shortage(pool, url), pool.load))
 
     def close_nowait(self) -> None:
         """Ask every shard to close its connections without waiting (finalizers, any thread)."""

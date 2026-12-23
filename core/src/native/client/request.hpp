@@ -144,11 +144,8 @@ class ResponseBody : public std::enable_shared_from_this<ResponseBody> {
   std::function<void()> on_cancel_;
 };
 
-// A pool's streamed responses (any thread reads them).
-struct ResponseCounters {
-  std::atomic<uint32_t> bulk{0};     // that move much data right now
-  std::atomic<uint32_t> streams{0};  // whose body has not ended
-};
+// A pool's responses that move much data right now (any thread reads it).
+using BulkCounter = std::shared_ptr<std::atomic<uint32_t>>;
 
 // A request in flight. Connections drive it through deliver_* calls on the
 // I/O thread; it handles decompression, buffering, limits and the callback.
@@ -257,8 +254,10 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   // A dial now serves this request (its own or a shared one): `deadline`
   // runs its connect timeout, and its expiry is a connect timeout.
   bool dialing = false;
-  // Of the pool: count this response (count_bulk(), deliver_head()).
-  std::shared_ptr<ResponseCounters> counters;
+  // Counts this response while its body moves much data (count_bulk()).
+  BulkCounter bulk;
+  // Its part in the pool's connection limits, until it ends (PoolSlots).
+  std::shared_ptr<void> slot;
   // Read deadline management (pool: the wait for a connection)
   Deadline deadline;
   // ClientRequest::total_timeout (armed by the pool, never moved)
@@ -288,14 +287,12 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   void fire(Error err);
   void count_bulk(size_t n);
   void leave_bulk() noexcept;
-  void leave_counters() noexcept;  // the response has ended; before the caller learns of it
   void end_upload();
   ResponseCb cb_;
   std::shared_ptr<ClientResponse> resp_;
   std::unique_ptr<ContentDecoder> decoder_;
   uint64_t received_ = 0;
   bool in_bulk_ = false;
-  bool in_streams_ = false;
   uint64_t interval_bytes_ = 0;
   Clock::time_point interval_start_{};
   std::unique_ptr<Deadline> bulk_quiet_;  // made for the first large body

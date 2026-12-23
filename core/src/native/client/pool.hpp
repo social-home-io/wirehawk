@@ -6,10 +6,8 @@
 
 #include <deque>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <list>
 #include <set>
 #include <vector>
@@ -18,6 +16,7 @@
 #include "client/conn.hpp"
 #include "client/dns.hpp"
 #include "client/request.hpp"
+#include "client/slots.hpp"
 #include "net/transport.hpp"
 #include "websocket/websocket.hpp"
 
@@ -113,16 +112,9 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   // How busy the I/O thread is with this pool (any thread): a response that
   // moves much data weighs as much as eight requests that wait for theirs
   // (PoolGroup.SPILL).
-  uint32_t load() const noexcept { return inflight() + 8 * counters_->bulk.load(std::memory_order_relaxed); }
-  // Streamed responses whose body has not ended (any thread).
-  uint32_t streams() const noexcept { return counters_->streams.load(std::memory_order_relaxed); }
-  // A connection limit is reached for some origin (any thread; cheap).
-  bool crowded() const noexcept { return all_full_.load(std::memory_order_relaxed) || full_count_.load(std::memory_order_relaxed); }
-  // A request for `o` would have to wait for a connection now: a limit is
-  // reached and no connection has room (any thread). With max_connections
-  // reached that is said of every origin, although an HTTP/2 or HTTP/3
-  // connection to `o` may have room.
-  bool full(const Origin& o) const;
+  uint32_t load() const noexcept { return inflight() + 8 * bulk_->load(std::memory_order_relaxed); }
+  // Any thread; what was submitted counts at once.
+  const PoolSlots& slots() const noexcept { return *slots_; }
   const PoolOptions& options() const noexcept { return opts_; }
 
   // ConnOwner
@@ -148,7 +140,8 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
     std::unordered_map<std::string, size_t> connecting_by_pin;
     bool h2_known = false;  // previous ALPN said h2: don't open parallel conns
     bool h3_racing = false;  // Alt-Svc upgrade dialling next to a TCP connection
-    bool full = false;       // in full_
+    // What slots_ knows of the HTTP/2 and HTTP/3 connections: how many, and if one has room.
+    std::pair<size_t, bool> multiplexed{0, false};
   };
   struct AltSvc {
     uint16_t port = 0;
@@ -160,11 +153,9 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   void enqueue(std::shared_ptr<PendingRequest> pr);
   void unqueue(const std::shared_ptr<PendingRequest>& pr);
   void dispatch(Host& h);
-  void serve(Host& h);  // dispatch() without its publish()
-  // Tell other threads whether `h` and the pool have room (full()).
-  void publish(Host& h);
-  void publish_total();
-  void withdraw(Host& h);  // `h` goes away
+  void serve(Host& h);  // the part of dispatch() that serves requests
+  void tell_slots(Host& h);
+  void erase_host(std::unordered_map<std::string, Host>::iterator it);
   // auto: HTTP/3 when forced or advertised, else TCP; race: background
   // Alt-Svc dial next to TCP (not counted in Host::connecting); tcp: never QUIC.
   enum class Dial { auto_, race, tcp };
@@ -216,9 +207,10 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   std::shared_ptr<Engine> engine_;
 
   std::atomic<uint32_t> inflight_{0};
-  const std::shared_ptr<ResponseCounters> counters_ = std::make_shared<ResponseCounters>();
+  const BulkCounter bulk_ = std::make_shared<std::atomic<uint32_t>>(0);
   IoThread& io_;
   PoolOptions opts_;
+  const std::shared_ptr<PoolSlots> slots_;
   std::shared_ptr<const ProxyOptions> proxy_;  // shared by dials that can outlive this pool
   std::shared_ptr<DnsResolver> dns_;  // opts_.dns.enabled; I/O thread only
   std::unordered_map<std::string, Host> hosts_;
@@ -228,11 +220,6 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   std::atomic<size_t> total_conns_{0};  // written on the I/O thread only
   std::atomic<size_t> origins_{0};      // hosts_.size(), for origin_count()
   void count_origins() noexcept { origins_.store(hosts_.size(), std::memory_order_relaxed); }
-  // What full() reads. Written on the I/O thread only.
-  std::atomic<bool> all_full_{false};      // max_connections reached, none of them idle
-  std::atomic<size_t> full_count_{0};      // full_.size()
-  mutable std::mutex full_mu_;             // guards full_
-  std::unordered_set<std::string> full_;   // origins at max_connections_per_host, all busy
   bool closed_ = false;
   uint64_t queue_seq_ = 0;  // PendingRequest::queue_seq
   // Origins waiting for a slot under max_connections, by the queue_seq of

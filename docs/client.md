@@ -301,14 +301,14 @@ body. The next ones then go to the least busy thread. So a client can have one
 HTTP/2 or HTTP/3 connection per thread to the same server.
 
 Requests of `stream()` that start together spread at once, because their
-responses may be large. Large responses of `get()` and the like that start at the same
+responses may be large. Over HTTP/2 and HTTP/3, too, that means one connection per thread. Large responses of `get()` and the like that start at the same
 moment may share a thread: use `stream()` for parallel downloads.
 
 `max_connections` and `max_connections_per_host` hold for all threads together
 (with proxies: for each proxy) and are split between the threads. A request
 goes to a thread that has a connection to spare. If none has, it waits on one
-of them, and stays there when a connection of another thread becomes free first. With a
-small limit and long streams, set `Limits(pool_shards=1)` to keep all
+of them, if possible not behind streamed responses only. It stays there when a
+connection of another thread becomes free first. With a small limit and long streams, set `Limits(pool_shards=1)` to keep all
 connections on one thread.
 
 ## Timeouts

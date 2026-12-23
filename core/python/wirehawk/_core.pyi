@@ -1155,16 +1155,12 @@ class Pool:
         """
 
     @property
-    def streams(self) -> int:
-        """Streamed responses whose body has not ended."""
-
-    @property
     def crowded(self) -> bool:
-        """A connection limit is reached for some origin."""
+        """A connection limit is reached, for some origin at least."""
 
-    def full(self, scheme: str, host: str, port: int) -> bool:
+    def shortage(self, scheme: str, host: str, port: int) -> int:
         """
-        Whether a request for that origin would have to wait for a connection now.
+        A request for that origin now: 0 gets a connection, 1 waits for one, 2 waits and streamed responses have them all.
         """
 
     @property
