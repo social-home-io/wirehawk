@@ -13,15 +13,16 @@ import socket
 import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pytest
 from h2.config import H2Configuration
 from h2.connection import H2Connection
-from h2.events import DataReceived, StreamEnded
+from h2.events import DataReceived, RequestReceived, StreamEnded
 from h2.settings import SettingCodes, Settings
 from wirehawk import ReadTimeout, TotalTimeout, WriteTimeout
-from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient, Timeout
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, Limits, SyncClient, Timeout
 from wirehawk.web import Application, AsyncRequest, AsyncStreamResponse, Response, ServerLimits
 
 VERSIONS = [HTTPVersion.HTTP_1_1, HTTPVersion.HTTP_2, HTTPVersion.HTTP_3]
@@ -30,6 +31,8 @@ MIB = 1024 * 1024
 #: Beyond the flow-control windows and the socket buffers.
 STUCK = 64 * MIB
 SLOW = 24 * MIB
+#: Twice that crosses the connection; still far more than all buffers hold.
+ECHO = 32 * MIB
 
 
 def make_app(done: threading.Event) -> Application:
@@ -238,23 +241,23 @@ def test_a_slow_caller_while_the_body_goes_out(target: tuple[str, ClientConfig])
     url, config = target
     with (
         SyncClient(config=config, timeout=Timeout(read=0.5, write=0.5)) as c,
-        c.stream("POST", url + "/echo", content=bytes(STUCK)) as r,
+        c.stream("POST", url + "/echo", content=bytes(ECHO)) as r,
     ):
         time.sleep(1.5)
-        assert sum(len(chunk) for chunk in r.iter_bytes()) == STUCK
+        assert sum(len(chunk) for chunk in r.iter_bytes()) == ECHO
 
 
 async def test_a_slow_caller_while_the_body_goes_out_async(target: tuple[str, ClientConfig]) -> None:
     url, config = target
     async with (
         AsyncClient(config=config, timeout=Timeout(read=0.5, write=0.5)) as c,
-        c.stream("POST", url + "/echo", content=bytes(STUCK)) as r,
+        c.stream("POST", url + "/echo", content=bytes(ECHO)) as r,
     ):
         await asyncio.sleep(1.5)
         n = 0
         async for chunk in r.iter_bytes():
             n += len(chunk)
-        assert n == STUCK
+        assert n == ECHO
 
 
 EARLY = pytest.mark.parametrize("early", ["early", "late"])
@@ -296,8 +299,8 @@ def late_chunks_sync() -> Iterator[bytes]:
 
 
 @contextlib.asynccontextmanager
-async def stop_sending_server(pki: Any) -> AsyncIterator[tuple[str, ClientConfig]]:
-    """Answers the head of every HTTP/3 request with STOP_SENDING, and says nothing more."""
+async def quic_server(pki: Any, on_head: Callable[[Any, int], None]) -> AsyncIterator[tuple[str, ClientConfig]]:
+    """An HTTP/3 server that calls ``on_head(protocol, stream_id)`` for every request and does nothing else."""
     pytest.importorskip("aioquic")
     from aioquic.asyncio import serve as quic_serve
     from aioquic.asyncio.protocol import QuicConnectionProtocol
@@ -313,7 +316,7 @@ async def stop_sending_server(pki: Any) -> AsyncIterator[tuple[str, ClientConfig
                 self.h3 = H3Connection(self._quic)
             for ev in self.h3.handle_event(event):
                 if isinstance(ev, HeadersReceived):
-                    self._quic.stop_stream(ev.stream_id, 0x100)
+                    on_head(self, ev.stream_id)
             self.transmit()
 
     quic = QuicConfiguration(is_client=False, alpn_protocols=H3_ALPN)
@@ -324,6 +327,10 @@ async def stop_sending_server(pki: Any) -> AsyncIterator[tuple[str, ClientConfig
         yield f"https://localhost:{srv._transport.get_extra_info('sockname')[1]}/", config
     finally:
         srv.close()
+
+
+def stop_sending(server: Any, stream_id: int) -> None:
+    server._quic.stop_stream(stream_id, 0x100)
 
 
 @CONTENT
@@ -337,14 +344,14 @@ async def test_a_server_that_wants_no_more_of_the_body(pki: Any, generator: bool
                 c.post(url, content=late_chunks_sync() if generator else bytes(STUCK))
             assert 0.5 < time.monotonic() - start < 2.5
 
-    async with stop_sending_server(pki) as (url, config):
+    async with quic_server(pki, stop_sending) as (url, config):
         await asyncio.to_thread(run, url, config)
 
 
 @CONTENT
 async def test_a_server_that_wants_no_more_of_the_body_async(pki: Any, generator: bool) -> None:
     async with (
-        stop_sending_server(pki) as (url, config),
+        quic_server(pki, stop_sending) as (url, config),
         AsyncClient(config=config, timeout=Timeout(read=0.6, write=4)) as c,
     ):
         start = time.monotonic()
@@ -372,37 +379,145 @@ def raw_server(run: Callable[[socket.socket], None]) -> Iterator[str]:
         thread.join(5)
 
 
-INTERIM = pytest.mark.parametrize(
-    "said", [b"HTTP/1.1 103 Early Hints\r\n\r\n", b"HTTP/1.1 200 OK\r\nConte"], ids=["103", "part"]
-)
+#: The server says something this often, and for that long.
+WORDS, PAUSE = 8, 0.2
 
 
-def says(said: bytes) -> Callable[[socket.socket], None]:
+def says(*words: bytes) -> Callable[[socket.socket], None]:
     def run(conn: socket.socket) -> None:
         conn.recv(1000)
-        time.sleep(0.2)
-        conn.sendall(said)
-        time.sleep(1.8)
+        for word in words:
+            time.sleep(PAUSE)
+            conn.sendall(word)
 
     return run
 
 
-@INTERIM
-def test_a_stuck_body_before_the_whole_head(said: bytes) -> None:
-    """The server said something, but its answer isn't there yet."""
+HINTS = [(b":status", b"103"), (b"link", b"</a.css>; rel=preload")]
+
+
+def hints_h2(conn: socket.socket) -> None:
+    h2 = H2Connection(H2Configuration(client_side=False))
+    h2.initiate_connection()
+    conn.sendall(h2.data_to_send())
+    stream_id = 0
+    while not stream_id:
+        for event in h2.receive_data(conn.recv(65536)):
+            if isinstance(event, RequestReceived):
+                stream_id = event.stream_id
+    for _ in range(WORDS):
+        time.sleep(PAUSE)
+        h2.send_headers(stream_id, HINTS)
+        conn.sendall(h2.data_to_send())
+    h2.send_headers(stream_id, [(b":status", b"200")])
+    h2.send_data(stream_id, b"done", end_stream=True)
+    conn.sendall(h2.data_to_send())
+
+
+def hints_h3(server: Any, stream_id: int) -> None:
+    # Never opens the windows further, so that a large body gets stuck.
+    server._quic._write_connection_limits = server._quic._write_stream_limits = lambda **_: None
+
+    def say(left: int) -> None:
+        if left:
+            server.h3.send_headers(stream_id, HINTS)
+            asyncio.get_running_loop().call_later(PAUSE, say, left - 1)
+        else:
+            server.h3.send_headers(stream_id, [(b":status", b"200")])
+            server.h3.send_data(stream_id, b"done", end_stream=True)
+        server.transmit()
+
+    asyncio.get_running_loop().call_later(PAUSE, say, WORDS)
+
+
+@contextlib.asynccontextmanager
+async def hints_server(version: HTTPVersion, pki: Any) -> AsyncIterator[tuple[str, ClientConfig]]:
+    """Sends a 103 every 0.2 seconds, eight times, then the answer. Reads (nearly) nothing of the body."""
+    if version is HTTPVersion.HTTP_3:
+        async with quic_server(pki, hints_h3) as target:
+            yield target
+        return
+    hint = b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n"
+    h1 = says(*[hint] * WORDS, b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone")
+    with raw_server(h1 if version is HTTPVersion.HTTP_1_1 else hints_h2) as url:
+        yield url, ClientConfig(trust_env=False, http_version=version)
+
+
+EVERY_VERSION = pytest.mark.parametrize("version", VERSIONS, ids=IDS)
+
+
+@EVERY_VERSION
+async def test_interim_responses_while_the_body_is_stuck(version: HTTPVersion, pki: Any) -> None:
+    """They are not the answer, and take nothing of the request."""
+
+    def run(url: str, config: ClientConfig) -> None:
+        with SyncClient(config=config, timeout=Timeout(read=5, write=0.6)) as c:
+            start = time.monotonic()
+            with pytest.raises(WriteTimeout):
+                c.post(url, content=bytes(STUCK))
+            assert 0.5 < time.monotonic() - start < 1.4
+
+    async with hints_server(version, pki) as (url, config):
+        await asyncio.to_thread(run, url, config)
+
+
+@EVERY_VERSION
+async def test_interim_responses_while_the_body_is_stuck_async(version: HTTPVersion, pki: Any) -> None:
+    async with (
+        hints_server(version, pki) as (url, config),
+        AsyncClient(config=config, timeout=Timeout(read=5, write=0.6)) as c,
+    ):
+        start = time.monotonic()
+        with pytest.raises(WriteTimeout):
+            await c.post(url, content=bytes(STUCK))
+        assert 0.5 < time.monotonic() - start < 1.4
+
+
+@EVERY_VERSION
+async def test_interim_responses_after_the_body(version: HTTPVersion, pki: Any) -> None:
+    """Then they are bytes of the response like any other, and ``read`` is the gap between those."""
+
+    def run(url: str, config: ClientConfig) -> bytes:
+        with SyncClient(config=config, timeout=Timeout(read=0.8, write=5)) as c:
+            return c.post(url, content=b"small").content
+
+    async with hints_server(version, pki) as (url, config):
+        assert await asyncio.to_thread(run, url, config) == b"done"
+
+
+@EVERY_VERSION
+async def test_interim_responses_after_the_body_async(version: HTTPVersion, pki: Any) -> None:
+    async with (
+        hints_server(version, pki) as (url, config),
+        AsyncClient(config=config, timeout=Timeout(read=0.8, write=5)) as c,
+    ):
+        assert (await c.post(url, content=b"small")).content == b"done"
+
+
+part_of_a_head = says(b"HTTP/1.1 200 OK\r\nX-A: ", *[b"a"] * WORDS)
+
+
+def test_a_stuck_body_before_the_whole_head() -> None:
+    """The server says something, but its answer isn't there yet."""
     config = ClientConfig(trust_env=False)
-    with raw_server(says(said)) as url, SyncClient(config=config, timeout=Timeout(read=5, write=0.6)) as c:
+    with (
+        raw_server(part_of_a_head) as url,
+        SyncClient(config=config, timeout=Timeout(read=5, write=0.6)) as c,
+    ):
+        start = time.monotonic()
         with pytest.raises(WriteTimeout):
             c.post(url, content=bytes(STUCK))
+        assert 0.5 < time.monotonic() - start < 1.4
 
 
-@INTERIM
-async def test_a_stuck_body_before_the_whole_head_async(said: bytes) -> None:
+async def test_a_stuck_body_before_the_whole_head_async() -> None:
     config = ClientConfig(trust_env=False)
-    with raw_server(says(said)) as url:
+    with raw_server(part_of_a_head) as url:
         async with AsyncClient(config=config, timeout=Timeout(read=5, write=0.6)) as c:
+            start = time.monotonic()
             with pytest.raises(WriteTimeout):
                 await c.post(url, content=bytes(STUCK))
+            assert 0.5 < time.monotonic() - start < 1.4
 
 
 #: What the slow server takes, 64 KiB every 10 ms: over 2.4 s. Less than its windows, much more than the socket buffers.
@@ -428,7 +543,8 @@ def steady_h2(conn: socket.socket) -> None:
         time.sleep(0.01)
 
 
-H2C = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_2)
+#: One thread and so one connection, whatever the client has to do.
+H2C = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_2, limits=Limits(pool_shards=1))
 
 
 def test_a_server_that_takes_a_full_window_slowly() -> None:
@@ -447,11 +563,82 @@ async def test_a_server_that_takes_a_full_window_slowly_async() -> None:
             assert time.monotonic() - start > 2
 
 
-async def test_uploads_that_share_a_slow_connection() -> None:
+PART = STEADY // 4
+
+
+def test_uploads_that_share_a_slow_connection() -> None:
     """HTTP/2: a body that waits for its turn isn't stuck."""
-    timeout = Timeout(read=10, write=1)
+    with (
+        raw_server(steady_h2) as url,
+        SyncClient(config=H2C, timeout=Timeout(read=10, write=1)) as c,
+        ThreadPoolExecutor(4) as threads,
+    ):
+        answers = list(threads.map(lambda _: c.post(url, content=bytes(PART)), range(4)))
+        assert [r.status_code for r in answers] == [200] * 4
+
+
+async def test_uploads_that_share_a_slow_connection_async() -> None:
     with raw_server(steady_h2) as url:
-        async with AsyncClient(config=H2C, timeout=timeout) as c:
-            part = STEADY // 4
-            answers = await asyncio.gather(*(c.post(url, content=bytes(part)) for _ in range(4)))
+        async with AsyncClient(config=H2C, timeout=Timeout(read=10, write=1)) as c:
+            answers = await asyncio.gather(*(c.post(url, content=bytes(PART)) for _ in range(4)))
             assert [r.status_code for r in answers] == [200] * 4
+
+
+def busy_h2(conn: socket.socket) -> None:
+    """Never returns the connection window, though each stream has a large one. Answers requests without a body."""
+    h2 = H2Connection(H2Configuration(client_side=False))
+    h2.local_settings = Settings(
+        client=False,
+        initial_values={SettingCodes.INITIAL_WINDOW_SIZE: 2**24, SettingCodes.MAX_HEADER_LIST_SIZE: 2**22},
+    )
+    h2.initiate_connection()
+    conn.sendall(h2.data_to_send())
+    while data := conn.recv(65536):
+        for event in h2.receive_data(data):
+            if isinstance(event, RequestReceived) and dict(event.headers)[b":method"] == b"GET":
+                h2.send_headers(event.stream_id, [(":status", "200")], end_stream=True)
+        conn.sendall(h2.data_to_send())
+        time.sleep(0.01)
+
+
+#: Large enough that the server takes the requests of a round in several steps.
+PAD = {"x-pad": "p" * 57344}
+
+
+def test_a_stuck_body_on_a_busy_connection() -> None:
+    """HTTP/2: what the server takes of other requests is nothing of this one."""
+    with (
+        raw_server(busy_h2) as url,
+        SyncClient(config=H2C, timeout=Timeout(read=5, write=0.8, total=6)) as c,
+        ThreadPoolExecutor(9) as threads,
+    ):
+
+        def upload() -> float:
+            start = time.monotonic()
+            with pytest.raises(WriteTimeout):
+                c.post(url, content=bytes(4 * MIB))
+            return time.monotonic() - start
+
+        stuck = threads.submit(upload)
+        for _ in range(8):
+            time.sleep(0.25)
+            assert [r.status_code for r in threads.map(lambda _: c.get(url, headers=PAD), range(8))] == [200] * 8
+        assert 0.7 < stuck.result() < 1.8
+
+
+async def test_a_stuck_body_on_a_busy_connection_async() -> None:
+    with raw_server(busy_h2) as url:
+        async with AsyncClient(config=H2C, timeout=Timeout(read=5, write=0.8, total=6)) as c:
+
+            async def upload() -> float:
+                start = time.monotonic()
+                with pytest.raises(WriteTimeout):
+                    await c.post(url, content=bytes(4 * MIB))
+                return time.monotonic() - start
+
+            stuck = asyncio.create_task(upload())
+            for _ in range(8):
+                await asyncio.sleep(0.25)
+                answers = await asyncio.gather(*(c.get(url, headers=PAD) for _ in range(8)))
+                assert [r.status_code for r in answers] == [200] * 8
+            assert 0.7 < await stuck < 1.8

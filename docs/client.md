@@ -312,7 +312,8 @@ on one thread.
 `Timeout(connect=10, read=30, write=30, pool=30)` sets a limit for each phase.
 
 - `write` is the longest time in which the server takes nothing of the request,
-  not the whole upload. Then `WriteTimeout` is raised.
+  not the whole upload. Then `WriteTimeout` is raised. An interim response such
+  as 103 doesn't extend it.
 - `read` is the longest gap between response bytes, not the whole download. It
   starts once the request with its body is sent. Then `ReadTimeout` is raised.
 - If the server answers before it has taken the whole body, each stall until the

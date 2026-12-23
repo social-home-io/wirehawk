@@ -531,6 +531,7 @@ int H3ClientConn::h3_end_headers(nghttp3_conn*, int64_t sid, int, void* ud, void
   auto* c = C(ud);
   auto* cs = static_cast<CStream*>(sud);
   if (!cs || cs->finished) return 0;
+  cs->pr->server_spoke();
   if (cs->status >= 100 && cs->status < 200) {  // interim response: wait for the final one
     cs->headers.clear();
     cs->status = 0;
@@ -540,7 +541,6 @@ int H3ClientConn::h3_end_headers(nghttp3_conn*, int64_t sid, int, void* ud, void
   if (cs->head_delivered) return 0;  // trailers are ignored
   cs->head_delivered = true;
   auto& pr = cs->pr;
-  if (pr->req.read_timeout > 0) pr->server_spoke();
   // Alt-Svc on an HTTP/3 response refreshes (or `clear`s) the alternative.
   if (auto o = c->owner.lock())
     for (auto& [k, v] : cs->headers)
@@ -579,7 +579,7 @@ int H3ClientConn::h3_recv_data(nghttp3_conn*, int64_t sid, const uint8_t* data, 
     return 0;
   }
   auto& pr = cs->pr;
-  if (pr->req.read_timeout > 0) pr->server_spoke();
+  pr->server_spoke();
   if (!pr->deliver_data(reinterpret_cast<const char*>(data), len)) {
     cs->finished = true;
     c->consume(sid, len);
