@@ -63,7 +63,12 @@ class ClientLimiter : public std::enable_shared_from_this<ClientLimiter> {
       auto it = counts_.find(c);
       if ((it == counts_.end() ? 0 : it->second) >= (unverified ? limit_ / 2 : limit_)) return false;
       if (it == counts_.end()) it = counts_.emplace(c, 0).first;
-      taken = std::make_shared<Slot>(shared_from_this(), c);
+      try {
+        taken = std::make_shared<Slot>(shared_from_this(), c);
+      } catch (...) {  // out of memory: no slot will remove a new entry
+        if (it->second == 0) counts_.erase(it);
+        throw;
+      }
       ++it->second;
     }
     slot = std::move(taken);  // unlocked: this may give back the slot it held

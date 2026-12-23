@@ -10,23 +10,18 @@
 
 namespace wh::test {
 
-// All of the calling thread. Which allocation fails is a matter of its order
-// or of the state of the program, never of its size.
+// All of the calling thread. Which allocation fails is a matter of its order,
+// never of its size.
 inline thread_local size_t t_allocations = 0;             // made so far
 inline thread_local long t_live = 0;                      // made and not freed yet
 inline thread_local size_t t_fail_in = 0;                 // 1: the next one fails, 2: the one after it, ...
-inline thread_local bool (*t_fail_when)() = nullptr;      // the first one for which this is true fails
 inline thread_local void (*t_on_allocation)() = nullptr;  // called before each one; must not allocate
 inline thread_local size_t t_failed = 0;                  // how many failed
 
 inline bool allocation_fails() {
   ++t_allocations;
   if (t_on_allocation) t_on_allocation();
-  bool fail = t_fail_in && --t_fail_in == 0;
-  if (t_fail_when && t_fail_when()) {
-    t_fail_when = nullptr;
-    fail = true;
-  }
+  const bool fail = t_fail_in && --t_fail_in == 0;
   if (fail) ++t_failed;
   return fail;
 }

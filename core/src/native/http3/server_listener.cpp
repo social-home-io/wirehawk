@@ -2,6 +2,7 @@
 // routing, Retry / Version Negotiation / stateless reset, and the public
 // Http3Listener::create entry point. See server_internal.hpp.
 #include <atomic>
+#include <new>
 
 #include "http3/h3_config.hpp"
 #include "http3/server_internal.hpp"
@@ -220,11 +221,19 @@ void H3Listener::accept(const RxPacket& p) {
   // Without a token the address may be forged: such connections get at most
   // half of a client's slots, so nobody can use up the slots of another.
   ConnectionSlots slots;  // every return below gives back what it took
-  if (!have_odcid && (handshaking >= retry_threshold() || !core->clients->acquire(peer, slots.client, true))) {
+  bool retry = false, refused = false;
+  try {
+    retry = !have_odcid && (handshaking >= retry_threshold() || !core->clients->acquire(peer, slots.client, true));
+    refused = !retry && ((have_odcid && !core->clients->acquire(peer, slots.client)) ||
+                         !core->connections->acquire(slots.total));
+  } catch (const std::bad_alloc&) {
+    return;  // as if the datagram was lost: the listener goes on, and the client sends it again
+  }
+  if (retry) {
     send_retry(hd, p);
     return;
   }
-  if ((have_odcid && !core->clients->acquire(peer, slots.client)) || !core->connections->acquire(slots.total)) {
+  if (refused) {
     send_close(hd, p, NGTCP2_CONNECTION_REFUSED);
     return;
   }
