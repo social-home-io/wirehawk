@@ -36,16 +36,17 @@ Error H3Listener::bind(const std::string& addr, uint16_t port, bool reuse_port, 
 }
 
 void H3Listener::start() {
-  auto self = shared();
-  io.submit([self] {
-    if (self->started_ || self->stopping_) return;
+  // Weak: see Server::start().
+  io.submit([weak = std::weak_ptr<H3Listener>(shared())] {
+    auto self = weak.lock();
+    if (!self || self->started_ || self->stopping_) return;
     self->started_ = true;
     self->arm_read();
   });
 }
 
 void H3Listener::stop(std::shared_ptr<void> token) {
-  io.submit([listener = shared(), token = std::move(token)]() mutable {
+  io.try_submit([listener = shared(), token = std::move(token)]() mutable {
     auto self = std::move(listener);
     if (self->stopping_) return;
     self->stopping_ = true;

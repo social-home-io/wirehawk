@@ -371,7 +371,8 @@ Where the code runs:
 while a `stop()` runs waits for it to finish and then starts the server
 again, and a second `stop()` returns once the server is stopped.
 When `stop()` returns, the listening sockets are closed: new connections are
-refused and another server can bind the port.
+refused and another server can bind the port. (Not after the interpreter began
+to exit: a `stop()` from a late `atexit` handler doesn't wait for them.)
 
 A handler or startup hook cannot stop its own server with `stop()`: the stop
 would wait for that handler or hook, so the call raises `RuntimeError`. Call

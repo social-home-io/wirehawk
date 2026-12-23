@@ -905,6 +905,69 @@ def test_exit_with_live_native_threads(_attempt: int) -> None:
     assert time.monotonic() - start < DEADLINE + 4
 
 
+# stop() from an atexit handler that runs after _core's, which stopped the I/O
+# threads: nobody is left to close the sockets or finish a connection.
+_LATE_STOP_SCRIPT = r"""
+import atexit
+import sys
+
+form, mode, connected = sys.argv[1:]
+
+
+@atexit.register  # before the import of wirehawk: called after its handler
+def late():
+    try:
+        stop()
+    except Exception as e:
+        print("late:", type(e).__name__, flush=True)
+    else:
+        print("late: stopped", flush=True)
+
+
+import asyncio
+import socket
+import time
+
+from wirehawk.web import Application, AsyncServer, ExecutionConfig, ExecutionMode, ServerConfig, SyncServer
+from wirehawk.web import ListenConfig
+
+config = ServerConfig(
+    listen=[ListenConfig(host="127.0.0.1", port=0)], execution=ExecutionConfig(mode=ExecutionMode(mode))
+)
+if form == "async":
+    loop = asyncio.new_event_loop()
+    server = AsyncServer(Application(), config)
+    loop.run_until_complete(server.start())
+
+    def stop():
+        loop.run_until_complete(server.stop())
+else:
+    server = SyncServer(Application(), config)
+    server.start()
+    stop = server.stop
+if connected == "True":
+    sock = socket.create_connection(("127.0.0.1", server.addresses[0].port), timeout=4)
+    sock.sendall(b"GET / HTTP/1.1\r\n")
+    while not server.connection_count:
+        time.sleep(0.01)
+print("OK", flush=True)
+"""
+
+
+@pytest.mark.parametrize("connected", [False, True], ids=["idle", "connected"])
+@pytest.mark.parametrize("mode", list(ExecutionMode), ids=lambda m: m.value)
+@pytest.mark.parametrize("form", ["async", "sync"])
+def test_stop_after_the_exit_hook_returns(form: str, mode: ExecutionMode, connected: bool) -> None:
+    proc = subprocess.run(
+        [sys.executable, "-c", _LATE_STOP_SCRIPT, form, mode.value, str(connected)],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=DEADLINE,
+    )
+    assert proc.stdout.startswith("OK\nlate: "), (proc.stdout, proc.stderr[-2000:])
+
+
 class _FakeExchange:
     def __init__(self) -> None:
         self.aborted = 0
