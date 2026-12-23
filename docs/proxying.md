@@ -198,8 +198,8 @@ path, query and headers as for any other request. It also chooses the subprotoco
 from those the client offers. `set_headers` and `remove_headers` can change that offer
 (`Sec-WebSocket-Protocol`), but no other `Sec-WebSocket-*` header.
 If it accepts, the client is accepted with the upstream's headers, such as
-`Set-Cookie`. If it refuses, the client gets its status, headers and body. A body of
-more than 16 KiB is left out. A 2xx status without an upgrade, an interim response
+`Set-Cookie`. If it refuses, the client gets its status, headers and body. A body
+of 16 KiB or more can be missing. A 2xx status without an upgrade, an interim response
 (1xx) before the answer, or no valid answer, is a 502, and an upstream that takes longer than `Timeout(read=)` a 504.
 
 Then the messages go in both directions on the native I/O threads. If one side is

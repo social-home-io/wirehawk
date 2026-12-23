@@ -1389,7 +1389,7 @@ void H1ServerConn::upgrade_websocket(H1Exchange* ex, Headers headers, WsOptions 
     core->replace(self->id, conn);  // the session now answers for this connection
     ws->set_keepalive(conn);
     auto id = self->id;
-    ws->set_on_close([core, id] { core->remove(id); });
+    ws->add_on_close([core, id] { core->remove(id); });
     bool shutting = self->shutting_down_ || core->draining.load();
     cb(ws, {});
     ws->start();

@@ -352,10 +352,11 @@ void WebSocket::on_read(const asio::error_code& ec, size_t n) {
 
 bool WebSocket::process() {
   if (processing_) return true;  // the caller further up goes on
-  processing_ = true;
-  const bool ok = process_frames();
-  processing_ = false;
-  return ok;
+  struct Scope {  // also if a callback throws
+    bool& flag;
+    ~Scope() { flag = false; }
+  } scope{processing_ = true};
+  return process_frames();
 }
 
 bool WebSocket::process_frames() {
@@ -888,11 +889,7 @@ void WebSocket::finish_close(bool aborted) {
     m.reason = reason_now();
     cb(std::move(m));
   }
-  if (on_close_) {
-    auto cb = std::move(on_close_);
-    on_close_ = nullptr;
-    cb();
-  }
+  for (auto& cb : std::exchange(on_close_, {})) cb();
 }
 
 }  // namespace wh

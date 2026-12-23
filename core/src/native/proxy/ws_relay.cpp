@@ -91,9 +91,9 @@ class Direction : public std::enable_shared_from_this<Direction> {
       to_->close(1001, "", nullptr);
       // If that is cut short, nobody waits for the answer of the other peer.
       if (from_->closed()) {
-        to_->abort();
+        if (!from_->peer_closed()) to_->abort();
       } else {
-        from_->set_on_close([from = std::weak_ptr(from_), to = to_] {
+        from_->add_on_close([from = std::weak_ptr(from_), to = to_] {
           if (auto f = from.lock(); !f || !f->peer_closed()) to->abort();
         });
       }

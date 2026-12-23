@@ -763,8 +763,12 @@ class Client:
             # drops the Python wrapper. Retain open sessions until close.
             if len(self._sockets) >= self._sockets_prune_at:  # not each time: that takes all of them
                 self._sockets = {s for s in self._sockets if not s.closed}
-                self._sockets_prune_at = max(16, 2 * len(self._sockets))
+                self._sockets_prune_at = 16 + len(self._sockets) * 5 // 4
             self._sockets.add(ws)
+
+    def _forget_socket(self, ws: WebSocket) -> None:
+        with self._socket_lock:
+            self._sockets.discard(ws)
 
     def _take_sockets(self) -> set[WebSocket]:
         with self._socket_lock:

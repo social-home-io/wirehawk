@@ -498,6 +498,7 @@ class ProxyResponse(StreamResponse):
                 native.abort()  # nothing to do if it has ended
         finally:
             upstream._native.abort()
+            client._forget_socket(upstream)
 
     @staticmethod
     async def _connect_in_thread(client: SyncClient, opening: WebSocketOpen) -> tuple[SyncWebSocket, _core.Response]:
@@ -510,9 +511,10 @@ class ProxyResponse(StreamResponse):
 
     def _join_sync(self, request: SyncRequest, outgoing: _ForwardRequest) -> None:
         opening = self._open_websocket(request, outgoing)
+        client = self._client
         prep = request.app._response_prepare
         try:
-            upstream, head = cast("SyncClient", self._client)._connect_websocket(opening)
+            upstream, head = cast("SyncClient", client)._connect_websocket(opening)
         except WirehawkError as exc:
             body = self._handshake_failed(request, outgoing, exc)
             if body is None:
@@ -544,6 +546,7 @@ class ProxyResponse(StreamResponse):
                 native.abort()
         finally:
             upstream._native.abort()
+            client._forget_socket(upstream)
 
     # ------------------------------------------------------------ sending
     async def _send_async(self, request: AsyncRequest) -> None:

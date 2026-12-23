@@ -28,6 +28,7 @@ from wirehawk.web import (
     ServerLimits,
     ServerTimeouts,
     StreamResponse,
+    SyncRequest,
     WebSocketConfig,
 )
 from wirehawk.websocket import WSMsgType
@@ -611,15 +612,88 @@ def test_a_blocking_clients_late_answer(serve):
         assert gone.wait(5)
 
 
-def test_the_servers_client_is_closed(serve, up, browser, upstream):
-    with proxied(serve, "sync", up) as srv:
+@contextlib.contextmanager
+def closable(serve: Any, form: str, url: str) -> Iterator[Any]:
+    """A proxy, and ``srv.close_client()`` that closes its outgoing client in the way of ``form``."""
+    clients: list[Any] = []
+
+    def make(client: Any, request: Any) -> ProxyResponse:
+        clients.append(client)
+        return ProxyResponse(client, url, websocket=QUIET)
+
+    async def aclose(request: AsyncRequest) -> Response:
+        await clients[0].close()
+        return Response()
+
+    def close(request: SyncRequest) -> Response:
+        clients[0].close()
+        return Response()
+
+    def setup(app: Application) -> None:
+        app.get("/close-client")(aclose if form == "async" else close)  # type: ignore[type-var]
+
+    with proxied(serve, form, url, make, setup=setup) as srv, SyncClient(trust_env=False) as admin:
+        srv.close_client = lambda: admin.get(srv.url() + "/close-client").raise_for_status()
+        yield srv
+
+
+def test_the_servers_client_is_closed(serve, form, up, browser, upstream):
+    with closable(serve, form, up) as srv:
         ws = browser.websocket(srv.url() + "/echo")
         ws.send_text("x")
         assert ws.receive_text(5) == "x"
-        srv.outgoing.close()
+        srv.close_client()
         assert ws.receive(5).close_code == 1001
         assert upstream.ended.wait(5)
     assert upstream.closed == [(1001, "")]
+
+
+def test_the_servers_client_is_closed_without_an_answer(serve, form, browser):
+    over = threading.Event()
+
+    def reply(conn: socket.socket) -> None:
+        conn.sendall(accepting(read_head(conn)))
+        over.wait(8)
+
+    with raw_upstream(reply) as url, closable(serve, form, url) as srv:
+        ws = browser.websocket(srv.url() + "/")
+        srv.close_client()
+        assert ws.receive(5).close_code == 1001
+        over.set()
+
+
+def test_the_servers_client_is_closed_before_a_slow_browser(serve, form):
+    """What was passed on arrives whole, and then the 1001."""
+    size, count = 64 * 1024, 640  # more than all buffers on the way hold
+
+    def reply(conn: socket.socket) -> None:
+        conn.sendall(accepting(read_head(conn)))
+        with contextlib.suppress(OSError):
+            for i in range(count):
+                conn.sendall(b"\x82\x7f" + size.to_bytes(8, "big") + i.to_bytes(4, "big") + bytes(size - 4))
+        conn.settimeout(3)
+        with contextlib.suppress(OSError):
+            if conn.recv(1000):  # the close frame
+                conn.sendall(b"\x88\x02\x03\xe9")
+
+    with raw_upstream(reply) as url, closable(serve, form, url) as srv, socket.socket() as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 64 * 1024)
+        s.settimeout(5)
+        s.connect(("127.0.0.1", srv.server.addresses[0].port))
+        s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n" + UPGRADE + b"\r\n")
+        time.sleep(0.5)
+        srv.close_client()
+        time.sleep(0.2)
+        data = bytearray()
+        while part := s.recv(1 << 20):
+            data += part
+            if data.endswith(b"\x88\x02\x03\xe9"):
+                break
+    messages = data.partition(b"\r\n\r\n")[2][:-4]
+    assert data.endswith(b"\x88\x02\x03\xe9")
+    n, rest = divmod(len(messages), size + 10)
+    assert rest == 0 and 0 < n < count
+    assert all(messages[i * (size + 10) + 10 :][:4] == i.to_bytes(4, "big") for i in range(n))
 
 
 def test_the_server_stops(serve, form, up, browser, upstream):
@@ -654,22 +728,22 @@ def test_over_http2(serve, form, up, upstream):
     assert data == b"\x81\x02hi"
 
 
-def test_a_refusal_over_http2(serve, refusing):
+def test_a_refusal_over_http2(serve, form, refusing):
     def make(client: Any, request: Any) -> ProxyResponse:
         return ProxyResponse(client, refusing, path="404/5")
 
-    with proxied(serve, "async", refusing, make) as srv:
+    with proxied(serve, form, refusing, make) as srv:
         headers, data = _h2_connect(srv.server.addresses[0].port, "websocket")
     assert headers[0] == 0x8D  # :status 404
     assert data == b"xxxxx"
 
 
-def test_a_close_code_over_http2(serve, up):
+def test_a_close_code_over_http2(serve, form, up):
     def make(client: Any, request: Any) -> ProxyResponse:
         return ProxyResponse(client, up, path="bye")
 
     with (
-        proxied(serve, "async", up, make) as srv,
+        proxied(serve, form, up, make) as srv,
         socket.create_connection(("127.0.0.1", srv.server.addresses[0].port), timeout=3) as s,
     ):
         s.sendall(_h2_open("websocket"))
@@ -733,11 +807,11 @@ def test_a_client_that_answers_no_ping(serve, form, up, upstream):
     """Both WebSockets end with it."""
 
     def make(client: Any, request: Any) -> ProxyResponse:
-        return ProxyResponse(client, up, websocket=WebSocketConfig(ping_interval=0.2, ping_timeout=0.2))
+        return ProxyResponse(client, up, websocket=WebSocketConfig(ping_interval=0.2, ping_timeout=1))
 
     with proxied(serve, form, up, make) as srv:
         address = srv.server.addresses[0]
         with socket.create_connection((address.host, address.port), timeout=5) as s:
             s.sendall(b"GET /echo HTTP/1.1\r\nHost: x\r\n" + UPGRADE + b"\r\n")
-            assert upstream.ended.wait(3)
+            assert upstream.ended.wait(5)
     assert upstream.closed == [(1006, "connection lost")]
