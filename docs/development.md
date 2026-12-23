@@ -117,54 +117,42 @@ it isn't updated when the sources change.
 (native-engine-limits)=
 ## Limits of the native engine
 
-Two situations are deliberately not recovered from. Keep the guarantees below
-when you change this code.
-
 ### Out of memory
 
-A failed allocation is contained where the code can still undo everything:
+When a task allocation fails, `IoThread::submit()` and `try_submit()` throw
+without queuing the task. Later submissions still work. The TCP listener
+can drop a connection if admission fails and keep accepting others.
 
-- `IoThread::submit()` and `try_submit()` throw and leave nothing behind. Later
-  submissions are not affected.
-- A TCP connection that can't be admitted is lost, and its listener goes on.
-- `H3Listener::accept()` catches `std::bad_alloc` only while it takes the
-  connection's slots (`max_connections`, `max_connections_per_client`). Nothing
-  is registered yet, so it gives back the slots and drops the datagram. The
-  client sends it again.
+`H3Listener::accept()` catches `std::bad_alloc` while reserving connection
+slots (`max_connections` and `max_connections_per_client`). At that point
+it can release the slots and drop the datagram. The client can retry.
 
-This is not a general recovery. In an HTTP/3 listener, a `std::bad_alloc` from
-any later step, such as creating the connection, registering it or processing a
-packet, leaves `on_readable()` before the next read is armed. The I/O thread
-goes on, but the listener takes no more packets, neither for new connections
-nor for those it has, until the server is restarted. Don't widen the `catch` to
-hide that: the connection may already be in some of the tables (connection IDs,
-the listener's connections, the count of handshakes, the server's registry) and
-not in others, and going on would route packets to a half-registered one. A
-recovery there first needs a registration that can be undone at every step.
+A later allocation failure during registration or packet processing can
+interrupt `on_readable()` before it schedules the next read. The I/O thread
+keeps running, but that HTTP/3 listener may stop receiving packets for both
+new and existing connections until the server restarts. Extending the catch
+to cover registration would first require a way to undo partial changes to
+connection IDs, the listener's connection table, the handshake count and the
+server registry.
 
 ### Terminal halt at interpreter exit
 
-There are three ways to end native work:
+During normal shutdown, `Server::stop()` keeps the I/O loops running while
+it closes listeners, gives requests time to finish and closes any remaining
+connections. `Engine::stop()` stops the loops, joins the threads and drops
+queued tasks.
 
-- `Server::stop()` is the normal stop. The loops still run: the listeners
-  close, requests get their grace period, the rest is closed by force, and the
-  completion is reported.
-- `Engine::stop()` ends the loops, joins the threads and drops the tasks that
-  were still queued.
-- `Engine::halt()` is terminal. The exit hook (`quiesce_native()` in
-  `core/src/bindings/lifecycle.cpp`) calls it before the interpreter finalizes.
-  It ends the loops and joins the threads, but keeps the queued tasks.
+At interpreter exit, `quiesce_native()` in `core/src/bindings/lifecycle.cpp`
+calls `Engine::halt()`. This stops the loops and joins the threads while
+retaining queued tasks. Pending callbacks and futures may never complete.
+Blocking waits that check for interpreter shutdown raise
+`ConnectionClosedError`. The engine refuses new work through `try_submit()`
+so a late `Server::stop()` can return.
 
-After a halt no loop is left to make progress, so pending work is neither run
-nor reported as failed: its callbacks and futures may never complete. Blocking
-waits don't hang, they raise `ConnectionClosedError`. `try_submit()` refuses
-new tasks, so a late `Server::stop()` still returns.
-
-The halt doesn't drop the queue because it runs without the GIL, and the tasks
-may own Python objects, buffers that a write still refers to, or the last
-reference to the engine itself. They are released with the engine, by whoever
-destroys it, or not at all if the process ends first. Don't discard or call
-them during the halt, and don't free their buffers early.
+The halt runs without the GIL. Queued tasks may hold Python objects, buffers
+still in use by a write or the last reference to the engine itself. Leave
+those tasks in the queue until the engine is destroyed, even if that keeps
+them alive until process exit.
 
 ## Build the documentation
 

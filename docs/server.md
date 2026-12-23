@@ -233,19 +233,17 @@ listener: TCP and QUIC together, including those still in their handshake. At
 the limit, a new TCP connection is closed at once and a QUIC one is refused
 with `CONNECTION_REFUSED`.
 
-`server.connection_count` is the number of connections being served, which can
-be lower. It leaves out these TCP connections, although each of them takes one
-of the `max_connections`:
+`server.connection_count` counts registered connections, including QUIC
+connections still in their handshake. It can be lower than the number of
+slots in use. The following TCP connections take a slot before registration
+and are absent from the count during that time.
 
-- those the server has accepted, but whose I/O thread is too busy to start
-  with them,
-- those still in their TLS handshake,
-- on a plaintext listener with `HTTP2Config(cleartext=True)` (the default),
-  those that have not sent enough yet to tell HTTP/2 from HTTP/1.1. Without
-  cleartext HTTP/2, a plaintext connection counts as soon as its I/O thread
-  takes it, even if it stays silent.
-
-QUIC connections are never left out, not even during their handshake.
+- Accepted sockets waiting for their I/O thread to start handling them.
+- Connections in a TLS handshake.
+- Plaintext connections awaiting enough data to distinguish HTTP/2 from
+  HTTP/1.1 when `HTTP2Config(cleartext=True)` (the default). With cleartext
+  HTTP/2 disabled, registration happens as soon as the I/O thread takes the
+  socket, even if the client stays silent.
 
 It is one limit for everybody, so a single client could use it
 up. A server that faces the internet directly should also limit each client:
@@ -421,16 +419,13 @@ again, and a second `stop()` returns once the server is stopped.
 When `stop()` returns, the listening sockets are closed: new connections are
 refused and another server can bind the port. Don't rely on this while the
 interpreter exits: a `stop()` from a late `atexit` handler may raise, and the
-port can stay open until the process ends. By then the I/O threads are stopped
-for good, without a grace period: requests in flight are not finished, and
-callbacks and futures that still wait may never complete. Stop the server
-before the interpreter exits.
+port can stay open until the process ends. Stop the server before interpreter
+exit. The exit hook stops the I/O threads without a grace period and pending
+callbacks and futures may never complete.
 
-Don't rely on a server that ran out of memory either: it survives some failed
-allocations, but not all, and an HTTP/3 listener may stop taking packets until
-the server is restarted. Limit connections and body sizes so that they fit, and
-restart the process if it happens. See
-[the limits of the native engine](native-engine-limits) for the details.
+Size connection and body limits for the available memory. After an allocation
+failure, an HTTP/3 listener may stop receiving packets until the server
+restarts. See [the limits of the native engine](native-engine-limits).
 
 A handler or startup hook cannot stop its own server with `stop()`: the stop
 would wait for that handler or hook, so the call raises `RuntimeError`. Call
