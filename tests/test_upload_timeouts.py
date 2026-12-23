@@ -520,8 +520,18 @@ async def test_a_stuck_body_before_the_whole_head_async() -> None:
             assert 0.5 < time.monotonic() - start < 1.4
 
 
-#: What the slow server takes, 64 KiB every 10 ms: over 2.4 s. Less than its windows, much more than the socket buffers.
+#: What the slow server takes in 2.4 s. Less than its windows, much more than the socket buffers.
 STEADY = 15 * MIB
+
+
+def slowly(conn: socket.socket) -> Iterator[bytes]:
+    """What arrives, at that pace however small the pieces are: macOS gives less than asked for."""
+    free = 0.0  # when the server is done with what it has
+    while data := conn.recv(65536):
+        yield data
+        free = max(free, time.monotonic()) + len(data) / STEADY * 2.4
+        if (busy := free - time.monotonic()) > 0.005:
+            time.sleep(busy)
 
 
 def steady_h2(conn: socket.socket) -> None:
@@ -532,7 +542,7 @@ def steady_h2(conn: socket.socket) -> None:
     h2.increment_flow_control_window(2**24)
     conn.sendall(h2.data_to_send())
     got = 0
-    while data := conn.recv(65536):
+    for data in slowly(conn):
         for event in h2.receive_data(data):
             if isinstance(event, DataReceived):
                 got += len(event.data)
@@ -540,7 +550,6 @@ def steady_h2(conn: socket.socket) -> None:
                 h2.send_headers(event.stream_id, [(":status", "200")])
                 h2.send_data(event.stream_id, b"%d" % got, end_stream=True)
         conn.sendall(h2.data_to_send())
-        time.sleep(0.01)
 
 
 #: One thread and so one connection, whatever the client has to do.
@@ -593,12 +602,11 @@ def busy_h2(conn: socket.socket) -> None:
     )
     h2.initiate_connection()
     conn.sendall(h2.data_to_send())
-    while data := conn.recv(65536):
+    for data in slowly(conn):
         for event in h2.receive_data(data):
             if isinstance(event, RequestReceived) and dict(event.headers)[b":method"] == b"GET":
                 h2.send_headers(event.stream_id, [(":status", "200")], end_stream=True)
         conn.sendall(h2.data_to_send())
-        time.sleep(0.01)
 
 
 #: Large enough that the server takes the requests of a round in several steps.
