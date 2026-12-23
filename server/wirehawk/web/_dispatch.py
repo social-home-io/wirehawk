@@ -6,6 +6,7 @@ import asyncio
 import contextvars
 import functools
 import logging
+import re
 import threading
 import time
 import traceback
@@ -31,7 +32,7 @@ from .exceptions import (
 )
 from .request import AsyncRequest, Request, SyncRequest
 from .response import Response, StreamResponse, request_json_codec
-from .routing import AsyncRouteHandler, MatchInfo, Route, SyncRouteHandler
+from .routing import AsyncRouteHandler, MatchInfo, Route, RouteMatch, SyncRouteHandler
 
 if TYPE_CHECKING:
     from .app import Application
@@ -42,6 +43,10 @@ log = logging.getLogger("wirehawk.web")
 
 #: ``dispatcher``: the dispatcher whose plain handler this thread runs (a server's stop() must not wait there).
 _handler_thread = threading.local()
+
+#: What ServerConfig.strict_paths refuses in a raw path: separators inside a segment, empty and dot segments.
+_AMBIGUOUS_PATH = re.compile(r"//|\\|%2[Ff]|%5[Cc]|/(?:\.|%2[Ee]){1,2}(?:/|\Z)")
+_REFUSED = RouteMatch(None, {})
 
 #: At most one "access log formatter failed" error per this many seconds.
 _FORMATTER_ERROR_INTERVAL = 60.0
@@ -86,6 +91,7 @@ class _DispatchBase:
         self.app = app
         self.config = app.config
         self.router = app.router
+        self.strict_paths = self.config.strict_paths
         #: ServerConfig.json for json_response(); None for the default codec (nothing to set per request).
         self.codec = self.config.json if self.config.json is not default_codec else None
         #: on_response_prepare hooks + compression, run by the responses right before their head
@@ -99,6 +105,10 @@ class _DispatchBase:
         self.access_level = access.level
         self.access_formatter = access.formatter
         self.formatter_errors = _ErrorRateLimit(_FORMATTER_ERROR_INTERVAL)
+
+    def refuses(self, request: Request) -> bool:
+        """``ServerConfig.strict_paths``: a 404 without middlewares or a handler."""
+        return self.strict_paths and _AMBIGUOUS_PATH.search(request.raw_path) is not None
 
     def error_response(self, request: Request, exc: BaseException) -> Response:
         # Returned exceptions and automatic 404/405 responses enter through
@@ -298,12 +308,14 @@ class AsyncDispatcher(_DispatchBase):
         request = AsyncRequest(AsyncChannel(ex, self.bridge), self.app, MatchInfo())
         if self.access_log is not None and ex.version == "2":
             request._channel.log_bridge = self.bridge.native
-        match = self.router.resolve(ex.method, request._routing_path())
+        if self.refuses(request):
+            match, handler = _REFUSED, None
+        else:
+            match, handler = self.router.resolve(ex.method, request._routing_path()), self.chain
         route = match.route
         if route is not None:
             _apply_options(ex, route)  # before middlewares, which may change them again
-        handler = self.chain
-        if handler is None:  # no middlewares: answer unmatched requests and sync handlers right here
+        if handler is None:  # no middlewares, or a refused path: answer unmatched requests and sync handlers right here
             if route is None:
                 if not self.hooked:  # (compression: 404/405 bodies are tiny)
                     start = time.perf_counter() if self.access_log is not None else 0.0
@@ -489,11 +501,15 @@ class ThreadedDispatcher(_DispatchBase):
         response: StreamResponse | None = None
         token = request_json_codec.set(self.codec) if self.codec is not None else None
         try:
-            match = self.router.resolve(ex.method, request._routing_path())
-            request.match_info = MatchInfo(match.route, match.params, match.allowed)
-            if match.route is not None:
-                _apply_options(ex, match.route)
-            result = self.chain(request)
+            result: object
+            if self.refuses(request):
+                result = self.no_route(request, frozenset())
+            else:
+                match = self.router.resolve(ex.method, request._routing_path())
+                request.match_info = MatchInfo(match.route, match.params, match.allowed)
+                if match.route is not None:
+                    _apply_options(ex, match.route)
+                result = self.chain(request)
             if not request._channel.aborted:
                 response = self.finalize(request, result)
                 if response is not None:
