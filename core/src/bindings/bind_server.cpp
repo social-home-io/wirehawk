@@ -398,6 +398,8 @@ void init_server(nb::module_& m) {
         if (!e.peer.tls) return nb::none();
         return nb::cast(*e.peer.tls);
       }, nb::for_getter(nb::sig("def tls(self, /) -> TlsInfo | None")))
+      .def_prop_ro("response_claimed", &wh::Exchange::response_claimed,
+                   "A response (or WebSocket) was accepted for sending. One with an invalid head never is.")
       .def("respond", [](ExPtr ex, int status, nb::handle headers, nb::handle body,
                          std::shared_ptr<Bridge> bridge, nb::handle on_head, std::optional<double> write_timeout) {
         check_status(status);
@@ -452,10 +454,10 @@ void init_server(nb::module_& m) {
       .def_prop_ro("can_send_file", &wh::Exchange::can_send_file)
       .def("respond_file", [](ExPtr ex, int status, nb::handle headers, FileRange& file, std::shared_ptr<Bridge> b,
                               nb::handle fut, std::optional<double> write_timeout) {
+        auto f = file.take();  // first: closed as well if the head is refused
         check_status(status);
         wh::Headers h = response_headers(headers);
         if (!claim_response(*ex, write_timeout)) return false;
-        auto f = file.take();
         op_async(b, fut, [&](wh::Exchange::DoneCb cb) {
           ex->respond_file(status, std::move(h), std::move(f), std::move(cb));
         });
@@ -466,10 +468,10 @@ void init_server(nb::module_& m) {
                  "future: " WH_FUTURE("None") ", write_timeout: float | None = None) -> bool"))
       .def("respond_file_sync", [](ExPtr ex, int status, nb::handle headers, FileRange& file,
                                    std::optional<double> write_timeout) {
+        auto f = file.take();  // first: closed as well if the head is refused
         check_status(status);
         wh::Headers h = response_headers(headers);
         if (!claim_response(*ex, write_timeout)) return false;
-        auto f = file.take();
         op_sync([&](wh::Exchange::DoneCb cb) {
           ex->respond_file(status, std::move(h), std::move(f), std::move(cb));
         });

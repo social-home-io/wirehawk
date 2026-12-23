@@ -970,6 +970,8 @@ def test_stop_after_the_exit_hook_returns(form: str, mode: ExecutionMode, connec
 
 
 class _FakeExchange:
+    response_claimed = False
+
     def __init__(self) -> None:
         self.aborted = 0
 
@@ -1167,6 +1169,8 @@ def test_hook_loop_cancels_leftover_tasks_on_close() -> None:
 
 class _ScriptedExchange:
     """Just enough of a native exchange for the dispatchers."""
+
+    response_claimed = False
 
     method = "GET"
     target = "/"

@@ -812,8 +812,8 @@ compression are both disabled, the server skips this step entirely.
   server tries a fresh 500 once, including the hooks. This also applies to
   routing errors such as 404 and 405. If the hooks reject the fallback,
   the server drops the exchange and logs it as `aborted`.
-  You cannot retry a failed `prepare()`, not even from an async middleware
-  around a sync handler.
+  You cannot retry a `prepare()` that failed in a hook, not even from an async
+  middleware around a sync handler.
 - Header fields added or changed by a hook must have token names and
   RFC 9110 values without control characters or leading or trailing
   whitespace. Invalid fields cause a 500 because HTTP/2 and HTTP/3 would
@@ -955,6 +955,11 @@ Both classes behave the same:
   on a `SyncStreamResponse` can raise a subclass of `asyncio.CancelledError`.
   In both cases, `except Exception` misses cancellation.
   Use `finally` for cleanup and let cancellation propagate.
+- `prepare()` raises `ValueError` for a status or a header that can't be sent, such
+  as a value with a line break. Nothing was sent then, and `prepared` stays `False`:
+  correct the header and call it again, or send another response. If the error
+  leaves the handler, the client gets a 500. The same goes for a returned
+  response of any class and for the `headers` of `request.websocket()`.
 - `write()` before `prepare()` and after `write_eof()` raise
   `RuntimeError`; empty writes are skipped and `write_eof()` is idempotent.
 - Return the response from the handler. If the handler did not call

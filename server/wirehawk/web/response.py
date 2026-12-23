@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, BinaryIO
 
 from wirehawk import _core
 from wirehawk._files import AsyncFileReader, SyncFileReader, validate_chunk_size
-from wirehawk.exceptions import ConnectionClosedError, InvalidRequestError
+from wirehawk.exceptions import ConnectionClosedError, InvalidRequestError, WirehawkError
 from wirehawk.http import Headers, HeadersInput, reason_phrase
 from wirehawk.http.cookies import SameSite, SetCookie
 from wirehawk.json import JSONCodec, default_codec
@@ -300,7 +300,14 @@ class StreamResponse:
             return False
         ch = self._channel = request._channel
         self._prepared = True
-        if not await ch.start(self.status, self._wire_headers(), self._write_timeout):
+        try:
+            accepted = await ch.start(self.status, self._wire_headers(), self._write_timeout)
+        except WirehawkError:  # some are a ValueError as well
+            raise
+        except (TypeError, ValueError):  # an invalid head: nothing was sent
+            self._prepared = False
+            raise
+        if not accepted:
             if not send:
                 raise InvalidRequestError("response already started")
             request.abort()
@@ -319,7 +326,14 @@ class StreamResponse:
             return False
         ch = self._channel = request._channel
         self._prepared = True
-        if not ch.start(self.status, self._wire_headers(), self._write_timeout):
+        try:
+            accepted = ch.start(self.status, self._wire_headers(), self._write_timeout)
+        except WirehawkError:  # some are a ValueError as well
+            raise
+        except (TypeError, ValueError):  # an invalid head: nothing was sent
+            self._prepared = False
+            raise
+        if not accepted:
             if not send:
                 raise InvalidRequestError("response already started")
             request.abort()

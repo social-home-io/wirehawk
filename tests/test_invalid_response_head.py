@@ -1,0 +1,267 @@
+"""A response whose head can't be sent is an error of the handler: the client gets a 500, not an empty reply."""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import os
+import sys
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+import pytest
+from wirehawk import WebSocketHandshakeError, _core
+from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
+from wirehawk.web import (
+    Application,
+    AsyncRequest,
+    AsyncStreamResponse,
+    ExecutionMode,
+    FileResponse,
+    HTTPForbidden,
+    Response,
+    StreamResponse,
+    SyncRequest,
+    SyncStreamResponse,
+)
+
+FORMS = ["async", "sync", "behind", "threaded"]
+BAD = {"X-Bad": "a\x00b"}
+
+
+@pytest.fixture(params=FORMS)
+def form(request: pytest.FixtureRequest) -> str:
+    return str(request.param)
+
+
+async def passing(request: AsyncRequest, handler: Any) -> Any:
+    return await handler(request)
+
+
+@contextmanager
+def answering(serve: Any, form: str, make: Callable[[], StreamResponse], **options: Any) -> Iterator[Any]:
+    app = Application()
+    if form == "behind":
+        app.middlewares.append(passing)
+
+    async def async_handler(request: AsyncRequest) -> StreamResponse:
+        return make()
+
+    def sync_handler(request: SyncRequest) -> StreamResponse:
+        return make()
+
+    app.get("/")(async_handler if form == "async" else sync_handler)  # type: ignore[type-var]
+
+    if form == "async":
+
+        @app.get("/prepare")
+        async def prepare(request: AsyncRequest) -> AsyncStreamResponse:
+            resp = AsyncStreamResponse(headers=BAD)
+            await resp.prepare(request)
+            return resp
+
+        @app.get("/instead")
+        async def instead(request: AsyncRequest) -> AsyncStreamResponse:
+            with pytest.raises(ValueError):
+                await AsyncStreamResponse(headers=BAD).prepare(request)
+            resp = AsyncStreamResponse()
+            await resp.prepare(request)
+            await resp.write(b"good")
+            return resp
+
+        @app.get("/caught")
+        async def caught(request: AsyncRequest) -> AsyncStreamResponse:
+            resp = AsyncStreamResponse(headers=BAD)
+            with contextlib.suppress(ValueError):
+                await resp.prepare(request)
+            return resp
+
+        @app.get("/corrected")
+        async def corrected(request: AsyncRequest) -> AsyncStreamResponse:
+            resp = AsyncStreamResponse(headers=BAD)
+            with pytest.raises(ValueError):
+                await resp.prepare(request)
+            assert not resp.prepared
+            del resp.headers["X-Bad"]
+            await resp.prepare(request)
+            await resp.write(b"corrected")
+            return resp
+
+    else:
+
+        @app.get("/prepare")
+        def prepare_sync(request: SyncRequest) -> SyncStreamResponse:
+            resp = SyncStreamResponse(headers=BAD)
+            resp.prepare(request)
+            return resp
+
+        @app.get("/instead")
+        def instead_sync(request: SyncRequest) -> SyncStreamResponse:
+            with pytest.raises(ValueError):
+                SyncStreamResponse(headers=BAD).prepare(request)
+            resp = SyncStreamResponse()
+            resp.prepare(request)
+            resp.write(b"good")
+            return resp
+
+        @app.get("/caught")
+        def caught_sync(request: SyncRequest) -> SyncStreamResponse:
+            resp = SyncStreamResponse(headers=BAD)
+            with contextlib.suppress(ValueError):
+                resp.prepare(request)
+            return resp
+
+        @app.get("/corrected")
+        def corrected_sync(request: SyncRequest) -> SyncStreamResponse:
+            resp = SyncStreamResponse(headers=BAD)
+            with pytest.raises(ValueError):
+                resp.prepare(request)
+            assert not resp.prepared
+            del resp.headers["X-Bad"]
+            resp.prepare(request)
+            resp.write(b"corrected")
+            return resp
+
+    mode = ExecutionMode.THREADED if form == "threaded" else ExecutionMode.AUTO
+    with serve(app, mode=mode, **options) as srv:
+        yield srv
+
+
+@pytest.fixture
+def browser() -> Iterator[SyncClient]:
+    with SyncClient(trust_env=False) as c:
+        yield c
+
+
+def chunks() -> Iterator[bytes]:
+    yield b"x"
+
+
+FILE = Path(__file__)
+LARGE = Path(_core.__file__)  # beyond FileResponse.INLINE_LIMIT
+RESPONSES: dict[str, Callable[[], StreamResponse]] = {
+    "complete": lambda: Response(text="x", headers=BAD),
+    "name": lambda: Response(text="x", headers={"X Bad": "x"}),
+    "status": lambda: Response(text="x", status=1000),
+    "stream": lambda: StreamResponse(content=chunks(), headers=BAD),
+    "file": lambda: FileResponse(FILE, headers=BAD),
+    "large file": lambda: FileResponse(LARGE, headers=BAD),
+    "returned error": lambda: HTTPForbidden(headers=BAD),  # type: ignore[dict-item,return-value]
+}
+
+
+@pytest.mark.parametrize("kind", RESPONSES)
+def test_the_client_gets_a_500(serve, form, browser, caplog, kind):
+    with answering(serve, form, RESPONSES[kind]) as srv:
+        for _ in range(2):  # the connection stays usable
+            r = browser.get(srv.url() + "/")
+            assert r.status_code == 500
+            assert "x-bad" not in r.headers
+    assert any(r.levelno >= logging.ERROR for r in caplog.records)
+
+
+def test_a_raised_error(serve, form, browser):
+    def make() -> StreamResponse:
+        raise HTTPForbidden(headers=BAD)
+
+    with answering(serve, form, make) as srv:
+        assert browser.get(srv.url() + "/").status_code == 500
+
+
+def test_prepare(serve, form, browser):
+    with answering(serve, form, Response) as srv:
+        assert browser.get(srv.url() + "/prepare").status_code == 500
+
+
+def test_the_handler_may_send_another_one(serve, form, browser):
+    with answering(serve, form, Response) as srv:
+        r = browser.get(srv.url() + "/instead")
+        assert (r.status_code, r.text) == (200, "good")
+
+
+def test_the_handler_returns_the_refused_response(serve, form, browser):
+    with answering(serve, form, Response) as srv:
+        assert browser.get(srv.url() + "/caught").status_code == 500
+
+
+def test_the_handler_corrects_the_response(serve, form, browser):
+    with answering(serve, form, Response) as srv:
+        r = browser.get(srv.url() + "/corrected")
+        assert (r.status_code, r.text) == (200, "corrected")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="counts the descriptors in /proc")
+def test_a_large_file_is_closed(serve, form, browser, caplog):
+    """Also while a log record keeps the error, with its traceback."""
+    with answering(serve, form, RESPONSES["large file"]) as srv:
+
+        def descriptors() -> int:
+            assert browser.get(srv.url() + "/").status_code == 500
+            time.sleep(0.05)  # closed in the executor
+            return len(os.listdir("/proc/self/fd"))
+
+        before = descriptors()
+        for _ in range(8):
+            after = descriptors()
+        assert after < before + 5
+
+
+@pytest.mark.parametrize("kind", ["complete", "stream", "large file"])
+@pytest.mark.parametrize("version", ["h2", "h3"])
+def test_over_http2_and_http3(serve, form, pki, version, kind):
+    config = ClientConfig(
+        trust_env=False,
+        tls=pki.client_tls(),
+        http3=version == "h3",
+        http_version=HTTPVersion.HTTP_3 if version == "h3" else HTTPVersion.HTTP_2,
+    )
+    with (
+        answering(serve, form, RESPONSES[kind], tls=pki.server_tls(), http3=True) as srv,
+        SyncClient(config=config) as c,
+    ):
+        assert c.get(srv.url() + "/").status_code == 500
+
+
+def test_a_websocket_handshake(serve, form):
+    app = Application()
+
+    @app.get("/async")
+    async def async_ws(request: AsyncRequest) -> None:
+        await request.websocket(headers=BAD)
+
+    @app.get("/sync")
+    def sync_ws(request: SyncRequest) -> None:
+        request.websocket(headers=BAD)
+
+    if form == "behind":
+        app.middlewares.append(passing)
+    mode = ExecutionMode.THREADED if form == "threaded" else ExecutionMode.AUTO
+    if form == "threaded":
+        app = Application()
+        app.get("/sync")(sync_ws)
+    with serve(app, mode=mode) as srv, SyncClient(trust_env=False) as c:
+        with pytest.raises(WebSocketHandshakeError) as info:
+            c.websocket(srv.url() + ("/async" if form == "async" else "/sync")).close()
+    assert info.value.status_code == 500
+
+
+def test_a_generator_body_is_closed(serve, form, browser):
+    closed = []
+
+    def body() -> Iterator[bytes]:
+        try:
+            yield b"x"
+        finally:
+            closed.append(True)
+
+    def make() -> StreamResponse:
+        content = body()
+        next(content)
+        return StreamResponse(content=content, headers=BAD)
+
+    with answering(serve, form, make) as srv:
+        assert browser.get(srv.url() + "/").status_code == 500
+    assert closed == [True]

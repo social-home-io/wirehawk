@@ -89,6 +89,9 @@ def _dot_segment() -> re.Pattern[str]:
     the path at a NUL. Some decode overlong UTF-8: an ASCII character in two to six bytes. Of these
     some look only at the low bits of the last byte, so that it can be ASCII itself. Each spelling is
     an alternative of its own: whichever way a server reads the bytes, no reading hides another.
+
+    Not covered: a last byte that is an ASCII letter or at sign and up, or a lead byte ("%c0n", "%c0%ee").
+    Only a decoder that masks it reads a dot there, and in Latin-1 and GBK these are names.
     """
     low = "%(?:c0|e0%80|f0%80%80|f8%80%80%80|fc%80%80%80%80)"  # what comes before the last byte, up to "?"
     high = "%(?:c1|e0%81|f0%80%81|f8%80%80%81|fc%80%80%80%81)"  # from "@" on
