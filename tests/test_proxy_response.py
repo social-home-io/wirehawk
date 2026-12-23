@@ -620,6 +620,10 @@ def test_a_given_path(serve, form, up, seen, path, want):
         "/a/..%20/b",
         "/a/..%09",
         "/a/..%00.txt",
+        # for servers that decode overlong UTF-8
+        "/a/%c0%ae%C0%AE/b",
+        "/a%c0%af..%c1%9cb",
+        "/a/%e0%80%ae./b",
     ],
 )
 def test_dot_segments_are_refused(serve, form, up, seen, path):
@@ -797,6 +801,59 @@ def test_a_body_that_breaks_off_breaks_off(serve, form, head, browser, caplog):
     assert any("failed" in r.getMessage() for r in caplog.records if r.name == "wirehawk.web")
 
 
+def test_the_head_does_not_wait_for_a_small_body(serve, form, browser):
+    """The head and the body mostly go out as one, but only if the body is there."""
+    release = threading.Event()
+
+    def answer(conn: socket.socket) -> None:
+        read_head(conn)
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")
+        release.wait(5)
+        conn.sendall(b"small")
+
+    with raw_upstream(answer) as url, proxied(serve, form, url) as srv, browser.stream("GET", srv.url() + "/") as r:
+        assert (r.status_code, r.headers["content-length"]) == (200, "5")
+        release.set()
+        assert r.read() == b"small"
+
+
+def test_a_small_body_that_never_comes(serve, form):
+    def answer(conn: socket.socket) -> None:
+        read_head(conn)
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")
+        conn.recv(1)
+
+    config = ClientConfig(trust_env=False, timeout=Timeout(read=0.3))
+    with raw_upstream(answer) as url, proxied(serve, form, url, client=config) as srv:
+        out = raw_request(srv, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+    head, _, body = out.partition(b"\r\n\r\n")
+    assert head.startswith(b"HTTP/1.1 200 ") and b"content-length: 5" in head.lower()
+    assert body == b""
+
+
+def test_an_invalid_header_frees_the_upstream(serve, form, browser):
+    closed = threading.Event()
+
+    def answer(conn: socket.socket) -> None:
+        read_head(conn)
+        conn.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nfirst\r\n")
+        with contextlib.suppress(OSError):
+            conn.recv(1)
+        closed.set()
+
+    with raw_upstream(answer) as url:
+
+        def make(client: Any, request: Any) -> ProxyResponse:
+            resp = ProxyResponse(client, url)
+            resp.headers["X-Bad"] = "a\x00b"
+            return resp
+
+        with proxied(serve, form, url, make) as srv:
+            with pytest.raises(ConnectionClosedError):  # as with any other response (#143)
+                browser.get(srv.url() + "/")
+            assert closed.wait(3)
+
+
 def test_a_silent_body_times_out(serve, form, up, browser):
     make = lambda c, r: ProxyResponse(c, up.url(), timeout=Timeout(read=0.3))  # noqa: E731
     with proxied(serve, form, "", make) as srv, pytest.raises(ConnectionClosedError):
@@ -877,8 +934,9 @@ def test_leaving_before_the_answer_cancels_the_upstream(serve, form, pki, versio
     assert not [r for r in caplog.records if r.name == "wirehawk.web" and r.levelno >= logging.WARNING]
 
 
+@pytest.mark.parametrize("version", ["h1", "h2", "h3"])
 @pytest.mark.parametrize("body", [b"", b"x" * 100, b"x" * 300_000], ids=["get", "small", "large"])
-def test_leaving_after_the_application_read_the_body(serve, form, body):
+def test_leaving_after_the_application_read_the_body(serve, form, pki, version, body):
     waiting, closed = threading.Event(), threading.Event()
 
     def answer(conn: socket.socket) -> None:
@@ -905,13 +963,11 @@ def test_leaving_after_the_application_read_the_body(serve, form, body):
             app.middlewares.append(passing)
         app.route("*", "/")(async_handler if form == "async" else sync_handler)
         mode = ExecutionMode.THREADED if form == "threaded" else ExecutionMode.AUTO
-        with serve(app, mode=mode, timeouts=ServerTimeouts(shutdown_grace=1)) as srv:
-            address = srv.server.addresses[0]
-            with socket.create_connection((address.host, address.port), timeout=10) as s:
-                method = b"POST" if body else b"GET"
-                s.sendall(method + b" / HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
-                assert waiting.wait(3)
-                assert not closed.wait(0.1)
+        config = replace(protocol(pki, version), timeout=Timeout(read=0.5))
+        with serve(app, mode=mode, tls=pki.server_tls(), http3=True, timeouts=ServerTimeouts(shutdown_grace=1)) as srv:
+            with SyncClient(config=config) as c, pytest.raises(ReadTimeout):
+                c.request("POST" if body else "GET", srv.url() + "/", content=body or None)
+            assert waiting.is_set()
             assert closed.wait(3)
     client._close_pools()
 

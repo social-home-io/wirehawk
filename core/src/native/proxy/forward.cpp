@@ -3,6 +3,8 @@
 #include <asio.hpp>
 #include <charconv>
 #include <chrono>
+#include <optional>
+#include <utility>
 
 namespace wh {
 
@@ -160,14 +162,21 @@ class Relay : public std::enable_shared_from_this<Relay> {
       return;
     }
     // Mostly the body came with the head: one write then sends both.
-    body_->read([self = shared_from_this(), status, headers = std::move(headers), length](Payload chunk, bool eof,
-                                                                                           Error err) mutable {
-      if (!err && !eof && chunk.size == static_cast<uint64_t>(length)) {
-        self->ex_->respond(status, std::move(headers), std::move(chunk), self->last());
-        return;
-      }
-      if (!err) self->send_head(status, std::move(headers));
-      self->on_chunk(std::move(chunk), eof, std::move(err));
+    body_->io().submit([self = shared_from_this(), status, headers = std::move(headers), length]() mutable {
+      auto head = std::make_shared<std::optional<Headers>>(std::move(headers));
+      const auto send_head = [self, status, head] {
+        if (auto h = std::exchange(*head, std::nullopt)) self->send_head(status, std::move(*h));
+      };
+      self->body_->read([self, status, head, send_head, length](Payload chunk, bool eof, Error err) {
+        if (*head && !err && !eof && chunk.size == static_cast<uint64_t>(length)) {
+          auto h = std::exchange(*head, std::nullopt);
+          self->ex_->respond(status, std::move(*h), std::move(chunk), self->last());
+          return;
+        }
+        send_head();
+        self->on_chunk(std::move(chunk), eof, std::move(err));
+      });
+      send_head();  // the body isn't there yet: don't keep the client waiting for the head
     });
   }
 

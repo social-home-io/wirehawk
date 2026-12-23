@@ -84,6 +84,13 @@ _PATH_SAFE = "/:@!$&'()*+,;=~"
 #: Some trim blanks at its end, or cut the path at a NUL.
 _DOT_SEGMENT = re.compile(r"(?:^|[/\\])\.{1,2}[\x01-\x20]*(?=[/\\;\0]|\Z)")
 
+#: "." , "/" and "\\" in more bytes than UTF-8 allows, which some decoders accept.
+_OVERLONG = re.compile(r"%c0%(ae|af)|%c1%(9c)|%e0%80%(ae|af)|%e0%81%(9c)", re.IGNORECASE)
+
+
+def _shortest(overlong: re.Match[str]) -> str:
+    return {"ae": ".", "af": "/", "9c": "\\"}[overlong[0][-2:].lower()]
+
 
 @functools.lru_cache(maxsize=1024)
 def _key(name: str) -> str:
@@ -213,7 +220,7 @@ class ProxyResponse(StreamResponse):
         else:
             path = path.removeprefix("/")
             tail = self._raw_tail(request, path)
-        if _DOT_SEGMENT.search(_decode_path(tail)):
+        if _DOT_SEGMENT.search(_decode_path(_OVERLONG.sub(_shortest, tail))):
             raise HTTPBadRequest(text="invalid path")
         base = self._upstream
         path = f"{base.path.rstrip('/')}/{_escape_target(tail)}"

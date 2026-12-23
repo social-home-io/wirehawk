@@ -195,7 +195,12 @@ class AsyncChannel:
         """
         self.started = True
         fut: asyncio.Future[bool] = self._loop.create_future()
-        if not self._ex.relay(status, headers, body, self._native, fut, write_timeout):
+        try:
+            accepted = self._ex.relay(status, headers, body, self._native, fut, write_timeout)
+        except ValueError:  # a header that can't be sent
+            body.cancel()
+            raise
+        if not accepted:
             return False
         try:
             self.finished = await fut
@@ -409,6 +414,9 @@ class SyncChannel:
         self.started = True
         try:
             complete = self._ex.relay_sync(status, headers, body, write_timeout)
+        except ValueError:
+            body.cancel()
+            raise
         except WirehawkError:
             self.aborted = True
             raise

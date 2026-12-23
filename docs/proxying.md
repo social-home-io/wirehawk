@@ -155,11 +155,11 @@ A client that is slow doesn't count as silence of the upstream. The server's
 | What happened | The client gets |
 | --- | --- |
 | The upstream can't be reached, breaks the protocol, or `address_filter` refuses it | 502 |
-| A client timeout ran out | 504 |
+| A client timeout ran out before the upstream's answer | 504 |
 | The request body is over `max_body_size` | 413 |
 | The client stopped sending its body | 408 |
 | A WebSocket handshake | 501: WebSockets are not passed on |
-| The upstream's body breaks off | The connection or stream is aborted, so that part of a body never looks complete |
+| The upstream's body breaks off, or times out | The connection or stream is aborted, so that part of a body never looks complete |
 
 Failures of the upstream are logged as warnings on `wirehawk.web`, without path
 and query.
