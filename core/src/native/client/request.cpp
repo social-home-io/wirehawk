@@ -142,7 +142,7 @@ PendingRequest::PendingRequest(IoThread& io_thread, ClientRequest r, ResponseCb 
     : req(std::move(r)), io(io_thread), deadline(io_thread), total_deadline(io_thread), cb_(std::move(cb)) {}
 
 PendingRequest::~PendingRequest() {
-  leave_bulk();
+  leave_counters();
   if (!fired_ && cb_) {
     // Never drop a callback: the caller (and Python) is waiting on it.
     auto cb = std::move(cb_);
@@ -182,6 +182,10 @@ bool PendingRequest::deliver_head(int status, Headers headers, const char* versi
   }
   if (req.stream) {
     resp_->stream = std::make_shared<ResponseBody>(io);
+    if (counters) {
+      in_streams_ = true;
+      counters->streams.fetch_add(1, std::memory_order_relaxed);
+    }
     // The caller drives the producer until this callback fires. An early
     // head must not end an upload while the peer still wants its body.
     if (!req.upload || upload_complete_ || req.upload->early_response()) {
@@ -200,7 +204,7 @@ void PendingRequest::upload_complete() {
 bool PendingRequest::deliver_data(const char* data, size_t n) {
   if (finished_ || !resp_) return false;
   received_ += n;
-  if (bulk) count_bulk(n);
+  if (counters) count_bulk(n);
   if (!req.stream) {
     if (decoder_) {
       if (Error e = decoder_->feed(std::string_view(data, n), resp_->body)) {
@@ -248,7 +252,7 @@ void PendingRequest::deliver_end(Error err) {
     if (req.stream && !tail.empty()) resp_->stream->push(Payload::from_string(std::move(tail)));
   }
   finished_ = true;
-  leave_bulk();
+  leave_counters();
   abort_ = nullptr;
   deadline.cancel();
   total_deadline.cancel();
@@ -281,7 +285,7 @@ void PendingRequest::expire_total() {
 void PendingRequest::fail(Error err) {
   if (finished_) return;
   finished_ = true;
-  leave_bulk();
+  leave_counters();
   abort_ = nullptr;
   deadline.cancel();
   total_deadline.cancel();
@@ -309,15 +313,20 @@ void PendingRequest::count_bulk(size_t n) {
       bulk_quiet_->on_expire([this] { leave_bulk(); });  // a member: it doesn't outlive this
     }
     in_bulk_ = true;
-    bulk->fetch_add(1, std::memory_order_relaxed);
+    counters->bulk.fetch_add(1, std::memory_order_relaxed);
   }
   if (in_bulk_) bulk_quiet_->expire_after(kBulkInterval);
 }
 
 void PendingRequest::leave_bulk() noexcept {
   if (!std::exchange(in_bulk_, false)) return;
-  bulk->fetch_sub(1, std::memory_order_relaxed);
+  counters->bulk.fetch_sub(1, std::memory_order_relaxed);
   bulk_quiet_->cancel();
+}
+
+void PendingRequest::leave_counters() noexcept {
+  leave_bulk();
+  if (std::exchange(in_streams_, false)) counters->streams.fetch_sub(1, std::memory_order_relaxed);
 }
 
 void PendingRequest::fire(Error err) {

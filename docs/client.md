@@ -298,14 +298,18 @@ A client's connections are spread over up to four native I/O threads
 (`io_threads` sets another number). Requests use the first thread until eight of
 them wait for their response there, or a response keeps it busy with a large
 body. The next ones then go to the least busy thread. So a client can have one
-HTTP/2 or HTTP/3 connection per thread to the same server. Downloads that start
-at the same moment may share a thread, because their size isn't known yet.
+HTTP/2 or HTTP/3 connection per thread to the same server.
+
+Requests of `stream()` that start together spread at once, because their
+responses may be large. Large responses of `get()` and the like that start at the same
+moment may share a thread: use `stream()` for parallel downloads.
 
 `max_connections` and `max_connections_per_host` hold for all threads together
-(with proxies: for each proxy) and are split between the threads. A request may
-therefore wait for a connection on its thread while another thread has one to
-spare. With a small limit, set `Limits(pool_shards=1)` to keep all connections
-on one thread.
+(with proxies: for each proxy) and are split between the threads. A request
+goes to a thread that has a connection to spare. If none has, it waits on one
+of them, and stays there when a connection of another thread becomes free first. With a
+small limit and long streams, set `Limits(pool_shards=1)` to keep all
+connections on one thread.
 
 ## Timeouts
 

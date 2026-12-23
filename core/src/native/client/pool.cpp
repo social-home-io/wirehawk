@@ -112,7 +112,7 @@ RequestHandlePtr Pool::request(ClientRequest req, ResponseCb user_cb) {
     if (req.version) req.origin.pin_id.insert(0, "v" + std::to_string(req.version) + ",");
     if (req.fresh_connection) req.origin.pin_id.insert(0, "fresh,");
     auto pr = std::make_shared<PendingRequest>(self->io_, std::move(req), std::move(cb));
-    pr->bulk = self->bulk_;
+    pr->counters = self->counters_;
     handle->pr_ = pr;
     if (pr->req.total_timeout > 0) {
       // One deadline for the whole exchange: queueing, connecting, retries,
@@ -253,8 +253,46 @@ std::shared_ptr<ClientConn> Pool::detach_idle(Host& h, Pred pred) {
   return c;
 }
 
+bool Pool::full(const Origin& o) const {
+  if (all_full_.load(std::memory_order_relaxed)) return true;
+  if (!full_count_.load(std::memory_order_relaxed)) return false;
+  const std::string key = o.key();
+  std::lock_guard lk(full_mu_);
+  return full_.contains(key);
+}
+
+void Pool::publish(Host& h) {
+  publish_total();
+  const bool full = opts_.max_connections_per_host && h.conns.size() + h.connecting >= opts_.max_connections_per_host &&
+                    std::none_of(h.conns.begin(), h.conns.end(),
+                                 [](auto& c) { return c->usable() && c->active() < c->capacity(); });
+  if (full == h.full) return;
+  if (!full) return withdraw(h);
+  h.full = true;
+  std::lock_guard lk(full_mu_);
+  full_.insert(h.origin.key());
+  full_count_.store(full_.size(), std::memory_order_relaxed);
+}
+
+void Pool::publish_total() {
+  if (!opts_.max_connections) return;
+  all_full_.store(total_conns_ >= opts_.max_connections && !any_idle(), std::memory_order_relaxed);
+}
+
+void Pool::withdraw(Host& h) {
+  if (!std::exchange(h.full, false)) return;
+  std::lock_guard lk(full_mu_);
+  full_.erase(h.origin.key());
+  full_count_.store(full_.size(), std::memory_order_relaxed);
+}
+
 void Pool::dispatch(Host& h) {
   if (closed_) return;
+  serve(h);
+  publish(h);
+}
+
+void Pool::serve(Host& h) {
   // Alt-Svc advertised HTTP/3 while we already talk TCP to this origin: dial
   // QUIC in the background and keep using the TCP connection meanwhile.
   if (!h.h3_racing && !h.conns.empty() && !h.waiting.empty() && h.waiting.front()->req.version == 0 &&
@@ -706,6 +744,7 @@ void Pool::conn_closed(ClientConn* c) {
   }
   if (v.empty() && h.waiting.empty() && h.connecting == 0) {
     forget_starved(it->first);
+    withdraw(h);
     hosts_.erase(it);
     count_origins();
   }
@@ -714,9 +753,10 @@ void Pool::conn_closed(ClientConn* c) {
 void Pool::forget_if_unused(const std::string& key) {
   auto it = hosts_.find(key);  // looked up again: dispatch() may have run since
   if (it == hosts_.end()) return;
-  const Host& h = it->second;
+  Host& h = it->second;
   if (!h.conns.empty() || !h.waiting.empty() || h.connecting || h.h3_racing) return;
   forget_starved(it->first);
+  withdraw(h);
   hosts_.erase(it);
   count_origins();
 }

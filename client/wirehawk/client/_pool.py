@@ -10,6 +10,7 @@ from typing import TypedDict, Unpack
 
 from wirehawk import _core
 from wirehawk._runtime import EngineProvider, abandon_after_fork, on_fork_child
+from wirehawk.http import URL
 from wirehawk.tls import StrPath, TLSConfig
 
 from .addresses import AddressFilter, Resolver
@@ -25,8 +26,8 @@ def _share(limit: int, shards: int, index: int) -> int:
     return q + (1 if index < r else 0)
 
 
-def _load(pool: _core.Pool) -> int:
-    return pool.load
+def _full(pool: _core.Pool, url: URL) -> bool:
+    return pool.crowded and pool.full(url.scheme, url.host, url.effective_port)
 
 
 class PoolGroup:
@@ -56,13 +57,29 @@ class PoolGroup:
 
     SPILL = 8  # load of the first shard before spreading to the others: 8 waiting requests or one large body
 
-    def pick(self) -> _core.Pool:
-        """Light use stays on the first shard (fewer connections); concurrency and large bodies spread out."""
+    def pick(self, url: URL, stream: bool = False) -> _core.Pool:
+        """Light use stays on the first shard (fewer connections); concurrency and large bodies spread out.
+
+        So do streamed responses that start together: they may be large, which only shows later.
+        Shards without a connection to spare for ``url`` come last.
+        """
         pools = self.pools
         first = pools[0]
-        if len(pools) == 1 or first.load < self.SPILL:
+        if len(pools) == 1:
             return first
-        return min(pools, key=_load)
+        if first.load < (1 if stream else self.SPILL) and not _full(first, url):
+            return first
+
+        def cost(pool: _core.Pool) -> tuple[bool, bool, int, int]:
+            load = pool.load
+            if not _full(pool, url):
+                return False, False, 0, load
+            # Streams may have the connections for long. One is free sooner where other requests
+            # wait for their answer, or where fewer streams are: a response reaches the caller
+            # just before its connection counts as free.
+            return True, not load, pool.streams, load
+
+        return min(pools, key=cost)
 
     def close_nowait(self) -> None:
         """Ask every shard to close its connections without waiting (finalizers, any thread)."""
@@ -145,7 +162,7 @@ class ConnectionPool:
         self._groups = {}
         self._pool_lock = threading.Lock()
 
-    def _pick(self, proxy: ProxyConfig | None) -> _core.Pool:
+    def _pick(self, proxy: ProxyConfig | None, url: URL, stream: bool) -> _core.Pool:
         key = proxy.url if proxy else None
         group = self._groups.get(key)
         if group is None:
@@ -161,7 +178,7 @@ class ConnectionPool:
                     shards = self._config.limits.pool_shards or engine.threads
                     group = PoolGroup(engine, self._config.pool_options(proxy, self._tls_contexts), shards)
                     self._groups[key] = group
-        return group.pick()
+        return group.pick(url, stream)
 
     def _detach(self, *, at_exit: bool = False) -> list[PoolGroup]:
         with self._pool_lock:

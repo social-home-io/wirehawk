@@ -1150,6 +1150,19 @@ class Pool:
         """
 
     @property
+    def streams(self) -> int:
+        """Streamed responses whose body has not ended."""
+
+    @property
+    def crowded(self) -> bool:
+        """A connection limit is reached for some origin."""
+
+    def full(self, scheme: str, host: str, port: int) -> bool:
+        """
+        Whether a request for that origin would have to wait for a connection now.
+        """
+
+    @property
     def origins(self) -> int: ...
 
 def parse_url(input: str, base: str | None = None) -> tuple[str, str, int | None, str, str, str, str, str] | None:

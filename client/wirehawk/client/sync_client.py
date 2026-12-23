@@ -86,7 +86,7 @@ class SyncClient(Client):
         if interceptor is not None and not interceptor._intercepts(self, request):
             interceptor = None
         if interceptor is None:
-            pool = self._pool_for(request.url)
+            pool = self._pool_for(request.url, stream)
             args = self._native_call(request, stream)
             if isinstance(request.content, UploadBody):
                 upload = args[-2]

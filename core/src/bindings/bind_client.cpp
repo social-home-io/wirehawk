@@ -498,6 +498,16 @@ void init_client(nb::module_& m) {
       .def_prop_ro("connection_count", &wh::Pool::connection_count)
       .def_prop_ro("inflight", &wh::Pool::inflight)
       .def_prop_ro("load", &wh::Pool::load, "Requests waiting for a response, plus 8 for each response that moves much data right now.")
+      .def_prop_ro("streams", &wh::Pool::streams, "Streamed responses whose body has not ended.")
+      .def_prop_ro("crowded", &wh::Pool::crowded, "A connection limit is reached for some origin.")
+      .def("full", [](const wh::Pool& p, std::string scheme, std::string host, uint16_t port) {
+        wh::Origin o;
+        o.scheme = std::move(scheme);
+        o.host = std::move(host);
+        o.port = port;
+        return p.full(o);
+      }, nb::arg("scheme"), nb::arg("host"), nb::arg("port"),
+         "Whether a request for that origin would have to wait for a connection now.")
       .def_prop_ro("origins", &wh::Pool::origin_count);
 }
 
