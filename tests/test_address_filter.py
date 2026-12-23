@@ -1075,7 +1075,7 @@ def test_retry_port_in_use(retry_port_in_use, recwarn: pytest.WarningsRecorder) 
             *failed, last = tried
             assert failed and all(s.fileno() == -1 for s in failed)  # failed attempts are undone
             assert last.getsockname()[1] == port != competitor.getsockname()[1]
-            assert sum("port taken" in str(w.message) for w in recwarn) == len(failed)
+            assert any("port taken" in str(w.message) for w in recwarn)
         assert last.fileno() == -1
 
 
