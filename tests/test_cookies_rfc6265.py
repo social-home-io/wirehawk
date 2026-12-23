@@ -10,11 +10,11 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
-from wirehawk.client import AsyncClient, ClientConfig, Cookie, CookieJar, Response, SyncClient
+from wirehawk.client import AsyncClient, ClientConfig, Cookie, CookieJar, Request, Response, SyncClient
 from wirehawk.client import cookies as cookies_module
-from wirehawk.http import URL
+from wirehawk.http import URL, Headers
 from wirehawk.http.cookies import MAX_AGE_LIMIT, SetCookie, parse_cookie_date
-from wirehawk.testing import MockRouter
+from wirehawk.testing import MockRouter, UnmatchedRequestError
 from wirehawk.web import Response as ServerResponse
 
 
@@ -301,7 +301,7 @@ def test_loose_cookies_bind_to_first_url() -> None:
 
 @pytest.mark.parametrize("cookies", [None, {"sid": "s"}])
 @pytest.mark.parametrize("lookup", [CookieJar.cookies_for, CookieJar.header_for])
-@pytest.mark.parametrize("url", ["", "/x", "api.example.com", "file:///x", "mailto:a@b.example"])
+@pytest.mark.parametrize("url", ["", "/x", "api.example.com", "file:///x", "mailto:a@b.example", "http://./"])
 def test_lookup_without_a_host_does_not_bind(cookies: dict[str, str] | None, lookup, url: str) -> None:
     jar = CookieJar(cookies)
     jar.set("app", "a", path="/app", secure=True)
@@ -320,15 +320,26 @@ def test_lookup_without_a_host_does_not_bind(cookies: dict[str, str] | None, loo
     assert not lookup(jar, U(url)) and jar.origin == U("http://api.example.com/")
 
 
-def test_bind_without_a_host_sends_the_cookies_nowhere() -> None:
-    """The scheme was forgotten: the first request must not choose the host instead."""
+@pytest.mark.parametrize("url", ["api.example.com", "http://./"])
+def test_bind_without_a_host_sends_the_cookies_nowhere(url: str) -> None:
+    """E.g. the scheme was forgotten: the first request must not choose the host instead."""
     jar = CookieJar({"sid": "s"})
-    jar.bind(U("api.example.com"))
+    jar.bind(U(url))
     jar.set("late", "l")
     assert jar.header_for(U("https://attacker.example/")) is None
     jar.bind(U("https://attacker.example/"))  # the first binding stays
     assert jar.header_for(U("https://attacker.example/")) is None
     assert jar.header_for(U("api.example.com")) is None
+    assert jar.header_for(U("http://./")) is None
+
+
+def test_lookup_of_a_fully_qualified_host_binds() -> None:
+    """Only a host that is nothing but the trailing dot counts as none."""
+    jar = CookieJar({"sid": "s"})
+    assert jar.header_for(U("http://api.example.com./")) == "sid=s"
+    assert jar.origin == U("http://api.example.com./")
+    assert jar.header_for(U("http://api.example.com/")) == "sid=s"
+    assert jar.header_for(U("http://./")) is None
 
 
 def test_loose_cookies_for_http_origin_are_not_secure() -> None:
@@ -593,6 +604,92 @@ async def test_first_hop_binds_the_jar_when_the_first_request_is_redirected(
     origin = await _run(form, f"{API}/", _set_sid, f"{OTHER}/", f"{API}/next")
     assert origin == U(f"{API}/")
     assert _sent(mock) == [(f"{API}/", None), (f"{OTHER}/", None), (f"{OTHER}/", None), (f"{API}/next", "sid=s")]
+
+
+def _look_up_dot(jar: CookieJar) -> None:
+    """Unlike a request, a lookup of a host that is only a dot leaves the jar unbound."""
+    assert jar.header_for(U("http://./")) is None and jar.origin is None
+
+
+def _set_theme(jar: CookieJar) -> None:
+    jar.set("theme", "dark")
+
+
+def _set_lang(jar: CookieJar) -> None:
+    jar.set("lang", "en")
+
+
+@BOTH
+@pytest.mark.parametrize("before", [[], [_look_up_dot], [_set_theme, _look_up_dot]], ids=["empty", "lookup", "loose"])
+@pytest.mark.parametrize("first", ["http://.", "https://.:8443"])
+async def test_first_request_to_a_dot_binds_before_its_redirect(
+    mock: MockRouter, form: type[SyncClient | AsyncClient], before: list[Step], first: str
+) -> None:
+    mock.get(f"{first}/", status=302, headers={"Location": f"{OTHER}/"})
+    mock.get(f"{first}/next", text="ok")
+    mock.get(f"{OTHER}/", text="ok")
+    origin = await _run(form, *before, f"{first}/", _set_lang, f"{OTHER}/", f"{first}/next")
+    assert origin == U(f"{first}/")  # the literal host and port; no host matches it
+    assert _sent(mock) == [(f"{first}/", None), (f"{OTHER}/", None), (f"{OTHER}/", None), (f"{first}/next", None)]
+
+
+@BOTH
+@pytest.mark.parametrize("before", [[], [_set_theme]], ids=["empty", "loose"])
+async def test_first_request_to_a_fully_qualified_host_binds_before_its_redirect(
+    mock: MockRouter, form: type[SyncClient | AsyncClient], before: list[Step]
+) -> None:
+    dotted = "https://api.example.com."
+    mock.get(f"{dotted}/", status=302, headers={"Location": f"{OTHER}/"})
+    mock.get(f"{OTHER}/", text="ok")
+    mock.get(f"{API}/", text="ok")
+    origin = await _run(form, *before, f"{dotted}/", _set_lang, f"{OTHER}/", f"{API}/")
+    assert origin == U(f"{dotted}/")  # as given, with the dot
+    theme = "theme=dark" if before else None
+    both = "theme=dark; lang=en" if before else "lang=en"
+    assert _sent(mock) == [(f"{dotted}/", theme), (f"{OTHER}/", None), (f"{OTHER}/", None), (f"{API}/", both)]
+
+
+@BOTH
+async def test_request_to_a_dot_leaves_a_disabled_jar_unbound(
+    mock: MockRouter, form: type[SyncClient | AsyncClient]
+) -> None:
+    mock.get("http://./", status=302, headers={"Location": f"{OTHER}/"})
+    mock.get(f"{OTHER}/", text="ok")
+    client = form(trust_env=False, cookie_jar=False)
+    _set_theme(client.cookies)
+    if isinstance(client, SyncClient):
+        with client:
+            client.get("http://./")
+    else:
+        async with client:
+            await client.get("http://./")
+    assert client.cookies.origin is None and client.cookies.get("theme") == "dark"
+    assert _sent(mock) == [("http://./", None), (f"{OTHER}/", None)]
+
+
+@BOTH
+async def test_prepared_request_without_a_host_does_not_bind(
+    mock: MockRouter, form: type[SyncClient | AsyncClient]
+) -> None:
+    """No server gets it; the client's cookies still belong to the first URL that has a host."""
+    mock.assert_all_matched_on_exit = False
+    mock.get(f"{API}/", text="ok")
+    request = Request("GET", URL(scheme="http", host="", path="/x"), Headers())
+    client = form(trust_env=False, cookies={"theme": "dark"})
+    if isinstance(client, SyncClient):
+        with client:
+            with pytest.raises(UnmatchedRequestError):
+                client.send(request)
+            assert client.cookies.origin is None
+            client.get(f"{API}/")
+    else:
+        async with client:
+            with pytest.raises(UnmatchedRequestError):
+                await client.send(request)
+            assert client.cookies.origin is None
+            await client.get(f"{API}/")
+    assert client.cookies.origin == U(f"{API}/")
+    assert _sent(mock)[-1] == (f"{API}/", "theme=dark")
 
 
 @BOTH

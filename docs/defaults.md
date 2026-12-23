@@ -73,16 +73,26 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   hosts with `domain=`:
   `client.cookies.set(name, value, domain="other.example")` (its subdomains get
   the cookie too).
-  `client.cookies.origin` holds the scheme, host and port of that URL, `None`
-  before the first request. A `CookieJar` used on its own is bound by `bind(url)`
-  or by its first lookup (`cookies_for(url)`, `header_for(url)`) of a URL with a
-  host. Looking up a URL without a host, such as `/path`, returns no cookies
-  and leaves the binding unchanged. Pass a full URL to `bind()`. An explicit
-  `bind(URL.parse("api.example.com"))` permanently binds the jar to an empty
-  host, so it never sends its domain-less cookies. The `path=` and `secure=True` of
-  `client.cookies.set()` hold whether it is called before or after the first
-  request. Cookies with the same name and different paths are separate;
-  `client.cookies.get(name)` returns the first in the jar.
+
+  `client.cookies.origin` is `None` until the jar is bound. It then holds
+  the scheme, host and port of the original URL. It preserves a trailing
+  dot in the host. Cookie matching ignores that dot, so `example.com.` and
+  `example.com` match the same cookies.
+
+  A standalone `CookieJar` binds when you call `bind(url)` or first look up
+  a URL with a usable host. For `/path` and `http://./`, the host is empty
+  after removing a trailing dot. Both `cookies_for(url)` and `header_for(url)`
+  return no cookies and leave the binding unchanged in these cases.
+
+  A client's first request to `http://./` binds the jar to `.` before any
+  redirect. The jar then never sends cookies set without a domain. The same
+  applies if you explicitly bind to `http://./` or to a path such as
+  `URL.parse("api.example.com")`. Pass a full URL to `bind()`.
+
+  The `path=` and `secure=True` arguments to `client.cookies.set()` apply
+  before and after the first request. Cookies with the same name and
+  different paths are separate. `client.cookies.get(name)` returns the
+  first in the jar.
   `cookie_jar=False` turns the jar off.
 
   (cookies-across-redirects)=
