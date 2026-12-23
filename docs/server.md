@@ -81,6 +81,18 @@ also match an encoded slash. Static file routes never match a path with one.
 `/{tenant}/secrets`. A middleware that decides by path, such as one that skips
 authentication, should look at `request.match_info.route` instead.
 
+(strict-paths)=
+If your application has no use for such paths, refuse them all with
+`ServerConfig(strict_paths=True)`. A request is then answered with 404, before
+any middleware or handler runs, if its path has
+
+- an encoded slash or a backslash (`%2F`, `%5C`, `\`), or
+- a `.` or `..` segment, also percent-encoded (`%2e%2e`).
+
+The query is not checked. Like any 404, it goes through `on_response_prepare`
+and the access log. The option is off by default, because a path such as
+`/files/a%2Fb` is valid and some APIs use it.
+
 Also included: routing with `{param}` / `{param:regex}`, middlewares,
 `AsyncStreamResponse` / `SyncStreamResponse`, `FileResponse` (ETag,
 Last-Modified, Range), safe static

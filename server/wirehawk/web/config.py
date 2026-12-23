@@ -498,6 +498,10 @@ class ServerConfig:
     #: set or extend the header themselves. Empty: nobody's is believed.
     trusted_proxies: Sequence[str | IPv4Network | IPv6Network] = ()
 
+    #: Answer 404, before middlewares and handlers, to a path with an encoded
+    #: slash, a backslash (encoded or not) or a ``.`` or ``..`` segment (encoded or not).
+    strict_paths: bool = False
+
     #: Default bytes per file response chunk, including static files.
     file_chunk_size: int = DEFAULT_FILE_CHUNK_SIZE
 
