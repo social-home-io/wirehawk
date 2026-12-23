@@ -89,7 +89,15 @@ class Direction : public std::enable_shared_from_this<Direction> {
   void end(const WsMessage& m) {
     if (m.type == WsMessage::closing) {  // our side closes `from_`: its client or server stops
       to_->close(1001, "", nullptr);
-    } else if (m.type != WsMessage::close || m.close_code == 1006 || from_->failure()) {
+      // If that is cut short, nobody waits for the answer of the other peer.
+      if (from_->closed()) {
+        to_->abort();
+      } else {
+        from_->set_on_close([from = std::weak_ptr(from_), to = to_] {
+          if (auto f = from.lock(); !f || !f->peer_closed()) to->abort();
+        });
+      }
+    } else if (m.type != WsMessage::close || !from_->peer_closed() || from_->failure()) {
       bool idle;
       {
         std::lock_guard lk(mu_);

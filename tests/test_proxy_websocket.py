@@ -14,7 +14,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from test_cov_web_websocket import _h2_connect
+from test_cov_web_websocket import _h2_connect, _h2_open
 from test_http3_hardening import h3_port, h3_server, open_websocket, peer, ws_frame, ws_texts
 from test_proxy_response import FORMS, proxied, raw_request, raw_upstream, read_head
 from wirehawk import WebSocketHandshakeError, _core
@@ -116,6 +116,56 @@ def test_messages_pass_in_both_directions(serve, form, up, browser):
         for i in range(200):
             assert ws.receive_text(5) == f"t{i} ä"
             assert ws.receive_bytes(5) == bytes([i]) * i
+
+
+BURST = 300
+
+
+def read_texts(conn: socket.socket, data: bytes, count: int) -> list[str]:
+    conn.settimeout(3)
+    with contextlib.suppress(TimeoutError):
+        while len(ws_texts(data)) < count and (part := conn.recv(65536)):
+            data += part
+    return ws_texts(data)
+
+
+def test_many_messages_in_one_read(serve, form, up):
+    """None of them waits until the client says something else."""
+
+    def make(client: Any, request: Any) -> ProxyResponse:
+        return ProxyResponse(client, up, websocket=QUIET)
+
+    with proxied(serve, form, up, make) as srv:
+        address = srv.server.addresses[0]
+        with socket.create_connection((address.host, address.port), timeout=5) as s:
+            s.sendall(b"GET /echo HTTP/1.1\r\nHost: x\r\n" + UPGRADE + b"\r\n")
+            data = b""
+            while b"\r\n\r\n" not in data:
+                data += s.recv(1000)
+            time.sleep(0.1)  # the relay waits for a message
+            s.sendall(b"".join(ws_frame(b"%d" % i) for i in range(BURST)))
+            assert read_texts(s, data.partition(b"\r\n\r\n")[2], BURST) == [str(i) for i in range(BURST)]
+
+
+def test_many_messages_of_the_upstream_in_one_read(serve, form, browser):
+    over = threading.Event()
+
+    def reply(conn: socket.socket) -> None:
+        conn.sendall(accepting(read_head(conn)))
+        time.sleep(0.1)
+        conn.sendall(b"".join(b"\x81" + bytes([len(b"%d" % i)]) + b"%d" % i for i in range(BURST)))
+        over.wait(5)
+
+    def make(client: Any, request: Any) -> ProxyResponse:
+        return ProxyResponse(client, url, websocket=QUIET)
+
+    with (
+        raw_upstream(reply) as url,
+        proxied(serve, form, url, make) as srv,
+        browser.websocket(srv.url() + "/") as ws,
+    ):
+        assert [ws.receive_text(3) for _ in range(BURST)] == [str(i) for i in range(BURST)]
+        over.set()
 
 
 @pytest.mark.parametrize("compression", [True, False])
@@ -387,6 +437,45 @@ def test_handshakes_the_server_refuses_itself(serve, form, up, browser, upstream
         browser.websocket(srv.url() + "/echo", headers={"Origin": "https://good.example"}).close()
 
 
+@pytest.mark.parametrize("own", [None, WebSocketConfig(max_message_size=64 << 20)], ids=["default", "limits"])
+def test_the_applications_origins(serve, form, up, browser, upstream, own):
+    """Other limits for one route don't open it to every site."""
+
+    def make(client: Any, request: Any) -> ProxyResponse:
+        return ProxyResponse(client, up, websocket=own)
+
+    server = {"websocket": WebSocketConfig(allowed_origins={"https://good.example"})}
+    with proxied(serve, form, up, make, server=server) as srv:
+        assert refused(srv, browser, headers={"Origin": "https://evil.example"}).status_code == 403
+        assert upstream.handshakes == []
+        browser.websocket(srv.url() + "/echo", headers={"Origin": "https://good.example"}).close()
+
+
+@pytest.mark.parametrize(
+    ("options", "offer"),
+    [
+        ({"remove_headers": ["Sec-WebSocket-Protocol"]}, []),
+        ({"set_headers": {"Sec-WebSocket-Protocol": "a"}}, ["a"]),
+        ({"set_headers": {"Sec-WebSocket-Key": "x", "Sec-WebSocket-Version": "8"}}, ["token.secret, b"]),
+    ],
+)
+def test_changing_the_offered_subprotocols(serve, form, up, browser, upstream, options, offer):
+    def make(client: Any, request: Any) -> ProxyResponse:
+        return ProxyResponse(client, up, **options)
+
+    with proxied(serve, form, up, make) as srv:
+        browser.websocket(srv.url() + "/echo", subprotocols=["token.secret", "b"]).close()
+    (handshake,) = upstream.handshakes
+    assert handshake.headers.get_all("sec-websocket-protocol") == offer
+    assert handshake.headers.get_all("sec-websocket-version") == ["13"]
+
+
+def test_the_reason_of_a_refusal(serve, form, refusing):
+    with proxied(serve, form, refusing) as srv:
+        answer = raw_request(srv, b"GET /403/5 HTTP/1.1\r\nHost: x\r\n" + UPGRADE + b"\r\n", timeout=3)
+    assert answer.startswith(b"HTTP/1.1 403 Forbidden\r\n")
+
+
 def test_a_dot_segment_is_refused(serve, form, up, upstream):
     with proxied(serve, form, up) as srv:
         answer = raw_request(srv, b"GET /a/%2e%2e/b HTTP/1.1\r\nHost: x\r\nConnection: close\r\n" + UPGRADE + b"\r\n")
@@ -462,6 +551,7 @@ def test_messages_before_and_after_the_handshake(serve, form, pki, up, tls):
         for early in (b"", ws_frame(b"early")):
             with socket.create_connection((address.host, address.port), timeout=5) as raw:
                 context = ssl.create_default_context(cafile=str(pki.ca))
+                context.minimum_version = ssl.TLSVersion.TLSv1_2
                 s = context.wrap_socket(raw, server_hostname="localhost") if tls else raw
                 s.sendall(b"GET /echo HTTP/1.1\r\nHost: x\r\n" + UPGRADE + b"\r\n")
                 s.sendall(early)
@@ -475,6 +565,7 @@ def test_messages_before_and_after_the_handshake(serve, form, pki, up, tls):
                 while len(ws_texts(frames)) < len(want):
                     frames += s.recv(1000)
                 assert ws_texts(frames) == want
+                s.close()  # wrap_socket() took the connection over: the server need not wait for it
 
 
 def test_another_response_started_meanwhile(serve, up, upstream):
@@ -563,6 +654,31 @@ def test_over_http2(serve, form, up, upstream):
     assert data == b"\x81\x02hi"
 
 
+def test_a_refusal_over_http2(serve, refusing):
+    def make(client: Any, request: Any) -> ProxyResponse:
+        return ProxyResponse(client, refusing, path="404/5")
+
+    with proxied(serve, "async", refusing, make) as srv:
+        headers, data = _h2_connect(srv.server.addresses[0].port, "websocket")
+    assert headers[0] == 0x8D  # :status 404
+    assert data == b"xxxxx"
+
+
+def test_a_close_code_over_http2(serve, up):
+    def make(client: Any, request: Any) -> ProxyResponse:
+        return ProxyResponse(client, up, path="bye")
+
+    with (
+        proxied(serve, "async", up, make) as srv,
+        socket.create_connection(("127.0.0.1", srv.server.addresses[0].port), timeout=3) as s,
+    ):
+        s.sendall(_h2_open("websocket"))
+        data = b""
+        while b"\x88\x05\x0f\xa1bye" not in data and (part := s.recv(65536)):
+            data += part
+        assert b"\x81\x04last" in data and b"\x88\x05\x0f\xa1bye" in data
+
+
 async def test_over_http3(serve, pki, up):
     """The tunnel isn't bound by the limit for request bodies."""
     app = Application()
@@ -589,3 +705,39 @@ def test_connect_without_a_websocket(serve, up):
     with proxied(serve, "async", up) as srv:
         headers, data = _h2_connect(srv.server.addresses[0].port, "chat")
     assert headers and b"501" in data
+
+
+def test_a_stop_that_nobody_answers(serve, form):
+    """The upstream isn't waited for once the client is given up."""
+    joined, over = threading.Event(), threading.Event()
+
+    def reply(conn: socket.socket) -> None:
+        conn.sendall(accepting(read_head(conn)))
+        joined.set()
+        over.wait(8)
+
+    with raw_upstream(reply) as url:
+        with proxied(serve, form, url, server={"timeouts": ServerTimeouts(shutdown_grace=0.3)}) as srv:
+            address = srv.server.addresses[0]
+            s = socket.create_connection((address.host, address.port), timeout=5)
+            s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n" + UPGRADE + b"\r\n")
+            assert joined.wait(5)
+            time.sleep(0.1)
+            start = time.monotonic()
+        assert time.monotonic() - start < 2.5
+        over.set()
+        s.close()
+
+
+def test_a_client_that_answers_no_ping(serve, form, up, upstream):
+    """Both WebSockets end with it."""
+
+    def make(client: Any, request: Any) -> ProxyResponse:
+        return ProxyResponse(client, up, websocket=WebSocketConfig(ping_interval=0.2, ping_timeout=0.2))
+
+    with proxied(serve, form, up, make) as srv:
+        address = srv.server.addresses[0]
+        with socket.create_connection((address.host, address.port), timeout=5) as s:
+            s.sendall(b"GET /echo HTTP/1.1\r\nHost: x\r\n" + UPGRADE + b"\r\n")
+            assert upstream.ended.wait(3)
+    assert upstream.closed == [(1006, "connection lost")]

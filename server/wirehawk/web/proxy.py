@@ -8,6 +8,7 @@ import inspect
 import logging
 import re
 from collections.abc import Iterable
+from dataclasses import replace
 from types import EllipsisType
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import quote
@@ -170,7 +171,7 @@ class ProxyResponse(StreamResponse):
     * ``timeout``: as in the client's methods; by default the client's.
     * ``websocket``: limits, pings and compression of both sides of a
       WebSocket; by default those of the application's and the client's
-      configuration.
+      configuration. Without ``allowed_origins`` the application's apply.
 
     ``X-Forwarded-For``, ``X-Forwarded-Host`` and ``X-Forwarded-Proto`` are
     set. What a client claims in them counts only if it is one of
@@ -383,7 +384,7 @@ class ProxyResponse(StreamResponse):
         self.headers = Headers._from_list([(name, value) for name, value in items if _key(name) not in dropped] + own)
         self.status = status
         if self._reason is None:
-            self._reason = reason if valid_reason(reason) else None
+            self._reason = reason if reason and valid_reason(reason) else None
 
     @staticmethod
     def _native_stream(upstream: ClientResponse) -> _core.ResponseStream | None:
@@ -398,7 +399,9 @@ class ProxyResponse(StreamResponse):
     def _open_websocket(self, request: Request, outgoing: _ForwardRequest) -> WebSocketOpen:
         """The handshake to send upstream; refuses one that this server would not accept."""
         WebSocketHandshake.negotiate(request, (), self._server_websocket(request), None)
-        offered = [p.strip() for v in request.headers.get_all("sec-websocket-protocol") for p in v.split(",")]
+        # As it goes to the upstream: remove_headers and set_headers apply.
+        offers = [value for name, value in outgoing.headers.raw() if _key(name) == "sec-websocket-protocol"]
+        offered = [p.strip() for value in offers for p in value.split(",")]
         outgoing.headers = Headers._from_list(
             [(name, value) for name, value in outgoing.headers.raw() if not _key(name).startswith("sec-websocket-")]
         )
@@ -406,7 +409,13 @@ class ProxyResponse(StreamResponse):
         return self._client._websocket_forward(outgoing, [p for p in offered if p], self._websocket)
 
     def _server_websocket(self, request: Request) -> WebSocketConfig:
-        return self._websocket or request.app.config.websocket
+        default = request.app.config.websocket
+        config = self._websocket
+        if config is None:
+            return default
+        if config.allowed_origins is None:  # a larger limit must not open the server to every site
+            return replace(config, allowed_origins=default.allowed_origins)
+        return config
 
     def _handshake_failed(self, request: Request, outgoing: _ForwardRequest, exc: WirehawkError) -> bytes | None:
         """Take over the upstream's refusal and return its body; raises if it didn't answer.
@@ -430,7 +439,7 @@ class ProxyResponse(StreamResponse):
         if len(body) >= _REFUSAL_CAP if declared is None else declared.strip() != str(len(body)):
             body = b""  # only its beginning is there
             dropped |= {"content-type", "content-encoding"}
-        self._set_head(status, [(name, value) for name, value in headers.raw() if name.lower() not in dropped])
+        self._set_head(status, [(name, value) for name, value in headers.raw() if _key(name) not in dropped])
         return body
 
     def _accept(self, request: Request, upstream: WebSocket) -> WebSocketHandshake:

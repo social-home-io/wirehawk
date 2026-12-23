@@ -326,6 +326,7 @@ class Client:
         self._shared_default = False
         self._closed = False
         self._sockets: set[WebSocket] = set()
+        self._sockets_prune_at = 16  # drop the closed ones when there are this many
         self._socket_lock = threading.Lock()
         self._env_proxies: dict[tuple[str, str, int], ProxyConfig | None] = {}
         self._bridge: LoopBridge | None = None  # last event loop bridge (async client)
@@ -760,7 +761,9 @@ class Client:
                 raise RuntimeError("client is closed")
             # The native read keeps the session alive even if the caller
             # drops the Python wrapper. Retain open sessions until close.
-            self._sockets = {s for s in self._sockets if not s.closed}
+            if len(self._sockets) >= self._sockets_prune_at:  # not each time: that takes all of them
+                self._sockets = {s for s in self._sockets if not s.closed}
+                self._sockets_prune_at = max(16, 2 * len(self._sockets))
             self._sockets.add(ws)
 
     def _take_sockets(self) -> set[WebSocket]:

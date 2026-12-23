@@ -16,7 +16,8 @@ namespace wh {
 // The close code and reason of one side go to the other one. A side that ends
 // without a close frame of its peer (a lost connection, a broken protocol, an
 // abort) leaves the other one in the same way: that one is dropped, once the
-// messages before were written.
+// messages before were written. While our side closes `a` or `b`, the other one
+// is closed with 1001, and dropped if the first one ends without an answer.
 //
 // Nobody else may receive from the sessions meanwhile. To stop early, abort
 // both. Thread-safe; `done` runs exactly once, on an I/O thread.

@@ -316,7 +316,9 @@ void WebSocket::arm_ping() {
 }
 
 void WebSocket::do_read() {
-  if (reading_ || state_ == State::closed) return;
+  // A message delivered by process() may ask for the next one: that may be in
+  // rbuf_ already, and what is left there must not wait for new bytes.
+  if (reading_ || processing_ || state_ == State::closed) return;
   if (inbox_full()) return;  // backpressure until receive()
   reading_ = true;
   auto self = shared_from_this();
@@ -349,6 +351,14 @@ void WebSocket::on_read(const asio::error_code& ec, size_t n) {
 }
 
 bool WebSocket::process() {
+  if (processing_) return true;  // the caller further up goes on
+  processing_ = true;
+  const bool ok = process_frames();
+  processing_ = false;
+  return ok;
+}
+
+bool WebSocket::process_frames() {
   for (;;) {
     if (state_ == State::closed) return false;
     // One read can carry many (compressed) messages: stop expanding them once

@@ -194,11 +194,13 @@ else. After a partial read there is nothing complete to send, which is an error
 
 The examples above pass WebSockets on, too: route `*` covers their handshakes over
 HTTP/1.1, HTTP/2 and HTTP/3. The upstream is asked first, over HTTP/1.1, with the same
-path, query and headers as for any other request. It also chooses the subprotocol.
+path, query and headers as for any other request. It also chooses the subprotocol,
+from those the client offers. `set_headers` and `remove_headers` can change that offer
+(`Sec-WebSocket-Protocol`), but no other `Sec-WebSocket-*` header.
 If it accepts, the client is accepted with the upstream's headers, such as
 `Set-Cookie`. If it refuses, the client gets its status, headers and body. A body of
-16 KiB or more is left out. A 2xx status without an upgrade, or no valid
-answer, is a 502, and an upstream that takes longer than `Timeout(read=)` a 504.
+more than 16 KiB is left out. A 2xx status without an upgrade, an interim response
+(1xx) before the answer, or no valid answer, is a 502, and an upstream that takes longer than `Timeout(read=)` a 504.
 
 Then the messages go in both directions on the native I/O threads. If one side is
 slow, the other is slowed down. The two connections stay separate:
@@ -222,8 +224,8 @@ When one side closes, the other one is closed with the same code and reason. Whe
 is lost, the other one is dropped without a close frame, which its peer
 sees as code 1006. If you close the client, both sides are closed with 1001.
 
-`allowed_origins` of the `WebSocketConfig` for the client's side is checked before the
-upstream is asked. If the login behind your upstream is a cookie, set it, or let the
+`allowed_origins` is checked before the upstream is asked: that of `websocket=`, or the
+application's if it has none. If the login behind your upstream is a cookie, set it, or let the
 upstream check `Origin`, which is passed on.
 
 `on_response_prepare` hooks see the status 101 and can change the headers, but
