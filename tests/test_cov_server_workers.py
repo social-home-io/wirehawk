@@ -13,8 +13,10 @@ import subprocess
 import sys
 import threading
 import time
+import tracemalloc
 from collections.abc import Callable, Iterator
 from dataclasses import replace
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
@@ -331,6 +333,102 @@ def test_workers_config_validates_restart_policy() -> None:
         WorkersConfig(max_rapid_restarts=0)
     with pytest.raises(ValueError, match="restart_backoff"):
         WorkersConfig(restart_backoff=-1)
+
+
+def _delay_after(failures: int, policy: WorkersConfig) -> float | None:
+    """What the supervisor waits after the ``failures``th quick exit in a row (``None``: it gives the slot up)."""
+    server = make_server(processes=1)
+    server.config = replace(server.config, workers=policy)
+    clock = FakeClock()
+    sup = _supervisor(server, clock)
+    sup.slots[0] = server_mod._SlotState(started=clock.now, failures=failures - 1)
+    delay = sup._restart_delay(0)
+    assert sup.slots[0].failures == failures
+    return delay
+
+
+#: Never gives up in these tests.
+PATIENT = 10**40
+
+
+@pytest.mark.parametrize("backoff", [0.1, 0.3, 1, 7])
+@pytest.mark.parametrize("cap", [5.0, 60, 1e300])
+def test_restart_backoff_doubles_up_to_its_cap(backoff: float, cap: float) -> None:
+    policy = WorkersConfig(restart_backoff=backoff, restart_backoff_max=cap, max_rapid_restarts=PATIENT)
+    for failures in range(1, 200):
+        assert _delay_after(failures, policy) == min(backoff * 2 ** (failures - 1), cap)
+
+
+@pytest.mark.parametrize("failures", [1023, 1024, 1025, 1026, 1100, 5000])
+@pytest.mark.parametrize("backoff", [0.1, 1, 1.7e308, 10**308])
+def test_restart_backoff_stays_at_its_cap_beyond_every_float(failures: int, backoff: float) -> None:
+    """2.0**1024 is no float: the supervisor died of an OverflowError instead of restarting its worker."""
+    for cap in (5.0, 5, 1.7e308, 0):
+        policy = WorkersConfig(restart_backoff=backoff, restart_backoff_max=cap, max_rapid_restarts=PATIENT)
+        assert _delay_after(failures, policy) == min(Fraction(backoff) * 2 ** (failures - 1), Fraction(cap))
+
+
+@pytest.mark.parametrize("failures", [1024, 1025, 1026, 1100])
+def test_restart_backoff_of_the_smallest_float(failures: int) -> None:
+    """2**1074 times 5e-324 is 1.0, although 2**1074 is no float itself."""
+    policy = WorkersConfig(restart_backoff=5e-324, restart_backoff_max=5.0, max_rapid_restarts=PATIENT)
+    assert _delay_after(failures, policy) == {1024: 2.0**-51, 1025: 2.0**-50, 1026: 2.0**-49, 1100: 5.0}[failures]
+    assert _delay_after(1075, policy) == 1.0
+
+
+@pytest.mark.parametrize("failures", [1, 1025, 10**18, 10**30])
+def test_restart_backoff_can_be_zero(failures: int) -> None:
+    for zero in (0, 0.0):
+        policy = WorkersConfig(restart_backoff=zero, max_rapid_restarts=PATIENT)
+        assert _delay_after(failures, policy) == 0
+
+
+@pytest.mark.parametrize("backoff", [5e-324, 0.1, 1])
+def test_restart_backoff_needs_no_huge_numbers(backoff: float) -> None:
+    """The delay after any number of failures costs the same: 2**failures is never computed."""
+    policy = WorkersConfig(restart_backoff=backoff, max_rapid_restarts=PATIENT)
+    tracemalloc.start()
+    try:
+        for failures in (10**7, 10**18, 10**30):
+            assert _delay_after(failures, policy) == 5.0
+        assert tracemalloc.get_traced_memory()[1] < 1024 * 1024
+    finally:
+        tracemalloc.stop()
+
+
+@pytest.mark.parametrize("limit", [2, 10, 1025, 10**18])
+def test_restart_limit_and_reset_with_many_failures(limit: int) -> None:
+    policy = WorkersConfig(restart_backoff=0.25, max_rapid_restarts=limit)
+    assert _delay_after(limit - 1, policy) == min(0.25 * 2 ** min(limit - 2, 10), 5.0)
+    assert _delay_after(limit, policy) is None
+    server = make_server(processes=1)
+    server.config = replace(server.config, workers=policy)
+    clock = FakeClock()
+    sup = _supervisor(server, clock)
+    sup.slots[0] = server_mod._SlotState(started=clock.now, failures=limit - 1)
+    clock.now += policy.restart_reset_after + 1  # it ran long enough
+    assert sup._restart_delay(0) == 0.25
+    assert sup.slots[0].failures == 1
+
+
+@main_thread_only
+def test_supervisor_goes_on_after_more_failures_than_a_float_can_double(
+    monkeypatch: pytest.MonkeyPatch, saved_signals: None
+) -> None:
+    clock = FakeClock()
+    crashes = 1100
+
+    def crash(fake: FakeOS) -> tuple[int, int]:
+        return fake.forked[-1], exited(1)
+
+    fake = FakeOS(monkeypatch, [crash] * crashes)
+    server = make_server(processes=1)
+    policy = replace(server.config.workers, restart_backoff_max=0.1, max_rapid_restarts=crashes)
+    server.config = replace(server.config, workers=policy)
+    sup = _supervisor(server, clock)
+    sup.run()
+    assert len(fake.forked) == crashes  # the first worker and a restart after every failure but the last
+    assert sum(clock.slept) == pytest.approx(0.1 * (crashes - 1))
 
 
 # ---------------------------------------------------------------- child side

@@ -7,6 +7,7 @@ import contextlib
 import functools
 import itertools
 import logging
+import math
 import os
 import signal
 import socket
@@ -1168,7 +1169,11 @@ class WorkerSupervisor:
         state.failures += 1
         if state.failures >= policy.max_rapid_restarts:
             return None
-        return min(policy.restart_backoff * 2 ** (state.failures - 1), policy.restart_backoff_max)
+        try:  # restart_backoff * 2 ** (failures - 1), without the power: it can be beyond every float, or huge
+            delay = math.ldexp(policy.restart_backoff, state.failures - 1)
+        except OverflowError:
+            return policy.restart_backoff_max
+        return min(delay, policy.restart_backoff_max)
 
     def _backoff(self, delay: float) -> None:
         """Sleep ``delay`` seconds, waking early once a stop signal arrives."""
