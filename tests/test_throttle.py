@@ -171,6 +171,20 @@ def test_a_key_over_a_lower_limit_is_not_flushed(clock: Clock, when_full, method
     assert limiter.retry_after("victim", 1) > 0
 
 
+def test_a_lockout_that_is_over_goes_before_one_that_is_not(clock: Clock) -> None:
+    """Also if nobody asked for that key since: its first hit left the window, the second didn't."""
+    limiter = RateLimiter(2, 10, max_keys=2, clock=clock)
+    limiter.hit("over")
+    clock.now += 5
+    limiter.hit("victim")
+    limiter.hit("victim")
+    limiter.hit("over")  # the one hit last
+    clock.now += 5
+    limiter.hit("new")
+    assert limiter.retry_after("victim") == 5
+    assert size(limiter) == 2
+
+
 def test_when_full_refuse_keeps_every_lockout(clock: Clock) -> None:
     limiter = RateLimiter(2, 10, max_keys=3, when_full="refuse", clock=clock)
     for key in "abc":
