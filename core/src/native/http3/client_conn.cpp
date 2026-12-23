@@ -579,7 +579,7 @@ int H3ClientConn::h3_recv_data(nghttp3_conn*, int64_t sid, const uint8_t* data, 
     return 0;
   }
   if (pr->wants_more()) {
-    if (std::exchange(pr->held_back, false)) cs->expect_response();
+    if (pr->release()) cs->expect_response();
     c->consume(sid, len);
     ngtcp2_conn_extend_max_stream_offset(c->conn_, sid, std::exchange(cs->credit_owed, 0));
     return 0;
@@ -590,7 +590,7 @@ int H3ClientConn::h3_recv_data(nghttp3_conn*, int64_t sid, const uint8_t* data, 
   cs->credit_owed += len;
   // The caller is slow: soon the server may send no more. That silence is not
   // the server's (the drain hook starts the clock again).
-  pr->held_back = true;
+  pr->hold_back();
   cs->expect_response();
   if (!cs->drain_hooked) {
     cs->drain_hooked = true;
@@ -604,7 +604,7 @@ int H3ClientConn::h3_recv_data(nghttp3_conn*, int64_t sid, const uint8_t* data, 
       if (sp->credit_owed && sp->pr->wants_more()) {
         if (s->conn_) ngtcp2_conn_extend_max_stream_offset(s->conn_, sid, sp->credit_owed);
         sp->credit_owed = 0;
-        sp->pr->held_back = false;
+        sp->pr->release();
         if (!sp->pr->done()) sp->expect_response();
         s->schedule_flush();
       }

@@ -524,7 +524,7 @@ void H2ClientConn::on_frame_send(const nghttp2_frame* f) {
   if (!s || !s->pr) return;
   if (f->hd.type == NGHTTP2_HEADERS) s->pr->sent_any = true;
   if (f->hd.type != NGHTTP2_DATA || s->pr->done()) return;
-  if (s->pr->held_back && (s->request_sent() || s->pr->producing()))
+  if (s->pr->held_back() && (s->request_sent() || s->pr->producing()))
     s->pr->deadline.clear();
   else
     s->pr->deadline.expire_after(std::max(s->pr->req.read_timeout, s->pr->req.write_timeout));
@@ -632,7 +632,7 @@ void H2ClientConn::on_data(int32_t id, const uint8_t* data, size_t len) {
       return;
     }
     if (auto* st = find(id); st && st->pr) {
-      pr->held_back = true;  // until release()
+      pr->hold_back();  // until release()
       st->expect_response();
     }
   });
@@ -643,7 +643,7 @@ void H2ClientConn::release(int32_t id) {
   auto* s = find(id);
   if (!s) return;
   // Not only with bytes held: those may have been returned before the pause.
-  if (s->pr && !s->pr->done() && std::exchange(s->pr->held_back, false)) s->expect_response();
+  if (s->pr && !s->pr->done() && s->pr->release()) s->expect_response();
   if (s->held == 0) return;
   nghttp2_session_consume_stream(ng_, id, s->held);
   s->held = 0;

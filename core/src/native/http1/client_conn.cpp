@@ -88,8 +88,7 @@ struct H1ClientCallbacks {
       std::weak_ptr<PendingRequest> wpr = c->cur_;
       c->cur_->set_on_drain([weak] {
         if (auto s = std::static_pointer_cast<H1ClientConn>(weak.lock())) {
-          if (s->cur_ && s->cur_->held_back) {
-            s->cur_->held_back = false;
+          if (s->cur_ && s->cur_->release()) {
             s->expect_response();
             s->do_read();
           }
@@ -376,7 +375,7 @@ void H1ClientConn::expect_response() {
 void H1ClientConn::do_read() {
   if (reading_ || closed_) return;
   if (cur_ && cur_->head_delivered() && !cur_->wants_more()) {
-    cur_->held_back = true;
+    cur_->hold_back();
     expect_response();
     return;
   }

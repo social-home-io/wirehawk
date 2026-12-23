@@ -80,20 +80,27 @@ _FRAMING = _HOP_BY_HOP | {"content-length"}
 _RAW_SLASH = re.compile(r"/|%2[Ff]")
 #: RFC 3986 pchar and "/", which need no encoding in a path.
 _PATH_SAFE = "/:@!$&'()*+,;=~"
-#: A segment some server takes for "." or "..": "\\" separates for some, others ignore ";parameters".
-#: Some trim blanks at its end, or cut the path at a NUL.
-_DOT_SEGMENT = re.compile(r"(?:^|[/\\])\.{1,2}[\x01-\x20]*(?=[/\\;\0]|\Z)")
-
-#: An ASCII character in more bytes than UTF-8 allows, two to six of them, which some decoders
-#: accept. Some also look only at the low bits of the last byte, so that it can be ASCII itself.
-_OVERLONG = re.compile(
-    r"%(?:c|(?:e0|f0%80|f8%80%80|fc%80%80%80)%8)([01])(?:%([0-9ab][0-9a-f])|([./\\]))", re.IGNORECASE
-)
 
 
-def _shortest(overlong: re.Match[str]) -> str:
-    high, code, char = overlong.groups()
-    return chr(int(high) << 6 | (ord(char) if char else int(code, 16)) & 0x3F)
+def _dot_segment() -> re.Pattern[str]:
+    """Matches a path, percent-encoded, with a segment some server takes for "." or "..".
+
+    "\\" separates for some, and others ignore ";parameters", trim blanks at a segment's end or cut
+    the path at a NUL. Some decode overlong UTF-8: an ASCII character in two to six bytes. Of these
+    some look only at the low bits of the last byte, so that it can be ASCII itself. Each spelling is
+    an alternative of its own: whichever way a server reads the bytes, no reading hides another.
+    """
+    low = "%(?:c0|e0%80|f0%80%80|f8%80%80%80|fc%80%80%80%80)"  # what comes before the last byte, up to "?"
+    high = "%(?:c1|e0%81|f0%80%81|f8%80%80%81|fc%80%80%80%81)"  # from "@" on
+    dot = rf"(?:\.|%2e|{low}%ae)"
+    loose_dot = rf"(?:{dot}|{low}(?:\.|%2e))"  # a single one is left alone: "\xc0." is a name in Latin-1
+    separator = rf"(?:/|%2f|\\|%5c|{low}(?:%af|%2f|/)|{high}(?:%9c|%1c|%5c|\\))"
+    blank = rf"(?:(?:{low})?%(?:0[1-9a-f]|1[0-9a-f]|20)|{low}%(?:8[1-9a-f]|9[0-9a-f]|a0))"
+    end = rf"(?:{separator}|(?:{low})?(?:;|%3b|%00)|{low}%(?:bb|80)|\Z)"
+    return re.compile(rf"(?:^|{separator})(?:{dot}|{loose_dot}{{2}}){blank}*(?={end})", re.IGNORECASE)
+
+
+_DOT_SEGMENT = _dot_segment()
 
 
 @functools.lru_cache(maxsize=1024)
@@ -225,7 +232,7 @@ class ProxyResponse(StreamResponse):
             path = path.removeprefix("/")
             tail = self._raw_tail(request, path)
         tail = _escape_target(tail)  # checked as it is sent
-        if _DOT_SEGMENT.search(_decode_path(_OVERLONG.sub(_shortest, tail))):
+        if _DOT_SEGMENT.search(tail):
             raise HTTPBadRequest(text="invalid path")
         base = self._upstream
         path = f"{base.path.rstrip('/')}/{tail}"

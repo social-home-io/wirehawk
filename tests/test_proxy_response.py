@@ -24,7 +24,8 @@ import h2.config
 import h2.connection
 import h2.events
 import pytest
-from wirehawk import ConnectionClosedError, ReadTimeout, WirehawkError
+from wirehawk import ConnectionClosedError, InvalidRequestError, ReadTimeout, WirehawkError
+from wirehawk._runtime.bridge import LoopBridge
 from wirehawk.client import AsyncClient, BasicAuth, ClientConfig, HTTPVersion, SyncClient, Timeout
 from wirehawk.http import URL
 from wirehawk.testing import MockResponse, MockRouter
@@ -42,6 +43,7 @@ from wirehawk.web import (
     StreamResponse,
     SyncRequest,
 )
+from wirehawk.web._channel import AsyncChannel, SyncChannel
 
 FORMS = ["async", "sync", "behind", "threaded"]
 MIB = 1024 * 1024
@@ -634,6 +636,15 @@ def test_a_given_path(serve, form, up, seen, path, want):
         "/a/..%c1%1cb",
         "/a/%c0%2e%c0./b",
         "/a/..%c0%80.txt",
+        # the separator in front belongs to an invalid sequence for some, and stands alone for others
+        "/a/%c1/../admin",
+        "/a/%C1%2f../admin",
+        "/a/%c0\\..\\admin",
+        "/a/%c0%5c../admin",
+        "/a/%e0%81/../admin",
+        "/a/%f0%80%81/../admin",
+        "/a/%c1/%c0%ae/b",
+        "/a/..%c1/..",
     ],
 )
 def test_dot_segments_are_refused(serve, form, up, seen, path):
@@ -643,7 +654,13 @@ def test_dot_segments_are_refused(serve, form, up, seen, path):
     assert not seen.requests
 
 
-RAW_OVERLONG = [b"/a/\xc0\xae\xc0\xae/b", b"/a/\xe0\x80\xae./b", b"/a/..\xc0\xafb", b"/a/%c0\xae%c0\xae/b"]
+RAW_OVERLONG = [
+    b"/a/\xc0\xae\xc0\xae/b",
+    b"/a/\xe0\x80\xae./b",
+    b"/a/..\xc0\xafb",
+    b"/a/%c0\xae%c0\xae/b",
+    b"/a/\xc1/../b",
+]
 
 
 def request_headers(path: bytes) -> list[tuple[bytes, bytes]]:
@@ -940,6 +957,40 @@ def test_an_invalid_header_frees_the_upstream(serve, form, browser):
             assert closed.wait(3)
 
 
+class _Relaying:
+    """An exchange and a body whose relay fails with ``error``."""
+
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+        self.cancelled = False
+
+    def relay_sync(self, *args: Any) -> bool:
+        raise self.error
+
+    def relay(self, status: int, headers: Any, body: Any, bridge: Any, fut: asyncio.Future[bool], timeout: Any) -> bool:
+        if not isinstance(self.error, WirehawkError):
+            raise self.error  # before anything is sent
+        fut.set_exception(self.error)
+        return True
+
+    def cancel(self) -> None:
+        self.cancelled = True
+
+
+@pytest.mark.parametrize("error", [ValueError("a header"), InvalidRequestError("a read")], ids=["header", "relay"])
+@pytest.mark.parametrize("kind", ["async", "sync"])
+async def test_an_error_of_the_relay_is_no_invalid_header(kind, error):
+    """``InvalidRequestError`` is a ``ValueError`` too, but then the answer has begun."""
+    fake: Any = _Relaying(error)
+    channel: Any = AsyncChannel(fake, LoopBridge.current()) if kind == "async" else SyncChannel(fake)
+    with pytest.raises(type(error)):
+        result = channel.relay(200, [], fake)
+        if kind == "async":
+            await result
+    begun = isinstance(error, WirehawkError)
+    assert (channel.aborted, fake.cancelled) == (begun, not begun)
+
+
 # After an early answer the caller has the response while the upload goes on.
 @pytest.fixture
 def early(serve: Any, pki: Any, seen: Seen) -> Iterator[Any]:
@@ -1014,7 +1065,7 @@ def test_silence_after_an_early_answer(serve, form, pki, early, version):
     assert not out.endswith(b"0\r\n\r\n")
 
 
-@pytest.mark.parametrize(("read", "write"), [(0.3, 1.2), (1.2, 0.3)])
+@pytest.mark.parametrize(("read", "write"), [(0.5, 1.3), (1.3, 0.5)])
 @pytest.mark.parametrize("version", ["h1", "h2", "h3"])
 def test_an_upstream_that_neither_reads_nor_speaks_after_an_early_answer(serve, form, pki, early, version, read, write):
     """The upload is stuck in the middle of a chunk: the longer one of the two timeouts holds."""
@@ -1052,10 +1103,10 @@ def test_a_steady_upload_after_an_early_answer(serve, form, pki, early, version)
 
 @pytest.mark.parametrize("version", ["h1", "h2", "h3"])
 def test_a_slow_upload_before_the_answer(serve, form, pki, early, version):
-    config = replace(protocol(pki, version), timeout=Timeout(read=0.3, write=0.3))
+    config = replace(protocol(pki, version), timeout=Timeout(read=0.6, write=0.6))
     with uploading(serve, form, early, config, "/late", 2) as (s, answer):
         for _ in range(2):
-            time.sleep(0.8)
+            time.sleep(1.2)
             s.sendall(b"x")
         assert answer().endswith(b"got 2")
 
