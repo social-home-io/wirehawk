@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import errno
 import ipaddress
 import socket
+import warnings
 from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 from cryptography import x509
@@ -210,6 +214,33 @@ def _reserved_tcp_port(*, reuse_port: bool) -> Iterator[int]:
         client.connect(listener.getsockname())
         with listener.accept()[0]:
             yield int(client.getsockname()[1])
+
+
+@contextmanager
+def _retry_port_in_use[T](setup: Callable[[ExitStack], T]) -> Iterator[T]:
+    for attempts_left in reversed(range(16)):
+        with ExitStack() as stack:
+            try:
+                value = setup(stack)
+            except OSError as exc:
+                if exc.errno != errno.EADDRINUSE or not attempts_left:
+                    raise
+                # Shown in the pytest summary: many of these would point at a bug in the setup.
+                warnings.warn(f"port taken, trying another one: {exc}", stacklevel=1)
+                continue
+            yield value
+            return
+
+
+@pytest.fixture
+def retry_port_in_use() -> Callable[[Callable[[ExitStack], Any]], AbstractContextManager[Any]]:
+    """Run a setup that needs one port number on several addresses, again with a new port if it is taken.
+
+    The kernel picks a port that is free on one address only; another pytest worker may have the
+    same number on the next one. ``setup`` enters what it opens on the stack it gets, so a failed
+    attempt is undone. Errors in the ``with`` body are never retried.
+    """
+    return _retry_port_in_use
 
 
 @pytest.fixture

@@ -6,7 +6,6 @@ import asyncio
 import base64
 import hashlib
 import re
-import socket
 import time
 from dataclasses import replace
 
@@ -174,13 +173,9 @@ async def test_read_timeout(serve, cfg):
             assert (await c.get("/status/200")).status_code == 200
 
 
-def test_connect_error(cfg):
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
+def test_connect_error(cfg, refused_port):
     with SyncClient(config=cfg) as c, pytest.raises(ConnectError):
-        c.get(f"http://127.0.0.1:{port}/")
+        c.get(f"http://127.0.0.1:{refused_port}/")
 
 
 def test_module_level_api(serve):
