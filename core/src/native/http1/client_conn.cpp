@@ -77,6 +77,7 @@ struct H1ClientCallbacks {
         if (auto s = std::static_pointer_cast<H1ClientConn>(weak.lock())) {
           if (s->paused_for_backpressure_) {
             s->paused_for_backpressure_ = false;
+            if (s->cur_ && !s->writing_) s->expect_response();
             s->do_read();
           }
         }
@@ -293,7 +294,7 @@ void H1ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
       return;
     }
     if (!pr_keep->done()) {
-      pr_keep->deadline.expire_after(pr_keep->req.read_timeout);
+      self->expect_response();
       self->write_deadline_ = false;
     }
   });
@@ -318,7 +319,7 @@ void H1ClientConn::pull_upload() {
       } else if (eof) {
         s->writing_ = s->write_deadline_ = false;
         pr->upload_complete();
-        s->cur_->deadline.expire_after(s->cur_->req.read_timeout);
+        s->expect_response();
       } else {
         s->pull_upload();
       }
@@ -355,10 +356,20 @@ void H1ClientConn::write_failed(Error e) {
   pr->upload_complete();
 }
 
+// The read timeout bounds the server's silence. While reading is paused
+// because the caller is slow, nothing can arrive: that is not the server's.
+void H1ClientConn::expect_response() {
+  if (paused_for_backpressure_)
+    cur_->deadline.clear();
+  else
+    cur_->deadline.expire_after(cur_->req.read_timeout);
+}
+
 void H1ClientConn::do_read() {
   if (reading_ || closed_) return;
   if (cur_ && cur_->head_delivered() && !cur_->wants_more()) {
     paused_for_backpressure_ = true;
+    if (!writing_) expect_response();
     return;
   }
   reading_ = true;

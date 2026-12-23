@@ -295,7 +295,8 @@ closed after the response; pooled ones stay open for other requests.
 ## Timeouts
 
 `Timeout(connect=10, read=30, write=30, pool=30)` sets a limit for each phase
-(`read` is the longest gap between response bytes, not the whole download);
+(`read` is the longest gap between response bytes, not the whole download, and
+it doesn't run while a slow reader of a streamed body holds the server back);
 `None` turns a phase off, and so does anything over a year. `total`
 (off by default) is one deadline for the whole request: waiting for a
 connection, connecting, connect retries, redirects and auth round trips, the

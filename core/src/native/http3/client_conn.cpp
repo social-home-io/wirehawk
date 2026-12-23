@@ -579,6 +579,9 @@ int H3ClientConn::h3_recv_data(nghttp3_conn*, int64_t sid, const uint8_t* data, 
     return 0;
   }
   cs->credit_owed += len;
+  // The caller is slow: soon the server may send no more. That silence is not
+  // the server's (the drain hook starts the clock again).
+  if (!pr->req.upload || cs->upload_eof) pr->deadline.clear();
   if (!cs->drain_hooked) {
     cs->drain_hooked = true;
     std::weak_ptr<H3ClientConn> w = c->self();
@@ -591,6 +594,8 @@ int H3ClientConn::h3_recv_data(nghttp3_conn*, int64_t sid, const uint8_t* data, 
       if (sp->credit_owed && sp->pr->wants_more()) {
         s->consume(sid, sp->credit_owed);
         sp->credit_owed = 0;
+        if (!sp->pr->done() && (!sp->pr->req.upload || sp->upload_eof))
+          sp->pr->deadline.expire_after(sp->pr->req.read_timeout);
         s->schedule_flush();
       }
     });
@@ -666,7 +671,10 @@ void H3ClientConn::pull_upload(int64_t sid) {
     cs.body = std::move(chunk);
     cs.body_handed = false;
     cs.upload_eof = cs.body.empty();
-    cs.pr->deadline.expire_after(cs.upload_eof ? cs.pr->req.read_timeout : cs.pr->req.write_timeout);
+    if (cs.upload_eof && cs.credit_owed)
+      cs.pr->deadline.clear();  // the caller holds the server back (h3_recv_data)
+    else
+      cs.pr->deadline.expire_after(cs.upload_eof ? cs.pr->req.read_timeout : cs.pr->req.write_timeout);
     if (cs.upload_eof) cs.pr->upload_complete();
     nghttp3_conn_resume_stream(s->h3_, sid);
     s->schedule_flush();
