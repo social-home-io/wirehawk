@@ -234,6 +234,9 @@ void H3Listener::accept(const RxPacket& p) {
   } catch (const std::bad_alloc&) {
     return;  // as if the datagram was lost: the listener goes on, and the client sends it again
   }
+  // Only up to here. Later the connection may be registered in part, which
+  // nothing undoes: a std::bad_alloc then ends the listener's reads (see "Out of
+  // memory" in docs/development.md).
   if (retry) {
     send_retry(hd, p);
     return;

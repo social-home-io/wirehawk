@@ -84,7 +84,9 @@ class Engine : public std::enable_shared_from_this<Engine> {
   // Stop the loops, join the threads and drop queued tasks. Idempotent.
   void stop();
   // Stop the loops and join the threads, keeping queued tasks (they are
-  // dropped by stop() or the destructor). Not from an engine thread.
+  // dropped by stop() or the destructor). Not from an engine thread. Terminal:
+  // what is pending is neither run nor reported as failed (see "Terminal halt"
+  // in docs/development.md).
   void halt();
   // Wait until engines handed to a helper thread for destruction (last
   // reference dropped on their own I/O thread) are gone.

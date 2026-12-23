@@ -126,6 +126,13 @@ class Server:
 
     @property
     def connection_count(self) -> int:
+        """The connections the server is serving now; 0 while it is not running.
+
+        TCP connections that wait for a busy I/O thread, are still in their
+        TLS handshake or have not shown yet whether they speak HTTP/2 or
+        HTTP/1.1 (``HTTP2Config.cleartext``) are left out, although they count
+        against ``ServerLimits.max_connections``.
+        """
         return self._native.connection_count if self._native else 0
 
     def request_stop(self) -> None:

@@ -63,8 +63,9 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   // Let `c` answer for the registered connection `id` (an HTTP/1.1
   // connection that became a WebSocket). No-op if `id` is gone.
   void replace(uint64_t id, const std::shared_ptr<ServerConnection>& c);
-  // Registered connections: not those in a TLS handshake or h2c preface sniff,
-  // which `connections` counts, too.
+  // Registered connections: not the accepted sockets that wait for a busy I/O
+  // thread, nor those in a TLS handshake or h2c preface sniff. `connections`
+  // counts all of them, too.
   size_t connection_count();
   void broadcast(bool force);
 
