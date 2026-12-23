@@ -97,6 +97,9 @@ class Engine : public std::enable_shared_from_this<Engine> {
   // joined or destroyed (stop()/halt() are no-ops, the last reference
   // leaks it): its locks may have been held by a parent thread.
   bool inherited() const noexcept;
+  // True once stop() began: submitted tasks no longer run, and one that owns
+  // the engine would keep it alive.
+  bool stopped() const noexcept { return stopped_.load(); }
   // Call in the child right after fork(): re-initialises process-wide
   // native state whose locks a parent thread may have held.
   static void after_fork_child() noexcept;

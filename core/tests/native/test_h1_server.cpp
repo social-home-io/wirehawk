@@ -774,6 +774,29 @@ void test_h1_request_target_forms() {
   CHECK(seen == (std::vector<std::string>{"GET /p?q", "GET /p?q", "GET /?q", "OPTIONS *"}));
 }
 
+// stop() is done only when the port is closed, also if the listener's thread is
+// busy while no connection is open; a stopped engine has no thread to wait for.
+void test_stop_waits_for_the_listener() {
+  auto engine = Engine::create(2);
+  TestServer srv(engine, ServerConfig{}, [](std::shared_ptr<Exchange>) {});
+  std::promise<void> busy;
+  engine->at(0).submit([&busy] {
+    busy.set_value();
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  });
+  busy.get_future().wait();
+  srv.stop(5.0);
+  int fd = connect_to(srv.port);
+  CHECK(fd < 0);
+  if (fd >= 0) ::close(fd);
+
+  TestServer late(engine, ServerConfig{}, [](std::shared_ptr<Exchange>) {});
+  engine->stop();
+  std::promise<void> stopped;
+  late.server->stop(5.0, [&stopped] { stopped.set_value(); });
+  CHECK(stopped.get_future().wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+}
+
 }  // namespace
 
 int main() {
@@ -811,5 +834,7 @@ int main() {
   std::fprintf(stderr, "[request-target forms]\n");
   test_check_request_target();
   test_h1_request_target_forms();
+  std::fprintf(stderr, "[stop waits for the listener]\n");
+  test_stop_waits_for_the_listener();
   return finish_tests("test_h1_server");
 }

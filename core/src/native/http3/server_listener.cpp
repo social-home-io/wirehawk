@@ -2,6 +2,7 @@
 // routing, Retry / Version Negotiation / stateless reset, and the public
 // Http3Listener::create entry point. See server_internal.hpp.
 #include <atomic>
+#include <utility>
 
 #include "http3/h3_config.hpp"
 #include "http3/server_internal.hpp"
@@ -43,11 +44,12 @@ void H3Listener::start() {
   });
 }
 
-void H3Listener::stop() {
-  auto self = shared();
-  io.submit([self] {
+void H3Listener::stop(std::shared_ptr<void> token) {
+  io.submit([listener = shared(), token = std::move(token)]() mutable {
+    auto self = std::move(listener);
     if (self->stopping_) return;
     self->stopping_ = true;
+    self->stop_token_ = std::move(token);
     std::vector<std::shared_ptr<H3ServerConn>> live;
     for (auto& [p, c] : self->conns) live.push_back(c);
     for (auto& c : live) c->graceful_shutdown();
@@ -115,7 +117,9 @@ void H3Listener::send_raw(const RxPacket& p, const uint8_t* data, size_t len) {
 }
 
 void H3Listener::maybe_close_socket() {
-  if (stopping_ && conns.empty() && sock.is_open()) sock.close();
+  if (!stopping_ || !conns.empty()) return;
+  if (sock.is_open()) sock.close();
+  auto token = std::exchange(stop_token_, nullptr);  // released on return
 }
 
 void H3Listener::arm_read() {

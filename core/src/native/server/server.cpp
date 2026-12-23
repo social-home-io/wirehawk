@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <utility>
 
 #include "http1/server_conn.hpp"
 #include "http2/server_session.hpp"
@@ -248,6 +249,7 @@ Server::Server(std::shared_ptr<Engine> engine, ServerConfig cfg, RequestHandler 
     : core_(std::make_shared<ServerCore>(std::move(engine), std::move(cfg), std::move(handler))) {}
 
 Server::~Server() {
+  if (core_->engine->stopped()) return;  // no thread uses the sockets: they close with listeners_
   for (auto& l : listeners_) {
     auto lp = l;
     l->io.submit([lp] {
@@ -384,23 +386,42 @@ void Server::stop(double grace, std::function<void()> done) {
     return;
   }
   core_->draining.store(true);
+  // `done` runs when the last holder lets go of this: each listener's thread
+  // once it closed its socket (or when its queue is dropped), and `fire` below.
+  struct Finish {
+    explicit Finish(std::function<void()> f) : done(std::move(f)) {}
+    void release() {
+      if (left.fetch_sub(1) == 1 && done) std::exchange(done, {})();
+    }
+    std::function<void()> done;
+    std::atomic<size_t> left{1};  // `fire`
+  };
+  auto finish = std::make_shared<Finish>(std::move(done));
+  auto listener_token = [&]() -> std::shared_ptr<void> {
+    if (core_->engine->inherited()) return nullptr;  // fork() child: no thread to wait for
+    finish->left.fetch_add(1);
+    return {finish.get(), [finish](void*) { finish->release(); }};
+  };
+  // The threads of a stopped engine close nothing any more: ~Server does.
+  const bool stopped = core_->engine->stopped();
   for (auto& l : listeners_) {
-    auto lp = l;
-    l->io.submit([lp] {
+    if (stopped) break;
+    l->io.submit([lp = l, token = listener_token()]() mutable {
       asio::error_code ec;
       lp->acceptor.close(ec);
+      lp.reset();
+      token.reset();  // last: what `done` wakes up may destroy the server
     });
   }
-  for (auto& h : h3_listeners_) h->stop();
+  for (auto& h : h3_listeners_)
+    if (!stopped) h->stop(listener_token());
 
   struct StopState {
     std::mutex mu;
     bool fired = false;
-    std::function<void()> done;
     std::shared_ptr<asio::steady_timer> timer;
   };
   auto st = std::make_shared<StopState>();
-  st->done = std::move(done);
   auto& io = core_->engine->at(0);
   std::weak_ptr<ServerCore> weak_core = core_;
   std::weak_ptr<Engine> weak_engine = core_->engine;
@@ -408,20 +429,18 @@ void Server::stop(double grace, std::function<void()> done) {
   // Cancels the grace timer and clears the idle callback so nothing keeps
   // the ServerCore (and through it the Engine) alive afterwards. It may run
   // after the core is gone (grace timer), so it holds nothing by reference.
-  auto fire = [st, weak_core, weak_engine] {
-    std::function<void()> d;
+  auto fire = [st, finish, weak_core, weak_engine] {
     std::shared_ptr<asio::steady_timer> timer;
     {
       std::lock_guard lk(st->mu);
       if (st->fired) return;
       st->fired = true;
-      d = std::move(st->done);
       timer = std::move(st->timer);
     }
     if (timer)
       if (auto engine = weak_engine.lock()) engine->at(0).submit([timer] { timer->cancel(); });
     if (auto core = weak_core.lock()) core->set_idle_callback(nullptr);
-    if (d) d();
+    finish->release();
   };
   core_->set_idle_callback(fire);
   core_->broadcast(false);
