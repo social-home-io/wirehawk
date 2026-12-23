@@ -39,6 +39,7 @@ class ForwardBody final : public Upload, public std::enable_shared_from_this<For
   void pull(IoThread& io, std::function<void(Payload)> consume) override;
   bool detach_for_retry() override;
   bool early_response() const noexcept override { return true; }
+  void ended() override;
 
  private:
   void on_chunk(Payload chunk, bool eof, Error err);

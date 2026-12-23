@@ -473,8 +473,15 @@ class AsyncStreamResponse(StreamResponse):
             return
         if not self._prepared:
             raise RuntimeError("call prepare() before write_eof()")
+        fields = Headers(trailers).multi_items() if trailers else None
         self._eof = True
-        await self._channel.finish(Headers(trailers).multi_items() if trailers else None)
+        try:
+            await self._channel.finish(fields)
+        except WirehawkError:  # some are a ValueError as well: the response is over
+            raise
+        except (TypeError, ValueError):  # invalid trailers: nothing was sent
+            self._eof = False
+            raise
 
 
 class SyncStreamResponse(StreamResponse):
@@ -513,8 +520,15 @@ class SyncStreamResponse(StreamResponse):
             return
         if not self._prepared:
             raise RuntimeError("call prepare() before write_eof()")
+        fields = Headers(trailers).multi_items() if trailers else None
         self._eof = True
-        self._channel.finish(Headers(trailers).multi_items() if trailers else None)
+        try:
+            self._channel.finish(fields)
+        except WirehawkError:
+            raise
+        except (TypeError, ValueError):
+            self._eof = False
+            raise
 
 
 class Response(StreamResponse):
