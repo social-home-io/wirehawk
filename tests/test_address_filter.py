@@ -6,6 +6,7 @@ Every behaviour is checked on both SyncClient and AsyncClient (the ``kind`` fixt
 from __future__ import annotations
 
 import asyncio
+import errno
 import http.server
 import ipaddress
 import socket
@@ -14,7 +15,7 @@ import struct
 import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
-from contextlib import asynccontextmanager, contextmanager, suppress
+from contextlib import ExitStack, asynccontextmanager, contextmanager, suppress
 from dataclasses import replace
 from typing import Any
 
@@ -1052,7 +1053,51 @@ async def test_blocked_pin_group_does_not_stop_later_groups(serve, pki, kind: st
             assert c.connections() == 1
 
 
-async def test_failed_dial_fails_only_requests_with_that_pin(kind: str) -> None:
+def test_retry_port_in_use(retry_port_in_use) -> None:
+    """A port that another process has on the second address costs an attempt, not the test."""
+    other = second_loopback()
+    family = socket.AF_INET6 if ":" in other else socket.AF_INET
+    tried: list[socket.socket] = []
+
+    def setup(stack: ExitStack) -> int:
+        first = stack.enter_context(socket.socket())
+        first.bind(("127.0.0.1", 0))
+        port = first.getsockname()[1]
+        tried.append(first)
+        if len(tried) == 1:
+            competitor.bind((other, port))
+            competitor.listen()
+        return stack.enter_context(peer_server(other, port))
+
+    with socket.socket(family, socket.SOCK_STREAM) as competitor:
+        with retry_port_in_use(setup) as port:
+            assert len(tried) == 2
+            assert tried[0].fileno() == -1  # the failed attempt is undone
+            assert tried[1].getsockname()[1] == port != competitor.getsockname()[1]
+        assert tried[1].fileno() == -1
+
+
+@pytest.mark.parametrize(("code", "attempts"), [(errno.EADDRINUSE, 16), (errno.EACCES, 1)])
+def test_retry_port_in_use_reports_a_lasting_error(retry_port_in_use, code: int, attempts: int) -> None:
+    calls: list[int] = []
+
+    def setup(stack: ExitStack) -> None:
+        calls.append(1)
+        raise OSError(code, "bind")
+
+    with pytest.raises(OSError) as info, retry_port_in_use(setup):
+        pytest.fail("the setup never succeeded")
+    assert info.value.errno == code and len(calls) == attempts
+
+
+def test_retry_port_in_use_leaves_errors_of_the_test_alone(retry_port_in_use) -> None:
+    calls: list[int] = []
+    with pytest.raises(OSError), retry_port_in_use(lambda stack: calls.append(1)):
+        raise OSError(errno.EADDRINUSE, "from the test")
+    assert len(calls) == 1
+
+
+async def test_failed_dial_fails_only_requests_with_that_pin(retry_port_in_use, kind: str) -> None:
     """Concurrent requests pinned to different addresses are dialled, and fail, separately."""
     other = second_loopback()
     calls: list[int] = []
@@ -1063,20 +1108,23 @@ async def test_failed_dial_fails_only_requests_with_that_pin(kind: str) -> None:
             calls.append(1)
             return ["127.0.0.1"] if len(calls) == 1 else [other]  # only the first gets the dead one
 
-    # Reserve the unused endpoint without listening so another worker cannot serve it.
-    with socket.socket() as refused:
+    def setup(stack: ExitStack) -> int:
+        # Reserve the unused endpoint without listening so another worker cannot serve it.
+        refused = stack.enter_context(socket.socket())
         refused.bind(("127.0.0.1", 0))
-        with peer_server(other, refused.getsockname()[1]) as port:
-            async with driver(kind, resolver=resolver, timeout=Timeout(connect=2, pool=3)) as c:
+        return stack.enter_context(peer_server(other, refused.getsockname()[1]))
 
-                async def one() -> str:
-                    try:
-                        return (await c.get(f"http://mix.test:{port}/")).text
-                    except (ConnectError, ConnectTimeout):
-                        # A bound, non-listening socket can time out instead of refusing the dial.
-                        return "failed"
+    with retry_port_in_use(setup) as port:
+        async with driver(kind, resolver=resolver, timeout=Timeout(connect=2, pool=3)) as c:
 
-                results = await asyncio.gather(*(one() for _ in range(3)))
+            async def one() -> str:
+                try:
+                    return (await c.get(f"http://mix.test:{port}/")).text
+                except (ConnectError, ConnectTimeout):
+                    # A bound, non-listening socket can time out instead of refusing the dial.
+                    return "failed"
+
+            results = await asyncio.gather(*(one() for _ in range(3)))
     assert sorted(results) == sorted([other, other, "failed"])
 
 

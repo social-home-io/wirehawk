@@ -8,7 +8,7 @@ import shutil
 import socket
 import ssl
 from collections.abc import Iterator
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -104,7 +104,10 @@ def accepts(address: str, port: int) -> bool:
 
 @contextmanager
 def reserved_ipv4_port() -> Iterator[int]:
-    """A port nothing listens on over IPv4: no parallel test can take it, nor can a server bind it."""
+    """A port nothing listens on over IPv4: no parallel test can take it, nor can a server bind it.
+
+    Over IPv6 it may be taken: start the server through ``retry_port_in_use``.
+    """
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         yield s.getsockname()[1]
@@ -204,15 +207,20 @@ def test_all_interfaces(host: str, ipv4_client: str) -> None:
 
 @needs_ipv6
 @pytest.mark.parametrize("host", ["", "::"])
-def test_ipv6_only_wildcard(host: str) -> None:
-    with reserved_ipv4_port() as port, running(config(ListenConfig(host=host, port=port, ipv6_only=True))):
+def test_ipv6_only_wildcard(retry_port_in_use, host: str) -> None:
+    def setup(stack: ExitStack) -> int:
+        port = stack.enter_context(reserved_ipv4_port())
+        stack.enter_context(running(config(ListenConfig(host=host, port=port, ipv6_only=True))))
+        return port
+
+    with retry_port_in_use(setup) as port:
         assert accepts("::1", port)
         assert not accepts("127.0.0.1", port)
 
 
 @needs_ipv6
 @pytest.mark.parametrize("ipv6_only", [True, False])
-def test_ipv6_only_covers_http3(pki, ipv6_only: bool) -> None:
+def test_ipv6_only_covers_http3(retry_port_in_use, pki, ipv6_only: bool) -> None:
     cfg = ClientConfig(
         trust_env=False,
         http3=True,
@@ -220,35 +228,48 @@ def test_ipv6_only_covers_http3(pki, ipv6_only: bool) -> None:
         tls=TLSConfig(verify=False, check_hostname=False),
         timeout=Timeout(connect=1),
     )
-    with reserved_ipv4_quic_port() if ipv6_only else nullcontext(0) as reserved:
+
+    def setup(stack: ExitStack) -> SyncServer:
+        reserved = stack.enter_context(reserved_ipv4_quic_port()) if ipv6_only else 0
         listen = ListenConfig(host="::", port=reserved, tls=pki.server_tls(), http3=True, ipv6_only=ipv6_only)
-        with running(config(listen)) as server, SyncClient(config=cfg) as client:
-            port = server.addresses[0].port
-            assert client.get(f"https://[::1]:{port}/").text == "::1"
-            assert accepts("127.0.0.1", port) is not ipv6_only
-            if ipv6_only:
-                with pytest.raises(TransportError):
-                    client.get(f"https://127.0.0.1:{port}/")
-            else:
-                assert client.get(f"https://127.0.0.1:{port}/").text == "127.0.0.1"
+        return stack.enter_context(running(config(listen)))
+
+    with retry_port_in_use(setup) as server, SyncClient(config=cfg) as client:
+        port = server.addresses[0].port
+        assert client.get(f"https://[::1]:{port}/").text == "::1"
+        assert accepts("127.0.0.1", port) is not ipv6_only
+        if ipv6_only:
+            with pytest.raises(TransportError):
+                client.get(f"https://127.0.0.1:{port}/")
+        else:
+            assert client.get(f"https://127.0.0.1:{port}/").text == "127.0.0.1"
 
 
 @needs_ipv6
-def test_ipv6_only_address(pki) -> None:
-    with reserved_ipv4_quic_port() as port:
+def test_ipv6_only_address(retry_port_in_use, pki) -> None:
+    def setup(stack: ExitStack) -> int:
+        port = stack.enter_context(reserved_ipv4_quic_port())
         listen = ListenConfig(host="::1", port=port, tls=pki.server_tls(), http3=True, ipv6_only=True)
-        with running(config(listen)):
-            assert accepts("::1", port)
-            assert not accepts("127.0.0.1", port)
+        stack.enter_context(running(config(listen)))
+        return port
+
+    with retry_port_in_use(setup) as port:
+        assert accepts("::1", port)
+        assert not accepts("127.0.0.1", port)
 
 
 @needs_ipv6
-def test_ipv6_only_name(names) -> None:
+def test_ipv6_only_name(retry_port_in_use, names) -> None:
     names["both.test"] = ["127.0.0.1", "::1"]
-    with reserved_ipv4_port() as port:
-        with running(config(ListenConfig(host="both.test", port=port, ipv6_only=True))):
-            assert accepts("::1", port)
-            assert not accepts("127.0.0.1", port)
+
+    def setup(stack: ExitStack) -> int:
+        port = stack.enter_context(reserved_ipv4_port())
+        stack.enter_context(running(config(ListenConfig(host="both.test", port=port, ipv6_only=True))))
+        return port
+
+    with retry_port_in_use(setup) as port:
+        assert accepts("::1", port)
+        assert not accepts("127.0.0.1", port)
 
 
 def test_ipv6_only_name_without_ipv6(names) -> None:
