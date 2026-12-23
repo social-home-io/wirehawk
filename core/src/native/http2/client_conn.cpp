@@ -451,21 +451,32 @@ void H2ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
   prd.read_callback = cb_read;
   s->out_eof = !r.upload;
   bool with_body = r.upload || (r.has_body && r.body.size > 0);
-  if (with_body && !r.upload) s->out.push(r.body, nullptr);
+  const bool whole = with_body && !r.upload;
   int32_t id = nghttp2_submit_request2(ng_, nullptr, nv.data(), nv.size(), with_body ? &prd : nullptr, nullptr);
   if (id < 0) {
     retry_or_fail(pr, Error::make(ErrorKind::closed, "http2 submit failed: " + h2::error_string(id)), true);
     return;
   }
   s->id = id;
+  std::weak_ptr<H2ClientConn> weak = self();
+  if (whole) {
+    pr->body_starts();
+    // The end of the body was written, or can't be: the server speaks next.
+    s->out.push(r.body, [weak, id](Error) {
+      auto c = weak.lock();
+      auto* st = c && !c->closed_ ? c->find(id) : nullptr;
+      if (!st || !st->pr || st->pr->done()) return;
+      st->pr->body_sent();
+      st->pr->arm_read_deadline();
+    });
+  }
   streams_.emplace(id, std::move(s));
   idle_since = Clock::now();
 
-  std::weak_ptr<H2ClientConn> weak = self();
   pr->deadline.on_expire([weak, id] {
     if (auto c = weak.lock()) c->on_timeout(id);
   });
-  pr->deadline.expire_after(std::max(r.read_timeout, r.has_body ? r.write_timeout : 0.0));
+  pr->deadline.expire_after(with_body ? std::max(r.read_timeout, r.write_timeout) : r.read_timeout);
   pr->set_abort([weak, id] {
     if (auto c = weak.lock()) c->cancel_stream(id);
   });
@@ -524,8 +535,10 @@ void H2ClientConn::on_frame_send(const nghttp2_frame* f) {
   if (!s || !s->pr) return;
   if (f->hd.type == NGHTTP2_HEADERS) s->pr->sent_any = true;
   if (f->hd.type != NGHTTP2_DATA || s->pr->done()) return;
-  if (s->pr->held_back() && (s->request_sent() || s->pr->producing()))
-    s->pr->deadline.clear();
+  // The last frame of an upload has no data. That of a complete body has: its
+  // deadline runs until the frame is written.
+  if (s->request_sent() || (s->pr->held_back() && s->pr->producing()))
+    s->pr->arm_read_deadline();
   else
     s->pr->deadline.expire_after(std::max(s->pr->req.read_timeout, s->pr->req.write_timeout));
 }

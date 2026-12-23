@@ -158,8 +158,8 @@ H1ClientConn::~H1ClientConn() = default;
 void H1ClientConn::start() {
   // write_timeout bounds a stalled upload, not the whole request: every bit
   // of progress re-arms it. Once the final response head arrived (an early
-  // answer) the exchange is a read: reads re-arm the read timeout, and upload
-  // progress re-arms max(read, write) timeout, so a server that answered
+  // answer) the exchange is a read as well: until the body is out, reads and
+  // upload progress re-arm max(read, write) timeout, so a server that answered
   // early and is still consuming the body is not timed out for its silence;
   // when both directions stall the read timeout is reported. A disabled read
   // timeout stays disabled.
@@ -289,6 +289,7 @@ void H1ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
   if (cur_->req.has_body && cur_->req.body.size) bufs.emplace_back(cur_->req.body.data, cur_->req.body.size);
   cur_->sent_any = true;
   writing_ = true;
+  if (cur_->req.has_body && !cur_->req.upload) cur_->body_starts();
   auto self = std::static_pointer_cast<H1ClientConn>(shared_from_this());
   auto pr_keep = cur_;
   t_->write(bufs, [self, pr_keep](const asio::error_code& ec, size_t) {
@@ -306,6 +307,7 @@ void H1ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
       return;
     }
     if (!pr_keep->done()) {
+      pr_keep->body_sent();
       self->expect_response();
       self->write_deadline_ = false;
     }
@@ -362,6 +364,7 @@ void H1ClientConn::write_failed(Error e) {
   write_deadline_ = false;
   auto pr = cur_;
   if (pr->done()) return;
+  pr->body_sent();
   expect_response();
   // A streamed response held back for the upload: the caller has to read it,
   // or reading would pause for good once enough of it is queued.

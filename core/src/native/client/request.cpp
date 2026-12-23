@@ -194,6 +194,7 @@ bool PendingRequest::deliver_head(int status, Headers headers, const char* versi
 
 void PendingRequest::upload_complete() {
   upload_complete_ = true;
+  sending_ = false;
   if (resp_ && req.stream && !finished_) fire({});
 }
 

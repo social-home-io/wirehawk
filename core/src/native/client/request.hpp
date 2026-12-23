@@ -161,7 +161,7 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   // No more of the body will be sent: a streamed response may go to the caller.
   void upload_complete();
   // About to be sent again, body included.
-  void restart_upload() { upload_complete_ = producing_ = held_back_ = false; }
+  void restart_upload() { upload_complete_ = producing_ = sending_ = held_back_ = false; }
   // The producer of the upload was asked for a chunk and hasn't answered yet.
   bool producing() const noexcept { return producing_; }
   // The caller is slow, so the server may be unable to send more: its silence
@@ -169,17 +169,25 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   void hold_back() noexcept { held_back_ = true; }
   bool release() noexcept { return std::exchange(held_back_, false); }
   bool held_back() const noexcept { return held_back_; }
+  // A complete body starts to go out, or has gone out. Chunks of an upload
+  // are tracked by await_write() and await_producer().
+  void body_starts() noexcept { sending_ = true; }
+  void body_sent() noexcept { sending_ = false; }
   // The server speaks next, or nobody has to. Only the total deadline bounds
   // the producer, unless the caller already has the response
-  // (Upload::early_response()) and waits for the server.
+  // (Upload::early_response()) and waits for the server. While a part of the
+  // body goes out the exchange is a write as well: the longer timeout holds.
   void arm_read_deadline() {
     if (held_back_ || (producing_ && !(req.stream && req.upload->early_response() && head_delivered())))
       deadline.clear();
+    else if (sending_ && req.read_timeout > 0)
+      deadline.expire_after(std::max(req.read_timeout, req.write_timeout));
     else
       deadline.expire_after(req.read_timeout);
   }
   void await_producer() {
     producing_ = true;
+    sending_ = false;
     arm_read_deadline();
   }
   // Bytes of the response arrived: wait this long for the next ones. Not while
@@ -189,11 +197,12 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
     if (!held_back_) arm_read_deadline();
   }
   // The upload has ended: the server speaks next.
-  void producer_done() { producing_ = false; }
+  void producer_done() { producing_ = sending_ = false; }
   // A chunk of the upload goes out now. After an early answer the exchange is
   // a read as well, and the longer one of the two timeouts holds.
   void await_write() {
     producing_ = false;
+    sending_ = true;
     deadline.expire_after(head_delivered() ? std::max(req.read_timeout, req.write_timeout) : req.write_timeout);
   }
   bool deliver_data(const char* data, size_t n);
@@ -256,6 +265,7 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   bool finished_ = false;
   bool upload_complete_ = false;
   bool producing_ = false;
+  bool sending_ = false;
   bool held_back_ = false;
   bool fired_ = false;
   bool cancelled_ = false;

@@ -1021,6 +1021,11 @@ def early(serve: Any, pki: Any, seen: Seen) -> Iterator[Any]:
             await asyncio.sleep(0.02)
         return resp
 
+    @app.post("/stuck")
+    async def stuck(request: AsyncRequest) -> AsyncStreamResponse:
+        await asyncio.sleep(0.3)  # until the upload can't go on
+        return await silent(request)
+
     @app.post("/late")
     async def late(request: AsyncRequest) -> Response:
         return Response(text=f"got {len(await request.read())}")
@@ -1067,7 +1072,10 @@ def test_silence_after_an_early_answer(serve, form, pki, early, version):
 
 @pytest.mark.parametrize(("read", "write"), [(0.5, 1.3), (1.3, 0.5)])
 @pytest.mark.parametrize("version", ["h1", "h2", "h3"])
-def test_an_upstream_that_neither_reads_nor_speaks_after_an_early_answer(serve, form, pki, early, version, read, write):
+@pytest.mark.parametrize("path", ["/silent", "/stuck"])
+def test_an_upstream_that_neither_reads_nor_speaks_after_an_early_answer(
+    serve, form, pki, early, version, read, write, path
+):
     """The upload is stuck in the middle of a chunk: the longer one of the two timeouts holds."""
     config = replace(protocol(pki, version), timeout=Timeout(read=read, write=write))
     size = 1 << 28
@@ -1077,7 +1085,7 @@ def test_an_upstream_that_neither_reads_nor_speaks_after_an_early_answer(serve, 
             while True:
                 s.sendall(b"x" * 65536)
 
-    with uploading(serve, form, early, config, "/silent", size) as (s, answer):
+    with uploading(serve, form, early, config, path, size) as (s, answer):
         sender = threading.Thread(target=send)
         sender.start()
         start = time.monotonic()

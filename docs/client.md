@@ -309,11 +309,14 @@ on one thread.
 
 ## Timeouts
 
-`Timeout(connect=10, read=30, write=30, pool=30)` sets a limit for each phase
-(`read` is the longest gap between response bytes, not the whole download, and
+`Timeout(connect=10, read=30, write=30, pool=30)` sets a limit for each phase.
+`read` is the longest gap between response bytes, not the whole download, and
 it doesn't run while a slow reader of a streamed body holds the server back.
 Neither `read` nor `write` runs while the client waits for the next chunk of an
-iterator passed as `content=`; only `total` does);
+iterator passed as `content=`; only `total` does. If the server answers before
+it has taken the whole body, the longer one of `read` and `write` bounds each
+stall until the body is sent.
+
 `None` turns a phase off, and so does anything over a year. `total`
 (off by default) is one deadline for the whole request: waiting for a
 connection, connecting, connect retries, redirects and auth round trips, the

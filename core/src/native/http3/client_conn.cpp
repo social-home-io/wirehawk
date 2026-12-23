@@ -272,7 +272,12 @@ bool H3ClientConn::setup_h3() {
         cs->unacked -= std::min<uint64_t>(n, cs->unacked);
         if (!cs->unacked) {
           cs->body = {};  // no retransmissions need this buffer after the final ACK
-          C(ud)->pull_upload(sid);
+          if (cs->pr->req.upload) {
+            C(ud)->pull_upload(sid);
+          } else {
+            cs->pr->body_sent();
+            cs->expect_response();
+          }
         }
       }
       return 0;
@@ -416,15 +421,11 @@ int H3ClientConn::cb_recv_stream_data(ngtcp2_conn* conn, uint32_t flags, int64_t
 int H3ClientConn::cb_acked_stream_data_offset(ngtcp2_conn*, int64_t sid, uint64_t, uint64_t datalen, void* ud, void*) {
   auto* c = C(ud);
   if (c->h3_ && nghttp3_conn_add_ack_offset(c->h3_, sid, datalen) != 0) return NGTCP2_ERR_CALLBACK_FAILURE;
-  // Upload progress: the write timeout bounds a stall, not the whole body.
+  // Upload progress: the timeouts bound a stall, not the whole body. Header
+  // ACKs must not extend the deadline before a part of it is handed off.
   if (auto it = c->streams_.find(sid); it != c->streams_.end()) {
     auto& cs = *it->second;
-    if (!cs.finished && !cs.head_delivered && !cs.body.empty()) {
-      const auto& req = cs.pr->req;
-      // Header ACKs must not extend the deadline before a chunk is handed off.
-      if (req.upload && !cs.unacked) return 0;
-      if (req.read_timeout > 0) cs.pr->deadline.expire_after(req.read_timeout + req.write_timeout);
-    }
+    if (!cs.finished && cs.unacked && !cs.pr->held_back()) cs.pr->arm_read_deadline();
   }
   return 0;
 }
@@ -656,12 +657,12 @@ nghttp3_ssize H3ClientConn::h3_read_data(nghttp3_conn*, int64_t, nghttp3_vec* ve
   auto* cs = static_cast<CStream*>(sud);
   if (cs && cs->pr->req.upload && !cs->upload_eof) {
     if (cs->body_handed || cs->body.empty()) return NGHTTP3_ERR_WOULDBLOCK;
-    cs->unacked = cs->body.size;
   } else {
     *pflags |= NGHTTP3_DATA_FLAG_EOF;
   }
   if (!cs || cs->body_handed || cs->body.empty() || veccnt == 0) return 0;
   cs->body_handed = true;
+  cs->unacked = cs->body.size;
   vec[0].base = reinterpret_cast<uint8_t*>(const_cast<char*>(cs->body.data));
   vec[0].len = cs->body.size;
   return 1;
@@ -785,10 +786,8 @@ void H3ClientConn::open_stream(std::shared_ptr<PendingRequest> pr) {
     s->fail_stream(sp, Error::make(ErrorKind::timeout, "HTTP/3 read timeout", ErrorDetail::read_timeout));
     s->reset_stream(sid, NGHTTP3_H3_REQUEST_CANCELLED);
   });
-  if (req.read_timeout > 0)
-    pr->deadline.expire_after(req.read_timeout + (req.has_body ? req.write_timeout : 0));
-  else
-    pr->deadline.clear();
+  if (!cs->body.empty()) pr->body_starts();
+  pr->arm_read_deadline();
   pr->set_abort([w, sid] {
     auto s = w.lock();
     if (!s) return;
