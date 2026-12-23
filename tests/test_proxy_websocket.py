@@ -99,8 +99,11 @@ class Upstream:
 
 
 @pytest.fixture
-def upstream() -> Upstream:
-    return Upstream()
+def upstream() -> Iterator[Upstream]:
+    upstream = Upstream()
+    yield upstream
+    # The application holds this object and the requests hold the server: neither would ever be freed.
+    upstream.handshakes.clear()
 
 
 @pytest.fixture
