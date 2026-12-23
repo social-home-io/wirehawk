@@ -89,7 +89,7 @@ struct H1ClientCallbacks {
       c->cur_->set_on_drain([weak] {
         if (auto s = std::static_pointer_cast<H1ClientConn>(weak.lock())) {
           if (s->cur_ && s->cur_->release()) {
-            s->expect_response();
+            s->cur_->arm_deadline();
             s->do_read();
           }
         }
@@ -156,23 +156,12 @@ H1ClientConn::H1ClientConn(std::shared_ptr<Transport> t, std::shared_ptr<const T
 H1ClientConn::~H1ClientConn() = default;
 
 void H1ClientConn::start() {
-  // write_timeout bounds a stalled upload, not the whole request: every bit
-  // of progress re-arms it. Once the final response head arrived (an early
-  // answer) the exchange is a read as well: until the body is out, reads and
-  // upload progress re-arm max(read, write) timeout, so a server that answered
-  // early and is still consuming the body is not timed out for its silence;
-  // when both directions stall the read timeout is reported.
+  // The write timeout bounds a stalled upload, not the whole request: every
+  // bit of progress re-arms it.
   std::weak_ptr<ClientConn> weak = shared_from_this();
   t_->set_write_progress([weak] {
     auto s = std::static_pointer_cast<H1ClientConn>(weak.lock());
-    if (!s || !s->writing_ || !s->cur_ || s->cur_->done()) return;
-    const ClientRequest& req = s->cur_->req;
-    if (!s->head_done_) {
-      s->cur_->deadline.expire_after(req.write_timeout);
-      s->write_deadline_ = true;
-    } else {
-      s->cur_->arm_write_deadline();
-    }
+    if (s && s->writing_ && s->cur_ && !s->cur_->done()) s->cur_->arm_deadline();
   });
   do_read();
 }
@@ -268,13 +257,8 @@ void H1ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
     auto s = std::static_pointer_cast<H1ClientConn>(weak.lock());
     auto p = wpr.lock();
     if (!s || !p || s->cur_ != p) return;
-    s->fail_current(s->write_error_ && !s->got_bytes_ ? s->write_error_
-                    : s->write_deadline_              ? Error::make(ErrorKind::timeout, "write timeout", ErrorDetail::write_timeout)
-                               : Error::make(ErrorKind::timeout, "read timeout", ErrorDetail::read_timeout),
-                    true);
+    s->fail_current(s->write_error_ && !s->got_bytes_ ? s->write_error_ : p->timeout_error(), true);
   });
-  cur_->deadline.expire_after(cur_->req.write_timeout);
-  write_deadline_ = true;
   // Cancelled by the application: the response can no longer be skipped
   // reliably, so the connection goes (and frees its pool slot).
   cur_->set_abort([weak, wpr] {
@@ -288,7 +272,8 @@ void H1ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
   if (cur_->req.has_body && cur_->req.body.size) bufs.emplace_back(cur_->req.body.data, cur_->req.body.size);
   cur_->sent_any = true;
   writing_ = true;
-  if (cur_->req.has_body && !cur_->req.upload) cur_->body_starts();
+  cur_->request_starts();
+  cur_->arm_deadline();
   auto self = std::static_pointer_cast<H1ClientConn>(shared_from_this());
   auto pr_keep = cur_;
   t_->write(bufs, [self, pr_keep](const asio::error_code& ec, size_t) {
@@ -306,9 +291,8 @@ void H1ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
       return;
     }
     if (!pr_keep->done()) {
-      pr_keep->body_sent();
-      self->expect_response();
-      self->write_deadline_ = false;
+      pr_keep->request_sent();
+      pr_keep->arm_deadline();
     }
   });
   do_read();
@@ -330,9 +314,9 @@ void H1ClientConn::pull_upload() {
       if (ec) {
         s->write_failed(Error::make(ErrorKind::closed, "upload failed: " + ec.message()));
       } else if (eof) {
-        s->writing_ = s->write_deadline_ = false;
+        s->writing_ = false;
         pr->upload_complete();
-        s->expect_response();
+        pr->arm_deadline();
       } else {
         s->pull_upload();
       }
@@ -360,25 +344,15 @@ void H1ClientConn::write_failed(Error e) {
   keep_alive_ = false;
   write_error_ = std::move(e);
   t_->stop_sending();
-  write_deadline_ = false;
   auto pr = cur_;
-  if (pr->done()) return;
-  pr->body_sent();
-  expect_response();
-  // A streamed response held back for the upload: the caller has to read it,
-  // or reading would pause for good once enough of it is queued.
-  pr->upload_complete();
-}
-
-void H1ClientConn::expect_response() {
-  if (!writing_ || cur_->producing()) cur_->arm_read_deadline();
+  if (!pr->done()) pr->upload_dropped();
 }
 
 void H1ClientConn::do_read() {
   if (reading_ || closed_) return;
   if (cur_ && cur_->head_delivered() && !cur_->wants_more()) {
     cur_->hold_back();
-    expect_response();
+    cur_->arm_deadline();
     return;
   }
   reading_ = true;
@@ -430,7 +404,6 @@ void H1ClientConn::on_read(const asio::error_code& ec, size_t n) {
   if (!cur_->done()) {
     // The server answers, possibly before the upload finished.
     cur_->server_spoke();
-    write_deadline_ = false;
   }
   llhttp_errno_t err = llhttp_execute(&parser_, rbuf_.get(), n);
   if (err == HPE_PAUSED) {

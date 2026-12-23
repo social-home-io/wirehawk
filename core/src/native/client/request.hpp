@@ -169,45 +169,50 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   void hold_back() noexcept { held_back_ = true; }
   bool release() noexcept { return std::exchange(held_back_, false); }
   bool held_back() const noexcept { return held_back_; }
-  // A complete body starts to go out, or has gone out. Chunks of an upload
-  // are tracked by await_write() and await_producer().
-  void body_starts() noexcept { sending_ = true; }
-  void body_sent() noexcept { sending_ = false; }
-  // The server speaks next, or nobody has to. Only the total deadline bounds
-  // the producer, unless the caller already has the response
-  // (Upload::early_response()) and waits for the server. While a part of the
-  // body goes out, that is what the deadline bounds.
-  void arm_read_deadline() {
-    if (held_back_ || (producing_ && !(req.stream && req.upload->early_response() && head_delivered())))
-      deadline.clear();
-    else if (sending_)
+  // The request starts to go out, or has gone out, with its body if that is
+  // complete. Chunks of an upload are tracked by await_write() and
+  // await_producer().
+  void request_starts() noexcept { sending_ = true; }
+  void request_sent() noexcept { sending_ = false; }
+  bool sending() const noexcept { return sending_; }
+  // Arms the deadline for what the exchange waits for now. While a part of the
+  // body goes out, that is the server taking it. Otherwise the server speaks
+  // next, or nobody has to: only the total deadline bounds the producer, unless
+  // the caller already has the response and waits for the server.
+  void arm_deadline() {
+    if (sending_)
       arm_write_deadline();
+    else if (held_back_ || (producing_ && !with_caller()))
+      deadline.clear();
     else
       deadline.expire_after(req.read_timeout);
   }
   void await_producer() {
     producing_ = true;
     sending_ = false;
-    arm_read_deadline();
+    arm_deadline();
   }
   // Bytes of the response arrived: wait this long for the next ones. Not while
   // the caller gets the response only after the upload: the producer decides.
   // What arrives while the caller is slow changes nothing.
   void server_spoke() {
-    if (!held_back_) arm_read_deadline();
+    if (!held_back_) arm_deadline();
   }
   // The upload has ended: the server speaks next.
   void producer_done() { producing_ = sending_ = false; }
-  // A part of the body goes out. After an early answer the exchange is a read
-  // as well, and the longer one of the two timeouts holds.
-  void arm_write_deadline() {
-    deadline.expire_after(head_delivered() ? std::max(req.read_timeout, req.write_timeout) : req.write_timeout);
+  // The server takes no more of the body, and the rest never goes out.
+  void upload_dropped() {
+    producer_done();
+    arm_deadline();
+    // A streamed response held back for the upload: the caller has to read it,
+    // or reading would pause for good once enough of it is queued.
+    upload_complete();
   }
   // A chunk of the upload goes out now.
   void await_write() {
     producing_ = false;
     sending_ = true;
-    arm_write_deadline();
+    arm_deadline();
   }
   // What an expired deadline of this request means.
   Error timeout_error() const {
@@ -259,6 +264,20 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   // again after a quiet interval.
   static constexpr uint64_t kBulkBytes = 256 * 1024;
   static constexpr double kBulkInterval = 1;  // seconds
+
+  // The caller was given the response, which is not held back for the upload.
+  bool with_caller() const {
+    return req.stream && head_delivered() && (!req.upload || upload_complete_ || req.upload->early_response());
+  }
+  void arm_write_deadline() {
+    const double read = req.read_timeout, write = req.write_timeout;
+    if (!head_delivered())
+      deadline.expire_after(write);
+    else if ((held_back_ && with_caller()) || read <= 0 || write <= 0)
+      deadline.clear();  // the caller is slow, or one of the two is off
+    else
+      deadline.expire_after(std::max(read, write));  // the exchange is a read as well
+  }
 
   void fire(Error err);
   void count_bulk(size_t n);

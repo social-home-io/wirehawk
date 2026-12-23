@@ -75,13 +75,15 @@ def _phase(seconds: float | None) -> float:
 
 @dataclass(frozen=True, slots=True)
 class Timeout:
-    """Timeouts in seconds. ``None`` disables a timeout.
+    """Timeouts in seconds. ``None`` disables a timeout, and so does 0 for ``read`` and ``write``.
 
-    ``read`` bounds each gap between response bytes and ``write`` each stall
-    of the request upload; neither bounds the whole request. If the server
-    answers before it has taken the whole request body, the longer one of the
-    two bounds each stall until the body is sent: a server that is still
-    reading the body is not timed out for its silence.
+    ``write`` bounds each stall while the request and its body go out
+    (:class:`~wirehawk.WriteTimeout`), ``read`` each gap between response
+    bytes after that (:class:`~wirehawk.ReadTimeout`); neither bounds the
+    whole request. If the server answers before it has taken the whole body,
+    the longer one of the two bounds each stall until the body is sent
+    (``ReadTimeout``), or none does if one of them is disabled: a server that
+    is still reading the body is not timed out for its silence.
 
     ``total`` (off by default, like aiohttp's ``ClientTimeout(total=)``) is one
     deadline for the whole request: waiting for a connection, connecting,

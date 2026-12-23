@@ -185,11 +185,11 @@ bool PendingRequest::deliver_head(int status, Headers headers, const char* versi
     // The caller drives the producer until this callback fires. An early
     // head must not end an upload while the peer still wants its body.
     if (!req.upload || upload_complete_ || req.upload->early_response()) {
-      if (producing_) arm_read_deadline();  // from now on the caller waits for the server
+      if (producing_) arm_deadline();  // from now on the caller waits for the server
       fire({});
     }
   }
-  if (sending_ && !finished_ && !held_back_) arm_write_deadline();  // the longer timeout from now on
+  if (sending_ && !finished_) arm_deadline();  // the longer timeout from now on
   return true;
 }
 

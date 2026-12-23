@@ -34,16 +34,13 @@ struct CStream {
   bool body_handed = false;
   size_t unacked = 0;
   bool upload_eof = false;
+  bool stopped = false;  // the server wants no more of the body (STOP_SENDING)
   Headers headers;
   int status = 0;
   size_t hdr_bytes = 0;
   bool head_delivered = false;
   bool finished = false;  // pr has been completed or failed
   size_t credit_owed = 0;  // received, but not yet returned to the stream's window
-  // Not while a chunk of an upload goes out: its deadline runs.
-  void expect_response() {
-    if (!pr->req.upload || upload_eof || pr->producing()) pr->arm_read_deadline();
-  }
   bool drain_hooked = false;
   // The QUIC stream is closed, but nghttp3 still holds the response: it waits
   // for the QPACK encoder stream. nghttp3 keeps a pointer to this object until
@@ -277,8 +274,8 @@ bool H3ClientConn::setup_h3() {
           if (cs->pr->req.upload) {
             C(ud)->pull_upload(sid);
           } else {
-            cs->pr->body_sent();
-            cs->expect_response();
+            cs->pr->request_sent();
+            cs->pr->arm_deadline();
           }
         }
       }
@@ -427,7 +424,7 @@ int H3ClientConn::cb_acked_stream_data_offset(ngtcp2_conn*, int64_t sid, uint64_
   // ACKs must not extend the deadline before a part of it is handed off.
   if (auto it = c->streams_.find(sid); it != c->streams_.end()) {
     auto& cs = *it->second;
-    if (!cs.finished && cs.unacked && !cs.pr->held_back()) cs.pr->arm_read_deadline();
+    if (!cs.finished && cs.unacked) cs.pr->arm_deadline();
   }
   return 0;
 }
@@ -467,11 +464,9 @@ int H3ClientConn::cb_stream_stop_sending(ngtcp2_conn*, int64_t sid, uint64_t, vo
 
 int H3ClientConn::cb_recv_stop_sending(ngtcp2_conn*, int64_t sid, uint64_t, void* ud, void*) {
   auto* c = C(ud);
-  // The server wants no more of the body, and the rest never goes out.
-  if (auto it = c->streams_.find(sid); it != c->streams_.end() && !it->second->finished) {
-    auto& pr = *it->second->pr;
-    pr.body_sent();
-    if (!pr.held_back()) pr.arm_read_deadline();
+  if (auto it = c->streams_.find(sid); it != c->streams_.end() && !it->second->finished && !it->second->stopped) {
+    it->second->stopped = true;
+    it->second->pr->upload_dropped();
   }
   return 0;
 }
@@ -593,7 +588,7 @@ int H3ClientConn::h3_recv_data(nghttp3_conn*, int64_t sid, const uint8_t* data, 
     return 0;
   }
   if (pr->wants_more()) {
-    if (pr->release()) cs->expect_response();
+    if (pr->release()) cs->pr->arm_deadline();
     c->consume(sid, len);
     ngtcp2_conn_extend_max_stream_offset(c->conn_, sid, std::exchange(cs->credit_owed, 0));
     return 0;
@@ -605,7 +600,7 @@ int H3ClientConn::h3_recv_data(nghttp3_conn*, int64_t sid, const uint8_t* data, 
   // The caller is slow: soon the server may send no more. That silence is not
   // the server's (the drain hook starts the clock again).
   pr->hold_back();
-  cs->expect_response();
+  cs->pr->arm_deadline();
   if (!cs->drain_hooked) {
     cs->drain_hooked = true;
     std::weak_ptr<H3ClientConn> w = c->self();
@@ -619,7 +614,7 @@ int H3ClientConn::h3_recv_data(nghttp3_conn*, int64_t sid, const uint8_t* data, 
         if (s->conn_) ngtcp2_conn_extend_max_stream_offset(s->conn_, sid, sp->credit_owed);
         sp->credit_owed = 0;
         sp->pr->release();
-        if (!sp->pr->done()) sp->expect_response();
+        if (!sp->pr->done()) sp->pr->arm_deadline();
         s->schedule_flush();
       }
     });
@@ -683,21 +678,21 @@ nghttp3_ssize H3ClientConn::h3_read_data(nghttp3_conn*, int64_t, nghttp3_vec* ve
 
 void H3ClientConn::pull_upload(int64_t sid) {
   auto it = streams_.find(sid);
-  if (it == streams_.end() || it->second->finished) return;
+  if (it == streams_.end() || it->second->finished || it->second->stopped) return;
   std::weak_ptr<H3ClientConn> weak = self();
   it->second->pr->await_producer();
   it->second->pr->req.upload->pull(io_, [weak, sid](Payload chunk) {
     auto s = weak.lock();
     if (!s || !s->h3_) return;
     auto it = s->streams_.find(sid);
-    if (it == s->streams_.end() || it->second->finished) return;
+    if (it == s->streams_.end() || it->second->finished || it->second->stopped) return;
     auto& cs = *it->second;
     cs.body = std::move(chunk);
     cs.body_handed = false;
     cs.upload_eof = cs.body.empty();
     if (cs.upload_eof) {
       cs.pr->producer_done();
-      cs.expect_response();
+      cs.pr->arm_deadline();
       cs.pr->upload_complete();
     } else {
       cs.pr->await_write();
@@ -799,8 +794,8 @@ void H3ClientConn::open_stream(std::shared_ptr<PendingRequest> pr) {
     s->fail_stream(sp, sp->pr->timeout_error());
     s->reset_stream(sid, NGHTTP3_H3_REQUEST_CANCELLED);
   });
-  if (!cs->body.empty()) pr->body_starts();
-  pr->arm_read_deadline();
+  if (!cs->body.empty()) pr->request_starts();
+  pr->arm_deadline();
   pr->set_abort([w, sid] {
     auto s = w.lock();
     if (!s) return;
