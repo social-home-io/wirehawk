@@ -906,7 +906,8 @@ def test_exit_with_live_native_threads(_attempt: int) -> None:
 
 
 # stop() from an atexit handler that runs after _core's, which stopped the I/O
-# threads: nobody is left to close the sockets or finish a connection.
+# threads: nobody is left to close the sockets or finish a connection. It must
+# not hang; in most cases it raises, as asyncio.to_thread() no longer works.
 _LATE_STOP_SCRIPT = r"""
 import atexit
 import sys
