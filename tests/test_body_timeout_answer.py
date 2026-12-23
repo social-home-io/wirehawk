@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import socket
+import threading
 import time
 from typing import Any
 
 import pytest
 from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion
-from wirehawk.exceptions import ReadTimeout
+from wirehawk.exceptions import ReadTimeout, WirehawkError
 from wirehawk.web import (
     AccessLogConfig,
     Application,
@@ -44,6 +45,9 @@ CONFIG: dict[str, Any] = {
 }
 
 
+UNUSED = threading.Event()  # of the /slow handler
+
+
 class PassAsync(AsyncMiddleware):
     async def __call__(self, request, handler):
         return await handler(request)
@@ -54,7 +58,14 @@ class PassSync(SyncMiddleware):
         return handler(request)
 
 
-def make_app(sync: bool, mode: ExecutionMode, *, middleware: bool = False) -> tuple[Application, list[int]]:
+def make_app(
+    sync: bool,
+    mode: ExecutionMode,
+    *,
+    middleware: bool = False,
+    timed_out: threading.Event = UNUSED,
+    answer: threading.Event = UNUSED,
+) -> tuple[Application, list[int]]:
     """The application and the statuses its on_response_prepare hook saw."""
     threaded = mode is ExecutionMode.THREADED
     app = Application(middlewares=[PassSync() if threaded else PassAsync()] if middleware else [])
@@ -101,6 +112,32 @@ def make_app(sync: bool, mode: ExecutionMode, *, middleware: bool = False) -> tu
                 resp.write(b"timeout")
             resp.write_eof()
             return resp
+
+        @app.post("/slow")
+        def s_slow(request: SyncRequest) -> Response:
+            try:
+                request.read()
+            except ReadTimeout:
+                timed_out.set()
+                assert answer.wait(5)
+                return Response(status=408, text="slow")
+            return Response(text="read")
+
+        @app.post("/group")
+        def s_group(request: SyncRequest) -> Response:
+            try:
+                request.read()
+            except ReadTimeout as exc:
+                raise ExceptionGroup("one", [exc]) from None
+            return Response()
+
+        @app.post("/mixed")
+        def s_mixed(request: SyncRequest) -> Response:
+            try:
+                request.read()
+            except ReadTimeout as exc:
+                raise ExceptionGroup("two", [exc, ValueError("a bug")]) from None
+            return Response()
 
         @app.post("/outgoing")
         def s_outgoing(request: SyncRequest) -> Response:
@@ -151,6 +188,16 @@ def make_app(sync: bool, mode: ExecutionMode, *, middleware: bool = False) -> tu
             await resp.write_eof()
             return resp
 
+        @app.post("/slow")
+        async def a_slow(request: AsyncRequest) -> Response:
+            try:
+                await request.read()
+            except ReadTimeout:
+                timed_out.set()
+                assert await asyncio.to_thread(answer.wait, 5)
+                return Response(status=408, text="slow")
+            return Response(text="read")
+
         @app.post("/outgoing")
         async def a_outgoing(request: AsyncRequest) -> Response:
             try:
@@ -188,6 +235,12 @@ def stalled_post(srv: Any, path: str, body: bytes = b"abc", head: str = "", late
                 s.sendall(late)
                 late = b""
     return out
+
+
+def setup(version: HTTPVersion, pki: Any) -> tuple[dict[str, Any], ClientConfig]:
+    h3 = version is HTTPVersion.HTTP_3
+    client = ClientConfig(trust_env=False, http_version=version, tls=pki.client_tls(), http3=h3)
+    return ({"tls": pki.server_tls(), "http3": True} if h3 else {}), client
 
 
 def access_line(caplog: pytest.LogCaptureFixture) -> str:
@@ -228,8 +281,7 @@ def test_http1_answer(serve, caplog, sync, mode, middleware, path) -> None:
 async def test_every_version(serve, pki, caplog, version, sync, mode, path) -> None:
     app, hooks = make_app(sync, mode)
     h3 = version is HTTPVersion.HTTP_3
-    tls = {"tls": pki.server_tls(), "http3": True} if h3 else {}
-    client = ClientConfig(trust_env=False, http_version=version, tls=pki.client_tls(), http3=h3)
+    tls, client = setup(version, pki)
     done = asyncio.Event()
 
     async def body() -> Any:
@@ -243,6 +295,56 @@ async def test_every_version(serve, pki, caplog, version, sync, mode, path) -> N
             assert r.status_code == 408
             assert (await c.post("/caught", content=b"x", timeout=5)).text == "read"
     assert hooks == [408, 200]
+    assert errors(caplog) == []
+
+
+@FORMS
+@pytest.mark.parametrize("chunked", [False, True], ids=["length", "chunked"])
+def test_http1_late_bytes_before_the_answer(serve, caplog, sync, mode, chunked) -> None:
+    """The rest of the body and a pipelined request arrive while the handler prepares its answer: never parsed."""
+    timed_out, answer = threading.Event(), threading.Event()
+    app, hooks = make_app(sync, mode, timed_out=timed_out, answer=answer)
+    framing, start, rest = "Content-Length: 10", b"abc", b"defghij"
+    if chunked:
+        framing, start, rest = "Transfer-Encoding: chunked", b"a\r\nabc", b"defghij\r\n0\r\n\r\n"
+    with caplog.at_level(logging.INFO), serve(app, mode=mode, **CONFIG) as srv:
+        a = srv.server.addresses[0]
+        with socket.create_connection((a.host, a.port), timeout=5) as s:
+            s.sendall(f"POST /slow HTTP/1.1\r\nHost: x\r\n{framing}\r\n\r\n".encode() + start)
+            assert timed_out.wait(5)
+            s.sendall(rest + b"POST /caught HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")
+            time.sleep(0.1)  # the server receives them
+            answer.set()
+            out = b""
+            while chunk := s.recv(65536):
+                out += chunk
+        assert " 408 " in access_line(caplog)
+    assert out.startswith(b"HTTP/1.1 408 ") and out.endswith(b"slow") and out.count(b"HTTP/1.1 ") == 1, out
+    assert hooks == [408]
+    assert errors(caplog) == []
+
+
+@FORMS
+@pytest.mark.parametrize("version", [HTTPVersion.HTTP_2, HTTPVersion.HTTP_3], ids=["h2", "h3"])
+async def test_streams_with_a_started_response(serve, pki, caplog, version, sync, mode) -> None:
+    """HTTP/3 lets the handler finish its response, HTTP/2 resets the stream; the connection stays usable."""
+    app, _ = make_app(sync, mode)
+    tls, client = setup(version, pki)
+    done = asyncio.Event()
+
+    async def body() -> Any:
+        yield b"abc"
+        await done.wait()
+
+    with caplog.at_level(logging.INFO), serve(app, mode=mode, **CONFIG, **tls) as srv:
+        async with AsyncClient(config=client, base_url=srv.url(host="localhost") if tls else srv.url()) as c:
+            if version is HTTPVersion.HTTP_3:
+                assert (await c.post("/started", content=body(), timeout=5)).text == "timeout"
+            else:
+                with pytest.raises(WirehawkError):
+                    await c.post("/started", content=body(), timeout=5)
+            done.set()
+            assert (await c.post("/caught", content=b"x", timeout=5)).text == "read"
     assert errors(caplog) == []
 
 
@@ -280,9 +382,10 @@ def test_another_read_timeout_stays_an_error(serve, caplog, sync, mode, middlewa
     assert record.getMessage() == "Error handling POST /outgoing" and record.exc_info
 
 
+@FORMS
 @pytest.mark.parametrize(("path", "status"), [("/group", 408), ("/mixed", 500)])
-def test_exception_groups(serve, caplog, path, status) -> None:
-    app, _ = make_app(False, ExecutionMode.AUTO)
-    with caplog.at_level(logging.INFO), serve(app, **CONFIG) as srv:
+def test_exception_groups(serve, caplog, sync, mode, path, status) -> None:
+    app, _ = make_app(sync, mode)
+    with caplog.at_level(logging.INFO), serve(app, mode=mode, **CONFIG) as srv:
         assert stalled_post(srv, path).startswith(f"HTTP/1.1 {status} ".encode())
     assert len(errors(caplog)) == (status == 500)

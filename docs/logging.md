@@ -79,8 +79,9 @@ as an outgoing request of the handler, is logged as an error and answered with
 
 Neither is a client that stops sending in the middle of the body: a
 `ReadTimeout` of the handler's own body read is
-[answered with 408](timeouts), which only the access log shows. That of an
-outgoing request is logged and answered with 500.
+[answered with 408](timeouts), which only the access log shows. If the
+response had already started, it is cut off and logged as `aborted` there. The
+`ReadTimeout` of an outgoing request is logged and answered with 500.
 
 (secrets-in-output)=
 ## Secrets in messages and representations
