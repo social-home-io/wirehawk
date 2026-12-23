@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import gc
 import logging
 import os
 import sys
@@ -13,8 +14,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from wirehawk import WebSocketHandshakeError, _core
+from wirehawk import InvalidRequestError, WebSocketHandshakeError, _core
 from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
+from wirehawk.testing import make_mocked_async_request, make_mocked_sync_request
 from wirehawk.web import (
     Application,
     AsyncRequest,
@@ -203,6 +205,7 @@ def test_a_large_file_is_closed(serve, form, browser, caplog):
             time.sleep(0.05)  # closed in the executor
             return len(os.listdir("/proc/self/fd"))
 
+        gc.collect()  # else garbage of earlier tests, closed meanwhile, hides a leak
         before = descriptors()
         for _ in range(8):
             after = descriptors()
@@ -265,3 +268,61 @@ def test_a_generator_body_is_closed(serve, form, browser):
     with answering(serve, form, make) as srv:
         assert browser.get(srv.url() + "/").status_code == 500
     assert closed == [True]
+
+
+# ---------------------------------------------------------------- mocked requests
+HEADS = pytest.mark.parametrize(
+    "head", [{"headers": BAD}, {"headers": {"bad name": "x"}}, {"status": 99}], ids=["value", "name", "status"]
+)
+
+
+@HEADS
+async def test_a_mocked_async_request_refuses_it(head):
+    request = make_mocked_async_request("GET", "/")
+    resp = AsyncStreamResponse(**head)
+    with pytest.raises(ValueError):
+        await resp.prepare(request)
+    assert not resp.prepared
+    good = AsyncStreamResponse()
+    await good.prepare(request)
+    await good.write(b"good")
+    with pytest.raises(ValueError):
+        await good.write_eof(trailers=BAD)
+    with pytest.raises(ValueError):
+        await StreamResponse(content=b"x", **head)._send_async(make_mocked_async_request("GET", "/"))
+
+
+@HEADS
+def test_a_mocked_sync_request_refuses_it(head):
+    request = make_mocked_sync_request("GET", "/")
+    resp = SyncStreamResponse(**head)
+    with pytest.raises(ValueError):
+        resp.prepare(request)
+    assert not resp.prepared
+    good = SyncStreamResponse()
+    good.prepare(request)
+    good.write(b"good")
+    with pytest.raises(ValueError):
+        good.write_eof(trailers=BAD)
+    with pytest.raises(ValueError):
+        StreamResponse(content=b"x", **head)._send_sync(make_mocked_sync_request("GET", "/"))
+
+
+async def test_the_exchange_refuses_after_the_claim(monkeypatch):
+    """The core's own refusal comes once the response is claimed: the response stays prepared."""
+
+    async def refuse(self, *args):
+        raise InvalidRequestError("late")
+
+    def refuse_sync(self, *args):
+        raise InvalidRequestError("late")
+
+    request, sync_request = make_mocked_async_request("GET", "/"), make_mocked_sync_request("GET", "/")
+    monkeypatch.setattr(type(request._channel), "start", refuse)
+    monkeypatch.setattr(type(sync_request._channel), "start", refuse_sync)
+    resp, sync_resp = AsyncStreamResponse(), SyncStreamResponse()
+    with pytest.raises(InvalidRequestError):
+        await resp.prepare(request)
+    with pytest.raises(InvalidRequestError):
+        sync_resp.prepare(sync_request)
+    assert resp.prepared and sync_resp.prepared

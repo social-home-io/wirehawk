@@ -226,6 +226,12 @@ nb::bytes chunk_to_py(const wh::Payload& p, bool eof) {
 }  // namespace
 
 void init_server(nb::module_& m) {
+  m.def("check_response_head", [](int status, nb::handle headers) {
+    check_status(status);
+    response_headers(headers);
+  }, nb::arg("status"), nb::arg("headers"),
+     nb::sig("def check_response_head(status: int, headers: " WH_HEADERS ") -> None"),
+     "Raise the ValueError with which an exchange refuses this head (for mocked requests).");
   nb::class_<wh::ServerLimits>(m, "ServerLimits")
       .def(nb::init<>())
       .def_rw("max_request_line", &wh::ServerLimits::max_request_line)

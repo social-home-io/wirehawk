@@ -17,6 +17,7 @@ import re
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final, cast
 
+from wirehawk import _core
 from wirehawk.exceptions import ConnectionClosedError, PayloadTooLargeError
 from wirehawk.http import Address, Headers, HeadersInput
 from wirehawk.web import Application, AsyncRequest, SyncRequest
@@ -26,7 +27,6 @@ from wirehawk.web.routing import MatchInfo
 if TYPE_CHECKING:
     import asyncio
 
-    from wirehawk import _core
     from wirehawk._runtime.bridge import LoopBridge
 
 __all__ = ["make_mocked_async_request", "make_mocked_sync_request"]
@@ -137,7 +137,8 @@ def _check_open(channel: AsyncChannel | SyncChannel) -> None:
         raise ConnectionClosedError("connection closed")
 
 
-def _claim(channel: AsyncChannel | SyncChannel) -> None:
+def _claim(channel: AsyncChannel | SyncChannel, status: int, headers: HeaderList) -> None:
+    _core.check_response_head(status, headers)
     cast("_MockExchange", channel._ex).response_claimed = True
 
 
@@ -168,7 +169,7 @@ class _MockAsyncChannel(AsyncChannel):
         return False
 
     def respond(self, status: int, headers: HeaderList, body: Any, write_timeout: float | None = None) -> None:
-        _claim(self)
+        _claim(self, status, headers)
         self.finished = True
 
     async def read(self) -> bytes:
@@ -176,7 +177,7 @@ class _MockAsyncChannel(AsyncChannel):
 
     async def start(self, status: int, headers: HeaderList, write_timeout: float | None = None) -> bool:
         _check_open(self)
-        _claim(self)
+        _claim(self, status, headers)
         return True
 
     async def write(self, data: bytes) -> None:
@@ -184,6 +185,8 @@ class _MockAsyncChannel(AsyncChannel):
 
     async def finish(self, trailers: HeaderList | None = None) -> None:
         _check_open(self)
+        if trailers:
+            _core.check_response_head(200, trailers)
         self.finished = True
 
     async def accept_websocket(self, headers: HeaderList, options: _core.WsOptions) -> _core.WebSocket:
@@ -206,7 +209,7 @@ class _MockSyncChannel(SyncChannel):
         return False
 
     def respond(self, status: int, headers: HeaderList, body: Any, write_timeout: float | None = None) -> None:
-        _claim(self)
+        _claim(self, status, headers)
         self.finished = True
 
     def read(self) -> bytes:
@@ -214,7 +217,7 @@ class _MockSyncChannel(SyncChannel):
 
     def start(self, status: int, headers: HeaderList, write_timeout: float | None = None) -> bool:
         _check_open(self)
-        _claim(self)
+        _claim(self, status, headers)
         return True
 
     def write(self, data: bytes) -> None:
@@ -222,6 +225,8 @@ class _MockSyncChannel(SyncChannel):
 
     def finish(self, trailers: HeaderList | None = None) -> None:
         _check_open(self)
+        if trailers:
+            _core.check_response_head(200, trailers)
         self.finished = True
 
     def accept_websocket(self, headers: HeaderList, options: _core.WsOptions) -> _core.WebSocket:
@@ -264,7 +269,8 @@ def make_mocked_async_request(
     * ``scheme``: ``"http"`` or ``"https"`` (``request.secure``; ``request.tls``
       is ``None``).
 
-    A response can be prepared and written: its output is discarded.
+    A response can be prepared and written: its output is discarded, but an
+    invalid status or header raises the :class:`ValueError` a server raises.
     ``request.abort()`` sets ``request.aborted``, and later response writes
     raise :class:`~wirehawk.exceptions.ConnectionClosedError` as on a served
     request; ``request.websocket()``

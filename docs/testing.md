@@ -339,7 +339,8 @@ Headers are passed as given (`Host` sets `request.host`, default `localhost`;
 Both helpers support `request.content` and `request.multipart()` and use
 the application's body limit. You can change it with
 `request.set_max_body_size()` before the first read.
-A response can be prepared and written (the output is discarded): an
+A response can be prepared and written (the output is discarded, but a status or header
+that a server refuses raises the same `ValueError`): an
 `AsyncStreamResponse` with a mocked `AsyncRequest`, a `SyncStreamResponse` with a
 mocked `SyncRequest`;
 `request.abort()` sets `request.aborted` (later response writes raise
