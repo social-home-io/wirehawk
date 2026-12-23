@@ -64,6 +64,9 @@ struct Upload {
   // The producer needs nobody waiting for the response: hand its head over at
   // once, also while the body is still being sent.
   virtual bool early_response() const noexcept { return false; }
+  // The request has ended, successfully or not: the connection and its I/O
+  // thread may go away. On that thread, or where the request is dropped.
+  virtual void ended() {}
   std::string length;  // empty for unknown size
 };
 
@@ -282,6 +285,7 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   void fire(Error err);
   void count_bulk(size_t n);
   void leave_bulk() noexcept;
+  void end_upload();
   ResponseCb cb_;
   std::shared_ptr<ClientResponse> resp_;
   std::unique_ptr<ContentDecoder> decoder_;

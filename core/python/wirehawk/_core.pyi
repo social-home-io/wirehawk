@@ -340,6 +340,11 @@ class WebSocket:
 
     def abort(self) -> None: ...
 
+def check_response_head(status: int, headers: Iterable[tuple[str | bytes, str | bytes]]) -> None:
+    """
+    Raise the ValueError with which an exchange refuses this head (for mocked requests).
+    """
+
 class ServerLimits:
     def __init__(self) -> None: ...
 

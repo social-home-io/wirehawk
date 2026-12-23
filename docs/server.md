@@ -962,6 +962,7 @@ Both classes behave the same:
   response of any class and for the `headers` of `request.websocket()`.
 - `write()` before `prepare()` and after `write_eof()` raise
   `RuntimeError`; empty writes are skipped and `write_eof()` is idempotent.
+  With `trailers=` that can't be sent it raises `ValueError` and sends nothing: call it again.
 - Return the response from the handler. If the handler did not call
   `write_eof()`, the server writes any `content=` and finishes the response
   (for a sync handler behind async middlewares, on the event loop).
