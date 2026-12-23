@@ -454,10 +454,10 @@ void init_server(nb::module_& m) {
       .def_prop_ro("can_send_file", &wh::Exchange::can_send_file)
       .def("respond_file", [](ExPtr ex, int status, nb::handle headers, FileRange& file, std::shared_ptr<Bridge> b,
                               nb::handle fut, std::optional<double> write_timeout) {
+        auto f = file.take();  // first: closed as well if the head is refused
         check_status(status);
         wh::Headers h = response_headers(headers);
         if (!claim_response(*ex, write_timeout)) return false;
-        auto f = file.take();
         op_async(b, fut, [&](wh::Exchange::DoneCb cb) {
           ex->respond_file(status, std::move(h), std::move(f), std::move(cb));
         });
@@ -468,10 +468,10 @@ void init_server(nb::module_& m) {
                  "future: " WH_FUTURE("None") ", write_timeout: float | None = None) -> bool"))
       .def("respond_file_sync", [](ExPtr ex, int status, nb::handle headers, FileRange& file,
                                    std::optional<double> write_timeout) {
+        auto f = file.take();  // first: closed as well if the head is refused
         check_status(status);
         wh::Headers h = response_headers(headers);
         if (!claim_response(*ex, write_timeout)) return false;
-        auto f = file.take();
         op_sync([&](wh::Exchange::DoneCb cb) {
           ex->respond_file(status, std::move(h), std::move(f), std::move(cb));
         });
