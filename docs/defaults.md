@@ -32,9 +32,13 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   headers, such as an `X-Api-Key`, are sent there too; credentials in a
   request URL (`https://user:pw@host/`) are removed from it and sent as Basic
   auth, unless the request has its own `Authorization` header; those in a redirect's `Location` are ignored; a
-  relative URL with credentials (`//user:pw@host/x`) is refused with
+  relative URL that parses with credentials (`//user:pw@host/x`) is refused with
   `InvalidRequestError`, as `base_url` is a prefix and they would become part
-  of the path;
+  of the path. Only a reference that starts with `//` (or `\\`, which reads the
+  same) has a place for them: `user:pw@host/x` without a scheme is a path, so with
+  `base_url="https://api.example.com/v1"` it requests
+  `https://api.example.com/v1/user:pw@host/x`. Write `https://` in front of a
+  URL that holds credentials;
   request method, target and host are validated for every protocol;
   buffered response bodies are capped by `Limits.max_response_body` and
   decompressed bodies by `Limits.max_decompressed_body` (256 MiB each by
