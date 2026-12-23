@@ -152,7 +152,9 @@ class CookieJar:
     otherwise the first URL a request goes to (before any redirect), whether or
     not the jar holds cookies by then. A jar used on its own is bound by
     :meth:`bind` or by the first lookup (:meth:`cookies_for`, :meth:`header_for`)
-    of a URL with a host.
+    of a URL with a host. A host that is only a dot (``http://./``) is empty
+    without its trailing dot: a lookup of it binds nothing, but a client's first
+    request to it binds the jar, which then sends such cookies nowhere.
     A client looks the cookies up when it prepares the headers, so a first
     request that is then refused (``address_filter``) or fails (resolver,
     connection) binds the jar as well. If others choose the first URL, use
@@ -198,6 +200,8 @@ class CookieJar:
         A client binds the jar to its ``base_url`` or on the first request that
         uses the jar, even if that request fails. The binding survives
         :meth:`clear`. It keeps no credentials, path, query or fragment.
+        The host is the one in the URL, a trailing dot included; cookies are
+        matched without that dot, so for ``http://./`` with an empty host.
         """
         return self._origin
 

@@ -433,11 +433,15 @@ class Client:
         """The header list to send: ``request.headers`` plus the jar's cookies (``request`` is not modified).
 
         Cookies given explicitly (``cookies=`` / a ``Cookie`` header) come
-        first and win over jar cookies of the same name.
+        first and win over jar cookies of the same name. The first request
+        binds the jar, before any redirect. ``http://./`` does so too, although
+        a lookup of it doesn't.
         """
         raw = request.headers.raw()
         if not self.config.cookie_jar:
             return raw
+        if self.cookies.origin is None and request.url.host:  # once bound, no lock is taken here
+            self.cookies.bind(request.url)
         jar = self.cookies.cookies_for(request.url)
         if not jar:
             return raw
