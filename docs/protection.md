@@ -162,7 +162,10 @@ def login(request: SyncRequest) -> Response:
   lock that user out for the window, so keep it short.
 - The limiter stores up to `limit` timestamps (8 bytes each) for each of up to `max_keys` keys
   (50,000). Beyond that it forgets the key hit longest ago; keys that have
-  reached their limit go only when no others are left. Keep keys short.
+  reached their limit go only when no others are left. Set `max_keys` above the
+  number of keys an attacker can create in a window: with more, the hits of a
+  key below its limit can be pushed out. In the example, the limit per client
+  bounds how many user names one client can add. Keep keys short.
 
 (bans)=
 ## Banning clients
@@ -171,6 +174,11 @@ A `BanList` refuses clients on every route for a while, as fail2ban does. The
 application reports failures with `strike()`, and `AsyncBanMiddleware`, or
 `SyncBanMiddleware` in the `THREADED` mode, answers banned clients with 403.
 Put it first in `middlewares`.
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
 
 ```python
 from wirehawk.web import Application, AsyncBanMiddleware, AsyncRequest, BanList, ServerConfig
@@ -187,11 +195,33 @@ async def wrong_password(request: AsyncRequest) -> None:
         await notify_admin(f"banned {request.client_network}")
 ```
 
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk.web import Application, BanList, ServerConfig, SyncBanMiddleware, SyncRequest
+
+bans = BanList(strikes=30, window=3600, duration=6 * 3600)
+app = Application(
+    config=ServerConfig(trusted_proxies=["10.0.0.0/8"]),
+    middlewares=[SyncBanMiddleware(bans)],
+)
+
+
+def wrong_password(request: SyncRequest) -> None:
+    if bans.strike(request.client_network):
+        notify_admin(f"banned {request.client_network}")
+```
+
+:::
+::::
+
 | | |
 | --- | --- |
 | `strike(client)` | Records a failure. `strikes` of them in `window` seconds ban the client for `duration` seconds. Returns `True` for the one that did: the moment to log, notify or save it. |
-| `forgive(client)` | Forgets the strikes, for example after a login. A ban stays. |
-| `ban(client, duration)`, `unban(client)` | For a client or a network such as `"198.51.100.0/24"`. `math.inf` bans until `unban()`. |
+| `ban(client, duration)`, `unban(client)` | For a client or a network such as `"198.51.100.0/24"`. `math.inf` bans until `unban()`, which also forgets the strikes. |
 | `is_banned(client)` | Also true for a part of a banned network |
 | `active()` | The bans with the seconds left of each. To keep them over a restart, save them and pass them to `ban()` again. |
 
@@ -199,10 +229,24 @@ A ban hits everyone behind the address, such as a household or a company. A rate
 on logins stops guessing just as well and only affects logins, so prefer it, and
 set `strikes` well above what people reach by mistake.
 
+Strike `request.client_network`, not `client_ip`: an IPv6 client could spread its
+strikes over many addresses. Don't clear strikes when a login succeeds, or
+anyone with an account can do so between guesses at others.
+
 Clients in `exempt` are never banned. By default that is the machine itself:
-without `trusted_proxies`, a reverse proxy on it stands for all clients. A ban
-refuses new requests; WebSockets and responses under way continue. Errors the
-server answers itself never reach the middleware.
+without `trusted_proxies`, a reverse proxy on it stands for all clients. An
+exempt address also protects the network around it from strikes, for IPv6 its
+whole `client_network`. The middlewares never refuse a proxy in
+`trusted_proxies`, which stands for the clients it doesn't name.
+
+:::{warning}
+A proxy on another host or in another container has to be in
+[`trusted_proxies`](behind-a-reverse-proxy). Otherwise all clients have its
+address, and a few wrong passwords from one of them ban everybody.
+:::
+
+A ban refuses new requests; WebSockets and responses under way continue. Errors
+the server answers itself never reach the middleware.
 
 :::{note}
 `RateLimiter` and `BanList` live in the memory of one process. With several

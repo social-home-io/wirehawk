@@ -116,7 +116,7 @@ def is_middleware(obj: object) -> bool:
 def throttled(request: Request, limiter: RateLimiter, bans: BanList, mw: BanMiddleware) -> None:
     """The same calls in both forms: nothing here is awaited."""
     assert_type(limiter.hit(request.client_network), float)
-    assert_type(limiter.wait(("login", "ada")), float)
+    assert_type(limiter.retry_after(("login", "ada")), float)
     assert_type(bans.strike(request.client_network), bool)
     bans.ban("198.51.100.0/24", 60)
     bans.ban(request.client_ip)

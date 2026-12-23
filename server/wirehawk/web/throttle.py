@@ -90,7 +90,7 @@ class RateLimiter:
             (self._used_up if len(times) >= self.limit else self._free)[key] = times
             return 0.0
 
-    def wait(self, key: Hashable) -> float:
+    def retry_after(self, key: Hashable) -> float:
         """What :meth:`hit` would return, without counting a hit."""
         with self._lock:
             now = self._clock()
@@ -151,11 +151,15 @@ class BanList:
 
     :meth:`strike` records a failure, such as a wrong password: ``strikes`` of
     them in ``window`` seconds ban the client for ``duration`` seconds.
-    :meth:`ban` does it at once. Pass ``request.client_network`` as the client.
+    :meth:`ban` does it at once. Pass ``request.client_network`` as the client:
+    an IPv6 client could collect its strikes on many addresses. Don't clear
+    strikes when a login succeeds, or anyone with an account can do so between
+    guesses at others.
 
     Clients in ``exempt`` are never banned. By default that is this machine: a
     local reverse proxy that is missing in ``ServerConfig.trusted_proxies``
-    stands for everybody.
+    stands for everybody. An exempt address keeps the whole network around it
+    from being banned by strikes.
 
     At most ``max_bans`` are kept, in the memory of this process: beyond that
     the ban that ends first goes. The methods never block, and any thread may
@@ -211,15 +215,11 @@ class BanList:
             if self._end(network, now) is not None:
                 return False  # a request that was under way when the ban began
             self._strikes.hit(network)
-            if not self._strikes.wait(network):
+            if not self._strikes.retry_after(network):
                 return False
             self._strikes.reset(network)
             self._add(network, now + self.duration, now)
             return True
-
-    def forgive(self, client: str | _Address | _Network) -> None:
-        """Forget the strikes of a client, for example after a login. A ban stays, see :meth:`unban`."""
-        self._strikes.reset(_client(client))
 
     def ban(self, client: str | _Address | _Network, duration: float | None = None) -> None:
         """Ban a client or a network now, for ``duration`` seconds (``math.inf``: until :meth:`unban`).
@@ -244,9 +244,9 @@ class BanList:
 
     def is_banned(self, client: str | _Address | _Network) -> bool:
         """Whether a client is banned, itself or as part of a banned network."""
+        network = _client(client)
         if not self._bans:
             return False
-        network = _client(client)
         with self._lock:
             banned = self._end(network, self._clock()) is not None
         return banned and not self._exempts(network)
@@ -307,8 +307,10 @@ class BanList:
 def _client(value: str | _Address | _Network) -> _Network:
     if isinstance(value, IPv4Network):
         return value
-    if isinstance(value, (IPv4Address, IPv6Address)):
-        value = str(value).partition("%")[0]
+    if isinstance(value, IPv6Address):
+        value = value.ipv4_mapped or IPv6Network((int(value), 128))  # without its zone
+    if isinstance(value, IPv4Address):
+        return IPv4Network((int(value), 32))
     return networks("client", (value,))[0]
 
 
@@ -330,8 +332,14 @@ class BanMiddleware(Middleware):
 
     def _check(self, request: Request) -> None:
         # The address, not client_network: a ban may be smaller than that.
-        if self.bans.is_banned(request.client_ip):
+        ip = request.client_ip
+        if self.bans.is_banned(ip) and not self._is_proxy(ip, request):
             raise HTTPForbidden()
+
+    @staticmethod
+    def _is_proxy(ip: _Address, request: Request) -> bool:
+        """The client is unknown and a trusted proxy stands for it, and for everybody else in the same case."""
+        return any(ip in network for network in networks("trusted_proxies", request.app.config.trusted_proxies))
 
 
 class AsyncBanMiddleware(BanMiddleware, AsyncMiddleware):

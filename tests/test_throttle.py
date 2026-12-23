@@ -11,6 +11,7 @@ from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
 
 import pytest
 from wirehawk.client import AsyncClient, ClientConfig, SyncClient
+from wirehawk.exceptions import WebSocketHandshakeError
 from wirehawk.web import (
     Application,
     AsyncBanMiddleware,
@@ -45,11 +46,11 @@ def clock() -> Clock:
 # ---------------------------------------------------------------- RateLimiter
 def test_sliding_window(clock: Clock) -> None:
     limiter = RateLimiter(2, 10, clock=clock)
-    assert limiter.wait("a") == 0
+    assert limiter.retry_after("a") == 0
     assert limiter.hit("a") == 0
     clock.now += 4
     assert limiter.hit("a") == 0
-    assert limiter.wait("a") == limiter.hit("a") == 6  # when the first hit leaves the window
+    assert limiter.retry_after("a") == limiter.hit("a") == 6  # when the first hit leaves the window
     assert limiter.hit("b") == 0  # another key
     clock.now += 5.5
     assert limiter.hit("a") == 0.5
@@ -57,7 +58,7 @@ def test_sliding_window(clock: Clock) -> None:
     assert limiter.hit("a") == 0
     assert limiter.hit("a") == 4
     clock.now += 100
-    assert limiter.wait("a") == 0
+    assert limiter.retry_after("a") == 0
 
 
 def test_refund_and_reset(clock: Clock) -> None:
@@ -69,7 +70,7 @@ def test_refund_and_reset(clock: Clock) -> None:
     clock.now += 1
     limiter.hit("a")
     limiter.refund("a")  # the newest
-    assert limiter.wait("a") == 0
+    assert limiter.retry_after("a") == 0
     assert limiter.hit("a") == 0
     assert limiter.hit("a") == 9
     limiter.reset("a")
@@ -100,9 +101,9 @@ def test_max_keys_forgets_the_key_hit_longest_ago(clock: Clock) -> None:
     for key in "abcad":  # b is the one hit longest ago
         limiter.hit(key)
     assert size(limiter) == 3
-    assert limiter.wait("a") > 0
+    assert limiter.retry_after("a") > 0
     limiter.hit("b")
-    assert limiter.wait("b") == 0  # its first hit was forgotten
+    assert limiter.retry_after("b") == 0  # its first hit was forgotten
 
 
 def test_a_flood_of_new_keys_does_not_free_a_key_that_is_used_up(clock: Clock) -> None:
@@ -111,7 +112,7 @@ def test_a_flood_of_new_keys_does_not_free_a_key_that_is_used_up(clock: Clock) -
     limiter.hit("victim")
     for i in range(1000):
         limiter.hit(i)
-    assert limiter.wait("victim") > 0
+    assert limiter.retry_after("victim") > 0
     assert size(limiter) == 10
 
 
@@ -119,7 +120,7 @@ def test_newcomers_are_never_refused_for_a_full_table(clock: Clock) -> None:
     limiter = RateLimiter(1, 10, max_keys=3, clock=clock)
     assert [limiter.hit(i) for i in range(10)] == [0] * 10  # all used up: the oldest goes
     assert size(limiter) == 3
-    assert limiter.wait(9) > 0 and limiter.wait(0) == 0
+    assert limiter.retry_after(9) > 0 and limiter.retry_after(0) == 0
 
 
 def test_expired_keys_go(clock: Clock) -> None:
@@ -148,7 +149,7 @@ def test_against_a_plain_model(clock: Clock) -> None:
                 limiter.refund(key)
                 del live[-1:]
             case 1:
-                assert limiter.wait(key) == want
+                assert limiter.retry_after(key) == want
             case 2 if rng.random() < 0.1:
                 limiter.reset(key)
                 live.clear()
@@ -211,16 +212,12 @@ def test_strikes_ban_for_a_while(clock: Clock) -> None:
     assert [bans.strike(CLIENT) for _ in range(3)] == [False, False, True]  # starts afresh
 
 
-def test_old_and_forgiven_strikes_do_not_count(clock: Clock) -> None:
+def test_old_strikes_do_not_count(clock: Clock) -> None:
     bans = BanList(strikes=2, window=10, clock=clock)
     assert not bans.strike(CLIENT)
     clock.now += 10
     assert not bans.strike(CLIENT)
-    bans.forgive(CLIENT)
-    assert not bans.strike(CLIENT)
     assert bans.strike(CLIENT)
-    bans.forgive(CLIENT)
-    assert bans.is_banned(CLIENT)
 
 
 def test_ban_and_unban(clock: Clock) -> None:
@@ -379,6 +376,11 @@ def test_ban_list_arguments() -> None:
         bans.strike("example.org")
     with pytest.raises(TypeError, match="client: "):
         bans.ban(7)  # type: ignore[arg-type]
+    for ban in (None, CLIENT):  # also while there are no bans
+        if ban:
+            bans.ban(ban)
+        with pytest.raises(ValueError, match="client: "):
+            bans.is_banned("example.org")
 
 
 # ---------------------------------------------------------------- in a server
@@ -402,7 +404,6 @@ def login_app(mode: ExecutionMode, bans: BanList, attempts: RateLimiter) -> Appl
             bans.strike(request.client_network)
             raise HTTPUnauthorized()
         attempts.refund(request.client_network)
-        bans.forgive(request.client_network)
         return Response(text="in")
 
     if mode is ExecutionMode.AUTO:
@@ -476,3 +477,64 @@ async def test_parallel_guesses_do_not_slip_through(serve, mode: ExecutionMode) 
             assert all(retry is not None and 1 <= int(retry) <= 60 for status, retry in answers if status == 429)
             for _ in range(5):  # successes don't add up
                 assert await login("right", "203.0.113.8") == (200, None)
+
+
+@pytest.mark.parametrize("mode", ExecutionMode)
+def test_a_login_does_not_clear_strikes(serve, mode: ExecutionMode) -> None:
+    """Otherwise anyone with an account can guess the passwords of others for ever."""
+    app = login_app(mode, BanList(strikes=3), RateLimiter(100, 60))
+    with serve(app, mode=mode, trusted_proxies=["127.0.0.1"]) as srv, SyncClient(config=CFG) as client:
+
+        def login(password: str) -> int:
+            return client.post(srv.url() + "/login", content=password, headers=via("203.0.113.7")).status_code
+
+        assert [login(p) for p in ("wrong", "wrong", "right", "wrong", "right")] == [401, 401, 200, 401, 403]
+
+
+@pytest.mark.parametrize("mode", ExecutionMode)
+def test_a_trusted_proxy_is_never_refused(serve, mode: ExecutionMode) -> None:
+    """It stands for all clients it doesn't name."""
+    bans = BanList(exempt=())
+    bans.ban("127.0.0.0/8")
+    bans.ban("203.0.113.7")
+    app = login_app(mode, bans, RateLimiter(100, 60))
+    with serve(app, mode=mode, trusted_proxies=["127.0.0.1"]) as srv, SyncClient(config=CFG) as client:
+        assert client.get(srv.url() + "/").status_code == 200
+        assert client.get(srv.url() + "/", headers=via("unknown")).status_code == 200
+        assert client.get(srv.url() + "/", headers=via("203.0.113.7")).status_code == 403
+    with serve(login_app(mode, bans, RateLimiter(100, 60)), mode=mode) as srv, SyncClient(config=CFG) as client:
+        assert client.get(srv.url() + "/").status_code == 403
+
+
+def test_def_handlers_behind_the_async_middleware(serve) -> None:
+    bans = BanList(exempt=())
+    app = Application(middlewares=[AsyncBanMiddleware(bans)])
+
+    @app.get("/")
+    def index(request: SyncRequest) -> Response:
+        return Response(text="hi")
+
+    with serve(app) as srv, SyncClient(config=CFG) as client:
+        assert client.get(srv.url()).status_code == 200
+        bans.ban("127.0.0.1")
+        assert client.get(srv.url()).status_code == 403
+
+
+async def test_a_ban_refuses_new_websockets_and_leaves_open_ones(serve) -> None:
+    bans = BanList(exempt=())
+    app = Application(middlewares=[AsyncBanMiddleware(bans)])
+
+    @app.websocket("/ws")
+    async def echo(request: AsyncRequest) -> None:
+        ws = await request.websocket()
+        async for message in ws:
+            await ws.send_text(message.data)
+
+    with serve(app) as srv:
+        url = srv.url() + "/ws"
+        async with AsyncClient(config=CFG) as client, await client.websocket(url) as ws:
+            bans.ban("127.0.0.1")
+            await ws.send_text("still here")
+            assert await ws.receive_text() == "still here"
+            with pytest.raises(WebSocketHandshakeError):
+                await client.websocket(url)
