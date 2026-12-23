@@ -67,13 +67,25 @@ async def test_bool_keeps_the_inherited_ca(form, value: bool, before: bool, over
 
 
 class AnyPath(os.PathLike):  # type: ignore[type-arg]
-    def __init__(self, path: str | bytes) -> None:
-        self.path = path
+    """Gives one path per call, the last one from then on."""
+
+    def __init__(self, *paths: str | bytes) -> None:
+        self.paths = paths
         self.calls = 0
 
     def __fspath__(self) -> str | bytes:
         self.calls += 1
-        return self.path
+        return self.paths[min(self.calls, len(self.paths)) - 1]
+
+
+class ChangingPath(Path):
+    """A subclass of ``Path`` that gives one path per call, too."""
+
+    calls = 0
+
+    def __fspath__(self) -> str:
+        self.calls += 1
+        return str(self) if self.calls == 1 else ""
 
 
 @ALL
@@ -96,13 +108,35 @@ async def test_empty_path_is_refused(form, make: Callable[[str], str | AnyPath],
 
 
 @ALL
-@pytest.mark.parametrize("value", [" ", " ca.pem ", Path(""), AnyPath("ca.pem")])
-async def test_other_paths_are_kept_as_given(form, value: str | os.PathLike[str]) -> None:
-    calls = value.calls if isinstance(value, AnyPath) else 0
+@pytest.mark.parametrize("value", [" ", " ca.pem ", Path(""), Path("ca.pem")])
+async def test_strings_and_paths_are_kept_as_given(form, value: str | Path) -> None:
     tls = await _tls(form, None, verify=value)
     assert tls.verify and tls.ca_file is value
-    if isinstance(value, AnyPath):
-        assert value.calls == calls + 1  # what was checked is not asked for again
+
+
+@ALL
+@pytest.mark.parametrize("source", ["none", "config", "override"])
+@pytest.mark.parametrize(
+    ("make", "path"),
+    [
+        (lambda: AnyPath("ca.pem", ""), "ca.pem"),
+        (lambda: AnyPath(" ca.pem ", "other.pem"), " ca.pem "),
+        (lambda: AnyPath("ca.pem", b"ca.pem"), "ca.pem"),
+        (lambda: ChangingPath("ca.pem"), "ca.pem"),
+    ],
+    ids=["then empty", "then another", "then bytes", "Path subclass"],
+)
+async def test_other_path_objects_are_read_once(form, make: Callable[[], AnyPath], path: str, source: str) -> None:
+    """The checked path is the one TLS gets: an empty one later would mean the system's trust store."""
+    base = TLSConfig(verify=False, ca_file="old.pem")
+    options: dict[str, object] = {"tls": base} if source == "override" else {}
+    value = make()
+    tls = await _tls(form, ClientConfig(tls=base) if source == "config" else None, verify=value, **options)
+    for _ in range(2):  # once for each native context
+        native = tls.to_native(server=False)
+        assert native.verify and native.ca_file == path
+    assert type(tls.ca_file) is str and tls.ca_file == path
+    assert value.calls == 1
 
 
 def test_empty_ca_file_of_tls_config_is_unset() -> None:
@@ -172,3 +206,18 @@ async def test_ca_file_is_checked_with_a_disabled_config(
             # False stays off, also with a CA in the config.
             with_ca = replace(config, tls=replace(config.tls, verify=True, ca_file=pki.ca))
             assert await _get(form, url, with_ca, shared=shared, verify=False) == "ok"
+
+
+@BOTH
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("version", [HTTPVersion.AUTO, HTTPVersion.HTTP_3])
+async def test_path_object_can_not_change_the_ca_later(
+    serve, pki, form: Form, shared: bool, version: HTTPVersion
+) -> None:
+    config = ClientConfig(trust_env=False, http_version=version, tls=TLSConfig(use_system_store=False))
+    ca, foreign = str(pki.ca), str(pki.foreign_cert)
+    with serve(make_app(), tls=pki.server_tls(), http3=version is HTTPVersion.HTTP_3) as srv:
+        url = srv.url(host="localhost") + "/"
+        assert await _get(form, url, config, shared=shared, verify=AnyPath(ca, foreign)) == "ok"
+        with pytest.raises(TLSError):
+            await _get(form, url, config, shared=shared, verify=AnyPath(foreign, ca))

@@ -9,6 +9,7 @@ import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from enum import IntEnum
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlsplit
 
@@ -474,7 +475,8 @@ def resolve_config(config: ClientConfig | None, overrides: Mapping[str, Any]) ->
                 )
             if not path:  # TLSConfig takes it for "unset": the system store would replace an inherited CA
                 raise ValueError("verify must not be an empty path; use True to verify without a CA file of your own")
-            tls_changes["ca_file"] = value
+            # Only a plain Path is kept as given: any other object could give another path, or none, later.
+            tls_changes["ca_file"] = value if type(value) is type(Path()) else path
             tls_changes["verify"] = True  # a CA is there to be checked: the base may have turned it off
         elif key == "cert":
             if isinstance(value, tuple):

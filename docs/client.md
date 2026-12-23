@@ -353,6 +353,11 @@ The other settings, such as `check_hostname`, `use_system_store` and
 `pinned_sha256`, stay as they are. An empty path, such as from an unset
 environment variable, raises `ValueError`, and any other value `TypeError`.
 
+The path is used as given, without trimming spaces. A string or `Path` ends up
+unchanged in `config.tls.ca_file`. Any other path object (`os.PathLike[str]`,
+including your own subclass of `Path`) is asked for its path once, when the client
+or pool is created, and is stored as that string.
+
 A CA, certificate or key file that can't be used raises `TLSError` on the first
 request. So does any path in `TLSConfig` that contains a NUL byte, in a server
 when it starts, even if the setting isn't used otherwise.
