@@ -62,7 +62,7 @@ class H2ClientConn final : public ClientConn {
     bool request_sent() const noexcept { return out_eof && !out.bytes; }
     // Not while a part of the body goes out: its deadline runs.
     void expect_response() {
-      if (request_sent() || pr->producing) pr->arm_read_deadline();
+      if (request_sent() || pr->producing()) pr->arm_read_deadline();
     }
   };
   CStream* find(int32_t id) {
@@ -485,7 +485,7 @@ void H2ClientConn::pull_upload(int32_t id) {
     if (!s || !s->pr || s->pr->done()) return;
     s->out_eof = chunk.empty();
     if (s->out_eof) {
-      s->pr->producing = false;
+      s->pr->producer_done();
       s->expect_response();
       s->pr->upload_complete();
     } else {
@@ -524,7 +524,7 @@ void H2ClientConn::on_frame_send(const nghttp2_frame* f) {
   if (!s || !s->pr) return;
   if (f->hd.type == NGHTTP2_HEADERS) s->pr->sent_any = true;
   if (f->hd.type != NGHTTP2_DATA || s->pr->done()) return;
-  if (s->pr->held_back && (s->request_sent() || s->pr->producing))
+  if (s->pr->held_back && (s->request_sent() || s->pr->producing()))
     s->pr->deadline.clear();
   else
     s->pr->deadline.expire_after(std::max(s->pr->req.read_timeout, s->pr->req.write_timeout));

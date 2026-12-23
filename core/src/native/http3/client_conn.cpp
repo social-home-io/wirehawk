@@ -42,7 +42,7 @@ struct CStream {
   size_t credit_owed = 0;  // received, but not yet returned to the stream's window
   // Not while a chunk of an upload goes out: its deadline runs.
   void expect_response() {
-    if (!pr->req.upload || upload_eof || pr->producing) pr->arm_read_deadline();
+    if (!pr->req.upload || upload_eof || pr->producing()) pr->arm_read_deadline();
   }
   bool drain_hooked = false;
   // The QUIC stream is closed, but nghttp3 still holds the response: it waits
@@ -586,7 +586,7 @@ int H3ClientConn::h3_recv_data(nghttp3_conn*, int64_t sid, const uint8_t* data, 
   }
   // The connection's window is shared: a stream whose caller is slow holds
   // back only its own, or a few of them would stop every other request.
-  ngtcp2_conn_extend_max_offset(c->conn_, len);
+  c->extend_connection(len);
   cs->credit_owed += len;
   // The caller is slow: soon the server may send no more. That silence is not
   // the server's (the drain hook starts the clock again).
@@ -682,7 +682,7 @@ void H3ClientConn::pull_upload(int64_t sid) {
     cs.body_handed = false;
     cs.upload_eof = cs.body.empty();
     if (cs.upload_eof) {
-      cs.pr->producing = false;
+      cs.pr->producer_done();
       cs.expect_response();
       cs.pr->upload_complete();
     } else {

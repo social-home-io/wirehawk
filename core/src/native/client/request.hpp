@@ -160,9 +160,9 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   // No more of the body will be sent: a streamed response may go to the caller.
   void upload_complete();
   // About to be sent again, body included.
-  void restart_upload() { upload_complete_ = producing = held_back = false; }
+  void restart_upload() { upload_complete_ = producing_ = held_back = false; }
   // The producer of the upload was asked for a chunk and hasn't answered yet.
-  bool producing = false;
+  bool producing() const noexcept { return producing_; }
   // The caller is slow, so the server may be unable to send more: its silence
   // doesn't count until the caller takes more.
   bool held_back = false;
@@ -170,13 +170,13 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   // the producer, unless the caller already has the response
   // (Upload::early_response()) and waits for the server.
   void arm_read_deadline() {
-    if (held_back || (producing && !(req.stream && req.upload->early_response() && head_delivered())))
+    if (held_back || (producing_ && !(req.stream && req.upload->early_response() && head_delivered())))
       deadline.clear();
     else
       deadline.expire_after(req.read_timeout);
   }
   void await_producer() {
-    producing = true;
+    producing_ = true;
     arm_read_deadline();
   }
   // Bytes of the response arrived: wait this long for the next ones. Not while
@@ -185,10 +185,12 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   void server_spoke() {
     if (!held_back) arm_read_deadline();
   }
+  // The upload has ended: the server speaks next.
+  void producer_done() { producing_ = false; }
   // A chunk of the upload goes out now. After an early answer the exchange is
   // a read as well, and the longer one of the two timeouts holds.
   void await_write() {
-    producing = false;
+    producing_ = false;
     deadline.expire_after(head_delivered() ? std::max(req.read_timeout, req.write_timeout) : req.write_timeout);
   }
   bool deliver_data(const char* data, size_t n);
@@ -250,6 +252,7 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   std::unique_ptr<Deadline> bulk_quiet_;  // made for the first large body
   bool finished_ = false;
   bool upload_complete_ = false;
+  bool producing_ = false;
   bool fired_ = false;
   bool cancelled_ = false;
   std::function<void()> abort_;

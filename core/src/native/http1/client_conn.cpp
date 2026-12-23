@@ -370,7 +370,7 @@ void H1ClientConn::write_failed(Error e) {
 }
 
 void H1ClientConn::expect_response() {
-  if (!writing_ || cur_->producing) cur_->arm_read_deadline();
+  if (!writing_ || cur_->producing()) cur_->arm_read_deadline();
 }
 
 void H1ClientConn::do_read() {
