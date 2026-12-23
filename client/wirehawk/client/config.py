@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlsplit
 
 from wirehawk import _core
+from wirehawk._checks import check_duration
 from wirehawk._files import DEFAULT_FILE_CHUNK_SIZE, validate_chunk_size
 from wirehawk.http import Headers, HeadersInput
 from wirehawk.http.url import _display_url
@@ -152,8 +153,13 @@ class Limits:
     h2_max_header_list_size: int = 64 * 1024
     h3_initial_max_data: int = 16 * 1024 * 1024
     h3_initial_max_stream_data: int = 4 * 1024 * 1024
+    #: QUIC idle timeout of HTTP/3 connections in seconds, a finite number;
+    #: 0 = no idle timeout of the client's own (the server's still applies).
     h3_idle_timeout: float = 30.0
     pool_shards: int = 0  # native pools (one per I/O thread); 0 = one per engine thread
+
+    def __post_init__(self) -> None:
+        check_duration("h3_idle_timeout", self.h3_idle_timeout, allow_zero=True)
 
 
 @dataclass(frozen=True, slots=True)

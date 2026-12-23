@@ -159,7 +159,7 @@ def test_request_metadata(serve, prefix):
         "remote_ip": "127.0.0.1",
         "tls": None,
         "is_websocket": False,
-        "repr": f"<{'AsyncRequest' if prefix == '/info' else 'SyncRequest'} GET {target}>",
+        "repr": f"<{'AsyncRequest' if prefix == '/info' else 'SyncRequest'} GET {prefix}/a%20b>",  # no query
         "match": {"name": "a b"},
     }
 

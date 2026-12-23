@@ -654,7 +654,7 @@ void H3ServerConn::on_stream_timer() {
       expired.emplace_back(ex, "response write timeout");  // peer stopped reading / acking
     }
   }
-  for (auto& [ex, why] : expired) stream_timeout(ex.get(), why);
+  for (auto& [ex, why] : expired) stream_timeout(ex, why);
   if (!expired.empty()) flush();
   keep_alive(sending);
   arm_stream_timer();
@@ -690,9 +690,26 @@ void H3ServerConn::on_idle() {
   graceful_shutdown();
 }
 
-void H3ServerConn::stream_timeout(H3Exchange* ex, const char* why) {
+// The stream closes only once the peer acknowledged the reset, which a peer
+// that is gone never does: the handler does not wait for that.
+void H3ServerConn::stream_timeout(const std::shared_ptr<H3Exchange>& ex, const char* why) {
   ex->body_fail(Error::make(ErrorKind::timeout, why));
-  ex_abort(ex, NGHTTP3_H3_REQUEST_CANCELLED);
+  ex_abort(ex.get(), NGHTTP3_H3_REQUEST_CANCELLED);
+  fail_writes(ex.get(), closed_error(why));
+  if (ex->body_waiting()) post_pump(ex);
+}
+
+// Fail the pending writes and finish, once: nothing is left for on_acked() or
+// finalize_stream() to report. Only the callbacks go. nghttp3 and ngtcp2 refer
+// to the payloads until the stream closes (finalize_stream() drops them).
+void H3ServerConn::fail_writes(H3Exchange* ex, const Error& err) {
+  ex->close_err = err;
+  auto fail = [this, &err](Exchange::DoneCb& done) {
+    if (done) post(io_, [d = std::exchange(done, {}), err] { d(err); });
+  };
+  for (auto& f : ex->inflight) fail(f.done);
+  for (auto& o : ex->outq) fail(o.done);
+  fail(ex->final_done);
 }
 
 void H3ServerConn::remove_from_core() {

@@ -164,8 +164,12 @@ overhead for blocking code).
 (timeouts)=
 ### Timeouts
 
-`ServerTimeouts` holds the server-wide timeouts in seconds. Two of them can be
-changed for one route, request or response:
+`ServerTimeouts` holds the server-wide timeouts in seconds. They are finite
+numbers above 0 (`shutdown_grace` may be 0), as are `HTTP3Config.idle_timeout`
+and the durations of `WorkersConfig` (which may be 0): NaN and infinity raise
+`ValueError`. For "practically never", use a large number; the native timers
+use ten years for anything longer. Two of the timeouts can be changed for one
+route, request or response:
 
 | `ServerTimeouts` | Bounds | Route option | For one exchange |
 | --- | --- | --- | --- |
@@ -198,6 +202,10 @@ hook may still do it. A middleware or handler can call
 that has to wait. A read that times out raises
 `wirehawk.exceptions.ReadTimeout`.
 
+For a WebSocket over HTTP/3, the route's `write_timeout` replaces the server's
+as well. One over HTTP/2 always has the server's `write` timeout. See
+[the WebSocket's own write timeout](#websocket-write-timeout).
+
 A client that stops reading keeps the response's file or memory, its handler
 if that still writes, and on HTTP/1.1 the connection for that long, so set
 long timeouts only where they are needed. On HTTP/2 a stalled connection stays
@@ -212,12 +220,32 @@ aborted, without a traceback.
 
 Bodies up to `ServerLimits.inline_body_limit` with a declared length are
 received before the route is known: the server's `body_read` applies to them.
-WebSockets have their own timeouts.
+WebSockets have their own timeouts. Over HTTP/2 and HTTP/3, `write` also ends
+one whose client takes nothing for that long, even without a
+[WebSocket write timeout](#websocket-write-timeout); on HTTP/1.1 it ends with
+the upgrade.
 
 (connections-per-client)=
 ### Connections per client
 
-`max_connections` is one limit for everybody, so a single client could use it
+`max_connections` counts all open connections of a server process, on every
+listener: TCP and QUIC together, including those still in their handshake. At
+the limit, a new TCP connection is closed at once and a QUIC one is refused
+with `CONNECTION_REFUSED`.
+
+`server.connection_count` counts registered connections, including QUIC
+connections still in their handshake. It can be lower than the number of
+slots in use. The following TCP connections take a slot before registration
+and are absent from the count during that time.
+
+- Accepted sockets waiting for their I/O thread to start handling them.
+- Connections in a TLS handshake.
+- Plaintext connections awaiting enough data to distinguish HTTP/2 from
+  HTTP/1.1 when `HTTP2Config(cleartext=True)` (the default). With cleartext
+  HTTP/2 disabled, registration happens as soon as the I/O thread takes the
+  socket, even if the client stays silent.
+
+It is one limit for everybody, so a single client could use it
 up. A server that faces the internet directly should also limit each client:
 
 ```python
@@ -227,6 +255,8 @@ ServerLimits(max_connections=10_000, max_connections_per_client=100)
 - It counts open TCP and QUIC connections together, including those still in
   their handshake. One more is refused before the TLS handshake. 0, the default,
   turns the limit off.
+- Like `max_connections`, it counts a TCP connection as soon as the server
+  accepts it, even if the I/O thread that will serve it is busy.
 - A client is one IPv4 address or one IPv6 `/64`, the smallest network that
   providers usually hand out (`client_ipv6_prefix` changes the size). Many
   people can share an address, such as those behind a company's NAT, so don't
@@ -241,6 +271,21 @@ ServerLimits(max_connections=10_000, max_connections_per_client=100)
   moves to another one. QUIC clients must prove their address once half of the
   limit is used, so forged packets can't take all the slots of someone else.
   That costs one more round trip, with a limit of 1 on every QUIC connection.
+
+(http-versions)=
+### HTTP versions
+
+`HTTP1Config(enabled=False)` and `HTTP2Config(enabled=False)` turn a version off
+for the whole server, `ListenConfig(http3=True)` turns HTTP/3 on for one
+listener. If all versions are off everywhere, `ServerConfig` raises a
+`ValueError` ("all HTTP versions are disabled") that names no listener.
+Otherwise every listener needs a version it can serve, or the `ValueError`
+names the listener:
+
+- without TLS: HTTP/1.1, or HTTP/2 with `HTTP2Config(cleartext=True)` (the
+  default; clients need prior knowledge),
+- with TLS: HTTP/1.1, HTTP/2 or its own `http3=True`. An HTTP/3-only listener
+  still takes the TCP port, but serves nothing there.
 
 ### HTTP/3 behind another port
 
@@ -271,7 +316,8 @@ header keeps it.
 | `"::"` | the same on one IPv6 socket: `request.remote_address` of an IPv4 client is an address like `::ffff:192.0.2.1` |
 
 `ipv6_only=True` leaves out IPv4: `"::"` and `""` take IPv6 connections only,
-and a name stands for its IPv6 addresses. If one of the addresses can't be
+and a name stands for its IPv6 addresses. That holds for TCP and HTTP/3; if the
+system can't do it, the start fails with a `BindError`. If one of the addresses can't be
 bound, for example because the port is in use, the start fails. All of them get the same port, also with `port=0`, and
 `server.addresses` has one entry per `ListenConfig`.
 
@@ -373,7 +419,13 @@ again, and a second `stop()` returns once the server is stopped.
 When `stop()` returns, the listening sockets are closed: new connections are
 refused and another server can bind the port. Don't rely on this while the
 interpreter exits: a `stop()` from a late `atexit` handler may raise, and the
-port can stay open until the process ends.
+port can stay open until the process ends. Stop the server before interpreter
+exit. The exit hook stops the I/O threads without a grace period and pending
+callbacks and futures may never complete.
+
+Size connection and body limits for the available memory. After an allocation
+failure, an HTTP/3 listener may stop receiving packets until the server
+restarts. See [the limits of the native engine](native-engine-limits).
 
 A handler or startup hook cannot stop its own server with `stop()`: the stop
 would wait for that handler or hook, so the call raises `RuntimeError`. Call

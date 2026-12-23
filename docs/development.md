@@ -114,6 +114,46 @@ extension for several CPython versions, build `core/` once with
 `-DWIREHAWK_PYTHON=OFF` and set `WIREHAWK_NATIVE_DIR` to that build directory;
 it isn't updated when the sources change.
 
+(native-engine-limits)=
+## Limits of the native engine
+
+### Out of memory
+
+When a task allocation fails, `IoThread::submit()` and `try_submit()` throw
+without queuing the task. Later submissions still work. The TCP listener
+can drop a connection if admission fails and keep accepting others.
+
+`H3Listener::accept()` catches `std::bad_alloc` while reserving connection
+slots (`max_connections` and `max_connections_per_client`). At that point
+it can release the slots and drop the datagram. The client can retry.
+
+A later allocation failure during registration or packet processing can
+interrupt `on_readable()` before it schedules the next read. The I/O thread
+keeps running, but that HTTP/3 listener may stop receiving packets for both
+new and existing connections until the server restarts. Extending the catch
+to cover registration would first require a way to undo partial changes to
+connection IDs, the listener's connection table, the handshake count and the
+server registry.
+
+### Terminal halt at interpreter exit
+
+During normal shutdown, `Server::stop()` keeps the I/O loops running while
+it closes listeners, gives requests time to finish and closes any remaining
+connections. `Engine::stop()` stops the loops, joins the threads and drops
+queued tasks.
+
+At interpreter exit, `quiesce_native()` in `core/src/bindings/lifecycle.cpp`
+calls `Engine::halt()`. This stops the loops and joins the threads while
+retaining queued tasks. Pending callbacks and futures may never complete.
+Blocking waits that check for interpreter shutdown raise
+`ConnectionClosedError`. The engine refuses new work through `try_submit()`
+so a late `Server::stop()` can return.
+
+The halt runs without the GIL. Queued tasks may hold Python objects, buffers
+still in use by a write or the last reference to the engine itself. Leave
+those tasks in the queue until the engine is destroyed, even if that keeps
+them alive until process exit.
+
 ## Build the documentation
 
 Run these commands from the repository root in a virtual environment. The documentation build does not require the native extension.

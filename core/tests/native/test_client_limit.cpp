@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "server/client_limit.hpp"
+#include "test_alloc_fail.hpp"
 
 using namespace wh;
 
@@ -113,6 +114,34 @@ int main() {
     auto l = limiter(0);
     ClientLimiter::SlotPtr s;
     CHECK(!l->enabled() && l->acquire(ip("192.0.2.1"), s) && l->acquire(ip("192.0.2.1"), s, true) && !s);
+  }
+
+  {  // Out of memory: nothing is counted, and no entry stays behind for the client.
+    auto l = limiter(2);
+    const auto a = ip("192.0.2.1");
+    size_t failed = 0;
+    for (bool known : {false, true}) {
+      ClientLimiter::SlotPtr held, s;
+      if (known) CHECK(l->acquire(a, held));
+      for (size_t nth = 1; nth < 10; ++nth) {
+        const long live = test::t_live;
+        bool thrown = false;
+        test::t_fail_in = nth;
+        try {
+          CHECK(l->acquire(a, s));
+        } catch (const std::bad_alloc&) {
+          thrown = true;
+        }
+        test::t_fail_in = 0;
+        if (!thrown) break;
+        ++failed;
+        CHECK(!s);
+        CHECK(test::t_live == live);
+      }
+      ClientLimiter::SlotPtr rest, more;
+      CHECK(s && l->acquire(a, rest) == !known && !l->acquire(a, more));
+    }
+    CHECK(failed == 3);  // the entry and the slot of a new client, the slot of a known one
   }
 
   for (const char* bad : {"", "10.0.0.0", "10.0.0.0/", "10.0.0.0/33", "::/129", "10.0.0.0/8x", "x/8", "10.0.0.0/-1"}) {

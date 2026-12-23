@@ -29,11 +29,13 @@ class IoThread {
   asio::any_io_executor executor() { return ctx_.get_executor(); }
 
   // Thread-safe: run `fn` on this I/O thread. Submissions made while the
-  // thread is busy are coalesced into a single wakeup.
+  // thread is busy are coalesced into a single wakeup. If it throws (out of
+  // memory), `fn` is gone and never runs; later submissions are not affected.
   void submit(std::function<void()> fn);
   // submit(), unless the loop was told to stop: then `fn` is destroyed here,
   // unrun, and the result is false. For a task that owns the engine (in the
   // queue of a stopped loop it would keep it alive) or that somebody waits for.
+  // Throws like submit().
   bool try_submit(std::function<void()> fn);
   // Relaxed is enough: only the I/O thread itself can observe its own id
   // (any other thread sees the default id or the I/O thread's, never its own).
@@ -50,7 +52,7 @@ class IoThread {
  private:
   void drain();
   void refuse_tasks();
-  void enqueue(std::unique_lock<std::mutex> lk, std::function<void()> fn);
+  void enqueue(std::function<void()>& fn);  // with mu_ held; takes `fn` unless it throws
 
   asio::io_context ctx_;
   asio::executor_work_guard<asio::io_context::executor_type> guard_;
@@ -82,7 +84,9 @@ class Engine : public std::enable_shared_from_this<Engine> {
   // Stop the loops, join the threads and drop queued tasks. Idempotent.
   void stop();
   // Stop the loops and join the threads, keeping queued tasks (they are
-  // dropped by stop() or the destructor). Not from an engine thread.
+  // dropped by stop() or the destructor). Not from an engine thread. Terminal:
+  // what is pending is neither run nor reported as failed (see "Terminal halt"
+  // in docs/development.md).
   void halt();
   // Wait until engines handed to a helper thread for destruction (last
   // reference dropped on their own I/O thread) are gone.

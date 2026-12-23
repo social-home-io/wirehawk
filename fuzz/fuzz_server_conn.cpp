@@ -60,7 +60,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     asio::ip::tcp::socket sock(io.context());
     asio::error_code ec;
     sock.assign(asio::ip::tcp::v4(), fd, ec);
-    if (!ec) fx.core->serve_tcp(io, std::move(sock), nullptr);
+    if (!ec) fx.core->serve_tcp(io, std::move(sock), nullptr, {});
     started.set_value();
   });
   started.get_future().wait();

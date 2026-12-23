@@ -8,13 +8,13 @@ import shutil
 import socket
 import ssl
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
 import pytest
-from wirehawk import BindError, InvalidRequestError, _core
-from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
+from wirehawk import BindError, InvalidRequestError, TransportError, _core
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient, Timeout
 from wirehawk.tls import TLSConfig
 from wirehawk.web import (
     Application,
@@ -110,6 +110,20 @@ def reserved_ipv4_port() -> Iterator[int]:
         yield s.getsockname()[1]
 
 
+@contextmanager
+def reserved_ipv4_quic_port() -> Iterator[int]:
+    """The same for TCP and UDP: a server that starts on this port left IPv4 alone for both."""
+    for _ in range(16):
+        with reserved_ipv4_port() as port, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            try:
+                udp.bind(("127.0.0.1", port))
+            except OSError:  # another test has it
+                continue
+            yield port
+            return
+    raise AssertionError("no port that is free for TCP and UDP")
+
+
 @needs_ipv6
 @pytest.mark.parametrize("mode", MODES)
 def test_sync_server_binds_every_address_of_a_name(names, mode: ExecutionMode) -> None:
@@ -194,6 +208,38 @@ def test_ipv6_only_wildcard(host: str) -> None:
     with reserved_ipv4_port() as port, running(config(ListenConfig(host=host, port=port, ipv6_only=True))):
         assert accepts("::1", port)
         assert not accepts("127.0.0.1", port)
+
+
+@needs_ipv6
+@pytest.mark.parametrize("ipv6_only", [True, False])
+def test_ipv6_only_covers_http3(pki, ipv6_only: bool) -> None:
+    cfg = ClientConfig(
+        trust_env=False,
+        http3=True,
+        http_version=HTTPVersion.HTTP_3,
+        tls=TLSConfig(verify=False, check_hostname=False),
+        timeout=Timeout(connect=1),
+    )
+    with reserved_ipv4_quic_port() if ipv6_only else nullcontext(0) as reserved:
+        listen = ListenConfig(host="::", port=reserved, tls=pki.server_tls(), http3=True, ipv6_only=ipv6_only)
+        with running(config(listen)) as server, SyncClient(config=cfg) as client:
+            port = server.addresses[0].port
+            assert client.get(f"https://[::1]:{port}/").text == "::1"
+            assert accepts("127.0.0.1", port) is not ipv6_only
+            if ipv6_only:
+                with pytest.raises(TransportError):
+                    client.get(f"https://127.0.0.1:{port}/")
+            else:
+                assert client.get(f"https://127.0.0.1:{port}/").text == "127.0.0.1"
+
+
+@needs_ipv6
+def test_ipv6_only_address(pki) -> None:
+    with reserved_ipv4_quic_port() as port:
+        listen = ListenConfig(host="::1", port=port, tls=pki.server_tls(), http3=True, ipv6_only=True)
+        with running(config(listen)):
+            assert accepts("::1", port)
+            assert not accepts("127.0.0.1", port)
 
 
 @needs_ipv6

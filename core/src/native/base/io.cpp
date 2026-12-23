@@ -13,7 +13,6 @@
 
 #include <cerrno>
 #include <new>
-#include <utility>
 
 namespace wh {
 
@@ -79,20 +78,28 @@ void IoThread::stop() {
   }
 }
 
-void IoThread::submit(std::function<void()> fn) { enqueue(std::unique_lock(mu_), std::move(fn)); }
+// In both, `fn` outlives the lock: if it is refused or enqueue() throws, its
+// captures are released unlocked. Their cleanup may submit again.
+void IoThread::submit(std::function<void()> fn) {
+  std::lock_guard lk(mu_);
+  enqueue(fn);
+}
 
 bool IoThread::try_submit(std::function<void()> fn) {
-  std::unique_lock lk(mu_);
-  if (refusing_) return false;  // `fn` outlives the lock: destroying it can run arbitrary code
-  enqueue(std::move(lk), std::move(fn));
+  std::lock_guard lk(mu_);
+  if (refusing_) return false;
+  enqueue(fn);
   return true;
 }
 
-void IoThread::enqueue(std::unique_lock<std::mutex> lk, std::function<void()> fn) {
-  pending_.push_back(std::move(fn));
-  const bool need_post = !std::exchange(scheduled_, true);
-  lk.unlock();
-  if (need_post) asio::post(ctx_, [this] { drain(); });
+void IoThread::enqueue(std::function<void()>& fn) {
+  // Without memory, either step throws and leaves `fn` with the caller.
+  if (!scheduled_) {
+    asio::post(ctx_, [this] { drain(); });  // drain() waits for the lock
+    scheduled_ = true;                      // only now: a wakeup is on its way
+  }
+  pending_.emplace_back();  // if this throws, the wakeup finds nothing, or later tasks
+  pending_.back().swap(fn);
 }
 
 void IoThread::refuse_tasks() {

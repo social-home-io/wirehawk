@@ -2,6 +2,7 @@
 // routing, Retry / Version Negotiation / stateless reset, and the public
 // Http3Listener::create entry point. See server_internal.hpp.
 #include <atomic>
+#include <new>
 #include <utility>
 
 #include "http3/h3_config.hpp"
@@ -200,8 +201,7 @@ void H3Listener::accept(const RxPacket& p) {
   ngtcp2_pkt_hd hd;
   if (ngtcp2_accept(&hd, p.data, p.len) != 0) return;
   if (hd.type == NGTCP2_PKT_0RTT) return;
-  auto max_conns = core->config.limits.max_connections;
-  if (max_conns && core->connection_count() >= max_conns) {
+  if (core->connections->full()) {  // no Retry then either; a Retry itself takes no slot
     send_close(hd, p, NGTCP2_CONNECTION_REFUSED);
     return;
   }
@@ -225,12 +225,23 @@ void H3Listener::accept(const RxPacket& p) {
   const auto peer = p.remote.endpoint().address();
   // Without a token the address may be forged: such connections get at most
   // half of a client's slots, so nobody can use up the slots of another.
-  ClientLimiter::SlotPtr client;
-  if (!have_odcid && (handshaking >= retry_threshold() || !core->clients->acquire(peer, client, true))) {
+  ConnectionSlots slots;  // every return below gives back what it took
+  bool retry = false, refused = false;
+  try {
+    retry = !have_odcid && (handshaking >= retry_threshold() || !core->clients->acquire(peer, slots.client, true));
+    refused = !retry && ((have_odcid && !core->clients->acquire(peer, slots.client)) ||
+                         !core->connections->acquire(slots.total));
+  } catch (const std::bad_alloc&) {
+    return;  // as if the datagram was lost: the listener goes on, and the client sends it again
+  }
+  // Only up to here. Later the connection may be registered in part, which
+  // nothing undoes: a std::bad_alloc then ends the listener's reads (see "Out of
+  // memory" in docs/development.md).
+  if (retry) {
     send_retry(hd, p);
     return;
   }
-  if (have_odcid && !core->clients->acquire(peer, client)) {
+  if (refused) {
     send_close(hd, p, NGTCP2_CONNECTION_REFUSED);
     return;
   }
@@ -242,7 +253,7 @@ void H3Listener::accept(const RxPacket& p) {
   ++handshaking;
   // Registered even if stop() just began: H3Listener::stop(), queued on this
   // thread, shuts it down like every other connection in `conns`.
-  (void)core->add(c, std::move(client), true);
+  (void)core->add(c, std::move(slots), true);
   c->on_datagram(p);
   mark_dirty(c);
 }

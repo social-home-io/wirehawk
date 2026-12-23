@@ -11,20 +11,21 @@ import linecache
 import math
 import os
 import random
+import select
 import signal
 import socket
 import sys
 import threading
 import time
 import zlib
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
 import pytest
-from wirehawk import WebSocketClosed, WebSocketError
+from wirehawk import ConnectionClosedError, WebSocketClosed, WebSocketError
 from wirehawk.client import AsyncClient, ClientConfig, SyncClient
-from wirehawk.web import Application, AsyncRequest, SyncRequest, WebSocketConfig, WSMsgType
-from wirehawk.websocket import validate_close
+from wirehawk.web import Application, AsyncRequest, ServerTimeouts, SyncRequest, WebSocketConfig, WSMsgType
+from wirehawk.websocket import WebSocket, validate_close
 
 CFG = ClientConfig(trust_env=False)
 
@@ -45,14 +46,22 @@ def recv_exact(s: socket.socket, n: int) -> bytes:
 
 
 def read_frame(s: socket.socket) -> tuple[int, bytes]:
-    """One unmasked (server to client) frame: (opcode, payload)."""
+    """One frame: (opcode, payload)."""
     b0, b1 = recv_exact(s, 2)
     n = b1 & 0x7F
     if n == 126:
         n = int.from_bytes(recv_exact(s, 2), "big")
     elif n == 127:
         n = int.from_bytes(recv_exact(s, 8), "big")
-    return b0 & 0x0F, recv_exact(s, n)
+    key = recv_exact(s, 4) if b1 & 0x80 else None  # client to server frames are masked
+    payload = recv_exact(s, n)
+    return b0 & 0x0F, bytes(b ^ key[i % 4] for i, b in enumerate(payload)) if key else payload
+
+
+def server_frame(opcode: int, payload: bytes) -> bytes:
+    """One short unmasked (server to client) frame."""
+    assert len(payload) < 126
+    return bytes([0x80 | opcode, len(payload)]) + payload
 
 
 def client_frame(opcode: int, payload: bytes, *, fin: bool = True, rsv1: bool = False) -> bytes:
@@ -782,8 +791,8 @@ async def test_server_heartbeat_closes_a_dead_peer(serve, kind):
 
 
 @contextmanager
-def silent_ws_server() -> Iterator[int]:
-    """A server that accepts the WebSocket handshake and then never answers anything."""
+def silent_ws_server(then: Callable[[socket.socket], None] | None = None) -> Iterator[int]:
+    """A server that accepts the WebSocket handshake, runs ``then`` and never answers anything else."""
     from wirehawk import _core
 
     lsock = socket.socket()
@@ -811,6 +820,8 @@ def silent_ws_server() -> Iterator[int]:
                 f"Sec-WebSocket-Accept: {_core.ws_accept_key(key)}\r\n\r\n"
             ).encode()
         )
+        if then is not None:
+            then(conn)
 
     t = threading.Thread(target=run, daemon=True)
     t.start()
@@ -842,6 +853,188 @@ def test_sync_client_heartbeat_closes_a_dead_peer():
         assert msg.type is WSMsgType.CLOSE and msg.close_code == 1011
         assert isinstance(ws.exception(), WebSocketError)
         assert ws.close_reason == "keepalive ping timeout"
+
+
+# An answered ping: the next one is due ping_interval after the pong, whatever ping_timeout is.
+# The long interval's ping_timeout leaves a busy host time to schedule the peer that answers; it stays
+# well below ping_interval, so a ping that is due after ping_timeout still comes too early.
+PINGS = pytest.mark.parametrize(
+    ("config", "count", "least", "most"),
+    [
+        (WebSocketConfig(ping_interval=0.1, ping_timeout=5), 3, 0.2, 3),
+        (WebSocketConfig(ping_interval=1, ping_timeout=0.5), 2, 1, 5),
+    ],
+    ids=["short-interval", "long-interval"],
+)
+
+
+def answer_pings(s: socket.socket, count: int, frame: Callable[[int, bytes], bytes]) -> float:
+    """Answer ``count`` pings, then send "done"; the seconds between the first and the last ping."""
+    s.settimeout(8)
+    came = []
+    for _ in range(count):
+        opcode, payload = read_frame(s)
+        assert opcode == 9
+        came.append(time.monotonic())
+        s.sendall(frame(10, payload))
+    s.sendall(frame(1, b"done"))
+    return came[-1] - came[0]
+
+
+@PINGS
+@pytest.mark.parametrize("kind", ["async", "sync"])
+async def test_server_pings_every_interval(serve, kind, config, count, least, most):
+    got: list[str] = []
+    app = Application()
+
+    @app.websocket("/async")
+    async def a(request: AsyncRequest) -> None:
+        got.append(await (await request.websocket(config=config)).receive_text())
+
+    @app.websocket("/sync")
+    def s(request: SyncRequest) -> None:
+        got.append(request.websocket(config=config).receive_text())
+
+    with serve(app) as srv, raw_ws_client(srv.server.addresses[0].port, f"/{kind}") as sock:
+        assert least <= answer_pings(sock, count, client_frame) < most
+        await wait_until(lambda: got == ["done"])
+
+
+@PINGS
+@pytest.mark.parametrize("kind", ["async", "sync"])
+async def test_client_pings_every_interval(kind, config, count, least, most):
+    took: list[float] = []
+    with silent_ws_server(lambda s: took.append(answer_pings(s, count, server_frame))) as port:
+        url = f"ws://127.0.0.1:{port}/"
+        if kind == "async":
+            async with AsyncClient(config=CFG) as c:
+                ws = await c.websocket(url, config=config)
+                assert await ws.receive_text(timeout=9) == "done"
+                ws.abort()
+        else:
+            with SyncClient(config=CFG) as sc:
+                sws = sc.websocket(url, config=config)
+                assert sws.receive_text(timeout=9) == "done"
+                sws.abort()
+        await wait_until(lambda: bool(took))
+    assert least <= took[0] < most
+
+
+def test_unsolicited_pongs_do_not_put_off_the_ping(serve):
+    app = Application()
+    seen: list[int | None] = []
+
+    @app.websocket("/ws")
+    def ws(request: SyncRequest) -> None:
+        sock = request.websocket(config=WebSocketConfig(ping_interval=0.5, ping_timeout=0.2, close_timeout=0.2))
+        seen.append(sock.receive().close_code)
+
+    with serve(app) as srv, raw_ws_client(srv.server.addresses[0].port, "/ws") as s:
+        end = time.monotonic() + 5
+        while not select.select([s], [], [], 0.05)[0]:
+            assert time.monotonic() < end, "no ping"
+            s.sendall(client_frame(10, b""))
+        assert read_frame(s)[0] == 9
+        s.sendall(client_frame(10, b"wh"))
+        assert read_frame(s)[0] == 9  # not answered
+        opcode, payload = read_frame(s)
+        assert (opcode, payload[:2]) == (8, (1011).to_bytes(2, "big"))
+    assert seen == [1011]
+
+
+# ------------------------------------------------------------------ write_timeout
+BULK = 32 * 1024 * 1024  # more than the socket buffers hold
+
+
+def bulk_app(config: WebSocketConfig, ended: list[str | None]) -> Application:
+    """Sends BULK bytes in one message; ``ended``: ``None``, or why it failed."""
+    app = Application()
+
+    @app.websocket("/async")
+    async def a(request: AsyncRequest) -> None:
+        ws = await request.websocket(config=config)
+        with contextlib.suppress(ConnectionClosedError):
+            await ws.send_bytes(bytes(BULK))
+        ended.append(ws.close_reason)
+
+    @app.websocket("/sync")
+    def s(request: SyncRequest) -> None:
+        ws = request.websocket(config=config)
+        with contextlib.suppress(ConnectionClosedError):
+            ws.send_bytes(bytes(BULK))
+        ended.append(ws.close_reason)
+
+    return app
+
+
+def drain(s: socket.socket, pause: float = 0) -> int:
+    """Read BULK bytes with their frame header, unless the connection ends before; how much came."""
+    got = 0
+    with contextlib.suppress(ConnectionError):
+        while got < BULK + 10 and (n := len(s.recv(256 * 1024))):
+            got += n
+            time.sleep(pause)
+    return got
+
+
+@pytest.mark.parametrize("kind", ["async", "sync"])
+async def test_write_timeout_bounds_the_whole_write(serve, kind):
+    """A peer that reads all the time, but too slowly, is cut off, too."""
+    ended: list[str | None] = []
+    config = WebSocketConfig(write_timeout=0.5, ping_interval=None, compression=False)
+    with serve(bulk_app(config, ended)) as srv, raw_ws_client(srv.server.addresses[0].port, f"/{kind}") as s:
+        assert await asyncio.to_thread(drain, s, 0.02) < BULK
+        await wait_until(lambda: ended == ["write timeout"])
+
+
+@pytest.mark.parametrize("off", [None, 0])
+@pytest.mark.parametrize("kind", ["async", "sync"])
+async def test_http1_has_no_other_write_timeout(serve, kind, off):
+    """ServerTimeouts.write ends with the upgrade (HTTP/2 and HTTP/3 keep it, see their tests)."""
+    ended: list[str | None] = []
+    config = WebSocketConfig(write_timeout=off, ping_interval=None, compression=False)
+    with serve(bulk_app(config, ended), timeouts=ServerTimeouts(write=0.3)) as srv:
+        with raw_ws_client(srv.server.addresses[0].port, f"/{kind}") as s:
+            await asyncio.sleep(1.5)  # reads nothing
+            assert ended == []
+            assert await asyncio.to_thread(drain, s) >= BULK + 10
+            await wait_until(lambda: ended == [None])
+
+
+@pytest.mark.parametrize("form", ["async", "sync"])
+async def test_write_timeout_of_a_client(serve, form):
+    """It bounds a client's writes as it does a server's: here to a handler that receives nothing."""
+    app = Application()
+    done = threading.Event()
+
+    @app.websocket("/ws")
+    def s(request: SyncRequest) -> None:
+        request.websocket(config=WebSocketConfig(max_queue=1, ping_interval=None, compression=False))
+        done.wait(8)
+
+    config = WebSocketConfig(write_timeout=0.5, ping_interval=None, compression=False)
+
+    def send_sync(url: str) -> tuple[int | None, str | None]:
+        with SyncClient(config=CFG) as c, c.websocket(url, config=config) as ws:
+            ws.send_text("fills the queue")
+            with pytest.raises(ConnectionClosedError):
+                ws.send_bytes(bytes(BULK))
+            return ws.close_code, ws.close_reason
+
+    async def send_async(url: str) -> tuple[int | None, str | None]:
+        async with AsyncClient(config=CFG) as c, await c.websocket(url, config=config) as ws:
+            await ws.send_text("fills the queue")
+            with pytest.raises(ConnectionClosedError):
+                await ws.send_bytes(bytes(BULK))
+            return ws.close_code, ws.close_reason
+
+    with serve(app) as srv:
+        url = ws_url(srv, "/ws")
+        try:
+            ended = await (asyncio.to_thread(send_sync, url) if form == "sync" else send_async(url))
+        finally:
+            done.set()
+        assert ended == (1006, "write timeout")
 
 
 async def test_per_socket_max_message_size(serve):
@@ -1061,7 +1254,36 @@ async def test_async_receive_past_the_end_raises(serve):
             assert types == [WSMsgType.CLOSED] * 4
 
 
-@pytest.mark.parametrize("timeout", [math.inf, 1e10, 1e300])
+@pytest.mark.parametrize(
+    ("timeout", "native"),
+    [
+        (None, None),
+        (0, 0.0),
+        (3, 3.0),
+        (0.25, 0.25),
+        (10**9, 1e9),
+        (10**9 + 1, None),
+        (10**400, None),
+        (math.inf, None),
+        (sys.float_info.max, None),
+    ],
+    ids=lambda v: f"{v:.3g}" if isinstance(v, float) else str(v)[:12],
+)
+def test_receive_timeout_values(timeout, native):
+    got = WebSocket._timeout(timeout)
+    assert got == native
+    assert got is None or type(got) is float
+
+
+@pytest.mark.parametrize(
+    "timeout", [-1, -0.5, -(10**400), -math.inf, math.nan], ids=["-1", "-0.5", "-10**400", "-inf", "nan"]
+)
+def test_receive_timeout_refuses(timeout):
+    with pytest.raises(ValueError, match="timeout must be >= 0 or None"):
+        WebSocket._timeout(timeout)
+
+
+@pytest.mark.parametrize("timeout", [math.inf, 1e10, 1e300, 10**400], ids=["inf", "1e10", "1e300", "10**400"])
 async def test_huge_receive_timeouts_mean_no_timeout(serve, timeout):
     with serve(drip_app()) as srv:
         with SyncClient(config=CFG) as c, c.websocket(ws_url(srv, "/quiet")) as ws:

@@ -7,6 +7,7 @@ import json
 import threading
 import time
 from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import Any
@@ -23,15 +24,21 @@ from aioquic.h3.events import DataReceived, HeadersReceived  # noqa: E402
 from aioquic.h3.exceptions import InvalidConnectionStateError  # noqa: E402
 from aioquic.quic.configuration import QuicConfiguration  # noqa: E402
 from aioquic.quic.events import ConnectionTerminated, StreamReset  # noqa: E402
+from wirehawk import ConnectionClosedError, ReadTimeout, WebSocketClosed  # noqa: E402
 from wirehawk.web import (  # noqa: E402
     Application,
     AsyncRequest,
+    AsyncStreamResponse,
+    ExecutionMode,
     HTTP2Config,
     HTTP3Config,
     HTTPRequestEntityTooLarge,
     Response,
     ServerLimits,
     ServerTimeouts,
+    SyncRequest,
+    SyncStreamResponse,
+    WebSocketConfig,
     WSMsgType,
 )
 
@@ -372,6 +379,26 @@ def ws_texts(data: bytes) -> list[str]:
     return out
 
 
+async def open_websocket(p: Peer, path: str) -> int:
+    """The stream of an accepted extended CONNECT (RFC 9220)."""
+    sid = p._quic.get_next_available_stream_id()
+    hs = [
+        (b":method", b"CONNECT"),
+        (b":protocol", b"websocket"),
+        (b":scheme", b"https"),
+        (b":authority", b"localhost"),
+        (b":path", path.encode()),
+        (b"sec-websocket-version", b"13"),
+    ]
+    p.h3.send_headers(sid, hs, end_stream=False)
+    p.transmit()
+    deadline = time.monotonic() + 5
+    while p._s(sid)["headers"] is None and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    assert p._s(sid)["headers"] is not None and p._s(sid)["headers"][":status"] == "200"
+    return sid
+
+
 async def test_websocket_tunnel_not_limited_by_max_body_size(serve, pki):
     """max_body_size limits request bodies, not an extended-CONNECT tunnel (as on HTTP/2)."""
     app = Application()
@@ -386,21 +413,7 @@ async def test_websocket_tunnel_not_limited_by_max_body_size(serve, pki):
 
     with h3_server(serve, app, pki, limits=ServerLimits(max_body_size=1000)) as srv:
         async with peer(h3_port(srv), str(pki.ca)) as p:
-            sid = p._quic.get_next_available_stream_id()
-            hs = [
-                (b":method", b"CONNECT"),
-                (b":protocol", b"websocket"),
-                (b":scheme", b"https"),
-                (b":authority", b"localhost"),
-                (b":path", b"/ws"),
-                (b"sec-websocket-version", b"13"),
-            ]
-            p.h3.send_headers(sid, hs, end_stream=False)
-            p.transmit()
-            deadline = time.monotonic() + 5
-            while p._s(sid)["headers"] is None and time.monotonic() < deadline:
-                await asyncio.sleep(0.02)
-            assert p._s(sid)["headers"] is not None and p._s(sid)["headers"][":status"] == "200"
+            sid = await open_websocket(p, "/ws")
             for _ in range(4):  # 2400 bytes through the tunnel, max_body_size is 1000
                 p.h3.send_data(sid, ws_frame(b"y" * 600), end_stream=False)
                 p.transmit()
@@ -409,6 +422,309 @@ async def test_websocket_tunnel_not_limited_by_max_body_size(serve, pki):
                 await asyncio.sleep(0.02)
             assert ws_texts(p._s(sid)["data"]) == ["600"] * 4
             assert p._s(sid)["reset"] is None
+
+
+async def test_stalled_websocket_tunnel_has_the_servers_write_timeout(serve, pki):
+    """WebSocketConfig.write_timeout doesn't turn off ServerTimeouts.write, which guards the HTTP/3 stream."""
+    app = Application()
+    ended = threading.Event()
+
+    @app.websocket("/ws")
+    async def ws_handler(request: AsyncRequest) -> None:
+        config = WebSocketConfig(write_timeout=None, ping_interval=None, compression=False)
+        ws = await request.websocket(config=config)
+        with pytest.raises(ConnectionClosedError):
+            await ws.send_bytes(bytes(8 * 1024 * 1024))
+        ended.set()
+
+    with h3_server(serve, app, pki, timeouts=ServerTimeouts(write=0.5)) as srv:
+        async with peer(h3_port(srv), str(pki.ca)) as p:
+            # A peer that takes 1 MiB and never raises its flow control limits.
+            for limits in ("_write_connection_limits", "_write_stream_limits"):
+                assert hasattr(p._quic, limits)
+                setattr(p._quic, limits, lambda **kwargs: None)
+            sid = await open_websocket(p, "/ws")
+            assert (await p.wait(sid, 8))["reset"] == H3_REQUEST_CANCELLED
+            assert p.terminated is None
+        assert await asyncio.to_thread(ended.wait, 5)
+
+
+class Stalled:
+    """A handler whose peer goes silent: ``silent`` is set by the test, ``ended`` by the handler."""
+
+    def __init__(self) -> None:
+        self.silent, self.ended = threading.Event(), threading.Event()
+        self.seen: list[Any] = []
+
+    async def released(self) -> bool:
+        """Whether the handler ended soon after its write timeout.
+
+        Within the timeout (0.5 s), one sweep of the server's stream timer (1 s)
+        and a margin: long before the QUIC idle timeout (60 s) closes the streams.
+        """
+        return await asyncio.to_thread(self.ended.wait, 5)
+
+
+def go_silent(p: Peer) -> list[tuple[Any, ...]]:
+    """The peer takes no datagram any more: it acknowledges nothing, not even a stream reset.
+
+    Returns the list that collects what it did not take.
+    """
+    held: list[tuple[Any, ...]] = []
+    p.datagram_received = lambda *args: held.append(args)  # type: ignore[method-assign]
+    return held
+
+
+def stalled_server(serve: Any, app: Application, pki: Any, mode: ExecutionMode) -> Any:
+    timeouts = ServerTimeouts(write=0.5)
+    return h3_server(serve, app, pki, HTTP3Config(idle_timeout=60), timeouts=timeouts, mode=mode)
+
+
+BIG = bytes(8 * 1024 * 1024)  # far more than the server hands to QUIC without an acknowledgement
+STALLED_WS = WebSocketConfig(write_timeout=None, ping_interval=None, compression=False)
+stalled_forms = pytest.mark.parametrize(
+    ("sync", "mode"),
+    [(False, ExecutionMode.AUTO), (True, ExecutionMode.AUTO), (True, ExecutionMode.THREADED)],
+    ids=["async", "sync", "threaded"],
+)
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("waits_in", ["send", "receive"])
+@stalled_forms
+async def test_write_timeout_ends_a_websocket_of_a_silent_peer(serve, pki, sync, mode, waits_in) -> None:
+    """A pending send and a waiting receive end with the write timeout, not when the peer acknowledges the reset."""
+    app, st = Application(), Stalled()
+    # receive() handed out the CLOSE message: the socket is known to be closed.
+    next_error = ConnectionClosedError if waits_in == "send" else WebSocketClosed
+
+    async def ws_async(request: AsyncRequest) -> None:
+        ws = await request.websocket(config=STALLED_WS)
+        await asyncio.to_thread(st.silent.wait, 5)
+        if waits_in == "send":
+            with pytest.raises(ConnectionClosedError):
+                await ws.send_bytes(BIG)
+        else:
+            await ws.send_text("never acknowledged")
+            st.seen.append((await ws.receive()).type)
+        with pytest.raises(next_error):
+            await ws.send_text("next")
+        st.seen.append(ws.close_code)
+        st.ended.set()
+
+    def ws_sync(request: SyncRequest) -> None:
+        ws = request.websocket(config=STALLED_WS)
+        st.silent.wait(5)
+        if waits_in == "send":
+            with pytest.raises(ConnectionClosedError):
+                ws.send_bytes(BIG)
+        else:
+            ws.send_text("never acknowledged")
+            st.seen.append(ws.receive().type)
+        with pytest.raises(next_error):
+            ws.send_text("next")
+        st.seen.append(ws.close_code)
+        st.ended.set()
+
+    app.websocket("/ws")(ws_sync if sync else ws_async)
+    with stalled_server(serve, app, pki, mode) as srv:
+        async with peer(h3_port(srv), str(pki.ca)) as p:
+            await open_websocket(p, "/ws")
+            go_silent(p)
+            st.silent.set()
+            assert await st.released(), "the handler still waits for the silent peer"
+            assert p.terminated is None
+    assert st.seen == ([1006] if waits_in == "send" else [WSMsgType.CLOSE, 1006])
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("stalled", ["stream", "peer"])
+@stalled_forms
+async def test_websocket_write_timeout_ends_only_its_stream(serve, pki, sync, mode, stalled) -> None:
+    """The WebSocket's own deadline, far below the server's: the sends fail when it is over,
+    whether or not the peer acknowledges the reset, and the connection's other streams go on."""
+    app, st = Application(), Stalled()
+    config = WebSocketConfig(write_timeout=0.5, ping_interval=None, compression=False)
+
+    def failed(ws: Any, errors: list[Any], start: float) -> None:
+        st.seen += [[type(e) for e in errors], ws.close_code, ws.close_reason, time.monotonic() - start < 3]
+        st.ended.set()
+
+    async def ws_async(request: AsyncRequest) -> None:
+        ws = await request.websocket(config=config)
+        await asyncio.to_thread(st.silent.wait, 5)
+        start = time.monotonic()
+        failed(ws, await asyncio.gather(ws.send_bytes(BIG), ws.send_bytes(b"queued"), return_exceptions=True), start)
+
+    def ws_sync(request: SyncRequest) -> None:
+        ws = request.websocket(config=config)
+        st.silent.wait(5)
+        start = time.monotonic()
+        with ThreadPoolExecutor(2) as pool:
+            sends = [pool.submit(ws.send_bytes, BIG)]
+            time.sleep(0.1)  # the big message goes first
+            sends.append(pool.submit(ws.send_bytes, b"queued"))
+            errors = [f.exception() for f in sends]
+        failed(ws, errors, start)
+
+    app.websocket("/ws")(ws_sync if sync else ws_async)
+    app.get("/ping")(lambda request: Response(text="pong"))
+    timeouts = ServerTimeouts(write=60)
+    with h3_server(serve, app, pki, HTTP3Config(idle_timeout=60), timeouts=timeouts, mode=mode) as srv:
+        async with peer(h3_port(srv), str(pki.ca)) as p:
+            if stalled == "stream":  # takes 1 MiB of a stream, and any number of streams
+                assert hasattr(p._quic, "_write_stream_limits")
+                p._quic._write_stream_limits = lambda **kwargs: None  # type: ignore[method-assign]
+            sid = await open_websocket(p, "/ws")
+            held = go_silent(p) if stalled == "peer" else []
+            st.silent.set()
+            assert await st.released(), "a send still waits after the WebSocket's write timeout"
+            assert st.seen == [[ConnectionClosedError] * 2, 1006, "write timeout", True]
+            if stalled == "peer":  # back again: late acknowledgements, then the reset
+                del p.datagram_received
+                for args in held:
+                    p.datagram_received(*args)
+            assert (await p.wait(sid))["reset"] is not None
+            r = await p.wait(p.request("/ping"))
+            assert (r["headers"][":status"], r["data"], r["ended"]) == ("200", b"pong", True)
+            assert p.terminated is None
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("waits_in", ["write", "write_eof"])
+@stalled_forms
+async def test_write_timeout_ends_a_streamed_response_to_a_silent_peer(serve, pki, sync, mode, waits_in) -> None:
+    """Every pending write (handed to QUIC or still queued) or write_eof() fails once, later ones at once."""
+    app, st = Application(), Stalled()
+
+    async def stream_async(request: AsyncRequest) -> AsyncStreamResponse:
+        resp = AsyncStreamResponse()
+        await resp.prepare(request)
+        await asyncio.to_thread(st.silent.wait, 5)
+        if waits_in == "write":
+            st.seen += await asyncio.gather(*(resp.write(BIG) for _ in range(3)), return_exceptions=True)
+            start = time.monotonic()
+            with pytest.raises(ConnectionClosedError, match="response write timeout"):
+                await resp.write(b"next")
+            with pytest.raises(ConnectionClosedError, match="response write timeout"):
+                await resp.write_eof()
+            assert time.monotonic() - start < 0.5
+        else:
+            await resp.write(b"never acknowledged")
+            st.seen += await asyncio.gather(resp.write_eof(), return_exceptions=True)
+        st.ended.set()
+        return resp
+
+    def stream_sync(request: SyncRequest) -> SyncStreamResponse:
+        resp = SyncStreamResponse()
+        resp.prepare(request)
+        st.silent.wait(5)
+        if waits_in == "write":
+            with ThreadPoolExecutor(3) as pool:
+                st.seen += [f.exception() for f in [pool.submit(resp.write, BIG) for _ in range(3)]]
+            start = time.monotonic()
+            with pytest.raises(ConnectionClosedError, match="response write timeout"):
+                resp.write(b"next")
+            with pytest.raises(ConnectionClosedError, match="response write timeout"):
+                resp.write_eof()
+            assert time.monotonic() - start < 0.5
+        else:
+            resp.write(b"never acknowledged")
+            with pytest.raises(ConnectionClosedError) as failed:
+                resp.write_eof()
+            st.seen.append(failed.value)
+        st.ended.set()
+        return resp
+
+    app.get("/stream")(stream_sync if sync else stream_async)
+    with stalled_server(serve, app, pki, mode) as srv:
+        async with peer(h3_port(srv), str(pki.ca)) as p:
+            sid = p.request("/stream")
+            while p._s(sid)["headers"] is None:
+                await asyncio.sleep(0.02)
+            go_silent(p)
+            st.silent.set()
+            assert await st.released(), "the handler still waits for the silent peer"
+            assert p.terminated is None
+    assert [(type(e), str(e)) for e in st.seen] == [(ConnectionClosedError, "response write timeout")] * (
+        3 if waits_in == "write" else 1
+    )
+
+
+@pytest.mark.timeout(30)
+@stalled_forms
+async def test_write_timeout_ends_a_body_read_from_a_silent_peer(serve, pki, sync, mode) -> None:
+    """A handler that waits for the request body while its response is stalled gets the write timeout as well."""
+    app, st = Application(), Stalled()
+
+    async def echo_async(request: AsyncRequest) -> AsyncStreamResponse:
+        resp = AsyncStreamResponse()
+        await resp.prepare(request)
+        await asyncio.to_thread(st.silent.wait, 5)
+        await resp.write(b"never acknowledged")
+        with pytest.raises(ReadTimeout, match="response write timeout"):
+            await request.read()
+        st.ended.set()
+        return resp
+
+    def echo_sync(request: SyncRequest) -> SyncStreamResponse:
+        resp = SyncStreamResponse()
+        resp.prepare(request)
+        st.silent.wait(5)
+        resp.write(b"never acknowledged")
+        with pytest.raises(ReadTimeout, match="response write timeout"):
+            request.read()
+        st.ended.set()
+        return resp
+
+    app.post("/echo")(echo_sync if sync else echo_async)
+    with stalled_server(serve, app, pki, mode) as srv:
+        async with peer(h3_port(srv), str(pki.ca)) as p:
+            sid = p.request("/echo", method="POST", end=False)
+            while p._s(sid)["headers"] is None:
+                await asyncio.sleep(0.02)
+            go_silent(p)
+            st.silent.set()
+            assert await st.released(), "the handler still waits for the silent peer"
+            assert p.terminated is None
+
+
+@pytest.mark.timeout(30)
+async def test_late_acknowledgements_after_a_write_timeout(serve, pki) -> None:
+    """A peer that comes back after the write timeout acknowledges data of a stream whose
+    writes already failed: the stream ends with the reset, and the connection goes on."""
+    app, st = Application(), Stalled()
+
+    @app.get("/stream")
+    async def stream(request: AsyncRequest) -> AsyncStreamResponse:
+        resp = AsyncStreamResponse()
+        await resp.prepare(request)
+        await asyncio.to_thread(st.silent.wait, 5)
+        st.seen += await asyncio.gather(*(resp.write(BIG) for _ in range(3)), return_exceptions=True)
+        st.ended.set()
+        return resp
+
+    @app.get("/next")
+    async def next_(request: AsyncRequest) -> Response:
+        return Response(body=BIG[: 1024 * 1024])
+
+    with stalled_server(serve, app, pki, ExecutionMode.AUTO) as srv:
+        async with peer(h3_port(srv), str(pki.ca)) as p:
+            sid = p.request("/stream")
+            while p._s(sid)["headers"] is None:
+                await asyncio.sleep(0.02)
+            held = go_silent(p)
+            st.silent.set()
+            assert await st.released(), "the handler still waits for the silent peer"
+            assert [type(e) for e in st.seen] == [ConnectionClosedError] * 3
+            del p.datagram_received  # back again: it takes what it held first
+            assert held
+            for args in held:
+                p.datagram_received(*args)
+            assert (await p.wait(sid))["reset"] == H3_REQUEST_CANCELLED
+            r = await p.wait(p.request("/next"))
+            assert (r["headers"][":status"], len(r["data"]), r["ended"]) == ("200", 1024 * 1024, True)
+            assert p.terminated is None
 
 
 async def test_idle_connection_is_closed(serve, pki):

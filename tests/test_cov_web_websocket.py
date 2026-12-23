@@ -9,11 +9,24 @@ import os
 import socket
 import struct
 import threading
+import time
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 import pytest
-from wirehawk import WebSocketClosed, WebSocketError
+from wirehawk import ConnectionClosedError, WebSocketClosed, WebSocketError
 from wirehawk.client import AsyncClient, ClientConfig, SyncClient
-from wirehawk.web import Application, AsyncRequest, ExecutionMode, SyncRequest, WebSocketConfig, WSMsgType
+from wirehawk.web import (
+    Application,
+    AsyncRequest,
+    ExecutionMode,
+    Response,
+    ServerTimeouts,
+    SyncRequest,
+    WebSocketConfig,
+    WSMsgType,
+)
 
 CFG = ClientConfig(trust_env=False)
 KEY = "dGhlIHNhbXBsZSBub25jZQ=="  # RFC 6455 sample key
@@ -474,8 +487,8 @@ def _hpack_literal(name: str, value: str) -> bytes:
     return b"\x00" + bytes([len(n)]) + n + bytes([len(v)]) + v
 
 
-def _h2_connect(port: int, protocol: str) -> tuple[bytes, bytes]:
-    """Send an extended CONNECT on stream 1; return (response header block, first DATA payload)."""
+def _h2_open(protocol: str) -> bytes:
+    """The client's first bytes: preface, SETTINGS and an extended CONNECT on stream 1."""
     block = b"".join(
         _hpack_literal(k, v)
         for k, v in (
@@ -488,9 +501,24 @@ def _h2_connect(port: int, protocol: str) -> tuple[bytes, bytes]:
         )
     )
     preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+    return preface + _h2_frame(4, 0, 0) + _h2_frame(1, 0x4, 1, block)  # SETTINGS, HEADERS(END_HEADERS)
+
+
+def _h2_frames(s: socket.socket) -> Iterator[tuple[int, int, bytes]]:
+    """(type, stream, payload) of each frame the server sends."""
+    buf = b""
+    while chunk := s.recv(1 << 20):
+        buf += chunk
+        while len(buf) >= 9 and len(buf) >= (end := 9 + int.from_bytes(buf[:3], "big")):
+            yield buf[3], int.from_bytes(buf[5:9], "big") & 0x7FFFFFFF, buf[9:end]
+            buf = buf[end:]
+
+
+def _h2_connect(port: int, protocol: str) -> tuple[bytes, bytes]:
+    """Send an extended CONNECT on stream 1; return (response header block, first DATA payload)."""
     headers = data = None
     with socket.create_connection(("127.0.0.1", port), timeout=2) as s:
-        s.sendall(preface + _h2_frame(4, 0, 0) + _h2_frame(1, 0x4, 1, block))  # SETTINGS, HEADERS(END_HEADERS)
+        s.sendall(_h2_open(protocol))
         buf = b""
         while data is None:
             chunk = s.recv(65536)
@@ -529,6 +557,91 @@ def test_extended_connect_websocket_over_h2c(serve):
         assert headers[0] == 0x8C  # HPACK static index 12 -> ":status: 400"
         assert data == b"not a WebSocket CONNECT request"
     assert seen == [("CONNECT", "HTTP/2", True), ("CONNECT", "HTTP/2", False)]
+
+
+def test_stalled_websocket_over_h2c_has_the_servers_write_timeout(serve):
+    """WebSocketConfig.write_timeout doesn't turn off ServerTimeouts.write, which guards the HTTP/2 stream."""
+    app = Application()
+    ended = threading.Event()
+
+    @app.websocket("/h2ws")
+    async def h2ws(request: AsyncRequest) -> None:
+        config = WebSocketConfig(write_timeout=None, ping_interval=None, compression=False)
+        ws = await request.websocket(config=config)
+        with pytest.raises(ConnectionClosedError):
+            await ws.send_bytes(bytes(1024 * 1024))
+        ended.set()
+
+    with serve(app, timeouts=ServerTimeouts(write=0.5)) as srv:
+        with socket.create_connection(("127.0.0.1", srv.server.addresses[0].port), timeout=5) as s:
+            s.sendall(_h2_open("websocket"))  # and no WINDOW_UPDATE: 64 KiB fit
+            assert ended.wait(8)
+
+
+def _deadline_app(sync: bool, size: int, failed: Callable[[Any, list[Any], float], None]) -> Application:
+    """/h2ws sends two messages at once, with a short WebSocket write timeout; /ping answers."""
+    app = Application()
+    config = WebSocketConfig(write_timeout=0.5, ping_interval=None, compression=False)
+    data = bytes(size)
+
+    async def ws_async(request: AsyncRequest) -> None:
+        ws = await request.websocket(config=config)
+        start = time.monotonic()
+        errors = await asyncio.gather(ws.send_bytes(data), ws.send_bytes(b"queued"), return_exceptions=True)
+        failed(ws, errors, time.monotonic() - start)
+
+    def ws_sync(request: SyncRequest) -> None:
+        ws = request.websocket(config=config)
+        start = time.monotonic()
+        with ThreadPoolExecutor(2) as pool:
+            sends = [pool.submit(ws.send_bytes, data)]
+            time.sleep(0.1)  # the big message goes first
+            sends.append(pool.submit(ws.send_bytes, b"queued"))
+            errors = [f.exception() for f in sends]
+        failed(ws, errors, time.monotonic() - start)
+
+    app.websocket("/h2ws")(ws_sync if sync else ws_async)
+    app.get("/ping")(lambda request: Response(text="pong"))
+    return app
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("stalled", ["stream", "connection"])
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+def test_websocket_write_timeout_over_h2c_ends_only_its_stream(serve, sync, stalled):
+    """The WebSocket's own deadline, far below the server's: the sends fail when it is over,
+    whether or not the reset gets out, and the connection's other streams go on."""
+    ended = threading.Event()
+    seen: list[Any] = []
+
+    def failed(ws: Any, errors: list[Any], after: float) -> None:
+        seen.extend([[type(e) for e in errors], ws.close_code, ws.close_reason, after < 3])
+        ended.set()
+
+    # A stream stalls at its 64 KiB window, a connection whose client reads nothing in the socket's buffers.
+    app = _deadline_app(sync, 1024 * 1024 if stalled == "stream" else 32 * 1024 * 1024, failed)
+    window = (1 << 30).to_bytes(4, "big")
+    get = b"".join(
+        _hpack_literal(k, v)
+        for k, v in ((":method", "GET"), (":scheme", "http"), (":path", "/ping"), (":authority", "x"))
+    )
+    with serve(app, timeouts=ServerTimeouts(write=60)) as srv:
+        with socket.create_connection(("127.0.0.1", srv.server.addresses[0].port), timeout=5) as s:
+            s.sendall(_h2_open("websocket") + _h2_frame(8, 0, 0, window))
+            if stalled == "connection":
+                s.sendall(_h2_frame(8, 0, 1, window))
+            assert ended.wait(5), "a send still waits after the WebSocket's write timeout"
+            assert seen == [[ConnectionClosedError] * 2, 1006, "write timeout", True]
+            s.sendall(_h2_frame(1, 0x5, 3, get))  # HEADERS(END_HEADERS, END_STREAM)
+            reset, answer = False, b""
+            for ftype, stream, payload in _h2_frames(s):
+                assert ftype != 7, "GOAWAY"
+                reset |= (ftype, stream) == (3, 1)
+                if (ftype, stream) == (0, 3):
+                    answer += payload
+                if reset and answer:
+                    break
+            assert (reset, answer) == (True, b"pong")
 
 
 # ------------------------------------------------ concurrent receive() (the only native ERROR message)

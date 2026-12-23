@@ -7,6 +7,7 @@ import contextlib
 import functools
 import itertools
 import logging
+import math
 import os
 import signal
 import socket
@@ -125,6 +126,13 @@ class Server:
 
     @property
     def connection_count(self) -> int:
+        """The connections the server is serving now; 0 while it is not running.
+
+        TCP connections that wait for a busy I/O thread, are still in their
+        TLS handshake or have not shown yet whether they speak HTTP/2 or
+        HTTP/1.1 (``HTTP2Config.cleartext``) are left out, although they count
+        against ``ServerLimits.max_connections``.
+        """
         return self._native.connection_count if self._native else 0
 
     def request_stop(self) -> None:
@@ -1064,6 +1072,11 @@ class _SlotState:
     failures: int = 0  # consecutive exits of short-lived workers
 
 
+def _kill_delay(grace: float, kill_after: float) -> float:
+    """Seconds until the workers left get SIGKILL: at most what a :class:`threading.Timer` can wait."""
+    return min(grace + kill_after, threading.TIMEOUT_MAX)
+
+
 @dataclass(slots=True)
 class WorkerSupervisor:
     """Forks ``processes`` workers that share the listening ports via SO_REUSEPORT.
@@ -1163,7 +1176,11 @@ class WorkerSupervisor:
         state.failures += 1
         if state.failures >= policy.max_rapid_restarts:
             return None
-        return min(policy.restart_backoff * 2 ** (state.failures - 1), policy.restart_backoff_max)
+        try:  # restart_backoff * 2 ** (failures - 1), without the power: it can be beyond every float, or huge
+            delay = math.ldexp(policy.restart_backoff, state.failures - 1)
+        except OverflowError:
+            return policy.restart_backoff_max
+        return min(delay, policy.restart_backoff_max)
 
     def _backoff(self, delay: float) -> None:
         """Sleep ``delay`` seconds, waking early once a stop signal arrives."""
@@ -1185,7 +1202,7 @@ class WorkerSupervisor:
             if self.killer is None:
                 cfg = self.server.config
                 self.killer = threading.Timer(
-                    cfg.timeouts.shutdown_grace + cfg.workers.kill_after, self._kill_stragglers
+                    _kill_delay(cfg.timeouts.shutdown_grace, cfg.workers.kill_after), self._kill_stragglers
                 )
                 self.killer.daemon = True
                 self.killer.start()

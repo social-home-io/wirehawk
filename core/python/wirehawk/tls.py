@@ -8,6 +8,7 @@ from enum import Enum, IntEnum
 from typing import TYPE_CHECKING
 
 from . import _core
+from ._checks import check_server_tls
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -57,6 +58,9 @@ class TLSConfig:
     ca_file: StrPath | None = None
     ca_path: StrPath | None = None
     ca_data: str | None = None
+    #: Client only: the server certificate must have one of these public keys
+    #: (base64 SHA-256). A server refuses the setting: it verifies client
+    #: certificates with ``ca_file`` and ``client_auth``.
     pinned_sha256: Sequence[str] = ()
     # ---- own identity (server certificate, or client certificate for mTLS)
     cert_file: StrPath | None = None
@@ -92,7 +96,9 @@ class TLSConfig:
         return bool(self.cert_file or self.cert_data or self.pkcs12_file or self.pkcs12_data)
 
     def to_native(self, *, server: bool, alpn: Sequence[str] = (), quic: bool = False) -> _core.TlsOptions:
-        """Translate to the native option struct."""
+        """Translate to the native option struct (``ValueError`` for settings the role does not support)."""
+        if server:
+            check_server_tls(self)
         o = _core.TlsOptions()
         o.server = server
         o.verify = self.verify

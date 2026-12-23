@@ -296,6 +296,8 @@ void WebSocket::arm_ping() {
   ping_timer_.expires_after(timer_duration(awaiting_pong_ ? opts_.ping_timeout : opts_.ping_interval));
   ping_timer_.async_wait([self](const asio::error_code& ec) {
     if (ec || self->state_ != State::open) return;
+    // Re-armed by a pong after this wait had ended, before this callback ran.
+    if (self->ping_timer_.expiry() > Clock::now()) return;
     if (self->awaiting_pong_) {
       // Reads are paused by inbox backpressure, so a pong may simply be
       // waiting unread: that is the application being slow, not a dead peer.
@@ -307,7 +309,8 @@ void WebSocket::arm_ping() {
       return;
     }
     self->awaiting_pong_ = true;
-    self->queue_frame(WsMessage::ping, "wh", {}, false, nullptr);
+    self->ping_queued_ = true;
+    self->queue_frame(WsMessage::ping, "wh", {}, false, nullptr, /*keepalive=*/true);
     self->arm_ping();
   });
 }
@@ -428,7 +431,12 @@ bool WebSocket::handle_frame(int opcode, bool fin, bool rsv1, std::string_view p
       }
       return true;
     case WsMessage::pong:
-      awaiting_pong_ = false;
+      // An unsolicited one changes nothing, nor does one that overtakes the
+      // ping: the next ping would be queued behind it.
+      if (awaiting_pong_ && !ping_queued_) {
+        awaiting_pong_ = false;
+        arm_ping();  // the next ping is due an interval from now, not at the end of the timeout
+      }
       return true;
     case WsMessage::close: {
       uint16_t code = 1005;
@@ -674,8 +682,10 @@ void WebSocket::send(int opcode, Payload data, DoneCb done) {
   });
 }
 
-void WebSocket::queue_frame(int opcode, std::string_view payload, Payload keep, bool rsv1, DoneCb done) {
+void WebSocket::queue_frame(int opcode, std::string_view payload, Payload keep, bool rsv1, DoneCb done,
+                            bool keepalive) {
   Out o;
+  o.keepalive = keepalive;
   uint8_t h[14];
   size_t hl = 0;
   h[hl++] = static_cast<uint8_t>(0x80 | (rsv1 ? 0x40 : 0) | (opcode & 0x0f));
@@ -716,6 +726,7 @@ void WebSocket::flush() {
   inflight_.clear();
   wbufs_.clear();
   while (!outq_.empty() && inflight_.size() < 64) {
+    if (outq_.front().keepalive) ping_queued_ = false;
     inflight_.push_back(std::move(outq_.front()));
     outq_.pop_front();
   }
@@ -728,17 +739,14 @@ void WebSocket::flush() {
   if (opts_.write_timeout > 0) {
     write_timer_.expires_after(timer_duration(opts_.write_timeout));
     std::weak_ptr<WebSocket> w = self;
-    write_timer_.async_wait([w](const asio::error_code& ec) {
+    write_timer_.async_wait([w, id = write_id_](const asio::error_code& ec) {
       if (ec) return;
-      if (auto s = w.lock(); s && s->writing_) {  // peer stopped reading
-        s->lose("write timeout");
-        s->abort();
-      }
+      if (auto s = w.lock(); s && s->write_id_ == id) s->write_timed_out();  // peer stopped reading
     });
   }
   stream_->write(wbufs_, [self](const asio::error_code& ec, size_t) {
     self->writing_ = false;
-    self->write_timer_.cancel();
+    self->end_write_timeout();
     auto items = std::move(self->inflight_);
     self->inflight_.clear();
     Error err = ec ? Error::make(ErrorKind::closed, "websocket write failed") : Error{};
@@ -751,6 +759,26 @@ void WebSocket::flush() {
     }
     self->flush();
   });
+}
+
+// cancel() does not reach a timeout that expired already and whose callback is
+// queued: its id tells it that it no longer counts (the write is over, or the
+// session is closed).
+void WebSocket::end_write_timeout() {
+  ++write_id_;
+  write_timer_.cancel();
+}
+
+// An HTTP/2 or HTTP/3 stream may report the write in flight long after its
+// reset (or complete it): the senders are told now. The buffers stay until
+// then, the stream may refer to them.
+void WebSocket::write_timed_out() {
+  lose("write timeout");
+  std::vector<DoneCb> dones;
+  for (auto& o : inflight_)
+    if (o.done) dones.push_back(std::exchange(o.done, {}));
+  finish_close(/*aborted=*/true);
+  for (auto& d : dones) d(Error::make(ErrorKind::closed, "websocket write failed"));
 }
 
 void WebSocket::close(uint16_t code, std::string reason, DoneCb done) {
@@ -819,12 +847,12 @@ void WebSocket::abort() {
   on_io([self] { self->finish_close(); });
 }
 
-void WebSocket::finish_close() {
+void WebSocket::finish_close(bool aborted) {
   if (state_ == State::closed) return;
   state_ = State::closed;
   ping_timer_.cancel();
   close_timer_.cancel();
-  write_timer_.cancel();
+  end_write_timeout();
   if (close_code_ == 0) close_code_ = 1006;
   {
     std::lock_guard lk(info_mu_);
@@ -833,7 +861,10 @@ void WebSocket::finish_close() {
   for (auto& o : outq_)
     if (o.done) o.done(Error::make(ErrorKind::closed, "websocket closed"));
   outq_.clear();
-  stream_->close();
+  if (aborted)
+    stream_->abort();
+  else
+    stream_->close();
   if (waiter_) {
     auto cb = std::move(waiter_);
     waiter_ = nullptr;

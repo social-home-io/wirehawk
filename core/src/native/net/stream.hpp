@@ -20,6 +20,9 @@ class ByteStream {
   virtual void read_some(asio::mutable_buffer buf, IoCallback cb) = 0;
   virtual void write(const std::vector<asio::const_buffer>& bufs, IoCallback cb) = 0;
   virtual void close() = 0;
+  // close(), without a wait for the output given to write(): the peer does not
+  // take it. (On a stream whose close() ends it after that output.)
+  virtual void abort() { close(); }
   virtual void shutdown(std::function<void()> done) = 0;
   virtual bool is_open() = 0;
   virtual IoThread& io() noexcept = 0;

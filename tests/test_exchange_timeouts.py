@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+import queue
 import socket
+import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -377,10 +379,16 @@ def test_http2_stalled_connection_ends_each_response_after_its_own_timeout(serve
     app = Application()
     failed: dict[str, float] = {}
     started: dict[str, float] = {}
+    # Both heads go out before either body fills the socket: a stalled head would time out in
+    # prepare(), not in the write that is measured here.
+    prepared_async = asyncio.Barrier(2)
+    prepared_sync = threading.Barrier(2, timeout=5)
 
     async def stream_async(request: AsyncRequest) -> StreamResponse:
         resp = AsyncStreamResponse()
         await resp.prepare(request)
+        async with asyncio.timeout(5):
+            await prepared_async.wait()
         try:
             while True:
                 started[request.path] = time.monotonic()
@@ -392,6 +400,7 @@ def test_http2_stalled_connection_ends_each_response_after_its_own_timeout(serve
     def stream_sync(request: SyncRequest) -> StreamResponse:
         resp = SyncStreamResponse()
         resp.prepare(request)
+        prepared_sync.wait()
         try:
             while True:
                 started[request.path] = time.monotonic()
@@ -421,3 +430,76 @@ def test_http2_stalled_connection_ends_each_response_after_its_own_timeout(serve
             time.sleep(0.05)
     assert 0.9 < failed["/short"] < 4.5
     assert failed["/patient"] > 5.5
+
+
+@FORMS
+def test_http2_head_behind_a_stalled_connection_times_out_in_prepare(serve, sync, mode) -> None:
+    """A stalled header write times out in prepare() while the longer response remains open."""
+    import h2.config
+    import h2.connection
+    import h2.settings
+
+    app = Application()
+    prepared = threading.Event()
+    ended: queue.Queue[tuple[str, str, float]] = queue.Queue()  # path, what failed, seconds since the start
+
+    async def stream_async(request: AsyncRequest) -> StreamResponse:
+        resp = AsyncStreamResponse()
+        step, start = "prepare", time.monotonic()
+        try:
+            await resp.prepare(request)
+            step = "write"
+            prepared.set()
+            while True:
+                await resp.write(CHUNK)
+        except ConnectionClosedError:
+            ended.put((request.path, step, time.monotonic() - start))
+            raise
+
+    def stream_sync(request: SyncRequest) -> StreamResponse:
+        resp = SyncStreamResponse()
+        step, start = "prepare", time.monotonic()
+        try:
+            resp.prepare(request)
+            step = "write"
+            prepared.set()
+            while True:
+                resp.write(CHUNK)
+        except ConnectionClosedError:
+            ended.put((request.path, step, time.monotonic() - start))
+            raise
+
+    stream = stream_sync if sync else stream_async
+    app.get("/patient", write_timeout=LONG)(stream)
+    app.get("/short")(stream)
+    conn = h2.connection.H2Connection(config=h2.config.H2Configuration(client_side=True))
+    conn.initiate_connection()
+    conn.update_settings({h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: 2**30})
+    conn.increment_flow_control_window(2**30)
+
+    def get(path: str) -> None:
+        head = [(":method", "GET"), (":scheme", "http"), (":authority", "x"), (":path", path)]
+        conn.send_headers(conn.get_next_available_stream_id(), head, end_stream=True)
+        s.sendall(conn.data_to_send())  # defer reads until both short responses have timed out
+
+    with serve(app, mode=mode, timeouts=ServerTimeouts(write=1)) as srv:
+        with socket.create_connection(("127.0.0.1", int(srv.url().rsplit(":", 1)[1]))) as s:
+            get("/patient")
+            assert prepared.wait(5)
+            get("/short")
+            # The first timeout establishes that the socket is full. The next response must stall in prepare().
+            assert ended.get(timeout=10)[0] == "/short"
+            get("/short")
+            path, step, took = ended.get(timeout=10)
+            assert (path, step) == ("/short", "prepare")
+            assert 0.9 < took < 4.5
+            # Read past the socket buffers to verify that the patient response is still making progress.
+            left = SIZE
+            s.settimeout(5)
+            while left > 0:
+                data = s.recv(len(CHUNK))
+                assert data, "the connection was closed"
+                left -= len(data)
+            assert ended.empty()
+        path, step, _ = ended.get(timeout=5)
+        assert (path, step) == ("/patient", "write")  # the client disconnected

@@ -5,9 +5,11 @@
 #include <cstring>
 #include <utility>
 
+#include "base/unwind.hpp"
 #include "http1/server_conn.hpp"
 #include "http2/server_session.hpp"
 #include "http3/server.hpp"
+#include "net/v6_only.hpp"
 
 #if !defined(_WIN32)
 #include <sys/socket.h>
@@ -20,13 +22,13 @@ constexpr std::string_view kH2Preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 }
 
 // --------------------------------------------------------------- ServerCore
-bool ServerCore::add(const std::shared_ptr<ServerConnection>& c, ClientLimiter::SlotPtr client, bool always) {
+bool ServerCore::add(const std::shared_ptr<ServerConnection>& c, ConnectionSlots slots, bool always) {
   std::lock_guard lk(mu_);
   // stop() sets `draining` before broadcast() takes this lock for its
   // snapshot: seeing it false here means the snapshot will include `c`.
   if (draining.load() && !always) return false;
   c->id = next_id_.fetch_add(1, std::memory_order_relaxed);
-  conns_.emplace(c->id, Entry{c, std::move(client)});
+  conns_.emplace(c->id, Entry{c, std::move(slots)});
   return true;
 }
 
@@ -75,29 +77,15 @@ void ServerCore::broadcast(bool force) {
   }
 }
 
-void ServerCore::serve_tcp(IoThread& io, tcp::socket sock, std::shared_ptr<TlsContext> tls) {
+void ServerCore::serve_tcp(IoThread& io, tcp::socket sock, std::shared_ptr<TlsContext> tls, ConnectionSlots slots) {
   asio::error_code ec;
   if (draining.load()) {  // stop() ran since the accept
     sock.close(ec);
     return;
   }
   sock.set_option(tcp::no_delay(true), ec);
-  if (config.limits.max_connections &&
-      connection_count() + pending_.load(std::memory_order_relaxed) >= config.limits.max_connections) {
-    sock.close(ec);
-    return;
-  }
-  ClientLimiter::SlotPtr client;
-  if (clients->enabled()) {
-    auto peer = sock.remote_endpoint(ec);
-    if (ec || !clients->acquire(peer.address(), client)) {  // an error: the peer is gone already
-      sock.close(ec);
-      return;
-    }
-  }
-  auto slot = std::make_shared<PendingSlot>(shared_from_this(), std::move(client));
   if (!tls) {
-    serve_plain(std::make_shared<TcpTransport>(io, std::move(sock)), std::move(slot));
+    serve_plain(std::make_shared<TcpTransport>(io, std::move(sock)), std::move(slots));
     return;
   }
   auto t = std::make_shared<TlsTransport>(io, std::move(sock), std::move(tls));
@@ -107,7 +95,7 @@ void ServerCore::serve_tcp(IoThread& io, tcp::socket sock, std::shared_ptr<TlsCo
     if (!e) t->close();
   });
   auto self = shared_from_this();
-  t->handshake(asio::ssl::stream_base::server, [self, t, timer, slot](const asio::error_code& e) {
+  t->handshake(asio::ssl::stream_base::server, [self, t, timer, slots](const asio::error_code& e) {
     timer->cancel();
     // stop() may have run during the handshake: it never saw this socket.
     if (e || self->draining.load()) {
@@ -116,17 +104,20 @@ void ServerCore::serve_tcp(IoThread& io, tcp::socket sock, std::shared_ptr<TlsCo
     }
     auto info = std::make_shared<TlsInfo>(TlsContext::info(t->ssl()));
     if (info->alpn == "h2" && self->config.http2.enabled)
-      self->start_h2(t, info, {}, slot->client);
+      self->start_h2(t, info, {}, slots);
     else if (self->config.http1.enabled)
-      self->start_h1(t, info, {}, slot->client);
+      self->start_h1(t, info, {}, slots);
     else
       t->close();
   });
 }
 
-void ServerCore::serve_plain(std::shared_ptr<Transport> t, std::shared_ptr<PendingSlot> slot) {
+void ServerCore::serve_plain(std::shared_ptr<Transport> t, ConnectionSlots slots) {
   if (!config.http2.enabled || !config.http2.cleartext) {
-    start_h1(std::move(t), nullptr, {}, slot->client);
+    if (config.http1.enabled)
+      start_h1(std::move(t), nullptr, {}, std::move(slots));
+    else
+      t->close();
     return;
   }
   // The sniff is bounded by the request-header timeout, like a partial
@@ -143,7 +134,7 @@ void ServerCore::serve_plain(std::shared_ptr<Transport> t, std::shared_ptr<Pendi
     std::shared_ptr<ServerCore> core;
     std::shared_ptr<Transport> t;
     std::shared_ptr<asio::steady_timer> timer;
-    std::shared_ptr<PendingSlot> slot;
+    ConnectionSlots slots;
     std::string buf;
     char tmp[4096];
 
@@ -167,9 +158,9 @@ void ServerCore::serve_plain(std::shared_ptr<Transport> t, std::shared_ptr<Pendi
       }
       timer->cancel();
       if (prefix_match)
-        core->start_h2(t, nullptr, std::move(buf), slot->client);
+        core->start_h2(t, nullptr, std::move(buf), std::move(slots));
       else if (core->config.http1.enabled)
-        core->start_h1(t, nullptr, std::move(buf), slot->client);
+        core->start_h1(t, nullptr, std::move(buf), std::move(slots));
       else
         t->close();
     }
@@ -178,15 +169,15 @@ void ServerCore::serve_plain(std::shared_ptr<Transport> t, std::shared_ptr<Pendi
   st->core = shared_from_this();
   st->t = std::move(t);
   st->timer = std::move(timer);
-  st->slot = std::move(slot);
+  st->slots = std::move(slots);
   st->read();
 }
 
 void ServerCore::start_h1(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info,
-                          std::string initial, ClientLimiter::SlotPtr client) {
+                          std::string initial, ConnectionSlots slots) {
   auto keep = t;
   auto c = std::make_shared<H1ServerConn>(shared_from_this(), std::move(t), std::move(info));
-  if (!add(c, std::move(client))) {  // stop() began after this socket was accepted
+  if (!add(c, std::move(slots))) {  // stop() began after this socket was accepted
     keep->close();
     return;
   }
@@ -194,10 +185,10 @@ void ServerCore::start_h1(std::shared_ptr<Transport> t, std::shared_ptr<const Tl
 }
 
 void ServerCore::start_h2(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info,
-                          std::string initial, ClientLimiter::SlotPtr client) {
+                          std::string initial, ConnectionSlots slots) {
   auto keep = t;
   auto c = std::make_shared<H2ServerSession>(shared_from_this(), std::move(t), std::move(info));
-  if (!add(c, std::move(client))) {  // stop() began after this socket was accepted
+  if (!add(c, std::move(slots))) {  // stop() began after this socket was accepted
     keep->close();
     return;
   }
@@ -220,8 +211,12 @@ struct Server::TcpListener : std::enable_shared_from_this<TcpListener> {
       auto self = weak.lock();
       if (!self || ec == asio::error::operation_aborted || !self->acceptor.is_open()) return;
       if (!ec && !self->core->draining.load()) {
-        auto sock = std::make_shared<tcp::socket>(std::move(s));
-        target->submit([self, target, sock] { self->core->serve_tcp(*target, std::move(*sock), self->tls.get()); });
+        try {
+          self->admit(target, std::move(s));
+        }
+        WH_RETHROW_FORCED_UNWIND
+        catch (...) {  // out of memory: this connection is lost, the listener goes on
+        }
       }
       if (ec && ec != asio::error::connection_aborted) {
         // EMFILE/ENFILE/ENOBUFS/ENOMEM and anything unexpected: back off
@@ -234,6 +229,30 @@ struct Server::TcpListener : std::enable_shared_from_this<TcpListener> {
         return;
       }
       self->accept();
+    });
+  }
+
+  // The connection counts from here on, not only once `target` has time for
+  // it: a busy thread must not queue more sockets than the limits allow.
+  void admit(IoThread* target, tcp::socket s) {
+    ConnectionSlots slots;  // given back by whoever has it last, also if `target` never runs the task
+    asio::error_code ec;
+    if (core->clients->enabled()) {
+      auto peer = s.remote_endpoint(ec);
+      if (ec || !core->clients->acquire(peer.address(), slots.client)) {  // an error: the peer is gone already
+        s.close(ec);
+        return;
+      }
+    }
+    if (!core->connections->acquire(slots.total)) {
+      s.close(ec);
+      return;
+    }
+    auto sock = std::make_shared<tcp::socket>(std::move(s));
+    // Refused if `target` was told to stop: the socket closes and the slots are
+    // free again, instead of waiting there with the listener (see start()).
+    target->try_submit([self = shared_from_this(), target, sock, slots = std::move(slots)]() mutable {
+      self->core->serve_tcp(*target, std::move(*sock), self->tls.get(), std::move(slots));
     });
   }
 
@@ -281,7 +300,8 @@ Error Server::bind(const ListenSpec& spec, const asio::ip::address& addr, uint16
     ::setsockopt(l->acceptor.native_handle(), SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
   }
 #endif
-  if (addr.is_v6()) l->acceptor.set_option(asio::ip::v6_only(v6_only), ignored);
+  if (addr.is_v6())
+    if (Error e = set_v6_only(l->acceptor, v6_only)) return e;
   l->acceptor.bind(ep, ec);
   if (ec) return Error::make_bind("bind " + where, ec);
   l->acceptor.listen(spec.backlog > 0 ? spec.backlog : asio::socket_base::max_listen_connections, ec);
@@ -325,6 +345,7 @@ Error Server::listen(const ListenSpec& spec, uint16_t& bound, std::vector<std::s
         continue;
       }
       last = std::move(e);
+      if (last.fatal) return last;
       if (last.kind == ErrorKind::bind && no_such_address(last.os_errno)) {
         if (skipped) skipped->push_back(addr.to_string());
         continue;

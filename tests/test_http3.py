@@ -7,10 +7,11 @@ import errno
 import os
 import socket
 import time
+from dataclasses import replace
 
 import pytest
-from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
-from wirehawk.web import Application, AsyncRequest, Response, json_response
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, Limits, SyncClient
+from wirehawk.web import Application, AsyncRequest, HTTP3Config, Response, ServerTimeouts, json_response
 
 
 def make_app() -> Application:
@@ -43,6 +44,39 @@ async def test_forced_http3(serve, pki):
             r = await c.post(base + "/echo", content=payload)
             assert r.content == payload
             assert (await c.get(base + "/sync")).text == "sync over HTTP/3"
+
+
+def huge_timeouts(serve, pki):
+    """A server and a client config whose QUIC timeouts are finite but don't fit a nanosecond count."""
+    app = make_app()
+    app.config = replace(
+        app.config, http3=HTTP3Config(idle_timeout=1e300), timeouts=ServerTimeouts(tls_handshake=1e300)
+    )
+    cfg = ClientConfig(
+        trust_env=False,
+        tls=pki.client_tls(),
+        http3=True,
+        http_version=HTTPVersion.HTTP_3,
+        limits=Limits(h3_idle_timeout=1e300),
+    )
+    return serve(app, tls=pki.server_tls(), http3=True), cfg
+
+
+async def test_huge_quic_timeouts(serve, pki):
+    server, cfg = huge_timeouts(serve, pki)
+    with server as srv:
+        async with AsyncClient(config=cfg) as c:
+            for _ in range(2):  # the second request reuses the connection
+                r = await c.post(srv.url(host="localhost") + "/echo", content=b"hi", timeout=5)
+                assert (r.http_version, r.content) == ("HTTP/3", b"hi")
+
+
+def test_huge_quic_timeouts_sync(serve, pki):
+    server, cfg = huge_timeouts(serve, pki)
+    with server as srv, SyncClient(config=cfg) as c:
+        for _ in range(2):  # the second request reuses the connection
+            r = c.get(srv.url(host="localhost") + "/sync", timeout=5)
+            assert (r.http_version, r.text) == ("HTTP/3", "sync over HTTP/3")
 
 
 def test_alt_svc_upgrade_to_http3(serve, pki):

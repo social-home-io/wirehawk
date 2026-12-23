@@ -159,9 +159,62 @@ one sender arrive in the order it sent them.
 `request.websocket(config=...)` and
 `client.websocket(url, config=...)` take a `WebSocketConfig` for that
 socket alone (otherwise `ServerConfig.websocket` / `ClientConfig.websocket`).
-The heartbeat sends a ping every `ping_interval` seconds (default 20,
-`None` disables it) and fails the session with close code 1011
-("keepalive ping timeout") when no pong arrives within `ping_timeout`
-(default 20): dead peers are closed. Inbound messages over
-`max_message_size` (default 4 MiB, 0 for no limit) close the session
-with 1009.
+The heartbeat sends a ping `ping_interval` seconds (default 20, `None`
+disables it) after the session opened and after each answered ping, and fails
+the session with close code 1011 ("keepalive ping timeout") when no pong
+arrives within `ping_timeout` (default 20): dead peers are closed. Inbound
+messages over `max_message_size` (default 4 MiB, 0 for no limit) close the
+session with 1009. `ping_timeout` must be above 0. NaN, infinity and negative
+durations raise `ValueError`, on the client and the server alike.
+
+The `ping_timeout` clock starts when the automatic ping is due, even if a
+stalled write keeps it in the queue. Pongs received before the ping reaches
+the transport don't count, including replies to a manual `ping()`. With the
+defaults, a queued ping can therefore end the session with 1011 before the
+[write timeout](#websocket-write-timeout) expires. If the receive queue is
+full when the timer expires, wirehawk waits another `ping_timeout` because a
+pong may be waiting unread.
+
+(websocket-write-timeout)=
+### Write timeout
+
+A write that takes longer than `write_timeout` seconds ends the WebSocket with
+close code 1006 ("write timeout"). The default is 30 seconds. Set it to
+`None` or 0 to disable it. Negative values raise `ValueError` on both clients
+and servers. Every pending `send_*()` raises `ConnectionClosedError`. On
+HTTP/1.1 the connection closes. On HTTP/2 and HTTP/3 the reset affects only
+the WebSocket stream.
+
+The deadline covers the whole write, even if the peer keeps making progress.
+Up to 64 messages can share a write and its deadline. Messages queued during
+a write wait for the next one, which has its own deadline. For large messages
+to slow peers, raise both `write_timeout` and `ping_timeout`, or send smaller
+messages one at a time. The server's `ServerTimeouts.write` timer resets on
+progress.
+
+On timeout, wirehawk drops queued messages and wakes waiting senders and
+receivers. The transport can still reference the active write's buffers and
+session state until it reports completion. Allow for this memory when sizing
+messages and setting `max_connections`.
+
+- On HTTP/1.1, closing the connection cancels the outstanding write.
+- On HTTP/2, the reset may wait for the peer to resume reading or for the
+  connection to close. A stalled connection can last until
+  `ServerTimeouts.write` expires, or longer if another response on the
+  connection has a longer `write_timeout`.
+- On HTTP/3, the transport may need to wait for the peer to acknowledge
+  the reset or for the connection to end. If the peer disappears, this can
+  take until the QUIC idle timeout (`HTTP3Config.idle_timeout`, 30 seconds
+  by default, or the peer's timeout if shorter).
+
+What is left without a `write_timeout` depends on the HTTP version that
+carries a server's WebSocket:
+
+- On HTTP/1.1, nothing bounds a write to a peer that stopped reading, except
+  the heartbeat: the next ping waits behind that write and gets no answer.
+- On HTTP/2 and HTTP/3, the WebSocket is one stream of a connection, and the
+  server's [write timeout](#timeouts) (`ServerTimeouts.write`, 60 seconds by
+  default) still ends it when the peer takes nothing for that long. On HTTP/3,
+  the `write_timeout` of the WebSocket's route, if it has one
+  (`app.add_route("*", path, handler, write_timeout=...)`), replaces the
+  server's. On HTTP/2 the server's applies in any case.

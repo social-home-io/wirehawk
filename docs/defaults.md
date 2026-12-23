@@ -8,7 +8,8 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   `request.secure` taken from the transport; header, body-read, h2c-sniff,
   write and keep-alive timeouts; HTTP/2 rapid-reset, CONTINUATION and
   SETTINGS flood limits; at most 10,000 connections per process by default
-  (`ServerLimits.max_connections`, counting handshakes in progress), but no
+  (`ServerLimits.max_connections`, TCP and QUIC together, counting handshakes
+  in progress), but no
   [limit per client address](connections-per-client) unless you set one; an
   HTTP/1.1 connection closed with unread input (a refused or unread body,
   pipelined requests) is half-closed (after a TLS close_notify) and drained
@@ -16,10 +17,17 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   kernel does not reset it before the client read the response; a client
   that pipelines HTTP/1.1 requests without reading the responses makes the
   server hold at most 16 of them (`HTTP1Config.max_pipelined`), and the next
-  request waits while a file or more than 64 KiB is still to be written.
+  request waits while a file or more than 64 KiB is still to be written;
+  `repr(request)` and the access log leave out the query, which often holds
+  secrets.
+* **Server configuration** that could not work, or would silently not apply, is
+  refused with a `ValueError` when it is made: timeouts that are not finite, a
+  [listener without an HTTP version](http-versions), certificate pins on a
+  server, a `server_header` that is no valid header value.
 * **WebSocket:** per-message and per-connection inbound byte caps
   (`max_message_size`, `max_queue_bytes`), optional `max_decompressed_ratio`,
-  a `write_timeout`, and at most one pending pong. The server does **not**
+  a `write_timeout`, and at most one pending pong; durations must be finite,
+  and only `None` or 0 turn `write_timeout` and `ping_interval` off. The server does **not**
   check the `Origin` header by default. Browsers send cookies with
   cross-site WebSocket handshakes, so cookie-authenticated endpoints must set
   `WebSocketConfig(allowed_origins={"https://app.example"})` (a handshake

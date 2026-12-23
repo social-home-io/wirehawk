@@ -249,7 +249,8 @@ class H3ServerConn final : public QuicConnBase,
   void keep_alive(bool on);
   void arm_idle();
   void on_idle();
-  void stream_timeout(H3Exchange* ex, const char* why);
+  void stream_timeout(const std::shared_ptr<H3Exchange>& ex, const char* why);
+  void fail_writes(H3Exchange* ex, const Error& err);
   bool on_peer_reset();
   // response side (server_exchange.cpp)
   void on_acked(H3Exchange* ex, uint64_t n);

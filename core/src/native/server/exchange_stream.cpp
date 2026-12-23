@@ -73,6 +73,12 @@ void ExchangeStream::close() {
   });
 }
 
+void ExchangeStream::abort() {
+  if (!open_) return;
+  open_ = false;
+  ex_->abort();
+}
+
 void ExchangeStream::shutdown(std::function<void()> done) {
   if (!open_) {
     if (done) done();

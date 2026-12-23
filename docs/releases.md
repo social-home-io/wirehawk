@@ -36,6 +36,9 @@ Cutting a release:
    job (not committed), builds the `wirehawk-core` wheels with cibuildwheel
    (running the test suite against each), the sdists and pure-Python wheels,
    and uploads them to PyPI with trusted publishing (environment `pypi`).
+   Running it again for the same tag is fine, but a version has only one tag:
+   if `v2026.12.19` (the historical spelling) exists, `2026.12.19` is
+   rejected, and the other way around.
    Manual runs of that workflow build `0.0.0.dev0` artefacts and never upload.
 
 Setting a version by hand (local builds; not to be committed):

@@ -341,6 +341,10 @@ std::shared_ptr<TlsContext> TlsContext::create(const TlsOptions& o, Error& err) 
     err = Error::make(ErrorKind::tls, std::string("invalid ") + name + ": the path contains a NUL byte");
     return nullptr;
   }
+  if (o.server && !o.pins_sha256.empty()) {  // only clients check pins
+    err = Error::make(ErrorKind::invalid, "certificate pins are not supported on a server");
+    return nullptr;
+  }
   std::shared_ptr<TlsContext> tc(new TlsContext());
   tc->opts_ = o;
   SSL_CTX* ctx = SSL_CTX_new(TLS_method());

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import subprocess
 import sys
 from pathlib import Path
 
@@ -10,6 +11,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
+import _versioning
+import check_version
 from _versioning import calver_key, format_calver, is_release, is_valid, next_calver
 from check_version import check_release
 
@@ -103,6 +106,56 @@ def test_check_release():
     assert any("future" in e for e in check_release("2026.12.20", today=TODAY, tags=[]))
     assert any("not newer" in e for e in check_release("2026.12.19", today=TODAY, tags=["2026.12.19.1"]))
     assert check_release("2026.12.0", today=TODAY, tags=[])  # the old YYYY.M.PATCH form is refused
+
+
+BOTH = ["2026.12.18", "2026.12.19", "v2026.12.19"]
+
+
+@pytest.mark.parametrize(
+    ("tag", "tags", "other"),
+    [
+        ("2026.12.19", ["2026.12.18", "2026.12.19"], None),  # its own tag only, also when run again
+        ("v2026.12.19", ["v2026.12.18", "v2026.12.19"], None),
+        ("2026.12.19", BOTH, "v2026.12.19"),
+        ("v2026.12.19", BOTH, "2026.12.19"),
+        ("2026.12.19", ["2026.12.18", "v2026.12.19"], "v2026.12.19"),  # its own is not there
+        ("v2026.12.19", ["2026.12.18", "2026.12.19"], "2026.12.19"),
+        ("2026.12.19", ["2026.12.18"], None),
+        ("2026.12.19", ["v2026.12.18"], None),
+        (None, ["2026.12.19"], None),  # without a tag, the version is taken for it
+        (None, ["v2026.12.19"], "v2026.12.19"),
+    ],
+)
+def test_check_release_other_spelling_of_the_tag(tag, tags, other):
+    expected = [f"2026.12.19 is already tagged as {other}"] if other else []
+    assert check_release("2026.12.19", today=TODAY, tags=tags, tag=tag) == expected
+
+
+@pytest.mark.parametrize("latest", ["2026.12.19.1", "v2026.12.19.1"])
+def test_check_release_not_newer_in_either_spelling(latest):
+    errors = check_release("2026.12.19", today=TODAY, tags=["2026.12.18", "2026.12.19", latest], tag="2026.12.19")
+    assert errors == ["2026.12.19 is not newer than the latest release tag v2026.12.19.1"]
+
+
+@pytest.mark.parametrize("prefix", ["", "refs/tags/"])
+@pytest.mark.parametrize(("tag", "other"), [("2026.12.19", "v2026.12.19"), ("v2026.12.19", "2026.12.19")])
+def test_check_passes_the_exact_tag(monkeypatch, prefix, tag, other):
+    def tagged(tags: list[str]) -> list[str]:
+        monkeypatch.setattr(check_version, "raw_release_tags", lambda: tags)
+        return [e for e in check_version.check(prefix + tag, release=True) if "tag" in e]
+
+    monkeypatch.setattr(check_version, "read_version", lambda: "2026.12.19")
+    assert tagged([tag]) == []
+    assert tagged([other, tag]) == [f"2026.12.19 is already tagged as {other}"]
+
+
+def test_release_tags(monkeypatch):
+    def run(*args, **kwargs):
+        return subprocess.CompletedProcess(args, 0, stdout="2026.12.2\n2026.2.30\nnightly\nv2026.12.19\nv2026.12.18\n")
+
+    monkeypatch.setattr(_versioning.subprocess, "run", run)
+    assert _versioning.raw_release_tags() == ["2026.12.2", "v2026.12.18", "v2026.12.19"]
+    assert _versioning.release_tags() == ["2026.12.2", "2026.12.18", "2026.12.19"]  # for bump_version.py --next
 
 
 def test_release_draft_uses_plain_calver():

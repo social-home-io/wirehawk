@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import math
 import re
 from collections.abc import AsyncIterator, Collection, Iterator
 from dataclasses import dataclass
@@ -11,6 +10,7 @@ from enum import IntEnum
 from typing import TYPE_CHECKING, Any
 
 from . import _core
+from ._checks import check_duration
 from ._runtime.bridge import wait_kept
 from .exceptions import WebSocketClosed, WebSocketError
 from .json import JSONCodec, default_codec
@@ -173,14 +173,25 @@ class WebSocketConfig:
     max_queue: int = 32
     #: Inbound bytes buffered ahead of ``receive()`` before reading pauses.
     max_queue_bytes: int = 4 * 1024 * 1024
-    #: Abort the connection when one write stalls this long (peer not reading).
+    #: Abort the connection when one write takes longer than this; ``None`` or
+    #: 0: no limit. It covers the whole write (one message, or up to 64 queued
+    #: ones at once), also while the peer reads some of it: allow enough time
+    #: for the largest messages on a slow connection. A server's WebSocket over
+    #: HTTP/2 or HTTP/3 also ends when the peer takes nothing for
+    #: ``ServerTimeouts.write``, whatever is set here. Every waiting send fails
+    #: at once; over HTTP/2 and HTTP/3 the connection may keep the buffers of
+    #: that write until it has done with the stream. All durations must be
+    #: finite.
     write_timeout: float | None = 30.0
     #: Cap on inflated / compressed size per message (0 disables).
     max_decompressed_ratio: int = 0
-    #: Send a ping this often (seconds; ``None`` or 0 disables keepalive)...
+    #: Send a ping this long after the start and after each answered ping
+    #: (seconds; ``None`` or 0 disables keepalive)...
     ping_interval: float | None = 20.0
     #: ...and fail the session with close code 1011 when no pong follows
-    #: within this many seconds (a dead peer). aiohttp's ``heartbeat=30``
+    #: within this many seconds (a dead peer). They count from the moment the
+    #: ping is due, also while it waits behind a stalled write; pongs that
+    #: arrive before it went out don't answer it. aiohttp's ``heartbeat=30``
     #: is ``ping_interval=30, ping_timeout=15``.
     ping_timeout: float = 20.0
     close_timeout: float = 5.0
@@ -213,8 +224,12 @@ class WebSocketConfig:
             raise ValueError("invalid max_message_size / max_queue / max_queue_bytes")
         if self.max_decompressed_ratio < 0:
             raise ValueError("max_decompressed_ratio must be >= 0")
-        if (self.ping_interval or 0) < 0 or self.ping_timeout <= 0 or self.close_timeout < 0:
-            raise ValueError("invalid ping_interval / ping_timeout / close_timeout")
+        for name in ("write_timeout", "ping_interval"):
+            value = getattr(self, name)
+            if value is not None:
+                check_duration(name, value, allow_zero=True)
+        check_duration("ping_timeout", self.ping_timeout)
+        check_duration("close_timeout", self.close_timeout, allow_zero=True)
 
     def origin_allowed(self, origin: str | None) -> bool:
         """Whether a handshake with this ``Origin`` header value may proceed."""
@@ -354,7 +369,7 @@ class WebSocket:
         """Validate a receive timeout; ``inf`` and anything beyond ~31 years mean no limit."""
         if timeout is None:
             return None
-        if math.isnan(timeout) or timeout < 0:
+        if not timeout >= 0:  # also true for NaN; an int beyond every float is compared without a conversion
             raise ValueError("timeout must be >= 0 or None")
         return None if timeout > _MAX_TIMEOUT else float(timeout)
 

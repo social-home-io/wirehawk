@@ -111,9 +111,13 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   bool handle_frame(int opcode, bool fin, bool rsv1, std::string_view payload);
   void deliver(WsMessage m);
   void fail(uint16_t code, std::string reason);
-  void queue_frame(int opcode, std::string_view payload, Payload keep, bool rsv1, DoneCb done);
+  void queue_frame(int opcode, std::string_view payload, Payload keep, bool rsv1, DoneCb done,
+                   bool keepalive = false);
   void flush();
-  void finish_close();
+  void write_timed_out();
+  void end_write_timeout();
+  // `aborted`: without a wait for the write in flight.
+  void finish_close(bool aborted = false);
   void arm_ping();
   // The session ends without the peer's close frame: close code 1006.
   void lose(std::string_view reason);
@@ -157,6 +161,7 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
 
   struct Out {
     int opcode = 0;
+    bool keepalive = false;  // the ping of arm_ping(), not one of the application
     std::string head;
     Payload body;
     std::string owned;  // masked / compressed copy
@@ -166,6 +171,7 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   std::vector<Out> inflight_;
   std::vector<asio::const_buffer> wbufs_;
   bool writing_ = false;
+  uint64_t write_id_ = 0;  // of the write that write_timer_ bounds
 
   std::unique_ptr<ws::Deflater> deflater_;
   std::unique_ptr<ws::Inflater> inflater_;
@@ -173,7 +179,8 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   asio::steady_timer ping_timer_;
   asio::steady_timer close_timer_;
   asio::steady_timer write_timer_;
-  bool awaiting_pong_ = false;
+  bool awaiting_pong_ = false;  // a keepalive ping is due an answer, or still queued
+  bool ping_queued_ = false;    // it waits in outq_: no pong can answer it yet
   std::function<void()> on_close_;
 };
 

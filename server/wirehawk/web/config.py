@@ -27,6 +27,7 @@ from enum import Enum
 from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
 
 from wirehawk import _core
+from wirehawk._checks import check_duration, check_server_tls
 from wirehawk._files import DEFAULT_FILE_CHUNK_SIZE, validate_chunk_size
 from wirehawk.json import JSONCodec, default_codec
 from wirehawk.tls import TLSConfig
@@ -156,6 +157,8 @@ class ListenConfig:
             raise ValueError("HTTP/3 requires TLS (set ListenConfig.tls)")
         if self.tls is not None and not self.tls.has_identity:
             raise ValueError("server TLS needs a certificate (cert_file/key_file or pkcs12)")
+        if self.tls is not None:
+            check_server_tls(self.tls)
 
     @property
     def scheme(self) -> str:
@@ -213,7 +216,7 @@ class ServerLimits:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ServerTimeouts:
-    """Connection timeouts in seconds."""
+    """Connection timeouts in seconds, all finite and (except ``shutdown_grace``) above 0."""
 
     keepalive: float = 75.0
     request_header: float = 30.0
@@ -228,8 +231,8 @@ class ServerTimeouts:
 
     def __post_init__(self) -> None:
         for name in ("keepalive", "request_header", "body_read", "write", "tls_handshake"):
-            _positive(name, getattr(self, name))
-        _positive("shutdown_grace", self.shutdown_grace, allow_zero=True)
+            check_duration(name, getattr(self, name))
+        check_duration("shutdown_grace", self.shutdown_grace, allow_zero=True)
 
     def to_native(self) -> _core.ServerTimeouts:
         n = _core.ServerTimeouts()
@@ -315,8 +318,9 @@ class HTTP3Config:
     enable_connect_protocol: bool = True  # RFC 9220 WebSockets over HTTP/3
 
     def __post_init__(self) -> None:
-        for name in ("max_streams_bidi", "idle_timeout", "initial_max_data", "initial_max_stream_data"):
+        for name in ("max_streams_bidi", "initial_max_data", "initial_max_stream_data"):
             _positive(name, getattr(self, name))
+        check_duration("idle_timeout", self.idle_timeout)
         _positive("alt_svc_max_age", self.alt_svc_max_age, allow_zero=True)
         for name in ("max_streams_bidi", "initial_max_data", "initial_max_stream_data"):
             if getattr(self, name) > _QUIC_VARINT_MAX:
@@ -404,11 +408,9 @@ class WorkersConfig:
 
     def __post_init__(self) -> None:
         _positive("processes", self.processes)
-        _positive("restart_backoff", self.restart_backoff, allow_zero=True)
-        _positive("restart_backoff_max", self.restart_backoff_max, allow_zero=True)
-        _positive("restart_reset_after", self.restart_reset_after, allow_zero=True)
         _positive("max_rapid_restarts", self.max_rapid_restarts)
-        _positive("kill_after", self.kill_after, allow_zero=True)
+        for name in ("restart_backoff", "restart_backoff_max", "restart_reset_after", "kill_after"):
+            check_duration(name, getattr(self, name), allow_zero=True)
         if self.processes > 1 and os.name == "nt":
             raise ValueError("multiple worker processes are not supported on Windows")
 
@@ -496,10 +498,30 @@ class ServerConfig:
             raise ValueError("at least one ListenConfig is required")
         if not (self.http1.enabled or self.http2.enabled or self.uses_http3):
             raise ValueError("all HTTP versions are disabled")
+        for i, spec in enumerate(self.listen):
+            self._check_versions(f"listen[{i}]", spec)
+        if self.server_header != "" and not valid_field_value(self.server_header, ascii_only=True):
+            raise ValueError(
+                f"invalid server_header {self.server_header!r} "
+                "(visible ASCII, spaces only between characters, no control characters)"
+            )
         if self.workers.processes > 1:
             for spec in self.listen:
                 if spec.port == 0:
                     raise ValueError("multi-process workers need fixed ports (port=0 given)")
+
+    def _check_versions(self, which: str, spec: ListenConfig) -> None:
+        """Refuse a listener that would accept connections but serve no HTTP version on them."""
+        if self.http1.enabled:
+            return
+        where = f"{which} ({f'[{spec.host}]' if ':' in spec.host else spec.host}:{spec.port})"
+        if spec.tls is None:
+            if not (self.http2.enabled and self.http2.cleartext):
+                raise ValueError(
+                    f"{where}: no HTTP version for a plaintext listener: enable http1, or http2 with http2.cleartext"
+                )
+        elif not (self.http2.enabled or spec.http3):
+            raise ValueError(f"{where}: no HTTP version for a TLS listener: enable http1 or http2, or set http3=True")
 
     @property
     def uses_http3(self) -> bool:
