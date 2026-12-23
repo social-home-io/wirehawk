@@ -76,16 +76,15 @@ void IoThread::stop() {
 }
 
 void IoThread::submit(std::function<void()> fn) {
-  bool need_post = false;
-  {
-    std::lock_guard lk(mu_);
-    pending_.push_back(std::move(fn));
-    if (!scheduled_) {
-      scheduled_ = true;
-      need_post = true;
-    }
+  // Without memory, either step throws and leaves `fn` with this call: its
+  // captures, whose cleanup may submit again, are released after the lock.
+  std::lock_guard lk(mu_);
+  if (!scheduled_) {
+    asio::post(ctx_, [this] { drain(); });  // drain() waits for the lock
+    scheduled_ = true;                      // only now: a wakeup is on its way
   }
-  if (need_post) asio::post(ctx_, [this] { drain(); });
+  pending_.emplace_back();  // if this throws, the wakeup finds nothing, or later tasks
+  pending_.back().swap(fn);
 }
 
 void IoThread::drain() {

@@ -29,7 +29,8 @@ class IoThread {
   asio::any_io_executor executor() { return ctx_.get_executor(); }
 
   // Thread-safe: run `fn` on this I/O thread. Submissions made while the
-  // thread is busy are coalesced into a single wakeup.
+  // thread is busy are coalesced into a single wakeup. If it throws (out of
+  // memory), `fn` is gone and never runs; later submissions are not affected.
   void submit(std::function<void()> fn);
   // Relaxed is enough: only the I/O thread itself can observe its own id
   // (any other thread sees the default id or the I/O thread's, never its own).
