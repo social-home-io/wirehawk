@@ -158,11 +158,13 @@ def test_a_limit_per_call_is_checked(limit, error: type[Exception]) -> None:
             method("a", limit)
 
 
-def test_a_key_over_a_lower_limit_is_not_flushed(clock: Clock) -> None:
-    limiter = RateLimiter(4, 10, max_keys=5, clock=clock)
+@pytest.mark.parametrize("when_full", ["forget", "refuse"])
+@pytest.mark.parametrize("method", ["hit", "retry_after"])
+def test_a_key_over_a_lower_limit_is_not_flushed(clock: Clock, when_full, method: str) -> None:
+    limiter = RateLimiter(4, 10, max_keys=5, when_full=when_full, clock=clock)
     for _ in range(3):
         limiter.hit("victim")
-    assert limiter.hit("victim", 1) > 0
+    assert getattr(limiter, method)("victim", 1) > 0
     limiter.refund("victim")  # two hits: still over the limit of 1
     for i in range(100):
         limiter.hit(i)
@@ -194,6 +196,7 @@ def test_when_full_refuse_forgets_keys_that_are_not_used_up(clock: Clock) -> Non
     for key in ("a", "a", "b", "c", "d"):
         assert limiter.hit(key) == 0
     assert size(limiter) == 3 and limiter.retry_after("a") == 10
+    assert (limiter.when_full, RateLimiter(1, 1).when_full) == ("refuse", "forget")
 
 
 def test_when_full_refuse_uses_no_memory_for_keys_that_are_gone(clock: Clock) -> None:
@@ -229,20 +232,22 @@ def test_against_a_plain_model(clock: Clock, when_full, max_keys: int) -> None:
         if when_full == "refuse" and not model[key] and len(others) == max_keys:
             want = min(wait(k, held[k]) for k in others)
             refused += want > 0
-        match rng.randrange(6):
+        op = rng.randrange(6)
+        if op and wait(key, limit):
+            held[key] = limit
+        match op:
             case 0:
                 limiter.refund(key)
                 del model[key][-1:]
             case 1:
                 assert limiter.retry_after(key, limit) == want
-            case 2 if rng.random() < 0.1:
+            case 2 if not wait(key, limit) and rng.random() < 0.2:
                 limiter.reset(key)
                 model[key].clear()
             case _:
                 assert limiter.hit(key, limit) == want
                 if not want:
                     model[key].append(clock.now)
-                if model[key]:
                     held[key] = limit
         if max_keys < 5:  # which key is forgotten has its own tests: here, never a used-up one with "refuse"
             for k in range(5):
@@ -252,6 +257,38 @@ def test_against_a_plain_model(clock: Clock, when_full, max_keys: int) -> None:
                     model[k].clear()
     assert size(limiter) <= max_keys
     assert (refused > 100) == (when_full == "refuse" and max_keys < 5)
+
+
+@pytest.mark.parametrize("when_full", ["forget", "refuse"])
+def test_a_clock_that_goes_back_stands_still(clock: Clock, when_full) -> None:
+    limiter = RateLimiter(2, 10, max_keys=1, when_full=when_full, clock=clock)
+    limiter.hit("a")
+    clock.now -= 5
+    limiter.hit("a")
+    assert limiter.hit("a", 1) == 10
+    clock.now += 10
+    assert limiter.hit("b") == (5 if when_full == "refuse" else 0)
+    clock.now += 5
+    assert limiter.hit("c") == 0
+
+
+def test_threads_fill_the_table() -> None:
+    limiter = RateLimiter(2, 600, max_keys=50, when_full="refuse")
+    passed: list[int] = []
+    start = threading.Barrier(8)
+
+    def worker() -> None:
+        start.wait()
+        passed.extend(key for key in range(200) for _ in range(3) if limiter.hit(key) == 0)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert size(limiter) == 50 == len(limiter._used_up)
+    assert all(passed.count(key) == 2 for key in limiter._used_up)
+    assert limiter.hit("new") > 0
 
 
 def test_threads_share_the_limit() -> None:

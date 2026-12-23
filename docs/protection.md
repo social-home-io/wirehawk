@@ -173,7 +173,8 @@ def login(request: SyncRequest) -> Response:
 - If all keys have reached their limit, the one hit longest ago is forgotten, and
   a lockout can end early. With `when_full="refuse"` it never does: `hit()`
   refuses *new* keys instead, and returns the seconds until the first of the
-  others may pass again. While an attacker keeps the limiter full, that locks out everyone
+  others may pass again. That protects a key only once it has reached its limit,
+  so `max_keys` matters as before. While an attacker keeps the limiter full, that locks out everyone
   who isn't in it yet, so choose it where guessing is the greater danger.
 
 (bans)=
