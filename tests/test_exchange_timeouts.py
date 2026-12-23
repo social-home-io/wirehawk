@@ -6,6 +6,7 @@ import asyncio
 import dataclasses
 import logging
 import socket
+import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -377,10 +378,16 @@ def test_http2_stalled_connection_ends_each_response_after_its_own_timeout(serve
     app = Application()
     failed: dict[str, float] = {}
     started: dict[str, float] = {}
+    # Both heads go out before either body fills the socket: a stalled head would time out in
+    # prepare(), not in the write that is measured here.
+    prepared_async = asyncio.Barrier(2)
+    prepared_sync = threading.Barrier(2, timeout=5)
 
     async def stream_async(request: AsyncRequest) -> StreamResponse:
         resp = AsyncStreamResponse()
         await resp.prepare(request)
+        async with asyncio.timeout(5):
+            await prepared_async.wait()
         try:
             while True:
                 started[request.path] = time.monotonic()
@@ -392,6 +399,7 @@ def test_http2_stalled_connection_ends_each_response_after_its_own_timeout(serve
     def stream_sync(request: SyncRequest) -> StreamResponse:
         resp = SyncStreamResponse()
         resp.prepare(request)
+        prepared_sync.wait()
         try:
             while True:
                 started[request.path] = time.monotonic()
