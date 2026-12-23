@@ -180,7 +180,7 @@ Error H3ServerConn::not_writable_error(const H3Exchange* ex) const {
 }
 
 void H3ServerConn::ex_write(H3Exchange* ex, Payload chunk, Exchange::DoneCb done) {
-  if (ex->closed || !ex->resp_started || ex->resp_finished || !usable_state()) {
+  if (ex->closed || ex->aborted || !ex->resp_started || ex->resp_finished || !usable_state()) {
     if (done) done(not_writable_error(ex));
     return;
   }
@@ -201,7 +201,7 @@ void H3ServerConn::ex_write(H3Exchange* ex, Payload chunk, Exchange::DoneCb done
 }
 
 void H3ServerConn::ex_finish(H3Exchange* ex, Headers trailers, Exchange::DoneCb done) {
-  if (ex->closed || !ex->resp_started || ex->resp_finished || !usable_state()) {
+  if (ex->closed || ex->aborted || !ex->resp_started || ex->resp_finished || !usable_state()) {
     if (done) done(not_writable_error(ex));
     return;
   }
