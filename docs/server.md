@@ -636,6 +636,7 @@ annotations that accept either form. The base cannot be instantiated.
 | Requests | `Request` | `AsyncRequest` (`async def` handlers) | `SyncRequest` (`def` handlers) |
 | Class-based views | `View` | `AsyncView` | `SyncView` |
 | Middleware classes | `Middleware` | `AsyncMiddleware` (`AUTO` mode) | `SyncMiddleware` (`THREADED` mode) |
+| [Bans](bans) | `BanMiddleware` | `AsyncBanMiddleware` (`AUTO` mode) | `SyncBanMiddleware` (`THREADED` mode) |
 | Streaming responses | `StreamResponse` | `AsyncStreamResponse` | `SyncStreamResponse` |
 | Request body streams | `BodyReader` | `AsyncBodyReader` | `SyncBodyReader` |
 | Multipart readers | `MultipartReader` | `AsyncMultipartReader` | `SyncMultipartReader` |
@@ -728,7 +729,7 @@ The chain passes `handler` by keyword, so the parameter must be named
 `isinstance()` checks and annotations; it declares no `__call__` and cannot be
 instantiated.
 
-See [request limits and state](requests.md), [class-based views](views.md) and [access logging](logging.md).
+See [rate limits and bans](protection.md), [request limits and state](requests.md), [class-based views](views.md) and [access logging](logging.md).
 
 ## Response hooks
 
