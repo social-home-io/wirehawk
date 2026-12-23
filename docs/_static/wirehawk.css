@@ -145,3 +145,42 @@ article .highlight-bash .highlight::before { content: "$  Terminal"; }
   #wirehawk > p:nth-of-type(2) { padding-bottom: 1.3rem; gap: .35rem; }
   #wirehawk > p strong { font-size: .68rem; padding-inline: .35rem; }
 }
+
+/* Frame the messenger hawk between the panel's two caption boxes. */
+.story-banner p { margin: .5rem 0 1rem; }
+.story-banner a {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-left: 1.25rem;
+  border-radius: 1rem;
+  overflow: hidden;
+  background: #092432;
+  color: white;
+  font-size: clamp(1rem, 3.5cqi, 1.5rem);
+  font-weight: 750;
+  line-height: 1.2;
+  text-decoration: none;
+}
+.story-banner a:hover, .story-banner a:focus-visible {
+  color: white;
+  text-decoration: underline;
+}
+.story-banner a span { padding-bottom: .75rem; }
+.story-banner a em {
+  display: block;
+  margin-block: .75rem .35rem;
+  color: #8ff5dc;
+  font: 600 .75rem/1.4 var(--font-stack--monospace);
+}
+.story-banner a::after {
+  content: "";
+  flex: 0 0 48%;
+  aspect-ratio: 2.9;
+  align-self: stretch;
+  background: linear-gradient(90deg, #092432, transparent 35%),
+              url(hawk-messengers.webp) 92% 49% / 200% auto no-repeat;
+}
+@container (max-width: 32rem) {
+  .story-banner a::after { background-size: cover, auto 295%; background-position: center, 88% 49%; }
+}
