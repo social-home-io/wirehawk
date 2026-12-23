@@ -113,7 +113,7 @@ class RateLimiter:
         # Keys by their last hit. One that is used up is in the second table, for the eviction.
         self._free: OrderedDict[Hashable, _Hits] = OrderedDict()
         self._used_up: OrderedDict[Hashable, _Hits] = OrderedDict()
-        # when_full="refuse": the used-up keys by the hit that frees them. Entries with another one are stale.
+        # The used-up keys by the hit that frees them. Entries with another one are stale.
         self._frees: list[tuple[float, int, Hashable]] = []
         self._order = 0  # breaks ties: keys don't compare
 
@@ -132,7 +132,8 @@ class RateLimiter:
             now = self._time()
             hits = self._live(key, now)
             if hits is None:
-                if wait := self._refuses_new_keys(now):
+                wait = self._until_one_frees(now)
+                if wait and self._when_full == "refuse":
                     return wait
                 self._make_room(now)
                 hits = _Hits()
@@ -150,7 +151,7 @@ class RateLimiter:
             now = self._time()
             hits = self._live(key, now)
             if hits is None:
-                return self._refuses_new_keys(now)
+                return self._until_one_frees(now) if self._when_full == "refuse" else 0.0
             return self._over(key, hits, limit, now)
 
     def refund(self, key: Hashable) -> None:
@@ -207,17 +208,14 @@ class RateLimiter:
             self._free[key] = hits
             return
         self._used_up[key] = hits
-        if self._when_full == "refuse":
-            self._order += 1
-            heapq.heappush(self._frees, (frees, self._order, key))
-            if len(self._frees) > 2 * len(self._used_up) + 64:  # mostly stale or double
-                self._frees = [
-                    (hits.frees, n, key)
-                    for n, (key, hits) in enumerate(self._used_up.items())
-                    if hits.frees is not None
-                ]
-                heapq.heapify(self._frees)
-                self._order = len(self._frees)
+        self._order += 1
+        heapq.heappush(self._frees, (frees, self._order, key))
+        if len(self._frees) > 2 * len(self._used_up) + 64:  # mostly stale or double
+            self._frees = [
+                (hits.frees, n, key) for n, (key, hits) in enumerate(self._used_up.items()) if hits.frees is not None
+            ]
+            heapq.heapify(self._frees)
+            self._order = len(self._frees)
 
     def _is_current(self, entry: tuple[float, int, Hashable]) -> bool:
         hits = self._used_up.get(entry[2])
@@ -241,10 +239,8 @@ class RateLimiter:
                 self._file(key, hits)
         return hits
 
-    def _refuses_new_keys(self, now: float) -> float:
-        """``when_full="refuse"``: the seconds until a new key may come, 0 if it may now."""
-        if self._when_full != "refuse":
-            return 0.0
+    def _until_one_frees(self, now: float) -> float:
+        """The seconds until one key isn't used up, if the table is full of keys that are, else 0."""
         while len(self._used_up) >= self.max_keys:  # else there is room, or a key to forget
             entry = self._frees[0]
             if now - entry[0] < self.window and self._is_current(entry):
