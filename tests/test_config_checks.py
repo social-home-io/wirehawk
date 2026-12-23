@@ -13,7 +13,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from wirehawk import InvalidRequestError, TransportError, _core
 from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, Limits, SyncClient
-from wirehawk.tls import ClientAuth
+from wirehawk.tls import ClientAuth, TLSConfig
 from wirehawk.web import (
     Application,
     AsyncRequest,
@@ -134,6 +134,24 @@ def test_server_refuses_pins(pki):
             pinned.build(server=True, quic=quic)
     assert pinned.to_native(server=False).pins_sha256 == [PIN]
     pinned.build(server=False)
+
+
+def test_refused_pins_say_the_same_everywhere(pki):
+    pinned = replace(pki.server_tls(), pinned_sha256=[PIN])
+    message = "pinned_sha256 is for clients only: a server verifies client certificates with ca_file and client_auth"
+    for refuse in (
+        lambda: ListenConfig(tls=pinned),
+        lambda: ListenConfig(tls=pinned, http3=True),
+        lambda: pinned.to_native(server=True),
+        lambda: pinned.build(server=True),
+    ):
+        with pytest.raises(ValueError) as info:
+            refuse()
+        assert type(info.value) is ValueError
+        assert str(info.value) == message
+    # A listener names a missing certificate first.
+    with pytest.raises(ValueError, match="server TLS needs a certificate"):
+        ListenConfig(tls=TLSConfig(pinned_sha256=[PIN]))
 
 
 def test_native_server_context_refuses_pins(pki):

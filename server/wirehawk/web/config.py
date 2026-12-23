@@ -27,7 +27,7 @@ from enum import Enum
 from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
 
 from wirehawk import _core
-from wirehawk._checks import check_duration
+from wirehawk._checks import check_duration, check_server_tls
 from wirehawk._files import DEFAULT_FILE_CHUNK_SIZE, validate_chunk_size
 from wirehawk.json import JSONCodec, default_codec
 from wirehawk.tls import TLSConfig
@@ -158,7 +158,7 @@ class ListenConfig:
         if self.tls is not None and not self.tls.has_identity:
             raise ValueError("server TLS needs a certificate (cert_file/key_file or pkcs12)")
         if self.tls is not None:
-            self.tls._check_server()
+            check_server_tls(self.tls)
 
     @property
     def scheme(self) -> str:
