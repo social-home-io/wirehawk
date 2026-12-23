@@ -10,7 +10,7 @@ from array import array
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Sequence
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
-from typing import TYPE_CHECKING, Any, Self, TypeAlias
+from typing import TYPE_CHECKING, Any, Self, TypeAlias, cast
 
 from .config import networks
 from .exceptions import HTTPForbidden
@@ -244,9 +244,9 @@ class BanList:
 
     def is_banned(self, client: str | _Address | _Network) -> bool:
         """Whether a client is banned, itself or as part of a banned network."""
+        if not self._bans and isinstance(client, (IPv4Address, IPv6Address)):
+            return False  # the middlewares ask for every request
         network = _client(client)
-        if not self._bans:
-            return False
         with self._lock:
             banned = self._end(network, self._clock()) is not None
         return banned and not self._exempts(network)
@@ -339,7 +339,7 @@ class BanMiddleware(Middleware):
     @staticmethod
     def _is_proxy(ip: _Address, request: Request) -> bool:
         """The client is unknown and a trusted proxy stands for it, and for everybody else in the same case."""
-        return any(ip in network for network in networks("trusted_proxies", request.app.config.trusted_proxies))
+        return any(ip in network for network in cast("Sequence[_Network]", request.app.config.trusted_proxies))
 
 
 class AsyncBanMiddleware(BanMiddleware, AsyncMiddleware):

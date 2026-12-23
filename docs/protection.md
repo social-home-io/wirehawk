@@ -66,7 +66,7 @@ to the proxy.
 seconds. The key is whatever you count by: the client, a user name, an API key.
 
 - `hit(key)` counts an attempt and returns 0, or returns the seconds to wait and counts nothing.
-- `wait(key)` returns the same without counting.
+- `retry_after(key)` returns the same without counting.
 - `refund(key)` takes the newest hit back, and `reset(key)` all of them.
 
 For a login, count every attempt *before* the password check and take it back
@@ -237,7 +237,8 @@ Clients in `exempt` are never banned. By default that is the machine itself:
 without `trusted_proxies`, a reverse proxy on it stands for all clients. An
 exempt address also protects the network around it from strikes, for IPv6 its
 whole `client_network`. The middlewares never refuse a proxy in
-`trusted_proxies`, which stands for the clients it doesn't name.
+`trusted_proxies`, which stands for the clients it doesn't name, even if strikes
+put it on the list.
 
 :::{warning}
 A proxy on another host or in another container has to be in
