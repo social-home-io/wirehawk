@@ -12,6 +12,7 @@ import gc
 import hashlib
 import logging
 import socket
+import ssl
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -624,6 +625,15 @@ def test_a_given_path(serve, form, up, seen, path, want):
         "/a/%c0%ae%C0%AE/b",
         "/a%c0%af..%c1%9cb",
         "/a/%e0%80%ae./b",
+        "/a/%f0%80%80%ae./b",
+        "/a/%f8%80%80%80%ae./b",
+        "/a/%fc%80%80%80%80%ae./b",
+        "/a/..%f0%80%81%9cb",
+        "/a/..%c0%2fb",
+        "/a/..%c0/b",
+        "/a/..%c1%1cb",
+        "/a/%c0%2e%c0./b",
+        "/a/..%c0%80.txt",
     ],
 )
 def test_dot_segments_are_refused(serve, form, up, seen, path):
@@ -631,6 +641,81 @@ def test_dot_segments_are_refused(serve, form, up, seen, path):
         answer = raw_request(srv, b"GET " + path.encode() + b" HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
     assert answer.startswith(b"HTTP/1.1 400 ")
     assert not seen.requests
+
+
+RAW_OVERLONG = [b"/a/\xc0\xae\xc0\xae/b", b"/a/\xe0\x80\xae./b", b"/a/..\xc0\xafb", b"/a/%c0\xae%c0\xae/b"]
+
+
+def request_headers(path: bytes) -> list[tuple[bytes, bytes]]:
+    return [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"localhost"), (b":path", path)]
+
+
+@pytest.mark.parametrize("path", RAW_OVERLONG)
+def test_overlong_dots_as_raw_bytes_over_http2(serve, form, up, seen, pki, path):
+    """HTTP/1.1 refuses such bytes; here they are sent on percent-encoded."""
+    with proxied(serve, form, up.url(), server={"tls": pki.server_tls()}) as srv:
+        address = srv.server.addresses[0]
+        ctx = ssl.create_default_context(cafile=str(pki.ca))
+        ctx.set_alpn_protocols(["h2"])
+        with (
+            socket.create_connection((address.host, address.port), timeout=10) as raw,
+            ctx.wrap_socket(raw, server_hostname="localhost") as s,
+        ):
+            conn = h2.connection.H2Connection(
+                h2.config.H2Configuration(client_side=True, validate_outbound_headers=False, header_encoding=None)
+            )
+            conn.initiate_connection()
+            conn.send_headers(1, request_headers(path), end_stream=True)
+            s.sendall(conn.data_to_send())
+            status = None
+            while status is None:
+                data = s.recv(65536)
+                assert data
+                for event in conn.receive_data(data):
+                    if isinstance(event, h2.events.ResponseReceived):
+                        status = dict(event.headers)[b":status"]
+    assert status == b"400"
+    assert not seen.requests
+
+
+@pytest.mark.parametrize("path", RAW_OVERLONG)
+def test_overlong_dots_as_raw_bytes_over_http3(serve, form, up, seen, pki, path):
+    from aioquic.asyncio import connect
+    from aioquic.asyncio.protocol import QuicConnectionProtocol
+    from aioquic.h3.connection import H3_ALPN, H3Connection
+    from aioquic.h3.events import HeadersReceived
+    from aioquic.quic.configuration import QuicConfiguration
+
+    class Peer(QuicConnectionProtocol):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.h3 = H3Connection(self._quic)
+            self.status: asyncio.Future[bytes] = asyncio.get_running_loop().create_future()
+
+        def quic_event_received(self, event: Any) -> None:
+            for got in self.h3.handle_event(event):
+                if isinstance(got, HeadersReceived) and not self.status.done():
+                    self.status.set_result(dict(got.headers)[b":status"])
+
+    async def ask(port: int) -> bytes:
+        config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN, server_name="localhost")
+        config.load_verify_locations(str(pki.ca))
+        async with connect("127.0.0.1", port, configuration=config, create_protocol=Peer) as client:
+            client.h3.send_headers(client._quic.get_next_available_stream_id(), request_headers(path), end_stream=True)
+            client.transmit()
+            async with asyncio.timeout(10):
+                return await client.status
+
+    with proxied(serve, form, up.url(), server={"tls": pki.server_tls(), "http3": True}) as srv:
+        assert asyncio.run(ask(srv.server.addresses[0].port)) == b"400"
+    assert not seen.requests
+
+
+def test_a_path_that_is_not_utf8(serve, form, up, seen):
+    """Latin-1 names of old servers go through as they are."""
+    with proxied(serve, form, up.url()) as srv:
+        raw_request(srv, b"GET /%C0/%C0.%E9/.%C0%C0/%c1a HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    assert seen.last["target"] == "/%C0/%C0.%E9/.%C0%C0/%c1a"
 
 
 def test_a_request_without_a_path_is_refused(serve, form, up, seen):
@@ -854,22 +939,136 @@ def test_an_invalid_header_frees_the_upstream(serve, form, browser):
             assert closed.wait(3)
 
 
-def test_silence_after_an_early_answer(serve, form):
+# After an early answer the caller has the response while the upload goes on.
+@pytest.fixture
+def early(serve: Any, pki: Any, seen: Seen) -> Iterator[Any]:
+    """An upstream that answers before it has read the body, on every protocol."""
+    app = Application()
+
+    async def start(request: AsyncRequest, size: int) -> AsyncStreamResponse:
+        resp = AsyncStreamResponse()
+        await resp.prepare(request)
+        for _ in range(size):
+            await resp.write(pattern(MIB))
+        await resp.write(b"first")
+        return resp
+
+    @app.post("/reads/{size}")
+    async def reads(request: AsyncRequest) -> AsyncStreamResponse:
+        resp = await start(request, int(request.match_info["size"]))
+        n = 0
+        async for chunk in request.iter_chunks():
+            n += len(chunk)
+        await resp.write(b"got %d" % n)
+        return resp
+
+    @app.post("/silent")
+    async def silent(request: AsyncRequest) -> AsyncStreamResponse:
+        resp = await start(request, 0)
+        while not seen.release.is_set():
+            await asyncio.sleep(0.02)
+        return resp
+
+    @app.post("/late")
+    async def late(request: AsyncRequest) -> Response:
+        return Response(text=f"got {len(await request.read())}")
+
+    with serve(app, tls=pki.server_tls(), http3=True, **UNBUFFERED) as srv:
+        yield srv
+        seen.release.set()
+
+
+@contextmanager
+def uploading(
+    serve: Any, form: str, up: Any, config: ClientConfig, path: str, length: int
+) -> Iterator[tuple[socket.socket, Callable[[], bytes]]]:
+    """A request through the proxy whose body is still to be sent, and a function that reads the answer."""
+
+    def answer() -> bytes:
+        data = bytearray()
+        with contextlib.suppress(ConnectionResetError):
+            while part := s.recv(MIB):
+                data += part
+        return bytes(data)
+
+    options = {"limits": ServerLimits(inline_body_limit=0, max_body_size=1 << 30)}
+    with proxied(serve, form, up.url(), client=config, server=options) as srv:
+        address = srv.server.addresses[0]
+        with socket.create_connection((address.host, address.port), timeout=10) as s:
+            head = f"POST {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {length}\r\n\r\n"
+            s.sendall(head.encode())
+            yield s, answer
+
+
+@pytest.mark.parametrize("version", ["h1", "h2", "h3"])
+def test_silence_after_an_early_answer(serve, form, pki, early, version):
     """The client may send on for as long as it likes: that doesn't excuse the upstream."""
-
-    def answer(conn: socket.socket) -> None:
-        read_head(conn)
-        conn.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nfirst\r\n")
-        while conn.recv(65536):
-            pass
-
-    config = ClientConfig(trust_env=False, timeout=Timeout(read=0.4))
-    with raw_upstream(answer) as url, proxied(serve, form, url, client=config, server=UNBUFFERED) as srv:
+    config = replace(protocol(pki, version), timeout=Timeout(read=0.4))
+    with uploading(serve, form, early, config, "/silent", 1000) as (s, answer):
         start = time.monotonic()
-        out = raw_request(srv, b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nhalf")
+        s.sendall(b"half")
+        out = answer()
         assert time.monotonic() - start < 3
     assert b"first" in out
     assert not out.endswith(b"0\r\n\r\n")
+
+
+@pytest.mark.parametrize(("read", "write"), [(0.3, 1.2), (1.2, 0.3)])
+@pytest.mark.parametrize("version", ["h1", "h2", "h3"])
+def test_an_upstream_that_neither_reads_nor_speaks_after_an_early_answer(serve, form, pki, early, version, read, write):
+    """The upload is stuck in the middle of a chunk: the longer one of the two timeouts holds."""
+    config = replace(protocol(pki, version), timeout=Timeout(read=read, write=write))
+    size = 1 << 28
+
+    def send() -> None:
+        with contextlib.suppress(OSError):
+            while True:
+                s.sendall(b"x" * 65536)
+
+    with uploading(serve, form, early, config, "/silent", size) as (s, answer):
+        sender = threading.Thread(target=send)
+        sender.start()
+        start = time.monotonic()
+        out = answer()
+        assert 1 < time.monotonic() - start < 5
+        with contextlib.suppress(OSError):
+            s.shutdown(socket.SHUT_RDWR)
+        sender.join()
+    assert b"first" in out
+    assert not out.endswith(b"0\r\n\r\n")
+
+
+@pytest.mark.parametrize("version", ["h1", "h2", "h3"])
+def test_a_steady_upload_after_an_early_answer(serve, form, pki, early, version):
+    config = replace(protocol(pki, version), timeout=Timeout(read=0.8, write=0.8))
+    with uploading(serve, form, early, config, "/reads/0", 10) as (s, answer):
+        for _ in range(10):  # two seconds in all, without a word from the upstream
+            time.sleep(0.2)
+            s.sendall(b"x")
+        out = answer()
+    assert b"got 10" in out and out.endswith(b"0\r\n\r\n")
+
+
+@pytest.mark.parametrize("version", ["h1", "h2", "h3"])
+def test_a_slow_upload_before_the_answer(serve, form, pki, early, version):
+    config = replace(protocol(pki, version), timeout=Timeout(read=0.3, write=0.3))
+    with uploading(serve, form, early, config, "/late", 2) as (s, answer):
+        for _ in range(2):
+            time.sleep(0.8)
+            s.sendall(b"x")
+        assert answer().endswith(b"got 2")
+
+
+@pytest.mark.parametrize("version", ["h1", "h2", "h3"])
+def test_a_client_that_neither_reads_nor_sends_after_an_early_answer(serve, form, pki, early, version):
+    """The client holds the upstream back, which can't say anything: that is not its silence."""
+    config = replace(protocol(pki, version), timeout=Timeout(read=0.4))
+    with uploading(serve, form, early, config, "/reads/24", 4) as (s, answer):
+        time.sleep(1.5)
+        s.sendall(b"xxxx")
+        out = answer()
+    assert b"got 4" in out and out.endswith(b"0\r\n\r\n")
+    assert len(out) > 24 * MIB
 
 
 def test_a_silent_body_times_out(serve, form, up, browser):

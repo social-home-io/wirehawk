@@ -2,6 +2,7 @@
 // and HTTP/3 client connections.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <deque>
 #include <functional>
@@ -159,18 +160,37 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   // No more of the body will be sent: a streamed response may go to the caller.
   void upload_complete();
   // About to be sent again, body included.
-  void restart_upload() { upload_complete_ = producing = false; }
+  void restart_upload() { upload_complete_ = producing = held_back = false; }
   // The producer of the upload was asked for a chunk and hasn't answered yet.
   bool producing = false;
-  // Only the total deadline bounds the producer, unless the caller already has
-  // the response (Upload::early_response()) and waits for the server.
+  // The caller is slow, so the server may be unable to send more: its silence
+  // doesn't count until the caller takes more.
+  bool held_back = false;
+  // The server speaks next, or nobody has to. Only the total deadline bounds
+  // the producer, unless the caller already has the response
+  // (Upload::early_response()) and waits for the server.
+  void arm_read_deadline() {
+    if (held_back || (producing && !(req.stream && req.upload->early_response() && head_delivered())))
+      deadline.clear();
+    else
+      deadline.expire_after(req.read_timeout);
+  }
   void await_producer() {
     producing = true;
     arm_read_deadline();
   }
   // Bytes of the response arrived: wait this long for the next ones. Not while
   // the caller gets the response only after the upload: the producer decides.
-  void server_spoke() { arm_read_deadline(); }
+  // What arrives while the caller is slow changes nothing.
+  void server_spoke() {
+    if (!held_back) arm_read_deadline();
+  }
+  // A chunk of the upload goes out now. After an early answer the exchange is
+  // a read as well, and the longer one of the two timeouts holds.
+  void await_write() {
+    producing = false;
+    deadline.expire_after(head_delivered() ? std::max(req.read_timeout, req.write_timeout) : req.write_timeout);
+  }
   bool deliver_data(const char* data, size_t n);
   void deliver_end(Error err);
   void fail(Error err);
@@ -217,12 +237,6 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   static constexpr uint64_t kBulkBytes = 256 * 1024;
   static constexpr double kBulkInterval = 1;  // seconds
 
-  void arm_read_deadline() {
-    if (producing && !(req.upload->early_response() && head_delivered()))
-      deadline.clear();
-    else
-      deadline.expire_after(req.read_timeout);
-  }
   void fire(Error err);
   void count_bulk(size_t n);
   void leave_bulk() noexcept;

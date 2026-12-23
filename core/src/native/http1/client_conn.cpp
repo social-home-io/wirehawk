@@ -88,9 +88,9 @@ struct H1ClientCallbacks {
       std::weak_ptr<PendingRequest> wpr = c->cur_;
       c->cur_->set_on_drain([weak] {
         if (auto s = std::static_pointer_cast<H1ClientConn>(weak.lock())) {
-          if (s->paused_for_backpressure_) {
-            s->paused_for_backpressure_ = false;
-            if (s->cur_ && !s->writing_) s->expect_response();
+          if (s->cur_ && s->cur_->held_back) {
+            s->cur_->held_back = false;
+            s->expect_response();
             s->do_read();
           }
         }
@@ -322,8 +322,7 @@ void H1ClientConn::pull_upload() {
     auto s = std::static_pointer_cast<H1ClientConn>(weak.lock());
     auto pr = request.lock();
     if (!s || !pr || s->cur_ != pr || pr->done()) return;
-    pr->producing = false;
-    pr->deadline.expire_after(pr->req.write_timeout);
+    pr->await_write();
     bool eof = chunk.empty();
     bool chunked = s->cur_->req.upload->length.empty();
     auto done = [s, pr, eof, chunk](const asio::error_code& ec, size_t) {
@@ -370,20 +369,15 @@ void H1ClientConn::write_failed(Error e) {
   pr->upload_complete();
 }
 
-// The read timeout bounds the server's silence. While reading is paused
-// because the caller is slow, nothing can arrive: that is not the server's.
 void H1ClientConn::expect_response() {
-  if (paused_for_backpressure_)
-    cur_->deadline.clear();
-  else
-    cur_->deadline.expire_after(cur_->req.read_timeout);
+  if (!writing_ || cur_->producing) cur_->arm_read_deadline();
 }
 
 void H1ClientConn::do_read() {
   if (reading_ || closed_) return;
   if (cur_ && cur_->head_delivered() && !cur_->wants_more()) {
-    paused_for_backpressure_ = true;
-    if (!writing_) expect_response();
+    cur_->held_back = true;
+    expect_response();
     return;
   }
   reading_ = true;

@@ -147,7 +147,13 @@ from wirehawk.client import Timeout
 ProxyResponse(client, url, timeout=Timeout(read=None))
 ```
 
-A client that is slow doesn't count as silence of the upstream. The server's
+Before the answer, a client that is slow to send its body doesn't count as
+silence of the upstream, and neither does one that is slow to read the answer.
+Once the upstream has answered, it is silent whenever it sends nothing, even if
+the client is still sending its body. So if both sides of a stream may pause for
+longer than `read`, set `Timeout(read=None)` there as well. If the upstream has
+answered but doesn't take the rest of the body, the longer one of `read` and
+`write` applies. The server's
 [`body_read` and `write` timeouts](timeouts) bound the client's side.
 
 ## Failures

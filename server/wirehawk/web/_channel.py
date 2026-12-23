@@ -414,11 +414,11 @@ class SyncChannel:
         self.started = True
         try:
             complete = self._ex.relay_sync(status, headers, body, write_timeout)
+        except WirehawkError:  # first: some are a ValueError as well
+            self.aborted = True
+            raise
         except ValueError:
             body.cancel()
-            raise
-        except WirehawkError:
-            self.aborted = True
             raise
         if complete is None:
             return False

@@ -84,12 +84,16 @@ _PATH_SAFE = "/:@!$&'()*+,;=~"
 #: Some trim blanks at its end, or cut the path at a NUL.
 _DOT_SEGMENT = re.compile(r"(?:^|[/\\])\.{1,2}[\x01-\x20]*(?=[/\\;\0]|\Z)")
 
-#: "." , "/" and "\\" in more bytes than UTF-8 allows, which some decoders accept.
-_OVERLONG = re.compile(r"%c0%(ae|af)|%c1%(9c)|%e0%80%(ae|af)|%e0%81%(9c)", re.IGNORECASE)
+#: An ASCII character in more bytes than UTF-8 allows, two to six of them, which some decoders
+#: accept. Some also look only at the low bits of the last byte, so that it can be ASCII itself.
+_OVERLONG = re.compile(
+    r"%(?:c|(?:e0|f0%80|f8%80%80|fc%80%80%80)%8)([01])(?:%([0-9ab][0-9a-f])|([./\\]))", re.IGNORECASE
+)
 
 
 def _shortest(overlong: re.Match[str]) -> str:
-    return {"ae": ".", "af": "/", "9c": "\\"}[overlong[0][-2:].lower()]
+    high, code, char = overlong.groups()
+    return chr(int(high) << 6 | (ord(char) if char else int(code, 16)) & 0x3F)
 
 
 @functools.lru_cache(maxsize=1024)
@@ -220,10 +224,11 @@ class ProxyResponse(StreamResponse):
         else:
             path = path.removeprefix("/")
             tail = self._raw_tail(request, path)
+        tail = _escape_target(tail)  # checked as it is sent
         if _DOT_SEGMENT.search(_decode_path(_OVERLONG.sub(_shortest, tail))):
             raise HTTPBadRequest(text="invalid path")
         base = self._upstream
-        path = f"{base.path.rstrip('/')}/{_escape_target(tail)}"
+        path = f"{base.path.rstrip('/')}/{tail}"
         return URL(base.scheme, base.host, base.port, path, request.query_string)
 
     @staticmethod
