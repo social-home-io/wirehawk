@@ -656,6 +656,7 @@ def test_overlong_dots_as_raw_bytes_over_http2(serve, form, up, seen, pki, path)
     with proxied(serve, form, up.url(), server={"tls": pki.server_tls()}) as srv:
         address = srv.server.addresses[0]
         ctx = ssl.create_default_context(cafile=str(pki.ca))
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.set_alpn_protocols(["h2"])
         with (
             socket.create_connection((address.host, address.port), timeout=10) as raw,
