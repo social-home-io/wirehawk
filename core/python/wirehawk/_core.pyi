@@ -1112,6 +1112,12 @@ class Pool:
     def inflight(self) -> int: ...
 
     @property
+    def load(self) -> int:
+        """
+        Requests waiting for a response, plus 8 for each large body on the way.
+        """
+
+    @property
     def origins(self) -> int: ...
 
 def parse_url(input: str, base: str | None = None) -> tuple[str, str, int | None, str, str, str, str, str] | None:

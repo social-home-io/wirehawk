@@ -466,6 +466,7 @@ void init_client(nb::module_& m) {
       })
       .def_prop_ro("connection_count", &wh::Pool::connection_count)
       .def_prop_ro("inflight", &wh::Pool::inflight)
+      .def_prop_ro("load", &wh::Pool::load, "Requests waiting for a response, plus 8 for each large body on the way.")
       .def_prop_ro("origins", &wh::Pool::origin_count);
 }
 

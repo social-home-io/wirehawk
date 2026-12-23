@@ -2,6 +2,7 @@
 // and HTTP/3 client connections.
 #pragma once
 
+#include <atomic>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -137,6 +138,9 @@ class ResponseBody : public std::enable_shared_from_this<ResponseBody> {
 
 // A request in flight. Connections drive it through deliver_* calls on the
 // I/O thread; it handles decompression, buffering, limits and the callback.
+// A pool's responses with a large body on the way (any thread reads it).
+using BulkCounter = std::shared_ptr<std::atomic<uint32_t>>;
+
 class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
  public:
   PendingRequest(IoThread& io, ClientRequest r, ResponseCb cb);
@@ -185,17 +189,25 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   // A dial now serves this request (its own or a shared one): `deadline`
   // runs its connect timeout, and its expiry is a connect timeout.
   bool dialing = false;
+  // Counts this response while its body is on the way, once that is large.
+  BulkCounter bulk;
   // Read deadline management (pool: the wait for a connection)
   Deadline deadline;
   // ClientRequest::total_timeout (armed by the pool, never moved)
   Deadline total_deadline;
 
  private:
+  // From here on a body is work for its I/O thread; quiet event streams and
+  // small answers never get there.
+  static constexpr uint64_t kBulkBytes = 256 * 1024;
+
   void fire(Error err);
+  void leave_bulk() noexcept;
   ResponseCb cb_;
   std::shared_ptr<ClientResponse> resp_;
   std::unique_ptr<ContentDecoder> decoder_;
   uint64_t received_ = 0;
+  bool in_bulk_ = false;
   bool finished_ = false;
   bool upload_complete_ = false;
   bool fired_ = false;
