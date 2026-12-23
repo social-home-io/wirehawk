@@ -303,6 +303,28 @@ def test_a_lost_client(serve, form, up, browser, upstream):
     assert upstream.closed[0][0] == 1006
 
 
+@pytest.mark.parametrize("ends", ["client", "bye", "drop", "lost client"])
+def test_the_servers_client_forgets_what_has_ended(serve, form, up, browser, ends):
+    with proxied(serve, form, up) as srv:
+        first = browser.websocket(srv.url() + "/echo")
+        for _ in range(3):
+            ws = browser.websocket(srv.url() + (f"/{ends}" if ends in ("bye", "drop") else "/echo"))
+            if ends in ("bye", "drop"):
+                assert ws.receive_text(5) == "last"
+            else:
+                assert len(srv.outgoing._sockets) == 2
+            if ends == "lost client":
+                ws.abort()
+            else:
+                ws.close()
+            until = time.monotonic() + 5
+            while len(srv.outgoing._sockets) > 1 and time.monotonic() < until:
+                time.sleep(0.01)
+            assert len(srv.outgoing._sockets) == 1
+        first.send_text("still open")
+        assert first.receive_text(5) == "still open"
+
+
 def test_a_slow_client_slows_the_upstream_down(serve, form, up, browser, upstream):
     with proxied(serve, form, up) as srv:
         ws = browser.websocket(srv.url() + "/flood")
@@ -613,13 +635,13 @@ def test_a_blocking_clients_late_answer(serve):
 
 
 @contextlib.contextmanager
-def closable(serve: Any, form: str, url: str) -> Iterator[Any]:
+def closable(serve: Any, form: str, url: str, config: WebSocketConfig = QUIET) -> Iterator[Any]:
     """A proxy, and ``srv.close_client()`` that closes its outgoing client in the way of ``form``."""
     clients: list[Any] = []
 
     def make(client: Any, request: Any) -> ProxyResponse:
         clients.append(client)
-        return ProxyResponse(client, url, websocket=QUIET)
+        return ProxyResponse(client, url, websocket=config)
 
     async def aclose(request: AsyncRequest) -> Response:
         await clients[0].close()
@@ -676,15 +698,17 @@ def test_the_servers_client_is_closed_before_a_slow_browser(serve, form):
             if conn.recv(1000):  # the close frame
                 conn.sendall(b"\x88\x02\x03\xe9")
 
-    with raw_upstream(reply) as url, closable(serve, form, url) as srv, socket.socket() as s:
+    patient = WebSocketConfig(ping_interval=None, close_timeout=5)  # the upstream answers once all is sent
+    with raw_upstream(reply) as url, closable(serve, form, url, patient) as srv, socket.socket() as s:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 64 * 1024)
         s.settimeout(5)
         s.connect(("127.0.0.1", srv.server.addresses[0].port))
         s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n" + UPGRADE + b"\r\n")
+        data = bytearray(s.recv(1000))
+        assert data.startswith(b"HTTP/1.1 101 ")
         time.sleep(0.5)
         srv.close_client()
         time.sleep(0.2)
-        data = bytearray()
         while part := s.recv(1 << 20):
             data += part
             if data.endswith(b"\x88\x02\x03\xe9"):

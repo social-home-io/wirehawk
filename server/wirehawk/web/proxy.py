@@ -497,8 +497,7 @@ class ProxyResponse(StreamResponse):
             finally:
                 native.abort()  # nothing to do if it has ended
         finally:
-            upstream._native.abort()
-            client._forget_socket(upstream)
+            upstream.abort()
 
     @staticmethod
     async def _connect_in_thread(client: SyncClient, opening: WebSocketOpen) -> tuple[SyncWebSocket, _core.Response]:
@@ -545,8 +544,7 @@ class ProxyResponse(StreamResponse):
             finally:
                 native.abort()
         finally:
-            upstream._native.abort()
-            client._forget_socket(upstream)
+            upstream.abort()
 
     # ------------------------------------------------------------ sending
     async def _send_async(self, request: AsyncRequest) -> None:

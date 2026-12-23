@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import AsyncIterator, Collection, Iterator
+import weakref
+from collections.abc import AsyncIterator, Callable, Collection, Iterator
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any
@@ -275,6 +276,7 @@ class WebSocket:
         "_ended_reads",
         "_exception",
         "_native",
+        "_on_end",
         "extensions",
         "subprotocol",
     )
@@ -299,6 +301,8 @@ class WebSocket:
         self._closing = False  # close() started on this side
         self._ended_reads = 0  # receives answered CLOSING / CLOSED
         self._exception: BaseException | None = None
+        #: The client's method that lets go of this socket, called once when it has ended.
+        self._on_end: weakref.WeakMethod[Callable[[WebSocket], None]] | None = None
         self.subprotocol = subprotocol or None
         self.extensions = extensions
 
@@ -357,9 +361,16 @@ class WebSocket:
             return WSMessage(WSMsgType.CLOSED, None, msg.close_code, msg.reason)
         return _CLOSING
 
+    def _ended(self) -> None:
+        ref, self._on_end = self._on_end, None
+        forget = ref() if ref is not None else None
+        if forget is not None:
+            forget(self)
+
     def _note(self, msg: WSMessage) -> WSMessage:
         if msg.type is WSMsgType.CLOSE:
             self._closed_msg = msg
+            self._ended()
         elif msg.type is WSMsgType.ERROR:
             self._exception = WebSocketError(msg.reason)
         return msg
@@ -521,10 +532,12 @@ class AsyncWebSocket(WebSocket):
                 self._closed_msg = msg
             elif msg.type is WSMsgType.ERROR:
                 break
+        self._ended()
 
     def abort(self) -> None:
         """Drop the connection at once (no closing handshake)."""
         self._native.abort()
+        self._ended()
 
     def __aiter__(self) -> AsyncIterator[WSMessage]:
         return self._iterate()
@@ -625,10 +638,12 @@ class SyncWebSocket(WebSocket):
                 self._closed_msg = msg
             elif msg.type is WSMsgType.ERROR:
                 break
+        self._ended()
 
     def abort(self) -> None:
         """Drop the connection at once (no closing handshake)."""
         self._native.abort()
+        self._ended()
 
     def __iter__(self) -> Iterator[WSMessage]:
         while True:

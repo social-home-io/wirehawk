@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import gc
 import hashlib
 import linecache
 import math
@@ -1405,3 +1406,77 @@ def test_sync_receive_racing_close_answers_closing(serve):
             t.join(5)
             assert WSMsgType.ERROR not in got
             assert ws.exception() is None
+
+
+def ending_app() -> Application:
+    app = Application()
+
+    @app.websocket("/bye")
+    async def bye(request: AsyncRequest) -> None:
+        await (await request.websocket()).close()
+
+    @app.websocket("/echo")
+    async def echo(request: AsyncRequest) -> None:
+        async for msg in await request.websocket():
+            assert msg.type is WSMsgType.TEXT
+
+    return app
+
+
+@pytest.mark.parametrize("ends", ["close", "abort", "peer"])
+def test_a_client_keeps_only_open_websockets(serve, ends):
+    with serve(ending_app()) as srv, SyncClient(config=CFG) as c:
+        first = c.websocket(ws_url(srv, "/echo"))
+        ws = c.websocket(ws_url(srv, "/bye" if ends == "peer" else "/echo"))
+        assert c._sockets == {first, ws}
+        if ends == "peer":
+            assert ws.receive(5).type is WSMsgType.CLOSE
+        else:
+            getattr(ws, ends)()
+        assert c._sockets == {first}
+
+
+@pytest.mark.parametrize("ends", ["close", "abort", "peer"])
+async def test_a_client_keeps_only_open_websockets_async(serve, ends):
+    with serve(ending_app()) as srv:
+        async with AsyncClient(config=CFG) as c:
+            first = await c.websocket(ws_url(srv, "/echo"))
+            ws = await c.websocket(ws_url(srv, "/bye" if ends == "peer" else "/echo"))
+            assert c._sockets == {first, ws}
+            if ends == "peer":
+                assert (await ws.receive(5)).type is WSMsgType.CLOSE
+            elif ends == "close":
+                await ws.close()
+            else:
+                ws.abort()
+            assert c._sockets == {first}
+
+
+def test_websockets_that_nobody_reads_do_not_pile_up(serve):
+    """They end without a call that would tell: the client drops them from time to time."""
+    with serve(ending_app()) as srv, SyncClient(config=CFG) as c:
+        for _ in range(40):
+            ws = c.websocket(ws_url(srv, "/bye"))
+            while not ws.closed:
+                time.sleep(0.001)
+        assert len(c._sockets) <= 17
+
+
+async def test_websockets_that_nobody_reads_do_not_pile_up_async(serve):
+    with serve(ending_app()) as srv:
+        async with AsyncClient(config=CFG) as c:
+            for _ in range(40):
+                ws = await c.websocket(ws_url(srv, "/bye"))
+                while not ws.closed:
+                    await asyncio.sleep(0.001)
+            assert len(c._sockets) <= 17
+
+
+def test_a_websocket_does_not_keep_its_client(serve):
+    with serve(ending_app()) as srv:
+        c = SyncClient(config=CFG)
+        ws = c.websocket(ws_url(srv, "/echo"))
+        with pytest.warns(ResourceWarning, match="unclosed SyncClient"):
+            del c
+            gc.collect()
+        ws.close()

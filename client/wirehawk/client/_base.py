@@ -760,11 +760,13 @@ class Client:
                 ws._native.abort()
                 raise RuntimeError("client is closed")
             # The native read keeps the session alive even if the caller
-            # drops the Python wrapper. Retain open sessions until close.
+            # drops the Python wrapper. Retain open sessions until close. One
+            # that ends while nobody uses it any more stays until a clean-up.
             if len(self._sockets) >= self._sockets_prune_at:  # not each time: that takes all of them
                 self._sockets = {s for s in self._sockets if not s.closed}
                 self._sockets_prune_at = 16 + len(self._sockets) * 5 // 4
             self._sockets.add(ws)
+            ws._on_end = weakref.WeakMethod(self._forget_socket)
 
     def _forget_socket(self, ws: WebSocket) -> None:
         with self._socket_lock:
