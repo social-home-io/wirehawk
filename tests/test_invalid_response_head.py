@@ -288,8 +288,9 @@ async def test_a_mocked_async_request_refuses_it(head):
     await good.write(b"good")
     with pytest.raises(ValueError):
         await good.write_eof(trailers=BAD)
+    await good.write_eof(trailers={"X-Sum": "1"})
     with pytest.raises(ValueError):
-        await StreamResponse(content=b"x", **head)._send_async(make_mocked_async_request("GET", "/"))
+        await Response(body=b"x", **head)._send_async(make_mocked_async_request("GET", "/"))
 
 
 @HEADS
@@ -304,8 +305,36 @@ def test_a_mocked_sync_request_refuses_it(head):
     good.write(b"good")
     with pytest.raises(ValueError):
         good.write_eof(trailers=BAD)
+    good.write_eof(trailers={"X-Sum": "1"})
     with pytest.raises(ValueError):
-        StreamResponse(content=b"x", **head)._send_sync(make_mocked_sync_request("GET", "/"))
+        Response(body=b"x", **head)._send_sync(make_mocked_sync_request("GET", "/"))
+
+
+@pytest.mark.parametrize("form", ["async", "sync"])
+def test_after_invalid_trailers(serve, form):
+    """Nothing was sent: the handler can still end the response."""
+    app = Application()
+
+    @app.get("/async")
+    async def ahandler(request: AsyncRequest) -> StreamResponse:
+        resp = AsyncStreamResponse()
+        await resp.prepare(request)
+        await resp.write(b"x")
+        with contextlib.suppress(ValueError):
+            await resp.write_eof(trailers=BAD)
+        return resp
+
+    @app.get("/sync")
+    def handler(request: SyncRequest) -> StreamResponse:
+        resp = SyncStreamResponse()
+        resp.prepare(request)
+        resp.write(b"x")
+        with contextlib.suppress(ValueError):
+            resp.write_eof(trailers=BAD)
+        return resp
+
+    with serve(app) as srv, SyncClient(trust_env=False, timeout=3) as c:
+        assert c.get(f"{srv.url()}/{form}").content == b"x"
 
 
 async def test_the_exchange_refuses_after_the_claim(monkeypatch):

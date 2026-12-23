@@ -26,7 +26,7 @@ import h2.events
 import pytest
 from wirehawk import ConnectionClosedError, InvalidRequestError, ReadTimeout, WirehawkError
 from wirehawk._runtime.bridge import LoopBridge
-from wirehawk.client import AsyncClient, BasicAuth, ClientConfig, HTTPVersion, SyncClient, Timeout
+from wirehawk.client import AsyncClient, BasicAuth, ClientConfig, HTTPVersion, RetryConfig, SyncClient, Timeout
 from wirehawk.http import URL
 from wirehawk.testing import MockResponse, MockRouter
 from wirehawk.web import (
@@ -1557,3 +1557,25 @@ def test_arguments(kwargs, error):
         args = {"client": client, "url": "http://x/", **kwargs}
         with pytest.raises(error) if error else contextlib.nullcontext():
             ProxyResponse(args.pop("client"), args.pop("url"), **args)
+
+
+@pytest.mark.parametrize("server", [UNBUFFERED, None], ids=["streamed", "whole"])
+def test_a_retried_connect_sends_the_body(serve, form, up, browser, server):
+    """The body isn't lost with the attempt that failed."""
+    attempts: list[str] = []
+
+    def resolver(host: str, port: int) -> list[str]:
+        attempts.append(host)
+        return ["127.0.0.2"] if len(attempts) == 1 else ["127.0.0.1"]  # refused, then the upstream
+
+    config = ClientConfig(
+        trust_env=False,
+        resolver=resolver,
+        retries=RetryConfig(connect_retries=1, backoff_factor=0),
+        timeout=Timeout(5, total=5),
+    )
+    body = b"hello" * 2000
+    with proxied(serve, form, up.url().replace("127.0.0.1", "up.test"), client=config, server=server) as srv:
+        r = browser.post(srv.url() + "/x", content=body)
+    assert len(attempts) == 2
+    assert (r.status_code, r.content) == (200, body)

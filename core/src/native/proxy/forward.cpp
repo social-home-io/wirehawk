@@ -64,7 +64,7 @@ Error ForwardBody::failure() const {
 void ForwardBody::pull(IoThread& io, std::function<void(Payload)> consume) {
   {
     std::lock_guard lk(mu_);
-    if (failure_ || ended_) return;  // the request is being cancelled, or over
+    if (failure_) return;  // the request is being cancelled
     consumer_ = std::move(consume);
     io_ = &io;
     if (buffered_) {
@@ -90,11 +90,10 @@ bool ForwardBody::detach_for_retry() {
 void ForwardBody::ended() {
   std::function<void(Payload)> consumer;  // destroyed without the lock
   std::lock_guard lk(mu_);
-  ended_ = true;
   consumer.swap(consumer_);
   io_ = nullptr;
-  pending_ = {};
-  buffered_ = false;
+  // What was read and not sent stays: after a failed connect the caller may
+  // send the same body in a new request.
 }
 
 void ForwardBody::on_chunk(Payload chunk, bool eof, Error err) {
@@ -104,7 +103,6 @@ void ForwardBody::on_chunk(Payload chunk, bool eof, Error err) {
   }
   std::lock_guard lk(mu_);
   reading_ = false;
-  if (ended_) return;
   if (eof) chunk = {};
   if (consumer_) {
     dispatch(std::move(chunk));
