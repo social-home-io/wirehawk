@@ -61,6 +61,19 @@ struct H1ClientCallbacks {
     int status = p->status_code;
     if (!c->cur_) return -1;
     if (status >= 100 && status < 200) return 0;  // informational: skipped
+    // Only "chunked" is implemented; anything else (gzip, chunked) would hand
+    // out a body that is still encoded.
+    size_t codings = 0;
+    for (auto& [k, v] : c->headers_) {
+      if (!iequals(k, "transfer-encoding")) continue;
+      std::string_view tv = v;
+      while (!tv.empty() && (tv.front() == ' ' || tv.front() == '\t')) tv.remove_prefix(1);
+      while (!tv.empty() && (tv.back() == ' ' || tv.back() == '\t')) tv.remove_suffix(1);
+      if (++codings > 1 || !iequals(tv, "chunked")) {
+        c->fail_current(Error::make(ErrorKind::protocol, "invalid HTTP response: unsupported transfer coding"), true);
+        return -1;
+      }
+    }
     c->head_done_ = true;
     if (auto owner = c->owner.lock()) {
       for (auto& [k, v] : c->headers_)
@@ -386,9 +399,11 @@ void H1ClientConn::on_read(const asio::error_code& ec, size_t n) {
       shutdown(Error::make(ErrorKind::closed, "connection closed by peer"));
       return;
     }
-    // EOF may legitimately terminate a close-delimited body.
-    if (got_bytes_ && llhttp_finish(&parser_) == HPE_OK && head_done_ &&
-        llhttp_get_errno(&parser_) == HPE_OK) {
+    // EOF may legitimately terminate a close-delimited body (a reset never
+    // does, nor TLS without close_notify). llhttp then completes the message:
+    // on_message_complete pauses.
+    if (ec == asio::error::eof && got_bytes_ && head_done_ && llhttp_get_errno(&parser_) == HPE_OK &&
+        llhttp_finish(&parser_) == HPE_PAUSED) {
       keep_alive_ = false;
       finish_response();
       return;
