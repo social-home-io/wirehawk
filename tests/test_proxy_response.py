@@ -26,7 +26,7 @@ import h2.events
 import pytest
 from wirehawk import ConnectionClosedError, InvalidRequestError, ReadTimeout, WirehawkError
 from wirehawk._runtime.bridge import LoopBridge
-from wirehawk.client import AsyncClient, BasicAuth, ClientConfig, HTTPVersion, SyncClient, Timeout
+from wirehawk.client import AsyncClient, BasicAuth, ClientConfig, HTTPVersion, RetryConfig, SyncClient, Timeout
 from wirehawk.http import URL
 from wirehawk.testing import MockResponse, MockRouter
 from wirehawk.web import (
@@ -1021,6 +1021,11 @@ def early(serve: Any, pki: Any, seen: Seen) -> Iterator[Any]:
             await asyncio.sleep(0.02)
         return resp
 
+    @app.post("/stuck")
+    async def stuck(request: AsyncRequest) -> AsyncStreamResponse:
+        await asyncio.sleep(0.3)  # until the upload can't go on
+        return await silent(request)
+
     @app.post("/late")
     async def late(request: AsyncRequest) -> Response:
         return Response(text=f"got {len(await request.read())}")
@@ -1065,9 +1070,12 @@ def test_silence_after_an_early_answer(serve, form, pki, early, version):
     assert not out.endswith(b"0\r\n\r\n")
 
 
-@pytest.mark.parametrize(("read", "write"), [(0.5, 1.3), (1.3, 0.5)])
+@pytest.mark.parametrize(("read", "write"), [(0.5, 1.6), (1.6, 1.0)])
 @pytest.mark.parametrize("version", ["h1", "h2", "h3"])
-def test_an_upstream_that_neither_reads_nor_speaks_after_an_early_answer(serve, form, pki, early, version, read, write):
+@pytest.mark.parametrize("path", ["/silent", "/stuck"])
+def test_an_upstream_that_neither_reads_nor_speaks_after_an_early_answer(
+    serve, form, pki, early, version, read, write, path
+):
     """The upload is stuck in the middle of a chunk: the longer one of the two timeouts holds."""
     config = replace(protocol(pki, version), timeout=Timeout(read=read, write=write))
     size = 1 << 28
@@ -1077,7 +1085,7 @@ def test_an_upstream_that_neither_reads_nor_speaks_after_an_early_answer(serve, 
             while True:
                 s.sendall(b"x" * 65536)
 
-    with uploading(serve, form, early, config, "/silent", size) as (s, answer):
+    with uploading(serve, form, early, config, path, size) as (s, answer):
         sender = threading.Thread(target=send)
         sender.start()
         start = time.monotonic()
@@ -1546,3 +1554,25 @@ def test_arguments(kwargs, error):
         args = {"client": client, "url": "http://x/", **kwargs}
         with pytest.raises(error) if error else contextlib.nullcontext():
             ProxyResponse(args.pop("client"), args.pop("url"), **args)
+
+
+@pytest.mark.parametrize("server", [UNBUFFERED, None], ids=["streamed", "whole"])
+def test_a_retried_connect_sends_the_body(serve, form, up, browser, server):
+    """The body isn't lost with the attempt that failed."""
+    attempts: list[str] = []
+
+    def resolver(host: str, port: int) -> list[str]:
+        attempts.append(host)
+        return ["::1"] if len(attempts) == 1 else ["127.0.0.1"]  # refused, then the upstream
+
+    config = ClientConfig(
+        trust_env=False,
+        resolver=resolver,
+        retries=RetryConfig(connect_retries=1, backoff_factor=0),
+        timeout=Timeout(5, total=5),
+    )
+    body = b"hello" * 2000
+    with proxied(serve, form, up.url().replace("127.0.0.1", "up.test"), client=config, server=server) as srv:
+        r = browser.post(srv.url() + "/x", content=body)
+    assert len(attempts) == 2
+    assert (r.status_code, r.content) == (200, body)

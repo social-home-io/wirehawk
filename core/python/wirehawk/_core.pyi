@@ -348,6 +348,11 @@ def relay_websockets(a: WebSocket, b: WebSocket, bridge: Bridge, future: asyncio
 def relay_websockets_sync(a: WebSocket, b: WebSocket) -> None:
     """Blocking :func:`relay_websockets`."""
 
+def check_response_head(status: int, headers: Iterable[tuple[str | bytes, str | bytes]]) -> None:
+    """
+    Raise the ValueError with which an exchange refuses this head (for mocked requests).
+    """
+
 class ServerLimits:
     def __init__(self) -> None: ...
 

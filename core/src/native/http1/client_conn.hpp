@@ -40,7 +40,6 @@ class H1ClientConn final : public ClientConn {
   void write_failed(Error e);
   void do_read();
   // Not while a write is under way: its deadline runs.
-  void expect_response();
   void on_read(const asio::error_code& ec, size_t n);
   void finish_response();
   void fail_current(Error e, bool close_conn);
@@ -61,7 +60,6 @@ class H1ClientConn final : public ClientConn {
   bool keep_alive_ = true;
   bool head_done_ = false;
   bool writing_ = false;  // request bytes still being written (write vs read timeout)
-  bool write_deadline_ = false;  // the armed deadline is the write (not the read) timeout
   bool got_bytes_ = false;
   Error write_error_;  // sending the request failed; reported if no response arrived before
   uint64_t served_ = 0;
