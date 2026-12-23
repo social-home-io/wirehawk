@@ -538,6 +538,59 @@ async def test_write_timeout_ends_a_websocket_of_a_silent_peer(serve, pki, sync,
 
 
 @pytest.mark.timeout(30)
+@pytest.mark.parametrize("stalled", ["stream", "peer"])
+@stalled_forms
+async def test_websocket_write_timeout_ends_only_its_stream(serve, pki, sync, mode, stalled) -> None:
+    """The WebSocket's own deadline, far below the server's: the sends fail when it is over,
+    whether or not the peer acknowledges the reset, and the connection's other streams go on."""
+    app, st = Application(), Stalled()
+    config = WebSocketConfig(write_timeout=0.5, ping_interval=None, compression=False)
+
+    def failed(ws: Any, errors: list[Any], start: float) -> None:
+        st.seen += [[type(e) for e in errors], ws.close_code, ws.close_reason, time.monotonic() - start < 3]
+        st.ended.set()
+
+    async def ws_async(request: AsyncRequest) -> None:
+        ws = await request.websocket(config=config)
+        await asyncio.to_thread(st.silent.wait, 5)
+        start = time.monotonic()
+        failed(ws, await asyncio.gather(ws.send_bytes(BIG), ws.send_bytes(b"queued"), return_exceptions=True), start)
+
+    def ws_sync(request: SyncRequest) -> None:
+        ws = request.websocket(config=config)
+        st.silent.wait(5)
+        start = time.monotonic()
+        with ThreadPoolExecutor(2) as pool:
+            sends = [pool.submit(ws.send_bytes, BIG)]
+            time.sleep(0.1)  # the big message goes first
+            sends.append(pool.submit(ws.send_bytes, b"queued"))
+            errors = [f.exception() for f in sends]
+        failed(ws, errors, start)
+
+    app.websocket("/ws")(ws_sync if sync else ws_async)
+    app.get("/ping")(lambda request: Response(text="pong"))
+    timeouts = ServerTimeouts(write=60)
+    with h3_server(serve, app, pki, HTTP3Config(idle_timeout=60), timeouts=timeouts, mode=mode) as srv:
+        async with peer(h3_port(srv), str(pki.ca)) as p:
+            if stalled == "stream":  # takes 1 MiB of a stream, and any number of streams
+                assert hasattr(p._quic, "_write_stream_limits")
+                p._quic._write_stream_limits = lambda **kwargs: None  # type: ignore[method-assign]
+            sid = await open_websocket(p, "/ws")
+            held = go_silent(p) if stalled == "peer" else []
+            st.silent.set()
+            assert await st.released(), "a send still waits after the WebSocket's write timeout"
+            assert st.seen == [[ConnectionClosedError] * 2, 1006, "write timeout", True]
+            if stalled == "peer":  # back again: late acknowledgements, then the reset
+                del p.datagram_received
+                for args in held:
+                    p.datagram_received(*args)
+            assert (await p.wait(sid))["reset"] is not None
+            r = await p.wait(p.request("/ping"))
+            assert (r["headers"][":status"], r["data"], r["ended"]) == ("200", b"pong", True)
+            assert p.terminated is None
+
+
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("waits_in", ["write", "write_eof"])
 @stalled_forms
 async def test_write_timeout_ends_a_streamed_response_to_a_silent_peer(serve, pki, sync, mode, waits_in) -> None:

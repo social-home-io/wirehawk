@@ -741,10 +741,7 @@ void WebSocket::flush() {
     std::weak_ptr<WebSocket> w = self;
     write_timer_.async_wait([w](const asio::error_code& ec) {
       if (ec) return;
-      if (auto s = w.lock(); s && s->writing_) {  // peer stopped reading
-        s->lose("write timeout");
-        s->abort();
-      }
+      if (auto s = w.lock(); s && s->writing_) s->write_timed_out();  // peer stopped reading
     });
   }
   stream_->write(wbufs_, [self](const asio::error_code& ec, size_t) {
@@ -762,6 +759,18 @@ void WebSocket::flush() {
     }
     self->flush();
   });
+}
+
+// An HTTP/2 or HTTP/3 stream may report the write in flight long after its
+// reset (or complete it): the senders are told now. The buffers stay until
+// then, the stream may refer to them.
+void WebSocket::write_timed_out() {
+  lose("write timeout");
+  std::vector<DoneCb> dones;
+  for (auto& o : inflight_)
+    if (o.done) dones.push_back(std::exchange(o.done, {}));
+  finish_close(/*aborted=*/true);
+  for (auto& d : dones) d(Error::make(ErrorKind::closed, "websocket write failed"));
 }
 
 void WebSocket::close(uint16_t code, std::string reason, DoneCb done) {
@@ -830,7 +839,7 @@ void WebSocket::abort() {
   on_io([self] { self->finish_close(); });
 }
 
-void WebSocket::finish_close() {
+void WebSocket::finish_close(bool aborted) {
   if (state_ == State::closed) return;
   state_ = State::closed;
   ping_timer_.cancel();
@@ -844,7 +853,10 @@ void WebSocket::finish_close() {
   for (auto& o : outq_)
     if (o.done) o.done(Error::make(ErrorKind::closed, "websocket closed"));
   outq_.clear();
-  stream_->close();
+  if (aborted)
+    stream_->abort();
+  else
+    stream_->close();
   if (waiter_) {
     auto cb = std::move(waiter_);
     waiter_ = nullptr;

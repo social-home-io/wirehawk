@@ -19,6 +19,8 @@ class ExchangeStream final : public ByteStream, public std::enable_shared_from_t
   void read_some(asio::mutable_buffer buf, IoCallback cb) override;
   void write(const std::vector<asio::const_buffer>& bufs, IoCallback cb) override;
   void close() override;
+  // Resets the stream; the connection's other streams go on.
+  void abort() override;
   void shutdown(std::function<void()> done) override;
   bool is_open() override { return open_ && ex_->attached(); }
   IoThread& io() noexcept override { return ex_->io(); }

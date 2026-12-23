@@ -114,7 +114,9 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   void queue_frame(int opcode, std::string_view payload, Payload keep, bool rsv1, DoneCb done,
                    bool keepalive = false);
   void flush();
-  void finish_close();
+  void write_timed_out();
+  // `aborted`: without a wait for the write in flight.
+  void finish_close(bool aborted = false);
   void arm_ping();
   // The session ends without the peer's close frame: close code 1006.
   void lose(std::string_view reason);

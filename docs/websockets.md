@@ -171,12 +171,17 @@ durations raise `ValueError`, on the client and the server alike.
 ### Write timeout
 
 A write that takes longer than `write_timeout` seconds (default 30, `None` or
-0 disables it) aborts the connection with close code 1006 ("write timeout").
+0 disables it) ends the WebSocket with close code 1006 ("write timeout"). Every
+`send_*()` that still waits then raises `ConnectionClosedError`. On HTTP/1.1
+the connection is closed. On HTTP/2 and HTTP/3 only the WebSocket's stream is
+reset, and the other requests on the connection go on.
+
 It is a deadline for the whole write, not for a pause in it: a peer that reads
 all the time, but too slowly, is cut off as well. One write takes a message
-or, if several are waiting, up to 64 of them at once. For large messages to
-slow peers, raise it or send smaller messages one after the other. For
-`ServerTimeouts.write`, on the other hand, any progress counts.
+or, if several are waiting, up to 64 of them at once, and they share one
+deadline. Messages sent meanwhile wait for the next write, which has its own.
+For large messages to slow peers, raise it or send smaller messages one after
+the other. For `ServerTimeouts.write`, on the other hand, any progress counts.
 
 What is left without a `write_timeout` depends on the HTTP version that
 carries a server's WebSocket:
