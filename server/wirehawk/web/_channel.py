@@ -20,7 +20,6 @@ HeaderList = Sequence[tuple[str, str]]
 def _respond(
     channel: AsyncChannel | SyncChannel, status: int, headers: HeaderList, body: Any, write_timeout: float | None
 ) -> None:
-    channel.started = True
     bridge = channel.log_bridge
     if bridge is None:
         accepted = channel.exchange.respond(status, headers, body, write_timeout=write_timeout)
@@ -72,7 +71,6 @@ class AsyncChannel:
         "prepare_state",
         "released",
         "response",
-        "started",
     )
 
     is_async = True
@@ -84,7 +82,6 @@ class AsyncChannel:
         self._bridge = bridge
         self._native = bridge.native
         self._loop = bridge.loop
-        self.started = False  # a response head was (or is being) sent
         self.aborted = False  # dropped without (finishing) a response: nothing more is sent
         self.released = False  # dispatch is over, including access logging cleanup
         self.finished = False  # the complete response was handed over: too late to abort
@@ -103,6 +100,11 @@ class AsyncChannel:
     @property
     def exchange(self) -> _core.Exchange:
         return self._ex
+
+    @property
+    def started(self) -> bool:
+        """A response head was (or is being) sent. Not if it was refused as invalid: an error page can follow."""
+        return self._ex.response_claimed
 
     def respond(self, status: int, headers: HeaderList, body: Any, write_timeout: float | None = None) -> None:
         """Send a complete response (fire-and-forget; errors surface as aborted connections)."""
@@ -139,7 +141,6 @@ class AsyncChannel:
         return chunk
 
     async def start(self, status: int, headers: HeaderList, write_timeout: float | None = None) -> bool:
-        self.started = True
         fut: asyncio.Future[None] = self._loop.create_future()
         if not self._ex.start_response(status, headers, self._native, fut, write_timeout):
             return False
@@ -176,7 +177,6 @@ class AsyncChannel:
 
         Not ``finished`` before the end: until then an abort drops the connection.
         """
-        self.started = True
         fut: asyncio.Future[None] = self._loop.create_future()
         if not self._ex.respond_file(status, headers, file, self._native, fut, write_timeout):
             return False
@@ -193,7 +193,6 @@ class AsyncChannel:
         the upstream's error; the exchange is then aborted, as it is without
         an error when the client goes away.
         """
-        self.started = True
         fut: asyncio.Future[bool] = self._loop.create_future()
         try:
             accepted = self._ex.relay(status, headers, body, self._native, fut, write_timeout)
@@ -217,7 +216,6 @@ class AsyncChannel:
         self.finished = True
 
     async def accept_websocket(self, headers: HeaderList, options: _core.WsOptions) -> _core.WebSocket:
-        self.started = True
         fut: asyncio.Future[_core.WebSocket] = self._loop.create_future()
         self._ex.accept_websocket(headers, options, self._native, fut)
         return await fut
@@ -240,7 +238,6 @@ class SyncChannel:
         "_prepare_state",
         "_released",
         "_response",
-        "_started",
         "head_result",
         "log_bridge",
     )
@@ -254,7 +251,6 @@ class SyncChannel:
         #: middlewares): its start, abort and completion state is shared with it.
         self._parent = parent
         self.log_bridge = parent.log_bridge if parent is not None else None
-        self._started = False
         self._aborted = False
         self._finished = False
         self._lost: weakref.ref[ConnectionClosedError] | None = None
@@ -333,13 +329,7 @@ class SyncChannel:
     @property
     def started(self) -> bool:
         """A response head was (or is being) sent, through this view or the async request it belongs to."""
-        return self._started or (self._parent is not None and self._parent.started)
-
-    @started.setter
-    def started(self, value: bool) -> None:
-        self._started = value
-        if value and self._parent is not None:
-            self._parent.started = True
+        return self._ex.response_claimed
 
     @property
     def aborted(self) -> bool:
@@ -374,7 +364,6 @@ class SyncChannel:
             raise
 
     def start(self, status: int, headers: HeaderList, write_timeout: float | None = None) -> bool:
-        self.started = True
         try:
             return self._ex.start_response_sync(status, headers, write_timeout)
         except ConnectionClosedError as exc:
@@ -398,7 +387,6 @@ class SyncChannel:
     def respond_file(
         self, status: int, headers: HeaderList, file: _core.FileRange, write_timeout: float | None = None
     ) -> bool:
-        self.started = True
         try:
             if not self._ex.respond_file_sync(status, headers, file, write_timeout):
                 return False
@@ -411,7 +399,6 @@ class SyncChannel:
     def relay(
         self, status: int, headers: HeaderList, body: _core.ResponseStream, write_timeout: float | None = None
     ) -> bool:
-        self.started = True
         try:
             complete = self._ex.relay_sync(status, headers, body, write_timeout)
         except WirehawkError:  # first: some are a ValueError as well
@@ -437,7 +424,6 @@ class SyncChannel:
         self.finished = True
 
     def accept_websocket(self, headers: HeaderList, options: _core.WsOptions) -> _core.WebSocket:
-        self.started = True
         return self._ex.accept_websocket_sync(headers, options)
 
     def abort(self, connection: bool = False) -> None:

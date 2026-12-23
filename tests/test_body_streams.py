@@ -30,6 +30,8 @@ CFG = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_1_1)
 class FakeExchange:
     """A native exchange whose body reads complete when the test says so."""
 
+    response_claimed = False
+
     def __init__(self, inline: bytes = b"", *, complete: bool = False, content_length: int = -1) -> None:
         self.inline = inline
         self.has_inline_body = bool(inline)

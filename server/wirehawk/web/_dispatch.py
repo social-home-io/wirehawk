@@ -290,7 +290,6 @@ class AsyncDispatcher(_DispatchBase):
             try:
                 return _route_response(await self.loop.run_in_executor(self.executor, ctx.run, sync_handler, sreq))
             finally:
-                request._channel.started |= sreq._channel.started
                 if request._body is None:
                     request._body = sreq._body  # a ProxyResponse sends it on
                 if sreq._websocket is not None:
@@ -629,7 +628,7 @@ def _send_error_sync(d: _DispatchBase, request: SyncRequest, exc: Exception) -> 
 
 def _plain_error_page(request: Request, exc: BaseException) -> Response:
     log.error(
-        "on_response_prepare hook failed on the error response for %s %s; trying 500",
+        "The error response for %s %s could not be sent (invalid, or an on_response_prepare hook failed); trying 500",
         request.method,
         _route_label(request),
         exc_info=exc,
@@ -639,9 +638,11 @@ def _plain_error_page(request: Request, exc: BaseException) -> Response:
 
 def _error_page_failure(request: Request, response: Response, exc: Exception) -> Response | None:
     """Retry a rejected HTTP exception once. Never retry I/O or a failed fallback."""
-    if response._hooks_failed(request):
-        if response._from_http_exception and not request._channel.started and not request.aborted:
-            return _plain_error_page(request, exc)
+    hooks_failed = response._hooks_failed(request)
+    rejected = hooks_failed or isinstance(exc, (TypeError, ValueError))  # or its head is invalid
+    if rejected and response._from_http_exception and not request._channel.started and not request.aborted:
+        return _plain_error_page(request, exc)
+    if hooks_failed:
         log.error(
             "on_response_prepare hook failed on the error response for %s %s; connection dropped",
             request.method,

@@ -62,6 +62,7 @@ class _MockExchange:
         "method",
         "protocol",
         "remote",
+        "response_claimed",
         "scheme",
         "target",
         "tls",
@@ -98,6 +99,7 @@ class _MockExchange:
         self.content_length = int(cl) if valid else -1
         self.remote = remote
         self.tls = None
+        self.response_claimed = False
         self.body_complete = True  # the whole body is inline: read() / iter_chunks() take it
         self._body = body
         self._body_read = False
@@ -135,6 +137,10 @@ def _check_open(channel: AsyncChannel | SyncChannel) -> None:
         raise ConnectionClosedError("connection closed")
 
 
+def _claim(channel: AsyncChannel | SyncChannel) -> None:
+    cast("_MockExchange", channel._ex).response_claimed = True
+
+
 class _MockAsyncChannel(AsyncChannel):
     """Response operations succeed and their output is discarded."""
 
@@ -152,7 +158,6 @@ class _MockAsyncChannel(AsyncChannel):
         self.released = False
         self.prepare_state = None
         self.response = None
-        self.started = False
         self.aborted = False
         self.finished = False
         self.lost = None
@@ -163,14 +168,15 @@ class _MockAsyncChannel(AsyncChannel):
         return False
 
     def respond(self, status: int, headers: HeaderList, body: Any, write_timeout: float | None = None) -> None:
-        self.started = self.finished = True
+        _claim(self)
+        self.finished = True
 
     async def read(self) -> bytes:
         return b""  # the body is inline (taken by the request): EOF
 
     async def start(self, status: int, headers: HeaderList, write_timeout: float | None = None) -> bool:
         _check_open(self)
-        self.started = True
+        _claim(self)
         return True
 
     async def write(self, data: bytes) -> None:
@@ -200,14 +206,15 @@ class _MockSyncChannel(SyncChannel):
         return False
 
     def respond(self, status: int, headers: HeaderList, body: Any, write_timeout: float | None = None) -> None:
-        self.started = self.finished = True
+        _claim(self)
+        self.finished = True
 
     def read(self) -> bytes:
         return b""
 
     def start(self, status: int, headers: HeaderList, write_timeout: float | None = None) -> bool:
         _check_open(self)
-        self.started = True
+        _claim(self)
         return True
 
     def write(self, data: bytes) -> None:

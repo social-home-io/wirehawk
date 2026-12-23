@@ -128,6 +128,7 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   // of send. A fire-and-forget respond must learn synchronously if it lost.
   // This only arbitrates callers: protocol state stays on the I/O thread.
   bool try_claim_response() noexcept { return !response_claimed_.test_and_set(std::memory_order_relaxed); }
+  bool response_claimed() const noexcept { return response_claimed_.test(std::memory_order_relaxed); }
   // For HTTP/2 access logging, notify on HEADERS instead of waiting for
   // the response body (which can be blocked by stream flow control).
   void respond(int status, Headers headers, Payload body, DoneCb done, bool notify_head = false);

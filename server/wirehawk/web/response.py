@@ -300,7 +300,12 @@ class StreamResponse:
             return False
         ch = self._channel = request._channel
         self._prepared = True
-        if not await ch.start(self.status, self._wire_headers(), self._write_timeout):
+        try:
+            accepted = await ch.start(self.status, self._wire_headers(), self._write_timeout)
+        except (TypeError, ValueError):
+            self._prepared = ch.started  # not with an invalid head
+            raise
+        if not accepted:
             if not send:
                 raise InvalidRequestError("response already started")
             request.abort()
@@ -319,7 +324,12 @@ class StreamResponse:
             return False
         ch = self._channel = request._channel
         self._prepared = True
-        if not ch.start(self.status, self._wire_headers(), self._write_timeout):
+        try:
+            accepted = ch.start(self.status, self._wire_headers(), self._write_timeout)
+        except (TypeError, ValueError):
+            self._prepared = ch.started  # not with an invalid head
+            raise
+        if not accepted:
             if not send:
                 raise InvalidRequestError("response already started")
             request.abort()

@@ -952,8 +952,8 @@ def test_an_invalid_header_frees_the_upstream(serve, form, browser):
             return resp
 
         with proxied(serve, form, url, make) as srv:
-            with pytest.raises(ConnectionClosedError):  # as with any other response (#143)
-                browser.get(srv.url() + "/")
+            r = browser.get(srv.url() + "/")
+            assert (r.status_code, "x-bad" in r.headers) == (500, False)
             assert closed.wait(3)
 
 

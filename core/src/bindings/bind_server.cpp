@@ -398,6 +398,8 @@ void init_server(nb::module_& m) {
         if (!e.peer.tls) return nb::none();
         return nb::cast(*e.peer.tls);
       }, nb::for_getter(nb::sig("def tls(self, /) -> TlsInfo | None")))
+      .def_prop_ro("response_claimed", &wh::Exchange::response_claimed,
+                   "A response (or WebSocket) was accepted for sending. One with an invalid head never is.")
       .def("respond", [](ExPtr ex, int status, nb::handle headers, nb::handle body,
                          std::shared_ptr<Bridge> bridge, nb::handle on_head, std::optional<double> write_timeout) {
         check_status(status);

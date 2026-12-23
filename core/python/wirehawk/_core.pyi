@@ -720,6 +720,12 @@ class Exchange:
     @property
     def tls(self, /) -> TlsInfo | None: ...
 
+    @property
+    def response_claimed(self) -> bool:
+        """
+        A response (or WebSocket) was accepted for sending. One with an invalid head never is.
+        """
+
     def respond(self, status: int, headers: Iterable[tuple[str | bytes, str | bytes]], body: Buffer | str | None, bridge: Bridge | None = None, on_head: Callable[[bool], None] | None = None, write_timeout: float | None = None) -> bool: ...
 
     def start_response(self, status: int, headers: Iterable[tuple[str | bytes, str | bytes]], bridge: Bridge, future: asyncio.Future[None] | None, write_timeout: float | None = None) -> bool: ...
