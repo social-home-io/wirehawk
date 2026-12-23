@@ -72,7 +72,7 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   void set_idle_callback(std::function<void()> cb);
 
   // Start serving an accepted socket (runs on the socket's I/O thread).
-  // `slots.total` was taken when it was accepted; the per-client slot is taken here.
+  // `slots` were taken when it was accepted; no limit is checked here.
   void serve_tcp(IoThread& io, tcp::socket sock, std::shared_ptr<TlsContext> tls, ConnectionSlots slots);
 
  private:

@@ -247,6 +247,8 @@ ServerLimits(max_connections=10_000, max_connections_per_client=100)
 - It counts open TCP and QUIC connections together, including those still in
   their handshake. One more is refused before the TLS handshake. 0, the default,
   turns the limit off.
+- Like `max_connections`, it counts a TCP connection as soon as the server
+  accepts it, even if the I/O thread that will serve it is busy.
 - A client is one IPv4 address or one IPv6 `/64`, the smallest network that
   providers usually hand out (`client_ipv6_prefix` changes the size). Many
   people can share an address, such as those behind a company's NAT, so don't

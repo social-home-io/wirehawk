@@ -83,13 +83,6 @@ void ServerCore::serve_tcp(IoThread& io, tcp::socket sock, std::shared_ptr<TlsCo
     return;
   }
   sock.set_option(tcp::no_delay(true), ec);
-  if (clients->enabled()) {
-    auto peer = sock.remote_endpoint(ec);
-    if (ec || !clients->acquire(peer.address(), slots.client)) {  // an error: the peer is gone already
-      sock.close(ec);
-      return;
-    }
-  }
   if (!tls) {
     serve_plain(std::make_shared<TcpTransport>(io, std::move(sock)), std::move(slots));
     return;
@@ -239,11 +232,18 @@ struct Server::TcpListener : std::enable_shared_from_this<TcpListener> {
   }
 
   // The connection counts from here on, not only once `target` has time for
-  // it: a busy thread must not queue more sockets than the limit allows.
+  // it: a busy thread must not queue more sockets than the limits allow.
   void admit(IoThread* target, tcp::socket s) {
     ConnectionSlots slots;  // given back by whoever has it last, also if `target` never runs the task
+    asio::error_code ec;
+    if (core->clients->enabled()) {
+      auto peer = s.remote_endpoint(ec);
+      if (ec || !core->clients->acquire(peer.address(), slots.client)) {  // an error: the peer is gone already
+        s.close(ec);
+        return;
+      }
+    }
     if (!core->connections->acquire(slots.total)) {
-      asio::error_code ec;
       s.close(ec);
       return;
     }

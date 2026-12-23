@@ -1,5 +1,6 @@
-// ServerLimits::max_connections counts a TCP connection from its accept on,
-// also while the I/O thread that is to serve it is busy.
+// ServerLimits::max_connections and max_connections_per_client count a TCP
+// connection from its accept on, also while the I/O thread that is to serve it
+// is busy.
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -113,10 +114,17 @@ class Busy {
 
 void ok(std::shared_ptr<Exchange> ex) { ex->respond(200, {}, {}, nullptr); }
 
-ServerConfig limited(size_t n) {
+ServerConfig limited(size_t n, size_t per_client = 0) {
   ServerConfig cfg;
   cfg.limits.max_connections = n;
+  cfg.limits.max_connections_per_client = per_client;
   return cfg;
+}
+
+// Whether the clients here, all on 127.0.0.1, have a per-client slot left.
+bool client_slot_free(ClientLimiter& clients) {
+  ClientLimiter::SlotPtr slot;
+  return clients.acquire(asio::ip::address_v4::loopback(), slot);
 }
 
 // The listener runs on thread 0 and gives the connections to the threads 0
@@ -154,19 +162,91 @@ void test_limit_with_a_busy_thread() {
   CHECK(wait_for([&] { return !connections.full(); }));
 }
 
+// One client's excess connections are refused at their accept, whether their
+// own thread is the busy one or the one of the connection that has the slot.
+void test_client_limit_with_a_busy_thread() {
+  auto engine = Engine::create(2);
+  engine->next();  // the first connection goes to thread 1
+  TestServer srv(engine, limited(2, 1), ok);
+  auto& connections = *srv.server->core()->connections;
+  auto& clients = *srv.server->core()->clients;
+  {
+    Busy busy(engine->at(1));
+    Client queued(srv.port);
+    Client second(srv.port), third(srv.port);  // for thread 0 and thread 1
+    CHECK(wait_for([&] { return second.refused(); }));
+    CHECK(wait_for([&] { return third.refused(); }));  // its thread is still blocked
+    CHECK(!connections.full());                        // it was not the global limit
+    CHECK(!queued.refused());
+    CHECK_EQ(srv.server->connection_count(), size_t(0));
+    busy.release();
+    CHECK(queued.served());
+    CHECK_EQ(srv.server->connection_count(), size_t(1));
+  }
+  CHECK(wait_for([&] { return client_slot_free(clients); }));
+  // The same with a connection that is being served.
+  Client served(srv.port);  // for thread 0
+  CHECK(served.served());
+  Busy busy(engine->at(1));
+  Client excess(srv.port);  // for thread 1
+  CHECK(wait_for([&] { return excess.refused(); }));
+  CHECK(!connections.full());
+  CHECK(served.served());
+  busy.release();
+  srv.stop(0);
+  CHECK(wait_for([&] { return client_slot_free(clients); }));
+}
+
+// Without a global limit, or for an exempt client.
+void test_client_limit_alone_and_exempt() {
+  for (bool exempt : {false, true}) {
+    auto engine = Engine::create(2);
+    engine->next();  // the first connection goes to thread 1
+    ServerConfig cfg = limited(exempt ? 2 : 0, 1);
+    if (exempt) cfg.limits.exempt_clients = {"127.0.0.0/8"};
+    TestServer srv(engine, cfg, ok);
+    auto& connections = *srv.server->core()->connections;
+    Busy busy(engine->at(1));
+    Client first(srv.port), second(srv.port), third(srv.port);
+    CHECK(wait_for([&] { return third.refused(); }));
+    CHECK_EQ(second.refused(), !exempt);
+    CHECK_EQ(connections.full(), exempt);
+    if (exempt) CHECK(second.served());
+    busy.release();
+    CHECK(first.served());
+    srv.stop(0);
+  }
+}
+
+// A connection refused by one limit gives back what it took of the other.
+void test_refused_connection_takes_no_slot() {
+  auto engine = Engine::create(2);
+  TestServer srv(engine, limited(1, 2), ok);
+  auto& clients = *srv.server->core()->clients;
+  Client first(srv.port);
+  CHECK(first.served());
+  for (int i = 0; i < 4; ++i) {
+    Client excess(srv.port);
+    CHECK(wait_for([&] { return excess.refused(); }));
+  }
+  CHECK(client_slot_free(clients));
+  srv.stop(0);
+}
+
 // A connection that still waits for its thread when the server stops.
 void test_queued_connection_at_stop() {
   auto engine = Engine::create(2);
   engine->next();  // the first connection goes to thread 1
-  TestServer srv(engine, limited(1), ok);
+  TestServer srv(engine, limited(1, 1), ok);
   auto& connections = *srv.server->core()->connections;
+  auto& clients = *srv.server->core()->clients;
   Busy busy(engine->at(1));
   Client c(srv.port);
   CHECK(wait_for([&] { return connections.full(); }));
   srv.stop(0);
-  CHECK(connections.full() && !c.refused());  // still queued
+  CHECK(connections.full() && !client_slot_free(clients) && !c.refused());  // still queued
   busy.release();
-  CHECK(wait_for([&] { return !connections.full(); }));
+  CHECK(wait_for([&] { return !connections.full() && client_slot_free(clients); }));
   CHECK(wait_for([&] { return c.refused(); }));
 }
 
@@ -174,17 +254,19 @@ void test_queued_connection_at_stop() {
 void test_queued_connection_is_dropped() {
   auto engine = Engine::create(2);
   engine->next();  // the first connection goes to thread 1
-  auto srv = std::make_unique<TestServer>(engine, limited(1), ok);
+  auto srv = std::make_unique<TestServer>(engine, limited(1, 1), ok);
   auto connections = srv->server->core()->connections;
+  auto clients = srv->server->core()->clients;
   Busy busy(engine->at(1));
   Client c(srv->port);
   CHECK(wait_for([&] { return connections->full(); }));
+  CHECK(!client_slot_free(*clients));
   srv.reset();
   std::thread stop([&] { engine->stop(); });
   CHECK(wait_for([&] { return engine->at(1).context().stopped(); }));
   busy.release();  // its loop ends here
   stop.join();
-  CHECK(!connections->full());
+  CHECK(!connections->full() && client_slot_free(*clients));
   CHECK(wait_for([&] { return c.refused(); }));
 }
 
@@ -219,6 +301,12 @@ void test_out_of_memory() {
 int main() {
   std::fprintf(stderr, "[limit with a busy thread]\n");
   test_limit_with_a_busy_thread();
+  std::fprintf(stderr, "[client limit with a busy thread]\n");
+  test_client_limit_with_a_busy_thread();
+  std::fprintf(stderr, "[client limit alone, exempt client]\n");
+  test_client_limit_alone_and_exempt();
+  std::fprintf(stderr, "[refused connection takes no slot]\n");
+  test_refused_connection_takes_no_slot();
   std::fprintf(stderr, "[queued connection at stop]\n");
   test_queued_connection_at_stop();
   std::fprintf(stderr, "[queued connection is dropped]\n");
