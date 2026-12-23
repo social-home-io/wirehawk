@@ -11,6 +11,7 @@ dataclasses for configuration.
 
 [Documentation](https://wirehawk.net/) · [Installation](https://wirehawk.net/installation.html) · [Client](https://wirehawk.net/client.html) · [Server](https://wirehawk.net/server.html) · [WebSockets](https://wirehawk.net/websockets.html) · [Testing](https://wirehawk.net/testing.html)
 · [Migrating from aiohttp](https://wirehawk.net/aiohttp-migration.html)
+· [The story of Wirehawk (comic)](https://wirehawk.net/story.html)
 
 
 Add this badge to your repo if you use it:

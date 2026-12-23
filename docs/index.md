@@ -22,6 +22,10 @@ Write handlers, register routes and accept WebSockets.
 :::
 ::::
 
+:::{container} story-banner
+[*Read the comic →* The story of Wirehawk](story.md)
+:::
+
 ## Try a round trip
 
 Use Python 3.12 or newer on Linux or Apple silicon macOS. Install both packages
@@ -121,6 +125,7 @@ defaults
 :hidden:
 :caption: Project
 
+story
 performance
 development
 releases
