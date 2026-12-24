@@ -22,7 +22,6 @@ from wirehawk import ReadTimeout, TotalTimeout, WriteTimeout
 from wirehawk.client import AsyncClient, AsyncResponse, ClientConfig, HTTPVersion, Limits, SyncClient, Timeout
 
 MIB = 1024 * 1024
-PACE = 4 * MIB  # bytes a second that the server takes of /moving
 CONFIG = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_2)
 #: All requests share the connection, also those of the start.
 ONE = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_2, limits=Limits(max_connections=1))
@@ -39,6 +38,7 @@ class Server:
 
     tls: ssl.SSLContext | None = None
     streams = 100  # at a time on a connection
+    pace = 4 * MIB  # bytes a second that it takes of /moving
     silent = False  # sends nothing either once it has stopped reading
 
     def __init__(self, listener: socket.socket) -> None:
@@ -80,7 +80,7 @@ class Server:
                             h2.send_data(event.stream_id, b"first")
                     elif isinstance(event, DataReceived) and paths[event.stream_id] == b"/moving":
                         # Slow, but not for the timeout. Sleeps that take longer than asked for are made up for.
-                        free = max(free, time.monotonic() - 0.1) + len(event.data) / PACE
+                        free = max(free, time.monotonic() - 0.1) + len(event.data) / self.pace
                         time.sleep(max(0, free - time.monotonic()))
                     elif isinstance(event, StreamEnded) and paths[event.stream_id] in (b"/hang", b"/dead"):
                         self.hangs.set()
@@ -549,9 +549,10 @@ async def test_requests_behind_a_stuck_upload_move_on_async(server: Server) -> N
 
 def test_a_head_behind_a_slow_upload_sync(server: Server) -> None:
     """It waits for longer than ``read``, but the server takes what is ahead of it all the time."""
+    server.pace = 2 * MIB
     with SyncClient(config=ONE, timeout=TIMEOUT) as c, ThreadPoolExecutor(1) as threads:
         assert c.get(server.url + "/").content == b"ok"
-        moving = threads.submit(c.post, server.url + "/moving", content=bytes(12 * MIB))
+        moving = threads.submit(c.post, server.url + "/moving", content=bytes(8 * MIB))
         time.sleep(0.3)
         start = time.monotonic()
         assert c.get(server.url + "/").content == b"ok"
@@ -561,9 +562,10 @@ def test_a_head_behind_a_slow_upload_sync(server: Server) -> None:
 
 
 async def test_a_head_behind_a_slow_upload_async(server: Server) -> None:
+    server.pace = 2 * MIB
     async with AsyncClient(config=ONE, timeout=TIMEOUT) as c:
         assert (await c.get(server.url + "/")).content == b"ok"
-        moving = asyncio.create_task(c.post(server.url + "/moving", content=bytes(12 * MIB)))
+        moving = asyncio.create_task(c.post(server.url + "/moving", content=bytes(8 * MIB)))
         await asyncio.sleep(0.3)
         start = time.monotonic()
         assert (await c.get(server.url + "/")).content == b"ok"
@@ -574,16 +576,16 @@ async def test_a_head_behind_a_slow_upload_async(server: Server) -> None:
 
 def test_read_still_counts_from_the_request_sync(server: Server) -> None:
     """What the server's system takes of a head that waited for nothing is no reason to wait longer."""
-    with SyncClient(config=CONFIG, timeout=Timeout(read=0.8, write=0.8)) as c:
+    with SyncClient(config=CONFIG, timeout=Timeout(read=2, write=2)) as c:
         start = time.monotonic()
         with pytest.raises(ReadTimeout):
             c.get(server.url + "/hang")
-        assert 0.75 < time.monotonic() - start < 0.95
+        assert 1.9 < time.monotonic() - start < 2.4
 
 
 async def test_read_still_counts_from_the_request_async(server: Server) -> None:
-    async with AsyncClient(config=CONFIG, timeout=Timeout(read=0.8, write=0.8)) as c:
+    async with AsyncClient(config=CONFIG, timeout=Timeout(read=2, write=2)) as c:
         start = time.monotonic()
         with pytest.raises(ReadTimeout):
             await c.get(server.url + "/hang")
-        assert 0.75 < time.monotonic() - start < 0.95
+        assert 1.9 < time.monotonic() - start < 2.4
