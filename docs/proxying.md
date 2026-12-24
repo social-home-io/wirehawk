@@ -1,6 +1,7 @@
 # Passing requests on to another server
 
-`ProxyResponse` answers a request with the answer of another HTTP server. Use it
+`ProxyResponse` answers a request with the answer of another HTTP server, and
+passes WebSockets on. Use it
 to put applications behind yours: under one address, one TLS certificate and one
 login.
 
@@ -90,6 +91,7 @@ and redirects don't: those belong to the browser and the upstream.
 | `set_headers` | Headers to send upstream, in place of the client's. Text outside ASCII is sent as UTF-8 |
 | `remove_headers` | Names of headers not to send upstream |
 | `timeout` | As in the client's methods. Default: the client's |
+| `websocket` | A `WebSocketConfig` for both sides of a [WebSocket](#websockets). Default: the application's for the client's side, the client's for the upstream's |
 
 The query is always passed on as it came. If the request's path ends with
 `path`, that part is sent as the client encoded it, so `%2F` stays `%2F`. A path
@@ -164,7 +166,7 @@ longer one of `read` and `write` applies. The server's
 | A client timeout ran out before the upstream's answer | 504 |
 | The request body is over `max_body_size` | 413 |
 | The client stopped sending its body | 408 |
-| A WebSocket handshake | 501: WebSockets are not passed on |
+| A `CONNECT` request that opens no WebSocket | 501 |
 | The upstream's body breaks off, or times out | The connection or stream is aborted, so that part of a body never looks complete |
 
 Failures of the upstream are logged as warnings on `wirehawk.web`, without path
@@ -190,9 +192,49 @@ else. After a partial read there is nothing complete to send, which is an error
 
 ## WebSockets
 
-`ProxyResponse` refuses them. Check `request.is_websocket` first if the
-applications behind yours use them, and connect both sides yourself: open
-`client.websocket()`, accept with `request.websocket()`, and pass the messages on
-in both directions. See [WebSockets](websockets.md).
+The examples above pass WebSockets on, too: route `*` covers their handshakes over
+HTTP/1.1, HTTP/2 and HTTP/3. The upstream is asked first, over HTTP/1.1, with the same
+path, query and headers as for any other request. It also chooses the subprotocol,
+from those the client offers. `set_headers` and `remove_headers` can change that offer
+(`Sec-WebSocket-Protocol`), but no other `Sec-WebSocket-*` header.
+If it accepts, the client is accepted with the upstream's headers, such as
+`Set-Cookie`. If it refuses, the client gets its status, headers and body. A body
+of 16 KiB or more can be missing. A 2xx status without an upgrade, an interim response
+(1xx) before the answer, or no valid answer, is a 502, and an upstream that takes longer than `Timeout(read=)` a 504.
+
+Then the messages go in both directions on the native I/O threads. If one side is
+slow, the other is slowed down. The two connections stay separate:
+
+- Each has its own pings, limits and compression. A ping of the
+  client is answered by your server, not by the upstream. A connection on which
+  no pong comes back is dropped, and the other one with it.
+- A message is passed on once all of it is there. One over `max_message_size` (4 MiB
+  by default) ends the WebSocket. Raise it for upstreams that send more:
+
+```python
+from wirehawk.web import WebSocketConfig
+
+ProxyResponse(client, url, websocket=WebSocketConfig(max_message_size=64 * 1024 * 1024))
+```
+
+- Compression costs time twice, once on each side. For an upstream on the same machine or
+  network, turn it off in the client: `ClientConfig(websocket=WebSocketConfig(compression=False))`.
+
+When one side closes, the other one is closed with the same code and reason. When one
+is lost, the other one is dropped without a close frame, which its peer
+sees as code 1006. If you close the client, both sides are closed with 1001.
+
+`allowed_origins` is checked before the upstream is asked: that of `websocket=`, or the
+application's if it has none. If the login behind your upstream is a cookie, set it, or let the
+upstream check `Origin`, which is passed on.
+
+`on_response_prepare` hooks see the status 101 and can change the headers, but
+not the status: refuse a WebSocket in your handler or in a middleware.
+
+In a `def` handler a WebSocket keeps one thread for as long as it is open. Prefer
+`async def` with an `AsyncClient`.
+
+## Tests
 
 [`wirehawk_mock`](testing.md) answers these requests, too, so tests need no upstream.
+WebSockets always go to the network: run a [test server](testing.md) as their upstream.

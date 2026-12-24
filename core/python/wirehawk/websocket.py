@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import AsyncIterator, Collection, Iterator
+import weakref
+from collections.abc import AsyncIterator, Callable, Collection, Iterator
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any
@@ -275,6 +276,7 @@ class WebSocket:
         "_ended_reads",
         "_exception",
         "_native",
+        "_on_end",
         "extensions",
         "subprotocol",
     )
@@ -299,6 +301,8 @@ class WebSocket:
         self._closing = False  # close() started on this side
         self._ended_reads = 0  # receives answered CLOSING / CLOSED
         self._exception: BaseException | None = None
+        #: The client's method that lets go of this socket, called once when it has ended.
+        self._on_end: weakref.WeakMethod[Callable[[WebSocket], None]] | None = None
         self.subprotocol = subprotocol or None
         self.extensions = extensions
 
@@ -357,9 +361,16 @@ class WebSocket:
             return WSMessage(WSMsgType.CLOSED, None, msg.close_code, msg.reason)
         return _CLOSING
 
+    def _ended(self) -> None:
+        ref, self._on_end = self._on_end, None
+        forget = ref() if ref is not None else None
+        if forget is not None:
+            forget(self)
+
     def _note(self, msg: WSMessage) -> WSMessage:
         if msg.type is WSMsgType.CLOSE:
             self._closed_msg = msg
+            self._ended()
         elif msg.type is WSMsgType.ERROR:
             self._exception = WebSocketError(msg.reason)
         return msg
@@ -504,27 +515,33 @@ class AsyncWebSocket(WebSocket):
         """
         text = validate_close(int(code), reason)
         if self._closing or self._native.closed:
+            if self._native.closed:
+                self._ended()
             return
         self._closing = True
         # Wake a receive() waiting in another task first (I/O-thread order):
         # it answers CLOSING, and the peer's close frame comes to the drain below.
         self._native.interrupt_receive()
-        fut = self._future()
-        self._native.close(int(code), text, self._bridge.native, fut)
-        await fut
-        # Drain until the peer's close frame (bounded natively by close_timeout).
-        while self._closed_msg is None:
-            drain = self._future()
-            self._native.receive(self._bridge.native, drain, drain=True)
-            msg = WSMessage._from_native(await drain)
-            if msg.type is WSMsgType.CLOSE:
-                self._closed_msg = msg
-            elif msg.type is WSMsgType.ERROR:
-                break
+        try:
+            fut = self._future()
+            self._native.close(int(code), text, self._bridge.native, fut)
+            await fut
+            # Drain until the peer's close frame (bounded natively by close_timeout).
+            while self._closed_msg is None:
+                drain = self._future()
+                self._native.receive(self._bridge.native, drain, drain=True)
+                msg = WSMessage._from_native(await drain)
+                if msg.type is WSMsgType.CLOSE:
+                    self._closed_msg = msg
+                elif msg.type is WSMsgType.ERROR:
+                    break
+        finally:
+            self._ended()
 
     def abort(self) -> None:
         """Drop the connection at once (no closing handshake)."""
         self._native.abort()
+        self._ended()
 
     def __aiter__(self) -> AsyncIterator[WSMessage]:
         return self._iterate()
@@ -611,24 +628,30 @@ class SyncWebSocket(WebSocket):
         """
         text = validate_close(int(code), reason)
         if self._closing or self._native.closed:
+            if self._native.closed:
+                self._ended()
             return
         self._closing = True
         # Wake a receive() waiting in another thread first (I/O-thread order):
         # it answers CLOSING, and the peer's close frame comes to the drain below.
         self._native.interrupt_receive()
-        self._native.close_sync(int(code), text)
-        while self._closed_msg is None:
-            raw = self._native.receive_sync(None, drain=True)
-            assert raw is not None
-            msg = WSMessage._from_native(raw)
-            if msg.type is WSMsgType.CLOSE:
-                self._closed_msg = msg
-            elif msg.type is WSMsgType.ERROR:
-                break
+        try:
+            self._native.close_sync(int(code), text)
+            while self._closed_msg is None:
+                raw = self._native.receive_sync(None, drain=True)
+                assert raw is not None
+                msg = WSMessage._from_native(raw)
+                if msg.type is WSMsgType.CLOSE:
+                    self._closed_msg = msg
+                elif msg.type is WSMsgType.ERROR:
+                    break
+        finally:
+            self._ended()
 
     def abort(self) -> None:
         """Drop the connection at once (no closing handshake)."""
         self._native.abort()
+        self._ended()
 
     def __iter__(self) -> Iterator[WSMessage]:
         while True:

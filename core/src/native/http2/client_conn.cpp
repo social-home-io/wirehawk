@@ -79,6 +79,7 @@ class H2ClientConn final : public ClientConn {
   nghttp2_session* ng_ = nullptr;
   h2::OutBatch batch_;
   uint64_t batch_no_ = 1;
+  uint64_t body_batch_ = 0;  // the last batch with a part of a body in it
 
  private:
   std::shared_ptr<H2ClientConn> self() {
@@ -190,7 +191,7 @@ int cb_send_data(nghttp2_session*, nghttp2_frame* f, const uint8_t* framehd, siz
     c->batch_.append(&b, 1);
   }
   s->out.emit(length, c->batch_);
-  s->batch = c->batch_no_;
+  s->batch = c->body_batch_ = c->batch_no_;
   if (padlen > 1) {
     static const uint8_t zeros[256] = {};
     c->batch_.append(zeros, padlen - 1);
@@ -265,11 +266,15 @@ void H2ClientConn::start() {
 }
 
 // The server takes what is being written: no body in it is stuck, and none
-// that only waits for its turn.
+// that only waits for its turn. If there is none in it and the connection's
+// window is closed, they don't wait for their turn, but for that window.
 void H2ClientConn::on_write_progress() {
+  const bool turns = body_batch_ == batch_no_ || nghttp2_session_get_remote_window_size(ng_) > 0;
   for (auto& [id, s] : streams_) {
     if (!s->pr || s->pr->done() || !s->pr->sending()) continue;
-    if (s->batch == batch_no_ || nghttp2_session_get_stream_remote_window_size(ng_, id) > 0) s->pr->arm_deadline();
+    if (!nghttp2_session_find_stream(ng_, id) ||  // not even its head is out
+        s->batch == batch_no_ || (turns && nghttp2_session_get_stream_remote_window_size(ng_, id) > 0))
+      s->pr->arm_deadline();
   }
 }
 

@@ -14,7 +14,7 @@ from wirehawk.exceptions import AddressBlockedError, ConnectError, ConnectTimeou
 from wirehawk.http import URL, HeadersInput, QueryParams
 from wirehawk.websocket import SyncWebSocket, WebSocketConfig
 
-from ._base import USE_CLIENT_DEFAULT, AuthArg, Client, FollowArg, RequestKwargs, TimeoutArg
+from ._base import USE_CLIENT_DEFAULT, AuthArg, Client, FollowArg, RequestKwargs, TimeoutArg, WebSocketOpen
 from ._dns import system_resolver
 from ._upload import Content, UploadBody
 from .config import HTTPVersion
@@ -304,18 +304,23 @@ class SyncClient(Client):
         timeout: TimeoutArg = USE_CLIENT_DEFAULT,
     ) -> SyncWebSocket:
         """Open a WebSocket (``ws://`` / ``wss://``, or an http(s) URL)."""
-        handshake = self._websocket_open(url, headers, subprotocols, config, timeout)
+        ws, _response = self._connect_websocket(self._websocket_open(url, headers, subprotocols, config, timeout))
+        return ws
+
+    def _connect_websocket(self, handshake: WebSocketOpen) -> tuple[SyncWebSocket, _core.Response]:
         if self._pinning:
             pin, opts = self._connect_to(handshake.pool, handshake.url, handshake.options)
-            result = handshake.pool.websocket_sync(*handshake.with_options(opts), connect_to=pin)
+            result = handshake.pool.websocket_sync(
+                *handshake.with_options(opts), connect_to=pin, forward=handshake.forward
+            )
         else:
-            result = handshake.pool.websocket_sync(*handshake.native_args)
-        native_ws, _response, protocol, extensions = result
-        self._check_upgrade(_response)
+            result = handshake.pool.websocket_sync(*handshake.native_args, forward=handshake.forward)
+        native_ws, response, protocol, extensions = result
+        self._check_upgrade(response)
         handshake.check_subprotocol(native_ws, protocol)
         ws = SyncWebSocket(native_ws, subprotocol=protocol, extensions=extensions, codec=self.config.json)
         self._register_socket(ws)
-        return ws
+        return ws, response
 
     # ------------------------------------------------------------ lifecycle
     def close(self) -> None:

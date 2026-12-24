@@ -76,7 +76,8 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   void close(uint16_t code, std::string reason, DoneCb done);
   void abort();
 
-  void set_on_close(std::function<void()> cb) { on_close_ = std::move(cb); }
+  // On the I/O thread: call `cb` once, there, when the session has ended.
+  void add_on_close(std::function<void()> cb) { on_close_.push_back(std::move(cb)); }
   // Server side: an owner of the I/O thread (Engine) the session runs on.
   // The session owns asio timers and its stream, which must neither be used
   // nor destroyed after that thread's io_context; the application may hold
@@ -85,6 +86,8 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   void set_keepalive(std::shared_ptr<void> k) { keepalive_ = std::move(k); }
   bool closed() const noexcept { return state_ == State::closed; }
   uint16_t close_code() const noexcept { return close_code_; }
+  // On the I/O thread: the peer has sent its close frame.
+  bool peer_closed() const noexcept { return close_received_; }
   // Why the session ends (any thread): the peer's close reason, the local
   // close() reason, or the failure that ended it. Unset while open.
   std::optional<std::string> close_reason() const;
@@ -108,6 +111,7 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   void do_read();
   void on_read(const asio::error_code& ec, size_t n);
   bool process();             // parse frames from rbuf_; false on fatal error
+  bool process_frames();
   bool handle_frame(int opcode, bool fin, bool rsv1, std::string_view payload);
   void deliver(WsMessage m);
   void fail(uint16_t code, std::string reason);
@@ -141,7 +145,8 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   std::string rbuf_;
   size_t rpos_ = 0;
   std::vector<char> readchunk_;
-  bool reading_ = false;
+  bool reading_ = false;      // no whole frame is left in rbuf_, unless the inbox was full
+  bool processing_ = false;
   bool started_ = false;
 
   // fragmented message assembly
@@ -181,7 +186,7 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   asio::steady_timer write_timer_;
   bool awaiting_pong_ = false;  // a keepalive ping is due an answer, or still queued
   bool ping_queued_ = false;    // it waits in outq_: no pong can answer it yet
-  std::function<void()> on_close_;
+  std::vector<std::function<void()>> on_close_;
 };
 
 }  // namespace wh

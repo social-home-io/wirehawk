@@ -340,6 +340,14 @@ class WebSocket:
 
     def abort(self) -> None: ...
 
+def relay_websockets(a: WebSocket, b: WebSocket, bridge: Bridge, future: asyncio.Future[None]) -> None:
+    """
+    Pass messages and the closing on in both directions; the future is done once both sessions have ended.
+    """
+
+def relay_websockets_sync(a: WebSocket, b: WebSocket) -> None:
+    """Blocking :func:`relay_websockets`."""
+
 def check_response_head(status: int, headers: Iterable[tuple[str | bytes, str | bytes]]) -> None:
     """
     Raise the ValueError with which an exchange refuses this head (for mocked requests).
@@ -1126,9 +1134,12 @@ class Pool:
 
     def request_sync(self, method: str, scheme: str, host: str, port: int, target: str, headers: Iterable[tuple[str | bytes, str | bytes]], body: Buffer | str | Upload | ForwardBody | None, options: RequestOptions, connect_to: Sequence[str] = ...) -> Response: ...
 
-    def websocket(self, scheme: str, host: str, port: int, target: str, headers: Iterable[tuple[str | bytes, str | bytes]], options: RequestOptions, ws_options: WsOptions, bridge: Bridge, future: asyncio.Future[tuple[WebSocket, Response, str, str]], connect_to: Sequence[str] = ...) -> RequestHandle: ...
+    def websocket(self, scheme: str, host: str, port: int, target: str, headers: Iterable[tuple[str | bytes, str | bytes]], options: RequestOptions, ws_options: WsOptions, bridge: Bridge, future: asyncio.Future[tuple[WebSocket, Response, str, str]], connect_to: Sequence[str] = ..., forward: ForwardBody | None = None) -> RequestHandle:
+        """
+        ``forward``: cancel the handshake when the peer of its exchange goes away.
+        """
 
-    def websocket_sync(self, scheme: str, host: str, port: int, target: str, headers: Iterable[tuple[str | bytes, str | bytes]], options: RequestOptions, ws_options: WsOptions, connect_to: Sequence[str] = ...) -> tuple[WebSocket, Response, str, str]: ...
+    def websocket_sync(self, scheme: str, host: str, port: int, target: str, headers: Iterable[tuple[str | bytes, str | bytes]], options: RequestOptions, ws_options: WsOptions, connect_to: Sequence[str] = ..., forward: ForwardBody | None = None) -> tuple[WebSocket, Response, str, str]: ...
 
     def resolve(self, host: str, timeout: float, bridge: Bridge, future: asyncio.Future[tuple[list[str], int]]) -> RequestHandle:
         """
