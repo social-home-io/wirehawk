@@ -621,7 +621,7 @@ void Pool::on_connected(const std::string& key, const std::string& dial_pin, uin
     if (cp != h.connecting_by_pin.end() && --cp->second == 0) h.connecting_by_pin.erase(cp);
   }
   bool h3_auto = version == 13;  // HTTP/3 chosen through Alt-Svc
-  if (h3_auto) h.h3_racing = false;
+  if (race) h.h3_racing = false;  // (a dial for a request may end while the race goes on)
   if (err || !c) {
     --total_conns_;
     if (closed_) return;

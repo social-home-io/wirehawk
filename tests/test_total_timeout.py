@@ -478,3 +478,41 @@ async def test_a_client_closed_between_connect_retries_async(refused_port: int, 
     await c.close()
     with pytest.raises(ConnectionClosedError, match="client is closed"):
         await request
+
+
+class RefusingInterceptor(SlowInterceptor):
+    calls = 0
+
+    def _answer(self) -> MockNative:
+        self.calls += 1
+        raise ConnectError("refused")
+
+
+TOTALS = pytest.mark.parametrize("total", [None, 30.0], ids=["no_total", "total"])
+
+
+@TOTALS
+def test_a_client_with_an_interceptor_closed_between_retries_sync(total: float | None) -> None:
+    refusing = RefusingInterceptor(0.0)
+    retries = RetryConfig(connect_retries=10, backoff_factor=0.2)
+    c = SyncClient(config=ClientConfig(trust_env=False, retries=retries, timeout=Timeout(total=total)))
+    closing = threading.Timer(0.1, c.close)
+    closing.start()
+    with install_interceptor(refusing), pytest.raises(ConnectionClosedError, match="client is closed"):
+        c.get("http://mock.example/")
+    closing.join()
+
+
+@TOTALS
+async def test_a_client_with_an_interceptor_closed_between_retries_async(total: float | None) -> None:
+    refusing = RefusingInterceptor(0.0)
+    retries = RetryConfig(connect_retries=10, backoff_factor=0.2)
+    c = AsyncClient(config=ClientConfig(trust_env=False, retries=retries, timeout=Timeout(total=total)))
+    with install_interceptor(refusing):
+        request = asyncio.create_task(c.get("http://mock.example/"))
+        await asyncio.sleep(0.1)
+        await c.close()
+        calls = refusing.calls
+        with pytest.raises(ConnectionClosedError, match="client is closed"):
+            await request
+    assert refusing.calls == calls

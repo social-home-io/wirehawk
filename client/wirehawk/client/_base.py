@@ -462,9 +462,16 @@ class Client:
 
     def _pool_now(self, request: Request, stream: bool = False) -> _core.Pool:
         """The pool for a request that is being sent; the client may be closed meanwhile."""
+        try:
+            return self._pool_for(request.url, stream, request.fresh_connection)
+        except RuntimeError:
+            self._check_not_closed()
+            raise
+
+    def _check_not_closed(self) -> None:
+        """For a request that is being sent."""
         if self.is_closed:
-            raise ConnectionClosedError("client is closed")
-        return self._pool_for(request.url, stream, request.fresh_connection)
+            raise ConnectionClosedError("client is closed") from None
 
     def _wire_headers(self, request: Request) -> list[tuple[str, str]]:
         """The header list to send: ``request.headers`` plus the jar's cookies (``request`` is not modified).

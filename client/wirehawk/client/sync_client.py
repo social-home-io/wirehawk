@@ -122,6 +122,7 @@ class SyncClient(Client):
                     if isinstance(request.content, UploadBody) and request.content.remaining == 0:
                         next(chunks, None)  # check for excess data even if the peer already answered
                 else:
+                    self._check_not_closed()
                     native = interceptor._send_sync(self, request, stream)
                     if deadline is not None:
                         self._remaining(deadline)

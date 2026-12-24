@@ -126,8 +126,10 @@ class AsyncClient(Client):
                         handle.cancel()  # abandon it on the wire and free its pool slot
                         raise
                 elif deadline is None:
+                    self._check_not_closed()
                     native = await interceptor._send_async(self, request, stream)
                 else:
+                    self._check_not_closed()
                     native = await self._intercept_with_deadline(interceptor, request, stream, remaining)
                 break
             except TotalTimeout as exc:
