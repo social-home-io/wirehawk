@@ -163,6 +163,7 @@ class ResponsePrepare:
             await asyncio.get_running_loop().create_task(coro, context=ctx)
         finally:
             self.tasks.discard(task)
+            del task  # it holds the hook's error, whose traceback holds this frame
 
 
 def _running_loop() -> asyncio.AbstractEventLoop | None:
