@@ -893,6 +893,7 @@ class Client:
 
     def _abort_sockets(self) -> None:
         for ws in list(self._sockets):  # another thread may take one out meanwhile
+            ws._aborted = True
             ws._native.abort()
         self._sockets.clear()
 

@@ -162,7 +162,9 @@ one sender arrive in the order it sent them.
 socket alone (otherwise `ServerConfig.websocket` / `ClientConfig.websocket`).
 On the server, a config without `allowed_origins` keeps those of
 `ServerConfig.websocket`. For an endpoint that every site may use, set
-`allowed_origins={"*"}`.
+`allowed_origins={"*"}`. Every other entry is one exact origin: patterns such as
+`https://*.example` are refused with a `ValueError`, and so is a host that isn't
+ASCII. Write it as browsers send it (`https://xn--...`).
 
 The heartbeat sends a ping `ping_interval` seconds (default 20, `None`
 disables it) after the session opened and after each answered ping, and fails
