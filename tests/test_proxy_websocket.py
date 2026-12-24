@@ -19,7 +19,7 @@ from test_cov_web_websocket import _h2_connect, _h2_open
 from test_http3_hardening import h3_port, h3_server, open_websocket, peer, ws_frame, ws_texts
 from test_proxy_response import FORMS, proxied, raw_request, raw_upstream, read_head
 from wirehawk import WebSocketHandshakeError, _core
-from wirehawk.client import AsyncClient, ClientConfig, SyncClient, Timeout
+from wirehawk.client import AsyncClient, ClientConfig, ProxyConfig, SyncClient, Timeout
 from wirehawk.web import (
     Application,
     AsyncRequest,
@@ -765,6 +765,78 @@ def test_the_servers_client_is_closed_before_the_upstream_accepts(serve, form, b
         srv.close_client()
         assert opening.result(5).status_code == 502
         over.set()
+
+
+@pytest.mark.parametrize("step", ["_pool_for", "_proxy_for"])
+def test_the_servers_client_is_closed_before_the_handshake_starts(serve, form, browser, monkeypatch, step):
+    """While it looks for its connection pool: another thread closes it, or a finalizer."""
+    with proxied(serve, form, "http://127.0.0.1:9") as srv:
+        client = srv.outgoing
+        real = getattr(client, step)
+
+        def closing(*args: Any) -> Any:
+            for group in client._detach_pools():
+                group.close_sync()
+            return real(*args)
+
+        monkeypatch.setattr(client, step, closing)
+        assert refused(srv, browser).status_code == 502
+
+
+def test_the_browser_leaves_while_the_upstream_connects(serve, form):
+    """The handler ends at once, not with the connection attempt: here a proxy doesn't answer."""
+    asked, ended, over = threading.Event(), threading.Event(), threading.Event()
+    url = "http://upstream.test"
+
+    def silent(conn: socket.socket) -> None:
+        assert read_head(conn).startswith(b"CONNECT ")
+        asked.set()
+        over.wait(10)
+
+    class Watched(ProxyResponse):
+        async def _join_async(self, request: Any, outgoing: Any) -> None:
+            try:
+                await super()._join_async(request, outgoing)
+            finally:
+                ended.set()
+
+        def _join_sync(self, request: Any, outgoing: Any) -> None:
+            try:
+                super()._join_sync(request, outgoing)
+            finally:
+                ended.set()
+
+    with raw_upstream(silent) as via:
+        config = ClientConfig(trust_env=False, proxy=ProxyConfig(via), timeout=Timeout(connect=8, read=8))
+        with proxied(serve, form, url, lambda c, _: Watched(c, url), client=config) as srv:
+            with socket.create_connection(("127.0.0.1", srv.server.addresses[0].port)) as s:
+                s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n" + UPGRADE + b"\r\n")
+                assert asked.wait(5)
+            assert ended.wait(3)
+            over.set()
+
+
+def test_a_cancelled_relay_closes_the_socket_of_the_request(serve, up, browser):
+    """At once, for whoever still holds the request."""
+    closed: list[bool] = []
+
+    async def handler(request: AsyncRequest) -> Response:
+        relay = asyncio.create_task(ProxyResponse(client, up)._send_async(request))
+        while request._websocket is None:
+            await asyncio.sleep(0.01)
+        relay.cancel()
+        await asyncio.wait([relay])
+        closed.append(request._websocket.closed)
+        return Response()
+
+    client = AsyncClient(trust_env=False)
+    app = Application()
+    app.get("/echo")(handler)
+    with serve(app) as srv:
+        for _ in range(10):
+            assert browser.websocket(srv.url() + "/echo").receive(5).type is WSMsgType.CLOSE
+    client._close_pools()
+    assert closed == [True] * 10
 
 
 def test_the_servers_client_is_closed_without_an_answer(serve, form, browser):

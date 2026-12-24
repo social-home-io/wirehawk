@@ -833,24 +833,29 @@ class Client:
         http_url = replace(target, scheme="https" if target.scheme == "wss" else "http")
         req_timeout = None if isinstance(timeout, UseClientDefault) else Timeout.of(timeout)
         req = Request("GET", http_url, hdrs, timeout=req_timeout)
-        return self._handshake(req, target, subprotocols, config)
+        return self._handshake(self._pool_for(http_url), req, target, subprotocols, config)
 
     def _websocket_forward(
         self, request: _ForwardRequest, subprotocols: Sequence[str], config: WebSocketConfig | None
     ) -> WebSocketOpen:
         """The handshake a server passes on: no headers, cookies or auth of this client."""
-        self._check_not_closed()
+        pool = self._pool_now(request)
         url = request.url
         target = replace(url, scheme="wss" if url.scheme == "https" else "ws")
         if subprotocols:
             request.headers["Sec-WebSocket-Protocol"] = ", ".join(subprotocols)
-        return self._handshake(request, target, subprotocols, config)
+        return self._handshake(pool, request, target, subprotocols, config)
 
     def _handshake(
-        self, request: Request, target: URL, subprotocols: Sequence[str], config: WebSocketConfig | None
+        self,
+        pool: _core.Pool,
+        request: Request,
+        target: URL,
+        subprotocols: Sequence[str],
+        config: WebSocketConfig | None,
     ) -> WebSocketOpen:
         return WebSocketOpen(
-            pool=self._pool_for(request.url),
+            pool=pool,
             target=target,
             url=request.url,
             headers=self._wire_headers(request),

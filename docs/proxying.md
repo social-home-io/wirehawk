@@ -167,7 +167,8 @@ longer one of `read` and `write` applies. The server's
 | The request body is over `max_body_size` | 413 |
 | The client stopped sending its body | 408 |
 | A `CONNECT` request that opens no WebSocket | 501 |
-| The client that sends to the upstream was already closed | 500 |
+| The client that sends to the upstream closes before the upstream's answer | 502 |
+| That client was already closed | 500 |
 | The upstream's body breaks off, or times out | The connection or stream is aborted, so that part of a body never looks complete |
 
 Failures of the upstream are logged as warnings on `wirehawk.web`, without path

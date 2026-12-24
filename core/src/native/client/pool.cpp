@@ -1091,7 +1091,7 @@ RequestHandlePtr Pool::websocket(ClientRequest req, WsOptions opts, WsConnectCb 
                   err = Error::make(ErrorKind::protocol, "invalid Sec-WebSocket-Protocol in handshake response: " +
                                                              printable(r.subprotocol, 64));
                 }
-                handle->transport_.reset();
+                handle->transport_.reset();  // the handshake is over: it has closed it if it failed
                 ws_connected(*handle, std::move(r), std::move(err));
               });
         });
