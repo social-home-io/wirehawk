@@ -40,6 +40,8 @@ from wirehawk.web import (
     BodyReader,
     BoundAddress,
     ExecutionMode,
+    LoginAttempt,
+    LoginProtection,
     Middleware,
     MultipartReader,
     ProxyResponse,
@@ -146,6 +148,23 @@ def throttled(request: Request, limiter: RateLimiter, bans: BanList, mw: BanMidd
     bans.ban(request.client_ip)
     assert_type(bans.active(), dict[IPv4Network | IPv6Network, float])
     assert_type(mw.bans, BanList)
+
+
+def protected(networks: RateLimiter, accounts: RateLimiter, bans: BanList) -> LoginProtection:
+    LoginProtection(networks, accounts, bans)  # type: ignore[call-arg]
+    return LoginProtection(networks=networks, accounts=accounts, bans=bans)
+
+
+async def async_login(request: AsyncRequest, protection: LoginProtection) -> None:
+    with protection.attempt(request, "ada") as attempt:
+        assert_type(attempt, LoginAttempt)
+        assert_type(attempt.failed(), bool)
+
+
+def sync_login(request: SyncRequest, protection: LoginProtection) -> None:
+    with protection.attempt(request, None) as attempt:
+        assert_type(attempt, LoginAttempt)
+        attempt.succeeded()
 
 
 Application(middlewares=[AsyncBanMiddleware(BanList()), SyncBanMiddleware(BanList())])
