@@ -119,7 +119,8 @@ with 16 cores, Linux, CPython 3.14 and the default event loop, per message and s
   That wait is most of its time here, and depends on how fast the machine wakes a thread.
 - [Encoding once](websocket-broadcast) pays for events of every size: encoding takes 0.5 µs for
   450 bytes and 52 µs for 64 KiB, and `send_json()` spends it for every socket.
-- `send_text()` takes the encoded bytes as they are, or a `str`; neither is clearly faster.
+- `send_text()` takes the encoded bytes as they are, or a `str`. A `str` is slightly faster for
+  small events, and there is no clear difference at 64 KiB.
   Checking that the bytes are UTF-8 costs 0.1 µs for 450 bytes and 4 µs for 64 KiB.
 - With `permessage-deflate` (`--deflate`) each socket compresses the message itself, which
   adds 30 to 50 µs per socket at 64 KiB to every case.
