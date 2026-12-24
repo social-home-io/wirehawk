@@ -162,10 +162,7 @@ void H3ClientConn::connect(const asio::ip::udp::endpoint& ep, double timeout, H3
       if (!c || !c->connect_cb_) return;
       c->terminal_error_ = Error::make(ErrorKind::timeout, "HTTP/3 connect timed out", ErrorDetail::connect_timeout);
       c->fire_connect(c->terminal_error_);
-      if (c->conn_ && c->usable_state())
-        c->close_application(NGHTTP3_H3_NO_ERROR, "");
-      else if (!c->closed())
-        c->terminate(c->terminal_error_);
+      c->close();  // at once: no closing period
     });
   }
   Error err;
@@ -1031,6 +1028,24 @@ struct H3Dialer : std::enable_shared_from_this<H3Dialer> {
     if (auto c = dialing.lock()) c->close();
   }
 
+  void hurry(double seconds) {
+    const auto until = Clock::now() + timer_duration(seconds);
+    if (!cb || (deadline && *deadline <= until)) return;
+    deadline = until;
+    auto self = shared_from_this();
+    timer.expires_at(until);  // also during an attempt, which has a timer for its first timeout
+    timer.async_wait([self](const asio::error_code& ec) {
+      if (ec || !self->cb) return;
+      auto f = self->cb;
+      self->give_up();
+      f(nullptr, timed_out());
+    });
+  }
+
+  static Error timed_out() {
+    return Error::make(ErrorKind::timeout, "HTTP/3 connect timed out", ErrorDetail::connect_timeout);
+  }
+
   double remaining() const {
     if (!deadline) return 0;
     return std::chrono::duration<double>(*deadline - Clock::now()).count();
@@ -1043,7 +1058,7 @@ struct H3Dialer : std::enable_shared_from_this<H3Dialer> {
       timer.async_wait([self](const asio::error_code& ec) {
         if (ec || !self->eps.empty()) return;  // attempts carry their own timers
         self->resolver.cancel();
-        self->finish(nullptr, Error::make(ErrorKind::timeout, "HTTP/3 connect timed out", ErrorDetail::connect_timeout));
+        self->finish(nullptr, timed_out());
       });
     }
     if (!origin.pin.empty()) {
@@ -1102,7 +1117,7 @@ struct H3Dialer : std::enable_shared_from_this<H3Dialer> {
     if (deadline) {
       double rem = remaining();
       if (rem <= 0) {
-        finish(nullptr, Error::make(ErrorKind::timeout, "HTTP/3 connect timed out", ErrorDetail::connect_timeout));
+        finish(nullptr, timed_out());
         return;
       }
       budget = left > 1 ? rem / static_cast<double>(left) : rem;
@@ -1131,11 +1146,11 @@ struct H3Dialer : std::enable_shared_from_this<H3Dialer> {
 
 }  // namespace
 
-std::function<void()> connect_h3(IoThread& io, const Origin& origin, uint16_t port, std::shared_ptr<TlsContext> tls,
+H3Dial connect_h3(IoThread& io, const Origin& origin, uint16_t port, std::shared_ptr<TlsContext> tls,
                 const ClientConnLimits& limits, double timeout, std::weak_ptr<ConnOwner> owner,
                 DnsUse dns, H3ConnectCb cb) {
   auto run = [&io, origin, port, tls = std::move(tls), limits, timeout, owner = std::move(owner), dns = std::move(dns),
-              cb = std::move(cb)]() mutable -> std::function<void()> {
+              cb = std::move(cb)]() mutable -> H3Dial {
     Error bad;
     if (!tls)
       bad = Error::make(ErrorKind::invalid, "HTTP/3 needs a TLS context");
@@ -1147,9 +1162,13 @@ std::function<void()> connect_h3(IoThread& io, const Origin& origin, uint16_t po
       asio::post(io.context(), [d, bad = std::move(bad)]() mutable { d->finish(nullptr, std::move(bad)); });
     else
       d->start();
-    return [weak = std::weak_ptr<H3Dialer>(d)] {
-      if (auto dialer = weak.lock()) dialer->give_up();
-    };
+    std::weak_ptr<H3Dialer> weak = d;
+    return {[weak] {
+              if (auto dialer = weak.lock()) dialer->give_up();
+            },
+            [weak](double seconds) {
+              if (auto dialer = weak.lock()) dialer->hurry(seconds);
+            }};
   };
   if (io.in_thread()) return run();
   io.submit([run = std::move(run)]() mutable { run(); });

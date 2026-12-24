@@ -356,7 +356,7 @@ async def test_http3_once_the_idle_connection_expired_async(serve, pki, limit, r
 
 
 #: Connect timeouts of the first request; one with 20 seconds comes next.
-CONNECT = pytest.mark.parametrize("connect", [20, 1.5])
+CONNECT = pytest.mark.parametrize("connect", [20, 3])
 
 
 @BEFORE
@@ -374,7 +374,7 @@ def test_a_silent_http3_leaves_time_for_tcp_sync(serve, pki, limit, requests, co
         assert time.monotonic() - started < 5
         started = time.monotonic()
         assert c.get(url + "/").http_version == "HTTP/1.1"  # it is known now that nobody answers
-        assert time.monotonic() - started < 0.5
+        assert time.monotonic() - started < 1.5  # another try takes 2 seconds
 
 
 @BEFORE
@@ -390,5 +390,82 @@ async def test_a_silent_http3_leaves_time_for_tcp_async(serve, pki, limit, reque
                     c.get(url + "/", timeout=Timeout(connect=connect, pool=20)), c.get(url + "/")
                 )
             assert r.http_version == other.http_version == "HTTP/1.1"
-            async with asyncio.timeout(0.5):
+            async with asyncio.timeout(1.5):  # another try takes 2 seconds
                 assert (await c.get(url + "/")).http_version == "HTTP/1.1"
+
+
+@BEFORE
+def test_a_request_with_less_time_joins_the_dial_sync(serve, pki, limit, requests):
+    """The dial began for a request with much time. The later one needs some of its own for TCP."""
+    with silent_http3(serve, pki) as (url, _), SyncClient(config=expiring(pki, limit)) as c:
+        for _ in range(requests):
+            c.get(url + "/")
+        until(lambda: not pool_of(c).connection_count)
+        with ThreadPoolExecutor(1) as threads:
+            first = threads.submit(c.get, url + "/")
+            time.sleep(0.2)
+            assert c.get(url + "/", timeout=Timeout(connect=1.6, pool=20)).http_version == "HTTP/1.1"
+            assert first.result().http_version == "HTTP/1.1"
+
+
+@BEFORE
+async def test_a_request_with_less_time_joins_the_dial_async(serve, pki, limit, requests):
+    with silent_http3(serve, pki) as (url, _):
+        async with AsyncClient(config=expiring(pki, limit)) as c:
+            for _ in range(requests):
+                await c.get(url + "/")
+            await until_async(lambda: not pool_of(c).connection_count)
+            first = asyncio.create_task(c.get(url + "/"))
+            await asyncio.sleep(0.2)
+            r = await c.get(url + "/", timeout=Timeout(connect=1.6, pool=20))
+            assert r.http_version == (await first).http_version == "HTTP/1.1"
+
+
+def test_no_request_waits_for_http3_between_two_races_sync(serve, pki):
+    """There is a TCP connection, so HTTP/3 is tried in the background only, also after a race gave way."""
+    with silent_http3(serve, pki) as (url, end), SyncClient(config=config(pki, max_connections_per_host=2)) as c:
+        c.get(url + "/")
+        with c.stream("GET", url + "/stream"):
+            c.get(url + "/")  # takes the slot of the race
+            with c.stream("GET", url + "/stream"):
+                pass  # not read: that closes the connection
+            until(lambda: pool_of(c).connection_count == 1)
+            started = time.monotonic()
+            assert c.get(url + "/").http_version == "HTTP/1.1"
+            assert time.monotonic() - started < 1  # HTTP/3 would be tried for 2 seconds
+            end.set()
+
+
+async def test_no_request_waits_for_http3_between_two_races_async(serve, pki):
+    with silent_http3(serve, pki) as (url, end):
+        async with AsyncClient(config=config(pki, max_connections_per_host=2)) as c:
+            await c.get(url + "/")
+            async with c.stream("GET", url + "/stream"):
+                await c.get(url + "/")
+                async with c.stream("GET", url + "/stream"):
+                    pass
+                await until_async(lambda: pool_of(c).connection_count == 1)
+                async with asyncio.timeout(1):
+                    assert (await c.get(url + "/")).http_version == "HTTP/1.1"
+                end.set()
+
+
+@LINUX
+def test_a_dial_that_timed_out_leaves_nothing_behind_sync(serve, pki):
+    with silent_http3(serve, pki) as (url, _), SyncClient(config=expiring(pki, 0)) as c:
+        before = udp_sockets()
+        c.get(url + "/")
+        until(lambda: not pool_of(c).connection_count)
+        assert c.get(url + "/").http_version == "HTTP/1.1"
+        until(lambda: udp_sockets() <= before, 1)  # (one of an earlier test may still have closed)
+
+
+@LINUX
+async def test_a_dial_that_timed_out_leaves_nothing_behind_async(serve, pki):
+    with silent_http3(serve, pki) as (url, _):
+        async with AsyncClient(config=expiring(pki, 0)) as c:
+            before = udp_sockets()
+            await c.get(url + "/")
+            await until_async(lambda: not pool_of(c).connection_count)
+            assert (await c.get(url + "/")).http_version == "HTTP/1.1"
+            await until_async(lambda: udp_sockets() <= before, 1)  # (one of an earlier test may still have closed)
