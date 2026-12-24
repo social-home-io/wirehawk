@@ -85,7 +85,8 @@ describe the connection to the proxy. For the address clients use, see the
 
 Behind a proxy that ends TLS, `request.url` may be `http://10.0.0.5:8080/x`,
 while the client asked for `https://app.example/x`. For absolute links and
-redirects, use:
+redirects, use the properties below. The
+[same-origin check of WebSockets](websocket-origins) uses them, too.
 
 | | |
 | --- | --- |
@@ -203,6 +204,79 @@ read them are answered as usual. The same happens if the host has to come from
 `forwarded_origin` without `trusted_proxies`, or together with `public_origin`,
 is a `ValueError`. `Forwarded` (RFC 7239), `X-Forwarded-Port` and
 `X-Forwarded-Prefix` are not evaluated.
+
+(strict-forwarded)=
+### Refusing wrong forwarding headers
+
+By default, a forwarding header that doesn't count is ignored, and a chain is
+read as far as it is valid. A wrong list of proxies then goes unnoticed: the
+application runs, but takes a proxy for the client. If you know exactly how
+requests reach the server, let it refuse all others:
+
+```python
+config = ServerConfig(trusted_proxies=["10.0.0.0/8"], proxy_hops=1, strict_forwarded=True)
+```
+
+This works the same in both execution modes, for `async def` and `def` handlers.
+The answer is a 400 before any middleware or handler runs, with one of these
+reasons in its body:
+
+| Reason | The request |
+| --- | --- |
+| `forwarding header from a peer that is no trusted proxy` | has `Forwarded`, `X-Real-IP` or any `X-Forwarded-*`, and its peer is not in `trusted_proxies` |
+| `malformed X-Forwarded-For` | comes from a trusted proxy, and any entry of the header is empty or no IP address (a port is fine), also one left of the client |
+| `the request passed fewer proxies than expected` | comes from a trusted proxy, and `X-Forwarded-For` shows fewer proxies than `proxy_hops`, or is missing |
+| `invalid X-Forwarded-Proto`, `invalid X-Forwarded-Host` | comes from a trusted proxy, and the header is repeated, a list or invalid. Only with [`forwarded_origin`](public-origin), and then for every request, not only when a handler reads the origin |
+
+These are accepted:
+
+- Requests without forwarding headers from peers that are no trusted proxies.
+  `strict_forwarded` doesn't keep clients from going around the proxy: do that with the
+  listen address or a firewall.
+- Several `X-Forwarded-For` lines. They are one list, and some proxies add a
+  line instead of extending the last.
+- More entries than `proxy_hops`, if all are addresses. They are what the client
+  sent to a proxy that appends.
+- Without `proxy_hops`, a trusted proxy's request that has no `X-Forwarded-For`.
+  With `proxy_hops` it is refused, which includes a health check that the proxy
+  sends itself.
+- From trusted proxies, headers that the server doesn't evaluate, such as
+  `Forwarded` and `X-Real-IP`.
+
+Without `trusted_proxies`, every forwarding header is refused. Clients behind a
+company's web proxy may send one without knowing, so on a server that they reach
+directly, this locks them out. For the same reason, let the edge replace
+`X-Forwarded-For` instead of appending to it: otherwise an entry such as
+`unknown`, which some web proxies write, gets the client a 400.
+
+Like the 404 of [`strict_paths`](strict-paths), the 400 goes through
+`on_response_prepare` and the access log. No middleware sees the request, so
+`BanMiddleware` doesn't count it. If a request is refused for both, it gets the 400.
+
+(diagnosing-forwarded)=
+#### Finding the cause
+
+Each refusal is a warning on the `wirehawk.web` logger with the address of the
+peer and the reason:
+
+```text
+Refused a request from 172.18.0.1 (strict_forwarded): forwarding header from a peer that is no trusted proxy
+```
+
+It never contains header fields, neither names nor values, nor the path. Each
+reason is logged at most once a minute per process, with the number of lines
+left out since the last one. The [access log](logging.md) has every refused
+request, as a 400.
+
+| Reason | Check |
+| --- | --- |
+| `forwarding header from a peer that is no trusted proxy` | Is the address in the warning that of your proxy? Then add it to `trusted_proxies`. In a container network, it is often the one of a gateway. Otherwise a client reached the server directly |
+| `malformed X-Forwarded-For` | Does a proxy write names or `unknown` instead of addresses, or does the edge append to what clients send? |
+| `the request passed fewer proxies than expected` | Is `proxy_hops` the number of proxies, does each one append its peer to `X-Forwarded-For`, and are all but the client in `trusted_proxies`? Is it a health check, or did a client go around the edge? |
+| `invalid X-Forwarded-Proto`, `invalid X-Forwarded-Host` | Does only the edge set the header, and does it replace the client's? |
+
+To try a setup, send the server a request like the proxy's from a trusted
+address, for example with `curl -H 'X-Forwarded-For: 203.0.113.7'`, and compare the reasons.
 
 (rate-limits)=
 ## Limiting attempts
@@ -379,7 +453,8 @@ def wrong_password(request: SyncRequest) -> None:
 | `strike(client)` | Records a failure. `strikes` of them in `window` seconds ban the client for `duration` seconds. Returns `True` for the one that did: the moment to log, notify or save it. |
 | `ban(client, duration)`, `unban(client)` | For a client or a network such as `"198.51.100.0/24"`. `math.inf` bans until `unban()`, which also forgets the strikes. |
 | `is_banned(client)` | Also true for a part of a banned network |
-| `active()` | The bans with the seconds left of each. To keep them over a restart, save them and pass them to `ban()` again. |
+| `active()` | The bans with the seconds left of each |
+| `on_change` | A function to call after each change, to [store the bans](storing-bans) |
 
 A ban hits everyone behind the address, such as a household or a company. A rate limit
 on logins stops guessing just as well and only affects logins, so prefer it, and
@@ -536,6 +611,178 @@ remember that anyone can use up the attempts of an account.
 :::{note}
 `RateLimiter`, `BanList` and `LoginProtection` live in the memory of one process. With several
 [worker processes](server.md) each one counts for itself, and a restart
-forgets everything. Their methods never block, and async and blocking handlers
+forgets everything, unless the application [stores the bans](storing-bans). Their methods never block, and async and blocking handlers
 can share an instance.
 :::
+
+(storing-bans)=
+### Storing bans
+
+wirehawk doesn't store bans. To keep them over a restart, save them where your
+application keeps its data. `BanList` has what you need for it:
+
+- `on_change`, an argument or attribute, is called after a ban began, was
+  replaced or was lifted: by strikes, `ban()` or `unban()`. It gets no arguments.
+  It only says that `active()` is different now.
+- `active()` returns all bans. Save them as a whole, in place of those saved
+  before: then lifted and shortened bans are right as well, and changes that pile
+  up while the storage is slow or down need no queue.
+- `ban()` restores them at startup.
+
+Save the time of day at which each ban ends, not the seconds left, so that bans
+also run out while the server is down. These functions do it with a JSON file:
+
+```python
+import json
+import os
+import threading
+import time
+from pathlib import Path
+
+from wirehawk.web import BanList
+
+FILE = Path("bans.json")
+bans = BanList(strikes=30, window=3600, duration=6 * 3600)
+saving = threading.Lock()
+
+
+def save() -> None:
+    with saving:  # one at a time, so that the newest bans are written last
+        now = time.time()
+        ends = {str(network): now + left for network, left in bans.active().items()}
+        new = FILE.with_suffix(".new")
+        new.write_text(json.dumps(ends))
+        os.replace(new, FILE)
+
+
+def restore() -> None:
+    if not FILE.exists():  # the first start
+        return
+    for network, end in json.loads(FILE.read_text()).items():
+        left = end - time.time()
+        if left > 0:
+            bans.ban(network, left)
+```
+
+With a database, replace all rows in one transaction instead. Bans without an end
+are `math.inf`, which Python's `json` can read back but other programs may not.
+
+`on_change` runs in the thread that made the change, before `strike()`, `ban()`
+or `unban()` returns. That is the event loop for `async def` handlers and a worker
+thread for `def` handlers, and several threads may call it at once. So don't save
+in it, but wake up a task or a thread that does:
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+import asyncio
+import logging
+
+from wirehawk.web import Application, AppKey, AsyncBanMiddleware
+
+SAVER: AppKey[asyncio.Task[None]] = AppKey("saver")
+
+
+async def save_changes(changed: asyncio.Event) -> None:
+    while True:
+        await changed.wait()
+        changed.clear()  # before saving: a change made meanwhile is saved next
+        try:
+            await asyncio.to_thread(save)
+        except Exception:
+            logging.exception("the bans were not saved")
+            changed.set()
+        await asyncio.sleep(1)  # at most one write a second
+
+
+async def start_saving(app: Application) -> None:
+    await asyncio.to_thread(restore)
+    loop, changed = asyncio.get_running_loop(), asyncio.Event()
+    bans.on_change = lambda: loop.call_soon_threadsafe(changed.set)
+    app[SAVER] = asyncio.create_task(save_changes(changed))
+
+
+async def stop_saving(app: Application) -> None:
+    bans.on_change = None  # the loop is about to close
+    if SAVER not in app:
+        return
+    app[SAVER].cancel()
+    del app[SAVER]
+    await asyncio.to_thread(save)
+
+
+app = Application(middlewares=[AsyncBanMiddleware(bans)])
+app.on_startup.append(start_saving)
+app.on_cleanup.append(stop_saving)
+```
+
+An `asyncio.Event` isn't thread-safe, hence `call_soon_threadsafe()`.
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+import logging
+import threading
+
+from wirehawk.web import Application, AppKey, SyncBanMiddleware
+
+STOPPING: AppKey[threading.Event] = AppKey("stopping")
+
+
+def save_changes(changed: threading.Event, stopping: threading.Event) -> None:
+    while not stopping.wait(1):  # at most one write a second
+        if changed.is_set():
+            changed.clear()  # before saving: a change made meanwhile is saved next
+            try:
+                save()
+            except Exception:
+                logging.exception("the bans were not saved")
+                changed.set()
+
+
+def start_saving(app: Application) -> None:
+    restore()
+    changed, stopping = threading.Event(), threading.Event()
+    app[STOPPING] = stopping
+    bans.on_change = changed.set
+    threading.Thread(target=save_changes, args=(changed, stopping), daemon=True).start()
+
+
+def stop_saving(app: Application) -> None:
+    bans.on_change = None
+    if STOPPING not in app:
+        return
+    app[STOPPING].set()
+    del app[STOPPING]
+    save()
+
+
+app = Application(middlewares=[SyncBanMiddleware(bans)])
+app.on_startup.append(start_saving)
+app.on_cleanup.append(stop_saving)
+```
+
+:::
+::::
+
+- Set `on_change` after restoring. Otherwise each restored ban calls it, and a
+  crash in between could leave only some of them saved.
+- If `restore()` raises, the server doesn't start. Catch the error if starting
+  without bans is better for you.
+- A killed process loses the changes since the last save. Leave the cleanup
+  [enough time](shutdown-in-containers).
+- An exception in `on_change` is logged, and the ban applies all the same. The
+  callback may use the list, but a change it makes calls it again. An `async
+  def` function raises a `TypeError`.
+- `on_change` isn't called when a ban expires. A saved ban that is over does no
+  harm: `restore()` skips it.
+- Each [worker process](server.md) has its own list, and a snapshot only has the
+  bans of its process. Workers that save to the same place overwrite each other,
+  so give each one its own.
+- Strikes aren't part of `active()`, so a restart forgets them.

@@ -635,7 +635,7 @@ class AsyncRequest(Request):
         ``subprotocols`` lists the subprotocols this server speaks, in order of
         preference; the first one the client offered is selected. ``config``
         replaces the application's ``ServerConfig.websocket``, except for its
-        ``allowed_origins`` if it has none of its own.
+        ``allowed_origins`` and ``require_origin`` where it has none of its own.
         """
         hs = WebSocketHandshake.negotiate(self, subprotocols, config, headers)
         native = await self._channel.accept_websocket(hs.response_headers, hs.options)

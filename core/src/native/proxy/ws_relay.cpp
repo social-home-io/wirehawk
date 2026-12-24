@@ -31,11 +31,11 @@ class Direction : public std::enable_shared_from_this<Direction> {
       : from_(std::move(from)), to_(std::move(to)), both_(std::move(both)) {}
 
   void start() {
-    from_->io().submit([self = shared_from_this()] { self->pump(); });
+    from_->on_io([self = shared_from_this()] { self->pump(); });
   }
 
  private:
-  // On from_'s I/O thread, as on_message(). A queued message is delivered
+  // In from_'s order (on its I/O thread, until it has let go of it), as on_message(). A queued message is delivered
   // before receive() returns: the loop takes the next one, not a recursion.
   void pump() {
     if (pumping_) {
@@ -66,12 +66,24 @@ class Direction : public std::enable_shared_from_this<Direction> {
     }
     // A failed send needs no answer: `to_` has ended, and the other direction
     // sees that. What still comes from here is read and dropped until then.
-    to_->send(m.type, Payload::from_string(std::move(m.data)),
-              [self = shared_from_this(), n](Error) { self->on_sent(n); });
+    in_turn([self = shared_from_this(), type = m.type, data = Payload::from_string(std::move(m.data)), n]() mutable {
+      self->to_->send(type, std::move(data), [self, n](Error) { self->on_sent(n); });
+    });
     if (more) pump();
   }
 
-  // On to_'s I/O thread.
+  // Use `to_` after all that was handed to it before. While `from_` is open, that
+  // comes from one thread. After its end pump() may run on to_'s thread, where a
+  // call is inline: it would overtake what from_'s thread has left in the queue.
+  template <class F>
+  void in_turn(F&& f) {
+    if (from_->closed())
+      to_->post_io(std::forward<F>(f));
+    else
+      f();
+  }
+
+  // In to_'s order, maybe inside its write callback.
   void on_sent(size_t n) {
     bool resume, drop;
     {
@@ -83,15 +95,15 @@ class Direction : public std::enable_shared_from_this<Direction> {
       drop = drop_ && !messages_;
     }
     if (drop) to_->abort();
-    if (resume) from_->io().submit([self = shared_from_this()] { self->pump(); });
+    if (resume) from_->post_io([self = shared_from_this()] { self->pump(); });
   }
 
   void end(const WsMessage& m) {
     if (m.type == WsMessage::closing) {  // our side closes `from_`: its client or server stops
-      to_->close(1001, "", nullptr);
+      in_turn([to = to_] { to->close(1001, "", nullptr); });
       // If that is cut short, nobody waits for the answer of the other peer.
       if (from_->closed()) {
-        if (!from_->peer_closed()) to_->abort();
+        if (!from_->peer_closed()) in_turn([to = to_] { to->abort(); });  // after the close frame
       } else {
         from_->add_on_close([from = std::weak_ptr(from_), to = to_] {
           if (auto f = from.lock(); !f || !f->peer_closed()) to->abort();
@@ -106,7 +118,8 @@ class Direction : public std::enable_shared_from_this<Direction> {
       }
       if (idle) to_->abort();
     } else {
-      to_->close(m.close_code, m.reason, nullptr);  // after the messages queued before
+      // After the messages queued before.
+      in_turn([to = to_, code = m.close_code, reason = m.reason] { to->close(code, reason, nullptr); });
       // Our answer may still wait behind other messages: an abort would drop it.
       from_->when_answered([both = both_] { both->ended(); });
       return;
