@@ -8,6 +8,7 @@ from wirehawk.web import (
     Application,
     AsyncRequest,
     AsyncView,
+    NetworkList,
     Request,
     Response,
     RouteTableDef,
@@ -69,6 +70,8 @@ app.add_static("/static", ".", signed=links)
 app.router.add_route("GET", "/router", signed_async, signed=None)
 app.add_route("GET", "/lan", signed_async, networks=["10.0.0.0/8"], signed=links)
 app.add_view("/lan-view", SView, networks=("fd00::/8",), signed=links)
+app.add_route("GET", "/list", signed_async, networks=NetworkList(), signed=links)
+app.add_view("/list-view", SView, networks=NetworkList(["10.0.0.0/8"]), signed=links)
 assert_type(app.add_route("GET", "/route", signed_sync, signed=links).signed, SignedLinks | None)
 
 app.get("/", signed=True)  # type: ignore[arg-type]

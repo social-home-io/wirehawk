@@ -76,7 +76,8 @@ valid link the answer is 403, whether it is missing, changed or expired.
   a `HEAD` route of its own, give it the option as well.
 - The option adds to the [login and permissions](authentication.md) of a route and
   replaces none of them, see [below](signed-links-login).
-- With [`networks`](route-networks), a link only works from these networks. A client
+- With [`networks`](route-networks) of the route or the
+  [application](application-networks), a link only works from these networks. A client
   outside them gets the 403 before its link is checked.
 - Like the login, it guards what the route's handler answers. Middlewares run before
   the check, so one that caches responses must not hand them to others.

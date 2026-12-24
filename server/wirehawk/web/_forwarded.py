@@ -16,10 +16,12 @@ __all__ = [
     "forwarded_host",
     "forwarded_scheme",
     "forwarding_error",
+    "has_forwarding_headers",
     "origin_of",
     "pack_networks",
     "parse_origin",
     "peer_ip",
+    "scan_client",
 ]
 
 #: A host name, an IPv4 address or an IPv6 one in brackets, and a port. The URL
@@ -54,8 +56,20 @@ def client_ip(peer: str, headers: Headers, trusted: bytes, hops: int | None) -> 
     ``trusted``: of :func:`pack_networks`. The headers are read on every call,
     as a middleware may have changed them.
     """
-    address = _core.scan_forwarded(headers.raw(), peer, trusted, hops, False)[0]
-    return IPv4Address(address) if isinstance(address, int) else IPv6Address(address)
+    return scan_client(peer, headers, trusted, hops)[0]
+
+
+def scan_client(
+    peer: str, headers: Headers, trusted: bytes, hops: int | None
+) -> tuple[IPv4Address | IPv6Address, bool]:
+    """:func:`client_ip`, and whether there are forwarding headers although the peer is no trusted proxy."""
+    address, _, believed, refused, _, _ = _core.scan_forwarded(headers.raw(), peer, trusted, hops, False)
+    return IPv4Address(address) if isinstance(address, int) else IPv6Address(address), refused and not believed
+
+
+def has_forwarding_headers(peer: str, headers: Headers) -> bool:
+    """Whether there are any of the headers that only a trusted proxy may send."""
+    return _core.scan_forwarded(headers.raw(), peer, b"", None, False)[3]
 
 
 def forwarded_scheme(values: Sequence[str]) -> str | None:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ipaddress import IPv4Network
+from ipaddress import IPv4Network, IPv6Network
 from typing import Any, assert_type
 
 from wirehawk.web import (
@@ -10,6 +10,7 @@ from wirehawk.web import (
     AsyncRequest,
     AsyncView,
     AuthConfig,
+    NetworkList,
     Request,
     RequestKey,
     Response,
@@ -84,9 +85,25 @@ app.add_view("/a", AView, permissions=("read",), networks=None)
 app.add_route("GET", "/route", sync_handler, public=True)
 app.add_static("/static", ".", public=True)
 
+lan = NetworkList(["10.0.0.0/8", IPv4Network("192.168.0.0/16")])
+assert_type(lan.networks, tuple[IPv4Network | IPv6Network, ...])
+lan.replace(["fd00::/8"])
+lan.replace(lan.networks)
+app.put("/lan", networks=lan)(sync_handler)
+app.put("/lan-async", networks=lan)(async_handler)
+routes.websocket("/lan-ws", networks=lan)(ws)
+app.add_view("/lan-view", AView, networks=lan)
+app.add_static("/lan-static", ".", networks=lan)
+Application(networks=lan)
+Application(networks=["10.0.0.0/8"])
+
 AuthConfig(principal=USER, verify=verify_sync)  # type: ignore[call-arg]
 AuthConfig(principal=USER, verify=verify_other, challenges=["Bearer"])  # type: ignore[arg-type]
 Application(auth=verify_sync)  # type: ignore[arg-type]
 app.get("/", public="yes")  # type: ignore[arg-type]
 app.get("/", permissions=None)  # type: ignore[arg-type]
 app.get("/", networks=[10])  # type: ignore[list-item]
+Application(networks=[10])  # type: ignore[list-item]
+NetworkList([10])  # type: ignore[list-item]
+NetworkList(None)  # type: ignore[arg-type]
+lan.networks = ()  # type: ignore[misc]

@@ -32,7 +32,8 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   origins are [listed exactly](cors.md); a wildcard with credentials is refused.
 * **Authentication:** no login required by default. With an
   [`AuthConfig`](authentication.md), every route that is not `public` needs a login.
-  Routes are open to all addresses unless they list their [`networks`](route-networks).
+  Routes are open to all addresses unless they or the
+  [application](application-networks) have [`networks`](route-networks).
 * **Security events:** none are reported. Turn them on with
   [`Application(on_security_event=...)`](security-events.md).
 * **Security headers** such as `X-Content-Type-Options` are not sent by default. Turn
