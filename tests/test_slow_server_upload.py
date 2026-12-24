@@ -320,7 +320,7 @@ async def test_a_stuck_upload_next_to_a_moving_one_async(half_stuck_server: str)
 
 def test_the_end_of_an_upload_waits_behind_another_one_sync(half_stuck_server: str) -> None:
     """All of its data was taken, but not what tells the server that this was all."""
-    with SyncClient(config=HTTP_2, timeout=LIMITS) as c, ThreadPoolExecutor(1) as threads:
+    with SyncClient(config=ONE, timeout=LIMITS) as c, ThreadPoolExecutor(1) as threads:
         others = []
 
         def body() -> Iterator[bytes]:
@@ -333,7 +333,7 @@ def test_the_end_of_an_upload_waits_behind_another_one_sync(half_stuck_server: s
 
 
 async def test_the_end_of_an_upload_waits_behind_another_one_async(half_stuck_server: str) -> None:
-    async with AsyncClient(config=HTTP_2, timeout=LIMITS) as c:
+    async with AsyncClient(config=ONE, timeout=LIMITS) as c:
         others = []
 
         async def body() -> AsyncIterator[bytes]:
