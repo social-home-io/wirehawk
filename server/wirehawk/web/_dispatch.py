@@ -10,9 +10,8 @@ import re
 import threading
 import time
 import traceback
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable
 from concurrent.futures import Executor, Future
-from ipaddress import IPv4Network, IPv6Network
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 from wirehawk import _core
@@ -140,9 +139,8 @@ class _DispatchBase:
     def forwarding_error(self, request: Request) -> str | None:
         """Why ``ServerConfig.strict_forwarded`` refuses the request, which is also logged."""
         config = self.config
-        peer = request.remote_address.host
-        trusted = cast("Sequence[IPv4Network | IPv6Network]", config.trusted_proxies)
-        reason = forwarding_error(peer, request.headers, trusted, config.proxy_hops, config.forwarded_origin)
+        peer = request._channel.exchange.remote[0]
+        reason = forwarding_error(peer, request.headers, config._trusted, config.proxy_hops, config.forwarded_origin)
         if reason is None:
             return None
         limit = self.forwarding_errors.get(reason)

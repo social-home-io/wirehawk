@@ -35,7 +35,7 @@ from wirehawk.tls import TLSConfig
 from wirehawk.websocket import WebSocketConfig
 
 from ._fields import is_token, valid_field_value
-from ._forwarded import parse_origin
+from ._forwarded import pack_networks, parse_origin
 from .access_log import AccessLogFormatter
 
 __all__ = [
@@ -567,12 +567,17 @@ class ServerConfig:
     #: Default bytes per file response chunk, including static files.
     file_chunk_size: int = DEFAULT_FILE_CHUNK_SIZE
 
+    #: ``trusted_proxies`` as every request needs them, see ``pack_networks()``.
+    _trusted: bytes = field(init=False, repr=False, compare=False, default=b"")
+
     def __post_init__(self) -> None:
         validate_chunk_size(self.file_chunk_size, "file_chunk_size")
         object.__setattr__(self, "error_headers", _error_headers(self.error_headers))
         if self.security_headers is not None and not isinstance(self.security_headers, SecurityHeadersConfig):
             raise TypeError(f"security_headers must be a SecurityHeadersConfig or None, got {self.security_headers!r}")
-        object.__setattr__(self, "trusted_proxies", networks("trusted_proxies", self.trusted_proxies))
+        trusted = networks("trusted_proxies", self.trusted_proxies)
+        object.__setattr__(self, "trusted_proxies", trusted)
+        object.__setattr__(self, "_trusted", pack_networks(trusted))
         if self.proxy_hops is not None:
             if isinstance(self.proxy_hops, bool) or not isinstance(self.proxy_hops, int):
                 raise TypeError(f"proxy_hops must be an int or None, not {type(self.proxy_hops).__name__}")
