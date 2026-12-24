@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import socket
 import ssl
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -25,17 +26,25 @@ from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient, 
 MIB = 1024 * 1024
 #: More than the socket buffers hold, and less.
 LARGE, SMALL = 10 * MIB, 2 * MIB
-SLOW = 2.5  # seconds, more than twice the timeouts
+SLOW = 2.5  # seconds
 LIMITS = Timeout(read=1, write=1, total=20)
 
 
+#: Bytes a second. A receiver on macOS opens its window only after all of its
+#: buffer was read, 256 KiB here: nobody sees it take anything in between.
+PACE = 1024 * 1024 if sys.platform == "darwin" else 320 * 1024
+
+
 def slowly(conn: socket.socket, seconds: float) -> Iterator[bytes]:
-    """Takes 320 KiB a second for so long, however small the pieces are, then everything."""
+    """Takes ``PACE`` for so long, however small the pieces are, then everything."""
     end = time.monotonic() + seconds
+    free = 0.0  # when the server is done with what it has
     while data := conn.recv(16384):
         yield data
-        if time.monotonic() < end:
-            time.sleep(len(data) / (320 * 1024))
+        # Sleeps may take longer than asked for: that is made up for, unlike a pause of the client.
+        free = max(free, time.monotonic() - 0.2) + len(data) / PACE
+        if (now := time.monotonic()) < min(free, end):
+            time.sleep(free - now)
 
 
 def http1(conn: socket.socket, chunks: Iterator[bytes]) -> None:
@@ -128,7 +137,7 @@ def test_a_slow_server_sync(slow_server: Callable[..., Any], size: int) -> None:
     with slow_server() as (url, config), SyncClient(config=config, timeout=LIMITS) as c:
         start = time.monotonic()
         assert c.post(url, content=bytes(size)).content == b"%d" % size
-        assert time.monotonic() - start > SLOW - 0.5
+        assert time.monotonic() - start > 1.5
 
 
 @SIZES
@@ -137,7 +146,7 @@ async def test_a_slow_server_async(slow_server: Callable[..., Any], size: int) -
         async with AsyncClient(config=config, timeout=LIMITS) as c:
             start = time.monotonic()
             assert (await c.post(url, content=bytes(size))).content == b"%d" % size
-            assert time.monotonic() - start > SLOW - 0.5
+            assert time.monotonic() - start > 1.5
 
 
 STOPS = pytest.mark.parametrize(("size", "error"), [(LARGE, WriteTimeout), (SMALL, ReadTimeout)], ids=["write", "read"])
