@@ -27,7 +27,7 @@ def _share(limit: int, shards: int, index: int) -> int:
 
 
 def _shortage(pool: _core.Pool, url: URL, alone: bool) -> int:
-    return pool.shortage(url.scheme, url.host, url.effective_port, alone) if pool.crowded else 0
+    return pool.shortage(url.scheme, url.host, url.effective_port, alone) if pool.tight else 0
 
 
 class PoolGroup:
@@ -61,8 +61,10 @@ class PoolGroup:
         """Light use stays on the first shard (fewer connections); concurrency and large bodies spread out.
 
         So do streamed responses that start together: they may be large, which only shows later.
-        Shards without a connection to spare for ``url`` come after the others, and last of all those
-        whose connections all belong to streamed responses, which may last. ``alone``: the request
+        A shard that has to close an idle connection of another host for ``url`` comes after the
+        others: the limit counts for all shards together. Then come those without a connection to
+        spare, and last of all those whose connections all belong to streamed responses, which may
+        last. ``alone``: the request
         doesn't share a connection, not even one with room (``fresh_connection``).
 
         The caller submits the request at once: only then does it count for the next choice.

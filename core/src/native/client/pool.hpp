@@ -145,8 +145,11 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
     // No new one before this, after requests took the slot of the last ones.
     Clock::time_point race_after{};
     double race_pause = 0;  // seconds, doubles each time
-    // What slots_ knows of the HTTP/2 and HTTP/3 connections: how many, and their capacity.
-    std::pair<size_t, size_t> multiplexed{0, 0};
+    // What slots_ knows of the connections.
+    struct Told {
+      size_t multiplexed = 0, capacity = 0, others = 0;
+      bool operator==(const Told&) const = default;
+    } told;
   };
   struct AltSvc {
     uint16_t port = 0;

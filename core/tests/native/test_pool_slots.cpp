@@ -26,12 +26,12 @@ Origin origin(const char* host) {
 }
 const Origin A = origin("a"), B = origin("b");
 constexpr auto never = Sharing::never, maybe = Sharing::maybe, yes = Sharing::yes;
-constexpr auto none = Shortage::none, waits = Shortage::waits, streams = Shortage::streams;
+constexpr auto none = Shortage::none, evicts = Shortage::evicts, waits = Shortage::waits, streams = Shortage::streams;
 
 void test_without_limits() {
   auto s = std::make_shared<PoolSlots>(0, 0);
   CHECK(!s->take(A, true, maybe));
-  s->multiplexed(A.key(), 1, 1);
+  s->connections(A.key(), 1, 1);
   CHECK(!s->crowded() && s->shortage(A) == none);
 }
 
@@ -64,23 +64,23 @@ void test_shared_connections() {
   auto second = s->take(A, true, yes);
   CHECK(s->shortage(A) == none);  // both get the connection being opened
   CHECK(s->shortage(A, true) == waits);
-  s->multiplexed(A.key(), 1, 3);
+  s->connections(A.key(), 1, 3);
   CHECK(s->shortage(A) == none);
-  s->multiplexed(A.key(), 1, 2);
+  s->connections(A.key(), 1, 2);
   CHECK(s->shortage(A) == streams);
   second.reset();
   CHECK(s->shortage(A) == none);  // at once, without another word from the pool
   first.reset();
   CHECK(!s->crowded());  // an idle connection holds nothing
-  s->multiplexed(A.key(), 0, 0);
+  s->connections(A.key(), 0, 0);
   CHECK(!s->crowded());
 }
 
 void test_a_connection_that_takes_no_more() {
   auto s = std::make_shared<PoolSlots>(2, 0);
   auto stream = s->take(A, true, yes);
-  s->multiplexed(A.key(), 1, 100);
-  s->multiplexed(A.key(), 1, 1);  // GOAWAY: it has its stream only
+  s->connections(A.key(), 1, 100);
+  s->connections(A.key(), 1, 1);  // GOAWAY: it has its stream only
   CHECK(s->shortage(A) == none);  // another one may be opened
   auto next = s->take(A, false, yes);
   CHECK(s->shortage(B) == waits);
@@ -92,10 +92,42 @@ void test_requests_of_both_kinds() {
   auto s = std::make_shared<PoolSlots>(0, 2);
   auto alone = s->take(A, false, never);
   auto shared = s->take(A, false, yes);
-  s->multiplexed(A.key(), 1, 100);
+  s->connections(A.key(), 1, 100);
   CHECK(s->shortage(A) == none && s->shortage(A, true) == waits);
   shared.reset();
   CHECK(s->shortage(A, true) == none);
+}
+
+// They count for the limit of the pool until another origin takes their place.
+void test_idle_connections() {
+  auto s = std::make_shared<PoolSlots>(2, 0);
+  s->connections(A.key(), 0, 0, 1);
+  CHECK(!s->tight() && s->shortage(B) == none);
+  s->connections(B.key(), 1, 100);
+  CHECK(s->tight() && !s->crowded());
+  CHECK(s->shortage(A) == none && s->shortage(B) == none);  // they have one
+  CHECK(s->shortage(origin("c")) == evicts);
+  CHECK(s->shortage(A, true) == evicts);  // it shares none
+  auto use = s->take(A, false, maybe);  // on the idle one
+  CHECK(s->shortage(A) == evicts && s->shortage(origin("c")) == evicts);
+  auto more = s->take(A, false, maybe);  // in place of the one to B
+  CHECK(s->shortage(A) == waits && s->shortage(origin("c")) == waits);
+  s->connections(B.key(), 0, 0);
+  s->connections(A.key(), 0, 0, 2);
+  use.reset();
+  CHECK(s->shortage(A) == none && s->shortage(B) == evicts);
+  more.reset();
+  s->connections(A.key(), 0, 0);
+  CHECK(!s->tight() && s->shortage(B) == none);
+}
+
+// A dial for HTTP/2 goes on while the old HTTP/1.1 connections close.
+void test_a_dial_is_still_expected_to_be_shared() {
+  auto s = std::make_shared<PoolSlots>(1, 0);
+  auto first = s->take(A, false, yes);
+  s->connections(A.key(), 0, 0, 1);
+  s->connections(A.key(), 0, 0, 0);
+  CHECK(s->shortage(A) == none && s->shortage(B) == waits);
 }
 
 // Whatever the order, nothing stays behind.
@@ -107,14 +139,14 @@ void test_threads() {
       const Origin& o = t % 2 ? A : B;
       for (int i = 0; i < 20000; ++i) {
         auto use = s->take(o, i % 3 == 0, static_cast<Sharing>(i % 3));
-        if (i % 5 == 0) s->multiplexed(o.key(), i % 2, i % 4);
+        if (i % 5 == 0) s->connections(o.key(), i % 2, i % 4, i % 3);
         (void)s->shortage(o);
       }
     });
   for (auto& t : threads) t.join();
-  s->multiplexed(A.key(), 0, 0);
-  s->multiplexed(B.key(), 0, 0);
-  CHECK(!s->crowded());
+  s->connections(A.key(), 0, 0);
+  s->connections(B.key(), 0, 0);
+  CHECK(!s->crowded() && !s->tight());
   auto one = s->take(A, false, maybe);
   CHECK(!s->crowded());
 }
@@ -127,6 +159,8 @@ int main() {
   test_shared_connections();
   test_a_connection_that_takes_no_more();
   test_requests_of_both_kinds();
+  test_idle_connections();
+  test_a_dial_is_still_expected_to_be_shared();
   test_threads();
   std::printf("test_pool_slots: %d failure(s)\n", g_failures);
   return g_failures ? 1 : 0;

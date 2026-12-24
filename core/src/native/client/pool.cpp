@@ -349,19 +349,22 @@ bool Pool::abandon_any_race(const std::string& first) {
 }
 
 void Pool::tell_slots(Host& h) {
-  std::pair<size_t, size_t> now{0, 0};
+  Host::Told now;
   for (auto& c : h.conns) {
-    if (!c->multiplexed() || one_request(*c)) continue;
-    ++now.first;
-    now.second += c->usable() ? c->capacity() : c->active();
+    if (!c->multiplexed() || one_request(*c)) {
+      ++now.others;
+      continue;
+    }
+    ++now.multiplexed;
+    now.capacity += c->usable() ? c->capacity() : c->active();
   }
-  if (now == h.multiplexed) return;
-  h.multiplexed = now;
-  slots_->multiplexed(h.origin.key(), now.first, now.second);
+  if (now == h.told) return;
+  h.told = now;
+  slots_->connections(h.origin.key(), now.multiplexed, now.capacity, now.others);
 }
 
 void Pool::erase_host(std::unordered_map<std::string, Host>::iterator it) {
-  if (it->second.multiplexed.first) slots_->multiplexed(it->first, 0, 0);
+  if (it->second.told != Host::Told{}) slots_->connections(it->first, 0, 0);
   hosts_.erase(it);
   count_origins();
 }
