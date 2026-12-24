@@ -40,6 +40,10 @@ struct PeerInfo {
   uint16_t port = 0;
   std::string local_address;
   std::shared_ptr<const TlsInfo> tls;  // null for plaintext
+  // The listener that accepted the connection: 0 for an IP listener (TCP or
+  // QUIC), otherwise the id of a Unix domain socket listener
+  // (Server::listen_unix). `address` is kUnixPeerAddress then.
+  uint32_t listener = 0;
 };
 
 // One request/response exchange.

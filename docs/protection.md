@@ -36,7 +36,7 @@ async def whoami(request: AsyncRequest) -> Response:
 
 | | |
 | --- | --- |
-| `request.remote_address` | The peer of the connection: a client or a proxy |
+| `request.remote_address` | The peer of the connection: a client or a proxy. `::` on a [Unix domain socket](unix-listeners) |
 | `request.client_ip` | The client, as an `IPv4Address` or `IPv6Address` |
 | `request.client_network` | The client to count or refuse by: an IPv4 address, or an IPv6 network of `ServerLimits.client_ipv6_prefix` bits (`/64`), since one IPv6 client can usually use any address in it |
 

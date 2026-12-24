@@ -23,6 +23,7 @@ from ._forwarded import client_ip, forwarded_host, forwarded_scheme, origin_of, 
 from .exceptions import HTTPBadRequest, HTTPUnsupportedMediaType
 from .forms import FormData
 from .keys import RequestKey, RequestState
+from .listener import IP_LISTENER, Listener
 from .multipart import (
     DEFAULT_MAX_PART_HEADER_SIZE,
     DEFAULT_MAX_PART_HEADERS,
@@ -451,6 +452,21 @@ class Request:
         prefix = self.app.config.limits.client_ipv6_prefix
         host_bits = 128 - prefix
         return IPv6Network((int(ip) >> host_bits << host_bits, prefix))
+
+    @property
+    def listener(self) -> Listener:
+        """The listener that accepted the connection: a Unix domain socket one, or the one for TCP and QUIC.
+
+        The server sets it when it accepts the connection; no header and no
+        proxy setting changes it. ``request.listener is listener`` is true for
+        the requests of the ``listener`` that ``start_unix_listener()``
+        returned, and ``request.listener.kind`` tells a Unix domain socket
+        (:attr:`ListenerKind.UNIX`) from TCP and QUIC (:attr:`ListenerKind.IP`).
+        Its peer has no IP address: :attr:`remote_address` and
+        :attr:`client_ip` are ``::`` there.
+        """
+        listener = self._channel.exchange.listener
+        return self.app._listeners[listener] if listener else IP_LISTENER
 
     def login_attempt(self, account: Hashable | None) -> LoginAttempt:
         """One verification of credentials under the application's ``login_protection``, as a context manager.

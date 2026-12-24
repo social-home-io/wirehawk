@@ -1,4 +1,4 @@
-// wirehawk core: byte-stream transports (plain TCP and TLS over TCP).
+// wirehawk core: byte-stream transports (plain TCP or a Unix domain socket, and TLS over TCP).
 #pragma once
 
 #include <asio.hpp>
@@ -45,6 +45,17 @@ class Transport : public ByteStream, public std::enable_shared_from_this<Transpo
   std::string remote_address();
   uint16_t remote_port();
   std::string local_address();
+
+  // The connection came in on the Unix domain socket listener `listener`
+  // (UnixListenSpec). The socket has no IP address then: remote_address() is
+  // kUnixPeerAddress, remote_port() 0 and local_address() empty.
+  void set_unix_listener(uint32_t listener) noexcept {
+    unix_ = true;
+    listener_ = listener;
+  }
+  bool is_unix() const noexcept { return unix_; }
+  // The id of the listener that accepted the connection; 0: an IP listener (or a client's connection).
+  uint32_t listener() const noexcept { return listener_; }
 
   // Called on the I/O thread whenever a write in flight moves bytes, so a
   // write timeout can bound a stall rather than the whole write.
@@ -94,7 +105,14 @@ class Transport : public ByteStream, public std::enable_shared_from_this<Transpo
   IoThread& io_;
   const std::optional<tcp::endpoint> peer_;
   std::shared_ptr<Progress> progress_;
+  uint32_t listener_ = 0;
+  bool unix_ = false;
 };
+
+// What stands for the peer of a Unix domain socket connection wherever an IP
+// address is expected: the unspecified IPv6 address, which no TCP or QUIC peer
+// has (the listeners refuse connections without an address).
+inline constexpr const char* kUnixPeerAddress = "::";
 
 // Notices that the peer takes what was written while the socket doesn't ask for
 // more: the kernel reports a full socket as writable only once a good part of

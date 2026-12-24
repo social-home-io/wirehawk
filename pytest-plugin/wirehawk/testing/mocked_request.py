@@ -20,8 +20,9 @@ from typing import TYPE_CHECKING, Any, Final, cast
 from wirehawk import _core
 from wirehawk.exceptions import ConnectionClosedError, PayloadTooLargeError
 from wirehawk.http import Address, Headers, HeadersInput
-from wirehawk.web import Application, AsyncRequest, SyncRequest
+from wirehawk.web import Application, AsyncRequest, Listener, ListenerKind, SyncRequest
 from wirehawk.web._channel import AsyncChannel, HeaderList, SyncChannel
+from wirehawk.web.listener import UNIX_PEER
 from wirehawk.web.routing import MatchInfo
 
 if TYPE_CHECKING:
@@ -58,6 +59,7 @@ class _MockExchange:
         "content_length",
         "headers",
         "keep_alive",
+        "listener",
         "max_body_size",
         "method",
         "protocol",
@@ -98,6 +100,7 @@ class _MockExchange:
         valid = cl.isascii() and cl.isdigit() and len(cl) <= _MAX_LENGTH_DIGITS
         self.content_length = int(cl) if valid else -1
         self.remote = remote
+        self.listener = 0  # Request.listener: the one for TCP and QUIC
         self.tls = None
         self.response_claimed = False
         self.body_complete = True  # the whole body is inline: read() / iter_chunks() take it
@@ -248,6 +251,7 @@ def make_mocked_async_request(
     body: bytes = b"",
     http_version: str = "HTTP/1.1",
     scheme: str = "http",
+    listener: Listener | None = None,
 ) -> AsyncRequest:
     """A :class:`~wirehawk.web.AsyncRequest` for ``async`` code, without a server.
 
@@ -269,6 +273,10 @@ def make_mocked_async_request(
     * ``http_version``: ``"HTTP/1.0"``, ``"HTTP/1.1"``, ``"HTTP/2"`` or ``"HTTP/3"``.
     * ``scheme``: ``"http"`` or ``"https"`` (``request.secure``; ``request.tls``
       is ``None``).
+    * ``listener``: :attr:`~wirehawk.web.Request.listener`, default the one
+      for TCP and QUIC. Pass ``Listener(kind=ListenerKind.UNIX, path=...)`` for
+      a request that came in on a Unix domain socket; ``remote`` is ``::``
+      then unless given.
 
     A response can be prepared and written: its output is discarded, but an
     invalid status or header raises the :class:`ValueError` a server raises.
@@ -281,6 +289,7 @@ def make_mocked_async_request(
     """
     app = app or Application()
     ex = _exchange(method, path, headers, remote=remote, body=body, http_version=http_version, scheme=scheme)
+    _set_listener(ex, app, listener, remote)
     ex.max_body_size = app.config.limits.max_body_size
     ex.body_read_timeout = app.config.timeouts.body_read
     return AsyncRequest(_MockAsyncChannel(ex), app, MatchInfo(None, match_info))
@@ -297,6 +306,7 @@ def make_mocked_sync_request(
     body: bytes = b"",
     http_version: str = "HTTP/1.1",
     scheme: str = "http",
+    listener: Listener | None = None,
 ) -> SyncRequest:
     """A :class:`~wirehawk.web.SyncRequest` for blocking code: the counterpart of :func:`make_mocked_async_request`.
 
@@ -304,6 +314,7 @@ def make_mocked_sync_request(
     """
     app = app or Application()
     ex = _exchange(method, path, headers, remote=remote, body=body, http_version=http_version, scheme=scheme)
+    _set_listener(ex, app, listener, remote)
     ex.max_body_size = app.config.limits.max_body_size
     ex.body_read_timeout = app.config.timeouts.body_read
     return SyncRequest(_MockSyncChannel(ex), app, MatchInfo(None, match_info))
@@ -350,6 +361,22 @@ def _exchange(
         remote=_remote(remote),
         body=bytes(body),
     )
+
+
+def _set_listener(ex: _MockExchange, app: Application, listener: Listener | None, remote: RemoteInput) -> None:
+    """Make ``listener`` the request's, as a server's Unix listener registers itself with the application."""
+    if listener is None:
+        return
+    if not isinstance(listener, Listener):
+        raise TypeError(f"listener must be a Listener, not {type(listener).__name__}")
+    if listener.kind is ListenerKind.IP:
+        return
+    known = app._listeners
+    # Below the ids of a server's listeners, which count up from 1.
+    ex.listener = next((key for key, value in known.items() if value is listener), -len(known) - 1)
+    known[ex.listener] = listener
+    if remote is None:
+        ex.remote = (UNIX_PEER, 0)
 
 
 def _remote(remote: RemoteInput) -> tuple[str, int]:

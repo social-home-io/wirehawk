@@ -181,6 +181,29 @@ class PyServer {
   }
   size_t connection_count() { return srv_->connection_count(); }
 
+  // The listener's id: Exchange.listener of its requests.
+  uint32_t listen_unix(std::string path, unsigned mode, std::optional<uint32_t> group, int backlog) {
+    wh::UnixListenSpec spec;
+    spec.path = std::move(path);
+    spec.mode = mode;
+    spec.group = group ? static_cast<int64_t>(*group) : -1;
+    spec.backlog = backlog;
+    uint32_t id = 0;
+    wh::Error e;
+    {
+      nb::gil_scoped_release r;
+      e = srv_->listen_unix(spec, id);
+    }
+    if (e) raise_error(e);
+    return id;
+  }
+  bool close_unix_sync(uint32_t id, double grace) {
+    auto slot = std::make_shared<wh::SyncSlot<bool>>();
+    const bool found = srv_->close_unix(id, grace, [slot] { slot->set(true); });
+    wait_slot(slot);
+    return found;
+  }
+
  private:
   std::shared_ptr<Bridge> bridge_;
   PyRef handler_;
@@ -356,7 +379,13 @@ void init_server(nb::module_& m) {
       .def("stop", &PyServer::stop, nb::arg("grace"), nb::arg("bridge"), nb::arg("future"),
            nb::sig("def stop(self, grace: float, bridge: Bridge, future: " WH_FUTURE("None") ") -> None"))
       .def("stop_sync", &PyServer::stop_sync, nb::arg("grace"))
-      .def_prop_ro("connection_count", &PyServer::connection_count);
+      .def_prop_ro("connection_count", &PyServer::connection_count)
+      .def("listen_unix", &PyServer::listen_unix, nb::arg("path"), nb::arg("mode") = 0600,
+           nb::arg("group") = nb::none(), nb::arg("backlog") = 1024,
+           "Listen on a Unix domain socket, also on a running server; returns Exchange.listener of its requests.")
+      .def("close_unix_sync", &PyServer::close_unix_sync, nb::arg("listener"), nb::arg("grace"),
+           "Close one Unix listener and wait until its connections are gone (force-closed after `grace` "
+           "seconds). False: no such listener.");
 
   nb::class_<wh::Exchange>(m, "Exchange")
       .def_prop_ro("method", [](const wh::Exchange& e) { return e.head.method; })
@@ -407,6 +436,8 @@ void init_server(nb::module_& m) {
            "For a response that brings no write timeout of its own.")
       .def_prop_ro("remote", [](const wh::Exchange& e) { return nb::make_tuple(e.peer.address, e.peer.port); },
                    nb::for_getter(nb::sig("def remote(self, /) -> tuple[str, int]")))
+      .def_prop_ro("listener", [](const wh::Exchange& e) { return e.peer.listener; },
+                   "0: an IP listener; otherwise what Server.listen_unix() returned, and `remote` is ('::', 0).")
       .def_prop_ro("tls", [](const wh::Exchange& e) -> nb::object {
         if (!e.peer.tls) return nb::none();
         return nb::cast(*e.peer.tls);

@@ -13,6 +13,7 @@ from .auth import AuthConfig, NetworkList, NetworksOption, check_auth, check_net
 from .config import ServerConfig
 from .cors import CORSConfig, check_cors
 from .keys import AppKey, AppState
+from .listener import Listener
 from .login import LoginProtection
 from .middleware import MiddlewareFunc
 from .routing import Handler, Route, RouteDecorators, RouteDef, Router
@@ -80,6 +81,9 @@ class Application(RouteDecorators):
         self._auth = auth
         self._networks = check_networks(networks)
         self._login_protection = login_protection
+        #: The Unix listeners that served this application, by Exchange.listener (Request.listener reads it).
+        #: Entries stay: a handler may ask after its listener stopped, and the ids are never used twice.
+        self._listeners: dict[int, Listener] = {}
         self._security_events = None if on_security_event is None else SecurityEvents(on_security_event)
         self._request_context = request_context
         self.config = config or ServerConfig()

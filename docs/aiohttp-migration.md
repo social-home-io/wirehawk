@@ -64,6 +64,7 @@ and iterate with `for`. See [request bodies and state](requests.md).
 | --- | --- | --- |
 | `web.run_app(app)` | `run_app(app)` or `app.run()` | Listens where `ServerConfig.listen` says, by default on `127.0.0.1:8080`. `run_app(app, host=..., port=...)` changes the address only. |
 | `AppRunner` and `TCPSite` | `server = AsyncServer(app)` / `SyncServer(app)` | One object owns binding and lifecycle. Call `await server.start()`, then put `await server.stop()` in a `finally` block. Omit both awaits for sync. |
+| `UnixSite(runner, path)` | `await server.start_unix_listener(UnixListenConfig(path=path))` on the started server | Returns the [`Listener`](unix-listeners) that `request.listener` is for its requests. The mode is `0o600` unless set; `stop_unix_listener()` stops it alone. Omit the awaits for sync. |
 | `TCPSite(runner, "::", port)` | `ListenConfig(host="::", port=port, ipv6_only=True)` | Without `ipv6_only`, `"::"` also takes IPv4 connections. For IPv6 and IPv4 use `host=""`, like `host=None` in aiohttp. |
 | `OSError` when a port is taken | Same | `wirehawk.BindError` is an `OSError` with `errno` set. |
 | `app[key]`, `web.AppKey("db", Database)` | `app[key]`, `AppKey("db", Database)` | Reuse the same key object. `app.state` exposes the underlying mapping. |

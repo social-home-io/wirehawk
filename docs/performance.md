@@ -30,6 +30,18 @@ above; reproduce them with `benchmarks/client_bench.py <url> [requests]
 
 HTTP/2 (native engine, h2load, 4 I/O threads): ~1.2M req/s.
 
+## Unix domain sockets
+
+A [Unix domain socket listener](unix-listeners) costs requests on TCP nothing:
+which listener a connection came in on is recorded once when it is accepted,
+and `request.listener` looks it up only when a handler asks.
+`benchmarks/unix_listener_bench.py` measures the same server over TCP, over a
+Unix socket and over TCP while the Unix listener runs:
+
+```bash
+python benchmarks/unix_listener_bench.py 5 8   # 5 s per run, 8 pipelining connections
+```
+
 ## Proxying
 
 To measure passing requests on to another server on your own machine (Linux), run

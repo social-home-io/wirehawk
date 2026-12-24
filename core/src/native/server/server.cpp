@@ -14,6 +14,12 @@
 #if !defined(_WIN32)
 #include <sys/socket.h>
 #endif
+#if defined(ASIO_HAS_LOCAL_SOCKETS)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+#endif
 
 namespace wh {
 
@@ -27,8 +33,13 @@ bool ServerCore::add(const std::shared_ptr<ServerConnection>& c, ConnectionSlots
   // stop() sets `draining` before broadcast() takes this lock for its
   // snapshot: seeing it false here means the snapshot will include `c`.
   if (draining.load() && !always) return false;
+  if (c->listener) {
+    Group& g = groups_[c->listener];
+    if (g.draining) return false;  // close_unix() ran since the accept
+    ++g.count;
+  }
   c->id = next_id_.fetch_add(1, std::memory_order_relaxed);
-  conns_.emplace(c->id, Entry{c, std::move(slots)});
+  conns_.emplace(c->id, Entry{c, std::move(slots), c->listener});
   return true;
 }
 
@@ -37,35 +48,53 @@ void ServerCore::replace(uint64_t id, const std::shared_ptr<ServerConnection>& c
   auto it = conns_.find(id);
   if (it == conns_.end()) return;
   c->id = id;
+  c->listener = it->second.listener;
   it->second.conn = c;
 }
 
 void ServerCore::remove(uint64_t id) {
-  std::function<void()> cb;
+  std::function<void()> cb, listener_cb;
   {
     std::lock_guard lk(mu_);
-    if (conns_.erase(id) == 0) return;
+    auto it = conns_.find(id);
+    if (it == conns_.end()) return;
+    const uint32_t listener = it->second.listener;
+    conns_.erase(it);
+    if (listener) {
+      Group& g = groups_[listener];
+      if (--g.count == 0 && g.draining) listener_cb = g.on_idle;
+    }
     if (conns_.empty() && draining.load()) cb = on_idle_;
   }
+  if (listener_cb) listener_cb();
   if (cb) cb();
 }
 
-size_t ServerCore::connection_count() {
+size_t ServerCore::connection_count(uint32_t listener) {
   std::lock_guard lk(mu_);
-  return conns_.size();
+  if (!listener) return conns_.size();
+  auto it = groups_.find(listener);
+  return it == groups_.end() ? 0 : it->second.count;
 }
 
-void ServerCore::set_idle_callback(std::function<void()> cb) {
+void ServerCore::set_idle_callback(std::function<void()> cb, uint32_t listener) {
   std::lock_guard lk(mu_);
-  on_idle_ = std::move(cb);
+  (listener ? groups_[listener].on_idle : on_idle_) = std::move(cb);
 }
 
-void ServerCore::broadcast(bool force) {
+void ServerCore::drain_listener(uint32_t listener) {
+  std::lock_guard lk(mu_);
+  groups_[listener].draining = true;
+}
+
+void ServerCore::broadcast(bool force, uint32_t listener) {
   std::vector<std::shared_ptr<ServerConnection>> live;
   {
     std::lock_guard lk(mu_);
-    for (auto& [id, e] : conns_)
+    for (auto& [id, e] : conns_) {
+      if (listener && e.listener != listener) continue;
       if (auto c = e.conn.lock()) live.push_back(std::move(c));
+    }
   }
   for (auto& c : live) {
     c->io->try_submit([c, force] {
@@ -111,6 +140,27 @@ void ServerCore::serve_tcp(IoThread& io, tcp::socket sock, const tcp::endpoint& 
     else
       t->close();
   });
+}
+
+void ServerCore::serve_unix(IoThread& io, int fd, uint32_t listener, ConnectionSlots slots) {
+  asio::error_code ec;
+  // The transports are written for TCP sockets, and all they do with one works
+  // on any stream socket: reading, writing, waiting, shutdown and close. Only
+  // the socket's addresses would be read wrongly, and Transport answers for
+  // those itself once it knows the listener (set_unix_listener).
+  tcp::socket sock(io.context());
+  sock.assign(tcp::v6(), fd, ec);
+  if (ec) {
+    ::close(fd);
+    return;
+  }
+  if (draining.load()) {  // stop() ran since the accept
+    sock.close(ec);
+    return;
+  }
+  auto t = std::make_shared<TcpTransport>(io, std::move(sock));
+  t->set_unix_listener(listener);
+  serve_plain(std::move(t), std::move(slots));
 }
 
 void ServerCore::serve_plain(std::shared_ptr<Transport> t, ConnectionSlots slots) {
@@ -178,6 +228,7 @@ void ServerCore::start_h1(std::shared_ptr<Transport> t, std::shared_ptr<const Tl
                           std::string initial, ConnectionSlots slots) {
   auto keep = t;
   auto c = std::make_shared<H1ServerConn>(shared_from_this(), std::move(t), std::move(info));
+  c->listener = keep->listener();
   if (!add(c, std::move(slots))) {  // stop() began after this socket was accepted
     keep->close();
     return;
@@ -189,6 +240,7 @@ void ServerCore::start_h2(std::shared_ptr<Transport> t, std::shared_ptr<const Tl
                           std::string initial, ConnectionSlots slots) {
   auto keep = t;
   auto c = std::make_shared<H2ServerSession>(shared_from_this(), std::move(t), std::move(info));
+  c->listener = keep->listener();
   if (!add(c, std::move(slots))) {  // stop() began after this socket was accepted
     keep->close();
     return;
@@ -266,6 +318,164 @@ struct Server::TcpListener : std::enable_shared_from_this<TcpListener> {
   size_t group = 0;                   // the listen() call it belongs to
 };
 
+// One Unix domain socket: accepts like TcpListener, without TLS and without a
+// per-client limit (its peers have no address).
+struct Server::UnixListener : std::enable_shared_from_this<UnixListener> {
+#if defined(ASIO_HAS_LOCAL_SOCKETS)
+  using protocol = asio::local::stream_protocol;
+
+  UnixListener(IoThread& io, std::shared_ptr<ServerCore> core) : io(io), acceptor(io.context()), core(std::move(core)) {}
+  // Also when nothing closed it (the server was dropped while it ran).
+  ~UnixListener() { remove_file(); }
+
+  void accept() {
+    if (!acceptor.is_open()) return;
+    IoThread* target = &core->engine->next();
+    std::weak_ptr<UnixListener> weak = shared_from_this();  // as in TcpListener::accept()
+    acceptor.async_accept(target->context(), [weak, target](const asio::error_code& ec, protocol::socket s) {
+      auto self = weak.lock();
+      if (!self || ec == asio::error::operation_aborted || !self->acceptor.is_open()) return;
+      if (!ec && !self->core->draining.load()) {
+        try {
+          self->admit(target, std::move(s));
+        }
+        WH_RETHROW_FORCED_UNWIND
+        catch (...) {  // out of memory: this connection is lost, the listener goes on
+        }
+      }
+      if (ec && ec != asio::error::connection_aborted) {
+        auto timer = std::make_shared<asio::steady_timer>(self->io.context(), std::chrono::milliseconds(50));
+        timer->async_wait([weak, timer](const asio::error_code&) {
+          if (auto l = weak.lock()) l->accept();
+        });
+        return;
+      }
+      self->accept();
+    });
+  }
+
+  void admit(IoThread* target, protocol::socket s) {
+    ConnectionSlots slots;
+    asio::error_code ec;
+    if (!core->connections->acquire(slots.total)) {
+      s.close(ec);
+      return;
+    }
+    // Closes the socket if `target` never runs the task.
+    auto sock = std::make_shared<protocol::socket>(std::move(s));
+    target->try_submit([self = shared_from_this(), target, sock, slots = std::move(slots)]() mutable {
+      asio::error_code e;
+      const int fd = sock->release(e);
+      if (e) return;
+      self->core->serve_unix(*target, fd, self->id, std::move(slots));
+    });
+  }
+
+  // Bind, set the owner and the permissions, and listen: all of it or nothing.
+  Error open(const UnixListenSpec& spec) {
+    path = spec.path;
+    if (Error e = clear_stale()) return e;
+    asio::error_code ec;
+    acceptor.open(protocol(), ec);
+    if (ec) return Error::make_bind("socket", ec);
+    acceptor.bind(protocol::endpoint(path), ec);
+    if (ec) return Error::make_bind("bind " + path, ec);
+    // The file is this listener's from here on: remove_file() tells by these.
+    struct stat st {};
+    if (::lstat(path.c_str(), &st) != 0) return fail("bind", errno);
+    dev = st.st_dev;
+    ino = st.st_ino;
+    pid = ::getpid();
+    owned = true;
+    // Nobody can connect before listen(), whatever the umask left: the
+    // permissions are in place when the first connection is possible.
+    if (spec.group >= 0 && ::lchown(path.c_str(), static_cast<uid_t>(-1), static_cast<gid_t>(spec.group)) != 0)
+      return fail("chown", errno);
+    if (::chmod(path.c_str(), static_cast<mode_t>(spec.mode)) != 0) return fail("chmod", errno);
+    // chmod() follows a symbolic link: the path must still be the socket.
+    if (!is_own_file()) return fail("bind", EBUSY, "the path was replaced while the listener started");
+    acceptor.listen(spec.backlog > 0 ? spec.backlog : asio::socket_base::max_listen_connections, ec);
+    if (ec) return fail("listen", ec.value());
+    return {};
+  }
+
+  // A file is in the way. Only a socket that nobody listens on any more goes.
+  Error clear_stale() {
+    struct stat st {};
+    if (::lstat(path.c_str(), &st) != 0)
+      return errno == ENOENT ? Error{} : in_the_way(errno, std::strerror(errno));
+    if (!S_ISSOCK(st.st_mode)) return in_the_way(EEXIST, "the path exists and is not a socket");
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return in_the_way(errno, std::strerror(errno));
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, path.data(), path.size());
+    ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL, 0) | O_NONBLOCK);  // a full queue must not block: it is in use
+    const bool refused = ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 && errno == ECONNREFUSED;
+    ::close(fd);
+    // Connected, queued, or no way to tell (no permission): somebody may serve it.
+    if (!refused) return in_the_way(EADDRINUSE, "another process listens on the socket");
+    const uid_t me = ::geteuid();
+    if (st.st_uid != me && me != 0)
+      return in_the_way(EADDRINUSE, "a socket of another user is left there; remove it");
+    if (::unlink(path.c_str()) != 0 && errno != ENOENT) return in_the_way(errno, std::strerror(errno));
+    return {};
+  }
+
+  Error in_the_way(int err, const std::string& why) const {
+    return Error{ErrorKind::bind, "bind " + path + ": " + why, ErrorDetail::none, err};
+  }
+  // After bind(): the file goes again.
+  Error fail(const char* step, int err, const char* why = nullptr) {
+    remove_file();
+    return Error{ErrorKind::bind, std::string(step) + " " + path + ": " + (why ? why : std::strerror(err)),
+                 ErrorDetail::none, err};
+  }
+
+  bool is_own_file() const {
+    struct stat st {};
+    return ::lstat(path.c_str(), &st) == 0 && S_ISSOCK(st.st_mode) && st.st_dev == dev && st.st_ino == ino;
+  }
+  // Removes the socket file, once, and only the one bind() made: not what
+  // somebody put there since, and not in a fork() child, whose parent still
+  // listens on it. Any thread.
+  void remove_file() {
+    if (!owned || pid != ::getpid() || removed.exchange(true)) return;
+    if (is_own_file()) ::unlink(path.c_str());
+  }
+
+  IoThread& io;
+  protocol::acceptor acceptor;
+  std::shared_ptr<ServerCore> core;
+  uint32_t id = 0;
+  std::string path;
+  dev_t dev = 0;
+  ino_t ino = 0;
+  pid_t pid = 0;
+  bool owned = false;  // bind() made the file
+  std::atomic<bool> removed{false};
+#endif
+};
+
+// `done` runs when the last holder lets go of this: each listener's thread
+// once it closed its socket (at once if the thread is stopped and refuses the
+// task: ~Server closes the socket then), and Server::drain().
+struct Server::Finish {
+  explicit Finish(std::function<void()> f) : done(std::move(f)) {}
+  void release() {
+    if (left.fetch_sub(1) == 1 && done) std::exchange(done, {})();
+  }
+  // For a listener to hold until it is closed; null in a fork() child, which
+  // has no thread to wait for.
+  static std::shared_ptr<void> token(const std::shared_ptr<Finish>& finish, const Engine& engine) {
+    if (engine.inherited()) return nullptr;
+    finish->left.fetch_add(1);
+    return {finish.get(), [finish](void*) { finish->release(); }};
+  }
+  std::function<void()> done;
+  std::atomic<size_t> left{1};  // Server::drain()
+};
+
 Server::Server(std::shared_ptr<Engine> engine, ServerConfig cfg, RequestHandler handler)
     : core_(std::make_shared<ServerCore>(std::move(engine), std::move(cfg), std::move(handler))) {}
 
@@ -278,6 +488,16 @@ Server::~Server() {
       lp->acceptor.close(e);
     });
   }
+#if defined(ASIO_HAS_LOCAL_SOCKETS)
+  for (auto& l : unix_listeners_) {
+    l->remove_file();
+    auto lp = l;
+    l->io.try_submit([lp = std::move(lp)] {
+      asio::error_code e;
+      lp->acceptor.close(e);
+    });
+  }
+#endif
 }
 
 namespace {
@@ -385,7 +605,79 @@ void Server::start() {
       if (auto lp = weak.lock()) lp->accept();
     });
   for (auto& h : h3_listeners_) h->start();
+#if defined(ASIO_HAS_LOCAL_SOCKETS)
+  std::lock_guard lk(unix_mu_);
+  started_ = true;
+  for (auto& l : unix_listeners_)
+    l->io.submit([weak = std::weak_ptr<UnixListener>(l)] {
+      if (auto lp = weak.lock()) lp->accept();
+    });
+#endif
 }
+
+#if defined(ASIO_HAS_LOCAL_SOCKETS)
+Error Server::listen_unix(const UnixListenSpec& spec, uint32_t& id) {
+  if (spec.path.empty() || spec.path.front() != '/' || spec.path.find('\0') != std::string::npos)
+    return Error::make(ErrorKind::invalid, "a Unix socket needs an absolute path");
+  if (spec.path.size() >= sizeof(sockaddr_un{}.sun_path))
+    return Error::make(ErrorKind::invalid, "Unix socket path is longer than " +
+                                               std::to_string(sizeof(sockaddr_un{}.sun_path) - 1) + " bytes: " + spec.path);
+  if (spec.mode & ~0777u) return Error::make(ErrorKind::invalid, "Unix socket mode must be permission bits (0o777)");
+  std::lock_guard lk(unix_mu_);
+  // stop() sets this before it takes the lock for the listeners: seeing it
+  // false here means stop() will close this one, too.
+  if (stopped_.load()) return Error::make(ErrorKind::closed, "the server is stopped");
+  for (auto& l : unix_listeners_)
+    if (l->path == spec.path)
+      return Error{ErrorKind::bind, "bind " + spec.path + ": this server listens on the socket already",
+                   ErrorDetail::none, EADDRINUSE};
+  auto l = std::make_shared<UnixListener>(core_->engine->at(listeners_.size() + next_unix_id_), core_);
+  if (Error e = l->open(spec)) return e;
+  id = l->id = next_unix_id_++;
+  unix_listeners_.push_back(l);
+  if (started_)
+    l->io.submit([weak = std::weak_ptr<UnixListener>(l)] {
+      if (auto lp = weak.lock()) lp->accept();
+    });
+  return {};
+}
+
+bool Server::close_unix(uint32_t id, double grace, std::function<void()> done) {
+  std::shared_ptr<UnixListener> l;
+  {
+    std::lock_guard lk(unix_mu_);
+    auto it = std::find_if(unix_listeners_.begin(), unix_listeners_.end(), [id](auto& u) { return u->id == id; });
+    if (it != unix_listeners_.end()) {
+      l = std::move(*it);
+      unix_listeners_.erase(it);
+    }
+  }
+  if (!l) {
+    if (done) done();
+    return false;
+  }
+  l->remove_file();  // nobody finds the socket any more; what waits in its queue is dropped below
+  core_->drain_listener(id);
+  auto finish = std::make_shared<Finish>(std::move(done));
+  l->io.try_submit([lp = std::move(l), token = Finish::token(finish, *core_->engine)]() mutable {
+    asio::error_code ec;
+    lp->acceptor.close(ec);
+    lp.reset();
+    token.reset();  // last: what `done` wakes up may destroy the server
+  });
+  drain(id, grace, std::move(finish));
+  return true;
+}
+#else
+Error Server::listen_unix(const UnixListenSpec&, uint32_t&) {
+  return Error::make(ErrorKind::invalid, "Unix domain sockets are not available on this platform");
+}
+
+bool Server::close_unix(uint32_t, double, std::function<void()> done) {
+  if (done) done();
+  return false;
+}
+#endif
 
 Error Server::set_tls(const std::vector<ListenerTls>& contexts) {
   if (contexts.size() != listen_calls_)
@@ -411,33 +703,36 @@ void Server::stop(double grace, std::function<void()> done) {
     return;
   }
   core_->draining.store(true);
-  // `done` runs when the last holder lets go of this: each listener's thread
-  // once it closed its socket (at once if the thread is stopped and refuses the
-  // task: ~Server closes the socket then), and `fire` below.
-  struct Finish {
-    explicit Finish(std::function<void()> f) : done(std::move(f)) {}
-    void release() {
-      if (left.fetch_sub(1) == 1 && done) std::exchange(done, {})();
-    }
-    std::function<void()> done;
-    std::atomic<size_t> left{1};  // `fire`
-  };
   auto finish = std::make_shared<Finish>(std::move(done));
-  auto listener_token = [&]() -> std::shared_ptr<void> {
-    if (core_->engine->inherited()) return nullptr;  // fork() child: no thread to wait for
-    finish->left.fetch_add(1);
-    return {finish.get(), [finish](void*) { finish->release(); }};
-  };
   for (auto& l : listeners_) {
-    l->io.try_submit([lp = l, token = listener_token()]() mutable {
+    l->io.try_submit([lp = l, token = Finish::token(finish, *core_->engine)]() mutable {
       asio::error_code ec;
       lp->acceptor.close(ec);
       lp.reset();
       token.reset();  // last: what `done` wakes up may destroy the server
     });
   }
-  for (auto& h : h3_listeners_) h->stop(listener_token());
+  for (auto& h : h3_listeners_) h->stop(Finish::token(finish, *core_->engine));
+#if defined(ASIO_HAS_LOCAL_SOCKETS)
+  std::vector<std::shared_ptr<UnixListener>> closing;
+  {
+    std::lock_guard lk(unix_mu_);  // listen_unix() refuses from here on
+    closing.swap(unix_listeners_);
+  }
+  for (auto& l : closing) {
+    l->remove_file();
+    l->io.try_submit([lp = std::move(l), token = Finish::token(finish, *core_->engine)]() mutable {
+      asio::error_code ec;
+      lp->acceptor.close(ec);
+      lp.reset();
+      token.reset();
+    });
+  }
+#endif
+  drain(0, grace, std::move(finish));
+}
 
+void Server::drain(uint32_t listener, double grace, std::shared_ptr<Finish> finish) {
   struct StopState {
     std::mutex mu;
     bool fired = false;
@@ -451,7 +746,7 @@ void Server::stop(double grace, std::function<void()> done) {
   // Cancels the grace timer and clears the idle callback so nothing keeps
   // the ServerCore (and through it the Engine) alive afterwards. It may run
   // after the core is gone (grace timer), so it holds nothing by reference.
-  auto fire = [st, finish, weak_core, weak_engine] {
+  auto fire = [st, finish, weak_core, weak_engine, listener] {
     std::shared_ptr<asio::steady_timer> timer;
     {
       std::lock_guard lk(st->mu);
@@ -461,12 +756,12 @@ void Server::stop(double grace, std::function<void()> done) {
     }
     if (timer)
       if (auto engine = weak_engine.lock()) engine->at(0).submit([timer] { timer->cancel(); });
-    if (auto core = weak_core.lock()) core->set_idle_callback(nullptr);
+    if (auto core = weak_core.lock()) core->set_idle_callback(nullptr, listener);
     finish->release();
   };
-  core_->set_idle_callback(fire);
-  core_->broadcast(false);
-  if (core_->connection_count() == 0) {
+  core_->set_idle_callback(fire, listener);
+  core_->broadcast(false, listener);
+  if (core_->connection_count(listener) == 0) {
     fire();
     return;
   }
@@ -477,15 +772,15 @@ void Server::stop(double grace, std::function<void()> done) {
     st->timer = timer;
   }
   timer->expires_after(timer_duration(grace));
-  const bool armed = io.try_submit([timer, weak_core, fire] {
-    timer->async_wait([weak_core, fire](const asio::error_code& e) {
+  const bool armed = io.try_submit([timer, weak_core, fire, listener] {
+    timer->async_wait([weak_core, fire, listener](const asio::error_code& e) {
       if (e == asio::error::operation_aborted) return;
       auto core = weak_core.lock();
       if (!core) {
         fire();
         return;
       }
-      core->broadcast(true);
+      core->broadcast(true, listener);
       // Give force-closed connections a moment to unregister, then report.
       auto t2 = std::make_shared<asio::steady_timer>(core->engine->at(0).context(), std::chrono::milliseconds(50));
       t2->async_wait([t2, fire](const asio::error_code&) { fire(); });

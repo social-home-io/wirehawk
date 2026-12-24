@@ -369,6 +369,180 @@ system can't do it, the start fails with a `BindError`. If one of the addresses 
 bound, for example because the port is in use, the start fails. All of them get the same port, also with `port=0`, and
 `server.addresses` has one entry per `ListenConfig`.
 
+(unix-listeners)=
+### Unix domain sockets
+
+A running server can also listen on a Unix domain socket: for a supervisor,
+a sidecar or a reverse proxy on the same machine. `start_unix_listener()`
+adds the listener and `stop_unix_listener()` removes it, while the TCP
+listeners and their connections carry on untouched. The application, its
+middlewares, limits and timeouts are the same for all listeners.
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+from wirehawk.web import (
+    Application,
+    AsyncRequest,
+    AsyncServer,
+    HTTPForbidden,
+    Response,
+    UnixListenConfig,
+)
+
+app = Application()
+server = AsyncServer(app)
+local = None  # the Unix listener, once it runs
+
+
+@app.get("/internal/status")
+async def status(request: AsyncRequest) -> Response:
+    if request.listener is not local:
+        raise HTTPForbidden()
+    return Response(text="ok")
+
+
+async def main() -> None:
+    global local
+    await server.start()
+    try:
+        local = await server.start_unix_listener(
+            UnixListenConfig(path="/run/myapp/control.sock", mode=0o660, group="myapp-admin")
+        )
+        ...
+        await server.stop_unix_listener(local)  # the TCP listeners go on
+    finally:
+        await server.stop()  # also stops Unix listeners that still run
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk.web import (
+    Application,
+    HTTPForbidden,
+    Response,
+    SyncRequest,
+    SyncServer,
+    UnixListenConfig,
+)
+
+app = Application()
+server = SyncServer(app)
+local = None  # the Unix listener, once it runs
+
+
+@app.get("/internal/status")
+def status(request: SyncRequest) -> Response:
+    if request.listener is not local:
+        raise HTTPForbidden()
+    return Response(text="ok")
+
+
+def main() -> None:
+    global local
+    server.start()
+    try:
+        local = server.start_unix_listener(
+            UnixListenConfig(path="/run/myapp/control.sock", mode=0o660, group="myapp-admin")
+        )
+        ...
+        server.stop_unix_listener(local)  # the TCP listeners go on
+    finally:
+        server.stop()  # also stops Unix listeners that still run
+```
+
+:::
+::::
+
+Both methods work the same in both execution modes. `server.unix_listeners`
+lists the Unix listeners that run now.
+
+**Which listener a request came in on.** `request.listener` is a `Listener`
+that the server records when it accepts the connection. No header, address or
+proxy setting changes it. For a Unix listener it is the very object that
+`start_unix_listener()` returned, so `request.listener is local` is true for
+its requests only. `request.listener.kind` is `ListenerKind.UNIX` or
+`ListenerKind.IP` (TCP and QUIC), and `request.listener.path` the socket file.
+wirehawk only reports the listener: whether a request is allowed stays your
+application's decision, and a Unix listener skips no check. Authentication,
+`networks`, CORS and the limits apply as on TCP.
+
+**Addresses.** A Unix peer has no IP address. Where one is expected,
+`request.remote_address` and `request.client_ip` are `::`, the unspecified
+address, which no TCP client has. So:
+
+- `networks` on a route or the application refuses Unix requests unless the
+  list contains `::/128`.
+- A reverse proxy that connects over the socket is trusted like any other
+  proxy: with `trusted_proxies=["::/128"]` its `X-Forwarded-For` gives
+  `request.client_ip`. Without it, forwarding headers on the socket are not believed.
+- All Unix clients are one client to a rate limiter or ban list keyed by
+  `client_network`. Key by something else for them, or leave them out.
+- `ServerLimits.max_connections` counts Unix connections;
+  `max_connections_per_client` does not apply to them.
+
+**Permissions.** Who may connect is decided by the socket file's permissions
+and those of its directory. `mode` is set explicitly, whatever the umask, and
+is in place before the first connection is possible.
+
+| `UnixListenConfig` | Default | |
+|---|---|---|
+| `path` | required | The socket file, as an absolute path of at most about 100 bytes. The directory must exist. |
+| `mode` | `0o600` | Permission bits. Connecting needs write permission: `0o600` is the server's user only, `0o660` adds `group`, `0o666` is everybody who can reach the directory. |
+| `group` | `None` | A group name or id that gets the file. The process must be a member of it, or root. `None` keeps the process's group. |
+| `backlog` | `1024` | As for `ListenConfig`. |
+
+Put the socket in a directory that only the service can write to, such as a
+`RuntimeDirectory=` of systemd: whoever can write to the directory can replace
+the file, and some systems ignore the permissions of the socket file itself.
+
+**The socket file.** The server creates it and removes it when the listener
+stops, with `stop_unix_listener()`, `stop()` or when the server object goes
+away. It removes only the file it created: if something else is at the path by
+then, that stays. A worker process after `fork()` never removes its parent's
+socket. If the path exists when the listener starts:
+
+| At the path | Result |
+|---|---|
+| a socket that another process listens on | `BindError`, `errno.EADDRINUSE` |
+| a socket nobody listens on (left by a crash), owned by the server's user | replaced |
+| such a socket of another user (unless the server runs as root) | `BindError`, `errno.EADDRINUSE` |
+| any other file, directory or symbolic link | `BindError`, `errno.EEXIST`; it is never removed |
+
+A missing directory gives `ENOENT`, a missing permission `EACCES` or `EPERM`.
+A failed start leaves no file behind and the server as it was.
+
+**Stopping.** `stop_unix_listener(listener, grace=...)` stops accepting and
+removes the file at once, then waits up to `grace` seconds (default
+`ServerTimeouts.shutdown_grace`) for the requests on the listener's
+connections. Idle connections close at once, WebSockets get a close frame
+(1001), and connections still open after `grace` are closed. It returns when
+they are gone. Lifecycle hooks do not run: they belong to the server. Calling
+it again, or after `stop()`, does nothing. A handler that came in on the
+listener may stop it, but waits for its own request then: it gets the whole
+`grace` and loses its connection.
+
+**Limits.**
+
+- A Unix listener serves plaintext HTTP/1.1 and, with `HTTP2Config.cleartext`,
+  HTTP/2 with prior knowledge. There is no TLS and no HTTP/3 on it.
+- It needs a running server: `start_unix_listener()` raises `RuntimeError`
+  before `start()` returned (also in a startup hook) and after `stop()`. The
+  listeners end with the server; start them again after a restart.
+- It needs one process. In a worker of `WorkersConfig.processes > 1` it raises
+  `RuntimeError`, because one socket file cannot be shared by processes that
+  each bind for themselves.
+- Linux abstract sockets (a name that starts with a NUL byte) are not supported.
+- On a platform without Unix domain sockets it raises `NotImplementedError`.
+- The wirehawk client does not connect to Unix sockets.
+
 ## Running the server
 
 `app.run()` (or `run_app(app)`) serves until SIGINT or SIGTERM and is the
