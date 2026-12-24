@@ -148,15 +148,16 @@ async def test_a_request_to_another_server_takes_the_slot_of_a_race_async(serve,
                 end.set()
 
 
-def udp_sockets() -> int:
-    """How many this process has open."""
-    count = 0
+def udp_sockets() -> set[str]:
+    """Those that this process has open. (Of an earlier test one may still be about to close.)"""
+    found = set()
     for fd in os.listdir("/proc/self/fd"):
         with contextlib.suppress(OSError):
-            if os.readlink(f"/proc/self/fd/{fd}").startswith("socket:"):
+            if (name := os.readlink(f"/proc/self/fd/{fd}")).startswith("socket:"):
                 with socket.socket(fileno=os.dup(int(fd))) as s:
-                    count += s.type == socket.SOCK_DGRAM and s.family in (socket.AF_INET, socket.AF_INET6)
-    return count
+                    if s.type == socket.SOCK_DGRAM and s.family in (socket.AF_INET, socket.AF_INET6):
+                        found.add(name)
+    return found
 
 
 def until(condition: Any, seconds: float = 5) -> None:
@@ -184,12 +185,12 @@ def test_a_race_that_gave_way_leaves_nothing_behind_sync(serve, pki):
             before = udp_sockets()
             c.get(url + "/")
             with c.stream("GET", url + "/stream"):
-                until(lambda: udp_sockets() == before + 1)
+                until(lambda: len(udp_sockets() - before) == 1)
             pool = pool_of(c)
             until(lambda: pool.connection_count == 1)  # not read: that closed the connection. Only the race
             with c.stream("GET", other.url() + "/stream"), c.stream("GET", other.url() + "/stream"):
                 assert (pool.connection_count, pool.origins) == (2, 1)
-                until(lambda: udp_sockets() == before, 1)
+                until(lambda: udp_sockets() <= before, 1)
                 other_end.set()
             end.set()
 
@@ -202,12 +203,12 @@ async def test_a_race_that_gave_way_leaves_nothing_behind_async(serve, pki):
             before = udp_sockets()
             await c.get(url + "/")
             async with c.stream("GET", url + "/stream"):
-                await until_async(lambda: udp_sockets() == before + 1)
+                await until_async(lambda: len(udp_sockets() - before) == 1)
             pool = pool_of(c)
             await until_async(lambda: pool.connection_count == 1)
             async with c.stream("GET", other.url() + "/stream"), c.stream("GET", other.url() + "/stream"):
                 assert (pool.connection_count, pool.origins) == (2, 1)
-                await until_async(lambda: udp_sockets() == before, 1)
+                await until_async(lambda: udp_sockets() <= before, 1)
                 other_end.set()
             end.set()
 
@@ -219,8 +220,8 @@ def test_closing_the_client_ends_the_race_sync(serve, pki):
         with SyncClient(config=config(pki)) as c:
             for _ in range(2):
                 c.get(url + "/")
-            until(lambda: udp_sockets() == before + 1)
-        until(lambda: udp_sockets() == before, 1)
+            until(lambda: len(udp_sockets() - before) == 1)
+        until(lambda: udp_sockets() <= before, 1)
 
 
 @LINUX
@@ -230,8 +231,8 @@ async def test_closing_the_client_ends_the_race_async(serve, pki):
         async with AsyncClient(config=config(pki)) as c:
             for _ in range(2):
                 await c.get(url + "/")
-            await until_async(lambda: udp_sockets() == before + 1)
-        await until_async(lambda: udp_sockets() == before, 1)
+            await until_async(lambda: len(udp_sockets() - before) == 1)
+        await until_async(lambda: udp_sockets() <= before, 1)
 
 
 @pytest.mark.parametrize("limit", LIMITS)
@@ -262,12 +263,12 @@ def test_a_race_that_gave_way_is_tried_again_sync(serve, pki):
         before = udp_sockets()
         c.get(url + "/")
         with c.stream("GET", url + "/stream") as held:
-            until(lambda: udp_sockets() == before + 1)
+            until(lambda: len(udp_sockets() - before) == 1)
             c.get(url + "/")  # takes the slot of the race
-            until(lambda: udp_sockets() == before)
+            until(lambda: udp_sockets() <= before)
             end.set()
             held.read()
-        until(lambda: c.get(url + "/").is_success and udp_sockets() == before + 1)
+        until(lambda: c.get(url + "/").is_success and len(udp_sockets() - before) == 1)
 
 
 @LINUX
@@ -277,13 +278,13 @@ async def test_a_race_that_gave_way_is_tried_again_async(serve, pki):
             before = udp_sockets()
             await c.get(url + "/")
             async with c.stream("GET", url + "/stream") as held:
-                await until_async(lambda: udp_sockets() == before + 1)
+                await until_async(lambda: len(udp_sockets() - before) == 1)
                 await c.get(url + "/")
-                await until_async(lambda: udp_sockets() == before)
+                await until_async(lambda: udp_sockets() <= before)
                 end.set()
                 await held.read()
             async with asyncio.timeout(5):
-                while udp_sockets() == before:
+                while udp_sockets() <= before:
                     await c.get(url + "/")
 
 
@@ -326,8 +327,9 @@ async def test_an_idle_connection_makes_room_for_the_race_async(serve, pki, limi
 BEFORE = pytest.mark.parametrize(("limit", "requests"), [(1, 3), (0, 1)], ids=["limit-of-1", "no-limit"])
 
 
-def expiring(pki: Any, limit: int) -> ClientConfig:
-    return replace(config(pki), limits=Limits(pool_shards=1, max_connections=limit, keepalive_expiry=0.3))
+def expiring(pki: Any, limit: int, per_host: int = 0) -> ClientConfig:
+    limits = Limits(pool_shards=1, max_connections=limit, max_connections_per_host=per_host, keepalive_expiry=0.3)
+    return replace(config(pki), limits=limits)
 
 
 @BEFORE
@@ -421,6 +423,45 @@ async def test_a_request_with_less_time_joins_the_dial_async(serve, pki, limit, 
             assert r.http_version == (await first).http_version == "HTTP/1.1"
 
 
+def test_a_request_for_its_own_connection_joins_no_dial_sync(serve, pki):
+    """It waits for the slot of the first one: ``pool`` counts and not yet ``connect``."""
+    with silent_http3(serve, pki) as (url, end), SyncClient(config=expiring(pki, 0, per_host=1)) as c:
+        c.get(url + "/")
+        until(lambda: not pool_of(c).connection_count)
+
+        def later() -> Any:
+            time.sleep(0.1)  # the first one is still being dialled for
+            return c.get(url + "/", fresh_connection=True, timeout=Timeout(connect=0.3, pool=20))
+
+        first = Timeout(connect=2, pool=20)
+        with ThreadPoolExecutor(1) as threads:
+            second = threads.submit(later)
+            with c.stream("GET", url + "/stream", fresh_connection=True, timeout=first) as r:
+                time.sleep(0.6)
+                end.set()
+                r.read()
+            assert second.result().http_version == "HTTP/1.1"
+
+
+async def test_a_request_for_its_own_connection_joins_no_dial_async(serve, pki):
+    with silent_http3(serve, pki) as (url, end):
+        async with AsyncClient(config=expiring(pki, 0, per_host=1)) as c:
+            await c.get(url + "/")
+            await until_async(lambda: not pool_of(c).connection_count)
+
+            async def later() -> Any:
+                await asyncio.sleep(0.1)
+                return await c.get(url + "/", fresh_connection=True, timeout=Timeout(connect=0.3, pool=20))
+
+            second = asyncio.create_task(later())
+            first = Timeout(connect=2, pool=20)
+            async with c.stream("GET", url + "/stream", fresh_connection=True, timeout=first) as r:
+                await asyncio.sleep(0.6)
+                end.set()
+                await r.read()
+            assert (await second).http_version == "HTTP/1.1"
+
+
 def test_no_request_waits_for_http3_between_two_races_sync(serve, pki):
     """There is a TCP connection, so HTTP/3 is tried in the background only, also after a race gave way."""
     with silent_http3(serve, pki) as (url, end), SyncClient(config=config(pki, max_connections_per_host=2)) as c:
@@ -457,7 +498,7 @@ def test_a_dial_that_timed_out_leaves_nothing_behind_sync(serve, pki):
         c.get(url + "/")
         until(lambda: not pool_of(c).connection_count)
         assert c.get(url + "/").http_version == "HTTP/1.1"
-        until(lambda: udp_sockets() <= before, 1)  # (one of an earlier test may still have closed)
+        until(lambda: udp_sockets() <= before, 1)
 
 
 @LINUX
@@ -468,4 +509,4 @@ async def test_a_dial_that_timed_out_leaves_nothing_behind_async(serve, pki):
             await c.get(url + "/")
             await until_async(lambda: not pool_of(c).connection_count)
             assert (await c.get(url + "/")).http_version == "HTTP/1.1"
-            await until_async(lambda: udp_sockets() <= before, 1)  # (one of an earlier test may still have closed)
+            await until_async(lambda: udp_sockets() <= before, 1)

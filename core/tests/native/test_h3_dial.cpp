@@ -34,7 +34,8 @@ void test_a_dial_without_an_answer(IoThread& io, const std::shared_ptr<TlsContex
   });
   H3CHECK(dial.give_up && dial.hurry);
   char packet[2048];
-  if (how != End::hurry) silent.receive(asio::buffer(packet));  // it is on its way
+  asio::ip::udp::endpoint client;
+  if (how != End::hurry) silent.receive_from(asio::buffer(packet), client);  // it is on its way
   io.submit([&] {
     if (how == End::give_up) dial.give_up();
     if (how == End::hurry || how == End::hurry_later) dial.hurry(0.3);
@@ -46,9 +47,19 @@ void test_a_dial_without_an_answer(IoThread& io, const std::shared_ptr<TlsContex
     if (ready) H3CHECK(ended.get().detail == ErrorDetail::connect_timeout);
     H3CHECK(Clock::now() - start >= std::chrono::milliseconds(290));
   }
-  // The connection too, which has the callback: no closing period.
   for (int i = 0; i < 1000 && !callback_alive.expired(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
   H3CHECK(callback_alive.expired());
+  // The socket too: no closing period. Then the system refuses what is sent to it.
+  if (how == End::hurry) silent.receive_from(asio::buffer(packet), client);
+  silent.connect(client);
+  bool refused = false;
+  for (int i = 0; i < 100 && !refused; ++i) {
+    asio::error_code ec;
+    silent.send(asio::buffer("?", 1), 0, ec);
+    refused = ec == asio::error::connection_refused;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  H3CHECK(refused);
   if (how == End::give_up) {
     bool called = true;
     try {

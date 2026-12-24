@@ -531,7 +531,9 @@ void Pool::serve(Host& h, bool race) {
                       advertised ? Dial::advertised : Dial::requested);
     }
     // A request that joins an advertised dial may have less time than those it was made for.
-    if (auto dial = h.h3_dials.find(g.pin); advertised && dial != h.h3_dials.end()) {
+    // (One that needs a connection of its own doesn't join: it waits for its own dial.)
+    const auto dial = advertised && multiplexed ? h.h3_dials.find(g.pin) : h.h3_dials.end();
+    if (dial != h.h3_dials.end()) {
       double shortest = 0;
       for (auto* m : members) {
         if (m->dialing) continue;  // counted when it joined
@@ -600,7 +602,7 @@ void Pool::open_connection(Host& h, const Origin& dial, double timeout, int vers
     assert(h3.give_up && h3.hurry);  // on the I/O thread
     // (It doesn't fail before this returns.)
     if (race) races_[key] = std::move(h3.give_up);
-    if (mode == Dial::advertised) h.h3_dials[dial.pin_id] = std::move(h3.hurry);
+    if (mode == Dial::advertised && !fresh) h.h3_dials[dial.pin_id] = std::move(h3.hurry);
     return;
   }
 
@@ -690,7 +692,7 @@ void Pool::on_connected(const std::string& key, const std::string& dial_pin, uin
     if (cp != h.connecting_by_pin.end() && --cp->second == 0) h.connecting_by_pin.erase(cp);
   }
   bool h3_auto = version == 13;  // HTTP/3 chosen through Alt-Svc
-  if (h3_auto && !race) h.h3_dials.erase(dial_pin);
+  if (h3_auto && !race) h.h3_dials.erase(dial_pin);  // (or that of requests which share theirs: it isn't shortened then)
   if (race) {  // (a dial for a request may end while the race goes on)
     h.h3_racing = false;
     h.race_pause = 0;
