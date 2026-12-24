@@ -128,6 +128,7 @@ class H2ClientConn final : public ClientConn {
   bool reading_ = false, writing_ = false, in_ng_ = false;
   bool closed_ = false, goaway_ = false, terminating_ = false, peer_settings_ = false;
   bool stalled_ = false;  // the server took nothing for as long as a request allows: no new ones
+  Clock::time_point moved_at_ = Clock::now();  // the server took something of a write
   bool closed_notified_ = false;
   size_t told_capacity_ = 0;  // capacity() when the owner heard of the last SETTINGS
   bool settings_due_ = false, peer_settings_told_ = false;
@@ -295,6 +296,7 @@ bool H2ClientConn::behind_write(const CStream& s) const {
 // The server takes what is being written: no body in it is stuck, and none
 // that only waits for its turn.
 void H2ClientConn::on_write_progress() {
+  moved_at_ = Clock::now();
   for (auto& [id, s] : streams_) {
     if (behind_write(*s)) s->pr->arm_deadline();
   }
@@ -627,15 +629,17 @@ void H2ClientConn::on_timeout(int32_t id) {
     if (pr->deadline.is_set()) return;  // the server took something for it since the last look
   }
   // Something it took would have moved the deadline. A body that waits only for
-  // its own window, or for an answer, says nothing about the connection.
+  // its own window, or for an answer, says nothing about the connection. It may
+  // wait behind a write for less than its timeout: its window opened only now.
   // After a failed write it takes no more requests anyway, and what it sent can still be read.
-  const bool stalled = !stalled_ && !write_error_ && (behind_write(*s) || (taken_ && s->sent_to > taken_->seen()));
+  const bool stalled = !stalled_ && !write_error_ && Clock::now() - moved_at_ >= timer_duration(pr->stall_timeout()) &&
+                       (behind_write(*s) || (taken_ && s->sent_to > taken_->seen()));
   if (stalled) stalled_ = true;  // before the stream ends: a request that waits for its place must not get it
   s->pr = nullptr;
   pr->fail(pr->timeout_error());
   reset_stream(id, NGHTTP2_CANCEL);
-  if (stalled) notify_changed(false);
   if (stalled_) maybe_finish();
+  if (stalled) notify_changed(false);  // unless it has closed: the pool knows that
 }
 
 // =========================================================== stream events
@@ -718,7 +722,14 @@ void H2ClientConn::on_headers_done(CStream* s, bool end_stream) {
         if (auto c = weak.lock()) c->release(id);
       });
       pr->set_on_cancel([weak, id] {
-        if (auto c = weak.lock()) c->reset_stream(id, NGHTTP2_CANCEL);
+        auto c = weak.lock();
+        if (!c) return;
+        c->reset_stream(id, NGHTTP2_CANCEL);
+        // The reset may never go out, and then nothing else ends the stream.
+        auto* st = c->stalled_ ? c->find(id) : nullptr;
+        if (!st || !st->pr) return;
+        std::exchange(st->pr, nullptr)->fail(Error::make(ErrorKind::cancelled, "response stream closed"));
+        c->maybe_finish();
       });
     }
   });

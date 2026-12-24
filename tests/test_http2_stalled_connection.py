@@ -80,15 +80,15 @@ class Server:
 
     def stall(self, conn: socket.socket, h2: H2Connection, ticks: list[int]) -> None:
         """Reads nothing, but goes on with what it sends."""
-        while ticks and not self.release.wait(0.05):
-            for stream in ticks:
-                h2.send_data(stream, b".")
-            conn.sendall(h2.data_to_send())
-        for stream in ticks:
-            h2.send_data(stream, b"last", end_stream=True)
-        conn.sendall(h2.data_to_send())
         # A closed client answers what is sent to it with a reset. The ping is no part of the test.
         with contextlib.suppress(OSError):
+            while ticks and not self.release.wait(0.05):
+                for stream in ticks:
+                    h2.send_data(stream, b".")
+                conn.sendall(h2.data_to_send())
+            for stream in ticks:
+                h2.send_data(stream, b"last", end_stream=True)
+            conn.sendall(h2.data_to_send())
             while not self.over.wait(0.05):
                 h2.ping(b"12345678")
                 conn.sendall(h2.data_to_send())
@@ -222,22 +222,49 @@ async def test_a_response_goes_on_after_a_stalled_upload_async(server: Server) -
         with pytest.raises(WriteTimeout):
             await c.post(server.url + "/dead", content=bytes(10 * MIB))
         assert (await c.get(server.url + "/")).content == b"ok"
+        assert not await asyncio.to_thread(server.closed.acquire, timeout=0.3)
         server.release.set()
         assert b"".join([chunk async for chunk in chunks]).endswith(b"last")
         assert await asyncio.to_thread(server.closed.acquire, timeout=5)
     assert server.connections == 2
 
 
+#: An event stream: the server may be silent for as long as it likes.
+ENDLESS = Timeout(read=None, write=0.5)
+
+
+def test_a_response_that_the_caller_closes_after_a_stalled_upload_sync(server: Server) -> None:
+    """Nothing else is left on the connection then: it closes, and its place is free."""
+    with SyncClient(config=ONE, timeout=TIMEOUT) as c:
+        with c.stream("GET", server.url + "/ticks", timeout=ENDLESS) as ticks:
+            chunks = ticks.iter_bytes()
+            assert next(chunks).startswith(b"ok")
+            with pytest.raises(WriteTimeout):
+                c.post(server.url + "/dead", content=bytes(10 * MIB))
+        assert server.closed.acquire(timeout=5)
+        assert c.get(server.url + "/").content == b"ok"
+
+
+async def test_a_response_that_the_caller_closes_after_a_stalled_upload_async(server: Server) -> None:
+    async with AsyncClient(config=ONE, timeout=TIMEOUT) as c:
+        async with c.stream("GET", server.url + "/ticks", timeout=ENDLESS) as ticks:
+            chunks = ticks.iter_bytes()
+            assert (await anext(chunks)).startswith(b"ok")
+            with pytest.raises(WriteTimeout):
+                await c.post(server.url + "/dead", content=bytes(10 * MIB))
+        assert await asyncio.to_thread(server.closed.acquire, timeout=5)
+        assert (await c.get(server.url + "/")).content == b"ok"
+
+
 def test_a_stuck_stream_keeps_the_connection_sync(server: Server) -> None:
     """Its own window is closed: the server still takes everything else."""
-    with SyncClient(config=ONE, timeout=TIMEOUT) as c:
-        moving = threading.Thread(target=c.post, args=(server.url + "/moving",), kwargs={"content": bytes(8 * MIB)})
-        moving.start()
+    with SyncClient(config=ONE, timeout=TIMEOUT) as c, ThreadPoolExecutor(1) as threads:
+        moving = threads.submit(c.post, server.url + "/moving", content=bytes(8 * MIB))
         with pytest.raises(WriteTimeout):
             c.post(server.url + "/stuck", content=bytes(MIB))
-        assert moving.is_alive()
+        assert not moving.done()
         assert c.get(server.url + "/", timeout=5).content == b"ok"
-        moving.join()
+        assert moving.result().content == b"ok"
         with pytest.raises(WriteTimeout):  # and with nothing else going on
             c.post(server.url + "/stuck", content=bytes(MIB))
         assert c.get(server.url + "/").content == b"ok"
