@@ -455,15 +455,19 @@ class Request:
 
     @property
     def listener(self) -> Listener:
-        """The listener that accepted the connection: a Unix domain socket one, or the one for TCP and QUIC.
+        """The listener of the connection: a Unix domain socket or adopted one, or the one for TCP and QUIC.
 
-        The server sets it when it accepts the connection; no header and no
-        proxy setting changes it. ``request.listener is listener`` is true for
-        the requests of the ``listener`` that ``start_unix_listener()``
-        returned, and ``request.listener.kind`` tells a Unix domain socket
-        (:attr:`ListenerKind.UNIX`) from TCP and QUIC (:attr:`ListenerKind.IP`).
-        Its peer has no IP address: :attr:`remote_address` and
-        :attr:`client_ip` are ``::`` there.
+        The server sets it when it accepts the connection, or is handed it;
+        no header and no proxy setting changes it. ``request.listener is
+        listener`` is true for the requests of the ``listener`` that
+        ``start_unix_listener()`` or ``start_adopted_listener()`` returned,
+        and ``request.listener.kind`` tells a Unix domain socket
+        (:attr:`ListenerKind.UNIX`) and an adopted connection
+        (:attr:`ListenerKind.ADOPTED`) from TCP and QUIC
+        (:attr:`ListenerKind.IP`). The peer of a Unix domain socket has no IP
+        address: :attr:`remote_address` and :attr:`client_ip` are ``::``
+        there. On an adopted connection they are what ``adopt_connection()``
+        was told.
         """
         # The native connection carries the Listener object itself, from before its first request, and the
         # exchange keeps it: there is no table to look it up in, to grow, or to be behind a new connection.

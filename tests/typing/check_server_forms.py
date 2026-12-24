@@ -7,6 +7,7 @@ annotations that accept either form.
 
 from __future__ import annotations
 
+import socket
 from asyncio import AbstractEventLoop
 from collections.abc import Callable, Mapping
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
@@ -26,7 +27,9 @@ from wirehawk.testing import (
     WirehawkAsyncServerFactory,
     WirehawkSyncServerFactory,
 )
+from wirehawk.tls import TLSConfig
 from wirehawk.web import (
+    AdoptedListenConfig,
     Application,
     AsyncBanMiddleware,
     AsyncBodyPartReader,
@@ -84,6 +87,7 @@ def describe(request: Request) -> str:
     assert_type(request.listener, Listener)
     assert_type(request.listener.kind, ListenerKind)
     assert_type(request.listener.path, str | None)
+    assert_type(request.listener.name, str | None)
     return f"{request.method} {request.path} {request.content_length} {request.body_exists}"
 
 
@@ -107,6 +111,7 @@ def url_of(server: Server) -> list[BoundAddress]:
     assert_type(server.running, bool)
     server.request_stop()
     assert_type(server.unix_listeners, tuple[Listener, ...])
+    assert_type(server.adopted_listeners, tuple[Listener, ...])
     return server.addresses
 
 
@@ -310,6 +315,22 @@ async def async_server() -> None:
     assert_type(await server.stop_unix_listener(listener, grace=1.5), None)
     server.stop_unix_listener(listener)  # type: ignore[unused-coroutine]
     await server.start_unix_listener("/run/app.sock")  # type: ignore[arg-type]
+    cloud = await server.start_adopted_listener(AdoptedListenConfig(name="cloud", tls=TLSConfig(cert_file="c.pem")))
+    assert_type(cloud, Listener)
+    ours, theirs = socket.socketpair()
+    assert_type(await server.adopt_connection(cloud, theirs, remote_address="203.0.113.7"), None)
+    await server.adopt_connection(cloud, theirs, remote_address=IPv4Address("203.0.113.7"))
+    await server.adopt_connection(cloud, theirs, remote_address=IPv6Address("2001:db8::7"))
+    server.adopt_connection(cloud, theirs, remote_address="203.0.113.7")  # type: ignore[unused-coroutine]
+    await server.adopt_connection(cloud, theirs)  # type: ignore[call-arg]
+    await server.adopt_connection(cloud, theirs, "203.0.113.7")  # type: ignore[call-arg]
+    await server.adopt_connection(cloud, theirs.fileno(), remote_address="203.0.113.7")  # type: ignore[arg-type]
+    await server.adopt_connection(cloud, theirs, remote_address=b"203.0.113.7")  # type: ignore[arg-type]
+    assert_type(await server.stop_adopted_listener(cloud, grace=1.5), None)
+    server.stop_adopted_listener(cloud)  # type: ignore[unused-coroutine]
+    await server.start_adopted_listener("cloud")  # type: ignore[arg-type]
+    AdoptedListenConfig("cloud")  # type: ignore[call-arg]
+    del ours
     assert_type(await server.serve_forever(), None)
     assert_type(await server.run(), None)
     server.start()  # type: ignore[unused-coroutine]
@@ -326,6 +347,18 @@ def sync_server() -> None:
     assert_type(listener, Listener)
     assert_type(server.stop_unix_listener(listener, grace=1.5), None)
     server.stop_unix_listener("/run/app.sock")  # type: ignore[arg-type]
+    cloud = server.start_adopted_listener(AdoptedListenConfig(name="cloud"))
+    assert_type(cloud, Listener)
+    ours, theirs = socket.socketpair()
+    assert_type(server.adopt_connection(cloud, theirs, remote_address="203.0.113.7"), None)
+    server.adopt_connection(cloud, theirs, remote_address=IPv6Address("2001:db8::7"))
+    server.adopt_connection(cloud, theirs)  # type: ignore[call-arg]
+    server.adopt_connection(cloud, theirs, "203.0.113.7")  # type: ignore[call-arg]
+    server.adopt_connection(cloud, theirs.fileno(), remote_address="203.0.113.7")  # type: ignore[arg-type]
+    assert_type(server.stop_adopted_listener(cloud, grace=1.5), None)
+    server.stop_adopted_listener("cloud")  # type: ignore[arg-type]
+    server.start_adopted_listener(UnixListenConfig(path="/run/app.sock"))  # type: ignore[arg-type]
+    del ours
     assert_type(server.serve_forever(), None)
     assert_type(server.run(), None)
     assert_type(app.make_sync_server(), SyncServer)

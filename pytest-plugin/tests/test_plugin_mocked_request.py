@@ -128,6 +128,17 @@ def test_listener(make) -> None:
     with pytest.raises(TypeError, match="listener must be a Listener, not str"):
         make("GET", "/", listener="unix")
 
+    # An adopted listener's peer has the address that adopt_connection() was told: `remote`, as for TCP.
+    cloud = Listener(kind=ListenerKind.ADOPTED, name="cloud")
+    adopted = make("GET", "/", listener=cloud, remote="203.0.113.7")
+    assert adopted.listener is cloud
+    assert type(adopted.listener.kind) is ListenerKind and adopted.listener.kind is ListenerKind.ADOPTED
+    assert (adopted.listener.name, str(adopted.listener)) == ("cloud", "adopted:cloud")
+    assert adopted.remote_address == Address("203.0.113.7", 0)
+    assert str(adopted.client_ip) == "203.0.113.7"
+    assert make("GET", "/", listener=cloud).remote_address == Address("127.0.0.1", 0)  # not "::": that is a Unix peer
+    assert make("GET", "/", listener=Listener(kind=ListenerKind.ADOPTED, name="cloud")).listener is not cloud
+
 
 @pytest.mark.parametrize("make", [make_mocked_async_request, make_mocked_sync_request])
 def test_invalid_content_length_header_is_kept_for_the_code_under_test(make) -> None:
