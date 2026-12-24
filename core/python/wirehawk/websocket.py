@@ -161,8 +161,12 @@ def _canonical_origin(origin: str) -> str:
 
 def _normalize_origin(origin: str) -> str:
     value = _canonical_origin(origin)
-    if not _ORIGIN.fullmatch(value) or "*" in value:  # no patterns
+    if "*" in value:
+        raise ValueError(f"invalid origin {origin!r}: patterns are not supported, only '*' alone for every origin")
+    if not _ORIGIN.fullmatch(value):
         raise ValueError(f"invalid origin {origin!r}: expected scheme://host[:port]")
+    if not value.isascii():
+        raise ValueError(f"invalid origin {origin!r}: write the host as browsers send it (xn--...)")
     return value
 
 
@@ -207,7 +211,8 @@ class WebSocketConfig:
     #: ``:443`` for https are ignored on both sides). A handshake whose
     #: ``Origin`` header names another origin is refused with 403; requests
     #: without ``Origin`` (non-browser clients) are accepted. ``{"*"}`` allows
-    #: every origin. ``None`` (the default) does so in ``ServerConfig``, and in
+    #: every origin; there are no other patterns. Write a non-ASCII host as
+    #: browsers send it (``xn--...``). ``None`` (the default) does so in ``ServerConfig``, and in
     #: the config of one WebSocket it means what ``ServerConfig`` says.
     #: Browsers send cookies with cross-site WebSocket handshakes, so
     #: cookie-authenticated endpoints must set this or check
@@ -218,7 +223,7 @@ class WebSocketConfig:
         if self.allowed_origins is not None:
             if isinstance(self.allowed_origins, str):
                 raise TypeError("allowed_origins must be a collection of origins, not a string")
-            origins = frozenset(o if o == "*" else _normalize_origin(o) for o in self.allowed_origins)
+            origins = frozenset("*" if o.strip() == "*" else _normalize_origin(o) for o in self.allowed_origins)
             object.__setattr__(self, "allowed_origins", origins)
         for name in ("server_max_window_bits", "client_max_window_bits"):
             if not 9 <= getattr(self, name) <= 15:
@@ -272,6 +277,7 @@ class WebSocket:
     """
 
     __slots__ = (
+        "_aborted",
         "_closed_msg",
         "_closing",
         "_codec",
@@ -301,6 +307,7 @@ class WebSocket:
         #: The CLOSE message once delivered; later receives answer CLOSED.
         self._closed_msg: WSMessage | None = None
         self._closing = False  # close() started on this side
+        self._aborted = False
         self._ended_reads = 0  # receives answered CLOSING / CLOSED
         self._exception: BaseException | None = None
         #: The client's method that lets go of this socket, called once when it has ended.
@@ -311,21 +318,22 @@ class WebSocket:
     @property
     def closed(self) -> bool:
         """True once ``close()`` started, the peer closed, or the connection ended."""
-        return self._closing or self._closed_msg is not None or self._native.closed
+        return self._closing or self._aborted or self._closed_msg is not None or self._native.closed
 
     @property
     def close_code(self) -> int | None:
         """The close code (the peer's once its close frame arrived); ``None`` while open."""
         if self._closed_msg is not None:
             return self._closed_msg.close_code
-        return self._native.close_code or None
+        return self._native.close_code or (1006 if self._aborted else None)
 
     @property
     def close_reason(self) -> str | None:
         """The close reason matching ``close_code`` (the peer's, ours, or the failure); ``None`` while open."""
         if self._closed_msg is not None:
             return self._closed_msg.reason
-        return self._native.close_reason
+        reason = self._native.close_reason
+        return "" if reason is None and self._aborted else reason
 
     def exception(self) -> BaseException | None:
         """The error that ended or disturbed the session, or ``None``.
@@ -413,6 +421,10 @@ class AsyncWebSocket(WebSocket):
     their order. One task at a time receives.
     """
 
+    # Each method deletes its future at the end: the future holds the error, and
+    # the error's traceback the method's frame and those of its callers, which
+    # would stay until the garbage collector runs.
+
     __slots__ = ("_bridge", "_pending", "_waiting")
 
     def __init__(self, native: _core.WebSocket, bridge: LoopBridge, **kw: Any) -> None:
@@ -445,7 +457,10 @@ class AsyncWebSocket(WebSocket):
             # A concurrent receive: the native side reports the error.
             other = self._future()
             self._native.receive(self._bridge.native, other)
-            return self._note(WSMessage._from_native(await other))
+            try:
+                return self._note(WSMessage._from_native(await other))
+            finally:
+                del other
         fut = self._pending
         if fut is None:
             fut = self._pending = self._future()
@@ -471,6 +486,7 @@ class AsyncWebSocket(WebSocket):
             raise
         finally:
             self._waiting = False
+            del fut
         self._pending = None
         return self._note(WSMessage._from_native(raw))
 
@@ -489,7 +505,10 @@ class AsyncWebSocket(WebSocket):
         self._check_open()
         fut = self._future()
         self._native.send(opcode, data, self._bridge.native, fut)
-        await fut
+        try:
+            await fut
+        finally:
+            del fut
 
     async def send_text(self, data: str) -> None:
         await self._send(WSMsgType.TEXT, data)
@@ -524,24 +543,27 @@ class AsyncWebSocket(WebSocket):
         # Wake a receive() waiting in another task first (I/O-thread order):
         # it answers CLOSING, and the peer's close frame comes to the drain below.
         self._native.interrupt_receive()
+        fut = None
         try:
             fut = self._future()
             self._native.close(int(code), text, self._bridge.native, fut)
             await fut
             # Drain until the peer's close frame (bounded natively by close_timeout).
             while self._closed_msg is None:
-                drain = self._future()
-                self._native.receive(self._bridge.native, drain, drain=True)
-                msg = WSMessage._from_native(await drain)
+                fut = self._future()
+                self._native.receive(self._bridge.native, fut, drain=True)
+                msg = WSMessage._from_native(await fut)
                 if msg.type is WSMsgType.CLOSE:
                     self._closed_msg = msg
                 elif msg.type is WSMsgType.ERROR:
                     break
         finally:
+            del fut
             self._ended()
 
     def abort(self) -> None:
         """Drop the connection at once (no closing handshake)."""
+        self._aborted = True
         self._native.abort()
         self._ended()
 
@@ -652,6 +674,7 @@ class SyncWebSocket(WebSocket):
 
     def abort(self) -> None:
         """Drop the connection at once (no closing handshake)."""
+        self._aborted = True
         self._native.abort()
         self._ended()
 

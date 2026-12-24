@@ -190,6 +190,14 @@ waiting for it. There is no way to await shutdown completion. Closing a pool
 cancels in-flight requests and makes its clients report `is_closed`. An unclosed
 pool emits a `ResourceWarning` when garbage-collected.
 
+A request that is under way when its pool is closed (that of a client without
+`pool=` closes with it) raises `ConnectionClosedError` while it waits for a
+connection, connects or waits for a retry, and `RequestCancelledError` once it
+was handed to a connection. Closing a borrowing client doesn't interrupt what
+it has handed to the pool, but a retry, redirect or authentication round that
+would follow raises `ConnectionClosedError`. A closed client raises
+`RuntimeError` for new requests.
+
 Set transport options on the pool. Use `wirehawk.ConnectionPoolOptions` to
 type a dictionary of keyword arguments for the constructor. Clients inherit
 them unless you supply a full `ClientConfig`, in which case the transport
@@ -318,7 +326,8 @@ streams, set `Limits(pool_shards=1)` to keep all connections on one thread.
 
 - `write` is the longest time in which the server takes nothing of the request,
   not the whole upload. Then `WriteTimeout` is raised. An interim response such
-  as 103 doesn't extend it.
+  as 103 doesn't extend it. An upload that waits for its turn on a shared HTTP/2
+  connection isn't timed out while the server takes what is ahead of it.
 - `read` is the longest gap between response bytes, not the whole download. It
   starts once the request with its body is sent. Then `ReadTimeout` is raised.
 - If the server answers before it has taken the whole body, each stall until the

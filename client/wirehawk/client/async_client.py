@@ -78,8 +78,7 @@ class AsyncClient(Client):
         ``deadline`` (``Timeout.total``, as ``time.monotonic()``) bounds the
         exchange natively, and the retries and their backoff here.
         """
-        if self.is_closed:
-            raise RuntimeError("client is closed")
+        self._check_not_closed()
         bridge = self._loop_bridge()
         interceptor = _state.active
         if interceptor is not None and not interceptor._intercepts(self, request):
@@ -95,64 +94,71 @@ class AsyncClient(Client):
         native: NativeResponseLike
         backoff: Iterator[float] | None = None
         last: ConnectError | None = None  # kept as the cause when the deadline ends the retries
-        while True:
-            start = time.perf_counter()
-            try:
-                if deadline is not None:
-                    remaining = self._remaining(deadline, last)
-                if interceptor is None:
-                    if self._pinning:
-                        pin, opts = await self._connect_to(self._pool_for(request.url), request.url, args[-1], deadline)
-                        call = (*args[:-1], opts)
-                        if deadline is not None:
-                            call = self._with_total(call, self._remaining(deadline))
-                        fut = bridge.loop.create_future()
-                        # Chosen now, not before the lookup: others may have started since.
-                        pool = self._pool_for(request.url, stream, request.fresh_connection)
-                        handle = pool.request(*call, bridge.native, fut, connect_to=pin)
-                    else:
-                        fut = bridge.loop.create_future()
-                        call = args if deadline is None else self._with_total(args, remaining)
-                        pool = self._pool_for(request.url, stream, request.fresh_connection)
-                        handle = pool.request(*call, bridge.native, fut)
-                    try:
-                        if isinstance(request.content, UploadBody):
-                            upload = args[-2]
-                            assert isinstance(upload, _core.Upload)
-                            native = await request.content.exchange(upload, bridge, fut, deadline)
+        try:
+            while True:
+                start = time.perf_counter()
+                try:
+                    if deadline is not None:
+                        remaining = self._remaining(deadline, last)
+                    if interceptor is None:
+                        if self._pinning:
+                            pin, opts = await self._connect_to(self._pool_now(request), request.url, args[-1], deadline)
+                            call = (*args[:-1], opts)
+                            if deadline is not None:
+                                call = self._with_total(call, self._remaining(deadline))
+                            fut = bridge.loop.create_future()
+                            # Chosen now, not before the lookup: others may have started since.
+                            pool = self._pool_now(request, stream)
+                            handle = pool.request(*call, bridge.native, fut, connect_to=pin)
                         else:
-                            native = await fut
-                    except BaseException:
-                        handle.cancel()  # abandon it on the wire and free its pool slot
+                            fut = bridge.loop.create_future()
+                            call = args if deadline is None else self._with_total(args, remaining)
+                            pool = self._pool_now(request, stream)
+                            handle = pool.request(*call, bridge.native, fut)
+                        try:
+                            if isinstance(request.content, UploadBody):
+                                upload = args[-2]
+                                assert isinstance(upload, _core.Upload)
+                                native = await request.content.exchange(upload, bridge, fut, deadline)
+                            else:
+                                native = await fut
+                        except BaseException:
+                            handle.cancel()  # abandon it on the wire and free its pool slot
+                            raise
+                        finally:
+                            del fut  # it holds the error, whose traceback holds this frame
+                    elif deadline is None:
+                        self._check_not_closed()
+                        native = await interceptor._send_async(self, request, stream)
+                    else:
+                        self._check_not_closed()
+                        native = await self._intercept_with_deadline(interceptor, request, stream, remaining)
+                    break
+                except TotalTimeout as exc:
+                    if last is not None and exc.__cause__ is None:
+                        raise exc from last
+                    raise
+                except AddressBlockedError:
+                    raise  # a policy decision: retrying cannot change it
+                except ConnectError as exc:
+                    if isinstance(request.content, UploadBody) and request.content.started:
                         raise
-                elif deadline is None:
-                    native = await interceptor._send_async(self, request, stream)
-                else:
-                    native = await self._intercept_with_deadline(interceptor, request, stream, remaining)
-                break
-            except TotalTimeout as exc:
-                if last is not None and exc.__cause__ is None:
-                    raise exc from last
-                raise
-            except AddressBlockedError:
-                raise  # a policy decision: retrying cannot change it
-            except ConnectError as exc:
-                if isinstance(request.content, UploadBody) and request.content.started:
-                    raise
-                last = exc
-                if backoff is None:
-                    backoff = self._connect_backoff()
-                delay = next(backoff, None)
-                if delay is None:
-                    raise
-                if deadline is not None:
-                    delay = min(delay, max(0.0, deadline - time.monotonic()))
-                if isinstance(request.content, UploadBody):
-                    # A failed dial settles the native channel. The source
-                    # has not been touched, so retry with a fresh channel.
-                    request.content.used = False
-                    args = self._native_call(request, stream)
-                await asyncio.sleep(delay)
+                    if backoff is None:
+                        backoff = self._connect_backoff()
+                    delay = next(backoff, None)
+                    if delay is None:
+                        raise
+                    last = exc
+                    if deadline is not None:
+                        delay = min(delay, max(0.0, deadline - time.monotonic()))
+                    if isinstance(request.content, UploadBody):
+                        # A failed dial settles the native channel. The source
+                        # has not been touched, so retry with a fresh channel.
+                        request.content.used = False
+                        args = self._native_call(request, stream)
+                    await asyncio.sleep(delay)
+        finally:
+            del last  # its traceback, or that of its cause, holds this frame
         response = AsyncResponse(
             native, request, elapsed=time.perf_counter() - start, bridge=bridge, codec=self.config.json
         )
@@ -192,6 +198,8 @@ class AsyncClient(Client):
                     except asyncio.CancelledError:
                         handle.cancel()  # ends the lookup unless another request waits for it
                         raise
+                    finally:
+                        del fut
                     answer = self._native_answer(url, addresses, asked_ns - joined_age_ns)
             elif resolver is None:
                 cache = self._dns_cache
@@ -338,6 +346,8 @@ class AsyncClient(Client):
         except asyncio.CancelledError:
             handle.cancel()
             raise
+        finally:
+            del fut
         self._check_upgrade(response)
         handshake.check_subprotocol(native_ws, protocol)
         ws = AsyncWebSocket(native_ws, bridge, subprotocol=protocol, extensions=extensions, codec=self.config.json)

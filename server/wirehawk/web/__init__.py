@@ -17,11 +17,13 @@ from .config import (
     HTTP2Config,
     HTTP3Config,
     ListenConfig,
+    SecurityHeadersConfig,
     ServerConfig,
     ServerLimits,
     ServerTimeouts,
     WorkersConfig,
 )
+from .cors import CORSConfig
 from .exceptions import *  # noqa: F403
 from .exceptions import __all__ as _exceptions_all
 from .forms import FormData, UploadedFile
@@ -57,6 +59,7 @@ from .throttle import AsyncBanMiddleware, BanList, BanMiddleware, RateLimiter, S
 from .view import AsyncView, SyncView, View
 
 __all__ = [
+    "CORSConfig",
     "AccessLogConfig",
     "AccessLogFormatter",
     "AppKey",
@@ -103,6 +106,7 @@ __all__ = [
     "Route",
     "RouteTableDef",
     "Router",
+    "SecurityHeadersConfig",
     "Server",
     "ServerConfig",
     "ServerLimits",

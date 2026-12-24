@@ -24,6 +24,7 @@ from wirehawk.http.cookies import SameSite, SetCookie
 from wirehawk.json import JSONCodec, default_codec
 
 from ._fields import check_timeout
+from .cors import cors_policy
 from .exceptions import HTTPNotFound, HTTPRequestRangeNotSatisfiable
 
 if TYPE_CHECKING:
@@ -247,6 +248,18 @@ class StreamResponse:
             items.extend(("Set-Cookie", c.header_value()) for c in self._cookies.values())
         return items
 
+    def _head(self, request: Request) -> list[tuple[str, str]]:
+        """The headers to send as the answer to ``request``: with security and CORS policies applied.
+
+        They are not stored on the response, which other requests may share.
+        """
+        items = self._wire_headers()
+        preset = request.app.config.security_headers
+        if preset is not None:
+            items += preset._missing(items)
+        cors = cors_policy(request)
+        return items if cors is None else cors._apply(request, items)
+
     # ------------------------------------------------------------ on_response_prepare
     def _hooks_failed(self, request: Request) -> bool:
         """Whether this request's on_response_prepare step failed on this response."""
@@ -301,7 +314,7 @@ class StreamResponse:
         ch = self._channel = request._channel
         self._prepared = True
         try:
-            accepted = await ch.start(self.status, self._wire_headers(), self._write_timeout)
+            accepted = await ch.start(self.status, self._head(request), self._write_timeout)
         except WirehawkError:  # some are a ValueError as well
             raise
         except (TypeError, ValueError):  # an invalid head: nothing was sent
@@ -327,7 +340,7 @@ class StreamResponse:
         ch = self._channel = request._channel
         self._prepared = True
         try:
-            accepted = ch.start(self.status, self._wire_headers(), self._write_timeout)
+            accepted = ch.start(self.status, self._head(request), self._write_timeout)
         except WirehawkError:  # some are a ValueError as well
             raise
         except (TypeError, ValueError):  # an invalid head: nothing was sent
@@ -570,7 +583,7 @@ class Response(StreamResponse):
             return
         self._prepared = self._eof = True
         ch = request._channel
-        ch.respond(self.status, self._wire_headers(), self.body, self._write_timeout)
+        ch.respond(self.status, self._head(request), self.body, self._write_timeout)
 
     async def _send_async(self, request: AsyncRequest) -> None:
         if self._abort_started(request):
@@ -821,12 +834,14 @@ class FileResponse(StreamResponse):
         except asyncio.CancelledError:
             preparing.add_done_callback(_discard_prepared)
             raise
+        finally:
+            del preparing  # it holds the error, whose traceback holds this frame
         try:
             self.status = plan.status
             prep = request.app._response_prepare
             if prep is not None:  # the hooks see the final metadata (type, ETag, length, range)
                 await self._arun_hooks(prep, request)
-            status, headers = self.status, self._wire_headers()
+            status, headers = self.status, self._head(request)
             ch = request._channel
             if not self._claim(request):
                 return
@@ -866,7 +881,7 @@ class FileResponse(StreamResponse):
             prep = request.app._response_prepare
             if prep is not None:  # the hooks see the final metadata (type, ETag, length, range)
                 self._run_hooks(prep, request)
-            status, headers = self.status, self._wire_headers()
+            status, headers = self.status, self._head(request)
             ch = request._channel
             if not self._claim(request):
                 return
@@ -927,9 +942,12 @@ class _ExecutorFile:
         # A cancelled response must defer close until the outstanding read ends.
         task = self._loop.create_task(self._reader.read(n))
         self._pending = task
-        chunk = await asyncio.shield(task)
-        self._pending = None
-        return chunk
+        try:
+            return await asyncio.shield(task)
+        finally:
+            if task.done():
+                self._pending = None
+            del task  # it holds the error, whose traceback holds this frame
 
     async def close(self) -> None:
         f, self._file = self._file, None
