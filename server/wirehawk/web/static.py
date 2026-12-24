@@ -87,7 +87,7 @@ class StaticFiles:
             return FileResponse(self.resolve(tail), chunk_size=self.chunk_size)
         path, st = self._locate(tail)
         response = FileResponse(path, chunk_size=self.chunk_size)
-        response._found(request, st)  # this runs on a worker thread: sending it needs no other one
+        response._found(request, st)  # on a worker thread, as here, unless an async handler calls this
         return response
 
 

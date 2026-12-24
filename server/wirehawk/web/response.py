@@ -726,19 +726,22 @@ class FileResponse(StreamResponse):
         if chunk_size is not None:
             validate_chunk_size(chunk_size)
         self.chunk_size = chunk_size
-        #: For which ``path``, its ``stat()``, and maybe the whole content: see ``_found()``.
+        #: For the next send: which ``path``, its ``stat()``, and maybe the whole content (see ``_found()``).
         self._known: tuple[Path, os.stat_result, bytes | None] | None = None
 
     def _found(self, request: Request, st: os.stat_result) -> None:
         """Keep the ``stat()`` of ``path``, and read a small file now, on this worker thread.
 
-        The response is sent like any other, but without file system calls on the way. Middlewares may still
-        change it before that, so nothing else is decided here.
+        If that is all it takes to answer the request, the response is sent without file system calls on the
+        way, with the file as it was now. Middlewares may still change the response before that, so nothing
+        else is decided here.
         """
         data = None
         rh = request.headers
         if (
-            st.st_size <= min(self.INLINE_LIMIT, self._chunk_size(request))
+            # An async handler may call StaticFiles itself: its event loop must not wait for the read.
+            asyncio._get_running_loop() is None
+            and st.st_size <= min(self.INLINE_LIMIT, self._chunk_size(request))
             and request.method == "GET"
             and "if-none-match" not in rh  # most likely a 304
             and "if-modified-since" not in rh
@@ -753,10 +756,8 @@ class FileResponse(StreamResponse):
                 return  # it has changed since
         self._known = self.path, st, data
 
-    def _plan(self, request: Request) -> _FilePlan:
-        if self._known is not None:
-            st = self._known[1]
-        else:
+    def _plan(self, request: Request, st: os.stat_result | None = None) -> _FilePlan:
+        if st is None:
             try:
                 st = self.path.stat()
             except OSError as exc:
@@ -764,8 +765,7 @@ class FileResponse(StreamResponse):
         if not stat.S_ISREG(st.st_mode):
             raise HTTPNotFound()
         size = st.st_size
-        mtime = datetime.fromtimestamp(int(st.st_mtime), UTC)
-        etag = f'"{st.st_mtime_ns:x}-{size:x}"'
+        etag, mtime = _validators(st)
         if "content-type" not in self.headers:
             ctype, enc = mimetypes.guess_type(self.path.name)
             # A compressed file (foo.json.gz) is served as the archive it is:
@@ -779,17 +779,8 @@ class FileResponse(StreamResponse):
         self.headers.setdefault("Accept-Ranges", "bytes")
 
         rh = request.headers
-        inm = rh.get("if-none-match")
-        if inm is not None:
-            if inm.strip() == "*" or etag in (t.strip().removeprefix("W/") for t in inm.split(",")):
-                return _FilePlan(304)
-        elif (ims := rh.get("if-modified-since")) is not None:
-            try:
-                if mtime <= parsedate_to_datetime(ims):
-                    return _FilePlan(304)
-            except (TypeError, ValueError):
-                pass
-
+        if _not_modified(rh, etag, mtime):
+            return _FilePlan(304)
         rng = rh.get("range")
         if rng and self.status == 200 and _if_range_ok(rh.get("if-range"), etag, mtime):
             try:
@@ -822,25 +813,26 @@ class FileResponse(StreamResponse):
     def _chunk_size(self, request: Request) -> int:
         return self.chunk_size or request.app.config.file_chunk_size
 
-    def _at_hand(self, request: Request) -> tuple[_FilePlan | None, bytes | None, bool]:
-        """The plan, its body, and whether that is all: without file system calls, as far as ``_found()`` allows."""
-        if self._known is not None and self._known[0] is not self.path:
-            self._known = None  # another path was set since
-        if self._known is None:
-            return None, None, False
-        plan, content = self._plan(request), self._known[2]
-        if plan.status == 304 or request.method == "HEAD":
-            return plan, None, True
-        if content is None:
-            return plan, None, False
-        return plan, content[plan.offset : plan.offset + plan.length], True
+    def _at_hand(self, request: Request) -> tuple[_FilePlan, bytes | None] | None:
+        """The plan and its body from what ``_found()`` kept, or ``None`` if that isn't all it takes.
 
-    def _prepare_file(
-        self, request: Request, plan: _FilePlan | None = None
-    ) -> tuple[_FilePlan, bytes | None, BinaryIO | None]:
+        Never a part of it: the file may be another one by the time it is opened, so whoever opens it plans
+        anew. It counts once: a response that is sent again looks at the file again.
+        """
+        known, self._known = self._known, None
+        if known is None or known[0] is not self.path:  # (another path was set since)
+            return None
+        _, st, content = known
+        if content is None and request.method != "HEAD" and not _not_modified(request.headers, *_validators(st)):
+            return None
+        plan = self._plan(request, st)
+        if plan.status == 304 or content is None:
+            return plan, None
+        return plan, content[plan.offset : plan.offset + plan.length]
+
+    def _prepare_file(self, request: Request) -> tuple[_FilePlan, bytes | None, BinaryIO | None]:
         """The plan with its small body read, or with the file opened at its offset (one trip to a worker thread)."""
-        if plan is None:
-            plan = self._plan(request)
+        plan = self._plan(request)
         if plan.status == 304 or request.method == "HEAD":
             return plan, None, None
         if plan.length <= min(self.INLINE_LIMIT, self._chunk_size(request)):
@@ -868,17 +860,17 @@ class FileResponse(StreamResponse):
     async def _send_async(self, request: AsyncRequest) -> None:
         if self._abort_started(request):
             return
-        known, data, complete = self._at_hand(request)
+        data: bytes | None
         file: _ExecutorFile | None = None
-        if known is not None and complete:
-            plan = known
+        if (known := self._at_hand(request)) is not None:
+            plan, data = known
         else:
             # File system calls (stat, open, read) run in the default executor:
             # on a slow or network file system they would stall the event loop.
             loop = asyncio.get_running_loop()
 
             def prepare() -> tuple[_FilePlan, bytes | None, _ExecutorFile | None]:
-                plan, data, opened = self._prepare_file(request, known)
+                plan, data, opened = self._prepare_file(request)
                 return plan, data, _ExecutorFile(loop, opened) if opened is not None else None
 
             preparing = loop.run_in_executor(None, prepare)
@@ -928,12 +920,12 @@ class FileResponse(StreamResponse):
     def _send_sync(self, request: SyncRequest) -> None:
         if self._abort_started(request):
             return
-        known, data, complete = self._at_hand(request)
+        data: bytes | None
         file: BinaryIO | None = None
-        if known is not None and complete:
-            plan = known
+        if (known := self._at_hand(request)) is not None:
+            plan, data = known
         else:
-            plan, data, file = self._prepare_file(request, known)
+            plan, data, file = self._prepare_file(request)
         with file if file is not None else contextlib.nullcontext():
             self.status = plan.status
             prep = request.app._response_prepare
@@ -974,6 +966,21 @@ def _discard_prepared(preparing: asyncio.Future[tuple[_FilePlan, bytes | None, _
 @functools.lru_cache(maxsize=1024)
 def _http_date(seconds: int) -> str:
     return format_datetime(datetime.fromtimestamp(seconds, UTC), usegmt=True)
+
+
+def _validators(st: os.stat_result) -> tuple[str, datetime]:
+    """The ``ETag`` and the time of ``Last-Modified`` of a file."""
+    return f'"{st.st_mtime_ns:x}-{st.st_size:x}"', datetime.fromtimestamp(int(st.st_mtime), UTC)
+
+
+def _not_modified(headers: Headers, etag: str, mtime: datetime) -> bool:
+    """Whether a conditional request gets a 304."""
+    if (inm := headers.get("if-none-match")) is not None:
+        return inm.strip() == "*" or etag in (t.strip().removeprefix("W/") for t in inm.split(","))
+    if (ims := headers.get("if-modified-since")) is not None:
+        with contextlib.suppress(TypeError, ValueError):
+            return mtime <= parsedate_to_datetime(ims)
+    return False
 
 
 _READ_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)

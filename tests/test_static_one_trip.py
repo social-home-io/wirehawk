@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +20,10 @@ from wirehawk.web import (
     HTTPNotFound,
     StaticFiles,
     StreamResponse,
+    SyncMiddleware,
+    SyncRequest,
 )
+from wirehawk.web.response import _read_whole
 
 CFG = ClientConfig(trust_env=False)
 SMALL, LARGE = b"0123456789", bytes(range(256)) * 2048
@@ -184,3 +189,108 @@ def test_a_file_without_permission(serve, tree):
     app.add_static("/s", tree)
     with serve(app) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         assert c.get("/s/small.txt").status_code == 500
+
+
+def after_the_handler(mode: ExecutionMode, change: Callable[[FileResponse], None]) -> AsyncMiddleware | SyncMiddleware:
+    if mode is ExecutionMode.AUTO:
+        return Change(change)
+
+    class ChangeSync(SyncMiddleware):
+        def __call__(self, request: SyncRequest, handler: Any) -> StreamResponse:
+            response = handler(request)
+            assert isinstance(response, FileResponse)
+            change(response)
+            return response
+
+    return ChangeSync()
+
+
+@MODES
+@pytest.mark.parametrize(
+    ("name", "headers"), [("small.txt", {"If-None-Match": '"old"'}), ("large.bin", {})], ids=["conditional", "large"]
+)
+@pytest.mark.parametrize("content", [b"n" * 3_000_000, b"n" * 5, None], ids=["longer", "shorter", "gone"])
+def test_a_file_that_is_replaced_after_the_handler(serve, tree, mode, name, headers, content):
+    """It is opened later, and is then described as it is: not by what the handler saw."""
+
+    def change(response: FileResponse) -> None:
+        if content is None:
+            (tree / name).unlink()
+        else:
+            (tree / "new").write_bytes(content)
+            (tree / "new").replace(tree / name)
+
+    app = Application(middlewares=[after_the_handler(mode, change)])
+    app.add_static("/s", tree)
+    with serve(app, mode=mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        r = c.get(f"/s/{name}", headers=headers)
+        if content is None:
+            assert r.status_code == 404
+            return
+        st = (tree / name).stat()
+        assert (r.status_code, r.content) == (200, content)
+        assert r.headers["etag"] == f'"{st.st_mtime_ns:x}-{len(content):x}"'
+
+
+@MODES
+def test_a_response_that_is_sent_again_reads_the_file_again(serve, tree, mode):
+    kept: list[FileResponse] = []
+
+    def again(response: FileResponse) -> StreamResponse:
+        kept.append(response)
+        return kept[0]
+
+    class Again(AsyncMiddleware):
+        async def __call__(self, request: AsyncRequest, handler: Any) -> StreamResponse:
+            return again(await handler(request))
+
+    class AgainSync(SyncMiddleware):
+        def __call__(self, request: SyncRequest, handler: Any) -> StreamResponse:
+            return again(handler(request))
+
+    app = Application(middlewares=[Again() if mode is ExecutionMode.AUTO else AgainSync()])
+    app.add_static("/s", tree)
+    with serve(app, mode=mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        assert c.get("/s/small.txt").content == SMALL
+        assert kept[0]._known is None  # nor is the content kept
+        (tree / "small.txt").write_bytes(b"second")
+        assert c.get("/s/small.txt").content == b"second"
+
+
+def test_an_async_handler_reads_nothing_on_its_loop(serve, tree, monkeypatch):
+    files = StaticFiles(tree)
+    readers: list[bool] = []
+    read = FileResponse._read
+    monkeypatch.setattr("wirehawk.web.response._read_whole", lambda *args: pytest.fail("read on the event loop"))
+    loops: list[int] = []
+
+    def spy(self: FileResponse, *args: Any) -> bytes:
+        readers.append(threading.get_ident() in loops)
+        return read(self, *args)
+
+    monkeypatch.setattr(FileResponse, "_read", spy)
+
+    async def handler(request: AsyncRequest) -> StreamResponse:
+        loops.append(threading.get_ident())
+        return files(request)
+
+    app = Application()
+    app.router.add_route("GET", "/s/{tail:.*}", handler)
+    with serve(app) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        assert c.get("/s/small.txt").content == SMALL
+    assert readers == [False]
+
+
+def test_a_head_request_reads_no_content(serve, tree, monkeypatch):
+    monkeypatch.setattr("wirehawk.web.response._read_whole", lambda *args: pytest.fail("read for HEAD"))
+    app = Application()
+    app.add_static("/s", tree)
+    with serve(app) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        assert c.head("/s/small.txt").headers["content-length"] == str(len(SMALL))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX files")
+def test_a_pipe_in_place_of_the_file_is_no_wait(tree):
+    (tree / "small.txt").unlink()
+    os.mkfifo(tree / "small.txt")
+    assert _read_whole(tree / "small.txt", len(SMALL)) is None
