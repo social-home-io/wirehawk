@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Hashable
+from collections.abc import Awaitable, Callable, Collection, Hashable
 from ipaddress import IPv4Network, IPv6Network
 from typing import Any, assert_type
 
@@ -154,16 +154,49 @@ def challenges_sync_only(request: SyncRequest) -> list[str]:
     return ["Bearer"]
 
 
-# One plain def for both forms of verify, like identify.
-made_async = AuthConfig(principal=USER, verify=verify_async, challenges=challenges)
+def challenges_async_only(request: AsyncRequest) -> list[str]:
+    return ["Bearer"]
+
+
+async def challenges_async_base(request: Request) -> tuple[str, ...]:
+    return ("Bearer",)
+
+
+def challenges_name(request: Request) -> str | None:
+    return None
+
+
+async def challenges_async_name(request: AsyncRequest) -> int:
+    return 1
+
+
+async def challenges_async_sync_request(request: SyncRequest) -> list[str]:
+    return ["Bearer"]
+
+
+# An async def next to an async def verify, a plain def in both forms.
+made_async = AuthConfig(principal=USER, verify=verify_async, challenges=challenges_async)
+made_plain = AuthConfig(principal=USER, verify=verify_async, challenges=challenges)
 made_sync = AuthConfig(principal=USER, verify=verify_sync, challenges=challenges_tuple, identify=identify)
 assert_type(made_async, AuthConfig[User])
+assert_type(made_plain, AuthConfig[User])
 assert_type(made_sync, AuthConfig[User])
-assert_type(made_async.challenges, Collection[str] | Callable[[Request], Collection[str]])
+assert_type(
+    made_async.challenges,
+    Collection[str]
+    | Callable[[AsyncRequest], Awaitable[Collection[str]]]
+    | Callable[[AsyncRequest], Collection[str]]
+    | Callable[[SyncRequest], Collection[str]],
+)
 Application(auth=made_async)
+Application(auth=made_plain, login_protection=protection)
 Application(auth=made_sync, login_protection=protection)
-AuthConfig(principal=USER, verify=verify_async, challenges=challenges_async)  # type: ignore[arg-type]
-AuthConfig(principal=USER, verify=verify_sync, challenges=challenges_sync_only)  # type: ignore[arg-type]
+AuthConfig(principal=USER, verify=verify_async, challenges=challenges_async_base)
+AuthConfig(principal=USER, verify=verify_async, challenges=challenges_async_only)
+AuthConfig(principal=USER, verify=verify_sync, challenges=challenges_sync_only)
+AuthConfig(principal=USER, verify=verify_sync, challenges=challenges_name)  # type: ignore[arg-type]
+AuthConfig(principal=USER, verify=verify_async, challenges=challenges_async_name)  # type: ignore[arg-type]
+AuthConfig(principal=USER, verify=verify_async, challenges=challenges_async_sync_request)  # type: ignore[arg-type]
 AuthConfig(principal=USER, verify=verify_sync, challenges=[1])  # type: ignore[list-item]
 
 AuthConfig(principal=USER, verify=verify_sync)  # type: ignore[call-arg]

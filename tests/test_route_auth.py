@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import functools
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -308,14 +308,37 @@ async def _coroutine() -> User:  # pragma: no cover - never awaited
     return USERS["ann"]
 
 
+WELL_KNOWN = "/.well-known/oauth-protected-resource"
+#: What a path may hold as it is, and ``%``: what the client encoded stays encoded.
+PATH_SAFE = "/%:@!$&'()*+,;="
+
+
+def sent_path(request: Request) -> str:
+    """As in docs/authentication.md: the path as it was sent, safe inside a URL and a quoted header value."""
+    return quote(request.public_url.path, safe=PATH_SAFE)
+
+
 def metadata_challenge(request: Request) -> list[str]:
     """RFC 9728: where the client finds the metadata of the resource it asked for."""
-    metadata = f"{request.public_origin}/.well-known/oauth-protected-resource{quote(request.path)}"
+    metadata = request.public_origin + WELL_KNOWN + sent_path(request)
     return [f'Bearer resource_metadata="{metadata}"', "Basic"]
 
 
+#: How the function for ``challenges`` is written. An ``async def`` needs an ``async def`` verify.
+challenge_forms = pytest.mark.parametrize("async_challenges", [False, True], ids=["def", "async-def"])
+
+
+def as_challenges(form: Form, async_challenges: bool, function: Callable[..., Any]) -> Callable[..., Any]:
+    if not async_challenges:
+        return function
+    if not form.async_auth:
+        pytest.skip("an async def for challenges needs an async def verify")
+    return as_async(function)
+
+
 @forms
-def test_challenges_are_made_for_the_request(serve, form):
+@challenge_forms
+def test_challenges_are_made_for_the_request(serve, form, async_challenges):
     calls: list[tuple[str, bool]] = []
     main = threading.main_thread()
 
@@ -328,11 +351,11 @@ def test_challenges_are_made_for_the_request(serve, form):
         calls.append((request.raw_path, threading.current_thread() is main))
         return metadata_challenge(request)
 
-    app = make_app(form, make_auth(form, verify, challenges=challenges))
+    app = make_app(form, make_auth(form, verify, challenges=as_challenges(form, async_challenges, challenges)))
     add(app, form, "GET", "/files/{name}")
     add(app, form, "GET", "/admin", permissions=["admin"])
     add(app, form, "GET", "/health", public=True)
-    well_known = APP + "/.well-known/oauth-protected-resource"
+    well_known = APP + WELL_KNOWN
     with serve(app, mode=form.mode, public_origin=APP) as srv, SyncClient(config=CFG) as c:
         # The origin is the configured one, whatever Host says, and the path can't end the quoted string.
         for headers in ({}, {"X-Test-User": "eve"}, {"Host": "evil.example"}):
@@ -358,13 +381,87 @@ def test_challenges_are_made_for_the_request(serve, form):
 
 @forms
 @pytest.mark.parametrize(
+    ("sent", "named"),
+    [
+        ("/files/a%2Fb", "/files/a%2Fb"),  # one segment stays one segment
+        ("/files/a%2fb%2F", "/files/a%2fb%2F"),
+        ("/files/a%252Fb", "/files/a%252Fb"),
+        ("/files/a%20b;v=1,2:x@y", "/files/a%20b;v=1,2:x@y"),
+        ('/files/"%22%5C', "/files/%22%22%5C"),
+        ("/files/<a>{b}|^`", "/files/%3Ca%3E%7Bb%7D%7C%5E%60"),
+        ("/files/%C3%A9%zz", "/files/%C3%A9%zz"),
+    ],
+    ids=["encoded-slash", "slash-case", "encoded-percent", "sub-delims", "quotes", "unsafe", "as-sent"],
+)
+def test_the_challenge_names_the_path_as_it_was_sent(serve, form, sent, named):
+    """The example of the docs: the metadata is found under the path that was asked for, and names it."""
+    app = make_app(form, make_auth(form, challenges=metadata_challenge))
+    add(app, form, "GET", "/files/{name}")
+
+    def resource_metadata(request: Request) -> Response:
+        return Response(text=request.public_origin + sent_path(request).removeprefix(WELL_KNOWN))
+
+    add(app, form, "GET", WELL_KNOWN + "/{resource:.+}", resource_metadata, public=True)
+    with serve(app, mode=form.mode, public_origin=APP) as srv, SyncClient(config=CFG) as c:
+        r = c.get(srv.url() + sent)
+        assert r.status_code == 401
+        bearer = r.headers.get_all("www-authenticate")[0]
+        assert bearer == f'Bearer resource_metadata="{APP}{WELL_KNOWN}{named}"'
+        value = bearer.removeprefix('Bearer resource_metadata="').removesuffix('"')
+        assert '"' not in value and "\\" not in value and value.isascii()
+        assert c.get(srv.url() + value.removeprefix(APP)).text == APP + named
+
+
+class Changing(Collection[str]):
+    """Values that are others each time they are read."""
+
+    def __init__(self) -> None:
+        self.reads = 0
+
+    def __iter__(self) -> Iterator[str]:
+        self.reads += 1
+        return iter(["Bearer"] if self.reads == 1 else ["Bearer\r\nX-Injected: 1"])
+
+    def __len__(self) -> int:
+        return 1
+
+    def __contains__(self, value: object) -> bool:  # pragma: no cover - not asked
+        return True
+
+
+@forms
+@challenge_forms
+def test_what_was_checked_is_what_is_sent(serve, form, async_challenges):
+    made: list[Changing] = []
+
+    def challenges(request: Request) -> Changing:
+        made.append(Changing())
+        return made[-1]
+
+    app = make_app(form, make_auth(form, challenges=as_challenges(form, async_challenges, challenges)))
+    add(app, form, "GET", "/")
+    with serve(app, mode=form.mode) as srv, SyncClient(config=CFG) as c:
+        for _ in range(2):
+            r = c.get(srv.url() + "/")
+            assert (r.status_code, r.headers.get_all("www-authenticate")) == (401, ["Bearer"])
+            assert "x-injected" not in r.headers
+    assert [values.reads for values in made] == [1, 1]
+
+
+@forms
+@challenge_forms
+@pytest.mark.parametrize(
     "result",
     [None, [], "Bearer", [b"Bearer"], ["Bearer\r\nX: y"], ['realm="x"'], ["Bearer é"], iter(["Bearer"]), _coroutine],
     ids=["none", "empty", "str", "bytes", "crlf", "no-scheme", "non-ascii", "iterator", "coro"],
 )
-def test_what_is_no_challenge_fails_closed(serve, form, result, caplog):
+def test_what_is_no_challenge_fails_closed(serve, form, async_challenges, result, caplog):
     events: list[SecurityEvent] = []
-    auth = make_auth(form, challenges=lambda request: result() if callable(result) else result)
+
+    def challenges(request: Request) -> Any:
+        return result() if callable(result) else result
+
+    auth = make_auth(form, challenges=as_challenges(form, async_challenges, challenges))
     app = make_app(form, auth, on_security_event=events.append)
     add(app, form, "GET", "/")
     with serve(app, mode=form.mode) as srv, SyncClient(config=CFG) as c:
@@ -372,6 +469,9 @@ def test_what_is_no_challenge_fails_closed(serve, form, result, caplog):
         assert r.status_code == 500 and "www-authenticate" not in r.headers
         assert c.get(srv.url() + "/", headers=ANN).text == "ann"
     assert "AuthConfig.challenges" in caplog.text
+    # What it made may come from the request: the log says which value is wrong, not what it holds.
+    for value in ("X: y", "realm=", "Bearer é", "Bearer \\xe9"):
+        assert value not in caplog.text
     assert [f"{event.kind} {event.outcome} {event.reason}" for event in events] == [
         "authentication error check_failed",
         "authentication allowed verified",
@@ -379,7 +479,8 @@ def test_what_is_no_challenge_fails_closed(serve, form, result, caplog):
 
 
 @forms
-def test_a_challenge_function_answers_itself(serve, form):
+@challenge_forms
+def test_a_challenge_function_answers_itself(serve, form, async_challenges):
     events: list[SecurityEvent] = []
 
     def challenges(request: Request) -> list[str]:
@@ -390,7 +491,8 @@ def test_a_challenge_function_answers_itself(serve, form):
                 raise HTTPForbidden(text="not from here")
         raise RuntimeError("metadata down")
 
-    app = make_app(form, make_auth(form, challenges=challenges), on_security_event=events.append)
+    auth = make_auth(form, challenges=as_challenges(form, async_challenges, challenges))
+    app = make_app(form, auth, on_security_event=events.append)
     add(app, form, "GET", "/")
     with serve(app, mode=form.mode) as srv, SyncClient(config=CFG) as c:
         r = c.get(srv.url() + "/?as=401")
@@ -617,14 +719,23 @@ def test_config_is_checked():
         ("challenges", ['realm="x"'], ValueError),
         ("challenges", ["Bearer é"], ValueError),
         ("challenges", None, TypeError),
-        ("challenges", as_async(metadata_challenge), TypeError),  # a plain def, also next to an async verify
+        # An async def is awaited next to an async def verify only: a plain def has nowhere to wait.
+        ("challenges", as_async(metadata_challenge), TypeError),
         ("challenges", functools.partial(as_async(metadata_challenge)), TypeError),
     ):
         with pytest.raises(error, match=field):
             AuthConfig(**base | {field: value})
-    for verify in (verify_user, as_async(verify_user)):
-        made = AuthConfig(principal=USER, verify=verify, challenges=metadata_challenge)
-        assert made.challenges is metadata_challenge
+    with pytest.raises(TypeError, match="async def verify"):
+        AuthConfig(**base | {"challenges": as_async(metadata_challenge)})
+    # A plain def serves both forms, an async def the async one.
+    for verify, challenges in (
+        (verify_user, metadata_challenge),
+        (as_async(verify_user), metadata_challenge),
+        (as_async(verify_user), as_async(metadata_challenge)),
+        (as_async(verify_user), functools.partial(as_async(metadata_challenge))),
+    ):
+        made = AuthConfig(principal=USER, verify=verify, challenges=challenges)
+        assert made.challenges is challenges
     assert Application().auth is None
     assert Application(auth=config).auth is config
     with pytest.raises(TypeError, match="AuthConfig"):

@@ -201,17 +201,24 @@ def test_missing_credentials_are_no_attempt(serve, form):
 
 
 @forms
-def test_challenges_made_for_the_request_follow_the_count(serve, form):
+@pytest.mark.parametrize("async_challenges", [False, True], ids=["def", "async-def"])
+def test_challenges_made_for_the_request_follow_the_count(serve, form, async_challenges):
+    if async_challenges and not form.async_auth:
+        pytest.skip("an async def for challenges needs an async def verify")
     events: list[SecurityEvent] = []
     seen: list[tuple[str, tuple[int, int, int]]] = []
+    open_attempts: list[bool] = []
     protection, verify = protect(), Verifier()
 
-    def challenges(request: Request) -> list[str]:
+    def make(request: Request) -> list[str]:
         seen.append((request.path_qs, counted(protection)))
+        # The attempt is closed by now: what the function waits for or raises can't touch it.
+        open_attempts.append(id(request) in protection._managed)
         if "down" in request.query:
             raise OSError("metadata down")
         return [f'Bearer realm="{request.raw_path}"']
 
+    challenges = as_async(make) if async_challenges else make
     app = make_app(form, protection, verify, challenges=challenges, on_security_event=events.append)
     with serve(app, mode=form.mode) as srv, SyncClient(config=CFG) as c:
         # Nothing presented: no guess, and verify is not asked.
@@ -229,6 +236,7 @@ def test_challenges_made_for_the_request_follow_the_count(serve, form):
         assert r.headers.get_all("www-authenticate") == ['Bearer error="invalid_token"']
         assert c.get(srv.url() + "/", headers=bearer("ada.right")).text == "ada"
     assert seen == [("/", (0, 0, 0)), ("/admin", (1, 1, 1)), ("/?down=1", (2, 2, 2))]
+    assert open_attempts == [False] * 3
     assert reasons(events) == [
         "authentication denied unauthenticated",
         "authentication denied login_failed",
