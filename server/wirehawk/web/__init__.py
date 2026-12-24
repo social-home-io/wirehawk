@@ -29,6 +29,7 @@ from .exceptions import *  # noqa: F403
 from .exceptions import __all__ as _exceptions_all
 from .forms import FormData, UploadedFile
 from .keys import AppKey, RequestKey
+from .login import LoginAttempt, LoginProtection
 from .middleware import AsyncMiddleware, Middleware, SyncMiddleware
 from .multipart import (
     AsyncBodyPartReader,
@@ -95,6 +96,8 @@ __all__ = [
     "HTTPStatus",
     "Headers",
     "ListenConfig",
+    "LoginAttempt",
+    "LoginProtection",
     "MatchInfo",
     "Middleware",
     "MultipartError",
