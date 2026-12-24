@@ -66,6 +66,8 @@ async def _wait[T](pending: asyncio.Future[T]) -> T:
             except asyncio.CancelledError:
                 continue
         raise
+    finally:
+        del pending  # it holds the error, whose traceback holds this frame
 
 
 class _Queue:
@@ -91,6 +93,7 @@ class _Queue:
                 future.set_exception(exc)
             else:
                 future.set_result(data)
+            del future  # it holds the error, whose traceback holds this frame
 
     async def completion(self, slot: int) -> bytes | None:
         if self.ring.front() == slot:
@@ -107,7 +110,10 @@ class _Queue:
                     self.busy = False
         future: asyncio.Future[bytes | None] = self.loop.create_future()
         self.pending[slot] = future
-        return await _wait(future)
+        try:
+            return await _wait(future)
+        finally:
+            del future
 
 
 _queues: WeakValueDictionary[asyncio.AbstractEventLoop, _Queue] = WeakValueDictionary()
