@@ -27,7 +27,9 @@ from wirehawk.http import Address
 
 from ._dispatch import AsyncDispatcher, ThreadedDispatcher, _handler_thread
 from .config import ExecutionMode, ServerConfig, ip_version
+from .login import BanScope
 from .middleware import _is_async_middleware
+from .throttle import BanMiddleware
 
 if TYPE_CHECKING:
     from types import FrameType
@@ -273,6 +275,17 @@ class Server:
                     f"routes with permissions: {', '.join(unchecked)}; "
                     "they need Application(auth=AuthConfig(..., authorize=...))"
                 )
+        protection = self.app.login_protection
+        if (
+            protection is not None
+            and protection.ban_scope is BanScope.APPLICATION
+            and any(isinstance(mw, BanMiddleware) and mw.bans is protection.bans for mw in self.app.middlewares)
+        ):
+            raise ValueError(
+                "a ban middleware in Application(middlewares=...) checks the bans of login_protection a second "
+                "time: the application refuses banned clients itself (BanScope.APPLICATION). Remove the "
+                "middleware, or pass LoginProtection(ban_scope=BanScope.LOGIN) to enforce the bans with it"
+            )
         if self.mode is ExecutionMode.THREADED:
             bad = [f"{r.method} {r.path}" for r in self.app.router if r.is_async]
             if bad:
@@ -1221,6 +1234,17 @@ class WorkerSupervisor:
                 self.killer.daemon = True
                 self.killer.start()
 
+        processes = self.server.config.workers.processes
+        if self.server.app.login_protection is not None:
+            # Once, by the process that forks: each worker gets a copy of the counters.
+            log.warning(
+                "Application(login_protection=...) counts in the memory of each of the %d worker processes "
+                "(WorkersConfig.processes): a client can get up to %d times each limit and number of strikes, and "
+                "a ban applies in the worker that imposed it. Nothing was adjusted: set the limits with that in "
+                "mind, or let one process answer the logins",
+                processes,
+                processes,
+            )
         prev = {s: signal.signal(s, on_signal) for s in (signal.SIGINT, signal.SIGTERM)}
         try:
             self._open_pipes()
