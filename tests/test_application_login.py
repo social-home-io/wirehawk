@@ -34,6 +34,7 @@ from wirehawk.web import (
     SecurityEventKind,
     SecurityEventOutcome,
     SecurityEventReason,
+    SignedLinks,
     StreamResponse,
     SyncBanMiddleware,
     SyncRequest,
@@ -131,6 +132,8 @@ def test_bans_are_optional_and_their_scope_is_typed() -> None:
     without = protect(strikes=None)
     assert without.bans is None and without.ban_scope is None
     with_bans = protect()
+    with pytest.raises(AttributeError):
+        with_bans.bans = BanList()  # type: ignore[misc]
     assert with_bans.ban_scope is BanScope.APPLICATION  # the safe default
     assert protect(ban_scope=BanScope.LOGIN).ban_scope is BanScope.LOGIN
     assert BanScope("login") is BanScope.LOGIN and BanScope.APPLICATION == "application"
@@ -201,6 +204,9 @@ def test_application_scope_refuses_banned_clients_everywhere(serve: Any, form: A
     seen: list[str] = []
     protection = protect(strikes=2)
     app = login_app(form, protection, on_security_event=events.append)
+    links = SignedLinks(bytes(range(32)))
+    target = links.sign("/download", 60)
+    app.get("/download", public=True, signed=links)(lambda request: Response(text="ok"))
     if more_middlewares:
 
         async def note_async(request: AsyncRequest, handler: Any) -> StreamResponse:
@@ -227,10 +233,13 @@ def test_application_scope_refuses_banned_clients_everywhere(serve: Any, form: A
         refused = (403, [("ban", "denied", "banned")])  # one decision, one event
         assert call("GET", "/other") == refused
         assert events[0].route == "/other" and events[0].client == NETWORK
+        assert call("GET", target) == refused
+        assert call("GET", "/download") == refused
         assert call("POST", "/login", body=b"right") == refused
         assert call("GET", "/missing") == refused
         assert events[0].route is None
         assert seen == []  # before every middleware
+        assert call("GET", target, "203.0.113.8") == (200, [])
         # Others, and the proxy that names no client, are served.
         assert call("GET", "/other", "203.0.113.8") == (200, [])
         assert call("GET", "/missing", "203.0.113.8") == (404, [])

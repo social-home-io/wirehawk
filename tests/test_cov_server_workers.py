@@ -696,6 +696,7 @@ def test_supervisor_warns_once_that_each_worker_counts_logins(
     assert len(warnings) == 1
     assert "each of the 3 worker processes" in warnings[0] and "up to 3 times" in warnings[0]
     assert "Nothing was adjusted" in warnings[0]
+    assert ("strikes" in warnings[0]) is (bans is not None)
     assert (networks.limit, accounts.limit) == (20, 5)  # as configured
 
 
