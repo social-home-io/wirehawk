@@ -1,7 +1,8 @@
-"""Static typing checks for ``AuthConfig`` and the ``public`` / ``permissions`` options (mypy --strict, not pytest)."""
+"""Static typing checks for ``AuthConfig`` and the access options of routes (mypy --strict, not pytest)."""
 
 from __future__ import annotations
 
+from ipaddress import IPv4Network
 from typing import Any, assert_type
 
 from wirehawk.web import (
@@ -58,19 +59,19 @@ assert_type(app.auth, AuthConfig[Any] | None)
 routes = RouteTableDef()
 
 
-@app.get("/async", permissions=["read"])
+@app.get("/async", permissions=["read"], networks=["10.0.0.0/8", IPv4Network("192.168.0.0/16")])
 async def async_handler(request: AsyncRequest) -> Response:
     assert_type(request[USER], User)
     return Response()
 
 
-@routes.put("/sync", public=True)
+@routes.put("/sync", public=True, networks=("fd00::/8",))
 def sync_handler(request: SyncRequest) -> Response:
     assert_type(request.get(USER), User | None)
     return Response()
 
 
-@app.websocket("/ws", permissions={"read"})
+@app.websocket("/ws", permissions={"read"}, networks=["::1"])
 async def ws(request: AsyncRequest) -> None: ...
 
 
@@ -79,7 +80,7 @@ class AView(AsyncView):
         return Response()
 
 
-app.add_view("/a", AView, permissions=("read",))
+app.add_view("/a", AView, permissions=("read",), networks=None)
 app.add_route("GET", "/route", sync_handler, public=True)
 app.add_static("/static", ".", public=True)
 
@@ -88,3 +89,4 @@ AuthConfig(principal=USER, verify=verify_other, challenges=["Bearer"])  # type: 
 Application(auth=verify_sync)  # type: ignore[arg-type]
 app.get("/", public="yes")  # type: ignore[arg-type]
 app.get("/", permissions=None)  # type: ignore[arg-type]
+app.get("/", networks=[10])  # type: ignore[list-item]

@@ -10,9 +10,8 @@ import re
 import threading
 import time
 import traceback
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable
 from concurrent.futures import Executor, Future
-from ipaddress import IPv4Network, IPv6Network
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 from wirehawk import _core
@@ -26,7 +25,7 @@ from ._error_log import ERROR_INTERVAL, _ErrorRateLimit
 from ._forwarded import forwarding_error
 from ._prepare import HookCancelled, ResponsePrepare
 from .access_log import access_log_args
-from .auth import AuthConfig
+from .auth import AuthConfig, require_network
 from .context import call_with_request, enter_request, request_scope
 from .cors import cors_policy, requested_method
 from .exceptions import (
@@ -42,6 +41,8 @@ from .routing import AsyncRouteHandler, MatchInfo, Route, SyncRouteHandler
 from .view import AsyncView, SyncView, View, _serving_method
 
 if TYPE_CHECKING:
+    from ipaddress import IPv4Network, IPv6Network
+
     from .app import Application
 
 __all__ = ["AsyncDispatcher", "ThreadedDispatcher"]
@@ -107,9 +108,8 @@ class _DispatchBase:
     def forwarding_error(self, request: Request) -> str | None:
         """Why ``ServerConfig.strict_forwarded`` refuses the request, which is also logged."""
         config = self.config
-        peer = request.remote_address.host
-        trusted = cast("Sequence[IPv4Network | IPv6Network]", config.trusted_proxies)
-        reason = forwarding_error(peer, request.headers, trusted, config.proxy_hops, config.forwarded_origin)
+        peer = request._channel.exchange.remote[0]
+        reason = forwarding_error(peer, request.headers, config._trusted, config.proxy_hops, config.forwarded_origin)
         if reason is None:
             return None
         limit = self.forwarding_errors.get(reason)
@@ -190,16 +190,22 @@ class _DispatchBase:
             return HTTPMethodNotAllowed(method or request.method, allowed).to_response()
         return HTTPNotFound().to_response()
 
+    def guards(self, route: Route) -> bool:
+        """Whether :meth:`guard` has anything to check for ``route``."""
+        return route.networks is not None or (self.auth is not None and not route.public)
+
     def guard(self, request: Request, route: Route) -> AuthConfig[Any] | None:
-        """What must let ``request`` pass before the handler of ``route`` runs; ``None``: nothing.
+        """Refuse clients outside the route's networks; returns what else must let ``request`` pass (``None``: nothing).
 
         A method that a view does not implement is a 405 before that, as one without a route.
         """
-        if self.auth is None or route.public:
+        if not self.guards(route):
             return None
         if _view_methods(route) is not None:
             cast("type[View]", route.handler)._handler_name(request)
-        return self.auth
+        if route.networks is not None:
+            require_network(request, cast("tuple[IPv4Network | IPv6Network, ...]", route.networks))
+        return None if route.public else self.auth
 
     def preflight(self, request: Request) -> Response | None:
         """The answer to a CORS preflight; ``None``: not one, or its target has no CORS config.
@@ -399,7 +405,7 @@ class AsyncDispatcher(_DispatchBase):
             if route is None:
                 self._answer(request, self.no_route(request, match.allowed))
                 return
-            if self.auth is not None and not route.public:
+            if self.guards(route):
                 handler = self._call_route
             elif route.is_async:
                 handler = cast("AsyncRouteHandler", route.call)

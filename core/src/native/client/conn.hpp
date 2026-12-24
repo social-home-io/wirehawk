@@ -20,7 +20,7 @@ class ConnOwner {
   virtual ~ConnOwner() = default;
   // The connection can take (more) requests.
   virtual void conn_available(ClientConn* c) = 0;
-  // It takes no more requests (GOAWAY, a failed write), one it still has ended
+  // It takes no more requests (GOAWAY, a failed write, a stall), one it still has ended
   // since, or the server changed how many it takes. `fewer`: only that number
   // went down, so nothing that waits can go on.
   virtual void conn_changed(ClientConn* /*c*/, bool /*fewer*/) {}

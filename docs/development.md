@@ -68,6 +68,14 @@ CPU time for a cached 32 MiB file with one and eight clients.
 CI runs both on macOS with Python 3.14. Rates are informational and have no
 pass threshold.
 
+## Forwarding header benchmark
+
+Run `python benchmarks/forwarded_bench.py` to measure what `strict_forwarded`,
+`client_ip`, `client_network` and `public_origin` cost per request, directly
+and behind one or two trusted proxies. It uses mocked requests without a
+network, once with a single client and once with another client per request.
+Compare runs on the same machine only.
+
 ## Checks
 
 Before pushing, run what the CI lint job runs:

@@ -1,6 +1,7 @@
 // HTTP/2 client: a write that fails while a body goes out. The rest never goes
 // out, so `read` bounds the wait from then on, and what the server sent can
 // still be read. The pool learns that the connection takes no more requests.
+// And a write that waits: when that tells the pool that the server is stuck.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -35,6 +36,10 @@ class FakeTransport final : public Transport {
   void write(const std::vector<asio::const_buffer>& bufs, IoCallback cb) override {
     const size_t n = asio::buffer_size(bufs);
     asio::error_code ec;
+    if (n > 8192 && hold) {
+      held_ = std::move(cb);
+      return;
+    }
     if (n > 8192) {
       ec = asio::error::broken_pipe;
       ++failed;
@@ -46,6 +51,7 @@ class FakeTransport final : public Transport {
   }
   void close() override {
     open_ = false;
+    if (held_) asio::post(io().context(), [cb = std::exchange(held_, {})] { cb(asio::error::operation_aborted, 0); });
     if (reader_) asio::post(io().context(), [cb = std::exchange(reader_, {})] { cb(asio::error::operation_aborted, 0); });
   }
   void shutdown(std::function<void()> done) override {
@@ -60,7 +66,10 @@ class FakeTransport final : public Transport {
     feed();
   }
 
+  void take_some() { progress_->fn(); }  // of the write that waits
+
   std::string answer;  // what the server says after the failed write
+  bool hold = false;   // such a write waits instead
   int failed = 0;
 
  private:
@@ -74,7 +83,7 @@ class FakeTransport final : public Transport {
 
   tcp::socket sock_;
   asio::mutable_buffer buf_;
-  IoCallback reader_;
+  IoCallback reader_, held_;
   std::string in_;
   bool open_ = true;
 };
@@ -161,6 +170,55 @@ Outcome post(IoThread& io, bool chunks, const std::string& answer) {
   closed.get_future().wait();
   return out;
 }
+std::string window_update(uint32_t stream) { return frame(8, 0, stream, std::string("\0\0\xff\xff", 4)); }
+
+// One upload is being written. Another one waits for its own window, which
+// opens just before its timeout. That is a stall only if the server took
+// nothing of the first one either for as long.
+void test_a_window_that_opens_late(IoThread& io, bool server_reads) {
+  auto t = std::make_shared<FakeTransport>(io);
+  t->hold = true;
+  auto owner = std::make_shared<Counting>();
+  std::shared_ptr<ClientConn> conn;
+  std::promise<Error> timed_out;
+  auto post = [&](double timeout, std::function<void(Error)> done) {
+    ClientRequest req;
+    req.method = "POST";
+    req.origin = {.scheme = "http", .host = "localhost", .port = 80, .pin = {}, .pin_id = {}};
+    req.has_body = true;
+    req.body = Payload::from_string(std::string(32768, 'x'));
+    req.read_timeout = req.write_timeout = timeout;
+    conn->submit(std::make_shared<PendingRequest>(
+        io, std::move(req), [done = std::move(done)](std::shared_ptr<ClientResponse>, Error e) { done(std::move(e)); }));
+  };
+  asio::steady_timer takes(io.context()), opens(io.context());
+  io.submit([&] {
+    conn = make_h2_client_conn(t, nullptr, {.scheme = "http", .host = "localhost", .port = 80, .pin = {}, .pin_id = {}}, {}, owner);
+    t->say(frame(4, 0, 0, std::string("\0\4\0\0\0\0", 6)));  // SETTINGS: streams start with a closed window
+    asio::post(io.context(), [&] {
+      post(30, [](Error) {});
+      post(1, [&](Error e) { timed_out.set_value(std::move(e)); });
+      t->say(window_update(1));
+      takes.expires_after(std::chrono::milliseconds(500));
+      takes.async_wait([&](const asio::error_code&) {
+        if (server_reads) t->take_some();
+      });
+      opens.expires_after(std::chrono::milliseconds(700));
+      opens.async_wait([&](const asio::error_code&) { t->say(window_update(3)); });
+    });
+  });
+  auto result = timed_out.get_future();
+  if (result.wait_for(std::chrono::seconds(20)) != std::future_status::ready) std::_Exit(1);
+  CHECK(result.get().detail == ErrorDetail::write_timeout);
+  std::promise<void> closed;
+  io.submit([&] {
+    CHECK(conn->usable() == server_reads);
+    CHECK(owner->changed == (server_reads ? 0 : 1));
+    conn->close();
+    io.submit([&] { closed.set_value(); });
+  });
+  closed.get_future().wait();
+}
 }  // namespace
 
 int main() {
@@ -180,6 +238,7 @@ int main() {
     CHECK(!answered.error);
     CHECK(answered.response && answered.response->status == 200 && answered.response->body == "read me");
   }
+  for (bool server_reads : {true, false}) test_a_window_that_opens_late(io, server_reads);
   std::fprintf(stderr, "h2 client write error: %d failure(s)\n", g_failures);
   return g_failures ? 1 : 0;
 }

@@ -8,6 +8,7 @@ from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
 from typing import TYPE_CHECKING, Any, TypeVar, cast, overload
 from urllib.parse import parse_qsl, unquote
 
+from wirehawk import _core
 from wirehawk.exceptions import InvalidRequestError
 from wirehawk.http import URL, Address, Headers, http_version_label
 from wirehawk.http.charset import text_codec
@@ -18,7 +19,7 @@ from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocketConfig
 
 from ._channel import AsyncChannel, SyncChannel
 from ._fields import check_timeout
-from ._forwarded import client_ip, forwarded_host, forwarded_scheme, origin_of, passed_hops, peer_ip
+from ._forwarded import client_ip, forwarded_host, forwarded_scheme, origin_of, peer_ip
 from .exceptions import HTTPBadRequest, HTTPUnsupportedMediaType
 from .forms import FormData
 from .keys import RequestKey, RequestState
@@ -286,14 +287,13 @@ class Request:
         scheme, authority = self.scheme, self.host
         if not config.forwarded_origin:
             return scheme, authority
-        trusted = cast("Sequence[IPv4Network | IPv6Network]", config.trusted_proxies)
-        peer = self._channel.exchange.remote[0]
-        protos = self.headers.get_all("x-forwarded-proto")
-        hosts = self.headers.get_all("x-forwarded-host")
-        if not (protos or hosts) or not any(peer_ip(peer) in network for network in trusted):
-            return scheme, authority
         hops = config.proxy_hops
-        if hops is not None and passed_hops(peer, self.headers.get_all("x-forwarded-for"), trusted, hops) < hops:
+        _, passed, believed, _, protos, hosts = _core.scan_forwarded(
+            self.headers.raw(), self._channel.exchange.remote[0], config._trusted, hops, False
+        )
+        if not believed or not (protos or hosts):
+            return scheme, authority
+        if hops is not None and passed < hops:
             # It did not come through the outermost proxy, which replaces what clients send.
             raise HTTPBadRequest(text="the request passed fewer proxies than expected")
         if protos:
@@ -426,9 +426,10 @@ class Request:
         addresses are IPv4 here, and a zone (``%eth0``) is left out.
         """
         config = self.app.config
-        trusted = cast("Sequence[IPv4Network | IPv6Network]", config.trusted_proxies)
-        forwarded = self.headers.get_all("x-forwarded-for") if trusted else ()
-        return client_ip(self._channel.exchange.remote[0], forwarded, trusted, config.proxy_hops)
+        peer = self._channel.exchange.remote[0]
+        if not config._trusted:
+            return peer_ip(peer)
+        return client_ip(peer, self.headers, config._trusted, config.proxy_hops)
 
     @property
     def client_network(self) -> IPv4Network | IPv6Network:
@@ -440,8 +441,11 @@ class Request:
         """
         ip = self.client_ip
         if isinstance(ip, IPv4Address):
-            return IPv4Network(ip)
-        return IPv6Network((ip, self.app.config.limits.client_ipv6_prefix), strict=False)
+            return IPv4Network(int(ip))
+        # From numbers: ipaddress would write addresses out as text and parse them again.
+        prefix = self.app.config.limits.client_ipv6_prefix
+        host_bits = 128 - prefix
+        return IPv6Network((int(ip) >> host_bits << host_bits, prefix))
 
     @property
     def tls(self) -> TLSInfo | None:
