@@ -154,7 +154,7 @@ class Route:
         elif param := _PARAM.search(self.path):
             self.regex = _compile(self.path)
             self._begins = self.path[: self.path.rindex("/", 0, param.start()) + 1]
-        if type(self).match is not Route.match:
+        if type(self).match is not Route.match or not _keeps_to_its_place(self.path, self.regex):
             self._begins = ""
 
     @property
@@ -194,6 +194,18 @@ class Route:
             return quote(str(value), safe="")
 
         return _PARAM.sub(sub, self.path)
+
+
+def _keeps_to_its_place(path: str, regex: re.Pattern[str] | None) -> bool:
+    """Whether what a parameter matches has no effect on the text before it: "a)|(b" closes the parameter's group."""
+    if regex is None:
+        return True
+    for param in _PARAM.finditer(path):
+        try:
+            re.compile(param.group("regex") or "")
+        except re.error:
+            return False
+    return True
 
 
 def _check_view(cls: type, method: str) -> None:
@@ -381,8 +393,9 @@ class _RouteTable:
             end = path.rfind("/", 0, self.longest_prefix) + 1
             while (longest := path[:end]) not in self.by_prefix:
                 end = path.rfind("/", 0, end - 1) + 1
-        if (routes := self.candidates.get(longest)) is None:
-            routes = self.candidates[longest] = self._put_together(longest)
+        candidates = self.candidates
+        if (routes := candidates.get(longest)) is None:
+            routes = candidates[longest] = self._put_together(longest)
         return routes
 
     def _put_together(self, longest: str) -> tuple[Route, ...]:

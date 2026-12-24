@@ -38,7 +38,9 @@ trees are found by the text up to the last `/` before their first parameter
 (`/api/users/`): only those whose text begins the path are tried, in the order of
 their registration, until one matches. So the number of patterns doesn't matter,
 but the number that begin alike does: patterns such as `/{name}/a` and
-`/{name}/b` are all tried for every path that has no static route.
+`/{name}/b` are all tried for every path that has no static route. They also take
+memory: each text that other patterns begin with keeps a list of the patterns to
+try below it, 8 bytes for each, once a request came for it.
 
 ```bash
 python benchmarks/route_updates_bench.py

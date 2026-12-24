@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import mimetypes
 import os
 import stat
 from dataclasses import dataclass
@@ -38,6 +39,8 @@ class StaticFiles:
         if not root.is_dir():
             raise ValueError(f"not a directory: {self.directory}")
         object.__setattr__(self, "directory", root)
+        if not mimetypes.inited:
+            mimetypes.init()  # reads files: not at the first response, which may be sent on an event loop
 
     def resolve(self, tail: str) -> Path:
         """The file that ``<prefix>/<tail>`` stands for; ``HTTPNotFound`` or ``HTTPForbidden`` if there is none."""
