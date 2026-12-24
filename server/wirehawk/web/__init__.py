@@ -24,6 +24,7 @@ from .config import (
     ServerTimeouts,
     WorkersConfig,
 )
+from .context import current_request
 from .cors import CORSConfig
 from .exceptions import *  # noqa: F403
 from .exceptions import __all__ as _exceptions_all
@@ -138,6 +139,7 @@ __all__ = [
     "WebSocket",
     "WebSocketConfig",
     "WorkersConfig",
+    "current_request",
     "format_access_log",
     "json_response",
     "log_safe",
