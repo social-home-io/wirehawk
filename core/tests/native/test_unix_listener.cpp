@@ -2,6 +2,7 @@
 // requests carry the listener's id, their connections count against
 // max_connections, and the socket file is removed by its owner only.
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -17,6 +18,19 @@
 
 using namespace wh;
 using namespace wh::test;
+
+#ifdef __linux__
+// Older glibc rejects AT_SYMLINK_NOFOLLOW even on a socket.
+static thread_local bool emulate_old_glibc = false;
+extern "C" int __real_fchmodat(int, const char*, mode_t, int);
+extern "C" int __wrap_fchmodat(int dir, const char* path, mode_t mode, int flags) {
+  if (emulate_old_glibc && (flags & AT_SYMLINK_NOFOLLOW)) {
+    errno = ENOTSUP;
+    return -1;
+  }
+  return __real_fchmodat(dir, path, mode, flags);
+}
+#endif
 
 namespace {
 
@@ -153,6 +167,24 @@ void close_and_wait(Server& server, uint32_t id, double grace, bool expect = tru
   CHECK(server.close_unix(id, grace, [&p] { p.set_value(); }) == expect);
   CHECK(p.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready);
 }
+
+#ifdef __linux__
+void test_mode_on_older_glibc() {
+  TempDir dir;
+  auto engine = Engine::create(1);
+  TestServer srv(engine, {}, who);
+  const auto path = dir.file("old-libc.sock");
+  uint32_t id = 0;
+  emulate_old_glibc = true;
+  auto error = srv.server->listen_unix(spec_for(path, 0660), id);
+  emulate_old_glibc = false;
+  CHECK(!error);
+  if (!error) {
+    CHECK_EQ(mode_of(path), 0660u);
+    close_and_wait(*srv.server, id, 0);
+  }
+}
+#endif
 
 void test_listener_on_a_running_server() {
   TempDir dir;
@@ -647,6 +679,9 @@ void test_dropped_with_an_accept_that_waits() {
 }  // namespace
 
 int main() {
+#ifdef __linux__
+  test_mode_on_older_glibc();
+#endif
   std::fprintf(stderr, "[listener on a running server]\n");
   test_listener_on_a_running_server();
   std::fprintf(stderr, "[tag lives as long as its exchanges]\n");

@@ -601,6 +601,8 @@ process cannot mistake another's newly bound socket for a stale one.
 The async server resolves the group and creates the socket in a worker
 thread. Cancelling startup waits for that work and closes the new listener
 before returning control to the caller.
+On Linux with glibc older than 2.32, setting the socket permissions requires
+access to `/proc/self/fd`.
 
 **The socket file.** The server creates it and removes it when the listener
 stops, with `stop_unix_listener()`, `stop()` or when the server object goes
@@ -630,6 +632,9 @@ was accepted just before the stop. None of them stays until
 it again, or after `stop()`, does nothing. A handler that came in on the
 listener may stop it, but waits for its own request then: it gets the whole
 `grace` and loses its connection.
+In an async handler, use `await server.stop_unix_listener(...)` with an
+`AsyncServer`. The blocking `SyncServer` method can stall the event loop for
+the entire grace period.
 
 **Limits.**
 

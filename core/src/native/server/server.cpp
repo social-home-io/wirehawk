@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <utility>
 
@@ -502,12 +503,37 @@ struct Server::UnixListener : std::enable_shared_from_this<UnixListener> {
     // permissions are in place when the first connection is possible.
     if (spec.group >= 0 && ::lchown(path.c_str(), static_cast<uid_t>(-1), static_cast<gid_t>(spec.group)) != 0)
       return fail("chown", errno);
-    if (::fchmodat(AT_FDCWD, path.c_str(), static_cast<mode_t>(spec.mode), AT_SYMLINK_NOFOLLOW) != 0)
-      return fail("chmod", errno);
+    if (int err = set_mode(static_cast<mode_t>(spec.mode))) return fail("chmod", err);
     if (!is_own_file()) return fail("bind", EBUSY, "the path was replaced while the listener started");
     acceptor.listen(spec.backlog > 0 ? spec.backlog : asio::socket_base::max_listen_connections, ec);
     if (ec) return fail("listen", ec.value());
     return {};
+  }
+
+  int set_mode(mode_t mode) const {
+    if (::fchmodat(AT_FDCWD, path.c_str(), mode, AT_SYMLINK_NOFOLLOW) == 0) return 0;
+#ifdef __linux__
+    // glibc before 2.32 rejects AT_SYMLINK_NOFOLLOW. Pin the socket instead:
+    // chmod via procfs acts on this inode even if the path changes meanwhile.
+    if (errno != ENOTSUP) return errno;
+    const int fd = ::open(path.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return errno;
+    struct stat st {};
+    int err = 0;
+    if (::fstat(fd, &st) != 0)
+      err = errno;
+    else if (!S_ISSOCK(st.st_mode) || st.st_dev != dev || st.st_ino != ino)
+      err = EBUSY;
+    else {
+      char proc[48];
+      std::snprintf(proc, sizeof(proc), "/proc/self/fd/%d", fd);
+      if (::chmod(proc, mode) != 0) err = errno;
+    }
+    ::close(fd);
+    return err;
+#else
+    return errno;
+#endif
   }
 
   // A file is in the way. Only a socket that nobody listens on any more goes.
