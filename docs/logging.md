@@ -84,6 +84,9 @@ Neither is a client that stops sending in the middle of the body: a
 response had already started, it is cut off and logged as `aborted` there. The
 `ReadTimeout` of an outgoing request is logged and answered with 500.
 
+A refused [signed link](signed-links-logging) is one DEBUG line with the reason, without
+the path or the query.
+
 (secrets-in-output)=
 ## Secrets in messages and representations
 
