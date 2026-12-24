@@ -362,20 +362,30 @@ async def test_a_server_that_wants_no_more_of_the_body_async(pki: Any, generator
 
 @contextlib.contextmanager
 def raw_server(run: Callable[[socket.socket], None]) -> Iterator[str]:
-    """A server for one connection with a small receive buffer."""
+    """A server for one connection with a small receive buffer.
+
+    Another one is refused, so that no request waits for it.
+    """
     with socket.socket() as ls:
         ls.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
         ls.bind(("127.0.0.1", 0))
         ls.listen(1)
+        url = f"http://127.0.0.1:{ls.getsockname()[1]}/"
 
         def serve() -> None:
             conn, _ = ls.accept()
+            ls.close()
             with conn, contextlib.suppress(OSError):
                 run(conn)
+                # Closing with something unread would be a reset, which can overtake the answer.
+                conn.shutdown(socket.SHUT_WR)
+                conn.settimeout(5)
+                while conn.recv(65536):
+                    pass
 
         thread = threading.Thread(target=serve, daemon=True)
         thread.start()
-        yield f"http://127.0.0.1:{ls.getsockname()[1]}/"
+        yield url
         thread.join(5)
 
 
@@ -601,32 +611,32 @@ async def test_uploads_that_share_a_slow_connection_async() -> None:
 
 #: Large enough that the server takes the requests in several steps. Not Huffman-coded, which is slow to decode here.
 PAD = {"x-pad": "#" * 57344}
-#: Heads that take the server a second.
-MANY = 120
-#: More than the socket buffers and a write of the client take: some two seconds.
+#: Heads that take the server two seconds: more than the socket buffers and a write of the client hold.
 HEADS = 240
+#: Shorter than that, but longer than a pause of a busy machine.
+TURN = Timeout(read=10, write=1)
 
 
 def test_an_upload_behind_many_requests() -> None:
     """HTTP/2: heads go out first. While the server takes them the body waits for its turn, not for a window."""
     with (
         raw_server(steady_h2) as url,
-        SyncClient(config=H2C, timeout=Timeout(read=10, write=0.6)) as c,
-        ThreadPoolExecutor(MANY + 1) as threads,
+        SyncClient(config=H2C, timeout=TURN) as c,
+        ThreadPoolExecutor(HEADS + 1) as threads,
     ):
         upload = threads.submit(c.post, url, content=bytes(STEADY))
         time.sleep(0.5)
-        assert [r.status_code for r in threads.map(lambda _: c.get(url, headers=PAD), range(MANY))] == [200] * MANY
+        assert [r.status_code for r in threads.map(lambda _: c.get(url, headers=PAD), range(HEADS))] == [200] * HEADS
         assert upload.result().status_code == 200
 
 
 async def test_an_upload_behind_many_requests_async() -> None:
     with raw_server(steady_h2) as url:
-        async with AsyncClient(config=H2C, timeout=Timeout(read=10, write=0.6)) as c:
+        async with AsyncClient(config=H2C, timeout=TURN) as c:
             upload = asyncio.create_task(c.post(url, content=bytes(STEADY)))
             await asyncio.sleep(0.5)
-            answers = await asyncio.gather(*(c.get(url, headers=PAD) for _ in range(MANY)))
-            assert [r.status_code for r in answers] == [200] * MANY
+            answers = await asyncio.gather(*(c.get(url, headers=PAD) for _ in range(HEADS)))
+            assert [r.status_code for r in answers] == [200] * HEADS
             assert (await upload).status_code == 200
 
 
@@ -634,7 +644,7 @@ def test_an_upload_whose_head_waits() -> None:
     """HTTP/2: the heads of earlier requests are on their way, so not even its own is out yet."""
     with (
         raw_server(steady_h2) as url,
-        SyncClient(config=H2C, timeout=Timeout(read=10, write=0.6)) as c,
+        SyncClient(config=H2C, timeout=TURN) as c,
         ThreadPoolExecutor(HEADS) as threads,
     ):
         c.get(url)  # now the client knows that one connection takes them all
@@ -646,7 +656,7 @@ def test_an_upload_whose_head_waits() -> None:
 
 async def test_an_upload_whose_head_waits_async() -> None:
     with raw_server(steady_h2) as url:
-        async with AsyncClient(config=H2C, timeout=Timeout(read=10, write=0.6)) as c:
+        async with AsyncClient(config=H2C, timeout=TURN) as c:
             await c.get(url)
             others = [asyncio.create_task(c.get(url, headers=PAD)) for _ in range(HEADS)]
             await asyncio.sleep(0.2)
