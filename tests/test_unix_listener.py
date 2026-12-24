@@ -1143,19 +1143,12 @@ def test_a_request_before_the_listener_is_returned(kept: Callable[..., tuple[Run
     server, keeper = kept()
     real = server.server._native
     answers: list[bytes] = []
-    # An AsyncServer starts the listener on its loop, which serves nothing meanwhile: there the request is
-    # answered once the loop is free again, and everywhere else while the start is still under way.
-    on_the_loop = isinstance(server.server, AsyncServer) and server.mode is ExecutionMode.AUTO
-    clients: list[threading.Thread] = []
 
     class Early:
         def listen_unix(self, path: str, *args: Any) -> int:
             native_id: int = real.listen_unix(path, *args)
-            client = threading.Thread(target=lambda: answers.append(unix_get(path, "/keep")), daemon=True)
-            client.start()
-            clients.append(client)
-            if not on_the_loop:
-                client.join(DEADLINE)
+            # Even AsyncServer binds on a worker so the request can finish before this call returns.
+            answers.append(unix_get(path, "/keep"))
             return native_id
 
         def __getattr__(self, name: str) -> Any:
@@ -1166,7 +1159,6 @@ def test_a_request_before_the_listener_is_returned(kept: Callable[..., tuple[Run
         listener = server.start_unix(sock_dir / "early.sock")
     finally:
         server.server._native = real
-    clients[0].join(DEADLINE)
     assert answers == [b"kept"]
     assert keeper.seen == [listener]
     assert keeper.seen[0] is listener
@@ -1319,3 +1311,30 @@ def test_file_response_over_the_unix_socket(sock_dir: Path, mode: ExecutionMode)
             conn.close()
     finally:
         server.stop()
+
+
+async def test_servers_sharing_an_application_keep_their_own_listeners(sock_dir: Path) -> None:
+    app = Application()
+    seen: list[Listener] = []
+
+    @app.get("/listener")
+    async def remember(request: AsyncRequest) -> Response:
+        seen.append(request.listener)
+        return Response(text="ok")
+
+    config = ServerConfig(listen=(ListenConfig(port=0),))
+    first, second = AsyncServer(app, config), AsyncServer(app, config)
+    await first.start()
+    try:
+        await second.start()
+        try:
+            left = await first.start_unix_listener(UnixListenConfig(path=sock_dir / "left.sock"))
+            right = await second.start_unix_listener(UnixListenConfig(path=sock_dir / "right.sock"))
+            for name in ("left.sock", "right.sock"):
+                assert await asyncio.to_thread(unix_get, sock_dir / name, "/listener") == b"ok"
+            assert seen[0] is left
+            assert seen[1] is right
+        finally:
+            await second.stop()
+    finally:
+        await first.stop()
