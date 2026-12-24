@@ -813,6 +813,25 @@ void test_a_bounded_amount_waits_to_be_written() {
   CHECK_EQ(fill(), 0);  // ended: send() tells why
 }
 
+// A sender that knows of a lost connection can't queue another message: it would never be told that
+// this one is lost as well.
+void test_nothing_is_queued_after_a_failed_write() {
+  bool queued = true, told = false;
+  Session s(/*ping_interval=*/0, kNever);
+  s.stream->hold = true;
+  s.ws->send(WsMessage::binary, Payload::from_string("x"), [&](Error e) {
+    told = static_cast<bool>(e);
+    auto next = Payload::from_string("next");
+    queued = s.ws->try_send(WsMessage::binary, next);
+  });
+  s.turn();
+  s.stream->complete(asio::error::connection_reset);
+  s.turn();
+  CHECK(told);
+  CHECK(!queued);
+  CHECK_EQ(s.ws->close_code(), 1006);
+}
+
 // Each thread's calls keep their order while the session lets go.
 void test_calls_keep_their_order_during_the_release() {
   for (int round = 0; round < 1000; ++round) {
@@ -953,6 +972,7 @@ int main() {
   test_a_relay_between_two_threads_keeps_the_order();
   test_a_relay_that_stops_says_so_first();
   test_a_bounded_amount_waits_to_be_written();
+  test_nothing_is_queued_after_a_failed_write();
   test_calls_keep_their_order_during_the_release();
   test_a_stop_during_the_release();
   test_a_callback_that_sends_starts_one_write();

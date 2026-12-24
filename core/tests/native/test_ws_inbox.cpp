@@ -255,7 +255,40 @@ void test_a_message_that_cannot_be_put_back_at_once() {
       for (int i = 0; i < 10'000 && !session.expired(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
       CHECK(session.expired());
     }
+#if defined(__GLIBCXX__)  // its deque makes room at the front only when a message comes back
   CHECK(lost > 0);
+#endif
+}
+
+// The same if the message goes to a receive() that waits, and its callback throws.
+void test_a_message_that_goes_to_a_callback_that_throws() {
+  auto engine = Engine::create(1);
+  auto& io = engine->at(0);
+  auto stream = std::make_shared<Source>(io, "", 64 * 1024);
+  auto ws = WebSocket::create(stream, options(16), "");
+  ws->start();
+  std::promise<void> done;
+  io.submit([&] {
+    ws->receive([](WsMessage) { throw std::runtime_error("callback"); });
+    WsMessage m;
+    m.type = WsMessage::text;
+    m.data = "back";
+    try {
+      ws->unreceive(std::move(m));
+    } catch (const std::runtime_error&) {
+    }
+    stream->feed(numbers(1));
+    asio::post(io.context(), [&] { done.set_value(); });  // after what the read has posted
+  });
+  done.get_future().wait();
+  auto next = ws->take();
+  CHECK(next && next->data == "0");  // none is on its way back
+  ws->abort();
+  std::weak_ptr<WebSocket> session = ws;
+  ws.reset();
+  stream.reset();
+  for (int i = 0; i < 10'000 && !session.expired(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  CHECK(session.expired());
 }
 
 void test_a_local_close_takes_the_rest() {
@@ -321,6 +354,7 @@ int main() {
   test_a_take_without_memory();
   test_a_message_that_cannot_be_put_back();
   test_a_message_that_cannot_be_put_back_at_once();
+  test_a_message_that_goes_to_a_callback_that_throws();
   test_a_local_close_takes_the_rest();
   test_messages_outlast_the_session();
   for (uint32_t max_queue : {1u, 2u, 3u, 5u}) test_no_message_is_left_behind(max_queue);

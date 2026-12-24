@@ -742,7 +742,9 @@ void WebSocket::unreceive(WsMessage m) {
       catch (...) {  // as on the I/O thread, also if that is this one: on_io() throws only if this never ran
       }
     });
-  } catch (...) {  // no memory: this message is lost, but take() still gives the others
+  }
+  WH_RETHROW_FORCED_UNWIND
+  catch (...) {  // no memory: this message is lost, but take() still gives the others
     std::lock_guard lk(inbox_mu_);
     --putting_back_;
     throw;
@@ -902,15 +904,13 @@ void WebSocket::flush() {
     auto items = std::move(self->inflight_);
     self->inflight_.clear();
     Error err = ec ? Error::make(ErrorKind::closed, "websocket write failed") : Error{};
-    if (ec) self->lose("connection lost");
+    if (ec) {
+      self->lose("connection lost");
+      self->finish_close();  // before the senders know: none of them may queue another message then
+    }
     for (auto& o : items)
       if (o.done) o.done(err);
-    if (ec) {
-      self->finish_close();
-      self->release_when_idle();  // if it was closed before
-      return;
-    }
-    self->flush();
+    self->flush();  // nothing, if it has ended
     self->release_when_idle();
   });
 }
