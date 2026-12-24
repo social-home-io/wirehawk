@@ -343,11 +343,14 @@ void WebSocket::on_read(const asio::error_code& ec, size_t n) {
   if (ec) {
     if (!close_received_) {
       lose("connection lost");
-      WsMessage m;
-      m.type = WsMessage::close;
-      m.close_code = close_code_;
-      m.reason = reason_now();
-      deliver(std::move(m));
+      // finish_close() tells a waiting receiver, once try_send() accepts nothing any more.
+      if (!waiter_) {
+        WsMessage m;
+        m.type = WsMessage::close;
+        m.close_code = close_code_;
+        m.reason = reason_now();
+        deliver(std::move(m));
+      }
     }
     finish_close();
     return;

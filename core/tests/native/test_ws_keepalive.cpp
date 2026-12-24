@@ -832,6 +832,27 @@ void test_nothing_is_queued_after_a_failed_write() {
   CHECK_EQ(s.ws->close_code(), 1006);
 }
 
+// The same for a receiver that a failed read tells of the end. It is told once.
+void test_nothing_is_queued_after_a_failed_read() {
+  bool queued = true;
+  int told = 0;
+  Session s(/*ping_interval=*/0, kNever);
+  s.ws->receive([&](WsMessage m) {
+    ++told;
+    CHECK(m.type == WsMessage::close);
+    CHECK_EQ(m.close_code, 1006);
+    CHECK_EQ(m.reason, "connection lost");
+    auto next = Payload::from_string("next");
+    queued = s.ws->try_send(WsMessage::binary, next);
+  });
+  s.turn();
+  s.stream->lose_read();
+  s.turn();
+  CHECK_EQ(told, 1);
+  CHECK(!queued);
+  CHECK_EQ(s.stream->writes.size(), 0u);
+}
+
 // Each thread's calls keep their order while the session lets go.
 void test_calls_keep_their_order_during_the_release() {
   for (int round = 0; round < 1000; ++round) {
@@ -973,6 +994,7 @@ int main() {
   test_a_relay_that_stops_says_so_first();
   test_a_bounded_amount_waits_to_be_written();
   test_nothing_is_queued_after_a_failed_write();
+  test_nothing_is_queued_after_a_failed_read();
   test_calls_keep_their_order_during_the_release();
   test_a_stop_during_the_release();
   test_a_callback_that_sends_starts_one_write();
