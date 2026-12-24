@@ -84,15 +84,28 @@ class AuthConfig[P]:
     so after the middlewares, a 404 or 405, and the answers to CORS
     preflights. :attr:`verify` and :attr:`authorize` are both ``async def``
     or both plain ``def``. Plain functions run on worker threads. The
-    threaded execution mode needs plain ones.
+    threaded execution mode needs plain ones. A function for
+    :attr:`challenges` is written like them, or as a plain ``def`` that
+    doesn't wait next to ``async def`` ones.
     """
 
     #: Where handlers find what :attr:`verify` returned: ``request[principal]``.
     principal: RequestKey[P]
     #: Returns who makes the request, or ``None`` without valid credentials (answered with 401).
     verify: Callable[[AsyncRequest], Awaitable[P | None]] | Callable[[SyncRequest], P | None]
-    #: ``WWW-Authenticate`` values of the 401, such as ``'Bearer realm="api"'``.
-    challenges: Collection[str]
+    #: ``WWW-Authenticate`` values of the 401, such as ``'Bearer realm="api"'``: at least one. Or a
+    #: function that returns them for the request it is called with, if they differ between
+    #: requests: ``async def`` next to an ``async def`` :attr:`verify`, plain ``def`` next to a
+    #: plain one. A plain ``def`` that doesn't wait also fits an ``async def`` :attr:`verify`, and
+    #: runs on the event loop then. It is called for each 401 of the guard, where :attr:`verify`
+    #: runs. What it returns is checked like fixed values. Whatever it raises is the answer
+    #: instead: an HTTP error as it is, anything else as a 500.
+    challenges: (
+        Collection[str]
+        | Callable[[AsyncRequest], Awaitable[Collection[str]]]
+        | Callable[[AsyncRequest], Collection[str]]
+        | Callable[[SyncRequest], Collection[str]]
+    )
     #: Whether the principal has the route's ``permissions`` (``False``: 403).
     #: Called only for routes that have some, which need it.
     authorize: (
@@ -110,6 +123,9 @@ class AuthConfig[P]:
     identify: Callable[[Request], LoginCredentials | None] | None = None
     #: Whether the two functions are ``async def``.
     _is_async: bool = field(init=False, repr=False, compare=False)
+    #: :attr:`challenges` if it is a function, and whether that is ``async def``.
+    _make_challenges: Callable[[Any], Any] | None = field(init=False, repr=False, compare=False)
+    _challenges_async: bool = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.principal, RequestKey):
@@ -130,27 +146,34 @@ class AuthConfig[P]:
                     "identify must be a plain def, also next to an async def verify: it only reads what the "
                     "request presents, and whatever needs await belongs in verify"
                 )
-        challenges = self.challenges
-        if isinstance(challenges, (str, bytes)) or not isinstance(challenges, Collection):
-            raise TypeError(f"challenges must be a collection of strings, got {type(challenges).__name__}")
-        if not challenges:
-            raise ValueError("challenges must not be empty: a 401 response needs a WWW-Authenticate header")
-        for challenge in challenges:
-            if not isinstance(challenge, str):
-                raise TypeError(f"challenges: expected a string, got {type(challenge).__name__}")
-            if not is_token(challenge.partition(" ")[0]) or not valid_field_value(challenge, ascii_only=True):
-                raise ValueError(f"challenges: {challenge!r} is not a scheme with optional parameters")
-        object.__setattr__(self, "challenges", tuple(challenges))
+        made = self.challenges if callable(self.challenges) else None
+        object.__setattr__(self, "_make_challenges", made)
+        object.__setattr__(self, "_challenges_async", made is not None and is_async_callable(made))
+        if made is None:
+            fixed = _check_challenges("challenges", self.challenges, show_values=True)
+            object.__setattr__(self, "challenges", fixed)
+        elif self._challenges_async and not self._is_async:
+            raise TypeError(
+                "challenges must be a plain def next to a plain def verify: an async def needs an async def verify"
+            )
 
     async def _check_async(self, request: AsyncRequest, permissions: frozenset[str]) -> None:
         """Let ``request`` pass with its principal stored, or raise."""
         verify = cast("Callable[[AsyncRequest], Awaitable[P | None]]", self.verify)
         try:
+            principal: P | None = None
             if self.identify is None:
                 principal = self._accept(request, await verify(request))
-            else:
-                with self._attempt(request) as attempt:
+            elif (attempt := self._attempt(request)) is not None:
+                with attempt:
                     principal = self._settle(request, attempt, await verify(request))
+            if principal is None:
+                # Outside of the attempt, which is settled: waiting for the challenges can't change it.
+                made = self._make_challenges
+                if made is None:
+                    raise _unauthorized(cast("tuple[str, ...]", self.challenges))
+                result = made(request)
+                raise _unauthorized(_made_challenges(await result if self._challenges_async else result))
         except Exception as exc:
             _emit_refusal(request, SecurityEventKind.AUTHENTICATION, exc)
             raise
@@ -167,11 +190,17 @@ class AuthConfig[P]:
     def _check_sync(self, request: SyncRequest, permissions: frozenset[str]) -> None:
         verify = cast("Callable[[SyncRequest], P | None]", self.verify)
         try:
+            principal: P | None = None
             if self.identify is None:
                 principal = self._accept(request, verify(request))
-            else:
-                with self._attempt(request) as attempt:
+            elif (attempt := self._attempt(request)) is not None:
+                with attempt:
                     principal = self._settle(request, attempt, verify(request))
+            if principal is None:
+                made = self._make_challenges
+                if made is None:
+                    raise _unauthorized(cast("tuple[str, ...]", self.challenges))
+                raise _unauthorized(_made_challenges(made(request)))
         except Exception as exc:
             _emit_refusal(request, SecurityEventKind.AUTHENTICATION, exc)
             raise
@@ -185,39 +214,70 @@ class AuthConfig[P]:
                 raise
             emit(request, SecurityEventKind.AUTHORIZATION, SecurityEventOutcome.ALLOWED, SecurityEventReason.PERMITTED)
 
-    def _attempt(self, request: Request) -> LoginAttempt:
-        """The attempt to verify what ``request`` presents in; a 401 if that is nothing."""
+    def _attempt(self, request: Request) -> LoginAttempt | None:
+        """The attempt to verify what ``request`` presents in; ``None`` if that is nothing."""
         credentials = cast("Callable[[Request], LoginCredentials | None]", self.identify)(request)
         if credentials is None:
-            raise self._unauthorized()
+            return None
         if not isinstance(credentials, LoginCredentials):
             raise _wrong_result("identify", credentials, "LoginCredentials or None")
         attempt = request.login_attempt(credentials.account)
         attempt._managed = True
         return attempt
 
-    def _settle(self, request: Request, attempt: LoginAttempt, principal: P | None) -> P:
+    def _settle(self, request: Request, attempt: LoginAttempt, principal: P | None) -> P | None:
         """Report what ``verify`` returned. What is neither a principal nor ``None`` raises, and counts as neither."""
         if principal is None:
             attempt.failed()
-            raise self._unauthorized()
+            return None
         principal = self._accept(request, principal)
         attempt.succeeded()
         return principal
 
-    def _unauthorized(self) -> HTTPUnauthorized:
-        return HTTPUnauthorized(headers=[("WWW-Authenticate", challenge) for challenge in self.challenges])
-
-    def _accept(self, request: Request, principal: P | None) -> P:
+    def _accept(self, request: Request, principal: P | None) -> P | None:
+        """Store the principal that ``verify`` returned; ``None`` stays ``None``, for the 401 of the caller."""
         from .response import StreamResponse  # import cycle
 
         if principal is None:
-            raise self._unauthorized()
+            return None
         # Mistakes that would let everybody in: a forgotten await, or an error or a verdict instead of a principal.
         if isinstance(principal, (bool, HTTPException, StreamResponse)) or inspect.isawaitable(principal):
             raise _wrong_result("verify", principal, "the principal or None")
         request[self.principal] = principal
         return principal
+
+
+def _unauthorized(challenges: tuple[str, ...]) -> HTTPUnauthorized:
+    """The 401 of the guard, with values that are checked."""
+    return HTTPUnauthorized(headers=[("WWW-Authenticate", challenge) for challenge in challenges])
+
+
+def _made_challenges(made: object) -> tuple[str, ...]:
+    """Check what a function for ``challenges`` returned for a request: none may leave unchecked."""
+    if inspect.isawaitable(made):  # a plain def that returned a coroutine, or an async def one of its own
+        raise _wrong_result("challenges", made, "a collection of strings")
+    return _check_challenges("the result of AuthConfig.challenges", made, show_values=False)
+
+
+def _check_challenges(name: str, challenges: object, *, show_values: bool) -> tuple[str, ...]:
+    """Validate ``WWW-Authenticate`` values and return them.
+
+    ``show_values``: whether an error may quote a value. Fixed ones are the
+    application's own. Those made for a request may hold what a client sent,
+    which doesn't belong in a log.
+    """
+    if isinstance(challenges, (str, bytes)) or not isinstance(challenges, Collection):
+        raise TypeError(f"{name} must be a collection of strings, got {type(challenges).__name__}")
+    values = tuple(challenges)  # read once: what is checked is what is sent
+    if not values:
+        raise ValueError(f"{name} must not be empty: a 401 response needs a WWW-Authenticate header")
+    for index, challenge in enumerate(values):
+        if not isinstance(challenge, str):
+            raise TypeError(f"{name}: expected a string, got {type(challenge).__name__}")
+        if not is_token(challenge.partition(" ")[0]) or not valid_field_value(challenge, ascii_only=True):
+            which = repr(challenge) if show_values else f"value {index}"
+            raise ValueError(f"{name}: {which} is not a scheme with optional parameters")
+    return values
 
 
 def _require(allowed: object) -> None:
