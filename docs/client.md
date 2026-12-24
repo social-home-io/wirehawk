@@ -363,6 +363,15 @@ connection, or an idle connection (which is then closed), goes to the origin
 whose request has waited longest, before newer requests of the origin that
 freed it.
 
+When a server advertises HTTP/3 (`Alt-Svc`), the client connects over HTTP/3 in
+the background and uses its TCP connection meanwhile. That connection counts
+towards `max_connections` and `max_connections_per_host`: at a limit it takes the
+slot of an idle connection to the same server, and without one the client tries
+again with a later request. A request that needs the slot gets it at once, and
+the background attempt ends. With a limit of 1 the client moves to
+HTTP/3 only after its TCP connection has closed, for example when
+`keepalive_expiry` is over.
+
 If the total deadline expires during the first native connection attempt,
 `TotalTimeout.__cause__` is `None`. If it expires during a native retry
 or its backoff, the last `ConnectError` is available as `__cause__`.

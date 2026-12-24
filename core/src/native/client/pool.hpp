@@ -154,7 +154,16 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   void enqueue(std::shared_ptr<PendingRequest> pr);
   void unqueue(const std::shared_ptr<PendingRequest>& pr);
   void dispatch(Host& h);
-  void serve(Host& h);  // the part of dispatch() that serves requests
+  // The part of dispatch() that serves requests. `race`: one is to start afterwards.
+  void serve(Host& h, bool race);
+  // HTTP/3 was advertised while the origin has only TCP connections.
+  bool wants_race(const Host& h) const;
+  // Dial HTTP/3 in the background if the limits leave room for it. An idle
+  // connection of the same origin makes room.
+  void start_race(Host& h, const Origin& dial, double timeout);
+  // A request needs the slot of a background dial: give the dial up.
+  bool abandon_race(const std::string& key);
+  bool abandon_any_race(const std::string& first);  // `first`'s if it has one
   void tell_slots(Host& h);
   void erase_host(std::unordered_map<std::string, Host>::iterator it);
   // auto: HTTP/3 when forced or advertised, else TCP; race: background
@@ -201,6 +210,8 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   // out of the pool (counts included) and return it, for the caller to close.
   template <class Pred>
   std::shared_ptr<ClientConn> detach_idle(Host& h, Pred pred);
+  // The least recently idle connection of an origin other than `key`, likewise.
+  std::shared_ptr<ClientConn> detach_idle_elsewhere(const std::string& key);
   void reap_idle();
   void fail_waiting(Host& h, const Error& e);
   bool use_h3(const Host& h, int version, bool pinned = false) const;
@@ -227,6 +238,8 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   // their oldest request that lacked one when marked.
   std::set<std::pair<uint64_t, std::string>> starved_;
   std::unordered_map<std::string, uint64_t> starved_at_;
+  // Background HTTP/3 dials (Host::h3_racing) by origin: what gives them up.
+  std::unordered_map<std::string, std::function<void()>> races_;
   // Idle connections, least recently idle first: eviction candidates
   // (entries are re-checked when used).
   std::list<ClientConn*> idle_;

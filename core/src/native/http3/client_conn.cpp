@@ -1006,15 +1006,28 @@ struct H3Dialer : std::enable_shared_from_this<H3Dialer> {
   std::optional<Clock::time_point> deadline;
   std::vector<asio::ip::udp::endpoint> eps;
   size_t next = 0;
+  std::weak_ptr<ClientConn> dialing;  // the connection of the current attempt
 
   void finish(std::shared_ptr<ClientConn> c, Error e) {
-    if (!cb) return;
+    if (!cb) {
+      if (c) c->close();  // given up meanwhile
+      return;
+    }
     auto f = std::move(cb);
     cb = nullptr;
     timer.cancel();
     if (auto w = dns_wait.lock()) w->cancel();
     dns_wait.reset();
     f(std::move(c), std::move(e));
+  }
+
+  void give_up() {
+    if (!cb) return;
+    cb = nullptr;
+    timer.cancel();
+    resolver.cancel();
+    if (auto w = dns_wait.lock()) w->cancel();
+    if (auto c = dialing.lock()) c->close();
   }
 
   double remaining() const {
@@ -1082,6 +1095,7 @@ struct H3Dialer : std::enable_shared_from_this<H3Dialer> {
   }
 
   void attempt() {
+    if (!cb) return;
     const size_t left = eps.size() - next;
     double budget;
     if (deadline) {
@@ -1100,6 +1114,7 @@ struct H3Dialer : std::enable_shared_from_this<H3Dialer> {
     c->origin = origin;
     c->peer = canonical_address(ep.address());
     c->owner = owner;
+    dialing = c;
     auto self = shared_from_this();
     c->connect(ep, budget, [self](std::shared_ptr<ClientConn> conn, Error e) {
       bool retryable = e && (e.kind == ErrorKind::connect || e.kind == ErrorKind::timeout);
@@ -1115,27 +1130,29 @@ struct H3Dialer : std::enable_shared_from_this<H3Dialer> {
 
 }  // namespace
 
-void connect_h3(IoThread& io, const Origin& origin, uint16_t port, std::shared_ptr<TlsContext> tls,
+std::function<void()> connect_h3(IoThread& io, const Origin& origin, uint16_t port, std::shared_ptr<TlsContext> tls,
                 const ClientConnLimits& limits, double timeout, std::weak_ptr<ConnOwner> owner,
                 DnsUse dns, H3ConnectCb cb) {
   auto run = [&io, origin, port, tls = std::move(tls), limits, timeout, owner = std::move(owner), dns = std::move(dns),
-              cb = std::move(cb)]() mutable {
+              cb = std::move(cb)]() mutable -> std::function<void()> {
     if (!tls) {
       cb(nullptr, Error::make(ErrorKind::invalid, "HTTP/3 needs a TLS context"));
-      return;
+      return {};
     }
     if (!h3::configure_quic_ctx(tls->native(), false)) {
       cb(nullptr, Error::make(ErrorKind::tls, "cannot configure TLS context for QUIC"));
-      return;
+      return {};
     }
     auto d = std::make_shared<H3Dialer>(io, origin, port ? port : origin.port, std::move(tls), limits, timeout,
                                         std::move(owner), std::move(dns), std::move(cb));
     d->start();
+    return [weak = std::weak_ptr<H3Dialer>(d)] {
+      if (auto dialer = weak.lock()) dialer->give_up();
+    };
   };
-  if (io.in_thread())
-    run();
-  else
-    io.submit(std::move(run));
+  if (io.in_thread()) return run();
+  io.submit([run = std::move(run)]() mutable { run(); });
+  return {};
 }
 
 }  // namespace wh
