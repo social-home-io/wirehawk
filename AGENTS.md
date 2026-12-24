@@ -87,6 +87,21 @@ streaming and context-manager behaviour.
   fit the execution mode), otherwise at the first call, with a `TypeError` that names the
   alternative.
 
+## Hardened server configuration
+
+`HardenedServerConfig` must keep up with the server's security features. A pull request
+that adds or changes one assesses the profile in the same pull request:
+
+- If a stricter default suits internet-facing servers in general, adopt it in
+  `HardenedServerConfig`. Explicit settings still win, and the defaults of the ordinary
+  `ServerConfig` stay as they are.
+- Leave choices that depend on the deployment or the application (proxy trust, public
+  origin, authentication, CORS, login limits and bans) to the user. Don't guess them.
+- Keep `docs/security-profile.md` and `tests/test_hardened_config.py` in line with the
+  profile, including its overrides and the unchanged `ServerConfig` defaults.
+- If the feature stays out of the profile, give the reason in the pull request, and in
+  `docs/security-profile.md` if users have to decide or configure something themselves.
+
 ## Documentation
 
 - `docs/` is the source of truth for user and contributor documentation. Update the
