@@ -1235,15 +1235,15 @@ class WorkerSupervisor:
                 self.killer.start()
 
         processes = self.server.config.workers.processes
-        if self.server.app.login_protection is not None:
+        if (protection := self.server.app.login_protection) is not None:
             # Once, by the process that forks: each worker gets a copy of the counters.
             log.warning(
                 "Application(login_protection=...) counts in the memory of each of the %d worker processes "
-                "(WorkersConfig.processes): a client can get up to %d times each limit and number of strikes, and "
-                "a ban applies in the worker that imposed it. Nothing was adjusted: set the limits with that in "
-                "mind, or let one process answer the logins",
+                "(WorkersConfig.processes). A client can get up to %d times each limit.%s "
+                "Nothing was adjusted. Size the limits accordingly or use one process for logins.",
                 processes,
                 processes,
+                " Workers count strikes and enforce bans independently." if protection.bans is not None else "",
             )
         prev = {s: signal.signal(s, on_signal) for s in (signal.SIGINT, signal.SIGTERM)}
         try:

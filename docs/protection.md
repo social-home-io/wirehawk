@@ -657,6 +657,9 @@ protection = LoginProtection(
   causes one `banned` [security event](security-events.md).
 - An attempt still looks at the bans when it opens: a ban may have begun while
   the request was on its way. It refuses with the same 403 and the same single event.
+- Update the shared list with `ban()` and `unban()`. The `protection.bans` reference
+  is read-only so the dispatcher and login attempts always use the same list.
+  Custom middleware that calls `is_banned()` performs an additional check.
 - A ban middleware with the same `BanList` would check every request twice, so
   the server refuses to start with one: remove it, or choose `BanScope.LOGIN`.
   With `BanScope.LOGIN` you may add `AsyncBanMiddleware(protection.bans)` or

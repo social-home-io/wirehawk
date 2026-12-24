@@ -59,7 +59,7 @@ class LoginProtection:
     may use it. Everything is counted in the memory of this process.
     """
 
-    __slots__ = ("_ban_scope", "_lock", "_managed", "accounts", "bans", "networks")
+    __slots__ = ("_ban_scope", "_bans", "_lock", "_managed", "accounts", "networks")
 
     def __init__(
         self,
@@ -79,11 +79,16 @@ class LoginProtection:
             raise ValueError("ban_scope needs bans: pass bans=BanList(...), or leave ban_scope out to only limit")
         self.networks = networks
         self.accounts = accounts
-        self.bans = bans
+        self._bans = bans
         self._ban_scope = BanScope.APPLICATION if bans is not None and ban_scope is None else ban_scope
         self._lock = threading.Lock()
         #: ``id()`` of the requests whose attempt ``AuthConfig.identify`` opened, while ``verify`` runs.
         self._managed: set[int] = set()
+
+    @property
+    def bans(self) -> BanList | None:
+        """The shared ban list. Change its entries with ban() and unban()."""
+        return self._bans
 
     @property
     def ban_scope(self) -> BanScope | None:
