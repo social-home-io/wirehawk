@@ -56,14 +56,6 @@ from .server import AsyncServer, BoundAddress, Server, SyncServer, run_app
 from .static import StaticFiles
 from .streams import AsyncBodyReader, BodyReader, SyncBodyReader
 from .throttle import AsyncBanMiddleware, BanList, BanMiddleware, RateLimiter, SyncBanMiddleware
-from .throttle_store import (
-    AsyncBanPersistence,
-    AsyncBanStore,
-    BanPersistence,
-    BanStore,
-    SyncBanPersistence,
-    SyncBanStore,
-)
 from .view import AsyncView, SyncView, View
 
 __all__ = [
@@ -73,8 +65,6 @@ __all__ = [
     "AppKey",
     "Application",
     "AsyncBanMiddleware",
-    "AsyncBanPersistence",
-    "AsyncBanStore",
     "AsyncBodyPartReader",
     "AsyncBodyReader",
     "AsyncMiddleware",
@@ -86,8 +76,6 @@ __all__ = [
     "AsyncWebSocket",
     "BanList",
     "BanMiddleware",
-    "BanPersistence",
-    "BanStore",
     "BodyPartReader",
     "BodyReader",
     "BoundAddress",
@@ -127,8 +115,6 @@ __all__ = [
     "StaticFiles",
     "StreamResponse",
     "SyncBanMiddleware",
-    "SyncBanPersistence",
-    "SyncBanStore",
     "SyncBodyPartReader",
     "SyncBodyReader",
     "SyncMiddleware",

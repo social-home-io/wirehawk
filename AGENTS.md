@@ -66,7 +66,7 @@ streaming and context-manager behaviour.
   | Server requests | `Request` | `AsyncRequest` (`async def` handlers) | `SyncRequest` (`def` handlers, also in threaded mode) |
   | Class-based views | `View` | `AsyncView` | `SyncView` |
   | Middleware | `Middleware` | `AsyncMiddleware` (also wraps `def` handlers in the default mode) | `SyncMiddleware` (threaded mode) |
-  | Bans | `BanMiddleware`, `BanPersistence`, `BanStore` | `AsyncBanMiddleware`, `AsyncBanPersistence`, `AsyncBanStore` | `SyncBanMiddleware`, `SyncBanPersistence`, `SyncBanStore` |
+  | Bans | `BanMiddleware` | `AsyncBanMiddleware` | `SyncBanMiddleware` |
   | Streaming responses | `StreamResponse` | `AsyncStreamResponse` | `SyncStreamResponse` |
   | Server | `Server` | `AsyncServer` | `SyncServer` |
   | WebSockets | `WebSocket` | `AsyncWebSocket` | `SyncWebSocket` |

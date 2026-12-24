@@ -26,8 +26,6 @@ from wirehawk.testing import (
 from wirehawk.web import (
     Application,
     AsyncBanMiddleware,
-    AsyncBanPersistence,
-    AsyncBanStore,
     AsyncBodyPartReader,
     AsyncBodyReader,
     AsyncMiddleware,
@@ -38,8 +36,6 @@ from wirehawk.web import (
     AsyncWebSocket,
     BanList,
     BanMiddleware,
-    BanPersistence,
-    BanStore,
     BodyPartReader,
     BodyReader,
     BoundAddress,
@@ -53,8 +49,6 @@ from wirehawk.web import (
     Server,
     StreamResponse,
     SyncBanMiddleware,
-    SyncBanPersistence,
-    SyncBanStore,
     SyncBodyPartReader,
     SyncBodyReader,
     SyncMiddleware,
@@ -155,48 +149,6 @@ def throttled(request: Request, limiter: RateLimiter, bans: BanList, mw: BanMidd
 
 
 Application(middlewares=[AsyncBanMiddleware(BanList()), SyncBanMiddleware(BanList())])
-
-
-class ABans(AsyncBanStore):
-    async def load(self) -> list[tuple[IPv4Network, float]]:
-        return []
-
-    async def save(self, network: IPv4Network | IPv6Network, expires_at: float) -> None: ...
-
-    async def delete(self, network: IPv4Network | IPv6Network) -> None: ...
-
-
-class SBans(SyncBanStore):
-    def load(self) -> list[tuple[str, float]]:  # the networks may be strings
-        return []
-
-    def save(self, network: IPv4Network | IPv6Network, expires_at: float) -> None: ...
-
-    def delete(self, network: IPv4Network | IPv6Network) -> None: ...
-
-
-def unsaved_bans(persistence: BanPersistence) -> int:
-    assert_type(persistence.bans, BanList)
-    return persistence.unsaved
-
-
-async def async_persistence(store: AsyncBanStore) -> None:
-    persistence = AsyncBanPersistence(BanList(), store)
-    assert_type(await persistence.start(), None)
-    assert_type(await persistence.stop(timeout=1), None)
-    unsaved_bans(persistence)
-    AsyncBanPersistence(BanList(), SBans())  # type: ignore[arg-type]
-
-
-def sync_persistence(store: SyncBanStore) -> None:
-    persistence = SyncBanPersistence(BanList(), store)
-    assert_type(persistence.start(), None)
-    assert_type(persistence.stop(timeout=1), None)
-    unsaved_bans(persistence)
-    SyncBanPersistence(BanList(), ABans())  # type: ignore[arg-type]
-
-
-ban_stores: list[BanStore] = [ABans(), SBans()]
 
 
 def base_has_no_form_methods(request: Request, reader: BodyReader, server: Server, ws: WebSocket) -> None:
