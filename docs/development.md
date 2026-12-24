@@ -91,6 +91,11 @@ python scripts/sync_readme.py --check   # meta/README.md is generated: edit READ
 CI (`.github/workflows/`): `ci.yml` runs lint, the test suite on Linux
 x86_64/aarch64 for CPython 3.12–3.15 (with a 99% Python line coverage
 gate on Linux x86_64 with CPython 3.14), ASan/UBSan and fuzz smoke tests.
+The ASan/UBSan job runs only for pull requests and pushes to `main` that change
+the C++ core: native sources, headers and tests, CMake files or the nanobind
+version. Changes to Python code (including `core/python`) or documentation skip
+it, and so do the weekly and manual runs. To check other changes with the
+sanitizers, run the commands of the `sanitizers` job in `ci.yml` locally.
 macOS runners are scarce: pull requests and pushes test macOS with CPython 3.14
 only, once lint and the Linux tests passed. The weekly run covers 3.12–3.15
 there, and so does a manual one: `gh workflow run ci.yml --ref <branch>`.
