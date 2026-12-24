@@ -461,17 +461,34 @@ void test_a_relay_ends_after_the_answer_was_written(bool server_side, bool taken
   CHECK_EQ(r.b->close_code(), 4001);
 }
 
+// The messages `from` up to `to` (one character each) of a client.
+std::string burst(int from, int to) {
+  std::string s;
+  for (int i = from; i < to; ++i) (s += kMaskedText.substr(0, 6)) += static_cast<char>('0' + i);
+  return s;
+}
+
+// `peer` was sent the messages of burst(0, n) and then a close frame.
+void check_burst_and_close(const FakeStream& peer, int n) {
+  std::string got;
+  for (auto& w : peer.writes) got += w;
+  size_t at = 0;
+  for (int i = 0; i < n; ++i, at += 7) {  // masked: 2 bytes, the key, the payload
+    CHECK(at + 7 <= got.size());
+    if (at + 7 > got.size()) return;
+    CHECK_EQ(int(static_cast<uint8_t>(got[at])), 0x81);
+    CHECK_EQ(int(static_cast<char>(got[at + 6] ^ got[at + 2])), '0' + i);
+  }
+  CHECK_EQ(got.size(), at + 8);
+  if (at < got.size()) CHECK_EQ(int(static_cast<uint8_t>(got[at])), 0x88);
+}
+
 // One side sends more than the other takes, then closes and lets go of its I/O
 // thread. What it left follows in order, one write at a time.
 void test_a_relay_of_a_backlog_after_the_end(bool lets_go) {
   Relayed r(kNever);
   if (lets_go) r.a.ws->set_keepalive(std::make_shared<int>());
   r.peer->hold = true;
-  auto burst = [](int from, int to) {
-    std::string s;
-    for (int i = from; i < to; ++i) (s += kMaskedText.substr(0, 6)) += static_cast<char>('0' + i);
-    return s;
-  };
   auto turns = [&] {  // no call is inline on a loop that the test runs: each message takes a turn
     for (int i = 0; i < 50; ++i) r.a.turn();
   };
@@ -487,17 +504,67 @@ void test_a_relay_of_a_backlog_after_the_end(bool lets_go) {
     r.peer->complete();
     turns();
   }
-  std::string got;
-  for (auto& w : r.peer->writes) got += w;
-  size_t at = 0;
-  for (int i = 0; i < 40; ++i, at += 7) {  // masked: 2 bytes, the key, the payload
-    CHECK(at + 7 <= got.size());
-    if (at + 7 > got.size()) return;
-    CHECK_EQ(int(static_cast<uint8_t>(got[at])), 0x81);
-    CHECK_EQ(int(static_cast<char>(got[at + 6] ^ got[at + 2])), '0' + i);
+  check_burst_and_close(*r.peer, 40);
+}
+
+// The same with two I/O threads: the first one is gone while messages from it
+// still wait for the second. What the second one then sends itself comes after them.
+void test_a_relay_between_two_threads_keeps_the_order() {
+  auto engine = Engine::create(2);
+  auto on_loop = [&](int thread, std::function<void()> f) {
+    std::promise<void> done;
+    asio::post(engine->at(thread).context(), [&] {
+      f();
+      done.set_value();
+    });
+    done.get_future().wait();
+  };
+  auto settle = [&] {
+    for (int i = 0; i < 20; ++i) on_loop(i % 2, [] {});
+  };
+  WsOptions opts;
+  opts.ping_interval = opts.write_timeout = 0;
+  opts.close_timeout = kNever;
+  auto stream = std::make_shared<FakeStream>(engine->at(0)), peer = std::make_shared<FakeStream>(engine->at(1));
+  auto a = WebSocket::create(stream, opts, "");
+  opts.is_client = true;
+  auto b = WebSocket::create(peer, opts, "");
+  auto keepalive = std::make_shared<int>();
+  std::weak_ptr<int> held = keepalive;
+  a->set_keepalive(std::move(keepalive));
+  peer->hold = true;
+  std::atomic<int> done{0};
+  a->start();
+  b->start();
+  relay_websockets(a, b, [&] { ++done; });
+  settle();
+  on_loop(0, [&] { stream->feed(burst(0, 1)); });
+  settle();
+  std::promise<void> go;
+  asio::post(engine->at(1).context(), [&] {  // busy meanwhile, then its write is over
+    go.get_future().wait();
+    CHECK(peer->writing());
+    peer->complete();
+  });
+  on_loop(0, [&] { stream->feed(burst(1, 32)); });  // the relay pauses
+  on_loop(0, [&] { stream->feed(burst(32, 40) + std::string(kMaskedBye)); });
+  for (const auto end = Clock::now() + kGuard; !held.expired() && Clock::now() < end;)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  CHECK(held.expired());  // `a` has let go of its thread
+  go.set_value();
+  for (int i = 0; i < 20; ++i) {
+    settle();
+    on_loop(1, [&] {
+      if (peer->writing()) peer->complete();
+    });
   }
-  CHECK_EQ(got.size(), at + 8);
-  CHECK_EQ(int(static_cast<uint8_t>(got[at])), 0x88);
+  on_loop(1, [&] {
+    check_burst_and_close(*peer, 40);
+    peer->feed(kBye);
+  });
+  b->abort();
+  settle();
+  CHECK_EQ(done.load(), 1);
 }
 
 // What follows a close frame is ignored: a second one, or bytes that are no frame.
@@ -688,6 +755,7 @@ void test_a_stop_during_the_release() {
 
 int main() {
   for (bool lets_go : {false, true}) test_a_relay_of_a_backlog_after_the_end(lets_go);
+  test_a_relay_between_two_threads_keeps_the_order();
   test_calls_keep_their_order_during_the_release();
   test_a_stop_during_the_release();
   test_nothing_counts_after_a_close_frame();
