@@ -24,6 +24,7 @@ from wirehawk.http.cookies import SameSite, SetCookie
 from wirehawk.json import JSONCodec, default_codec
 
 from ._fields import check_timeout
+from .cors import cors_policy
 from .exceptions import HTTPNotFound, HTTPRequestRangeNotSatisfiable
 
 if TYPE_CHECKING:
@@ -248,7 +249,7 @@ class StreamResponse:
         return items
 
     def _head(self, request: Request) -> list[tuple[str, str]]:
-        """The headers to send as the answer to ``request``: with the security preset's missing ones, if it is on.
+        """The headers to send as the answer to ``request``: with security and CORS policies applied.
 
         They are not stored on the response, which other requests may share.
         """
@@ -256,7 +257,8 @@ class StreamResponse:
         preset = request.app.config.security_headers
         if preset is not None:
             items += preset._missing(items)
-        return items
+        cors = cors_policy(request)
+        return items if cors is None else cors._apply(request, items)
 
     # ------------------------------------------------------------ on_response_prepare
     def _hooks_failed(self, request: Request) -> bool:
