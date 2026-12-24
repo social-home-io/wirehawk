@@ -48,6 +48,7 @@ def url(serve):
         if end == "close":
             await ws.close(4001, "done")
         elif end == "abort":
+            await ws.ping()  # returns once all before it is written
             ws.abort()
         else:
             async for msg in ws:

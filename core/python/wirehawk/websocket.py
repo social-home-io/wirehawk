@@ -50,7 +50,7 @@ class WSMsgType(IntEnum):
 
 #: Receives answered CLOSING / CLOSED before the next one raises WebSocketClosed (aiohttp: 5).
 _ENDED_READS_LIMIT = 5
-#: Waiting messages that ``AsyncWebSocket.receive()`` returns in a row before other tasks get a turn.
+#: Messages an ``AsyncWebSocket`` receives or sends in a row without waiting before other tasks get a turn.
 _MAX_AT_ONCE = 32
 #: Receive timeouts above this (seconds, ~31 years) wait without a limit.
 _MAX_TIMEOUT = 1e9
@@ -484,7 +484,8 @@ class AsyncWebSocket(WebSocket):
     Any number of tasks may call the ``send_*`` methods concurrently: each
     message is queued whole on the connection's I/O thread and written as one
     frame, so messages never interleave, and the messages of one sender keep
-    their order. One task at a time receives.
+    their order. A send waits for the write only if much is queued already, so
+    a lost connection may show with the next one. One task at a time receives.
     """
 
     # Each method deletes its future at the end: the future holds the error, and
@@ -500,7 +501,7 @@ class AsyncWebSocket(WebSocket):
         #: cancellation): the next ``receive()`` takes its message, so none is lost.
         self._pending: asyncio.Future[Any] | None = None
         self._waiting = False  # a caller is awaiting ``_pending``
-        self._at_once = 0  # receives in a row that found their message waiting
+        self._at_once = 0  # receives and sends in a row that didn't wait
 
     def _future(self) -> asyncio.Future[Any]:
         return self._bridge.loop.create_future()
@@ -578,6 +579,18 @@ class AsyncWebSocket(WebSocket):
 
     async def _send(self, opcode: int, data: str | bytes) -> None:
         self._check_open()
+        if self._native.try_send(opcode, data):
+            self._at_once += 1
+            if self._at_once >= _MAX_AT_ONCE:  # as in receive()
+                self._at_once = 0
+                await asyncio.sleep(0)
+            return
+        await self._send_written(opcode, data)
+
+    async def _send_written(self, opcode: int, data: str | bytes) -> None:
+        """Send and wait until it is written, and so is all before it."""
+        self._check_open()
+        self._at_once = 0
         fut = self._future()
         self._native.send(opcode, data, self._bridge.native, fut)
         try:
@@ -605,7 +618,7 @@ class AsyncWebSocket(WebSocket):
             await self._send(WSMsgType.TEXT, _utf8(payload))
 
     async def ping(self, payload: bytes = b"") -> None:
-        await self._send(WSMsgType.PING, payload)
+        await self._send_written(WSMsgType.PING, payload)
 
     async def close(self, code: int = CloseCode.NORMAL, reason: str | bytes = "") -> None:
         """Send a close frame and wait for the peer's (bounded by ``close_timeout``).
@@ -643,7 +656,7 @@ class AsyncWebSocket(WebSocket):
             self._ended()
 
     def abort(self) -> None:
-        """Drop the connection at once (no closing handshake)."""
+        """Drop the connection at once, with what is not written yet (no closing handshake)."""
         self._aborted = True
         self._native.abort()
         self._ended()
@@ -671,7 +684,8 @@ class SyncWebSocket(WebSocket):
     Any number of threads may call the ``send_*`` methods concurrently: each
     message is queued whole on the connection's I/O thread and written as one
     frame, so messages never interleave, and the messages of one sender keep
-    their order. One thread at a time receives.
+    their order. A send waits for the write only if much is queued already, so
+    a lost connection may show with the next one. One thread at a time receives.
     """
 
     __slots__ = ()
@@ -710,7 +724,8 @@ class SyncWebSocket(WebSocket):
 
     def _send(self, opcode: int, data: str | bytes) -> None:
         self._check_open()
-        self._native.send_sync(opcode, data)
+        if not self._native.try_send(opcode, data):
+            self._native.send_sync(opcode, data)
 
     def send_text(self, data: str | bytes | bytearray | memoryview) -> None:
         """Send a text message: a ``str``, or its UTF-8 encoding.
@@ -729,7 +744,8 @@ class SyncWebSocket(WebSocket):
         self._send(WSMsgType.BINARY if binary else WSMsgType.TEXT, payload if binary else _utf8(payload))
 
     def ping(self, payload: bytes = b"") -> None:
-        self._send(WSMsgType.PING, payload)
+        self._check_open()
+        self._native.send_sync(WSMsgType.PING, payload)
 
     def close(self, code: int = CloseCode.NORMAL, reason: str | bytes = "") -> None:
         """Send a close frame and wait for the peer's (bounded by ``close_timeout``).
@@ -762,7 +778,7 @@ class SyncWebSocket(WebSocket):
             self._ended()
 
     def abort(self) -> None:
-        """Drop the connection at once (no closing handshake)."""
+        """Drop the connection at once, with what is not written yet (no closing handshake)."""
         self._aborted = True
         self._native.abort()
         self._ended()

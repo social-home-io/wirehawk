@@ -564,6 +564,9 @@ class FailingNative:
     def take(self) -> None:
         """No message waits already."""
 
+    def try_send(self, *args: Any) -> bool:
+        return False
+
     def __getattr__(self, name: str) -> Callable[..., bool]:
         def operation(*args: Any, **kwargs: Any) -> bool:
             for arg in args:

@@ -744,6 +744,49 @@ void test_calls_race_with_the_release() {
   CHECK(Engine::wait_deferred_deletes(kGuard));
 }
 
+// A sender that doesn't wait may queue 64 KiB, and more once that is written.
+void test_a_bounded_amount_waits_to_be_written() {
+  Session s(/*ping_interval=*/0, kNever);
+  s.stream->hold = true;
+  auto fill = [&] {
+    int n = 0;
+    for (;; ++n) {
+      auto p = Payload::from_string(std::string(1000, 'x'));
+      if (s.ws->try_send(WsMessage::text, p)) continue;
+      CHECK_EQ(p.size, size_t{1000});  // still the caller's
+      break;
+    }
+    s.turn();
+    return n;
+  };
+  const int all = fill();
+  CHECK(all > 50 && all < 66);
+  CHECK_EQ(fill(), 0);
+  auto big = Payload::from_string(std::string(WebSocket::kMaxUnsent + 1, 'x'));
+  CHECK(!s.ws->try_send(WsMessage::text, big));
+  int answered = 0;
+  while (s.stream->writing()) {
+    s.stream->complete();
+    s.turn();
+  }
+  CHECK_EQ(fill(), all);  // it counts back to zero
+  while (s.stream->writing()) {
+    s.stream->complete();
+    s.turn();
+  }
+  // A message that is waited for counts as well.
+  s.ws->send(WsMessage::text, std::move(big), [&](Error e) { answered += !e; });
+  s.turn();
+  CHECK_EQ(fill(), 0);
+  s.stream->complete();
+  s.turn();
+  CHECK_EQ(answered, 1);
+  CHECK_EQ(fill(), all);
+  s.ws->abort();
+  s.turn();
+  CHECK_EQ(fill(), 0);  // ended: send() tells why
+}
+
 // Each thread's calls keep their order while the session lets go.
 void test_calls_keep_their_order_during_the_release() {
   for (int round = 0; round < 1000; ++round) {
@@ -883,6 +926,7 @@ int main() {
   for (bool lets_go : {false, true}) test_a_relay_of_a_backlog_after_the_end(lets_go);
   test_a_relay_between_two_threads_keeps_the_order();
   test_a_relay_that_stops_says_so_first();
+  test_a_bounded_amount_waits_to_be_written();
   test_calls_keep_their_order_during_the_release();
   test_a_stop_during_the_release();
   test_a_callback_that_sends_starts_one_write();

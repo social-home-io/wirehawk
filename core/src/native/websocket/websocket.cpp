@@ -235,6 +235,8 @@ bool accept_deflate_client(std::string_view response, WsOptions& o) {
 // ======================================================================
 namespace {
 constexpr size_t kReadChunk = 64 * 1024;
+// About what a queued message costs besides its bytes.
+constexpr size_t kMessageCost = 128;
 
 // At most `max` bytes of `s`, never splitting a UTF-8 sequence.
 std::string utf8_prefix(std::string_view s, size_t max) {
@@ -752,6 +754,16 @@ void WebSocket::set_max_message_size(uint64_t size) {
 }
 
 void WebSocket::send(int opcode, Payload data, DoneCb done) {
+  const size_t n = data.size + kMessageCost;
+  unsent_.fetch_add(n, std::memory_order_relaxed);
+  // The session outlives its callbacks: it calls each of them itself, or drops it.
+  post_message(opcode, std::move(data), [this, n, done = std::move(done)](Error e) {
+    unsent_.fetch_sub(n, std::memory_order_relaxed);
+    if (done) done(std::move(e));
+  });
+}
+
+void WebSocket::post_message(int opcode, Payload data, DoneCb done) {
   auto self = shared_from_this();
   on_io([self, opcode, data = std::move(data), done = std::move(done)]() mutable {
     if (self->state_ != State::open) {
@@ -780,6 +792,18 @@ void WebSocket::send(int opcode, Payload data, DoneCb done) {
     std::string_view v = data.view();
     self->queue_frame(opcode, v, std::move(data), false, std::move(done));
   });
+}
+
+bool WebSocket::try_send(int opcode, Payload& data) {
+  if (state_ != State::open || data.size > kMaxUnsent) return false;
+  const size_t n = data.size + kMessageCost;
+  if (unsent_.fetch_add(n, std::memory_order_relaxed) + n > kMaxUnsent) {
+    unsent_.fetch_sub(n, std::memory_order_relaxed);
+    return false;
+  }
+  // As in send(), but small enough for std::function to hold without an allocation.
+  post_message(opcode, std::move(data), [this, n](Error) { unsent_.fetch_sub(n, std::memory_order_relaxed); });
+  return true;
 }
 
 void WebSocket::queue_frame(int opcode, std::string_view payload, Payload keep, bool rsv1, DoneCb done,

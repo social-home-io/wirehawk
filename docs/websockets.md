@@ -795,6 +795,18 @@ of a user. Each message is queued whole on the connection's I/O thread
 and written as one frame: messages never interleave, and the messages of
 one sender arrive in the order it sent them.
 
+A `send_*()` returns once its message is queued, as long as no more than
+64 KiB wait to be written. Otherwise it waits until its message is written, so a
+slow peer slows the sender down. `ping()` always waits. When the connection is
+lost, messages that were queued are lost with it, as are those the system hadn't
+delivered: the next `send_*()` raises `ConnectionClosedError` or
+`WebSocketClosed`, and `receive()` returns `CLOSE`. An application that must know
+that a message arrived needs an answer from the peer.
+
+`close()` sends what is queued first, at most for `close_timeout`. `abort()` and
+closing the client drop it. A server's handler that returns closes its WebSocket
+with `close()`.
+
 (websocket-per-socket-settings)=
 ## Per-socket settings
 
@@ -840,7 +852,7 @@ timer expires, because the receive queue was full, wirehawk waits another
 A write that takes longer than `write_timeout` seconds ends the WebSocket with
 close code 1006 ("write timeout"). The default is 30 seconds. Set it to
 `None` or 0 to disable it. Negative values raise `ValueError` on both clients
-and servers. Every pending `send_*()` raises `ConnectionClosedError`. On
+and servers. Every `send_*()` that waits, and every later one, raises `ConnectionClosedError`. On
 HTTP/1.1 the connection closes. On HTTP/2 and HTTP/3 the reset affects only
 the WebSocket stream.
 
