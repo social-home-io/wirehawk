@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from wirehawk import ConnectionClosedError
-from wirehawk.client import AsyncClient, ClientConfig, ConnectionPool, SyncClient, Timeout
+from wirehawk.client import AsyncClient, ClientConfig, ConnectionPool, ProxyConfig, SyncClient, Timeout
 
 
 class Upstream:
@@ -21,6 +21,7 @@ class Upstream:
 
     def __init__(self) -> None:
         self.asked, self.answer, self.gone = threading.Event(), threading.Event(), threading.Event()
+        self.over = False
         self.listener = socket.create_server(("127.0.0.1", 0))
         self.port = self.listener.getsockname()[1]
         self.thread = threading.Thread(target=self.run, daemon=True)
@@ -35,7 +36,7 @@ class Upstream:
                     head += conn.recv(4096)
                 self.asked.set()
                 conn.settimeout(0.02)
-                while True:
+                while not self.over:
                     if self.answer.is_set():
                         self.answer.clear()
                         conn.sendall(accepting(head))
@@ -58,6 +59,7 @@ def accepting(head: bytes) -> bytes:
 def upstream() -> Iterator[Upstream]:
     up = Upstream()
     yield up
+    up.over = True
     with contextlib.suppress(OSError):  # wakes accept()
         up.listener.shutdown(socket.SHUT_RDWR)
     up.listener.close()
@@ -71,7 +73,7 @@ SLOW = Timeout(connect=30, read=30, total=30)
 @pytest.fixture(params=["answer", "proxy"])
 def config(request: pytest.FixtureRequest, upstream: Upstream) -> ClientConfig:
     """What the handshake waits for: the server's answer, or still for its connection (through a silent proxy)."""
-    proxy = f"http://127.0.0.1:{upstream.port}" if request.param == "proxy" else None
+    proxy = ProxyConfig(f"http://127.0.0.1:{upstream.port}") if request.param == "proxy" else None
     return ClientConfig(trust_env=False, proxy=proxy, timeout=SLOW)
 
 
