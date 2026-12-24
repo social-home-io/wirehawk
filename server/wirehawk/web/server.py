@@ -375,7 +375,7 @@ class Server:
 
     # ------------------------------------------------------------ Unix domain socket listeners
     def _start_unix(self, config: UnixListenConfig) -> Listener:
-        """Blocking ``start_unix_listener()``: local system calls only, so it never waits for long."""
+        """Bind the socket and resolve its group, which may involve a directory service."""
         if not isinstance(config, UnixListenConfig):
             raise TypeError(f"start_unix_listener() takes a UnixListenConfig, not {type(config).__name__}")
         if not hasattr(socket, "AF_UNIX"):
@@ -708,7 +708,14 @@ class AsyncServer(Server):
         path that is too long or an unknown group, and
         ``NotImplementedError`` where the platform has no Unix domain sockets.
         """
-        return self._start_unix(config)
+        listener: Listener
+
+        def start() -> None:
+            nonlocal listener
+            listener = self._start_unix(config)
+
+        await _in_thread(start, undo=lambda: self._stop_unix(listener, 0))
+        return listener
 
     async def stop_unix_listener(self, listener: Listener, *, grace: float | None = None) -> None:
         """Stop one Unix domain socket listener; the server and its other listeners go on.

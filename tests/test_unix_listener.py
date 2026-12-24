@@ -767,6 +767,35 @@ def test_handler_stops_its_own_listener(sock_dir: Path) -> None:
     assert 0.15 < state["waited"] < 5
 
 
+async def test_cancelled_start_undoes_listener(sock_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    server = AsyncServer(Application(), ServerConfig(listen=(ListenConfig(port=0),)))
+    await server.start()
+    loop_thread = threading.get_ident()
+    entered = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    release = threading.Event()
+    path = sock_dir / "cancel.sock"
+
+    def lookup(config: UnixListenConfig) -> None:
+        loop.call_soon_threadsafe(entered.set)
+        assert threading.get_ident() != loop_thread
+        assert release.wait(DEADLINE)
+
+    monkeypatch.setattr(UnixListenConfig, "_group_id", lookup)
+    task = asyncio.create_task(server.start_unix_listener(UnixListenConfig(path=path, group="proxy")))
+    try:
+        await asyncio.wait_for(entered.wait(), DEADLINE)
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not path.exists()
+        assert server.unix_listeners == ()
+    finally:
+        release.set()
+        await server.stop()
+
+
 async def test_cancelled_stop_still_finishes(sock_dir: Path) -> None:
     app = Application()
     entered = asyncio.Event()

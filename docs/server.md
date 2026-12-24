@@ -585,6 +585,11 @@ is in place before the first connection is possible.
 Put the socket in a directory that only the service can write to, such as a
 `RuntimeDirectory=` of systemd: whoever can write to the directory can replace
 the file, and some systems ignore the permissions of the socket file itself.
+Give each service its own path. Serialize starts at the same path so one
+process cannot mistake another's newly bound socket for a stale one.
+The async server resolves the group and creates the socket in a worker
+thread. Cancelling startup waits for that work and closes the new listener
+before returning control to the caller.
 
 **The socket file.** The server creates it and removes it when the listener
 stops, with `stop_unix_listener()`, `stop()` or when the server object goes
