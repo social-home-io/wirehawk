@@ -78,8 +78,7 @@ class AsyncClient(Client):
         ``deadline`` (``Timeout.total``, as ``time.monotonic()``) bounds the
         exchange natively, and the retries and their backoff here.
         """
-        if self.is_closed:
-            raise RuntimeError("client is closed")
+        self._check_not_closed()
         bridge = self._loop_bridge()
         interceptor = _state.active
         if interceptor is not None and not interceptor._intercepts(self, request):

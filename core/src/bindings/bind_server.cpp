@@ -93,12 +93,17 @@ class PyServer {
  public:
   PyServer(std::shared_ptr<wh::Engine> engine, wh::ServerConfig cfg, nb::object handler,
            std::shared_ptr<Bridge> bridge, unsigned workers)
-      : bridge_(std::move(bridge)) {
-    auto h = ref(handler);
+      : bridge_(std::move(bridge)), handler_(ref(handler)) {
+    // Weak: a WebSocket or request that the application keeps holds the native
+    // server, and that would hold the application, in a cycle that Python's
+    // garbage collector can't see. This object goes when the server has stopped.
+    std::weak_ptr<PyHandle> weak = handler_;
     wh::RequestHandler native;
     if (bridge_) {
       auto b = bridge_;
-      native = [b, h](ExPtr ex) {
+      native = [b, weak](ExPtr ex) {
+        auto h = weak.lock();
+        if (!h) return ex->abort();  // stopped
         auto pd = std::make_shared<PendingDispatch>(std::move(ex));
         b->post([h, pd] {
           ExPtr e = std::move(pd->ex);
@@ -110,8 +115,9 @@ class PyServer {
       pool_ = WorkerPool::create(workers ? workers : 1);
       register_pool(pool_);
       auto p = pool_;
-      native = [p, h](ExPtr ex) {
-        if (!p->push(handler_job(h, ex))) ex->abort();  // stopped: the job would never run
+      native = [p, weak](ExPtr ex) {
+        auto h = weak.lock();
+        if (!h || !p->push(handler_job(h, ex))) ex->abort();  // stopped: the job would never run
       };
     }
     srv_ = std::make_unique<wh::Server>(std::move(engine), std::move(cfg), std::move(native));
@@ -177,6 +183,7 @@ class PyServer {
 
  private:
   std::shared_ptr<Bridge> bridge_;
+  PyRef handler_;
   std::shared_ptr<WorkerPool> pool_;
   std::unique_ptr<wh::Server> srv_;
 };

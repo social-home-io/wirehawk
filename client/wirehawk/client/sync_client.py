@@ -78,8 +78,7 @@ class SyncClient(Client):
         interceptor (a mock) cannot be interrupted: past the deadline its
         answer is replaced by :class:`~wirehawk.TotalTimeout` once it returns.
         """
-        if self.is_closed:
-            raise RuntimeError("client is closed")
+        self._check_not_closed()
         if isinstance(request.content, UploadBody):
             request.content.check_sync()
         interceptor = _state.active

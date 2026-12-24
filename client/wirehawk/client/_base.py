@@ -334,7 +334,7 @@ class Client:
         self._closed = False
         self._sockets: set[WebSocket] = set()
         self._sockets_prune_at = 16  # drop the closed ones when there are this many
-        self._socket_lock = threading.Lock()
+        self._socket_lock = threading.RLock()  # the garbage collector may run a finalizer that closes the client
         self._env_proxies: dict[tuple[str, str, int], ProxyConfig | None] = {}
         self._bridge: LoopBridge | None = None  # last event loop bridge (async client)
         self._default_options: list[_core.RequestOptions | None] = [None, None]  # [stream=False, True]
@@ -349,7 +349,8 @@ class Client:
     def _after_fork(self) -> None:
         abandon_after_fork(self._sockets)
         self._sockets = set()
-        self._socket_lock = threading.Lock()
+        self._sockets_prune_at = 16
+        self._socket_lock = threading.RLock()
         abandon_after_fork(self._bridge)
         self._bridge = None
 
@@ -469,7 +470,7 @@ class Client:
             raise
 
     def _check_not_closed(self) -> None:
-        """For a request that is being sent."""
+        """For a request that is being sent, a redirect or retry included. A new one raises ``RuntimeError``."""
         if self.is_closed:
             raise ConnectionClosedError("client is closed") from None
 
@@ -750,6 +751,8 @@ class Client:
         )
 
     def _begin_send(self, request: Request, auth: AuthArg, follow_redirects: FollowArg) -> SendFlow:
+        if self.is_closed:
+            raise RuntimeError("client is closed")
         auth_obj = self._effective_auth(auth)
         flow = self._flow(request, auth_obj, self._resolve_redirects(follow_redirects))
         return SendFlow(flow, next(flow), type(auth_obj) is NoAuth)
@@ -776,17 +779,18 @@ class Client:
 
     def _register_socket(self, ws: WebSocket) -> None:
         with self._socket_lock:
-            if self.is_closed:
-                ws._native.abort()
-                raise RuntimeError("client is closed")
             # The native read keeps the session alive even if the caller
             # drops the Python wrapper. Retain open sessions until close. One
             # that ends while nobody uses it any more stays until a clean-up.
             if len(self._sockets) >= self._sockets_prune_at:  # not each time: that takes all of them
-                self._sockets -= {s for s in self._sockets.copy() if s.closed}
+                self._sockets.difference_update({s for s in self._sockets.copy() if s.closed})
                 self._sockets_prune_at = 16 + len(self._sockets) * 5 // 4
             self._sockets.add(ws)
             ws._on_end = weakref.WeakMethod(self._forget_socket)
+            if self.is_closed:  # checked last: see _socket_lock
+                ws._native.abort()
+                ws._ended()
+                raise RuntimeError("client is closed")
 
     def _forget_socket(self, ws: WebSocket) -> None:
         # Not under _socket_lock: the garbage collector may run a finalizer that

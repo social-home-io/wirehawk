@@ -272,7 +272,9 @@ void H2ClientConn::on_write_progress() {
   const bool turns = body_batch_ == batch_no_ || nghttp2_session_get_remote_window_size(ng_) > 0;
   for (auto& [id, s] : streams_) {
     if (!s->pr || s->pr->done() || !s->pr->sending()) continue;
-    if (!nghttp2_session_find_stream(ng_, id) ||  // not even its head is out (nghttp2 holds none back for the stream limit: the pool keeps to it)
+    // Without a stream not even its head is out. The pool keeps to the stream
+    // limit, so that waits for our writes, or for a limit lowered since.
+    if (!nghttp2_session_find_stream(ng_, id) ||
         s->batch == batch_no_ || (turns && nghttp2_session_get_stream_remote_window_size(ng_, id) > 0))
       s->pr->arm_deadline();
   }

@@ -12,13 +12,32 @@ import asyncio
 import math
 import threading
 import time
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import pytest
 from wirehawk import ConnectError, ConnectionClosedError, TimeoutException, TotalTimeout, _core
-from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion, Limits, RetryConfig, SyncClient, Timeout
+from wirehawk.client import (
+    AsyncClient,
+    Client,
+    ClientConfig,
+    ConnectionPool,
+    DigestAuth,
+    HTTPVersion,
+    Limits,
+    RetryConfig,
+    SyncClient,
+    Timeout,
+)
 from wirehawk.client.interceptor import install_interceptor
-from wirehawk.web import Application, AsyncRequest, AsyncStreamResponse, HTTPFound, Response, StreamResponse
+from wirehawk.web import (
+    Application,
+    AsyncRequest,
+    AsyncStreamResponse,
+    HTTPFound,
+    Response,
+    StreamResponse,
+    SyncRequest,
+)
 
 # Generous per-phase timeouts: only `total` can fire in these tests.
 PHASES = {"connect": 5.0, "read": 5.0, "write": 5.0, "pool": 5.0}
@@ -462,7 +481,7 @@ FILTERS = pytest.mark.parametrize("options", [{}, {"address_filter": lambda h, a
 def test_a_client_closed_between_connect_retries_sync(refused_port: int, options) -> None:
     retries = RetryConfig(connect_retries=10, backoff_factor=0.2)
     c = SyncClient(config=ClientConfig(trust_env=False, retries=retries, **options))
-    closing = threading.Timer(0.1, c.close)
+    closing = threading.Timer(0.5, c.close)
     closing.start()
     with pytest.raises(ConnectionClosedError, match="client is closed"):
         c.get(f"http://127.0.0.1:{refused_port}/")
@@ -478,6 +497,119 @@ async def test_a_client_closed_between_connect_retries_async(refused_port: int, 
     await c.close()
     with pytest.raises(ConnectionClosedError, match="client is closed"):
         await request
+
+
+def closing_at(monkeypatch, call: int) -> list[None]:
+    """Closes the pool in its ``call``-th pick, after the client was found open."""
+    calls: list[None] = []
+    real = ConnectionPool._pick
+
+    def pick(self, *args):
+        calls.append(None)
+        if len(calls) == call:
+            self.close()
+        return real(self, *args)
+
+    monkeypatch.setattr(ConnectionPool, "_pick", pick)
+    return calls
+
+
+def test_a_client_closed_while_a_retry_picks_its_pool_sync(refused_port: int, monkeypatch) -> None:
+    calls = closing_at(monkeypatch, 2)
+    retries = RetryConfig(connect_retries=3, backoff_factor=0.01)
+    with SyncClient(config=ClientConfig(trust_env=False, retries=retries)) as c:
+        with pytest.raises(ConnectionClosedError, match="client is closed"):
+            c.get(f"http://127.0.0.1:{refused_port}/")
+    assert len(calls) == 2
+
+
+async def test_a_client_closed_while_a_retry_picks_its_pool_async(refused_port: int, monkeypatch) -> None:
+    calls = closing_at(monkeypatch, 2)
+    retries = RetryConfig(connect_retries=3, backoff_factor=0.01)
+    async with AsyncClient(config=ClientConfig(trust_env=False, retries=retries)) as c:
+        with pytest.raises(ConnectionClosedError, match="client is closed"):
+            await c.get(f"http://127.0.0.1:{refused_port}/")
+    assert len(calls) == 2
+
+
+def redirecting() -> tuple[Application, threading.Event, threading.Event]:
+    app, asked, go = Application(), threading.Event(), threading.Event()
+
+    @app.get("/")
+    def first(request: SyncRequest) -> Response:
+        asked.set()
+        go.wait(5)
+        return Response(status=302, headers={"Location": "/next"})
+
+    @app.get("/login")
+    def login(request: SyncRequest) -> Response:
+        asked.set()
+        go.wait(5)
+        return Response(status=401, headers={"WWW-Authenticate": 'Digest realm="r", nonce="n", qop="auth"'})
+
+    return app, asked, go
+
+
+#: What to ask for, and the status if nothing should follow it.
+BORROWS = pytest.mark.parametrize(
+    ("path", "options", "status"),
+    [
+        ("/", {"follow_redirects": False}, 302),
+        ("/", {"follow_redirects": True}, None),
+        ("/login", {"auth": DigestAuth("u", "p")}, None),
+    ],
+    ids=["last", "redirect", "auth"],
+)
+
+
+@BORROWS
+def test_a_borrowing_client_closed_during_a_request_sync(
+    serve, path: str, options: dict[str, Any], status: int | None
+) -> None:
+    """What it handed to the pool goes on, but nothing follows."""
+    app, asked, go = redirecting()
+    pool = ConnectionPool(trust_env=False)
+    c = SyncClient(pool=pool)
+
+    def close() -> None:
+        asked.wait(5)
+        c.close()
+        go.set()
+
+    closing = threading.Thread(target=close)
+    closing.start()
+    with serve(app) as srv:
+        if status is None:
+            with pytest.raises(ConnectionClosedError, match="client is closed"):
+                c.get(srv.url() + path, **options)
+        else:
+            assert c.get(srv.url() + path, **options).status_code == status
+        with pytest.raises(RuntimeError, match="client is closed"):
+            c.get(srv.url())
+    closing.join()
+    pool.close()
+
+
+@BORROWS
+async def test_a_borrowing_client_closed_during_a_request_async(
+    serve, path: str, options: dict[str, Any], status: int | None
+) -> None:
+    app, asked, go = redirecting()
+    pool = ConnectionPool(trust_env=False)
+    c = AsyncClient(pool=pool)
+    with serve(app) as srv:
+        request = asyncio.create_task(c.get(srv.url() + path, **options))
+        assert await asyncio.to_thread(asked.wait, 5)
+        await c.close()
+        go.set()
+        if status is None:
+            with pytest.raises(ConnectionClosedError, match="client is closed"):
+                await request
+        else:
+            assert (await request).status_code == status
+        with pytest.raises(RuntimeError, match="client is closed"):
+            await c.get(srv.url())
+    pool.close()
 
 
 class RefusingInterceptor(SlowInterceptor):
@@ -496,7 +628,7 @@ def test_a_client_with_an_interceptor_closed_between_retries_sync(total: float |
     refusing = RefusingInterceptor(0.0)
     retries = RetryConfig(connect_retries=10, backoff_factor=0.2)
     c = SyncClient(config=ClientConfig(trust_env=False, retries=retries, timeout=Timeout(total=total)))
-    closing = threading.Timer(0.1, c.close)
+    closing = threading.Timer(0.5, c.close)
     closing.start()
     with install_interceptor(refusing), pytest.raises(ConnectionClosedError, match="client is closed"):
         c.get("http://mock.example/")

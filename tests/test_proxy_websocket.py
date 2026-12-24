@@ -463,6 +463,15 @@ def test_handshakes_the_server_refuses_itself(serve, form, up, browser, upstream
         browser.websocket(srv.url() + "/echo", headers={"Origin": "https://good.example"}).close()
 
 
+def test_a_route_for_every_origin(serve, form, up, browser):
+    def make(client: Any, request: Any) -> ProxyResponse:
+        return ProxyResponse(client, up, websocket=WebSocketConfig(allowed_origins={"*"}))
+
+    server = {"websocket": WebSocketConfig(allowed_origins={"https://good.example"})}
+    with proxied(serve, form, up, make, server=server) as srv:
+        browser.websocket(srv.url() + "/echo", headers={"Origin": "https://evil.example"}).close()
+
+
 @pytest.mark.parametrize("own", [None, WebSocketConfig(max_message_size=64 << 20)], ids=["default", "limits"])
 def test_the_applications_origins(serve, form, up, browser, upstream, own):
     """Other limits for one route don't open it to every site."""
@@ -727,6 +736,18 @@ def test_the_servers_client_is_closed(serve, form, up, browser, upstream):
         assert ws.receive(5).close_code == 1001
         assert upstream.ended.wait(5)
     assert upstream.closed == [(1001, "")]
+
+
+def test_the_servers_client_was_already_closed(serve, form, up, browser, upstream, caplog):
+    """An error of the application (500), not of the upstream (502), for every kind of request."""
+    with closable(serve, form, up) as srv:
+        assert browser.get(srv.url() + "/refused").status_code != 500
+        srv.close_client()
+        asked = len(upstream.handshakes)
+        assert browser.get(srv.url() + "/x").status_code == 500
+        assert refused(srv, browser, "/echo").status_code == 500
+        assert len(upstream.handshakes) == asked
+    assert caplog.text.count("RuntimeError: client is closed") == 2
 
 
 def test_the_servers_client_is_closed_without_an_answer(serve, form, browser):

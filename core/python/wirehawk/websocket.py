@@ -161,7 +161,7 @@ def _canonical_origin(origin: str) -> str:
 
 def _normalize_origin(origin: str) -> str:
     value = _canonical_origin(origin)
-    if not _ORIGIN.fullmatch(value):
+    if not _ORIGIN.fullmatch(value) or "*" in value:  # no patterns
         raise ValueError(f"invalid origin {origin!r}: expected scheme://host[:port]")
     return value
 
@@ -206,17 +206,19 @@ class WebSocketConfig:
     #: WebSocket, e.g. ``{"https://app.example"}`` (default ports such as
     #: ``:443`` for https are ignored on both sides). A handshake whose
     #: ``Origin`` header names another origin is refused with 403; requests
-    #: without ``Origin`` (non-browser clients) are accepted. ``None`` (the
-    #: default) does not check ``Origin``: browsers send cookies with
-    #: cross-site WebSocket handshakes, so cookie-authenticated endpoints
-    #: must set this or check ``request.headers["Origin"]`` themselves.
+    #: without ``Origin`` (non-browser clients) are accepted. ``{"*"}`` allows
+    #: every origin. ``None`` (the default) does so in ``ServerConfig``, and in
+    #: the config of one WebSocket it means what ``ServerConfig`` says.
+    #: Browsers send cookies with cross-site WebSocket handshakes, so
+    #: cookie-authenticated endpoints must set this or check
+    #: ``request.headers["Origin"]`` themselves.
     allowed_origins: Collection[str] | None = None
 
     def __post_init__(self) -> None:
         if self.allowed_origins is not None:
             if isinstance(self.allowed_origins, str):
                 raise TypeError("allowed_origins must be a collection of origins, not a string")
-            origins = frozenset(_normalize_origin(o) for o in self.allowed_origins)
+            origins = frozenset(o if o == "*" else _normalize_origin(o) for o in self.allowed_origins)
             object.__setattr__(self, "allowed_origins", origins)
         for name in ("server_max_window_bits", "client_max_window_bits"):
             if not 9 <= getattr(self, name) <= 15:
@@ -235,7 +237,7 @@ class WebSocketConfig:
     def origin_allowed(self, origin: str | None) -> bool:
         """Whether a handshake with this ``Origin`` header value may proceed."""
         allowed = self.allowed_origins
-        if allowed is None or origin is None:
+        if allowed is None or origin is None or "*" in allowed:
             return True
         return _canonical_origin(origin) in allowed
 
