@@ -104,7 +104,7 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   // the handle cancels the lookup. Closing the pool fails it.
   RequestHandlePtr resolve(std::string host, double timeout, DnsCb cb);
   // Fails waiters and WebSocket connects and closes all connections; `done` runs (on the I/O thread)
-  // once that has happened.
+  // once that has happened, or not at all if the engine was stopped.
   void close(std::function<void()> done = {});
 
   IoThread& io() noexcept { return io_; }

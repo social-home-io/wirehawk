@@ -103,10 +103,10 @@ class Direction : public std::enable_shared_from_this<Direction> {
       in_turn([to = to_] { to->close(1001, "", nullptr); });
       // If that is cut short, nobody waits for the answer of the other peer.
       if (from_->closed()) {
-        if (!from_->peer_closed()) in_turn([to = to_] { to->abort(); });  // after the close frame
+        if (!from_->peer_closed()) drop_told(to_);
       } else {
         from_->add_on_close([from = std::weak_ptr(from_), to = to_] {
-          if (auto f = from.lock(); !f || !f->peer_closed()) to->abort();
+          if (auto f = from.lock(); !f || !f->peer_closed()) drop_told(to);
         });
       }
     } else if (m.type != WsMessage::close || !from_->peer_closed() || from_->failure()) {
@@ -125,6 +125,11 @@ class Direction : public std::enable_shared_from_this<Direction> {
       return;
     }
     both_->ended();
+  }
+
+  // Cut `to` once the close frame it was given is written, within its close timeout.
+  static void drop_told(const std::shared_ptr<WebSocket>& to) {
+    to->post_io([to] { to->when_answered([to] { to->abort(); }); });
   }
 
   bool full() const noexcept { return bytes_ >= kMaxBytes || messages_ >= kMaxMessages; }

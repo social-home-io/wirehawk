@@ -201,7 +201,8 @@ would follow raises `ConnectionClosedError`. A closed client raises
 A WebSocket handshake under way raises `ConnectionClosedError` in each of these
 cases. If a borrowing client closes, that is once the server has accepted; the
 new WebSocket is closed. A connection attempt that nobody waits for any more keeps
-its socket until it ends, after the connect timeout at the latest.
+its socket until it ends, after the connect timeout at the latest. With
+`Timeout(connect=None)` there is no such limit.
 
 Set transport options on the pool. Use `wirehawk.ConnectionPoolOptions` to
 type a dictionary of keyword arguments for the constructor. Clients inherit

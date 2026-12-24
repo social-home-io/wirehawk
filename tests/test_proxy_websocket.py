@@ -921,7 +921,7 @@ def test_a_cancelled_relay_closes_the_socket_of_the_request(serve, up, browser):
 
     async def handler(request: AsyncRequest) -> Response:
         relay = asyncio.create_task(ProxyResponse(client, up)._send_async(request))
-        while request._websocket is None:
+        while request._websocket is None and not relay.done():
             await asyncio.sleep(0.01)
         relay.cancel()
         await asyncio.wait([relay])

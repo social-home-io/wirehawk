@@ -17,7 +17,8 @@ namespace wh {
 // without a close frame of its peer (a lost connection, a broken protocol, an
 // abort) leaves the other one in the same way: that one is dropped, once the
 // messages before were written. While our side closes `a` or `b`, the other one
-// is closed with 1001, and dropped if the first one ends without an answer.
+// is closed with 1001. If the first one ends without an answer, the other one is
+// dropped once that close frame was written, within its close timeout.
 // The relay is not over before a side that closed was sent our answer, within
 // its close timeout.
 //

@@ -545,6 +545,72 @@ struct WsHs : std::enable_shared_from_this<WsHs> {
     c(std::move(ws), std::move(r), std::move(ext), std::move(e));
   }
 };
+
+void read_answer(const std::shared_ptr<WsHs>& hs) {
+  hs->t->read_some(asio::buffer(hs->buf), [hs](const asio::error_code& ec, size_t n) {
+    if (hs->finished) return;
+    if (ec && !hs->head_done) {
+      hs->done(nullptr, nullptr, {}, Error::make(ErrorKind::closed, "connection closed during websocket handshake"));
+      return;
+    }
+    llhttp_errno_t err = ec ? HPE_OK : llhttp_execute(&hs->parser, hs->buf, n);
+    if (err == HPE_OK && !ec) {
+      read_answer(hs);
+      return;
+    }
+    if (err != HPE_OK && err != HPE_PAUSED && err != HPE_PAUSED_UPGRADE) {
+      hs->done(nullptr, nullptr, {}, Error::make(ErrorKind::protocol, "invalid websocket handshake response"));
+      return;
+    }
+    const char* pos = err == HPE_OK ? hs->buf + n : llhttp_get_error_pos(&hs->parser);
+    hs->leftover.assign(pos, static_cast<size_t>(hs->buf + n - pos));
+    auto resp = std::make_shared<ClientResponse>();
+    resp->status = hs->status;
+    resp->version = "1.1";
+    resp->headers = hs->headers;
+    resp->tls = hs->tls;
+    resp->remote_address = hs->t->remote_address();
+    resp->remote_port = hs->t->remote_port();
+    if (hs->status != 101) {
+      resp->body = std::move(hs->refusal);
+      hs->done(nullptr, resp, {},
+               Error::make(ErrorKind::protocol, "websocket handshake rejected with status " + std::to_string(hs->status)));
+      return;
+    }
+    bool upgrade_ok = false, conn_ok = false, accept_ok = false;
+    std::string ext;
+    int ext_count = 0;
+    std::string expected = ws::accept_key(hs->key);
+    for (auto& [k, v] : hs->headers) {
+      if (iequals(k, "upgrade") && iequals(v, "websocket")) upgrade_ok = true;
+      if (iequals(k, "connection") && v.size() >= 7) {
+        std::string lv = v;
+        to_lower_inplace(lv);
+        if (lv.find("upgrade") != std::string::npos) conn_ok = true;
+      }
+      if (iequals(k, "sec-websocket-accept") && v == expected) accept_ok = true;
+      if (iequals(k, "sec-websocket-extensions")) {
+        ext = v;
+        ++ext_count;
+      }
+    }
+    if (!upgrade_ok || !conn_ok || !accept_ok) {
+      hs->done(nullptr, resp, {}, Error::make(ErrorKind::protocol, "invalid websocket handshake (Upgrade/Connection/Accept)"));
+      return;
+    }
+    WsOptions o2 = hs->opts;
+    o2.compress = false;
+    if (!ext.empty()) {
+      if (ext_count > 1 || !hs->opts.compress || !ws::accept_deflate_client(ext, o2)) {
+        hs->done(nullptr, resp, {}, Error::make(ErrorKind::protocol, "server selected an unsupported websocket extension"));
+        return;
+      }
+    }
+    auto sock = WebSocket::create(hs->t, o2, std::move(hs->leftover));
+    hs->done(sock, resp, ext, {});
+    sock->start();
+  });
+}
 }  // namespace
 
 void h1_websocket_handshake(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> tls,
@@ -637,86 +703,13 @@ void h1_websocket_handshake(std::shared_ptr<Transport> t, std::shared_ptr<const 
     }
   });
 
-  auto read_step = std::make_shared<std::function<void()>>();
-  *read_step = [hs, read_step] {
-    hs->t->read_some(asio::buffer(hs->buf), [hs, read_step](const asio::error_code& ec, size_t n) {
-      if (hs->finished) {
-        *read_step = nullptr;
-        return;
-      }
-      if (ec && !hs->head_done) {
-        *read_step = nullptr;
-        hs->done(nullptr, nullptr, {}, Error::make(ErrorKind::closed, "connection closed during websocket handshake"));
-        return;
-      }
-      llhttp_errno_t err = ec ? HPE_OK : llhttp_execute(&hs->parser, hs->buf, n);
-      if (err == HPE_OK && !ec) {
-        (*read_step)();
-        return;
-      }
-      *read_step = nullptr;
-      if (err != HPE_OK && err != HPE_PAUSED && err != HPE_PAUSED_UPGRADE) {
-        hs->done(nullptr, nullptr, {}, Error::make(ErrorKind::protocol, "invalid websocket handshake response"));
-        return;
-      }
-      const char* pos = err == HPE_OK ? hs->buf + n : llhttp_get_error_pos(&hs->parser);
-      hs->leftover.assign(pos, static_cast<size_t>(hs->buf + n - pos));
-      auto resp = std::make_shared<ClientResponse>();
-      resp->status = hs->status;
-      resp->version = "1.1";
-      resp->headers = hs->headers;
-      resp->tls = hs->tls;
-      resp->remote_address = hs->t->remote_address();
-      resp->remote_port = hs->t->remote_port();
-      if (hs->status != 101) {
-        resp->body = std::move(hs->refusal);
-        hs->done(nullptr, resp, {},
-                 Error::make(ErrorKind::protocol, "websocket handshake rejected with status " + std::to_string(hs->status)));
-        return;
-      }
-      bool upgrade_ok = false, conn_ok = false, accept_ok = false;
-      std::string ext;
-      int ext_count = 0;
-      std::string expected = ws::accept_key(hs->key);
-      for (auto& [k, v] : hs->headers) {
-        if (iequals(k, "upgrade") && iequals(v, "websocket")) upgrade_ok = true;
-        if (iequals(k, "connection") && v.size() >= 7) {
-          std::string lv = v;
-          to_lower_inplace(lv);
-          if (lv.find("upgrade") != std::string::npos) conn_ok = true;
-        }
-        if (iequals(k, "sec-websocket-accept") && v == expected) accept_ok = true;
-        if (iequals(k, "sec-websocket-extensions")) {
-          ext = v;
-          ++ext_count;
-        }
-      }
-      if (!upgrade_ok || !conn_ok || !accept_ok) {
-        hs->done(nullptr, resp, {}, Error::make(ErrorKind::protocol, "invalid websocket handshake (Upgrade/Connection/Accept)"));
-        return;
-      }
-      WsOptions o2 = hs->opts;
-      o2.compress = false;
-      if (!ext.empty()) {
-        if (ext_count > 1 || !hs->opts.compress || !ws::accept_deflate_client(ext, o2)) {
-          hs->done(nullptr, resp, {}, Error::make(ErrorKind::protocol, "server selected an unsupported websocket extension"));
-          return;
-        }
-      }
-      auto sock = WebSocket::create(hs->t, o2, std::move(hs->leftover));
-      hs->done(sock, resp, ext, {});
-      sock->start();
-    });
-  };
-
   std::vector<asio::const_buffer> bufs{asio::buffer(hs->out)};
-  hs->t->write(bufs, [hs, read_step](const asio::error_code& ec, size_t) {
+  hs->t->write(bufs, [hs](const asio::error_code& ec, size_t) {
     if (ec) {
-      *read_step = nullptr;
       hs->done(nullptr, nullptr, {}, Error::make(ErrorKind::closed, "websocket handshake write failed"));
       return;
     }
-    (*read_step)();
+    read_answer(hs);
   });
 }
 

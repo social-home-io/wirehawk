@@ -793,7 +793,7 @@ class Client:
             if self.is_closed:  # checked last: see _socket_lock
                 ws._native.abort()
                 ws._ended()
-                self._check_not_closed()
+                raise ConnectionClosedError("client is closed")
 
     def _forget_socket(self, ws: WebSocket) -> None:
         # Not under _socket_lock: the garbage collector may run a finalizer that

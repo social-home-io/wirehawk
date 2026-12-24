@@ -53,7 +53,7 @@ Pool::~Pool() = default;
 void RequestHandle::cancel() {
   auto pool = pool_.lock();
   if (!pool) return;
-  pool->io_.submit([pool, h = shared_from_this()] { pool->cancel(*h); });
+  pool->io_.try_submit([pool, h = shared_from_this()] { pool->cancel(*h); });
 }
 
 void Pool::cancel(RequestHandle& h) {
@@ -1053,7 +1053,7 @@ void Pool::close(std::function<void()> done) {
   if (io_.in_thread())
     fn();
   else
-    io_.submit(fn);
+    io_.try_submit(fn);
 }
 
 void Pool::ws_connected(RequestHandle& h, WsConnectResult r, Error e) {
