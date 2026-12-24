@@ -225,8 +225,9 @@ When one side closes, the other one is closed with the same code and reason. Whe
 is lost, the other one is dropped without a close frame, which its peer
 sees as code 1006. If you close the client, both sides are closed with 1001.
 
-`allowed_origins` is checked before the upstream is asked: that of `websocket=`, or the
-application's if it has none (`{"*"}` allows every origin). If the login behind your upstream is a cookie, set it, or let the
+`allowed_origins` and `require_origin` are checked before the upstream is asked: those of
+`websocket=`, or the application's where it has none (`{"*"}` allows every origin). If the login
+behind your upstream is a cookie, [set them](websocket-origins), or let the
 upstream check `Origin`, which is passed on.
 
 `on_response_prepare` hooks see the status 101 and can change the headers, but

@@ -291,11 +291,14 @@ SPECS: list[ConfigSpec] = [
         lambda c: c.to_native(),
         _core.WsOptions,
         {
-            **_same(WebSocketConfig, "compression", "compression_threshold", "allowed_origins"),
+            **_same(WebSocketConfig, "compression", "compression_threshold", "allowed_origins", "require_origin"),
             "compression": "compress",
             "compression_threshold": "compress_threshold",
         },
-        python_only={"allowed_origins": "Origin check in the server's WebSocket handshake (Python side)"},
+        python_only={
+            "allowed_origins": "Origin check in the server's WebSocket handshake (Python side)",
+            "require_origin": "Origin check in the server's WebSocket handshake (Python side)",
+        },
         convert={"write_timeout": _none_as_zero, "ping_interval": _none_as_zero},
         values={"server_max_window_bits": 12, "client_max_window_bits": 12},
     ),

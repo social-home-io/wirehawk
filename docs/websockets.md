@@ -62,6 +62,195 @@ and the access log shows `101`. The upgrade is the handler's response: a
 `Response` (or any other response) returned after `request.websocket()` is
 ignored the same way, in `async def` and `def` handlers alike.
 
+(websocket-origins)=
+## Origins and authentication
+
+Browsers let any site open a WebSocket to your server, and may send the user's cookies
+with the handshake. CORS doesn't prevent it. What they also send is `Origin`,
+the site that asks, which a script can't change. By default, wirehawk doesn't check
+it. Turn the check on wherever a cookie, the client's address or its place in
+your network gives access. These settings of `WebSocketConfig` work the same in
+`async def` and `def` handlers:
+
+| Setting | Meaning |
+| --- | --- |
+| `allowed_origins=None` | The default: every origin |
+| `allowed_origins={"same-origin"}` | Only the server's own [public origin](public-origin), `request.public_origin` |
+| `allowed_origins={"same-origin", "https://admin.example"}` | That and other exact origins |
+| `allowed_origins={"*"}` | Every origin, also if the application's setting is stricter |
+| `require_origin=True` | Refuse a handshake that has no `Origin`. The default accepts it |
+
+A handshake that isn't allowed gets a 403, and so does one with several `Origin`
+headers. `Origin: null`, which sandboxed frames send, is never the same origin.
+
+### The same origin behind a proxy
+
+The scheme, host and port must all match the address in the browser. Behind a
+proxy that ends TLS, that is `https://app.example`, while the connection is
+`http://10.0.0.5:8080`. Tell the server its
+[public origin](public-origin): set `ServerConfig.public_origin`, or `forwarded_origin` with
+`trusted_proxies` if there are several addresses. If you set neither, the scheme and
+`Host` of the connection count, and behind such a proxy browsers get a 403.
+With `forwarded_origin`, headers from which no public origin can be read are
+answered with 400, unless the handshake has no `Origin` or a listed one.
+
+Also set `public_origin` for a server that clients reach directly but that trusts its network,
+such as one on `localhost`. Otherwise a site whose host name resolves to your server's address
+(DNS rebinding) names itself in both `Origin` and `Host`, and passes.
+
+### Handshakes without an `Origin`
+
+Browsers always send `Origin` with a WebSocket handshake. Without one, the client is
+a script, an app or a device, or a proxy removed the header.
+
+- **Browsers with cookies:** set `require_origin=True`. Nobody else needs the
+  endpoint, and a proxy that drops the header is noticed at once instead of turning the
+  check off.
+- **Other clients:** leave it at the default, or set `require_origin=False` for their
+  endpoint if the application requires it. Let them authenticate with a token
+  rather than a cookie. With `require_origin=True` they would have to send an allowed
+  `Origin` themselves (`client.websocket(url, headers={"Origin": "https://app.example"})`).
+
+`require_origin=True` alone lets every site in: it needs `allowed_origins`, too.
+Neither setting authenticates anybody. Clients other than browsers can send any
+`Origin` they like.
+
+### Authenticate before anything privileged
+
+With a cookie or an `Authorization` header, check the user **before**
+`request.websocket()`. An unknown one gets an ordinary 401, and no socket is opened:
+
+::::{tab-set}
+:::{tab-item} Async
+:sync: async
+
+```python
+from wirehawk.web import Application, AsyncRequest, HTTPUnauthorized, ServerConfig, WebSocketConfig
+
+SESSIONS = {"3f9c": "ada"}  # yours: a database, a signed cookie ...
+
+app = Application(
+    config=ServerConfig(
+        public_origin="https://app.example",
+        websocket=WebSocketConfig(allowed_origins={"same-origin"}, require_origin=True),
+    )
+)
+
+
+@app.websocket("/live")
+async def live(request: AsyncRequest) -> None:
+    user = SESSIONS.get(request.cookies.get("sid", ""))
+    if user is None:
+        raise HTTPUnauthorized()
+    ws = await request.websocket()
+    await ws.send_json({"user": user})
+    await ws.close()
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk.web import Application, HTTPUnauthorized, ServerConfig, SyncRequest, WebSocketConfig
+
+SESSIONS = {"3f9c": "ada"}  # yours: a database, a signed cookie ...
+
+app = Application(
+    config=ServerConfig(
+        public_origin="https://app.example",
+        websocket=WebSocketConfig(allowed_origins={"same-origin"}, require_origin=True),
+    )
+)
+
+
+@app.websocket("/live")
+def live(request: SyncRequest) -> None:
+    user = SESSIONS.get(request.cookies.get("sid", ""))
+    if user is None:
+        raise HTTPUnauthorized()
+    ws = request.websocket()
+    ws.send_json({"user": user})
+    ws.close()
+```
+
+:::
+::::
+
+Scripts in browsers can't set headers on a WebSocket. If yours has a token instead of a cookie, or
+a device does, let it send the token as the first message. Until that is checked, the
+socket belongs to a stranger: send nothing private, don't subscribe it to anything, don't act on
+other messages, and set a timeout:
+
+::::{tab-set}
+:::{tab-item} Async
+:sync: async
+
+```python
+import hmac
+
+from wirehawk import WebSocketClosed
+from wirehawk.web import Application, AsyncRequest, WebSocketConfig
+
+TOKEN = b"change-me"
+
+app = Application()
+devices = WebSocketConfig(allowed_origins={"same-origin"}, require_origin=False)
+
+
+@app.websocket("/device")
+async def device(request: AsyncRequest) -> None:
+    ws = await request.websocket(config=devices)
+    try:
+        token = await ws.receive_text(timeout=5)
+    except (TimeoutError, WebSocketClosed):
+        token = ""
+    if not hmac.compare_digest(token.encode(), TOKEN):
+        await ws.close(4401, "unauthorized")
+        return
+    await ws.send_json({"state": "on"})  # nothing private before this line
+    await ws.close()
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+import hmac
+
+from wirehawk import WebSocketClosed
+from wirehawk.web import Application, SyncRequest, WebSocketConfig
+
+TOKEN = b"change-me"
+
+app = Application()
+devices = WebSocketConfig(allowed_origins={"same-origin"}, require_origin=False)
+
+
+@app.websocket("/device")
+def device(request: SyncRequest) -> None:
+    ws = request.websocket(config=devices)
+    try:
+        token = ws.receive_text(timeout=5)
+    except (TimeoutError, WebSocketClosed):
+        token = ""
+    if not hmac.compare_digest(token.encode(), TOKEN):
+        ws.close(4401, "unauthorized")
+        return
+    ws.send_json({"state": "on"})  # nothing private before this line
+    ws.close()
+```
+
+:::
+::::
+
+Don't put tokens in the URL, where they end up in logs. An open WebSocket outlives
+a logout or an expired session: check again before sensitive actions, or close the user's
+sockets when the session ends.
+
 ## Client connections
 
 Run this in a second terminal. Each client should print `{'hello': 'Ada'}`.
@@ -161,8 +350,12 @@ one sender arrive in the order it sent them.
 `client.websocket(url, config=...)` take a `WebSocketConfig` for that
 socket alone (otherwise `ServerConfig.websocket` / `ClientConfig.websocket`).
 On the server, a config without `allowed_origins` keeps those of
-`ServerConfig.websocket`. For an endpoint that every site may use, set
-`allowed_origins={"*"}`. Every other entry is one exact origin: patterns such as
+`ServerConfig.websocket`, and one without `require_origin` keeps that setting, each on
+its own. For an endpoint that every site may use, set
+`allowed_origins={"*"}`, and for one that also accepts handshakes without an `Origin`
+although the application requires it, `require_origin=False`. See
+[origins and authentication](websocket-origins). Apart from `"*"` and
+`"same-origin"`, every entry is one exact origin: patterns such as
 `https://*.example` are refused with a `ValueError`, and so is a host that isn't
 ASCII. Write it as browsers send it (`https://xn--...`).
 

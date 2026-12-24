@@ -159,8 +159,15 @@ def _canonical_origin(origin: str) -> str:
     return value
 
 
+#: Entries of ``WebSocketConfig.allowed_origins`` that are no origins themselves.
+_ANY_ORIGIN = "*"
+_SAME_ORIGIN = "same-origin"
+
+
 def _normalize_origin(origin: str) -> str:
     value = _canonical_origin(origin)
+    if value in (_ANY_ORIGIN, _SAME_ORIGIN):
+        return value
     if "*" in value:
         raise ValueError(f"invalid origin {origin!r}: patterns are not supported, only '*' alone for every origin")
     if not _ORIGIN.fullmatch(value):
@@ -209,22 +216,34 @@ class WebSocketConfig:
     #: Server only (the client ignores it): origins allowed to open a
     #: WebSocket, e.g. ``{"https://app.example"}`` (default ports such as
     #: ``:443`` for https are ignored on both sides). A handshake whose
-    #: ``Origin`` header names another origin is refused with 403; requests
-    #: without ``Origin`` (non-browser clients) are accepted. ``{"*"}`` allows
+    #: ``Origin`` header names another origin is refused with 403; for requests
+    #: without ``Origin`` see ``require_origin``. The entry ``"same-origin"``
+    #: allows the server's own origin, ``Request.public_origin``: behind a
+    #: proxy that ends TLS, set ``ServerConfig.public_origin`` or
+    #: ``forwarded_origin``. ``{"*"}`` allows
     #: every origin; there are no other patterns. Write a non-ASCII host as
-    #: browsers send it (``xn--...``). ``None`` (the default) does so in ``ServerConfig``, and in
-    #: the config of one WebSocket it means what ``ServerConfig`` says.
+    #: browsers send it (``xn--...``). ``None`` (the default) allows every origin in ``ServerConfig``,
+    #: and in the config of one WebSocket it means what ``ServerConfig`` says.
     #: Browsers send cookies with cross-site WebSocket handshakes, so
     #: cookie-authenticated endpoints must set this or check
     #: ``request.headers["Origin"]`` themselves.
     allowed_origins: Collection[str] | None = None
+    #: Server only (the client ignores it): refuse a handshake without exactly
+    #: one ``Origin`` with 403. Browsers always send it, other clients
+    #: usually don't, and can send any: this doesn't replace authentication.
+    #: Which origins may connect is up to ``allowed_origins`` alone. ``None``
+    #: (the default) means ``False`` in ``ServerConfig``, and in the config of
+    #: one WebSocket what ``ServerConfig`` says.
+    require_origin: bool | None = None
 
     def __post_init__(self) -> None:
         if self.allowed_origins is not None:
             if isinstance(self.allowed_origins, str):
                 raise TypeError("allowed_origins must be a collection of origins, not a string")
-            origins = frozenset("*" if o.strip() == "*" else _normalize_origin(o) for o in self.allowed_origins)
+            origins = frozenset(_normalize_origin(o) for o in self.allowed_origins)
             object.__setattr__(self, "allowed_origins", origins)
+        if self.require_origin is not None and not isinstance(self.require_origin, bool):
+            raise TypeError(f"require_origin must be a bool or None, not {type(self.require_origin).__name__}")
         for name in ("server_max_window_bits", "client_max_window_bits"):
             if not 9 <= getattr(self, name) <= 15:
                 raise ValueError(f"{name} must be within 9..15")
@@ -239,12 +258,22 @@ class WebSocketConfig:
         check_duration("ping_timeout", self.ping_timeout)
         check_duration("close_timeout", self.close_timeout, allow_zero=True)
 
-    def origin_allowed(self, origin: str | None) -> bool:
-        """Whether a handshake with this ``Origin`` header value may proceed."""
+    def origin_allowed(self, origin: str | None, *, public_origin: str | None = None) -> bool:
+        """Whether a handshake with this ``Origin`` header value may proceed (``None``: it has none).
+
+        ``public_origin``: what the entry ``"same-origin"`` stands for. Without it, that entry allows nothing.
+        """
+        if self.require_origin and not (origin and origin.strip()):
+            return False
         allowed = self.allowed_origins
-        if allowed is None or origin is None or "*" in allowed:
+        if allowed is None or origin is None or _ANY_ORIGIN in allowed:
             return True
-        return _canonical_origin(origin) in allowed
+        value = _canonical_origin(origin)
+        if value == _SAME_ORIGIN:  # the entry's name, not an origin
+            return False
+        if value in allowed:
+            return True
+        return _SAME_ORIGIN in allowed and public_origin is not None and value == _canonical_origin(public_origin)
 
     def to_native(self) -> _core.WsOptions:
         o = _core.WsOptions()
