@@ -127,7 +127,7 @@ the moment of the decision.
 | | `ERROR` | `CHECK_FAILED` | It raised anything else, or returned something wrong |
 | `THROTTLING` | `DENIED` | `NETWORK_LIMIT` | `LoginProtection` had no attempt left for the client network |
 | | `DENIED` | `ACCOUNT_LIMIT` | It had one for the network, but none for the account |
-| `BAN` | `DENIED` | `BANNED` | A ban middleware or `LoginProtection` refused the client |
+| `BAN` | `DENIED` | `BANNED` | The application's [ban policy](ban-scope), a ban middleware or a login attempt refused the client |
 | | `IMPOSED` | `TOO_MANY_FAILURES` | `attempt.failed()` got the client banned. Follows its `LOGIN_FAILED`. |
 | `NETWORK` | `DENIED` | `OUTSIDE_NETWORKS` | The client is in none of the [`networks`](route-networks) of the route or the application |
 

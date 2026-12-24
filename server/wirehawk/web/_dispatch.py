@@ -36,10 +36,12 @@ from .exceptions import (
     HTTPRequestEntityTooLarge,
     HTTPRequestTimeout,
 )
+from .login import BanScope
 from .request import AsyncRequest, Request, SyncRequest
 from .response import Response, StreamResponse, request_json_codec
-from .routing import AsyncRouteHandler, MatchInfo, Route, SyncRouteHandler
+from .routing import AsyncRouteHandler, MatchInfo, Route, RouteMatch, SyncRouteHandler
 from .security import SecurityEventKind, SecurityEventOutcome, SecurityEventReason, emit
+from .throttle import _is_refused
 from .view import AsyncView, SyncView, View, _serving_method
 
 if TYPE_CHECKING:
@@ -89,6 +91,9 @@ class _DispatchBase:
         #: Of the routes that have none of their own.
         self.networks = app.networks
         self.unlisted_proxies = _ErrorRateLimit(ERROR_INTERVAL)
+        protection = app.login_protection
+        #: The bans to refuse every request by (BanScope.APPLICATION); None: nothing to check per request.
+        self.bans = protection.bans if protection is not None and protection.ban_scope is BanScope.APPLICATION else None
         self.request_context = app.request_context
         access = self.config.access_log
         #: None when the access log is disabled: log_access() is then a single check.
@@ -192,6 +197,19 @@ class _DispatchBase:
         if allowed:
             return HTTPMethodNotAllowed(method or request.method, allowed).to_response()
         return HTTPNotFound().to_response()
+
+    def banned(self, request: Request, match: RouteMatch) -> Response | None:
+        """The 403 for a client that the application's ``login_protection`` has banned; ``None``: go on.
+
+        Before the middlewares, the route's guards and the handler, also where no route matches.
+        """
+        bans = self.bans
+        # No ban at all is the usual case: then the client's address isn't worked out.
+        if bans is None or not bans._bans or not _is_refused(bans, request):
+            return None
+        request.match_info = MatchInfo(match.route, match.params, match.allowed)  # the event names the route
+        emit(request, SecurityEventKind.BAN, SecurityEventOutcome.DENIED, SecurityEventReason.BANNED)
+        return HTTPForbidden().to_response()
 
     def guards(self, route: Route) -> bool:
         """Whether ``route`` has networks to check or needs a login. A link alone is checked where the handler runs."""
@@ -432,6 +450,9 @@ class AsyncDispatcher(_DispatchBase):
             self._answer(request, preflight)
             return
         match, handler = self.router.resolve(ex.method, request._routing_path()), self.chain
+        if self.bans is not None and (refusal := self.banned(request, match)) is not None:
+            self._answer(request, refusal)
+            return
         route = match.route
         if route is not None:
             _apply_options(ex, route)  # before middlewares, which may change them again
@@ -649,10 +670,13 @@ class ThreadedDispatcher(_DispatchBase):
                 result = preflight
             else:
                 match = self.router.resolve(ex.method, request._routing_path())
-                request.match_info = MatchInfo(match.route, match.params, match.allowed)
-                if match.route is not None:
-                    _apply_options(ex, match.route)
-                result = self.chain(request)
+                if self.bans is not None and (refusal := self.banned(request, match)) is not None:
+                    result = refusal
+                else:
+                    request.match_info = MatchInfo(match.route, match.params, match.allowed)
+                    if match.route is not None:
+                        _apply_options(ex, match.route)
+                    result = self.chain(request)
             if not request._channel.aborted:
                 response = self.finalize(request, result)
                 if response is not None:

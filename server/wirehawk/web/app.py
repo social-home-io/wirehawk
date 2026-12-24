@@ -13,6 +13,7 @@ from .auth import AuthConfig, NetworkList, NetworksOption, check_auth, check_net
 from .config import ServerConfig
 from .cors import CORSConfig, check_cors
 from .keys import AppKey, AppState
+from .login import LoginProtection
 from .middleware import MiddlewareFunc
 from .routing import Handler, Route, RouteDecorators, RouteDef, Router
 from .security import SecurityEvent, SecurityEvents
@@ -58,16 +59,22 @@ class Application(RouteDecorators):
         cors: CORSConfig | None = None,
         auth: AuthConfig[Any] | None = None,
         networks: NetworksOption = None,
+        login_protection: LoginProtection | None = None,
         on_security_event: Callable[[SecurityEvent], None] | None = None,
         request_context: bool = False,
     ) -> None:
         check_cors(cors)
         check_auth(auth)
+        if login_protection is not None and not isinstance(login_protection, LoginProtection):
+            raise TypeError(
+                f"login_protection must be a LoginProtection or None, not {type(login_protection).__name__}"
+            )
         if not isinstance(request_context, bool):
             raise TypeError(f"request_context must be a bool, got {type(request_context).__name__}")
         self._cors = cors
         self._auth = auth
         self._networks = check_networks(networks)
+        self._login_protection = login_protection
         self._security_events = None if on_security_event is None else SecurityEvents(on_security_event)
         self._request_context = request_context
         self.config = config or ServerConfig()
@@ -106,6 +113,15 @@ class Application(RouteDecorators):
         ``["0.0.0.0/0", "::/0"]`` opens it to every address.
         """
         return self._networks
+
+    @property
+    def login_protection(self) -> LoginProtection | None:
+        """What :meth:`Request.login_attempt` counts by (``None``: the application limits no logins).
+
+        With ``bans`` and :attr:`BanScope.APPLICATION`, its default, the
+        application refuses banned clients on every route with a 403.
+        """
+        return self._login_protection
 
     @property
     def on_security_event(self) -> Callable[[SecurityEvent], None] | None:

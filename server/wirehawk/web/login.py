@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import threading
 from collections.abc import Hashable
+from enum import StrEnum
 from typing import TYPE_CHECKING, Self
 
 from .exceptions import HTTPForbidden, HTTPTooManyRequests
@@ -16,37 +17,81 @@ if TYPE_CHECKING:
 
     from .request import Request
 
-__all__ = ["LoginAttempt", "LoginProtection"]
+__all__ = ["BanScope", "LoginAttempt", "LoginProtection"]
+
+
+class BanScope(StrEnum):
+    """Where the bans of an application's :class:`LoginProtection` are enforced."""
+
+    #: Every request of a banned client is refused with a 403, before the middlewares and the route.
+    APPLICATION = "application"
+    #: Only login attempts are refused. Other routes are served, unless a ban middleware of yours refuses them.
+    LOGIN = "login"
 
 
 class LoginProtection:
-    """Limits failed logins per client network and per account, and bans networks that go on.
+    """Limits failed logins per client network and per account, and optionally bans networks that go on.
 
-    ``networks`` and ``accounts`` count attempts, ``bans`` collects a strike for
-    each failure. Open an :meth:`attempt` around the verification, and report
-    its outcome:
+    ``networks`` and ``accounts`` count attempts. With ``bans``, each failure
+    is a strike for the network. Give it to the application, open an attempt
+    around the verification, and report its outcome:
 
-    >>> protection = LoginProtection(
-    ...     networks=RateLimiter(20, 15 * 60), accounts=RateLimiter(5, 15 * 60), bans=BanList(strikes=30)
+    >>> app = Application(
+    ...     login_protection=LoginProtection(
+    ...         networks=RateLimiter(20, 15 * 60), accounts=RateLimiter(5, 15 * 60), bans=BanList(strikes=30)
+    ...     )
     ... )
-    >>> with protection.attempt(request, user) as attempt:
+    >>> with request.login_attempt(user) as attempt:
     ...     if not await check_password(user, password):  # or without await
     ...         attempt.failed()
     ...         raise HTTPUnauthorized()
     ...     attempt.succeeded()
 
-    A ban applies to the attempts. For the other routes, add an
-    :class:`AsyncBanMiddleware` or :class:`SyncBanMiddleware` with the same
-    ``bans``. Nothing here blocks or is awaited, and any thread may use it.
+    ``ban_scope`` says where the application refuses banned clients:
+    :attr:`BanScope.APPLICATION` (the default with ``bans``) on every route,
+    without a ban middleware, or :attr:`BanScope.LOGIN` for attempts only. It
+    needs ``bans``.
+
+    Without an application, :meth:`attempt` does the same as
+    ``request.login_attempt()``, and a ban applies to the attempts: for other
+    routes, add an :class:`AsyncBanMiddleware` or :class:`SyncBanMiddleware`
+    with the same ``bans``. Nothing here blocks or is awaited, and any thread
+    may use it. Everything is counted in the memory of this process.
     """
 
-    __slots__ = ("_lock", "accounts", "bans", "networks")
+    __slots__ = ("_ban_scope", "_bans", "_lock", "accounts", "networks")
 
-    def __init__(self, *, networks: RateLimiter, accounts: RateLimiter, bans: BanList) -> None:
+    def __init__(
+        self,
+        *,
+        networks: RateLimiter,
+        accounts: RateLimiter,
+        bans: BanList | None = None,
+        ban_scope: BanScope | None = None,
+    ) -> None:
+        if bans is not None and not isinstance(bans, BanList):
+            raise TypeError(f"bans must be a BanList or None, not {type(bans).__name__}")
+        if ban_scope is not None and not isinstance(ban_scope, BanScope):
+            raise TypeError(
+                f"ban_scope must be a BanScope (BanScope.APPLICATION or BanScope.LOGIN), not {type(ban_scope).__name__}"
+            )
+        if bans is None and ban_scope is not None:
+            raise ValueError("ban_scope needs bans: pass bans=BanList(...), or leave ban_scope out to only limit")
         self.networks = networks
         self.accounts = accounts
-        self.bans = bans
+        self._bans = bans
+        self._ban_scope = BanScope.APPLICATION if bans is not None and ban_scope is None else ban_scope
         self._lock = threading.Lock()
+
+    @property
+    def bans(self) -> BanList | None:
+        """The shared ban list. Change its entries with ban() and unban()."""
+        return self._bans
+
+    @property
+    def ban_scope(self) -> BanScope | None:
+        """Where an application that owns this protection refuses banned clients; ``None``: there are no bans."""
+        return self._ban_scope
 
     def attempt(self, request: Request, account: Hashable | None) -> LoginAttempt:
         """One verification of credentials, as a context manager.
@@ -63,8 +108,8 @@ class LoginAttempt:
 
     Entering the block reserves an attempt for the network and the account. It
     raises :class:`HTTPTooManyRequests` with ``Retry-After`` if one of them has
-    none left, and :class:`HTTPForbidden` if the client is banned. Then nothing
-    is counted.
+    none left, and :class:`HTTPForbidden` if the protection has bans and the
+    client is banned. Then nothing is counted.
 
     Only :meth:`failed` counts. A block that ends without an outcome, also by an
     exception or a cancellation, gives the attempt back.
@@ -81,12 +126,13 @@ class LoginAttempt:
         self._reserved: list[tuple[RateLimiter, Hashable, float]] = []
 
     def failed(self) -> bool:
-        """The credentials were checked and are wrong: keep the attempt, and strike the network.
+        """The credentials were checked and are wrong: keep the attempt, and strike the network if there are bans.
 
         True if that got the network banned: the moment to log or notify.
         """
         self._settle()
-        banned = self._protection.bans.strike(self._network)
+        bans = self._protection.bans
+        banned = bans is not None and bans.strike(self._network)
         emit(
             self._request,
             SecurityEventKind.AUTHENTICATION,
@@ -117,7 +163,9 @@ class LoginAttempt:
         with self._protection._lock:
             if self._state != "new":
                 raise RuntimeError("a LoginAttempt can be entered only once; call attempt() for each verification")
-            banned = _is_refused(self._protection.bans, self._request)
+            bans = self._protection.bans
+            # Also after the application refused banned clients: the ban may have begun since.
+            banned = bans is not None and _is_refused(bans, self._request)
             if not banned:
                 wait, limit = self._reserve()
                 if not wait:

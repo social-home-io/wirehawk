@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Hashable, Iterator, Mapping, Sequence
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
 from typing import TYPE_CHECKING, Any, TypeVar, cast, overload
 from urllib.parse import parse_qsl, unquote
@@ -38,6 +38,7 @@ from .websocket import WebSocketHandshake
 
 if TYPE_CHECKING:
     from .app import Application
+    from .login import LoginAttempt
 
 __all__ = ["AsyncRequest", "Request", "SyncRequest"]
 
@@ -446,6 +447,23 @@ class Request:
         prefix = self.app.config.limits.client_ipv6_prefix
         host_bits = 128 - prefix
         return IPv6Network((int(ip) >> host_bits << host_bits, prefix))
+
+    def login_attempt(self, account: Hashable | None) -> LoginAttempt:
+        """One verification of credentials under the application's ``login_protection``, as a context manager.
+
+        ``with request.login_attempt(user) as attempt:`` around the check,
+        then ``attempt.failed()`` or ``attempt.succeeded()``, in a handler or
+        in ``AuthConfig.verify``. ``account`` is the key to count by, ``None``
+        for credentials that name none, such as an API key. It is
+        :meth:`LoginProtection.attempt` and is not awaited.
+        """
+        protection = self.app._login_protection
+        if protection is None:
+            raise RuntimeError(
+                "request.login_attempt() needs Application(login_protection=LoginProtection(...)); "
+                "for a LoginProtection of your own, call its attempt(request, account)"
+            )
+        return protection.attempt(self, account)
 
     @property
     def tls(self) -> TLSInfo | None:

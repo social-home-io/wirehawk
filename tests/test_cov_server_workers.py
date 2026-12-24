@@ -22,7 +22,10 @@ import pytest
 from wirehawk.web import (
     Application,
     AsyncRequest,
+    BanList,
     ListenConfig,
+    LoginProtection,
+    RateLimiter,
     Response,
     ServerConfig,
     ServerTimeouts,
@@ -664,3 +667,44 @@ def test_supervisor_kill_timer_takes_every_deadline(
     sup.killer.join(5)
     assert not sup.killer.is_alive()
     assert errors == []
+
+
+# ---------------------------------------------------------------- login protection per worker
+@main_thread_only
+@pytest.mark.parametrize("bans", [None, BanList()])
+def test_supervisor_warns_once_that_each_worker_counts_logins(
+    monkeypatch: pytest.MonkeyPatch, saved_signals: None, caplog: pytest.LogCaptureFixture, bans: BanList | None
+) -> None:
+    server = make_server(processes=3)
+    networks, accounts = RateLimiter(20, 900), RateLimiter(5, 900)
+    server.app._login_protection = LoginProtection(networks=networks, accounts=accounts, bans=bans)
+
+    def crash(fake: FakeOS) -> tuple[int, int]:
+        return fake.forked[0], exited(1)
+
+    def stop(fake: FakeOS) -> tuple[int, int]:
+        FakeOS.deliver(signal.SIGTERM)
+        return fake.forked[1], exited(0)
+
+    fake = FakeOS(monkeypatch, [crash, stop])
+    sup = WorkerSupervisor(server)
+    sup.sleep = lambda _delay: None
+    with caplog.at_level(logging.WARNING, logger="wirehawk.web"):
+        sup.run()
+    assert len(fake.forked) == 4  # three workers, and one restarted: no second warning
+    warnings = [r.getMessage() for r in caplog.records if "login_protection" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "each of the 3 worker processes" in warnings[0] and "up to 3 times" in warnings[0]
+    assert "Nothing was adjusted" in warnings[0]
+    assert ("strikes" in warnings[0]) is (bans is not None)
+    assert (networks.limit, accounts.limit) == (20, 5)  # as configured
+
+
+@main_thread_only
+def test_supervisor_does_not_warn_without_login_protection(
+    monkeypatch: pytest.MonkeyPatch, saved_signals: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    FakeOS(monkeypatch, [])
+    with caplog.at_level(logging.WARNING, logger="wirehawk.web"):
+        WorkerSupervisor(make_server()).run()
+    assert "login_protection" not in caplog.text

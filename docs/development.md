@@ -88,6 +88,9 @@ Run `python benchmarks/networks_bench.py` in the same way to measure the
 `python benchmarks/security_events_bench.py` measures the route guard without and
 with `Application(on_security_event=...)`.
 
+Run `python benchmarks/login_protection_bench.py` for `Application(login_protection=...)`:
+the ban check of every request with and without bans, and a login attempt.
+
 ## Checks
 
 Before pushing, run what the CI lint job runs:

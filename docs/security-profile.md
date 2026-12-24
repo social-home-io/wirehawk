@@ -47,7 +47,7 @@ The profile can't know your proxies, users or sites, so it doesn't guess:
 | [Allowed networks](route-networks) | **Every address can call the routes** | `Application(networks=...)`, `networks=...` on the route |
 | [Signed links](signed-routes) | No route needs one | `signed=links` on a route |
 | [CORS](cors.md) | No other origin can read responses | `Application(cors=...)` |
-| [Login limits and bans](protection.md) | **Guesses are not limited** | `LoginProtection`, `AsyncBanMiddleware` or `SyncBanMiddleware` |
+| [Login limits and bans](login-protection) | **Guesses are not limited** | `Application(login_protection=LoginProtection(...))` and `request.login_attempt()` |
 
 Your application decides who is banned and stores the bans. It also decides where to
 send [security events](security-events.md) and how long to keep client addresses.
@@ -89,7 +89,6 @@ from dataclasses import dataclass
 
 from wirehawk.web import (
     Application,
-    AsyncBanMiddleware,
     AsyncRequest,
     AuthConfig,
     BanList,
@@ -126,7 +125,7 @@ async def verify(request: AsyncRequest) -> User | None:
     scheme, _, token = request.headers.get("Authorization", "").partition(" ")
     if scheme.lower() != "bearer":
         return None  # no credentials: nothing to count
-    with protection.attempt(request, None) as attempt:
+    with request.login_attempt(None) as attempt:
         user = await find_user(token)
         if user is None:
             attempt.failed()
@@ -155,7 +154,7 @@ app = Application(
         trusted_proxies=["192.0.2.10"],  # the address of your reverse proxy
         public_origin="https://api.example",
     ),
-    middlewares=[AsyncBanMiddleware(protection.bans)],  # first
+    login_protection=protection,  # limits the tokens, and refuses banned clients on every route
     auth=AuthConfig(principal=USER, verify=verify, authorize=authorize, challenges=['Bearer realm="api"']),
     cors=CORSConfig(allowed_origins=["https://app.example"], allowed_headers=["Authorization", "Content-Type"]),
 )
@@ -204,7 +203,6 @@ from wirehawk.web import (
     Request,
     RequestKey,
     Response,
-    SyncBanMiddleware,
     SyncRequest,
     json_response,
 )
@@ -231,7 +229,7 @@ def verify(request: SyncRequest) -> User | None:
     scheme, _, token = request.headers.get("Authorization", "").partition(" ")
     if scheme.lower() != "bearer":
         return None  # no credentials: nothing to count
-    with protection.attempt(request, None) as attempt:
+    with request.login_attempt(None) as attempt:
         user = find_user(token)
         if user is None:
             attempt.failed()
@@ -261,7 +259,7 @@ app = Application(
         public_origin="https://api.example",
         execution=ExecutionConfig(mode=ExecutionMode.THREADED),
     ),
-    middlewares=[SyncBanMiddleware(protection.bans)],  # first
+    login_protection=protection,  # limits the tokens, and refuses banned clients on every route
     auth=AuthConfig(principal=USER, verify=verify, authorize=authorize, challenges=['Bearer realm="api"']),
     cors=CORSConfig(allowed_origins=["https://app.example"], allowed_headers=["Authorization", "Content-Type"]),
 )
@@ -306,13 +304,14 @@ and the later ones don't run.
 | 2 | Syntax and size of the request line and headers | 400, 414, 431 and other [native errors](native-errors) |
 | 3 | `strict_paths` | 404 |
 | 4 | [CORS preflights](cors.md) are answered | 403, 404, 405 |
-| 5 | Middlewares, in the order of the list: put the bans first | 403 for a banned client |
-| 6 | A route for the path and method | 404, 405 |
-| 7 | The [`networks`](route-networks) of the route or else the application | 403 |
-| 8 | The [signed link](signed-routes) of a route with `signed=links` | 403 |
-| 9 | The login: `verify`, with the login limits in it, then `authorize` | 401, 429, 403 |
-| 10 | The handler checks the query and reads the body | 400, 413 |
-| 11 | The `Origin` of a WebSocket, when the handler accepts it | 403 |
+| 5 | The bans of [`login_protection`](ban-scope), unless its `ban_scope` is `BanScope.LOGIN` | 403 for a banned client |
+| 6 | Middlewares, in the order of the list: put a ban middleware of your own first | 403 for a banned client |
+| 7 | A route for the path and method | 404, 405 |
+| 8 | The [`networks`](route-networks) of the route or else the application | 403 |
+| 9 | The [signed link](signed-routes) of a route with `signed=links` | 403 |
+| 10 | The login: `verify`, with the login limits in it, then `authorize` | 401, 429, 403 |
+| 11 | The handler checks the query and reads the body | 400, 413 |
+| 12 | The `Origin` of a WebSocket, when the handler accepts it | 403 |
 
 Every response from step 3 on then gets, in this order, the changes of your
 [`on_response_prepare` hooks](response-hooks), the security headers it doesn't have
@@ -321,7 +320,9 @@ yet, and the CORS headers. So a script of an allowed origin can read the status 
 `error_headers`, but no CORS headers.
 
 - A ban doesn't stop preflights or refused paths: they are answered before the
-  middlewares, and reach no code of yours but the hooks.
+  bans and the middlewares, and reach no code of yours but the hooks.
+- A login attempt in a handler is part of step 11. Like one in `verify`, it refuses a client whose ban
+  began after step 5.
 - Choose the allowed networks based on your deployment. They belong to the application
   and its routes, not to the server configuration, and the profile sets none: a public
   server and one for a LAN need opposite answers. If the server is for some networks only, set
