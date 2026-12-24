@@ -1,4 +1,4 @@
-// wirehawk core: byte-stream transports (plain TCP or a Unix domain socket, and TLS over TCP).
+// wirehawk core: byte-stream transports (plain or TLS, over TCP or any other connected stream socket).
 #pragma once
 
 #include <asio.hpp>
@@ -46,17 +46,23 @@ class Transport : public ByteStream, public std::enable_shared_from_this<Transpo
   uint16_t remote_port();
   std::string local_address();
 
-  // The connection came in on the Unix domain socket listener `listener`
-  // (UnixListenSpec). The socket has no IP address then: remote_address() is
-  // kUnixPeerAddress, remote_port() 0 and local_address() empty.
-  // `tag` is the listener's UnixListenSpec::tag, for PeerInfo::listener_tag.
-  void set_unix_listener(uint32_t listener, std::shared_ptr<const void> tag = nullptr) noexcept {
-    unix_ = true;
+  // The connection belongs to the listener `listener` of the server, which is
+  // no IP listener: a Unix domain socket one (UnixListenSpec) or an adopted
+  // one (AdoptedListenSpec). The socket's own addresses mean nothing then:
+  // local_address() is empty. `tag` is the listener's tag, for
+  // PeerInfo::listener_tag.
+  void set_listener(uint32_t listener, std::shared_ptr<const void> tag = nullptr) noexcept {
     listener_ = listener;
     listener_tag_ = std::move(tag);
   }
+  // The same for a Unix domain socket listener, whose peers have no IP
+  // address either: remote_address() is kUnixPeerAddress, remote_port() 0.
+  void set_unix_listener(uint32_t listener, std::shared_ptr<const void> tag = nullptr) noexcept {
+    unix_ = true;
+    set_listener(listener, std::move(tag));
+  }
   bool is_unix() const noexcept { return unix_; }
-  // The id of the listener that accepted the connection; 0: an IP listener (or a client's connection).
+  // The id of the listener the connection belongs to; 0: an IP listener (or a client's connection).
   uint32_t listener() const noexcept { return listener_; }
   const std::shared_ptr<const void>& listener_tag() const noexcept { return listener_tag_; }
 

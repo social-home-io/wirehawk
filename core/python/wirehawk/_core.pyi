@@ -10,6 +10,7 @@ from collections.abc import (
     Iterator,
     Sequence
 )
+import socket
 
 
 tls_library: str
@@ -700,7 +701,10 @@ class Server:
 
     def start(self) -> None: ...
 
-    def set_tls(self, contexts: Sequence[tuple[TlsContext | None, TlsContext | None]]) -> None: ...
+    def set_tls(self, contexts: Sequence[tuple[TlsContext | None, TlsContext | None]], adopted: Sequence[tuple[int, TlsContext | None]] = ()) -> None:
+        """
+        New TLS contexts for new connections, all or nothing: one pair (TCP, QUIC) per listen() call, and those of adopted listeners by their id.
+        """
 
     def stop(self, grace: float, bridge: Bridge, future: asyncio.Future[None]) -> None: ...
 
@@ -717,6 +721,21 @@ class Server:
     def close_unix_sync(self, listener: int, grace: float) -> bool:
         """
         Close one Unix listener and wait until its connections are gone (force-closed after `grace` seconds). False: no such listener.
+        """
+
+    def open_adopted(self, tls: TlsContext | None, listener: object | None = None) -> int:
+        """
+        Open a listener without a socket, for adopt(), also on a running server. `tls`: the server ends TLS on its connections. `listener` is Exchange.listener of its requests. Returns the id for adopt() and close_adopted_sync().
+        """
+
+    def adopt(self, listener: int, sock: socket.socket, address: str) -> bool:
+        """
+        Serve the connected stream socket `sock` as a connection of the adopted listener whose peer is `address`, an IP address. True: the server owns the descriptor and `sock` is detached. False: no such listener; `sock` is untouched, as it is when this raises (ValueError for the address).
+        """
+
+    def close_adopted_sync(self, listener: int, grace: float) -> bool:
+        """
+        Close one adopted listener and wait until its connections are gone (force-closed after `grace` seconds). False: no such listener.
         """
 
 class Exchange:

@@ -32,8 +32,9 @@ class ServerConnection {
 
 class ServerCore;
 
-// A connection that a Unix listener accepted and that is not registered yet:
-// it waits for its I/O thread or is in the h2c preface sniff. The listener's
+// A connection that a Unix listener accepted, or an adopted listener was
+// given, and that is not registered yet: it waits for its I/O thread or is in
+// the TLS handshake or the h2c preface sniff. The listener's
 // close waits for these as well (ServerCore::hold). Gone with its last copy.
 struct ListenerHold {
   ListenerHold(std::shared_ptr<ServerCore> c, uint32_t l, uint64_t k) : core(std::move(c)), listener(l), key(k) {}
@@ -51,8 +52,8 @@ struct ListenerHold {
 struct ConnectionSlots {
   ConnectionLimiter::SlotPtr total;  // null without a limit
   ClientLimiter::SlotPtr client;     // null without a limit for this client
-  // Unix listeners only: until the connection is registered or closed, see
-  // ListenerHold. ServerCore::add() lets go of it.
+  // Unix and adopted listeners only: until the connection is registered or
+  // closed, see ListenerHold. ServerCore::add() lets go of it.
   std::shared_ptr<ListenerHold> pending;
 };
 
@@ -77,8 +78,9 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   // begun draining: checked under the registry lock, so a connection is
   // either in stop()'s shutdown broadcast or refused here. `always` registers
   // it regardless (HTTP/3: the listener's own stop shuts it down). `slots`
-  // are held until the connection is removed. A connection of a Unix listener
-  // (`c->listener`) is refused as well once that listener drains or is gone.
+  // are held until the connection is removed. A connection of a Unix or
+  // adopted listener (`c->listener`) is refused as well once that listener
+  // drains or is gone.
   [[nodiscard]] bool add(const std::shared_ptr<ServerConnection>& c, ConnectionSlots slots, bool always = false);
   void remove(uint64_t id);
   // Let `c` answer for the registered connection `id` (an HTTP/1.1
@@ -86,32 +88,33 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   void replace(uint64_t id, const std::shared_ptr<ServerConnection>& c);
   // Registered connections: not the accepted sockets that wait for a busy I/O
   // thread, nor those in a TLS handshake or h2c preface sniff. `connections`
-  // counts all of them, too. With `listener`: those of that Unix listener only
-  // (0 once its close is done, whatever is left of them).
+  // counts all of them, too. With `listener`: those of that Unix or adopted
+  // listener only (0 once its close is done, whatever is left of them).
   size_t connection_count(uint32_t listener = 0);
-  // Shut the connections down; with `listener`, those of that Unix listener only.
+  // Shut the connections down; with `listener`, those of that Unix or adopted listener only.
   void broadcast(bool force, uint32_t listener = 0);
 
   // Called (on some I/O thread) whenever the registry becomes empty while the
-  // server drains. With `listener`: whenever that Unix listener, once it
-  // drains, has no connection left, registered or held (ListenerHold). No-op
-  // for a listener that is not open (any more).
+  // server drains. With `listener`: whenever that Unix or adopted listener,
+  // once it drains, has no connection left, registered or held
+  // (ListenerHold). No-op for a listener that is not open (any more).
   void set_idle_callback(std::function<void()> cb, uint32_t listener = 0);
 
-  // The life of a Unix listener here: open_listener() when it is bound,
-  // drain_listener() when it is closed, forget_listener() when its close is
-  // done. Nothing is kept of it afterwards: what it accepted and still comes
-  // late (add(), hold(), watch()) is refused like that of a draining one.
+  // The life of a Unix or adopted listener here: open_listener() when it is
+  // bound or opened, drain_listener() when it is closed, forget_listener()
+  // when its close is done. Nothing is kept of it afterwards: what it took and
+  // still comes late (add(), hold(), watch()) is refused like that of a
+  // draining one.
   void open_listener(uint32_t listener);
   // add(), hold() and watch() take no more connections of it, and those in the
-  // h2c preface sniff are closed (each on its own I/O thread): they have no
-  // request yet that a grace period would be for.
+  // TLS handshake or the h2c preface sniff are closed (each on its own I/O
+  // thread): they have no request yet that a grace period would be for.
   void drain_listener(uint32_t listener);
   void forget_listener(uint32_t listener);
-  // The Unix listeners that are open or drain.
+  // The Unix and adopted listeners that are open or drain.
   size_t listener_count();
-  // For a connection that `listener` just accepted. Null: the listener is
-  // closed, close the socket.
+  // For a connection that `listener` just accepted or was given. Null: the
+  // listener is closed, close the socket.
   [[nodiscard]] std::shared_ptr<ListenerHold> hold(uint32_t listener);
   // `t` is the transport of the held connection, to close with the listener.
   // False: the listener is closed, close `t`.
@@ -127,8 +130,16 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   // `fd` is the connected socket, which this takes over. Closed at once if
   // the listener was closed since the accept (`slots.pending` tells).
   void serve_unix(IoThread& io, int fd, uint32_t listener, std::shared_ptr<const void> tag, ConnectionSlots slots);
+  // The same for a connection that the adopted listener `listener` was given:
+  // `fd` is a connected stream socket of any family, `peer` the address that
+  // stands for its other end. With `tls` the server side of a TLS handshake
+  // comes first, as in serve_tcp().
+  void serve_adopted(IoThread& io, int fd, const tcp::endpoint& peer, uint32_t listener,
+                     std::shared_ptr<const void> tag, std::shared_ptr<TlsContext> tls, ConnectionSlots slots);
 
  private:
+  // The TLS handshake, bounded by ServerTimeouts::tls_handshake, then HTTP/2 or HTTP/1.1 as ALPN says.
+  void serve_tls(std::shared_ptr<TlsTransport> t, ConnectionSlots slots);
   void serve_plain(std::shared_ptr<Transport> t, ConnectionSlots slots);
   void start_h1(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info,
                 std::string initial, ConnectionSlots slots);
@@ -141,7 +152,7 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
     ConnectionSlots slots;
     uint32_t listener = 0;
   };
-  // The connections of one Unix listener, from open_listener() to forget_listener().
+  // The connections of one Unix or adopted listener, from open_listener() to forget_listener().
   struct Group {
     size_t count = 0;  // registered
     bool draining = false;
@@ -183,6 +194,21 @@ struct UnixListenSpec {
   std::shared_ptr<const void> tag;
 };
 
+// A listener without a socket of its own: the application hands it connected
+// stream sockets (Server::adopt), each with the address that stands for its
+// peer. Plaintext HTTP/1.1 and (if Http2Settings::cleartext is set) HTTP/2
+// with prior knowledge, or with `tls` what a TLS listener on TCP serves.
+struct AdoptedListenSpec {
+  std::shared_ptr<TlsContext> tls;  // null: plaintext
+  std::shared_ptr<const void> tag;  // as UnixListenSpec::tag
+};
+
+// What became of a socket given to Server::adopt().
+enum class Adopted {
+  taken,        // the server owns the descriptor and closes it, also if a connection limit refused it at once
+  no_listener,  // no such listener (any more), or the server is stopped: the descriptor is still the caller's
+};
+
 class Http3Listener;
 
 // Replacement TLS contexts of the listeners of one listen() call, as in its ListenSpec.
@@ -203,9 +229,12 @@ class Server {
   void start();
   // Give new connections other TLS contexts: one entry per listener, in
   // listen() order, null where the listener has none. All or nothing. Open
-  // connections and handshakes in progress keep their context. Thread-safe
-  // once every listen() call returned.
-  Error set_tls(const std::vector<ListenerTls>& contexts);
+  // connections and handshakes in progress keep their context. `adopted`:
+  // the contexts of adopted listeners by their id, part of the same all or
+  // nothing; one that was closed meanwhile is skipped. Thread-safe once every
+  // listen() call returned.
+  Error set_tls(const std::vector<ListenerTls>& contexts,
+                const std::vector<std::pair<uint32_t, std::shared_ptr<TlsContext>>>& adopted = {});
   // Stop accepting, let in-flight exchanges finish for up to `grace`
   // seconds, then force-close. `done` runs once the listening sockets are
   // closed too, on an I/O thread or, if the engine is or gets stopped, on the
@@ -225,14 +254,33 @@ class Server {
   // `done` runs as for stop(). False (and `done` runs at once) if there is no
   // such listener (any more). Thread-safe.
   bool close_unix(uint32_t id, double grace, std::function<void()> done);
+
+  // Open an adopted listener, also while the server runs or before start().
+  // `id` is as for listen_unix() and from the same numbers. Thread-safe.
+  // Fails with ErrorKind::closed once stop() was called.
+  Error open_adopted(const AdoptedListenSpec& spec, uint32_t& id);
+  // Serve the connected stream socket `fd` (AF_UNIX, AF_INET or AF_INET6) as a
+  // connection of the adopted listener `id` whose peer is `peer` (not the
+  // unspecified address): for PeerInfo::address and the per-client limit.
+  // With Adopted::taken the descriptor is the server's, which closes it in
+  // every case: at once if max_connections or max_connections_per_client
+  // refuses it, as an accepted connection would be. Otherwise it is left
+  // alone. Thread-safe, never blocks.
+  Adopted adopt(uint32_t id, int fd, const asio::ip::address& peer);
+  // Close one adopted listener and nothing else: adopt() takes no more for
+  // it, connections in the TLS handshake or the preface sniff are closed,
+  // the others finish for up to `grace` seconds and are force-closed then.
+  // `done` and the result as for close_unix(). Thread-safe.
+  bool close_adopted(uint32_t id, double grace, std::function<void()> done);
   size_t connection_count() { return core_->connection_count(); }
   const std::shared_ptr<ServerCore>& core() const { return core_; }
 
  private:
   struct TcpListener;
   struct UnixListener;
+  struct AdoptedListener;
   struct Finish;
-  // Let the connections (of the Unix listener `listener`, or all with 0)
+  // Let the connections (of the Unix or adopted listener `listener`, or all with 0)
   // finish for up to `grace` seconds, then force-close them; `finish` is
   // released once when that is done.
   void drain(uint32_t listener, double grace, std::shared_ptr<Finish> finish);
@@ -243,10 +291,11 @@ class Server {
   size_t listen_calls_ = 0;  // successful ones; TcpListener::group counts them
   std::vector<std::shared_ptr<Http3Listener>> h3_listeners_;
   std::atomic<bool> stopped_{false};
-  // Unix listeners come and go while the server runs.
+  // Unix and adopted listeners come and go while the server runs.
   std::mutex unix_mu_;
   std::vector<std::shared_ptr<UnixListener>> unix_listeners_;
-  uint32_t next_unix_id_ = 1;
+  std::vector<std::shared_ptr<AdoptedListener>> adopted_listeners_;
+  uint32_t next_unix_id_ = 1;  // of both kinds
   bool started_ = false;  // under unix_mu_
 };
 

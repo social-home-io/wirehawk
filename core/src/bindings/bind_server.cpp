@@ -154,15 +154,17 @@ class PyServer {
     return {bound, std::move(skipped)};
   }
   void start() { srv_->start(); }
-  void set_tls(const std::vector<std::pair<std::shared_ptr<wh::TlsContext>, std::shared_ptr<wh::TlsContext>>>& tls) {
+  void set_tls(const std::vector<std::pair<std::shared_ptr<wh::TlsContext>, std::shared_ptr<wh::TlsContext>>>& tls,
+               std::vector<std::pair<uint32_t, std::shared_ptr<wh::TlsContext>>> adopted) {
     std::vector<wh::ListenerTls> contexts;
     contexts.reserve(tls.size());
     for (auto& [tcp, quic] : tls) contexts.push_back({tcp, quic});
     wh::Error e;
     {
       nb::gil_scoped_release r;
-      e = srv_->set_tls(contexts);
+      e = srv_->set_tls(contexts, adopted);
       contexts.clear();
+      adopted.clear();
     }
     if (e) raise_error(e);
   }
@@ -206,6 +208,46 @@ class PyServer {
   bool close_unix_sync(uint32_t id, double grace) {
     auto slot = std::make_shared<wh::SyncSlot<bool>>();
     const bool found = srv_->close_unix(id, grace, [slot] { slot->set(true); });
+    wait_slot(slot);
+    return found;
+  }
+
+  // An adopted listener: `listener` is Exchange.listener of its requests, held as listen_unix() holds its own.
+  uint32_t open_adopted(std::shared_ptr<wh::TlsContext> tls, nb::object listener) {
+    wh::AdoptedListenSpec spec;
+    spec.tls = std::move(tls);
+    if (!listener.is_none()) spec.tag = ref(listener);
+    uint32_t id = 0;
+    wh::Error e;
+    {
+      nb::gil_scoped_release r;
+      e = srv_->open_adopted(spec, id);
+      spec = {};
+    }
+    if (e) raise_error(e);
+    return id;
+  }
+  // `sock` is a socket.socket that the caller has checked. True: the server took its descriptor, and the
+  // object is detached here, where no Python exception can come between the two. False: there is no such
+  // listener (any more) and `sock` is as it was, as it is when this raises.
+  bool adopt(uint32_t id, nb::object sock, const std::string& address) {
+    asio::error_code ec;
+    const auto peer = asio::ip::make_address(address, ec);
+    if (ec || peer.is_unspecified()) throw nb::value_error(("not the IP address of a peer: " + address).c_str());
+    const int fd = nb::cast<int>(sock.attr("fileno")());
+    if (fd < 0) throw nb::value_error("the socket is closed");
+    wh::Adopted result;
+    {
+      nb::gil_scoped_release r;
+      result = srv_->adopt(id, fd, peer);
+    }
+    if (result != wh::Adopted::taken) return false;
+    sock.attr("detach")();
+    return true;
+  }
+  bool close_adopted_sync(uint32_t id, double grace) {
+    auto slot = std::make_shared<wh::SyncSlot<bool>>();
+    const bool found = srv_->close_adopted(id, grace, [slot] { slot->set(true); });
     wait_slot(slot);
     return found;
   }
@@ -463,8 +505,12 @@ void init_server(nb::module_& m) {
            nb::arg("quic_tls").none() = nb::none(), nb::arg("ipv6_only") = false)
       .def("start", &PyServer::start)
       .def("set_tls", &PyServer::set_tls, nb::arg("contexts"),
+           nb::arg("adopted") = std::vector<std::pair<uint32_t, std::shared_ptr<wh::TlsContext>>>{},
            nb::sig("def set_tls(self, contexts: collections.abc.Sequence[tuple[TlsContext | None, "
-                   "TlsContext | None]]) -> None"))
+                   "TlsContext | None]], adopted: collections.abc.Sequence[tuple[int, TlsContext | None]] = ()) "
+                   "-> None"),
+           "New TLS contexts for new connections, all or nothing: one pair (TCP, QUIC) per listen() call, and "
+           "those of adopted listeners by their id.")
       .def("stop", &PyServer::stop, nb::arg("grace"), nb::arg("bridge"), nb::arg("future"),
            nb::sig("def stop(self, grace: float, bridge: Bridge, future: " WH_FUTURE("None") ") -> None"))
       .def("stop_sync", &PyServer::stop_sync, nb::arg("grace"))
@@ -475,6 +521,19 @@ void init_server(nb::module_& m) {
            "requests, from the first one on. Returns the id for close_unix_sync().")
       .def("close_unix_sync", &PyServer::close_unix_sync, nb::arg("listener"), nb::arg("grace"),
            "Close one Unix listener and wait until its connections are gone (force-closed after `grace` "
+           "seconds). False: no such listener.")
+      .def("open_adopted", &PyServer::open_adopted, nb::arg("tls").none(), nb::arg("listener") = nb::none(),
+           nb::sig("def open_adopted(self, tls: TlsContext | None, listener: object | None = None) -> int"),
+           "Open a listener without a socket, for adopt(), also on a running server. `tls`: the server ends "
+           "TLS on its connections. `listener` is Exchange.listener of its requests. Returns the id for adopt() "
+           "and close_adopted_sync().")
+      .def("adopt", &PyServer::adopt, nb::arg("listener"), nb::arg("sock"), nb::arg("address"),
+           nb::sig("def adopt(self, listener: int, sock: socket.socket, address: str) -> bool"),
+           "Serve the connected stream socket `sock` as a connection of the adopted listener whose peer is "
+           "`address`, an IP address. True: the server owns the descriptor and `sock` is detached. False: no "
+           "such listener; `sock` is untouched, as it is when this raises (ValueError for the address).")
+      .def("close_adopted_sync", &PyServer::close_adopted_sync, nb::arg("listener"), nb::arg("grace"),
+           "Close one adopted listener and wait until its connections are gone (force-closed after `grace` "
            "seconds). False: no such listener.");
 
   nb::class_<wh::Exchange>(m, "Exchange")
@@ -526,7 +585,7 @@ void init_server(nb::module_& m) {
            "For a response that brings no write timeout of its own.")
       .def_prop_ro("remote", [](const wh::Exchange& e) { return nb::make_tuple(e.peer.address, e.peer.port); },
                    nb::for_getter(nb::sig("def remote(self, /) -> tuple[str, int]")))
-      // Only listen_unix() above sets a tag, so every one is a PyHandle.
+      // Only listen_unix() and open_adopted() above set a tag, so every one is a PyHandle.
       .def_prop_ro("listener", [](const wh::Exchange& e) -> nb::object {
         if (!e.peer.listener_tag) return nb::none();
         return nb::borrow(static_cast<const PyHandle*>(e.peer.listener_tag.get())->get());
