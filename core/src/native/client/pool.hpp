@@ -141,6 +141,9 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
     std::unordered_map<std::string, size_t> connecting_by_pin;
     bool h2_known = false;  // previous ALPN said h2: don't open parallel conns
     bool h3_racing = false;  // Alt-Svc upgrade dialling next to a TCP connection
+    // No new one before this, after requests took the slot of the last ones.
+    Clock::time_point race_after{};
+    double race_pause = 0;  // seconds, doubles each time
     // What slots_ knows of the HTTP/2 and HTTP/3 connections: how many, and their capacity.
     std::pair<size_t, size_t> multiplexed{0, 0};
   };
@@ -166,9 +169,13 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   bool abandon_any_race(const std::string& first);  // `first`'s if it has one
   void tell_slots(Host& h);
   void erase_host(std::unordered_map<std::string, Host>::iterator it);
-  // auto: HTTP/3 when forced or advertised, else TCP; race: background
-  // Alt-Svc dial next to TCP (not counted in Host::connecting); tcp: never QUIC.
-  enum class Dial { auto_, race, tcp };
+  // requested: HTTP/3 if the request forces it, else TCP; advertised: HTTP/3
+  // because of Alt-Svc; race: likewise, but in the background next to TCP (not
+  // counted in Host::connecting). Decided once, by the caller: Alt-Svc expires.
+  enum class Dial { requested, advertised, race };
+  // The longest an advertised HTTP/3 dial keeps requests from TCP, in seconds:
+  // a lost first packet is sent again after about one.
+  static constexpr double kAdvertisedDial = 2.0;
   // Dial for `dial` (a waiting request's origin: its pin decides the addresses).
   // `fresh`: the connection is for one request with fresh_connection.
   void open_connection(Host& h, const Origin& dial, double timeout, int version, bool fresh, Dial mode);

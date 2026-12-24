@@ -922,10 +922,14 @@ void H3ClientConn::close() {
   }
   closing_req_ = true;
   if (closed() || state_ == State::closing || state_ == State::draining) return;
-  if (conn_)
-    close_application(NGHTTP3_H3_NO_ERROR, "");
-  else
+  if (!conn_) {
     terminate(Error::make(ErrorKind::cancelled, "connection closed"));
+    return;
+  }
+  const bool established = state_ == State::active;
+  close_application(NGHTTP3_H3_NO_ERROR, "");
+  // Tell the server once; there is nothing yet that a closing period protects.
+  if (!established) terminate(closing_error());
 }
 
 void H3ClientConn::fail_everything(const Error& err) {
@@ -1009,10 +1013,7 @@ struct H3Dialer : std::enable_shared_from_this<H3Dialer> {
   std::weak_ptr<ClientConn> dialing;  // the connection of the current attempt
 
   void finish(std::shared_ptr<ClientConn> c, Error e) {
-    if (!cb) {
-      if (c) c->close();  // given up meanwhile
-      return;
-    }
+    if (!cb) return;  // given up: its connection is closed
     auto f = std::move(cb);
     cb = nullptr;
     timer.cancel();
@@ -1135,17 +1136,17 @@ std::function<void()> connect_h3(IoThread& io, const Origin& origin, uint16_t po
                 DnsUse dns, H3ConnectCb cb) {
   auto run = [&io, origin, port, tls = std::move(tls), limits, timeout, owner = std::move(owner), dns = std::move(dns),
               cb = std::move(cb)]() mutable -> std::function<void()> {
-    if (!tls) {
-      cb(nullptr, Error::make(ErrorKind::invalid, "HTTP/3 needs a TLS context"));
-      return {};
-    }
-    if (!h3::configure_quic_ctx(tls->native(), false)) {
-      cb(nullptr, Error::make(ErrorKind::tls, "cannot configure TLS context for QUIC"));
-      return {};
-    }
+    Error bad;
+    if (!tls)
+      bad = Error::make(ErrorKind::invalid, "HTTP/3 needs a TLS context");
+    else if (!h3::configure_quic_ctx(tls->native(), false))
+      bad = Error::make(ErrorKind::tls, "cannot configure TLS context for QUIC");
     auto d = std::make_shared<H3Dialer>(io, origin, port ? port : origin.port, std::move(tls), limits, timeout,
                                         std::move(owner), std::move(dns), std::move(cb));
-    d->start();
+    if (bad)
+      asio::post(io.context(), [d, bad = std::move(bad)]() mutable { d->finish(nullptr, std::move(bad)); });
+    else
+      d->start();
     return [weak = std::weak_ptr<H3Dialer>(d)] {
       if (auto dialer = weak.lock()) dialer->give_up();
     };
