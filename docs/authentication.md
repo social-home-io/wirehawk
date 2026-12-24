@@ -129,6 +129,7 @@ an `AuthConfig`, no route needs a login. To share a single resource without one,
 | `authorize` | `authorize(request, principal, permissions)` returns `True` or `False`. Needed once a route has `permissions`, and only called for those. |
 | `challenges` | The `WWW-Authenticate` values of a 401 response, which has to have at least one. Each names a scheme, such as `Bearer` or `Basic realm="files"`. Or a function that [returns them for a request](request-challenges). |
 | `identify` | Optional. `identify(request)` says what the request presents before `verify` looks at it, and wirehawk [limits wrong guesses](limiting-guesses) around `verify`. Without it, nothing is counted unless `verify` does it. |
+| `fallbacks` | Optional. [Other credentials](alternative-credentials) a request may present instead, each a `CredentialSource` with a `verify` and an `identify` of its own. |
 
 ## Routes
 
@@ -140,6 +141,7 @@ Every route decorator, `app.websocket()`, `add_route()`, `add_view()` and
 | *(nothing)* | Any principal may call the route |
 | `permissions=["users:delete"]` | `authorize` must agree. It gets all names as one `frozenset` and decides what they mean, for example whether one is enough. |
 | `public=True` | Skips login only. Network and signed-link checks still apply. `verify` isn't called, so `request.get(USER)` is `None`. |
+| `auth_policy=AuthPolicy.OPTIONAL` | Verifies credentials without requiring them: [the handler decides](optional-login). Not for `add_static()`. |
 | `networks=["192.168.0.0/16"]` | Only for clients in one of these [networks](route-networks), in addition to the above. Replaces the networks of the application. |
 | `signed=links` | Also needs a valid [signed link](signed-routes), on public routes too. Not for `app.websocket()`. |
 
@@ -151,6 +153,8 @@ Every route decorator, `app.websocket()`, `add_route()`, `add_view()` and
   [beside it](views.md) for one that differs, or look at `request.method` in
   `authorize`.
 - An `OPTIONS` route is a route like any other.
+- `auth_policy` takes an `AuthPolicy`: `REQUIRED` is the default, and `PUBLIC` is the
+  same as `public=True`. Passing `public=True` with another policy is a `ValueError`.
 
 A server doesn't start if a route has `permissions` that nobody would check, because
 the application has no `AuthConfig` or it has no `authorize`.
@@ -310,7 +314,9 @@ It is called for each 401 of the guard, with or without [`identify`](limiting-gu
 | | `challenges(request)` |
 | --- | --- |
 | The request has no credentials (`verify` or `identify` returned `None`) | Called |
-| The credentials are wrong (`verify` returned `None`) | Called, after the failed attempt is counted and closed |
+| The credentials are wrong (`verify` returned `None`, with [`fallbacks`](alternative-credentials) each one that was asked) | Called once, after the failed attempt is counted and closed |
+| A fallback returned the principal, also after `verify` returned `None` | Not called |
+| A route with [`AuthPolicy.OPTIONAL`](optional-login), with or without credentials | Not called: the handler answers |
 | `verify` or `identify` raised an [HTTP exception](server.md), such as a 401 of its own | Not called: that answer is sent as it is |
 | `authorize` returned `False`, a `public` route, a 404 or a refused network | Not called |
 
@@ -323,6 +329,100 @@ one. The log names the position of a value that is not valid, not its content, w
 come from the request. The check doesn't parse the parameters, so quoting and encoding as above stay with
 you. If the function raises an HTTP exception, that is the answer. Any other exception
 is a 500.
+
+(optional-login)=
+## Optional login
+
+Some routes serve everybody and show more to a user who is signed in, such as the page
+of a camera with its controls. With `AuthPolicy.OPTIONAL` the guard verifies what the
+request presents and lets the handler decide:
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+from wirehawk.web import AsyncRequest, AuthPolicy, CredentialStatus, HTTPUnauthorized, Response, json_response
+
+# auth is the AuthConfig with identify from "Limiting wrong guesses" below.
+
+
+@app.get("/cameras/{id}", auth_policy=AuthPolicy.OPTIONAL)
+async def camera_page(request: AsyncRequest) -> Response:
+    camera = await find_camera(request.match_info["id"])  # yours
+    identity = auth.identity(request)
+    if identity.status is CredentialStatus.ACCEPTED and can_view(identity.principal, camera):  # yours
+        return json_response({"name": camera.name, "controls": camera.controls})
+    if not camera.listed:
+        # Nobody, and nothing here for nobody: an answer of the handler's own.
+        raise HTTPUnauthorized(headers={"WWW-Authenticate": 'Bearer realm="api"'})
+    return json_response({"name": camera.name})
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk.web import AuthPolicy, CredentialStatus, HTTPUnauthorized, Response, SyncRequest, json_response
+
+# auth is the AuthConfig with identify from "Limiting wrong guesses" below.
+
+
+@app.get("/cameras/{id}", auth_policy=AuthPolicy.OPTIONAL)
+def camera_page(request: SyncRequest) -> Response:
+    camera = find_camera(request.match_info["id"])  # yours
+    identity = auth.identity(request)
+    if identity.status is CredentialStatus.ACCEPTED and can_view(identity.principal, camera):  # yours
+        return json_response({"name": camera.name, "controls": camera.controls})
+    if not camera.listed:
+        # Nobody, and nothing here for nobody: an answer of the handler's own.
+        raise HTTPUnauthorized(headers={"WWW-Authenticate": 'Bearer realm="api"'})
+    return json_response({"name": camera.name})
+```
+
+:::
+::::
+
+`auth.identity(request)` returns an `Identity` with a `status` and a `principal`. It
+is the same call in both forms, and nothing is awaited:
+
+| `status` | | `principal` | Counted |
+| --- | --- | --- | --- |
+| `CredentialStatus.ABSENT` | No `identify` returned credentials. `verify` wasn't called. | `None` | Nothing |
+| `CredentialStatus.REJECTED` | The request presented credentials, and `verify` returned `None` | `None` | One failed login, as on a route that requires it |
+| `CredentialStatus.ACCEPTED` | `verify` returned the principal | The principal, also as `request[USER]` | Nothing: the attempt is given back |
+
+- **The handler is the only check for requests without a principal.** Treat `ABSENT` and
+  `REJECTED` as nobody, and never as somebody with fewer rights.
+- To refuse, the handler raises an [HTTP error](server.md) of its own, such as the
+  `HTTPUnauthorized` above with the `WWW-Authenticate` values it wants, a 403 or a
+  redirect to the login page. The guard has decided by then: it sends no 401 for such a
+  route, so the [`challenges`](request-challenges) of the config are not used and a
+  function for them is not called. There is no method that raises the 401 of the config
+  from a handler, because that function may be an `async def`, which nothing in a plain
+  `def` handler could await. If a route should answer with exactly the 401 of the guard,
+  leave it at the default policy.
+- A route with `AuthPolicy.OPTIONAL` can't have `permissions`: `authorize` has nobody to
+  ask about for a request without a principal, and the route would look checked. That
+  is a `ValueError` when the route is made. Check what the principal may do in the
+  handler, as above, or register a second route that requires the login.
+- It needs `identify`, and so `login_protection`: without it nothing tells a request
+  without credentials from one with wrong ones. A server doesn't start otherwise.
+- A wrong credential is a guess whatever the handler does next, so it counts as a failed
+  login. A client that has no attempt left gets the 429, and a banned one the 403,
+  before the handler runs.
+- Don't check a second credential in the handler, such as the token of the camera in the
+  query. The guard has counted by then: a wrong login in front of a valid token would be
+  a failed login and a strike for a request that may come in. Make the token a
+  [source of the config](resource-tokens), so that both are decided together.
+- Whatever else ends `verify` ends the request as on other routes: its own HTTP error,
+  or a 500. Networks and [signed links](signed-routes) are checked before, as always.
+- `auth.identity(request)` also works on routes that require the login, where the status
+  is always `ACCEPTED`. On a `public` route, and in a middleware before the guard ran,
+  nothing was verified and it raises a `LookupError`.
 
 (limiting-guesses)=
 ## Limiting wrong guesses
@@ -489,6 +589,307 @@ when credentials are absent. Otherwise, the two functions determine the outcome.
   `request.login_attempt()` or `attempt()` of the same `LoginProtection`: the failure
   would count twice. That is a `RuntimeError`, and the request fails with a 500.
 - An application with `identify` and no `login_protection` is refused when it is created.
+
+(alternative-credentials)=
+### Other credentials for the same login
+
+An API may take a bearer token, or a request that the application signed for somebody,
+or [the token of one resource](resource-tokens). `fallbacks` lists these as sources of
+the principal. Each has a `verify` like that of the config, and an `identify` that says
+whether the request presents credentials of its kind:
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+from wirehawk.web import AsyncRequest, AuthConfig, CredentialSource, LoginCredentials, Request, SignedLinks
+
+
+def identify_signature(request: Request) -> LoginCredentials | None:
+    return LoginCredentials() if "link_signature" in request.query else None
+
+
+async def verify_signature(request: AsyncRequest) -> User | None:
+    """A GET or HEAD that a session of the user signed: /media/a.mp4?session=...&link_expires=...&link_signature=..."""
+    session = await find_session(request.query.get("session", ""))  # yours: None if unknown or revoked
+    if session is None or not SignedLinks(session.signing_key).is_valid(request):
+        return None
+    return session.user
+
+
+auth = AuthConfig(
+    principal=USER,
+    verify=verify,  # the bearer token, as above
+    identify=identify,
+    authorize=authorize,
+    challenges=['Bearer realm="api"'],
+    fallbacks=[CredentialSource(verify=verify_signature, identify=identify_signature)],
+)
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk.web import AuthConfig, CredentialSource, LoginCredentials, Request, SignedLinks, SyncRequest
+
+
+def identify_signature(request: Request) -> LoginCredentials | None:
+    return LoginCredentials() if "link_signature" in request.query else None
+
+
+def verify_signature(request: SyncRequest) -> User | None:
+    """A GET or HEAD that a session of the user signed: /media/a.mp4?session=...&link_expires=...&link_signature=..."""
+    session = find_session(request.query.get("session", ""))  # yours: None if unknown or revoked
+    if session is None or not SignedLinks(session.signing_key).is_valid(request):
+        return None
+    return session.user
+
+
+auth = AuthConfig(
+    principal=USER,
+    verify=verify,  # the bearer token, as above
+    identify=identify,
+    authorize=authorize,
+    challenges=['Bearer realm="api"'],
+    fallbacks=[CredentialSource(verify=verify_signature, identify=identify_signature)],
+)
+```
+
+:::
+::::
+
+The application makes such a URL with
+`SignedLinks(session.signing_key).sign(f"/media/a.mp4?session={session.id}", 60)`.
+[`is_valid()`](signed-links.md) accepts only a `GET` or `HEAD` of exactly that path
+and query until it expires. Which key belongs to whom, how long it lives and when it is
+revoked stays with you, as does the format of any other token.
+
+Every request gets one decision:
+
+1. Each `identify` is asked, the config's first and then the `fallbacks` in their order.
+   A source whose `identify` returns `None` takes no part. If all do, the request has no
+   credentials: a 401 that counts nowhere, or `ABSENT` on an [optional route](optional-login).
+2. One login attempt is opened for the request, whatever the number of sources. It counts
+   for the client network once, and for each account that the credentials name.
+3. The `verify` functions of the remaining sources run one after the other, in that
+   order. The first principal is the principal of the request, and the later sources
+   aren't asked. A source that returns `None` hands over to the next.
+
+| What the sources do | Answer | Counted |
+| --- | --- | --- |
+| One returns a principal | The route goes on with `authorize` | Nothing: the attempt is given back, also if a source before it returned `None` |
+| All that were asked return `None` | 401 with the `challenges`, or `REJECTED` | One failed attempt for the network and each account, and one strike |
+| One raises, returns something else, or the request is cancelled | Its HTTP error or a 500. No later source is asked. | Nothing, also if a source before it returned `None` |
+| None is asked: no attempt is left, or the network is banned | 429 with `Retry-After`, or 403 | Nothing |
+
+- The order is the precedence. Put the credentials you would rather see first: a valid
+  bearer token wins over a valid signature in the same request.
+- A wrong credential in front of a right one is not counted, since the request logged in.
+  Somebody with one valid credential can therefore try others in front of it without
+  being counted. To refuse such requests, let `verify` raise an `HTTPBadRequest` if it
+  finds the credentials of an earlier source in the request.
+- All `verify` functions are `async def`, or all plain `def`. All sources have an
+  `identify`, or none has. Without `identify` every `verify` is called in order until one
+  returns a principal, and nothing is counted. Other mixes are refused when the config is
+  made.
+- A source can't waive what a route asks for. `signed=links` on a route
+  [stays a condition of its own](signed-routes), next to the login by any source, and
+  so do `networks` and `permissions`.
+- The [events](security-events.md) of a request are the same as with one source. They
+  don't tell which source accepted: put that into the principal if you need it.
+
+(resource-tokens)=
+### The token of one resource
+
+A camera has a token of its own, which a dashboard on a wall or a notification on a phone
+puts into the URL of the snapshot: `/cameras/7/snapshot?token=...`. A browser that is
+signed in asks for the same URL with its bearer token, and one whose login ran out still
+sends the old one next to the token. Make the token a fallback that is scoped to its
+route and returns a principal of its own kind:
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+import hmac
+from dataclasses import dataclass
+
+from wirehawk.web import (
+    AsyncRequest,
+    AuthConfig,
+    CredentialSource,
+    HTTPForbidden,
+    LoginCredentials,
+    Request,
+    RequestKey,
+)
+
+
+@dataclass(frozen=True)
+class CameraGuest:
+    """Whoever holds the token of one camera. No user: it has no name and no permissions."""
+
+    camera_id: str
+
+
+VIEWER: RequestKey[User | CameraGuest] = RequestKey("viewer")
+
+
+def camera_token(request: Request) -> str | None:
+    """The token, on the one route it is for. Anywhere else the request presents none."""
+    route = request.match_info.route
+    if route is None or route.name != "snapshot":
+        return None
+    return request.query.get("token")
+
+
+def identify_camera(request: Request) -> LoginCredentials | None:
+    return None if camera_token(request) is None else LoginCredentials()
+
+
+async def verify_camera(request: AsyncRequest) -> CameraGuest | None:
+    token = camera_token(request)
+    camera = await find_camera(request.match_info["id"])  # yours: None if there is none
+    if token is None or camera is None or not hmac.compare_digest(token, camera.access_token):
+        return None
+    return CameraGuest(camera.id)
+
+
+async def authorize(request: AsyncRequest, viewer: User | CameraGuest, permissions: frozenset[str]) -> bool:
+    return isinstance(viewer, User) and permissions <= viewer.permissions
+
+
+auth = AuthConfig(
+    principal=VIEWER,
+    verify=verify,  # the bearer token, as above
+    identify=identify,
+    authorize=authorize,
+    challenges=['Bearer realm="api"'],
+    fallbacks=[CredentialSource(verify=verify_camera, identify=identify_camera)],
+)
+
+
+@app.get("/cameras/{id}/snapshot", name="snapshot")
+async def snapshot(request: AsyncRequest) -> Response:
+    camera = await find_camera(request.match_info["id"])
+    viewer = request[VIEWER]
+    if isinstance(viewer, User) and not can_view(viewer, camera):  # yours
+        raise HTTPForbidden()
+    return Response(body=await camera.snapshot(), content_type="image/jpeg")
+
+
+@app.get("/me")
+async def me(request: AsyncRequest) -> Response:
+    return Response(text=request[VIEWER].name)  # always a User here: see below
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+import hmac
+from dataclasses import dataclass
+
+from wirehawk.web import AuthConfig, CredentialSource, HTTPForbidden, LoginCredentials, Request, RequestKey, SyncRequest
+
+
+@dataclass(frozen=True)
+class CameraGuest:
+    """Whoever holds the token of one camera. No user: it has no name and no permissions."""
+
+    camera_id: str
+
+
+VIEWER: RequestKey[User | CameraGuest] = RequestKey("viewer")
+
+
+def camera_token(request: Request) -> str | None:
+    """The token, on the one route it is for. Anywhere else the request presents none."""
+    route = request.match_info.route
+    if route is None or route.name != "snapshot":
+        return None
+    return request.query.get("token")
+
+
+def identify_camera(request: Request) -> LoginCredentials | None:
+    return None if camera_token(request) is None else LoginCredentials()
+
+
+def verify_camera(request: SyncRequest) -> CameraGuest | None:
+    token = camera_token(request)
+    camera = find_camera(request.match_info["id"])  # yours: None if there is none
+    if token is None or camera is None or not hmac.compare_digest(token, camera.access_token):
+        return None
+    return CameraGuest(camera.id)
+
+
+def authorize(request: SyncRequest, viewer: User | CameraGuest, permissions: frozenset[str]) -> bool:
+    return isinstance(viewer, User) and permissions <= viewer.permissions
+
+
+auth = AuthConfig(
+    principal=VIEWER,
+    verify=verify,  # the bearer token, as above
+    identify=identify,
+    authorize=authorize,
+    challenges=['Bearer realm="api"'],
+    fallbacks=[CredentialSource(verify=verify_camera, identify=identify_camera)],
+)
+
+
+@app.get("/cameras/{id}/snapshot", name="snapshot")
+def snapshot(request: SyncRequest) -> Response:
+    camera = find_camera(request.match_info["id"])
+    viewer = request[VIEWER]
+    if isinstance(viewer, User) and not can_view(viewer, camera):  # yours
+        raise HTTPForbidden()
+    return Response(body=camera.snapshot(), content_type="image/jpeg")
+
+
+@app.get("/me")
+def me(request: SyncRequest) -> Response:
+    return Response(text=request[VIEWER].name)  # always a User here: see below
+```
+
+:::
+::::
+
+| Request | Answer | Counted |
+| --- | --- | --- |
+| `/cameras/7/snapshot?token=<of camera 7>` | The snapshot, for `CameraGuest("7")` | Nothing |
+| The same with a rejected bearer token | The snapshot, for `CameraGuest("7")` | Nothing: the request logged in, so the old login is no failed attempt and no strike |
+| The same with a valid bearer token | The snapshot, for the `User`: the login comes first | Nothing |
+| `/cameras/7/snapshot?token=<wrong, or of camera 8>` | 401 | One failed attempt, also with a rejected bearer token next to it |
+| `/me?token=<of camera 7>` | 401: the request has no credentials there | Nothing |
+| `/me?token=<of camera 7>` with a rejected bearer token | 401 | One failed attempt, for the bearer token |
+
+- **The decision comes before the counting.** The guard asks the bearer token and then
+  the token of the camera inside one login attempt, and reports one outcome. Checking the
+  token in the handler instead, behind an [optional login](optional-login), could not do
+  that: the rejected bearer token would be counted before the handler runs.
+- **The scope is in the source, not in the handler.** `camera_token()` finds a token only
+  on the route named `snapshot`, and both `identify_camera` and `verify_camera` use it.
+  On every other route the source takes no part, so a camera token never becomes a
+  principal there, whatever the handler does. `verify_camera` compares with the token of
+  the camera in the path, so the token of one camera doesn't open another.
+- **The principal says what it is.** A `CameraGuest` is no `User` with fewer rights.
+  `authorize` refuses it, so a route with `permissions` stays closed if the scope is ever
+  widened by mistake, and the type checker makes every handler that reads
+  `request[VIEWER]` tell the two apart. If several routes take the token, list their names in
+  `camera_token()`.
+- `signed=links`, `networks` and `permissions` of the route apply to a guest as to a user.
+- The token is a secret in a URL: it ends up in logs and histories. Keep it to what it
+  opens, let the owner of the camera replace it, and prefer a [signed link](signed-links.md)
+  that expires where the client can ask for a new one.
 
 Routes that are `public` are not verified, so nothing is counted for them either. A
 login form that issues the tokens is such a route. It opens
@@ -718,7 +1119,7 @@ def change(request: SyncRequest) -> Response:
 | --- | --- |
 | 404, 405 | No route for the path, or for this method. Nothing is verified. |
 | 403 | The client is in none of the `networks` of the route or, if it has none, of the application. Or the route needs a [signed link](signed-routes) and the request has no valid one. The network is checked first, then the link. Nothing is verified, so the client isn't asked to log in. |
-| 401 with `WWW-Authenticate` | `verify` returned `None`: the client should authenticate |
+| 401 with `WWW-Authenticate` | `verify` returned `None`, as did every [fallback](alternative-credentials) that was asked: the client should authenticate. On an [optional route](optional-login) the handler runs instead. |
 | 403 | `authorize` returned `False`: other credentials might help, the same ones don't. |
 | 500 | One of the functions failed, or returned something else, such as `True` instead of a principal or a [challenge](request-challenges) that is no valid header value. The handler doesn't run. |
 
