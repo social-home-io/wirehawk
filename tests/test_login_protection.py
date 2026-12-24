@@ -56,7 +56,8 @@ def protect(clock: Clock, *, networks: int = 5, accounts: int = 3, strikes: int 
 
 def request(ip: str = IP, *, trusted: tuple[str, ...] = ()) -> Any:
     config = SimpleNamespace(trusted_proxies=[ip_network(n) for n in trusted])
-    return SimpleNamespace(client_ip=ip_address(ip), client_network=ip_network(ip), app=SimpleNamespace(config=config))
+    app = SimpleNamespace(config=config, _security_events=None)
+    return SimpleNamespace(client_ip=ip_address(ip), client_network=ip_network(ip), app=app)
 
 
 def fail(protection: LoginProtection, account: Hashable = "ada", ip: str = IP) -> bool:

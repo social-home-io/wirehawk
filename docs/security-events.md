@@ -1,0 +1,234 @@
+# Security events
+
+An application can be told about each security decision that wirehawk makes for it:
+who was let in, who was refused, and who got banned. Pass a function, and store
+or send the events as you like:
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+import logging
+
+from wirehawk.web import Application, AsyncBanMiddleware, BanList, SecurityEvent
+
+audit = logging.getLogger("audit")
+
+
+def on_security_event(event: SecurityEvent) -> None:
+    if event.outcome != "allowed":
+        audit.warning(
+            "%s %s (%s): %s %s from %s",
+            event.kind,
+            event.outcome,
+            event.reason,
+            event.method,
+            event.route,
+            event.client,
+        )
+
+
+app = Application(middlewares=[AsyncBanMiddleware(BanList())], on_security_event=on_security_event)
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+import logging
+
+from wirehawk.web import (
+    Application,
+    BanList,
+    ExecutionConfig,
+    ExecutionMode,
+    SecurityEvent,
+    ServerConfig,
+    SyncBanMiddleware,
+)
+
+audit = logging.getLogger("audit")
+
+
+def on_security_event(event: SecurityEvent) -> None:
+    if event.outcome != "allowed":
+        audit.warning(
+            "%s %s (%s): %s %s from %s",
+            event.kind,
+            event.outcome,
+            event.reason,
+            event.method,
+            event.route,
+            event.client,
+        )
+
+
+app = Application(
+    config=ServerConfig(execution=ExecutionConfig(mode=ExecutionMode.THREADED)),
+    middlewares=[SyncBanMiddleware(BanList())],
+    on_security_event=on_security_event,
+)
+```
+
+:::
+::::
+
+Without the option, nothing is reported. The events and the rules below are the
+same for `async def` and `def` handlers.
+
+## What an event holds
+
+| `SecurityEvent` | |
+| --- | --- |
+| `kind` | `"authentication"`, `"authorization"`, `"throttling"` or `"ban"` |
+| `outcome` | `"allowed"`; `"denied"`; `"error"`: the check gave no verdict, and the request was refused; `"imposed"`: a ban began |
+| `reason` | Why, see below |
+| `method` | The request method. `"_OTHER"` stands for one that is neither a standard method nor the one the route is registered for. |
+| `route` | The pattern of the route as you registered it, such as `"/join/{token}"`, or `"/files/{tail}"` for a static directory. `None` if no route matched. |
+| `client` | [`request.client_network`](behind-a-reverse-proxy): an `IPv4Network` or `IPv6Network` |
+
+An event leaves out what else the client sent: the path and its parameters, the
+query, header fields, cookies, the body, and the account of a login. The
+principal and the text of errors are missing as well. If you need more, such as
+the name of a user, log it in `verify` or in the handler, where you know what is
+safe to keep.
+
+:::{note}
+The address of a client is personal data in many places. Decide how long you
+keep it, or leave it out. An event has no time: the function is called at
+the moment of the decision.
+:::
+
+## Reasons
+
+| `kind` | `outcome` | `reason` | |
+| --- | --- | --- | --- |
+| `authentication` | `allowed` | `verified` | [`AuthConfig.verify`](authentication.md) returned a principal |
+| | `denied` | `unauthenticated` | It returned `None` or raised `HTTPUnauthorized` |
+| | `denied` | `refused` | It raised another HTTP exception below 500, such as a redirect to a login page |
+| | `error` | `check_failed` | It raised anything else, or returned something wrong |
+| | `allowed` | `login_succeeded` | [`attempt.succeeded()`](login-protection) was called |
+| | `denied` | `login_failed` | `attempt.failed()` was called |
+| `authorization` | `allowed` | `permitted` | `AuthConfig.authorize` returned `True` |
+| | `denied` | `forbidden` | It returned `False` or raised `HTTPForbidden` |
+| | `denied` | `refused` | It raised another HTTP exception below 500 |
+| | `error` | `check_failed` | It raised anything else, or returned something wrong |
+| `throttling` | `denied` | `network_limit` | `LoginProtection` had no attempt left for the client network |
+| | `denied` | `account_limit` | It had one for the network, but none for the account |
+| `ban` | `denied` | `banned` | A ban middleware or `LoginProtection` refused the client |
+| | `imposed` | `too_many_failures` | `attempt.failed()` got the client banned. Follows its `login_failed`. |
+
+- One request can cause several events: `verified` comes before `permitted` or
+  `forbidden`. With `LoginProtection` inside `verify`, both report what they
+  decided, so count `login_failed` or `unauthenticated`, not all denials.
+- `check_failed` includes a client that disconnects while `verify` reads the body.
+- What decides nothing is not reported: `public` routes, a 404 or 405, CORS
+  preflights, a login attempt that ends without an outcome, a cancelled async check.
+  A blocking verifier can finish on its worker thread and report a decision even
+  after the request is cancelled.
+- `RateLimiter` and `BanList` know no request. If you call `hit()`, `strike()`,
+  `ban()` or `unban()` yourself, nothing is reported: their results tell you what
+  happened. The same goes for an `HTTPUnauthorized` or `HTTPForbidden` that a
+  handler or your own middleware raises.
+
+## Rules for the function
+
+It is called right after the decision took effect and before the response is sent, on the thread that decided: the
+event loop, or a worker thread. So it must not block, and it must be thread-safe. It holds
+none of wirehawk's locks and may use your `BanList` or `RateLimiter`.
+
+If it raises an `Exception`, the decision stands and the response is the same.
+That event is lost, and the error is logged on `wirehawk.web`, at most once a minute with a
+count of the others. It can't refuse a request: do that in `verify`, `authorize` or a
+middleware. As elsewhere, `SystemExit` and `KeyboardInterrupt` are not caught.
+
+It is a plain `def`, also in an `asyncio` application, since `LoginProtection` decides
+where nothing can be awaited. An `async def` is refused with a `TypeError`. Wirehawk
+has no queue and starts no task for events. For slow work, such as a database or a
+webhook, hand them over to your own, and decide what happens when it is full:
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+import asyncio
+
+from wirehawk.web import Application, SecurityEvent
+
+events: asyncio.Queue[SecurityEvent] = asyncio.Queue(maxsize=10_000)
+
+
+def enqueue(event: SecurityEvent) -> None:
+    if not events.full():  # else it is dropped
+        events.put_nowait(event)
+
+
+async def write_events() -> None:
+    while True:
+        await store(await events.get())  # yours
+
+
+async def start(app: Application) -> None:
+    loop = asyncio.get_running_loop()
+    app.state["events"] = loop, asyncio.create_task(write_events())
+
+
+async def stop(app: Application) -> None:
+    app.state["events"][1].cancel()
+
+
+def on_security_event(event: SecurityEvent) -> None:
+    loop, _ = app.state["events"]
+    loop.call_soon_threadsafe(enqueue, event)  # plain handlers and checks run on other threads
+
+
+app = Application(on_security_event=on_security_event)
+app.on_startup.append(start)
+app.on_cleanup.append(stop)
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+import queue
+import threading
+
+from wirehawk.web import Application, SecurityEvent
+
+events: queue.Queue[SecurityEvent] = queue.Queue(maxsize=10_000)
+
+
+def write_events() -> None:
+    while True:
+        store(events.get())  # yours
+
+
+def start(app: Application) -> None:
+    threading.Thread(target=write_events, daemon=True).start()
+
+
+def on_security_event(event: SecurityEvent) -> None:
+    try:
+        events.put_nowait(event)
+    except queue.Full:
+        pass  # dropped
+
+
+app = Application(on_security_event=on_security_event)
+app.on_startup.append(start)
+```
+
+:::
+::::
+
+Both lose the events that are still waiting when the server stops; drain the queue
+in `on_cleanup` if you need them. With several [worker processes](server.md), each one calls the function for its own requests.

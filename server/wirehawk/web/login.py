@@ -5,10 +5,11 @@ from __future__ import annotations
 import math
 import threading
 from collections.abc import Hashable
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Literal, Self
 
-from .exceptions import HTTPTooManyRequests
-from .throttle import BanList, RateLimiter, _refuse_banned
+from .exceptions import HTTPForbidden, HTTPTooManyRequests
+from .security import emit
+from .throttle import BanList, RateLimiter, _is_refused
 
 if TYPE_CHECKING:
     from types import TracebackType
@@ -85,22 +86,33 @@ class LoginAttempt:
         True if that got the network banned: the moment to log or notify.
         """
         self._settle()
-        return self._protection.bans.strike(self._network)
+        banned = self._protection.bans.strike(self._network)
+        emit(self._request, "authentication", "denied", "login_failed")
+        if banned:
+            emit(self._request, "ban", "imposed", "too_many_failures")
+        return banned
 
     def succeeded(self) -> None:
         """The credentials are right: give this attempt back. Failures before it stay."""
         self._settle()
         self._give_back()
+        emit(self._request, "authentication", "allowed", "login_succeeded")
 
     def __enter__(self) -> Self:
         with self._protection._lock:
             if self._state != "new":
                 raise RuntimeError("a LoginAttempt can be entered only once; call attempt() for each verification")
-            _refuse_banned(self._protection.bans, self._request)
-            wait = self._reserve()
-            if not wait:
-                self._state = "open"
-                return self
+            banned = _is_refused(self._protection.bans, self._request)
+            if not banned:
+                wait, limit = self._reserve()
+                if not wait:
+                    self._state = "open"
+                    return self
+        # Without the lock: the callback for the events may take its time, or use the protection.
+        if banned:
+            emit(self._request, "ban", "denied", "banned")
+            raise HTTPForbidden()
+        emit(self._request, "throttling", "denied", limit)
         raise HTTPTooManyRequests(headers={"Retry-After": str(math.ceil(wait))})
 
     def __exit__(
@@ -112,23 +124,28 @@ class LoginAttempt:
         if undecided:
             self._give_back()
 
-    def _reserve(self) -> float:
-        """Count the attempt for both and return 0, or for none and return the seconds until both have one left."""
+    def _reserve(self) -> tuple[float, Literal["network_limit", "account_limit"]]:
+        """Count the attempt for both and return 0, or for none and return the seconds until both have one left.
+
+        Also which of the limits was reached, the network's if both were.
+        """
         networks, accounts = self._protection.networks, self._protection.accounts
         hash(self._account)  # raises before anything is reserved
         # The network first: one that is used up must not fill ``accounts`` with new keys.
         wait, hit = networks._reserve(self._network, networks.limit)
         if wait:
-            return wait if self._account is None else max(wait, accounts.retry_after(self._account))
+            if self._account is not None:
+                wait = max(wait, accounts.retry_after(self._account))
+            return wait, "network_limit"
         self._reserved.append((networks, self._network, hit))
         if self._account is None:
-            return 0.0
+            return 0.0, "network_limit"
         wait, hit = accounts._reserve(self._account, accounts.limit)
         if wait:
             self._give_back()
         else:
             self._reserved.append((accounts, self._account, hit))
-        return wait
+        return wait, "account_limit"
 
     def _settle(self) -> None:
         with self._protection._lock:

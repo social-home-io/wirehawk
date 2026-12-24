@@ -214,6 +214,11 @@ async def recording(request: AsyncRequest) -> FileResponse:
 async def upload(request: AsyncRequest) -> Response: ...
 ```
 
+Progress of a response over HTTP/1.1 and HTTP/2 means that the socket has room
+for more, which the kernel reports only once a good part of its buffer is free.
+So `write` can also end a large response to a client that reads all the time,
+but takes only a few tens of KiB/s. Allow more time for such clients.
+
 The response's value wins over the route's, and the route's over the server's.
 Set `write_timeout` before the response is prepared; an `on_response_prepare`
 hook may still do it. A middleware or handler can call
@@ -748,7 +753,7 @@ The chain passes `handler` by keyword, so the parameter must be named
 `isinstance()` checks and annotations; it declares no `__call__` and cannot be
 instantiated.
 
-See [authentication](authentication.md), [signed links](signed-links.md), [CORS](cors.md), [rate limits and bans](protection.md), [request limits and state](requests.md), [the current request](current-request), [class-based views](views.md) and [access logging](logging.md).
+See [authentication](authentication.md), [signed links](signed-links.md), [CORS](cors.md), [rate limits and bans](protection.md), [security events](security-events.md), [request limits and state](requests.md), [the current request](current-request), [class-based views](views.md) and [access logging](logging.md).
 
 (security-headers)=
 ## Security headers
