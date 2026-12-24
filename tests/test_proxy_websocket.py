@@ -738,6 +738,18 @@ def test_the_servers_client_is_closed(serve, form, up, browser, upstream):
     assert upstream.closed == [(1001, "")]
 
 
+def test_the_servers_client_was_already_closed(serve, form, up, browser, upstream, caplog):
+    """An error of the application (500), not of the upstream (502), for every kind of request."""
+    with closable(serve, form, up) as srv:
+        assert browser.get(srv.url() + "/refused").status_code != 500
+        srv.close_client()
+        asked = len(upstream.handshakes)
+        assert browser.get(srv.url() + "/x").status_code == 500
+        assert refused(srv, browser, "/echo").status_code == 500
+        assert len(upstream.handshakes) == asked
+    assert caplog.text.count("RuntimeError: client is closed") == 2
+
+
 def test_the_servers_client_is_closed_without_an_answer(serve, form, browser):
     over = threading.Event()
 

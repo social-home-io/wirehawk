@@ -621,7 +621,7 @@ void Pool::on_connected(const std::string& key, const std::string& dial_pin, uin
     if (cp != h.connecting_by_pin.end() && --cp->second == 0) h.connecting_by_pin.erase(cp);
   }
   bool h3_auto = version == 13;  // HTTP/3 chosen through Alt-Svc
-  if (h3_auto) h.h3_racing = false;
+  if (race) h.h3_racing = false;  // (a dial for a request may end while the race goes on)
   if (err || !c) {
     --total_conns_;
     if (closed_) return;
@@ -647,6 +647,7 @@ void Pool::on_connected(const std::string& key, const std::string& dial_pin, uin
         alt_svc_broken_.erase(alt_svc_broken_.begin());
       alt_svc_broken_[key] = now + std::chrono::minutes(5);
       dispatch(h);
+      forget_if_unused(key);  // its TCP connection may have closed meanwhile
       return;
     }
     // Fail the oldest waiting request this dial was for (same pin, already
@@ -718,9 +719,13 @@ void Pool::conn_available(ClientConn* c) {
   if (c->active() == 0) wake_starved();
 }
 
-void Pool::conn_changed(ClientConn* c) {
+void Pool::conn_changed(ClientConn* c, bool fewer) {
   auto it = hosts_.find(c->origin.key());
-  if (it != hosts_.end()) dispatch(it->second);
+  if (it == hosts_.end()) return;
+  if (fewer)
+    tell_slots(it->second);
+  else
+    dispatch(it->second);
 }
 
 void Pool::conn_closed(ClientConn* c) {
@@ -740,10 +745,7 @@ void Pool::conn_closed(ClientConn* c) {
     dispatch(h);
     wake_starved();  // a slot is free: other origins may be waiting for one
   }
-  if (v.empty() && h.waiting.empty() && h.connecting == 0) {
-    forget_starved(it->first);
-    erase_host(it);
-  }
+  forget_if_unused(std::string(it->first));
 }
 
 void Pool::forget_if_unused(const std::string& key) {

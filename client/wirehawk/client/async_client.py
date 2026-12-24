@@ -78,8 +78,7 @@ class AsyncClient(Client):
         ``deadline`` (``Timeout.total``, as ``time.monotonic()``) bounds the
         exchange natively, and the retries and their backoff here.
         """
-        if self.is_closed:
-            raise RuntimeError("client is closed")
+        self._check_not_closed()
         bridge = self._loop_bridge()
         interceptor = _state.active
         if interceptor is not None and not interceptor._intercepts(self, request):
@@ -102,18 +101,18 @@ class AsyncClient(Client):
                     remaining = self._remaining(deadline, last)
                 if interceptor is None:
                     if self._pinning:
-                        pin, opts = await self._connect_to(self._pool_for(request.url), request.url, args[-1], deadline)
+                        pin, opts = await self._connect_to(self._pool_now(request), request.url, args[-1], deadline)
                         call = (*args[:-1], opts)
                         if deadline is not None:
                             call = self._with_total(call, self._remaining(deadline))
                         fut = bridge.loop.create_future()
                         # Chosen now, not before the lookup: others may have started since.
-                        pool = self._pool_for(request.url, stream, request.fresh_connection)
+                        pool = self._pool_now(request, stream)
                         handle = pool.request(*call, bridge.native, fut, connect_to=pin)
                     else:
                         fut = bridge.loop.create_future()
                         call = args if deadline is None else self._with_total(args, remaining)
-                        pool = self._pool_for(request.url, stream, request.fresh_connection)
+                        pool = self._pool_now(request, stream)
                         handle = pool.request(*call, bridge.native, fut)
                     try:
                         if isinstance(request.content, UploadBody):
@@ -126,8 +125,10 @@ class AsyncClient(Client):
                         handle.cancel()  # abandon it on the wire and free its pool slot
                         raise
                 elif deadline is None:
+                    self._check_not_closed()
                     native = await interceptor._send_async(self, request, stream)
                 else:
+                    self._check_not_closed()
                     native = await self._intercept_with_deadline(interceptor, request, stream, remaining)
                 break
             except TotalTimeout as exc:
