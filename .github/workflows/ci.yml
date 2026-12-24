@@ -110,8 +110,40 @@ jobs:
           echo | tee -a "$GITHUB_STEP_SUMMARY"
           python benchmarks/file_send.py | tee -a "$GITHUB_STEP_SUMMARY"
 
+  # Decides whether the sanitizers job runs: only when a pull request or push
+  # changes what that job compiles.
+  native-changes:
+    name: C++ core changes
+    if: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0  # a push can contain any number of commits
+      - name: Compare with the base
+        id: diff
+        env:
+          # A pull request is checked out as its merge into the base branch, so
+          # the first parent gives the diff of the whole pull request.
+          BASE: ${{ github.event_name == 'push' && github.event.before || 'HEAD^1' }}
+        run: |
+          # Everything in core/ counts unless excluded here, so new native
+          # directories are covered. --no-renames lists a file moved out of
+          # core/ as deleted. nanobind is compiled into the extension.
+          # An unknown base (after a force push) makes git fail: run the job then.
+          if git diff --quiet --no-renames "$BASE" HEAD -- core \
+              ':!core/python' ':!core/*.md' ':!core/LICENSE' ':!core/pyproject.toml' &&
+            git diff --quiet --no-renames -G'^nanobind' "$BASE" HEAD -- requirements-dev.txt
+          then changed=false; else changed=true; fi
+          echo "changed=$changed" | tee -a "$GITHUB_OUTPUT"
+
   sanitizers:
     name: ASan/UBSan
+    needs: native-changes
+    if: ${{ needs.native-changes.outputs.changed == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
