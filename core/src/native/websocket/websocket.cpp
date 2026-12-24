@@ -305,7 +305,12 @@ void WebSocket::arm_ping() {
     if (self->awaiting_pong_) {
       // Reads are paused by inbox backpressure, so a pong may simply be
       // waiting unread: that is the application being slow, not a dead peer.
-      if (self->inbox_full()) {
+      bool paused;
+      {
+        std::lock_guard lk(self->inbox_mu_);
+        paused = self->paused_;
+      }
+      if (paused) {
         self->arm_ping();
         return;
       }
@@ -323,7 +328,7 @@ void WebSocket::do_read() {
   // A message delivered by process() may ask for the next one: that may be in
   // rbuf_ already, and what is left there must not wait for new bytes.
   if (reading_ || processing_ || state_ == State::closed) return;
-  if (inbox_full()) return;  // backpressure until receive()
+  if (pause_if_full()) return;  // backpressure until receive() or take()
   reading_ = true;
   auto self = shared_from_this();
   stream_->read_some(asio::buffer(readchunk_),
@@ -367,8 +372,8 @@ bool WebSocket::process_frames() {
   for (;;) {
     if (state_ == State::closed) return false;
     // One read can carry many (compressed) messages: stop expanding them once
-    // the application is behind; receive() resumes from rbuf_.
-    if (inbox_full()) break;
+    // the application is behind; resume() goes on from rbuf_.
+    if (pause_if_full()) break;
     if (close_received_) {  // RFC 6455 1.4: what follows a close frame is ignored
       rbuf_.clear();
       rpos_ = 0;
@@ -550,28 +555,90 @@ void WebSocket::deliver(WsMessage m) {
     cb(std::move(m));
     return;
   }
+  std::lock_guard lk(inbox_mu_);
   inbox_bytes_ += m.data.size();
   inbox_.push_back(std::move(m));
+}
+
+bool WebSocket::pause_if_full() {
+  std::lock_guard lk(inbox_mu_);
+  if (full()) paused_ = true;
+  return paused_;
+}
+
+std::optional<WsMessage> WebSocket::pop_locked() {
+  if (inbox_.empty()) return std::nullopt;
+  std::optional<WsMessage> m(std::move(inbox_.front()));
+  inbox_.pop_front();
+  inbox_bytes_ -= m->data.size();
+  return m;
+}
+
+std::optional<WsMessage> WebSocket::take() {
+  std::optional<WsMessage> m;
+  bool more;
+  {
+    std::lock_guard lk(inbox_mu_);
+    if (interrupted_ || putting_back_) return std::nullopt;
+    m = pop_locked();
+    more = paused_ && !resuming_ && roomy();
+    if (more) resuming_ = true;
+  }
+  if (more) {
+    try {
+      on_io([self = shared_from_this()] { self->resume(); });
+    } catch (...) {  // no memory: the message isn't lost, and the next call tries again
+      std::lock_guard lk(inbox_mu_);
+      resuming_ = false;
+    }
+  }
+  return m;
+}
+
+void WebSocket::resume() {
+  {
+    std::lock_guard lk(inbox_mu_);
+    resuming_ = false;
+    if (full()) return;
+    paused_ = false;
+  }
+  // Frames left in rbuf_ while the inbox was full come first.
+  if (!reading_ && rpos_ < rbuf_.size() && !process()) return;
+  do_read();
 }
 
 uint64_t WebSocket::receive(RecvCb cb, bool drain) {
   auto self = shared_from_this();
   const uint64_t id = ++next_receive_id_;
   on_io([self, id, drain, cb = std::move(cb)]() mutable {
-    if (self->interrupted_ && !drain) {  // a local close() runs: only its drain reads
+    std::optional<WsMessage> next;
+    bool closing;
+    {
+      std::lock_guard lk(self->inbox_mu_);
+      closing = self->interrupted_ && !drain;
+      if (!closing) next = self->pop_locked();
+      // A caller that has given up puts it back in its callback: until then, take() must not give that
+      // caller the message behind it.
+      if (next) ++self->putting_back_;
+    }
+    if (closing) {  // a local close() runs: only its drain reads
       WsMessage m;
       m.type = WsMessage::closing;
       cb(std::move(m));
       return;
     }
-    if (!self->inbox_.empty()) {
-      WsMessage m = std::move(self->inbox_.front());
-      self->inbox_.pop_front();
-      self->inbox_bytes_ -= m.data.size();
-      cb(std::move(m));
-      // Frames left in rbuf_ while the inbox was full come first.
-      if (!self->reading_ && self->rpos_ < self->rbuf_.size() && !self->process()) return;
-      self->do_read();
+    if (next) {
+      {
+        struct Scope {  // also if the callback throws
+          WebSocket& ws;
+          ~Scope() {
+            std::lock_guard lk(ws.inbox_mu_);
+            --ws.putting_back_;
+          }
+        } scope{*self};
+        cb(std::move(*next));
+      }
+      self->resume();
       return;
     }
     if (self->state_ == State::closed) {
@@ -591,7 +658,7 @@ uint64_t WebSocket::receive(RecvCb cb, bool drain) {
     }
     self->waiter_ = std::move(cb);
     self->waiter_id_ = id;
-    self->do_read();
+    self->resume();
   });
   return id;
 }
@@ -606,7 +673,10 @@ void WebSocket::cancel_receive(uint64_t id) {
 void WebSocket::interrupt_receive() {
   auto self = shared_from_this();
   on_io([self] {
-    self->interrupted_ = true;
+    {
+      std::lock_guard lk(self->inbox_mu_);
+      self->interrupted_ = true;
+    }
     if (!self->waiter_) return;
     auto cb = std::move(self->waiter_);
     self->waiter_ = nullptr;
@@ -657,16 +727,22 @@ void WebSocket::unreceive(WsMessage m) {
   if (m.type != WsMessage::text && m.type != WsMessage::binary && m.type != WsMessage::ping &&
       m.type != WsMessage::pong)
     return;  // close / error messages are regenerated from the state
-  auto self = shared_from_this();
-  on_io([self, m = std::move(m)]() mutable {
-    if (self->waiter_) {
-      auto cb = std::move(self->waiter_);
-      self->waiter_ = nullptr;
-      cb(std::move(m));
-      return;
+  {
+    std::lock_guard lk(inbox_mu_);
+    ++putting_back_;  // take() must not overtake it
+  }
+  on_io([self = shared_from_this(), m = std::move(m)]() mutable {
+    {
+      std::lock_guard lk(self->inbox_mu_);
+      --self->putting_back_;
+      if (!self->waiter_) {
+        self->inbox_bytes_ += m.data.size();
+        self->inbox_.push_front(std::move(m));
+        return;
+      }
     }
-    self->inbox_bytes_ += m.data.size();
-    self->inbox_.push_front(std::move(m));
+    auto cb = std::exchange(self->waiter_, nullptr);
+    cb(std::move(m));
   });
 }
 
