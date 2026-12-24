@@ -8,9 +8,18 @@ from collections.abc import Sequence
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address
 
 from wirehawk.exceptions import InvalidURL
-from wirehawk.http import URL
+from wirehawk.http import URL, Headers
 
-__all__ = ["client_ip", "forwarded_host", "forwarded_scheme", "origin_of", "parse_origin", "passed_hops", "peer_ip"]
+__all__ = [
+    "client_ip",
+    "forwarded_host",
+    "forwarded_scheme",
+    "forwarding_error",
+    "origin_of",
+    "parse_origin",
+    "passed_hops",
+    "peer_ip",
+]
 
 #: A host name, an IPv4 address or an IPv6 one in brackets, and a port. The URL
 #: parser allows more in a host ("'", ";", ","); no public host name needs it.
@@ -109,6 +118,37 @@ def forwarded_host(values: Sequence[str]) -> str | None:
     except InvalidURL:
         return None
     return values[0]
+
+
+def forwarding_error(
+    peer: str, headers: Headers, trusted: Sequence[IPv4Network | IPv6Network], hops: int | None, origin: bool
+) -> str | None:
+    """What ``ServerConfig.strict_forwarded`` refuses a request for; ``None``: nothing.
+
+    One of a few fixed texts, safe to send and to log: they never quote the
+    request. ``origin``: ``ServerConfig.forwarded_origin``.
+    """
+    ip = peer_ip(peer)
+    if not any(ip in network for network in trusted):
+        # The fields that a ProxyResponse drops from such a peer, too.
+        if any(
+            name in ("forwarded", "x-real-ip") or name.startswith("x-forwarded-") for name in map(str.lower, headers)
+        ):
+            return "forwarding header from a peer that is no trusted proxy"
+        return None
+    chain = headers.get_all("x-forwarded-for")
+    if chain and any(_parse_entry(entry) is None for entry in ",".join(chain).split(",")):
+        return "malformed X-Forwarded-For"
+    if hops is not None and passed_hops(peer, chain, trusted, hops) < hops:
+        return "the request passed fewer proxies than expected"
+    if origin:
+        protos = headers.get_all("x-forwarded-proto")
+        if protos and forwarded_scheme(protos) is None:
+            return "invalid X-Forwarded-Proto"
+        hosts = headers.get_all("x-forwarded-host")
+        if hosts and forwarded_host(hosts) is None:
+            return "invalid X-Forwarded-Host"
+    return None
 
 
 def origin_of(url: URL) -> str:
