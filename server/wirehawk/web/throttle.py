@@ -18,7 +18,7 @@ from .config import networks
 from .exceptions import HTTPForbidden
 from .middleware import AsyncHandler, AsyncMiddleware, Middleware, SyncHandler, SyncMiddleware
 from .response import StreamResponse
-from .security import emit
+from .security import SecurityEventKind, SecurityEventOutcome, SecurityEventReason, emit
 
 if TYPE_CHECKING:
     from .request import AsyncRequest, Request, SyncRequest
@@ -498,7 +498,7 @@ def _is_refused(bans: BanList, request: Request) -> bool:
 
 def _refuse_banned(bans: BanList, request: Request) -> None:
     if _is_refused(bans, request):
-        emit(request, "ban", "denied", "banned")
+        emit(request, SecurityEventKind.BAN, SecurityEventOutcome.DENIED, SecurityEventReason.BANNED)
         raise HTTPForbidden()
 
 

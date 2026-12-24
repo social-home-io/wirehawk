@@ -97,8 +97,8 @@ operate them in production. Apply the points below where they fit the change.
 - Document what each option does, its default and how it interacts with related options.
   Reject combinations that contradict each other during setup, with an error that says what
   to change.
-- Leave room for requirements to grow. Prefer a typed option such as an enum, a `Literal`
-  or a configuration dataclass when there are, or are likely to be, more than two choices.
+- Leave room for requirements to grow. Prefer an enum or a configuration dataclass when
+  there are, or are likely to be, more than two choices (see [Typed data](#typed-data)).
   A `bool` is fine for a real on/off switch.
 - Keep it as simple as today's needs allow. Don't add hooks, options or abstractions for
   needs nobody has yet.
@@ -106,6 +106,28 @@ operate them in production. Apply the points below where they fit the change.
   with several workers or during a restart. Decide what happens when something it depends
   on is slow, full or unavailable, and make failures visible to operators.
 - Show realistic examples that users can adapt for production.
+
+## Typed data
+
+Give data a type that says what it is, in public and in internal code. Use plain `str`,
+`dict` and `tuple` values only where the points below call for them.
+
+- Structured data is a typed dataclass, not a `dict` or a `tuple` whose positions carry
+  the meaning (see [Style](#style) for the dataclass options).
+- Something with behaviour or state of its own is a domain object: a class with methods
+  that keeps its invariants, not loose values with functions around them.
+- A closed set of string choices is an `enum.StrEnum`. Members are uppercase, and their
+  values are the lowercase strings that appear in logs, JSON and configuration files. Any
+  other closed set is an `enum.Enum` (`IntEnum` or `Flag` where numbers or bits are the point).
+  Don't use `Literal[...]` strings or bare string constants for them.
+- Pass and compare the members, not their strings. A string that equals a `StrEnum`
+  member passes `==`, so tests of produced values also check the type or the identity
+  (`is`, `type(x) is ...`).
+- Keep `str`, `bytes` and mappings for what is genuinely open or raw: input that the
+  application or the peer chooses (methods, paths, route patterns, header names and
+  values, user-defined keys), protocol data as it is on the wire, and hot paths where a
+  measurement shows that an object costs too much. Convert open input to typed values at
+  the boundary once it is validated.
 
 ## Hardened server configuration
 

@@ -4,20 +4,34 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from ipaddress import IPv4Network, IPv6Network
-from typing import Literal, assert_type
+from typing import assert_never, assert_type
 
-from wirehawk.web import Application, SecurityEvent
+from wirehawk.web import (
+    Application,
+    SecurityEvent,
+    SecurityEventKind,
+    SecurityEventOutcome,
+    SecurityEventReason,
+)
 
 
 def callback(event: SecurityEvent) -> None:
-    assert_type(event.kind, Literal["authentication", "authorization", "throttling", "ban", "network"])
-    assert_type(event.outcome, Literal["allowed", "denied", "error", "imposed"])
+    assert_type(event.kind, SecurityEventKind)
+    assert_type(event.outcome, SecurityEventOutcome)
+    assert_type(event.reason, SecurityEventReason)
     assert_type(event.method, str)
     assert_type(event.route, str | None)
     assert_type(event.client, IPv4Network | IPv6Network)
-    if event.reason == "logn_failed":  # type: ignore[comparison-overlap]
+    if event.reason is SecurityEventReason.LOGN_FAILED:  # type: ignore[attr-defined]
         pass
-    event.reason = "banned"  # type: ignore[misc]
+    match event.outcome:  # closed: mypy knows when every member is handled
+        case SecurityEventOutcome.ALLOWED | SecurityEventOutcome.DENIED:
+            pass
+        case SecurityEventOutcome.ERROR | SecurityEventOutcome.IMPOSED:
+            pass
+        case _:
+            assert_never(event.outcome)
+    event.reason = SecurityEventReason.BANNED  # type: ignore[misc]
 
 
 async def async_callback(event: SecurityEvent) -> None: ...
@@ -32,3 +46,20 @@ events: list[SecurityEvent] = []
 Application(on_security_event=events.append)
 Application(on_security_event=async_callback)  # type: ignore[arg-type]
 Application(on_security_event=takes_a_string)  # type: ignore[arg-type]
+
+SecurityEvent(
+    kind=SecurityEventKind.NETWORK,
+    outcome=SecurityEventOutcome.DENIED,
+    reason=SecurityEventReason.OUTSIDE_NETWORKS,
+    method="GET",
+    route=None,
+    client=IPv4Network("192.0.2.1"),
+)
+SecurityEvent(
+    kind="network",  # type: ignore[arg-type]
+    outcome="denied",  # type: ignore[arg-type]
+    reason="outside_networks",  # type: ignore[arg-type]
+    method="GET",
+    route=None,
+    client=IPv4Network("192.0.2.1"),
+)

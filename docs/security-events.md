@@ -12,13 +12,13 @@ or send the events as you like:
 ```python
 import logging
 
-from wirehawk.web import Application, AsyncBanMiddleware, BanList, SecurityEvent
+from wirehawk.web import Application, AsyncBanMiddleware, BanList, SecurityEvent, SecurityEventOutcome
 
 audit = logging.getLogger("audit")
 
 
 def on_security_event(event: SecurityEvent) -> None:
-    if event.outcome != "allowed":
+    if event.outcome is not SecurityEventOutcome.ALLOWED:
         audit.warning(
             "%s %s (%s): %s %s from %s",
             event.kind,
@@ -47,6 +47,7 @@ from wirehawk.web import (
     ExecutionConfig,
     ExecutionMode,
     SecurityEvent,
+    SecurityEventOutcome,
     ServerConfig,
     SyncBanMiddleware,
 )
@@ -55,7 +56,7 @@ audit = logging.getLogger("audit")
 
 
 def on_security_event(event: SecurityEvent) -> None:
-    if event.outcome != "allowed":
+    if event.outcome is not SecurityEventOutcome.ALLOWED:
         audit.warning(
             "%s %s (%s): %s %s from %s",
             event.kind,
@@ -84,12 +85,19 @@ same for `async def` and `def` handlers.
 
 | `SecurityEvent` | |
 | --- | --- |
-| `kind` | `"authentication"`, `"authorization"`, `"throttling"`, `"ban"` or `"network"` |
-| `outcome` | `"allowed"`; `"denied"`; `"error"`: the check gave no verdict, and the request was refused; `"imposed"`: a ban began |
-| `reason` | Why, see below |
+| `kind` | A `SecurityEventKind`: `AUTHENTICATION`, `AUTHORIZATION`, `THROTTLING`, `BAN` or `NETWORK` |
+| `outcome` | A `SecurityEventOutcome`: `ALLOWED`; `DENIED`; `ERROR`: the check gave no verdict, and the request was refused; `IMPOSED`: a ban began |
+| `reason` | A `SecurityEventReason`, see below |
 | `method` | The request method. `"_OTHER"` stands for one that is neither a standard method nor the one the route is registered for. |
 | `route` | The pattern of the route as you registered it, such as `"/join/{token}"`, or `"/files/{tail}"` for a static directory. `None` if no route matched. |
 | `client` | [`request.client_network`](behind-a-reverse-proxy): an `IPv4Network` or `IPv6Network` |
+
+`kind`, `outcome` and `reason` are members of string enums (`enum.StrEnum`), which
+`wirehawk.web` exports. Compare them with `is`, or use `match`, so that a type checker
+finds a misspelled name and a choice you forgot. Each member is also its lowercase
+string: `SecurityEventOutcome.DENIED` is `"denied"` in a log line, as a metric label and
+in JSON, and `SecurityEventOutcome("denied")` gives the member back. `method` and `route`
+stay plain strings, since the application and the client choose them.
 
 An event leaves out what else the client sent: the path and its parameters, the
 query, header fields, cookies, the body, and the account of a login. The
@@ -107,27 +115,27 @@ the moment of the decision.
 
 | `kind` | `outcome` | `reason` | |
 | --- | --- | --- | --- |
-| `authentication` | `allowed` | `verified` | [`AuthConfig.verify`](authentication.md) returned a principal |
-| | `denied` | `unauthenticated` | It returned `None` or raised `HTTPUnauthorized` |
-| | `denied` | `refused` | It raised another HTTP exception below 500, such as a redirect to a login page |
-| | `error` | `check_failed` | It raised anything else, or returned something wrong |
-| | `allowed` | `login_succeeded` | [`attempt.succeeded()`](login-protection) was called |
-| | `denied` | `login_failed` | `attempt.failed()` was called |
-| `authorization` | `allowed` | `permitted` | `AuthConfig.authorize` returned `True` |
-| | `denied` | `forbidden` | It returned `False` or raised `HTTPForbidden` |
-| | `denied` | `refused` | It raised another HTTP exception below 500 |
-| | `error` | `check_failed` | It raised anything else, or returned something wrong |
-| `throttling` | `denied` | `network_limit` | `LoginProtection` had no attempt left for the client network |
-| | `denied` | `account_limit` | It had one for the network, but none for the account |
-| `ban` | `denied` | `banned` | A ban middleware or `LoginProtection` refused the client |
-| | `imposed` | `too_many_failures` | `attempt.failed()` got the client banned. Follows its `login_failed`. |
-| `network` | `denied` | `outside_networks` | The client is in none of the [`networks`](route-networks) of the route or the application |
+| `AUTHENTICATION` | `ALLOWED` | `VERIFIED` | [`AuthConfig.verify`](authentication.md) returned a principal |
+| | `DENIED` | `UNAUTHENTICATED` | It returned `None` or raised `HTTPUnauthorized` |
+| | `DENIED` | `REFUSED` | It raised another HTTP exception below 500, such as a redirect to a login page |
+| | `ERROR` | `CHECK_FAILED` | It raised anything else, or returned something wrong |
+| | `ALLOWED` | `LOGIN_SUCCEEDED` | [`attempt.succeeded()`](login-protection) was called |
+| | `DENIED` | `LOGIN_FAILED` | `attempt.failed()` was called |
+| `AUTHORIZATION` | `ALLOWED` | `PERMITTED` | `AuthConfig.authorize` returned `True` |
+| | `DENIED` | `FORBIDDEN` | It returned `False` or raised `HTTPForbidden` |
+| | `DENIED` | `REFUSED` | It raised another HTTP exception below 500 |
+| | `ERROR` | `CHECK_FAILED` | It raised anything else, or returned something wrong |
+| `THROTTLING` | `DENIED` | `NETWORK_LIMIT` | `LoginProtection` had no attempt left for the client network |
+| | `DENIED` | `ACCOUNT_LIMIT` | It had one for the network, but none for the account |
+| `BAN` | `DENIED` | `BANNED` | A ban middleware or `LoginProtection` refused the client |
+| | `IMPOSED` | `TOO_MANY_FAILURES` | `attempt.failed()` got the client banned. Follows its `LOGIN_FAILED`. |
+| `NETWORK` | `DENIED` | `OUTSIDE_NETWORKS` | The client is in none of the [`networks`](route-networks) of the route or the application |
 
-- One request can cause several events: `verified` comes before `permitted` or
-  `forbidden`. With `LoginProtection` inside `verify`, both report what they
-  decided, so count `login_failed` or `unauthenticated`, not all denials.
-- `check_failed` includes a client that disconnects while `verify` reads the body.
-- `outside_networks` is the only event of its request: the 403 comes before
+- One request can cause several events: `VERIFIED` comes before `PERMITTED` or
+  `FORBIDDEN`. With `LoginProtection` inside `verify`, both report what they
+  decided, so count `LOGIN_FAILED` or `UNAUTHENTICATED`, not all denials.
+- `CHECK_FAILED` includes a client that disconnects while `verify` reads the body.
+- `OUTSIDE_NETWORKS` is the only event of its request: the 403 comes before
   authentication. A client that passes the network check isn't reported for that.
 - What decides nothing is not reported: `public` routes without a refusal by `networks`, a 404 or 405, CORS
   preflights, a login attempt that ends without an outcome, a cancelled async check.

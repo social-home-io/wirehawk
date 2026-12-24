@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import enum
 import functools
+import json
 import logging
 import threading
 from collections.abc import Callable
@@ -34,12 +36,17 @@ from wirehawk.web import (
     RequestKey,
     Response,
     SecurityEvent,
+    SecurityEventKind,
+    SecurityEventOutcome,
+    SecurityEventReason,
     SyncBanMiddleware,
     SyncRequest,
     SyncView,
 )
 
 AUTO, THREADED = ExecutionMode.AUTO, ExecutionMode.THREADED
+Kind, Outcome, Reason = SecurityEventKind, SecurityEventOutcome, SecurityEventReason
+Short = tuple[SecurityEventKind, SecurityEventOutcome, SecurityEventReason]
 CFG = ClientConfig(trust_env=False)
 H2 = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_2)
 LOCAL = ip_network("127.0.0.1")
@@ -111,11 +118,82 @@ def add(app: Application, form: Any, method: str, path: str, run: Any = None, **
     app.add_route(method, path, as_async(run) if form[2] else run, **options)
 
 
-def short(events: list[SecurityEvent]) -> list[tuple[str, str, str]]:
+def short(events: list[SecurityEvent]) -> list[Short]:
+    """The decisions, which must be members: a plain string would compare equal to its member."""
+    for e in events:
+        assert type(e.kind) is Kind
+        assert type(e.outcome) is Outcome
+        assert type(e.reason) is Reason
     return [(e.kind, e.outcome, e.reason) for e in events]
 
 
-VERIFIED = ("authentication", "allowed", "verified")
+VERIFIED = (Kind.AUTHENTICATION, Outcome.ALLOWED, Reason.VERIFIED)
+
+
+# ------------------------------------------------------------------ the closed choices
+@pytest.mark.parametrize(
+    ("choices", "values"),
+    [
+        (Kind, ["authentication", "authorization", "throttling", "ban", "network"]),
+        (Outcome, ["allowed", "denied", "error", "imposed"]),
+        (
+            Reason,
+            [
+                "account_limit",
+                "banned",
+                "check_failed",
+                "forbidden",
+                "login_failed",
+                "login_succeeded",
+                "network_limit",
+                "outside_networks",
+                "permitted",
+                "refused",
+                "too_many_failures",
+                "unauthenticated",
+                "verified",
+            ],
+        ),
+    ],
+)
+def test_the_choices_are_string_enums(choices: type[enum.StrEnum], values: list[str]) -> None:
+    import wirehawk.web
+
+    assert issubclass(choices, enum.StrEnum)
+    assert choices.__name__ in wirehawk.web.__all__
+    assert getattr(wirehawk.web, choices.__name__) is choices
+    assert [member.value for member in choices] == values
+    assert [member.name for member in choices] == [value.upper() for value in values]
+    for member in choices:
+        assert choices(member.value) is member
+        assert f"{member}" == str(member) == member.value  # as logs and metric labels show it
+    with pytest.raises(ValueError, match="is not a valid"):
+        choices("unknown")
+
+
+def test_an_event_keeps_its_strings_as_json() -> None:
+    event = SecurityEvent(
+        kind=Kind.BAN,
+        outcome=Outcome.IMPOSED,
+        reason=Reason.TOO_MANY_FAILURES,
+        method="POST",
+        route="/login",
+        client=LOCAL,
+    )
+    assert json.loads(json.dumps(dataclasses.asdict(event), default=str)) == {
+        "kind": "ban",
+        "outcome": "imposed",
+        "reason": "too_many_failures",
+        "method": "POST",
+        "route": "/login",
+        "client": "127.0.0.1/32",
+    }
+    assert (
+        logging.Formatter().format(
+            logging.LogRecord("audit", logging.INFO, "", 0, "%s %s %s", (event.kind, event.outcome, event.reason), None)
+        )
+        == "ban imposed too_many_failures"
+    )
 
 
 # ------------------------------------------------------------------ route guards
@@ -123,17 +201,17 @@ VERIFIED = ("authentication", "allowed", "verified")
 @pytest.mark.parametrize(
     ("user", "status", "expected"),
     [
-        (None, 401, [("authentication", "denied", "unauthenticated")]),
-        ("expired", 401, [("authentication", "denied", "unauthenticated")]),
-        ("redirected", 302, [("authentication", "denied", "refused")]),
-        ("outage", 503, [("authentication", "error", "check_failed")]),
-        ("bug", 500, [("authentication", "error", "check_failed")]),
-        ("wrong", 500, [("authentication", "error", "check_failed")]),
-        ("ann", 200, [VERIFIED, ("authorization", "allowed", "permitted")]),
-        ("bob", 403, [VERIFIED, ("authorization", "denied", "forbidden")]),
-        ("authorize-forbids", 403, [VERIFIED, ("authorization", "denied", "forbidden")]),
-        ("authorize-answers", 302, [VERIFIED, ("authorization", "denied", "refused")]),
-        ("authorize-bug", 500, [VERIFIED, ("authorization", "error", "check_failed")]),
+        (None, 401, [(Kind.AUTHENTICATION, Outcome.DENIED, Reason.UNAUTHENTICATED)]),
+        ("expired", 401, [(Kind.AUTHENTICATION, Outcome.DENIED, Reason.UNAUTHENTICATED)]),
+        ("redirected", 302, [(Kind.AUTHENTICATION, Outcome.DENIED, Reason.REFUSED)]),
+        ("outage", 503, [(Kind.AUTHENTICATION, Outcome.ERROR, Reason.CHECK_FAILED)]),
+        ("bug", 500, [(Kind.AUTHENTICATION, Outcome.ERROR, Reason.CHECK_FAILED)]),
+        ("wrong", 500, [(Kind.AUTHENTICATION, Outcome.ERROR, Reason.CHECK_FAILED)]),
+        ("ann", 200, [VERIFIED, (Kind.AUTHORIZATION, Outcome.ALLOWED, Reason.PERMITTED)]),
+        ("bob", 403, [VERIFIED, (Kind.AUTHORIZATION, Outcome.DENIED, Reason.FORBIDDEN)]),
+        ("authorize-forbids", 403, [VERIFIED, (Kind.AUTHORIZATION, Outcome.DENIED, Reason.FORBIDDEN)]),
+        ("authorize-answers", 302, [VERIFIED, (Kind.AUTHORIZATION, Outcome.DENIED, Reason.REFUSED)]),
+        ("authorize-bug", 500, [VERIFIED, (Kind.AUTHORIZATION, Outcome.ERROR, Reason.CHECK_FAILED)]),
     ],
 )
 def test_guard_decisions(serve, form, user, status, expected):
@@ -248,7 +326,7 @@ def login_app(form: Any, protection: LoginProtection, callback: Any) -> Applicat
     return app
 
 
-FAILED = ("authentication", "denied", "login_failed")
+FAILED = (Kind.AUTHENTICATION, Outcome.DENIED, Reason.LOGIN_FAILED)
 
 
 @forms
@@ -257,22 +335,22 @@ def test_login_decisions(serve, form):
     app = login_app(form, make_protection(networks=4, accounts=2, strikes=3), events.append)
     with serve(app, mode=form[0]) as srv, SyncClient(config=CFG) as c:
 
-        def post(body: bytes, account: str = "ann", path: str = "/login") -> tuple[int, list[tuple[str, str, str]]]:
+        def post(body: bytes, account: str = "ann", path: str = "/login") -> tuple[int, list[Short]]:
             events.clear()
             r = c.post(srv.url() + path, content=body, headers={"X-Account": account})
             assert all(e.client == LOCAL for e in events)
             return r.status_code, short(events)
 
-        assert post(b"right") == (200, [("authentication", "allowed", "login_succeeded")])
+        assert post(b"right") == (200, [(Kind.AUTHENTICATION, Outcome.ALLOWED, Reason.LOGIN_SUCCEEDED)])
         assert post(b"") == (200, [])  # ended without an outcome
         assert post(b"wrong") == (401, [FAILED])
         assert post(b"wrong") == (401, [FAILED])
-        assert post(b"wrong") == (429, [("throttling", "denied", "account_limit")])
-        assert post(b"wrong", "bob") == (401, [FAILED, ("ban", "imposed", "too_many_failures")])
+        assert post(b"wrong") == (429, [(Kind.THROTTLING, Outcome.DENIED, Reason.ACCOUNT_LIMIT)])
+        assert post(b"wrong", "bob") == (401, [FAILED, (Kind.BAN, Outcome.IMPOSED, Reason.TOO_MANY_FAILURES)])
         assert events[0].route == events[1].route == "/login"
-        assert post(b"right") == (403, [("ban", "denied", "banned")])
+        assert post(b"right") == (403, [(Kind.BAN, Outcome.DENIED, Reason.BANNED)])
         # The middleware refuses it on other routes, and where there is none.
-        assert post(b"", path="/missing") == (403, [("ban", "denied", "banned")])
+        assert post(b"", path="/missing") == (403, [(Kind.BAN, Outcome.DENIED, Reason.BANNED)])
         assert events[0].route is None
 
 
@@ -288,7 +366,11 @@ def test_network_limit_and_ban_without_the_middleware(serve, form):
         assert last.status_code == 429
         protection.bans.ban("127.0.0.1")
         assert c.post(srv.url() + "/login", headers={"X-Account": "ann"}).status_code == 403
-    assert short(events) == [FAILED, ("throttling", "denied", "network_limit"), ("ban", "denied", "banned")]
+    assert short(events) == [
+        FAILED,
+        (Kind.THROTTLING, Outcome.DENIED, Reason.NETWORK_LIMIT),
+        (Kind.BAN, Outcome.DENIED, Reason.BANNED),
+    ]
 
 
 @both
@@ -306,9 +388,9 @@ def test_protection_inside_a_verifier_reports_both_decisions(serve, form):
         assert [c.get(srv.url() + "/").status_code for _ in range(2)] == [401, 429]
     assert short(events) == [
         FAILED,
-        ("authentication", "denied", "unauthenticated"),
-        ("throttling", "denied", "account_limit"),
-        ("authentication", "denied", "refused"),
+        (Kind.AUTHENTICATION, Outcome.DENIED, Reason.UNAUTHENTICATED),
+        (Kind.THROTTLING, Outcome.DENIED, Reason.ACCOUNT_LIMIT),
+        (Kind.AUTHENTICATION, Outcome.DENIED, Reason.REFUSED),
     ]
 
 
@@ -319,9 +401,9 @@ def test_the_callback_may_use_the_lists(serve, form):
     seen: list[bool] = []
 
     def callback(event: SecurityEvent) -> None:
-        if event.kind == "throttling":
+        if event.kind is Kind.THROTTLING:
             protection.bans.ban(event.client)
-        if event.reason == "login_failed":
+        if event.reason is Reason.LOGIN_FAILED:
             seen.append(protection.accounts.retry_after("ann") > 0)
 
     app = login_app(form, protection, callback)

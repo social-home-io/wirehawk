@@ -39,7 +39,7 @@ from .exceptions import (
 from .request import AsyncRequest, Request, SyncRequest
 from .response import Response, StreamResponse, request_json_codec
 from .routing import AsyncRouteHandler, MatchInfo, Route, SyncRouteHandler
-from .security import emit
+from .security import SecurityEventKind, SecurityEventOutcome, SecurityEventReason, emit
 from .view import AsyncView, SyncView, View, _serving_method
 
 if TYPE_CHECKING:
@@ -228,7 +228,7 @@ class _DispatchBase:
         if isinstance(networks, NetworkList):
             networks = networks.networks
         if not any(ip in network for network in networks):
-            emit(request, "network", "denied", "outside_networks")
+            emit(request, SecurityEventKind.NETWORK, SecurityEventOutcome.DENIED, SecurityEventReason.OUTSIDE_NETWORKS)
             raise HTTPForbidden()
         if unlisted is None and not self.strict_forwarded:  # which has refused such requests already
             unlisted = has_forwarding_headers(peer, request.headers)

@@ -6,12 +6,12 @@ import inspect
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field
 from ipaddress import IPv4Network, IPv6Network
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
 from ._fields import is_async_callable, is_token, valid_field_value
 from .exceptions import HTTPException, HTTPForbidden, HTTPUnauthorized
 from .keys import RequestKey
-from .security import emit
+from .security import SecurityEventKind, SecurityEventOutcome, SecurityEventReason, emit
 
 if TYPE_CHECKING:
     from .request import AsyncRequest, Request, SyncRequest
@@ -115,34 +115,34 @@ class AuthConfig[P]:
         try:
             principal = self._accept(request, await verify(request))
         except Exception as exc:
-            _emit_refusal(request, "authentication", exc)
+            _emit_refusal(request, SecurityEventKind.AUTHENTICATION, exc)
             raise
-        emit(request, "authentication", "allowed", "verified")
+        emit(request, SecurityEventKind.AUTHENTICATION, SecurityEventOutcome.ALLOWED, SecurityEventReason.VERIFIED)
         if permissions:
             authorize = cast("Callable[[AsyncRequest, P, frozenset[str]], Awaitable[bool]]", self.authorize)
             try:
                 _require(await authorize(request, principal, permissions))
             except Exception as exc:
-                _emit_refusal(request, "authorization", exc)
+                _emit_refusal(request, SecurityEventKind.AUTHORIZATION, exc)
                 raise
-            emit(request, "authorization", "allowed", "permitted")
+            emit(request, SecurityEventKind.AUTHORIZATION, SecurityEventOutcome.ALLOWED, SecurityEventReason.PERMITTED)
 
     def _check_sync(self, request: SyncRequest, permissions: frozenset[str]) -> None:
         verify = cast("Callable[[SyncRequest], P | None]", self.verify)
         try:
             principal = self._accept(request, verify(request))
         except Exception as exc:
-            _emit_refusal(request, "authentication", exc)
+            _emit_refusal(request, SecurityEventKind.AUTHENTICATION, exc)
             raise
-        emit(request, "authentication", "allowed", "verified")
+        emit(request, SecurityEventKind.AUTHENTICATION, SecurityEventOutcome.ALLOWED, SecurityEventReason.VERIFIED)
         if permissions:
             authorize = cast("Callable[[SyncRequest, P, frozenset[str]], bool]", self.authorize)
             try:
                 _require(authorize(request, principal, permissions))
             except Exception as exc:
-                _emit_refusal(request, "authorization", exc)
+                _emit_refusal(request, SecurityEventKind.AUTHORIZATION, exc)
                 raise
-            emit(request, "authorization", "allowed", "permitted")
+            emit(request, SecurityEventKind.AUTHORIZATION, SecurityEventOutcome.ALLOWED, SecurityEventReason.PERMITTED)
 
     def _accept(self, request: Request, principal: P | None) -> P:
         from .response import StreamResponse  # import cycle
@@ -163,16 +163,16 @@ def _require(allowed: object) -> None:
         raise HTTPForbidden()
 
 
-def _emit_refusal(request: Request, kind: Literal["authentication", "authorization"], exc: Exception) -> None:
+def _emit_refusal(request: Request, kind: SecurityEventKind, exc: Exception) -> None:
     """Report what kept the request from its handler: a verdict, also as an HTTP error of its own, or a failure."""
     if not isinstance(exc, HTTPException) or exc.status >= 500:
-        emit(request, kind, "error", "check_failed")
-    elif kind == "authentication" and isinstance(exc, HTTPUnauthorized):
-        emit(request, kind, "denied", "unauthenticated")
-    elif kind == "authorization" and isinstance(exc, HTTPForbidden):
-        emit(request, kind, "denied", "forbidden")
+        emit(request, kind, SecurityEventOutcome.ERROR, SecurityEventReason.CHECK_FAILED)
+    elif kind is SecurityEventKind.AUTHENTICATION and isinstance(exc, HTTPUnauthorized):
+        emit(request, kind, SecurityEventOutcome.DENIED, SecurityEventReason.UNAUTHENTICATED)
+    elif kind is SecurityEventKind.AUTHORIZATION and isinstance(exc, HTTPForbidden):
+        emit(request, kind, SecurityEventOutcome.DENIED, SecurityEventReason.FORBIDDEN)
     else:
-        emit(request, kind, "denied", "refused")
+        emit(request, kind, SecurityEventOutcome.DENIED, SecurityEventReason.REFUSED)
 
 
 def _wrong_result(name: str, result: Any, expected: str) -> TypeError:

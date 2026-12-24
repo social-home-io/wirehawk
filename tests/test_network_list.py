@@ -27,6 +27,9 @@ from wirehawk.web import (
     Route,
     RouteTableDef,
     SecurityEvent,
+    SecurityEventKind,
+    SecurityEventOutcome,
+    SecurityEventReason,
     ServerConfig,
     StreamResponse,
     SyncRequest,
@@ -267,7 +270,7 @@ def test_the_default_answers_websocket_handshakes(serve, mode, is_async, cfg) ->
         nets.replace([])
         with pytest.raises(wirehawk.WirehawkError, match="403"):
             c.websocket(url)
-    assert [(e.kind, e.route) for e in events] == [("network", "/ws")]
+    assert [(e.kind, e.route) for e in events] == [(SecurityEventKind.NETWORK, "/ws")]
 
 
 @forms
@@ -347,14 +350,19 @@ def test_a_refusal_is_a_security_event(serve, mode, is_async, source) -> None:
         assert c.get(srv.url() + "/join/secret?q=secret", headers=OUTSIDE).status_code == 403
         assert events == [
             SecurityEvent(
-                kind="network",
-                outcome="denied",
-                reason="outside_networks",
+                kind=SecurityEventKind.NETWORK,
+                outcome=SecurityEventOutcome.DENIED,
+                reason=SecurityEventReason.OUTSIDE_NETWORKS,
                 method="GET",
                 route="/join/{token}",
                 client=IPv4Network("203.0.113.7"),
             )
         ]
+        event = events[0]  # members, not strings that equal them
+        assert (event.kind, event.outcome) == (SecurityEventKind.NETWORK, SecurityEventOutcome.DENIED)
+        assert type(event.kind) is SecurityEventKind
+        assert type(event.outcome) is SecurityEventOutcome
+        assert type(event.reason) is SecurityEventReason
         assert verified == []
         assert c.get(srv.url() + "/public", headers={"X-Forwarded-For": "2001:db8::1"}).status_code == 403
         assert (events[-1].route, events[-1].client) == ("/public", IPv6Network("2001:db8::/64"))
@@ -362,7 +370,7 @@ def test_a_refusal_is_a_security_event(serve, mode, is_async, source) -> None:
         assert c.get(srv.url() + "/public", headers=INSIDE).status_code == 200  # passing decides nothing yet
         assert events == []
         assert c.get(srv.url() + "/join/x", headers=INSIDE).status_code == 200
-        assert [e.reason for e in events] == ["verified"]
+        assert [e.reason for e in events] == [SecurityEventReason.VERIFIED]
 
 
 @forms
@@ -458,5 +466,5 @@ def test_strict_forwarded_refuses_before_the_network_check(serve, caplog, mode, 
         assert c.get(srv.url() + "/nobody", headers=OUTSIDE).status_code == 400
         assert events == []
         assert c.get(srv.url() + "/nobody").status_code == 403
-    assert [e.kind for e in events] == ["network"]
+    assert [e.kind for e in events] == [SecurityEventKind.NETWORK]
     assert [UNLISTED in line for line in warnings(caplog)] == [False]
