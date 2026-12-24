@@ -109,25 +109,19 @@ operate them in production. Apply the points below where they fit the change.
 
 ## Typed data
 
-Give data a type that says what it is, in public and in internal code. Use plain `str`,
-`dict` and `tuple` values only where the points below call for them.
+Use types that make the meaning of data clear in public APIs and internal code.
 
-- Structured data is a typed dataclass, not a `dict` or a `tuple` whose positions carry
-  the meaning (see [Style](#style) for the dataclass options).
-- Something with behaviour or state of its own is a domain object: a class with methods
-  that keeps its invariants, not loose values with functions around them.
-- A closed set of string choices is an `enum.StrEnum`. Members are uppercase, and their
-  values are the lowercase strings that appear in logs, JSON and configuration files. Any
-  other closed set is an `enum.Enum` (`IntEnum` or `Flag` where numbers or bits are the point).
-  Don't use `Literal[...]` strings or bare string constants for them.
-- Pass and compare the members, not their strings. A string that equals a `StrEnum`
-  member passes `==`, so tests of produced values also check the type or the identity
-  (`is`, `type(x) is ...`).
-- Keep `str`, `bytes` and mappings for what is genuinely open or raw: input that the
-  application or the peer chooses (methods, paths, route patterns, header names and
-  values, user-defined keys), protocol data as it is on the wire, and hot paths where a
-  measurement shows that an object costs too much. Convert open input to typed values at
-  the boundary once it is validated.
+- Prefer typed dataclasses for records with named fields. See [Style](#style) for
+  dataclass options. Use objects with methods to manage state and enforce invariants.
+- Prefer `enum.StrEnum` for a closed set of string choices and `enum.Enum` for other
+  fixed choices. Use `IntEnum` or `Flag` where numeric or bitwise behaviour matters.
+  Use uppercase member names and preserve the exact values expected by protocols,
+  configuration files and JSON.
+- Pass and compare enum members. A plain string can compare equal to a `StrEnum`
+  member, so tests for emitted values should also check the type or member identity.
+- Keep open-ended values such as paths and custom HTTP methods as strings. Use bytes
+  for raw data and mappings for user-defined keys. Convert validated input to domain
+  types at the boundary. On hot paths, measure the cost of conversions and allocations.
 
 ## Hardened server configuration
 
