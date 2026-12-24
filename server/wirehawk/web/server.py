@@ -15,7 +15,7 @@ import socket
 import sys
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from types import FrameType
 
     from .app import Application
+    from .routing import Route
 
 __all__ = ["AsyncServer", "BoundAddress", "Server", "SyncServer", "run_app"]
 
@@ -268,13 +269,6 @@ class Server:
         if not len(self.app.router):
             log.warning("starting a server without routes")
         auth = self.app.auth
-        if auth is None or auth.authorize is None:  # nobody would check them
-            unchecked = [f"{r.method} {r.path}" for r in self.app.router if r.permissions]
-            if unchecked:
-                raise ValueError(
-                    f"routes with permissions: {', '.join(unchecked)}; "
-                    "they need Application(auth=AuthConfig(..., authorize=...))"
-                )
         protection = self.app.login_protection
         if (
             protection is not None
@@ -287,12 +281,6 @@ class Server:
                 "middleware, or pass LoginProtection(ban_scope=BanScope.LOGIN) to enforce the bans with it"
             )
         if self.mode is ExecutionMode.THREADED:
-            bad = [f"{r.method} {r.path}" for r in self.app.router if r.is_async]
-            if bad:
-                raise TypeError(
-                    f"threaded mode needs plain (non-async) handlers; async: {', '.join(bad)} "
-                    "(use ExecutionMode.AUTO for async def handlers)"
-                )
             if any(_is_async_middleware(mw) for mw in self.app.middlewares):
                 raise TypeError(
                     "threaded mode needs blocking middlewares (SyncMiddleware or def mw(request, handler)); "
@@ -307,6 +295,42 @@ class Server:
                 "async mode needs async middlewares (AsyncMiddleware or async def mw(request, handler)); "
                 "SyncMiddleware needs ExecutionMode.THREADED"
             )
+
+    def _check_routes(self, routes: Iterable[Route]) -> None:
+        """Refuse routes this server cannot serve: at the start, and for each update while it runs."""
+        auth = self.app.auth
+        if auth is None or auth.authorize is None:  # nobody would check them
+            unchecked = [f"{r.method} {r.path}" for r in routes if r.permissions]
+            if unchecked:
+                raise ValueError(
+                    f"routes with permissions: {', '.join(unchecked)}; "
+                    "they need Application(auth=AuthConfig(..., authorize=...))"
+                )
+        if self.mode is ExecutionMode.THREADED:
+            bad = [f"{r.method} {r.path}" for r in routes if r.is_async]
+            if bad:
+                raise TypeError(
+                    f"threaded mode needs plain (non-async) handlers; async: {', '.join(bad)} "
+                    "(use ExecutionMode.AUTO for async def handlers)"
+                )
+
+    def _claim_routes(self) -> None:
+        """Check the routes, fix them and check every later update (``Application(runtime_routes=True)``)."""
+        self._check_app()
+        router = self.app.router
+        # No registration can slip between the initial validation and the checks on live updates.
+        with router._lock:
+            if router.runtime_routes and router._check is not None:
+                raise RuntimeError("another server is already serving this application with runtime routes")
+            self._check_routes(router)
+            self.app.freeze()
+            router._check = self._check_routes
+
+    def _release_routes(self) -> None:
+        router = self.app.router
+        with router._lock:
+            if router._check == self._check_routes:
+                router._check = None
 
     def _begin_start(self) -> None:
         """Claim the start (one at a time, never twice); :meth:`_end_start` releases the claim."""
@@ -348,8 +372,7 @@ class Server:
     # ------------------------------------------------------------ AUTO mode (on an event loop)
     async def _start_on_loop(self) -> None:
         """Run startup hooks, bind the listeners and start accepting (AUTO mode, on the running loop)."""
-        self._check_app()
-        self.app.freeze()
+        self._claim_routes()
         executor: ThreadPoolExecutor | None = None
         workers: _core.WorkerPool | None = None
         try:
@@ -376,6 +399,7 @@ class Server:
                 await _undo_startup(self.app.shutdown, self.app.cleanup)
             finally:
                 self._stopping = False
+                self._release_routes()
             raise
         self._native = native
         for addr in self.addresses:
@@ -413,6 +437,7 @@ class Server:
             try:
                 await self.app.cleanup()
             finally:
+                self._release_routes()
                 self._wake()  # a serve_forever() waiting for a stop request: the server is stopped
 
     # ------------------------------------------------------------ THREADED mode (blocking)
@@ -425,9 +450,12 @@ class Server:
         still usable from the shutdown and cleanup hooks. Startup hooks
         still running after ``timeout`` seconds are cancelled (``TimeoutError``).
         """
-        self._check_app()
-        self.app.freeze()
-        hooks = self._loop_thread = _LoopThread(self.config.execution.loop_factory)
+        self._claim_routes()
+        try:
+            hooks = self._loop_thread = _LoopThread(self.config.execution.loop_factory)
+        except BaseException:
+            self._release_routes()
+            raise
         log_bridge: _core.Bridge | None = None
 
         async def startup() -> None:
@@ -458,6 +486,7 @@ class Server:
                 hooks.run(lambda: _undo_startup(self.app.shutdown, self.app.cleanup))
             finally:
                 self._stopping = False
+                self._release_routes()
                 self._close_loop_thread()
             raise
         self._native = native
@@ -489,6 +518,7 @@ class Server:
             try:
                 hooks.run(self.app.cleanup)
             finally:
+                self._release_routes()
                 self._close_loop_thread()
                 self._wake()  # a serve_forever() waiting for a stop request: the server is stopped
 
