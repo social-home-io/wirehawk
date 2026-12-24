@@ -551,6 +551,14 @@ class ServerConfig:
     #: ``proxy_hops`` they count only if the request passed that many proxies.
     forwarded_origin: bool = False
 
+    #: Answer 400, before middlewares and handlers, to ``Forwarded``,
+    #: ``X-Real-IP`` and ``X-Forwarded-*`` from peers that are not in
+    #: ``trusted_proxies``. From these, to an ``X-Forwarded-For`` with an entry
+    #: that is no IP address or with fewer proxies than ``proxy_hops``, and with
+    #: ``forwarded_origin`` to an invalid or repeated ``X-Forwarded-Proto`` or
+    #: ``X-Forwarded-Host``.
+    strict_forwarded: bool = False
+
     #: Answer 404, before middlewares and handlers, to a path with an encoded
     #: slash, a backslash (encoded or not), an empty segment (``//``) or a
     #: ``.`` or ``..`` segment (encoded or not).
@@ -569,6 +577,8 @@ class ServerConfig:
             if isinstance(self.proxy_hops, bool) or not isinstance(self.proxy_hops, int):
                 raise TypeError(f"proxy_hops must be an int or None, not {type(self.proxy_hops).__name__}")
             _positive("proxy_hops", self.proxy_hops)
+        if not isinstance(self.strict_forwarded, bool):
+            raise TypeError(f"strict_forwarded must be a bool, not {type(self.strict_forwarded).__name__}")
         self._check_origin()
         if not self.listen:
             raise ValueError("at least one ListenConfig is required")

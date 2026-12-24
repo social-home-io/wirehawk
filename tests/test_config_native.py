@@ -155,6 +155,7 @@ SPECS: list[ConfigSpec] = [
             "proxy_hops": "Request.client_ip and public_origin (test_trusted_proxies.py, test_public_origin.py)",
             "public_origin": "Request.public_origin (test_public_origin.py)",
             "forwarded_origin": "Request.public_origin (test_public_origin.py)",
+            "strict_forwarded": "checked by the dispatcher before routing (test_strict_forwarded.py)",
             "strict_paths": "checked by the dispatcher before routing",
             "debug": "error pages in the dispatcher",
             "security_headers": "added to error_headers and each response head (test_security_headers.py)",

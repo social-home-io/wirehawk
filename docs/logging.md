@@ -84,6 +84,10 @@ Neither is a client that stops sending in the middle of the body: a
 response had already started, it is cut off and logged as `aborted` there. The
 `ReadTimeout` of an outgoing request is logged and answered with 500.
 
+With [`strict_forwarded`](diagnosing-forwarded), requests refused for their
+forwarding headers are warnings on the same logger. They name the peer and the reason, but
+nothing of the request, at most once a minute per reason.
+
 (secrets-in-output)=
 ## Secrets in messages and representations
 
