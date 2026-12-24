@@ -122,6 +122,7 @@ authentication
 signed-links
 cors
 protection
+security-profile
 logging
 defaults
 ```
