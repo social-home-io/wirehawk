@@ -39,6 +39,8 @@ class H1ClientConn final : public ClientConn {
   void pull_upload();
   void write_failed(Error e);
   void do_read();
+  void watch_taken();
+  double body_timeout() const;
   // Not while a write is under way: its deadline runs.
   void on_read(const asio::error_code& ec, size_t n);
   void finish_response();

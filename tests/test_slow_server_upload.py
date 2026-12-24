@@ -52,8 +52,9 @@ def slowly(conn: socket.socket, seconds: float) -> Iterator[bytes]:
 
 def in_bursts(conn: socket.socket, gap: float, count: int) -> Iterator[bytes]:
     """Takes nothing for ``gap`` seconds, then what ``PACE`` allows for them, ``count`` times, then everything."""
-    for _ in range(count):
-        time.sleep(gap)
+    start = time.monotonic()  # late wakeups don't add up
+    for i in range(1, count + 1):
+        time.sleep(max(0, start + i * gap - time.monotonic()))
         left = int(PACE * gap)
         while left > 0 and (data := conn.recv(min(left, 65536))):
             left -= len(data)
@@ -167,29 +168,36 @@ async def test_a_slow_server_async(slow_server: Callable[..., Any], size: int) -
             assert time.monotonic() - start > 1.5
 
 
-def pieces() -> Iterator[bytes]:
+def pieces(size: int, piece: int) -> Iterator[bytes]:
     """Each goes out with one write of its own."""
-    for _ in range(LARGE // (32 * 1024)):
-        yield bytes(32 * 1024)
+    for _ in range(size // piece):
+        yield bytes(piece)
 
 
-async def pieces_async() -> AsyncIterator[bytes]:
-    for piece in pieces():
-        yield piece
+async def pieces_async(size: int, piece: int) -> AsyncIterator[bytes]:
+    for data in pieces(size, piece):
+        yield data
 
 
-LENGTH = {"Content-Length": str(LARGE)}
+#: A write of 4 KiB goes into the socket in one part, also over TLS: it reports no progress.
+PIECES = pytest.mark.parametrize(
+    ("size", "piece"), [(LARGE, 32768), (LARGE, 4096), (SMALL, 4096)], ids=["large-32k", "large-4k", "small-4k"]
+)
 
 
-def test_a_slow_server_and_a_body_in_pieces_sync(slow_server: Callable[..., Any]) -> None:
+@PIECES
+def test_a_slow_server_and_a_body_in_pieces_sync(slow_server: Callable[..., Any], size: int, piece: int) -> None:
     with slow_server() as (url, config), SyncClient(config=config, timeout=LIMITS) as c:
-        assert c.post(url, content=pieces(), headers=LENGTH).content == b"%d" % LARGE
+        r = c.post(url, content=pieces(size, piece), headers={"Content-Length": str(size)})
+        assert r.content == b"%d" % size
 
 
-async def test_a_slow_server_and_a_body_in_pieces_async(slow_server: Callable[..., Any]) -> None:
+@PIECES
+async def test_a_slow_server_and_a_body_in_pieces_async(slow_server: Callable[..., Any], size: int, piece: int) -> None:
     with slow_server() as (url, config):
         async with AsyncClient(config=config, timeout=LIMITS) as c:
-            assert (await c.post(url, content=pieces_async(), headers=LENGTH)).content == b"%d" % LARGE
+            r = await c.post(url, content=pieces_async(size, piece), headers={"Content-Length": str(size)})
+            assert r.content == b"%d" % size
 
 
 STOPS = pytest.mark.parametrize(("size", "error"), [(LARGE, WriteTimeout), (SMALL, ReadTimeout)], ids=["write", "read"])

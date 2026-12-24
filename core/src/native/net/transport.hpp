@@ -109,12 +109,9 @@ class TakenWatch {
       : t_(t), moved_(std::move(moved)), awaited_(std::move(awaited)), tick_(t.io()) {
     tick_.on_expire([this] { look(); });  // a member: it doesn't outlive this
   }
-  // Data goes out that must not stall for longer than `timeout` seconds.
+  // A write starts that must not stall for longer than `timeout` seconds (0:
+  // it may). For each write: one that goes out in one part reports no progress.
   void start(double timeout);
-  // A write starts, maybe into a socket that is still full.
-  void resume() {
-    if (!on_) start(awaited_(seen_));
-  }
   // Looks four times per timeout. Whoever gives up looks once more before: the
   // peer may have taken something since.
   void look();

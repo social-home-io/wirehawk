@@ -73,7 +73,7 @@ void test_it_looks_while_somebody_waits() {
   CHECK_EQ(moved, 0);
 
   timeout = 0.08;  // the next write
-  watch.resume();
+  watch.start(timeout);
   c.take(1 << 20);
   c.turn(60);
   CHECK(moved >= 1);

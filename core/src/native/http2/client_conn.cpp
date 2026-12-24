@@ -93,7 +93,7 @@ class H2ClientConn final : public ClientConn {
   void flush();
   void on_write_progress();
   void on_taken(uint64_t before);
-  void watch_taken(const PendingRequest& pr);
+  void watch_taken();
   double awaited(uint64_t taken) const;
   void on_written(const asio::error_code& ec);
   void run_pending();
@@ -281,16 +281,18 @@ void H2ClientConn::on_write_progress() {
     if (!nghttp2_session_find_stream(ng_, id) ||  // not even its head is out
         s->batch == batch_no_ || (turns && nghttp2_session_get_stream_remote_window_size(ng_, id) > 0)) {
       s->pr->arm_deadline();
-      watch_taken(*s->pr);
     }
   }
 }
 
-void H2ClientConn::watch_taken(const PendingRequest& pr) {
+// Before each write: what waits for it, or has a part in it.
+void H2ClientConn::watch_taken() {
+  const double timeout = awaited(t_->written());
+  if (!(timeout > 0)) return;
   if (!taken_)
     taken_ = std::make_unique<TakenWatch>(
         *t_, [this](uint64_t before) { on_taken(before); }, [this](uint64_t taken) { return awaited(taken); });
-  taken_->start(pr.stall_timeout());
+  taken_->start(timeout);
 }
 
 // The server took more of what is in the socket, which may have no room for
@@ -363,7 +365,7 @@ void H2ClientConn::flush() {
   in_ng_ = false;
   if (!batch_.empty()) {
     writing_ = true;
-    if (taken_) taken_->resume();
+    watch_taken();
     auto keep = self();
     t_->write(batch_.buffers(), [this, keep](const asio::error_code& ec, size_t) { on_written(ec); });
   }
