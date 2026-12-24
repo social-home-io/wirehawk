@@ -54,6 +54,7 @@ from .response import (
     json_response,
 )
 from .routing import MatchInfo, Route, Router, RouteTableDef
+from .security import SecurityEvent
 from .server import AsyncServer, BoundAddress, Server, SyncServer, run_app
 from .static import StaticFiles
 from .streams import AsyncBodyReader, BodyReader, SyncBodyReader
@@ -111,6 +112,7 @@ __all__ = [
     "Route",
     "RouteTableDef",
     "Router",
+    "SecurityEvent",
     "SecurityHeadersConfig",
     "Server",
     "ServerConfig",

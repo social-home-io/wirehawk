@@ -16,6 +16,7 @@ from .config import networks
 from .exceptions import HTTPForbidden
 from .middleware import AsyncHandler, AsyncMiddleware, Middleware, SyncHandler, SyncMiddleware
 from .response import StreamResponse
+from .security import emit
 
 if TYPE_CHECKING:
     from .request import AsyncRequest, Request, SyncRequest
@@ -436,10 +437,15 @@ def _client(value: str | _Address | _Network) -> _Network:
     return networks("client", (value,))[0]
 
 
-def _refuse_banned(bans: BanList, request: Request) -> None:
+def _is_refused(bans: BanList, request: Request) -> bool:
     # The address, not client_network: a ban may be smaller than that.
     ip = request.client_ip
-    if bans.is_banned(ip) and not _is_proxy(ip, request):
+    return bans.is_banned(ip) and not _is_proxy(ip, request)
+
+
+def _refuse_banned(bans: BanList, request: Request) -> None:
+    if _is_refused(bans, request):
+        emit(request, "ban", "denied", "banned")
         raise HTTPForbidden()
 
 

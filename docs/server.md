@@ -744,7 +744,7 @@ The chain passes `handler` by keyword, so the parameter must be named
 `isinstance()` checks and annotations; it declares no `__call__` and cannot be
 instantiated.
 
-See [authentication](authentication.md), [CORS](cors.md), [rate limits and bans](protection.md), [request limits and state](requests.md), [class-based views](views.md) and [access logging](logging.md).
+See [authentication](authentication.md), [CORS](cors.md), [rate limits and bans](protection.md), [security events](security-events.md), [request limits and state](requests.md), [class-based views](views.md) and [access logging](logging.md).
 
 (security-headers)=
 ## Security headers

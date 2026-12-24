@@ -6,6 +6,9 @@ and `def` handlers.
 
 To require a login, see [Authentication and permissions](authentication.md).
 
+To record refused requests, failed logins and bans, see
+[security events](security-events.md).
+
 To let pages of other sites read responses, see [CORS](cors.md). It is no
 protection against [forged requests](cors-and-csrf).
 

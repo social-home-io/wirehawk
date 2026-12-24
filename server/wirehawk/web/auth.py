@@ -5,11 +5,12 @@ from __future__ import annotations
 import inspect
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from ._fields import is_async_callable, is_token, valid_field_value
 from .exceptions import HTTPException, HTTPForbidden, HTTPUnauthorized
 from .keys import RequestKey
+from .security import emit
 
 if TYPE_CHECKING:
     from .request import AsyncRequest, Request, SyncRequest
@@ -70,17 +71,37 @@ class AuthConfig[P]:
     async def _check_async(self, request: AsyncRequest, permissions: frozenset[str]) -> None:
         """Let ``request`` pass with its principal stored, or raise."""
         verify = cast("Callable[[AsyncRequest], Awaitable[P | None]]", self.verify)
-        principal = self._accept(request, await verify(request))
+        try:
+            principal = self._accept(request, await verify(request))
+        except Exception as exc:
+            _emit_refusal(request, "authentication", exc)
+            raise
+        emit(request, "authentication", "allowed", "verified")
         if permissions:
             authorize = cast("Callable[[AsyncRequest, P, frozenset[str]], Awaitable[bool]]", self.authorize)
-            _require(await authorize(request, principal, permissions))
+            try:
+                _require(await authorize(request, principal, permissions))
+            except Exception as exc:
+                _emit_refusal(request, "authorization", exc)
+                raise
+            emit(request, "authorization", "allowed", "permitted")
 
     def _check_sync(self, request: SyncRequest, permissions: frozenset[str]) -> None:
         verify = cast("Callable[[SyncRequest], P | None]", self.verify)
-        principal = self._accept(request, verify(request))
+        try:
+            principal = self._accept(request, verify(request))
+        except Exception as exc:
+            _emit_refusal(request, "authentication", exc)
+            raise
+        emit(request, "authentication", "allowed", "verified")
         if permissions:
             authorize = cast("Callable[[SyncRequest, P, frozenset[str]], bool]", self.authorize)
-            _require(authorize(request, principal, permissions))
+            try:
+                _require(authorize(request, principal, permissions))
+            except Exception as exc:
+                _emit_refusal(request, "authorization", exc)
+                raise
+            emit(request, "authorization", "allowed", "permitted")
 
     def _accept(self, request: Request, principal: P | None) -> P:
         from .response import StreamResponse  # import cycle
@@ -99,6 +120,18 @@ def _require(allowed: object) -> None:
         raise _wrong_result("authorize", allowed, "a bool")
     if not allowed:
         raise HTTPForbidden()
+
+
+def _emit_refusal(request: Request, kind: Literal["authentication", "authorization"], exc: Exception) -> None:
+    """Report what kept the request from its handler: a verdict, also as an HTTP error of its own, or a failure."""
+    if not isinstance(exc, HTTPException) or exc.status >= 500:
+        emit(request, kind, "error", "check_failed")
+    elif kind == "authentication" and isinstance(exc, HTTPUnauthorized):
+        emit(request, kind, "denied", "unauthenticated")
+    elif kind == "authorization" and isinstance(exc, HTTPForbidden):
+        emit(request, kind, "denied", "forbidden")
+    else:
+        emit(request, kind, "denied", "refused")
 
 
 def _wrong_result(name: str, result: Any, expected: str) -> TypeError:

@@ -121,6 +121,7 @@ views
 authentication
 cors
 protection
+security-events
 logging
 defaults
 ```
