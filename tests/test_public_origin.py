@@ -398,3 +398,12 @@ async def test_through_two_real_proxies(serve) -> None:
                 assert edge.get(url, headers=headers).text.startswith("https://app.example https://app.example/x ")
                 # Around the edge: only the inner proxy's entry is there.
                 assert edge.get(url, headers=dict(FORWARDED)).status_code == 400
+                # The inner proxy must preserve ambiguity for the application to reject.
+                for name, value in FORWARDED:
+                    fields = "".join(f"{k}: {v}\r\n" for k, v in [*headers.items(), (name, value)])
+                    with socket.create_connection(("127.0.0.1", proxy.server.addresses[0].port), timeout=5) as conn:
+                        conn.sendall(f"GET /x HTTP/1.1\r\nHost: inner\r\n{fields}\r\n".encode())
+                        with conn.makefile("rb") as response:
+                            assert response.readline().startswith(b"HTTP/1.1 400 ")
+                    combined = {**headers, name: f"{value}, {value}"}
+                    assert edge.get(url, headers=combined).status_code == 400

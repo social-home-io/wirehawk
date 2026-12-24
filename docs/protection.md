@@ -158,8 +158,9 @@ Further proxies between the edge and the server must pass both on unchanged, and
 address they were called from to `X-Forwarded-For`
 (`$proxy_add_x_forwarded_for`). They must not set `X-Forwarded-Proto` to their
 own `$scheme`: that is the connection from the edge. A
-[`ProxyResponse`](proxying.md) does this right if the edge is in its
-application's `trusted_proxies`. With two proxies:
+[`ProxyResponse`](proxying.md) preserves every line of both headers when the
+edge is in its application's `trusted_proxies`. This lets the server reject
+repeated values when it reads the public origin. With two proxies:
 
 ```python
 config = ServerConfig(trusted_proxies=["10.0.0.0/8"], proxy_hops=2, forwarded_origin=True)
