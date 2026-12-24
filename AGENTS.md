@@ -89,8 +89,8 @@ streaming and context-manager behaviour.
 
 ## Feature and flag design
 
-Design new and changed features and flags for real production use, not only for the case
-that prompted them. Apply the points below where they fit the change.
+When adding or changing features and flags, consider how people will configure, use and
+operate them in production. Apply the points below where they fit the change.
 
 - Make the common case short and convenient, with a default that is safe to keep. Advanced
   needs may take more configuration.
@@ -105,7 +105,7 @@ that prompted them. Apply the points below where they fit the change.
 - Consider how the feature behaves in the deployments it targets, such as behind a proxy,
   with several workers or during a restart. Decide what happens when something it depends
   on is slow, full or unavailable, and make failures visible to operators.
-- Show realistic examples that users can adapt for production, not only the smallest call.
+- Show realistic examples that users can adapt for production.
 
 ## Hardened server configuration
 
