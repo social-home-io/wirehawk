@@ -44,6 +44,7 @@ The profile can't know your proxies, users or sites, so it doesn't guess:
 | [Proxy trust](behind-a-reverse-proxy) | No forwarding header is believed | `trusted_proxies`, `proxy_hops` |
 | [Public origin](public-origin) | That of the connection | `public_origin` or `forwarded_origin` |
 | [Authentication](authentication.md) | **All routes are open** | `Application(auth=...)` |
+| [Networks of a route](route-networks) | Clients from any address can call it | `networks=[...]` on the route |
 | [CORS](cors.md) | No other origin can read responses | `Application(cors=...)` |
 | [Login limits and bans](protection.md) | **Guesses are not limited** | `LoginProtection`, `AsyncBanMiddleware` or `SyncBanMiddleware` |
 
@@ -288,7 +289,7 @@ and the later ones don't run.
 | 4 | [CORS preflights](cors.md) are answered | 403, 404, 405 |
 | 5 | Middlewares, in the order of the list: put the bans first | 403 for a banned client |
 | 6 | A route for the path and method | 404, 405 |
-| 7 | The guard: `verify`, with the login limits in it, then `authorize` | 401, 429, 403 |
+| 7 | The guard: the [`networks`](route-networks) of the route, then `verify`, with the login limits in it, then `authorize` | 403 for another network; 401, 429, 403 |
 | 8 | The handler checks the query and reads the body | 400, 413 |
 | 9 | The `Origin` of a WebSocket, when the handler accepts it | 403 |
 
@@ -300,6 +301,9 @@ yet, and the CORS headers. So a script of an allowed origin can read the status 
 
 - A ban doesn't stop preflights or refused paths: they are answered before the
   middlewares, and reach no code of yours but the hooks.
+- The `networks` of a route are checked before the login, also on `public` routes and
+  without an `AuthConfig`. A client from elsewhere gets a 403, and `verify` doesn't
+  run, so nothing counts as a failed login. Preflights are answered before that.
 - Bodies up to `ServerLimits.inline_body_limit` (256 KiB) are received before step 3.
   Larger ones are held back until the handler reads them, so a client without
   credentials can't make the server take in more than the buffers.
