@@ -986,7 +986,7 @@ class RouteUpdate(RouteMethods):
     existing ones in the order in which dynamic patterns are tried.
 
     The same in blocking and ``asyncio`` code, from any thread: publishing
-    neither blocks nor awaits. An update is used once.
+    is synchronous and can wait for another update. An update is used once.
     """
 
     __slots__ = ("_added", "_done", "_removed", "_router")

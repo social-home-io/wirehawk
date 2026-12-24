@@ -451,7 +451,11 @@ class Server:
         still running after ``timeout`` seconds are cancelled (``TimeoutError``).
         """
         self._claim_routes()
-        hooks = self._loop_thread = _LoopThread(self.config.execution.loop_factory)
+        try:
+            hooks = self._loop_thread = _LoopThread(self.config.execution.loop_factory)
+        except BaseException:
+            self._release_routes()
+            raise
         log_bridge: _core.Bridge | None = None
 
         async def startup() -> None:

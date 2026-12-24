@@ -704,3 +704,15 @@ def test_second_server_cannot_replace_runtime_checks():
             second._claim_routes()
     finally:
         first._release_routes()
+
+
+def test_threaded_loop_failure_releases_route_validator():
+    def unavailable():
+        raise RuntimeError("loop unavailable")
+
+    app = Application(runtime_routes=True)
+    app.add_route("GET", "/", ok)
+    execution = ExecutionConfig(mode=THREADED, loop_factory=unavailable)
+    with pytest.raises(RuntimeError, match="loop unavailable"):
+        SyncServer(app, ServerConfig(execution=execution)).start()
+    assert app.router._check is None
