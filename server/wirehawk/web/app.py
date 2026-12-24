@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Awaitable, Callable, Collection, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from ipaddress import IPv4Network, IPv6Network
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, cast, overload
 
 from ._prepare import ResponsePrepareHook
@@ -16,15 +15,12 @@ from .keys import AppKey, AppState
 from .listener import Listener
 from .login import LoginProtection
 from .middleware import MiddlewareFunc
-from .routing import Handler, Route, RouteDecorators, RouteDef, Router
+from .routing import Route, RouteMethods, Router, RouteUpdate
 from .security import SecurityEvent, SecurityEvents
-from .static import StaticFiles
-from .view import View
 
 if TYPE_CHECKING:
     from ._prepare import ResponsePrepare
     from .server import AsyncServer, SyncServer
-    from .signed_links import SignedLinks
 
 __all__ = ["Application", "LifecycleHook", "ResponsePrepareHook"]
 
@@ -33,7 +29,7 @@ LifecycleHook = Callable[["Application"], Awaitable[None] | None]
 T = TypeVar("T")
 
 
-class Application(RouteDecorators):
+class Application(RouteMethods):
     """A web application.
 
     Handlers may be ``async def`` (receive :class:`~wirehawk.web.AsyncRequest`)
@@ -63,6 +59,7 @@ class Application(RouteDecorators):
         login_protection: LoginProtection | None = None,
         on_security_event: Callable[[SecurityEvent], None] | None = None,
         request_context: bool = False,
+        runtime_routes: bool = False,
     ) -> None:
         check_cors(cors)
         check_auth(auth)
@@ -87,7 +84,7 @@ class Application(RouteDecorators):
         self._security_events = None if on_security_event is None else SecurityEvents(on_security_event)
         self._request_context = request_context
         self.config = config or ServerConfig()
-        self.router = Router()
+        self.router = Router(runtime_routes=runtime_routes)
         self.middlewares: list[MiddlewareFunc] = list(middlewares)
         self.on_startup: list[LifecycleHook] = []
         self.on_shutdown: list[LifecycleHook] = []
@@ -148,6 +145,14 @@ class Application(RouteDecorators):
         return self._request_context
 
     @property
+    def runtime_routes(self) -> bool:
+        """Whether routes can be added and removed while the server runs (:meth:`update_routes`).
+
+        ``False``, the default: the routes are fixed once the server started.
+        """
+        return self.router.runtime_routes
+
+    @property
     def state(self) -> AppState:
         """Application-wide shared state (database pools, caches, ...), keyed by :class:`AppKey` or ``str``.
 
@@ -186,183 +191,16 @@ class Application(RouteDecorators):
     __iter__ = None
 
     # ------------------------------------------------------------ routes
-    def add_route(
-        self,
-        method: str,
-        path: str,
-        handler: Handler,
-        *,
-        name: str | None = None,
-        max_body_size: int | None = None,
-        body_read_timeout: float | None = None,
-        write_timeout: float | None = None,
-        cors: CORSConfig | None = None,
-        public: bool = False,
-        permissions: Collection[str] = (),
-        networks: NetworksOption = None,
-        signed: SignedLinks | None = None,
-    ) -> Route:
-        """Register ``handler``; ``max_body_size`` caps the route's request bodies.
+    def _add(self, route: Route) -> Route:
+        return self.router.add(route)
 
-        ``None`` (the default) keeps the server's ``ServerLimits.max_body_size``;
-        0 means unlimited. The cap may be higher or lower than the server's.
+    def update_routes(self) -> RouteUpdate:
+        """Add and remove routes in one step: ``with app.update_routes() as update:`` (see :class:`RouteUpdate`).
 
-        ``body_read_timeout`` and ``write_timeout`` (seconds) replace the
-        server's ``ServerTimeouts.body_read`` and ``ServerTimeouts.write`` for
-        the route; a request or response may set its own
-        (:meth:`Request.set_body_read_timeout`, :attr:`StreamResponse.write_timeout`).
-
-        ``cors`` replaces the application's :attr:`cors` for the route.
-
-        If the application has an :attr:`auth` config, a ``public`` route needs
-        no credentials, and ``permissions`` are what the caller must have.
-
-        ``networks``: only clients whose :attr:`Request.client_ip` is in one of
-        them may call the route, ``public`` or not. A :class:`NetworkList` can
-        change at runtime. ``None``: the application's :attr:`networks`.
-
-        ``signed`` also requires a valid link of these
-        :class:`~wirehawk.web.SignedLinks`, on ``public`` routes too: without
-        one, the answer is 403 and the handler doesn't run. It is for ``GET``,
-        ``HEAD`` and views without other methods.
+        Before the server starts, for every application. While it runs, only
+        with ``Application(runtime_routes=True)``: otherwise a ``RuntimeError``.
         """
-        return self.router.add_route(
-            method,
-            path,
-            handler,
-            name=name,
-            max_body_size=max_body_size,
-            body_read_timeout=body_read_timeout,
-            write_timeout=write_timeout,
-            cors=cors,
-            public=public,
-            permissions=permissions,
-            networks=networks,
-            signed=signed,
-        )
-
-    def add_view(
-        self,
-        path: str,
-        view: type[View],
-        *,
-        name: str | None = None,
-        max_body_size: int | None = None,
-        body_read_timeout: float | None = None,
-        write_timeout: float | None = None,
-        cors: CORSConfig | None = None,
-        public: bool = False,
-        permissions: Collection[str] = (),
-        networks: NetworksOption = None,
-        signed: SignedLinks | None = None,
-    ) -> Route:
-        """Route every method at ``path`` to a :class:`~wirehawk.web.AsyncView` or :class:`~wirehawk.web.SyncView`."""
-        return self.router.add_view(
-            path,
-            view,
-            name=name,
-            max_body_size=max_body_size,
-            body_read_timeout=body_read_timeout,
-            write_timeout=write_timeout,
-            cors=cors,
-            public=public,
-            permissions=permissions,
-            networks=networks,
-            signed=signed,
-        )
-
-    def add_routes(self, routes: Iterable[RouteDef]) -> None:
-        for r in routes:
-            self.add_route(
-                r.method,
-                r.path,
-                r.handler,
-                name=r.name,
-                max_body_size=r.max_body_size,
-                body_read_timeout=r.body_read_timeout,
-                write_timeout=r.write_timeout,
-                cors=r.cors,
-                public=r.public,
-                permissions=r.permissions,
-                networks=r.networks,
-                signed=r.signed,
-            )
-
-    def _register(
-        self,
-        method: str,
-        path: str,
-        handler: Handler,
-        name: str | None,
-        *,
-        max_body_size: int | None = None,
-        body_read_timeout: float | None = None,
-        write_timeout: float | None = None,
-        cors: CORSConfig | None = None,
-        public: bool = False,
-        permissions: Collection[str] = (),
-        networks: NetworksOption = None,
-        signed: SignedLinks | None = None,
-    ) -> None:
-        self.add_route(
-            method,
-            path,
-            handler,
-            name=name,
-            max_body_size=max_body_size,
-            body_read_timeout=body_read_timeout,
-            write_timeout=write_timeout,
-            cors=cors,
-            public=public,
-            permissions=permissions,
-            networks=networks,
-            signed=signed,
-        )
-
-    def add_static(
-        self,
-        prefix: str,
-        directory: str | Path,
-        *,
-        name: str | None = None,
-        show_hidden: bool = False,
-        follow_symlinks: bool = False,
-        index: str | None = "index.html",
-        chunk_size: int | None = None,
-        write_timeout: float | None = None,
-        cors: CORSConfig | None = None,
-        public: bool = False,
-        permissions: Collection[str] = (),
-        networks: NetworksOption = None,
-        signed: SignedLinks | None = None,
-    ) -> Route:
-        """Serve files below ``directory`` at ``prefix/...`` (options: see :class:`StaticFiles`).
-
-        ``write_timeout``, ``cors``, ``public``, ``permissions``, ``networks`` and
-        ``signed`` as in :meth:`add_route`.
-        """
-        files = StaticFiles(
-            Path(directory),
-            show_hidden=show_hidden,
-            follow_symlinks=follow_symlinks,
-            index=index,
-            chunk_size=chunk_size,
-        )
-        return self.router.add(
-            Route(
-                "GET",
-                "/" + prefix.strip("/"),
-                files,
-                name,
-                prefix=True,
-                write_timeout=write_timeout,
-                cors=cors,
-                public=public,
-                permissions=permissions,
-                networks=networks,
-                signed=signed,
-            )
-        )
+        return self.router.update_routes()
 
     def url_for(self, name: str, **params: str) -> str:
         return self.router.named(name).url_for(**params)

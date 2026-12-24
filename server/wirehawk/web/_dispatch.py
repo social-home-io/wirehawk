@@ -39,7 +39,7 @@ from .exceptions import (
 from .login import BanScope
 from .request import AsyncRequest, Request, SyncRequest
 from .response import Response, StreamResponse, request_json_codec
-from .routing import AsyncRouteHandler, MatchInfo, Route, RouteMatch, SyncRouteHandler
+from .routing import AsyncRouteHandler, MatchInfo, Route, RouteMatch, SyncRouteHandler, _RouteTable
 from .security import SecurityEventKind, SecurityEventOutcome, SecurityEventReason, emit
 from .throttle import _is_refused
 from .view import AsyncView, SyncView, View, _serving_method
@@ -85,8 +85,9 @@ class _DispatchBase:
         self.prepare = ResponsePrepare.install(app, loop, self.tasks)
         #: 404/405 without middlewares go through a task only when hooks may change them.
         self.hooked = self.prepare is not None and bool(self.prepare.hooks)
-        #: Whether any route has a CORS config: only then can a request be a preflight to answer.
-        self.cors = app.cors is not None or any(route.cors is not None for route in app.router)
+        #: Whether the application has a CORS config. Without one, only the routes of the request's
+        #: table can make it a preflight to answer (``_RouteTable.cors``).
+        self.cors = app.cors is not None
         self.auth = app.auth
         #: Of the routes that have none of their own.
         self.networks = app.networks
@@ -260,7 +261,7 @@ class _DispatchBase:
                 f" ({suppressed} more suppressed)" if suppressed else "",
             )
 
-    def preflight(self, request: Request) -> Response | None:
+    def preflight(self, request: Request, table: _RouteTable) -> Response | None:
         """The answer to a CORS preflight; ``None``: not one, or its target has no CORS config.
 
         The browser asks before the actual request, without credentials: the
@@ -270,7 +271,7 @@ class _DispatchBase:
         method = requested_method(request)
         if method is None:
             return None
-        match = self.router.resolve(method, request._routing_path())
+        match = table.resolve(method, request._routing_path())
         previous = request.match_info
         # The hooks and the response's CORS headers go by the target's route.
         request.match_info = MatchInfo(match.route, match.params, match.allowed)
@@ -446,10 +447,12 @@ class AsyncDispatcher(_DispatchBase):
         if (refusal := self.refusal(request)) is not None:
             self._answer(request, refusal)
             return
-        if self.cors and (preflight := self.preflight(request)) is not None:
+        # One table for the whole request: routes that change meanwhile (runtime_routes) don't split it.
+        table = self.router._table
+        if (self.cors or table.cors) and (preflight := self.preflight(request, table)) is not None:
             self._answer(request, preflight)
             return
-        match, handler = self.router.resolve(ex.method, request._routing_path()), self.chain
+        match, handler = table.resolve(ex.method, request._routing_path()), self.chain
         if self.bans is not None and (refusal := self.banned(request, match)) is not None:
             self._answer(request, refusal)
             return
@@ -664,12 +667,14 @@ class ThreadedDispatcher(_DispatchBase):
         scope = enter_request(request) if self.request_context else None
         try:
             result: object
+            # One table for the whole request: routes that change meanwhile (runtime_routes) don't split it.
+            table = self.router._table
             if (refusal := self.refusal(request)) is not None:
                 result = refusal
-            elif self.cors and (preflight := self.preflight(request)) is not None:
+            elif (self.cors or table.cors) and (preflight := self.preflight(request, table)) is not None:
                 result = preflight
             else:
-                match = self.router.resolve(ex.method, request._routing_path())
+                match = table.resolve(ex.method, request._routing_path())
                 if self.bans is not None and (refusal := self.banned(request, match)) is not None:
                     result = refusal
                 else:
