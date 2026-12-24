@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import gc
 import hashlib
 import linecache
 import math
@@ -17,12 +18,14 @@ import socket
 import sys
 import threading
 import time
+import weakref
 import zlib
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from typing import Any
 
 import pytest
-from wirehawk import ConnectionClosedError, WebSocketClosed, WebSocketError
+from wirehawk import ConnectionClosedError, WebSocketClosed, WebSocketError, WirehawkError
 from wirehawk.client import AsyncClient, ClientConfig, SyncClient
 from wirehawk.web import Application, AsyncRequest, ServerTimeouts, SyncRequest, WebSocketConfig, WSMsgType
 from wirehawk.websocket import WebSocket, validate_close
@@ -1405,3 +1408,205 @@ def test_sync_receive_racing_close_answers_closing(serve):
             t.join(5)
             assert WSMsgType.ERROR not in got
             assert ws.exception() is None
+
+
+def ending_app() -> Application:
+    app = Application()
+
+    @app.websocket("/bye")
+    async def bye(request: AsyncRequest) -> None:
+        await (await request.websocket()).close()
+
+    @app.websocket("/echo")
+    async def echo(request: AsyncRequest) -> None:
+        async for msg in await request.websocket():
+            assert msg.type is WSMsgType.TEXT
+
+    return app
+
+
+@pytest.mark.parametrize("ends", ["close", "abort", "peer"])
+def test_a_client_keeps_only_open_websockets(serve, ends):
+    with serve(ending_app()) as srv, SyncClient(config=CFG) as c:
+        first = c.websocket(ws_url(srv, "/echo"))
+        ws = c.websocket(ws_url(srv, "/bye" if ends == "peer" else "/echo"))
+        assert c._sockets == {first, ws}
+        if ends == "peer":
+            assert ws.receive(5).type is WSMsgType.CLOSE
+        else:
+            getattr(ws, ends)()
+        assert c._sockets == {first}
+
+
+@pytest.mark.parametrize("ends", ["close", "abort", "peer"])
+async def test_a_client_keeps_only_open_websockets_async(serve, ends):
+    with serve(ending_app()) as srv:
+        async with AsyncClient(config=CFG) as c:
+            first = await c.websocket(ws_url(srv, "/echo"))
+            ws = await c.websocket(ws_url(srv, "/bye" if ends == "peer" else "/echo"))
+            assert c._sockets == {first, ws}
+            if ends == "peer":
+                assert (await ws.receive(5)).type is WSMsgType.CLOSE
+            elif ends == "close":
+                await ws.close()
+            else:
+                ws.abort()
+            assert c._sockets == {first}
+
+
+def test_websockets_that_nobody_reads_do_not_pile_up(serve):
+    """They end without a call that would tell: the client drops them from time to time."""
+    with serve(ending_app()) as srv, SyncClient(config=CFG) as c:
+        for _ in range(40):
+            ws = c.websocket(ws_url(srv, "/bye"))
+            until = time.monotonic() + 5
+            while not ws.closed:
+                assert time.monotonic() < until
+                time.sleep(0.001)
+        assert len(c._sockets) <= 17
+        ws.close()  # has ended, but now somebody tells
+        assert ws not in c._sockets
+        first = [c.websocket(ws_url(srv, "/echo")) for _ in range(40)]
+        for ws in first:
+            ws.close()
+        assert c._sockets_prune_at < 40  # not that of the burst
+
+
+async def test_websockets_that_nobody_reads_do_not_pile_up_async(serve):
+    with serve(ending_app()) as srv:
+        async with AsyncClient(config=CFG) as c:
+            for _ in range(40):
+                ws = await c.websocket(ws_url(srv, "/bye"))
+                async with asyncio.timeout(5):
+                    while not ws.closed:
+                        await asyncio.sleep(0.001)
+            assert len(c._sockets) <= 17
+            await ws.close()
+            assert ws not in c._sockets
+            first = [await c.websocket(ws_url(srv, "/echo")) for _ in range(40)]
+            for ws in first:
+                await ws.close()
+            assert c._sockets_prune_at < 40
+
+
+async def test_a_cancelled_close_lets_go(serve):
+    async with AsyncClient(config=CFG) as c:
+        peer = EchoLessPeer("silent")
+        try:
+            ws = await c.websocket(f"ws://127.0.0.1:{peer.port}/", config=WebSocketConfig(close_timeout=3))
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(0.1):
+                    await ws.close()
+            assert not c._sockets
+        finally:
+            peer.close()
+
+
+def ending_at(monkeypatch, point, end):
+    """Runs ``end()`` once while a client registers a WebSocket, as the garbage collector may do."""
+    from wirehawk.client import _base
+
+    todo = [end]
+
+    class Closed:
+        def __init__(self, attribute):
+            self.attribute = attribute
+
+        def __get__(self, ws, owner):
+            if todo:
+                todo.pop()()
+            return self.attribute.__get__(ws, owner)
+
+    if point == "prune":
+        monkeypatch.setattr(WebSocket, "closed", Closed(WebSocket.closed))
+        return
+    real = weakref.WeakMethod
+
+    def weak_method(method):
+        if todo:
+            todo.pop()()
+        return real(method)
+
+    monkeypatch.setattr(_base.weakref, "WeakMethod", weak_method)
+
+
+POINTS = pytest.mark.parametrize("point", ["prune", "add"])
+
+
+@POINTS
+def test_a_finalizer_may_end_a_websocket_while_another_one_starts_sync(serve, monkeypatch, point):
+    with serve(ending_app()) as srv, SyncClient(config=CFG) as c:
+        first, second = (c.websocket(ws_url(srv, "/echo")) for _ in range(2))
+        c._sockets_prune_at = 2
+        with monkeypatch.context() as patch:
+            ending_at(patch, point, first.abort)
+            third = c.websocket(ws_url(srv, "/echo"))
+        assert c._sockets == {second, third}
+
+
+@POINTS
+async def test_a_finalizer_may_end_a_websocket_while_another_one_starts_async(serve, monkeypatch, point):
+    with serve(ending_app()) as srv:
+        async with AsyncClient(config=CFG) as c:
+            first, second = [await c.websocket(ws_url(srv, "/echo")) for _ in range(2)]
+            c._sockets_prune_at = 2
+            with monkeypatch.context() as patch:
+                ending_at(patch, point, first.abort)
+                third = await c.websocket(ws_url(srv, "/echo"))
+            assert c._sockets == {second, third}
+
+
+def two_subprotocols() -> Application:
+    app = Application()
+
+    @app.websocket("/")
+    async def ws(request: AsyncRequest):
+        return await request.websocket(subprotocols=["a"], headers={"Sec-WebSocket-Protocol": "b"})
+
+    return app
+
+
+def test_a_server_may_choose_one_subprotocol_only_sync(serve):
+    with serve(two_subprotocols()) as srv, SyncClient(config=CFG) as c:
+        with pytest.raises(WirehawkError, match="Sec-WebSocket-Protocol in handshake response: a, b"):
+            c.websocket(ws_url(srv, "/"), subprotocols=["a", "b"])
+
+
+async def test_a_server_may_choose_one_subprotocol_only_async(serve):
+    with serve(two_subprotocols()) as srv:
+        async with AsyncClient(config=CFG) as c:
+            with pytest.raises(WirehawkError, match="Sec-WebSocket-Protocol in handshake response: a, b"):
+                await c.websocket(ws_url(srv, "/"), subprotocols=["a", "b"])
+
+
+class EndsMeanwhile:
+    """A WebSocket whose abort() by the finalizer comes together with its end in another thread."""
+
+    def __init__(self, client: Any, others: list[EndsMeanwhile]) -> None:
+        self.client, self.others, self.aborted, self._native = client, others, 0, self
+
+    def abort(self) -> None:
+        self.aborted += 1
+        for ws in self.others:
+            self.client._forget_socket(ws)
+
+
+@pytest.mark.parametrize("kind", [SyncClient, AsyncClient])
+def test_the_finalizer_ends_every_websocket(kind):
+    c = kind(config=CFG)
+    sockets: list[EndsMeanwhile] = []
+    sockets += [EndsMeanwhile(c, sockets) for _ in range(5)]
+    c._sockets = set(sockets)
+    c._abort_sockets()
+    assert [ws.aborted for ws in sockets] == [1] * 5
+    c._close_pools()
+
+
+def test_a_websocket_does_not_keep_its_client(serve):
+    with serve(ending_app()) as srv:
+        c = SyncClient(config=CFG)
+        ws = c.websocket(ws_url(srv, "/echo"))
+        with pytest.warns(ResourceWarning, match="unclosed SyncClient"):
+            del c
+            gc.collect()
+        ws.abort()

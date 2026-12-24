@@ -17,6 +17,51 @@
 
 namespace wh {
 
+// The transport of an upgraded connection that still had a read pending (it
+// watched for the peer's end): what that read gets is the first input here.
+class H1ResumedStream final : public ByteStream, public std::enable_shared_from_this<H1ResumedStream> {
+ public:
+  explicit H1ResumedStream(std::shared_ptr<Transport> t) : t_(std::move(t)) {}
+  // The pending read has ended.
+  void arrived(const asio::error_code& ec, std::string data) {
+    ec_ = ec;
+    data_ = std::move(data);
+    pending_ = false;
+    if (auto cb = std::exchange(cb_, {})) deliver(buf_, std::move(cb));
+  }
+  void read_some(asio::mutable_buffer buf, IoCallback cb) override {
+    if (pending_) {
+      buf_ = buf;
+      cb_ = std::move(cb);
+    } else if (ec_ || off_ < data_.size()) {
+      t_->io().submit([self = shared_from_this(), buf, cb = std::move(cb)]() mutable { self->deliver(buf, std::move(cb)); });
+    } else {
+      t_->read_some(buf, std::move(cb));
+    }
+  }
+  void write(const std::vector<asio::const_buffer>& bufs, IoCallback cb) override { t_->write(bufs, std::move(cb)); }
+  void close() override { t_->close(); }
+  void abort() override { t_->abort(); }
+  void shutdown(std::function<void()> done) override { t_->shutdown(std::move(done)); }
+  bool is_open() override { return t_->is_open(); }
+  IoThread& io() noexcept override { return t_->io(); }
+
+ private:
+  void deliver(asio::mutable_buffer buf, IoCallback cb) {
+    const size_t n = asio::buffer_copy(buf, asio::buffer(data_) + off_);
+    off_ += n;
+    cb(n ? asio::error_code{} : ec_, n);
+  }
+
+  const std::shared_ptr<Transport> t_;
+  bool pending_ = true;
+  asio::error_code ec_;
+  std::string data_;
+  size_t off_ = 0;
+  asio::mutable_buffer buf_;
+  IoCallback cb_;
+};
+
 namespace {
 // Read buffer: small while idle (memory per keep-alive connection), grown
 // on demand for large heads/uploads, shrunk again between requests.
@@ -442,6 +487,12 @@ void H1ServerConn::on_read(const asio::error_code& ec, size_t n) {
       return;
     }
     on_linger_read(ec, n);
+    return;
+  }
+  // watch_peer() started this read, then the connection became a WebSocket. It
+  // must learn the end too, also if stop() closed the connection meanwhile.
+  if (auto stream = std::exchange(resumed_, {})) {
+    stream->arrived(ec, std::string(rbuf_.get() + rend_, n));
     return;
   }
   if (phase_ == Phase::closed) return;
@@ -1309,12 +1360,16 @@ void H1ServerConn::upgrade_websocket(H1Exchange* ex, Headers headers, WsOptions 
   write_deadline_.cancel();
   t_->set_write_progress(nullptr);  // the WebSocket keeps its own write timeout
   std::string leftover(rbuf_.get() + rbeg_, rend_ - rbeg_);
-  rbeg_ = rend_ = 0;
+  std::shared_ptr<ByteStream> stream = t_;
+  if (reading_)
+    stream = resumed_ = std::make_shared<H1ResumedStream>(t_);  // the read goes on behind rend_
+  else
+    rbeg_ = rend_ = 0;
   auto head_ptr = std::make_shared<std::string>(std::move(head));
   auto self = shared_from_this();
   opts.is_client = false;
   std::vector<asio::const_buffer> bufs{asio::buffer(*head_ptr)};
-  auto do_upgrade = [self, head_ptr, leftover = std::move(leftover), opts, cb = std::move(cb)](
+  auto do_upgrade = [self, head_ptr, stream = std::move(stream), leftover = std::move(leftover), opts, cb = std::move(cb)](
                         const asio::error_code& ec, size_t) mutable {
     if (self->cur_) {
       self->release_exchange(*self->cur_, "connection upgraded");
@@ -1326,7 +1381,7 @@ void H1ServerConn::upgrade_websocket(H1Exchange* ex, Headers headers, WsOptions 
       cb(nullptr, Error::make(ErrorKind::closed, "handshake write failed"));
       return;
     }
-    auto ws = WebSocket::create(self->t_, opts, std::move(leftover));
+    auto ws = WebSocket::create(std::move(stream), opts, std::move(leftover));
     auto core = self->core_;
     auto conn = std::make_shared<H1WsConnection>(core);
     conn->io = self->io;
@@ -1334,7 +1389,7 @@ void H1ServerConn::upgrade_websocket(H1Exchange* ex, Headers headers, WsOptions 
     core->replace(self->id, conn);  // the session now answers for this connection
     ws->set_keepalive(conn);
     auto id = self->id;
-    ws->set_on_close([core, id] { core->remove(id); });
+    ws->add_on_close([core, id] { core->remove(id); });
     bool shutting = self->shutting_down_ || core->draining.load();
     cb(ws, {});
     ws->start();

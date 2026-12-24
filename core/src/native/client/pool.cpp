@@ -1061,7 +1061,8 @@ RequestHandlePtr Pool::websocket(ClientRequest req, WsOptions opts, WsConnectCb 
                                                  r.extensions = std::move(ext);
                                                  if (r.response) {
                                                    for (auto& [k, v] : r.response->headers)
-                                                     if (iequals(k, "sec-websocket-protocol")) r.subprotocol = v;
+                                                     if (iequals(k, "sec-websocket-protocol"))
+                                                       r.subprotocol += (r.subprotocol.empty() ? "" : ", ") + v;
                                                  }
                                                  // RFC 6455 4.1: the server selects one token.
                                                  if (!err && !r.subprotocol.empty() && !is_token(r.subprotocol)) {

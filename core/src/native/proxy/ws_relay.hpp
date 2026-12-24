@@ -1,0 +1,26 @@
+// wirehawk core: joins two WebSocket sessions, on the I/O threads.
+#pragma once
+
+#include <functional>
+#include <memory>
+
+#include "websocket/websocket.hpp"
+
+namespace wh {
+
+// Pass every message of `a` on to `b` and the reverse, until both sessions
+// have ended. Each session keeps its own pings, limits and compression. If
+// one side sends messages faster than the other takes them, reading from it
+// pauses.
+//
+// The close code and reason of one side go to the other one. A side that ends
+// without a close frame of its peer (a lost connection, a broken protocol, an
+// abort) leaves the other one in the same way: that one is dropped, once the
+// messages before were written. While our side closes `a` or `b`, the other one
+// is closed with 1001, and dropped if the first one ends without an answer.
+//
+// Nobody else may receive from the sessions meanwhile. To stop early, abort
+// both. Thread-safe; `done` runs exactly once, on an I/O thread.
+void relay_websockets(std::shared_ptr<WebSocket> a, std::shared_ptr<WebSocket> b, std::function<void()> done);
+
+}  // namespace wh

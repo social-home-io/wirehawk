@@ -59,6 +59,7 @@ from wirehawk.web import (
     SyncWebSocket,
     View,
     WebSocket,
+    WebSocketConfig,
 )
 from wirehawk.web.middleware import AsyncHandler, SyncHandler
 
@@ -111,7 +112,7 @@ def proxied(client: Client, sync_client: SyncClient, async_client: AsyncClient) 
     """One class for both forms: it takes either client."""
     ProxyResponse(sync_client, "http://up", path="/a", set_headers={"X-User": "1"}, remove_headers=("Cookie",))
     ProxyResponse(async_client, URL.parse("http://up"), set_headers=[("X-User", "1")], timeout=Timeout(read=None))
-    ProxyResponse(client, "http://up", timeout=None)
+    ProxyResponse(client, "http://up", timeout=None, websocket=WebSocketConfig(max_message_size=0))
     ProxyResponse("http://up", client)  # type: ignore[arg-type]
     return ProxyResponse(client, "http://up", timeout=5)
 

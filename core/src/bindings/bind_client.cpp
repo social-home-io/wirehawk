@@ -425,10 +425,10 @@ void init_client(nb::module_& m) {
       .def("websocket", [](PoolPtr pool, const std::string& scheme, const std::string& host, uint16_t port,
                            const std::string& target, nb::handle headers, const RequestOptions& o,
                            wh::WsOptions ws, std::shared_ptr<Bridge> b, nb::handle fut,
-                           const std::vector<std::string>& connect_to) {
+                           const std::vector<std::string>& connect_to, std::shared_ptr<wh::ForwardBody> forward) {
         auto req = build("GET", scheme, host, port, target, headers, nb::none(), o, connect_to);
         auto f = ref(fut);
-        return pool->websocket(std::move(req), ws, [b, f](wh::WsConnectResult r, wh::Error e) {
+        auto h = pool->websocket(std::move(req), ws, [b, f](wh::WsConnectResult r, wh::Error e) {
           b->post([f, r = std::move(r), e = std::move(e)] {
             settle(f->get(), [&] {
               // Nobody awaits a cancelled connect: close the session it produced.
@@ -442,29 +442,36 @@ void init_client(nb::module_& m) {
             });
           });
         });
+        if (forward) forward->bind(h);
+        return h;
       }, nb::arg("scheme"), nb::arg("host"), nb::arg("port"), nb::arg("target"), nb::arg("headers"),
          nb::arg("options"), nb::arg("ws_options"), nb::arg("bridge"), nb::arg("future"),
-         nb::arg("connect_to") = std::vector<std::string>(),
+         nb::arg("connect_to") = std::vector<std::string>(), nb::arg("forward").none() = nb::none(),
          nb::sig("def websocket(self, scheme: str, host: str, port: int, target: str, headers: " WH_HEADERS
                  ", options: RequestOptions, ws_options: WsOptions, bridge: Bridge, future: "
-                 WH_FUTURE("tuple[WebSocket, Response, str, str]") ", connect_to: collections.abc.Sequence[str] = ...) "
-                 "-> RequestHandle"))
+                 WH_FUTURE("tuple[WebSocket, Response, str, str]") ", connect_to: collections.abc.Sequence[str] = ..., "
+                 "forward: ForwardBody | None = None) -> RequestHandle"),
+         "``forward``: cancel the handshake when the peer of its exchange goes away.")
       .def("websocket_sync", [](PoolPtr pool, const std::string& scheme, const std::string& host, uint16_t port,
                                 const std::string& target, nb::handle headers, const RequestOptions& o,
-                                wh::WsOptions ws, const std::vector<std::string>& connect_to) {
+                                wh::WsOptions ws, const std::vector<std::string>& connect_to,
+                                std::shared_ptr<wh::ForwardBody> forward) {
         auto req = build("GET", scheme, host, port, target, headers, nb::none(), o, connect_to);
         auto slot = std::make_shared<wh::SyncSlot<WsResult>>();
         auto h = pool->websocket(std::move(req), ws, [slot](wh::WsConnectResult r, wh::Error e) {
           slot->set(WsResult{std::move(r), std::move(e)});
         });
+        if (forward) forward->bind(h);
         WsResult r = wait_or_cancel(slot, h);
         if (r.err && (!r.r.response || r.r.response->status == 101)) raise_error(r.err);
         return ws_result_to_py(r.r);
       }, nb::arg("scheme"), nb::arg("host"), nb::arg("port"), nb::arg("target"), nb::arg("headers"),
          nb::arg("options"), nb::arg("ws_options"), nb::arg("connect_to") = std::vector<std::string>(),
+         nb::arg("forward").none() = nb::none(),
          nb::sig("def websocket_sync(self, scheme: str, host: str, port: int, target: str, "
                  "headers: " WH_HEADERS ", options: RequestOptions, ws_options: WsOptions, "
-                 "connect_to: collections.abc.Sequence[str] = ...) -> tuple[WebSocket, Response, str, str]"))
+                 "connect_to: collections.abc.Sequence[str] = ..., forward: ForwardBody | None = None) "
+                 "-> tuple[WebSocket, Response, str, str]"))
       .def("resolve", [](PoolPtr pool, const std::string& host, double timeout, std::shared_ptr<Bridge> b,
                          nb::handle fut) {
         auto f = ref(fut);

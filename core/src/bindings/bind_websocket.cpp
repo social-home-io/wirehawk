@@ -1,5 +1,6 @@
 // WebSocket sessions (shared by the server and the client).
 #include "bind_common.hpp"
+#include "proxy/ws_relay.hpp"
 #include "websocket/websocket.hpp"
 
 #include <nanobind/stl/optional.h>
@@ -197,6 +198,21 @@ void init_websocket(nb::module_& m) {
         done_sync([&](wh::WebSocket::DoneCb cb) { ws->close(code, std::move(reason), std::move(cb)); });
       }, nb::arg("code"), nb::arg("reason"))
       .def("abort", [](WsPtr ws) { ws->abort(); });
+
+  m.def("relay_websockets", [](WsPtr a, WsPtr b, std::shared_ptr<Bridge> bridge, nb::handle fut) {
+    auto f = ref(fut);
+    wh::relay_websockets(std::move(a), std::move(b), [bridge, f] {
+      post_settle(bridge, f, [](nb::handle fu) { settle_error(fu, {}, [] { return nb::none(); }); });
+    });
+  }, nb::arg("a"), nb::arg("b"), nb::arg("bridge"), nb::arg("future"),
+     nb::sig("def relay_websockets(a: WebSocket, b: WebSocket, bridge: Bridge, future: " WH_FUTURE("None") ") -> None"),
+     "Pass messages and the closing on in both directions; the future is done once both sessions have ended.");
+  m.def("relay_websockets_sync", [](WsPtr a, WsPtr b) {
+    auto slot = std::make_shared<wh::SyncSlot<wh::Error>>();
+    wh::relay_websockets(std::move(a), std::move(b), [slot] { slot->set({}); });
+    wait_slot(slot);
+  }, nb::arg("a"), nb::arg("b"), nb::sig("def relay_websockets_sync(a: WebSocket, b: WebSocket) -> None"),
+     "Blocking :func:`relay_websockets`.");
 }
 
 }  // namespace whpy

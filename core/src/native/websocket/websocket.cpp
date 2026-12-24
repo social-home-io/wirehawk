@@ -316,7 +316,9 @@ void WebSocket::arm_ping() {
 }
 
 void WebSocket::do_read() {
-  if (reading_ || state_ == State::closed) return;
+  // A message delivered by process() may ask for the next one: that may be in
+  // rbuf_ already, and what is left there must not wait for new bytes.
+  if (reading_ || processing_ || state_ == State::closed) return;
   if (inbox_full()) return;  // backpressure until receive()
   reading_ = true;
   auto self = shared_from_this();
@@ -349,6 +351,15 @@ void WebSocket::on_read(const asio::error_code& ec, size_t n) {
 }
 
 bool WebSocket::process() {
+  if (processing_) return true;  // the caller further up goes on
+  struct Scope {  // also if a callback throws
+    bool& flag;
+    ~Scope() { flag = false; }
+  } scope{processing_ = true};
+  return process_frames();
+}
+
+bool WebSocket::process_frames() {
   for (;;) {
     if (state_ == State::closed) return false;
     // One read can carry many (compressed) messages: stop expanding them once
@@ -788,14 +799,18 @@ void WebSocket::close(uint16_t code, std::string reason, DoneCb done) {
       if (done) done({});
       return;
     }
-    if (!valid_close_code(code) || reason.size() > 123 || !ws::valid_utf8(reason)) {
+    // 1005: without a code, as the peer of a relayed session did it.
+    const bool bare = code == 1005 && reason.empty();
+    if ((!bare && !valid_close_code(code)) || reason.size() > 123 || !ws::valid_utf8(reason)) {
       if (done) done(Error::make(ErrorKind::invalid, "invalid close code or reason too long"));
       return;
     }
     std::string pl;
-    pl.push_back(static_cast<char>(code >> 8));
-    pl.push_back(static_cast<char>(code & 0xff));
-    pl += reason;
+    if (!bare) {
+      pl.push_back(static_cast<char>(code >> 8));
+      pl.push_back(static_cast<char>(code & 0xff));
+      pl += reason;
+    }
     self->close_sent_ = true;
     self->state_ = State::closing;
     self->close_code_ = code;
@@ -874,11 +889,7 @@ void WebSocket::finish_close(bool aborted) {
     m.reason = reason_now();
     cb(std::move(m));
   }
-  if (on_close_) {
-    auto cb = std::move(on_close_);
-    on_close_ = nullptr;
-    cb();
-  }
+  for (auto& cb : std::exchange(on_close_, {})) cb();
 }
 
 }  // namespace wh

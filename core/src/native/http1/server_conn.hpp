@@ -16,6 +16,7 @@ namespace wh {
 
 class H1Exchange;
 
+class H1ResumedStream;
 class H1ServerConn final : public ServerConnection,
                            public std::enable_shared_from_this<H1ServerConn> {
  public:
@@ -105,6 +106,7 @@ class H1ServerConn final : public ServerConnection,
   std::unique_ptr<char[]> rbuf_;
   size_t rcap_ = 0, rbeg_ = 0, rend_ = 0;
   bool reading_ = false;
+  std::shared_ptr<H1ResumedStream> resumed_;  // upgraded while a read was pending
   bool in_parse_ = false;
   bool reparse_ = false;
   bool read_eof_ = false;

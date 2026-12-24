@@ -228,6 +228,8 @@ class WebSocketOpen:
     options: _core.RequestOptions
     ws_options: _core.WsOptions
     subprotocols: Sequence[str]
+    #: Of a handshake a server passes on: ends it when the client of that server leaves.
+    forward: _core.ForwardBody | None = None
 
     @property
     def native_args(self) -> tuple[str, str, int, str, list[tuple[str, str]], _core.RequestOptions, _core.WsOptions]:
@@ -324,6 +326,7 @@ class Client:
         self._shared_default = False
         self._closed = False
         self._sockets: set[WebSocket] = set()
+        self._sockets_prune_at = 16  # drop the closed ones when there are this many
         self._socket_lock = threading.Lock()
         self._env_proxies: dict[tuple[str, str, int], ProxyConfig | None] = {}
         self._bridge: LoopBridge | None = None  # last event loop bridge (async client)
@@ -757,9 +760,19 @@ class Client:
                 ws._native.abort()
                 raise RuntimeError("client is closed")
             # The native read keeps the session alive even if the caller
-            # drops the Python wrapper. Retain open sessions until close.
-            self._sockets = {s for s in self._sockets if not s.closed}
+            # drops the Python wrapper. Retain open sessions until close. One
+            # that ends while nobody uses it any more stays until a clean-up.
+            if len(self._sockets) >= self._sockets_prune_at:  # not each time: that takes all of them
+                self._sockets -= {s for s in self._sockets.copy() if s.closed}
+                self._sockets_prune_at = 16 + len(self._sockets) * 5 // 4
             self._sockets.add(ws)
+            ws._on_end = weakref.WeakMethod(self._forget_socket)
+
+    def _forget_socket(self, ws: WebSocket) -> None:
+        # Not under _socket_lock: the garbage collector may run a finalizer that
+        # ends a WebSocket in the thread that holds it.
+        self._sockets.discard(ws)
+        self._sockets_prune_at = min(self._sockets_prune_at, 16 + len(self._sockets) * 5 // 4)
 
     def _take_sockets(self) -> set[WebSocket]:
         with self._socket_lock:
@@ -796,15 +809,32 @@ class Client:
         http_url = replace(target, scheme="https" if target.scheme == "wss" else "http")
         req_timeout = None if isinstance(timeout, UseClientDefault) else Timeout.of(timeout)
         req = Request("GET", http_url, hdrs, timeout=req_timeout)
-        pool = self._pool_for(http_url)
+        return self._handshake(req, target, subprotocols, config)
+
+    def _websocket_forward(
+        self, request: _ForwardRequest, subprotocols: Sequence[str], config: WebSocketConfig | None
+    ) -> WebSocketOpen:
+        """The handshake a server passes on: no headers, cookies or auth of this client."""
+        if self.is_closed:
+            raise RuntimeError("client is closed")
+        url = request.url
+        target = replace(url, scheme="wss" if url.scheme == "https" else "ws")
+        if subprotocols:
+            request.headers["Sec-WebSocket-Protocol"] = ", ".join(subprotocols)
+        return self._handshake(request, target, subprotocols, config)
+
+    def _handshake(
+        self, request: Request, target: URL, subprotocols: Sequence[str], config: WebSocketConfig | None
+    ) -> WebSocketOpen:
         return WebSocketOpen(
-            pool=pool,
+            pool=self._pool_for(request.url),
             target=target,
-            url=http_url,
-            headers=self._wire_headers(req),
-            options=self._options(req, False),
+            url=request.url,
+            headers=self._wire_headers(request),
+            options=self._options(request, False),
             ws_options=(config or self.config.websocket).to_native(),
             subprotocols=tuple(subprotocols),
+            forward=request.forward_body if isinstance(request, _ForwardRequest) else None,
         )
 
     # ------------------------------------------------------------ lifecycle
@@ -838,7 +868,7 @@ class Client:
         return self._pool._detach()
 
     def _abort_sockets(self) -> None:
-        for ws in self._sockets:
+        for ws in list(self._sockets):  # another thread may take one out meanwhile
             ws._native.abort()
         self._sockets.clear()
 

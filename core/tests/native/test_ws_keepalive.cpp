@@ -356,6 +356,40 @@ void test_expired_write_timeout_spares_a_closed_session() {
   CHECK_EQ(s.ws->failure().value_or(""), "connection lost");
 }
 
+// Several may ask for the end: the connection, and whoever passes messages on.
+void test_every_end_callback_runs_once() {
+  std::string ran;
+  Session s(/*ping_interval=*/0, kNever);
+  s.ws->add_on_close([&] { ran += 'a'; });
+  s.ws->add_on_close([&] { ran += 'b'; });
+  s.stream->lose_read();
+  s.turn();
+  CHECK_EQ(ran, "ab");
+  s.ws->abort();
+  s.turn();
+  CHECK_EQ(ran, "ab");
+}
+
+// Whoever takes a message throws: the session goes on, the next message included.
+void test_messages_after_a_callback_that_throws() {
+  std::string got;
+  Session s(/*ping_interval=*/0, kNever);
+  s.ws->receive([](WsMessage) { throw std::bad_alloc(); });
+  s.turn();
+  bool thrown = false;
+  try {
+    s.stream->feed(std::string_view("\x81\x81\0\0\0\0x\x81\x81\0\0\0\0y", 14));
+  } catch (const std::bad_alloc&) {
+    thrown = true;
+  }
+  CHECK(thrown);
+  s.ws->receive([&](WsMessage m) { got = m.data; });
+  s.turn();
+  CHECK(s.stream->reading());
+  if (s.stream->reading()) s.stream->feed(std::string_view("\x81\x81\0\0\0\0z", 7));
+  CHECK_EQ(got, "y");
+}
+
 }  // namespace
 
 int main() {
@@ -369,5 +403,7 @@ int main() {
   test_only_the_write_timeout_aborts_the_stream();
   test_expired_write_timeout_spares_the_next_write();
   test_expired_write_timeout_spares_a_closed_session();
+  test_every_end_callback_runs_once();
+  test_messages_after_a_callback_that_throws();
   return finish_tests("test_ws_keepalive");
 }
