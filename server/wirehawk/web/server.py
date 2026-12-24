@@ -733,7 +733,9 @@ class AsyncServer(Server):
            listener created: a file that somebody put there since stays);
         2. wait up to ``grace`` seconds (default:
            ``ServerTimeouts.shutdown_grace``) for the requests on its
-           connections; idle connections are closed at once, the others then.
+           connections; idle connections are closed at once, the others
+           then. A connection that has sent nothing yet, or not enough to
+           tell HTTP/2 from HTTP/1.1, is idle as well.
 
         Returns when the connections are gone. Does nothing for a listener
         that is stopped already, also by :meth:`stop`. A handler that came

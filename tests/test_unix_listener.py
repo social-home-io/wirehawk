@@ -729,6 +729,77 @@ def test_idle_connections_close_at_once(running: Callable[..., Running], sock_di
         tcp_idle.close()
 
 
+H2_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+
+def closed_by_peer(sock: socket.socket, within: float) -> bool:
+    """The server closed the connection: nothing more to read, in time."""
+    sock.settimeout(within)
+    try:
+        return sock.recv(1) == b""
+    except TimeoutError:
+        return False
+    except ConnectionError:
+        return True
+
+
+def test_connections_without_a_request_close_with_their_listener(
+    running: Callable[..., Running], sock_dir: Path
+) -> None:
+    """With cleartext HTTP/2 (the default) the server first reads for the HTTP/2 preface.
+
+    A peer that sent nothing or half a preface so far has no connection in the
+    registry yet. It goes with its listener all the same, not when the
+    request-header timeout is over.
+    """
+    server = running(timeouts=ServerTimeouts(request_header=60.0, shutdown_grace=DEADLINE))
+    assert server.server.config.http2.cleartext
+    path, other_path = sock_dir / "api.sock", sock_dir / "other.sock"
+    listener = server.start_unix(path)
+    server.start_unix(other_path)
+    silent = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    half = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    other_silent = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    tcp_silent = socket.create_connection(("127.0.0.1", server.port), timeout=DEADLINE)
+    try:
+        silent.connect(str(path))
+        half.connect(str(path))
+        half.sendall(H2_PREFACE[:10])
+        other_silent.connect(str(other_path))
+        assert unix_get(path)["kind"] == "unix"  # accepted after them
+        time.sleep(0.1)
+
+        started = time.monotonic()
+        server.stop_unix(listener)
+        assert time.monotonic() - started < DEADLINE / 2  # not the grace: there is no request to wait for
+        assert closed_by_peer(silent, 2.0)
+        assert closed_by_peer(half, 2.0)
+        # The other listeners keep theirs, and serve them.
+        assert not closed_by_peer(other_silent, 0.3)
+        assert not closed_by_peer(tcp_silent, 0.1)
+        for sock, kind in ((other_silent, "unix"), (tcp_silent, "ip")):
+            sock.settimeout(DEADLINE)
+            sock.sendall(b"GET /who HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            answer = b""
+            while chunk := sock.recv(4096):
+                answer += chunk
+            assert answer.startswith(b"HTTP/1.1 200 ")
+            assert json.loads(answer.partition(b"\r\n\r\n")[2])["kind"] == kind
+
+        # stop() does the same for the Unix listeners that are left.
+        waiting = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            waiting.connect(str(other_path))
+            assert unix_get(other_path)["kind"] == "unix"
+            server.call("stop")
+            assert closed_by_peer(waiting, 2.0)
+        finally:
+            waiting.close()
+    finally:
+        for sock in (silent, half, other_silent, tcp_silent):
+            sock.close()
+
+
 def test_handler_stops_its_own_listener(sock_dir: Path) -> None:
     """Allowed, but the handler waits for its own request: it gets the grace, then loses the connection."""
     app = Application()

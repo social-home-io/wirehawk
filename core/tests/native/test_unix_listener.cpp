@@ -1,6 +1,8 @@
 // Unix domain socket listeners: they come and go on a running server, their
 // requests carry the listener's id, their connections count against
 // max_connections, and the socket file is removed by its owner only.
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -57,6 +59,16 @@ struct Client {
     sockaddr_un a{};
     a.sun_family = AF_UNIX;
     std::memcpy(a.sun_path, path.data(), path.size());
+    connected = ::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0;
+  }
+  // The same over TCP, to compare.
+  explicit Client(uint16_t port) {
+    ::close(fd);
+    fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(port);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     connected = ::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0;
   }
   ~Client() { close(); }
@@ -370,6 +382,217 @@ void test_only_the_own_file_is_removed() {
   CHECK(!exists(kept));
 }
 
+// With h2c prior knowledge (the default), a plaintext connection is read for
+// the HTTP/2 preface before it is an HTTP/1.1 or HTTP/2 connection. A peer
+// that sends nothing, or half a preface, is not in the registry then, and must
+// still go with its listener, not at the request-header timeout.
+ServerConfig slow_header_config() {
+  ServerConfig cfg;
+  CHECK(cfg.http2.enabled && cfg.http2.cleartext);
+  cfg.timeouts.request_header = 30.0;  // far beyond what a test waits
+  return cfg;
+}
+
+void test_close_ends_the_sniffing_connections() {
+  TempDir dir;
+  auto engine = Engine::create(2);
+  TestServer srv(engine, slow_header_config(), who);
+  const std::string a = dir.file("a.sock"), b = dir.file("b.sock");
+  uint32_t first = 0, second = 0;
+  CHECK(!srv.server->listen_unix(spec_for(a), first));
+  CHECK(!srv.server->listen_unix(spec_for(b), second));
+
+  Client silent(a), half(a), other(b), tcp(srv.port);
+  CHECK(silent.connected && half.connected && other.connected && tcp.connected);
+  half.send("PRI * HTTP/2.0\r\n");
+  half.send("\r\nSM");  // still not all of it
+  // One that is registered, so the sniffing ones have surely been served too.
+  Client used(a);
+  CHECK_EQ(used.get(), std::to_string(first) + " :: 0");
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  CHECK_EQ(srv.server->core()->connection_count(first), size_t{1});  // the sniffing ones don't count
+
+  auto started = std::chrono::steady_clock::now();
+  close_and_wait(*srv.server, first, 5.0);
+  CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(2));  // nothing of it waits for the grace
+  CHECK(silent.closed(2000));
+  CHECK(half.closed(2000));
+  CHECK(used.closed(2000));
+
+  // The other listeners' sniffing connections are not its business.
+  CHECK(!other.closed(300));
+  CHECK(!tcp.closed(100));
+  CHECK_EQ(other.get(), std::to_string(second) + " :: 0");
+  CHECK(tcp.get().rfind("0 127.0.0.1 ", 0) == 0);
+
+  // A new listener on the path is not affected by the old one's close.
+  uint32_t third = 0;
+  CHECK(!srv.server->listen_unix(spec_for(a), third));
+  Client late(a);
+  CHECK(!late.closed(200));
+  CHECK_EQ(late.get(), std::to_string(third) + " :: 0");
+  srv.stop();
+}
+
+// Accepted, but its I/O thread has not come to it when the listener closes:
+// the close waits for it (up to the grace period), and it is closed instead of
+// served.
+void test_close_ends_a_connection_that_waits_for_its_thread() {
+  for (bool cleartext : {true, false}) {
+    TempDir dir;
+    auto engine = Engine::create(2);
+    ServerConfig cfg = slow_header_config();
+    cfg.http2.cleartext = cleartext;
+    TestServer srv(engine, cfg, who);
+    const std::string path = dir.file("a.sock");
+    uint32_t id = 0;
+    CHECK(!srv.server->listen_unix(spec_for(path), id));
+    // The listener accepts on thread 0 (see Server::listen_unix); thread 1 is busy.
+    std::promise<void> release, blocked;
+    auto released = release.get_future().share();
+    engine->at(1).submit([released, &blocked] {
+      blocked.set_value();
+      released.wait();
+    });
+    blocked.get_future().wait();
+    Client one(path), two(path);  // the threads take turns: one of them goes to thread 1
+    CHECK(one.connected && two.connected);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));  // both accepted
+
+    std::promise<void> done;
+    auto finished = done.get_future();
+    CHECK(srv.server->close_unix(id, 5.0, [&done] { done.set_value(); }));
+    CHECK(finished.wait_for(std::chrono::milliseconds(300)) == std::future_status::timeout);
+    release.set_value();
+    CHECK(finished.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    CHECK(one.closed(2000));
+    CHECK(two.closed(2000));
+    CHECK_EQ(srv.server->core()->connection_count(), size_t{0});
+    srv.stop();
+  }
+
+  // The grace period is the limit for it, too.
+  TempDir dir;
+  auto engine = Engine::create(2);
+  TestServer srv(engine, slow_header_config(), who);
+  const std::string path = dir.file("a.sock");
+  uint32_t id = 0;
+  CHECK(!srv.server->listen_unix(spec_for(path), id));
+  std::promise<void> release, blocked;
+  auto released = release.get_future().share();
+  engine->at(1).submit([released, &blocked] {
+    blocked.set_value();
+    released.wait();
+  });
+  blocked.get_future().wait();
+  Client one(path), two(path);
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  auto started = std::chrono::steady_clock::now();
+  close_and_wait(*srv.server, id, 0.3);
+  auto took = std::chrono::steady_clock::now() - started;
+  CHECK(took >= std::chrono::milliseconds(300) && took < std::chrono::seconds(3));
+  release.set_value();
+  CHECK(one.closed(2000));
+  CHECK(two.closed(2000));
+  srv.stop();
+}
+
+void test_server_stop_ends_the_sniffing_unix_connections() {
+  TempDir dir;
+  auto engine = Engine::create(2);
+  TestServer srv(engine, slow_header_config(), who);
+  const std::string path = dir.file("a.sock");
+  uint32_t id = 0;
+  CHECK(!srv.server->listen_unix(spec_for(path), id));
+  Client silent(path), half(path);
+  half.send("PRI * HTTP/2.0\r\n");
+  CHECK_EQ(Client(path).get(), std::to_string(id) + " :: 0");
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  srv.stop();
+  CHECK(silent.closed(2000));
+  CHECK(half.closed(2000));
+}
+
+// Listeners come and go for as long as the server runs: nothing may be left
+// of one that is closed, however its connections ended.
+void test_nothing_is_kept_of_a_closed_listener() {
+  TempDir dir;
+  auto engine = Engine::create(2);
+  auto held = std::make_shared<Held>();
+  TestServer srv(engine, slow_header_config(), [held](std::shared_ptr<Exchange> ex) {
+    if (ex->head.target == "/hold")
+      held->take(std::move(ex));
+    else
+      who(std::move(ex));
+  });
+  auto& core = *srv.server->core();
+  const std::string path = dir.file("a.sock"), kept_path = dir.file("kept.sock");
+  uint32_t kept = 0;
+  CHECK(!srv.server->listen_unix(spec_for(kept_path), kept));
+  CHECK_EQ(core.listener_count(), size_t{1});
+
+  uint32_t last = 0;
+  for (int i = 0; i < 20; ++i) {
+    uint32_t id = 0;
+    CHECK(!srv.server->listen_unix(spec_for(path), id));
+    CHECK(id > last);
+    last = id;
+    CHECK_EQ(core.listener_count(), size_t{2});
+    Client used(path), silent(path);
+    CHECK_EQ(used.get(), std::to_string(id) + " :: 0");
+    close_and_wait(*srv.server, id, 5.0);
+    CHECK_EQ(core.listener_count(), size_t{1});
+    CHECK(used.closed(2000));
+    CHECK(silent.closed(2000));
+  }
+
+  // Also when the grace period ended first: the connection is still
+  // registered then, and leaves later without bringing the listener back.
+  uint32_t id = 0;
+  CHECK(!srv.server->listen_unix(spec_for(path), id));
+  Client busy(path);
+  busy.send("GET /hold HTTP/1.1\r\nHost: x\r\n\r\n");
+  CHECK(wait_for([&] { return held->size() == 1; }));
+  close_and_wait(*srv.server, id, 0.1);
+  CHECK_EQ(core.listener_count(), size_t{1});
+  CHECK_EQ(core.connection_count(id), size_t{0});
+  CHECK(busy.closed(2000));
+  held->answer();
+  CHECK(wait_for([&] { return core.connection_count() == 0; }));
+  CHECK_EQ(core.listener_count(), size_t{1});
+  // Never open, or closed long ago: nothing is created by asking.
+  CHECK(core.hold(id) == nullptr);
+  CHECK(core.hold(9999) == nullptr);
+  CHECK_EQ(core.connection_count(9999), size_t{0});
+  CHECK_EQ(core.listener_count(), size_t{1});
+
+  CHECK_EQ(Client(kept_path).get(), std::to_string(kept) + " :: 0");
+  srv.stop();
+}
+
+// The server is dropped while it runs, and its engine with it: whatever I/O
+// thread the next connection was meant for, and in whatever order the threads
+// go, the accept that still waits must not touch one that is gone already.
+void test_dropped_with_an_accept_that_waits() {
+  for (int requests = 0; requests < 4; ++requests) {
+    TempDir dir;
+    auto engine = Engine::create(4);
+    TestServer srv(engine, {}, who);
+    const std::string path = dir.file("a.sock");
+    uint32_t id = 0;
+    CHECK(!srv.server->listen_unix(spec_for(path), id));
+    // Each one moves the waiting accept on to the next thread.
+    for (int i = 0; i < requests; ++i) CHECK_EQ(Client(path).get(), std::to_string(id) + " :: 0");
+    // The clients are gone: only the accept is left.
+    CHECK(wait_for([&] { return srv.server->connection_count() == 0; }));
+    engine->stop();  // nothing runs any more: the listener cannot close its socket on its thread
+    srv.server.reset();
+    CHECK(!exists(path));
+    srv.engine.reset();
+    engine.reset();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -387,5 +610,15 @@ int main() {
   test_paths_in_the_way();
   std::fprintf(stderr, "[only the own file is removed]\n");
   test_only_the_own_file_is_removed();
+  std::fprintf(stderr, "[close ends the sniffing connections]\n");
+  test_close_ends_the_sniffing_connections();
+  std::fprintf(stderr, "[close ends a connection that waits for its thread]\n");
+  test_close_ends_a_connection_that_waits_for_its_thread();
+  std::fprintf(stderr, "[server stop ends the sniffing unix connections]\n");
+  test_server_stop_ends_the_sniffing_unix_connections();
+  std::fprintf(stderr, "[nothing is kept of a closed listener]\n");
+  test_nothing_is_kept_of_a_closed_listener();
+  std::fprintf(stderr, "[dropped with an accept that waits]\n");
+  test_dropped_with_an_accept_that_waits();
   return finish_tests("test_unix_listener");
 }

@@ -613,8 +613,11 @@ A failed start leaves no file behind and the server as it was.
 removes the file at once, then waits up to `grace` seconds (default
 `ServerTimeouts.shutdown_grace`) for the requests on the listener's
 connections. Idle connections close at once, WebSockets get a close frame
-(1001), and connections still open after `grace` are closed. It returns when
-they are gone. Lifecycle hooks do not run: they belong to the server. Calling
+(1001), and connections still open after `grace` are closed. A connection
+that has sent nothing yet is idle, too: also while the server still reads its
+first bytes to tell HTTP/2 from HTTP/1.1 (`HTTP2Config.cleartext`), and when it
+was accepted just before the stop. None of them stays until
+`ServerTimeouts.request_header` is over. It returns when they are gone. Lifecycle hooks do not run: they belong to the server. Calling
 it again, or after `stop()`, does nothing. A handler that came in on the
 listener may stop it, but waits for its own request then: it gets the whole
 `grace` and loses its connection.

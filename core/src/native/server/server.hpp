@@ -30,12 +30,30 @@ class ServerConnection {
   uint32_t listener = 0;
 };
 
+class ServerCore;
+
+// A connection that a Unix listener accepted and that is not registered yet:
+// it waits for its I/O thread or is in the h2c preface sniff. The listener's
+// close waits for these as well (ServerCore::hold). Gone with its last copy.
+struct ListenerHold {
+  ListenerHold(std::shared_ptr<ServerCore> c, uint32_t l, uint64_t k) : core(std::move(c)), listener(l), key(k) {}
+  ~ListenerHold();
+  ListenerHold(const ListenerHold&) = delete;
+  ListenerHold& operator=(const ListenerHold&) = delete;
+  const std::shared_ptr<ServerCore> core;
+  const uint32_t listener;
+  const uint64_t key;
+};
+
 // What a connection holds from its admission, before any handshake, until it is
 // gone: handed from the listener to the handshake and from there to the
 // registry (ServerCore::add), never taken a second time. Copies share the slots.
 struct ConnectionSlots {
   ConnectionLimiter::SlotPtr total;  // null without a limit
   ClientLimiter::SlotPtr client;     // null without a limit for this client
+  // Unix listeners only: until the connection is registered or closed, see
+  // ListenerHold. ServerCore::add() lets go of it.
+  std::shared_ptr<ListenerHold> pending;
 };
 
 class ServerCore : public std::enable_shared_from_this<ServerCore> {
@@ -60,7 +78,7 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   // either in stop()'s shutdown broadcast or refused here. `always` registers
   // it regardless (HTTP/3: the listener's own stop shuts it down). `slots`
   // are held until the connection is removed. A connection of a Unix listener
-  // (`c->listener`) is refused as well once that listener drains.
+  // (`c->listener`) is refused as well once that listener drains or is gone.
   [[nodiscard]] bool add(const std::shared_ptr<ServerConnection>& c, ConnectionSlots slots, bool always = false);
   void remove(uint64_t id);
   // Let `c` answer for the registered connection `id` (an HTTP/1.1
@@ -68,24 +86,46 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   void replace(uint64_t id, const std::shared_ptr<ServerConnection>& c);
   // Registered connections: not the accepted sockets that wait for a busy I/O
   // thread, nor those in a TLS handshake or h2c preface sniff. `connections`
-  // counts all of them, too. With `listener`: those of that Unix listener only.
+  // counts all of them, too. With `listener`: those of that Unix listener only
+  // (0 once its close is done, whatever is left of them).
   size_t connection_count(uint32_t listener = 0);
   // Shut the connections down; with `listener`, those of that Unix listener only.
   void broadcast(bool force, uint32_t listener = 0);
 
   // Called (on some I/O thread) whenever the registry becomes empty while the
   // server drains. With `listener`: whenever that Unix listener, once it
-  // drains, has no connection left.
+  // drains, has no connection left, registered or held (ListenerHold). No-op
+  // for a listener that is not open (any more).
   void set_idle_callback(std::function<void()> cb, uint32_t listener = 0);
-  // The Unix listener `listener` was closed: add() takes no more connections of it.
+
+  // The life of a Unix listener here: open_listener() when it is bound,
+  // drain_listener() when it is closed, forget_listener() when its close is
+  // done. Nothing is kept of it afterwards: what it accepted and still comes
+  // late (add(), hold(), watch()) is refused like that of a draining one.
+  void open_listener(uint32_t listener);
+  // add(), hold() and watch() take no more connections of it, and those in the
+  // h2c preface sniff are closed (each on its own I/O thread): they have no
+  // request yet that a grace period would be for.
   void drain_listener(uint32_t listener);
+  void forget_listener(uint32_t listener);
+  // The Unix listeners that are open or drain.
+  size_t listener_count();
+  // For a connection that `listener` just accepted. Null: the listener is
+  // closed, close the socket.
+  [[nodiscard]] std::shared_ptr<ListenerHold> hold(uint32_t listener);
+  // `t` is the transport of the held connection, to close with the listener.
+  // False: the listener is closed, close `t`.
+  [[nodiscard]] bool watch(const ListenerHold& hold, const std::shared_ptr<Transport>& t);
+  // Idle in the sense of set_idle_callback(); with 0: no registered connection.
+  bool idle(uint32_t listener);
 
   // Start serving an accepted socket (runs on the socket's I/O thread).
   // `slots` were taken when it was accepted; no limit is checked here.
   void serve_tcp(IoThread& io, tcp::socket sock, const tcp::endpoint& peer, std::shared_ptr<TlsContext> tls,
                  ConnectionSlots slots);
   // The same for a connection that the Unix listener `listener` accepted;
-  // `fd` is the connected socket, which this takes over.
+  // `fd` is the connected socket, which this takes over. Closed at once if
+  // the listener was closed since the accept (`slots.pending` tells).
   void serve_unix(IoThread& io, int fd, uint32_t listener, ConnectionSlots slots);
 
  private:
@@ -101,13 +141,17 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
     ConnectionSlots slots;
     uint32_t listener = 0;
   };
-  // The connections of one Unix listener. Kept once it drains: a connection it
-  // accepted before may still ask to be added.
+  // The connections of one Unix listener, from open_listener() to forget_listener().
   struct Group {
-    size_t count = 0;
+    size_t count = 0;  // registered
     bool draining = false;
     std::function<void()> on_idle;
+    // By ListenerHold::key; the transport once watch() knows it.
+    std::unordered_map<uint64_t, std::weak_ptr<Transport>> pending;
+    bool idle() const { return draining && count == 0 && pending.empty(); }
   };
+  friend struct ListenerHold;
+  void release(const ListenerHold& hold);
   std::unordered_map<uint64_t, Entry> conns_;
   std::unordered_map<uint32_t, Group> groups_;
   std::atomic<uint64_t> next_id_{1};
