@@ -118,7 +118,7 @@ Before a request such as a `PUT`, or one with a JSON body, the browser asks for
 permission: an `OPTIONS` request with `Origin` and
 `Access-Control-Request-Method`. The server looks up the route for the method
 asked for and answers with that route's config. No handler and no middleware
-runs, so a middleware that requires a login doesn't get in the way: browsers
+runs, so a middleware or an [`AuthConfig`](authentication.md) that requires a login doesn't get in the way: browsers
 send preflights without credentials.
 
 | Answer | |

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Collection, Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, cast, overload
 
 from ._prepare import ResponsePrepareHook
+from .auth import AuthConfig, check_auth
 from .config import ServerConfig
 from .cors import CORSConfig, check_cors
 from .keys import AppKey, AppState
@@ -52,9 +53,12 @@ class Application(RouteDecorators):
         config: ServerConfig | None = None,
         middlewares: Iterable[MiddlewareFunc] = (),
         cors: CORSConfig | None = None,
+        auth: AuthConfig[Any] | None = None,
     ) -> None:
         check_cors(cors)
+        check_auth(auth)
         self._cors = cors
+        self._auth = auth
         self.config = config or ServerConfig()
         self.router = Router()
         self.middlewares: list[MiddlewareFunc] = list(middlewares)
@@ -77,6 +81,11 @@ class Application(RouteDecorators):
     def cors(self) -> CORSConfig | None:
         """Which other web origins may read responses (``None``: no CORS); a route's ``cors`` replaces it."""
         return self._cors
+
+    @property
+    def auth(self) -> AuthConfig[Any] | None:
+        """Who may call the routes that are not ``public`` (``None``: everybody may call every route)."""
+        return self._auth
 
     @property
     def state(self) -> AppState:
@@ -128,6 +137,8 @@ class Application(RouteDecorators):
         body_read_timeout: float | None = None,
         write_timeout: float | None = None,
         cors: CORSConfig | None = None,
+        public: bool = False,
+        permissions: Collection[str] = (),
     ) -> Route:
         """Register ``handler``; ``max_body_size`` caps the route's request bodies.
 
@@ -140,6 +151,9 @@ class Application(RouteDecorators):
         (:meth:`Request.set_body_read_timeout`, :attr:`StreamResponse.write_timeout`).
 
         ``cors`` replaces the application's :attr:`cors` for the route.
+
+        If the application has an :attr:`auth` config, a ``public`` route needs
+        no credentials, and ``permissions`` are what the caller must have.
         """
         return self.router.add_route(
             method,
@@ -150,6 +164,8 @@ class Application(RouteDecorators):
             body_read_timeout=body_read_timeout,
             write_timeout=write_timeout,
             cors=cors,
+            public=public,
+            permissions=permissions,
         )
 
     def add_view(
@@ -162,6 +178,8 @@ class Application(RouteDecorators):
         body_read_timeout: float | None = None,
         write_timeout: float | None = None,
         cors: CORSConfig | None = None,
+        public: bool = False,
+        permissions: Collection[str] = (),
     ) -> Route:
         """Route every method at ``path`` to a :class:`~wirehawk.web.AsyncView` or :class:`~wirehawk.web.SyncView`."""
         return self.router.add_view(
@@ -172,6 +190,8 @@ class Application(RouteDecorators):
             body_read_timeout=body_read_timeout,
             write_timeout=write_timeout,
             cors=cors,
+            public=public,
+            permissions=permissions,
         )
 
     def add_routes(self, routes: Iterable[RouteDef]) -> None:
@@ -185,6 +205,8 @@ class Application(RouteDecorators):
                 body_read_timeout=r.body_read_timeout,
                 write_timeout=r.write_timeout,
                 cors=r.cors,
+                public=r.public,
+                permissions=r.permissions,
             )
 
     def _register(
@@ -198,6 +220,8 @@ class Application(RouteDecorators):
         body_read_timeout: float | None = None,
         write_timeout: float | None = None,
         cors: CORSConfig | None = None,
+        public: bool = False,
+        permissions: Collection[str] = (),
     ) -> None:
         self.add_route(
             method,
@@ -208,6 +232,8 @@ class Application(RouteDecorators):
             body_read_timeout=body_read_timeout,
             write_timeout=write_timeout,
             cors=cors,
+            public=public,
+            permissions=permissions,
         )
 
     def add_static(
@@ -222,10 +248,12 @@ class Application(RouteDecorators):
         chunk_size: int | None = None,
         write_timeout: float | None = None,
         cors: CORSConfig | None = None,
+        public: bool = False,
+        permissions: Collection[str] = (),
     ) -> Route:
         """Serve files below ``directory`` at ``prefix/...`` (options: see :class:`StaticFiles`).
 
-        ``write_timeout`` and ``cors`` as in :meth:`add_route`.
+        ``write_timeout``, ``cors``, ``public`` and ``permissions`` as in :meth:`add_route`.
         """
         files = StaticFiles(
             Path(directory),
@@ -235,7 +263,17 @@ class Application(RouteDecorators):
             chunk_size=chunk_size,
         )
         return self.router.add(
-            Route("GET", "/" + prefix.strip("/"), files, name, prefix=True, write_timeout=write_timeout, cors=cors)
+            Route(
+                "GET",
+                "/" + prefix.strip("/"),
+                files,
+                name,
+                prefix=True,
+                write_timeout=write_timeout,
+                cors=cors,
+                public=public,
+                permissions=permissions,
+            )
         )
 
     def url_for(self, name: str, **params: str) -> str:
