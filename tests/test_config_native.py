@@ -152,6 +152,7 @@ SPECS: list[ConfigSpec] = [
             "json": "Python codec",
             "file_chunk_size": "FileResponse read size",
             "trusted_proxies": "Request.client_ip; also added to the native exempt_clients (test_trusted_proxies.py)",
+            "_trusted": "trusted_proxies, packed for _core.scan_forwarded (test_forwarded_scan.py)",
             "proxy_hops": "Request.client_ip and public_origin (test_trusted_proxies.py, test_public_origin.py)",
             "public_origin": "Request.public_origin (test_public_origin.py)",
             "forwarded_origin": "Request.public_origin (test_public_origin.py)",
