@@ -167,6 +167,7 @@ longer one of `read` and `write` applies. The server's
 | The request body is over `max_body_size` | 413 |
 | The client stopped sending its body | 408 |
 | A `CONNECT` request that opens no WebSocket | 501 |
+| The client that sends to the upstream was already closed | 500 |
 | The upstream's body breaks off, or times out | The connection or stream is aborted, so that part of a body never looks complete |
 
 Failures of the upstream are logged as warnings on `wirehawk.web`, without path
@@ -225,7 +226,7 @@ is lost, the other one is dropped without a close frame, which its peer
 sees as code 1006. If you close the client, both sides are closed with 1001.
 
 `allowed_origins` is checked before the upstream is asked: that of `websocket=`, or the
-application's if it has none. If the login behind your upstream is a cookie, set it, or let the
+application's if it has none (`{"*"}` allows every origin). If the login behind your upstream is a cookie, set it, or let the
 upstream check `Origin`, which is passed on.
 
 `on_response_prepare` hooks see the status 101 and can change the headers, but

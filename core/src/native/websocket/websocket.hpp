@@ -78,6 +78,10 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
 
   // On the I/O thread: call `cb` once, there, when the session has ended.
   void add_on_close(std::function<void()> cb) { on_close_.push_back(std::move(cb)); }
+  // On the I/O thread, after the peer's close frame: call `cb` once, there,
+  // when our answer to it was written or the session has ended, after the
+  // close timeout at the latest.
+  void when_answered(std::function<void()> cb);
   // Server side: an owner of the I/O thread (Engine) the session runs on.
   // The session owns asio timers and its stream, which must neither be used
   // nor destroyed after that thread's io_context; the application may hold

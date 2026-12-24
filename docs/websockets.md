@@ -154,11 +154,16 @@ of a user. Each message is queued whole on the connection's I/O thread
 and written as one frame: messages never interleave, and the messages of
 one sender arrive in the order it sent them.
 
+(websocket-per-socket-settings)=
 ## Per-socket settings
 
 `request.websocket(config=...)` and
 `client.websocket(url, config=...)` take a `WebSocketConfig` for that
 socket alone (otherwise `ServerConfig.websocket` / `ClientConfig.websocket`).
+On the server, a config without `allowed_origins` keeps those of
+`ServerConfig.websocket`. For an endpoint that every site may use, set
+`allowed_origins={"*"}`.
+
 The heartbeat sends a ping `ping_interval` seconds (default 20, `None`
 disables it) after the session opened and after each answered ping, and fails
 the session with close code 1011 ("keepalive ping timeout") when no pong

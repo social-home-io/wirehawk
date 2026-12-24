@@ -1,8 +1,10 @@
 // WebSocket keepalive: a pong that arrives after the ping timer expired, but
 // before its callback runs (the I/O thread was busy), and pings that wait
 // behind a write the peer does not take. The write timeout of such a write.
+// The end of a relay whose peer takes our close frame late.
 #include <future>
 
+#include "proxy/ws_relay.hpp"
 #include "test_h2_common.hpp"
 #include "websocket/websocket.hpp"
 
@@ -93,12 +95,14 @@ struct Session {
   std::shared_ptr<FakeStream> stream = std::make_shared<FakeStream>(io);
   std::shared_ptr<WebSocket> ws;
 
-  Session(double ping_interval, double ping_timeout, uint32_t max_queue = 16, double write_timeout = 0) {
+  Session(double ping_interval, double ping_timeout, uint32_t max_queue = 16, double write_timeout = 0,
+          double close_timeout = 5) {
     WsOptions opts;
     opts.ping_interval = ping_interval;
     opts.ping_timeout = ping_timeout;
     opts.max_queue = max_queue;
     opts.write_timeout = write_timeout;
+    opts.close_timeout = close_timeout;
     ws = WebSocket::create(stream, opts, "");
     ws->start();
     turn();
@@ -390,9 +394,75 @@ void test_messages_after_a_callback_that_throws() {
   CHECK_EQ(got, "y");
 }
 
+// Two sessions joined: `a` a server's, `b` a client's.
+struct Relayed {
+  int done = 0;
+  Session a;
+  std::shared_ptr<FakeStream> peer = std::make_shared<FakeStream>(a.io);  // of b
+  std::shared_ptr<WebSocket> b;
+
+  explicit Relayed(double close_timeout) : a(/*ping_interval=*/0, kNever, 16, 0, close_timeout) {
+    WsOptions opts;
+    opts.is_client = true;
+    opts.ping_interval = opts.write_timeout = 0;
+    opts.close_timeout = close_timeout;
+    b = WebSocket::create(peer, opts, "");
+    b->start();
+    relay_websockets(a.ws, b, [this] { ++done; });
+    a.turn();
+  }
+  ~Relayed() {
+    a.ws->abort();
+    b->abort();
+    a.turn();
+    if (peer->writing()) peer->complete(asio::error::operation_aborted);
+    std::weak_ptr<WebSocket> session = b;
+    b.reset();
+    a.turn();
+    if (!a.stream->writing()) CHECK(session.expired());
+  }
+};
+
+constexpr std::string_view kBye("\x88\x02\x0f\xa1", 4), kMaskedBye("\x88\x82\0\0\0\0\x0f\xa1", 8);  // 4001
+constexpr std::string_view kText("\x81\x01x", 3), kMaskedText("\x81\x81\0\0\0\0x", 7);
+
+// One side closes while a message to it is still being written. The other one
+// has answered long before our answer goes out: the relay waits for it.
+void test_a_relay_ends_after_the_answer_was_written(bool server_side, bool taken) {
+  Relayed r(taken ? kNever : 2 * kSoon);
+  auto& closing = server_side ? r.a.stream : r.peer;
+  auto& other = server_side ? r.peer : r.a.stream;
+  closing->hold = true;
+  other->feed(server_side ? kText : kMaskedText);
+  r.a.turn();
+  CHECK_EQ(closing->writes.size(), 1u);
+  closing->feed(server_side ? kMaskedBye : kBye);
+  r.a.turn();
+  CHECK_EQ(other->writes.size(), 1u);  // told at once
+  other->feed(server_side ? kBye : kMaskedBye);
+  r.a.turn();
+  CHECK_EQ(r.done, 0);
+  if (taken) {
+    closing->complete();
+    r.a.turn();
+    CHECK_EQ(closing->writes.size(), 2u);
+    CHECK_EQ(int(static_cast<uint8_t>(closing->writes.back()[0])), 0x88);
+    CHECK_EQ(r.done, 0);
+    closing->complete();
+    r.a.turn();
+  } else {  // within the close timeout
+    r.a.turn(kPast);
+  }
+  CHECK_EQ(r.done, 1);
+  CHECK_EQ(r.a.ws->close_code(), 4001);
+  CHECK_EQ(r.b->close_code(), 4001);
+}
+
 }  // namespace
 
 int main() {
+  for (bool server_side : {false, true})
+    for (bool taken : {false, true}) test_a_relay_ends_after_the_answer_was_written(server_side, taken);
   test_pong_overtakes_the_expired_timer();
   test_one_ping_waits_behind_a_stalled_write();
   test_missed_pong_closes(/*stalled=*/false);

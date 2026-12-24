@@ -38,9 +38,17 @@ class WebSocketHandshake:
         cls,
         request: Request,
         subprotocols: Sequence[str],
-        config: WebSocketConfig,
+        config: WebSocketConfig | None,
         extra_headers: Mapping[str, str] | None,
     ) -> WebSocketHandshake:
+        """Check the client's handshake and prepare the answer.
+
+        ``config``: that of this WebSocket, if it isn't the application's.
+        """
+        default = request.app.config.websocket
+        # A config that says nothing about origins, but raises a limit, must not open the server to every site.
+        origin_check = default if config is None or config.allowed_origins is None else config
+        config = config or default
         ex = request._channel.exchange
         h = request.headers
         out: list[tuple[str, str]] = []
@@ -58,9 +66,9 @@ class WebSocketHandshake:
             out.append(("Sec-WebSocket-Accept", _core.ws_accept_key(key)))
         if h.get("sec-websocket-version", "").strip() != "13":
             raise HTTPBadRequest(text="unsupported WebSocket version", headers={"Sec-WebSocket-Version": "13"})
-        if config.allowed_origins is not None:
+        if origin_check.allowed_origins is not None and "*" not in origin_check.allowed_origins:
             origins = h.get_all("origin")
-            if len(origins) > 1 or not config.origin_allowed(origins[0] if origins else None):
+            if len(origins) > 1 or not origin_check.origin_allowed(origins[0] if origins else None):
                 raise HTTPForbidden(text="WebSocket origin not allowed")
 
         subprotocol = None
