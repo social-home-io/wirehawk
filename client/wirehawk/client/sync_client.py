@@ -135,12 +135,12 @@ class SyncClient(Client):
             except ConnectError as exc:
                 if isinstance(request.content, UploadBody) and request.content.started:
                     raise
-                last = exc
                 if backoff is None:
                     backoff = self._connect_backoff()
                 delay = next(backoff, None)
                 if delay is None:
                     raise
+                last = exc.with_traceback(None)  # the traceback holds this frame, which holds "last"
                 if deadline is not None:
                     delay = min(delay, max(0.0, deadline - time.monotonic()))
                 if isinstance(request.content, UploadBody):

@@ -411,6 +411,10 @@ class AsyncWebSocket(WebSocket):
     their order. One task at a time receives.
     """
 
+    # Each method deletes its future at the end: the future holds the error, and
+    # the error's traceback the method's frame and those of its callers, which
+    # would stay until the garbage collector runs.
+
     __slots__ = ("_bridge", "_pending", "_waiting")
 
     def __init__(self, native: _core.WebSocket, bridge: LoopBridge, **kw: Any) -> None:
@@ -443,7 +447,10 @@ class AsyncWebSocket(WebSocket):
             # A concurrent receive: the native side reports the error.
             other = self._future()
             self._native.receive(self._bridge.native, other)
-            return self._note(WSMessage._from_native(await other))
+            try:
+                return self._note(WSMessage._from_native(await other))
+            finally:
+                del other
         fut = self._pending
         if fut is None:
             fut = self._pending = self._future()
@@ -469,6 +476,7 @@ class AsyncWebSocket(WebSocket):
             raise
         finally:
             self._waiting = False
+            del fut
         self._pending = None
         return self._note(WSMessage._from_native(raw))
 
@@ -487,7 +495,10 @@ class AsyncWebSocket(WebSocket):
         self._check_open()
         fut = self._future()
         self._native.send(opcode, data, self._bridge.native, fut)
-        await fut
+        try:
+            await fut
+        finally:
+            del fut
 
     async def send_text(self, data: str) -> None:
         await self._send(WSMsgType.TEXT, data)
@@ -522,20 +533,21 @@ class AsyncWebSocket(WebSocket):
         # Wake a receive() waiting in another task first (I/O-thread order):
         # it answers CLOSING, and the peer's close frame comes to the drain below.
         self._native.interrupt_receive()
+        fut = self._future()
         try:
-            fut = self._future()
             self._native.close(int(code), text, self._bridge.native, fut)
             await fut
             # Drain until the peer's close frame (bounded natively by close_timeout).
             while self._closed_msg is None:
-                drain = self._future()
-                self._native.receive(self._bridge.native, drain, drain=True)
-                msg = WSMessage._from_native(await drain)
+                fut = self._future()
+                self._native.receive(self._bridge.native, fut, drain=True)
+                msg = WSMessage._from_native(await fut)
                 if msg.type is WSMsgType.CLOSE:
                     self._closed_msg = msg
                 elif msg.type is WSMsgType.ERROR:
                     break
         finally:
+            del fut
             self._ended()
 
     def abort(self) -> None:

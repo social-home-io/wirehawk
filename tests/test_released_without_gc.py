@@ -1,0 +1,360 @@
+"""A failed operation leaves nothing behind for the garbage collector.
+
+An error refers to the frames it passed. If one of them still refers to the
+error (or to the future that holds it), the request, the caller's variables and
+the native objects stay until the garbage collector runs. An HTTP/3 server
+gives a stream back to its client only when the exchange is released.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import gc
+import logging
+import socket
+import threading
+import time
+import weakref
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import replace
+from typing import Any, cast
+
+import pytest
+from wirehawk import URL, ConnectionClosedError, WirehawkError
+from wirehawk._runtime.bridge import LoopBridge
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, Limits, RetryConfig, SyncClient, Timeout, _dns
+from wirehawk.web import (
+    Application,
+    AsyncRequest,
+    AsyncStreamResponse,
+    HTTP3Config,
+    Response,
+    SyncRequest,
+    SyncStreamResponse,
+)
+from wirehawk.web._channel import AsyncChannel
+from wirehawk.websocket import AsyncWebSocket
+
+
+class Local:
+    """What a handler or caller has in a local variable."""
+
+
+@pytest.fixture
+def no_gc(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    # pytest keeps the log records, and they their errors.
+    monkeypatch.setattr(logging.getLogger("wirehawk.web"), "disabled", True)
+    gc.collect()
+    gc.disable()
+    try:
+        yield
+    finally:
+        gc.enable()
+        gc.collect()
+
+
+def released(refs: list[weakref.ref[Local]]) -> bool:
+    until = time.monotonic() + 5
+    while any(ref() is not None for ref in refs) and time.monotonic() < until:
+        time.sleep(0.01)  # other threads may still hold them for a moment
+    return bool(refs) and all(ref() is None for ref in refs)
+
+
+class Handlers:
+    """Handlers that go on until their client has left; ``gone()`` waits until their local variables are released."""
+
+    def __init__(self) -> None:
+        self.refs: list[weakref.ref[Local]] = []
+        self.started = threading.Event()
+
+    def local(self) -> Local:
+        local = Local()
+        self.refs.append(weakref.ref(local))
+        self.started.set()
+        return local
+
+    def gone(self) -> bool:
+        return released(self.refs)
+
+    def app(self) -> Application:
+        app = Application()
+
+        async def write_async(request: AsyncRequest) -> AsyncStreamResponse:
+            local = self.local()  # noqa: F841
+            resp = AsyncStreamResponse()
+            await resp.prepare(request)
+            while True:
+                await resp.write(b"event")
+                await asyncio.sleep(0.01)
+
+        def write_sync(request: SyncRequest) -> SyncStreamResponse:
+            local = self.local()  # noqa: F841
+            resp = SyncStreamResponse()
+            resp.prepare(request)
+            while True:
+                resp.write(b"event")
+                time.sleep(0.01)
+
+        async def read_async(request: AsyncRequest) -> Response:
+            local = self.local()  # noqa: F841
+            return Response(body=await request.read())
+
+        def read_sync(request: SyncRequest) -> Response:
+            local = self.local()  # noqa: F841
+            return Response(body=request.read())
+
+        async def send_async(request: AsyncRequest) -> Any:
+            local = self.local()  # noqa: F841
+            ws = await request.websocket()
+            while True:
+                await ws.send_text("event")
+                await asyncio.sleep(0.01)
+
+        def send_sync(request: SyncRequest) -> Any:
+            local = self.local()  # noqa: F841
+            ws = request.websocket()
+            while True:
+                ws.send_text("event")
+                time.sleep(0.01)
+
+        for name, handler in list(locals().items()):
+            kind, _, form = name.partition("_")
+            if form in ("async", "sync"):
+                app.router.add_route("POST" if kind == "read" else "GET", f"/{kind}/{form}", handler)
+        return app
+
+
+FORMS = pytest.mark.parametrize("form", ["async", "sync"])
+VERSIONS = pytest.mark.parametrize("version", [HTTPVersion.HTTP_1_1, HTTPVersion.HTTP_2, HTTPVersion.HTTP_3])
+
+
+@contextmanager
+def running(serve, pki, version, handlers):
+    app = handlers.app()
+    app.config = replace(app.config, http3=HTTP3Config(max_streams_bidi=2))
+    h3 = version is HTTPVersion.HTTP_3
+    cfg = ClientConfig(
+        trust_env=False,
+        tls=pki.client_tls(),
+        http3=h3,
+        http_version=version,
+        limits=Limits(max_connections_per_host=1, pool_shards=1),
+        timeout=Timeout(10, pool=5),
+    )
+    with serve(app, tls=pki.server_tls(), http3=h3) as srv:
+        yield srv.url(host="localhost"), cfg
+
+
+@VERSIONS
+@FORMS
+def test_a_handler_whose_write_fails_is_released(serve, pki, no_gc, version, form):
+    handlers = Handlers()
+    with running(serve, pki, version, handlers) as (url, cfg), SyncClient(config=cfg) as c:
+        with c.stream("GET", f"{url}/write/{form}") as r:
+            next(r.iter_bytes())
+        assert handlers.gone()
+
+
+@FORMS
+def test_a_handler_whose_read_fails_is_released(serve, no_gc, form):
+    handlers = Handlers()
+    with serve(handlers.app()) as srv, socket.create_connection(("127.0.0.1", URL.parse(srv.url()).port)) as s:
+        s.sendall(f"POST /read/{form} HTTP/1.1\r\nHost: x\r\nContent-Length: 1000000\r\n\r\nabc".encode())
+        assert handlers.started.wait(5)
+        s.close()
+        assert handlers.gone()
+
+
+@FORMS
+def test_a_websocket_handler_whose_send_fails_is_released(serve, no_gc, form):
+    handlers = Handlers()
+    with serve(handlers.app()) as srv, SyncClient(config=ClientConfig(trust_env=False)) as c:
+        ws = c.websocket(srv.url().replace("http", "ws") + f"/send/{form}")
+        assert ws.receive_text() == "event"
+        ws.abort()
+        assert handlers.gone()
+
+
+@FORMS
+def test_http3_streams_that_are_given_up_come_back_at_once(serve, pki, no_gc, form):
+    """More of them than the connection takes, next to one that stays open."""
+    handlers = Handlers()
+    with running(serve, pki, HTTPVersion.HTTP_3, handlers) as (url, cfg), SyncClient(config=cfg) as c:
+        with c.stream("GET", f"{url}/write/{form}") as kept:
+            next(kept.iter_bytes())
+            for _ in range(5):
+                with c.stream("GET", f"{url}/write/{form}") as r:
+                    next(r.iter_bytes())
+
+
+def drop_sync(call: Callable[[], Any]) -> bool:
+    """Whether a caller's local variables are released once it dealt with the error of ``call``."""
+    refs: list[weakref.ref[Local]] = []
+
+    def caller() -> None:
+        local = Local()
+        refs.append(weakref.ref(local))
+        call()
+
+    try:
+        caller()
+    except WirehawkError:
+        pass
+    else:
+        pytest.fail("no error")
+    return released(refs)
+
+
+async def drop_async(call: Callable[[], Awaitable[Any]]) -> bool:
+    refs: list[weakref.ref[Local]] = []
+
+    async def caller() -> None:
+        local = Local()
+        refs.append(weakref.ref(local))
+        await call()
+
+    try:
+        await caller()
+    except WirehawkError:
+        pass
+    else:
+        pytest.fail("no error")
+    await asyncio.sleep(0)  # the loop still runs the callback of the operation's future
+    return released(refs)
+
+
+RETRIES = pytest.mark.parametrize("retries", [0, 2])
+
+
+def refused(port: int, retries: int) -> tuple[str, ClientConfig]:
+    cfg = ClientConfig(trust_env=False, retries=RetryConfig(connect_retries=retries, backoff_factor=0.001))
+    return f"http://127.0.0.1:{port}/", cfg
+
+
+@RETRIES
+def test_a_refused_connection_leaves_no_error_sync(refused_port, no_gc, retries):
+    url, cfg = refused(refused_port, retries)
+    with SyncClient(config=cfg) as c:
+        assert drop_sync(lambda: c.get(url))
+        assert drop_sync(lambda: c.post(url, content=iter([b"x"])))
+        assert drop_sync(lambda: c.websocket(url))
+
+
+@RETRIES
+async def test_a_refused_connection_leaves_no_error_async(refused_port, no_gc, retries):
+    url, cfg = refused(refused_port, retries)
+    async with AsyncClient(config=cfg) as c:
+        assert await drop_async(lambda: c.get(url))
+        assert await drop_async(lambda: c.post(url, content=iter([b"x"])))
+        assert await drop_async(lambda: c.websocket(url))
+
+
+RESOLVERS = pytest.mark.parametrize("own", [False, True], ids=["system", "own"])
+
+
+def unresolved(monkeypatch: pytest.MonkeyPatch, own: bool) -> ClientConfig:
+    def fail(host: str, port: int = 0) -> Any:
+        raise OSError("no such host")
+
+    monkeypatch.setattr(_dns, "_getaddrinfo", fail)
+    return ClientConfig(
+        trust_env=False, resolver=fail if own else None, address_filter=lambda host, address, port: True
+    )
+
+
+@RESOLVERS
+def test_a_failed_lookup_leaves_no_error_sync(monkeypatch, no_gc, own):
+    with SyncClient(config=unresolved(monkeypatch, own)) as c:
+        assert drop_sync(lambda: c.get("http://nowhere.test/"))
+
+
+@RESOLVERS
+async def test_a_failed_lookup_leaves_no_error_async(monkeypatch, no_gc, own):
+    async with AsyncClient(config=unresolved(monkeypatch, own)) as c:
+        assert await drop_async(lambda: c.get("http://nowhere.test/"))
+
+
+@contextmanager
+def breaking() -> Iterator[int]:
+    """A server that ends every connection in the middle of a response body."""
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+
+        def run() -> None:
+            while True:
+                try:
+                    s, _ = listener.accept()
+                except OSError:
+                    return
+                with s:
+                    s.recv(65536)
+                    s.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc")
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        yield listener.getsockname()[1]
+        listener.shutdown(socket.SHUT_RDWR)
+        thread.join(5)
+
+
+def test_a_body_that_breaks_off_leaves_no_error_sync(no_gc):
+    with breaking() as port, SyncClient(config=ClientConfig(trust_env=False)) as c:
+
+        def read() -> None:
+            with c.stream("GET", f"http://127.0.0.1:{port}/") as r:
+                for _ in r.iter_bytes():
+                    pass
+
+        assert drop_sync(read)
+
+
+async def test_a_body_that_breaks_off_leaves_no_error_async(no_gc):
+    with breaking() as port:
+        async with AsyncClient(config=ClientConfig(trust_env=False)) as c:
+
+            async def read() -> None:
+                async with c.stream("GET", f"http://127.0.0.1:{port}/") as r:
+                    async for _ in r.iter_bytes():
+                        pass
+
+            assert await drop_async(read)
+
+
+class FailingNative:
+    """An exchange or WebSocket whose operations all fail."""
+
+    closed = False
+    version = "2"
+
+    def __getattr__(self, name: str) -> Callable[..., bool]:
+        def operation(*args: Any, **kwargs: Any) -> bool:
+            for arg in args:
+                if isinstance(arg, asyncio.Future):
+                    arg.get_loop().call_soon(arg.set_exception, ConnectionClosedError("connection closed"))
+            return True
+
+        return operation
+
+
+OPERATIONS: dict[str, Callable[[AsyncChannel, AsyncWebSocket], Awaitable[Any]]] = {
+    "read": lambda channel, ws: channel.read(),
+    "start": lambda channel, ws: channel.start(200, []),
+    "write": lambda channel, ws: channel.write(b"x"),
+    "finish": lambda channel, ws: channel.finish(),
+    "respond_file": lambda channel, ws: channel.respond_file(200, [], cast(Any, None)),
+    "relay": lambda channel, ws: channel.relay(200, [], cast(Any, None)),
+    "accept_websocket": lambda channel, ws: channel.accept_websocket([], cast(Any, None)),
+    "ws_receive": lambda channel, ws: ws.receive(),
+    "ws_receive_timeout": lambda channel, ws: ws.receive(timeout=5),
+    "ws_send": lambda channel, ws: ws.send_text("x"),
+    "ws_close": lambda channel, ws: ws.close(),
+}
+
+
+@pytest.mark.parametrize("operation", OPERATIONS.values(), ids=OPERATIONS)
+async def test_every_awaited_operation_lets_go_of_its_error(no_gc, operation):
+    """The blocking classes wait in native code: no future holds their errors."""
+    bridge = LoopBridge.current()
+    native: Any = FailingNative()
+    channel, ws = AsyncChannel(native, bridge), AsyncWebSocket(native, bridge)
+    assert await drop_async(lambda: operation(channel, ws))

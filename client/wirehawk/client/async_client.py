@@ -125,6 +125,8 @@ class AsyncClient(Client):
                     except BaseException:
                         handle.cancel()  # abandon it on the wire and free its pool slot
                         raise
+                    finally:
+                        del fut  # it holds the error, whose traceback holds this frame
                 elif deadline is None:
                     native = await interceptor._send_async(self, request, stream)
                 else:
@@ -139,12 +141,12 @@ class AsyncClient(Client):
             except ConnectError as exc:
                 if isinstance(request.content, UploadBody) and request.content.started:
                     raise
-                last = exc
                 if backoff is None:
                     backoff = self._connect_backoff()
                 delay = next(backoff, None)
                 if delay is None:
                     raise
+                last = exc.with_traceback(None)  # the traceback holds this frame, which holds "last"
                 if deadline is not None:
                     delay = min(delay, max(0.0, deadline - time.monotonic()))
                 if isinstance(request.content, UploadBody):
@@ -192,6 +194,8 @@ class AsyncClient(Client):
                     except asyncio.CancelledError:
                         handle.cancel()  # ends the lookup unless another request waits for it
                         raise
+                    finally:
+                        del fut
                     answer = self._native_answer(url, addresses, asked_ns - joined_age_ns)
             elif resolver is None:
                 cache = self._dns_cache
@@ -338,6 +342,8 @@ class AsyncClient(Client):
         except asyncio.CancelledError:
             handle.cancel()
             raise
+        finally:
+            del fut
         self._check_upgrade(response)
         handshake.check_subprotocol(native_ws, protocol)
         ws = AsyncWebSocket(native_ws, bridge, subprotocol=protocol, extensions=extensions, codec=self.config.json)
