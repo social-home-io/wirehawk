@@ -116,7 +116,7 @@ the moment of the decision.
 | `kind` | `outcome` | `reason` | |
 | --- | --- | --- | --- |
 | `AUTHENTICATION` | `ALLOWED` | `VERIFIED` | [`AuthConfig.verify`](authentication.md) returned a principal |
-| | `DENIED` | `UNAUTHENTICATED` | It returned `None` or raised `HTTPUnauthorized` |
+| | `DENIED` | `UNAUTHENTICATED` | `identify` or `verify` returned `None` or raised `HTTPUnauthorized` |
 | | `DENIED` | `REFUSED` | It raised another HTTP exception below 500, such as a redirect to a login page |
 | | `ERROR` | `CHECK_FAILED` | It raised anything else, or returned something wrong |
 | | `ALLOWED` | `LOGIN_SUCCEEDED` | [`attempt.succeeded()`](login-protection) was called |
@@ -134,6 +134,12 @@ the moment of the decision.
 - One request can cause several events: `VERIFIED` comes before `PERMITTED` or
   `FORBIDDEN`. With `LoginProtection` inside `verify`, both report what they
   decided, so count `LOGIN_FAILED` or `UNAUTHENTICATED`, not all denials.
+- With [`AuthConfig.identify`](limiting-guesses), a wrong credential produces
+  `LOGIN_FAILED` before `UNAUTHENTICATED`. A successful login produces
+  `LOGIN_SUCCEEDED` before `VERIFIED`. Missing credentials produce only
+  `UNAUTHENTICATED`. A limit or ban that blocks an attempt inside the guard
+  also produces `REFUSED`. An application-wide ban stops the request before
+  the guard and produces only `BANNED`.
 - `CHECK_FAILED` includes a client that disconnects while `verify` reads the body.
 - `OUTSIDE_NETWORKS` is the only event of its request: the 403 comes before
   authentication. A client that passes the network check isn't reported for that.

@@ -47,7 +47,7 @@ The profile can't know your proxies, users or sites, so it doesn't guess:
 | [Allowed networks](route-networks) | **Every address can call the routes** | `Application(networks=...)`, `networks=...` on the route |
 | [Signed links](signed-routes) | No route needs one | `signed=links` on a route |
 | [CORS](cors.md) | No other origin can read responses | `Application(cors=...)` |
-| [Login limits and bans](login-protection) | **Guesses are not limited** | `Application(login_protection=LoginProtection(...))` and `request.login_attempt()` |
+| [Login limits and bans](login-protection) | **Guesses are not limited** | `Application(login_protection=LoginProtection(...))` with [`identify`](limiting-guesses) or `request.login_attempt()` |
 
 Your application decides who is banned and stores the bans. It also decides where to
 send [security events](security-events.md) and how long to keep client addresses.
@@ -95,6 +95,7 @@ from wirehawk.web import (
     CORSConfig,
     HardenedServerConfig,
     HTTPBadRequest,
+    LoginCredentials,
     LoginProtection,
     RateLimiter,
     Request,
@@ -113,7 +114,7 @@ class User:
 USER = RequestKey("user", User)
 protection = LoginProtection(
     networks=RateLimiter(100, 15 * 60),
-    accounts=RateLimiter(5, 15 * 60),  # for logins with a user name; tokens name none
+    accounts=RateLimiter(5, 15 * 60),  # for credentials that name an account; these tokens name none
     bans=BanList(strikes=300, window=3600),
 )
 
@@ -121,17 +122,19 @@ protection = LoginProtection(
 async def find_user(token: str) -> User | None: ...  # yours: look up a hash of the token
 
 
-async def verify(request: AsyncRequest) -> User | None:
+def bearer_token(request: Request) -> str | None:
     scheme, _, token = request.headers.get("Authorization", "").partition(" ")
-    if scheme.lower() != "bearer":
-        return None  # no credentials: nothing to count
-    with request.login_attempt(None) as attempt:
-        user = await find_user(token)
-        if user is None:
-            attempt.failed()
-        else:
-            attempt.succeeded()
-    return user
+    return token if scheme.lower() == "bearer" and token else None
+
+
+def identify(request: Request) -> LoginCredentials | None:
+    """A request with a token is a login attempt of its network; one without is only asked to log in."""
+    return None if bearer_token(request) is None else LoginCredentials()
+
+
+async def verify(request: AsyncRequest) -> User | None:
+    token = bearer_token(request)
+    return await find_user(token) if token else None  # None counts as a failed attempt
 
 
 async def authorize(request: AsyncRequest, user: User, permissions: frozenset[str]) -> bool:
@@ -154,8 +157,14 @@ app = Application(
         trusted_proxies=["192.0.2.10"],  # the address of your reverse proxy
         public_origin="https://api.example",
     ),
-    login_protection=protection,  # limits the tokens, and refuses banned clients on every route
-    auth=AuthConfig(principal=USER, verify=verify, authorize=authorize, challenges=['Bearer realm="api"']),
+    auth=AuthConfig(
+        principal=USER,
+        verify=verify,
+        authorize=authorize,
+        challenges=['Bearer realm="api"'],
+        identify=identify,  # wirehawk counts the wrong tokens around verify
+    ),
+    login_protection=protection,
     cors=CORSConfig(allowed_origins=["https://app.example"], allowed_headers=["Authorization", "Content-Type"]),
 )
 
@@ -198,6 +207,7 @@ from wirehawk.web import (
     ExecutionMode,
     HardenedServerConfig,
     HTTPBadRequest,
+    LoginCredentials,
     LoginProtection,
     RateLimiter,
     Request,
@@ -217,7 +227,7 @@ class User:
 USER = RequestKey("user", User)
 protection = LoginProtection(
     networks=RateLimiter(100, 15 * 60),
-    accounts=RateLimiter(5, 15 * 60),  # for logins with a user name; tokens name none
+    accounts=RateLimiter(5, 15 * 60),  # for credentials that name an account; these tokens name none
     bans=BanList(strikes=300, window=3600),
 )
 
@@ -225,17 +235,19 @@ protection = LoginProtection(
 def find_user(token: str) -> User | None: ...  # yours: look up a hash of the token
 
 
-def verify(request: SyncRequest) -> User | None:
+def bearer_token(request: Request) -> str | None:
     scheme, _, token = request.headers.get("Authorization", "").partition(" ")
-    if scheme.lower() != "bearer":
-        return None  # no credentials: nothing to count
-    with request.login_attempt(None) as attempt:
-        user = find_user(token)
-        if user is None:
-            attempt.failed()
-        else:
-            attempt.succeeded()
-    return user
+    return token if scheme.lower() == "bearer" and token else None
+
+
+def identify(request: Request) -> LoginCredentials | None:
+    """A request with a token is a login attempt of its network; one without is only asked to log in."""
+    return None if bearer_token(request) is None else LoginCredentials()
+
+
+def verify(request: SyncRequest) -> User | None:
+    token = bearer_token(request)
+    return find_user(token) if token else None  # None counts as a failed attempt
 
 
 def authorize(request: SyncRequest, user: User, permissions: frozenset[str]) -> bool:
@@ -259,8 +271,14 @@ app = Application(
         public_origin="https://api.example",
         execution=ExecutionConfig(mode=ExecutionMode.THREADED),
     ),
-    login_protection=protection,  # limits the tokens, and refuses banned clients on every route
-    auth=AuthConfig(principal=USER, verify=verify, authorize=authorize, challenges=['Bearer realm="api"']),
+    auth=AuthConfig(
+        principal=USER,
+        verify=verify,
+        authorize=authorize,
+        challenges=['Bearer realm="api"'],
+        identify=identify,  # wirehawk counts the wrong tokens around verify
+    ),
+    login_protection=protection,
     cors=CORSConfig(allowed_origins=["https://app.example"], allowed_headers=["Authorization", "Content-Type"]),
 )
 
@@ -289,6 +307,10 @@ if __name__ == "__main__":
 :::
 ::::
 
+`identify` and the limits stay out of the profile: only your application knows where a
+request carries its credentials, whether they name an account, and how many wrong ones
+honest clients send. Without `identify`, `verify` is called as before and nothing is counted.
+
 The limit per network also bounds how many tokens of one network are checked at the
 same time, since each check reserves an attempt until it is done. Set it above that.
 
@@ -309,7 +331,7 @@ and the later ones don't run.
 | 7 | A route for the path and method | 404, 405 |
 | 8 | The [`networks`](route-networks) of the route or else the application | 403 |
 | 9 | The [signed link](signed-routes) of a route with `signed=links` | 403 |
-| 10 | The login: `verify`, with the login limits in it, then `authorize` | 401, 429, 403 |
+| 10 | Optional `identify`, then `verify` with login limits, then `authorize` | 401, 429, 403 |
 | 11 | The handler checks the query and reads the body | 400, 413 |
 | 12 | The `Origin` of a WebSocket, when the handler accepts it | 403 |
 
@@ -330,7 +352,7 @@ yet, and the CORS headers. So a script of an allowed origin can read the status 
   others only if it says so.
 - The network check applies even to `public` routes and routes without `AuthConfig`.
   A client outside the allowed networks gets a 403 before a signed link is checked or
-  `verify` runs, so the refusal does not count as a failed login. CORS preflights are
+  `identify` or `verify` runs, so the refusal does not count as a failed login. CORS preflights are
   answered before this check.
 - Bodies up to `ServerLimits.inline_body_limit` (256 KiB) are received before step 3.
   Larger ones are held back until the handler reads them, so a client without

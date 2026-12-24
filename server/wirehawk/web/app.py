@@ -69,6 +69,11 @@ class Application(RouteDecorators):
             raise TypeError(
                 f"login_protection must be a LoginProtection or None, not {type(login_protection).__name__}"
             )
+        if auth is not None and auth.identify is not None and login_protection is None:
+            raise ValueError(
+                "AuthConfig.identify needs Application(login_protection=LoginProtection(...)): it counts the "
+                "attempts that identify opens around verify (or leave identify out)"
+            )
         if not isinstance(request_context, bool):
             raise TypeError(f"request_context must be a bool, got {type(request_context).__name__}")
         self._cors = cors

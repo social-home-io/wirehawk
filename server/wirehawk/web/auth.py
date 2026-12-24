@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable, Collection, Hashable
 from dataclasses import dataclass, field
 from ipaddress import IPv4Network, IPv6Network
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
@@ -14,9 +14,10 @@ from .keys import RequestKey
 from .security import SecurityEventKind, SecurityEventOutcome, SecurityEventReason, emit
 
 if TYPE_CHECKING:
+    from .login import LoginAttempt
     from .request import AsyncRequest, Request, SyncRequest
 
-__all__ = ["AuthConfig", "NetworkList"]
+__all__ = ["AuthConfig", "LoginCredentials", "NetworkList"]
 
 
 class NetworkList:
@@ -59,6 +60,22 @@ NetworksOption: TypeAlias = NetworkList | Collection[str | IPv4Network | IPv6Net
 CheckedNetworks: TypeAlias = NetworkList | tuple[IPv4Network | IPv6Network, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class LoginCredentials:
+    """What a request presents to log in with, as ``AuthConfig.identify`` returns it before they are verified."""
+
+    #: The key to count failed attempts by, in one spelling per account and not only for those
+    #: that exist. ``None``: the credentials name none, such as an API key, and only the client
+    #: network is limited.
+    account: Hashable | None = None
+
+    def __post_init__(self) -> None:
+        try:
+            hash(self.account)
+        except TypeError:
+            raise TypeError(f"account must be hashable, got {type(self.account).__name__}") from None
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class AuthConfig[P]:
     """Protects every route that is not ``public`` (``Application(auth=...)``).
@@ -83,6 +100,14 @@ class AuthConfig[P]:
         | Callable[[SyncRequest, P, frozenset[str]], bool]
         | None
     ) = None
+    #: What the request presents, before :attr:`verify` looks at it: :class:`LoginCredentials`, or
+    #: ``None`` if it has no credentials (answered with 401, and :attr:`verify` is not called).
+    #: With it, wirehawk runs ``request.login_attempt(credentials.account)`` around :attr:`verify`
+    #: and reports the outcome: ``None`` from :attr:`verify` is a failed login, a principal a
+    #: successful one, and anything else (an exception, a cancellation) counts as neither. It needs
+    #: ``Application(login_protection=...)``. Always a plain ``def`` that only reads the request:
+    #: it runs before the attempt is reserved, on the event loop if :attr:`verify` is ``async def``.
+    identify: Callable[[Request], LoginCredentials | None] | None = None
     #: Whether the two functions are ``async def``.
     _is_async: bool = field(init=False, repr=False, compare=False)
 
@@ -97,6 +122,14 @@ class AuthConfig[P]:
                 raise TypeError(f"authorize must be callable, got {type(self.authorize).__name__}")
             if is_async_callable(self.authorize) is not self._is_async:
                 raise TypeError("verify and authorize must both be async def or both plain def")
+        if self.identify is not None:
+            if not callable(self.identify):
+                raise TypeError(f"identify must be callable, got {type(self.identify).__name__}")
+            if is_async_callable(self.identify):
+                raise TypeError(
+                    "identify must be a plain def, also next to an async def verify: it only reads what the "
+                    "request presents, and whatever needs await belongs in verify"
+                )
         challenges = self.challenges
         if isinstance(challenges, (str, bytes)) or not isinstance(challenges, Collection):
             raise TypeError(f"challenges must be a collection of strings, got {type(challenges).__name__}")
@@ -113,7 +146,11 @@ class AuthConfig[P]:
         """Let ``request`` pass with its principal stored, or raise."""
         verify = cast("Callable[[AsyncRequest], Awaitable[P | None]]", self.verify)
         try:
-            principal = self._accept(request, await verify(request))
+            if self.identify is None:
+                principal = self._accept(request, await verify(request))
+            else:
+                with self._attempt(request) as attempt:
+                    principal = self._settle(request, attempt, await verify(request))
         except Exception as exc:
             _emit_refusal(request, SecurityEventKind.AUTHENTICATION, exc)
             raise
@@ -130,7 +167,11 @@ class AuthConfig[P]:
     def _check_sync(self, request: SyncRequest, permissions: frozenset[str]) -> None:
         verify = cast("Callable[[SyncRequest], P | None]", self.verify)
         try:
-            principal = self._accept(request, verify(request))
+            if self.identify is None:
+                principal = self._accept(request, verify(request))
+            else:
+                with self._attempt(request) as attempt:
+                    principal = self._settle(request, attempt, verify(request))
         except Exception as exc:
             _emit_refusal(request, SecurityEventKind.AUTHENTICATION, exc)
             raise
@@ -144,11 +185,34 @@ class AuthConfig[P]:
                 raise
             emit(request, SecurityEventKind.AUTHORIZATION, SecurityEventOutcome.ALLOWED, SecurityEventReason.PERMITTED)
 
+    def _attempt(self, request: Request) -> LoginAttempt:
+        """The attempt to verify what ``request`` presents in; a 401 if that is nothing."""
+        credentials = cast("Callable[[Request], LoginCredentials | None]", self.identify)(request)
+        if credentials is None:
+            raise self._unauthorized()
+        if not isinstance(credentials, LoginCredentials):
+            raise _wrong_result("identify", credentials, "LoginCredentials or None")
+        attempt = request.login_attempt(credentials.account)
+        attempt._managed = True
+        return attempt
+
+    def _settle(self, request: Request, attempt: LoginAttempt, principal: P | None) -> P:
+        """Report what ``verify`` returned. What is neither a principal nor ``None`` raises, and counts as neither."""
+        if principal is None:
+            attempt.failed()
+            raise self._unauthorized()
+        principal = self._accept(request, principal)
+        attempt.succeeded()
+        return principal
+
+    def _unauthorized(self) -> HTTPUnauthorized:
+        return HTTPUnauthorized(headers=[("WWW-Authenticate", challenge) for challenge in self.challenges])
+
     def _accept(self, request: Request, principal: P | None) -> P:
         from .response import StreamResponse  # import cycle
 
         if principal is None:
-            raise HTTPUnauthorized(headers=[("WWW-Authenticate", challenge) for challenge in self.challenges])
+            raise self._unauthorized()
         # Mistakes that would let everybody in: a forgotten await, or an error or a verdict instead of a principal.
         if isinstance(principal, (bool, HTTPException, StreamResponse)) or inspect.isawaitable(principal):
             raise _wrong_result("verify", principal, "the principal or None")

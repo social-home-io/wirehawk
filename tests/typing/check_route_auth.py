@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Hashable
 from ipaddress import IPv4Network, IPv6Network
 from typing import Any, assert_type
 
@@ -10,7 +11,11 @@ from wirehawk.web import (
     AsyncRequest,
     AsyncView,
     AuthConfig,
+    BanList,
+    LoginCredentials,
+    LoginProtection,
     NetworkList,
+    RateLimiter,
     Request,
     RequestKey,
     Response,
@@ -96,6 +101,41 @@ app.add_view("/lan-view", AView, networks=lan)
 app.add_static("/lan-static", ".", networks=lan)
 Application(networks=lan)
 Application(networks=["10.0.0.0/8"])
+
+
+def identify(request: Request) -> LoginCredentials | None:
+    token = request.headers.get("Authorization")
+    return None if token is None else LoginCredentials(account=token.partition(".")[0])
+
+
+def identify_key(request: Request) -> LoginCredentials:
+    return LoginCredentials()
+
+
+async def identify_async(request: AsyncRequest) -> LoginCredentials | None:
+    return None
+
+
+def identify_name(request: Request) -> str | None:
+    return None
+
+
+# One plain def for both forms of verify.
+protection = LoginProtection(networks=RateLimiter(20, 900), accounts=RateLimiter(5, 900), bans=BanList())
+managed_async = AuthConfig(principal=USER, verify=verify_async, challenges=["Bearer"], identify=identify)
+managed_sync = AuthConfig(principal=USER, verify=verify_sync, challenges=["Bearer"], identify=identify_key)
+assert_type(managed_async, AuthConfig[User])
+assert_type(managed_sync, AuthConfig[User])
+assert_type(managed_sync.identify, Callable[[Request], LoginCredentials | None] | None)
+assert_type(async_auth.identify, Callable[[Request], LoginCredentials | None] | None)
+Application(auth=managed_async, login_protection=protection)
+Application(auth=managed_sync, login_protection=protection)
+assert_type(LoginCredentials().account, Hashable | None)
+assert_type(LoginCredentials(account=("tenant", "ann")), LoginCredentials)
+LoginCredentials(account="ann").account = "bob"  # type: ignore[misc]
+LoginCredentials(account=["ann"])  # type: ignore[arg-type]
+AuthConfig(principal=USER, verify=verify_async, challenges=["Bearer"], identify=identify_async)  # type: ignore[arg-type]
+AuthConfig(principal=USER, verify=verify_sync, challenges=["Bearer"], identify=identify_name)  # type: ignore[arg-type]
 
 AuthConfig(principal=USER, verify=verify_sync)  # type: ignore[call-arg]
 AuthConfig(principal=USER, verify=verify_other, challenges=["Bearer"])  # type: ignore[arg-type]

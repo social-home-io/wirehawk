@@ -128,6 +128,7 @@ an `AuthConfig`, no route needs a login. To share a single resource without one,
 | `verify` | `verify(request)` returns the principal, or `None` without valid credentials |
 | `authorize` | `authorize(request, principal, permissions)` returns `True` or `False`. Needed once a route has `permissions`, and only called for those. |
 | `challenges` | The `WWW-Authenticate` values of a 401 response, which has to have at least one. Each names a scheme, such as `Bearer` or `Basic realm="files"`. |
+| `identify` | Optional. `identify(request)` says what the request presents before `verify` looks at it, and wirehawk [limits wrong guesses](limiting-guesses) around `verify`. Without it, nothing is counted unless `verify` does it. |
 
 ## Routes
 
@@ -153,6 +154,176 @@ Every route decorator, `app.websocket()`, `add_route()`, `add_view()` and
 
 A server doesn't start if a route has `permissions` that nobody would check, because
 the application has no `AuthConfig` or it has no `authorize`.
+
+(limiting-guesses)=
+## Limiting wrong guesses
+
+Anyone can send tokens or passwords to a route that needs a login until one fits.
+With `identify`, wirehawk counts the wrong ones for you. It opens a
+[login attempt](login-protection) around `verify` and reports the outcome, so
+`verify` stays what it is: it returns the principal, or `None`.
+
+`identify` only looks at the request. It returns `LoginCredentials` if the request
+presents something to verify, and `None` if it presents nothing:
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+from wirehawk.web import (
+    Application,
+    AsyncRequest,
+    AuthConfig,
+    BanList,
+    LoginCredentials,
+    LoginProtection,
+    RateLimiter,
+    Request,
+    ServerConfig,
+)
+
+
+def bearer_token(request: Request) -> str | None:
+    scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+    return token if scheme.lower() == "bearer" and token else None
+
+
+def identify(request: Request) -> LoginCredentials | None:
+    token = bearer_token(request)
+    if token is None:
+        return None  # nothing to verify: a 401 that counts nowhere
+    # Tokens such as "ada.5f2c…" name their account, others don't.
+    account, dot, _ = token.partition(".")
+    return LoginCredentials(account=account[:200].casefold()) if dot else LoginCredentials()
+
+
+async def verify(request: AsyncRequest) -> User | None:
+    token = bearer_token(request)
+    return await find_user_by_token(token) if token else None  # yours: None if the token is not valid
+
+
+app = Application(
+    config=ServerConfig(trusted_proxies=["10.0.0.0/8"]),  # so that clients are told apart behind your proxy
+    auth=AuthConfig(
+        principal=USER,
+        verify=verify,
+        authorize=authorize,
+        challenges=['Bearer realm="api"'],
+        identify=identify,
+    ),
+    login_protection=LoginProtection(
+        networks=RateLimiter(100, 15 * 60),  # wrong tokens per client network
+        accounts=RateLimiter(5, 15 * 60),  # and per account, from anywhere
+        bans=BanList(strikes=300, window=3600),
+    ),
+)
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk.web import (
+    Application,
+    AuthConfig,
+    BanList,
+    LoginCredentials,
+    LoginProtection,
+    RateLimiter,
+    Request,
+    ServerConfig,
+    SyncRequest,
+)
+
+
+def bearer_token(request: Request) -> str | None:
+    scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+    return token if scheme.lower() == "bearer" and token else None
+
+
+def identify(request: Request) -> LoginCredentials | None:
+    token = bearer_token(request)
+    if token is None:
+        return None  # nothing to verify: a 401 that counts nowhere
+    # Tokens such as "ada.5f2c…" name their account, others don't.
+    account, dot, _ = token.partition(".")
+    return LoginCredentials(account=account[:200].casefold()) if dot else LoginCredentials()
+
+
+def verify(request: SyncRequest) -> User | None:
+    token = bearer_token(request)
+    return find_user_by_token(token) if token else None  # yours: None if the token is not valid
+
+
+app = Application(
+    config=ServerConfig(trusted_proxies=["10.0.0.0/8"]),  # so that clients are told apart behind your proxy
+    auth=AuthConfig(
+        principal=USER,
+        verify=verify,
+        authorize=authorize,
+        challenges=['Bearer realm="api"'],
+        identify=identify,
+    ),
+    login_protection=LoginProtection(
+        networks=RateLimiter(100, 15 * 60),  # wrong tokens per client network
+        accounts=RateLimiter(5, 15 * 60),  # and per account, from anywhere
+        bans=BanList(strikes=300, window=3600),
+    ),
+)
+```
+
+:::
+::::
+
+An [application-wide ban](ban-scope) returns 403 before either function runs, even
+when credentials are absent. Otherwise, the two functions determine the outcome.
+
+| `identify` | `verify` | Answer | Counted |
+| --- | --- | --- | --- |
+| `None` | Not called | 401 with the `challenges` | Nothing: a client that has not logged in yet is no guess |
+| `LoginCredentials(account=...)` | `None` | 401 with the `challenges` | One failed attempt for the client network and the account, and a network strike if bans are configured |
+| `LoginCredentials()` | `None` | 401 with the `challenges` | The same for the network only: such credentials name no account, as an API key |
+| Either | A principal | The route goes on with `authorize` | Nothing: the attempt is given back. Failures before it stay. |
+| Either | Raises, or returns something else | Its HTTP error, or a 500 | Nothing: the attempt is given back |
+| Either | Not called: no attempt is left, or the network is banned | 429 with `Retry-After`, or 403 | Nothing |
+
+- The attempt is reserved before `verify` runs and held until it is done. So guesses
+  sent at the same time can't exceed the limit, and a limit also bounds how many
+  credentials of one network or account are verified at once.
+- Only `None` from `verify` is a failed login. If `verify` raises `HTTPUnauthorized`
+  itself, for example for an expired token, the client gets that response and nothing
+  is counted. Return `None` for whatever a guess looks like.
+- A failing directory, a cancelled request and a `verify` that returns something that
+  is no principal count as neither a failure nor a success.
+- `authorize` runs after the attempt is over. A 403 for a missing permission is no
+  failed login: the credentials were right.
+- Name an account in one spelling, for those that don't exist as well, and keep it
+  short. Anyone can use up the attempts of an account, so the account limit locks
+  out its owner too until it runs out: see [Protecting a login](login-protection).
+- `identify` is always a plain `def`, also next to an `async def verify`, and is
+  refused otherwise. It runs where `verify` runs, on the event loop or a worker
+  thread, before anything is reserved. So it must only read the request: no body,
+  no database, no hashing. If it raises or returns something else, the request
+  fails with a 500, and `verify` is not called.
+- `verify` must not open an attempt of its own for the request, with
+  `request.login_attempt()` or `attempt()` of the same `LoginProtection`: the failure
+  would count twice. That is a `RuntimeError`, and the request fails with a 500.
+- An application with `identify` and no `login_protection` is refused when it is created.
+
+Routes that are `public` are not verified, so nothing is counted for them either. A
+login form that issues the tokens is such a route. It opens
+[its own attempt](login-protection) with `request.login_attempt(account)` and reports
+the outcome, and shares the limits and bans with the tokens. Without `identify`,
+`verify` may do the same.
+
+The counters live in the memory of one process: with several
+[worker processes](server.md) each counts for itself, and a restart forgets them.
+Each attempt is [reported](security-events.md) as `login_failed` or
+`login_succeeded`, next to what `verify` reports.
 
 (route-networks)=
 ## Only from some networks

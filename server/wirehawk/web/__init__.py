@@ -8,7 +8,7 @@ from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocket, WebSock
 from ._prepare import ResponsePrepareHook
 from .access_log import AccessLogFormatter, format_access_log, log_safe
 from .app import Application
-from .auth import AuthConfig, NetworkList
+from .auth import AuthConfig, LoginCredentials, NetworkList
 from .config import (
     AccessLogConfig,
     CompressionConfig,
@@ -103,6 +103,7 @@ __all__ = [
     "Headers",
     "ListenConfig",
     "LoginAttempt",
+    "LoginCredentials",
     "LoginProtection",
     "MatchInfo",
     "Middleware",

@@ -91,6 +91,9 @@ with `Application(on_security_event=...)`.
 Run `python benchmarks/login_protection_bench.py` for `Application(login_protection=...)`:
 the ban check of every request with and without bans, and a login attempt.
 
+Run `python benchmarks/login_bench.py` to measure `AuthConfig` with and without
+`identify`, next to a verifier that opens the login attempt by hand.
+
 ## Checks
 
 Before pushing, run what the CI lint job runs:
