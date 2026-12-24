@@ -353,7 +353,7 @@ def test_a_short_body_ends_the_response(serve, form):
     length = {"Content-Length": "10"}
 
     @app.get("/async")
-    async def ahandler(request: AsyncRequest) -> None:
+    async def ahandler(request: AsyncRequest) -> StreamResponse:
         resp = AsyncStreamResponse(headers=length)
         await resp.prepare(request)
         await resp.write(b"short")
@@ -364,9 +364,10 @@ def test_a_short_body_ends_the_response(serve, form):
                 seen.append(type(exc))
         seen.append(request.aborted)
         done.set()
+        return resp
 
     @app.get("/sync")
-    def handler(request: SyncRequest) -> None:
+    def handler(request: SyncRequest) -> StreamResponse:
         resp = SyncStreamResponse(headers=length)
         resp.prepare(request)
         resp.write(b"short")
@@ -377,6 +378,7 @@ def test_a_short_body_ends_the_response(serve, form):
                 seen.append(type(exc))
         seen.append(request.aborted)
         done.set()
+        return resp
 
     with serve(app) as srv, SyncClient(trust_env=False, timeout=2) as c:
         with pytest.raises(WirehawkError):

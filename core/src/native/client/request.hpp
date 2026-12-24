@@ -197,9 +197,11 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   }
   // Bytes of the response arrived: wait this long for the next ones. Not while
   // the caller gets the response only after the upload: the producer decides.
-  // What arrives while the caller is slow changes nothing.
+  // What arrives while the caller is slow changes nothing. Neither does what
+  // comes before the final head (an interim response, a part of the head) while
+  // the request goes out: the server takes nothing of it that way.
   void server_spoke() {
-    if (!held_back_) arm_deadline();
+    if (!held_back_ && (!sending_ || head_delivered())) arm_deadline();
   }
   // The upload has ended: the server speaks next.
   void producer_done() { producing_ = sending_ = false; }
