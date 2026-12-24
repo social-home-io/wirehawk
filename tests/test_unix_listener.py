@@ -769,10 +769,12 @@ def test_handler_stops_its_own_listener(sock_dir: Path) -> None:
 
 async def test_cancelled_stop_still_finishes(sock_dir: Path) -> None:
     app = Application()
+    entered = asyncio.Event()
     release = asyncio.Event()
 
     @app.get("/slow")
     async def slow(request: AsyncRequest) -> Response:
+        entered.set()
         await release.wait()
         return Response(text="done")
 
@@ -783,8 +785,10 @@ async def test_cancelled_stop_still_finishes(sock_dir: Path) -> None:
         listener = await server.start_unix_listener(UnixListenConfig(path=path))
         conn = UnixConnection(path)
         await asyncio.to_thread(conn.request, "GET", "/slow")
+        # Sending the request does not mean the server has dispatched it yet.
+        await asyncio.wait_for(entered.wait(), DEADLINE)
         task = asyncio.ensure_future(server.stop_unix_listener(listener, grace=0.3))
-        await asyncio.sleep(0.05)
+        await asyncio.to_thread(wait_until, lambda: not server.unix_listeners)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
