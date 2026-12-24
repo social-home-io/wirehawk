@@ -163,14 +163,12 @@ With `identify`, wirehawk counts the wrong ones for you. It opens a
 [login attempt](login-protection) around `verify` and reports the outcome, so
 `verify` stays what it is: it returns the principal, or `None`.
 
-`identify` only looks at the request. It returns `LoginCredentials` if the request
-presents something to verify, and `None` if it presents nothing:
-
 :::{warning}
 Each verification reserves a slot until it finishes. With a network limit of
 100 and 20 recent failures, only 80 checks can run at once. Further requests
 get 429 even with valid tokens. Allow for peak concurrency across all clients
-sharing an address, including clients behind NAT.
+sharing an address. Behind NAT, one client’s recent failures also reduce
+the slots available to other clients on the same network.
 
 Use `LoginCredentials()` for bearer tokens checked on every request. Reserve
 `LoginCredentials(account=...)` for password logins. With a five-attempt
@@ -178,6 +176,9 @@ account limit, five simultaneous checks can block a sixth, and five failures
 from another network can lock out the owner for 15 minutes. Applying that
 limit to bearer tokens would also block sessions already signed in.
 :::
+
+`identify` only looks at the request. It returns `LoginCredentials` if the request
+presents something to verify, and `None` if it presents nothing:
 
 ::::{tab-set}
 

@@ -474,28 +474,36 @@ def test_signed_route_checks_link_before_login(serve, form):
     assert seen == ["/download"] and verify.calls == 1 and counted(protection) == (1, 1, 1)
 
 
-async def test_parallel_valid_bearer_tokens_use_only_network_slots():
+@pytest.mark.parametrize("form", [FORMS[0], FORMS[4]])
+async def test_parallel_valid_bearer_tokens_use_only_network_slots(serve, form):
     """The bearer example allows a burst from one account even when its password limit is five."""
     barrier = asyncio.Barrier(12)
+    threads = threading.Barrier(12, timeout=15)
 
     def network_only(request: Request) -> LoginCredentials | None:
         return LoginCredentials() if token(request) else None
 
-    async def verify(request: Request) -> str:
-        await barrier.wait()
+    def blocking(request: Request) -> str:
+        threads.wait()
+        return "ada"
+
+    async def waiting(request: Request) -> str:
+        async with asyncio.timeout(15):
+            await barrier.wait()
         return "ada"
 
     protection = LoginProtection(
         networks=RateLimiter(100, 15 * 60), accounts=RateLimiter(5, 15 * 60), bans=BanList(strikes=300, window=3600)
     )
-    auth = AuthConfig(principal=USER, verify=verify, challenges=[CHALLENGE], identify=network_only)
+    auth = AuthConfig(
+        principal=USER, verify=waiting if form.async_auth else blocking, challenges=[CHALLENGE], identify=network_only
+    )
     app = Application(auth=auth, login_protection=protection)
-    requests = [
-        make_mocked_async_request("GET", "/", bearer("ada.right"), remote="127.0.0.1", app=app) for _ in range(12)
-    ]
-    async with asyncio.timeout(5):
-        await asyncio.gather(*(auth._check_async(request, frozenset()) for request in requests))
-    assert all(request[USER] == "ada" for request in requests)
+    add(app, form, "GET", "/")
+    with serve(app, mode=form.mode, handler_threads=16) as srv:
+        async with AsyncClient(config=CFG, base_url=srv.url()) as client:
+            answers = await asyncio.gather(*(client.get("/", headers=bearer("ada.right")) for _ in range(12)))
+    assert all(answer.status_code == 200 for answer in answers)
     assert counted(protection) == (0, 0, 0)
 
 
