@@ -377,9 +377,9 @@ The `ping_timeout` clock starts when the automatic ping is due, even if a
 stalled write keeps it in the queue. Pongs received before the ping reaches
 the transport don't count, including replies to a manual `ping()`. With the
 defaults, a queued ping can therefore end the session with 1011 before the
-[write timeout](#websocket-write-timeout) expires. If the receive queue is
-full when the timer expires, wirehawk waits another `ping_timeout` because a
-pong may be waiting unread.
+[write timeout](#websocket-write-timeout) expires. If reading is paused when the
+timer expires, because the receive queue was full, wirehawk waits another
+`ping_timeout`: a pong may be waiting unread.
 
 (websocket-write-timeout)=
 ### Write timeout

@@ -584,7 +584,14 @@ std::optional<WsMessage> WebSocket::take() {
     more = paused_ && !resuming_ && roomy();
     if (more) resuming_ = true;
   }
-  if (more) on_io([self = shared_from_this()] { self->resume(); });
+  if (more) {
+    try {
+      on_io([self = shared_from_this()] { self->resume(); });
+    } catch (...) {  // no memory: the message isn't lost, and the next call tries again
+      std::lock_guard lk(inbox_mu_);
+      resuming_ = false;
+    }
+  }
   return m;
 }
 
@@ -610,6 +617,9 @@ uint64_t WebSocket::receive(RecvCb cb, bool drain) {
       std::lock_guard lk(self->inbox_mu_);
       closing = self->interrupted_ && !drain;
       if (!closing) next = self->pop_locked();
+      // A caller that has given up puts it back in its callback: until then, take() must not give that
+      // caller the message behind it.
+      if (next) ++self->putting_back_;
     }
     if (closing) {  // a local close() runs: only its drain reads
       WsMessage m;
@@ -618,7 +628,16 @@ uint64_t WebSocket::receive(RecvCb cb, bool drain) {
       return;
     }
     if (next) {
-      cb(std::move(*next));
+      {
+        struct Scope {  // also if the callback throws
+          WebSocket& ws;
+          ~Scope() {
+            std::lock_guard lk(ws.inbox_mu_);
+            --ws.putting_back_;
+          }
+        } scope{*self};
+        cb(std::move(*next));
+      }
       self->resume();
       return;
     }

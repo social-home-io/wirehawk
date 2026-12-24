@@ -207,7 +207,7 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   // them. Changed on the I/O thread alone: a read must not start because take() has made room meanwhile.
   bool paused_ = false;
   bool resuming_ = false;     // take() has asked for resume()
-  int putting_back_ = 0;      // calls of unreceive() whose message isn't in inbox_ yet
+  int putting_back_ = 0;      // messages that may come back to the front of inbox_: only receive() knows the order
   bool interrupted_ = false;  // interrupt_receive() was called
   bool full() const noexcept {
     return inbox_.size() >= opts_.max_queue || (opts_.max_queue_bytes && inbox_bytes_ >= opts_.max_queue_bytes);

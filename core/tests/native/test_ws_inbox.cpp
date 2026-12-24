@@ -144,6 +144,20 @@ void test_what_is_put_back_comes_next() {
   for (int i = 0; i < 3; ++i) CHECK_EQ(s.next(), std::to_string(i));
 }
 
+// A receive() whose caller has given up puts its message back: until then, take() must not give
+// that caller the one after it.
+void test_a_receive_that_gave_up_comes_first() {
+  Session s(numbers(3), 1024, options(16));
+  bool overtaken = false;
+  s.ws->receive([&](WsMessage m) {
+    overtaken = s.ws->take().has_value();
+    s.ws->unreceive(std::move(m));
+  });
+  s.turn();
+  CHECK(!overtaken);
+  for (int i = 0; i < 3; ++i) CHECK_EQ(s.next(), std::to_string(i));
+}
+
 void test_a_local_close_takes_the_rest() {
   Session s(numbers(3), 1024, options(16));
   CHECK_EQ(s.next(), "0");
@@ -203,6 +217,7 @@ int main() {
   test_the_bytes_count_as_well();
   test_a_queue_of_one();
   test_what_is_put_back_comes_next();
+  test_a_receive_that_gave_up_comes_first();
   test_a_local_close_takes_the_rest();
   test_messages_outlast_the_session();
   for (uint32_t max_queue : {1u, 2u, 3u, 5u}) test_no_message_is_left_behind(max_queue);
