@@ -17,7 +17,7 @@ from h2.config import H2Configuration
 from h2.connection import H2Connection
 from h2.events import DataReceived, RequestReceived, StreamEnded
 from h2.settings import SettingCodes, Settings
-from wirehawk import ReadTimeout, WriteTimeout
+from wirehawk import ReadTimeout, TotalTimeout, WriteTimeout
 from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, Limits, SyncClient, Timeout
 
 MIB = 1024 * 1024
@@ -324,17 +324,31 @@ async def test_a_response_of_a_silent_server_that_the_caller_closes_async(server
         assert server.connections == 2
 
 
-async def test_the_last_request_to_a_silent_server_is_cancelled(server: Server) -> None:
-    """Only a task can be cancelled from outside: there is no sync form."""
+def test_the_last_request_to_a_silent_server_ends_early_sync(server: Server) -> None:
     server.silent = True
+    with SyncClient(config=ONE, timeout=TIMEOUT) as c, ThreadPoolExecutor(1) as threads:
+        waiting = threads.submit(c.get, server.url + "/hang", timeout=Timeout(read=None, write=None, total=2))
+        assert server.hangs.wait(5)
+        with pytest.raises(WriteTimeout):
+            c.post(server.url + "/dead", content=bytes(10 * MIB))
+        assert isinstance(waiting.exception(), TotalTimeout)
+        assert c.get(server.url + "/").content == b"ok"
+        assert server.connections == 2
+
+
+@pytest.mark.parametrize("cancel", [True, False], ids=["cancel", "total"])
+async def test_the_last_request_to_a_silent_server_ends_early_async(server: Server, cancel: bool) -> None:
+    server.silent = True
+    timeout = Timeout(read=None, write=None, total=30 if cancel else 2)
     async with AsyncClient(config=ONE, timeout=TIMEOUT) as c:
-        waiting = asyncio.create_task(c.get(server.url + "/hang", timeout=30))
+        waiting = asyncio.create_task(c.get(server.url + "/hang", timeout=timeout))
         assert await asyncio.to_thread(server.hangs.wait, 5)
         with pytest.raises(WriteTimeout):
             await c.post(server.url + "/dead", content=bytes(10 * MIB))
-        assert not waiting.done()
-        waiting.cancel()
-        with pytest.raises(asyncio.CancelledError):
+        if cancel:
+            assert not waiting.done()
+            waiting.cancel()
+        with pytest.raises(asyncio.CancelledError if cancel else TotalTimeout):
             await waiting
         assert (await c.get(server.url + "/")).content == b"ok"
         assert server.connections == 2
