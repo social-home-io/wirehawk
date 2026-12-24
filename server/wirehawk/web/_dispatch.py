@@ -10,9 +10,8 @@ import re
 import threading
 import time
 import traceback
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable
 from concurrent.futures import Executor, Future
-from ipaddress import IPv4Network, IPv6Network
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 from wirehawk import _core
@@ -22,10 +21,11 @@ from wirehawk.json import default_codec
 from wirehawk.websocket import AsyncWebSocket, CloseCode, SyncWebSocket
 
 from ._channel import AsyncChannel, SyncChannel
+from ._error_log import ERROR_INTERVAL, _ErrorRateLimit
 from ._forwarded import forwarding_error
 from ._prepare import HookCancelled, ResponsePrepare
 from .access_log import access_log_args
-from .auth import AuthConfig
+from .auth import AuthConfig, require_network
 from .context import call_with_request, enter_request, request_scope
 from .cors import cors_policy, requested_method
 from .exceptions import (
@@ -41,6 +41,8 @@ from .routing import AsyncRouteHandler, MatchInfo, Route, SyncRouteHandler
 from .view import AsyncView, SyncView, View, _serving_method
 
 if TYPE_CHECKING:
+    from ipaddress import IPv4Network, IPv6Network
+
     from .app import Application
 
 __all__ = ["AsyncDispatcher", "ThreadedDispatcher"]
@@ -52,42 +54,6 @@ _handler_thread = threading.local()
 
 #: What ServerConfig.strict_paths refuses in a raw path: separators inside a segment, empty and dot segments.
 _AMBIGUOUS_PATH = re.compile(r"//|\\|%2[Ff]|%5[Cc]|/(?:\.|%2[Ee]){1,2}(?:/|\Z)")
-
-#: At most one "access log formatter failed" error per this many seconds.
-_FORMATTER_ERROR_INTERVAL = 60.0
-#: At most one line per reason of ServerConfig.strict_forwarded per this many seconds.
-_FORWARDED_INTERVAL = 60.0
-
-
-class _ErrorRateLimit:
-    """Lets a failure be logged at most once per ``interval``, counting the rest."""
-
-    __slots__ = ("clock", "interval", "next_report", "suppressed")
-
-    def __init__(self, interval: float, clock: Callable[[], float] = time.monotonic) -> None:
-        self.clock = clock
-        self.interval = interval
-        self.next_report = float("-inf")
-        self.suppressed = 0
-
-    def due(self) -> int | None:
-        """How many failures were suppressed before this one; ``None``: suppress this one, too."""
-        # Unlocked: racing handler threads can at worst log one extra report or miscount.
-        now = self.clock()
-        if now < self.next_report:
-            self.suppressed += 1
-            return None
-        self.next_report = now + self.interval
-        suppressed, self.suppressed = self.suppressed, 0
-        return suppressed
-
-    def report(self, exc: Exception) -> None:
-        """Log a failure of the access log formatter with its traceback."""
-        suppressed = self.due()
-        if suppressed is None:
-            return
-        more = f" ({suppressed} more failure(s) suppressed)" if suppressed else ""
-        log.error("Error in the access log formatter, line dropped%s", more, exc_info=exc)
 
 
 def _consists_of(exc: BaseException, matches: Callable[[BaseException], bool]) -> bool:
@@ -126,7 +92,7 @@ class _DispatchBase:
         self.access_log = logging.getLogger(access.logger) if access.enabled else None
         self.access_level = access.level
         self.access_formatter = access.formatter
-        self.formatter_errors = _ErrorRateLimit(_FORMATTER_ERROR_INTERVAL)
+        self.formatter_errors = _ErrorRateLimit(ERROR_INTERVAL)
 
     def refusal(self, request: Request) -> Response | None:
         """The answer to a request that no middleware or handler may see; ``None``: go on.
@@ -142,14 +108,13 @@ class _DispatchBase:
     def forwarding_error(self, request: Request) -> str | None:
         """Why ``ServerConfig.strict_forwarded`` refuses the request, which is also logged."""
         config = self.config
-        peer = request.remote_address.host
-        trusted = cast("Sequence[IPv4Network | IPv6Network]", config.trusted_proxies)
-        reason = forwarding_error(peer, request.headers, trusted, config.proxy_hops, config.forwarded_origin)
+        peer = request._channel.exchange.remote[0]
+        reason = forwarding_error(peer, request.headers, config._trusted, config.proxy_hops, config.forwarded_origin)
         if reason is None:
             return None
         limit = self.forwarding_errors.get(reason)
         if limit is None:
-            limit = self.forwarding_errors.setdefault(reason, _ErrorRateLimit(_FORWARDED_INTERVAL))
+            limit = self.forwarding_errors.setdefault(reason, _ErrorRateLimit(ERROR_INTERVAL))
         suppressed = limit.due()
         if suppressed is not None:
             more = f" ({suppressed} more suppressed)" if suppressed else ""
@@ -225,21 +190,25 @@ class _DispatchBase:
             return HTTPMethodNotAllowed(method or request.method, allowed).to_response()
         return HTTPNotFound().to_response()
 
+    def guards(self, route: Route) -> bool:
+        """Whether ``route`` has networks or needs a login. A link alone is checked where the handler runs."""
+        return route.networks is not None or (self.auth is not None and not route.public)
+
     def guard(self, request: Request, route: Route) -> AuthConfig[Any] | None:
-        """What must let ``request`` pass before the handler of ``route`` runs; ``None``: nothing.
+        """Check the route's networks, then its signed link; returns the login that must follow (``None``: none).
 
         A method that a view does not implement is a 405 before that, as one without a route.
-        The signed link that the route may need is checked here: a login attempt costs more.
+        The cheap checks come first: a client that they refuse costs no login attempt.
         """
-        auth = None if route.public else self.auth
-        signed = route.signed
-        if auth is None and signed is None:
+        if not self.guards(route) and route.signed is None:
             return None
         if _view_methods(route) is not None:
             cast("type[View]", route.handler)._handler_name(request)
-        if signed is not None:
-            signed.check(request)
-        return auth
+        if route.networks is not None:
+            require_network(request, cast("tuple[IPv4Network | IPv6Network, ...]", route.networks))
+        if route.signed is not None:
+            route.signed.check(request)
+        return None if route.public else self.auth
 
     def preflight(self, request: Request) -> Response | None:
         """The answer to a CORS preflight; ``None``: not one, or its target has no CORS config.
@@ -439,7 +408,7 @@ class AsyncDispatcher(_DispatchBase):
             if route is None:
                 self._answer(request, self.no_route(request, match.allowed))
                 return
-            if self.auth is not None and not route.public:
+            if self.guards(route):
                 handler = self._call_route
             elif not route.is_async:
                 self.workers.submit(self._run_sync, request, route)
@@ -548,7 +517,7 @@ class AsyncDispatcher(_DispatchBase):
                 response = fallback
 
     def _run_sync(self, request: AsyncRequest, route: Route) -> None:
-        """Plain handler without middlewares or a login: the whole exchange runs in the worker thread."""
+        """Plain handler without middlewares, networks or a login: the whole exchange runs in the worker thread."""
         _handler_thread.dispatcher = self
         sreq = _sync_view(request)
         start = time.perf_counter()
@@ -695,9 +664,7 @@ def _view_methods(route: Route) -> frozenset[str] | None:
 def _route_label(request: Request) -> str:
     """The route's pattern, for log lines: the path itself may hold secrets (``/join/{token}``)."""
     route = request.match_info.route
-    if route is None:
-        return "(no route)"
-    return route.path.rstrip("/") + "/{tail}" if route.prefix else route.path
+    return "(no route)" if route is None else route._label
 
 
 def _route_response(result: StreamResponse | HTTPException | None) -> StreamResponse | None:

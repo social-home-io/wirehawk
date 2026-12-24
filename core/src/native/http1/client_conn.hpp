@@ -39,6 +39,8 @@ class H1ClientConn final : public ClientConn {
   void pull_upload();
   void write_failed(Error e);
   void do_read();
+  void watch_taken();
+  double body_timeout() const;
   // Not while a write is under way: its deadline runs.
   void on_read(const asio::error_code& ec, size_t n);
   void finish_response();
@@ -47,6 +49,7 @@ class H1ClientConn final : public ClientConn {
   std::string serialize(const ClientRequest& r, Error& err);
 
   std::shared_ptr<Transport> t_;
+  std::unique_ptr<TakenWatch> taken_;  // made for the first request with a body
   std::shared_ptr<const TlsInfo> tls_;
   H1ClientOptions opts_;
   std::string remote_addr_;

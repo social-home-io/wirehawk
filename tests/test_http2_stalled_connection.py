@@ -1,0 +1,383 @@
+"""An HTTP/2 connection whose server takes nothing any more gets no new requests."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import socket
+import ssl
+import threading
+import time
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any
+
+import pytest
+from h2.config import H2Configuration
+from h2.connection import H2Connection
+from h2.events import DataReceived, RequestReceived, StreamEnded
+from h2.settings import SettingCodes, Settings
+from wirehawk import ReadTimeout, TotalTimeout, WriteTimeout
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, Limits, SyncClient, Timeout
+
+MIB = 1024 * 1024
+CONFIG = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_2)
+#: All requests share the connection, also those of the start.
+ONE = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_2, limits=Limits(max_connections=1))
+TIMEOUT = Timeout(read=0.5, write=0.5, total=10)
+
+
+class Server:
+    """Stops reading a connection at the first request for /dead. Streams /ticks until ``release``."""
+
+    tls: ssl.SSLContext | None = None
+    streams = 100  # at a time on a connection
+    silent = False  # sends nothing either once it has stopped reading
+
+    def __init__(self, listener: socket.socket) -> None:
+        self.listener = listener
+        self.url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        self.dead = threading.Event()  # /dead is there
+        self.hangs = threading.Event()  # /hang is there: it gets no answer
+        self.connections = 0
+        self.closed = threading.Semaphore(0)  # connections the client has closed
+        self.release = threading.Event()
+        self.over = threading.Event()
+
+    def run(self) -> None:
+        with contextlib.suppress(OSError):
+            while True:
+                conn, _ = self.listener.accept()
+                self.connections += 1
+                threading.Thread(target=self.serve, args=(conn,), daemon=True).start()
+
+    def serve(self, conn: socket.socket) -> None:
+        h2 = H2Connection(H2Configuration(client_side=False))
+        h2.local_settings = Settings(client=False, initial_values={SettingCodes.MAX_CONCURRENT_STREAMS: self.streams})
+        h2.initiate_connection()
+        h2.increment_flow_control_window(1 << 30)
+        paths: dict[int, bytes] = {}
+        with contextlib.suppress(OSError):
+            if self.tls:
+                conn = self.tls.wrap_socket(conn, server_side=True)
+            conn.sendall(h2.data_to_send())
+            while data := conn.recv(65536):
+                for event in h2.receive_data(data):
+                    if isinstance(event, RequestReceived):
+                        paths[event.stream_id] = dict(event.headers)[b":path"]
+                        if paths[event.stream_id] in (b"/dead", b"/moving"):
+                            h2.increment_flow_control_window(64 * MIB, event.stream_id)
+                    elif isinstance(event, DataReceived) and paths[event.stream_id] == b"/moving":
+                        time.sleep(0.004)  # 16 KiB each: slow, but not for the timeout
+                    elif isinstance(event, StreamEnded) and paths[event.stream_id] == b"/hang":
+                        self.hangs.set()
+                    elif isinstance(event, StreamEnded):
+                        h2.send_headers(event.stream_id, [(b":status", b"200")])
+                        ticks = paths[event.stream_id] == b"/ticks"
+                        h2.send_data(event.stream_id, b"ok", end_stream=not ticks)
+                conn.sendall(h2.data_to_send())
+                if b"/dead" in paths.values():
+                    self.dead.set()
+                    self.stall(conn, h2, [i for i, path in paths.items() if path == b"/ticks"])
+                    return
+        conn.close()
+
+    def stall(self, conn: socket.socket, h2: H2Connection, ticks: list[int]) -> None:
+        """Reads nothing, but goes on with what it sends."""
+        if self.silent:
+            self.over.wait()
+            conn.close()
+            return
+        # A closed client answers what is sent to it with a reset. The ping is no part of the test.
+        with contextlib.suppress(OSError):
+            while ticks and not self.release.wait(0.05):
+                for stream in ticks:
+                    h2.send_data(stream, b".")
+                conn.sendall(h2.data_to_send())
+            for stream in ticks:
+                h2.send_data(stream, b"last", end_stream=True)
+            conn.sendall(h2.data_to_send())
+            while not self.over.wait(0.05):
+                h2.ping(b"12345678")
+                conn.sendall(h2.data_to_send())
+        if not self.over.is_set():
+            self.closed.release()
+        conn.close()
+
+
+@pytest.fixture
+def server() -> Iterator[Server]:
+    with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(5)
+        server = Server(listener)
+        threading.Thread(target=server.run, daemon=True).start()
+        try:
+            yield server
+        finally:
+            server.release.set()
+            server.over.set()
+            listener.shutdown(socket.SHUT_RDWR)
+
+
+#: A body that fills the socket, and one that fits into it.
+SIZES = pytest.mark.parametrize(
+    ("size", "error"), [(10 * MIB, WriteTimeout), (MIB, ReadTimeout)], ids=["write", "read"]
+)
+
+
+@SIZES
+def test_a_new_connection_after_a_stalled_upload_sync(server: Server, size: int, error: type[Exception]) -> None:
+    with SyncClient(config=CONFIG, timeout=TIMEOUT) as c:
+        with pytest.raises(error):
+            c.post(server.url + "/dead", content=bytes(size))
+        assert c.get(server.url + "/").content == b"ok"
+        assert server.connections == 2
+        assert server.closed.acquire(timeout=5)  # nothing kept it
+
+
+@SIZES
+async def test_a_new_connection_after_a_stalled_upload_async(server: Server, size: int, error: type[Exception]) -> None:
+    async with AsyncClient(config=CONFIG, timeout=TIMEOUT) as c:
+        with pytest.raises(error):
+            await c.post(server.url + "/dead", content=bytes(size))
+        assert (await c.get(server.url + "/")).content == b"ok"
+        assert server.connections == 2
+        assert await asyncio.to_thread(server.closed.acquire, timeout=5)
+
+
+@pytest.fixture
+def tls_config(server: Server, pki: Any) -> ClientConfig:
+    server.tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    server.tls.load_cert_chain(pki.server_cert, pki.server_key)
+    server.tls.set_alpn_protocols(["h2"])
+    server.url = server.url.replace("http://127.0.0.1", "https://localhost")
+    return ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_2, tls=pki.client_tls())
+
+
+@SIZES
+def test_a_new_connection_after_a_stalled_upload_with_tls_sync(
+    server: Server, tls_config: ClientConfig, size: int, error: type[Exception]
+) -> None:
+    with SyncClient(config=tls_config, timeout=TIMEOUT) as c:
+        with pytest.raises(error):
+            c.post(server.url + "/dead", content=bytes(size))
+        assert c.get(server.url + "/").content == b"ok"
+        assert server.connections == 2
+
+
+@SIZES
+async def test_a_new_connection_after_a_stalled_upload_with_tls_async(
+    server: Server, tls_config: ClientConfig, size: int, error: type[Exception]
+) -> None:
+    async with AsyncClient(config=tls_config, timeout=TIMEOUT) as c:
+        with pytest.raises(error):
+            await c.post(server.url + "/dead", content=bytes(size))
+        assert (await c.get(server.url + "/")).content == b"ok"
+        assert server.connections == 2
+
+
+@SIZES
+def test_a_request_that_waits_for_the_stalled_connection_sync(
+    server: Server, size: int, error: type[Exception]
+) -> None:
+    """It gets the place of the upload, but not there."""
+    server.streams = 1
+    with SyncClient(config=ONE, timeout=TIMEOUT) as c, ThreadPoolExecutor(1) as threads:
+        assert c.get(server.url + "/").content == b"ok"  # the client knows the limit now
+        upload = threads.submit(c.post, server.url + "/dead", content=bytes(size))
+        assert server.dead.wait(5)
+        assert c.get(server.url + "/").content == b"ok"
+        with pytest.raises(error):
+            upload.result()
+        assert server.connections == 2
+
+
+@SIZES
+async def test_a_request_that_waits_for_the_stalled_connection_async(
+    server: Server, size: int, error: type[Exception]
+) -> None:
+    server.streams = 1
+    async with AsyncClient(config=ONE, timeout=TIMEOUT) as c:
+        assert (await c.get(server.url + "/")).content == b"ok"
+        upload = asyncio.create_task(c.post(server.url + "/dead", content=bytes(size)))
+        assert await asyncio.to_thread(server.dead.wait, 5)
+        assert (await c.get(server.url + "/")).content == b"ok"
+        with pytest.raises(error):
+            await upload
+        assert server.connections == 2
+
+
+def test_a_response_goes_on_after_a_stalled_upload_sync(server: Server) -> None:
+    with SyncClient(config=CONFIG, timeout=TIMEOUT) as c, c.stream("GET", server.url + "/ticks") as ticks:
+        chunks = ticks.iter_bytes()
+        assert next(chunks).startswith(b"ok")
+        with pytest.raises(WriteTimeout):
+            c.post(server.url + "/dead", content=bytes(10 * MIB))
+        assert c.get(server.url + "/").content == b"ok"
+        assert not server.closed.acquire(timeout=0.3)
+        server.release.set()
+        assert b"".join(chunks).endswith(b"last")
+        assert server.closed.acquire(timeout=5)
+    assert server.connections == 2
+
+
+async def test_a_response_goes_on_after_a_stalled_upload_async(server: Server) -> None:
+    async with AsyncClient(config=CONFIG, timeout=TIMEOUT) as c, c.stream("GET", server.url + "/ticks") as ticks:
+        chunks = ticks.iter_bytes()
+        assert (await anext(chunks)).startswith(b"ok")
+        with pytest.raises(WriteTimeout):
+            await c.post(server.url + "/dead", content=bytes(10 * MIB))
+        assert (await c.get(server.url + "/")).content == b"ok"
+        assert not await asyncio.to_thread(server.closed.acquire, timeout=0.3)
+        server.release.set()
+        assert b"".join([chunk async for chunk in chunks]).endswith(b"last")
+        assert await asyncio.to_thread(server.closed.acquire, timeout=5)
+    assert server.connections == 2
+
+
+#: An event stream: the server may be silent for as long as it likes.
+ENDLESS = Timeout(read=None, write=0.5)
+
+
+def test_a_response_that_the_caller_closes_after_a_stalled_upload_sync(server: Server) -> None:
+    """Nothing else is left on the connection then: it closes, and its place is free."""
+    with SyncClient(config=ONE, timeout=TIMEOUT) as c:
+        with c.stream("GET", server.url + "/ticks", timeout=ENDLESS) as ticks:
+            chunks = ticks.iter_bytes()
+            assert next(chunks).startswith(b"ok")
+            with pytest.raises(WriteTimeout):
+                c.post(server.url + "/dead", content=bytes(10 * MIB))
+        assert server.closed.acquire(timeout=5)
+        assert c.get(server.url + "/").content == b"ok"
+
+
+async def test_a_response_that_the_caller_closes_after_a_stalled_upload_async(server: Server) -> None:
+    async with AsyncClient(config=ONE, timeout=TIMEOUT) as c:
+        async with c.stream("GET", server.url + "/ticks", timeout=ENDLESS) as ticks:
+            chunks = ticks.iter_bytes()
+            assert (await anext(chunks)).startswith(b"ok")
+            with pytest.raises(WriteTimeout):
+                await c.post(server.url + "/dead", content=bytes(10 * MIB))
+        assert await asyncio.to_thread(server.closed.acquire, timeout=5)
+        assert (await c.get(server.url + "/")).content == b"ok"
+
+
+@SIZES
+def test_a_silent_server_sync(server: Server, size: int, error: type[Exception]) -> None:
+    """The connection closes although nothing arrives on it any more."""
+    server.silent = True
+    with SyncClient(config=ONE, timeout=TIMEOUT) as c:
+        with pytest.raises(error):
+            c.post(server.url + "/dead", content=bytes(size))
+        assert c.get(server.url + "/").content == b"ok"
+        assert server.connections == 2
+
+
+@SIZES
+async def test_a_silent_server_async(server: Server, size: int, error: type[Exception]) -> None:
+    server.silent = True
+    async with AsyncClient(config=ONE, timeout=TIMEOUT) as c:
+        with pytest.raises(error):
+            await c.post(server.url + "/dead", content=bytes(size))
+        assert (await c.get(server.url + "/")).content == b"ok"
+        assert server.connections == 2
+
+
+#: When the caller closes its other response: before the client notices the stall, or after.
+BEFORE = pytest.mark.parametrize("before", [True, False], ids=["before", "after"])
+
+
+@BEFORE
+def test_a_response_of_a_silent_server_that_the_caller_closes_sync(server: Server, before: bool) -> None:
+    server.silent = True
+    with SyncClient(config=ONE, timeout=TIMEOUT) as c, ThreadPoolExecutor(1) as threads:
+        with c.stream("GET", server.url + "/ticks", timeout=ENDLESS) as ticks:
+            assert next(ticks.iter_bytes()).startswith(b"ok")
+            upload = threads.submit(c.post, server.url + "/dead", content=bytes(10 * MIB))
+            assert server.dead.wait(5)
+            if before:
+                time.sleep(0.15)  # the socket is full then: not even the reset of the stream goes out
+            else:
+                assert isinstance(upload.exception(), WriteTimeout)
+        assert isinstance(upload.exception(), WriteTimeout)
+        assert c.get(server.url + "/").content == b"ok"
+        assert server.connections == 2
+
+
+@BEFORE
+async def test_a_response_of_a_silent_server_that_the_caller_closes_async(server: Server, before: bool) -> None:
+    server.silent = True
+    async with AsyncClient(config=ONE, timeout=TIMEOUT) as c:
+        async with c.stream("GET", server.url + "/ticks", timeout=ENDLESS) as ticks:
+            assert (await anext(ticks.iter_bytes())).startswith(b"ok")
+            upload = asyncio.create_task(c.post(server.url + "/dead", content=bytes(10 * MIB)))
+            assert await asyncio.to_thread(server.dead.wait, 5)
+            if before:
+                await asyncio.sleep(0.15)
+            else:
+                await asyncio.wait([upload])
+        with pytest.raises(WriteTimeout):
+            await upload
+        assert (await c.get(server.url + "/")).content == b"ok"
+        assert server.connections == 2
+
+
+def test_the_last_request_to_a_silent_server_ends_early_sync(server: Server) -> None:
+    server.silent = True
+    with SyncClient(config=ONE, timeout=TIMEOUT) as c, ThreadPoolExecutor(1) as threads:
+        waiting = threads.submit(c.get, server.url + "/hang", timeout=Timeout(read=None, write=None, total=2))
+        assert server.hangs.wait(5)
+        with pytest.raises(WriteTimeout):
+            c.post(server.url + "/dead", content=bytes(10 * MIB))
+        assert isinstance(waiting.exception(), TotalTimeout)
+        assert c.get(server.url + "/").content == b"ok"
+        assert server.connections == 2
+
+
+@pytest.mark.parametrize("cancel", [True, False], ids=["cancel", "total"])
+async def test_the_last_request_to_a_silent_server_ends_early_async(server: Server, cancel: bool) -> None:
+    server.silent = True
+    timeout = Timeout(read=None, write=None, total=30 if cancel else 2)
+    async with AsyncClient(config=ONE, timeout=TIMEOUT) as c:
+        waiting = asyncio.create_task(c.get(server.url + "/hang", timeout=timeout))
+        assert await asyncio.to_thread(server.hangs.wait, 5)
+        with pytest.raises(WriteTimeout):
+            await c.post(server.url + "/dead", content=bytes(10 * MIB))
+        if cancel:
+            assert not waiting.done()
+            waiting.cancel()
+        with pytest.raises(asyncio.CancelledError if cancel else TotalTimeout):
+            await waiting
+        assert (await c.get(server.url + "/")).content == b"ok"
+        assert server.connections == 2
+
+
+def test_a_stuck_stream_keeps_the_connection_sync(server: Server) -> None:
+    """Its own window is closed: the server still takes everything else."""
+    with SyncClient(config=ONE, timeout=TIMEOUT) as c, ThreadPoolExecutor(1) as threads:
+        moving = threads.submit(c.post, server.url + "/moving", content=bytes(8 * MIB))
+        with pytest.raises(WriteTimeout):
+            c.post(server.url + "/stuck", content=bytes(MIB))
+        assert not moving.done()
+        assert c.get(server.url + "/", timeout=5).content == b"ok"
+        assert moving.result().content == b"ok"
+        with pytest.raises(WriteTimeout):  # and with nothing else going on
+            c.post(server.url + "/stuck", content=bytes(MIB))
+        assert c.get(server.url + "/").content == b"ok"
+        assert server.connections == 1
+
+
+async def test_a_stuck_stream_keeps_the_connection_async(server: Server) -> None:
+    async with AsyncClient(config=ONE, timeout=TIMEOUT) as c:
+        moving = asyncio.create_task(c.post(server.url + "/moving", content=bytes(8 * MIB)))
+        with pytest.raises(WriteTimeout):
+            await c.post(server.url + "/stuck", content=bytes(MIB))
+        assert not moving.done()
+        assert (await c.get(server.url + "/", timeout=5)).content == b"ok"
+        assert (await moving).content == b"ok"
+        with pytest.raises(WriteTimeout):
+            await c.post(server.url + "/stuck", content=bytes(MIB))
+        assert (await c.get(server.url + "/")).content == b"ok"
+        assert server.connections == 1

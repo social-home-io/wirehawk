@@ -34,6 +34,7 @@ class Deadline {
     at_ = Clock::now() + timer_duration(seconds);
     arm();
   }
+  bool is_set() const noexcept { return at_ != Clock::time_point::max(); }
   void clear() noexcept { at_ = Clock::time_point::max(); }
   void cancel() {
     clear();

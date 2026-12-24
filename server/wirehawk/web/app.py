@@ -8,12 +8,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, cast, overload
 
 from ._prepare import ResponsePrepareHook
-from .auth import AuthConfig, check_auth
+from .auth import AuthConfig, NetworksOption, check_auth
 from .config import ServerConfig
 from .cors import CORSConfig, check_cors
 from .keys import AppKey, AppState
 from .middleware import MiddlewareFunc
 from .routing import Handler, Route, RouteDecorators, RouteDef, Router
+from .security import SecurityEvent, SecurityEvents
 from .static import StaticFiles
 from .view import View
 
@@ -55,6 +56,7 @@ class Application(RouteDecorators):
         middlewares: Iterable[MiddlewareFunc] = (),
         cors: CORSConfig | None = None,
         auth: AuthConfig[Any] | None = None,
+        on_security_event: Callable[[SecurityEvent], None] | None = None,
         request_context: bool = False,
     ) -> None:
         check_cors(cors)
@@ -63,6 +65,7 @@ class Application(RouteDecorators):
             raise TypeError(f"request_context must be a bool, got {type(request_context).__name__}")
         self._cors = cors
         self._auth = auth
+        self._security_events = None if on_security_event is None else SecurityEvents(on_security_event)
         self._request_context = request_context
         self.config = config or ServerConfig()
         self.router = Router()
@@ -89,8 +92,18 @@ class Application(RouteDecorators):
 
     @property
     def auth(self) -> AuthConfig[Any] | None:
-        """Who may call the routes that are not ``public`` (``None``: everybody may call every route)."""
+        """Who may call the routes that are not ``public`` (``None``: no route needs a login)."""
         return self._auth
+
+    @property
+    def on_security_event(self) -> Callable[[SecurityEvent], None] | None:
+        """Called with each :class:`SecurityEvent` (``None``: nothing is reported).
+
+        A plain ``def``, called where the decision is made: on the event loop or
+        a worker thread, so it must not block. An ``Exception`` it raises is
+        logged and changes nothing about the request.
+        """
+        return None if self._security_events is None else self._security_events.callback
 
     @property
     def request_context(self) -> bool:
@@ -149,6 +162,7 @@ class Application(RouteDecorators):
         cors: CORSConfig | None = None,
         public: bool = False,
         permissions: Collection[str] = (),
+        networks: NetworksOption = None,
         signed: SignedLinks | None = None,
     ) -> Route:
         """Register ``handler``; ``max_body_size`` caps the route's request bodies.
@@ -166,6 +180,9 @@ class Application(RouteDecorators):
         If the application has an :attr:`auth` config, a ``public`` route needs
         no credentials, and ``permissions`` are what the caller must have.
 
+        ``networks``: only clients whose :attr:`Request.client_ip` is in one of
+        them may call the route, ``public`` or not. ``None``: any client.
+
         ``signed`` also requires a valid link of these
         :class:`~wirehawk.web.SignedLinks`, on ``public`` routes too: without
         one, the answer is 403 and the handler doesn't run. It is for ``GET``,
@@ -182,6 +199,7 @@ class Application(RouteDecorators):
             cors=cors,
             public=public,
             permissions=permissions,
+            networks=networks,
             signed=signed,
         )
 
@@ -197,6 +215,7 @@ class Application(RouteDecorators):
         cors: CORSConfig | None = None,
         public: bool = False,
         permissions: Collection[str] = (),
+        networks: NetworksOption = None,
         signed: SignedLinks | None = None,
     ) -> Route:
         """Route every method at ``path`` to a :class:`~wirehawk.web.AsyncView` or :class:`~wirehawk.web.SyncView`."""
@@ -210,6 +229,7 @@ class Application(RouteDecorators):
             cors=cors,
             public=public,
             permissions=permissions,
+            networks=networks,
             signed=signed,
         )
 
@@ -226,6 +246,7 @@ class Application(RouteDecorators):
                 cors=r.cors,
                 public=r.public,
                 permissions=r.permissions,
+                networks=r.networks,
                 signed=r.signed,
             )
 
@@ -242,6 +263,7 @@ class Application(RouteDecorators):
         cors: CORSConfig | None = None,
         public: bool = False,
         permissions: Collection[str] = (),
+        networks: NetworksOption = None,
         signed: SignedLinks | None = None,
     ) -> None:
         self.add_route(
@@ -255,6 +277,7 @@ class Application(RouteDecorators):
             cors=cors,
             public=public,
             permissions=permissions,
+            networks=networks,
             signed=signed,
         )
 
@@ -272,12 +295,13 @@ class Application(RouteDecorators):
         cors: CORSConfig | None = None,
         public: bool = False,
         permissions: Collection[str] = (),
+        networks: NetworksOption = None,
         signed: SignedLinks | None = None,
     ) -> Route:
         """Serve files below ``directory`` at ``prefix/...`` (options: see :class:`StaticFiles`).
 
-        ``write_timeout``, ``cors``, ``public``, ``permissions`` and ``signed`` as in
-        :meth:`add_route`.
+        ``write_timeout``, ``cors``, ``public``, ``permissions``, ``networks`` and
+        ``signed`` as in :meth:`add_route`.
         """
         files = StaticFiles(
             Path(directory),
@@ -297,6 +321,7 @@ class Application(RouteDecorators):
                 cors=cors,
                 public=public,
                 permissions=permissions,
+                networks=networks,
                 signed=signed,
             )
         )

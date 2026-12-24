@@ -43,16 +43,25 @@ The profile can't know your proxies, users or sites, so it doesn't guess:
 | --- | --- | --- |
 | [Proxy trust](behind-a-reverse-proxy) | No forwarding header is believed | `trusted_proxies`, `proxy_hops` |
 | [Public origin](public-origin) | That of the connection | `public_origin` or `forwarded_origin` |
-| [Authentication](authentication.md) | **All routes are open** | `Application(auth=...)` |
+| [Authentication](authentication.md) | **No login required** | `Application(auth=...)` |
+| [Route networks](route-networks) | No address restriction at the route | `networks=[...]` on the route |
 | [Signed links](signed-routes) | No route needs one | `signed=links` on a route |
 | [CORS](cors.md) | No other origin can read responses | `Application(cors=...)` |
 | [Login limits and bans](protection.md) | **Guesses are not limited** | `LoginProtection`, `AsyncBanMiddleware` or `SyncBanMiddleware` |
 
-Your application also decides who is banned, and stores and reports it.
+Your application decides who is banned and stores the bans. It also decides where to
+send [security events](security-events.md) and how long to keep client addresses.
+The profile leaves `on_security_event` unset. Pass a callback to `Application` to
+receive decisions about logins, permissions, login limits and bans. The callback
+cannot change a decision. It receives no events for `strict_paths` or CORS refusals.
 
 :::{warning}
-Behind a reverse proxy, set `trusted_proxies`. Otherwise all clients together count
-as one: they share 100 connections, and a ban of one is a ban of all.
+Behind a reverse proxy, list only your [trusted proxies](behind-a-reverse-proxy)
+in `trusted_proxies`. Otherwise wirehawk sees the proxy's address for every client
+behind it. They share the 100-connection limit and a ban applies to all of them.
+If the proxy's address is in a route's `networks`, **every client behind that
+proxy passes the network check**. Any signed link, login and permission checks
+still apply.
 :::
 
 The profile doesn't require [signed links](signed-links.md) anywhere: only your
@@ -298,10 +307,11 @@ and the later ones don't run.
 | 4 | [CORS preflights](cors.md) are answered | 403, 404, 405 |
 | 5 | Middlewares, in the order of the list: put the bans first | 403 for a banned client |
 | 6 | A route for the path and method | 404, 405 |
-| 7 | The [signed link](signed-routes) of a route with `signed=links` | 403 |
-| 8 | The guard: `verify`, with the login limits in it, then `authorize` | 401, 429, 403 |
-| 9 | The handler checks the query and reads the body | 400, 413 |
-| 10 | The `Origin` of a WebSocket, when the handler accepts it | 403 |
+| 7 | The [networks](route-networks) of a route with `networks` | 403 |
+| 8 | The [signed link](signed-routes) of a route with `signed=links` | 403 |
+| 9 | The login: `verify`, with the login limits in it, then `authorize` | 401, 429, 403 |
+| 10 | The handler checks the query and reads the body | 400, 413 |
+| 11 | The `Origin` of a WebSocket, when the handler accepts it | 403 |
 
 Every response from step 3 on then gets, in this order, the changes of your
 [`on_response_prepare` hooks](response-hooks), the security headers it doesn't have
@@ -311,6 +321,11 @@ yet, and the CORS headers. So a script of an allowed origin can read the status 
 
 - A ban doesn't stop preflights or refused paths: they are answered before the
   middlewares, and reach no code of yours but the hooks.
+- Choose the allowed networks for each route based on your deployment. The check
+  applies even to `public` routes and routes without `AuthConfig`. A client outside
+  the allowed networks gets a 403 before a signed link is checked or `verify` runs,
+  so the refusal does not count as a failed login. CORS preflights are answered before
+  this check.
 - Bodies up to `ServerLimits.inline_body_limit` (256 KiB) are received before step 3.
   Larger ones are held back until the handler reads them, so a client without
   credentials can't make the server take in more than the buffers.

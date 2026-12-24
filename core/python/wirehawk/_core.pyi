@@ -1187,3 +1187,16 @@ def parse_url(input: str, base: str | None = None) -> tuple[str, str, int | None
     brackets), port ``None`` when absent or the scheme's default, query and
     fragment without ``?`` / ``#``. ``None`` when the input is not a valid URL.
     """
+
+def scan_forwarded(headers: list[tuple[str, str]], peer: str, trusted: bytes, hops: int | None, strict: bool) -> tuple[int | bytes, int, bool, bool, list[str], list[str]]:
+    """
+    Read the forwarding headers in one pass.
+
+    Returns ``(client, passed, trusted, refused, protos, hosts)``: the client's
+    address (IPv4 as ``int``, IPv6 as 16 ``bytes``) and how many proxies it is
+    away, whether the peer is in ``trusted``, and if so every line of
+    ``X-Forwarded-Proto`` and ``X-Forwarded-Host``. ``refused``: an untrusted
+    peer sent a forwarding header, or an entry of ``X-Forwarded-For`` is no
+    address (``strict``: also one beyond the client). ``trusted`` has 18 bytes
+    per network: IP version, prefix length, address padded with zeros.
+    """

@@ -198,6 +198,11 @@ it has handed to the pool, but a retry, redirect or authentication round that
 would follow raises `ConnectionClosedError`. A closed client raises
 `RuntimeError` for new requests.
 
+A WebSocket handshake under way raises `ConnectionClosedError` in each of these
+cases. If a borrowing client closes, that is once the server has accepted; the
+new WebSocket is closed. A connection attempt that nobody waits for any more keeps
+its socket until it ends, after the connect timeout at the latest.
+
 Set transport options on the pool. Use `wirehawk.ConnectionPoolOptions` to
 type a dictionary of keyword arguments for the constructor. Clients inherit
 them unless you supply a full `ClientConfig`, in which case the transport
@@ -329,10 +334,25 @@ streams, set `Limits(pool_shards=1)` to keep all connections on one thread.
   as 103 doesn't extend it. An upload that waits for its turn on a shared HTTP/2
   connection isn't timed out while the server takes what is ahead of it.
 - `read` is the longest gap between response bytes, not the whole download. It
-  starts once the request with its body is sent. Then `ReadTimeout` is raised.
+  starts once the request with its body is sent, and again whenever the server
+  takes more of what the socket still holds. Then `ReadTimeout` is raised. After a
+  request with a body that can be up to a quarter of the timeout later, see below.
 - If the server answers before it has taken the whole body, each stall until the
   body is sent may last for the longer one of the two. Then `ReadTimeout` is raised.
   If one of them is off, there is no limit.
+
+The server, or a proxy in between, takes something when its system acknowledges it.
+That happens in steps, for example whenever a part of the receive buffer has become
+free (up to 256 KiB on macOS). For a server that needs almost as long as the timeout
+for one step, set a longer one. A server's system also goes on for a moment after
+the server itself has stopped reading: such a stall is noticed that much later, and
+up to a quarter of the timeout more.
+
+After such a stall an HTTP/2 connection gets no new requests: they go to a new one.
+Responses that are still arriving on it go on, and it keeps its place in
+`max_connections` until they have ended. Only the `read` or `write` timeout of a
+request with a body shows a stall. `total`, a cancelled request, a streamed response that
+you close before that timeout and a request without a body don't.
 
 Neither of the two runs while you are the slow one: while the client waits for the
 next chunk of an iterator passed as `content=`, or while your code doesn't read a

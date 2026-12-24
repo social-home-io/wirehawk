@@ -59,9 +59,8 @@ void RequestHandle::cancel() {
 void Pool::cancel(RequestHandle& h) {
   if (h.cancelled_) return;
   h.cancelled_ = true;
-  if (auto t = h.transport_.lock()) t->close();  // WebSocket handshake: fails it
-  if (auto w = h.dns_.lock()) w->cancel();       // lookup: fails it
-  if (dns_) dns_->cancel_tag(ws_dns_tag(h));     // WebSocket connect still resolving: ends the lookup
+  ws_connected(h, {}, Error::make(ErrorKind::cancelled, "websocket connect cancelled"));
+  if (auto w = h.dns_.lock()) w->cancel();  // lookup: fails it
   auto pr = h.pr_.lock();
   if (!pr || pr->done()) return;
   unqueue(pr);
@@ -1036,6 +1035,8 @@ void Pool::close(std::function<void()> done) {
     self->idle_.clear();
     for (auto& [k, h] : self->hosts_)
       for (auto& c : h.conns) c->idle_listed = false;
+    for (auto& [_, h] : std::exchange(self->ws_connects_, {}))
+      ws_connected(*h, {}, Error::make(ErrorKind::closed, "client closed"));
     if (self->dns_) self->dns_->close();  // ends every lookup: their dials fail and are dropped
     std::vector<std::shared_ptr<ClientConn>> all;
     for (auto& [k, h] : self->hosts_) {
@@ -1050,6 +1051,22 @@ void Pool::close(std::function<void()> done) {
     fn();
   else
     io_.submit(fn);
+}
+
+void Pool::ws_connected(RequestHandle& h, WsConnectResult r, Error e) {
+  auto t = h.transport_.lock();
+  h.transport_.reset();
+  auto cb = std::exchange(h.connected_, {});
+  if (!cb) {  // cancelled, or the pool was closed: nobody takes the session
+    if (r.ws) r.ws->abort();
+    return;
+  }
+  if (auto pool = h.pool_.lock()) {
+    pool->ws_connects_.erase(&h);
+    if (e && pool->dns_) pool->dns_->cancel_tag(ws_dns_tag(h));  // still resolving: ends the lookup
+  }
+  if (e && t) t->close();
+  cb(std::move(r), std::move(e));
 }
 
 RequestHandlePtr Pool::websocket(ClientRequest req, WsOptions opts, WsConnectCb cb) {
@@ -1095,50 +1112,45 @@ RequestHandlePtr Pool::websocket(ClientRequest req, WsOptions opts, WsConnectCb 
       }
       spec.tls = self->opts_.tls_h1;
     }
-    connect_transport(self->io_, std::move(spec),
-                      [handle, req = std::move(req), opts, cb = std::move(cb)](
-                          std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info, Error e) mutable {
-                        if (e) {
-                          cb({}, std::move(e));
-                          return;
-                        }
-                        if (handle->cancelled_) {
-                          t->close();
-                          cb({}, Error::make(ErrorKind::cancelled, "websocket connect cancelled"));
-                          return;
-                        }
-                        handle->transport_ = t;
-                        h1_websocket_handshake(t, info, req, opts,
-                                               [handle, cb = std::move(cb)](std::shared_ptr<WebSocket> ws,
-                                                                    std::shared_ptr<ClientResponse> resp,
-                                                                    std::string ext, Error err) {
-                                                 handle->transport_.reset();
-                                                 WsConnectResult r;
-                                                 r.ws = std::move(ws);
-                                                 r.response = std::move(resp);
-                                                 r.extensions = std::move(ext);
-                                                 if (r.response) {
-                                                   bool chosen = false;
-                                                   for (auto& [k, v] : r.response->headers)
-                                                     if (iequals(k, "sec-websocket-protocol"))
-                                                       r.subprotocol += (std::exchange(chosen, true) ? ", " : "") + v;
-                                                 }
-                                                 // RFC 6455 4.1: the server selects one token.
-                                                 if (!err && !r.subprotocol.empty() && !is_token(r.subprotocol)) {
-                                                   if (r.ws) r.ws->abort();
-                                                   r.ws = nullptr;
-                                                   err = Error::make(ErrorKind::protocol,
-                                                                     "invalid Sec-WebSocket-Protocol in handshake response: " +
-                                                                         printable(r.subprotocol, 64));
-                                                 }
-                                                 if (!err && handle->cancelled_) {
-                                                   if (r.ws) r.ws->abort();
-                                                   r.ws = nullptr;
-                                                   err = Error::make(ErrorKind::cancelled, "websocket connect cancelled");
-                                                 }
-                                                 cb(std::move(r), std::move(err));
-                                               });
-                      });
+    handle->connected_ = std::move(cb);
+    self->ws_connects_.emplace(handle.get(), handle);
+    connect_transport(
+        self->io_, std::move(spec),
+        [handle, req = std::move(req), opts](std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info,
+                                             Error e) mutable {
+          if (e) {
+            ws_connected(*handle, {}, std::move(e));
+            return;
+          }
+          if (!handle->connected_) {  // cancelled, or the pool was closed
+            t->close();
+            return;
+          }
+          handle->transport_ = t;
+          h1_websocket_handshake(
+              t, info, req, opts,
+              [handle](std::shared_ptr<WebSocket> ws, std::shared_ptr<ClientResponse> resp, std::string ext, Error err) {
+                WsConnectResult r;
+                r.ws = std::move(ws);
+                r.response = std::move(resp);
+                r.extensions = std::move(ext);
+                if (r.response) {
+                  bool chosen = false;
+                  for (auto& [k, v] : r.response->headers)
+                    if (iequals(k, "sec-websocket-protocol"))
+                      r.subprotocol += (std::exchange(chosen, true) ? ", " : "") + v;
+                }
+                // RFC 6455 4.1: the server selects one token.
+                if (!err && !r.subprotocol.empty() && !is_token(r.subprotocol)) {
+                  if (r.ws) r.ws->abort();
+                  r.ws = nullptr;
+                  err = Error::make(ErrorKind::protocol, "invalid Sec-WebSocket-Protocol in handshake response: " +
+                                                             printable(r.subprotocol, 64));
+                }
+                handle->transport_.reset();  // the handshake is over: it has closed it if it failed
+                ws_connected(*handle, std::move(r), std::move(err));
+              });
+        });
   });
   return handle;
 }

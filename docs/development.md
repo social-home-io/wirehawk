@@ -75,6 +75,14 @@ for routes without a [signed link](signed-links.md), with a check in the handler
 with `signed=links`, for `async def` and `def` handlers and in threaded mode. Pass
 `plain` to run only the first case, for example to compare two versions of the server.
 
+## Forwarding header benchmark
+
+Run `python benchmarks/forwarded_bench.py` to measure what `strict_forwarded`,
+`client_ip`, `client_network` and `public_origin` cost per request, directly
+and behind one or two trusted proxies. It uses mocked requests without a
+network, once with a single client and once with another client per request.
+Compare runs on the same machine only.
+
 ## Checks
 
 Before pushing, run what the CI lint job runs:

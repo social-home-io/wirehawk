@@ -76,6 +76,8 @@ valid link the answer is 403, whether it is missing, changed or expired.
   a `HEAD` route of its own, give it the option as well.
 - The option adds to the [login and permissions](authentication.md) of a route and
   replaces none of them, see [below](signed-links-login).
+- With [`networks`](route-networks), a link only works from these networks. A client
+  outside them gets the 403 before its link is checked.
 - Like the login, it guards what the route's handler answers. Middlewares run before
   the check, so one that caches responses must not hand them to others.
 
@@ -163,7 +165,7 @@ With an [`AuthConfig`](authentication.md), a route with `signed=links` needs bot
 | `signed=links` | A link and a login |
 | `signed=links, permissions=[...]` | A link and a login with these permissions |
 
-The link is checked first, so a request without one gets a 403 and `verify` isn't called.
+The link is checked before the login, so a request without one gets a 403 and `verify` isn't called.
 
 To accept a link *or* a login, leave `signed` out and ask in `verify`:
 
