@@ -87,6 +87,26 @@ streaming and context-manager behaviour.
   fit the execution mode), otherwise at the first call, with a `TypeError` that names the
   alternative.
 
+## Feature and flag design
+
+When adding or changing features and flags, consider how people will configure, use and
+operate them in production. Apply the points below where they fit the change.
+
+- Make the common case short and convenient, with a default that is safe to keep. Advanced
+  needs may take more configuration.
+- Document what each option does, its default and how it interacts with related options.
+  Reject combinations that contradict each other during setup, with an error that says what
+  to change.
+- Leave room for requirements to grow. Prefer a typed option such as an enum, a `Literal`
+  or a configuration dataclass when there are, or are likely to be, more than two choices.
+  A `bool` is fine for a real on/off switch.
+- Keep it as simple as today's needs allow. Don't add hooks, options or abstractions for
+  needs nobody has yet.
+- Consider how the feature behaves in the deployments it targets, such as behind a proxy,
+  with several workers or during a restart. Decide what happens when something it depends
+  on is slow, full or unavailable, and make failures visible to operators.
+- Show realistic examples that users can adapt for production.
+
 ## Hardened server configuration
 
 Whenever you add or change a server security feature, review `HardenedServerConfig`
