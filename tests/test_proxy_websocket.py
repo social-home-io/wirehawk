@@ -11,6 +11,7 @@ import ssl
 import threading
 import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pytest
@@ -748,6 +749,22 @@ def test_the_servers_client_was_already_closed(serve, form, up, browser, upstrea
         assert refused(srv, browser, "/echo").status_code == 500
         assert len(upstream.handshakes) == asked
     assert caplog.text.count("RuntimeError: client is closed") == 2
+
+
+def test_the_servers_client_is_closed_before_the_upstream_accepts(serve, form, browser):
+    asked, over = threading.Event(), threading.Event()
+
+    def silent(conn: socket.socket) -> None:
+        read_head(conn)
+        asked.set()
+        over.wait(8)
+
+    with raw_upstream(silent) as url, closable(serve, form, url) as srv, ThreadPoolExecutor(1) as threads:
+        opening = threads.submit(refused, srv, browser)
+        assert asked.wait(5)
+        srv.close_client()
+        assert opening.result(5).status_code == 502
+        over.set()
 
 
 def test_the_servers_client_is_closed_without_an_answer(serve, form, browser):
