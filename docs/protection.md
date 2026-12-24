@@ -600,6 +600,9 @@ What the attempt counts as depends on how it ends:
 | `attempt.succeeded()` | The credentials are right. This attempt is taken back at once; earlier failures and strikes stay. |
 | No outcome | The same, at the end of the block. This is for a challenge to a request without credentials, a directory that can't be reached, a cancellation or any other exception. |
 
+- For routes behind an [`AuthConfig`](authentication.md), its
+  [`identify`](limiting-guesses) option opens the attempt around `verify` and reports
+  the outcome for you. Report it yourself in a public login handler, as above.
 - Only `failed()` counts. An `HTTPUnauthorized` raised without it does not, so
   call it wherever a verifier finds wrong credentials. You can pass `attempt` to
   the verifier.

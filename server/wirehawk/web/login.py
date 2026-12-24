@@ -59,7 +59,7 @@ class LoginProtection:
     may use it. Everything is counted in the memory of this process.
     """
 
-    __slots__ = ("_ban_scope", "_bans", "_lock", "accounts", "networks")
+    __slots__ = ("_ban_scope", "_bans", "_lock", "_managed", "accounts", "networks")
 
     def __init__(
         self,
@@ -82,6 +82,8 @@ class LoginProtection:
         self._bans = bans
         self._ban_scope = BanScope.APPLICATION if bans is not None and ban_scope is None else ban_scope
         self._lock = threading.Lock()
+        #: ``id()`` of the requests whose attempt ``AuthConfig.identify`` opened, while ``verify`` runs.
+        self._managed: set[int] = set()
 
     @property
     def bans(self) -> BanList | None:
@@ -100,6 +102,12 @@ class LoginProtection:
         only for those that exist. ``None``: the credentials name none, such as
         an API key, and only the network is limited.
         """
+        if self._managed and id(request) in self._managed:
+            raise RuntimeError(
+                "AuthConfig.identify already runs the login attempt of this request around verify: return the "
+                "principal or None there, without login_attempt() or attempt() (or leave identify out to do it "
+                "yourself)"
+            )
         return LoginAttempt(self, request, account)
 
 
@@ -115,13 +123,15 @@ class LoginAttempt:
     exception or a cancellation, gives the attempt back.
     """
 
-    __slots__ = ("_account", "_network", "_protection", "_request", "_reserved", "_state")
+    __slots__ = ("_account", "_managed", "_network", "_protection", "_request", "_reserved", "_state")
 
     def __init__(self, protection: LoginProtection, request: Request, account: Hashable | None) -> None:
         self._protection = protection
         self._request = request
         self._network = request.client_network
         self._account = account
+        #: Set by ``AuthConfig``: no other attempt for the request may begin inside the block.
+        self._managed = False
         self._state = "new"  # -> "open" -> "settled"
         self._reserved: list[tuple[RateLimiter, Hashable, float]] = []
 
@@ -170,6 +180,8 @@ class LoginAttempt:
                 wait, limit = self._reserve()
                 if not wait:
                     self._state = "open"
+                    if self._managed:
+                        self._protection._managed.add(id(self._request))
                     return self
         # Without the lock: the callback for the events may take its time, or use the protection.
         if banned:
@@ -184,6 +196,8 @@ class LoginAttempt:
         with self._protection._lock:
             undecided = self._state == "open"
             self._state = "settled"
+            if self._managed:
+                self._protection._managed.discard(id(self._request))
         if undecided:
             self._give_back()
 
