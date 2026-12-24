@@ -89,3 +89,42 @@ upstream for `direct`).
 This is about wirehawk as the proxy. Running wirehawk [behind a reverse
 proxy](behind-a-reverse-proxy), where it reads the client's address from `X-Forwarded-For`, is
 something else, and this benchmark doesn't measure it.
+
+(websocket-fanout)=
+## WebSocket fan-out
+
+To measure sending JSON events to many WebSockets on your own machine, run
+
+```bash
+python benchmarks/websocket_fanout_bench.py                # async def handlers
+python benchmarks/websocket_fanout_bench.py --form sync    # def handlers
+python benchmarks/websocket_fanout_bench.py --slow         # one more socket that never reads
+```
+
+A second process opens the sockets over loopback and reads them empty, so the times are the
+server's. Every case sends each event to 30 sockets and waits for each write. On a 16-core
+Linux machine with CPython 3.13 and the default event loop, per message and socket:
+
+| Event | Sent with | Async: wall, caller CPU | Sync: wall, caller CPU |
+| --- | --- | --- | --- |
+| 450 bytes | `send_json(event)` for each socket | 25 µs, 12 µs | 17 µs, 6 µs |
+| | encoded once, `send_text(bytes)` | 27 µs, 13 µs | 18 µs, 6 µs |
+| 64 KiB | `send_json(event)` for each socket | 100 µs, 56 µs | 110 µs, 54 µs |
+| | encoded once, `send_text(str)` | 51 µs, 19 µs | 46 µs, 15 µs |
+| | encoded once, `send_text(bytes)` | 45 µs, 16 µs | 44 µs, 12 µs |
+
+- [Encoding once](websocket-broadcast) pays for large events: encoding 64 KiB takes about
+  28 µs, and `send_json()` spends it for every socket. For small events the difference is
+  within the noise of the runs. Encoding 450 bytes takes 0.3 µs, and handing a message to the
+  connection's I/O thread and waiting for its write costs far more.
+- Bytes instead of a `str` save a copy of the message, about a tenth of the time at 64 KiB.
+  Checking that they are UTF-8 costs 0.1 µs for 450 bytes and 2.5 µs for 64 KiB, as much as
+  decoding them did.
+- With `permessage-deflate` (`--deflate`) each socket compresses the message itself, which
+  adds about 35 µs per socket at 64 KiB to every case.
+- `--slow` shows what one client that doesn't read does to a broadcast of 64 KiB events. A
+  loop that awaits every socket in turn reached the 30 others with 40 events and then waited:
+  for ever without a `write_timeout`, and until it ended the slow socket with one. With a
+  queue of 64 messages and a writer per socket, every event reached the 30 others, and the
+  slow socket was dropped when its queue was full, with 4 MiB queued for it at most.
+

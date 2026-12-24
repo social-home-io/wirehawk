@@ -746,6 +746,11 @@ void WebSocket::unreceive(WsMessage m) {
   });
 }
 
+void WebSocket::set_max_message_size(uint64_t size) {
+  auto self = shared_from_this();
+  on_io([self, size] { self->opts_.max_message_size = size; });
+}
+
 void WebSocket::send(int opcode, Payload data, DoneCb done) {
   auto self = shared_from_this();
   on_io([self, opcode, data = std::move(data), done = std::move(done)]() mutable {

@@ -251,6 +251,412 @@ Don't put tokens in the URL, where they end up in logs. An open WebSocket outliv
 a logout or an expired session: check again before sensitive actions, or close the user's
 sockets when the session ends.
 
+(websocket-login)=
+### A login by message, with limits
+
+A server whose clients all log in by message, as Home Assistant's do, has to bound what a
+stranger can make it do between the upgrade and the login. The example below is a complete
+endpoint of that kind. It logs a client in with a token, runs commands only for users who
+are logged in, some of them only for administrators, and sends events to those who
+subscribed. Save it as `api.py`, add `app.run()` and adapt the tokens and the commands.
+
+::::{tab-set}
+:::{tab-item} Async
+:sync: async
+
+```python
+import asyncio
+import hashlib
+from collections.abc import Callable
+from typing import Any
+
+from wirehawk import WebSocketError, WirehawkError
+from wirehawk.json import dumps, loads
+from wirehawk.web import (
+    Application,
+    AsyncRequest,
+    BanList,
+    HTTPForbidden,
+    HTTPTooManyRequests,
+    LoginProtection,
+    RateLimiter,
+    WebSocketConfig,
+    WSMsgType,
+)
+from wirehawk.websocket import AsyncWebSocket
+
+LOGIN_SECONDS = 10  # from the upgrade to the login message
+LOGIN_BYTES = 4096  # the largest message a stranger may send
+SESSION_BYTES = 1024 * 1024  # and a user
+OUTBOX = 256  # messages a client may be behind before it is dropped
+
+#: The SHA-256 of each access token: the user, and whether they are an administrator. Yours: a database.
+TOKENS = {
+    hashlib.sha256(b"token-of-ada").hexdigest(): ("ada", True),
+    hashlib.sha256(b"token-of-bob").hexdigest(): ("bob", False),
+}
+
+app = Application(
+    login_protection=LoginProtection(
+        networks=RateLimiter(20, 15 * 60),
+        accounts=RateLimiter(5, 15 * 60),
+        bans=BanList(strikes=30, window=3600),
+    )
+)
+strangers = WebSocketConfig(max_message_size=LOGIN_BYTES)
+
+
+class Connection:
+    """The socket of a user who is logged in. One task writes to it, from a queue with a limit."""
+
+    def __init__(self, ws: AsyncWebSocket, user: str, admin: bool) -> None:
+        self.ws, self.user, self.admin = ws, user, admin
+        self.outbox: asyncio.Queue[bytes] = asyncio.Queue(OUTBOX)
+
+    def send(self, payload: bytes) -> None:
+        """Queue a message that is already encoded. A client that is OUTBOX messages behind is dropped."""
+        try:
+            self.outbox.put_nowait(payload)
+        except asyncio.QueueFull:
+            self.ws.abort()
+
+    async def write(self) -> None:
+        try:
+            while True:
+                await self.ws.send_text(await self.outbox.get())
+        except WirehawkError:
+            self.ws.abort()  # a write timeout or a lost connection: the handler's loop ends
+
+
+subscribers: set[Connection] = set()
+
+
+def publish(event: Any) -> None:
+    """Send an event to every subscriber. It is encoded once, and waits for nobody."""
+    payload = dumps({"type": "event", "event": event})
+    for connection in subscribers:
+        connection.send(payload)
+
+
+def ping(connection: Connection, message: dict[str, Any]) -> Any:
+    return "pong"
+
+
+def subscribe_events(connection: Connection, message: dict[str, Any]) -> Any:
+    subscribers.add(connection)
+    return None
+
+
+def fire_event(connection: Connection, message: dict[str, Any]) -> Any:
+    publish({"data": message.get("data"), "by": connection.user})
+    return None
+
+
+#: Each command: its function, and whether only administrators may call it.
+COMMANDS: dict[str, tuple[Callable[[Connection, dict[str, Any]], Any], bool]] = {
+    "ping": (ping, False),
+    "subscribe_events": (subscribe_events, False),
+    "fire_event": (fire_event, True),
+}
+
+
+def run(connection: Connection, message: Any) -> dict[str, Any]:
+    """The answer to one message of a user who is logged in."""
+    if not isinstance(message, dict) or not isinstance(message.get("type"), str):
+        return {"type": "result", "success": False, "error": "invalid_format"}
+    answer = {"id": message.get("id"), "type": "result"}
+    command = COMMANDS.get(message["type"])
+    if command is None:
+        return {**answer, "success": False, "error": "unknown_command"}
+    function, admins_only = command
+    if admins_only and not connection.admin:
+        return {**answer, "success": False, "error": "unauthorized"}
+    return {**answer, "success": True, "result": function(connection, message)}
+
+
+async def login(request: AsyncRequest, ws: AsyncWebSocket) -> Connection | None:
+    """The user of the first message. ``None``: there is none, and the socket is closed."""
+    await ws.send_json({"type": "auth_required"})
+    try:
+        message = loads(await ws.receive_text(timeout=LOGIN_SECONDS))
+    except TimeoutError:
+        await ws.close(4408, "login timeout")
+        return None
+    except (WebSocketError, ValueError):
+        # The client left, sent more than LOGIN_BYTES (which ended the session with 1009), or no JSON.
+        await ws.close(4400, "login expected")
+        return None
+    token = message.get("access_token") if isinstance(message, dict) and message.get("type") == "auth" else None
+    if not isinstance(token, str):
+        await ws.close(4400, "login expected")  # no credentials: there is nothing to count
+        return None
+    try:
+        with request.login_attempt(None) as attempt:  # a token names no account: the network is limited
+            known = TOKENS.get(hashlib.sha256(token.encode(errors="replace")).hexdigest())
+            if known is None:
+                attempt.failed()
+            else:
+                attempt.succeeded()
+    except HTTPTooManyRequests:
+        await ws.close(4429, "too many attempts")
+        return None
+    except HTTPForbidden:
+        await ws.close(4403, "banned")
+        return None
+    if known is None:
+        await ws.send_json({"type": "auth_invalid"})
+        await ws.close(4401, "unauthorized")
+        return None
+    ws.set_max_message_size(SESSION_BYTES)  # before the answer that lets the client send more
+    await ws.send_json({"type": "auth_ok"})
+    return Connection(ws, *known)
+
+
+@app.websocket("/api/websocket")
+async def api(request: AsyncRequest) -> None:
+    ws = await request.websocket(config=strangers)
+    connection = await login(request, ws)
+    if connection is None:
+        return
+    writer = asyncio.ensure_future(connection.write())
+    try:
+        async for msg in ws:
+            if msg.type is not WSMsgType.TEXT:
+                await ws.close(1003, "text expected")
+                break
+            try:
+                message = msg.json()
+            except ValueError:
+                message = None
+            connection.send(dumps(run(connection, message)))
+    finally:
+        subscribers.discard(connection)
+        writer.cancel()
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+import hashlib
+import queue
+import threading
+from collections.abc import Callable
+from typing import Any
+
+from wirehawk import WebSocketError, WirehawkError
+from wirehawk.json import dumps, loads
+from wirehawk.web import (
+    Application,
+    BanList,
+    HTTPForbidden,
+    HTTPTooManyRequests,
+    LoginProtection,
+    RateLimiter,
+    SyncRequest,
+    WebSocketConfig,
+    WSMsgType,
+)
+from wirehawk.websocket import SyncWebSocket
+
+LOGIN_SECONDS = 10  # from the upgrade to the login message
+LOGIN_BYTES = 4096  # the largest message a stranger may send
+SESSION_BYTES = 1024 * 1024  # and a user
+OUTBOX = 256  # messages a client may be behind before it is dropped
+
+#: The SHA-256 of each access token: the user, and whether they are an administrator. Yours: a database.
+TOKENS = {
+    hashlib.sha256(b"token-of-ada").hexdigest(): ("ada", True),
+    hashlib.sha256(b"token-of-bob").hexdigest(): ("bob", False),
+}
+
+app = Application(
+    login_protection=LoginProtection(
+        networks=RateLimiter(20, 15 * 60),
+        accounts=RateLimiter(5, 15 * 60),
+        bans=BanList(strikes=30, window=3600),
+    )
+)
+strangers = WebSocketConfig(max_message_size=LOGIN_BYTES)
+
+
+class Connection:
+    """The socket of a user who is logged in. One thread writes to it, from a queue with a limit."""
+
+    def __init__(self, ws: SyncWebSocket, user: str, admin: bool) -> None:
+        self.ws, self.user, self.admin = ws, user, admin
+        self.outbox: queue.Queue[bytes | None] = queue.Queue(OUTBOX)
+
+    def send(self, payload: bytes | None) -> None:
+        """Queue a message that is already encoded. A client that is OUTBOX messages behind is dropped.
+
+        ``None`` ends :meth:`write`.
+        """
+        try:
+            self.outbox.put_nowait(payload)
+        except queue.Full:
+            self.ws.abort()
+
+    def write(self) -> None:
+        try:
+            while (payload := self.outbox.get()) is not None:
+                self.ws.send_text(payload)
+        except WirehawkError:
+            self.ws.abort()  # a write timeout or a lost connection: the handler's loop ends
+
+
+subscribers: set[Connection] = set()
+subscribers_lock = threading.Lock()
+
+
+def publish(event: Any) -> None:
+    """Send an event to every subscriber. It is encoded once, and waits for nobody."""
+    payload = dumps({"type": "event", "event": event})
+    with subscribers_lock:
+        for connection in subscribers:
+            connection.send(payload)
+
+
+def ping(connection: Connection, message: dict[str, Any]) -> Any:
+    return "pong"
+
+
+def subscribe_events(connection: Connection, message: dict[str, Any]) -> Any:
+    with subscribers_lock:
+        subscribers.add(connection)
+    return None
+
+
+def fire_event(connection: Connection, message: dict[str, Any]) -> Any:
+    publish({"data": message.get("data"), "by": connection.user})
+    return None
+
+
+#: Each command: its function, and whether only administrators may call it.
+COMMANDS: dict[str, tuple[Callable[[Connection, dict[str, Any]], Any], bool]] = {
+    "ping": (ping, False),
+    "subscribe_events": (subscribe_events, False),
+    "fire_event": (fire_event, True),
+}
+
+
+def run(connection: Connection, message: Any) -> dict[str, Any]:
+    """The answer to one message of a user who is logged in."""
+    if not isinstance(message, dict) or not isinstance(message.get("type"), str):
+        return {"type": "result", "success": False, "error": "invalid_format"}
+    answer = {"id": message.get("id"), "type": "result"}
+    command = COMMANDS.get(message["type"])
+    if command is None:
+        return {**answer, "success": False, "error": "unknown_command"}
+    function, admins_only = command
+    if admins_only and not connection.admin:
+        return {**answer, "success": False, "error": "unauthorized"}
+    return {**answer, "success": True, "result": function(connection, message)}
+
+
+def login(request: SyncRequest, ws: SyncWebSocket) -> Connection | None:
+    """The user of the first message. ``None``: there is none, and the socket is closed."""
+    ws.send_json({"type": "auth_required"})
+    try:
+        message = loads(ws.receive_text(timeout=LOGIN_SECONDS))
+    except TimeoutError:
+        ws.close(4408, "login timeout")
+        return None
+    except (WebSocketError, ValueError):
+        # The client left, sent more than LOGIN_BYTES (which ended the session with 1009), or no JSON.
+        ws.close(4400, "login expected")
+        return None
+    token = message.get("access_token") if isinstance(message, dict) and message.get("type") == "auth" else None
+    if not isinstance(token, str):
+        ws.close(4400, "login expected")  # no credentials: there is nothing to count
+        return None
+    try:
+        with request.login_attempt(None) as attempt:  # a token names no account: the network is limited
+            known = TOKENS.get(hashlib.sha256(token.encode(errors="replace")).hexdigest())
+            if known is None:
+                attempt.failed()
+            else:
+                attempt.succeeded()
+    except HTTPTooManyRequests:
+        ws.close(4429, "too many attempts")
+        return None
+    except HTTPForbidden:
+        ws.close(4403, "banned")
+        return None
+    if known is None:
+        ws.send_json({"type": "auth_invalid"})
+        ws.close(4401, "unauthorized")
+        return None
+    ws.set_max_message_size(SESSION_BYTES)  # before the answer that lets the client send more
+    ws.send_json({"type": "auth_ok"})
+    return Connection(ws, *known)
+
+
+@app.websocket("/api/websocket")
+def api(request: SyncRequest) -> None:
+    ws = request.websocket(config=strangers)
+    connection = login(request, ws)
+    if connection is None:
+        return
+    writer = threading.Thread(target=connection.write)
+    writer.start()
+    try:
+        for msg in ws:
+            if msg.type is not WSMsgType.TEXT:
+                ws.close(1003, "text expected")
+                break
+            try:
+                message = msg.json()
+            except ValueError:
+                message = None
+            connection.send(dumps(run(connection, message)))
+    finally:
+        with subscribers_lock:
+            subscribers.discard(connection)
+        connection.send(None)  # the writer sends what is queued before it, and ends
+        writer.join()
+```
+
+:::
+::::
+
+The async example cancels its writer when the connection ends. The sync example
+signals its writer to stop after the queued messages. Neither guarantees delivery
+of outstanding replies after the socket closes.
+
+What bounds a stranger:
+
+| Bound | Where | What happens beyond it |
+| --- | --- | --- |
+| Time | `receive_text(timeout=LOGIN_SECONDS)` | Close code 4408. The one timeout is the deadline of the login, because the handler reads one message before it. |
+| Messages | The first message must be the login | Close code 4400 for anything else: no JSON, no `access_token`, a binary message. Nothing else is read from a stranger. |
+| Size | `WebSocketConfig(max_message_size=LOGIN_BYTES)` | The session ends with 1009 if a message exceeds the limit, including during decompression. |
+| Guesses | [`request.login_attempt()`](login-protection) | Close code 4429 when the client's network has used up its attempts, 4403 when it is banned. A wrong token is `attempt.failed()`: it counts, and it is a strike. |
+
+- The handler is past the upgrade, so `HTTPTooManyRequests` and `HTTPForbidden` can't become
+  responses any more: catch them and close with a code of yours. With
+  [`BanScope.APPLICATION`](ban-scope), the default, a banned client doesn't get as far as
+  the upgrade: it gets a 403.
+- A message without credentials opens no attempt, so it counts nowhere. Only a token that
+  was checked and is wrong does.
+- A token names no account, so the attempt is opened with `None`, and only the network is
+  limited. For a user name and a password, pass the name, as a [login form](login-protection)
+  does.
+- `ws.set_max_message_size(SESSION_BYTES)` raises the limit for the user. Call it before you
+  send the answer to the login: what the client sends once it has that answer is under the
+  new limit. See [per-socket settings](websocket-per-socket-settings).
+- `LOGIN_SECONDS` holds a handler, and in the sync form a thread, for each stranger that
+  sends nothing. `ServerConfig.max_connections` bounds how many there are.
+- Commands are looked up in one table that says who may call each. A command that is not in
+  it is refused, and so is one for administrators from another user: `run()` is the only
+  way to a command, and it runs only after `login()` returned a user.
+- Answers and events take the same queue, so they reach the client in order. The queue is
+  the bound for [clients that read slowly](websocket-broadcast).
+- In the sync form, each socket takes a handler thread and a thread that writes. Set
+  `ExecutionConfig.handler_threads` to the number of sockets you expect.
+
 ## Client connections
 
 Run this in a second terminal. Each client should print `{'hello': 'Ada'}`.
@@ -340,6 +746,46 @@ and 1015, other values and a reason over 123 bytes of UTF-8 raise
 is a no-op. `wirehawk.websocket.validate_close()` runs the same check.
 A received close frame is echoed with its code and reason.
 
+## Sending
+
+`send_text()` takes a `str`, or bytes that are its UTF-8 encoding (`bytes`, `bytearray` or
+`memoryview`). The peer receives a text message either way. Bytes that are not UTF-8 raise
+`ValueError`, and nothing is sent: a text message that isn't UTF-8 would make the peer end
+the session with 1007. `send_bytes()` sends a binary message, and `send_json(obj)` encodes
+`obj` and sends it as text, or as binary with `binary=True`. All of them work the same in
+both forms.
+
+Every `send_*()` returns when the message was written to the connection. A peer that reads
+slowly therefore slows its sender down, and nothing piles up in memory behind it. A send
+that is cancelled (async) may still be written.
+
+(websocket-broadcast)=
+### Sending one message to many sockets
+
+Encode the message once and send the bytes to every socket. `send_json()` would encode it
+again for each:
+
+```python
+from wirehawk.json import dumps
+
+payload = dumps({"type": "event", "event": event})
+for ws in sockets:
+    await ws.send_text(payload)  # sync: ws.send_text(payload)
+```
+
+With 30 sockets, that halves the time for an event of 64 KiB, and changes little for one of
+400 bytes, where the write itself costs most. [Performance](websocket-fanout) has the numbers.
+
+The loop above waits for each socket in turn, so one client that doesn't read holds up all
+the others, until its [write timeout](websocket-write-timeout) ends it. Where that matters,
+give each socket a queue with a limit and one task or thread that writes from it, and drop a
+socket whose queue is full, as `Connection` does in the [login example](websocket-login).
+The queue is then the most a slow client can hold in memory: its length times the size of
+your largest message.
+
+Compression is per socket: with `permessage-deflate`, each socket compresses the message
+itself, however it was encoded.
+
 ## Concurrent senders
 
 any number of tasks (async) or threads (sync) may
@@ -364,6 +810,13 @@ although the application requires it, `require_origin=False`. See
 `"same-origin"`, every entry is one exact origin: patterns such as
 `https://*.example` are refused with a `ValueError`, and so is a host that isn't
 ASCII. Write it as browsers send it (`https://xn--...`).
+
+`ws.set_max_message_size(size)` changes `max_message_size` of an open session, in bytes,
+with 0 for no limit. It is the same call in both forms, and waits for nothing. The new limit
+applies when the I/O thread parses each frame, including buffered frames it has yet
+to parse. Messages already in the receive queue stay there. Set the limit before
+sending the reply that tells the peer it can send larger messages. Use it to give strangers a small limit and users a larger one, as the
+[login example](websocket-login) does. A size outside 0 through `2**64 - 1` raises `ValueError`.
 
 The heartbeat sends a ping `ping_interval` seconds (default 20, `None`
 disables it) after the session opened and after each answered ping, and fails
