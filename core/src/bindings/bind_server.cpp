@@ -6,6 +6,8 @@
 #include <optional>
 #include <utility>
 #include "proxy/forward.hpp"
+#include "server/file_send.hpp"
+#include "server/find_file.hpp"
 #include "server/server.hpp"
 #include "worker_pool.hpp"
 
@@ -252,6 +254,52 @@ struct FileRange {
   }
 };
 
+struct FoundFile {
+  mode_t mode;
+  int64_t size, mtime, mtime_ns;
+  bool is_index;
+  std::optional<nb::bytes> content;
+};
+
+// A call of wh::find_file(): run() without the GIL, then result() with it.
+class FileQuery {
+ public:
+  FileQuery(const nb::bytes& r, const nb::bytes& p, const std::optional<nb::bytes>& i, int64_t max)
+      : root_(r.c_str(), r.size()), path_(p.c_str(), p.size()), max_read_(max) {
+    if (i) index_.emplace(i->c_str(), i->size());
+  }
+  void run() noexcept {
+    try {
+      found_ = wh::find_file(root_, path_, index_, max_read_);
+    } catch (const std::system_error& e) {
+      error_ = e.code().value();
+    } catch (const std::bad_alloc&) {
+      error_ = ENOMEM;
+    }
+  }
+  std::optional<FoundFile> result();
+
+ private:
+  const std::string root_, path_;
+  std::optional<std::string> index_;
+  const int64_t max_read_;
+  std::optional<wh::FoundFile> found_;
+  int error_ = 0;
+};
+
+std::optional<FoundFile> FileQuery::result() {
+  if (error_) {
+    errno = error_;
+    PyErr_SetFromErrno(PyExc_OSError);
+    throw nb::python_error();
+  }
+  auto& f = found_;
+  if (!f) return std::nullopt;
+  std::optional<nb::bytes> content;
+  if (f->content) content = nb::bytes(f->content.get(), static_cast<size_t>(f->size));
+  return FoundFile{f->mode, f->size, f->mtime, f->mtime_ns, f->is_index, std::move(content)};
+}
+
 nb::bytes chunk_to_py(const wh::Payload& p, bool eof) {
   if (eof) return nb::bytes("", 0);
   return nb::bytes(p.data, p.size);
@@ -333,6 +381,43 @@ void init_server(nb::module_& m) {
         }
         new (self) FileRange{std::make_shared<wh::FileBody>(own, offset, static_cast<uint64_t>(length), chunk)};
       }, nb::arg("fd"), nb::arg("offset"), nb::arg("length"), nb::arg("chunk_size"));
+
+  nb::class_<FoundFile>(m, "FoundFile", "What find_file() found, with the names of os.stat_result.")
+      .def_ro("st_mode", &FoundFile::mode)
+      .def_ro("st_size", &FoundFile::size)
+      .def_prop_ro("st_mtime_ns", [](const FoundFile& f) {  // after the year 2262 it needs more than 64 bits
+        return nb::int_(f.mtime) * nb::int_(1'000'000'000) + nb::int_(f.mtime_ns);
+      }, nb::sig("def st_mtime_ns(self) -> int"))
+      .def_ro("is_index", &FoundFile::is_index, "The path is a directory, and this its index file.")
+      .def_ro("content", &FoundFile::content, "The whole file, or None if it was not read.");
+  m.def("find_file", [](nb::bytes root, nb::bytes path, std::optional<nb::bytes> index, int64_t max_read) {
+    FileQuery q(root, path, index, max_read);
+    {
+      nb::gil_scoped_release release;
+      q.run();
+    }
+    return q.result();
+  }, nb::arg("root"), nb::arg("path"), nb::arg("index").none(), nb::arg("max_read"),
+     "The regular file `path` below the directory `root` (`index`: if that is a directory, this one in it), without "
+     "following symlinks. Its content comes with it if it has at most `max_read` bytes (-1: never). Blocks.");
+
+  nb::class_<wh::FileWorkers>(m, "FileWorkers", "Threads for file system calls, without the GIL. Started on demand.")
+      .def(nb::init<unsigned>(), nb::arg("threads"))
+      .def("find_file", [](wh::FileWorkers& w, nb::bytes root, nb::bytes path, std::optional<nb::bytes> index,
+                           int64_t max_read, std::shared_ptr<Bridge> b, nb::handle fut) {
+        auto q = std::make_shared<FileQuery>(root, path, index, max_read);
+        // The thread hands `f` on, and doesn't hold `b`: to release one of them it would have to wait for the GIL.
+        bool queued = w.post([q = std::move(q), done = b->queue(), f = ref(fut)]() mutable {
+          q->run();
+          done->push([q = std::move(q), f = std::move(f)] {
+            settle(f->get(), [&] { resolve(f->get(), nb::cast(q->result())); });
+          });
+        });
+        if (!queued) throw std::runtime_error("no thread for file operations");
+      }, nb::arg("root"), nb::arg("path"), nb::arg("index").none(), nb::arg("max_read"), nb::arg("bridge"),
+         nb::arg("future"),
+         nb::sig("def find_file(self, root: bytes, path: bytes, index: bytes | None, max_read: int, bridge: Bridge, "
+                 "future: " WH_FUTURE("FoundFile | None") ") -> None"));
 
   // Held by shared_ptr so the exit hook can reach (and outlive) live pools.
   nb::class_<WorkerPool>(m, "WorkerPool")

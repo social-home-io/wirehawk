@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 import mimetypes
 import os
+import socket
 import sys
 import threading
+import time
 from collections.abc import Callable
+from datetime import UTC, datetime
+from email.utils import format_datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
-from wirehawk.client import ClientConfig, SyncClient
+from wirehawk import _core
+from wirehawk._runtime.bridge import LoopBridge
+from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
 from wirehawk.web import (
     Application,
     AsyncMiddleware,
@@ -19,12 +26,12 @@ from wirehawk.web import (
     ExecutionMode,
     FileResponse,
     HTTPNotFound,
+    Response,
     StaticFiles,
     StreamResponse,
     SyncMiddleware,
     SyncRequest,
 )
-from wirehawk.web.response import _read_whole
 
 CFG = ClientConfig(trust_env=False)
 SMALL, LARGE = b"0123456789", bytes(range(256)) * 2048
@@ -138,34 +145,312 @@ def test_a_subclass_with_its_own_rules(serve, tree):
         assert c.get("/s/large.bin").content == LARGE
 
 
-@pytest.mark.parametrize("change", ["longer", "shorter", "gone", "symlink"])
-def test_a_file_that_changes_meanwhile(serve, tree, monkeypatch, change):
-    """Between the check of the path and the read."""
-    file = tree / "small.txt"
-    found = FileResponse._found
+def find(root: Path, path: str, index: str | None = None, max_read: int = 100) -> _core.FoundFile | None:
+    return _core.find_file(os.fsencode(root), os.fsencode(path), None if index is None else index.encode(), max_read)
 
-    def change_first(self: FileResponse, request: Any, st: os.stat_result) -> None:
-        if change == "longer":
-            file.write_bytes(SMALL * 2)
-        elif change == "shorter":
-            file.write_bytes(b"x")
-        else:
-            file.unlink()
-            if change == "symlink":
-                file.symlink_to(tree.parent / "outside.txt")
-        found(self, request, st)
 
-    monkeypatch.setattr(FileResponse, "_found", change_first)
+def test_what_is_found(tree):
+    (tree / "a" / "b").mkdir(parents=True)
+    (tree / "a" / "b" / "index.html").write_bytes(b"index")
+    st = (tree / "small.txt").stat()
+    found = find(tree, "small.txt", "index.html")
+    assert found is not None
+    assert (found.st_mode, found.st_size, found.st_mtime_ns) == (st.st_mode, st.st_size, st.st_mtime_ns)
+    assert (found.content, found.is_index) == (SMALL, False)
+    for path in ("a/b", "a//b/", "./a/./b"):
+        found = find(tree, path, "index.html")
+        assert found is not None
+        assert (found.content, found.is_index) == (b"index", True)
+    found = find(tree / "a" / "b", "", "index.html")
+    assert found is not None
+    assert found.is_index
+    found = find(tree, "a", "b/index.html")  # the index may be further below
+    assert found is not None
+    assert found.content == b"index"
+    for path, index in (("a/b", None), ("", None), ("a", "index.html"), ("a/b/x", "index.html"), ("a", "../small.txt")):
+        assert find(tree, path, index) is None
+    for path in ("..", "a/../small.txt", "small.txt\0", "a/b/index.html/", "/etc/passwd"):
+        assert (find(tree, path) is None) is (path != "a/b/index.html/")  # StaticFiles refuses the slash
+    assert find(tree / "missing", "small.txt") is None
+
+
+def test_how_much_is_read(tree):
+    for size, limit, content in ((10, 10, SMALL), (10, 9, None), (10, -1, None)):
+        found = find(tree, "small.txt", max_read=limit)
+        assert found is not None
+        assert (found.st_size, found.content) == (size, content)
+    empty = find(tree, "empty.txt", max_read=0)
+    assert empty is not None
+    assert empty.content == b""
+
+
+@pytest.mark.parametrize("where", ["file", "directory", "above", "index"])
+def test_symlinks_are_not_followed(tree, where):
+    inside = tree / "a" / "b"
+    inside.mkdir(parents=True)
+    (inside / "f").write_bytes(b"f")
+    link = {"file": tree / "l", "directory": tree / "l", "above": tree / "l", "index": inside / "l"}[where]
+    link.symlink_to({"file": inside / "f", "directory": inside, "above": tree / "a", "index": inside / "f"}[where])
+    path, index = {"file": ("l", None), "directory": ("l", "f"), "above": ("l/b/f", None), "index": ("a/b", "l")}[where]
+    assert find(tree, path, index) is None
+
+
+def test_a_directory_that_is_swapped_for_a_symlink_never_leads_out(tree):
+    """Whenever it happens: the content is that of the file inside, or there is none."""
+    (tree / "d").mkdir()
+    (tree / "d" / "f").write_bytes(b"inside")
+    outside = tree.parent / "outside"
+    outside.mkdir()
+    (outside / "f").write_bytes(b"secret")
+    (tree / "link").symlink_to(outside)
+    stop = threading.Event()
+
+    def swap() -> None:
+        while not stop.is_set():
+            (tree / "d").rename(tree / "kept")
+            (tree / "link").rename(tree / "d")
+            (tree / "d").rename(tree / "link")
+            (tree / "kept").rename(tree / "d")
+
+    thread = threading.Thread(target=swap)
+    thread.start()
+    try:
+        seen = {None if (found := find(tree, "d/f")) is None else found.content for _ in range(20_000)}
+    finally:
+        stop.set()
+        thread.join()
+    assert seen <= {None, b"inside"}
+    assert b"inside" in seen
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX files")
+@pytest.mark.parametrize("other", ["symlink", "pipe", "sizes"])
+def test_a_file_that_changes_during_the_lookup(tree, other):
+    """The content is all of the file, with its size, or there is none; and a pipe is no wait."""
+    file, spare = tree / "small.txt", tree / "spare"
+    if other == "symlink":
+        spare.symlink_to(tree.parent / "outside.txt")
+    elif other == "pipe":
+        os.mkfifo(spare)
+    stop = threading.Event()
+
+    def change() -> None:
+        while not stop.is_set():
+            if other == "sizes":
+                file.write_bytes(b"x" * 50)
+                file.write_bytes(b"y" * 7)
+            else:
+                file.rename(tree / "kept")
+                spare.rename(file)
+                file.rename(spare)
+                (tree / "kept").rename(file)
+
+    thread = threading.Thread(target=change)
+    thread.start()
+    seen = set()
+    try:
+        for _ in range(20_000):
+            found = find(tree, "small.txt")
+            if found is not None and found.content is not None:
+                assert len(found.content) == found.st_size
+                seen.add(found.content)
+    finally:
+        stop.set()
+        thread.join()
+    if other != "sizes":
+        assert seen == {SMALL}
+
+
+@pytest.mark.parametrize(
+    "ns", [-1_500_000_000, 1_000_000_000_999_999_999, 9_300_000_000 * 10**9], ids=["1969", "fraction", "2264"]
+)
+def test_the_time_of_a_file(serve, tree, ns):
+    """Also outside of what 64 bits of nanoseconds can hold, and the same for a FileResponse without StaticFiles."""
+    try:
+        os.utime(tree / "small.txt", ns=(ns, ns))
+    except (OSError, OverflowError):
+        pytest.skip("the file system has no such time")
+    if (tree / "small.txt").stat().st_mtime_ns != ns:
+        pytest.skip("the file system has no such time")
     app = Application()
     app.add_static("/s", tree)
+
+    @app.get("/direct")
+    async def direct(request: AsyncRequest) -> FileResponse:
+        return FileResponse(tree / "small.txt")
+
     with serve(app) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        for path in ("/s/small.txt", "/direct"):
+            headers = c.get(path).headers
+            assert headers["etag"] == f'"{ns:x}-a"'
+            assert headers["last-modified"] == format_datetime(datetime.fromtimestamp(ns // 10**9, UTC), usegmt=True)
+            assert c.get(path, headers={"If-None-Match": headers["etag"]}).status_code == 304
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX limits")
+async def test_without_a_free_descriptor_nothing_is_missing(tree):
+    """It is an error, not a 404, and the same one in every mode."""
+    import resource
+
+    limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, limits)  # fails here, not at the end
+    loop = asyncio.get_running_loop()
+    bridge, workers = LoopBridge.for_loop(loop), _core.FileWorkers(1)
+    future: asyncio.Future[_core.FoundFile | None] = loop.create_future()
+    with open(tree / "small.txt", "rb") as file:
+        lowest = file.fileno()
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (lowest, limits[1]))
+        with pytest.raises(OSError, match="open files"):
+            find(tree, "small.txt")
+        workers.find_file(os.fsencode(tree), b"small.txt", None, 100, bridge.native, future)
+        with pytest.raises(OSError, match="open files"):
+            await future
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, limits)
+
+
+async def test_the_threads_never_wait_for_the_gil(tree):
+    """One of them finishes all lookups while the event loop keeps the GIL."""
+    loop = asyncio.get_running_loop()
+    bridge = LoopBridge.for_loop(loop)
+    workers = _core.FileWorkers(1)
+    interval = sys.getswitchinterval()
+    futures: list[asyncio.Future[_core.FoundFile | None]] = [loop.create_future() for _ in range(5)]
+    sys.setswitchinterval(100)
+    try:
+        for future in futures:
+            workers.find_file(os.fsencode(tree), b"small.txt", None, 100, bridge.native, future)
+        end = time.monotonic() + 5
+        while time.monotonic() < end and not futures[-1].done():
+            bridge.native.drain()
+        done = [f.done() for f in futures]
+    finally:
+        sys.setswitchinterval(interval)
+    assert done == [True] * 5
+    for future in futures:
+        found = future.result()
+        assert found is not None
+        assert found.content == SMALL
+
+
+async def test_a_lookup_whose_request_is_cancelled(tree):
+    loop = asyncio.get_running_loop()
+    bridge, workers = LoopBridge.for_loop(loop), _core.FileWorkers(1)
+    cancelled: asyncio.Future[_core.FoundFile | None] = loop.create_future()
+    workers.find_file(os.fsencode(tree), b"small.txt", None, 100, bridge.native, cancelled)
+    cancelled.cancel()
+    missing: asyncio.Future[_core.FoundFile | None] = loop.create_future()
+    workers.find_file(os.fsencode(tree), b"missing", None, 100, bridge.native, missing)
+    assert await missing is None
+    assert cancelled.cancelled()
+
+
+@pytest.mark.parametrize("version", [HTTPVersion.HTTP_1_1, HTTPVersion.HTTP_2, HTTPVersion.HTTP_3])
+@MODES
+def test_all_protocols(serve, tree, pki, version, mode):
+    app = Application()
+    app.add_static("/s", tree)
+    config = ClientConfig(trust_env=False, tls=pki.client_tls(), http3=True, http_version=version)
+    with (
+        serve(app, mode=mode, tls=pki.server_tls(), http3=True) as srv,
+        SyncClient(config=config, base_url=srv.url()) as c,
+    ):
         r = c.get("/s/small.txt")
-        assert (r.status_code, r.content if r.status_code == 200 else None) == {
-            "longer": (200, SMALL * 2),
-            "shorter": (200, b"x"),
-            "gone": (404, None),
-            "symlink": (404, None),
-        }[change]
+        assert r.http_version.startswith(f"HTTP/{int(version)}")
+        assert r.content == SMALL
+        assert c.get("/s/small.txt", headers={"If-None-Match": r.headers["etag"]}).status_code == 304
+        assert c.head("/s/large.bin").headers["content-length"] == str(len(LARGE))
+        assert c.get("/s/large.bin").content == LARGE
+        assert c.get("/s/large.bin", headers={"Range": "bytes=5-300004"}).content == LARGE[5:300005]
+        assert c.get("/s/missing").status_code == 404
+
+
+def test_the_server_stops_during_lookups(serve, tree):
+    """And its clients are gone."""
+    app = Application()
+    app.add_static("/s", tree)
+    for _ in range(5):
+        with serve(app) as srv:
+            address = ("127.0.0.1", int(srv.url().rsplit(":", 1)[1].strip("/")))
+            clients = [socket.create_connection(address) for _ in range(20)]
+            for sock in clients:
+                sock.sendall(b"GET /s/small.txt HTTP/1.1\r\nHost: x\r\n\r\n" * 10)
+            for sock in clients[::2]:
+                sock.close()
+        for sock in clients:
+            sock.close()
+
+
+def test_an_index_that_no_file_can_have(tree):
+    with pytest.raises(ValueError, match="surrogates"):
+        StaticFiles(tree, index="\ud800")
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/version"), reason="needs a file with a wrong size")
+def test_a_file_with_more_than_its_size_is_not_taken():
+    found = find(Path("/proc"), "version")
+    assert found is not None
+    assert (found.st_size, found.content) == (0, None)
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
+def test_no_descriptor_stays_open(tree):
+    (tree / "a" / "b").mkdir(parents=True)
+    (tree / "a" / "b" / "index.html").write_bytes(b"index")
+    (tree / "a" / "l").symlink_to(tree)
+    before = len(os.listdir("/proc/self/fd"))
+    for path in ("small.txt", "a/b", "a/b/index.html", "a/l/small.txt", "a/b/missing", "large.bin", "a/../x"):
+        for _ in range(50):
+            find(tree, path, "index.html")
+    assert len(os.listdir("/proc/self/fd")) < before + 50
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root reads everything")
+def test_a_directory_that_can_not_be_listed(tree):
+    (tree / "d").mkdir()
+    (tree / "d" / "f").write_bytes(b"f")
+    (tree / "d").chmod(0o311)
+    try:
+        found = find(tree, "d/f")
+        assert found is not None
+        assert found.content == b"f"
+    finally:
+        (tree / "d").chmod(0o755)
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_symlinks_inside_the_tree(serve, tree, is_async):
+    (tree / "d").mkdir()
+    (tree / "d" / "index.html").symlink_to(tree / "small.txt")
+    (tree / "l").symlink_to(tree / "d")
+    (tree / "out").symlink_to(tree.parent)
+    (tree / "e").mkdir()
+    (tree / "e" / "index.html").symlink_to(tree.parent / "outside.txt")
+    files = StaticFiles(tree, follow_symlinks=True)
+
+    async def async_handler(request: AsyncRequest) -> StreamResponse:
+        return files(request)
+
+    def handler(request: SyncRequest) -> StreamResponse:
+        return files(request)
+
+    app = Application()
+    app.router.add_route("GET", "/s/{tail:.*}", async_handler if is_async else handler)
+    with serve(app) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        for path in ("l", "l/", "d/index.html", "small.txt"):
+            r = c.get(f"/s/{path}")
+            assert (r.status_code, r.content) == (200, SMALL), path
+        assert {p: c.get(f"/s/{p}").status_code for p in ("out/outside.txt", "e", "small.txt/", "missing", "")} == {
+            "out/outside.txt": 403,
+            "e": 403,
+            "small.txt/": 404,
+            "missing": 404,
+            "": 404,
+        }
+    assert files.resolve("l") == tree / "small.txt"
+    with pytest.raises(HTTPNotFound):
+        files.resolve("\udcff\ud800")
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX files")
@@ -258,11 +543,24 @@ def test_a_response_that_is_sent_again_reads_the_file_again(serve, tree, mode):
         assert c.get("/s/small.txt").content == b"second"
 
 
+def spy_on_the_reads(monkeypatch) -> list[int]:
+    """The ``max_read`` of each call that StaticFiles makes."""
+    limits: list[int] = []
+    locate = StaticFiles._locate
+
+    def spy(self: StaticFiles, tail: str, max_read: int = -1) -> Any:
+        limits.append(max_read)
+        return locate(self, tail, max_read)
+
+    monkeypatch.setattr(StaticFiles, "_locate", spy)
+    return limits
+
+
 def test_an_async_handler_reads_nothing_on_its_loop(serve, tree, monkeypatch):
     files = StaticFiles(tree)
     readers: list[bool] = []
     read = FileResponse._read
-    monkeypatch.setattr("wirehawk.web.response._read_whole", lambda *args: pytest.fail("read on the event loop"))
+    limits = spy_on_the_reads(monkeypatch)
     loops: list[int] = []
 
     def spy(self: FileResponse, *args: Any) -> bytes:
@@ -280,21 +578,69 @@ def test_an_async_handler_reads_nothing_on_its_loop(serve, tree, monkeypatch):
     with serve(app) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         assert c.get("/s/small.txt").content == SMALL
     assert readers == [False]
+    assert limits == [-1]
 
 
-def test_a_head_request_reads_no_content(serve, tree, monkeypatch):
-    monkeypatch.setattr("wirehawk.web.response._read_whole", lambda *args: pytest.fail("read for HEAD"))
+@MODES
+def test_a_head_request_reads_no_content(serve, tree, monkeypatch, mode):
+    limits: list[int] = []
+    read_ahead = FileResponse._read_ahead
+
+    def spy(*args: Any) -> int:
+        limits.append(read_ahead(*args))
+        return limits[-1]
+
+    monkeypatch.setattr(FileResponse, "_read_ahead", spy)
     app = Application()
     app.add_static("/s", tree)
-    with serve(app) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+    with serve(app, mode=mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         assert c.head("/s/small.txt").headers["content-length"] == str(len(SMALL))
+    assert limits == [-1]
+
+
+def test_static_files_need_no_handler_thread(serve, tree):
+    busy, done = threading.Event(), threading.Event()
+
+    def block(request: SyncRequest) -> Response:
+        busy.set()
+        done.wait(10)
+        return Response()
+
+    app = Application()
+    app.add_static("/s", tree)
+    app.router.add_route("GET", "/block", block)
+    with serve(app, handler_threads=1) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        blocked = threading.Thread(target=c.get, args=("/block",))
+        blocked.start()
+        try:
+            assert busy.wait(10)
+            assert c.get("/s/small.txt", timeout=5).content == SMALL
+            assert c.get("/s/missing", timeout=5).status_code == 404
+        finally:
+            done.set()
+            blocked.join()
+
+
+def test_hooks_of_both_forms_see_a_static_file(serve, tree):
+    async def async_hook(request: Any, response: StreamResponse) -> None:
+        response.headers["X-Async"] = response.headers["ETag"]
+
+    def hook(request: Any, response: StreamResponse) -> None:
+        response.headers["X-Sync"] = str(response.status)
+
+    app = Application()
+    app.on_response_prepare += [async_hook, hook]
+    app.add_static("/s", tree)
+    with serve(app) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        r = c.get("/s/small.txt")
+        assert (r.content, r.headers["x-async"], r.headers["x-sync"]) == (SMALL, r.headers["etag"], "200")
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX files")
-def test_a_pipe_in_place_of_the_file_is_no_wait(tree):
+def test_a_pipe_is_no_wait(tree):
     (tree / "small.txt").unlink()
     os.mkfifo(tree / "small.txt")
-    assert _read_whole(tree / "small.txt", len(SMALL)) is None
+    assert find(tree, "small.txt") is None
 
 
 def test_the_types_are_loaded_before_the_first_response(tree, monkeypatch):
@@ -330,3 +676,19 @@ def test_static_cache_control(serve, tree, mode):
 def test_invalid_static_cache_control(tree, value):
     with pytest.raises(ValueError, match="cache_control"):
         Application().add_static("/assets", tree, cache_control=value)
+
+
+class OwnRules(StaticFiles):
+    def resolve(self, tail: str) -> Path:
+        return self.directory / "small.txt"
+
+
+@MODES
+def test_static_cache_control_off_the_native_path(serve, tree, mode):
+    """Symlinks and a subclass with its own rules are served by a worker thread, with the same policy."""
+    app = Application()
+    app.add_static("/links", tree, follow_symlinks=True, cache_control="no-cache")
+    app.router.add_route("GET", "/own/{tail}", OwnRules(tree, cache_control="no-store"))
+    with serve(app, mode=mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        assert c.get("/links/small.txt").headers["cache-control"] == "no-cache"
+        assert c.get("/own/anything").headers["cache-control"] == "no-store"
