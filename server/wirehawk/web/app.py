@@ -54,11 +54,15 @@ class Application(RouteDecorators):
         middlewares: Iterable[MiddlewareFunc] = (),
         cors: CORSConfig | None = None,
         auth: AuthConfig[Any] | None = None,
+        request_context: bool = False,
     ) -> None:
         check_cors(cors)
         check_auth(auth)
+        if not isinstance(request_context, bool):
+            raise TypeError(f"request_context must be a bool, got {type(request_context).__name__}")
         self._cors = cors
         self._auth = auth
+        self._request_context = request_context
         self.config = config or ServerConfig()
         self.router = Router()
         self.middlewares: list[MiddlewareFunc] = list(middlewares)
@@ -86,6 +90,11 @@ class Application(RouteDecorators):
     def auth(self) -> AuthConfig[Any] | None:
         """Who may call the routes that are not ``public`` (``None``: no route needs a login)."""
         return self._auth
+
+    @property
+    def request_context(self) -> bool:
+        """Whether :func:`~wirehawk.web.current_request` finds the requests of this application."""
+        return self._request_context
 
     @property
     def state(self) -> AppState:

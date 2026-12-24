@@ -101,7 +101,7 @@ size_t unsent_output(int fd) {
 // the session (graceful: closing handshake with 1001 Going Away, bounded by
 // the session's close timeout; force: abort). The session owns the adapter
 // (WebSocket::set_keepalive), which keeps the server core and its Engine
-// alive for as long as the application holds the session.
+// alive until the session has ended or is dropped.
 class H1WsConnection final : public ServerConnection {
  public:
   explicit H1WsConnection(std::shared_ptr<ServerCore> core) : core_(std::move(core)) {}

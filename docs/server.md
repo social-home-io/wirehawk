@@ -744,7 +744,7 @@ The chain passes `handler` by keyword, so the parameter must be named
 `isinstance()` checks and annotations; it declares no `__call__` and cannot be
 instantiated.
 
-See [authentication](authentication.md), [CORS](cors.md), [rate limits and bans](protection.md), [request limits and state](requests.md), [class-based views](views.md) and [access logging](logging.md).
+See [authentication](authentication.md), [CORS](cors.md), [rate limits and bans](protection.md), [request limits and state](requests.md), [the current request](current-request), [class-based views](views.md) and [access logging](logging.md).
 
 (security-headers)=
 ## Security headers
@@ -801,7 +801,7 @@ A successful WebSocket handshake (101) doesn't get the preset, as it has no docu
 protect. Pass `headers=` to `request.websocket()` to add headers there. A
 refused handshake, such as the 403 for an `Origin` that isn't allowed, is an ordinary
 response and gets the preset. The preset doesn't check `Origin`: for that, set
-[`WebSocketConfig.allowed_origins`](defaults.md).
+[`WebSocketConfig.allowed_origins`](websocket-origins).
 
 (response-hooks)=
 ## Response hooks
