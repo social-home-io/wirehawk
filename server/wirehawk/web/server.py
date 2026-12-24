@@ -265,6 +265,14 @@ class Server:
     def _check_app(self) -> None:
         if not len(self.app.router):
             log.warning("starting a server without routes")
+        auth = self.app.auth
+        if auth is None or auth.authorize is None:  # nobody would check them
+            unchecked = [f"{r.method} {r.path}" for r in self.app.router if r.permissions]
+            if unchecked:
+                raise ValueError(
+                    f"routes with permissions: {', '.join(unchecked)}; "
+                    "they need Application(auth=AuthConfig(..., authorize=...))"
+                )
         if self.mode is ExecutionMode.THREADED:
             bad = [f"{r.method} {r.path}" for r in self.app.router if r.is_async]
             if bad:
@@ -276,6 +284,10 @@ class Server:
                 raise TypeError(
                     "threaded mode needs blocking middlewares (SyncMiddleware or def mw(request, handler)); "
                     "AsyncMiddleware needs ExecutionMode.AUTO"
+                )
+            if auth is not None and auth._is_async:
+                raise TypeError(
+                    "threaded mode needs an AuthConfig with plain def functions; async def needs ExecutionMode.AUTO"
                 )
         elif any(not _is_async_middleware(mw) for mw in self.app.middlewares):
             raise TypeError(
