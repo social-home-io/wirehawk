@@ -634,15 +634,26 @@ async def test_a_connection_after_goaway_is_full_async(serve, pki, limits, versi
                             await asyncio.sleep(0.01)
 
 
-@PAIR
-async def test_the_server_changes_how_many_requests_it_takes(limits):
-    """Fewer: its thread is full. More: a request that waits goes on."""
-    peers: list[tuple[h2.connection.H2Connection, asyncio.StreamWriter]] = []
+class Adjustable:
+    """An HTTP/2 server that changes how many requests a connection takes. ``/events`` doesn't end."""
 
-    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    def __init__(self) -> None:
+        self.peers: list[tuple[h2.connection.H2Connection, asyncio.StreamWriter]] = []
+        self.up = threading.Event()
+        self.thread = threading.Thread(target=lambda: asyncio.run(self.run()), daemon=True)
+
+    async def run(self) -> None:
+        self.loop, self.done = asyncio.get_running_loop(), asyncio.Event()
+        server = await asyncio.start_server(self.handle, "127.0.0.1", 0)
+        self.url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        self.up.set()
+        await self.done.wait()
+        server.close()
+
+    async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         conn = h2.connection.H2Connection(h2.config.H2Configuration(client_side=False))
         conn.initiate_connection()
-        peers.append((conn, writer))
+        self.peers.append((conn, writer))
         with contextlib.closing(writer):
             while True:
                 writer.write(conn.data_to_send())
@@ -654,34 +665,73 @@ async def test_the_server_changes_how_many_requests_it_takes(limits):
                         conn.send_headers(event.stream_id, [(":status", "200")])
                         conn.send_data(event.stream_id, b"first", end_stream=(b":path", b"/") in event.headers)
 
-    def allow(streams: int) -> None:
-        for conn, writer in peers:
-            conn.update_settings({h2.settings.SettingCodes.MAX_CONCURRENT_STREAMS: streams})
-            writer.write(conn.data_to_send())
+    def allow(self, streams: int) -> None:
+        def tell() -> None:
+            for conn, writer in self.peers:
+                conn.update_settings({h2.settings.SettingCodes.MAX_CONCURRENT_STREAMS: streams})
+                writer.write(conn.data_to_send())
 
+        self.loop.call_soon_threadsafe(tell)
+
+    def __enter__(self) -> Adjustable:
+        self.thread.start()
+        assert self.up.wait(5)
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.loop.call_soon_threadsafe(self.done.set)
+        self.thread.join(5)
+
+
+@PAIR
+def test_the_server_changes_how_many_requests_it_takes_sync(limits):
+    """Fewer: its thread is full. More: a request that waits goes on."""
+    with (
+        Adjustable() as srv,
+        SyncClient(config=small(limits, HTTPVersion.HTTP_2)) as c,
+        ThreadPoolExecutor(4) as threads,
+        c.stream("GET", srv.url + "/events") as r,
+    ):
+        next(r.iter_bytes())
+        wait_for(lambda: shortages(c, srv.url) == [0, 0])
+        srv.allow(1)
+        wait_for(lambda: shortages(c, srv.url) == [2, 0])
+        assert c.get(srv.url + "/").text == "first"
+        assert connections(c) == [1, 1]
+        with c.stream("GET", srv.url + "/events") as other:
+            next(other.iter_bytes())
+            srv.allow(1)
+            wait_for(lambda: shortages(c, srv.url) == [2, 2])
+            waiting = [threads.submit(c.get, srv.url + "/") for _ in range(4)]
+            wait_for(lambda: loads(c) == [2, 2])
+            srv.allow(5)
+            assert [w.result().text for w in waiting] == ["first"] * 4
+
+
+@PAIR
+async def test_the_server_changes_how_many_requests_it_takes_async(limits):
     async def until(expected: list[int]) -> None:
-        while shortages(c, url) != expected:
+        while shortages(c, srv.url) != expected:
             await asyncio.sleep(0.01)
 
-    server = await asyncio.start_server(handle, "127.0.0.1", 0)
-    url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
-    async with server, asyncio.timeout(10), AsyncClient(config=small(limits, HTTPVersion.HTTP_2)) as c:
-        async with c.stream("GET", url + "/events") as r:
-            await anext(r.iter_bytes())
-            await until([0, 0])
-            allow(1)
-            await until([2, 0])
-            assert (await c.get(url + "/")).text == "first"
-            assert connections(c) == [1, 1]
-            async with c.stream("GET", url + "/events") as other:
-                await anext(other.iter_bytes())
-                allow(1)
-                await until([2, 2])
-                waiting = [asyncio.create_task(c.get(url + "/")) for _ in range(4)]
-                while loads(c) != [2, 2]:
-                    await asyncio.sleep(0.01)
-                allow(5)
-                assert [r.text for r in await asyncio.gather(*waiting)] == ["first"] * 4
+    with Adjustable() as srv:
+        async with asyncio.timeout(8), AsyncClient(config=small(limits, HTTPVersion.HTTP_2)) as c:
+            async with c.stream("GET", srv.url + "/events") as r:
+                await anext(r.iter_bytes())
+                await until([0, 0])
+                srv.allow(1)
+                await until([2, 0])
+                assert (await c.get(srv.url + "/")).text == "first"
+                assert connections(c) == [1, 1]
+                async with c.stream("GET", srv.url + "/events") as other:
+                    await anext(other.iter_bytes())
+                    srv.allow(1)
+                    await until([2, 2])
+                    waiting = [asyncio.create_task(c.get(srv.url + "/")) for _ in range(4)]
+                    while loads(c) != [2, 2]:
+                        await asyncio.sleep(0.01)
+                    srv.allow(5)
+                    assert [r.text for r in await asyncio.gather(*waiting)] == ["first"] * 4
 
 
 @PAIR
@@ -752,8 +802,26 @@ async def test_the_server_chooses_http2_async(serve, pki, limits):
                 assert (await c.get(srv.url() + "/", fresh_connection=True)).text == "small"
 
 
-async def test_requests_behind_the_limit_of_their_host_leave_the_others_alone(serve):
+def test_requests_behind_the_limit_of_their_host_leave_the_others_alone_sync(serve):
     """Two connections for each thread, one of them for each host."""
+    limits = {"max_connections": 4, "max_connections_per_host": 2}
+    with (
+        running(serve) as srv,
+        running(serve) as other,
+        SyncClient(config=small(limits)) as c,
+        ThreadPoolExecutor(6) as threads,
+    ):
+        with contextlib.ExitStack() as streams:
+            for _ in range(2):
+                next(streams.enter_context(c.stream("GET", srv.url() + "/events")).iter_bytes())
+            waiting = [threads.submit(c.get, srv.url() + "/") for _ in range(6)]
+            wait_for(lambda: sum(loads(c)) == 6)
+            assert shortages(c, srv.url()) == [2, 2]
+            assert shortages(c, other.url()) == [0, 0]
+        assert [w.result().text for w in waiting] == ["small"] * 6
+
+
+async def test_requests_behind_the_limit_of_their_host_leave_the_others_alone_async(serve):
     limits = {"max_connections": 4, "max_connections_per_host": 2}
     with running(serve) as srv, running(serve) as other:
         async with AsyncClient(config=small(limits)) as c, contextlib.AsyncExitStack() as streams:
@@ -770,7 +838,7 @@ async def test_requests_behind_the_limit_of_their_host_leave_the_others_alone(se
             assert [r.text for r in await asyncio.gather(*waiting)] == ["small"] * 6
 
 
-def test_an_idle_connection_to_another_host_gives_way(serve):
+def test_an_idle_connection_to_another_host_gives_way_sync(serve):
     """max_connections is reached, but the pool has room: it can close the idle connection."""
     with (
         running(serve) as srv,
@@ -790,7 +858,23 @@ def test_an_idle_connection_to_another_host_gives_way(serve):
             assert connections(c) == [1, 1]
 
 
-def test_only_the_origin_at_its_limit_is_full(serve):
+async def test_an_idle_connection_to_another_host_gives_way_async(serve):
+    config = small({"max_connections": 2, "max_connections_per_host": 2})
+    with running(serve) as srv, running(serve) as other:
+        async with AsyncClient(config=config) as c:
+            await c.get(srv.url() + "/")
+            pool = c._pool._groups[None].pools[0]
+            assert not pool.crowded
+            await c.get(other.url() + "/")
+            assert connections(c) == [1, 0]
+            async with c.stream("GET", other.url() + "/events") as r:
+                await anext(r.iter_bytes())
+                assert pool.crowded and pool.shortage("http", "elsewhere", 80) == 2
+                assert (await c.get(srv.url() + "/")).text == "small"
+                assert connections(c) == [1, 1]
+
+
+def test_only_the_origin_at_its_limit_is_full_sync(serve):
     with running(serve) as srv, SyncClient(config=small({"max_connections_per_host": 2})) as c:
         with c.stream("GET", srv.url() + "/events") as r:
             next(r.iter_bytes())
@@ -799,3 +883,12 @@ def test_only_the_origin_at_its_limit_is_full(serve):
             assert pool.crowded
             assert pool.shortage(url.scheme, url.host, url.effective_port) == 2
             assert pool.shortage(url.scheme, url.host, 1) == 0
+
+
+async def test_only_the_origin_at_its_limit_is_full_async(serve):
+    with running(serve) as srv:
+        async with AsyncClient(config=small({"max_connections_per_host": 2})) as c:
+            async with c.stream("GET", srv.url() + "/events") as r:
+                await anext(r.iter_bytes())
+                assert shortages(c, srv.url())[0] == 2
+                assert c._pool._groups[None].pools[0].shortage("http", "127.0.0.1", 1) == 0
