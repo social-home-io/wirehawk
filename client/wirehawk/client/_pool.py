@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import enum
 import threading
 import warnings
 import weakref
@@ -26,8 +27,14 @@ def _share(limit: int, shards: int, index: int) -> int:
     return q + (1 if index < r else 0)
 
 
-def _shortage(pool: _core.Pool, url: URL, alone: bool) -> int:
-    return pool.shortage(url.scheme, url.host, url.effective_port, alone) if pool.tight else 0
+class _Shortage(enum.IntEnum):
+    """What a request has to put up with in a pool (``wh::Shortage``)."""
+
+    NONE = 0  # there is a connection to the host
+    OPENS = 1  # there is room for one
+    EVICTS = 2  # an idle connection is closed to make room
+    WAITS = 3
+    STREAMS = 4  # and all connections belong to streamed responses
 
 
 class PoolGroup:
@@ -39,10 +46,11 @@ class PoolGroup:
     configured limit), so a limit below the shard count uses fewer shards.
     """
 
-    __slots__ = ("pools",)
+    __slots__ = ("limited", "pools")
 
     def __init__(self, engine: _core.Engine, options: _core.PoolOptions, shards: int) -> None:
         total, per_host = options.max_connections, options.max_connections_per_host
+        self.limited = bool(total or per_host)
         # Never more shards than connections allowed: every shard needs at least one.
         shards = max(1, min([shards, *(n for n in (total, per_host) if n)]))
         # Pool.create copies the options and picks the engine's next I/O thread,
@@ -61,19 +69,38 @@ class PoolGroup:
         """Light use stays on the first shard (fewer connections); concurrency and large bodies spread out.
 
         So do streamed responses that start together: they may be large, which only shows later.
-        A shard that has to close an idle connection of another host for ``url`` comes after the
-        others: the limit counts for all shards together. Then come those without a connection to
-        spare, and last of all those whose connections all belong to streamed responses, which may
-        last. ``alone``: the request
-        doesn't share a connection, not even one with room (``fresh_connection``).
 
-        The caller submits the request at once: only then does it count for the next choice.
+        Once a shard has reached a limit, also with idle connections, it matters where ``url`` has
+        a connection: the limits count for all shards together. A shard with one to spare is the best
+        choice, then one with room, then one that has to close an idle connection of another host. A
+        better one may be busier, by as much as the first shard before others are used. Those without
+        a connection to spare come after all of them, and last of all those whose connections all
+        belong to streamed responses, which may last. ``alone``: the request doesn't share a
+        connection, not even one with room (``fresh_connection``).
+
+        The caller submits the request at once: only then does it count for the next choice. Two
+        threads that choose at the same moment may still take the same place. The limits hold
+        anyway, and the second request waits for its connection.
         """
         pools = self.pools
         first = pools[0]
-        if len(pools) == 1 or (first.load < (1 if stream else self.SPILL) and not _shortage(first, url, alone)):
+        if len(pools) == 1:
             return first
-        return min(pools, key=lambda pool: (_shortage(pool, url, alone), pool.load))
+        spill = 1 if stream else self.SPILL
+        if not self.limited or not any(pool.tight for pool in pools):
+            return first if first.load < spill else min(pools, key=lambda pool: pool.load)
+        scheme, host, port = url.scheme, url.host, url.effective_port
+        best, least = first, (_Shortage.STREAMS + 1, 0)
+        for pool in pools:
+            shortage, load = pool.shortage(scheme, host, port, alone), pool.load
+            if pool is first and load < spill and shortage < _Shortage.EVICTS:
+                if shortage == _Shortage.NONE:
+                    return first  # nothing can be better
+                load = 0  # light use stays there
+            cost = (max(shortage, _Shortage.EVICTS), shortage * spill + load)
+            if cost < least:
+                best, least = pool, cost
+        return best
 
     def close_nowait(self) -> None:
         """Ask every shard to close its connections without waiting (finalizers, any thread)."""
