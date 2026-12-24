@@ -43,7 +43,7 @@ The profile can't know your proxies, users or sites, so it doesn't guess:
 | --- | --- | --- |
 | [Proxy trust](behind-a-reverse-proxy) | No forwarding header is believed | `trusted_proxies`, `proxy_hops` |
 | [Public origin](public-origin) | That of the connection | `public_origin` or `forwarded_origin` |
-| [Authentication](authentication.md) | No login required | `Application(auth=...)` |
+| [Authentication](authentication.md) | **No login required** | `Application(auth=...)` |
 | [Route networks](route-networks) | No address restriction at the route | `networks=[...]` on the route |
 | [CORS](cors.md) | No other origin can read responses | `Application(cors=...)` |
 | [Login limits and bans](protection.md) | **Guesses are not limited** | `LoginProtection`, `AsyncBanMiddleware` or `SyncBanMiddleware` |
@@ -51,8 +51,11 @@ The profile can't know your proxies, users or sites, so it doesn't guess:
 Your application also decides who is banned, and stores and reports it.
 
 :::{warning}
-Behind a reverse proxy, set `trusted_proxies`. Otherwise all clients together count
-as one: they share 100 connections, and a ban of one is a ban of all.
+Behind a reverse proxy, list only your [trusted proxies](behind-a-reverse-proxy)
+in `trusted_proxies`. Otherwise wirehawk sees the proxy's address for every client
+behind it. They share the 100-connection limit and a ban applies to all of them.
+If the proxy's address is in a route's `networks`, **every client behind that
+proxy passes the network check**. Any login and permission checks still apply.
 :::
 
 ## A complete example

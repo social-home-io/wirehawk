@@ -30,7 +30,7 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   server, a `server_header` that is no valid header value.
 * **CORS:** off, so scripts on other origins can't read responses. Allowed
   origins are [listed exactly](cors.md); a wildcard with credentials is refused.
-* **Authentication:** none, so all routes are open. With an
+* **Authentication:** no login required by default. With an
   [`AuthConfig`](authentication.md), every route that is not `public` needs a login.
   Routes are open to all addresses unless they list their [`networks`](route-networks).
 * **Security headers** such as `X-Content-Type-Options` are not sent by default. Turn
