@@ -68,8 +68,8 @@ void call_handler(const PyRef& handler, const ExPtr& ex, const char* where) {
 }
 
 // Server handler job: call the Python handler, answer 500 if it raises.
-WorkerPool::Job handler_job(const PyRef& handler, ExPtr ex) {
-  return [handler, ex = std::move(ex)] { call_handler(handler, ex, "wirehawk sync handler"); };
+WorkerPool::Job handler_job(PyRef handler, ExPtr ex) {
+  return [handler = std::move(handler), ex = std::move(ex)] { call_handler(handler, ex, "wirehawk sync handler"); };
 }
 
 // Owns an exchange on its way to the event loop. Destroyed without having
@@ -103,9 +103,9 @@ class PyServer {
       auto b = bridge_;
       native = [b, weak](ExPtr ex) {
         auto h = weak.lock();
-        if (!h) return ex->abort();  // stopped
+        if (!h) return ex->abort();  // the server object is gone
         auto pd = std::make_shared<PendingDispatch>(std::move(ex));
-        b->post([h, pd] {
+        b->post([h = std::move(h), pd] {
           ExPtr e = std::move(pd->ex);
           call_handler(h, e, "wirehawk handler");
         });
@@ -117,7 +117,7 @@ class PyServer {
       auto p = pool_;
       native = [p, weak](ExPtr ex) {
         auto h = weak.lock();
-        if (!h || !p->push(handler_job(h, ex))) ex->abort();  // stopped: the job would never run
+        if (!h || !p->push(handler_job(std::move(h), ex))) ex->abort();  // stopped: the job would never run
       };
     }
     srv_ = std::make_unique<wh::Server>(std::move(engine), std::move(cfg), std::move(native));
