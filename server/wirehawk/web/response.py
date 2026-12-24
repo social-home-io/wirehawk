@@ -834,6 +834,8 @@ class FileResponse(StreamResponse):
         except asyncio.CancelledError:
             preparing.add_done_callback(_discard_prepared)
             raise
+        finally:
+            del preparing  # it holds the error, whose traceback holds this frame
         try:
             self.status = plan.status
             prep = request.app._response_prepare
@@ -940,9 +942,12 @@ class _ExecutorFile:
         # A cancelled response must defer close until the outstanding read ends.
         task = self._loop.create_task(self._reader.read(n))
         self._pending = task
-        chunk = await asyncio.shield(task)
-        self._pending = None
-        return chunk
+        try:
+            return await asyncio.shield(task)
+        finally:
+            if task.done():
+                self._pending = None
+            del task  # it holds the error, whose traceback holds this frame
 
     async def close(self) -> None:
         f, self._file = self._file, None
