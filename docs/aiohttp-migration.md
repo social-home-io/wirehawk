@@ -36,6 +36,7 @@ Import the replacements from `wirehawk.web`.
 | `resp.cookies["sid"]["max-age"]` | `resp.cookies["sid"].max_age` | Read-only mapping of name to `SetCookie`; change cookies with `set_cookie()` and `del_cookie()`. |
 | `raise web.HTTPNotFound(text="missing")` | `raise HTTPNotFound(text="missing")` | Common 4xx, 5xx and redirect exceptions keep their names. For success use a response, e.g. `Response(status=204)`. |
 | `@web.middleware` | `Application(middlewares=[check])` | Drop the decorator. Use an async callable in `AUTO`, even around `def` handlers. Use a blocking callable in `THREADED`. Class bases are `AsyncMiddleware` and `SyncMiddleware`. |
+| `aiohttp_cors.setup(app, defaults=...)` | `Application(cors=CORSConfig(...))` | Or `cors=` on a single route. Preflight requests need no `OPTIONS` route. See [CORS](cors.md). |
 | `web.View` | `AsyncView` / `SyncView` | Register with `app.add_view(path, Item)` or `@app.view(path)`. Methods use `self.request`. See [views](views.md). |
 | `app.router.add_static(prefix, directory)` | `app.add_static(prefix, directory)` | Directory requests look for `index.html` by default. Hidden files and symlink following are off by default. |
 | SSE via writes to a `text/event-stream` response | `EventSourceResponse(events)` | Yield strings or `ServerSentEvent(data, event="update")` from an iterable or async iterable. |

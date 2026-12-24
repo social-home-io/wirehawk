@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, NoReturn, TypeAlias, TypedDict, Unpack, cast
 
 from ._fields import check_timeout, is_token
+from .cors import CORSConfig, check_cors
 from .view import AsyncView, SyncView, View, _call_sync_view, _handler_attribute, _serving_method
 
 if TYPE_CHECKING:
@@ -105,10 +106,12 @@ class Route:
     body_read_timeout: float | None = None
     #: Seconds the client may take none of the response; ``None``: the server's ``ServerTimeouts.write``.
     write_timeout: float | None = None
+    #: Which other web origins may read the responses; ``None``: the application's ``cors``.
+    cors: CORSConfig | None = None
 
     def __post_init__(self) -> None:
         self.method = _route_method(self.method)
-        _check_options(self.max_body_size, self.body_read_timeout, self.write_timeout)
+        _check_options(self.max_body_size, self.body_read_timeout, self.write_timeout, self.cors)
         if not self.path.startswith("/"):
             raise ValueError(f"route path must start with '/': {self.path!r}")
         if isinstance(self.handler, type):
@@ -187,7 +190,7 @@ def _check_body_size(size: object) -> int:
     return size
 
 
-def _check_options(max_body_size: object, body_read_timeout: object, write_timeout: object) -> None:
+def _check_options(max_body_size: object, body_read_timeout: object, write_timeout: object, cors: object) -> None:
     """Validate the options of a route (``None``: the server's value)."""
     if max_body_size is not None:
         _check_body_size(max_body_size)
@@ -195,6 +198,7 @@ def _check_options(max_body_size: object, body_read_timeout: object, write_timeo
         check_timeout("body_read_timeout", body_read_timeout)
     if write_timeout is not None:
         check_timeout("write_timeout", write_timeout)
+    check_cors(cors)
 
 
 def _is_async(handler: Handler) -> bool:
@@ -291,6 +295,7 @@ class Router:
         max_body_size: int | None = None,
         body_read_timeout: float | None = None,
         write_timeout: float | None = None,
+        cors: CORSConfig | None = None,
     ) -> Route:
         return self.add(
             Route(
@@ -301,6 +306,7 @@ class Router:
                 max_body_size=max_body_size,
                 body_read_timeout=body_read_timeout,
                 write_timeout=write_timeout,
+                cors=cors,
             )
         )
 
@@ -313,6 +319,7 @@ class Router:
         max_body_size: int | None = None,
         body_read_timeout: float | None = None,
         write_timeout: float | None = None,
+        cors: CORSConfig | None = None,
     ) -> Route:
         """Route every method at ``path`` to a :class:`~wirehawk.web.AsyncView` or :class:`~wirehawk.web.SyncView`.
 
@@ -328,6 +335,7 @@ class Router:
                 max_body_size=max_body_size,
                 body_read_timeout=body_read_timeout,
                 write_timeout=write_timeout,
+                cors=cors,
             )
         )
 
@@ -394,6 +402,7 @@ class RouteDef:
     max_body_size: int | None = None
     body_read_timeout: float | None = None
     write_timeout: float | None = None
+    cors: CORSConfig | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "method", _route_method(self.method))
@@ -413,6 +422,7 @@ class RouteOptions(TypedDict, total=False):
     max_body_size: int | None
     body_read_timeout: float | None
     write_timeout: float | None
+    cors: CORSConfig | None
 
 
 class RouteDecorators(ABC):
@@ -435,6 +445,7 @@ class RouteDecorators(ABC):
         max_body_size: int | None = None,
         body_read_timeout: float | None = None,
         write_timeout: float | None = None,
+        cors: CORSConfig | None = None,
     ) -> None: ...
 
     def route[H: Handler](
@@ -446,16 +457,18 @@ class RouteDecorators(ABC):
         max_body_size: int | None = None,
         body_read_timeout: float | None = None,
         write_timeout: float | None = None,
+        cors: CORSConfig | None = None,
     ) -> Callable[[H], H]:
         """Register a handler.
 
         ``max_body_size`` caps its request bodies (0 = unlimited),
         ``body_read_timeout`` and ``write_timeout`` (seconds) bound a client
         that stops sending the body or taking the response. ``None``: the
-        server's values.
+        server's values. ``cors`` replaces the application's
+        :class:`~wirehawk.web.CORSConfig`.
         """
         _check_path(path)
-        _check_options(max_body_size, body_read_timeout, write_timeout)
+        _check_options(max_body_size, body_read_timeout, write_timeout, cors)
 
         def decorator(handler: H) -> H:
             self._register(
@@ -466,6 +479,7 @@ class RouteDecorators(ABC):
                 max_body_size=max_body_size,
                 body_read_timeout=body_read_timeout,
                 write_timeout=write_timeout,
+                cors=cors,
             )
             return handler
 
@@ -541,8 +555,9 @@ class RouteTableDef(RouteDecorators):
         max_body_size: int | None = None,
         body_read_timeout: float | None = None,
         write_timeout: float | None = None,
+        cors: CORSConfig | None = None,
     ) -> None:
-        self.routes.append(RouteDef(method, path, handler, name, max_body_size, body_read_timeout, write_timeout))
+        self.routes.append(RouteDef(method, path, handler, name, max_body_size, body_read_timeout, write_timeout, cors))
 
     def __iter__(self) -> Iterator[RouteDef]:
         return iter(self.routes)

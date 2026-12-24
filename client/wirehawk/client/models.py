@@ -448,6 +448,8 @@ class AsyncResponse(Response):
                 # connection, resets the HTTP/2 or HTTP/3 stream).
                 self._close()
                 raise
+            finally:
+                del fut  # it holds the error, whose traceback holds this frame
             if not chunk:
                 self._stream = None
                 return

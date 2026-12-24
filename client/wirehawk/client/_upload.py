@@ -148,10 +148,13 @@ class UploadBody:
                     raise
             return result
         finally:
-            if not producer.done():
-                producer.cancel()
-                await asyncio.gather(producer, return_exceptions=True)
-            if not response.done():
-                response.cancel()
-            elif not response.cancelled():
-                response.exception()
+            try:
+                if not producer.done():
+                    producer.cancel()
+                    await asyncio.gather(producer, return_exceptions=True)
+            finally:  # also if this is cancelled once more
+                if not response.done():
+                    response.cancel()
+                elif not response.cancelled():
+                    response.exception()
+                del producer, response  # they hold the error, whose traceback holds this frame
