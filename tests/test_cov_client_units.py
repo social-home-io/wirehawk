@@ -881,7 +881,6 @@ async def test_aclose_closes_shards_concurrently_off_the_loop():
     barrier = threading.Barrier(4)
     pools = [_SlowPool(barrier, loop_ran) for _ in range(4)]
     client = AsyncClient(trust_env=False)
-    real = client._pool._groups
     for key, shard in ((None, pools[:3]), ("http://proxy:1", pools[3:])):
         group = object.__new__(PoolGroup)
         group.pools = shard
@@ -894,7 +893,7 @@ async def test_aclose_closes_shards_concurrently_off_the_loop():
     ticker = asyncio.create_task(tick())
     await client.close()
     await ticker
-    assert all(p.closed for p in pools) and client.is_closed and not real
+    assert all(p.closed for p in pools) and client.is_closed and not client._pool._groups
     await client.close()  # idempotent
 
 
