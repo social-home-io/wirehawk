@@ -445,10 +445,10 @@ class Client:
         interceptor = _state.active
         return interceptor is not None and interceptor._intercepts(self, request)
 
-    def _pool_for(self, url: URL, stream: bool = False) -> _core.Pool:
+    def _pool_for(self, url: URL, stream: bool = False, alone: bool = False) -> _core.Pool:
         if self.is_closed:
             raise RuntimeError("client is closed")
-        return self._pool._pick(self._proxy_for(url), url, stream)
+        return self._pool._pick(self._proxy_for(url), url, stream, alone)
 
     def _wire_headers(self, request: Request) -> list[tuple[str, str]]:
         """The header list to send: ``request.headers`` plus the jar's cookies (``request`` is not modified).

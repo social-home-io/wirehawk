@@ -4,15 +4,19 @@ namespace wh {
 
 struct PoolSlots::Use {
   std::shared_ptr<PoolSlots> slots;
-  bool stream = false;
+  bool stream = false, alone = false;
   Hosts::value_type* host = nullptr;  // stays: an entry with a request isn't erased
   ~Use() {
     if (!host) return;
     std::lock_guard lk(slots->mu_);
     slots->change(*host, [this](Host& h) {
-      --h.requests;
-      h.streams -= stream;
-      if (!h.requests && h.guess) h = {};
+      auto& c = alone ? h.alone : h.shared;
+      --c.requests;
+      c.streams -= stream;
+      if (!h.shared.requests && h.guess) {
+        h.conns = h.capacity = 0;
+        h.guess = false;
+      }
     });
   }
 };
@@ -20,37 +24,41 @@ struct PoolSlots::Use {
 template <class F>
 void PoolSlots::change(Hosts::value_type& entry, F f) {
   Host& h = entry.second;
-  used_ -= h.used();
-  held_ -= h.held();
+  used_ -= capped(h.used());
+  held_ -= capped(h.held());
   full_hosts_ -= full(h);
   f(h);
-  used_ += h.used();
-  held_ += h.held();
+  used_ += capped(h.used());
+  held_ += capped(h.held());
   full_hosts_ += full(h);
   crowded_.store(full_hosts_ || (total_ && used_ >= total_), std::memory_order_relaxed);
-  if (!h.requests && !h.conns) hosts_.erase(hosts_.find(entry.first));
+  if (h.empty()) hosts_.erase(hosts_.find(entry.first));
 }
 
-std::shared_ptr<void> PoolSlots::take(const Origin& o, bool stream, bool multiplexed) {
+std::shared_ptr<void> PoolSlots::take(const Origin& o, bool stream, Sharing sharing) {
   if (!total_ && !per_host_) return nullptr;
   auto use = std::make_shared<Use>();
   use->slots = shared_from_this();
   use->stream = stream;
+  use->alone = sharing == Sharing::never;
+  std::string key = o.key();
   std::lock_guard lk(mu_);
-  auto [it, added] = hosts_.try_emplace(o.key());
+  auto it = hosts_.try_emplace(std::move(key)).first;
   use->host = &*it;
   change(*it, [&](Host& h) {
-    ++h.requests;
-    h.streams += stream;
-    if (added && multiplexed) {
+    if (sharing == Sharing::yes && !h.conns && !h.shared.requests) {
       h.conns = 1;
-      h.room = h.guess = true;
+      h.capacity = SIZE_MAX;  // not known yet
+      h.guess = true;
     }
+    auto& c = use->alone ? h.alone : h.shared;
+    ++c.requests;
+    c.streams += stream;
   });
   return use;
 }
 
-void PoolSlots::multiplexed(const std::string& key, size_t conns, bool room) {
+void PoolSlots::multiplexed(const std::string& key, size_t conns, size_t capacity) {
   if (!total_ && !per_host_) return;
   std::lock_guard lk(mu_);
   auto it = hosts_.find(key);
@@ -60,17 +68,18 @@ void PoolSlots::multiplexed(const std::string& key, size_t conns, bool room) {
   }
   change(*it, [&](Host& h) {
     h.conns = conns;
-    h.room = room;
+    h.capacity = capacity;
     h.guess = false;
   });
 }
 
-Shortage PoolSlots::shortage(const Origin& o) const {
+Shortage PoolSlots::shortage(const Origin& o, bool alone) const {
   if (!crowded()) return Shortage::none;
+  const std::string key = o.key();
   std::lock_guard lk(mu_);
-  auto it = hosts_.find(o.key());
+  auto it = hosts_.find(key);
   const Host h = it == hosts_.end() ? Host{} : it->second;
-  if (h.conns && h.room) return Shortage::none;
+  if (!alone && h.room()) return Shortage::none;
   const bool all = total_ && used_ >= total_;
   if (!all && !full(h)) return Shortage::none;
   return (all && held_ >= total_) || (per_host_ && h.held() >= per_host_) ? Shortage::streams : Shortage::waits;

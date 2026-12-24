@@ -119,6 +119,7 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
 
   // ConnOwner
   void conn_available(ClientConn* c) override;
+  void conn_changed(ClientConn* c) override;
   void conn_closed(ClientConn* c) override;
   void alt_svc(const Origin& o, const std::string& value) override;
   bool retry(std::shared_ptr<PendingRequest> pr) override;
@@ -140,8 +141,8 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
     std::unordered_map<std::string, size_t> connecting_by_pin;
     bool h2_known = false;  // previous ALPN said h2: don't open parallel conns
     bool h3_racing = false;  // Alt-Svc upgrade dialling next to a TCP connection
-    // What slots_ knows of the HTTP/2 and HTTP/3 connections: how many, and if one has room.
-    std::pair<size_t, bool> multiplexed{0, false};
+    // What slots_ knows of the HTTP/2 and HTTP/3 connections: how many, and their capacity.
+    std::pair<size_t, size_t> multiplexed{0, 0};
   };
   struct AltSvc {
     uint16_t port = 0;

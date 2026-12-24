@@ -80,7 +80,10 @@ RequestHandlePtr Pool::request(ClientRequest req, ResponseCb user_cb) {
     if (auto pool = weak.lock()) pool->inflight_.fetch_sub(1, std::memory_order_relaxed);
     user_cb(std::move(r), std::move(e));
   };
-  auto slot = slots_->take(req.origin, req.stream, req.version >= 2 && !req.fresh_connection && !opts_.force_close);
+  const Sharing sharing = req.version == 1 || req.fresh_connection || opts_.force_close ? Sharing::never
+                          : req.version                                                 ? Sharing::yes
+                                                                                        : Sharing::maybe;
+  auto slot = slots_->take(req.origin, req.stream, sharing);
   io_.submit([self, handle, req = std::move(req), cb = std::move(cb), slot = std::move(slot)]() mutable {
     if (self->closed_) {
       cb(nullptr, Error::make(ErrorKind::closed, "client is closed"));
@@ -264,11 +267,11 @@ void Pool::dispatch(Host& h) {
 }
 
 void Pool::tell_slots(Host& h) {
-  std::pair<size_t, bool> now{0, false};
+  std::pair<size_t, size_t> now{0, 0};
   for (auto& c : h.conns) {
-    if (!c->multiplexed() || !c->usable() || one_request(*c)) continue;
+    if (!c->multiplexed() || one_request(*c)) continue;
     ++now.first;
-    now.second |= c->active() < c->capacity();
+    now.second += c->usable() ? c->capacity() : c->active();
   }
   if (now == h.multiplexed) return;
   h.multiplexed = now;
@@ -276,7 +279,7 @@ void Pool::tell_slots(Host& h) {
 }
 
 void Pool::erase_host(std::unordered_map<std::string, Host>::iterator it) {
-  if (it->second.multiplexed.first) slots_->multiplexed(it->first, 0, false);
+  if (it->second.multiplexed.first) slots_->multiplexed(it->first, 0, 0);
   hosts_.erase(it);
   count_origins();
 }
@@ -713,6 +716,11 @@ void Pool::conn_available(ClientConn* c) {
   dispatch(it->second);
   // Still idle: an origin waiting for a slot can evict it.
   if (c->active() == 0) wake_starved();
+}
+
+void Pool::conn_changed(ClientConn* c) {
+  auto it = hosts_.find(c->origin.key());
+  if (it != hosts_.end()) dispatch(it->second);
 }
 
 void Pool::conn_closed(ClientConn* c) {

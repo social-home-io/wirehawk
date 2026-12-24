@@ -98,6 +98,7 @@ class H2ClientConn final : public ClientConn {
   void on_timeout(int32_t id);
   void cancel_stream(int32_t id);
   void notify_available();
+  void notify_changed();
   void notify_closed();
 
   std::shared_ptr<Transport> t_;
@@ -113,6 +114,7 @@ class H2ClientConn final : public ClientConn {
   bool reading_ = false, writing_ = false, in_ng_ = false;
   bool closed_ = false, goaway_ = false, terminating_ = false, peer_settings_ = false;
   bool closed_notified_ = false;
+  size_t told_capacity_ = 0;  // capacity() at the last SETTINGS
   Error write_error_;  // nothing more can be sent; reported once the read side ends
 };
 
@@ -337,6 +339,7 @@ void H2ClientConn::on_written(const asio::error_code& ec) {
     t_->stop_sending();
     for (auto& [id, s] : streams_)
       if (s->pr) defer([pr = s->pr] { if (!pr->done()) pr->upload_dropped(); });
+    defer([this] { notify_changed(); });
     run_pending();
     maybe_finish();
     return;
@@ -400,8 +403,14 @@ void H2ClientConn::notify_closed() {
 }
 
 void H2ClientConn::notify_available() {
-  if (!usable()) return;
+  if (closed_) return;
+  if (!usable()) return notify_changed();
   if (auto o = owner.lock()) o->conn_available(this);
+}
+
+void H2ClientConn::notify_changed() {
+  if (closed_) return;
+  if (auto o = owner.lock()) o->conn_changed(this);
 }
 
 void H2ClientConn::close() {
@@ -720,12 +729,16 @@ void H2ClientConn::on_goaway(int32_t last_id, uint32_t code) {
     });
   }
   (void)code;
+  defer([this] { notify_changed(); });
 }
 
 void H2ClientConn::on_settings() {
-  bool first = !peer_settings_;
-  peer_settings_ = true;
-  if (first) defer([this] { notify_available(); });
+  const bool first = !std::exchange(peer_settings_, true);
+  const size_t before = std::exchange(told_capacity_, capacity());
+  if (first)
+    defer([this] { notify_available(); });
+  else if (told_capacity_ != before)
+    defer([this] { notify_changed(); });
 }
 
 // ================================================================ factory

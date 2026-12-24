@@ -500,14 +500,15 @@ void init_client(nb::module_& m) {
       .def_prop_ro("load", &wh::Pool::load, "Requests waiting for a response, plus 8 for each response that moves much data right now.")
       .def_prop_ro("crowded", [](const wh::Pool& p) { return p.slots().crowded(); },
                    "A connection limit is reached, for some origin at least.")
-      .def("shortage", [](const wh::Pool& p, std::string scheme, std::string host, uint16_t port) {
+      .def("shortage", [](const wh::Pool& p, std::string scheme, std::string host, uint16_t port, bool alone) {
         wh::Origin o;
         o.scheme = std::move(scheme);
         o.host = std::move(host);
         o.port = port;
-        return static_cast<int>(p.slots().shortage(o));
-      }, nb::arg("scheme"), nb::arg("host"), nb::arg("port"),
-         "A request for that origin now: 0 gets a connection, 1 waits for one, 2 waits and streamed responses have them all.")
+        return static_cast<int>(p.slots().shortage(o, alone));
+      }, nb::arg("scheme"), nb::arg("host"), nb::arg("port"), nb::arg("alone") = false,
+         "A request for that origin now: 0 gets a connection, 1 waits for one, 2 waits and streamed responses have them all. "
+         "`alone`: it never shares a connection.")
       .def_prop_ro("origins", &wh::Pool::origin_count);
 }
 

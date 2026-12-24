@@ -26,8 +26,8 @@ def _share(limit: int, shards: int, index: int) -> int:
     return q + (1 if index < r else 0)
 
 
-def _shortage(pool: _core.Pool, url: URL) -> int:
-    return pool.shortage(url.scheme, url.host, url.effective_port) if pool.crowded else 0
+def _shortage(pool: _core.Pool, url: URL, alone: bool) -> int:
+    return pool.shortage(url.scheme, url.host, url.effective_port, alone) if pool.crowded else 0
 
 
 class PoolGroup:
@@ -57,18 +57,21 @@ class PoolGroup:
 
     SPILL = 8  # load of the first shard before spreading to the others: 8 waiting requests or one large body
 
-    def pick(self, url: URL, stream: bool = False) -> _core.Pool:
+    def pick(self, url: URL, stream: bool = False, alone: bool = False) -> _core.Pool:
         """Light use stays on the first shard (fewer connections); concurrency and large bodies spread out.
 
         So do streamed responses that start together: they may be large, which only shows later.
         Shards without a connection to spare for ``url`` come after the others, and last of all those
-        whose connections all belong to streamed responses, which may last.
+        whose connections all belong to streamed responses, which may last. ``alone``: the request
+        doesn't share a connection, not even one with room (``fresh_connection``).
+
+        The caller submits the request at once: only then does it count for the next choice.
         """
         pools = self.pools
         first = pools[0]
-        if len(pools) == 1 or (first.load < (1 if stream else self.SPILL) and not _shortage(first, url)):
+        if len(pools) == 1 or (first.load < (1 if stream else self.SPILL) and not _shortage(first, url, alone)):
             return first
-        return min(pools, key=lambda pool: (_shortage(pool, url), pool.load))
+        return min(pools, key=lambda pool: (_shortage(pool, url, alone), pool.load))
 
     def close_nowait(self) -> None:
         """Ask every shard to close its connections without waiting (finalizers, any thread)."""
@@ -151,7 +154,7 @@ class ConnectionPool:
         self._groups = {}
         self._pool_lock = threading.Lock()
 
-    def _pick(self, proxy: ProxyConfig | None, url: URL, stream: bool) -> _core.Pool:
+    def _pick(self, proxy: ProxyConfig | None, url: URL, stream: bool, alone: bool) -> _core.Pool:
         key = proxy.url if proxy else None
         group = self._groups.get(key)
         if group is None:
@@ -167,7 +170,7 @@ class ConnectionPool:
                     shards = self._config.limits.pool_shards or engine.threads
                     group = PoolGroup(engine, self._config.pool_options(proxy, self._tls_contexts), shards)
                     self._groups[key] = group
-        return group.pick(url, stream)
+        return group.pick(url, stream, alone)
 
     def _detach(self, *, at_exit: bool = False) -> list[PoolGroup]:
         with self._pool_lock:

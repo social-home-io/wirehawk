@@ -887,6 +887,7 @@ void H3ClientConn::on_goaway(int64_t id) {
   waiting_.clear();
   for (auto& pr : waiting) retry_or_fail(pr, Error::make(ErrorKind::closed, "HTTP/3 GOAWAY"), true);
   maybe_finish_goaway();
+  notify_available();
 }
 
 void H3ClientConn::maybe_finish_goaway() {
@@ -898,8 +899,13 @@ void H3ClientConn::maybe_finish_goaway() {
 }
 
 void H3ClientConn::notify_available() {
-  if (!handed_out_ || !usable()) return;
-  if (auto o = owner.lock()) o->conn_available(this);
+  if (!handed_out_ || !usable_state()) return;
+  auto o = owner.lock();
+  if (!o) return;
+  if (usable())
+    o->conn_available(this);
+  else
+    o->conn_changed(this);
 }
 
 void H3ClientConn::close() {
