@@ -1606,28 +1606,33 @@ def while_built(monkeypatch, finalizer, error=None):
     return made, closed
 
 
-CALLS = pytest.mark.parametrize("call", ["get", "websocket"])
+#: A request is under way by then, a WebSocket is not.
+CALLS = pytest.mark.parametrize(
+    ("call", "error"),
+    [("get", (ConnectionClosedError, "client is closed")), ("websocket", (RuntimeError, "connection pool is closed"))],
+    ids=["get", "websocket"],
+)
 
 
 @CALLS
-def test_a_finalizer_may_close_the_pool_while_it_is_first_used_sync(serve, monkeypatch, call):
+def test_a_finalizer_may_close_the_pool_while_it_is_first_used_sync(serve, monkeypatch, call, error):
     with serve(ending_app()) as srv:
         c = SyncClient(config=CFG)
         made, closed = while_built(monkeypatch, c.close)
-        with pytest.raises(RuntimeError, match="connection pool is closed"):
+        with pytest.raises(error[0], match=error[1]):
             getattr(c, call)(ws_url(srv, "/echo") if call == "websocket" else srv.url())
         assert len(made) == 1 and closed == made
         assert not c._pool._groups and not len(c._pool._tls_contexts)
 
 
 @CALLS
-async def test_a_finalizer_may_close_the_pool_while_it_is_first_used_async(serve, monkeypatch, call):
+async def test_a_finalizer_may_close_the_pool_while_it_is_first_used_async(serve, monkeypatch, call, error):
     """That of a shared pool: nothing awaits AsyncClient.close() in a finalizer."""
     with serve(ending_app()) as srv:
         pool = ConnectionPool(CFG)
         async with AsyncClient(config=CFG, pool=pool) as c:
             made, closed = while_built(monkeypatch, pool.close)
-            with pytest.raises(RuntimeError, match="connection pool is closed"):
+            with pytest.raises(error[0], match=error[1]):
                 await getattr(c, call)(ws_url(srv, "/echo") if call == "websocket" else srv.url())
             assert len(made) == 1 and closed == made
         assert not pool._groups and not len(pool._tls_contexts)
