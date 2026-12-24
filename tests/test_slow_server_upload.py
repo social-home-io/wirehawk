@@ -244,10 +244,10 @@ async def test_a_server_that_takes_something_just_in_time_async(slow_server: Cal
 
 
 @pytest.fixture
-def half_stuck_server() -> Iterator[str]:
+def half_stuck_server(request: pytest.FixtureRequest) -> Iterator[str]:
     """HTTP/2: takes uploads slowly, but next to nothing of /stuck, and of /moving only once /stuck is there.
 
-    Accepts one connection."""
+    Accepts one connection. The parameter: for how many seconds it is slow."""
     over = threading.Event()
 
     def run() -> None:
@@ -260,7 +260,7 @@ def half_stuck_server() -> Iterator[str]:
             body: dict[int, int] = {}  # not of /stuck
             waiting: list[int] = []
             stuck = False
-            for data in slowly(conn, 20):
+            for data in slowly(conn, getattr(request, "param", 20)):
                 for event in h2.receive_data(data):
                     if isinstance(event, RequestReceived):
                         path = dict(event.headers)[b":path"]
@@ -343,6 +343,28 @@ async def test_the_end_of_an_upload_waits_behind_another_one_async(half_stuck_se
 
         assert (await c.post(half_stuck_server + "/pieces", content=body())).content == b"65536"
         assert (await others[0]).content == b"%d" % SMALL
+
+
+SLOW_AT_FIRST = pytest.mark.parametrize("half_stuck_server", [SLOW], indirect=True, ids=[""])
+
+
+@SLOW_AT_FIRST
+def test_an_upload_ends_before_it_gets_its_turn_sync(half_stuck_server: str) -> None:
+    """Nothing of it is in the socket yet: it waits for the write of another one."""
+    with SyncClient(config=HTTP_2, timeout=LIMITS) as c, ThreadPoolExecutor(1) as threads:
+        other = threads.submit(c.post, half_stuck_server + "/other", content=bytes(LARGE))
+        time.sleep(0.5)
+        assert c.post(half_stuck_server + "/empty", content=pieces(0, 1)).content == b"0"
+        assert other.result().content == b"%d" % LARGE
+
+
+@SLOW_AT_FIRST
+async def test_an_upload_ends_before_it_gets_its_turn_async(half_stuck_server: str) -> None:
+    async with AsyncClient(config=HTTP_2, timeout=LIMITS) as c:
+        other = asyncio.create_task(c.post(half_stuck_server + "/other", content=bytes(LARGE)))
+        await asyncio.sleep(0.5)
+        assert (await c.post(half_stuck_server + "/empty", content=pieces_async(0, 1))).content == b"0"
+        assert (await other).content == b"%d" % LARGE
 
 
 def wakeups() -> int:

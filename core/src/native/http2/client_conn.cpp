@@ -63,7 +63,7 @@ class H2ClientConn final : public ClientConn {
     bool end_due = false;     // the upload has ended, but the empty frame that says so waits to go out
 
     uint64_t batch = 0;       // the last write with a part of the body in it
-    uint64_t sent_to = 0;     // where that part, or the end after it, ends in Transport::written()
+    uint64_t sent_to = 0;     // where that part ends in Transport::written(), or the empty frame after it starts
 
     // The rest of the request waits for the server to take what is ahead of it.
     bool unsent() const { return pr->sending() || end_due; }

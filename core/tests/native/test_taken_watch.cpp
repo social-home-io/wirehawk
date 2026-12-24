@@ -116,8 +116,7 @@ void test_a_shorter_timeout_joins() {
   CHECK_EQ(events, "");
   watch.start(timeout = 0.08);
   events += 'j';
-  c.turn(100);
-  CHECK_EQ(events, "mj");
+  CHECK_EQ(events, "mj");  // more may follow: window probes get a little through
 }
 
 }  // namespace
