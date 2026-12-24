@@ -247,6 +247,17 @@ class StreamResponse:
             items.extend(("Set-Cookie", c.header_value()) for c in self._cookies.values())
         return items
 
+    def _head(self, request: Request) -> list[tuple[str, str]]:
+        """The headers to send as the answer to ``request``: with the security preset's missing ones, if it is on.
+
+        They are not stored on the response, which other requests may share.
+        """
+        items = self._wire_headers()
+        preset = request.app.config.security_headers
+        if preset is not None:
+            items += preset._missing(items)
+        return items
+
     # ------------------------------------------------------------ on_response_prepare
     def _hooks_failed(self, request: Request) -> bool:
         """Whether this request's on_response_prepare step failed on this response."""
@@ -301,7 +312,7 @@ class StreamResponse:
         ch = self._channel = request._channel
         self._prepared = True
         try:
-            accepted = await ch.start(self.status, self._wire_headers(), self._write_timeout)
+            accepted = await ch.start(self.status, self._head(request), self._write_timeout)
         except WirehawkError:  # some are a ValueError as well
             raise
         except (TypeError, ValueError):  # an invalid head: nothing was sent
@@ -327,7 +338,7 @@ class StreamResponse:
         ch = self._channel = request._channel
         self._prepared = True
         try:
-            accepted = ch.start(self.status, self._wire_headers(), self._write_timeout)
+            accepted = ch.start(self.status, self._head(request), self._write_timeout)
         except WirehawkError:  # some are a ValueError as well
             raise
         except (TypeError, ValueError):  # an invalid head: nothing was sent
@@ -570,7 +581,7 @@ class Response(StreamResponse):
             return
         self._prepared = self._eof = True
         ch = request._channel
-        ch.respond(self.status, self._wire_headers(), self.body, self._write_timeout)
+        ch.respond(self.status, self._head(request), self.body, self._write_timeout)
 
     async def _send_async(self, request: AsyncRequest) -> None:
         if self._abort_started(request):
@@ -826,7 +837,7 @@ class FileResponse(StreamResponse):
             prep = request.app._response_prepare
             if prep is not None:  # the hooks see the final metadata (type, ETag, length, range)
                 await self._arun_hooks(prep, request)
-            status, headers = self.status, self._wire_headers()
+            status, headers = self.status, self._head(request)
             ch = request._channel
             if not self._claim(request):
                 return
@@ -866,7 +877,7 @@ class FileResponse(StreamResponse):
             prep = request.app._response_prepare
             if prep is not None:  # the hooks see the final metadata (type, ETag, length, range)
                 self._run_hooks(prep, request)
-            status, headers = self.status, self._wire_headers()
+            status, headers = self.status, self._head(request)
             ch = request._channel
             if not self._claim(request):
                 return

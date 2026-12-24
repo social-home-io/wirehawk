@@ -155,6 +155,7 @@ SPECS: list[ConfigSpec] = [
             "proxy_hops": "Request.client_ip (test_trusted_proxies.py)",
             "strict_paths": "checked by the dispatcher before routing",
             "debug": "error pages in the dispatcher",
+            "security_headers": "added to error_headers and each response head (test_security_headers.py)",
         },
         values={"server_header": "custom", "error_headers": {"X-Frame-Options": "DENY"}},
         convert={"error_headers": lambda v: list(v.items()) if isinstance(v, dict) else list(v)},
