@@ -4,7 +4,7 @@
 
 A child process opens the sockets over loopback and reads them empty, so the
 numbers are the server's alone. Each case sends the same events to every socket
-and waits for each write, as ``send_*()`` does:
+with ``send_*()``, which waits for the write only when much is queued already:
 
 * ``send_json(event)``: encoded for every socket.
 * ``send_text(str)``: encoded and decoded once, the ``str`` goes to every socket.

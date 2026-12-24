@@ -49,7 +49,9 @@ trees are found by the text up to the last `/` before their first parameter
 (`/api/users/`): only those whose text begins the path are tried, in the order of
 their registration, until one matches. So the number of patterns doesn't matter,
 but the number that begin alike does: patterns such as `/{name}/a` and
-`/{name}/b` are all tried for every path that has no static route.
+`/{name}/b` are all tried for every path that has no static route. They also take
+memory: each text that other patterns begin with keeps a list of the patterns to
+try below it, 8 bytes for each, once a request came for it.
 
 ```bash
 python benchmarks/route_updates_bench.py
@@ -113,26 +115,28 @@ python benchmarks/websocket_fanout_bench.py --slow         # one more socket tha
 ```
 
 A second process opens the sockets over loopback and reads them empty, so the times are the
-server's. Every case sends each event to 30 sockets and waits for each write. On a 16-core
-Linux machine with CPython 3.13 and the default event loop, per message and socket:
+server's. Every case sends each event to 30 sockets, one after the other. On a virtual machine
+with 16 cores, Linux, CPython 3.14 and the default event loop, per message and socket:
 
 | Event | Sent with | Async: wall, caller CPU | Sync: wall, caller CPU |
 | --- | --- | --- | --- |
-| 450 bytes | `send_json(event)` for each socket | 25 µs, 12 µs | 17 µs, 6 µs |
-| | encoded once, `send_text(bytes)` | 27 µs, 13 µs | 18 µs, 6 µs |
-| 64 KiB | `send_json(event)` for each socket | 100 µs, 56 µs | 110 µs, 54 µs |
-| | encoded once, `send_text(str)` | 51 µs, 19 µs | 46 µs, 15 µs |
-| | encoded once, `send_text(bytes)` | 45 µs, 16 µs | 44 µs, 12 µs |
+| 450 bytes | `send_json(event)` for each socket | 2.4 µs, 2.4 µs | 2.0 µs, 1.9 µs |
+| | encoded once, `send_text(str)` | 1.6 µs, 1.5 µs | 1.3 µs, 0.8 µs |
+| | encoded once, `send_text(bytes)` | 1.8 µs, 1.7 µs | 1.7 µs, 1.2 µs |
+| 64 KiB | `send_json(event)` for each socket | 320 µs, 180 µs | 240 µs, 110 µs |
+| | encoded once, `send_text(str)` | 260 µs, 140 µs | 180 µs, 43 µs |
+| | encoded once, `send_text(bytes)` | 250 µs, 160 µs | 180 µs, 51 µs |
 
-- [Encoding once](websocket-broadcast) pays for large events: encoding 64 KiB takes about
-  28 µs, and `send_json()` spends it for every socket. For small events the difference is
-  within the noise of the runs. Encoding 450 bytes takes 0.3 µs, and handing a message to the
-  connection's I/O thread and waiting for its write costs far more.
-- Bytes instead of a `str` save a copy of the message, about a tenth of the time at 64 KiB.
-  Checking that they are UTF-8 costs 0.1 µs for 450 bytes and 2.5 µs for 64 KiB, as much as
-  decoding them did.
+- A small message is [queued](websocket-concurrent-senders), and the sender goes on. One of 64 KiB
+  is more than the queue takes, so its sender waits for the connection's I/O thread to write it.
+  That wait is most of its time here, and depends on how fast the machine wakes a thread.
+- [Encoding once](websocket-broadcast) pays for events of every size: encoding takes 0.5 µs for
+  450 bytes and 52 µs for 64 KiB, and `send_json()` spends it for every socket.
+- `send_text()` takes the encoded bytes as they are, or a `str`. A `str` is slightly faster for
+  small events, and there is no clear difference at 64 KiB.
+  Checking that the bytes are UTF-8 costs 0.1 µs for 450 bytes and 4 µs for 64 KiB.
 - With `permessage-deflate` (`--deflate`) each socket compresses the message itself, which
-  adds about 35 µs per socket at 64 KiB to every case.
+  adds 30 to 50 µs per socket at 64 KiB to every case.
 - `--slow` shows what one client that doesn't read does to a broadcast of 64 KiB events. A
   loop that awaits every socket in turn reached the 30 others with 40 events and then waited:
   for ever without a `write_timeout`, and until it ended the slow socket with one. With a

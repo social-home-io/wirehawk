@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import mimetypes
 import os
 import sys
 import threading
@@ -294,3 +295,10 @@ def test_a_pipe_in_place_of_the_file_is_no_wait(tree):
     (tree / "small.txt").unlink()
     os.mkfifo(tree / "small.txt")
     assert _read_whole(tree / "small.txt", len(SMALL)) is None
+
+
+def test_the_types_are_loaded_before_the_first_response(tree, monkeypatch):
+    """That reads files, and a small file is sent on the event loop."""
+    monkeypatch.setattr(mimetypes, "inited", False)
+    StaticFiles(tree)
+    assert mimetypes.inited

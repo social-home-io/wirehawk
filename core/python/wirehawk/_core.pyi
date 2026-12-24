@@ -337,6 +337,11 @@ class WebSocket:
 
     def send(self, opcode: int, data: Buffer | str, bridge: Bridge, future: asyncio.Future[None] | None) -> None: ...
 
+    def try_send(self, opcode: int, data: Buffer | str) -> bool:
+        """
+        Queue a text or binary message; false if the session has ended or enough wait to be written: use `send`.
+        """
+
     def send_sync(self, opcode: int, data: Buffer | str) -> None: ...
 
     def set_max_message_size(self, size: int) -> None: ...

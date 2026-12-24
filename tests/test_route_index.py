@@ -113,6 +113,14 @@ def test_routes_with_their_own_matching_are_tried_for_every_path():
     assert router.resolve("GET", "/FILES/a") == RouteMatch(tree, {"tail": "a"})
 
 
+def test_a_parameter_that_closes_its_own_group():
+    """The pattern is then ``/api/(?P<x>[0-9]+)|(/health)``."""
+    router = Router()
+    route = router.add_route("GET", "/api/{x:[0-9]+)|(/health}", handler)
+    assert router.resolve("GET", "/health").route is route
+    assert router.resolve("GET", "/api/7").route is route
+
+
 def test_a_route_added_after_a_lookup_is_found():
     router = Router()
     router.add_route("GET", "/api/{name}", handler)

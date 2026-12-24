@@ -83,6 +83,12 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   // the frames parsed after it (0: none). What a send() called later makes the
   // peer answer is already under it; messages in the inbox stay.
   void set_max_message_size(uint64_t size);
+  // try_send() queues no more once this many bytes wait to be written.
+  static constexpr size_t kMaxUnsent = 64 * 1024;
+  // Queue a text or binary message without telling when it is written. False, and `data` is as
+  // before: the session no longer takes messages, or enough wait to be written. send() then says
+  // why not, or when it is written.
+  bool try_send(int opcode, Payload& data);
   void close(uint16_t code, std::string reason, DoneCb done);
   void abort();
 
@@ -135,6 +141,7 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   bool process_frames();
   bool handle_frame(int opcode, bool fin, bool rsv1, std::string_view payload);
   void deliver(WsMessage m);
+  void put_back(WsMessage m);  // the end of unreceive()
   void fail(uint16_t code, std::string reason);
   void queue_frame(int opcode, std::string_view payload, Payload keep, bool rsv1, DoneCb done,
                    bool keepalive = false);
@@ -238,6 +245,8 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
     DoneCb done;
   };
   std::deque<Out> outq_;
+  std::atomic<size_t> unsent_{0};  // messages of send() and try_send(): bytes, and kMessageCost for each
+  void post_message(int opcode, Payload data, DoneCb done);
   std::vector<Out> inflight_;
   std::vector<asio::const_buffer> wbufs_;
   bool writing_ = false;
