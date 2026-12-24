@@ -320,6 +320,32 @@ def test_lookup_without_a_host_does_not_bind(cookies: dict[str, str] | None, loo
     assert not lookup(jar, U(url)) and jar.origin == U("http://api.example.com/")
 
 
+@pytest.mark.parametrize(
+    ("host", "domain", "sent"),
+    [
+        ("127.0.0.1", "0.0.1", False),  # no parent domains
+        ("127.0.0.1.", "0.0.1", False),
+        ("[::ffff:1.2.3.4]", "2.3.4", False),
+        ("[2001:db8::1.2.3.4]", "2.3.4", False),
+        ("api.example.com", "example.com", True),
+        ("api.v2", "v2", True),  # ends like an address, but is a name
+        ("1.2.3.v4", "3.v4", True),
+    ],
+)
+def test_an_address_has_no_parent_domains(host: str, domain: str, sent: bool) -> None:
+    cookie = Cookie("a", "1", domain=domain, path="/", host_only=False)
+    assert cookie.matches(U(f"http://{host}/")) is sent
+    assert (cookies_module._is_ip(U(f"http://{host}/").host.rstrip("."))) is not sent
+
+
+def test_a_name_is_not_parsed_as_an_address_for_each_cookie(monkeypatch: pytest.MonkeyPatch) -> None:
+    jar = CookieJar()
+    for i in range(5):
+        jar.set(f"c{i}", "v", domain="example.com")
+    monkeypatch.setattr(cookies_module.ipaddress, "ip_address", None)  # a call would be a TypeError
+    assert jar.header_for(U("http://api.example.com/")) == "; ".join(f"c{i}=v" for i in range(5))
+
+
 @pytest.mark.parametrize("url", ["api.example.com", "http://./"])
 def test_bind_without_a_host_sends_the_cookies_nowhere(url: str) -> None:
     """E.g. the scheme was forgotten: the first request must not choose the host instead."""

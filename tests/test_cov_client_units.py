@@ -720,6 +720,23 @@ def test_client_resolves_env_proxy_once_per_origin(clean_env):
         c.close()
 
 
+def test_the_environment_is_read_again_only_for_new_origins(clean_env):
+    clean_env.setenv("HTTP_PROXY", "http://p:1")
+    reads = []
+    read = ProxyConfig.from_environment.__func__
+    clean_env.setattr(
+        ProxyConfig, "from_environment", classmethod(lambda cls, *args: reads.append(args) or read(cls, *args))
+    )
+    with SyncClient(ClientConfig(trust_env=True)) as c:
+        urls = [U(f"http://h{i}.test/") for i in range(600)]
+        for _ in range(3):
+            assert all(c._proxy_for(url).url == "http://p:1" for url in urls)
+        assert len(reads) == 600
+        clean_env.setattr(SyncClient, "_MAX_ENV_PROXIES", 600)  # full: starts over instead of growing
+        assert c._proxy_for(U("http://one-more.test/")).url == "http://p:1"
+        assert len(c._env_proxies) == 1
+
+
 # =========================================================== option merging
 
 

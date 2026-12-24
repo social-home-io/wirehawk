@@ -299,6 +299,7 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   std::shared_ptr<ClientResponse> resp_;
   std::unique_ptr<ContentDecoder> decoder_;
   uint64_t received_ = 0;
+  size_t announced_ = 0;  // Content-Length of a body to buffer as it is, at most max_body_size; 0: unknown
   bool in_bulk_ = false;
   uint64_t interval_bytes_ = 0;
   Clock::time_point interval_start_{};
