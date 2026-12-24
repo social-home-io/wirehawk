@@ -790,7 +790,7 @@ class Client:
             if self.is_closed:  # checked last: see _socket_lock
                 ws._native.abort()
                 ws._ended()
-                raise RuntimeError("client is closed")
+                self._check_not_closed()
 
     def _forget_socket(self, ws: WebSocket) -> None:
         # Not under _socket_lock: the garbage collector may run a finalizer that
@@ -839,8 +839,7 @@ class Client:
         self, request: _ForwardRequest, subprotocols: Sequence[str], config: WebSocketConfig | None
     ) -> WebSocketOpen:
         """The handshake a server passes on: no headers, cookies or auth of this client."""
-        if self.is_closed:
-            raise RuntimeError("client is closed")
+        self._check_not_closed()
         url = request.url
         target = replace(url, scheme="wss" if url.scheme == "https" else "ws")
         if subprotocols:

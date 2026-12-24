@@ -80,7 +80,8 @@ class RequestHandle : public std::enable_shared_from_this<RequestHandle> {
   std::weak_ptr<Pool> pool_;
   // I/O thread only.
   std::weak_ptr<PendingRequest> pr_;
-  std::weak_ptr<Transport> transport_;  // WebSocket handshake in progress
+  WsConnectCb connected_;               // WebSocket connect in progress
+  std::weak_ptr<Transport> transport_;  // its handshake
   std::weak_ptr<DnsWaiter> dns_;         // Pool::resolve() in progress
   bool cancelled_ = false;
 };
@@ -102,7 +103,7 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   // (ErrorDetail::connect_timeout). The callback runs on the I/O thread;
   // the handle cancels the lookup. Closing the pool fails it.
   RequestHandlePtr resolve(std::string host, double timeout, DnsCb cb);
-  // Fails waiters and closes all connections; `done` runs (on the I/O thread)
+  // Fails waiters and WebSocket connects and closes all connections; `done` runs (on the I/O thread)
   // once that has happened.
   void close(std::function<void()> done = {});
 
@@ -151,6 +152,8 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
 
   friend class RequestHandle;
   void cancel(RequestHandle& h);
+  // A WebSocket connect ended: reports it, unless that happened before.
+  static void ws_connected(RequestHandle& h, WsConnectResult r, Error e);
   void enqueue(std::shared_ptr<PendingRequest> pr);
   void unqueue(const std::shared_ptr<PendingRequest>& pr);
   void dispatch(Host& h);
@@ -215,6 +218,7 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   std::shared_ptr<const ProxyOptions> proxy_;  // shared by dials that can outlive this pool
   std::shared_ptr<DnsResolver> dns_;  // opts_.dns.enabled; I/O thread only
   std::unordered_map<std::string, Host> hosts_;
+  std::unordered_map<RequestHandle*, RequestHandlePtr> ws_connects_;  // in progress
   std::unordered_map<std::string, AltSvc> alt_svc_;
   // Origins whose advertised HTTP/3 endpoint failed: ignore Alt-Svc until then.
   std::unordered_map<std::string, Clock::time_point> alt_svc_broken_;

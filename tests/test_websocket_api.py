@@ -1568,7 +1568,7 @@ def test_a_finalizer_may_close_the_client_while_a_websocket_starts(serve, monkey
         c._sockets_prune_at = 2
         with monkeypatch.context() as patch:
             ending_at(patch, point, c.close)
-            with pytest.raises(RuntimeError, match="client is closed"):
+            with pytest.raises(ConnectionClosedError, match="client is closed"):
                 c.websocket(ws_url(srv, "/echo"))
         assert first.closed and second.closed and not c._sockets
 
