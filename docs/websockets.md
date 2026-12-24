@@ -755,9 +755,10 @@ the session with 1007. `send_bytes()` sends a binary message, and `send_json(obj
 `obj` and sends it as text, or as binary with `binary=True`. All of them work the same in
 both forms.
 
-Every `send_*()` returns when the message was written to the connection. A peer that reads
-slowly therefore slows its sender down, and nothing piles up in memory behind it. A send
-that is cancelled (async) may still be written.
+A `send_*()` queues its message, and waits until it is written only when more than 64 KiB
+would wait. A peer that reads slowly therefore slows its sender down, and little piles up in
+memory behind it. [Concurrent senders](websocket-concurrent-senders) has the details. A send that is
+cancelled (async) may still be written.
 
 (websocket-broadcast)=
 ### Sending one message to many sockets
@@ -773,8 +774,8 @@ for ws in sockets:
     await ws.send_text(payload)  # sync: ws.send_text(payload)
 ```
 
-With 30 sockets, that halves the time for an event of 64 KiB, and changes little for one of
-400 bytes, where the write itself costs most. [Performance](websocket-fanout) has the numbers.
+With 30 sockets, that saves up to a quarter of the time, for an event of 400 bytes as for one
+of 64 KiB. [Performance](websocket-fanout) has the numbers.
 
 The loop above waits for each socket in turn, so one client that doesn't read holds up all
 the others, until its [write timeout](websocket-write-timeout) ends it. Where that matters,
@@ -786,6 +787,7 @@ your largest message.
 Compression is per socket: with `permessage-deflate`, each socket compresses the message
 itself, however it was encoded.
 
+(websocket-concurrent-senders)=
 ## Concurrent senders
 
 any number of tasks (async) or threads (sync) may
