@@ -119,6 +119,24 @@ streaming and context-manager behaviour.
   the real output; never claim a pass you didn't observe (a subagent's
   "success" report is not evidence).
 
+## Performance
+
+- Consider runtime cost across the client, server and core in both sync and async code.
+  Pay particular attention to work done per connection, request, header, body chunk or
+  WebSocket message.
+- Keep the cost of disabled features close to zero. Move decisions to setup when possible.
+- Avoid repeated parsing, unnecessary allocations and copies. Batch calls across the
+  Python/C++ boundary when that reduces conversions or GIL transitions.
+- For meaningful changes to a hot path, measure before and after on the same machine
+  with the same representative workload. Use or extend the scripts in `benchmarks/` where
+  practical. Include the commands, results and tradeoffs in the PR, even for neutral
+  results or regressions. Documentation, cold paths and trivial edits need no benchmark.
+- When profiling identifies expensive Python work, move it into the C++ core
+  (`core/src`) if the measured benefit justifies the complexity. Orchestration and
+  application callbacks usually belong in Python.
+- Preserve behavior, security checks, resource limits and sync/async parity. Follow
+  the testing requirements above for optimizations too.
+
 ## Setup
 
 ```bash
