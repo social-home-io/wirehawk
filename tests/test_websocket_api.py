@@ -1953,6 +1953,9 @@ async def test_send_text_refuses_bytes_that_are_not_utf8(serve):
                 with pytest.raises(ValueError, match="not valid UTF-8") as e:
                     await ws.send_text(bad)
                 errors.append(str(e.value))
+            for invalid in (3, [1]):
+                with pytest.raises(TypeError):
+                    await ws.send_text(invalid)
             await ws.send_text(b"still open")
 
     with serve(app) as srv:
@@ -1979,6 +1982,9 @@ def test_send_text_refuses_bytes_that_are_not_utf8_sync(serve):
                 with pytest.raises(ValueError, match="not valid UTF-8"):
                     ws.send_text(bad)
                 refused += 1
+            for invalid in (3, [1]):
+                with pytest.raises(TypeError):
+                    ws.send_text(invalid)
             ws.send_text(b"still open")
 
     with serve(app) as srv, SyncClient(config=CFG) as c:
@@ -2152,6 +2158,7 @@ async def test_small_limit_refuses_what_only_the_raised_one_takes(serve, without
     ("size", "error", "match"),
     [
         (-1, ValueError, "must be >= 0"),
+        (2**64, ValueError, "must fit"),
         (1.5, TypeError, "must be an int, not float"),
         (True, TypeError, "must be an int, not bool"),
         ("64", TypeError, "must be an int, not str"),

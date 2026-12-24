@@ -130,8 +130,9 @@ def test_login_deadline(serve, form, mode):
         '["auth"]',
         "no json",
         b"\x00\x01",  # a binary message that is no JSON
+        b'{"type":"auth","access_token":"token-of-ada"}',
     ],
-    ids=["command", "no-token", "token-not-text", "list", "no-json", "binary"],
+    ids=["command", "no-token", "token-not-text", "list", "no-json", "binary", "binary-login"],
 )
 def test_first_message_must_be_the_login(serve, form, mode, first):
     ns = example(form, **{"networks=RateLimiter(20, 15 * 60)": "networks=RateLimiter(1, 15 * 60)"})

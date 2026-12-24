@@ -398,6 +398,19 @@ void test_messages_after_a_callback_that_throws() {
   CHECK_EQ(got, "y");
 }
 
+// The I/O loop applies a new cap to the whole message, including a fragment it already read.
+void test_change_limit_between_fragments() {
+  Session s(0, kNever);
+  s.ws->set_max_message_size(8);
+  s.turn();
+  s.stream->feed(std::string_view("\x01\x82\0\0\0\0ab", 8));
+  s.ws->set_max_message_size(2);
+  s.turn();
+  s.stream->feed(std::string_view("\x80\x81\0\0\0\0c", 7));
+  s.turn();
+  CHECK_EQ(s.ws->close_code(), 1009);
+}
+
 // Two sessions joined: `a` a server's, `b` a client's.
 struct Relayed {
   int done = 0;
@@ -866,6 +879,7 @@ void test_a_callback_that_sends_starts_one_write() {
 }  // namespace
 
 int main() {
+  test_change_limit_between_fragments();
   for (bool lets_go : {false, true}) test_a_relay_of_a_backlog_after_the_end(lets_go);
   test_a_relay_between_two_threads_keeps_the_order();
   test_a_relay_that_stops_says_so_first();

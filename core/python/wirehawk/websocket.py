@@ -297,11 +297,13 @@ class WebSocketConfig:
 def _utf8(data: bytes | bytearray | memoryview) -> bytes:
     """The payload of a text message that is already encoded, checked to be UTF-8 (RFC 6455 5.6)."""
     if not isinstance(data, bytes):
+        if not isinstance(data, (bytearray, memoryview)):
+            raise TypeError("send_text expects str, bytes, bytearray or memoryview")
         data = bytes(data)
     # ASCII, as most JSON is, takes one scan and no copy. Anything else is decoded once to check it.
-    if not data.isascii():
+    if not bytes.isascii(data):
         try:
-            data.decode("utf-8")
+            bytes.decode(data, "utf-8")
         except UnicodeDecodeError as e:
             raise ValueError(f"text message is not valid UTF-8: {e.reason} at byte {e.start}") from None
     return data
@@ -380,7 +382,8 @@ class WebSocket:
     def set_max_message_size(self, size: int) -> None:
         """Change ``WebSocketConfig.max_message_size`` for this session (bytes; 0: no limit).
 
-        It applies to the messages that arrive from now on: those the peer
+        It applies when the I/O thread parses a frame, including buffered
+        frames it has not parsed yet. Messages the peer
         sends once it has seen a message sent after this call are under the
         new limit. Start a session that logs in by message with a small limit,
         and raise it before you answer the login. Nothing waits, so the call
@@ -390,6 +393,8 @@ class WebSocket:
             raise TypeError(f"size must be an int, not {type(size).__name__}")
         if size < 0:
             raise ValueError("size must be >= 0 (0: no limit)")
+        if size >= 2**64:
+            raise ValueError("size must fit in an unsigned 64-bit integer")
         self._native.set_max_message_size(size)
 
     def exception(self) -> BaseException | None:

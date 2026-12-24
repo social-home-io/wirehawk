@@ -271,7 +271,7 @@ from collections.abc import Callable
 from typing import Any
 
 from wirehawk import WebSocketError, WirehawkError
-from wirehawk.json import dumps
+from wirehawk.json import dumps, loads
 from wirehawk.web import (
     Application,
     AsyncRequest,
@@ -378,7 +378,7 @@ async def login(request: AsyncRequest, ws: AsyncWebSocket) -> Connection | None:
     """The user of the first message. ``None``: there is none, and the socket is closed."""
     await ws.send_json({"type": "auth_required"})
     try:
-        message = await ws.receive_json(timeout=LOGIN_SECONDS)
+        message = loads(await ws.receive_text(timeout=LOGIN_SECONDS))
     except TimeoutError:
         await ws.close(4408, "login timeout")
         return None
@@ -447,7 +447,7 @@ from collections.abc import Callable
 from typing import Any
 
 from wirehawk import WebSocketError, WirehawkError
-from wirehawk.json import dumps
+from wirehawk.json import dumps, loads
 from wirehawk.web import (
     Application,
     BanList,
@@ -560,7 +560,7 @@ def login(request: SyncRequest, ws: SyncWebSocket) -> Connection | None:
     """The user of the first message. ``None``: there is none, and the socket is closed."""
     ws.send_json({"type": "auth_required"})
     try:
-        message = ws.receive_json(timeout=LOGIN_SECONDS)
+        message = loads(ws.receive_text(timeout=LOGIN_SECONDS))
     except TimeoutError:
         ws.close(4408, "login timeout")
         return None
@@ -622,13 +622,17 @@ def api(request: SyncRequest) -> None:
 :::
 ::::
 
+The async example cancels its writer when the connection ends. The sync example
+signals its writer to stop after the queued messages. Neither guarantees delivery
+of outstanding replies after the socket closes.
+
 What bounds a stranger:
 
 | Bound | Where | What happens beyond it |
 | --- | --- | --- |
-| Time | `receive_json(timeout=LOGIN_SECONDS)` | Close code 4408. The one timeout is the deadline of the login, because the handler reads one message before it. |
+| Time | `receive_text(timeout=LOGIN_SECONDS)` | Close code 4408. The one timeout is the deadline of the login, because the handler reads one message before it. |
 | Messages | The first message must be the login | Close code 4400 for anything else: no JSON, no `access_token`, a binary message. Nothing else is read from a stranger. |
-| Size | `WebSocketConfig(max_message_size=LOGIN_BYTES)` | The session ends with 1009 before the message is held in memory, also one that is compressed. |
+| Size | `WebSocketConfig(max_message_size=LOGIN_BYTES)` | The session ends with 1009 if a message exceeds the limit, including during decompression. |
 | Guesses | [`request.login_attempt()`](login-protection) | Close code 4429 when the client's network has used up its attempts, 4403 when it is banned. A wrong token is `attempt.failed()`: it counts, and it is a strike. |
 
 - The handler is past the upgrade, so `HTTPTooManyRequests` and `HTTPForbidden` can't become
@@ -803,10 +807,10 @@ ASCII. Write it as browsers send it (`https://xn--...`).
 
 `ws.set_max_message_size(size)` changes `max_message_size` of an open session, in bytes,
 with 0 for no limit. It is the same call in both forms, and waits for nothing. The new limit
-applies to the messages that arrive from then on, so those that the peer sends after it has
-seen a message you sent after the call are under it. Messages that were already received
-stay. Use it to give strangers a small limit and users a larger one, as the
-[login example](websocket-login) does. A negative size raises `ValueError`.
+applies when the I/O thread parses each frame, including buffered frames it has yet
+to parse. Messages already in the receive queue stay there. Set the limit before
+sending the reply that tells the peer it can send larger messages. Use it to give strangers a small limit and users a larger one, as the
+[login example](websocket-login) does. A size outside 0 through `2**64 - 1` raises `ValueError`.
 
 The heartbeat sends a ping `ping_interval` seconds (default 20, `None`
 disables it) after the session opened and after each answered ping, and fails
