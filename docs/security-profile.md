@@ -47,6 +47,7 @@ The profile can't know your proxies, users or sites, so it doesn't guess:
 | [Allowed networks](route-networks) | **Every address can call the routes** | `Application(networks=...)`, `networks=...` on the route |
 | [Signed links](signed-routes) | No route needs one | `signed=links` on a route |
 | [CORS](cors.md) | No other origin can read responses | `Application(cors=...)` |
+| [Unix domain sockets](unix-listeners) | None is opened; one you start is owner-only (`0o600`) | `start_unix_listener()`, `request.listener` |
 | [Login limits and bans](login-protection) | **Guesses are not limited** | `Application(login_protection=LoginProtection(...))` with [`identify`](limiting-guesses) or `request.login_attempt()` |
 | [Logins by WebSocket message](websocket-login) | A stranger may send messages up to `websocket.max_message_size`, for as long as it likes | A deadline and a small `max_message_size` in the handler, `ws.set_max_message_size()` after the login |
 
@@ -76,6 +77,11 @@ client behind that proxy passes the network check**. Any signed link, login and
 permission checks still apply. A [warning in the log](route-networks) names such a proxy if it sends forwarding
 headers, and [`strict_forwarded`](strict-forwarded) refuses its requests.
 :::
+
+The profile has no setting for [Unix domain socket listeners](unix-listeners): they
+are started at run time, and their default is the strictest there is. Every check of
+the profile applies to their requests too. If local callers should skip one, decide
+that in your application by `request.listener`, never by a header.
 
 The profile doesn't require [signed links](signed-links.md) anywhere: only your
 application knows which routes need one, which key signs them and how long they last.

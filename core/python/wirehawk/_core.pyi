@@ -677,6 +677,16 @@ class Server:
     @property
     def connection_count(self) -> int: ...
 
+    def listen_unix(self, path: str, mode: int = 384, group: int | None = None, backlog: int = 1024, listener: object | None = None) -> int:
+        """
+        Listen on a Unix domain socket, also on a running server. `listener` is Exchange.listener of its requests, from the first one on. Returns the id for close_unix_sync().
+        """
+
+    def close_unix_sync(self, listener: int, grace: float) -> bool:
+        """
+        Close one Unix listener and wait until its connections are gone (force-closed after `grace` seconds). False: no such listener.
+        """
+
 class Exchange:
     @property
     def method(self) -> str: ...
@@ -741,6 +751,12 @@ class Exchange:
 
     @property
     def remote(self, /) -> tuple[str, int]: ...
+
+    @property
+    def listener(self, /) -> object | None:
+        """
+        None: an IP listener; otherwise the `listener` given to Server.listen_unix(), and `remote` is ('::', 0). The exchange keeps the object alive.
+        """
 
     @property
     def tls(self, /) -> TlsInfo | None: ...

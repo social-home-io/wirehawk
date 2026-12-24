@@ -23,11 +23,13 @@ from typing import TYPE_CHECKING, Any
 from wirehawk import BindError, _core
 from wirehawk._runtime.bridge import LoopBridge
 from wirehawk._runtime.engine import EngineProvider
+from wirehawk.exceptions import ConnectionClosedError
 from wirehawk.http import Address
 
 from ._dispatch import AsyncDispatcher, ThreadedDispatcher, _handler_thread
 from .auth import AuthPolicy
 from .config import ExecutionMode, ServerConfig, ip_version
+from .listener import Listener, ListenerKind, UnixListenConfig
 from .login import BanScope
 from .middleware import _is_async_middleware
 from .throttle import BanMiddleware
@@ -74,7 +76,7 @@ class Server:
     """The common base of :class:`AsyncServer` and :class:`SyncServer`: serves one application.
 
     It holds what doesn't depend on the form: :attr:`app`, :attr:`config`,
-    :attr:`addresses`, :attr:`mode`, :attr:`running`,
+    :attr:`addresses`, :attr:`unix_listeners`, :attr:`mode`, :attr:`running`,
     :attr:`connection_count` and :meth:`request_stop`. Starting, stopping and
     serving are awaited in ``AsyncServer`` and block in ``SyncServer``, so
     they live only there. Both forms serve every :class:`ExecutionMode`. Use
@@ -121,6 +123,15 @@ class Server:
         self._tls_reload_pending = False
         #: A SIGHUP reload waits for its turn: it will read the files, so further signals need none.
         self._tls_reload_queued = False
+        #: The running Unix listeners by their native id, and what guards them: they start and stop on any thread.
+        self._unix: dict[int, Listener] = {}
+        self._unix_lock = threading.Lock()
+
+    @property
+    def unix_listeners(self) -> tuple[Listener, ...]:
+        """The Unix domain socket listeners that run now, in the order they were started."""
+        with self._unix_lock:
+            return tuple(self._unix.values())
 
     @property
     def mode(self) -> ExecutionMode:
@@ -371,6 +382,66 @@ class Server:
                     log.warning("not listening on %s (%s): this machine does not have the address", address, host)
             self.addresses.append(BoundAddress(host, port, scheme=spec.scheme, http3=spec.http3))
 
+    # ------------------------------------------------------------ Unix domain socket listeners
+    def _start_unix(self, config: UnixListenConfig) -> Listener:
+        """Bind the socket and resolve its group, which may involve a directory service."""
+        if not isinstance(config, UnixListenConfig):
+            raise TypeError(f"start_unix_listener() takes a UnixListenConfig, not {type(config).__name__}")
+        if not hasattr(socket, "AF_UNIX"):
+            raise NotImplementedError("Unix domain socket listeners are not available on this platform")
+        if getattr(self, "_supervisor", None) is not None:
+            raise RuntimeError(
+                "a Unix domain socket has one listener, and every worker process (WorkersConfig.processes > 1) "
+                "would need its own: serve it from a server with one process"
+            )
+        native = self._native
+        if native is None:
+            raise RuntimeError(
+                "server is not running: start_unix_listener() adds a listener to a started server "
+                "(not from a startup hook, which runs before the server listens)"
+            )
+        path = str(config.path)
+        # The native listener gets the object before it accepts (the call releases the GIL, and a client may
+        # be served before it returns) and hands it to its requests: Request.listener. `native_id` only
+        # names the listener to this native server, for _stop_unix(); the next server counts from 1 again.
+        listener = Listener(kind=ListenerKind.UNIX, path=path)
+        try:
+            native_id = native.listen_unix(path, config.mode, config._group_id(), config.backlog, listener)
+        except ConnectionClosedError:  # stopped meanwhile
+            raise RuntimeError("server is not running") from None
+        with self._unix_lock:
+            # A stop() that began meanwhile closed the socket already. Its listeners are not this server's any
+            # more, and `native_id` may be the one of a listener that a server started since has.
+            stopped = self._native is not native
+            if not stopped:
+                self._unix[native_id] = listener
+        if stopped:
+            raise RuntimeError("server is not running")
+        log.info("listening on %s", listener)
+        return listener
+
+    def _stop_unix(self, listener: Listener, grace: float | None) -> None:
+        """Blocking ``stop_unix_listener()``."""
+        if grace is None:
+            grace = self.config.timeouts.shutdown_grace
+        elif isinstance(grace, bool) or not isinstance(grace, (int, float)) or not 0 <= grace < math.inf:
+            raise ValueError(f"grace must be a finite number of seconds >= 0, got {grace!r}")
+        with self._unix_lock:
+            # Together: the ids are those of this native server only.
+            native = self._native
+            native_id = next((key for key, value in self._unix.items() if value is listener), None)
+            if native_id is not None:
+                del self._unix[native_id]
+        if native is None or native_id is None:
+            return
+        if native.close_unix_sync(native_id, grace):
+            log.info("stopped listening on %s", listener)
+
+    def _forget_unix(self) -> None:
+        """The server stops, and all its listeners with it."""
+        with self._unix_lock:
+            self._unix.clear()
+
     def _engine(self) -> _core.Engine:
         return EngineProvider.dedicated(self.config.execution.resolved_io_threads)
 
@@ -420,6 +491,7 @@ class Server:
         native, self._native = self._native, None
         if native is None:  # pragma: no cover - both callers check first (no await in between, or a lock)
             return
+        self._forget_unix()
         assert self._bridge is not None
         loop = self._bridge.loop
         grace = self.config.timeouts.shutdown_grace
@@ -508,6 +580,7 @@ class Server:
         native, self._native = self._native, None
         if native is None:  # pragma: no cover - every caller checks first, holding the lifecycle lock
             return
+        self._forget_unix()
         hooks = self._loop_thread
         assert hooks is not None
         try:
@@ -624,6 +697,57 @@ class AsyncServer(Server):
                     await self._stop_on_loop()
             finally:
                 self._stopping = False
+
+    async def start_unix_listener(self, config: UnixListenConfig) -> Listener:
+        """Listen on a Unix domain socket as well, on the running server.
+
+        The application, its middlewares and its limits are those of the
+        other listeners; only the socket is new. It takes plaintext HTTP/1.1
+        and HTTP/2 with prior knowledge (``HTTP2Config.cleartext``), no TLS.
+        The returned :class:`Listener` is ``request.listener`` of every
+        request that comes in on it, whatever headers the request has: check
+        it to tell these requests from those of the network. Whether a
+        request is allowed stays the application's decision.
+
+        The listener runs until :meth:`stop_unix_listener` or :meth:`stop`,
+        which both remove the socket file. The TCP listeners are not touched
+        by either start or stop of a Unix listener.
+
+        Raises :class:`~wirehawk.BindError` (an ``OSError`` with ``errno``)
+        if the socket cannot be created: ``EADDRINUSE`` if something listens
+        on the path, ``EEXIST`` if another kind of file is there, ``ENOENT``
+        without the directory, ``EACCES`` or ``EPERM`` without the permission
+        for the directory or the group. Raises ``RuntimeError`` if the server
+        is not running or serves with worker processes, ``ValueError`` for a
+        path that is too long or an unknown group, and
+        ``NotImplementedError`` where the platform has no Unix domain sockets.
+        """
+        listener: Listener
+
+        def start() -> None:
+            nonlocal listener
+            listener = self._start_unix(config)
+
+        await _in_thread(start, undo=lambda: self._stop_unix(listener, 0))
+        return listener
+
+    async def stop_unix_listener(self, listener: Listener, *, grace: float | None = None) -> None:
+        """Stop one Unix domain socket listener; the server and its other listeners go on.
+
+        1. stop accepting and remove the socket file (only the file this
+           listener created: a file that somebody put there since stays);
+        2. wait up to ``grace`` seconds (default:
+           ``ServerTimeouts.shutdown_grace``) for the requests on its
+           connections; idle connections are closed at once, the others
+           then. A connection that has sent nothing yet, or not enough to
+           tell HTTP/2 from HTTP/1.1, is idle as well.
+
+        Returns when the connections are gone. Does nothing for a listener
+        that is stopped already, also by :meth:`stop`. A handler that came
+        in on the listener itself may call it, but then waits for its own
+        request: it gets the whole ``grace`` and loses its connection.
+        """
+        await _in_thread(functools.partial(self._stop_unix, listener, grace))
 
     async def reload_tls(self) -> None:
         """Read the certificate files again and use them for new connections, without a restart.
@@ -791,6 +915,22 @@ class SyncServer(Server):
         assert run_wake is not None  # set together with run_stopped
         run_wake()
         run_stopped.wait()
+
+    def start_unix_listener(self, config: UnixListenConfig) -> Listener:
+        """Listen on a Unix domain socket as well, on the running server.
+
+        The blocking :meth:`AsyncServer.start_unix_listener`: the same
+        arguments, result and errors.
+        """
+        return self._start_unix(config)
+
+    def stop_unix_listener(self, listener: Listener, *, grace: float | None = None) -> None:
+        """Stop one Unix domain socket listener; the server and its other listeners go on.
+
+        The blocking :meth:`AsyncServer.stop_unix_listener`: it returns when
+        the listener's connections are gone, after at most ``grace`` seconds.
+        """
+        self._stop_unix(listener, grace)
 
     def reload_tls(self) -> None:
         """Read the certificate files again and use them for new connections, without a restart.

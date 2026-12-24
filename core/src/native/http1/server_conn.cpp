@@ -118,6 +118,8 @@ struct H1Callbacks {
     c->cur_->peer.address = c->t_->remote_address();
     c->cur_->peer.port = c->t_->remote_port();
     c->cur_->peer.tls = c->tls_;
+    c->cur_->peer.listener = c->t_->listener();
+    c->cur_->peer.listener_tag = c->t_->listener_tag();
     c->cur_->head.scheme = c->tls_ ? "https" : "http";
     c->cur_->set_body_timeout(c->cfg_.timeouts.body_read);
     c->cur_->set_write_timeout(c->cfg_.timeouts.write);

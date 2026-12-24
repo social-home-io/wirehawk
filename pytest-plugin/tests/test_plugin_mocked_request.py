@@ -19,6 +19,8 @@ from wirehawk.web import (
     FileResponse,
     HTTPBadRequest,
     HTTPNotFound,
+    Listener,
+    ListenerKind,
     Request,
     Response,
     ServerConfig,
@@ -94,6 +96,37 @@ def test_options(make) -> None:
     assert make("GET", "/", remote=Address("192.0.2.1", 1)).remote_address == Address("192.0.2.1", 1)
     assert make("GET", "/", http_version="HTTP/1.0").keep_alive is False
     assert make("GET", "/", {"Connection": "keep-alive"}, http_version="HTTP/1.0").keep_alive
+
+
+@pytest.mark.parametrize("make", [make_mocked_async_request, make_mocked_sync_request])
+def test_listener(make) -> None:
+    plain = make("GET", "/")
+    assert plain.listener == Listener(kind=ListenerKind.IP)
+    assert type(plain.listener.kind) is ListenerKind
+    assert plain.remote_address == Address("127.0.0.1", 0)
+    assert make("GET", "/", listener=Listener(kind=ListenerKind.IP)).listener is plain.listener
+
+    app = Application()
+    local = Listener(kind=ListenerKind.UNIX, path="/run/app/control.sock")
+    other = Listener(kind=ListenerKind.UNIX, path="/run/app/control.sock")  # equal, but another listener
+    request = make("GET", "/", app=app, listener=local)
+    assert request.listener is local
+    assert request.listener is not other
+    assert request.remote_address == Address("::", 0)
+    assert str(request.client_ip) == "::"
+    assert make("GET", "/", app=app, listener=other).listener is other
+    assert make("GET", "/", app=app, listener=local).listener is local
+    # The request has its listener itself: the application keeps none, and another application changes nothing.
+    assert not hasattr(app, "_listeners")
+    assert make("GET", "/", listener=local).listener is local
+    assert request.listener is local
+    assert make("GET", "/", app=app).listener.kind is ListenerKind.IP
+    # A header says nothing about the listener, and an explicit peer address is kept.
+    spoofed = make("GET", "/", {"X-Forwarded-For": "::", "Forwarded": "for=unix"}, app=app, remote="10.0.0.1")
+    assert spoofed.listener.kind is ListenerKind.IP
+    assert make("GET", "/", listener=local, remote="10.0.0.1").remote_address == Address("10.0.0.1", 0)
+    with pytest.raises(TypeError, match="listener must be a Listener, not str"):
+        make("GET", "/", listener="unix")
 
 
 @pytest.mark.parametrize("make", [make_mocked_async_request, make_mocked_sync_request])
