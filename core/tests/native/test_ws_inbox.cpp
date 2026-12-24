@@ -249,6 +249,11 @@ void test_a_message_that_cannot_be_put_back_at_once() {
         CHECK(m && m->data == std::to_string(i));
       }
       ws->abort();
+      std::weak_ptr<WebSocket> session = ws;
+      ws.reset();
+      stream.reset();
+      for (int i = 0; i < 10'000 && !session.expired(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      CHECK(session.expired());
     }
   CHECK(lost > 0);
 }
