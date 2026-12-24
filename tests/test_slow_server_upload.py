@@ -351,7 +351,7 @@ SLOW_AT_FIRST = pytest.mark.parametrize("half_stuck_server", [SLOW], indirect=Tr
 @SLOW_AT_FIRST
 def test_an_upload_ends_before_it_gets_its_turn_sync(half_stuck_server: str) -> None:
     """Nothing of it is in the socket yet: it waits for the write of another one."""
-    with SyncClient(config=HTTP_2, timeout=LIMITS) as c, ThreadPoolExecutor(1) as threads:
+    with SyncClient(config=ONE, timeout=LIMITS) as c, ThreadPoolExecutor(1) as threads:
         other = threads.submit(c.post, half_stuck_server + "/other", content=bytes(LARGE))
         time.sleep(0.5)
         assert c.post(half_stuck_server + "/empty", content=pieces(0, 1)).content == b"0"
@@ -360,7 +360,7 @@ def test_an_upload_ends_before_it_gets_its_turn_sync(half_stuck_server: str) -> 
 
 @SLOW_AT_FIRST
 async def test_an_upload_ends_before_it_gets_its_turn_async(half_stuck_server: str) -> None:
-    async with AsyncClient(config=HTTP_2, timeout=LIMITS) as c:
+    async with AsyncClient(config=ONE, timeout=LIMITS) as c:
         other = asyncio.create_task(c.post(half_stuck_server + "/other", content=bytes(LARGE)))
         await asyncio.sleep(0.5)
         assert (await c.post(half_stuck_server + "/empty", content=pieces_async(0, 1))).content == b"0"
