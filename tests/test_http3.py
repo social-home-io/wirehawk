@@ -292,7 +292,7 @@ def test_the_stream_limit_of_http3_sync(serve, pki):
             with c.stream("GET", url + "/events/short") as other:
                 chunks = other.iter_bytes()
                 next(chunks)
-                assert shortage(c, url) == 2
+                assert shortage(c, url) == 3
                 end.set()
                 assert not list(chunks)
             until = time.monotonic() + 5
@@ -312,7 +312,7 @@ async def test_the_stream_limit_of_http3_async(serve, pki):
             async with c.stream("GET", url + "/events/short") as other:
                 chunks = other.iter_bytes()
                 await anext(chunks)
-                assert shortage(c, url) == 2
+                assert shortage(c, url) == 3
                 end.set()
                 assert not [chunk async for chunk in chunks]
             async with asyncio.timeout(5):

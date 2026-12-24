@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import replace
 from typing import Any
 
 import h2.config
@@ -343,7 +344,7 @@ def nothing_held(c: AsyncClient | SyncClient) -> bool:
 def stuck_on_streams(c: AsyncClient | SyncClient, url: str) -> bool:
     parsed = c._merge_url(url)
     pools = c._pool._groups[None].pools
-    return all(p.shortage(parsed.scheme, parsed.host, parsed.effective_port) == 2 for p in pools)
+    return all(p.shortage(parsed.scheme, parsed.host, parsed.effective_port) == 3 for p in pools)
 
 
 @SMALL
@@ -617,7 +618,7 @@ def test_a_connection_after_goaway_is_full_sync(serve, pki, limits, version):
         next(r.iter_bytes())
         assert shortages(c, srv.url()) == [0, 0]
         with stopping(srv):
-            wait_for(lambda: shortages(c, srv.url()) == [2, 0])
+            wait_for(lambda: shortages(c, srv.url()) == [3, 0])
 
 
 @SHARED
@@ -630,7 +631,7 @@ async def test_a_connection_after_goaway_is_full_async(serve, pki, limits, versi
                 assert shortages(c, srv.url()) == [0, 0]
                 with stopping(srv):
                     async with asyncio.timeout(5):
-                        while shortages(c, srv.url()) != [2, 0]:
+                        while shortages(c, srv.url()) != [3, 0]:
                             await asyncio.sleep(0.01)
 
 
@@ -695,13 +696,13 @@ def test_the_server_changes_how_many_requests_it_takes_sync(limits):
         next(r.iter_bytes())
         wait_for(lambda: shortages(c, srv.url) == [0, 0])
         srv.allow(1)
-        wait_for(lambda: shortages(c, srv.url) == [2, 0])
+        wait_for(lambda: shortages(c, srv.url) == [3, 0])
         assert c.get(srv.url + "/").text == "first"
         assert connections(c) == [1, 1]
         with c.stream("GET", srv.url + "/events") as other:
             next(other.iter_bytes())
             srv.allow(1)
-            wait_for(lambda: shortages(c, srv.url) == [2, 2])
+            wait_for(lambda: shortages(c, srv.url) == [3, 3])
             waiting = [threads.submit(c.get, srv.url + "/") for _ in range(4)]
             wait_for(lambda: loads(c) == [2, 2])
             srv.allow(5)
@@ -720,13 +721,13 @@ async def test_the_server_changes_how_many_requests_it_takes_async(limits):
                 await anext(r.iter_bytes())
                 await until([0, 0])
                 srv.allow(1)
-                await until([2, 0])
+                await until([3, 0])
                 assert (await c.get(srv.url + "/")).text == "first"
                 assert connections(c) == [1, 1]
                 async with c.stream("GET", srv.url + "/events") as other:
                     await anext(other.iter_bytes())
                     srv.allow(1)
-                    await until([2, 2])
+                    await until([3, 3])
                     waiting = [asyncio.create_task(c.get(srv.url + "/")) for _ in range(4)]
                     while loads(c) != [2, 2]:
                         await asyncio.sleep(0.01)
@@ -746,7 +747,7 @@ def test_a_connection_at_its_stream_limit_sync(serve, limits):
             assert connections(c) == [1, 0]
             with c.stream("GET", srv.url() + "/events") as other:
                 next(other.iter_bytes())
-                assert shortages(c, srv.url()) == [2, 0]
+                assert shortages(c, srv.url()) == [3, 0]
                 assert c.get(srv.url() + "/").text == "small"
 
 
@@ -761,7 +762,7 @@ async def test_a_connection_at_its_stream_limit_async(serve, limits):
                 assert connections(c) == [1, 0]
                 async with c.stream("GET", srv.url() + "/events") as other:
                     await anext(other.iter_bytes())
-                    assert shortages(c, srv.url()) == [2, 0]
+                    assert shortages(c, srv.url()) == [3, 0]
                     assert (await c.get(srv.url() + "/")).text == "small"
 
 
@@ -780,7 +781,7 @@ def test_the_server_chooses_http2_sync(serve, pki, limits):
             assert c.get(srv.url() + "/").text == "small"
             assert connections(c) == [1, 0]
             # A connection of its own is another matter.
-            assert shortages(c, srv.url(), alone=True) == [1, 0]
+            assert shortages(c, srv.url(), alone=True) == [2, 0]
             assert c.get(srv.url() + "/", fresh_connection=True).text == "small"
 
 
@@ -798,7 +799,7 @@ async def test_the_server_chooses_http2_async(serve, pki, limits):
                 await anext(other.iter_bytes())
                 assert (await c.get(srv.url() + "/")).text == "small"
                 assert connections(c) == [1, 0]
-                assert shortages(c, srv.url(), alone=True) == [1, 0]
+                assert shortages(c, srv.url(), alone=True) == [2, 0]
                 assert (await c.get(srv.url() + "/", fresh_connection=True)).text == "small"
 
 
@@ -816,7 +817,7 @@ def test_requests_behind_the_limit_of_their_host_leave_the_others_alone_sync(ser
                 next(streams.enter_context(c.stream("GET", srv.url() + "/events")).iter_bytes())
             waiting = [threads.submit(c.get, srv.url() + "/") for _ in range(6)]
             wait_for(lambda: sum(loads(c)) == 6)
-            assert shortages(c, srv.url()) == [2, 2]
+            assert shortages(c, srv.url()) == [3, 3]
             assert shortages(c, other.url()) == [0, 0]
         assert [w.result().text for w in waiting] == ["small"] * 6
 
@@ -832,14 +833,14 @@ async def test_requests_behind_the_limit_of_their_host_leave_the_others_alone_as
             async with asyncio.timeout(5):
                 while sum(loads(c)) < 6:
                     await asyncio.sleep(0.01)
-            assert shortages(c, srv.url()) == [2, 2]
+            assert shortages(c, srv.url()) == [3, 3]
             assert shortages(c, other.url()) == [0, 0]
             await streams.aclose()
             assert [r.text for r in await asyncio.gather(*waiting)] == ["small"] * 6
 
 
 def test_an_idle_connection_to_another_host_gives_way_sync(serve):
-    """max_connections is reached, but the pool has room: it can close the idle connection."""
+    """Both pools are full, but one can close an idle connection. The other one can't."""
     with (
         running(serve) as srv,
         running(serve) as other,
@@ -847,15 +848,16 @@ def test_an_idle_connection_to_another_host_gives_way_sync(serve):
     ):
         c.get(srv.url() + "/")
         assert connections(c) == [1, 0]
-        pool = c._pool._groups[None].pools[0]
-        assert not pool.crowded
+        first, second = c._pool._groups[None].pools
+        assert first.tight and not first.crowded
         c.get(other.url() + "/")
-        assert connections(c) == [1, 0]
+        assert connections(c) == [1, 1]
         with c.stream("GET", other.url() + "/events") as r:
             next(r.iter_bytes())
-            assert pool.crowded and pool.shortage("http", "elsewhere", 80) == 2
-            assert c.get(srv.url() + "/").text == "small"
+            assert second.crowded and shortages(c, "http://elsewhere") == [1, 3]
+            assert c.get(srv.url(host="localhost") + "/").text == "small"  # another origin
             assert connections(c) == [1, 1]
+            assert shortages(c, srv.url()) == [1, 3]  # closed
 
 
 async def test_an_idle_connection_to_another_host_gives_way_async(serve):
@@ -863,15 +865,16 @@ async def test_an_idle_connection_to_another_host_gives_way_async(serve):
     with running(serve) as srv, running(serve) as other:
         async with AsyncClient(config=config) as c:
             await c.get(srv.url() + "/")
-            pool = c._pool._groups[None].pools[0]
-            assert not pool.crowded
+            first, second = c._pool._groups[None].pools
+            assert first.tight and not first.crowded
             await c.get(other.url() + "/")
-            assert connections(c) == [1, 0]
+            assert connections(c) == [1, 1]
             async with c.stream("GET", other.url() + "/events") as r:
                 await anext(r.iter_bytes())
-                assert pool.crowded and pool.shortage("http", "elsewhere", 80) == 2
-                assert (await c.get(srv.url() + "/")).text == "small"
+                assert second.crowded and shortages(c, "http://elsewhere") == [1, 3]
+                assert (await c.get(srv.url(host="localhost") + "/")).text == "small"
                 assert connections(c) == [1, 1]
+                assert shortages(c, srv.url()) == [1, 3]
 
 
 def test_only_the_origin_at_its_limit_is_full_sync(serve):
@@ -881,7 +884,7 @@ def test_only_the_origin_at_its_limit_is_full_sync(serve):
             pool = c._pool._groups[None].pools[0]
             url = c._merge_url(srv.url())
             assert pool.crowded
-            assert pool.shortage(url.scheme, url.host, url.effective_port) == 2
+            assert pool.shortage(url.scheme, url.host, url.effective_port) == 3
             assert pool.shortage(url.scheme, url.host, 1) == 0
 
 
@@ -890,5 +893,47 @@ async def test_only_the_origin_at_its_limit_is_full_async(serve):
         async with AsyncClient(config=small({"max_connections_per_host": 2})) as c:
             async with c.stream("GET", srv.url() + "/events") as r:
                 await anext(r.iter_bytes())
-                assert shortages(c, srv.url())[0] == 2
+                assert shortages(c, srv.url())[0] == 3
                 assert c._pool._groups[None].pools[0].shortage("http", "127.0.0.1", 1) == 0
+
+
+# ------------------------------------------------------------------ idle connections count for all threads together
+HOSTS = 10
+
+
+def for_hosts(version: HTTPVersion, max_connections: int) -> ClientConfig:
+    """Every name is this machine: macOS has no 127.0.0.2."""
+    limits = Limits(max_connections=max_connections)
+    return replace(config(version), limits=limits, resolver=lambda host, port: ["127.0.0.1"])
+
+
+def host_urls(srv: Any) -> list[str]:
+    return [srv.url().replace("127.0.0.1", f"host{n}.test") for n in range(HOSTS)]
+
+
+@pytest.mark.parametrize("version", VERSIONS, ids=IDS)
+def test_hosts_in_turn_keep_their_connections_sync(serve, version):
+    """One thread's share is too small for them, but not all of it."""
+    with running(serve) as srv, SyncClient(config=for_hosts(version, 12)) as c:
+        for _ in range(3):
+            for url in host_urls(srv):
+                assert c.get(url).text == "small"
+            assert sorted(connections(c)) == [1, 3, 3, 3]
+        assert srv.server.connection_count == HOSTS
+
+
+@pytest.mark.parametrize("version", VERSIONS, ids=IDS)
+async def test_hosts_in_turn_keep_their_connections_async(serve, version):
+    with running(serve) as srv:
+        async with AsyncClient(config=for_hosts(version, 12)) as c:
+            for _ in range(3):
+                for url in host_urls(srv):
+                    assert (await c.get(url)).text == "small"
+                assert sorted(connections(c)) == [1, 3, 3, 3]
+
+
+def test_more_hosts_than_connections_take_turns(serve):
+    with running(serve) as srv, SyncClient(config=for_hosts(HTTPVersion.HTTP_1_1, 4)) as c:
+        for n, url in enumerate(host_urls(srv), 1):
+            assert c.get(url).text == "small"
+            assert connections(c) == [int(n > i) for i in range(4)]

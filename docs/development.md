@@ -114,9 +114,12 @@ the C++ core: native sources, headers and tests, CMake files or the nanobind
 version. Changes to Python code (including `core/python`) or documentation skip
 it, and so do the weekly and manual runs. To check other changes with the
 sanitizers, run the commands of the `sanitizers` job in `ci.yml` locally.
-macOS runners are scarce: pull requests and pushes test macOS with CPython 3.14
-only, once lint and the Linux tests passed. The weekly run covers 3.12–3.15
-there, and so does a manual one: `gh workflow run ci.yml --ref <branch>`.
+macOS runners are scarce: pull requests and pushes test macOS only if they change
+the C++ core as well, with CPython 3.14 and once lint and the Linux tests passed.
+The Linux jobs cover changes to Python code. The weekly run tests 3.12–3.15 on
+macOS whatever changed, and so does a manual one:
+`gh workflow run ci.yml --ref <branch>`. Start one for Python code that depends
+on the platform.
 The macOS 3.14 job also runs three native tests against libc++: the HTTP/2
 server without TLS (`test_h2_server notls`), to check that response callbacks
 fire exactly once, file sending (`test_file_send`) and the TLS key log

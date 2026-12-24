@@ -71,12 +71,18 @@ jobs:
           python scripts/gen_core_stubs.py --check
 
   # Only five macOS jobs run at once for the whole organization, and release
-  # wheels need one of them. So: start once Linux passed, and test one CPython
-  # per push. The Linux jobs cover the versions; the weekly and manual runs and
-  # the release wheels (wheels.yml) test all of them on macOS.
+  # wheels need one of them. So a pull request or push tests macOS only if it
+  # changes the C++ core (the Linux jobs cover plain Python), once Linux passed,
+  # and with one CPython. The weekly and manual runs and the release wheels
+  # (wheels.yml) always test macOS, with all of them.
   test-macos:
     name: test (macos-15, py${{ matrix.python }})
-    needs: [lint, test]
+    needs: [lint, test, native-changes]
+    # native-changes is skipped in the weekly and manual runs. Without
+    # !cancelled() that would skip this job as well.
+    if: >-
+      ${{ !cancelled() && needs.lint.result == 'success' && needs.test.result == 'success' &&
+      (needs.native-changes.result == 'skipped' || needs.native-changes.outputs.changed == 'true') }}
     runs-on: macos-15
     strategy:
       fail-fast: false
@@ -110,8 +116,8 @@ jobs:
           echo | tee -a "$GITHUB_STEP_SUMMARY"
           python benchmarks/file_send.py | tee -a "$GITHUB_STEP_SUMMARY"
 
-  # Decides whether the sanitizers job runs: only when a pull request or push
-  # changes what that job compiles.
+  # Decides whether the sanitizers and macOS jobs run: only when a pull request
+  # or push changes what they compile.
   native-changes:
     name: C++ core changes
     if: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
@@ -133,7 +139,7 @@ jobs:
           # Everything in core/ counts unless excluded here, so new native
           # directories are covered. --no-renames lists a file moved out of
           # core/ as deleted. nanobind is compiled into the extension.
-          # An unknown base (after a force push) makes git fail: run the job then.
+          # An unknown base (after a force push) makes git fail: run the jobs then.
           if git diff --quiet --no-renames "$BASE" HEAD -- core \
               ':!core/python' ':!core/*.md' ':!core/LICENSE' ':!core/pyproject.toml' &&
             git diff --quiet --no-renames -G'^nanobind' "$BASE" HEAD -- requirements-dev.txt
