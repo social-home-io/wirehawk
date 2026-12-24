@@ -386,15 +386,18 @@ def slow_answer(host: str, port: int) -> list[str]:
     return ["127.0.0.1"]
 
 
-# The addresses of a name are looked up first, for all requests at once.
-LOOKUP = pytest.mark.parametrize(
-    "lookup",
-    [{}, {"address_filter": lambda host, address, port: True}, {"resolver": slow_answer}],
-    ids=["plain", "filter", "resolver"],
-)
+async def slow_answer_async(host: str, port: int) -> list[str]:
+    await asyncio.sleep(0.02)
+    return ["127.0.0.1"]
 
 
-@LOOKUP
+def lookups(resolver: Any) -> pytest.MarkDecorator:
+    """The addresses of a name are looked up first, for all requests at once."""
+    ways = [{}, {"address_filter": lambda host, address, port: True}, {"resolver": resolver}]
+    return pytest.mark.parametrize("lookup", ways, ids=["plain", "filter", "resolver"])
+
+
+@lookups(slow_answer)
 @PAIR
 def test_requests_that_start_with_a_stream_sync(serve, limits, lookup):
     """The stream's connection isn't open yet, but the thread is taken at once."""
@@ -415,7 +418,7 @@ def test_requests_that_start_with_a_stream_sync(serve, limits, lookup):
             wait_for(lambda: nothing_held(c))
 
 
-@LOOKUP
+@lookups(slow_answer_async)
 @PAIR
 async def test_requests_that_start_with_a_stream_async(serve, limits, lookup):
     with running(serve) as srv:
@@ -555,7 +558,7 @@ async def test_a_multiplexed_connection_with_room_async(serve, limits):
             assert connections(c) == [1, 0]
 
 
-@LOOKUP
+@lookups(slow_answer)
 def test_streams_that_look_up_their_host_together_spread_sync(serve, lookup):
     together = threading.Barrier(2)
 
@@ -569,7 +572,7 @@ def test_streams_that_look_up_their_host_together_spread_sync(serve, lookup):
         assert connections(c) == [1, 1]
 
 
-@LOOKUP
+@lookups(slow_answer_async)
 async def test_streams_that_look_up_their_host_together_spread_async(serve, lookup):
     async def first() -> bytes:
         async with c.stream("GET", srv.url(host="localhost") + "/slow") as r:
