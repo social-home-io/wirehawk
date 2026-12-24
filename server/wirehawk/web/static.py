@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,45 +40,63 @@ class StaticFiles:
         object.__setattr__(self, "directory", root)
 
     def resolve(self, tail: str) -> Path:
+        """The file that ``<prefix>/<tail>`` stands for; ``HTTPNotFound`` or ``HTTPForbidden`` if there is none."""
+        return self._locate(tail)[0]
+
+    def _locate(self, tail: str) -> tuple[Path, os.stat_result]:
+        """:meth:`resolve`, with the ``stat()`` of the file."""
         if "\0" in tail or "\\" in tail:
             raise HTTPForbidden()
         parts = [p for p in tail.split("/") if p not in ("", ".")]
         for p in parts:
             if p == ".." or (p.startswith(".") and not self.show_hidden):
                 raise HTTPForbidden() if p == ".." else HTTPNotFound()
-        target = self._check(parts)
-        if target.is_dir():
+        target, st = self._check(parts)
+        if st is not None and stat.S_ISDIR(st.st_mode):
             if self.index is None:
                 raise HTTPNotFound()
             # The index file goes through the same symlink / containment
             # checks as any other path component.
-            parts = [*parts, self.index]
-            target = self._check(parts)
+            target, st = self._check([*parts, self.index])
         elif tail.endswith("/"):
             raise HTTPNotFound()  # "/a.txt/" is not a directory
-        if not target.is_file():
+        if st is None or not stat.S_ISREG(st.st_mode):
             raise HTTPNotFound()
-        return target
+        return target, st
 
-    def _check(self, parts: list[str]) -> Path:
+    def _check(self, parts: list[str]) -> tuple[Path, os.stat_result | None]:
+        """The path below the directory and its ``stat()`` (``None``: it can't be read)."""
         candidate = self.directory.joinpath(*parts)
         target = candidate.resolve() if self.follow_symlinks else Path(os.path.abspath(candidate))
-        if not self.follow_symlinks and _has_symlink(self.directory, parts):
-            raise HTTPNotFound()
+        try:
+            # Without symlinks on the way, the last lstat() is the stat() of the target.
+            st = os.stat(target) if self.follow_symlinks or not parts else _lstat_each(self.directory, parts)
+            if stat.S_ISLNK(st.st_mode):
+                raise HTTPNotFound()
+        except (OSError, ValueError):  # ValueError: a name that the file system can't encode
+            st = None
         if target != self.directory and not target.is_relative_to(self.directory):
             raise HTTPForbidden()
-        return target
+        return target, st
 
     def __call__(self, request: Request) -> FileResponse:
         if request.method not in ("GET", "HEAD"):
             raise HTTPNotFound()
-        return FileResponse(self.resolve(request.match_info.get("tail", "")), chunk_size=self.chunk_size)
+        tail = request.match_info.get("tail", "")
+        if type(self).resolve is not StaticFiles.resolve:  # a subclass with its own rules
+            return FileResponse(self.resolve(tail), chunk_size=self.chunk_size)
+        path, st = self._locate(tail)
+        response = FileResponse(path, chunk_size=self.chunk_size)
+        response._found(request, st)  # this runs on a worker thread: sending it needs no other one
+        return response
 
 
-def _has_symlink(root: Path, parts: list[str]) -> bool:
-    p = root
+def _lstat_each(root: Path, parts: list[str]) -> os.stat_result:
+    """``lstat()`` of the path below ``root``, or of the first symlink on the way to it."""
+    path = str(root)
     for part in parts:
-        p = p / part
-        if p.is_symlink():
-            return True
-    return False
+        path = os.path.join(path, part)
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode):
+            break
+    return st

@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
+import functools
 import inspect
 import mimetypes
 import os
+import stat
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -705,7 +708,7 @@ class _FilePlan:
 class FileResponse(StreamResponse):
     """Send a file with Last-Modified/ETag validation and single-range support."""
 
-    __slots__ = ("chunk_size", "path")
+    __slots__ = ("_known", "chunk_size", "path")
 
     INLINE_LIMIT = 256 * 1024  # smaller files are sent in a single respond()
 
@@ -723,13 +726,42 @@ class FileResponse(StreamResponse):
         if chunk_size is not None:
             validate_chunk_size(chunk_size)
         self.chunk_size = chunk_size
+        #: For which ``path``, its ``stat()``, and maybe the whole content: see ``_found()``.
+        self._known: tuple[Path, os.stat_result, bytes | None] | None = None
+
+    def _found(self, request: Request, st: os.stat_result) -> None:
+        """Keep the ``stat()`` of ``path``, and read a small file now, on this worker thread.
+
+        The response is sent like any other, but without file system calls on the way. Middlewares may still
+        change it before that, so nothing else is decided here.
+        """
+        data = None
+        rh = request.headers
+        if (
+            st.st_size <= min(self.INLINE_LIMIT, self._chunk_size(request))
+            and request.method == "GET"
+            and "if-none-match" not in rh  # most likely a 304
+            and "if-modified-since" not in rh
+        ):
+            try:
+                data = _read_whole(self.path, st.st_size)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:  # a symlink took its place after the path was checked
+                    raise HTTPNotFound() from exc
+                return  # sending it finds out again, and reports it
+            if data is None:
+                return  # it has changed since
+        self._known = self.path, st, data
 
     def _plan(self, request: Request) -> _FilePlan:
-        try:
-            st = self.path.stat()
-        except OSError as exc:
-            raise HTTPNotFound() from exc
-        if not self.path.is_file():
+        if self._known is not None:
+            st = self._known[1]
+        else:
+            try:
+                st = self.path.stat()
+            except OSError as exc:
+                raise HTTPNotFound() from exc
+        if not stat.S_ISREG(st.st_mode):
             raise HTTPNotFound()
         size = st.st_size
         mtime = datetime.fromtimestamp(int(st.st_mtime), UTC)
@@ -742,7 +774,7 @@ class FileResponse(StreamResponse):
             self.headers["Content-Type"] = (
                 _ARCHIVE_TYPES.get(enc, "application/octet-stream") if enc else ctype or "application/octet-stream"
             )
-        self.headers.setdefault("Last-Modified", format_datetime(mtime, usegmt=True))
+        self.headers.setdefault("Last-Modified", _http_date(int(st.st_mtime)))
         self.headers.setdefault("ETag", etag)
         self.headers.setdefault("Accept-Ranges", "bytes")
 
@@ -790,9 +822,25 @@ class FileResponse(StreamResponse):
     def _chunk_size(self, request: Request) -> int:
         return self.chunk_size or request.app.config.file_chunk_size
 
-    def _prepare_file(self, request: Request) -> tuple[_FilePlan, bytes | None, BinaryIO | None]:
+    def _at_hand(self, request: Request) -> tuple[_FilePlan | None, bytes | None, bool]:
+        """The plan, its body, and whether that is all: without file system calls, as far as ``_found()`` allows."""
+        if self._known is not None and self._known[0] is not self.path:
+            self._known = None  # another path was set since
+        if self._known is None:
+            return None, None, False
+        plan, content = self._plan(request), self._known[2]
+        if plan.status == 304 or request.method == "HEAD":
+            return plan, None, True
+        if content is None:
+            return plan, None, False
+        return plan, content[plan.offset : plan.offset + plan.length], True
+
+    def _prepare_file(
+        self, request: Request, plan: _FilePlan | None = None
+    ) -> tuple[_FilePlan, bytes | None, BinaryIO | None]:
         """The plan with its small body read, or with the file opened at its offset (one trip to a worker thread)."""
-        plan = self._plan(request)
+        if plan is None:
+            plan = self._plan(request)
         if plan.status == 304 or request.method == "HEAD":
             return plan, None, None
         if plan.length <= min(self.INLINE_LIMIT, self._chunk_size(request)):
@@ -820,22 +868,27 @@ class FileResponse(StreamResponse):
     async def _send_async(self, request: AsyncRequest) -> None:
         if self._abort_started(request):
             return
-        # File system calls (stat, open, read) run in the default executor:
-        # on a slow or network file system they would stall the event loop.
-        loop = asyncio.get_running_loop()
+        known, data, complete = self._at_hand(request)
+        file: _ExecutorFile | None = None
+        if known is not None and complete:
+            plan = known
+        else:
+            # File system calls (stat, open, read) run in the default executor:
+            # on a slow or network file system they would stall the event loop.
+            loop = asyncio.get_running_loop()
 
-        def prepare() -> tuple[_FilePlan, bytes | None, _ExecutorFile | None]:
-            plan, data, opened = self._prepare_file(request)
-            return plan, data, _ExecutorFile(loop, opened) if opened is not None else None
+            def prepare() -> tuple[_FilePlan, bytes | None, _ExecutorFile | None]:
+                plan, data, opened = self._prepare_file(request, known)
+                return plan, data, _ExecutorFile(loop, opened) if opened is not None else None
 
-        preparing = loop.run_in_executor(None, prepare)
-        try:
-            plan, data, file = await asyncio.shield(preparing)
-        except asyncio.CancelledError:
-            preparing.add_done_callback(_discard_prepared)
-            raise
-        finally:
-            del preparing  # it holds the error, whose traceback holds this frame
+            preparing = loop.run_in_executor(None, prepare)
+            try:
+                plan, data, file = await asyncio.shield(preparing)
+            except asyncio.CancelledError:
+                preparing.add_done_callback(_discard_prepared)
+                raise
+            finally:
+                del preparing  # it holds the error, whose traceback holds this frame
         try:
             self.status = plan.status
             prep = request.app._response_prepare
@@ -875,7 +928,12 @@ class FileResponse(StreamResponse):
     def _send_sync(self, request: SyncRequest) -> None:
         if self._abort_started(request):
             return
-        plan, data, file = self._prepare_file(request)
+        known, data, complete = self._at_hand(request)
+        file: BinaryIO | None = None
+        if known is not None and complete:
+            plan = known
+        else:
+            plan, data, file = self._prepare_file(request, known)
         with file if file is not None else contextlib.nullcontext():
             self.status = plan.status
             prep = request.app._response_prepare
@@ -911,6 +969,24 @@ def _discard_prepared(preparing: asyncio.Future[tuple[_FilePlan, bytes | None, _
     """The response was cancelled while its file was opened: close it."""
     if not preparing.cancelled() and preparing.exception() is None and (file := preparing.result()[2]) is not None:
         file.close_soon()
+
+
+@functools.lru_cache(maxsize=1024)
+def _http_date(seconds: int) -> str:
+    return format_datetime(datetime.fromtimestamp(seconds, UTC), usegmt=True)
+
+
+_READ_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+
+
+def _read_whole(path: Path, size: int) -> bytes | None:
+    """The content of a resolved path, or ``None`` if it isn't a file of ``size`` bytes any more."""
+    fd = os.open(path, _READ_FLAGS)
+    try:
+        data = os.read(fd, size + 1)
+    finally:
+        os.close(fd)
+    return data if len(data) == size else None
 
 
 def _close_quietly(f: BinaryIO) -> None:
