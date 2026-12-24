@@ -130,6 +130,21 @@ Smaller chunks reduce buffer memory per streamed file response; with
 `sendfile()` the chunk size only limits a single system call.
 Responses of at most 256 KiB can be sent inline if they fit in one chunk.
 
+Set `cache_control` on `app.add_static()`, `update.add_static()` or `StaticFiles`
+to send a `Cache-Control` header for a directory in either server form.
+The default (`None`) adds no header. Conditional requests still use ETags and
+modification times. HEAD, partial responses and 304 responses carry the same
+policy as a full download. If a file has a cache policy, an unsatisfiable
+range request (416) gets `Cache-Control: no-store` instead.
+
+```python
+app.add_static("/assets", "dist/hashed", cache_control="public, max-age=31536000, immutable")
+app.add_static("/local", "www", cache_control="private, no-cache")
+```
+
+Use long public lifetimes only for public files whose URLs change with their
+contents. For user-specific files that must never be stored, use `no-store`.
+
 (runtime-routes)=
 ### Changing routes while the server runs
 

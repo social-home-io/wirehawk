@@ -1040,6 +1040,7 @@ class RouteMethods(RouteDecorators):
         follow_symlinks: bool = False,
         index: str | None = "index.html",
         chunk_size: int | None = None,
+        cache_control: str | None = None,
         write_timeout: float | None = None,
         cors: CORSConfig | None = None,
         public: bool = False,
@@ -1061,6 +1062,7 @@ class RouteMethods(RouteDecorators):
             follow_symlinks=follow_symlinks,
             index=index,
             chunk_size=chunk_size,
+            cache_control=cache_control,
         )
         return self._add(
             Route(
