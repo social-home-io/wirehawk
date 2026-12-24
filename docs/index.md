@@ -122,6 +122,7 @@ authentication
 cors
 protection
 security-events
+security-profile
 logging
 defaults
 ```
