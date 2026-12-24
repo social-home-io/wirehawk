@@ -22,6 +22,7 @@ from wirehawk.json import default_codec
 from wirehawk.websocket import AsyncWebSocket, CloseCode, SyncWebSocket
 
 from ._channel import AsyncChannel, SyncChannel
+from ._error_log import ERROR_INTERVAL, _ErrorRateLimit
 from ._forwarded import forwarding_error
 from ._prepare import HookCancelled, ResponsePrepare
 from .access_log import access_log_args
@@ -52,42 +53,6 @@ _handler_thread = threading.local()
 
 #: What ServerConfig.strict_paths refuses in a raw path: separators inside a segment, empty and dot segments.
 _AMBIGUOUS_PATH = re.compile(r"//|\\|%2[Ff]|%5[Cc]|/(?:\.|%2[Ee]){1,2}(?:/|\Z)")
-
-#: At most one "access log formatter failed" error per this many seconds.
-_FORMATTER_ERROR_INTERVAL = 60.0
-#: At most one line per reason of ServerConfig.strict_forwarded per this many seconds.
-_FORWARDED_INTERVAL = 60.0
-
-
-class _ErrorRateLimit:
-    """Lets a failure be logged at most once per ``interval``, counting the rest."""
-
-    __slots__ = ("clock", "interval", "next_report", "suppressed")
-
-    def __init__(self, interval: float, clock: Callable[[], float] = time.monotonic) -> None:
-        self.clock = clock
-        self.interval = interval
-        self.next_report = float("-inf")
-        self.suppressed = 0
-
-    def due(self) -> int | None:
-        """How many failures were suppressed before this one; ``None``: suppress this one, too."""
-        # Unlocked: racing handler threads can at worst log one extra report or miscount.
-        now = self.clock()
-        if now < self.next_report:
-            self.suppressed += 1
-            return None
-        self.next_report = now + self.interval
-        suppressed, self.suppressed = self.suppressed, 0
-        return suppressed
-
-    def report(self, exc: Exception) -> None:
-        """Log a failure of the access log formatter with its traceback."""
-        suppressed = self.due()
-        if suppressed is None:
-            return
-        more = f" ({suppressed} more failure(s) suppressed)" if suppressed else ""
-        log.error("Error in the access log formatter, line dropped%s", more, exc_info=exc)
 
 
 def _consists_of(exc: BaseException, matches: Callable[[BaseException], bool]) -> bool:
@@ -126,7 +91,7 @@ class _DispatchBase:
         self.access_log = logging.getLogger(access.logger) if access.enabled else None
         self.access_level = access.level
         self.access_formatter = access.formatter
-        self.formatter_errors = _ErrorRateLimit(_FORMATTER_ERROR_INTERVAL)
+        self.formatter_errors = _ErrorRateLimit(ERROR_INTERVAL)
 
     def refusal(self, request: Request) -> Response | None:
         """The answer to a request that no middleware or handler may see; ``None``: go on.
@@ -149,7 +114,7 @@ class _DispatchBase:
             return None
         limit = self.forwarding_errors.get(reason)
         if limit is None:
-            limit = self.forwarding_errors.setdefault(reason, _ErrorRateLimit(_FORWARDED_INTERVAL))
+            limit = self.forwarding_errors.setdefault(reason, _ErrorRateLimit(ERROR_INTERVAL))
         suppressed = limit.due()
         if suppressed is not None:
             more = f" ({suppressed} more suppressed)" if suppressed else ""
@@ -686,9 +651,7 @@ def _view_methods(route: Route) -> frozenset[str] | None:
 def _route_label(request: Request) -> str:
     """The route's pattern, for log lines: the path itself may hold secrets (``/join/{token}``)."""
     route = request.match_info.route
-    if route is None:
-        return "(no route)"
-    return route.path.rstrip("/") + "/{tail}" if route.prefix else route.path
+    return "(no route)" if route is None else route._label
 
 
 def _route_response(result: StreamResponse | HTTPException | None) -> StreamResponse | None:
