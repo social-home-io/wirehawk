@@ -278,22 +278,23 @@ async def test_a_failed_lookup_leaves_no_error_async(monkeypatch, no_gc, own):
 @contextmanager
 def breaking() -> Iterator[int]:
     """A server that ends every connection in the middle of a response body."""
+    stopping = threading.Event()
     with socket.create_server(("127.0.0.1", 0)) as listener:
 
         def run() -> None:
             while True:
-                try:
-                    s, _ = listener.accept()
-                except OSError:
-                    return
+                s, _ = listener.accept()
                 with s:
+                    if stopping.is_set():
+                        return
                     s.recv(65536)
                     s.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc")
 
         thread = threading.Thread(target=run, daemon=True)
         thread.start()
         yield listener.getsockname()[1]
-        listener.shutdown(socket.SHUT_RDWR)
+        stopping.set()
+        socket.create_connection(listener.getsockname()).close()  # macOS can't shut a listener down
         thread.join(5)
 
 
