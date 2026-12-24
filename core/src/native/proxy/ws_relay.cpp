@@ -35,7 +35,7 @@ class Direction : public std::enable_shared_from_this<Direction> {
   }
 
  private:
-  // On from_'s I/O thread, as on_message(). A queued message is delivered
+  // In from_'s order (on its I/O thread, until it has let go of it), as on_message(). A queued message is delivered
   // before receive() returns: the loop takes the next one, not a recursion.
   void pump() {
     if (pumping_) {
@@ -71,7 +71,7 @@ class Direction : public std::enable_shared_from_this<Direction> {
     if (more) pump();
   }
 
-  // On to_'s I/O thread.
+  // In to_'s order, maybe inside its write callback.
   void on_sent(size_t n) {
     bool resume, drop;
     {
@@ -83,7 +83,7 @@ class Direction : public std::enable_shared_from_this<Direction> {
       drop = drop_ && !messages_;
     }
     if (drop) to_->abort();
-    if (resume) from_->on_io([self = shared_from_this()] { self->pump(); });
+    if (resume) from_->post_io([self = shared_from_this()] { self->pump(); });
   }
 
   void end(const WsMessage& m) {

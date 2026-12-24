@@ -531,6 +531,49 @@ def accepting(head: bytes) -> bytes:
     )
 
 
+def test_a_client_that_sends_faster_than_the_upstream_reads_and_closes(serve, form):
+    """The upstream gets every message once, in order and whole, and then the close frame."""
+    size, count = 8 * 1024, 400
+    messages = [b"%08d" % i + bytes([i % 251]) * (size - 8) for i in range(count)]
+    reads, received = threading.Event(), bytearray()
+
+    def upstream(conn: socket.socket) -> None:
+        conn.sendall(accepting(read_head(conn)))
+        assert reads.wait(10)
+        while received[-8:-6] != b"\x88\x82" and (part := conn.recv(16 * 1024)):
+            received.extend(part)
+            time.sleep(0.001)  # slower than the proxy
+        conn.sendall(b"\x88\x02\x0f\xa1")
+
+    def make(client: Any, request: Any) -> ProxyResponse:
+        return ProxyResponse(client, url, websocket=WebSocketConfig(ping_interval=None, close_timeout=5))
+
+    def send() -> None:
+        for message in messages:
+            s.sendall(b"\x82\xfe" + size.to_bytes(2, "big") + bytes(4) + message)
+        s.sendall(ws_frame_close(b"\x0f\xa1"))
+
+    with raw_upstream(upstream, receive_buffer=64 * 1024) as url, proxied(serve, form, url, make) as srv:
+        with socket.create_connection((srv.server.addresses[0].host, srv.server.addresses[0].port), timeout=10) as s:
+            s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n" + UPGRADE + b"\r\n")
+            assert read_head(s).startswith(b"HTTP/1.1 101 ")
+            sending = threading.Thread(target=send, daemon=True)
+            sending.start()
+            time.sleep(0.3)  # everything is full up to the client
+            reads.set()
+            assert s.recv(100) == b"\x88\x02\x0f\xa1"
+            sending.join(5)
+
+    at = 0
+    for i, message in enumerate(messages):
+        head, key = received[at : at + 4], received[at + 4 : at + 8]
+        assert head == b"\x82\xfe" + size.to_bytes(2, "big"), i
+        pad = int.from_bytes(key * (size // 4))
+        assert int.from_bytes(received[at + 8 : at + 8 + size]) ^ pad == int.from_bytes(message), i
+        at += 8 + size
+    assert received[at : at + 2] == b"\x88\x82" and len(received) == at + 8
+
+
 @pytest.mark.parametrize("form", ["async", "threaded"])
 @pytest.mark.parametrize("closing", ["upstream", "client"])
 def test_who_closes_first_gets_the_answer(serve, form, closing):

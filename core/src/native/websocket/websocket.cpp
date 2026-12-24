@@ -736,11 +736,12 @@ void WebSocket::queue_frame(int opcode, std::string_view payload, Payload keep, 
   o.opcode = opcode;
   o.done = std::move(done);
   outq_.push_back(std::move(o));
-  if (!writing_) flush();
+  flush();
 }
 
 void WebSocket::flush() {
-  if (outq_.empty() || state_ == State::closed) return;
+  // One write at a time: also when a callback of the last one sent something.
+  if (writing_ || outq_.empty() || state_ == State::closed) return;
   writing_ = true;
   inflight_.clear();
   wbufs_.clear();
@@ -944,23 +945,50 @@ void WebSocket::release_io() {
   rbuf_ = {};
   rpos_ = 0;
   frag_ = {};
-  IoThread* io;
   {
     std::lock_guard lk(io_mu_);
-    io = std::exchange(io_, nullptr);
+    draining_ = true;
   }
-  // Calls submitted before that are still queued, and somebody may wait for
-  // them: the last owner of the loop goes behind them.
-  io->try_submit([keep = std::exchange(keepalive_, {})] {});
+  // Calls submitted before that are still queued: the end goes behind them. It
+  // also comes if the loop doesn't run it any more, when the loop drops it.
+  struct End {
+    std::shared_ptr<void> keepalive;  // destroyed last: the loop may go with it
+    std::shared_ptr<WebSocket> ws;
+    void operator()() {
+      if (auto s = std::exchange(ws, {})) s->finish_release();
+    }
+    ~End() { (*this)(); }
+  };
+  auto end = std::make_shared<End>(std::exchange(keepalive_, {}), shared_from_this());
+  io_->try_submit([end] { (*end)(); });
+}
+
+void WebSocket::finish_release() {
+  {
+    std::lock_guard lk(io_mu_);
+    io_ = nullptr;
+    late_runner_ = std::this_thread::get_id();
+  }
+  run_late();
 }
 
 void WebSocket::run_late() {
+  struct Turn {
+    WebSocket& s;
+    bool over = false;
+    ~Turn() {  // a thread that the process ends: another one may go on
+      if (over) return;
+      std::lock_guard lk(s.io_mu_);
+      s.late_runner_ = {};
+    }
+  } turn{*this};
   for (;;) {
     std::function<void()> f;
     {
       std::lock_guard lk(io_mu_);
       if (late_.empty()) {
         late_runner_ = {};
+        turn.over = true;
         return;
       }
       f = std::move(late_.front());

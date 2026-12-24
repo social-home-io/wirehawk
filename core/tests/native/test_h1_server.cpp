@@ -538,7 +538,8 @@ void test_websocket_shutdown() {
 
 // The application may hold an exchange (or WebSocket) after the server and
 // its Engine are gone. Exchange calls then fail with `closed` instead of
-// touching the freed I/O thread; a WebSocket keeps its Engine alive.
+// touching the freed I/O thread; so do those of a WebSocket, which lets go of
+// the Engine when it has ended.
 void test_objects_outlive_engine() {
   std::shared_ptr<Exchange> kept;
   std::weak_ptr<Engine> weak_engine;
@@ -586,7 +587,7 @@ void test_objects_outlive_engine() {
     kept.reset();  // destroyed without the engine
   }
 
-  // A WebSocket keeps the engine alive until the application drops it.
+  // A WebSocket that the application keeps lets go of the engine, but still answers.
   std::shared_ptr<WebSocket> ws_kept;
   {
     auto engine = Engine::create(1);
@@ -606,7 +607,8 @@ void test_objects_outlive_engine() {
     engine.reset();
     ::close(fd);
   }
-  CHECK(!weak_engine.expired());
+  CHECK(wait_for([&] { return weak_engine.expired(); }, 3000));
+  CHECK(ws_kept && ws_kept->closed());
   if (ws_kept) {
     std::promise<Error> sent;
     ws_kept->send(WsMessage::text, Payload::from_string("late"), [&sent](Error e) { sent.set_value(e); });
@@ -615,7 +617,6 @@ void test_objects_outlive_engine() {
     if (f.valid()) CHECK(static_cast<bool>(f.get()));
     ws_kept.reset();
   }
-  CHECK(wait_for([&] { return weak_engine.expired(); }, 3000));
 }
 
 // A connection still sniffing for the h2c preface when stop() runs is never

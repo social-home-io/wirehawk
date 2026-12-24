@@ -48,6 +48,7 @@ class FakeStream final : public ByteStream {
     }
     writes.push_back(joined(bufs));
     if (hold) {
+      CHECK(!write_);  // one at a time
       held_ = bufs;
       write_ = std::move(cb);
       return;
@@ -459,6 +460,45 @@ void test_a_relay_ends_after_the_answer_was_written(bool server_side, bool taken
   CHECK_EQ(r.b->close_code(), 4001);
 }
 
+// One side sends more than the other takes, then closes and lets go of its I/O
+// thread. What it left follows in order, one write at a time.
+void test_a_relay_of_a_backlog_after_the_end(bool lets_go) {
+  Relayed r(kNever);
+  if (lets_go) r.a.ws->set_keepalive(std::make_shared<int>());
+  r.peer->hold = true;
+  auto burst = [](int from, int to) {
+    std::string s;
+    for (int i = from; i < to; ++i) (s += kMaskedText.substr(0, 6)) += static_cast<char>('0' + i);
+    return s;
+  };
+  auto turns = [&] {  // no call is inline on a loop that the test runs: each message takes a turn
+    for (int i = 0; i < 50; ++i) r.a.turn();
+  };
+  r.a.stream->feed(burst(0, 32));  // the relay pauses
+  turns();
+  CHECK(r.a.stream->reading());
+  r.a.stream->feed(burst(32, 40) + std::string(kMaskedBye));
+  turns();
+  CHECK(r.a.ws->closed());
+  std::weak_ptr<FakeStream> stream = r.a.stream;
+  CHECK_EQ(stream.use_count(), lets_go ? 1 : 2);
+  for (int i = 0; i < 10 && r.peer->writing(); ++i) {
+    r.peer->complete();
+    turns();
+  }
+  std::string got;
+  for (auto& w : r.peer->writes) got += w;
+  size_t at = 0;
+  for (int i = 0; i < 40; ++i, at += 7) {  // masked: 2 bytes, the key, the payload
+    CHECK(at + 7 <= got.size());
+    if (at + 7 > got.size()) return;
+    CHECK_EQ(int(static_cast<uint8_t>(got[at])), 0x81);
+    CHECK_EQ(int(static_cast<char>(got[at + 6] ^ got[at + 2])), '0' + i);
+  }
+  CHECK_EQ(got.size(), at + 8);
+  CHECK_EQ(int(static_cast<uint8_t>(got[at])), 0x88);
+}
+
 // What follows a close frame is ignored: a second one, or bytes that are no frame.
 void test_nothing_counts_after_a_close_frame() {
   Session s(0, kNever);
@@ -582,9 +622,65 @@ void test_calls_race_with_the_release() {
   CHECK(Engine::wait_deferred_deletes(kGuard));
 }
 
+// Each thread's calls keep their order while the session lets go.
+void test_calls_keep_their_order_during_the_release() {
+  for (int round = 0; round < 1000; ++round) {
+    auto engine = Engine::create(1);
+    WsOptions opts;
+    opts.ping_interval = 0;
+    opts.max_queue = 1 << 20;
+    auto ws = WebSocket::create(std::make_shared<FakeStream>(engine->at(0)), opts, "");
+    ws->set_keepalive(std::move(engine));
+    ws->start();
+    constexpr int kCalls = 300;
+    std::vector<std::string> got(kCalls);
+    std::atomic<int> answered{0};
+    ws->abort();
+    for (int i = 0; i < kCalls; ++i) {
+      WsMessage m;
+      m.type = WsMessage::binary;
+      m.data = std::to_string(i);
+      ws->unreceive(std::move(m));
+      ws->receive([&, i](WsMessage r) {
+        got[i] = std::move(r.data);
+        ++answered;
+      });
+    }
+    for (const auto end = Clock::now() + kGuard; answered < kCalls && Clock::now() < end;)
+      std::this_thread::sleep_for(std::chrono::microseconds(50));
+    CHECK_EQ(answered.load(), kCalls);
+    int wrong = 0;
+    for (int i = 0; i < kCalls; ++i) wrong += got[i] != std::to_string(i);
+    CHECK_EQ(wrong, 0);
+  }
+  CHECK(Engine::wait_deferred_deletes(kGuard));
+}
+
+// The loop is stopped before the session has let go of it: calls are answered all the same.
+void test_a_stop_during_the_release() {
+  for (int round = 0; round < 300; ++round) {
+    auto engine = Engine::create(1);
+    WsOptions opts;
+    opts.ping_interval = 0;
+    auto ws = WebSocket::create(std::make_shared<FakeStream>(engine->at(0)), opts, "");
+    ws->set_keepalive(engine);
+    ws->start();
+    ws->abort();
+    std::this_thread::sleep_for(std::chrono::microseconds(round / 3));
+    engine->stop();
+    if (!ws->closed()) continue;  // stopped before the session has ended: as without a release
+    bool answered = false;
+    ws->receive([&](WsMessage) { answered = true; });
+    if (engine.use_count() == 1) CHECK(answered);
+  }
+}
+
 }  // namespace
 
 int main() {
+  for (bool lets_go : {false, true}) test_a_relay_of_a_backlog_after_the_end(lets_go);
+  test_calls_keep_their_order_during_the_release();
+  test_a_stop_during_the_release();
   test_nothing_counts_after_a_close_frame();
   test_an_ended_session_releases_its_engine();
   test_calls_race_with_the_release();

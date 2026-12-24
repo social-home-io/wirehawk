@@ -60,7 +60,8 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   ~WebSocket();
 
   void start();
-  // Thread-safe API; callbacks run on the I/O thread.
+  // Thread-safe API; callbacks run on the I/O thread. After release_io() they
+  // run on a calling thread, maybe before the call returns.
   // Returns an id for cancel_receive(). After interrupt_receive(), only a
   // `drain` receive (the closing side's) reads; others get `closing`.
   uint64_t receive(RecvCb cb, bool drain = false);
@@ -100,25 +101,17 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   // The failure (protocol error, lost connection, missed pong, stalled
   // write) that ended the session, if any.
   std::optional<std::string> failure() const;
-  // Thread-safe: run `f` in the session's order: on its I/O thread, inline if
-  // called there. After release_io() on a calling thread, one call at a time.
-  // `submitted`: the I/O thread runs this.
+  // Thread-safe: run `f` in the session's order, for each thread in the order of
+  // its calls: on the I/O thread, inline if called there. After release_io() on
+  // a calling thread, one call at a time.
   template <class F>
-  void on_io(F&& f, bool submitted = false) {
-    std::unique_lock lk(io_mu_);
-    if (io_ ? submitted || io_->in_thread() : late_runner_ == std::this_thread::get_id()) {
-      lk.unlock();
-      f();
-    } else if (io_) {
-      // on_io() again: the session may let go of the I/O thread before this has its turn.
-      io_->submit([self = shared_from_this(), f = std::forward<F>(f)]() mutable { self->on_io(std::move(f), true); });
-    } else {
-      late_.emplace_back(std::forward<F>(f));
-      if (late_runner_ != std::thread::id{}) return;  // that thread runs it
-      late_runner_ = std::this_thread::get_id();
-      lk.unlock();
-      run_late();
-    }
+  void on_io(F&& f) {
+    route(std::forward<F>(f), /*here=*/true);
+  }
+  // on_io(), but not inside another callback of the session.
+  template <class F>
+  void post_io(F&& f) {
+    route(std::forward<F>(f), /*here=*/false);
   }
 
  private:
@@ -144,7 +137,25 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   // it: the application may hold the session for much longer.
   void release_when_idle();
   void release_io();
+  void finish_release();
   void run_late();
+  // `here`: inline if this thread has the session now.
+  template <class F>
+  void route(F&& f, bool here) {
+    std::unique_lock lk(io_mu_);
+    if (here && (io_ ? io_->in_thread() : late_runner_ == std::this_thread::get_id())) {
+      lk.unlock();
+      f();
+    } else if (io_ && !draining_) {
+      io_->submit([self = shared_from_this(), f = std::forward<F>(f)]() mutable { f(); });
+    } else {
+      late_.emplace_back(std::forward<F>(f));
+      if (io_ || late_runner_ != std::thread::id{}) return;  // finish_release(), or that thread, runs it
+      late_runner_ = std::this_thread::get_id();
+      lk.unlock();
+      run_late();
+    }
+  }
   // The session ends without the peer's close frame: close code 1006.
   void lose(std::string_view reason);
   // Record why the session ends; a failure is kept over later reasons.
@@ -153,8 +164,9 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
 
   std::shared_ptr<void> keepalive_;  // first: destroyed after every I/O object below
   std::shared_ptr<ByteStream> stream_;  // null after release_io()
-  std::mutex io_mu_;  // guards the three fields below, never held while a callback runs
-  IoThread* io_;      // null after release_io()
+  std::mutex io_mu_;  // guards the four fields below, never held while a callback runs
+  IoThread* io_;      // null after finish_release()
+  bool draining_ = false;                   // release_io() ran: calls go to late_, behind those the loop still has
   std::deque<std::function<void()>> late_;  // calls after release_io()
   std::thread::id late_runner_;             // the thread that runs them now, if any
   bool releasing_ = false;
