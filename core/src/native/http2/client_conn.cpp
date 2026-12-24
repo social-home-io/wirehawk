@@ -629,14 +629,12 @@ void H2ClientConn::on_timeout(int32_t id) {
   // Something it took would have moved the deadline. A body that waits only for
   // its own window, or for an answer, says nothing about the connection.
   // After a failed write it takes no more requests anyway, and what it sent can still be read.
-  const bool stalled = !stalled_ && !write_error_ && (behind_write(*s) || s->sent_to > t_->taken());
+  const bool stalled = !stalled_ && !write_error_ && (behind_write(*s) || (taken_ && s->sent_to > taken_->seen()));
+  if (stalled) stalled_ = true;  // before the stream ends: a request that waits for its place must not get it
   s->pr = nullptr;
   pr->fail(pr->timeout_error());
   reset_stream(id, NGHTTP2_CANCEL);
-  if (stalled) {
-    stalled_ = true;
-    notify_changed(false);
-  }
+  if (stalled) notify_changed(false);
   if (stalled_) maybe_finish();
 }
 

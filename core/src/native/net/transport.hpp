@@ -115,6 +115,9 @@ class TakenWatch {
   // Looks four times per timeout. Whoever gives up looks once more before: the
   // peer may have taken something since.
   void look();
+  // What the peer had taken at the last look. Unlike Transport::taken() it never
+  // goes down, as that does over TLS while a small record is on its way.
+  uint64_t seen() const noexcept { return seen_; }
 
  private:
   Transport& t_;

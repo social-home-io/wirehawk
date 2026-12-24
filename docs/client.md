@@ -344,7 +344,8 @@ the server itself has stopped reading: such a stall is noticed that much later, 
 up to a quarter of the timeout more.
 
 After such a stall an HTTP/2 connection gets no new requests: they go to a new one.
-Responses that are still arriving on it go on.
+Responses that are still arriving on it go on. Only the `read` or `write` timeout of a
+request with a body shows a stall, not `total`, a cancelled request or one without a body.
 
 Neither of the two runs while you are the slow one: while the client waits for the
 next chunk of an iterator passed as `content=`, or while your code doesn't read a
