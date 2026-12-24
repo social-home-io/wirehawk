@@ -235,6 +235,8 @@ bool accept_deflate_client(std::string_view response, WsOptions& o) {
 // ======================================================================
 namespace {
 constexpr size_t kReadChunk = 64 * 1024;
+// About what a queued message costs besides its bytes.
+constexpr size_t kMessageCost = 128;
 
 // At most `max` bytes of `s`, never splitting a UTF-8 sequence.
 std::string utf8_prefix(std::string_view s, size_t max) {
@@ -341,11 +343,14 @@ void WebSocket::on_read(const asio::error_code& ec, size_t n) {
   if (ec) {
     if (!close_received_) {
       lose("connection lost");
-      WsMessage m;
-      m.type = WsMessage::close;
-      m.close_code = close_code_;
-      m.reason = reason_now();
-      deliver(std::move(m));
+      // finish_close() tells a waiting receiver, once try_send() accepts nothing any more.
+      if (!waiter_) {
+        WsMessage m;
+        m.type = WsMessage::close;
+        m.close_code = close_code_;
+        m.reason = reason_now();
+        deliver(std::move(m));
+      }
     }
     finish_close();
     return;
@@ -731,19 +736,22 @@ void WebSocket::unreceive(WsMessage m) {
     std::lock_guard lk(inbox_mu_);
     ++putting_back_;  // take() must not overtake it
   }
-  on_io([self = shared_from_this(), m = std::move(m)]() mutable {
-    {
-      std::lock_guard lk(self->inbox_mu_);
-      --self->putting_back_;
-      if (!self->waiter_) {
-        self->inbox_bytes_ += m.data.size();
-        self->inbox_.push_front(std::move(m));
-        return;
+  try {
+    on_io([self = shared_from_this(), m = std::move(m)]() mutable {
+      try {
+        self->put_back(std::move(m));
       }
-    }
-    auto cb = std::exchange(self->waiter_, nullptr);
-    cb(std::move(m));
-  });
+      WH_RETHROW_FORCED_UNWIND
+      catch (...) {  // as on the I/O thread, also if that is this one: on_io() throws only if this never ran
+      }
+    });
+  }
+  WH_RETHROW_FORCED_UNWIND
+  catch (...) {  // no memory: this message is lost, but take() still gives the others
+    std::lock_guard lk(inbox_mu_);
+    --putting_back_;
+    throw;
+  }
 }
 
 void WebSocket::set_max_message_size(uint64_t size) {
@@ -751,7 +759,37 @@ void WebSocket::set_max_message_size(uint64_t size) {
   on_io([self, size] { self->opts_.max_message_size = size; });
 }
 
+void WebSocket::put_back(WsMessage m) {
+  {
+    std::lock_guard lk(inbox_mu_);
+    --putting_back_;
+    if (!waiter_) {
+      const size_t n = m.data.size();
+      inbox_.push_front(std::move(m));
+      inbox_bytes_ += n;
+      return;
+    }
+  }
+  auto cb = std::exchange(waiter_, nullptr);
+  cb(std::move(m));
+}
+
 void WebSocket::send(int opcode, Payload data, DoneCb done) {
+  const size_t n = data.size + kMessageCost;
+  unsent_.fetch_add(n, std::memory_order_relaxed);
+  // The session outlives its callbacks: it calls each of them itself, or drops it.
+  try {
+    post_message(opcode, std::move(data), [this, n, done = std::move(done)](Error e) {
+      unsent_.fetch_sub(n, std::memory_order_relaxed);
+      if (done) done(std::move(e));
+    });
+  } catch (...) {  // no memory
+    unsent_.fetch_sub(n, std::memory_order_relaxed);
+    throw;
+  }
+}
+
+void WebSocket::post_message(int opcode, Payload data, DoneCb done) {
   auto self = shared_from_this();
   on_io([self, opcode, data = std::move(data), done = std::move(done)]() mutable {
     if (self->state_ != State::open) {
@@ -780,6 +818,24 @@ void WebSocket::send(int opcode, Payload data, DoneCb done) {
     std::string_view v = data.view();
     self->queue_frame(opcode, v, std::move(data), false, std::move(done));
   });
+}
+
+bool WebSocket::try_send(int opcode, Payload& data) {
+  if (state_ != State::open || data.size > kMaxUnsent) return false;
+  if (opcode != WsMessage::text && opcode != WsMessage::binary) return false;  // send() may refuse it
+  const size_t n = data.size + kMessageCost;
+  if (unsent_.fetch_add(n, std::memory_order_relaxed) + n > kMaxUnsent) {
+    unsent_.fetch_sub(n, std::memory_order_relaxed);
+    return false;
+  }
+  // As in send(), but small enough for std::function to hold without an allocation.
+  try {
+    post_message(opcode, std::move(data), [this, n](Error) { unsent_.fetch_sub(n, std::memory_order_relaxed); });
+  } catch (...) {  // no memory
+    unsent_.fetch_sub(n, std::memory_order_relaxed);
+    throw;
+  }
+  return true;
 }
 
 void WebSocket::queue_frame(int opcode, std::string_view payload, Payload keep, bool rsv1, DoneCb done,
@@ -851,15 +907,13 @@ void WebSocket::flush() {
     auto items = std::move(self->inflight_);
     self->inflight_.clear();
     Error err = ec ? Error::make(ErrorKind::closed, "websocket write failed") : Error{};
-    if (ec) self->lose("connection lost");
+    if (ec) {
+      self->lose("connection lost");
+      self->finish_close();  // before the senders know: none of them may queue another message then
+    }
     for (auto& o : items)
       if (o.done) o.done(err);
-    if (ec) {
-      self->finish_close();
-      self->release_when_idle();  // if it was closed before
-      return;
-    }
-    self->flush();
+    self->flush();  // nothing, if it has ended
     self->release_when_idle();
   });
 }

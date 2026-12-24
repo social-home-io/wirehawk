@@ -191,6 +191,15 @@ void init_websocket(nb::module_& m) {
       }, nb::arg("opcode"), nb::arg("data"), nb::arg("bridge"), nb::arg("future").none(),
          nb::sig("def send(self, opcode: int, data: " WH_BODY ", bridge: Bridge, future: " WH_FUTURE("None")
                  " | None) -> None"))
+      .def("try_send", [](WsPtr ws, int opcode, nb::handle data) {
+        // A text is copied: not one that is too long anyway (in UTF-8 it is no shorter).
+        if (PyUnicode_Check(data.ptr()) &&
+            static_cast<size_t>(PyUnicode_GET_LENGTH(data.ptr())) > wh::WebSocket::kMaxUnsent)
+          return false;
+        wh::Payload p = to_payload(data);
+        return ws->try_send(opcode, p);
+      }, nb::arg("opcode"), nb::arg("data"), nb::sig("def try_send(self, opcode: int, data: " WH_BODY ") -> bool"),
+         "Queue a text or binary message; false if the session has ended or enough wait to be written: use `send`.")
       .def("send_sync", [](WsPtr ws, int opcode, nb::handle data) {
         wh::Payload p = to_payload(data);
         done_sync([&](wh::WebSocket::DoneCb cb) { ws->send(opcode, std::move(p), std::move(cb)); });
