@@ -4,6 +4,9 @@ The [safe defaults](defaults.md) need no setup. This page covers what depends on
 your deployment and application. Everything here works the same in `async def`
 and `def` handlers.
 
+For stricter defaults and a complete example of all policies together, see
+[Security profile](security-profile.md).
+
 To require a login, see [Authentication and permissions](authentication.md). To
 allow a route from some networks only, see its [`networks`](route-networks).
 
