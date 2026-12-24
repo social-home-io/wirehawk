@@ -219,6 +219,49 @@ void test_a_window_that_opens_late(IoThread& io, bool server_reads) {
   });
   closed.get_future().wait();
 }
+
+// The caller gives up an upload that is being written. The connection was quiet
+// before, for longer than the timeout: that time doesn't count. It takes no more
+// requests once the server took nothing for the whole timeout.
+void test_given_up_after_a_quiet_time(IoThread& io) {
+  auto t = std::make_shared<FakeTransport>(io);
+  t->hold = true;
+  auto owner = std::make_shared<Counting>();
+  std::shared_ptr<ClientConn> conn;
+  std::promise<void> ended;
+  auto after = [&](int ms, std::function<void()> fn) {
+    auto timer = std::make_shared<asio::steady_timer>(io.context(), std::chrono::milliseconds(ms));
+    timer->async_wait([timer, fn = std::move(fn)](const asio::error_code&) { fn(); });
+  };
+  Clock::time_point posted;
+  io.submit([&] {
+    const Origin origin{.scheme = "http", .host = "localhost", .port = 80, .pin = {}, .pin_id = {}};
+    conn = make_h2_client_conn(t, nullptr, origin, {}, owner);
+    t->say(frame(4, 0, 0, ""));  // SETTINGS
+    after(1200, [&, origin] {
+      ClientRequest req;
+      req.method = "POST";
+      req.origin = origin;
+      req.has_body = true;
+      req.body = Payload::from_string(std::string(32768, 'x'));
+      req.read_timeout = req.write_timeout = 1;
+      auto pr = std::make_shared<PendingRequest>(io, std::move(req), [](std::shared_ptr<ClientResponse>, Error) {});
+      posted = Clock::now();
+      conn->submit(pr);
+      after(50, [pr] { pr->cancel(); });
+      after(400, [&] {
+        // (Skipped if the machine was too slow for it.)
+        if (Clock::now() - posted < std::chrono::milliseconds(900)) CHECK(conn->usable());
+      });
+      after(1600, [&] {
+        CHECK(!conn->usable());
+        conn->close();
+        io.submit([&] { ended.set_value(); });
+      });
+    });
+  });
+  if (ended.get_future().wait_for(std::chrono::seconds(20)) != std::future_status::ready) std::_Exit(1);
+}
 }  // namespace
 
 int main() {
@@ -239,6 +282,7 @@ int main() {
     CHECK(answered.response && answered.response->status == 200 && answered.response->body == "read me");
   }
   for (bool server_reads : {true, false}) test_a_window_that_opens_late(io, server_reads);
+  test_given_up_after_a_quiet_time(io);
   std::fprintf(stderr, "h2 client write error: %d failure(s)\n", g_failures);
   return g_failures ? 1 : 0;
 }

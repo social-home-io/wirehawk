@@ -9,7 +9,7 @@ import ssl
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -19,18 +19,23 @@ from h2.connection import H2Connection
 from h2.events import DataReceived, RequestReceived, StreamEnded
 from h2.settings import SettingCodes, Settings
 from wirehawk import ReadTimeout, TotalTimeout, WriteTimeout
-from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, Limits, SyncClient, Timeout
+from wirehawk.client import AsyncClient, AsyncResponse, ClientConfig, HTTPVersion, Limits, SyncClient, Timeout
 
 MIB = 1024 * 1024
 PACE = 4 * MIB  # bytes a second that the server takes of /moving
 CONFIG = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_2)
 #: All requests share the connection, also those of the start.
 ONE = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_2, limits=Limits(max_connections=1))
+#: They share it as long as it takes requests.
+SHARED = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_2, limits=Limits(pool_shards=1))
 TIMEOUT = Timeout(read=0.5, write=0.5, total=10)
 
 
 class Server:
-    """Stops reading a connection at the first request for /dead. Streams /ticks until ``release``."""
+    """Stops reading a connection at the first request for /dead, or for /early, which it answers in part before.
+
+    Streams /ticks until ``release``.
+    """
 
     tls: ssl.SSLContext | None = None
     streams = 100  # at a time on a connection
@@ -68,20 +73,23 @@ class Server:
                 for event in h2.receive_data(data):
                     if isinstance(event, RequestReceived):
                         paths[event.stream_id] = dict(event.headers)[b":path"]
-                        if paths[event.stream_id] in (b"/dead", b"/moving"):
+                        if paths[event.stream_id] in (b"/dead", b"/early", b"/moving"):
                             h2.increment_flow_control_window(64 * MIB, event.stream_id)
+                        if paths[event.stream_id] == b"/early":
+                            h2.send_headers(event.stream_id, [(b":status", b"200")])
+                            h2.send_data(event.stream_id, b"first")
                     elif isinstance(event, DataReceived) and paths[event.stream_id] == b"/moving":
                         # Slow, but not for the timeout. Sleeps that take longer than asked for are made up for.
                         free = max(free, time.monotonic() - 0.1) + len(event.data) / PACE
                         time.sleep(max(0, free - time.monotonic()))
-                    elif isinstance(event, StreamEnded) and paths[event.stream_id] == b"/hang":
+                    elif isinstance(event, StreamEnded) and paths[event.stream_id] in (b"/hang", b"/dead"):
                         self.hangs.set()
                     elif isinstance(event, StreamEnded):
                         h2.send_headers(event.stream_id, [(b":status", b"200")])
                         ticks = paths[event.stream_id] == b"/ticks"
                         h2.send_data(event.stream_id, b"ok", end_stream=not ticks)
                 conn.sendall(h2.data_to_send())
-                if b"/dead" in paths.values():
+                if b"/dead" in paths.values() or b"/early" in paths.values():
                     self.dead.set()
                     self.stall(conn, h2, [i for i, path in paths.items() if path == b"/ticks"])
                     return
@@ -394,3 +402,188 @@ async def test_a_stuck_stream_keeps_the_connection_async(server: Server) -> None
             await c.post(server.url + "/stuck", content=bytes(MIB))
         assert (await c.get(server.url + "/")).content == b"ok"
         assert server.connections == 1
+
+
+def refused(request: Callable[[], Any], error: type[Exception], attempts: int) -> int:
+    """How many attempts fail with ``error`` before one succeeds."""
+    for failed in range(attempts):
+        with contextlib.suppress(error):
+            assert request().content == b"ok"
+            return failed
+    return attempts
+
+
+async def refused_async(request: Callable[[], Awaitable[Any]], error: type[Exception], attempts: int) -> int:
+    for failed in range(attempts):
+        with contextlib.suppress(error):
+            assert (await request()).content == b"ok"
+            return failed
+    return attempts
+
+
+@SIZES
+def test_the_caller_gives_up_first_sync(server: Server, size: int, error: type[Exception]) -> None:
+    """``total`` ends the upload before ``write`` or ``read`` shows the stall. That is noticed all the same."""
+    with SyncClient(config=CONFIG, timeout=TIMEOUT) as c:
+        with pytest.raises(TotalTimeout):
+            c.post(server.url + "/dead", content=bytes(size), timeout=Timeout(read=0.5, write=0.5, total=0.2))
+        # The head of the next request can still fit into the socket. It may have arrived, so it isn't sent again.
+        assert refused(lambda: c.get(server.url + "/"), ReadTimeout, 5) <= (0 if error is WriteTimeout else 1)
+        assert c.get(server.url + "/").content == b"ok"
+        assert server.connections == 2
+        assert server.closed.acquire(timeout=5)
+
+
+@SIZES
+@pytest.mark.parametrize("cancel", [True, False], ids=["cancel", "total"])
+async def test_the_caller_gives_up_first_async(server: Server, size: int, error: type[Exception], cancel: bool) -> None:
+    async with AsyncClient(config=CONFIG, timeout=TIMEOUT) as c:
+        timeout = Timeout(read=0.5, write=0.5, total=10 if cancel else 0.2)
+        with pytest.raises(TimeoutError if cancel else TotalTimeout):
+            async with asyncio.timeout(0.2 if cancel else None):
+                await c.post(server.url + "/dead", content=bytes(size), timeout=timeout)
+        failed = await refused_async(lambda: c.get(server.url + "/"), ReadTimeout, 5)
+        assert failed <= (0 if error is WriteTimeout else 1)
+        assert (await c.get(server.url + "/")).content == b"ok"
+        assert server.connections == 2
+        assert await asyncio.to_thread(server.closed.acquire, timeout=5)
+
+
+def test_a_request_given_up_on_a_connection_that_moves_sync(server: Server) -> None:
+    """The server takes what is there of it a little later. That is no stall."""
+    with SyncClient(config=ONE, timeout=TIMEOUT) as c:
+        for _ in range(2):
+            with pytest.raises(TotalTimeout):
+                c.post(server.url + "/moving", content=bytes(10 * MIB), timeout=Timeout(read=0.5, write=0.5, total=0.2))
+        time.sleep(1.5)
+        assert c.get(server.url + "/", timeout=Timeout(read=5)).content == b"ok"
+        assert server.connections == 1
+
+
+async def test_a_request_given_up_on_a_connection_that_moves_async(server: Server) -> None:
+    async with AsyncClient(config=ONE, timeout=TIMEOUT) as c:
+        for _ in range(2):
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(0.2):
+                    await c.post(server.url + "/moving", content=bytes(10 * MIB))
+        await asyncio.sleep(1.5)
+        assert (await c.get(server.url + "/", timeout=Timeout(read=5))).content == b"ok"
+        assert server.connections == 1
+
+
+def test_a_stream_closed_before_its_upload_times_out_sync(server: Server) -> None:
+    server.silent = True
+    with SyncClient(config=CONFIG, timeout=TIMEOUT) as c:
+        with c.stream("POST", server.url + "/early", content=bytes(10 * MIB)) as r:
+            assert next(r.iter_bytes()) == b"first"
+            time.sleep(0.15)
+        assert c.get(server.url + "/").content == b"ok"
+        assert server.connections == 2
+
+
+async def test_a_stream_closed_before_its_upload_times_out_async(server: Server) -> None:
+    server.silent = True
+    async with AsyncClient(config=CONFIG, timeout=TIMEOUT) as c:
+        async with c.stream("POST", server.url + "/early", content=bytes(10 * MIB)) as r:
+            assert await anext(r.iter_bytes()) == b"first"
+            await asyncio.sleep(0.15)
+        assert (await c.get(server.url + "/")).content == b"ok"
+        assert server.connections == 2
+
+
+#: A head that is as large as the receive buffer of the server.
+PAD = {"x-pad": "#" * 60000}
+
+
+def test_requests_without_a_body_show_a_stall_sync(server: Server) -> None:
+    with SyncClient(config=SHARED, timeout=TIMEOUT) as c, ThreadPoolExecutor(20) as threads:
+        dead = threads.submit(c.get, server.url + "/dead", timeout=Timeout(read=5, write=5))
+        assert server.dead.wait(5)
+        waiting = [threads.submit(c.get, server.url + "/", headers=PAD) for _ in range(12)]
+        results = {type(w.exception()) for w in waiting}
+        assert ReadTimeout in results and results <= {ReadTimeout, type(None)}
+        assert c.get(server.url + "/").content == b"ok"
+        assert server.connections == 2
+        assert isinstance(dead.exception(), ReadTimeout)
+
+
+async def test_requests_without_a_body_show_a_stall_async(server: Server) -> None:
+    async with AsyncClient(config=SHARED, timeout=TIMEOUT) as c:
+        dead = asyncio.create_task(c.get(server.url + "/dead", timeout=Timeout(read=5, write=5)))
+        assert await asyncio.to_thread(server.dead.wait, 5)
+        waiting = (c.get(server.url + "/", headers=PAD) for _ in range(12))
+        results = {type(r) for r in await asyncio.gather(*waiting, return_exceptions=True)}
+        assert ReadTimeout in results and results <= {ReadTimeout, AsyncResponse}
+        assert (await c.get(server.url + "/")).content == b"ok"
+        assert server.connections == 2
+        with pytest.raises(ReadTimeout):
+            await dead
+
+
+def test_requests_behind_a_stuck_upload_move_on_sync(server: Server) -> None:
+    """Nothing of them went out: they go to a new connection as soon as the stall is noticed."""
+    with SyncClient(config=CONFIG, timeout=Timeout(read=3, write=3)) as c, ThreadPoolExecutor(4) as threads:
+        upload = threads.submit(c.post, server.url + "/dead", content=bytes(10 * MIB), timeout=TIMEOUT)
+        assert server.dead.wait(5)
+        time.sleep(0.1)
+        start = time.monotonic()
+        answers = threads.map(lambda send: send(server.url + "/").content, [c.get, c.get, c.post])
+        assert list(answers) == [b"ok"] * 3
+        assert time.monotonic() - start < 2
+        assert isinstance(upload.exception(), WriteTimeout)
+        assert server.connections == 2
+
+
+async def test_requests_behind_a_stuck_upload_move_on_async(server: Server) -> None:
+    async with AsyncClient(config=CONFIG, timeout=Timeout(read=3, write=3)) as c:
+        upload = asyncio.create_task(c.post(server.url + "/dead", content=bytes(10 * MIB), timeout=TIMEOUT))
+        assert await asyncio.to_thread(server.dead.wait, 5)
+        await asyncio.sleep(0.1)
+        async with asyncio.timeout(2):
+            answers = await asyncio.gather(*(send(server.url + "/") for send in (c.get, c.get, c.post)))
+        assert [r.content for r in answers] == [b"ok"] * 3
+        with pytest.raises(WriteTimeout):
+            await upload
+        assert server.connections == 2
+
+
+def test_a_head_behind_a_slow_upload_sync(server: Server) -> None:
+    """It waits for longer than ``read``, but the server takes what is ahead of it all the time."""
+    with SyncClient(config=ONE, timeout=TIMEOUT) as c, ThreadPoolExecutor(1) as threads:
+        assert c.get(server.url + "/").content == b"ok"
+        moving = threads.submit(c.post, server.url + "/moving", content=bytes(12 * MIB))
+        time.sleep(0.3)
+        start = time.monotonic()
+        assert c.get(server.url + "/").content == b"ok"
+        assert time.monotonic() - start > 0.5
+        assert moving.result().content == b"ok"
+        assert server.connections == 1
+
+
+async def test_a_head_behind_a_slow_upload_async(server: Server) -> None:
+    async with AsyncClient(config=ONE, timeout=TIMEOUT) as c:
+        assert (await c.get(server.url + "/")).content == b"ok"
+        moving = asyncio.create_task(c.post(server.url + "/moving", content=bytes(12 * MIB)))
+        await asyncio.sleep(0.3)
+        start = time.monotonic()
+        assert (await c.get(server.url + "/")).content == b"ok"
+        assert time.monotonic() - start > 0.5
+        assert (await moving).content == b"ok"
+        assert server.connections == 1
+
+
+def test_read_still_counts_from_the_request_sync(server: Server) -> None:
+    """What the server's system takes of a head that waited for nothing is no reason to wait longer."""
+    with SyncClient(config=CONFIG, timeout=Timeout(read=0.8, write=0.8)) as c:
+        start = time.monotonic()
+        with pytest.raises(ReadTimeout):
+            c.get(server.url + "/hang")
+        assert 0.75 < time.monotonic() - start < 0.95
+
+
+async def test_read_still_counts_from_the_request_async(server: Server) -> None:
+    async with AsyncClient(config=CONFIG, timeout=Timeout(read=0.8, write=0.8)) as c:
+        start = time.monotonic()
+        with pytest.raises(ReadTimeout):
+            await c.get(server.url + "/hang")
+        assert 0.75 < time.monotonic() - start < 0.95

@@ -140,6 +140,7 @@ class TakenWatch {
   // What the peer had taken at the last look. Unlike Transport::taken() it never
   // goes down, as that does over TLS while a small record is on its way.
   uint64_t seen() const noexcept { return seen_; }
+  bool on() const noexcept { return on_; }
 
  private:
   Transport& t_;
