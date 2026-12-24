@@ -14,7 +14,10 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   SETTINGS flood limits; at most 10,000 connections per process by default
   (`ServerLimits.max_connections`, TCP and QUIC together, counting handshakes
   in progress), but no
-  [limit per client address](connections-per-client) unless you set one; an
+  [limit per client address](connections-per-client) unless you set one;
+  [adopted connections](adopted-listeners) count for both, by the address
+  they are declared with, and the server never takes a socket it is not
+  handed; an
   HTTP/1.1 connection closed with unread input (a refused or unread body,
   pipelined requests) is half-closed (after a TLS close_notify) and drained
   for at most 2 s / 256 KiB first (fixed bounds, not configurable), so the

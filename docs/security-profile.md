@@ -48,6 +48,7 @@ The profile can't know your proxies, users or sites, so it doesn't guess:
 | [Signed links](signed-routes) | No route needs one | `signed=links` on a route |
 | [CORS](cors.md) | No other origin can read responses | `Application(cors=...)` |
 | [Unix domain sockets](unix-listeners) | None is opened; one you start is owner-only (`0o600`) | `start_unix_listener()`, `request.listener` |
+| [Adopted connections](adopted-listeners) | None is taken; the address you declare for one is believed | `start_adopted_listener()`, `adopt_connection(..., remote_address=...)` |
 | [Login limits and bans](login-protection) | **Guesses are not limited** | `Application(login_protection=LoginProtection(...))` with [`identify`](limiting-guesses) or `request.login_attempt()` |
 | [Logins by WebSocket message](websocket-login) | A stranger may send messages up to `websocket.max_message_size`, for as long as it likes | A deadline and a small `max_message_size` in the handler, `ws.set_max_message_size()` after the login |
 
@@ -82,6 +83,17 @@ The profile has no setting for [Unix domain socket listeners](unix-listeners): t
 are started at run time, and their default is the strictest there is. Every check of
 the profile applies to their requests too. If local callers should skip one, decide
 that in your application by `request.listener`, never by a header.
+
+The profile has no setting for [adopted listeners](adopted-listeners) either: whether
+your application hands sockets to the server, and which, depends on the deployment.
+Every check of the profile applies to their requests, and the 100-connection limit
+per client counts them by the address that `adopt_connection()` is told. That address
+also is what `request.client_ip`, `networks`, `trusted_proxies`, rate limits and bans
+see, and wirehawk cannot verify it: the code that hands over a socket vouches for
+it. Declare the address that the component which accepted the client reports, and
+don't put it in `trusted_proxies` unless that peer really is a proxy of yours. If a
+tunnel delivers the clients' TLS streams, set `AdoptedListenConfig.tls`, so the
+server ends TLS itself and `request.secure` is true for them.
 
 The profile doesn't require [signed links](signed-links.md) anywhere: only your
 application knows which routes need one, which key signs them and how long they last.

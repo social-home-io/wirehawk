@@ -315,6 +315,9 @@ For code that looks at [`request.listener`](unix-listeners), pass
 `listener=Listener(kind=ListenerKind.UNIX, path="/run/myapp/control.sock")`: the
 request then has that very object as its listener and `::` as its address.
 Without it, the listener is the one for TCP and QUIC. Both functions take it.
+For an [adopted listener](adopted-listeners), pass
+`listener=Listener(kind=ListenerKind.ADOPTED, name="cloud")` and the address that
+`adopt_connection()` would be told as `remote=`.
 
 You can also pass an application, route parameters and a request body.
 

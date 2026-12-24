@@ -35,8 +35,12 @@ HTTP/2 (native engine, h2load, 4 I/O threads): ~1.2M req/s.
 Use `request.listener` to tell whether a request arrived over IP or a
 [Unix domain socket](unix-listeners). Each request retains its listener so
 you can still identify it after the server restarts.
+An [adopted connection](adopted-listeners) is served by the same code as a
+TCP one once it is handed over; the hand-over itself is a few system calls
+per connection and nothing per request.
 `benchmarks/unix_listener_bench.py` measures the same server over TCP, over a
-Unix socket and over TCP while the Unix listener runs:
+Unix socket, over adopted socket pairs and over TCP while the other listeners
+run:
 
 ```bash
 python benchmarks/unix_listener_bench.py 5 8   # 5 s per run, 8 pipelining connections
