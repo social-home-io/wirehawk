@@ -89,8 +89,8 @@ streaming and context-manager behaviour.
 
 ## Hardened server configuration
 
-`HardenedServerConfig` must keep up with the server's security features. A pull request
-that adds or changes one assesses the profile in the same pull request:
+Whenever you add or change a server security feature, review `HardenedServerConfig`
+in the same pull request.
 
 - If a stricter default suits internet-facing servers in general, adopt it in
   `HardenedServerConfig`. Explicit settings still win, and the defaults of the ordinary
