@@ -241,7 +241,8 @@ Keys compare by identity, so two libraries using the same name never clash.
 `key in request` and `request.get(key, default)`; `app` supports the same
 except `get`: `Application` is not a mapping and `app.get(path)` is always
 the GET route decorator, so read optional app state with
-`app.state.get(key, default)`. State is not frozen at startup (routes are):
+`app.state.get(key, default)`. State is not frozen at startup (routes are, see
+[changing routes](runtime-routes)):
 set it before `run()` or in `on_startup` hooks, and treat it as read-only
 while serving, since handlers run concurrently on threads and worker
 processes each have their own copy. Typing note: `app.state` /

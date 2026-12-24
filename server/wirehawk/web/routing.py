@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import functools
+import logging
 import re
+import threading
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, NoReturn, TypeAlias, TypedDict, Unpack, cast
+from pathlib import Path
+from types import TracebackType
+from typing import TYPE_CHECKING, NoReturn, Self, TypeAlias, TypedDict, Unpack, cast
 
 from ._fields import check_timeout, is_async_callable, is_token
 from .auth import NetworksOption, check_access, check_networks
@@ -28,7 +32,9 @@ __all__ = [
     "RouteDecorators",
     "RouteDef",
     "RouteMatch",
+    "RouteMethods",
     "RouteTableDef",
+    "RouteUpdate",
     "Router",
     "SyncRouteHandler",
 ]
@@ -43,6 +49,8 @@ SyncRouteHandler: TypeAlias = "Callable[[SyncRequest], StreamResponse | HTTPExce
 #: get an :class:`AsyncRequest`, anything else (:class:`SyncView` classes too) a
 #: :class:`SyncRequest`.
 Handler: TypeAlias = "AsyncRouteHandler | SyncRouteHandler | type[SyncView]"
+
+log = logging.getLogger("wirehawk.web")
 
 _PARAM = re.compile(r"\{(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?::(?P<regex>[^{}]*(?:\{[^{}]*\}[^{}]*)*))?\}")
 
@@ -280,6 +288,89 @@ class RouteMatch:
     allowed: frozenset[str] = frozenset()
 
 
+class _RouteTable:
+    """The routes of a :class:`Router` and their indexes: one consistent state.
+
+    A started router never changes a table that requests may read: an update
+    builds another one and publishes it with a single assignment. A request
+    takes the table once and uses it for its preflight check and its route.
+    """
+
+    __slots__ = ("by_name", "cors", "dynamic", "dynamic_methods", "siblings", "static")
+
+    def __init__(self) -> None:
+        self.static: dict[str, dict[str, Route]] = {}
+        self.dynamic: list[Route] = []
+        # Dynamic routes by path and method: a method route beside a "*" route
+        # (an AsyncView) on the same pattern wins for its method, as on static paths.
+        self.dynamic_methods: dict[str, dict[str, Route]] = {}
+        # Per path (or pattern): its method routes, for the 405 of a "*" route (a view) beside them.
+        self.siblings: dict[str, frozenset[str]] = {}
+        self.by_name: dict[str, Route] = {}
+        #: Whether a route has a CORS config of its own: only then (or with the
+        #: application's) can a request be a preflight to answer.
+        self.cors = False
+
+    def add(self, route: Route) -> None:
+        if route.name:
+            if route.name in self.by_name:
+                raise ValueError(f"duplicate route name {route.name!r}")
+            self.by_name[route.name] = route
+        if route.cors is not None:
+            self.cors = True
+        if route.dynamic:
+            self.dynamic.append(route)
+            if route.prefix:
+                return
+            methods = self.dynamic_methods.setdefault(route.path, {})
+            methods.setdefault(route.method, route)
+        else:
+            methods = self.static.setdefault(route.path, {})
+            if route.method in methods:
+                raise ValueError(f"duplicate route {route.method} {route.path}")
+            methods[route.method] = route
+        self.siblings[route.path] = frozenset(methods).difference(("*",))
+
+    def __iter__(self) -> Iterator[Route]:
+        for methods in self.static.values():
+            yield from methods.values()
+        yield from self.dynamic
+
+    def __len__(self) -> int:
+        return sum(len(m) for m in self.static.values()) + len(self.dynamic)
+
+    def resolve(self, method: str, path: str) -> RouteMatch:
+        allowed: set[str] = set()
+        methods = self.static.get(path)
+        if methods is not None:
+            route = _pick(methods, method)
+            if route is not None:
+                return self._match(route, {})
+            allowed.update(methods)
+        # Dynamic routes are tried in registration order, one at a time; the
+        # routes of the same pattern are consulted only once the walked route
+        # itself serves the request (so a pattern never jumps ahead of another).
+        for route in self.dynamic:
+            params = route.match(path)
+            if params is None:
+                continue
+            if route.method == method:
+                return self._match(route, params)
+            if route.method == "*" or (method == "HEAD" and route.method == "GET"):
+                if route.prefix:  # a file tree: one route per prefix
+                    return RouteMatch(route, params)
+                # Same precedence as on static paths: the method, then GET for HEAD, then "*".
+                return self._match(_pick(self.dynamic_methods[route.path], method) or route, params)
+            allowed.add(route.method)
+        return RouteMatch(None, {}, frozenset(allowed))
+
+    def _match(self, route: Route, params: dict[str, str]) -> RouteMatch:
+        """A match; a ``*`` route (a view) also gets the methods of the other routes on its path (for 405s)."""
+        if route.method != "*":
+            return RouteMatch(route, params)
+        return RouteMatch(route, params, self.siblings.get(route.path, frozenset()))
+
+
 class Router:
     """Resolves requests to routes. Static paths are O(1) dict lookups.
 
@@ -289,41 +380,69 @@ class Router:
     once one of its routes serves the request. (Behaviour change with views:
     before, the first matching dynamic route won even if it was ``*`` and a
     method route of the same pattern followed, and ``*`` beat GET for HEAD.)
+
+    The routes are fixed once the server started. With ``runtime_routes=True``
+    they can still change then: see :meth:`update_routes`.
     """
 
-    __slots__ = ("_by_name", "_dynamic", "_dynamic_methods", "_frozen", "_siblings", "_static")
+    __slots__ = ("_check", "_frozen", "_lock", "_runtime_routes", "_table")
 
-    def __init__(self) -> None:
-        self._static: dict[str, dict[str, Route]] = {}
-        self._dynamic: list[Route] = []
-        # Dynamic routes by path and method: a method route beside a "*" route
-        # (an AsyncView) on the same pattern wins for its method, as on static paths.
-        self._dynamic_methods: dict[str, dict[str, Route]] = {}
-        # Per path (or pattern): its method routes, for the 405 of a "*" route (a view) beside them.
-        self._siblings: dict[str, frozenset[str]] = {}
-        self._by_name: dict[str, Route] = {}
+    def __init__(self, *, runtime_routes: bool = False) -> None:
+        if not isinstance(runtime_routes, bool):
+            raise TypeError(f"runtime_routes must be a bool, got {type(runtime_routes).__name__}")
+        self._table = _RouteTable()
         self._frozen = False
+        self._runtime_routes = runtime_routes
+        #: Serializes the updates of a started router. Requests take no lock: they read ``_table`` once.
+        self._lock = threading.Lock()
+        #: Set by the running server: refuses routes that it cannot serve (``_check_routes``).
+        self._check: Callable[[Iterable[Route]], None] | None = None
+
+    @property
+    def runtime_routes(self) -> bool:
+        """Whether routes can be added and removed while the server runs."""
+        return self._runtime_routes
 
     def add(self, route: Route) -> Route:
         if self._frozen:
-            raise RuntimeError("routes cannot be added after the server started")
-        if route.name:
-            if route.name in self._by_name:
-                raise ValueError(f"duplicate route name {route.name!r}")
-            self._by_name[route.name] = route
-        if route.dynamic:
-            self._dynamic.append(route)
-            if route.prefix:
-                return route
-            methods = self._dynamic_methods.setdefault(route.path, {})
-            methods.setdefault(route.method, route)
+            self._apply((route,), ())
         else:
-            methods = self._static.setdefault(route.path, {})
-            if route.method in methods:
-                raise ValueError(f"duplicate route {route.method} {route.path}")
-            methods[route.method] = route
-        self._siblings[route.path] = frozenset(methods).difference(("*",))
+            self._table.add(route)
         return route
+
+    def update_routes(self) -> RouteUpdate:
+        """Collect routes to add and remove, and publish them in one step: see :class:`RouteUpdate`."""
+        self._check_open()
+        return RouteUpdate(self)
+
+    def _check_open(self) -> None:
+        if self._frozen and not self._runtime_routes:
+            raise RuntimeError(
+                "routes cannot be added or removed after the server started; Application(runtime_routes=True) allows it"
+            )
+
+    def _apply(self, added: Collection[Route], removed: Collection[Route]) -> None:
+        """Publish a table without ``removed`` and with ``added``, or raise and change nothing."""
+        with self._lock:
+            self._check_open()
+            current = self._table
+            gone = {id(route) for route in removed}
+            table = _RouteTable()
+            for route in current:
+                if id(route) in gone:
+                    gone.discard(id(route))
+                else:
+                    table.add(route)
+            if gone:
+                missing = ", ".join(f"{r.method} {r._label}" for r in removed if id(r) in gone)
+                raise ValueError(f"cannot remove routes that are not registered: {missing}")
+            for route in added:
+                table.add(route)
+            if self._check is not None:
+                self._check(added)
+            self._table = table
+        if self._frozen:
+            log.debug("Routes updated: %d added, %d removed, %d in total", len(added), len(removed), len(table))
 
     def add_route(
         self,
@@ -377,12 +496,11 @@ class Router:
 
         The view answers 405 itself for methods it does not implement.
         """
-        # A View is an AsyncView (an AsyncRouteHandler) or a SyncView: _check_view() verifies it.
         return self.add(
             Route(
                 "*",
                 path,
-                cast("Handler", view),
+                cast("Handler", view),  # an AsyncView (an AsyncRouteHandler) or a SyncView: _check_view() verifies it
                 name,
                 max_body_size=max_body_size,
                 body_read_timeout=body_read_timeout,
@@ -399,46 +517,16 @@ class Router:
         self._frozen = True
 
     def __iter__(self) -> Iterator[Route]:
-        for methods in self._static.values():
-            yield from methods.values()
-        yield from self._dynamic
+        return iter(self._table)
 
     def __len__(self) -> int:
-        return sum(len(m) for m in self._static.values()) + len(self._dynamic)
+        return len(self._table)
 
     def named(self, name: str) -> Route:
-        return self._by_name[name]
+        return self._table.by_name[name]
 
     def resolve(self, method: str, path: str) -> RouteMatch:
-        allowed: set[str] = set()
-        methods = self._static.get(path)
-        if methods is not None:
-            route = _pick(methods, method)
-            if route is not None:
-                return self._match(route, {})
-            allowed.update(methods)
-        # Dynamic routes are tried in registration order, one at a time; the
-        # routes of the same pattern are consulted only once the walked route
-        # itself serves the request (so a pattern never jumps ahead of another).
-        for route in self._dynamic:
-            params = route.match(path)
-            if params is None:
-                continue
-            if route.method == method:
-                return self._match(route, params)
-            if route.method == "*" or (method == "HEAD" and route.method == "GET"):
-                if route.prefix:  # a file tree: one route per prefix
-                    return RouteMatch(route, params)
-                # Same precedence as on static paths: the method, then GET for HEAD, then "*".
-                return self._match(_pick(self._dynamic_methods[route.path], method) or route, params)
-            allowed.add(route.method)
-        return RouteMatch(None, {}, frozenset(allowed))
-
-    def _match(self, route: Route, params: dict[str, str]) -> RouteMatch:
-        """A match; a ``*`` route (a view) also gets the methods of the other routes on its path (for 405s)."""
-        if route.method != "*":
-            return RouteMatch(route, params)
-        return RouteMatch(route, params, self._siblings.get(route.path, frozenset()))
+        return self._table.resolve(method, path)
 
 
 def _pick(methods: Mapping[str, Route], method: str) -> Route | None:
@@ -680,3 +768,270 @@ class RouteTableDef(RouteDecorators):
 
     def __iter__(self) -> Iterator[RouteDef]:
         return iter(self.routes)
+
+
+class RouteMethods(RouteDecorators):
+    """What :class:`~wirehawk.web.Application` and :class:`RouteUpdate` register routes with."""
+
+    __slots__ = ()
+
+    @abstractmethod
+    def _add(self, route: Route) -> Route: ...
+
+    def add_route(
+        self,
+        method: str,
+        path: str,
+        handler: Handler,
+        *,
+        name: str | None = None,
+        max_body_size: int | None = None,
+        body_read_timeout: float | None = None,
+        write_timeout: float | None = None,
+        cors: CORSConfig | None = None,
+        public: bool = False,
+        permissions: Collection[str] = (),
+        networks: NetworksOption = None,
+        signed: SignedLinks | None = None,
+    ) -> Route:
+        """Register ``handler``; ``max_body_size`` caps the route's request bodies.
+
+        ``None`` (the default) keeps the server's ``ServerLimits.max_body_size``;
+        0 means unlimited. The cap may be higher or lower than the server's.
+
+        ``body_read_timeout`` and ``write_timeout`` (seconds) replace the
+        server's ``ServerTimeouts.body_read`` and ``ServerTimeouts.write`` for
+        the route; a request or response may set its own
+        (:meth:`Request.set_body_read_timeout`, :attr:`StreamResponse.write_timeout`).
+
+        ``cors`` replaces the application's ``cors`` for the route.
+
+        If the application has an ``auth`` config, a ``public`` route needs
+        no credentials, and ``permissions`` are what the caller must have.
+
+        ``networks``: only clients whose :attr:`Request.client_ip` is in one of
+        them may call the route, ``public`` or not. A :class:`NetworkList` can
+        change at runtime. ``None``: the application's ``networks``.
+
+        ``signed`` also requires a valid link of these
+        :class:`~wirehawk.web.SignedLinks`, on ``public`` routes too: without
+        one, the answer is 403 and the handler doesn't run. It is for ``GET``,
+        ``HEAD`` and views without other methods.
+        """
+        return self._add(
+            Route(
+                method,
+                path,
+                handler,
+                name,
+                max_body_size=max_body_size,
+                body_read_timeout=body_read_timeout,
+                write_timeout=write_timeout,
+                cors=cors,
+                public=public,
+                permissions=permissions,
+                networks=networks,
+                signed=signed,
+            )
+        )
+
+    def add_view(
+        self,
+        path: str,
+        view: type[View],
+        *,
+        name: str | None = None,
+        max_body_size: int | None = None,
+        body_read_timeout: float | None = None,
+        write_timeout: float | None = None,
+        cors: CORSConfig | None = None,
+        public: bool = False,
+        permissions: Collection[str] = (),
+        networks: NetworksOption = None,
+        signed: SignedLinks | None = None,
+    ) -> Route:
+        """Route every method at ``path`` to a :class:`~wirehawk.web.AsyncView` or :class:`~wirehawk.web.SyncView`."""
+        return self._add(
+            Route(
+                "*",
+                path,
+                cast("Handler", view),  # an AsyncView (an AsyncRouteHandler) or a SyncView: _check_view() verifies it
+                name,
+                max_body_size=max_body_size,
+                body_read_timeout=body_read_timeout,
+                write_timeout=write_timeout,
+                cors=cors,
+                public=public,
+                permissions=permissions,
+                networks=networks,
+                signed=signed,
+            )
+        )
+
+    def add_routes(self, routes: Iterable[RouteDef]) -> None:
+        for r in routes:
+            self.add_route(
+                r.method,
+                r.path,
+                r.handler,
+                name=r.name,
+                max_body_size=r.max_body_size,
+                body_read_timeout=r.body_read_timeout,
+                write_timeout=r.write_timeout,
+                cors=r.cors,
+                public=r.public,
+                permissions=r.permissions,
+                networks=r.networks,
+                signed=r.signed,
+            )
+
+    def _register(
+        self,
+        method: str,
+        path: str,
+        handler: Handler,
+        name: str | None,
+        *,
+        max_body_size: int | None = None,
+        body_read_timeout: float | None = None,
+        write_timeout: float | None = None,
+        cors: CORSConfig | None = None,
+        public: bool = False,
+        permissions: Collection[str] = (),
+        networks: NetworksOption = None,
+        signed: SignedLinks | None = None,
+    ) -> None:
+        self.add_route(
+            method,
+            path,
+            handler,
+            name=name,
+            max_body_size=max_body_size,
+            body_read_timeout=body_read_timeout,
+            write_timeout=write_timeout,
+            cors=cors,
+            public=public,
+            permissions=permissions,
+            networks=networks,
+            signed=signed,
+        )
+
+    def add_static(
+        self,
+        prefix: str,
+        directory: str | Path,
+        *,
+        name: str | None = None,
+        show_hidden: bool = False,
+        follow_symlinks: bool = False,
+        index: str | None = "index.html",
+        chunk_size: int | None = None,
+        write_timeout: float | None = None,
+        cors: CORSConfig | None = None,
+        public: bool = False,
+        permissions: Collection[str] = (),
+        networks: NetworksOption = None,
+        signed: SignedLinks | None = None,
+    ) -> Route:
+        """Serve files below ``directory`` at ``prefix/...`` (options: see :class:`StaticFiles`).
+
+        ``write_timeout``, ``cors``, ``public``, ``permissions``, ``networks`` and
+        ``signed`` as in :meth:`add_route`.
+        """
+        from .static import StaticFiles  # import cycle
+
+        files = StaticFiles(
+            Path(directory),
+            show_hidden=show_hidden,
+            follow_symlinks=follow_symlinks,
+            index=index,
+            chunk_size=chunk_size,
+        )
+        return self._add(
+            Route(
+                "GET",
+                "/" + prefix.strip("/"),
+                files,
+                name,
+                prefix=True,
+                write_timeout=write_timeout,
+                cors=cors,
+                public=public,
+                permissions=permissions,
+                networks=networks,
+                signed=signed,
+            )
+        )
+
+
+class RouteUpdate(RouteMethods):
+    """Routes to add and remove in one step (:meth:`Application.update_routes`).
+
+    >>> with app.update_routes() as update:
+    ...     update.remove(old)
+    ...     update.add_route("GET", "/api/lights", lights)
+    ...     update.add_static("/local", "/config/www")
+
+    Nothing changes until the ``with`` block ends. Then the removals and the
+    additions are checked together, as at a server start, and published at
+    once: a request sees all of them or none. If the block raises, or a
+    route is refused (a duplicate path or name, a route to remove that is
+    not registered, an ``async def`` handler in threaded mode, ``permissions``
+    without ``AuthConfig.authorize``), the routes stay as they were.
+
+    Removals come first, so one update can replace a route by another with
+    the same method and path, or the same name. Requests that already run
+    keep their route and finish with it. Added routes come after the
+    existing ones in the order in which dynamic patterns are tried.
+
+    The same in blocking and ``asyncio`` code, from any thread: publishing
+    neither blocks nor awaits. An update is used once.
+    """
+
+    __slots__ = ("_added", "_done", "_removed", "_router")
+
+    def __init__(self, router: Router) -> None:
+        self._router = router
+        self._added: list[Route] = []
+        self._removed: list[Route] = []
+        self._done = False
+
+    @property
+    def added(self) -> tuple[Route, ...]:
+        """The routes this update adds, in order (also those of decorators such as ``@update.get``)."""
+        return tuple(self._added)
+
+    @property
+    def removed(self) -> tuple[Route, ...]:
+        """The routes this update removes."""
+        return tuple(self._removed)
+
+    def _add(self, route: Route) -> Route:
+        self._check_pending()
+        self._added.append(route)
+        return route
+
+    def remove(self, route: Route) -> None:
+        """Remove ``route``: the object that ``add_route`` returned, or ``app.router.named(name)``."""
+        self._check_pending()
+        if not isinstance(route, Route):
+            raise TypeError(f"route must be a Route, got {type(route).__name__}")
+        if any(route is other for other in self._removed):
+            raise ValueError(f"this update removes the route already: {route.method} {route._label}")
+        self._removed.append(route)
+
+    def _check_pending(self) -> None:
+        if self._done:
+            raise RuntimeError("this route update is over; start another with update_routes()")
+
+    def __enter__(self) -> Self:
+        self._check_pending()
+        return self
+
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
+    ) -> None:
+        self._check_pending()
+        self._done = True
+        if exc_type is None:
+            self._router._apply(self._added, self._removed)

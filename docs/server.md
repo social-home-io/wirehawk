@@ -130,6 +130,88 @@ Smaller chunks reduce buffer memory per streamed file response; with
 `sendfile()` the chunk size only limits a single system call.
 Responses of at most 256 KiB can be sent inline if they fit in one chunk.
 
+(runtime-routes)=
+### Changing routes while the server runs
+
+The routes are fixed once the server started: `add_route()` and the decorators
+then raise a `RuntimeError`. An application that finds its handlers later, such as
+one that loads plugins or integrations after startup, opts in with
+`Application(runtime_routes=True)` and changes them in updates:
+
+```python
+from wirehawk.web import Application, AsyncRequest, Response, Route
+
+app = Application(runtime_routes=True)
+plugin_routes: dict[str, list[Route]] = {}
+
+
+async def load_plugin(name: str, directory: str) -> None:
+    async def status(request: AsyncRequest) -> Response:
+        return Response(text=f"{name} is running")
+
+    with app.update_routes() as update:
+        update.add_route("GET", f"/api/{name}/status", status, name=f"{name}-status")
+        update.add_static(f"/local/{name}", directory, public=True)
+        # update.add_view(), update.add_routes() and the decorators (@update.get(...)) work as on the application
+    plugin_routes[name] = list(update.added)
+
+
+async def unload_plugin(name: str) -> None:
+    with app.update_routes() as update:
+        for route in plugin_routes.pop(name):
+            update.remove(route)
+```
+
+Nothing changes inside the `with` block. When it ends, the server checks the
+whole update and publishes it in one step, so a request is routed by all of its
+routes or by none of them. An update is refused as a whole, with the routes left
+as they were, when
+
+- the block raises,
+- a path without parameters has a route for the method already, or a route
+  name is taken,
+- a route to remove is not registered (removal goes by the `Route` object that
+  `add_route()` returned, or by `app.router.named(name)`),
+- a route has `permissions` but the application has no `AuthConfig.authorize`, or
+- an `async def` handler or `AsyncView` is added to a server in threaded mode.
+
+The last two are the checks of a server start. The exception is the one the
+start would raise, and it reaches the code that made the update: log it there.
+
+Removals are applied first, so one update can replace a route by another with the
+same method and path or the same name. To change the options of a route (`cors`,
+`public`, `permissions`, `networks`, `signed`, limits), replace the route in one
+update; there is no moment at which the path has no route or a route without
+its guard. Each request takes the published routes once and uses them for the
+CORS preflight check, the route and its guards. A request that already runs keeps
+its route and finishes, also when the route was removed meanwhile. Open
+WebSockets and streams of a removed route stay open: close them yourself if
+they must end with it. `app.url_for()` and `405` answers with their `Allow`
+field follow the published routes. Added routes come after the existing ones
+where the order matters: patterns are tried in the order of registration, and
+static paths win over patterns.
+
+`app.update_routes()` is the same in blocking and `asyncio` code, in both
+execution modes: it neither blocks nor awaits. Call it from an `async def`
+handler or hook on the event loop, a `def` handler on a worker thread or any
+other thread; concurrent updates are published one after the other.
+`add_static()` resolves the directory on the file system when it is called.
+With the option, `app.add_route()` and the decorators also work on a running
+server, each as an update of one route. Without it, `app.update_routes()` works
+until the server starts.
+
+Publishing an update builds the lookup tables anew, which takes about 0.4 µs
+per registered route, whatever the size of the update. Add the routes of one
+plugin in one update rather than one by one. Requests take no lock and their
+lookup costs the same as with fixed routes; see
+[route lookups](route-lookups) for what many patterns cost.
+
+Each worker process (`WorkersConfig.processes > 1`) has its own routes, like its
+own [application state](requests.md). An update changes the process that makes
+it: make the same updates in every worker, for example in an `on_startup`
+hook, or run one process. Routes that only some workers have answer 404 on the
+others.
+
 ## Configuration and execution modes
 
 Everything is configurable through dataclasses:
