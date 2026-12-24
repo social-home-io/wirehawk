@@ -333,6 +333,9 @@ for one step, set a longer one. A server's system also goes on for a moment afte
 the server itself has stopped reading: such a stall is noticed that much later, and
 up to a quarter of the timeout more.
 
+After such a stall an HTTP/2 connection gets no new requests: they go to a new one.
+Responses that are still arriving on it go on.
+
 Neither of the two runs while you are the slow one: while the client waits for the
 next chunk of an iterator passed as `content=`, or while your code doesn't read a
 streamed response. Only `total` does.
