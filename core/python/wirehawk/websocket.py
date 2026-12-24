@@ -294,6 +294,19 @@ class WebSocketConfig:
         return o
 
 
+def _utf8(data: bytes | bytearray | memoryview) -> bytes:
+    """The payload of a text message that is already encoded, checked to be UTF-8 (RFC 6455 5.6)."""
+    if not isinstance(data, bytes):
+        data = bytes(data)
+    # ASCII, as most JSON is, takes one scan and no copy. Anything else is decoded once to check it.
+    if not data.isascii():
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise ValueError(f"text message is not valid UTF-8: {e.reason} at byte {e.start}") from None
+    return data
+
+
 class WebSocket:
     """The common base of :class:`AsyncWebSocket` and :class:`SyncWebSocket`: an open WebSocket session.
 
@@ -363,6 +376,21 @@ class WebSocket:
             return self._closed_msg.reason
         reason = self._native.close_reason
         return "" if reason is None and self._aborted else reason
+
+    def set_max_message_size(self, size: int) -> None:
+        """Change ``WebSocketConfig.max_message_size`` for this session (bytes; 0: no limit).
+
+        It applies to the messages that arrive from now on: those the peer
+        sends once it has seen a message sent after this call are under the
+        new limit. Start a session that logs in by message with a small limit,
+        and raise it before you answer the login. Nothing waits, so the call
+        is the same in both forms. On a session that has ended it does nothing.
+        """
+        if isinstance(size, bool) or not isinstance(size, int):
+            raise TypeError(f"size must be an int, not {type(size).__name__}")
+        if size < 0:
+            raise ValueError("size must be >= 0 (0: no limit)")
+        self._native.set_max_message_size(size)
 
     def exception(self) -> BaseException | None:
         """The error that ended or disturbed the session, or ``None``.
@@ -539,8 +567,14 @@ class AsyncWebSocket(WebSocket):
         finally:
             del fut
 
-    async def send_text(self, data: str) -> None:
-        await self._send(WSMsgType.TEXT, data)
+    async def send_text(self, data: str | bytes | bytearray | memoryview) -> None:
+        """Send a text message: a ``str``, or its UTF-8 encoding.
+
+        Encoded once, the same bytes can go to any number of sockets without
+        being encoded again for each. The peer receives a text message either
+        way. Bytes that are not UTF-8 raise ``ValueError`` and send nothing.
+        """
+        await self._send(WSMsgType.TEXT, data if isinstance(data, str) else _utf8(data))
 
     async def send_bytes(self, data: bytes | bytearray | memoryview) -> None:
         await self._send(WSMsgType.BINARY, bytes(data) if not isinstance(data, bytes) else data)
@@ -550,7 +584,7 @@ class AsyncWebSocket(WebSocket):
         if binary:
             await self._send(WSMsgType.BINARY, payload)
         else:
-            await self._send(WSMsgType.TEXT, payload.decode("utf-8"))
+            await self._send(WSMsgType.TEXT, _utf8(payload))
 
     async def ping(self, payload: bytes = b"") -> None:
         await self._send(WSMsgType.PING, payload)
@@ -658,15 +692,21 @@ class SyncWebSocket(WebSocket):
         self._check_open()
         self._native.send_sync(opcode, data)
 
-    def send_text(self, data: str) -> None:
-        self._send(WSMsgType.TEXT, data)
+    def send_text(self, data: str | bytes | bytearray | memoryview) -> None:
+        """Send a text message: a ``str``, or its UTF-8 encoding.
+
+        Encoded once, the same bytes can go to any number of sockets without
+        being encoded again for each. The peer receives a text message either
+        way. Bytes that are not UTF-8 raise ``ValueError`` and send nothing.
+        """
+        self._send(WSMsgType.TEXT, data if isinstance(data, str) else _utf8(data))
 
     def send_bytes(self, data: bytes | bytearray | memoryview) -> None:
         self._send(WSMsgType.BINARY, bytes(data) if not isinstance(data, bytes) else data)
 
     def send_json(self, obj: Any, *, binary: bool = False) -> None:
         payload = self._codec.dumps(obj)
-        self._send(WSMsgType.BINARY if binary else WSMsgType.TEXT, payload if binary else payload.decode("utf-8"))
+        self._send(WSMsgType.BINARY if binary else WSMsgType.TEXT, payload if binary else _utf8(payload))
 
     def ping(self, payload: bytes = b"") -> None:
         self._send(WSMsgType.PING, payload)

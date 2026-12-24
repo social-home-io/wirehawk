@@ -75,6 +75,10 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   // consumer went away before seeing it).
   void unreceive(WsMessage m);
   void send(int opcode, Payload data, DoneCb done);
+  // Thread-safe, in the session's order: the limit for inbound messages from
+  // the frames parsed after it (0: none). What a send() called later makes the
+  // peer answer is already under it; messages in the inbox stay.
+  void set_max_message_size(uint64_t size);
   void close(uint16_t code, std::string reason, DoneCb done);
   void abort();
 

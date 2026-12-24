@@ -1875,3 +1875,313 @@ def test_a_websocket_does_not_keep_its_client(serve):
             del c
             gc.collect()
         ws.abort()
+
+
+# ------------------------------------------------------------------ text that is already encoded
+#: What ``send_text`` takes besides ``str``, and what must arrive: ASCII, other UTF-8, empty, and
+#: more than the 4 KiB up to which the session copies the bytes.
+ENCODED = ["plain", "Tür ö € 🦅", "", "x" * 5000, "ü" * 70000]
+
+
+def encoded_as(kind: type, text: str) -> Any:
+    return kind(text.encode())
+
+
+@pytest.mark.parametrize("kind", [bytes, bytearray, memoryview])
+@pytest.mark.parametrize("compression", [False, True], ids=["plain", "deflate"])
+async def test_send_text_takes_utf8_bytes(serve, kind, compression):
+    """Bytes go out as a text message, from the server and from the client (which masks them)."""
+    app = Application()
+    got: list[tuple[WSMsgType, Any]] = []
+
+    @app.websocket("/ws")
+    async def ws_handler(request: AsyncRequest) -> None:
+        async with await request.websocket() as ws:
+            async for msg in ws:
+                got.append((msg.type, msg.data))
+                await ws.send_text(encoded_as(kind, msg.data))
+
+    with serve(app) as srv:
+        async with AsyncClient(config=CFG) as c:
+            ws = await c.websocket(ws_url(srv, "/ws"), config=WebSocketConfig(compression=compression))
+            for text in ENCODED:
+                payload = encoded_as(kind, text)
+                await ws.send_text(payload)
+                if kind is bytearray:
+                    payload[:] = b"!" * len(payload)  # the session has its own copy
+                msg = await ws.receive(timeout=5)
+                assert (msg.type, msg.data) == (WSMsgType.TEXT, text)
+            await ws.close()
+    assert got == [(WSMsgType.TEXT, text) for text in ENCODED]
+
+
+@pytest.mark.parametrize("kind", [bytes, bytearray, memoryview])
+def test_send_text_takes_utf8_bytes_sync(serve, kind):
+    app = Application()
+    got: list[tuple[WSMsgType, Any]] = []
+
+    @app.websocket("/ws")
+    def ws_handler(request: SyncRequest) -> None:
+        with request.websocket() as ws:
+            for msg in ws:
+                got.append((msg.type, msg.data))
+                ws.send_text(encoded_as(kind, msg.data))
+
+    with serve(app) as srv, SyncClient(config=CFG) as c:
+        ws = c.websocket(ws_url(srv, "/ws"))
+        for text in ENCODED:
+            ws.send_text(encoded_as(kind, text))
+            msg = ws.receive(timeout=5)
+            assert (msg.type, msg.data) == (WSMsgType.TEXT, text)
+        ws.close()
+    assert got == [(WSMsgType.TEXT, text) for text in ENCODED]
+
+
+#: Not UTF-8 (RFC 3629): a lone continuation byte, a cut sequence, an overlong form, a surrogate, beyond U+10FFFF.
+NOT_UTF8 = [b"\x80", b"abc\xc3", b"\xc0\xaf", b"\xed\xa0\x80", b"\xf4\x90\x80\x80", b"x" * 5000 + b"\xff"]
+
+
+async def test_send_text_refuses_bytes_that_are_not_utf8(serve):
+    """Nothing is sent, the socket stays open, and the peer never sees a text message it must fail with 1007."""
+    app = Application()
+    errors: list[str] = []
+
+    @app.websocket("/ws")
+    async def ws_handler(request: AsyncRequest) -> None:
+        async with await request.websocket() as ws:
+            for bad in NOT_UTF8:
+                with pytest.raises(ValueError, match="not valid UTF-8") as e:
+                    await ws.send_text(bad)
+                errors.append(str(e.value))
+            await ws.send_text(b"still open")
+
+    with serve(app) as srv:
+        async with AsyncClient(config=CFG) as c:
+            ws = await c.websocket(ws_url(srv, "/ws"))
+            for bad in NOT_UTF8:
+                with pytest.raises(ValueError, match="not valid UTF-8"):
+                    await ws.send_text(bytearray(bad))
+            assert await ws.receive_text(timeout=5) == "still open"
+            msg = await ws.receive(timeout=5)
+            assert msg.type is WSMsgType.CLOSE and msg.close_code == 1000
+    assert len(errors) == len(NOT_UTF8) and "at byte 5000" in errors[-1]
+
+
+def test_send_text_refuses_bytes_that_are_not_utf8_sync(serve):
+    app = Application()
+    refused = 0
+
+    @app.websocket("/ws")
+    def ws_handler(request: SyncRequest) -> None:
+        nonlocal refused
+        with request.websocket() as ws:
+            for bad in NOT_UTF8:
+                with pytest.raises(ValueError, match="not valid UTF-8"):
+                    ws.send_text(bad)
+                refused += 1
+            ws.send_text(b"still open")
+
+    with serve(app) as srv, SyncClient(config=CFG) as c:
+        ws = c.websocket(ws_url(srv, "/ws"))
+        for bad in NOT_UTF8:
+            with pytest.raises(ValueError, match="not valid UTF-8"):
+                ws.send_text(memoryview(bad))
+        assert ws.receive_text(timeout=5) == "still open"
+        msg = ws.receive(timeout=5)
+        assert msg.type is WSMsgType.CLOSE and msg.close_code == 1000
+    assert refused == len(NOT_UTF8)
+
+
+async def test_send_text_bytes_on_a_closed_socket_and_send_json_stay_text(serve):
+    app = Application()
+
+    @app.websocket("/ws")
+    async def ws_handler(request: AsyncRequest) -> None:
+        async with await request.websocket() as ws:
+            await ws.send_json({"name": "Tür", "n": 1})
+            await ws.send_json({"n": 2}, binary=True)
+
+    def sync_part(url: str) -> None:
+        with SyncClient(config=CFG) as c:
+            ws = c.websocket(url)
+            assert ws.receive(timeout=5).type is WSMsgType.TEXT
+            ws.close()
+            with pytest.raises(WirehawkError):
+                ws.send_text(b"late")
+            with pytest.raises(ValueError, match="not valid UTF-8"):  # checked first, as close() checks its code
+                ws.send_text(b"\xff")
+
+    with serve(app) as srv:
+        async with AsyncClient(config=CFG) as c:
+            ws = await c.websocket(ws_url(srv, "/ws"))
+            first, second = await ws.receive(timeout=5), await ws.receive(timeout=5)
+            assert (first.type, first.data) == (WSMsgType.TEXT, '{"name":"Tür","n":1}')
+            assert (second.type, second.data) == (WSMsgType.BINARY, b'{"n":2}')
+            assert (await ws.receive(timeout=5)).type is WSMsgType.CLOSE
+            with pytest.raises(WebSocketClosed):
+                await ws.send_text(b"late")
+            with pytest.raises(ValueError, match="not valid UTF-8"):
+                await ws.send_text(b"\xff")
+        await asyncio.to_thread(sync_part, ws_url(srv, "/ws"))
+
+
+async def test_cancelled_send_of_encoded_text_keeps_the_frames_whole(serve):
+    """Senders that are cancelled while they wait for the write leave the other messages whole and in order."""
+    app = Application()
+    payloads = [(b"%04d" % i) + b"p" * random.choice((10, 5000, 90000)) for i in range(60)]
+
+    @app.websocket("/ws")
+    async def ws_handler(request: AsyncRequest) -> None:
+        async with await request.websocket() as ws:
+            tasks = [asyncio.ensure_future(ws.send_text(p)) for p in payloads]
+            await asyncio.sleep(0)
+            for task in tasks[1::2]:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await ws.send_text(b"end")
+            await ws.receive(timeout=5)
+
+    with serve(app) as srv:
+        async with AsyncClient(config=CFG) as c:
+            ws = await c.websocket(ws_url(srv, "/ws"), config=WebSocketConfig(max_queue=4))
+            seen = []
+            while (text := await ws.receive_text(timeout=5)) != "end":
+                await asyncio.sleep(0.001)  # a reader that is slower than the sender
+                seen.append(text.encode())
+            await ws.close()
+    # Every message that arrived is one that was sent, whole, and they kept their order.
+    assert [p for p in payloads if p in seen] == seen
+    assert set(payloads[0::2]) <= set(seen)
+
+
+# ------------------------------------------------------------------ set_max_message_size
+async def test_set_max_message_size(serve):
+    """A small limit until the handler raises it, before the answer that lets the client send more."""
+    app = Application()
+
+    @app.websocket("/ws")
+    async def ws_handler(request: AsyncRequest) -> None:
+        async with await request.websocket(config=WebSocketConfig(max_message_size=100)) as ws:
+            assert await ws.receive_text(timeout=5) == "a" * 100
+            ws.set_max_message_size(10_000)
+            await ws.send_text("more")
+            assert len(await ws.receive_bytes(timeout=5)) == 10_000
+            ws.set_max_message_size(0)  # no limit
+            await ws.send_text("anything")
+            assert len(await ws.receive_bytes(timeout=5)) == 5 << 20
+            ws.set_max_message_size(50)  # and down again
+            await ws.send_text("less")
+            await ws.receive(timeout=5)
+
+    with serve(app) as srv:
+        async with AsyncClient(config=CFG) as c:
+            ws = await c.websocket(ws_url(srv, "/ws"), config=WebSocketConfig(compression=False, max_message_size=4))
+            await ws.send_text("a" * 100)
+            assert await ws.receive_text(timeout=5) == "more"
+            # The client's own limit of 4 bytes would refuse the answer of 8: raised before what brings it.
+            ws.set_max_message_size(8)
+            await ws.send_bytes(bytes(10_000))
+            assert await ws.receive_text(timeout=5) == "anything"
+            await ws.send_bytes(bytes(5 << 20))
+            assert await ws.receive_text(timeout=5) == "less"
+            await ws.send_bytes(bytes(51))
+            msg = await ws.receive(timeout=5)
+            assert msg.type is WSMsgType.CLOSE and msg.close_code == 1009
+            ws.set_max_message_size(1)  # on a session that has ended: nothing happens
+
+
+def test_set_max_message_size_sync(serve):
+    app = Application()
+
+    @app.websocket("/ws")
+    def ws_handler(request: SyncRequest) -> None:
+        with request.websocket(config=WebSocketConfig(max_message_size=100)) as ws:
+            assert ws.receive_text(timeout=5) == "a" * 100
+            ws.set_max_message_size(10_000)
+            ws.send_text("more")
+            assert len(ws.receive_bytes(timeout=5)) == 10_000
+            ws.set_max_message_size(0)
+            ws.send_text("anything")
+            assert len(ws.receive_bytes(timeout=5)) == 5 << 20
+            ws.set_max_message_size(50)
+            ws.send_text("less")
+            ws.receive(timeout=5)
+
+    with serve(app) as srv, SyncClient(config=CFG) as c:
+        ws = c.websocket(ws_url(srv, "/ws"), config=WebSocketConfig(compression=False, max_message_size=4))
+        ws.send_text("a" * 100)
+        assert ws.receive_text(timeout=5) == "more"
+        ws.set_max_message_size(8)
+        ws.send_bytes(bytes(10_000))
+        assert ws.receive_text(timeout=5) == "anything"
+        ws.send_bytes(bytes(5 << 20))
+        assert ws.receive_text(timeout=5) == "less"
+        ws.send_bytes(bytes(51))
+        msg = ws.receive(timeout=5)
+        assert msg.type is WSMsgType.CLOSE and msg.close_code == 1009
+        ws.set_max_message_size(1)
+
+
+@pytest.mark.parametrize("without_raising", [True, False], ids=["kept", "raised"])
+async def test_small_limit_refuses_what_only_the_raised_one_takes(serve, without_raising):
+    """The counter-test: the same message is refused with 1009 unless the limit was raised."""
+    app = Application()
+
+    @app.websocket("/ws")
+    async def ws_handler(request: AsyncRequest) -> None:
+        async with await request.websocket(config=WebSocketConfig(max_message_size=100)) as ws:
+            if not without_raising:
+                ws.set_max_message_size(101)
+            await ws.send_text("go")
+            await ws.receive(timeout=5)
+            await ws.send_text("taken")
+
+    with serve(app) as srv:
+        async with AsyncClient(config=CFG) as c:
+            ws = await c.websocket(ws_url(srv, "/ws"), config=WebSocketConfig(compression=False))
+            assert await ws.receive_text(timeout=5) == "go"
+            await ws.send_bytes(bytes(101))
+            msg = await ws.receive(timeout=5)
+            if without_raising:
+                assert msg.type is WSMsgType.CLOSE and msg.close_code == 1009
+            else:
+                assert msg.data == "taken"
+
+
+@pytest.mark.parametrize(
+    ("size", "error", "match"),
+    [
+        (-1, ValueError, "must be >= 0"),
+        (1.5, TypeError, "must be an int, not float"),
+        (True, TypeError, "must be an int, not bool"),
+        ("64", TypeError, "must be an int, not str"),
+        (None, TypeError, "must be an int, not NoneType"),
+    ],
+)
+def test_set_max_message_size_refuses_other_values(serve, size, error, match):
+    app = Application()
+    raised: list[BaseException] = []
+
+    @app.websocket("/a")
+    async def async_handler(request: AsyncRequest) -> None:
+        async with await request.websocket() as ws:
+            try:
+                ws.set_max_message_size(size)
+            except Exception as e:
+                raised.append(e)
+
+    @app.websocket("/s")
+    def sync_handler(request: SyncRequest) -> None:
+        with request.websocket() as ws:
+            try:
+                ws.set_max_message_size(size)
+            except Exception as e:
+                raised.append(e)
+
+    with serve(app) as srv, SyncClient(config=CFG) as c:
+        for path in ("/a", "/s"):
+            ws = c.websocket(ws_url(srv, path))
+            with pytest.raises(error, match=match):
+                ws.set_max_message_size(size)
+            assert ws.receive(timeout=5).type is WSMsgType.CLOSE
+    assert [type(e) for e in raised] == [error, error]
