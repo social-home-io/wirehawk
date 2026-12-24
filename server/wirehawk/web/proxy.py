@@ -8,7 +8,6 @@ import inspect
 import logging
 import re
 from collections.abc import Iterable
-from dataclasses import replace
 from types import EllipsisType
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import quote
@@ -398,7 +397,7 @@ class ProxyResponse(StreamResponse):
     # ------------------------------------------------------------ WebSockets
     def _open_websocket(self, request: Request, outgoing: _ForwardRequest) -> WebSocketOpen:
         """The handshake to send upstream; refuses one that this server would not accept."""
-        WebSocketHandshake.negotiate(request, (), self._server_websocket(request), None)
+        WebSocketHandshake.negotiate(request, (), self._websocket, None)
         # As it goes to the upstream: remove_headers and set_headers apply.
         offers = [value for name, value in outgoing.headers.raw() if _key(name) == "sec-websocket-protocol"]
         offered = [p.strip() for value in offers for p in value.split(",")]
@@ -407,15 +406,6 @@ class ProxyResponse(StreamResponse):
         )
         outgoing.forward_body = _core.ForwardBody(request._channel.exchange, b"")  # notices when the client leaves
         return self._client._websocket_forward(outgoing, [p for p in offered if p], self._websocket)
-
-    def _server_websocket(self, request: Request) -> WebSocketConfig:
-        default = request.app.config.websocket
-        config = self._websocket
-        if config is None:
-            return default
-        if config.allowed_origins is None:  # a larger limit must not open the server to every site
-            return replace(config, allowed_origins=default.allowed_origins)
-        return config
 
     def _handshake_failed(self, request: Request, outgoing: _ForwardRequest, exc: WirehawkError) -> bytes | None:
         """Take over the upstream's refusal and return its body; raises if it didn't answer.
@@ -445,7 +435,7 @@ class ProxyResponse(StreamResponse):
     def _accept(self, request: Request, upstream: WebSocket) -> WebSocketHandshake:
         """The answer to the client, as the upstream answered."""
         protocols = (upstream.subprotocol,) if upstream.subprotocol else ()
-        handshake = WebSocketHandshake.negotiate(request, protocols, self._server_websocket(request), None)
+        handshake = WebSocketHandshake.negotiate(request, protocols, self._websocket, None)
         self._prepared = self._eof = True
         handshake.response_headers.extend(
             (name, value)

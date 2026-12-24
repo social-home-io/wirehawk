@@ -569,9 +569,11 @@ class AsyncRequest(Request):
         """Accept a WebSocket upgrade (HTTP/1.1 Upgrade, or extended CONNECT on HTTP/2 and HTTP/3).
 
         ``subprotocols`` lists the subprotocols this server speaks, in order of
-        preference; the first one the client offered is selected.
+        preference; the first one the client offered is selected. ``config``
+        replaces the application's ``ServerConfig.websocket``, except for its
+        ``allowed_origins`` if it has none of its own.
         """
-        hs = WebSocketHandshake.negotiate(self, subprotocols, config or self.app.config.websocket, headers)
+        hs = WebSocketHandshake.negotiate(self, subprotocols, config, headers)
         native = await self._channel.accept_websocket(hs.response_headers, hs.options)
         ws = AsyncWebSocket(
             native,
@@ -647,7 +649,7 @@ class SyncRequest(Request):
         config: WebSocketConfig | None = None,
         headers: Mapping[str, str] | None = None,
     ) -> SyncWebSocket:
-        hs = WebSocketHandshake.negotiate(self, subprotocols, config or self.app.config.websocket, headers)
+        hs = WebSocketHandshake.negotiate(self, subprotocols, config, headers)
         native = self._channel.accept_websocket(hs.response_headers, hs.options)
         ws = SyncWebSocket(native, subprotocol=hs.subprotocol, extensions=hs.extensions, codec=self.app.config.json)
         self._websocket = ws
