@@ -24,6 +24,7 @@ from ._channel import AsyncChannel, SyncChannel
 from ._prepare import HookCancelled, ResponsePrepare
 from .access_log import access_log_args
 from .auth import AuthConfig
+from .context import call_with_request, enter_request, request_scope
 from .cors import cors_policy, requested_method
 from .exceptions import (
     HTTPException,
@@ -105,6 +106,7 @@ class _DispatchBase:
         #: Whether any route has a CORS config: only then can a request be a preflight to answer.
         self.cors = app.cors is not None or any(route.cors is not None for route in app.router)
         self.auth = app.auth
+        self.request_context = app.request_context
         access = self.config.access_log
         #: None when the access log is disabled: log_access() is then a single check.
         self.access_log = logging.getLogger(access.logger) if access.enabled else None
@@ -363,6 +365,8 @@ class AsyncDispatcher(_DispatchBase):
         sreq = _sync_view(request)
         # copy_context(): the code sees the request's context variables (JSON codec, user vars).
         ctx = contextvars.copy_context()
+        if self.request_context:
+            function = functools.partial(call_with_request, function)
         try:
             return await self.loop.run_in_executor(self.executor, ctx.run, function, sreq)
         finally:
@@ -425,6 +429,8 @@ class AsyncDispatcher(_DispatchBase):
         start = time.perf_counter()
         if self.codec is not None:
             request_json_codec.set(self.codec)  # this task's own context: no reset needed
+        if self.request_context:
+            enter_request(request)
         response: StreamResponse | None = None
         try:
             result = await handler(request)
@@ -502,6 +508,7 @@ class AsyncDispatcher(_DispatchBase):
         start = time.perf_counter()
         response: StreamResponse | None = None
         token = request_json_codec.set(self.codec) if self.codec is not None else None
+        scope = enter_request(sreq) if self.request_context else None
         try:
             result = cast("SyncRouteHandler", route.call)(sreq)
             if not sreq._channel.aborted:
@@ -520,6 +527,8 @@ class AsyncDispatcher(_DispatchBase):
         finally:
             if token is not None:
                 request_json_codec.reset(token)
+            if scope is not None:
+                request_scope.reset(scope)
         self.log_access(sreq, response, start)
 
     def runs_handler(self, task: asyncio.Task[Any]) -> bool:
@@ -582,6 +591,7 @@ class ThreadedDispatcher(_DispatchBase):
         start = time.perf_counter()
         response: StreamResponse | None = None
         token = request_json_codec.set(self.codec) if self.codec is not None else None
+        scope = enter_request(request) if self.request_context else None
         try:
             result: object
             if self.refuses(request):
@@ -610,6 +620,8 @@ class ThreadedDispatcher(_DispatchBase):
         finally:
             if token is not None:
                 request_json_codec.reset(token)
+            if scope is not None:
+                request_scope.reset(scope)
         self.log_access(request, response, start)
 
 
@@ -671,6 +683,8 @@ def _abort(request: Request) -> None:
 def _release(request: Request) -> StreamResponse | None:
     """The exchange is over: drop the channel's references to responses; returns the one that was sent.
 
+    It is no longer the :func:`~wirehawk.web.current_request` of any code either.
+
     A prepared stream holds its channel, so a channel pointing back at it
     (``response``, ``prepare_state``) would leave the channel, its native
     exchange and the response to the cyclic garbage collector.
@@ -680,6 +694,9 @@ def _release(request: Request) -> StreamResponse | None:
     channel.released = True
     channel.response = None
     channel.prepare_state = None
+    if channel.scope is not None:  # background tasks may still hold it
+        channel.scope.request = None
+        channel.scope = None
     return sent
 
 

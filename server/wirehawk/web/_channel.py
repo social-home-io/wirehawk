@@ -12,6 +12,8 @@ from wirehawk import _core
 from wirehawk._runtime.bridge import LoopBridge, wait_kept
 from wirehawk.exceptions import ConnectionClosedError, ReadTimeout, WirehawkError
 
+from .context import RequestScope
+
 __all__ = ["AsyncChannel", "SyncChannel"]
 
 HeaderList = Sequence[tuple[str, str]]
@@ -77,6 +79,7 @@ class AsyncChannel:
         "prepare_state",
         "released",
         "response",
+        "scope",
     )
 
     is_async = True
@@ -84,6 +87,7 @@ class AsyncChannel:
     def __init__(self, ex: _core.Exchange, bridge: LoopBridge) -> None:
         self._ex = ex
         self.head_result: Future[bool] | None = None
+        self.scope: RequestScope | None = None  # current_request(), if the application uses it
         self.log_bridge: _core.Bridge | None = None
         self._bridge = bridge
         self._native = bridge.native
@@ -268,6 +272,7 @@ class SyncChannel:
         "_response",
         "head_result",
         "log_bridge",
+        "scope",
     )
 
     is_async = False
@@ -275,6 +280,7 @@ class SyncChannel:
     def __init__(self, ex: _core.Exchange, parent: AsyncChannel | None = None) -> None:
         self._ex = ex
         self.head_result: Future[bool] | None = None
+        self.scope: RequestScope | None = None  # current_request(), if the application uses it
         #: The async channel of the same exchange (a sync handler behind async
         #: middlewares): its start, abort and completion state is shared with it.
         self._parent = parent
