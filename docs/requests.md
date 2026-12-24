@@ -250,3 +250,101 @@ processes each have their own copy. Typing note: `app.state` /
 `dict[str, Any]` (use `Mapping[Any, Any]`); `update()` and `|=` do not
 check values against typed keys. `app.get(KEY)` (aiohttp's state getter)
 raises `TypeError`: route paths must be strings.
+
+(current-request)=
+## The current request
+
+A helper deep in the application, such as a policy check or a log filter, can find
+the request without getting it passed through every call. Turn this on with
+`Application(request_context=True)` and call `current_request()`:
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+from wirehawk.web import Application, AsyncRequest, HTTPForbidden, RequestKey, Response, current_request
+
+TENANT: RequestKey[str] = RequestKey("tenant")
+
+
+def require_tenant(tenant: str) -> None:
+    if current_request().get(TENANT) != tenant:
+        raise HTTPForbidden()
+
+
+app = Application(request_context=True)
+
+
+@app.get("/reports/{tenant}")
+async def report(request: AsyncRequest) -> Response:
+    request[TENANT] = request.headers.get("X-Tenant", "")
+    require_tenant(request.match_info["tenant"])
+    return Response(text="report")
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk.web import Application, HTTPForbidden, RequestKey, Response, SyncRequest, current_request
+
+TENANT: RequestKey[str] = RequestKey("tenant")
+
+
+def require_tenant(tenant: str) -> None:
+    if current_request().get(TENANT) != tenant:
+        raise HTTPForbidden()
+
+
+app = Application(request_context=True)
+
+
+@app.get("/reports/{tenant}")
+def report(request: SyncRequest) -> Response:
+    request[TENANT] = request.headers.get("X-Tenant", "")
+    require_tenant(request.match_info["tenant"])
+    return Response(text="report")
+```
+
+:::
+::::
+
+It works the same in the `AUTO` and `THREADED` modes, in middlewares,
+[`verify` and `authorize`](authentication.md), handlers, `on_response_prepare` hooks
+and generators that produce a response body. The result is the object which that code
+was called with: an `AsyncRequest` in `async def` code, a `SyncRequest` in a plain
+handler, also behind async middlewares. The annotation is their base `Request`, so
+check with `isinstance()` before reading the body.
+
+**Outside a request**, `current_request()` raises `RuntimeError`: in lifecycle hooks,
+in threads and tasks of your own that no request started, and always without
+`request_context=True`. The access log formatter runs after the request; use its
+argument instead.
+
+**The end:** the request is the current one until its response was sent, its WebSocket
+session ended, or it failed or was cancelled. Cleanup code of a cancelled handler still
+finds it. Threads can't be cancelled, so a plain handler that runs on after its request
+was cancelled finds it until it returns.
+
+**Background tasks:** a task started with `asyncio.create_task()` and code run with
+`asyncio.to_thread()` inherit the current request, but only until it ends. After that,
+`current_request()` raises `RuntimeError` there, and a long-running task doesn't keep
+the request in memory. The end can come at any `await`, so read what the task needs
+first and pass it as an argument:
+
+```python
+@app.post("/orders")
+async def order(request: AsyncRequest) -> Response:
+    tasks.add(task := asyncio.create_task(send_receipt(user=request[USER])))  # not current_request() in there
+    task.add_done_callback(tasks.discard)
+    return Response(status=202)
+```
+
+In a plain handler behind async middlewares, what it started loses the request as soon
+as the handler returns. New threads (`threading.Thread`, `ThreadPoolExecutor`) don't
+inherit the current request on most Python builds. Run their code with
+`contextvars.copy_context().run` if it needs the request while the handler waits.

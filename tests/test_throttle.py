@@ -6,6 +6,7 @@ import asyncio
 import math
 import random
 import threading
+import time
 from collections import defaultdict
 from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
 
@@ -529,6 +530,192 @@ def test_ban_list_arguments() -> None:
             bans.ban(ban)
         with pytest.raises(ValueError, match="client: "):
             bans.is_banned("example.org")
+
+
+# ---------------------------------------------------------------- BanList.on_change
+def test_on_change_follows_every_change(clock: Clock) -> None:
+    seen: list[dict[IPv4Network | IPv6Network, float]] = []
+    bans = BanList(strikes=2, duration=100, clock=clock, on_change=lambda: seen.append(bans.active()))
+    bans.strike(CLIENT)
+    assert seen == []  # a strike alone bans nobody
+    assert bans.strike(CLIENT)
+    assert seen.pop() == {CLIENT: 100}
+    bans.strike(CLIENT)  # banned already
+    bans.ban(CLIENT, 10)  # shorter
+    assert seen.pop() == {CLIENT: 10}
+    bans.ban("2001:db8::/64", math.inf)
+    assert seen.pop() == {CLIENT: 10, IPv6Network("2001:db8::/64"): math.inf}
+    assert bans.unban(CLIENT)
+    assert seen.pop() == {IPv6Network("2001:db8::/64"): math.inf}
+    assert not bans.unban(CLIENT)  # not banned any more
+    with pytest.raises(ValueError):
+        bans.ban(CLIENT, 0)
+    assert seen == []
+
+
+def test_on_change_is_not_called_for_exempt_strikes_or_expired_bans(clock: Clock) -> None:
+    calls: list[None] = []
+    bans = BanList(strikes=1, clock=clock, on_change=lambda: calls.append(None))
+    assert not bans.strike("127.0.0.1")
+    bans.ban(CLIENT, 5)
+    assert len(calls) == 1
+    clock.now += 5
+    assert bans.active() == {} and not bans.is_banned(CLIENT) and not bans.unban(CLIENT)
+    assert len(calls) == 1
+
+
+def test_on_change_sees_the_ban_that_had_to_go(clock: Clock) -> None:
+    seen: list[set[str]] = []
+    bans = BanList(max_bans=1, clock=clock, on_change=lambda: seen.append(set(map(str, bans.active()))))
+    bans.ban("203.0.113.1")
+    bans.ban("203.0.113.2")
+    assert seen == [{"203.0.113.1/32"}, {"203.0.113.2/32"}]
+
+
+def test_on_change_runs_on_the_calling_thread_without_the_lock() -> None:
+    ran_on: list[int] = []
+
+    def changed() -> None:
+        ran_on.append(threading.get_ident())
+        # Another thread can use the list meanwhile: the lock isn't merely reentrant.
+        other = threading.Thread(target=lambda: ran_on.append(len(bans.active())), daemon=True)
+        other.start()
+        other.join(10)
+        assert not other.is_alive()
+
+    bans = BanList(on_change=changed)
+    bans.ban(CLIENT)
+    assert ran_on == [threading.get_ident(), 1]
+
+
+@pytest.mark.parametrize("change", ["strike", "ban", "unban"])
+def test_a_failing_on_change_is_logged_and_changes_nothing(change: str, caplog: pytest.LogCaptureFixture) -> None:
+    def broken() -> None:
+        raise OSError("disk full")
+
+    bans = BanList(strikes=1)
+    if change == "unban":
+        bans.ban(CLIENT)
+    bans.on_change = broken
+    assert getattr(bans, change)(CLIENT) is (None if change == "ban" else True)
+    assert bans.is_banned(CLIENT) is (change != "unban")
+    (record,) = caplog.records
+    assert (record.name, record.levelname) == ("wirehawk.web", "ERROR")
+    assert record.exc_info is not None and "disk full" in str(record.exc_info[1])
+
+
+def test_on_change_can_be_set_and_removed() -> None:
+    calls: list[None] = []
+    bans = BanList()
+    assert bans.on_change is None
+    bans.ban(CLIENT)
+    bans.on_change = hook = lambda: calls.append(None)
+    assert bans.on_change is hook
+    bans.ban(CLIENT)
+    bans.on_change = None
+    bans.unban(CLIENT)
+    assert len(calls) == 1
+
+
+def test_on_change_must_be_a_plain_function() -> None:
+    async def changed() -> None: ...
+
+    class Changed:
+        async def __call__(self) -> None: ...
+
+    bans = BanList()
+    for hook in (changed, Changed()):
+        with pytest.raises(TypeError, match=r"on_change.*call_soon_threadsafe"):
+            BanList(on_change=hook)
+        with pytest.raises(TypeError, match=r"on_change.*call_soon_threadsafe"):
+            bans.on_change = hook
+    with pytest.raises(TypeError, match="on_change must be callable"):
+        BanList(on_change=7)  # type: ignore[arg-type]
+    assert bans.on_change is None
+
+
+def test_the_last_save_has_every_change() -> None:
+    """The recipe in docs/protection.md: snapshots taken one at a time, however the threads interleave."""
+    stored: set[str] = set()
+    saving = threading.Lock()
+
+    def save() -> None:
+        nonlocal stored
+        with saving:
+            stored = set(map(str, bans.active()))
+
+    bans = BanList(on_change=save)
+    start = threading.Barrier(8)
+
+    def worker(n: int) -> None:
+        start.wait()
+        for i in range(100):
+            bans.ban(f"198.51.{n}.{i}")
+            if i % 2:
+                bans.unban(f"198.51.{n}.{i}")
+
+    threads = [threading.Thread(target=worker, args=(n,)) for n in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert stored == set(map(str, bans.active())) and len(stored) == 400
+
+
+@pytest.mark.parametrize("handler", ["async", "def", "threaded"])
+def test_bans_kept_by_the_application(serve, handler: str) -> None:
+    """Strikes on the loop and on worker threads reach the application's writer; a new server starts with the bans."""
+    mode = ExecutionMode.THREADED if handler == "threaded" else ExecutionMode.AUTO
+    stored: dict[str, float] = {}  # -> the time of day it ends
+    saved = threading.Event()
+
+    def make_app() -> Application:
+        bans = BanList(strikes=1, exempt=())
+
+        def save() -> None:
+            now = time.time()
+            snapshot = {str(network): now + left for network, left in bans.active().items()}
+            stored.clear()
+            stored.update(snapshot)
+            saved.set()
+
+        async def async_startup(app: Application) -> None:
+            for network, end in stored.items():
+                bans.ban(network, end - time.time())
+            loop = asyncio.get_running_loop()
+
+            def on_loop() -> None:
+                assert asyncio.get_running_loop() is loop
+                save()
+
+            bans.on_change = lambda: loop.call_soon_threadsafe(on_loop)
+
+        def sync_startup(app: Application) -> None:
+            for network, end in stored.items():
+                bans.ban(network, end - time.time())
+            bans.on_change = save
+
+        app = Application(
+            middlewares=[SyncBanMiddleware(bans) if mode is ExecutionMode.THREADED else AsyncBanMiddleware(bans)]
+        )
+        app.on_startup.append(sync_startup if mode is ExecutionMode.THREADED else async_startup)
+
+        async def async_strike(request: AsyncRequest) -> Response:
+            return Response(text=str(bans.strike(request.client_network)))
+
+        def sync_strike(request: SyncRequest) -> Response:
+            return Response(text=str(bans.strike(request.client_network)))
+
+        app.get("/strike")(async_strike if handler == "async" else sync_strike)
+        return app
+
+    with SyncClient(config=CFG) as client:
+        with serve(make_app(), mode=mode) as srv:
+            assert client.get(srv.url() + "/strike").text == "True"
+            assert saved.wait(10)
+        assert list(stored) == ["127.0.0.1/32"] and stored["127.0.0.1/32"] == pytest.approx(time.time() + 3600, abs=60)
+        with serve(make_app(), mode=mode) as srv:
+            assert client.get(srv.url() + "/strike").status_code == 403
 
 
 # ---------------------------------------------------------------- in a server
