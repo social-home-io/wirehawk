@@ -320,7 +320,8 @@ streams, set `Limits(pool_shards=1)` to keep all connections on one thread.
   not the whole upload. Then `WriteTimeout` is raised. An interim response such
   as 103 doesn't extend it.
 - `read` is the longest gap between response bytes, not the whole download. It
-  starts once the request with its body is sent. Then `ReadTimeout` is raised.
+  starts once the request with its body is sent, and again whenever the server
+  takes more of what the socket still holds. Then `ReadTimeout` is raised.
 - If the server answers before it has taken the whole body, each stall until the
   body is sent may last for the longer one of the two. Then `ReadTimeout` is raised.
   If one of them is off, there is no limit.

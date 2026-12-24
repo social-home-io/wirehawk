@@ -1,0 +1,165 @@
+"""A slow server that never stops reading: neither ``write`` nor ``read`` may end the upload.
+
+The kernel says that a full socket has room again only once a good part of its
+buffer is free. That takes such a server longer than the timeouts used here.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import socket
+import ssl
+import threading
+import time
+from collections.abc import Callable, Iterator
+from typing import Any
+
+import pytest
+from h2.config import H2Configuration
+from h2.connection import H2Connection
+from h2.events import DataReceived, StreamEnded
+from h2.settings import SettingCodes, Settings
+from wirehawk import ReadTimeout, WriteTimeout
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient, Timeout
+
+MIB = 1024 * 1024
+#: More than the socket buffers hold, and less.
+LARGE, SMALL = 10 * MIB, 2 * MIB
+SLOW = 2.5  # seconds, more than twice the timeouts
+LIMITS = Timeout(read=1, write=1, total=20)
+
+
+def slowly(conn: socket.socket, seconds: float) -> Iterator[bytes]:
+    """Takes 320 KiB a second for so long, however small the pieces are, then everything."""
+    end = time.monotonic() + seconds
+    while data := conn.recv(16384):
+        yield data
+        if time.monotonic() < end:
+            time.sleep(len(data) / (320 * 1024))
+
+
+def http1(conn: socket.socket, chunks: Iterator[bytes]) -> None:
+    head = next(chunks)
+    while b"\r\n\r\n" not in head:
+        head += next(chunks)
+    head, _, rest = head.partition(b"\r\n\r\n")
+    size = int(head.lower().partition(b"content-length: ")[2].partition(b"\r\n")[0])
+    body = len(rest)
+    while body < size:
+        body += len(next(chunks))
+    answer = b"%d" % body
+    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(answer), answer))
+
+
+def http2(conn: socket.socket, chunks: Iterator[bytes]) -> None:
+    h2 = H2Connection(H2Configuration(client_side=False))
+    h2.local_settings = Settings(
+        client=False,
+        initial_values={SettingCodes.INITIAL_WINDOW_SIZE: 64 * MIB, SettingCodes.MAX_CONCURRENT_STREAMS: 10},
+    )
+    h2.initiate_connection()
+    h2.increment_flow_control_window(64 * MIB)
+    conn.sendall(h2.data_to_send())
+    body = 0
+    for data in chunks:
+        for event in h2.receive_data(data):
+            if isinstance(event, DataReceived):
+                body += len(event.data)
+            elif isinstance(event, StreamEnded):
+                h2.send_headers(event.stream_id, [(b":status", b"200")])
+                h2.send_data(event.stream_id, b"%d" % body, end_stream=True)
+        if out := h2.data_to_send():
+            conn.sendall(out)
+
+
+@pytest.fixture(params=["h1", "h2", "h1-tls", "h2-tls"])
+def slow_server(request: pytest.FixtureRequest, pki: Any) -> Iterator[Callable[..., Any]]:
+    """Makes a server for one connection: its URL and the client's configuration."""
+    version, _, tls = request.param.partition("-")
+    answer = http1 if version == "h1" else http2
+    http_version = HTTPVersion.HTTP_1_1 if version == "h1" else HTTPVersion.HTTP_2
+    config = ClientConfig(trust_env=False, http_version=http_version, tls=pki.client_tls())
+
+    @contextlib.contextmanager
+    def make(seconds: float = SLOW, stops: bool = False) -> Iterator[tuple[str, ClientConfig]]:
+        over = threading.Event()
+
+        def take(conn: socket.socket) -> Iterator[bytes]:
+            end = time.monotonic() + seconds
+            for data in slowly(conn, seconds):
+                yield data
+                if stops and time.monotonic() > end:
+                    over.wait(20)
+                    return
+
+        def run() -> None:
+            conn, _ = listener.accept()
+            with contextlib.suppress(OSError, StopIteration, RuntimeError):
+                if tls:
+                    context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+                    context.load_cert_chain(pki.server_cert, pki.server_key)
+                    context.set_alpn_protocols(["h2" if version == "h2" else "http/1.1"])
+                    conn = context.wrap_socket(conn, server_side=True)
+                answer(conn, take(conn))
+                over.wait(20)
+            conn.close()
+
+        with socket.socket() as listener:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            thread = threading.Thread(target=run, daemon=True)
+            thread.start()
+            try:
+                yield f"http{'s' if tls else ''}://localhost:{listener.getsockname()[1]}/", config
+            finally:
+                over.set()
+                thread.join(5)
+
+    return make
+
+
+SIZES = pytest.mark.parametrize("size", [LARGE, SMALL], ids=["large", "small"])
+
+
+@SIZES
+def test_a_slow_server_sync(slow_server: Callable[..., Any], size: int) -> None:
+    """Small: the whole body is in the socket at once, so that ``read`` counts."""
+    with slow_server() as (url, config), SyncClient(config=config, timeout=LIMITS) as c:
+        start = time.monotonic()
+        assert c.post(url, content=bytes(size)).content == b"%d" % size
+        assert time.monotonic() - start > SLOW - 0.5
+
+
+@SIZES
+async def test_a_slow_server_async(slow_server: Callable[..., Any], size: int) -> None:
+    with slow_server() as (url, config):
+        async with AsyncClient(config=config, timeout=LIMITS) as c:
+            start = time.monotonic()
+            assert (await c.post(url, content=bytes(size))).content == b"%d" % size
+            assert time.monotonic() - start > SLOW - 0.5
+
+
+STOPS = pytest.mark.parametrize(("size", "error"), [(LARGE, WriteTimeout), (SMALL, ReadTimeout)], ids=["write", "read"])
+
+
+@STOPS
+def test_a_slow_server_that_stops_sync(slow_server: Callable[..., Any], size: int, error: type[Exception]) -> None:
+    """The timeout runs from what it took last."""
+    with slow_server(1.5, stops=True) as (url, config), SyncClient(config=config, timeout=LIMITS) as c:
+        start = time.monotonic()
+        with pytest.raises(error):
+            c.post(url, content=bytes(size))
+        assert 2 < time.monotonic() - start < 4.5
+
+
+@STOPS
+async def test_a_slow_server_that_stops_async(
+    slow_server: Callable[..., Any], size: int, error: type[Exception]
+) -> None:
+    with slow_server(1.5, stops=True) as (url, config):
+        async with AsyncClient(config=config, timeout=LIMITS) as c:
+            start = time.monotonic()
+            with pytest.raises(error):
+                await c.post(url, content=bytes(size))
+            assert 2 < time.monotonic() - start < 4.5

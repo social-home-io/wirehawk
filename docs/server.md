@@ -209,6 +209,11 @@ async def recording(request: AsyncRequest) -> FileResponse:
 async def upload(request: AsyncRequest) -> Response: ...
 ```
 
+Progress of a response over HTTP/1.1 and HTTP/2 means that the socket has room
+for more, which the kernel reports only once a good part of its buffer is free.
+So `write` can also end a large response to a client that reads all the time,
+but takes less than about 30 KiB/s. Allow more time for such clients.
+
 The response's value wins over the route's, and the route's over the server's.
 Set `write_timeout` before the response is prepared; an `on_response_prepare`
 hook may still do it. A middleware or handler can call

@@ -1,6 +1,51 @@
 #include "net/transport.hpp"
 
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#if defined(__linux__)
+#include <linux/sockios.h>
+#endif
+
+#include <algorithm>
+
 namespace wh {
+
+size_t Transport::unacked() {
+  const int fd = socket().native_handle();
+  int n = 0;
+#if defined(__linux__)
+  if (::ioctl(fd, SIOCOUTQ, &n) != 0) return 0;
+#elif defined(__APPLE__)
+  socklen_t len = sizeof(n);
+  if (::getsockopt(fd, SOL_SOCKET, SO_NWRITE, &n, &len) != 0) return 0;
+#else
+  (void)fd;
+#endif
+  return n > 0 ? static_cast<size_t>(n) : 0;
+}
+
+uint64_t Transport::taken() {
+  const uint64_t sent = written(), queued = unacked();
+  return sent > queued ? sent - queued : 0;
+}
+
+void TakenWatch::start(double timeout) {
+  if (!(timeout > 0)) return;
+  const double interval = std::max(timeout / 4, 0.01);
+  if (on_ && interval_ <= interval) return;
+  if (!on_) seen_ = std::max(seen_, t_.taken());
+  on_ = true;
+  interval_ = interval;
+  tick_.expire_after(interval);
+}
+
+void TakenWatch::look() {
+  const uint64_t before = seen_;
+  seen_ = std::max(seen_, t_.taken());
+  on_ = seen_ < t_.written();
+  if (on_) tick_.expire_after(interval_);
+  if (seen_ != before) moved_(before);
+}
 
 std::string Transport::remote_address() {
   if (peer_) return peer_->address().to_string();

@@ -161,7 +161,16 @@ void H1ClientConn::start() {
   std::weak_ptr<ClientConn> weak = shared_from_this();
   t_->set_write_progress([weak] {
     auto s = std::static_pointer_cast<H1ClientConn>(weak.lock());
-    if (s && s->writing_ && s->cur_ && !s->cur_->done()) s->cur_->arm_deadline();
+    if (!s || !s->writing_ || !s->cur_ || s->cur_->done()) return;
+    s->cur_->arm_deadline();
+    if (!s->cur_->req.has_body && !s->cur_->req.upload) return;
+    // The server also makes progress while the socket has no room yet, and
+    // after the last bytes went into it.
+    if (!s->taken_)
+      s->taken_ = std::make_unique<TakenWatch>(*s->t_, [c = s.get()](uint64_t) {
+        if (c->cur_ && !c->cur_->done()) c->cur_->arm_deadline();
+      });
+    s->taken_->start(s->cur_->stall_timeout());
   });
   do_read();
 }

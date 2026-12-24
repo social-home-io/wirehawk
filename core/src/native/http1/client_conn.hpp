@@ -47,6 +47,7 @@ class H1ClientConn final : public ClientConn {
   std::string serialize(const ClientRequest& r, Error& err);
 
   std::shared_ptr<Transport> t_;
+  std::unique_ptr<TakenWatch> taken_;  // made for the first request with a body
   std::shared_ptr<const TlsInfo> tls_;
   H1ClientOptions opts_;
   std::string remote_addr_;

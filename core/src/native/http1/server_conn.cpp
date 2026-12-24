@@ -1,11 +1,7 @@
 #include "http1/server_conn.hpp"
 
 #include <fcntl.h>
-#include <sys/ioctl.h>
 #include <sys/socket.h>
-#if defined(__linux__)
-#include <linux/sockios.h>
-#endif
 
 #include <algorithm>
 #include <charconv>
@@ -80,21 +76,6 @@ constexpr size_t kLingerBytes = 256 * 1024;
 // Both bounds count from when the client's kernel has the whole response.
 // Until then the drain goes on, as long as the client keeps reading (the
 // write timeout): a file sent with sendfile() leaves megabytes in the socket.
-
-// Response bytes the peer's kernel has not acknowledged yet.
-size_t unsent_output(int fd) {
-  int n = 0;
-#if defined(__linux__)
-  if (::ioctl(fd, SIOCOUTQ, &n) != 0) return 0;
-#elif defined(__APPLE__)
-  socklen_t len = sizeof(n);
-  if (::getsockopt(fd, SOL_SOCKET, SO_NWRITE, &n, &len) != 0) return 0;
-#else
-  (void)fd;
-#endif
-  return n > 0 ? static_cast<size_t>(n) : 0;
-}
-
 
 // An HTTP/1.1 connection upgraded to a WebSocket stays registered with the
 // server, under the connection's id, through this adapter: shutdown reaches
@@ -1185,7 +1166,7 @@ void H1ServerConn::linger_close() {
   }
   lingering_ = true;
   linger_left_ = kLingerBytes;
-  linger_unsent_ = unsent_output(t_->socket().native_handle());
+  linger_unsent_ = t_->unacked();
   linger_stalled_ = 0;
   // on_linger_deadline() ends the drain. stop() may have begun before it.
   deadline_.expire_after(shutting_down_ ? kLingerStopSeconds : kLingerSeconds);
@@ -1251,7 +1232,7 @@ void H1ServerConn::on_linger_read(const asio::error_code& ec, size_t n) {
     return;
   }
   // Input counts once the response has left (on_linger_deadline() bounds the time until then).
-  if (!unsent_output(t_->socket().native_handle())) {
+  if (!t_->unacked()) {
     if (n >= linger_left_) {
       finish_linger();
       return;
@@ -1264,7 +1245,7 @@ void H1ServerConn::on_linger_read(const asio::error_code& ec, size_t n) {
 
 void H1ServerConn::on_linger_deadline() {
   const double step = shutting_down_ ? kLingerStopSeconds : kLingerSeconds;
-  const size_t unsent = unsent_output(t_->socket().native_handle());
+  const size_t unsent = t_->unacked();
   const bool was_sending = linger_unsent_ > 0;
   linger_stalled_ = unsent < linger_unsent_ ? 0 : linger_stalled_ + step;
   linger_unsent_ = unsent;

@@ -60,6 +60,7 @@ class H2ClientConn final : public ClientConn {
     bool out_eof = true;
 
     uint64_t batch = 0;       // the last write with a part of the body in it
+    uint64_t sent_to = 0;     // where that part ends, in Transport::written()
   };
   CStream* find(int32_t id) {
     auto it = streams_.find(id);
@@ -79,6 +80,7 @@ class H2ClientConn final : public ClientConn {
   nghttp2_session* ng_ = nullptr;
   h2::OutBatch batch_;
   uint64_t batch_no_ = 1;
+  uint64_t batch_start_ = 0;  // in Transport::written()
   uint64_t body_batch_ = 0;  // the last batch with a part of a body in it
 
  private:
@@ -90,6 +92,8 @@ class H2ClientConn final : public ClientConn {
   void pull_upload(int32_t id);
   void flush();
   void on_write_progress();
+  void on_taken(uint64_t before);
+  void watch_taken(const PendingRequest& pr);
   void on_written(const asio::error_code& ec);
   void run_pending();
   void maybe_finish();
@@ -103,6 +107,7 @@ class H2ClientConn final : public ClientConn {
   void notify_closed();
 
   std::shared_ptr<Transport> t_;
+  std::unique_ptr<TakenWatch> taken_;  // made for the first request with a body
   std::shared_ptr<const TlsInfo> tls_;
   ClientConnLimits limits_;
   std::unique_ptr<uint8_t[]> rbuf_;
@@ -191,6 +196,7 @@ int cb_send_data(nghttp2_session*, nghttp2_frame* f, const uint8_t* framehd, siz
   }
   s->out.emit(length, c->batch_);
   s->batch = c->body_batch_ = c->batch_no_;
+  s->sent_to = c->batch_start_ + c->batch_.bytes();
   if (padlen > 1) {
     static const uint8_t zeros[256] = {};
     c->batch_.append(zeros, padlen - 1);
@@ -272,9 +278,26 @@ void H2ClientConn::on_write_progress() {
   for (auto& [id, s] : streams_) {
     if (!s->pr || s->pr->done() || !s->pr->sending()) continue;
     if (!nghttp2_session_find_stream(ng_, id) ||  // not even its head is out
-        s->batch == batch_no_ || (turns && nghttp2_session_get_stream_remote_window_size(ng_, id) > 0))
+        s->batch == batch_no_ || (turns && nghttp2_session_get_stream_remote_window_size(ng_, id) > 0)) {
       s->pr->arm_deadline();
+      watch_taken(*s->pr);
+    }
   }
+}
+
+void H2ClientConn::watch_taken(const PendingRequest& pr) {
+  if (!taken_) taken_ = std::make_unique<TakenWatch>(*t_, [this](uint64_t before) { on_taken(before); });
+  taken_->start(pr.stall_timeout());
+}
+
+// The server took more of what is in the socket, which may have no room for
+// more yet. That counts for what is being written, and for each body with a
+// part that was still in there.
+void H2ClientConn::on_taken(uint64_t before) {
+  if (closed_) return;
+  if (writing_) on_write_progress();
+  for (auto& [id, s] : streams_)
+    if (s->pr && !s->pr->done() && s->sent_to > before) s->pr->arm_deadline();
 }
 
 void H2ClientConn::do_read() {
@@ -334,6 +357,7 @@ void H2ClientConn::flush() {
 void H2ClientConn::on_written(const asio::error_code& ec) {
   writing_ = false;
   ++batch_no_;
+  batch_start_ = t_->written();
   auto dones = batch_.take_dones();
   batch_.clear();
   for (auto& d : dones) d(ec ? Error::make(ErrorKind::closed, ec.message()) : Error{});
