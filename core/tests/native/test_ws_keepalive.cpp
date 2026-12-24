@@ -36,6 +36,7 @@ class FakeStream final : public ByteStream {
     std::memcpy(buf_.data(), data.data(), data.size());
     std::exchange(read_, {})({}, data.size());
   }
+  void forget_read() { read_ = {}; }
   void lose_read() { std::exchange(read_, {})(asio::error::connection_reset, 0); }
   void read_some(asio::mutable_buffer buf, IoCallback cb) override {
     buf_ = asio::buffer(buf);
@@ -659,19 +660,27 @@ void test_calls_keep_their_order_during_the_release() {
 // The loop is stopped before the session has let go of it: calls are answered all the same.
 void test_a_stop_during_the_release() {
   for (int round = 0; round < 300; ++round) {
+    bool answered = false;
     auto engine = Engine::create(1);
     WsOptions opts;
     opts.ping_interval = 0;
-    auto ws = WebSocket::create(std::make_shared<FakeStream>(engine->at(0)), opts, "");
+    auto stream = std::make_shared<FakeStream>(engine->at(0));
+    auto ws = WebSocket::create(stream, opts, "");
     ws->set_keepalive(engine);
     ws->start();
     ws->abort();
     std::this_thread::sleep_for(std::chrono::microseconds(round / 3));
     engine->stop();
-    if (!ws->closed()) continue;  // stopped before the session has ended: as without a release
-    bool answered = false;
-    ws->receive([&](WsMessage) { answered = true; });
-    if (engine.use_count() == 1) CHECK(answered);
+    // Stopped before the session has ended: as without a release.
+    if (ws->closed()) {
+      ws->receive([&](WsMessage) { answered = true; });
+      if (engine.use_count() == 1) CHECK(answered);
+      stream.reset();
+    }
+    // What is left in the loop would keep all of it.
+    engine->at(0).context().restart();
+    engine->at(0).context().poll();
+    if (stream) stream->forget_read();
   }
 }
 
