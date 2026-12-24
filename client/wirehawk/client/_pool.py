@@ -130,7 +130,7 @@ class ConnectionPool:
         )
         self._groups: dict[str | None, PoolGroup] = {}
         self._tls_contexts = TLSContextCache(cfg.tls)  # shared by every pool group
-        self._pool_lock = threading.Lock()
+        self._pool_lock = threading.RLock()  # the garbage collector may run a finalizer that closes the pool
         self._closed = False
         self._released_at_exit = False
         _pools.add(self)
@@ -152,7 +152,7 @@ class ConnectionPool:
         abandon_after_fork(self._groups, self._engine)
         self._engine = None
         self._groups = {}
-        self._pool_lock = threading.Lock()
+        self._pool_lock = threading.RLock()  # the garbage collector may run a finalizer that closes the pool
 
     def _pick(self, proxy: ProxyConfig | None, url: URL, stream: bool, alone: bool) -> _core.Pool:
         key = proxy.url if proxy else None
@@ -169,8 +169,18 @@ class ConnectionPool:
                         engine = self._engine = EngineProvider.dedicated(io) if io else EngineProvider.shared()
                     shards = self._config.limits.pool_shards or engine.threads
                     group = PoolGroup(engine, self._config.pool_options(proxy, self._tls_contexts), shards)
-                    self._groups[key] = group
+                    # A finalizer may have used or closed this pool meanwhile, in this thread.
+                    group = self._keep(key, group)
         return group.pick(url, stream, alone)
+
+    def _keep(self, key: str | None, group: PoolGroup) -> PoolGroup:
+        kept = group if self._closed else self._groups.setdefault(key, group)
+        if kept is not group or self._closed:
+            group.close_nowait()
+        if self._closed:
+            self._tls_contexts.clear()  # those built since
+            raise RuntimeError("connection pool is closed")
+        return kept
 
     def _detach(self, *, at_exit: bool = False) -> list[PoolGroup]:
         with self._pool_lock:

@@ -26,7 +26,7 @@ from typing import Any
 
 import pytest
 from wirehawk import ConnectionClosedError, WebSocketClosed, WebSocketError, WirehawkError
-from wirehawk.client import AsyncClient, ClientConfig, SyncClient
+from wirehawk.client import AsyncClient, ClientConfig, ConnectionPool, SyncClient
 from wirehawk.web import Application, AsyncRequest, ServerTimeouts, SyncRequest, WebSocketConfig, WSMsgType
 from wirehawk.websocket import WebSocket, validate_close
 
@@ -1507,6 +1507,8 @@ def ending_at(monkeypatch, point, end):
     from wirehawk.client import _base
 
     todo = [end]
+    if point == "prune_second":
+        todo.append(lambda: None)
 
     class Closed:
         def __init__(self, attribute):
@@ -1517,7 +1519,7 @@ def ending_at(monkeypatch, point, end):
                 todo.pop()()
             return self.attribute.__get__(ws, owner)
 
-    if point == "prune":
+    if point.startswith("prune"):
         monkeypatch.setattr(WebSocket, "closed", Closed(WebSocket.closed))
         return
     real = weakref.WeakMethod
@@ -1530,7 +1532,7 @@ def ending_at(monkeypatch, point, end):
     monkeypatch.setattr(_base.weakref, "WeakMethod", weak_method)
 
 
-POINTS = pytest.mark.parametrize("point", ["prune", "add"])
+POINTS = pytest.mark.parametrize("point", ["prune", "prune_second", "add"])
 
 
 @POINTS
@@ -1561,13 +1563,75 @@ def test_a_finalizer_may_close_the_client_while_a_websocket_starts(serve, monkey
     """Only a SyncClient: nothing awaits AsyncClient.close() in a finalizer."""
     with serve(ending_app()) as srv:
         c = SyncClient(config=CFG)
-        first = c.websocket(ws_url(srv, "/echo"))
-        c._sockets_prune_at = 1
+        first, second = (c.websocket(ws_url(srv, "/echo")) for _ in range(2))
+        c._sockets_prune_at = 2
         with monkeypatch.context() as patch:
             ending_at(patch, point, c.close)
             with pytest.raises(RuntimeError, match="client is closed"):
                 c.websocket(ws_url(srv, "/echo"))
-        assert first.closed and not c._sockets
+        assert first.closed and second.closed and not c._sockets
+
+
+def closing_while_built(monkeypatch, close):
+    """Runs ``close()`` once while a client makes its first connection pool, as the garbage collector may do."""
+    todo, real = [close], ClientConfig.pool_options
+
+    def pool_options(*args):
+        options = real(*args)
+        if todo:
+            todo.pop()()
+        return options
+
+    monkeypatch.setattr(ClientConfig, "pool_options", pool_options)
+
+
+CALLS = pytest.mark.parametrize("call", ["get", "websocket"])
+
+
+@CALLS
+def test_a_finalizer_may_close_the_pool_while_it_is_first_used_sync(serve, monkeypatch, call):
+    with serve(ending_app()) as srv:
+        c = SyncClient(config=CFG)
+        closing_while_built(monkeypatch, c.close)
+        with pytest.raises((RuntimeError, WirehawkError), match="is closed"):
+            getattr(c, call)(ws_url(srv, "/echo") if call == "websocket" else srv.url())
+        assert not c._pool._groups and not len(c._pool._tls_contexts)
+
+
+@CALLS
+async def test_a_finalizer_may_close_the_pool_while_it_is_first_used_async(serve, monkeypatch, call):
+    """That of a shared pool: nothing awaits AsyncClient.close() in a finalizer."""
+    with serve(ending_app()) as srv:
+        pool = ConnectionPool(CFG)
+        async with AsyncClient(config=CFG, pool=pool) as c:
+            closing_while_built(monkeypatch, pool.close)
+            with pytest.raises((RuntimeError, WirehawkError), match="is closed"):
+                await getattr(c, call)(ws_url(srv, "/echo") if call == "websocket" else srv.url())
+        assert not pool._groups and not len(pool._tls_contexts)
+
+
+def test_a_finalizer_may_use_the_pool_while_it_is_first_used(serve, monkeypatch):
+    with serve(ending_app()) as srv, SyncClient(config=CFG) as c:
+        closing_while_built(monkeypatch, lambda: c.get(srv.url()))
+        c.get(srv.url())
+        assert len(c._pool._groups) == 1
+
+
+def test_closed_right_after_abort_sync(serve):
+    with serve(ending_app()) as srv, SyncClient(config=CFG) as c:
+        ws = c.websocket(ws_url(srv, "/echo"))
+        ws.abort()
+        assert ws.closed
+        assert ws.receive(5).type is WSMsgType.CLOSE
+
+
+async def test_closed_right_after_abort_async(serve):
+    with serve(ending_app()) as srv:
+        async with AsyncClient(config=CFG) as c:
+            ws = await c.websocket(ws_url(srv, "/echo"))
+            ws.abort()
+            assert ws.closed
+            assert (await ws.receive(5)).type is WSMsgType.CLOSE
 
 
 def test_a_fork_child_starts_with_an_empty_registry():

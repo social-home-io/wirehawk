@@ -191,24 +191,33 @@ LIMITS = {"max_message_size": 64 << 20}
     ],
     ids=["default", "limits", "own", "another", "nobody", "everybody"],
 )
-@pytest.mark.parametrize("path", ["/async", "/sync"])
+@pytest.mark.parametrize("path", ["/async", "/sync", "/sync threaded"])
 def test_the_applications_origins_apply_to_a_config_without(serve, path, own, status):
+    path, _, threaded = path.partition(" ")
     app = Application()
 
-    @app.websocket("/async")
-    async def ws(request: AsyncRequest) -> None:
-        await (await request.websocket(config=own)).close()
+    if not threaded:
+
+        @app.websocket("/async")
+        async def ws(request: AsyncRequest) -> None:
+            await (await request.websocket(config=own)).close()
 
     @app.websocket("/sync")
     def sync_ws(request: SyncRequest) -> None:
         request.websocket(config=own).close()
 
-    with serve(app, websocket=WebSocketConfig(allowed_origins={"https://app.example"})) as srv:
+    mode = ExecutionMode.THREADED if threaded else ExecutionMode.AUTO
+    with serve(app, mode=mode, websocket=WebSocketConfig(allowed_origins={"https://app.example"})) as srv:
         port = srv.server.addresses[0].port
         head = raw_request(port, handshake(path, extra="Origin: https://other.example\r\n"))
         assert head.split(b" ")[1] == status, head
         head = raw_request(port, handshake(path))
         assert head.split(b" ")[1] == b"101"
+        over_h2 = _h2_open("websocket", path, origin="https://other.example")
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+            s.sendall(over_h2)
+            block = next(payload for kind, stream, payload in _h2_frames(s) if stream == 1 and kind == 1)
+        assert (b"403" in block) == (status == b"403"), block
 
 
 def test_every_origin():
@@ -229,6 +238,10 @@ def test_allowed_origins_validation():
     v6 = WebSocketConfig(allowed_origins=["http://[::1]:80", "http://[::1]:8080"])
     assert v6.allowed_origins == frozenset({"http://[::1]", "http://[::1]:8080"})
     assert WebSocketConfig().origin_allowed("https://anything.example")
+    assert WebSocketConfig(allowed_origins=[" * "]).origin_allowed("https://anything.example")
+    for bad, why in (("https://*.a.example", "patterns are not supported"), ("https://b\u00fccher.example", "xn--")):
+        with pytest.raises(ValueError, match=why):
+            WebSocketConfig(allowed_origins=[bad])
     for bad in ("https://a.example/", "a.example", "https://a.example/path", "https://u@a.example", "**", "https://*"):
         with pytest.raises(ValueError, match="invalid origin"):
             WebSocketConfig(allowed_origins=[bad])
@@ -527,7 +540,7 @@ def _hpack_literal(name: str, value: str) -> bytes:
     return b"\x00" + bytes([len(n)]) + n + bytes([len(v)]) + v
 
 
-def _h2_open(protocol: str) -> bytes:
+def _h2_open(protocol: str, path: str = "/h2ws", origin: str | None = None) -> bytes:
     """The client's first bytes: preface, SETTINGS and an extended CONNECT on stream 1."""
     block = b"".join(
         _hpack_literal(k, v)
@@ -535,9 +548,10 @@ def _h2_open(protocol: str) -> bytes:
             (":method", "CONNECT"),
             (":protocol", protocol),
             (":scheme", "http"),
-            (":path", "/h2ws"),
+            (":path", path),
             (":authority", "x"),
             ("sec-websocket-version", "13"),
+            *([("origin", origin)] if origin else []),
         )
     )
     preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"

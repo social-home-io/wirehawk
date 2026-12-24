@@ -161,8 +161,12 @@ def _canonical_origin(origin: str) -> str:
 
 def _normalize_origin(origin: str) -> str:
     value = _canonical_origin(origin)
-    if not _ORIGIN.fullmatch(value) or "*" in value:  # no patterns
+    if "*" in value:
+        raise ValueError(f"invalid origin {origin!r}: patterns are not supported, only '*' alone for every origin")
+    if not _ORIGIN.fullmatch(value):
         raise ValueError(f"invalid origin {origin!r}: expected scheme://host[:port]")
+    if not value.isascii():
+        raise ValueError(f"invalid origin {origin!r}: write the host as browsers send it (xn--...)")
     return value
 
 
@@ -218,7 +222,7 @@ class WebSocketConfig:
         if self.allowed_origins is not None:
             if isinstance(self.allowed_origins, str):
                 raise TypeError("allowed_origins must be a collection of origins, not a string")
-            origins = frozenset(o if o == "*" else _normalize_origin(o) for o in self.allowed_origins)
+            origins = frozenset("*" if o.strip() == "*" else _normalize_origin(o) for o in self.allowed_origins)
             object.__setattr__(self, "allowed_origins", origins)
         for name in ("server_max_window_bits", "client_max_window_bits"):
             if not 9 <= getattr(self, name) <= 15:
@@ -272,6 +276,7 @@ class WebSocket:
     """
 
     __slots__ = (
+        "_aborted",
         "_closed_msg",
         "_closing",
         "_codec",
@@ -301,6 +306,7 @@ class WebSocket:
         #: The CLOSE message once delivered; later receives answer CLOSED.
         self._closed_msg: WSMessage | None = None
         self._closing = False  # close() started on this side
+        self._aborted = False
         self._ended_reads = 0  # receives answered CLOSING / CLOSED
         self._exception: BaseException | None = None
         #: The client's method that lets go of this socket, called once when it has ended.
@@ -311,7 +317,7 @@ class WebSocket:
     @property
     def closed(self) -> bool:
         """True once ``close()`` started, the peer closed, or the connection ended."""
-        return self._closing or self._closed_msg is not None or self._native.closed
+        return self._closing or self._aborted or self._closed_msg is not None or self._native.closed
 
     @property
     def close_code(self) -> int | None:
@@ -542,6 +548,7 @@ class AsyncWebSocket(WebSocket):
 
     def abort(self) -> None:
         """Drop the connection at once (no closing handshake)."""
+        self._aborted = True
         self._native.abort()
         self._ended()
 
@@ -652,6 +659,7 @@ class SyncWebSocket(WebSocket):
 
     def abort(self) -> None:
         """Drop the connection at once (no closing handshake)."""
+        self._aborted = True
         self._native.abort()
         self._ended()
 
