@@ -23,12 +23,14 @@ from typing import Any, cast
 
 import pytest
 from wirehawk import URL, ConnectionClosedError, WirehawkError
+from wirehawk._files import AsyncFileReader, _Queue
 from wirehawk._runtime.bridge import LoopBridge
 from wirehawk.client import (
     AsyncClient,
     ClientConfig,
     HTTPVersion,
     Limits,
+    NativeResolver,
     RetryConfig,
     SyncClient,
     Timeout,
@@ -41,12 +43,16 @@ from wirehawk.web import (
     Application,
     AsyncRequest,
     AsyncStreamResponse,
+    FileResponse,
     HTTP3Config,
+    ProxyResponse,
     Response,
+    StreamResponse,
     SyncRequest,
     SyncStreamResponse,
 )
 from wirehawk.web._channel import AsyncChannel
+from wirehawk.web.response import _ExecutorFile
 from wirehawk.websocket import AsyncWebSocket
 
 
@@ -201,6 +207,95 @@ def test_http3_streams_that_are_given_up_come_back_at_once(serve, pki, no_gc, fo
                     next(r.iter_bytes())
 
 
+def failing_responses(refused_port: int, tmp_path: Any, clients: list[Any]) -> Handlers:
+    """Handlers whose response fails in another thread or task: a missing file, an upstream that is down."""
+    handlers = Handlers()
+
+    def app() -> Application:
+        app = Application()
+
+        def respond(request: Any) -> StreamResponse:
+            local = handlers.local()
+            request["local"] = local
+            if request.path == "/missing":
+                return FileResponse(tmp_path / "missing")
+            return ProxyResponse(clients["blocking" in request.path], f"http://127.0.0.1:{refused_port}")
+
+        async def respond_async(request: AsyncRequest) -> StreamResponse:
+            if not clients:
+                cfg = ClientConfig(trust_env=False)
+                clients.extend((AsyncClient(config=cfg), SyncClient(config=cfg)))
+            return respond(request)
+
+        def respond_sync(request: SyncRequest) -> StreamResponse:
+            return respond(request)
+
+        app.router.add_route("GET", "/sync/{path:.*}", respond_sync)
+        app.router.add_route("GET", "/{path:.*}", respond_async)
+
+        async def close(app: Application) -> None:
+            if clients:
+                await clients[0].close()
+                clients[1].close()
+
+        app.on_cleanup.append(close)
+        return app
+
+    handlers.app = app  # type: ignore[method-assign]
+    return handlers
+
+
+@pytest.mark.parametrize("path", ["missing", "async-client", "blocking-client"])
+def test_a_response_that_fails_releases_its_request(serve, pki, refused_port, tmp_path, no_gc, path):
+    """More of them than the HTTP/3 connection has streams."""
+    handlers = failing_responses(refused_port, tmp_path, [])
+    status = 404 if path == "missing" else 502
+    with (
+        running(serve, pki, HTTPVersion.HTTP_3, handlers) as (url, cfg),
+        SyncClient(config=cfg) as c,
+    ):
+        assert [c.get(f"{url}/{path}").status_code for _ in range(5)] == [status] * 5
+        assert handlers.gone()
+
+
+@pytest.mark.parametrize("path", ["async-client", "blocking-client"])
+def test_a_proxied_websocket_that_fails_releases_its_request(serve, refused_port, tmp_path, no_gc, path):
+    handlers = failing_responses(refused_port, tmp_path, [])
+    with serve(handlers.app()) as srv, SyncClient(config=ClientConfig(trust_env=False)) as c:
+        with pytest.raises(WirehawkError):
+            c.websocket(f"{srv.url()}/{path}".replace("http", "ws", 1))
+        assert handlers.gone()
+
+
+async def test_a_file_that_cannot_be_read_leaves_no_error(no_gc):
+    class Broken:
+        def read(self, size: int) -> bytes:
+            raise ConnectionClosedError("the network file system is gone")
+
+    file: Any = Broken()
+    readable, writable = socket.socketpair()
+    writable.send(b"x")
+    loop = asyncio.get_running_loop()
+    assert await drop_async(lambda: AsyncFileReader(file).read(10))
+    assert await drop_async(lambda: _ExecutorFile(loop, file).read(10))
+
+    class Ring:
+        """Tells of the failure once the event loop looks."""
+
+        fd = readable.fileno()
+        fronts = iter([-1, 0])
+
+        def front(self) -> int:
+            return next(self.fronts)
+
+        def finish(self) -> bytes:
+            raise ConnectionClosedError("the network file system is gone")
+
+    assert await drop_async(lambda: _Queue(cast(Any, Ring())).completion(0))
+    readable.close()
+    writable.close()
+
+
 def drop_sync(call: Callable[[], Any]) -> bool:
     """Whether a caller's local variables are released once it dealt with the error of ``call``."""
     refs: list[weakref.ref[Local]] = []
@@ -299,6 +394,95 @@ async def test_a_failed_lookup_leaves_no_error_async(monkeypatch, no_gc, own, re
         assert await drop_async(lambda: c.get("http://nowhere.test/"))
 
 
+@pytest.fixture
+def silent_nameserver() -> Iterator[ClientConfig]:
+    """The configuration of a client that asks it."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", 0))
+        yield ClientConfig(
+            trust_env=False,
+            resolver=NativeResolver(nameservers=[f"127.0.0.1:{s.getsockname()[1]}"], timeout=0.05, tries=1),
+            address_filter=lambda host, address, port: True,
+        )
+
+
+def test_a_failed_native_lookup_leaves_no_error_sync(silent_nameserver, no_gc):
+    with SyncClient(config=silent_nameserver) as c:
+        assert drop_sync(lambda: c.get("http://nowhere.test/"))
+
+
+async def test_a_failed_native_lookup_leaves_no_error_async(silent_nameserver, no_gc):
+    async with AsyncClient(config=silent_nameserver) as c:
+        assert await drop_async(lambda: c.get("http://nowhere.test/"))
+
+
+class Body:
+    """A request body. The client's frames hold it, also where the caller's are not reachable from them."""
+
+    def __iter__(self) -> Iterator[bytes]:
+        yield b"x"
+
+
+def flaky(fails: int) -> ClientConfig:
+    """The host is found only after so many lookups."""
+    left = fails
+
+    def resolve(host: str, port: int = 0) -> list[str]:
+        nonlocal left
+        left -= 1
+        if left >= 0:
+            raise OSError("no such host")
+        return ["127.0.0.1"]
+
+    return ClientConfig(trust_env=False, resolver=resolve, retries=RetryConfig(connect_retries=2, backoff_factor=0.001))
+
+
+#: Lookups that fail: a retry succeeds, or none does.
+FAILS = pytest.mark.parametrize("fails", [1, 3])
+
+
+def answering() -> Application:
+    app = Application()
+
+    @app.post("/")
+    def answer(request: SyncRequest) -> Response:
+        return Response(body=request.read())
+
+    return app
+
+
+@FAILS
+def test_retries_let_go_of_the_request_sync(serve, no_gc, fails):
+    refs: list[weakref.ref[Any]] = []
+
+    def call(c: SyncClient, url: str) -> None:
+        body = Body()
+        refs.append(weakref.ref(body))
+        assert c.post(url, content=body).content == b"x"
+
+    with serve(answering()) as srv, SyncClient(config=flaky(fails)) as c:
+        with pytest.raises(WirehawkError) if fails == 3 else contextlib.nullcontext():
+            call(c, srv.url(host="name.test"))
+        assert released(refs)
+
+
+@FAILS
+async def test_retries_let_go_of_the_request_async(serve, no_gc, fails):
+    refs: list[weakref.ref[Any]] = []
+
+    async def call(c: AsyncClient, url: str) -> None:
+        body = Body()
+        refs.append(weakref.ref(body))
+        assert (await c.post(url, content=body)).content == b"x"
+
+    with serve(answering()) as srv:
+        async with AsyncClient(config=flaky(fails)) as c:
+            with pytest.raises(WirehawkError) if fails == 3 else contextlib.nullcontext():
+                await call(c, srv.url(host="name.test"))
+            await asyncio.sleep(0)
+            assert released(refs)
+
+
 @contextmanager
 def breaking() -> Iterator[int]:
     """A server that ends every connection in the middle of a response body."""
@@ -378,6 +562,15 @@ OPERATIONS: dict[str, Callable[[AsyncChannel, AsyncWebSocket], Awaitable[Any]]] 
 }
 
 
+async def test_a_concurrent_read_leaves_no_error(no_gc):
+    bridge = LoopBridge.current()
+    native: Any = FailingNative()
+    channel, ws = AsyncChannel(native, bridge), AsyncWebSocket(native, bridge)
+    channel._reading = ws._waiting = True  # another task waits already
+    assert await drop_async(channel.read)
+    assert await drop_async(ws.receive)
+
+
 @pytest.mark.parametrize("operation", OPERATIONS.values(), ids=OPERATIONS)
 async def test_every_awaited_operation_lets_go_of_its_error(no_gc, operation):
     """The blocking classes wait in native code: no future holds their errors."""
@@ -403,7 +596,10 @@ async def test_an_upload_cancelled_again_while_its_source_ends_lets_go_of_its_er
     async def caller(response: asyncio.Future[Any]) -> None:
         body = Body(iter([b"x"]))
         refs.append(weakref.ref(body))
-        await body.exchange(cast(Any, None), LoopBridge.current(), response, None)
+        try:
+            await body.exchange(cast(Any, None), LoopBridge.current(), response, None)
+        finally:
+            del response  # as the client does
 
     response = asyncio.get_running_loop().create_future()
     task = asyncio.create_task(caller(response))

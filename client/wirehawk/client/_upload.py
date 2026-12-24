@@ -117,11 +117,7 @@ class UploadBody:
         while True:
             ready: asyncio.Future[bool] = bridge.loop.create_future()
             upload.wait(bridge.native, ready)
-            try:
-                more = await ready
-            finally:
-                del ready  # it holds the error, whose traceback holds this frame
-            if not more:
+            if not await ready:
                 # An HTTP/1 peer can answer immediately after the declared
                 # length. Still check for a trailing chunk on this iterator.
                 if self.remaining == 0:
