@@ -138,7 +138,7 @@ Every route decorator, `app.websocket()`, `add_route()`, `add_view()` and
 | --- | --- |
 | *(nothing)* | Any principal may call the route |
 | `permissions=["users:delete"]` | `authorize` must agree. It gets all names as one `frozenset` and decides what they mean, for example whether one is enough. |
-| `public=True` | Open to everybody. `verify` isn't called, so `request.get(USER)` is `None`. |
+| `public=True` | Skips login only. Network and signed-link checks still apply. `verify` isn't called, so `request.get(USER)` is `None`. |
 | `networks=["192.168.0.0/16"]` | Only for clients in one of these [networks](route-networks), in addition to the above |
 | `signed=links` | Also needs a valid [signed link](signed-routes), on public routes too. Not for `app.websocket()`. |
 
