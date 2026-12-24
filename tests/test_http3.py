@@ -3,15 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
 import os
 import socket
+import threading
 import time
 from dataclasses import replace
 
 import pytest
-from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, Limits, SyncClient
-from wirehawk.web import Application, AsyncRequest, HTTP3Config, Response, ServerTimeouts, json_response
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, Limits, SyncClient, Timeout
+from wirehawk.web import (
+    Application,
+    AsyncRequest,
+    AsyncStreamResponse,
+    HTTP3Config,
+    Response,
+    ServerTimeouts,
+    json_response,
+)
 
 
 def make_app() -> Application:
@@ -94,6 +104,125 @@ def test_alt_svc_upgrade_to_http3(serve, pki):
             versions.add(c.get(base + "/").http_version)
             time.sleep(0.05)
         assert "HTTP/3" in versions
+
+
+@contextlib.contextmanager
+def silent_http3(serve, pki):
+    """A server that advertises HTTP/3 on a port where nobody answers, and closes the connection after ``/last``."""
+    app = Application()
+
+    @app.get("/")
+    async def index(request: AsyncRequest) -> Response:
+        return Response(text="ok", headers={"Alt-Svc": f'h3=":{udp.getsockname()[1]}"; ma=60'})
+
+    @app.get("/last")
+    async def last(request: AsyncRequest) -> Response:
+        return Response(text="ok", headers={"Connection": "close"})
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        udp.bind(("127.0.0.1", 0))
+        with serve(app, tls=pki.server_tls()) as srv:
+            yield srv.url(host="localhost")
+
+
+def http3_race(pki) -> ClientConfig:
+    limits = Limits(max_connections=2, pool_shards=1)
+    timeout = Timeout(connect=0.3, pool=1)
+    return ClientConfig(trust_env=False, tls=pki.client_tls(), http2=False, http3=True, limits=limits, timeout=timeout)
+
+
+def pool_of(c: AsyncClient | SyncClient):
+    ((pool,),) = (group.pools for group in c._pool._groups.values())
+    return pool
+
+
+def test_a_failed_http3_race_gives_its_slot_back_sync(serve, pki):
+    """Its TCP connection closes meanwhile, and nothing else refers to the server."""
+    with silent_http3(serve, pki) as url, SyncClient(config=http3_race(pki)) as c:
+        c.get(url + "/")
+        c.get(url + "/last")
+        pool, end = pool_of(c), time.monotonic() + 5
+        assert pool.connection_count > 0  # the race is on
+        while pool.connection_count or pool.origins:
+            assert time.monotonic() < end
+            time.sleep(0.01)
+        assert c.get(url + "/").text == "ok"
+
+
+async def test_a_failed_http3_race_gives_its_slot_back_async(serve, pki):
+    with silent_http3(serve, pki) as url:
+        async with AsyncClient(config=http3_race(pki)) as c:
+            await c.get(url + "/")
+            await c.get(url + "/last")
+            pool = pool_of(c)
+            assert pool.connection_count > 0
+            async with asyncio.timeout(5):
+                while pool.connection_count or pool.origins:
+                    await asyncio.sleep(0.01)
+            assert (await c.get(url + "/")).text == "ok"
+
+
+@contextlib.contextmanager
+def two_streams(serve, pki):
+    """Each connection takes two requests at a time."""
+    app, left = make_app(), threading.Event()
+    app.config = replace(app.config, http3=HTTP3Config(max_streams_bidi=2))
+
+    @app.get("/events")
+    async def events(request: AsyncRequest) -> AsyncStreamResponse:
+        resp = AsyncStreamResponse()
+        await resp.prepare(request)
+        await resp.write(b"first")
+        while not left.is_set():
+            await asyncio.sleep(0.02)
+        return resp
+
+    limits = Limits(max_connections_per_host=1, pool_shards=1)
+    cfg = ClientConfig(
+        trust_env=False, tls=pki.client_tls(), http3=True, http_version=HTTPVersion.HTTP_3, limits=limits
+    )
+    with serve(app, tls=pki.server_tls(), http3=True) as srv:
+        try:
+            yield srv.url(host="localhost"), cfg
+        finally:
+            left.set()
+
+
+def shortage(c: AsyncClient | SyncClient, url: str) -> int:
+    u = c._merge_url(url)
+    return pool_of(c).shortage(u.scheme, u.host, u.effective_port)
+
+
+def test_the_stream_limit_of_http3_sync(serve, pki):
+    """The server lets a new request in for each one that ended, and the pool learns of it."""
+    with two_streams(serve, pki) as (url, cfg), SyncClient(config=cfg) as c:
+        with c.stream("GET", url + "/events") as r:
+            next(r.iter_bytes())
+            for _ in range(20):
+                assert c.get(url + "/").status_code == 200
+            with c.stream("GET", url + "/events") as other:
+                next(other.iter_bytes())
+                assert shortage(c, url) == 2
+            end = time.monotonic() + 5
+            while shortage(c, url):
+                assert time.monotonic() < end
+                time.sleep(0.01)
+            assert pool_of(c).connection_count == 1
+
+
+async def test_the_stream_limit_of_http3_async(serve, pki):
+    with two_streams(serve, pki) as (url, cfg):
+        async with AsyncClient(config=cfg) as c, c.stream("GET", url + "/events") as r:
+            await anext(r.iter_bytes())
+            for _ in range(20):
+                assert (await c.get(url + "/")).status_code == 200
+            async with c.stream("GET", url + "/events") as other:
+                await anext(other.iter_bytes())
+                assert shortage(c, url) == 2
+            async with asyncio.timeout(5):
+                while shortage(c, url):
+                    await asyncio.sleep(0.01)
+            assert pool_of(c).connection_count == 1
 
 
 def test_busy_udp_port_fails_with_a_clear_error(pki):

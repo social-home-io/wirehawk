@@ -15,7 +15,7 @@ import time
 from typing import ClassVar
 
 import pytest
-from wirehawk import ConnectError, TimeoutException, TotalTimeout, _core
+from wirehawk import ConnectError, ConnectionClosedError, TimeoutException, TotalTimeout, _core
 from wirehawk.client import AsyncClient, Client, ClientConfig, HTTPVersion, Limits, RetryConfig, SyncClient, Timeout
 from wirehawk.client.interceptor import install_interceptor
 from wirehawk.web import Application, AsyncRequest, AsyncStreamResponse, HTTPFound, Response, StreamResponse
@@ -453,3 +453,28 @@ def test_total_applies_to_a_sync_interceptor_once_it_returns():
             c.get("http://mock.example/")
     with install_interceptor(SlowInterceptor(0.0)), SyncClient(config=config(0.2)) as c:
         assert c.get("http://mock.example/").text == "mocked"
+
+
+FILTERS = pytest.mark.parametrize("options", [{}, {"address_filter": lambda h, a, p: True}], ids=["plain", "filter"])
+
+
+@FILTERS
+def test_a_client_closed_between_connect_retries_sync(refused_port: int, options) -> None:
+    retries = RetryConfig(connect_retries=10, backoff_factor=0.2)
+    c = SyncClient(config=ClientConfig(trust_env=False, retries=retries, **options))
+    closing = threading.Timer(0.1, c.close)
+    closing.start()
+    with pytest.raises(ConnectionClosedError, match="client is closed"):
+        c.get(f"http://127.0.0.1:{refused_port}/")
+    closing.join()
+
+
+@FILTERS
+async def test_a_client_closed_between_connect_retries_async(refused_port: int, options) -> None:
+    retries = RetryConfig(connect_retries=10, backoff_factor=0.2)
+    c = AsyncClient(config=ClientConfig(trust_env=False, retries=retries, **options))
+    request = asyncio.create_task(c.get(f"http://127.0.0.1:{refused_port}/"))
+    await asyncio.sleep(0.1)
+    await c.close()
+    with pytest.raises(ConnectionClosedError, match="client is closed"):
+        await request

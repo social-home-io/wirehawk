@@ -134,6 +134,7 @@ class H3ClientConn final : public QuicConnBase, public ClientConn {
   bool closed_notified_ = false;
   bool goaway_ = false;
   bool closing_req_ = false;
+  bool streams_added_ = false;
   bool reading_ = false;
   std::shared_ptr<const TlsInfo> tls_info_;
   std::string remote_ip_;
@@ -474,8 +475,10 @@ int H3ClientConn::cb_recv_stop_sending(ngtcp2_conn*, int64_t sid, uint64_t, void
 int H3ClientConn::cb_extend_max_local_streams_bidi(ngtcp2_conn*, uint64_t, void* ud) {
   auto* c = C(ud);
   if (c->state_ != State::active) return 0;
+  if (std::exchange(c->streams_added_, true)) return 0;  // once for all that were read together
   auto s = c->self();
   post(c->io_, [s] {
+    s->streams_added_ = false;
     s->open_waiting();
     s->notify_available();
   });
@@ -905,7 +908,7 @@ void H3ClientConn::notify_available() {
   if (usable())
     o->conn_available(this);
   else
-    o->conn_changed(this);
+    o->conn_changed(this, false);
 }
 
 void H3ClientConn::close() {

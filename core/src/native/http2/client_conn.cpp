@@ -98,7 +98,7 @@ class H2ClientConn final : public ClientConn {
   void on_timeout(int32_t id);
   void cancel_stream(int32_t id);
   void notify_available();
-  void notify_changed();
+  void notify_changed(bool fewer);
   void notify_closed();
 
   std::shared_ptr<Transport> t_;
@@ -114,7 +114,8 @@ class H2ClientConn final : public ClientConn {
   bool reading_ = false, writing_ = false, in_ng_ = false;
   bool closed_ = false, goaway_ = false, terminating_ = false, peer_settings_ = false;
   bool closed_notified_ = false;
-  size_t told_capacity_ = 0;  // capacity() at the last SETTINGS
+  size_t told_capacity_ = 0;  // capacity() when the owner heard of the last SETTINGS
+  bool settings_due_ = false, peer_settings_told_ = false;
   Error write_error_;  // nothing more can be sent; reported once the read side ends
 };
 
@@ -339,7 +340,7 @@ void H2ClientConn::on_written(const asio::error_code& ec) {
     t_->stop_sending();
     for (auto& [id, s] : streams_)
       if (s->pr) defer([pr = s->pr] { if (!pr->done()) pr->upload_dropped(); });
-    defer([this] { notify_changed(); });
+    defer([this] { notify_changed(false); });
     run_pending();
     maybe_finish();
     return;
@@ -404,13 +405,13 @@ void H2ClientConn::notify_closed() {
 
 void H2ClientConn::notify_available() {
   if (closed_) return;
-  if (!usable()) return notify_changed();
+  if (!usable()) return notify_changed(false);
   if (auto o = owner.lock()) o->conn_available(this);
 }
 
-void H2ClientConn::notify_changed() {
+void H2ClientConn::notify_changed(bool fewer) {
   if (closed_) return;
-  if (auto o = owner.lock()) o->conn_changed(this);
+  if (auto o = owner.lock()) o->conn_changed(this, fewer);
 }
 
 void H2ClientConn::close() {
@@ -718,7 +719,7 @@ void H2ClientConn::on_stream_close(int32_t id, uint32_t code) {
 }
 
 void H2ClientConn::on_goaway(int32_t last_id, uint32_t code) {
-  goaway_ = true;
+  const bool first = !std::exchange(goaway_, true);
   for (auto& [id, s] : streams_) {
     if (id <= last_id || !s->pr) continue;
     auto pr = s->pr;
@@ -729,16 +730,21 @@ void H2ClientConn::on_goaway(int32_t last_id, uint32_t code) {
     });
   }
   (void)code;
-  defer([this] { notify_changed(); });
+  if (first) defer([this] { notify_changed(false); });
 }
 
 void H2ClientConn::on_settings() {
-  const bool first = !std::exchange(peer_settings_, true);
-  const size_t before = std::exchange(told_capacity_, capacity());
-  if (first)
-    defer([this] { notify_available(); });
-  else if (told_capacity_ != before)
-    defer([this] { notify_changed(); });
+  peer_settings_ = true;
+  if (std::exchange(settings_due_, true)) return;
+  // Once for all that were read together.
+  defer([this] {
+    settings_due_ = false;
+    const size_t before = std::exchange(told_capacity_, capacity());
+    if (!std::exchange(peer_settings_told_, true))
+      notify_available();
+    else if (told_capacity_ != before)
+      notify_changed(told_capacity_ < before);
+  });
 }
 
 // ================================================================ factory
