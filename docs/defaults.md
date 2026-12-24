@@ -1,6 +1,7 @@
 # Safe defaults
 
 Defaults are chosen for internet-facing use; every limit is a config field.
+[`HardenedServerConfig`](security-profile.md) has stricter ones for some of them.
 
 * **Server:** request smuggling defences (no CL+TE, obs-fold, bare CR/LF,
   non-`chunked` transfer codings, HTTP/0.9, `Upgrade` with a body); trailers

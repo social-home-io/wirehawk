@@ -46,6 +46,7 @@ __all__ = [
     "HTTP1Config",
     "HTTP2Config",
     "HTTP3Config",
+    "HardenedServerConfig",
     "ListenConfig",
     "ListenerTLS",
     "SecurityHeadersConfig",
@@ -664,6 +665,30 @@ class ServerConfig:
         # The native side forces TLS 1.3 for QUIC contexts.
         quic = spec.tls.build(server=True, alpn=["h3"], quic=True) if spec.http3 else None
         return ListenerTLS(tcp=tcp, quic=quic)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class HardenedServerConfig(ServerConfig):
+    """A :class:`ServerConfig` with stricter defaults, for a server that faces the internet.
+
+    Only the defaults below differ. A setting you pass wins, and a section
+    such as ``limits`` replaces the one here as a whole. What depends on the
+    deployment or the application stays yours: ``trusted_proxies``,
+    ``public_origin`` and the ``auth``, ``cors`` and ``middlewares`` of the
+    :class:`Application`.
+
+    >>> app = Application(config=HardenedServerConfig(trusted_proxies=["192.0.2.10"]))
+    """
+
+    #: Small bodies: raise ``max_body_size`` for the routes that need more.
+    #: Clients behind a proxy that is not in ``trusted_proxies`` share its connections.
+    limits: ServerLimits = field(
+        default_factory=lambda: ServerLimits(max_body_size=1024 * 1024, max_connections_per_client=100)
+    )
+    #: No web page may open a WebSocket until its origin is listed.
+    websocket: WebSocketConfig = field(default_factory=lambda: WebSocketConfig(allowed_origins=()))
+    security_headers: SecurityHeadersConfig | None = field(default_factory=SecurityHeadersConfig)
+    strict_paths: bool = True
 
 
 @dataclass(frozen=True, slots=True)
