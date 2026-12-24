@@ -300,7 +300,7 @@ call. Use it for a limit that changes, such as the share of one node in a cluste
 (`logins.hit(client, limit=max(1, 100 // nodes))`): the hits counted before stay.
 
 [`LoginProtection`](login-protection) does the following for a login, together
-with bans. By hand, count every attempt *before* the password check and take it back
+with optional bans. By hand, count every attempt *before* the password check and take it back
 if the password was right. Then only failures add up, and many guesses sent at
 once can't all pass while the first is still being checked:
 
@@ -412,6 +412,10 @@ application reports failures with `strike()`, and `AsyncBanMiddleware`, or
 `SyncBanMiddleware` in the `THREADED` mode, answers banned clients with 403.
 Put it first in `middlewares`.
 
+For logins, [`Application(login_protection=...)`](login-protection) does both
+without a middleware. Use the list and the middleware directly for failures of
+another kind.
+
 ::::{tab-set}
 
 :::{tab-item} Async
@@ -493,8 +497,9 @@ the server answers itself never reach the middleware.
 ## Protecting a login
 
 `LoginProtection` combines both for a login: a limit per client network, one per
-account, and bans for networks that go on. It is off until you use it, and it
-checks no credentials: your handler or verifier does, and reports the outcome.
+account, and optionally bans for networks that go on. It is off until you pass
+one to the application, and it checks no credentials: your handler or verifier
+does, and reports the outcome with `request.login_attempt()`.
 
 ::::{tab-set}
 
@@ -504,7 +509,6 @@ checks no credentials: your handler or verifier does, and reports the outcome.
 ```python
 from wirehawk.web import (
     Application,
-    AsyncBanMiddleware,
     AsyncRequest,
     BanList,
     HTTPUnauthorized,
@@ -514,14 +518,13 @@ from wirehawk.web import (
     ServerConfig,
 )
 
-protection = LoginProtection(
-    networks=RateLimiter(20, 15 * 60),
-    accounts=RateLimiter(5, 15 * 60),
-    bans=BanList(strikes=30, window=3600),
-)
 app = Application(
     config=ServerConfig(trusted_proxies=["10.0.0.0/8"]),
-    middlewares=[AsyncBanMiddleware(protection.bans)],
+    login_protection=LoginProtection(
+        networks=RateLimiter(20, 15 * 60),
+        accounts=RateLimiter(5, 15 * 60),
+        bans=BanList(strikes=30, window=3600),
+    ),
 )
 
 
@@ -529,7 +532,7 @@ app = Application(
 async def login(request: AsyncRequest) -> Response:
     form = await request.post()
     user = str(form.get("user", ""))[:200].casefold()
-    with protection.attempt(request, user) as attempt:
+    with request.login_attempt(user) as attempt:
         if not await check_password(user, form.get("password")):
             attempt.failed()
             raise HTTPUnauthorized()
@@ -551,18 +554,16 @@ from wirehawk.web import (
     RateLimiter,
     Response,
     ServerConfig,
-    SyncBanMiddleware,
     SyncRequest,
 )
 
-protection = LoginProtection(
-    networks=RateLimiter(20, 15 * 60),
-    accounts=RateLimiter(5, 15 * 60),
-    bans=BanList(strikes=30, window=3600),
-)
 app = Application(
     config=ServerConfig(trusted_proxies=["10.0.0.0/8"]),
-    middlewares=[SyncBanMiddleware(protection.bans)],
+    login_protection=LoginProtection(
+        networks=RateLimiter(20, 15 * 60),
+        accounts=RateLimiter(5, 15 * 60),
+        bans=BanList(strikes=30, window=3600),
+    ),
 )
 
 
@@ -570,7 +571,7 @@ app = Application(
 def login(request: SyncRequest) -> Response:
     form = request.post()
     user = str(form.get("user", ""))[:200].casefold()
-    with protection.attempt(request, user) as attempt:
+    with request.login_attempt(user) as attempt:
         if not check_password(user, form.get("password")):
             attempt.failed()
             raise HTTPUnauthorized()
@@ -581,17 +582,21 @@ def login(request: SyncRequest) -> Response:
 :::
 ::::
 
+The numbers are examples, and wirehawk has no defaults for them: how many
+mistakes are honest depends on your users, on how many of them share an address,
+and on how many [worker processes](login-protection-workers) count. `networks`
+and `accounts` are required, `bans` is optional.
+
 Entering the block reserves an attempt for `request.client_network` and for the
 account, so parallel guesses can't pass while the first is still being checked.
 If one of the two has none left, it raises `HTTPTooManyRequests`, with the seconds until both
-have one in `Retry-After`. A banned client gets `HTTPForbidden`, also without the
-middleware, which extends the ban to all other routes. A refused attempt counts nowhere.
+have one in `Retry-After`. A banned client gets `HTTPForbidden`. A refused attempt counts nowhere.
 
 What the attempt counts as depends on how it ends:
 
 | | |
 | --- | --- |
-| `attempt.failed()` | The credentials were checked and are wrong. The attempt stays counted, and the network gets a strike. Returns `True` if that banned it: the moment to log or notify. |
+| `attempt.failed()` | The credentials were checked and are wrong. The attempt stays counted, and with `bans` the network gets a strike. Returns `True` if that banned it: the moment to log or notify. |
 | `attempt.succeeded()` | The credentials are right. This attempt is taken back at once; earlier failures and strikes stay. |
 | No outcome | The same, at the end of the block. This is for a challenge to a request without credentials, a directory that can't be reached, a cancellation or any other exception. |
 
@@ -601,7 +606,7 @@ What the attempt counts as depends on how it ends:
 - If the credentials are right but the account may not do something, call
   `succeeded()` and then raise `HTTPForbidden`.
 - An attempt takes one outcome, inside its block. Anything else is a
-  `RuntimeError`. Call `protection.attempt()` again for a second factor.
+  `RuntimeError`. Open another attempt for a [second factor](second-factor).
 - It is a plain `with` in `async def` handlers too: nothing in it waits.
 - Reserve for accounts that don't exist as well, or the answers tell which do.
   Use one spelling per account, as `casefold()` does here, and keep it short.
@@ -610,10 +615,264 @@ What the attempt counts as depends on how it ends:
 - If a cancellation ends the block while a thread still checks the password,
   the attempt is taken back and the outcome of that thread comes too late:
   `failed()` raises there.
+- Without `Application(login_protection=...)`, `request.login_attempt()` raises
+  a `RuntimeError` that says so.
 
 The advice on [limits](rate-limits) and [bans](bans) applies here too: list your
 proxies in `trusted_proxies`, choose `strikes` well above honest mistakes, and
 remember that anyone can use up the attempts of an account.
+
+(ban-scope)=
+### Where bans apply
+
+With `bans`, `ban_scope` says where the application refuses a banned client:
+
+| `ban_scope` | A banned client gets a 403 |
+| --- | --- |
+| `BanScope.APPLICATION` (the default) | On every route, and where no route matches. The application checks it itself: add no ban middleware for these bans. |
+| `BanScope.LOGIN` | Only when it opens a login attempt. Other routes are served. |
+
+```python
+from wirehawk.web import BanList, BanScope, LoginProtection, RateLimiter
+
+protection = LoginProtection(
+    networks=RateLimiter(20, 15 * 60),
+    accounts=RateLimiter(5, 15 * 60),
+    bans=BanList(strikes=30, window=3600),
+    ban_scope=BanScope.LOGIN,
+)
+```
+
+- Without `bans`, the protection only limits: nothing is struck or banned, and
+  `failed()` returns `False`. `ban_scope` without `bans` is a `ValueError`.
+- With `BanScope.APPLICATION`, the check comes after
+  [`strict_forwarded`](strict-forwarded), [`strict_paths`](strict-paths) and
+  CORS preflights, and before every middleware, the
+  [`networks`](route-networks) of the route, `verify` and the handler. The
+  [policy order](policy-order) has the whole list. A request that is refused
+  there reaches none of your code but the `on_response_prepare` hooks, and
+  causes one `banned` [security event](security-events.md).
+- An attempt still looks at the bans when it opens: a ban may have begun while
+  the request was on its way. It refuses with the same 403 and the same single event.
+- A ban middleware with the same `BanList` would check every request twice, so
+  the server refuses to start with one: remove it, or choose `BanScope.LOGIN`.
+  With `BanScope.LOGIN` you may add `AsyncBanMiddleware(protection.bans)` or
+  `SyncBanMiddleware(protection.bans)` yourself, for example behind a
+  middleware of your own that has to see banned clients too.
+- While no client is banned, the check of every request is one comparison.
+  Otherwise it costs about what the middleware does.
+- As with the middleware, a client in `exempt` or a proxy in `trusted_proxies`
+  is never refused, and WebSockets and responses under way continue.
+- The bans stay yours: [store them](storing-bans) through
+  `app.login_protection.bans`, and lift one with its `unban()`.
+
+### In a verifier
+
+`AuthConfig.verify` gets the request, so it opens attempts the same way. Tokens
+name no account: pass `None`, and only the network is limited and struck.
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+from wirehawk.web import (
+    Application,
+    AsyncRequest,
+    AuthConfig,
+    BanList,
+    LoginProtection,
+    RateLimiter,
+    RequestKey,
+)
+
+USER = RequestKey("user", str)
+
+
+async def verify(request: AsyncRequest) -> str | None:
+    scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+    if scheme.lower() != "bearer":
+        return None  # no credentials: a challenge, and nothing to count
+    with request.login_attempt(None) as attempt:
+        user = await find_user(token)  # yours: look up a hash of the token
+        if user is None:
+            attempt.failed()
+        else:
+            attempt.succeeded()
+    return user
+
+
+app = Application(
+    auth=AuthConfig(principal=USER, verify=verify, challenges=['Bearer realm="api"']),
+    login_protection=LoginProtection(
+        networks=RateLimiter(100, 15 * 60),
+        accounts=RateLimiter(5, 15 * 60),  # for logins with a user name
+        bans=BanList(strikes=300, window=3600),
+    ),
+)
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk.web import (
+    Application,
+    AuthConfig,
+    BanList,
+    LoginProtection,
+    RateLimiter,
+    RequestKey,
+    SyncRequest,
+)
+
+USER = RequestKey("user", str)
+
+
+def verify(request: SyncRequest) -> str | None:
+    scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+    if scheme.lower() != "bearer":
+        return None  # no credentials: a challenge, and nothing to count
+    with request.login_attempt(None) as attempt:
+        user = find_user(token)  # yours: look up a hash of the token
+        if user is None:
+            attempt.failed()
+        else:
+            attempt.succeeded()
+    return user
+
+
+app = Application(
+    auth=AuthConfig(principal=USER, verify=verify, challenges=['Bearer realm="api"']),
+    login_protection=LoginProtection(
+        networks=RateLimiter(100, 15 * 60),
+        accounts=RateLimiter(5, 15 * 60),  # for logins with a user name
+        bans=BanList(strikes=300, window=3600),
+    ),
+)
+```
+
+:::
+::::
+
+wirehawk doesn't wrap `verify` in an attempt by itself: only your code knows
+which requests carry credentials and what names the account. The limit per
+network also bounds how many tokens of one network are checked at the same time,
+since each check reserves an attempt until it is done. Set it above that.
+
+(second-factor)=
+### A second factor
+
+A code with six digits needs a stricter limit per account than a password. Make
+a second `LoginProtection` for it that shares `networks` and `bans` with the
+application's and has `accounts` of its own, and keep it in the application's state:
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+from wirehawk.web import (
+    Application,
+    AppKey,
+    AsyncRequest,
+    BanList,
+    HTTPUnauthorized,
+    LoginProtection,
+    RateLimiter,
+    Response,
+)
+
+CODES: AppKey[LoginProtection] = AppKey("codes")
+
+passwords = LoginProtection(
+    networks=RateLimiter(20, 15 * 60),
+    accounts=RateLimiter(5, 15 * 60),
+    bans=BanList(strikes=30, window=3600),
+)
+app = Application(login_protection=passwords)
+app[CODES] = LoginProtection(
+    networks=passwords.networks,
+    accounts=RateLimiter(3, 15 * 60),
+    bans=passwords.bans,
+)
+
+
+@app.post("/login/code")
+async def code(request: AsyncRequest) -> Response:
+    user = await pending_login(request)  # yours: who passed the password check
+    form = await request.post()
+    with request.app[CODES].attempt(request, user) as attempt:
+        if not await check_code(user, form.get("code")):
+            attempt.failed()
+            raise HTTPUnauthorized()
+        attempt.succeeded()
+    return Response(text="welcome")
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk.web import (
+    Application,
+    AppKey,
+    BanList,
+    HTTPUnauthorized,
+    LoginProtection,
+    RateLimiter,
+    Response,
+    SyncRequest,
+)
+
+CODES: AppKey[LoginProtection] = AppKey("codes")
+
+passwords = LoginProtection(
+    networks=RateLimiter(20, 15 * 60),
+    accounts=RateLimiter(5, 15 * 60),
+    bans=BanList(strikes=30, window=3600),
+)
+app = Application(login_protection=passwords)
+app[CODES] = LoginProtection(
+    networks=passwords.networks,
+    accounts=RateLimiter(3, 15 * 60),
+    bans=passwords.bans,
+)
+
+
+@app.post("/login/code")
+def code(request: SyncRequest) -> Response:
+    user = pending_login(request)  # yours: who passed the password check
+    form = request.post()
+    with request.app[CODES].attempt(request, user) as attempt:
+        if not check_code(user, form.get("code")):
+            attempt.failed()
+            raise HTTPUnauthorized()
+        attempt.succeeded()
+    return Response(text="welcome")
+```
+
+:::
+::::
+
+- `protection.attempt(request, account)` is what `request.login_attempt(account)`
+  calls on the application's protection, with the same outcomes.
+- Wrong codes and wrong passwords count against the same network and strike the
+  same `BanList`, so the application refuses a client that either one got banned.
+- The `ban_scope` of a protection matters only for the one that the application
+  owns. Any other one refuses its own attempts for a ban.
+- The same works without an application-wide protection at all: keep a
+  `LoginProtection` wherever you like, call its `attempt()`, and add a
+  [ban middleware](bans) for its bans if the other routes should refuse them too.
+
+(login-protection-workers)=
+### Several workers and restarts
 
 :::{note}
 `RateLimiter`, `BanList` and `LoginProtection` live in the memory of one process. With several
@@ -621,6 +880,19 @@ remember that anyone can use up the attempts of an account.
 forgets everything, unless the application [stores the bans](storing-bans). Their methods never block, and async and blocking handlers
 can share an instance.
 :::
+
+With `WorkersConfig.processes` above 1 and a `login_protection`, the server logs
+one warning on `wirehawk.web` when it starts, before it forks:
+
+```text
+Application(login_protection=...) counts in the memory of each of the 4 worker processes (WorkersConfig.processes): a client can get up to 4 times each limit and number of strikes, and a ban applies in the worker that imposed it. Nothing was adjusted: set the limits with that in mind, or let one process answer the logins
+```
+
+The limits are never changed for you: which worker gets a connection is up to
+the kernel, so dividing them would refuse some clients early without bounding
+the others. Decide for your deployment: set the limits lower, keep bans
+[in a store](storing-bans) that each worker reads at its start, or run the
+logins in one process. wirehawk has no shared storage for the counters.
 
 (storing-bans)=
 ### Storing bans

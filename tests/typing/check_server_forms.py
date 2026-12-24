@@ -38,6 +38,7 @@ from wirehawk.web import (
     AsyncWebSocket,
     BanList,
     BanMiddleware,
+    BanScope,
     BodyPartReader,
     BodyReader,
     BoundAddress,
@@ -173,6 +174,33 @@ def sync_login(request: SyncRequest, protection: LoginProtection) -> None:
     with protection.attempt(request, None) as attempt:
         assert_type(attempt, LoginAttempt)
         attempt.succeeded()
+
+
+def application_login(networks: RateLimiter, accounts: RateLimiter, bans: BanList) -> Application:
+    limits_only = LoginProtection(networks=networks, accounts=accounts)
+    assert_type(limits_only.bans, BanList | None)
+    assert_type(limits_only.ban_scope, BanScope | None)
+    LoginProtection(networks=networks, accounts=accounts, bans=bans, ban_scope="login")  # type: ignore[arg-type]
+    protection = LoginProtection(networks=networks, accounts=accounts, bans=bans, ban_scope=BanScope.LOGIN)
+    Application(login_protection=bans)  # type: ignore[arg-type]
+    app = Application(login_protection=protection)
+    assert_type(app.login_protection, LoginProtection | None)
+    return app
+
+
+async def async_application_login(request: AsyncRequest) -> None:
+    with request.login_attempt("ada") as attempt:
+        assert_type(attempt, LoginAttempt)
+        assert_type(attempt.failed(), bool)
+    await request.login_attempt("ada")  # type: ignore[misc]
+
+
+def sync_application_login(request: SyncRequest, either: Request) -> None:
+    with request.login_attempt(None) as attempt:
+        assert_type(attempt, LoginAttempt)
+        attempt.succeeded()
+    assert_type(either.login_attempt(("tenant", "ada")), LoginAttempt)
+    request.login_attempt()  # type: ignore[call-arg]
 
 
 Application(middlewares=[AsyncBanMiddleware(BanList()), SyncBanMiddleware(BanList())])
