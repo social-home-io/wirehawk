@@ -6,7 +6,8 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   non-`chunked` transfer codings, HTTP/0.9, `Upgrade` with a body); trailers
   never merge into request headers; Host / `:authority` syntax checked and
   `request.secure` taken from the transport; `X-Forwarded-For` believed only
-  from [`trusted_proxies`](behind-a-reverse-proxy), by default from nobody; header, body-read, h2c-sniff,
+  from [`trusted_proxies`](behind-a-reverse-proxy), by default from nobody, and
+  `X-Forwarded-Proto` and `X-Forwarded-Host` only if you [turn that on](public-origin); header, body-read, h2c-sniff,
   write and keep-alive timeouts; HTTP/2 rapid-reset, CONTINUATION and
   SETTINGS flood limits; at most 10,000 connections per process by default
   (`ServerLimits.max_connections`, TCP and QUIC together, counting handshakes

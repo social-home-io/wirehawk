@@ -18,7 +18,7 @@ from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocketConfig
 
 from ._channel import AsyncChannel, SyncChannel
 from ._fields import check_timeout
-from ._forwarded import client_ip
+from ._forwarded import client_ip, forwarded_host, forwarded_scheme, origin_of, passed_hops, peer_ip
 from .exceptions import HTTPBadRequest, HTTPUnsupportedMediaType
 from .forms import FormData
 from .keys import RequestKey, RequestState
@@ -243,6 +243,70 @@ class Request:
             return URL._for_request(self.scheme, self.host, self._channel.exchange.target)
         except InvalidRequestError as exc:
             raise HTTPBadRequest(text="invalid Host or request target") from exc
+
+    @property
+    def public_url(self) -> URL:
+        """The request's URL as the client sees it: :attr:`public_origin` with the path and query as received.
+
+        The client chooses the path, as in :attr:`url`. Raises as
+        :attr:`public_origin` does.
+        """
+        scheme, authority = self._public_authority()
+        try:
+            url = URL._for_request(scheme, authority, self._channel.exchange.target)
+        except InvalidRequestError as exc:
+            raise HTTPBadRequest(text="invalid Host or request target") from exc
+        if not url.host:  # HTTP/1.0, or an empty Host
+            raise HTTPBadRequest(text="no Host")
+        return url
+
+    @property
+    def public_origin(self) -> str:
+        """The origin the client uses, for absolute links: ``"https://app.example"``, without a trailing slash.
+
+        ``ServerConfig.public_origin`` if it is set. Otherwise that of
+        :attr:`scheme` and :attr:`host`, which with
+        ``ServerConfig.forwarded_origin`` a trusted proxy's
+        ``X-Forwarded-Proto`` and ``X-Forwarded-Host`` replace.
+
+        Raises :class:`HTTPBadRequest` (the peer gets a 400) if one of these
+        headers is a list, repeated or invalid, if the request passed fewer
+        proxies than ``ServerConfig.proxy_hops``, or if there is no valid
+        host. Unless ``ServerConfig.public_origin`` is set, a client that
+        reaches the server directly chooses the host.
+        """
+        return self.app.config.public_origin or origin_of(self.public_url)
+
+    def _public_authority(self) -> tuple[str, str]:
+        """The scheme and host of :attr:`public_origin`; the host may still be an invalid ``Host``."""
+        config = self.app.config
+        if config.public_origin is not None:
+            scheme, _, authority = config.public_origin.partition("://")
+            return scheme, authority
+        scheme, authority = self.scheme, self.host
+        if not config.forwarded_origin:
+            return scheme, authority
+        trusted = cast("Sequence[IPv4Network | IPv6Network]", config.trusted_proxies)
+        peer = self._channel.exchange.remote[0]
+        protos = self.headers.get_all("x-forwarded-proto")
+        hosts = self.headers.get_all("x-forwarded-host")
+        if not (protos or hosts) or not any(peer_ip(peer) in network for network in trusted):
+            return scheme, authority
+        hops = config.proxy_hops
+        if hops is not None and passed_hops(peer, self.headers.get_all("x-forwarded-for"), trusted, hops) < hops:
+            # It did not come through the outermost proxy, which replaces what clients send.
+            raise HTTPBadRequest(text="the request passed fewer proxies than expected")
+        if protos:
+            proto = forwarded_scheme(protos)
+            if proto is None:
+                raise HTTPBadRequest(text="invalid X-Forwarded-Proto")
+            scheme = proto
+        if hosts:
+            host = forwarded_host(hosts)
+            if host is None:
+                raise HTTPBadRequest(text="invalid X-Forwarded-Host")
+            authority = host
+        return scheme, authority
 
     @property
     def http_version(self) -> str:
