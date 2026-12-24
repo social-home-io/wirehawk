@@ -245,7 +245,9 @@ async def test_a_server_that_takes_something_just_in_time_async(slow_server: Cal
 
 @pytest.fixture
 def half_stuck_server() -> Iterator[str]:
-    """HTTP/2: takes what is sent to /moving, slowly, and next to nothing of other uploads. Accepts one connection."""
+    """HTTP/2: takes uploads slowly, but next to nothing of /stuck, and of /moving only once /stuck is there.
+
+    Accepts one connection."""
     over = threading.Event()
 
     def run() -> None:
@@ -255,12 +257,21 @@ def half_stuck_server() -> Iterator[str]:
             h2.initiate_connection()
             h2.increment_flow_control_window(1 << 30)
             conn.sendall(h2.data_to_send())
-            body: dict[int, int] = {}  # of /moving
+            body: dict[int, int] = {}  # not of /stuck
+            waiting: list[int] = []
+            stuck = False
             for data in slowly(conn, 20):
                 for event in h2.receive_data(data):
-                    if isinstance(event, RequestReceived) and dict(event.headers)[b":path"] == b"/moving":
-                        body[event.stream_id] = 0
-                        h2.increment_flow_control_window(64 * MIB, event.stream_id)
+                    if isinstance(event, RequestReceived):
+                        path = dict(event.headers)[b":path"]
+                        if path == b"/stuck":
+                            stuck = True  # what it may send is not behind the whole body of /moving
+                        else:
+                            body[event.stream_id] = 0
+                            waiting.append(event.stream_id)
+                        if stuck or path not in (b"/stuck", b"/moving"):
+                            while waiting:
+                                h2.increment_flow_control_window(64 * MIB, waiting.pop())
                     elif isinstance(event, DataReceived) and event.stream_id in body:
                         body[event.stream_id] += len(event.data)
                     elif isinstance(event, StreamEnded):
@@ -305,6 +316,33 @@ async def test_a_stuck_upload_next_to_a_moving_one_async(half_stuck_server: str)
             await c.post(half_stuck_server + "/stuck", content=bytes(MIB))
         assert not moving.done()
         assert (await moving).content == b"%d" % MOVING
+
+
+def test_the_end_of_an_upload_waits_behind_another_one_sync(half_stuck_server: str) -> None:
+    """All of its data was taken, but not what tells the server that this was all."""
+    with SyncClient(config=HTTP_2, timeout=LIMITS) as c, ThreadPoolExecutor(1) as threads:
+        others = []
+
+        def body() -> Iterator[bytes]:
+            yield bytes(65536)
+            others.append(threads.submit(c.post, half_stuck_server + "/other", content=bytes(SMALL)))
+            time.sleep(0.3)  # it is in the socket
+
+        assert c.post(half_stuck_server + "/pieces", content=body()).content == b"65536"
+        assert others[0].result().content == b"%d" % SMALL
+
+
+async def test_the_end_of_an_upload_waits_behind_another_one_async(half_stuck_server: str) -> None:
+    async with AsyncClient(config=HTTP_2, timeout=LIMITS) as c:
+        others = []
+
+        async def body() -> AsyncIterator[bytes]:
+            yield bytes(65536)
+            others.append(asyncio.create_task(c.post(half_stuck_server + "/other", content=bytes(SMALL))))
+            await asyncio.sleep(0.3)
+
+        assert (await c.post(half_stuck_server + "/pieces", content=body())).content == b"65536"
+        assert (await others[0]).content == b"%d" % SMALL
 
 
 def wakeups() -> int:

@@ -104,11 +104,28 @@ void test_the_pace_goes_back() {
   CHECK_EQ(asked, 1);
 }
 
+// What the peer took before somebody with a shorter timeout came doesn't count for them.
+void test_a_shorter_timeout_joins() {
+  Connection c;
+  std::string events;
+  double timeout = 3600;
+  TakenWatch watch(*c.t, [&](uint64_t) { events += 'm'; }, [&](uint64_t) { return timeout; });
+  watch.start(timeout);
+  c.take(1 << 20);
+  c.turn(1);
+  CHECK_EQ(events, "");
+  watch.start(timeout = 0.08);
+  events += 'j';
+  c.turn(100);
+  CHECK_EQ(events, "mj");
+}
+
 }  // namespace
 
 int main() {
   test_it_looks_while_somebody_waits();
   test_one_more_look();
   test_the_pace_goes_back();
+  test_a_shorter_timeout_joins();
   return finish_tests("test_taken_watch");
 }

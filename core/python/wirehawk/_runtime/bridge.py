@@ -55,7 +55,10 @@ async def wait_kept[T](fut: asyncio.Future[T]) -> T:
             raise
         finally:
             fut.remove_done_callback(wake)
-    return fut.result()
+    try:
+        return fut.result()
+    finally:
+        del fut  # it holds the error, whose traceback holds this frame
 
 
 def _mark_retrieved(fut: asyncio.Future[Any]) -> None:

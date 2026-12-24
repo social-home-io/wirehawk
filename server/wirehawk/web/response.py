@@ -24,6 +24,7 @@ from wirehawk.http.cookies import SameSite, SetCookie
 from wirehawk.json import JSONCodec, default_codec
 
 from ._fields import check_timeout
+from .cors import cors_policy
 from .exceptions import HTTPNotFound, HTTPRequestRangeNotSatisfiable
 
 if TYPE_CHECKING:
@@ -248,7 +249,7 @@ class StreamResponse:
         return items
 
     def _head(self, request: Request) -> list[tuple[str, str]]:
-        """The headers to send as the answer to ``request``: with the security preset's missing ones, if it is on.
+        """The headers to send as the answer to ``request``: with security and CORS policies applied.
 
         They are not stored on the response, which other requests may share.
         """
@@ -256,7 +257,8 @@ class StreamResponse:
         preset = request.app.config.security_headers
         if preset is not None:
             items += preset._missing(items)
-        return items
+        cors = cors_policy(request)
+        return items if cors is None else cors._apply(request, items)
 
     # ------------------------------------------------------------ on_response_prepare
     def _hooks_failed(self, request: Request) -> bool:
@@ -832,6 +834,8 @@ class FileResponse(StreamResponse):
         except asyncio.CancelledError:
             preparing.add_done_callback(_discard_prepared)
             raise
+        finally:
+            del preparing  # it holds the error, whose traceback holds this frame
         try:
             self.status = plan.status
             prep = request.app._response_prepare
@@ -938,9 +942,12 @@ class _ExecutorFile:
         # A cancelled response must defer close until the outstanding read ends.
         task = self._loop.create_task(self._reader.read(n))
         self._pending = task
-        chunk = await asyncio.shield(task)
-        self._pending = None
-        return chunk
+        try:
+            return await asyncio.shield(task)
+        finally:
+            if task.done():
+                self._pending = None
+            del task  # it holds the error, whose traceback holds this frame
 
     async def close(self) -> None:
         f, self._file = self._file, None

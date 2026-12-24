@@ -53,7 +53,13 @@ def _read_failed(channel: AsyncChannel | SyncChannel, exc: BaseException) -> Non
 
 
 class AsyncChannel:
-    """Exchange operations completing on the event loop."""
+    """Exchange operations completing on the event loop.
+
+    Each method deletes its future at the end. The future holds the error, and
+    the error's traceback the method's frame and those of its callers: the
+    request would stay until the garbage collector runs. An HTTP/3 client gets
+    the stream back only when the exchange is released.
+    """
 
     __slots__ = (
         "_bridge",
@@ -115,7 +121,10 @@ class AsyncChannel:
             # A concurrent read: let the native side report it.
             other: asyncio.Future[bytes] = self._loop.create_future()
             self._ex.read(self._native, other)
-            return await other
+            try:
+                return await other
+            finally:
+                del other
         fut = self._pending_read
         if fut is None:
             fut = self._pending_read = self._loop.create_future()
@@ -137,6 +146,7 @@ class AsyncChannel:
             raise
         finally:
             self._reading = False
+            del fut
         self._pending_read = None
         return chunk
 
@@ -151,19 +161,20 @@ class AsyncChannel:
             if self._ex.version == "2":
                 self.aborted = True  # native reset or peer close, no error page
             raise
+        finally:
+            del fut
         return True
 
     async def write(self, data: bytes) -> None:
         fut: asyncio.Future[None] = self._loop.create_future()
         self._ex.write(data, self._native, fut)
-        await self._sent(fut)
-
-    async def _sent(self, fut: asyncio.Future[None]) -> None:
         try:
             await fut
         except ConnectionClosedError as exc:
             _lost(self, exc)
             raise
+        finally:
+            del fut
 
     @property
     def can_send_file(self) -> bool:
@@ -180,7 +191,13 @@ class AsyncChannel:
         fut: asyncio.Future[None] = self._loop.create_future()
         if not self._ex.respond_file(status, headers, file, self._native, fut, write_timeout):
             return False
-        await self._sent(fut)
+        try:
+            await fut
+        except ConnectionClosedError as exc:
+            _lost(self, exc)
+            raise
+        finally:
+            del fut
         self.finished = True
         return True
 
@@ -206,19 +223,30 @@ class AsyncChannel:
         except WirehawkError:
             self.aborted = True
             raise
+        finally:
+            del fut
         self.aborted |= not self.finished
         return True
 
     async def finish(self, trailers: HeaderList | None = None) -> None:
         fut: asyncio.Future[None] = self._loop.create_future()
         self._ex.finish(trailers or [], self._native, fut)
-        await self._sent(fut)
+        try:
+            await fut
+        except ConnectionClosedError as exc:
+            _lost(self, exc)
+            raise
+        finally:
+            del fut
         self.finished = True
 
     async def accept_websocket(self, headers: HeaderList, options: _core.WsOptions) -> _core.WebSocket:
         fut: asyncio.Future[_core.WebSocket] = self._loop.create_future()
         self._ex.accept_websocket(headers, options, self._native, fut)
-        return await fut
+        try:
+            return await fut
+        finally:
+            del fut
 
     def abort(self, connection: bool = False) -> None:
         self.aborted = True
