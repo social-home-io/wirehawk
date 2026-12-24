@@ -49,7 +49,7 @@ with app.update_routes() as update:
     assert_type(update.add_route("GET", "/s", sync_handler, permissions=["read"]), Route)
     assert_type(update.add_view("/view", Async), Route)
     assert_type(update.add_view("/sync-view", Sync), Route)
-    assert_type(update.add_static("/files", "files", index=None), Route)
+    assert_type(update.add_static("/files", "files", index=None, cache_control="no-cache"), Route)
     assert_type(update.add_routes(RouteTableDef()), None)
     assert_type(update.remove(app.router.named("old")), None)
     assert_type(update.added, tuple[Route, ...])
