@@ -1,10 +1,12 @@
 // WebSocket keepalive: a pong that arrives after the ping timer expired, but
 // before its callback runs (the I/O thread was busy), and pings that wait
 // behind a write the peer does not take. The write timeout of such a write.
-// The end of a relay whose peer takes our close frame late.
+// The end of a relay whose peer takes our close frame late. What a session
+// that ended lets go of, and its use after that.
 #include <future>
 
 #include "proxy/ws_relay.hpp"
+#include "test_alloc_fail.hpp"
 #include "test_h2_common.hpp"
 #include "websocket/websocket.hpp"
 
@@ -35,6 +37,7 @@ class FakeStream final : public ByteStream {
     std::memcpy(buf_.data(), data.data(), data.size());
     std::exchange(read_, {})({}, data.size());
   }
+  void forget_read() { read_ = {}; }
   void lose_read() { std::exchange(read_, {})(asio::error::connection_reset, 0); }
   void read_some(asio::mutable_buffer buf, IoCallback cb) override {
     buf_ = asio::buffer(buf);
@@ -47,6 +50,7 @@ class FakeStream final : public ByteStream {
     }
     writes.push_back(joined(bufs));
     if (hold) {
+      CHECK(!write_);  // one at a time
       held_ = bufs;
       write_ = std::move(cb);
       return;
@@ -458,9 +462,420 @@ void test_a_relay_ends_after_the_answer_was_written(bool server_side, bool taken
   CHECK_EQ(r.b->close_code(), 4001);
 }
 
+// The messages `from` up to `to` (one character each) of a client.
+std::string burst(int from, int to) {
+  std::string s;
+  for (int i = from; i < to; ++i) (s += kMaskedText.substr(0, 6)) += static_cast<char>('0' + i);
+  return s;
+}
+
+// `peer` was sent the messages of burst(0, n) and then a close frame.
+void check_burst_and_close(const FakeStream& peer, int n) {
+  std::string got;
+  for (auto& w : peer.writes) got += w;
+  size_t at = 0;
+  for (int i = 0; i < n; ++i, at += 7) {  // masked: 2 bytes, the key, the payload
+    CHECK(at + 7 <= got.size());
+    if (at + 7 > got.size()) return;
+    CHECK_EQ(int(static_cast<uint8_t>(got[at])), 0x81);
+    CHECK_EQ(int(static_cast<char>(got[at + 6] ^ got[at + 2])), '0' + i);
+  }
+  CHECK_EQ(got.size(), at + 8);
+  if (at < got.size()) CHECK_EQ(int(static_cast<uint8_t>(got[at])), 0x88);
+}
+
+// One side sends more than the other takes, then closes and lets go of its I/O
+// thread. What it left follows in order, one write at a time.
+void test_a_relay_of_a_backlog_after_the_end(bool lets_go) {
+  Relayed r(kNever);
+  if (lets_go) r.a.ws->set_keepalive(std::make_shared<int>());
+  r.peer->hold = true;
+  auto turns = [&] {  // no call is inline on a loop that the test runs: each message takes a turn
+    for (int i = 0; i < 50; ++i) r.a.turn();
+  };
+  r.a.stream->feed(burst(0, 32));  // the relay pauses
+  turns();
+  CHECK(r.a.stream->reading());
+  r.a.stream->feed(burst(32, 40) + std::string(kMaskedBye));
+  turns();
+  CHECK(r.a.ws->closed());
+  std::weak_ptr<FakeStream> stream = r.a.stream;
+  CHECK_EQ(stream.use_count(), lets_go ? 1 : 2);
+  for (int i = 0; i < 10 && r.peer->writing(); ++i) {
+    r.peer->complete();
+    turns();
+  }
+  check_burst_and_close(*r.peer, 40);
+}
+
+// A server's session `a` joined to a client's `b`, each with an I/O thread. Writes to b's peer wait for take().
+struct TwoThreads {
+  std::shared_ptr<Engine> engine = Engine::create(2);
+  std::shared_ptr<FakeStream> stream = std::make_shared<FakeStream>(engine->at(0));
+  std::shared_ptr<FakeStream> peer = std::make_shared<FakeStream>(engine->at(1));
+  std::shared_ptr<WebSocket> a, b;
+  std::weak_ptr<int> held;  // by a, until it lets go of its thread
+  std::atomic<int> done{0};
+
+  TwoThreads() {
+    WsOptions opts;
+    opts.ping_interval = opts.write_timeout = 0;
+    opts.close_timeout = kNever;
+    a = WebSocket::create(stream, opts, "");
+    opts.is_client = true;
+    b = WebSocket::create(peer, opts, "");
+    auto keepalive = std::make_shared<int>();
+    held = keepalive;
+    a->set_keepalive(std::move(keepalive));
+    peer->hold = true;
+    a->start();
+    b->start();
+    relay_websockets(a, b, [this] { ++done; });
+    settle();
+  }
+  ~TwoThreads() {
+    b->abort();
+    settle();
+    take();
+    CHECK_EQ(done.load(), 1);
+  }
+  void on_loop(int thread, std::function<void()> f) {
+    std::promise<void> ran;
+    asio::post(engine->at(thread).context(), [&] {
+      f();
+      ran.set_value();
+    });
+    ran.get_future().wait();
+  }
+  void settle() {
+    for (int i = 0; i < 20; ++i) on_loop(i % 2, [] {});
+  }
+  void feed(std::string data) {
+    on_loop(0, [&] { stream->feed(data); });
+  }
+  void take() {
+    on_loop(1, [&] {
+      if (peer->writing()) peer->complete();
+    });
+    settle();
+  }
+  void wait_for_release() {
+    for (const auto end = Clock::now() + kGuard; !held.expired() && Clock::now() < end;)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(held.expired());
+  }
+};
+
+// The first I/O thread is gone while messages from it still wait for the second
+// one. What that one then sends itself comes after them.
+void test_a_relay_between_two_threads_keeps_the_order() {
+  TwoThreads r;
+  r.feed(burst(0, 1));
+  r.settle();
+  std::promise<void> go;
+  asio::post(r.engine->at(1).context(), [&] {  // busy meanwhile, then its write is over
+    go.get_future().wait();
+    CHECK(r.peer->writing());
+    r.peer->complete();
+  });
+  r.feed(burst(1, 32));  // the relay pauses
+  r.feed(burst(32, 40) + std::string(kMaskedBye));
+  r.wait_for_release();
+  go.set_value();
+  r.settle();
+  for (int i = 0; i < 20; ++i) r.take();
+  r.on_loop(1, [&] { check_burst_and_close(*r.peer, 40); });
+}
+
+// Our side stops while the relay is paused: the other peer is told before the connection to it is cut.
+void test_a_relay_that_stops_says_so_first() {
+  TwoThreads r;
+  // One message as large as the relay's limit: it pauses, and all it has to send is in one write.
+  r.feed(std::string("\x82\xff\0\0\0\0\0\x04\0\0\0\0\0\0", 14));
+  for (int i = 0; i < 64; ++i) r.feed(std::string(4096, 'x'));
+  r.settle();
+  r.a->interrupt_receive();
+  r.a->abort();
+  r.wait_for_release();
+  r.take();
+  r.on_loop(1, [&] {
+    const std::string& last = r.peer->writes.back();
+    CHECK_EQ(last.size(), 8u);
+    if (last.size() != 8) return;
+    CHECK_EQ(int(static_cast<uint8_t>(last[0])), 0x88);
+    CHECK_EQ((static_cast<uint8_t>(last[6] ^ last[2]) << 8) + static_cast<uint8_t>(last[7] ^ last[3]), 1001);
+  });
+  CHECK(r.b->closed());
+}
+
+// What follows a close frame is ignored: a second one, or bytes that are no frame.
+void test_nothing_counts_after_a_close_frame() {
+  Session s(0, kNever);
+  s.stream->hold = true;
+  s.ws->send(WsMessage::text, Payload::from_string("stalled"), nullptr);
+  s.turn();
+  s.stream->feed(std::string(kMaskedBye) + std::string("\x88\x82\0\0\0\0\x03\xe8\xff\xff", 10));
+  s.turn();
+  CHECK_EQ(s.ws->close_code(), 4001);
+  CHECK(!s.ws->closed());  // our answer waits
+  CHECK(s.stream->reading());
+  if (s.stream->reading()) s.stream->feed(kMaskedBye);
+  s.stream->complete();
+  s.turn();
+  CHECK_EQ(s.stream->writes.size(), 2u);
+  if (s.stream->writing()) s.stream->complete();
+  s.turn();
+  CHECK(s.ws->closed());
+  CHECK_EQ(s.ws->close_code(), 4001);
+  CHECK(!s.ws->failure());
+}
+
+// The application keeps a session: when it has ended, the engine goes, and
+// with it the stream. But not before what the stream still has to report.
+void test_an_ended_session_releases_its_engine() {
+  auto engine = Engine::create(1);
+  std::weak_ptr<Engine> alive = engine;
+  auto stream = std::make_shared<FakeStream>(engine->at(0));
+  std::weak_ptr<FakeStream> peer = stream;
+  stream->hold = true;
+  WsOptions opts;
+  opts.ping_interval = 0;
+  auto ws = WebSocket::create(stream, opts, "");
+  ws->set_keepalive(engine);
+  ws->start();
+  auto on_loop = [&](std::function<void()> f) {
+    std::promise<void> done;
+    asio::post(engine->at(0).context(), [&] {
+      f();
+      done.set_value();
+    });
+    done.get_future().wait();
+  };
+  ws->send(WsMessage::text, Payload::from_string("x"), nullptr);
+  on_loop([&] { stream->feed(kMaskedText); });
+  on_loop([&] { stream->feed(kMaskedText); });
+  ws->abort();
+  for (int i = 0; i < 5; ++i) on_loop([] {});
+  CHECK(ws->closed());
+  CHECK_EQ(peer.use_count(), 2);  // the write is not over: the session still needs all of it
+  on_loop([&] { stream->complete(asio::error::operation_aborted); });
+  for (int i = 0; i < 5; ++i) on_loop([] {});
+  CHECK_EQ(peer.use_count(), 1);
+  stream.reset();
+
+  // Calls while the engine goes, from several threads: each gets its answer.
+  constexpr int kThreads = 4, kCalls = 2000;
+  std::atomic<int> refused{0}, messages{0}, ends{0};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < kThreads; ++t)
+    threads.emplace_back([&] {
+      for (int i = 0; i < kCalls; ++i) {
+        ws->send(WsMessage::text, Payload::from_string("x"), [&](Error e) { refused += bool(e); });
+        ws->receive([&](WsMessage m) { ++(m.type == WsMessage::text ? messages : ends); });
+      }
+    });
+  engine.reset();
+  for (auto& t : threads) t.join();
+  for (const auto end = Clock::now() + kGuard; !alive.expired() && Clock::now() < end;)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  CHECK(alive.expired());
+  CHECK_EQ(refused.load(), kThreads * kCalls);
+  CHECK_EQ(messages.load(), 2);
+  CHECK_EQ(messages.load() + ends.load(), kThreads * kCalls);
+
+  // As before: a message put back comes first, then the end again.
+  std::vector<int> got;
+  auto take = [&] { ws->receive([&](WsMessage m) { got.push_back(m.type); }); };
+  WsMessage back;
+  back.type = WsMessage::binary;
+  ws->unreceive(std::move(back));
+  take();
+  take();
+  bool closed_ok = false;
+  ws->close(1000, "", [&](Error e) { closed_ok = !e; });
+  CHECK(closed_ok);
+  ws->interrupt_receive();
+  take();
+  CHECK((got == std::vector<int>{WsMessage::binary, WsMessage::close, WsMessage::closing}));
+  // A relay of it is over at once.
+  int done = 0;
+  relay_websockets(ws, ws, [&] { ++done; });
+  CHECK_EQ(done, 1);
+}
+
+// Sessions end while other threads use them: no call is lost between the I/O
+// thread and the time after it.
+void test_calls_race_with_the_release() {
+  for (int round = 0; round < 200; ++round) {
+    auto engine = Engine::create(1);
+    WsOptions opts;
+    opts.ping_interval = 0;
+    auto ws = WebSocket::create(std::make_shared<FakeStream>(engine->at(0)), opts, "");
+    ws->set_keepalive(std::move(engine));
+    ws->start();
+    constexpr int kThreads = 3, kCalls = 50;
+    std::atomic<int> answered{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t)
+      threads.emplace_back([&, t] {
+        for (int i = 0; i < kCalls; ++i) {
+          if (t == 0 && i == kCalls / 2) ws->abort();
+          ws->send(WsMessage::text, Payload::from_string("x"), [&](Error) { ++answered; });
+        }
+      });
+    for (auto& t : threads) t.join();
+    for (const auto end = Clock::now() + kGuard; answered < kThreads * kCalls && Clock::now() < end;)
+      std::this_thread::sleep_for(std::chrono::microseconds(50));
+    CHECK_EQ(answered.load(), kThreads * kCalls);
+  }
+  CHECK(Engine::wait_deferred_deletes(kGuard));
+}
+
+// Each thread's calls keep their order while the session lets go.
+void test_calls_keep_their_order_during_the_release() {
+  for (int round = 0; round < 1000; ++round) {
+    auto engine = Engine::create(1);
+    WsOptions opts;
+    opts.ping_interval = 0;
+    opts.max_queue = 1 << 20;
+    auto ws = WebSocket::create(std::make_shared<FakeStream>(engine->at(0)), opts, "");
+    ws->set_keepalive(std::move(engine));
+    ws->start();
+    constexpr int kCalls = 300;
+    std::vector<std::string> got(kCalls);
+    std::atomic<int> answered{0};
+    ws->abort();
+    for (int i = 0; i < kCalls; ++i) {
+      WsMessage m;
+      m.type = WsMessage::binary;
+      m.data = std::to_string(i);
+      ws->unreceive(std::move(m));
+      ws->receive([&, i](WsMessage r) {
+        got[i] = std::move(r.data);
+        ++answered;
+      });
+    }
+    for (const auto end = Clock::now() + kGuard; answered < kCalls && Clock::now() < end;)
+      std::this_thread::sleep_for(std::chrono::microseconds(50));
+    CHECK_EQ(answered.load(), kCalls);
+    int wrong = 0;
+    for (int i = 0; i < kCalls; ++i) wrong += got[i] != std::to_string(i);
+    CHECK_EQ(wrong, 0);
+  }
+  CHECK(Engine::wait_deferred_deletes(kGuard));
+}
+
+// Runs the loop of `io` until the session has let go of the stream: what is left of the release waits in the loop.
+void run_until_released(IoThread& io, const std::weak_ptr<FakeStream>& stream) {
+  for (int i = 0; i < 50 && !stream.expired(); ++i) io.context().poll_one();
+  CHECK(stream.expired());
+}
+
+// The loop is stopped in the middle of the release: calls are answered all the same.
+void test_a_stop_during_the_release() {
+  IoThread io;  // never started
+  auto keepalive = std::make_shared<int>();
+  std::weak_ptr<int> held = keepalive;
+  WsOptions opts;
+  opts.ping_interval = 0;
+  auto stream = std::make_shared<FakeStream>(io);
+  std::weak_ptr<FakeStream> peer = stream;
+  auto ws = WebSocket::create(std::move(stream), opts, "");
+  ws->set_keepalive(std::move(keepalive));
+  ws->start();
+  ws->abort();
+  run_until_released(io, peer);
+  int answers = 0;
+  ws->receive([&](WsMessage) { ++answers; });
+  CHECK_EQ(answers, 0);
+  CHECK(!held.expired());
+  io.stop();  // drops what waits in it
+  CHECK_EQ(answers, 1);
+  CHECK(held.expired());
+  ws->receive([&](WsMessage) { ++answers; });
+  CHECK_EQ(answers, 2);
+}
+
+// No memory in the middle of the release: calls are answered, whether it went on or not.
+void test_no_memory_during_the_release() {
+  for (size_t nth = 1; nth <= 6; ++nth) {
+    IoThread io;  // never started
+    auto step = [&] {
+      try {
+        return io.context().poll_one() > 0;
+      } catch (const std::bad_alloc&) {  // as on an I/O thread
+        return true;
+      }
+    };
+    auto keepalive = std::make_shared<int>();
+    std::weak_ptr<int> held = keepalive;
+    WsOptions opts;
+    opts.ping_interval = 0;
+    auto stream = std::make_shared<FakeStream>(io);
+    auto ws = WebSocket::create(stream, opts, "");
+    ws->set_keepalive(std::move(keepalive));
+    ws->start();
+    ws->abort();
+    while (stream->closes == 0) step();
+    t_fail_in = nth;  // of what is left: the end of the read, and the release
+    while (step()) {
+    }
+    t_fail_in = 0;
+    io.context().restart();
+    int answers = 0;
+    ws->receive([&](WsMessage) { ++answers; });
+    ws->send(WsMessage::text, Payload::from_string("x"), [&](Error) { ++answers; });
+    while (step()) {
+    }
+    CHECK_EQ(answers, 2);
+  }
+}
+
+// The stream reports a write, and its callback sends more: still one write at a time.
+void test_a_callback_that_sends_starts_one_write() {
+  auto engine = Engine::create(1);
+  auto stream = std::make_shared<FakeStream>(engine->at(0));
+  stream->hold = true;  // checks it
+  WsOptions opts;
+  opts.ping_interval = 0;
+  auto ws = WebSocket::create(stream, opts, "");
+  ws->start();
+  auto on_loop = [&](std::function<void()> f) {
+    std::promise<void> done;
+    asio::post(engine->at(0).context(), [&] {
+      f();
+      done.set_value();
+    });
+    done.get_future().wait();
+  };
+  auto text = [](const char* s) { return Payload::from_string(s); };
+  ws->send(WsMessage::text, text("a"), [&](Error) {
+    ws->send(WsMessage::text, text("b"), nullptr);
+    ws->send(WsMessage::text, text("c"), nullptr);
+  });
+  on_loop([] {});
+  for (int i = 0; i < 3; ++i) on_loop([&] { stream->complete(); });
+  on_loop([&] {
+    CHECK((stream->writes == std::vector<std::string>{"\x81\x01" "a", "\x81\x01" "b", "\x81\x01" "c"}));
+    CHECK(!stream->writing());
+  });
+  ws->abort();
+  on_loop([] {});
+}
+
 }  // namespace
 
 int main() {
+  for (bool lets_go : {false, true}) test_a_relay_of_a_backlog_after_the_end(lets_go);
+  test_a_relay_between_two_threads_keeps_the_order();
+  test_a_relay_that_stops_says_so_first();
+  test_calls_keep_their_order_during_the_release();
+  test_a_stop_during_the_release();
+  test_a_callback_that_sends_starts_one_write();
+  test_no_memory_during_the_release();
+  test_nothing_counts_after_a_close_frame();
+  test_an_ended_session_releases_its_engine();
+  test_calls_race_with_the_release();
   for (bool server_side : {false, true})
     for (bool taken : {false, true}) test_a_relay_ends_after_the_answer_was_written(server_side, taken);
   test_pong_overtakes_the_expired_timer();

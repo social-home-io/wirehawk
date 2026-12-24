@@ -170,7 +170,7 @@ class ProxyResponse(StreamResponse):
     * ``timeout``: as in the client's methods; by default the client's.
     * ``websocket``: limits, pings and compression of both sides of a
       WebSocket; by default those of the application's and the client's
-      configuration. Without ``allowed_origins`` the application's apply.
+      configuration. Without ``allowed_origins`` or ``require_origin`` the application's apply.
 
     ``X-Forwarded-For``, ``X-Forwarded-Host`` and ``X-Forwarded-Proto`` are
     set. What a client claims in them counts only if it is one of
@@ -481,7 +481,7 @@ class ProxyResponse(StreamResponse):
             except ConnectionClosedError:  # the client is gone
                 request.abort()
                 return
-            request._websocket = AsyncWebSocket(
+            ws = request._websocket = AsyncWebSocket(
                 native, ch._bridge, subprotocol=handshake.subprotocol, extensions=handshake.extensions
             )
             try:
@@ -489,7 +489,7 @@ class ProxyResponse(StreamResponse):
                 _core.relay_websockets(native, upstream._native, ch._native, done)
                 await done
             finally:
-                native.abort()  # nothing to do if it has ended
+                ws.abort()  # nothing to do if it has ended
         finally:
             upstream.abort()
 
@@ -532,13 +532,13 @@ class ProxyResponse(StreamResponse):
             except ConnectionClosedError:
                 request.abort()
                 return
-            request._websocket = SyncWebSocket(
+            ws = request._websocket = SyncWebSocket(
                 native, subprotocol=handshake.subprotocol, extensions=handshake.extensions
             )
             try:
                 _core.relay_websockets_sync(native, upstream._native)
             finally:
-                native.abort()
+                ws.abort()
         finally:
             upstream.abort()
 

@@ -10,8 +10,9 @@ import re
 import threading
 import time
 import traceback
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import Executor, Future
+from ipaddress import IPv4Network, IPv6Network
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 from wirehawk import _core
@@ -22,6 +23,7 @@ from wirehawk.websocket import AsyncWebSocket, CloseCode, SyncWebSocket
 
 from ._channel import AsyncChannel, SyncChannel
 from ._error_log import ERROR_INTERVAL, _ErrorRateLimit
+from ._forwarded import forwarding_error
 from ._prepare import HookCancelled, ResponsePrepare
 from .access_log import access_log_args
 from .auth import AuthConfig
@@ -35,7 +37,7 @@ from .exceptions import (
 )
 from .request import AsyncRequest, Request, SyncRequest
 from .response import Response, StreamResponse, request_json_codec
-from .routing import AsyncRouteHandler, MatchInfo, Route, RouteMatch, SyncRouteHandler
+from .routing import AsyncRouteHandler, MatchInfo, Route, SyncRouteHandler
 from .view import AsyncView, SyncView, View, _serving_method
 
 if TYPE_CHECKING:
@@ -50,7 +52,6 @@ _handler_thread = threading.local()
 
 #: What ServerConfig.strict_paths refuses in a raw path: separators inside a segment, empty and dot segments.
 _AMBIGUOUS_PATH = re.compile(r"//|\\|%2[Ff]|%5[Cc]|/(?:\.|%2[Ee]){1,2}(?:/|\Z)")
-_REFUSED = RouteMatch(None, {})
 
 
 def _consists_of(exc: BaseException, matches: Callable[[BaseException], bool]) -> bool:
@@ -70,6 +71,9 @@ class _DispatchBase:
         self.config = app.config
         self.router = app.router
         self.strict_paths = self.config.strict_paths
+        self.strict_forwarded = self.config.strict_forwarded
+        #: By reason: one kind of failure must not hide another. forwarding_error() has only a few.
+        self.forwarding_errors: dict[str, _ErrorRateLimit] = {}
         #: ServerConfig.json for json_response(); None for the default codec (nothing to set per request).
         self.codec = self.config.json if self.config.json is not default_codec else None
         #: on_response_prepare hooks + compression, run by the responses right before their head
@@ -87,9 +91,34 @@ class _DispatchBase:
         self.access_formatter = access.formatter
         self.formatter_errors = _ErrorRateLimit(ERROR_INTERVAL)
 
-    def refuses(self, request: Request) -> bool:
-        """``ServerConfig.strict_paths``: a 404 without middlewares or a handler."""
-        return self.strict_paths and _AMBIGUOUS_PATH.search(request.raw_path) is not None
+    def refusal(self, request: Request) -> Response | None:
+        """The answer to a request that no middleware or handler may see; ``None``: go on.
+
+        ``ServerConfig.strict_forwarded`` (400) and ``ServerConfig.strict_paths`` (404).
+        """
+        if self.strict_forwarded and (reason := self.forwarding_error(request)) is not None:
+            return Response(status=400, text=f"400: {reason}")
+        if self.strict_paths and _AMBIGUOUS_PATH.search(request.raw_path) is not None:
+            return self.no_route(request, frozenset())
+        return None
+
+    def forwarding_error(self, request: Request) -> str | None:
+        """Why ``ServerConfig.strict_forwarded`` refuses the request, which is also logged."""
+        config = self.config
+        peer = request.remote_address.host
+        trusted = cast("Sequence[IPv4Network | IPv6Network]", config.trusted_proxies)
+        reason = forwarding_error(peer, request.headers, trusted, config.proxy_hops, config.forwarded_origin)
+        if reason is None:
+            return None
+        limit = self.forwarding_errors.get(reason)
+        if limit is None:
+            limit = self.forwarding_errors.setdefault(reason, _ErrorRateLimit(ERROR_INTERVAL))
+        suppressed = limit.due()
+        if suppressed is not None:
+            more = f" ({suppressed} more suppressed)" if suppressed else ""
+            # Nothing the client chose: header fields can hold addresses and secrets.
+            log.warning("Refused a request from %s (strict_forwarded): %s%s", peer, reason, more)
+        return reason
 
     def error_response(self, request: Request, exc: BaseException) -> Response:
         # Returned exceptions and automatic 404/405 responses enter through
@@ -351,17 +380,17 @@ class AsyncDispatcher(_DispatchBase):
         request = AsyncRequest(AsyncChannel(ex, self.bridge), self.app, MatchInfo())
         if self.access_log is not None and ex.version == "2":
             request._channel.log_bridge = self.bridge.native
-        if self.refuses(request):
-            match, handler = _REFUSED, None
-        elif self.cors and (preflight := self.preflight(request)) is not None:
+        if (refusal := self.refusal(request)) is not None:
+            self._answer(request, refusal)
+            return
+        if self.cors and (preflight := self.preflight(request)) is not None:
             self._answer(request, preflight)
             return
-        else:
-            match, handler = self.router.resolve(ex.method, request._routing_path()), self.chain
+        match, handler = self.router.resolve(ex.method, request._routing_path()), self.chain
         route = match.route
         if route is not None:
             _apply_options(ex, route)  # before middlewares, which may change them again
-        if handler is None:  # no middlewares, or a refused path: answer unmatched requests and sync handlers right here
+        if handler is None:  # no middlewares: answer unmatched requests and sync handlers right here
             request.match_info = MatchInfo(route, match.params, match.allowed)
             if route is None:
                 self._answer(request, self.no_route(request, match.allowed))
@@ -559,8 +588,8 @@ class ThreadedDispatcher(_DispatchBase):
         token = request_json_codec.set(self.codec) if self.codec is not None else None
         try:
             result: object
-            if self.refuses(request):
-                result = self.no_route(request, frozenset())
+            if (refusal := self.refusal(request)) is not None:
+                result = refusal
             elif self.cors and (preflight := self.preflight(request)) is not None:
                 result = preflight
             else:

@@ -127,7 +127,9 @@ the moment of the decision.
   decided, so count `login_failed` or `unauthenticated`, not all denials.
 - `check_failed` includes a client that disconnects while `verify` reads the body.
 - What decides nothing is not reported: `public` routes, a 404 or 405, CORS
-  preflights, a login attempt that ends without an outcome, a check that is cancelled.
+  preflights, a login attempt that ends without an outcome, a cancelled async check.
+  A blocking verifier can finish on its worker thread and report a decision even
+  after the request is cancelled.
 - `RateLimiter` and `BanList` know no request. If you call `hit()`, `strike()`,
   `ban()` or `unban()` yourself, nothing is reported: their results tell you what
   happened. The same goes for an `HTTPUnauthorized` or `HTTPForbidden` that a

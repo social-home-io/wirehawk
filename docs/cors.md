@@ -174,4 +174,4 @@ origin in `allowed_origins` with `allow_credentials=True` can read
 everything the user can, so list only sites you trust as much as your own.
 
 CORS doesn't cover WebSockets either: browsers open them from any site. Use
-[`WebSocketConfig(allowed_origins=...)`](websockets.md).
+[`WebSocketConfig(allowed_origins=...)`](websocket-origins).

@@ -1,4 +1,4 @@
-"""Errors of application callbacks that run for every request, logged without flooding the log."""
+"""Repeated request and callback errors, logged without flooding the log."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ ERROR_INTERVAL = 60.0
 
 
 class _ErrorRateLimit:
-    """Logs at most one error of a callback per interval, with the number of errors in between."""
+    """Logs at most one error per interval, with the number of errors in between."""
 
     __slots__ = ("clock", "interval", "next_report", "source", "suppressed")
 
@@ -32,13 +32,20 @@ class _ErrorRateLimit:
         self.next_report = float("-inf")
         self.suppressed = 0
 
-    def report(self, exc: Exception) -> None:
+    def due(self) -> int | None:
+        """How many failures were suppressed before this one; ``None``: suppress this one, too."""
         # Unlocked: racing handler threads can at worst log one extra report or miscount.
         now = self.clock()
         if now < self.next_report:
             self.suppressed += 1
-            return
+            return None
         self.next_report = now + self.interval
         suppressed, self.suppressed = self.suppressed, 0
+        return suppressed
+
+    def report(self, exc: Exception) -> None:
+        suppressed = self.due()
+        if suppressed is None:
+            return
         more = f" ({suppressed} more failure(s) suppressed)" if suppressed else ""
         log.error("Error in %s%s", self.source, more, exc_info=exc)
