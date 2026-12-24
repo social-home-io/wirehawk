@@ -220,6 +220,9 @@ class LoginAttempt:
             wait, hit = accounts._reserve(account, accounts.limit)
             if wait:
                 self._give_back()
+                if len(self._accounts) > 1:
+                    for remaining in self._accounts:
+                        wait = max(wait, accounts.retry_after(remaining))
                 return wait, SecurityEventReason.ACCOUNT_LIMIT
             self._reserved.append((accounts, account, hit))
         return 0.0, SecurityEventReason.ACCOUNT_LIMIT

@@ -56,6 +56,10 @@ credential sources. Which routes may go on without a login
 wider, not stricter. An optional route needs `identify` and `login_protection`, so its
 wrong credentials are limited like those of other routes.
 
+A valid fallback settles the whole request as a success, even if an earlier
+credential was rejected. If each password guess must count, reject mixed
+credentials before verification or keep password checks on a separate login route.
+
 Your application decides who is banned and stores the bans. It also decides where to
 send [security events](security-events.md) and how long to keep client addresses.
 The profile leaves `on_security_event` unset. Pass a callback to `Application` to

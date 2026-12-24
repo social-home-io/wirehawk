@@ -1292,3 +1292,19 @@ def test_routes_added_and_replaced_in_an_update_are_guarded_like_those_of_the_st
         assert c.get(url + "/cameras/1", headers=bearer("bob.wrong")).text == "rejected None"
         assert c.get(url + "/cameras/1/settings" + token).status_code == 401
     assert not s.protection._managed
+
+
+@forms
+def test_retry_after_covers_all_exhausted_accounts(serve, form):
+    now = 0.0
+    accounts = RateLimiter(1, 60, clock=lambda: now)
+    accounts.hit("ada")
+    now = 20.0
+    accounts.hit("bob")
+    s = make(form, protection=LoginProtection(networks=RateLimiter(10, 60), accounts=accounts))
+    with serve(s.app, mode=form.mode) as srv, SyncClient(config=CFG) as c:
+        for first, second in (("ada", "bob"), ("bob", "ada")):
+            response = c.get(srv.url() + f"/?key={second}.wrong", headers=bearer(f"{first}.wrong"))
+            assert response.status_code == 429
+            assert response.headers["retry-after"] == "60"
+    assert (s.bearer.calls, s.key.calls) == (0, 0)
