@@ -18,13 +18,14 @@ import socket
 import sys
 import threading
 import time
+import weakref
 import zlib
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
 
 import pytest
-from wirehawk import ConnectionClosedError, WebSocketClosed, WebSocketError
+from wirehawk import ConnectionClosedError, WebSocketClosed, WebSocketError, WirehawkError
 from wirehawk.client import AsyncClient, ClientConfig, SyncClient
 from wirehawk.web import Application, AsyncRequest, ServerTimeouts, SyncRequest, WebSocketConfig, WSMsgType
 from wirehawk.websocket import WebSocket, validate_close
@@ -1499,6 +1500,83 @@ async def test_a_cancelled_close_lets_go(serve):
             assert not c._sockets
         finally:
             peer.close()
+
+
+def ending_at(monkeypatch, point, end):
+    """Runs ``end()`` once while a client registers a WebSocket, as the garbage collector may do."""
+    from wirehawk.client import _base
+
+    todo = [end]
+
+    class Closed:
+        def __init__(self, attribute):
+            self.attribute = attribute
+
+        def __get__(self, ws, owner):
+            if todo:
+                todo.pop()()
+            return self.attribute.__get__(ws, owner)
+
+    if point == "prune":
+        monkeypatch.setattr(WebSocket, "closed", Closed(WebSocket.closed))
+        return
+    real = weakref.WeakMethod
+
+    def weak_method(method):
+        if todo:
+            todo.pop()()
+        return real(method)
+
+    monkeypatch.setattr(_base.weakref, "WeakMethod", weak_method)
+
+
+POINTS = pytest.mark.parametrize("point", ["prune", "add"])
+
+
+@POINTS
+def test_a_finalizer_may_end_a_websocket_while_another_one_starts_sync(serve, monkeypatch, point):
+    with serve(ending_app()) as srv, SyncClient(config=CFG) as c:
+        first, second = (c.websocket(ws_url(srv, "/echo")) for _ in range(2))
+        c._sockets_prune_at = 2
+        with monkeypatch.context() as patch:
+            ending_at(patch, point, first.abort)
+            third = c.websocket(ws_url(srv, "/echo"))
+        assert c._sockets == {second, third}
+
+
+@POINTS
+async def test_a_finalizer_may_end_a_websocket_while_another_one_starts_async(serve, monkeypatch, point):
+    with serve(ending_app()) as srv:
+        async with AsyncClient(config=CFG) as c:
+            first, second = [await c.websocket(ws_url(srv, "/echo")) for _ in range(2)]
+            c._sockets_prune_at = 2
+            with monkeypatch.context() as patch:
+                ending_at(patch, point, first.abort)
+                third = await c.websocket(ws_url(srv, "/echo"))
+            assert c._sockets == {second, third}
+
+
+def two_subprotocols() -> Application:
+    app = Application()
+
+    @app.websocket("/")
+    async def ws(request: AsyncRequest):
+        return await request.websocket(subprotocols=["a"], headers={"Sec-WebSocket-Protocol": "b"})
+
+    return app
+
+
+def test_a_server_may_choose_one_subprotocol_only_sync(serve):
+    with serve(two_subprotocols()) as srv, SyncClient(config=CFG) as c:
+        with pytest.raises(WirehawkError, match="Sec-WebSocket-Protocol in handshake response: a, b"):
+            c.websocket(ws_url(srv, "/"), subprotocols=["a", "b"])
+
+
+async def test_a_server_may_choose_one_subprotocol_only_async(serve):
+    with serve(two_subprotocols()) as srv:
+        async with AsyncClient(config=CFG) as c:
+            with pytest.raises(WirehawkError, match="Sec-WebSocket-Protocol in handshake response: a, b"):
+                await c.websocket(ws_url(srv, "/"), subprotocols=["a", "b"])
 
 
 class EndsMeanwhile:
