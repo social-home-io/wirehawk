@@ -4,8 +4,11 @@
 #include <openssl/rand.h>
 #include <openssl/sha.h>
 
+#include <cassert>
 #include <charconv>
 #include <cstring>
+
+#include "base/unwind.hpp"
 
 namespace wh {
 
@@ -260,11 +263,12 @@ std::shared_ptr<WebSocket> WebSocket::create(std::shared_ptr<ByteStream> s, WsOp
 
 WebSocket::WebSocket(std::shared_ptr<ByteStream> s, WsOptions opts, std::string leftover)
     : stream_(std::move(s)),
+      io_(&stream_->io()),
       opts_(opts),
       rbuf_(std::move(leftover)),
-      ping_timer_(stream_->io().context()),
-      close_timer_(stream_->io().context()),
-      write_timer_(stream_->io().context()) {
+      ping_timer_(std::in_place, io_->context()),
+      close_timer_(std::in_place, io_->context()),
+      write_timer_(std::in_place, io_->context()) {
   readchunk_.resize(kReadChunk);
   if (opts_.compress) {
     bool client = opts_.is_client;
@@ -293,11 +297,11 @@ void WebSocket::start() {
 void WebSocket::arm_ping() {
   if (opts_.ping_interval <= 0 || state_ != State::open) return;
   auto self = shared_from_this();
-  ping_timer_.expires_after(timer_duration(awaiting_pong_ ? opts_.ping_timeout : opts_.ping_interval));
-  ping_timer_.async_wait([self](const asio::error_code& ec) {
+  ping_timer_->expires_after(timer_duration(awaiting_pong_ ? opts_.ping_timeout : opts_.ping_interval));
+  ping_timer_->async_wait([self](const asio::error_code& ec) {
     if (ec || self->state_ != State::open) return;
     // Re-armed by a pong after this wait had ended, before this callback ran.
-    if (self->ping_timer_.expiry() > Clock::now()) return;
+    if (self->ping_timer_->expiry() > Clock::now()) return;
     if (self->awaiting_pong_) {
       // Reads are paused by inbox backpressure, so a pong may simply be
       // waiting unread: that is the application being slow, not a dead peer.
@@ -328,7 +332,7 @@ void WebSocket::do_read() {
 
 void WebSocket::on_read(const asio::error_code& ec, size_t n) {
   reading_ = false;
-  if (state_ == State::closed) return;
+  if (state_ == State::closed) return release_when_idle();
   if (ec) {
     if (!close_received_) {
       lose("connection lost");
@@ -365,6 +369,11 @@ bool WebSocket::process_frames() {
     // One read can carry many (compressed) messages: stop expanding them once
     // the application is behind; receive() resumes from rbuf_.
     if (inbox_full()) break;
+    if (close_received_) {  // RFC 6455 1.4: what follows a close frame is ignored
+      rbuf_.clear();
+      rpos_ = 0;
+      break;
+    }
     size_t avail = rbuf_.size() - rpos_;
     if (avail < 2) break;
     const auto* p = reinterpret_cast<const uint8_t*>(rbuf_.data() + rpos_);
@@ -487,8 +496,8 @@ bool WebSocket::handle_frame(int opcode, bool fin, bool rsv1, std::string_view p
       if (opts_.is_client) {
         // Client waits for the server to close TCP, bounded by close_timeout.
         auto self = shared_from_this();
-        close_timer_.expires_after(timer_duration(opts_.close_timeout));
-        close_timer_.async_wait([self](const asio::error_code& ec) {
+        close_timer_->expires_after(timer_duration(opts_.close_timeout));
+        close_timer_->async_wait([self](const asio::error_code& ec) {
           if (!ec) self->finish_close();
         });
       }
@@ -497,7 +506,6 @@ bool WebSocket::handle_frame(int opcode, bool fin, bool rsv1, std::string_view p
     default:
       break;
   }
-  if (close_received_) return true;  // ignore data after close
   if (opcode == 0) {
     if (frag_opcode_ == 0) { fail(1002, "unexpected continuation"); return false; }
     frag_.append(pl);
@@ -748,9 +756,9 @@ void WebSocket::flush() {
   }
   auto self = shared_from_this();
   if (opts_.write_timeout > 0) {
-    write_timer_.expires_after(timer_duration(opts_.write_timeout));
+    write_timer_->expires_after(timer_duration(opts_.write_timeout));
     std::weak_ptr<WebSocket> w = self;
-    write_timer_.async_wait([w, id = write_id_](const asio::error_code& ec) {
+    write_timer_->async_wait([w, id = write_id_](const asio::error_code& ec) {
       if (ec) return;
       if (auto s = w.lock(); s && s->write_id_ == id) s->write_timed_out();  // peer stopped reading
     });
@@ -766,9 +774,11 @@ void WebSocket::flush() {
       if (o.done) o.done(err);
     if (ec) {
       self->finish_close();
+      self->release_when_idle();  // if it was closed before
       return;
     }
     self->flush();
+    self->release_when_idle();
   });
 }
 
@@ -777,7 +787,7 @@ void WebSocket::flush() {
 // session is closed).
 void WebSocket::end_write_timeout() {
   ++write_id_;
-  write_timer_.cancel();
+  write_timer_->cancel();
 }
 
 // An HTTP/2 or HTTP/3 stream may report the write in flight long after its
@@ -817,8 +827,8 @@ void WebSocket::close(uint16_t code, std::string reason, DoneCb done) {
     self->note_close(reason, false);
     self->queue_frame(WsMessage::close, pl, {}, false, nullptr);
     // Wait for the peer's close frame, bounded by close_timeout.
-    self->close_timer_.expires_after(timer_duration(self->opts_.close_timeout));
-    self->close_timer_.async_wait([self](const asio::error_code& ec) {
+    self->close_timer_->expires_after(timer_duration(self->opts_.close_timeout));
+    self->close_timer_->async_wait([self](const asio::error_code& ec) {
       if (ec) return;
       self->lose("close handshake timeout");  // the peer never answered our close frame
       self->finish_close();
@@ -847,8 +857,8 @@ void WebSocket::fail(uint16_t code, std::string reason) {
     queue_frame(WsMessage::close, pl, {}, false, [self](Error) { self->finish_close(); });
     // The close frame may never drain (a peer that stopped reading, with
     // write_timeout disabled): bound the wait so the session always ends.
-    close_timer_.expires_after(timer_duration(opts_.close_timeout > 0 ? opts_.close_timeout : 5.0));
-    close_timer_.async_wait([self](const asio::error_code& ec) {
+    close_timer_->expires_after(timer_duration(opts_.close_timeout > 0 ? opts_.close_timeout : 5.0));
+    close_timer_->async_wait([self](const asio::error_code& ec) {
       if (!ec) self->finish_close();
     });
   } else {
@@ -858,6 +868,7 @@ void WebSocket::fail(uint16_t code, std::string reason) {
 }
 
 void WebSocket::when_answered(std::function<void()> cb) {
+  assert(close_sent_ || state_ == State::closed);
   if (state_ == State::closed || (!writing_ && outq_.empty())) {
     cb();
     return;
@@ -872,8 +883,8 @@ void WebSocket::when_answered(std::function<void()> cb) {
   };
   add_on_close(once);
   if (opts_.is_client) return;  // close_timer_ already bounds it (or will: handle_frame())
-  close_timer_.expires_after(timer_duration(opts_.close_timeout));
-  close_timer_.async_wait([once](const asio::error_code& ec) {
+  close_timer_->expires_after(timer_duration(opts_.close_timeout));
+  close_timer_->async_wait([once](const asio::error_code& ec) {
     if (!ec) once();
   });
 }
@@ -886,8 +897,8 @@ void WebSocket::abort() {
 void WebSocket::finish_close(bool aborted) {
   if (state_ == State::closed) return;
   state_ = State::closed;
-  ping_timer_.cancel();
-  close_timer_.cancel();
+  ping_timer_->cancel();
+  close_timer_->cancel();
   end_write_timeout();
   if (close_code_ == 0) close_code_ = 1006;
   {
@@ -911,6 +922,57 @@ void WebSocket::finish_close(bool aborted) {
     cb(std::move(m));
   }
   for (auto& cb : std::exchange(on_close_, {})) cb();
+  release_when_idle();
+}
+
+void WebSocket::release_when_idle() {
+  if (!keepalive_ || releasing_ || state_ != State::closed || reading_ || writing_) return;
+  releasing_ = true;
+  // Not here: the stream and the session's own code are still running. (A loop
+  // that was told to stop goes with the session, as if it had not ended.)
+  io_->try_submit([self = shared_from_this()] { self->release_io(); });
+}
+
+void WebSocket::release_io() {
+  ping_timer_.reset();
+  close_timer_.reset();
+  write_timer_.reset();
+  stream_.reset();
+  deflater_.reset();
+  inflater_.reset();
+  readchunk_ = {};
+  rbuf_ = {};
+  rpos_ = 0;
+  frag_ = {};
+  IoThread* io;
+  {
+    std::lock_guard lk(io_mu_);
+    io = std::exchange(io_, nullptr);
+  }
+  // Calls submitted before that are still queued, and somebody may wait for
+  // them: the last owner of the loop goes behind them.
+  io->try_submit([keep = std::exchange(keepalive_, {})] {});
+}
+
+void WebSocket::run_late() {
+  for (;;) {
+    std::function<void()> f;
+    {
+      std::lock_guard lk(io_mu_);
+      if (late_.empty()) {
+        late_runner_ = {};
+        return;
+      }
+      f = std::move(late_.front());
+      late_.pop_front();
+    }
+    try {
+      f();
+    }
+    WH_RETHROW_FORCED_UNWIND
+    catch (...) {  // as on the I/O thread
+    }
+  }
 }
 
 }  // namespace wh

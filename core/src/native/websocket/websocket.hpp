@@ -11,6 +11,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "base/common.hpp"
@@ -80,13 +81,14 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   void add_on_close(std::function<void()> cb) { on_close_.push_back(std::move(cb)); }
   // On the I/O thread, after the peer's close frame: call `cb` once, there,
   // when our answer to it was written or the session has ended, after the
-  // close timeout at the latest.
+  // close timeout at the latest (0: at once, as in close()).
   void when_answered(std::function<void()> cb);
   // Server side: an owner of the I/O thread (Engine) the session runs on.
   // The session owns asio timers and its stream, which must neither be used
   // nor destroyed after that thread's io_context; the application may hold
   // the session past the server's shutdown. Set before the session is handed
-  // out; released last.
+  // out; released once the session has ended and nothing of it is in flight,
+  // see release_io().
   void set_keepalive(std::shared_ptr<void> k) { keepalive_ = std::move(k); }
   bool closed() const noexcept { return state_ == State::closed; }
   uint16_t close_code() const noexcept { return close_code_; }
@@ -98,19 +100,30 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   // The failure (protocol error, lost connection, missed pong, stalled
   // write) that ended the session, if any.
   std::optional<std::string> failure() const;
-  IoThread& io() noexcept { return stream_->io(); }
+  // Thread-safe: run `f` in the session's order: on its I/O thread, inline if
+  // called there. After release_io() on a calling thread, one call at a time.
+  // `submitted`: the I/O thread runs this.
+  template <class F>
+  void on_io(F&& f, bool submitted = false) {
+    std::unique_lock lk(io_mu_);
+    if (io_ ? submitted || io_->in_thread() : late_runner_ == std::this_thread::get_id()) {
+      lk.unlock();
+      f();
+    } else if (io_) {
+      // on_io() again: the session may let go of the I/O thread before this has its turn.
+      io_->submit([self = shared_from_this(), f = std::forward<F>(f)]() mutable { self->on_io(std::move(f), true); });
+    } else {
+      late_.emplace_back(std::forward<F>(f));
+      if (late_runner_ != std::thread::id{}) return;  // that thread runs it
+      late_runner_ = std::this_thread::get_id();
+      lk.unlock();
+      run_late();
+    }
+  }
 
  private:
   WebSocket(std::shared_ptr<ByteStream> s, WsOptions opts, std::string leftover);
   enum class State { open, closing, closed };
-
-  template <class F>
-  void on_io(F&& f) {
-    if (io().in_thread())
-      f();
-    else
-      io().submit(std::forward<F>(f));
-  }
 
   void do_read();
   void on_read(const asio::error_code& ec, size_t n);
@@ -127,6 +140,11 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   // `aborted`: without a wait for the write in flight.
   void finish_close(bool aborted = false);
   void arm_ping();
+  // An ended session lets go of the I/O thread and what set_keepalive() gave
+  // it: the application may hold the session for much longer.
+  void release_when_idle();
+  void release_io();
+  void run_late();
   // The session ends without the peer's close frame: close code 1006.
   void lose(std::string_view reason);
   // Record why the session ends; a failure is kept over later reasons.
@@ -134,7 +152,12 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   std::string reason_now() const;
 
   std::shared_ptr<void> keepalive_;  // first: destroyed after every I/O object below
-  std::shared_ptr<ByteStream> stream_;
+  std::shared_ptr<ByteStream> stream_;  // null after release_io()
+  std::mutex io_mu_;  // guards the three fields below, never held while a callback runs
+  IoThread* io_;      // null after release_io()
+  std::deque<std::function<void()>> late_;  // calls after release_io()
+  std::thread::id late_runner_;             // the thread that runs them now, if any
+  bool releasing_ = false;
   WsOptions opts_;
   // Atomic: closed() / close_code() are read from application threads.
   std::atomic<State> state_{State::open};
@@ -185,9 +208,10 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   std::unique_ptr<ws::Deflater> deflater_;
   std::unique_ptr<ws::Inflater> inflater_;
 
-  asio::steady_timer ping_timer_;
-  asio::steady_timer close_timer_;
-  asio::steady_timer write_timer_;
+  // Unset after release_io().
+  std::optional<asio::steady_timer> ping_timer_;
+  std::optional<asio::steady_timer> close_timer_;
+  std::optional<asio::steady_timer> write_timer_;
   bool awaiting_pong_ = false;  // a keepalive ping is due an answer, or still queued
   bool ping_queued_ = false;    // it waits in outq_: no pong can answer it yet
   std::vector<std::function<void()>> on_close_;

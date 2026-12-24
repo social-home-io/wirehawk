@@ -199,9 +199,13 @@ def protocol(pki: Any, name: str) -> ClientConfig:
 
 
 @contextmanager
-def raw_upstream(answer: Callable[[socket.socket], None], connections: int = 1) -> Iterator[str]:
+def raw_upstream(
+    answer: Callable[[socket.socket], None], connections: int = 1, receive_buffer: int = 0
+) -> Iterator[str]:
     """A server for byte-exact answers: ``answer`` gets each accepted connection."""
     with socket.create_server(("127.0.0.1", 0)) as listener:
+        if receive_buffer:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, receive_buffer)
         listener.settimeout(10)
 
         def run() -> None:

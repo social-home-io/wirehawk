@@ -31,7 +31,7 @@ class Direction : public std::enable_shared_from_this<Direction> {
       : from_(std::move(from)), to_(std::move(to)), both_(std::move(both)) {}
 
   void start() {
-    from_->io().submit([self = shared_from_this()] { self->pump(); });
+    from_->on_io([self = shared_from_this()] { self->pump(); });
   }
 
  private:
@@ -83,7 +83,7 @@ class Direction : public std::enable_shared_from_this<Direction> {
       drop = drop_ && !messages_;
     }
     if (drop) to_->abort();
-    if (resume) from_->io().submit([self = shared_from_this()] { self->pump(); });
+    if (resume) from_->on_io([self = shared_from_this()] { self->pump(); });
   }
 
   void end(const WsMessage& m) {

@@ -531,6 +531,62 @@ def accepting(head: bytes) -> bytes:
     )
 
 
+@pytest.mark.parametrize("form", ["async", "threaded"])
+@pytest.mark.parametrize("closing", ["upstream", "client"])
+def test_who_closes_first_gets_the_answer(serve, form, closing):
+    """Also if it doesn't read yet and the other side has answered: the proxy drops neither before.
+
+    The pongs fill every buffer on the way to the side that closes, one for each read of the
+    proxy. The relay is idle meanwhile, so that the other side sees the close at once.
+    """
+    answered = threading.Event()
+    received = bytearray()
+
+    def close(conn: socket.socket, masked: bool) -> None:
+        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        ping = b"\x89\xfd\0\0\0\0" + bytes(125) if masked else b"\x89\x7d" + bytes(125)
+        for _ in range(200_000):
+            conn.sendall(ping)
+        time.sleep(0.1)
+        conn.sendall(ws_frame_close(b"\x0f\xa1") if masked else b"\x88\x02\x0f\xa1")
+        assert answered.wait(5)
+        time.sleep(0.2)  # the proxy has seen the answer
+        with contextlib.suppress(ConnectionResetError):
+            while part := conn.recv(1 << 20):
+                received.extend(part)
+
+    def answer(conn: socket.socket, masked: bool) -> None:
+        data = b""
+        while b"\x0f\xa1" not in data and (masked or len(data) < 8):
+            data += conn.recv(100)
+        conn.sendall(ws_frame_close(b"\x0f\xa1") if masked else b"\x88\x02\x0f\xa1")
+        answered.set()
+        while conn.recv(100):
+            pass
+
+    def upstream(conn: socket.socket) -> None:
+        conn.sendall(accepting(read_head(conn)))
+        (close if closing == "upstream" else answer)(conn, masked=False)
+
+    def make(client: Any, request: Any) -> ProxyResponse:
+        return ProxyResponse(client, url, websocket=WebSocketConfig(ping_interval=None, close_timeout=5))
+
+    small = 64 * 1024  # set before there is a connection: a window can't shrink
+    with raw_upstream(upstream, receive_buffer=small) as url, proxied(serve, form, url, make) as srv:
+        with socket.socket() as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, small)
+            s.settimeout(10)
+            s.connect((srv.server.addresses[0].host, srv.server.addresses[0].port))
+            s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n" + UPGRADE + b"\r\n")
+            assert read_head(s).startswith(b"HTTP/1.1 101 ")
+            (close if closing == "client" else answer)(s, masked=True)
+    if closing == "client":
+        assert received[-4:] == b"\x88\x02\x0f\xa1"
+    else:  # masked
+        assert received[-8:-6] == b"\x88\x82"
+        assert bytes(received[-2 + i] ^ received[-6 + i] for i in range(2)) == b"\x0f\xa1"
+
+
 def test_the_client_leaves_before_the_upstream_answers(serve, form):
     asked, go, gone = threading.Event(), threading.Event(), threading.Event()
 
