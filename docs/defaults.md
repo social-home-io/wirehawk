@@ -33,7 +33,9 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   cross-site WebSocket handshakes, so cookie-authenticated endpoints must set
   `WebSocketConfig(allowed_origins={"https://app.example"})` (a handshake
   with another `Origin` gets 403; one without `Origin`, from a non-browser
-  client, is accepted) or check `request.headers["Origin"]` themselves.
+  client, is accepted) or check `request.headers["Origin"]` themselves. The
+  application's `allowed_origins` also apply where a handler passes a config
+  of its own [without them](#websocket-per-socket-settings).
 * **Client, responses:** an HTTP/1 body without a length ends with its connection.
   If the connection is reset, or a TLS connection ends without `close_notify`, the
   body may be cut short and the request fails. So does a response with a transfer

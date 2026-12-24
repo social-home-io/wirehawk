@@ -1556,26 +1556,53 @@ async def test_a_finalizer_may_end_a_websocket_while_another_one_starts_async(se
             assert c._sockets == {second, third}
 
 
-def two_subprotocols() -> Application:
+@POINTS
+def test_a_finalizer_may_close_the_client_while_a_websocket_starts(serve, monkeypatch, point):
+    """Only a SyncClient: nothing awaits AsyncClient.close() in a finalizer."""
+    with serve(ending_app()) as srv:
+        c = SyncClient(config=CFG)
+        first = c.websocket(ws_url(srv, "/echo"))
+        c._sockets_prune_at = 1
+        with monkeypatch.context() as patch:
+            ending_at(patch, point, c.close)
+            with pytest.raises(RuntimeError, match="client is closed"):
+                c.websocket(ws_url(srv, "/echo"))
+        assert first.closed and not c._sockets
+
+
+def test_a_fork_child_starts_with_an_empty_registry():
+    with SyncClient(config=CFG) as c:
+        c._sockets_prune_at = 500
+        c._after_fork()
+        assert c._sockets_prune_at == 16
+
+
+def subprotocols(first: str, second: str) -> Application:
     app = Application()
 
     @app.websocket("/")
     async def ws(request: AsyncRequest):
-        return await request.websocket(subprotocols=["a"], headers={"Sec-WebSocket-Protocol": "b"})
+        fields = {"Sec-WebSocket-Protocol": first, "sec-websocket-protocol": second}
+        return await request.websocket(headers=fields)
 
     return app
 
 
-def test_a_server_may_choose_one_subprotocol_only_sync(serve):
-    with serve(two_subprotocols()) as srv, SyncClient(config=CFG) as c:
-        with pytest.raises(WirehawkError, match="Sec-WebSocket-Protocol in handshake response: a, b"):
+TWO = pytest.mark.parametrize("fields", [("a", "b"), ("a", "a"), ("", "a"), ("a", "")])
+
+
+@TWO
+def test_a_server_may_choose_one_subprotocol_only_sync(serve, fields):
+    with serve(subprotocols(*fields)) as srv, SyncClient(config=CFG) as c:
+        with pytest.raises(WirehawkError, match="Sec-WebSocket-Protocol in handshake response"):
             c.websocket(ws_url(srv, "/"), subprotocols=["a", "b"])
 
 
-async def test_a_server_may_choose_one_subprotocol_only_async(serve):
-    with serve(two_subprotocols()) as srv:
+@TWO
+async def test_a_server_may_choose_one_subprotocol_only_async(serve, fields):
+    with serve(subprotocols(*fields)) as srv:
         async with AsyncClient(config=CFG) as c:
-            with pytest.raises(WirehawkError, match="Sec-WebSocket-Protocol in handshake response: a, b"):
+            with pytest.raises(WirehawkError, match="Sec-WebSocket-Protocol in handshake response"):
                 await c.websocket(ws_url(srv, "/"), subprotocols=["a", "b"])
 
 
