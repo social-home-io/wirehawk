@@ -198,6 +198,8 @@ class SystemResolver:
             if callback is not None and callback in lk.callbacks:
                 lk.callbacks.remove(callback)
             lk.waiters -= 1
+            if lk.waiters == 0 and lk.done.is_set():  # no longer shared: nobody can join it
+                lk.error = None  # its traceback holds the frames that hold the lookup
             if lk.waiters == 0 and not lk.started and not lk.done.is_set():
                 # Nobody waits for it and it has not started: drop it, so an
                 # abandoned name never takes a thread from a live one.
@@ -234,6 +236,7 @@ class SystemResolver:
                 callbacks, lk.callbacks = lk.callbacks, []
             for cb in callbacks:
                 cb()
+            del lk, answer, error  # not kept until the next lookup: the error's traceback holds its callers
 
     def after_fork(self) -> None:
         """In a fork() child: the parent's lookup threads, and the lookups they ran, are gone."""

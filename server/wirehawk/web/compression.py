@@ -50,5 +50,5 @@ class ResponseCompressor:
             return
         response.body = _core.encode(coding, bytes(response.body), self.config.level)
         h["Content-Encoding"] = coding
-        vary = h.get("vary")
+        vary = ", ".join(h.get_all("vary"))
         h["Vary"] = f"{vary}, Accept-Encoding" if vary else "Accept-Encoding"

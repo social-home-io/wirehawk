@@ -743,7 +743,7 @@ The chain passes `handler` by keyword, so the parameter must be named
 `isinstance()` checks and annotations; it declares no `__call__` and cannot be
 instantiated.
 
-See [rate limits and bans](protection.md), [request limits and state](requests.md), [class-based views](views.md) and [access logging](logging.md).
+See [CORS](cors.md), [rate limits and bans](protection.md), [request limits and state](requests.md), [class-based views](views.md) and [access logging](logging.md).
 
 (security-headers)=
 ## Security headers
@@ -805,8 +805,7 @@ response and gets the preset. The preset doesn't check `Origin`: for that, set
 (response-hooks)=
 ## Response hooks
 
-Register hooks on `app.on_response_prepare` to set CORS headers or your own
-security headers. For common ones there is a [preset](security-headers).
+Register hooks on `app.on_response_prepare` to set custom headers. For common security headers, use the [preset](security-headers). For CORS, use [`CORSConfig`](cors.md).
 As in aiohttp, the server calls `hook(request, response)` just before it
 sends the status line and headers.
 

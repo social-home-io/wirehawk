@@ -499,6 +499,8 @@ class ProxyResponse(StreamResponse):
         except asyncio.CancelledError:
             connecting.add_done_callback(_abort_websocket)
             raise
+        finally:
+            del connecting  # it holds the error, whose traceback holds this frame
 
     def _join_sync(self, request: SyncRequest, outgoing: _ForwardRequest) -> None:
         opening = self._open_websocket(request, outgoing)
@@ -596,6 +598,8 @@ class ProxyResponse(StreamResponse):
         except asyncio.CancelledError:
             fetching.add_done_callback(_close_response)
             raise
+        finally:
+            del fetching  # it holds the error, whose traceback holds this frame
 
     def _send_sync(self, request: SyncRequest) -> None:
         if self._abort_started(request):
