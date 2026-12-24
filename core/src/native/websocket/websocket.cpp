@@ -857,6 +857,27 @@ void WebSocket::fail(uint16_t code, std::string reason) {
   deliver(std::move(m));
 }
 
+void WebSocket::when_answered(std::function<void()> cb) {
+  if (state_ == State::closed || (!writing_ && outq_.empty())) {
+    cb();
+    return;
+  }
+  auto once = [f = std::make_shared<std::function<void()>>(std::move(cb))] {
+    if (auto run = std::exchange(*f, {})) run();
+  };
+  Out& last = outq_.empty() ? inflight_.back() : outq_.back();  // nothing is queued after a close frame
+  last.done = [once, done = std::move(last.done)](Error e) {
+    if (done) done(std::move(e));
+    once();
+  };
+  add_on_close(once);
+  if (opts_.is_client) return;  // close_timer_ already bounds it (or will: handle_frame())
+  close_timer_.expires_after(timer_duration(opts_.close_timeout));
+  close_timer_.async_wait([once](const asio::error_code& ec) {
+    if (!ec) once();
+  });
+}
+
 void WebSocket::abort() {
   auto self = shared_from_this();
   on_io([self] { self->finish_close(); });

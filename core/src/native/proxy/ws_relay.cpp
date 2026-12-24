@@ -107,6 +107,9 @@ class Direction : public std::enable_shared_from_this<Direction> {
       if (idle) to_->abort();
     } else {
       to_->close(m.close_code, m.reason, nullptr);  // after the messages queued before
+      // Our answer may still wait behind other messages: an abort would drop it.
+      from_->when_answered([both = both_] { both->ended(); });
+      return;
     }
     both_->ended();
   }
