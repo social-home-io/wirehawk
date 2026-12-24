@@ -91,7 +91,9 @@ the path or the query.
 
 With [`strict_forwarded`](diagnosing-forwarded), requests refused for their
 forwarding headers are warnings on the same logger. They name the peer and the reason, but
-nothing of the request, at most once a minute per reason.
+nothing of the request, at most once a minute per reason. Without it, a request with
+forwarding headers that passes a [`networks`](route-networks) check, but comes from a peer
+that isn't in `trusted_proxies`, is such a warning, too.
 
 (secrets-in-output)=
 ## Secrets in messages and representations

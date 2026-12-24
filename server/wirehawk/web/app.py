@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Awaitable, Callable, Collection, Iterable
+from ipaddress import IPv4Network, IPv6Network
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, cast, overload
 
 from ._prepare import ResponsePrepareHook
-from .auth import AuthConfig, NetworksOption, check_auth
+from .auth import AuthConfig, NetworkList, NetworksOption, check_auth, check_networks
 from .config import ServerConfig
 from .cors import CORSConfig, check_cors
 from .keys import AppKey, AppState
@@ -55,6 +56,7 @@ class Application(RouteDecorators):
         middlewares: Iterable[MiddlewareFunc] = (),
         cors: CORSConfig | None = None,
         auth: AuthConfig[Any] | None = None,
+        networks: NetworksOption = None,
         on_security_event: Callable[[SecurityEvent], None] | None = None,
         request_context: bool = False,
     ) -> None:
@@ -64,6 +66,7 @@ class Application(RouteDecorators):
             raise TypeError(f"request_context must be a bool, got {type(request_context).__name__}")
         self._cors = cors
         self._auth = auth
+        self._networks = check_networks(networks)
         self._security_events = None if on_security_event is None else SecurityEvents(on_security_event)
         self._request_context = request_context
         self.config = config or ServerConfig()
@@ -93,6 +96,15 @@ class Application(RouteDecorators):
     def auth(self) -> AuthConfig[Any] | None:
         """Who may call the routes that are not ``public`` (``None``: no route needs a login)."""
         return self._auth
+
+    @property
+    def networks(self) -> NetworkList | tuple[IPv4Network | IPv6Network, ...] | None:
+        """Which clients may call the routes without ``networks`` of their own, ``public`` or not (``None``: all).
+
+        By :attr:`Request.client_ip`. A route's ``networks`` replace them:
+        ``["0.0.0.0/0", "::/0"]`` opens it to every address.
+        """
+        return self._networks
 
     @property
     def on_security_event(self) -> Callable[[SecurityEvent], None] | None:
@@ -179,7 +191,8 @@ class Application(RouteDecorators):
         no credentials, and ``permissions`` are what the caller must have.
 
         ``networks``: only clients whose :attr:`Request.client_ip` is in one of
-        them may call the route, ``public`` or not. ``None``: any client.
+        them may call the route, ``public`` or not. A :class:`NetworkList` can
+        change at runtime. ``None``: the application's :attr:`networks`.
         """
         return self.router.add_route(
             method,

@@ -84,7 +84,7 @@ same for `async def` and `def` handlers.
 
 | `SecurityEvent` | |
 | --- | --- |
-| `kind` | `"authentication"`, `"authorization"`, `"throttling"` or `"ban"` |
+| `kind` | `"authentication"`, `"authorization"`, `"throttling"`, `"ban"` or `"network"` |
 | `outcome` | `"allowed"`; `"denied"`; `"error"`: the check gave no verdict, and the request was refused; `"imposed"`: a ban began |
 | `reason` | Why, see below |
 | `method` | The request method. `"_OTHER"` stands for one that is neither a standard method nor the one the route is registered for. |
@@ -121,14 +121,15 @@ the moment of the decision.
 | | `denied` | `account_limit` | It had one for the network, but none for the account |
 | `ban` | `denied` | `banned` | A ban middleware or `LoginProtection` refused the client |
 | | `imposed` | `too_many_failures` | `attempt.failed()` got the client banned. Follows its `login_failed`. |
+| `network` | `denied` | `outside_networks` | The client is in none of the [`networks`](route-networks) of the route or the application |
 
 - One request can cause several events: `verified` comes before `permitted` or
   `forbidden`. With `LoginProtection` inside `verify`, both report what they
   decided, so count `login_failed` or `unauthenticated`, not all denials.
 - `check_failed` includes a client that disconnects while `verify` reads the body.
-- A [route network](route-networks) refusal returns 403 before authentication runs.
-  It does not emit a security event.
-- What decides nothing is not reported: `public` routes, a 404 or 405, CORS
+- `outside_networks` is the only event of its request: the 403 comes before
+  authentication. A client that passes the network check isn't reported for that.
+- What decides nothing is not reported: `public` routes without a refusal by `networks`, a 404 or 405, CORS
   preflights, a login attempt that ends without an outcome, a cancelled async check.
   A blocking verifier can finish on its worker thread and report a decision even
   after the request is cancelled.

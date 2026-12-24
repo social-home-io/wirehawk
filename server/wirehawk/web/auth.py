@@ -16,10 +16,47 @@ from .security import emit
 if TYPE_CHECKING:
     from .request import AsyncRequest, Request, SyncRequest
 
-__all__ = ["AuthConfig"]
+__all__ = ["AuthConfig", "NetworkList"]
 
-#: The ``networks`` of a route: networks and addresses, or ``None`` for any client.
-NetworksOption: TypeAlias = Collection[str | IPv4Network | IPv6Network] | None
+
+class NetworkList:
+    """Networks that can be replaced while the server runs, for ``networks`` of routes and :class:`Application`.
+
+    All routes that were given the same object use its current networks. An
+    empty one lets nobody pass. Async and sync code on any thread may use it.
+
+    >>> lan = NetworkList(["192.168.0.0/16"])
+    >>> app = Application(networks=lan)
+    >>> lan.replace(["192.168.0.0/16", "fd00::/8"])
+    """
+
+    __slots__ = ("_networks",)
+
+    def __init__(self, networks: Collection[str | IPv4Network | IPv6Network] = ()) -> None:
+        self.replace(networks)
+
+    @property
+    def networks(self) -> tuple[IPv4Network | IPv6Network, ...]:
+        """The current networks, IPv4-mapped ones as IPv4."""
+        return self._networks
+
+    def replace(self, networks: Collection[str | IPv4Network | IPv6Network]) -> None:
+        """Use ``networks`` instead of all current ones, from the next check on.
+
+        A check sees either the old ones or the new ones, never a mix. If one
+        is invalid, the error is raised and the current ones stay.
+        """
+        self._networks = _parse_networks(networks)  # one assignment: nobody sees a part of it
+
+    def __repr__(self) -> str:
+        return f"NetworkList({[str(network) for network in self._networks]})"
+
+
+#: The ``networks`` of a route or an application: networks and addresses, or ``None`` if it has none of its own.
+NetworksOption: TypeAlias = NetworkList | Collection[str | IPv4Network | IPv6Network] | None
+
+#: The same once it is checked.
+CheckedNetworks: TypeAlias = NetworkList | tuple[IPv4Network | IPv6Network, ...]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -166,21 +203,19 @@ def check_access(public: object, permissions: object) -> frozenset[str]:
     return frozenset(permissions)
 
 
-def check_networks(networks: NetworksOption) -> tuple[IPv4Network | IPv6Network, ...] | None:
-    """Validate the ``networks`` of a route; returns them parsed, IPv4-mapped ones as IPv4."""
+def _parse_networks(networks: Collection[str | IPv4Network | IPv6Network]) -> tuple[IPv4Network | IPv6Network, ...]:
     from .config import networks as parse_networks  # import cycle
 
-    if networks is None:
-        return None
     if isinstance(networks, (str, bytes)) or not isinstance(networks, Collection):
-        raise TypeError(f"networks must be a collection of networks or None, got {type(networks).__name__}")
-    if not networks:
-        raise ValueError("networks must not be empty: nobody could call the route (None: any client)")
+        raise TypeError(f"networks must be a collection of networks, got {type(networks).__name__}")
     return parse_networks("networks", tuple(networks))
 
 
-def require_network(request: Request, networks: Collection[IPv4Network | IPv6Network]) -> None:
-    """Refuse a client that is in none of a route's ``networks``."""
-    ip = request.client_ip
-    if not any(ip in network for network in networks):
-        raise HTTPForbidden()
+def check_networks(networks: NetworksOption) -> CheckedNetworks | None:
+    """Validate a ``networks`` option; returns fixed ones parsed, IPv4-mapped ones as IPv4."""
+    if networks is None or isinstance(networks, NetworkList):
+        return networks
+    parsed = _parse_networks(networks)
+    if not parsed:
+        raise ValueError("networks must not be empty: nobody could pass (to allow that, use a NetworkList)")
+    return parsed

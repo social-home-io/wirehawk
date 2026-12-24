@@ -8,7 +8,7 @@ from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocket, WebSock
 from ._prepare import ResponsePrepareHook
 from .access_log import AccessLogFormatter, format_access_log, log_safe
 from .app import Application
-from .auth import AuthConfig
+from .auth import AuthConfig, NetworkList
 from .config import (
     AccessLogConfig,
     CompressionConfig,
@@ -107,6 +107,7 @@ __all__ = [
     "Middleware",
     "MultipartError",
     "MultipartReader",
+    "NetworkList",
     "ProxyResponse",
     "RateLimiter",
     "Request",

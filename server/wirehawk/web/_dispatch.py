@@ -22,14 +22,15 @@ from wirehawk.websocket import AsyncWebSocket, CloseCode, SyncWebSocket
 
 from ._channel import AsyncChannel, SyncChannel
 from ._error_log import ERROR_INTERVAL, _ErrorRateLimit
-from ._forwarded import forwarding_error
+from ._forwarded import forwarding_error, has_forwarding_headers, peer_ip, scan_client
 from ._prepare import HookCancelled, ResponsePrepare
 from .access_log import access_log_args
-from .auth import AuthConfig, require_network
+from .auth import AuthConfig, CheckedNetworks, NetworkList
 from .context import call_with_request, enter_request, request_scope
 from .cors import cors_policy, requested_method
 from .exceptions import (
     HTTPException,
+    HTTPForbidden,
     HTTPMethodNotAllowed,
     HTTPNotFound,
     HTTPRequestEntityTooLarge,
@@ -38,11 +39,10 @@ from .exceptions import (
 from .request import AsyncRequest, Request, SyncRequest
 from .response import Response, StreamResponse, request_json_codec
 from .routing import AsyncRouteHandler, MatchInfo, Route, SyncRouteHandler
+from .security import emit
 from .view import AsyncView, SyncView, View, _serving_method
 
 if TYPE_CHECKING:
-    from ipaddress import IPv4Network, IPv6Network
-
     from .app import Application
 
 __all__ = ["AsyncDispatcher", "ThreadedDispatcher"]
@@ -86,6 +86,9 @@ class _DispatchBase:
         #: Whether any route has a CORS config: only then can a request be a preflight to answer.
         self.cors = app.cors is not None or any(route.cors is not None for route in app.router)
         self.auth = app.auth
+        #: Of the routes that have none of their own.
+        self.networks = app.networks
+        self.unlisted_proxies = _ErrorRateLimit(ERROR_INTERVAL)
         self.request_context = app.request_context
         access = self.config.access_log
         #: None when the access log is disabled: log_access() is then a single check.
@@ -192,20 +195,49 @@ class _DispatchBase:
 
     def guards(self, route: Route) -> bool:
         """Whether :meth:`guard` has anything to check for ``route``."""
-        return route.networks is not None or (self.auth is not None and not route.public)
+        return route.networks is not None or self.networks is not None or (self.auth is not None and not route.public)
 
     def guard(self, request: Request, route: Route) -> AuthConfig[Any] | None:
-        """Refuse clients outside the route's networks; returns what else must let ``request`` pass (``None``: nothing).
+        """Refuse clients outside the networks; returns what else must let ``request`` pass (``None``: nothing).
 
-        A method that a view does not implement is a 405 before that, as one without a route.
+        The route's networks, or the application's if it has none. They come
+        before anything that looks at credentials. A method that a view does
+        not implement is a 405 before that, as one without a route.
         """
         if not self.guards(route):
             return None
         if _view_methods(route) is not None:
             cast("type[View]", route.handler)._handler_name(request)
-        if route.networks is not None:
-            require_network(request, cast("tuple[IPv4Network | IPv6Network, ...]", route.networks))
+        networks = self.networks if route.networks is None else cast("CheckedNetworks", route.networks)
+        if networks is not None:
+            self.require_network(request, networks)
         return None if route.public else self.auth
+
+    def require_network(self, request: Request, networks: CheckedNetworks) -> None:
+        """Refuse a client that is in none of ``networks``; warn if one passes that may be an unlisted proxy."""
+        config = self.config
+        peer = request._channel.exchange.remote[0]
+        unlisted: bool | None = None
+        if config._trusted:  # one pass over the headers answers both questions
+            ip, unlisted = scan_client(peer, request.headers, config._trusted, config.proxy_hops)
+        else:
+            ip = peer_ip(peer)
+        if isinstance(networks, NetworkList):
+            networks = networks.networks
+        if not any(ip in network for network in networks):
+            emit(request, "network", "denied", "outside_networks")
+            raise HTTPForbidden()
+        if unlisted is None and not self.strict_forwarded:  # which has refused such requests already
+            unlisted = has_forwarding_headers(peer, request.headers)
+        if unlisted and (suppressed := self.unlisted_proxies.due()) is not None:
+            # Nothing the client chose: header fields can hold addresses and secrets.
+            log.warning(
+                "Let a request from %s pass a networks check, but it has forwarding headers and that peer is not in "
+                "trusted_proxies. If it is a reverse proxy, all its clients pass: add it to "
+                "ServerConfig.trusted_proxies. ServerConfig.strict_forwarded refuses such requests%s",
+                peer,
+                f" ({suppressed} more suppressed)" if suppressed else "",
+            )
 
     def preflight(self, request: Request) -> Response | None:
         """The answer to a CORS preflight; ``None``: not one, or its target has no CORS config.
