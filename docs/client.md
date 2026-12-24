@@ -334,10 +334,19 @@ streams, set `Limits(pool_shards=1)` to keep all connections on one thread.
   as 103 doesn't extend it. An upload that waits for its turn on a shared HTTP/2
   connection isn't timed out while the server takes what is ahead of it.
 - `read` is the longest gap between response bytes, not the whole download. It
-  starts once the request with its body is sent. Then `ReadTimeout` is raised.
+  starts once the request with its body is sent, and again whenever the server
+  takes more of what the socket still holds. Then `ReadTimeout` is raised. After a
+  request with a body that can be up to a quarter of the timeout later, see below.
 - If the server answers before it has taken the whole body, each stall until the
   body is sent may last for the longer one of the two. Then `ReadTimeout` is raised.
   If one of them is off, there is no limit.
+
+The server, or a proxy in between, takes something when its system acknowledges it.
+That happens in steps, for example whenever a part of the receive buffer has become
+free (up to 256 KiB on macOS). For a server that needs almost as long as the timeout
+for one step, set a longer one. A server's system also goes on for a moment after
+the server itself has stopped reading: such a stall is noticed that much later, and
+up to a quarter of the timeout more.
 
 Neither of the two runs while you are the slow one: while the client waits for the
 next chunk of an iterator passed as `content=`, or while your code doesn't read a

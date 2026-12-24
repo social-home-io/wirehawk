@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "base/io.hpp"
+#include "net/deadline.hpp"
 #include "net/stream.hpp"
 #include "tls/tls.hpp"
 
@@ -48,18 +49,32 @@ class Transport : public ByteStream, public std::enable_shared_from_this<Transpo
   // Called on the I/O thread whenever a write in flight moves bytes, so a
   // write timeout can bound a stall rather than the whole write.
   void set_write_progress(std::function<void()> fn) {
-    progress_ = fn ? std::make_shared<std::function<void()>>(std::move(fn)) : nullptr;
+    progress_ = fn ? std::make_shared<Progress>(std::move(fn)) : nullptr;
   }
+  // Bytes handed to the socket since set_write_progress() (TLS: before encryption).
+  uint64_t written() const noexcept { return progress_ ? progress_->bytes : 0; }
+  // Bytes in the socket that the peer's kernel has not acknowledged yet (0 if
+  // the platform doesn't tell).
+  size_t unacked();
+  // How much of written() it has acknowledged. TLS records make it look a
+  // little less while some are on their way.
+  uint64_t taken();
 
  protected:
+  struct Progress {
+    explicit Progress(std::function<void()> f) : fn(std::move(f)) {}
+    std::function<void()> fn;
+    uint64_t bytes = 0;
+  };
   // asio completion condition: transfer_all, reporting progress.
   struct ProgressCondition {
-    std::shared_ptr<std::function<void()>> fn;
+    std::shared_ptr<Progress> progress;
     size_t seen = 0;
     size_t operator()(const asio::error_code& ec, size_t n) {
       if (n != seen) {
+        progress->bytes += n - seen;
         seen = n;
-        (*fn)();
+        progress->fn();
       }
       return ec ? 0 : 65536;  // asio::transfer_all()'s chunk limit
     }
@@ -67,14 +82,48 @@ class Transport : public ByteStream, public std::enable_shared_from_this<Transpo
   template <class Stream>
   void write_on(Stream& s, const std::vector<asio::const_buffer>& bufs, IoCallback cb) {
     if (progress_)
-      asio::async_write(s, bufs, ProgressCondition{progress_}, std::move(cb));
+      asio::async_write(s, bufs, ProgressCondition{progress_},
+                        [p = progress_, before = progress_->bytes, cb = std::move(cb)](const asio::error_code& ec, size_t n) {
+                          p->bytes = before + n;  // the condition isn't asked after the last part
+                          cb(ec, n);
+                        });
     else
       asio::async_write(s, bufs, std::move(cb));
   }
 
   IoThread& io_;
   const std::optional<tcp::endpoint> peer_;
-  std::shared_ptr<std::function<void()>> progress_;
+  std::shared_ptr<Progress> progress_;
+};
+
+// Notices that the peer takes what was written while the socket doesn't ask for
+// more: the kernel reports a full socket as writable only once a good part of
+// its buffer is free, which can take a slow peer many seconds. Runs only while
+// something is not acknowledged and matters to somebody. I/O thread only.
+class TakenWatch {
+ public:
+  // `moved`: the peer took more. It is given what taken() was before.
+  // `awaited`: the shortest timeout, in seconds, of those that wait for the
+  // peer to take more than `taken` (0: nobody does).
+  TakenWatch(Transport& t, std::function<void(uint64_t before)> moved, std::function<double(uint64_t taken)> awaited)
+      : t_(t), moved_(std::move(moved)), awaited_(std::move(awaited)), tick_(t.io()) {
+    tick_.on_expire([this] { look(); });  // a member: it doesn't outlive this
+  }
+  // A write starts that must not stall for longer than `timeout` seconds (0:
+  // it may). For each write: one that goes out in one part reports no progress.
+  void start(double timeout);
+  // Looks four times per timeout. Whoever gives up looks once more before: the
+  // peer may have taken something since.
+  void look();
+
+ private:
+  Transport& t_;
+  std::function<void(uint64_t before)> moved_;
+  std::function<double(uint64_t taken)> awaited_;
+  Deadline tick_;
+  double interval_ = 0;
+  uint64_t seen_ = 0;
+  bool on_ = false;
 };
 
 class TcpTransport final : public Transport {
