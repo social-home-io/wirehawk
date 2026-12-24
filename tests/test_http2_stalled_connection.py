@@ -32,11 +32,13 @@ class Server:
 
     tls: ssl.SSLContext | None = None
     streams = 100  # at a time on a connection
+    silent = False  # sends nothing either once it has stopped reading
 
     def __init__(self, listener: socket.socket) -> None:
         self.listener = listener
         self.url = f"http://127.0.0.1:{listener.getsockname()[1]}"
         self.dead = threading.Event()  # /dead is there
+        self.hangs = threading.Event()  # /hang is there: it gets no answer
         self.connections = 0
         self.closed = threading.Semaphore(0)  # connections the client has closed
         self.release = threading.Event()
@@ -67,6 +69,8 @@ class Server:
                             h2.increment_flow_control_window(64 * MIB, event.stream_id)
                     elif isinstance(event, DataReceived) and paths[event.stream_id] == b"/moving":
                         time.sleep(0.004)  # 16 KiB each: slow, but not for the timeout
+                    elif isinstance(event, StreamEnded) and paths[event.stream_id] == b"/hang":
+                        self.hangs.set()
                     elif isinstance(event, StreamEnded):
                         h2.send_headers(event.stream_id, [(b":status", b"200")])
                         ticks = paths[event.stream_id] == b"/ticks"
@@ -80,6 +84,10 @@ class Server:
 
     def stall(self, conn: socket.socket, h2: H2Connection, ticks: list[int]) -> None:
         """Reads nothing, but goes on with what it sends."""
+        if self.silent:
+            self.over.wait()
+            conn.close()
+            return
         # A closed client answers what is sent to it with a reset. The ping is no part of the test.
         with contextlib.suppress(OSError):
             while ticks and not self.release.wait(0.05):
@@ -254,6 +262,82 @@ async def test_a_response_that_the_caller_closes_after_a_stalled_upload_async(se
                 await c.post(server.url + "/dead", content=bytes(10 * MIB))
         assert await asyncio.to_thread(server.closed.acquire, timeout=5)
         assert (await c.get(server.url + "/")).content == b"ok"
+
+
+@SIZES
+def test_a_silent_server_sync(server: Server, size: int, error: type[Exception]) -> None:
+    """The connection closes although nothing arrives on it any more."""
+    server.silent = True
+    with SyncClient(config=ONE, timeout=TIMEOUT) as c:
+        with pytest.raises(error):
+            c.post(server.url + "/dead", content=bytes(size))
+        assert c.get(server.url + "/").content == b"ok"
+        assert server.connections == 2
+
+
+@SIZES
+async def test_a_silent_server_async(server: Server, size: int, error: type[Exception]) -> None:
+    server.silent = True
+    async with AsyncClient(config=ONE, timeout=TIMEOUT) as c:
+        with pytest.raises(error):
+            await c.post(server.url + "/dead", content=bytes(size))
+        assert (await c.get(server.url + "/")).content == b"ok"
+        assert server.connections == 2
+
+
+#: When the caller closes its other response: before the client notices the stall, or after.
+BEFORE = pytest.mark.parametrize("before", [True, False], ids=["before", "after"])
+
+
+@BEFORE
+def test_a_response_of_a_silent_server_that_the_caller_closes_sync(server: Server, before: bool) -> None:
+    server.silent = True
+    with SyncClient(config=ONE, timeout=TIMEOUT) as c, ThreadPoolExecutor(1) as threads:
+        with c.stream("GET", server.url + "/ticks", timeout=ENDLESS) as ticks:
+            assert next(ticks.iter_bytes()).startswith(b"ok")
+            upload = threads.submit(c.post, server.url + "/dead", content=bytes(10 * MIB))
+            assert server.dead.wait(5)
+            if before:
+                time.sleep(0.15)  # the socket is full then: not even the reset of the stream goes out
+            else:
+                assert isinstance(upload.exception(), WriteTimeout)
+        assert isinstance(upload.exception(), WriteTimeout)
+        assert c.get(server.url + "/").content == b"ok"
+        assert server.connections == 2
+
+
+@BEFORE
+async def test_a_response_of_a_silent_server_that_the_caller_closes_async(server: Server, before: bool) -> None:
+    server.silent = True
+    async with AsyncClient(config=ONE, timeout=TIMEOUT) as c:
+        async with c.stream("GET", server.url + "/ticks", timeout=ENDLESS) as ticks:
+            assert (await anext(ticks.iter_bytes())).startswith(b"ok")
+            upload = asyncio.create_task(c.post(server.url + "/dead", content=bytes(10 * MIB)))
+            assert await asyncio.to_thread(server.dead.wait, 5)
+            if before:
+                await asyncio.sleep(0.15)
+            else:
+                await asyncio.wait([upload])
+        with pytest.raises(WriteTimeout):
+            await upload
+        assert (await c.get(server.url + "/")).content == b"ok"
+        assert server.connections == 2
+
+
+async def test_the_last_request_to_a_silent_server_is_cancelled(server: Server) -> None:
+    """Only a task can be cancelled from outside: there is no sync form."""
+    server.silent = True
+    async with AsyncClient(config=ONE, timeout=TIMEOUT) as c:
+        waiting = asyncio.create_task(c.get(server.url + "/hang", timeout=30))
+        assert await asyncio.to_thread(server.hangs.wait, 5)
+        with pytest.raises(WriteTimeout):
+            await c.post(server.url + "/dead", content=bytes(10 * MIB))
+        assert not waiting.done()
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        assert (await c.get(server.url + "/")).content == b"ok"
+        assert server.connections == 2
 
 
 def test_a_stuck_stream_keeps_the_connection_sync(server: Server) -> None:

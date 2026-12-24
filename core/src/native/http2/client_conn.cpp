@@ -724,12 +724,12 @@ void H2ClientConn::on_headers_done(CStream* s, bool end_stream) {
       pr->set_on_cancel([weak, id] {
         auto c = weak.lock();
         if (!c) return;
+        // The reset may never go out, and then nothing else ends the request.
+        auto* st = c->find(id);
+        auto request = st ? std::exchange(st->pr, nullptr) : nullptr;
         c->reset_stream(id, NGHTTP2_CANCEL);
-        // The reset may never go out, and then nothing else ends the stream.
-        auto* st = c->stalled_ ? c->find(id) : nullptr;
-        if (!st || !st->pr) return;
-        std::exchange(st->pr, nullptr)->fail(Error::make(ErrorKind::cancelled, "response stream closed"));
-        c->maybe_finish();
+        if (request) request->fail(Error::make(ErrorKind::cancelled, "response stream closed"));
+        if (c->stalled_) c->maybe_finish();
       });
     }
   });

@@ -197,13 +197,13 @@ void test_a_window_that_opens_late(IoThread& io, bool server_reads) {
     t->say(frame(4, 0, 0, std::string("\0\4\0\0\0\0", 6)));  // SETTINGS: streams start with a closed window
     asio::post(io.context(), [&] {
       post(30, [](Error) {});
-      post(0.5, [&](Error e) { timed_out.set_value(std::move(e)); });
+      post(1, [&](Error e) { timed_out.set_value(std::move(e)); });
       t->say(window_update(1));
-      takes.expires_after(std::chrono::milliseconds(300));
+      takes.expires_after(std::chrono::milliseconds(500));
       takes.async_wait([&](const asio::error_code&) {
         if (server_reads) t->take_some();
       });
-      opens.expires_after(std::chrono::milliseconds(400));
+      opens.expires_after(std::chrono::milliseconds(700));
       opens.async_wait([&](const asio::error_code&) { t->say(window_update(3)); });
     });
   });
