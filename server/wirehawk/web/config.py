@@ -25,6 +25,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
+from typing import Literal
 
 from wirehawk import _core
 from wirehawk._checks import check_duration, check_server_tls
@@ -46,6 +47,7 @@ __all__ = [
     "HTTP3Config",
     "ListenConfig",
     "ListenerTLS",
+    "SecurityHeadersConfig",
     "ServerConfig",
     "ServerLimits",
     "ServerTimeouts",
@@ -469,6 +471,34 @@ class AccessLogConfig:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class SecurityHeadersConfig:
+    """Security headers for every response: the application's and the errors the server sends itself.
+
+    ``X-Content-Type-Options: nosniff``, ``Referrer-Policy: no-referrer`` and
+    ``X-Frame-Options``. A header the response already has (or, for the
+    server's own errors, one in ``ServerConfig.error_headers``) is kept
+    instead. Successful WebSocket handshakes (101) do not get them.
+    """
+
+    #: Who may show the pages in a frame: nobody, pages of the same origin, or
+    #: ``None`` to send no ``X-Frame-Options``. To allow other origins, set
+    #: that and send ``Content-Security-Policy: frame-ancestors ...``.
+    frame_options: Literal["DENY", "SAMEORIGIN"] | None = "DENY"
+
+    def __post_init__(self) -> None:
+        if self.frame_options not in ("DENY", "SAMEORIGIN", None):
+            raise ValueError(f"frame_options must be 'DENY', 'SAMEORIGIN' or None, got {self.frame_options!r}")
+
+    def _missing(self, headers: Sequence[tuple[str, str]]) -> list[tuple[str, str]]:
+        """The preset's fields that ``headers`` has under no spelling."""
+        present = {name.lower() for name, _ in headers}
+        fields = [("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer")]
+        if self.frame_options is not None:
+            fields.append(("X-Frame-Options", self.frame_options))
+        return [item for item in fields if item[0].lower() not in present]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class ServerConfig:
     """Complete server configuration."""
 
@@ -493,6 +523,10 @@ class ServerConfig:
     #: them. Normalized to a tuple of ``(name, value)`` pairs.
     error_headers: Mapping[str, str] | Sequence[tuple[str, str]] = ()
 
+    #: A preset of security headers for the application's responses and the
+    #: server's own errors. ``None``: off.
+    security_headers: SecurityHeadersConfig | None = None
+
     #: Reverse proxies whose ``X-Forwarded-For`` counts for
     #: ``Request.client_ip``: networks and addresses. Only list proxies that
     #: set or extend the header themselves. Empty: nobody's is believed.
@@ -515,6 +549,8 @@ class ServerConfig:
     def __post_init__(self) -> None:
         validate_chunk_size(self.file_chunk_size, "file_chunk_size")
         object.__setattr__(self, "error_headers", _error_headers(self.error_headers))
+        if self.security_headers is not None and not isinstance(self.security_headers, SecurityHeadersConfig):
+            raise TypeError(f"security_headers must be a SecurityHeadersConfig or None, got {self.security_headers!r}")
         object.__setattr__(self, "trusted_proxies", networks("trusted_proxies", self.trusted_proxies))
         if self.proxy_hops is not None:
             if isinstance(self.proxy_hops, bool) or not isinstance(self.proxy_hops, int):
@@ -566,7 +602,10 @@ class ServerConfig:
         n.server_header = self.server_header
         n.date_header = self.date_header
         n.file_threads = self.execution.file_threads
-        n.error_headers = list(_error_headers(self.error_headers))
+        errors = list(_error_headers(self.error_headers))
+        if self.security_headers is not None:
+            errors += self.security_headers._missing(errors)
+        n.error_headers = errors
         return n
 
     def alpn(self) -> list[str]:

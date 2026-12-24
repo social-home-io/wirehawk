@@ -163,19 +163,27 @@ void H1ClientConn::start() {
     auto s = std::static_pointer_cast<H1ClientConn>(weak.lock());
     if (!s || !s->writing_ || !s->cur_ || s->cur_->done()) return;
     s->cur_->arm_deadline();
-    if (!s->cur_->req.has_body && !s->cur_->req.upload) return;
-    // The server also makes progress while the socket has no room yet, and
-    // after the last bytes went into it.
-    if (!s->taken_)
-      s->taken_ = std::make_unique<TakenWatch>(
-          *s->t_,
-          [c = s.get()](uint64_t) {
-            if (c->cur_ && !c->cur_->done()) c->cur_->arm_deadline();
-          },
-          [c = s.get()](uint64_t) { return c->cur_ && !c->cur_->done() ? c->cur_->stall_timeout() : 0.0; });
-    s->taken_->start(s->cur_->stall_timeout());
   });
   do_read();
+}
+
+// The server also makes progress while the socket has no room yet, and after
+// the last bytes went into it. Called before each write with a part of a body.
+void H1ClientConn::watch_taken() {
+  if (!taken_)
+    taken_ = std::make_unique<TakenWatch>(
+        *t_,
+        [this](uint64_t) {
+          if (body_timeout() > 0) cur_->arm_deadline();
+        },
+        [this](uint64_t) { return body_timeout(); });
+  taken_->start(body_timeout());
+}
+
+// How long the server may take nothing of the current request's body (0: no
+// limit, or no body).
+double H1ClientConn::body_timeout() const {
+  return cur_ && !cur_->done() && (cur_->req.has_body || cur_->req.upload) ? cur_->stall_timeout() : 0;
 }
 
 std::string H1ClientConn::serialize(const ClientRequest& r, Error& err) {
@@ -290,7 +298,7 @@ void H1ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
   writing_ = true;
   cur_->request_starts();
   cur_->arm_deadline();
-  if (taken_) taken_->resume();
+  if (cur_->req.has_body || cur_->req.upload) watch_taken();
   auto self = std::static_pointer_cast<H1ClientConn>(shared_from_this());
   auto pr_keep = cur_;
   t_->write(bufs, [self, pr_keep](const asio::error_code& ec, size_t) {
@@ -349,6 +357,7 @@ void H1ClientConn::pull_upload() {
     }
     if (!eof) bufs.emplace_back(chunk.data, chunk.size);
     if (chunked) bufs.emplace_back("\r\n", 2);
+    s->watch_taken();
     s->t_->write(bufs, std::move(done));
   });
 }

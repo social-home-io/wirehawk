@@ -20,9 +20,10 @@ class ConnOwner {
   virtual ~ConnOwner() = default;
   // The connection can take (more) requests.
   virtual void conn_available(ClientConn* c) = 0;
-  // It takes no more requests (GOAWAY, a failed write), one it still has ended
-  // since, or the server changed how many it takes.
-  virtual void conn_changed(ClientConn* /*c*/) {}
+  // It takes no more requests (GOAWAY, a failed write, a stall), one it still has ended
+  // since, or the server changed how many it takes. `fewer`: only that number
+  // went down, so nothing that waits can go on.
+  virtual void conn_changed(ClientConn* /*c*/, bool /*fewer*/) {}
   // The connection is gone (closed, GOAWAY drained, error).
   virtual void conn_closed(ClientConn* c) = 0;
   // Alt-Svc advertisement seen on a response (for HTTP/3 discovery).

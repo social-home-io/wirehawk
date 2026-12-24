@@ -1,6 +1,6 @@
 // HTTP/2 client: a write that fails while a body goes out. The rest never goes
 // out, so `read` bounds the wait from then on, and what the server sent can
-// still be read.
+// still be read. The pool learns that the connection takes no more requests.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -98,11 +98,25 @@ struct OneChunk final : Upload {
   bool detach_for_retry() override { return false; }
 };
 
+struct Counting final : ConnOwner {
+  int changed = 0;
+  bool usable = true;
+  void conn_available(ClientConn*) override {}
+  void conn_closed(ClientConn*) override {}
+  void alt_svc(const Origin&, const std::string&) override {}
+  void conn_changed(ClientConn* c, bool) override {
+    ++changed;
+    usable = c->usable();
+  }
+};
+
 struct Outcome {
   std::shared_ptr<ClientResponse> response;
   Error error;
   double seconds = 0;
   int failed_writes = 0;
+  int changed = 0;  // what the pool was told
+  bool usable = true;
 };
 
 Outcome post(IoThread& io, bool chunks, const std::string& answer) {
@@ -111,6 +125,7 @@ Outcome post(IoThread& io, bool chunks, const std::string& answer) {
   std::promise<void> done;
   Outcome out;
   std::shared_ptr<ClientConn> conn;
+  auto owner = std::make_shared<Counting>();
   const auto start = Clock::now();
   io.submit([&] {
     ClientRequest req;
@@ -123,7 +138,7 @@ Outcome post(IoThread& io, bool chunks, const std::string& answer) {
       req.body = Payload::from_string(std::string(32768, 'x'));
     req.read_timeout = 0.3;
     req.write_timeout = 5;
-    conn = make_h2_client_conn(t, nullptr, req.origin, {}, {});
+    conn = make_h2_client_conn(t, nullptr, req.origin, {}, owner);
     t->say(frame(4, 0, 0, ""));  // SETTINGS
     conn->submit(std::make_shared<PendingRequest>(io, std::move(req), [&](std::shared_ptr<ClientResponse> r, Error e) {
       out.response = std::move(r);
@@ -138,6 +153,8 @@ Outcome post(IoThread& io, bool chunks, const std::string& answer) {
   std::promise<void> closed;
   io.submit([&] {
     out.failed_writes = t->failed;
+    out.changed = owner->changed;
+    out.usable = owner->usable;
     conn->close();
     io.submit([&] { closed.set_value(); });
   });
@@ -154,6 +171,7 @@ int main() {
   for (bool chunks : {false, true}) {
     const Outcome silent = post(io, chunks, "");
     CHECK(silent.failed_writes == 1);
+    CHECK(silent.changed == 1 && !silent.usable);
     CHECK(silent.error && silent.error.detail == ErrorDetail::read_timeout);
     CHECK(silent.seconds > 0.25 && silent.seconds < 3);
 

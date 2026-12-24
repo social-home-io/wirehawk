@@ -326,6 +326,8 @@ class ProxyResponse(StreamResponse):
 
         if self._sent:
             raise RuntimeError("a ProxyResponse answers one request: create one for each")
+        if self._client.is_closed:  # an error of the application, not of the upstream
+            raise RuntimeError("client is closed")
         self._sent = True
         if request.method == "CONNECT" and not request.is_websocket:
             raise HTTPNotImplemented(text="501: CONNECT is not proxied")
@@ -462,7 +464,7 @@ class ProxyResponse(StreamResponse):
                 await self._arun_hooks(prep, request)
             if not self._abort_started(request):
                 self._prepared = self._eof = True
-                request._channel.respond(self.status, self._wire_headers(), body, self._write_timeout)
+                request._channel.respond(self.status, self._head(request), body, self._write_timeout)
             return
         try:
             self._set_head(101, head.headers)
@@ -512,7 +514,7 @@ class ProxyResponse(StreamResponse):
                 self._run_hooks(prep, request)
             if not self._abort_started(request):
                 self._prepared = self._eof = True
-                request._channel.respond(self.status, self._wire_headers(), body, self._write_timeout)
+                request._channel.respond(self.status, self._head(request), body, self._write_timeout)
             return
         try:
             self._set_head(101, head.headers)
@@ -574,8 +576,8 @@ class ProxyResponse(StreamResponse):
                 data = cast(Any, upstream).read()
                 if inspect.isawaitable(data):  # an AsyncResponse; a mock's body is complete
                     data = await data
-                ch.respond(self.status, self._wire_headers(), data, self._write_timeout)
-            elif not await ch.relay(self.status, self._wire_headers(), stream, self._write_timeout):
+                ch.respond(self.status, self._head(request), data, self._write_timeout)
+            elif not await ch.relay(self.status, self._head(request), stream, self._write_timeout):
                 stream.cancel()
                 request.abort()
         except WirehawkError as exc:
@@ -626,8 +628,8 @@ class ProxyResponse(StreamResponse):
             stream = self._native_stream(upstream)
             ch = request._channel
             if stream is None:
-                ch.respond(self.status, self._wire_headers(), upstream.read(), self._write_timeout)
-            elif not ch.relay(self.status, self._wire_headers(), stream, self._write_timeout):
+                ch.respond(self.status, self._head(request), upstream.read(), self._write_timeout)
+            elif not ch.relay(self.status, self._head(request), stream, self._write_timeout):
                 stream.cancel()
                 request.abort()
         except WirehawkError as exc:

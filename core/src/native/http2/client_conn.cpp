@@ -96,7 +96,7 @@ class H2ClientConn final : public ClientConn {
   bool behind_write(const CStream& s) const;
   void on_write_progress();
   void on_taken(uint64_t before);
-  void watch_taken(const PendingRequest& pr);
+  void watch_taken();
   double awaited(uint64_t taken) const;
   void on_written(const asio::error_code& ec);
   void run_pending();
@@ -107,7 +107,7 @@ class H2ClientConn final : public ClientConn {
   void on_timeout(int32_t id);
   void cancel_stream(int32_t id);
   void notify_available();
-  void notify_changed();
+  void notify_changed(bool fewer);
   void notify_closed();
 
   std::shared_ptr<Transport> t_;
@@ -125,7 +125,8 @@ class H2ClientConn final : public ClientConn {
   bool closed_ = false, goaway_ = false, terminating_ = false, peer_settings_ = false;
   bool stalled_ = false;  // the server took nothing for as long as a request allows: no new ones
   bool closed_notified_ = false;
-  size_t told_capacity_ = 0;  // capacity() at the last SETTINGS
+  size_t told_capacity_ = 0;  // capacity() when the owner heard of the last SETTINGS
+  bool settings_due_ = false, peer_settings_told_ = false;
   Error write_error_;  // nothing more can be sent; reported once the read side ends
 };
 
@@ -281,7 +282,9 @@ void H2ClientConn::start() {
 // window.
 bool H2ClientConn::behind_write(const CStream& s) const {
   if (!writing_ || !s.pr || s.pr->done() || !s.pr->sending()) return false;
-  if (!nghttp2_session_find_stream(ng_, s.id) || s.batch == batch_no_) return true;  // the first: not even its head is out
+  // Without a stream not even its head is out. The pool keeps to the stream
+  // limit, so that waits for our writes, or for a limit lowered since.
+  if (!nghttp2_session_find_stream(ng_, s.id) || s.batch == batch_no_) return true;
   return (body_batch_ == batch_no_ || nghttp2_session_get_remote_window_size(ng_) > 0) &&
          nghttp2_session_get_stream_remote_window_size(ng_, s.id) > 0;
 }
@@ -290,17 +293,18 @@ bool H2ClientConn::behind_write(const CStream& s) const {
 // that only waits for its turn.
 void H2ClientConn::on_write_progress() {
   for (auto& [id, s] : streams_) {
-    if (!behind_write(*s)) continue;
-    s->pr->arm_deadline();
-    watch_taken(*s->pr);
+    if (behind_write(*s)) s->pr->arm_deadline();
   }
 }
 
-void H2ClientConn::watch_taken(const PendingRequest& pr) {
+// Before each write: what waits for it, or has a part in it.
+void H2ClientConn::watch_taken() {
+  const double timeout = awaited(t_->written());
+  if (!(timeout > 0)) return;
   if (!taken_)
     taken_ = std::make_unique<TakenWatch>(
         *t_, [this](uint64_t before) { on_taken(before); }, [this](uint64_t taken) { return awaited(taken); });
-  taken_->start(pr.stall_timeout());
+  taken_->start(timeout);
 }
 
 // The server took more of what is in the socket, which may have no room for
@@ -373,7 +377,7 @@ void H2ClientConn::flush() {
   in_ng_ = false;
   if (!batch_.empty()) {
     writing_ = true;
-    if (taken_) taken_->resume();
+    watch_taken();
     auto keep = self();
     t_->write(batch_.buffers(), [this, keep](const asio::error_code& ec, size_t) { on_written(ec); });
   }
@@ -394,7 +398,7 @@ void H2ClientConn::on_written(const asio::error_code& ec) {
     t_->stop_sending();
     for (auto& [id, s] : streams_)
       if (s->pr) defer([pr = s->pr] { if (!pr->done()) pr->upload_dropped(); });
-    defer([this] { notify_changed(); });
+    defer([this] { notify_changed(false); });
     run_pending();
     maybe_finish();
     return;
@@ -466,13 +470,13 @@ void H2ClientConn::notify_closed() {
 
 void H2ClientConn::notify_available() {
   if (closed_) return;
-  if (!usable()) return notify_changed();
+  if (!usable()) return notify_changed(false);
   if (auto o = owner.lock()) o->conn_available(this);
 }
 
-void H2ClientConn::notify_changed() {
+void H2ClientConn::notify_changed(bool fewer) {
   if (closed_) return;
-  if (auto o = owner.lock()) o->conn_changed(this);
+  if (auto o = owner.lock()) o->conn_changed(this, fewer);
 }
 
 void H2ClientConn::close() {
@@ -624,7 +628,7 @@ void H2ClientConn::on_timeout(int32_t id) {
   reset_stream(id, NGHTTP2_CANCEL);
   if (stalled) {
     stalled_ = true;
-    notify_changed();
+    notify_changed(false);
   }
   if (stalled_) maybe_finish();
 }
@@ -793,7 +797,7 @@ void H2ClientConn::on_stream_close(int32_t id, uint32_t code) {
 }
 
 void H2ClientConn::on_goaway(int32_t last_id, uint32_t code) {
-  goaway_ = true;
+  const bool first = !std::exchange(goaway_, true);
   for (auto& [id, s] : streams_) {
     if (id <= last_id || !s->pr) continue;
     auto pr = s->pr;
@@ -804,16 +808,21 @@ void H2ClientConn::on_goaway(int32_t last_id, uint32_t code) {
     });
   }
   (void)code;
-  defer([this] { notify_changed(); });
+  if (first) defer([this] { notify_changed(false); });
 }
 
 void H2ClientConn::on_settings() {
-  const bool first = !std::exchange(peer_settings_, true);
-  const size_t before = std::exchange(told_capacity_, capacity());
-  if (first)
-    defer([this] { notify_available(); });
-  else if (told_capacity_ != before)
-    defer([this] { notify_changed(); });
+  peer_settings_ = true;
+  if (std::exchange(settings_due_, true)) return;
+  // Once for all that were read together.
+  defer([this] {
+    settings_due_ = false;
+    const size_t before = std::exchange(told_capacity_, capacity());
+    if (!std::exchange(peer_settings_told_, true))
+      notify_available();
+    else if (told_capacity_ != before)
+      notify_changed(told_capacity_ < before);
+  });
 }
 
 // ================================================================ factory
