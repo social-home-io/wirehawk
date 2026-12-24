@@ -37,7 +37,10 @@ void TakenWatch::start(double timeout) {
   if (!(timeout > 0)) return;
   const double interval = std::max(timeout / 4, kShortest);
   if (on_ && interval_ <= interval) return;
-  if (!on_) seen_ = std::max(seen_, t_.taken());
+  if (on_)
+    look();  // what the peer took so far is no progress for whoever waits from now on
+  else
+    seen_ = std::max(seen_, t_.taken());
   on_ = true;
   interval_ = interval;
   tick_.expire_after(interval);
