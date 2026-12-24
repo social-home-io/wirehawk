@@ -81,6 +81,7 @@ class Request:
         "_query_string",
         "_raw_path",
         "_state",
+        "_url",
         "_websocket",
         "app",
         "match_info",
@@ -97,6 +98,7 @@ class Request:
         self.match_info = match_info
         #: Per-request storage (:attr:`state`), created on first write.
         self._state: dict[Any, Any] | None = None
+        self._url: URL | None = None
         self._headers: Headers | None = None
         self._cookies: dict[str, str] | None = None
         self._query: dict[str, str] | None = None
@@ -240,11 +242,13 @@ class Request:
         canonical host name or address (``%65vil``, ``0x7f.1``, ``a:b``) raises
         :class:`HTTPBadRequest` (the peer gets a 400).
         """
-        # Peer-controlled: parsed without the process-wide client URL cache.
-        try:
-            return URL._for_request(self.scheme, self.host, self._channel.exchange.target)
-        except InvalidRequestError as exc:
-            raise HTTPBadRequest(text="invalid Host or request target") from exc
+        if self._url is None:
+            # Peer-controlled: parsed without the process-wide client URL cache.
+            try:
+                self._url = URL._for_request(self.scheme, self.host, self._channel.exchange.target)
+            except InvalidRequestError as exc:
+                raise HTTPBadRequest(text="invalid Host or request target") from exc
+        return self._url
 
     @property
     def public_url(self) -> URL:
