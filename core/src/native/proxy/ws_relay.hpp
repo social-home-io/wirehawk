@@ -18,6 +18,8 @@ namespace wh {
 // abort) leaves the other one in the same way: that one is dropped, once the
 // messages before were written. While our side closes `a` or `b`, the other one
 // is closed with 1001, and dropped if the first one ends without an answer.
+// The relay is not over before a side that closed was sent our answer, within
+// its close timeout.
 //
 // Nobody else may receive from the sessions meanwhile. To stop early, abort
 // both. Thread-safe; `done` runs exactly once, on an I/O thread.
