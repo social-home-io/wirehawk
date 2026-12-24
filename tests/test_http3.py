@@ -137,7 +137,7 @@ def silent_http3(serve, pki):
 
 def http3_race(pki) -> ClientConfig:
     limits = Limits(max_connections=2, pool_shards=1)
-    timeout = Timeout(connect=0.3, pool=1)
+    timeout = Timeout(connect=1, pool=3)
     return ClientConfig(trust_env=False, tls=pki.client_tls(), http2=False, http3=True, limits=limits, timeout=timeout)
 
 

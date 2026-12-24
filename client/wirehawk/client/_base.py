@@ -469,7 +469,7 @@ class Client:
             raise
 
     def _check_not_closed(self) -> None:
-        """For a request that is being sent."""
+        """For a request that is being sent, a redirect or retry included. A new one raises ``RuntimeError``."""
         if self.is_closed:
             raise ConnectionClosedError("client is closed") from None
 
@@ -750,6 +750,8 @@ class Client:
         )
 
     def _begin_send(self, request: Request, auth: AuthArg, follow_redirects: FollowArg) -> SendFlow:
+        if self.is_closed:
+            raise RuntimeError("client is closed")
         auth_obj = self._effective_auth(auth)
         flow = self._flow(request, auth_obj, self._resolve_redirects(follow_redirects))
         return SendFlow(flow, next(flow), type(auth_obj) is NoAuth)

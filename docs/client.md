@@ -190,10 +190,13 @@ waiting for it. There is no way to await shutdown completion. Closing a pool
 cancels in-flight requests and makes its clients report `is_closed`. An unclosed
 pool emits a `ResourceWarning` when garbage-collected.
 
-A request that is under way when its client or pool is closed raises
-`ConnectionClosedError` while it waits for a connection, connects or waits
-for a retry, and `RequestCancelledError` once it was handed to a connection.
-A closed client raises `RuntimeError` for new requests.
+A request that is under way when its pool is closed (that of a client without
+`pool=` closes with it) raises `ConnectionClosedError` while it waits for a
+connection, connects or waits for a retry, and `RequestCancelledError` once it
+was handed to a connection. Closing a borrowing client doesn't interrupt what
+it has handed to the pool, but a retry, redirect or authentication round that
+would follow raises `ConnectionClosedError`. A closed client raises
+`RuntimeError` for new requests.
 
 Set transport options on the pool. Use `wirehawk.ConnectionPoolOptions` to
 type a dictionary of keyword arguments for the constructor. Clients inherit
