@@ -95,20 +95,30 @@ class Transport : public ByteStream, public std::enable_shared_from_this<Transpo
 // Notices that the peer takes what was written while the socket doesn't ask for
 // more: the kernel reports a full socket as writable only once a good part of
 // its buffer is free, which can take a slow peer many seconds. Runs only while
-// something is not acknowledged. I/O thread only.
+// something is not acknowledged and matters to somebody. I/O thread only.
 class TakenWatch {
  public:
   // `moved`: the peer took more. It is given what taken() was before.
-  TakenWatch(Transport& t, std::function<void(uint64_t before)> moved) : t_(t), moved_(std::move(moved)), tick_(t.io()) {
+  // `awaited`: the shortest timeout, in seconds, of those that wait for the
+  // peer to take more than `taken` (0: nobody does).
+  TakenWatch(Transport& t, std::function<void(uint64_t before)> moved, std::function<double(uint64_t taken)> awaited)
+      : t_(t), moved_(std::move(moved)), awaited_(std::move(awaited)), tick_(t.io()) {
     tick_.on_expire([this] { look(); });  // a member: it doesn't outlive this
   }
   // Data goes out that must not stall for longer than `timeout` seconds.
   void start(double timeout);
+  // A write starts, maybe into a socket that is still full.
+  void resume() {
+    if (!on_) start(awaited_(seen_));
+  }
+  // Looks four times per timeout. Whoever gives up looks once more before: the
+  // peer may have taken something since.
+  void look();
 
  private:
-  void look();
   Transport& t_;
   std::function<void(uint64_t before)> moved_;
+  std::function<double(uint64_t taken)> awaited_;
   Deadline tick_;
   double interval_ = 0;
   uint64_t seen_ = 0;

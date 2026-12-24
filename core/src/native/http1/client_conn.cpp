@@ -167,9 +167,12 @@ void H1ClientConn::start() {
     // The server also makes progress while the socket has no room yet, and
     // after the last bytes went into it.
     if (!s->taken_)
-      s->taken_ = std::make_unique<TakenWatch>(*s->t_, [c = s.get()](uint64_t) {
-        if (c->cur_ && !c->cur_->done()) c->cur_->arm_deadline();
-      });
+      s->taken_ = std::make_unique<TakenWatch>(
+          *s->t_,
+          [c = s.get()](uint64_t) {
+            if (c->cur_ && !c->cur_->done()) c->cur_->arm_deadline();
+          },
+          [c = s.get()](uint64_t) { return c->cur_ && !c->cur_->done() ? c->cur_->stall_timeout() : 0.0; });
     s->taken_->start(s->cur_->stall_timeout());
   });
   do_read();
@@ -266,6 +269,10 @@ void H1ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
     auto s = std::static_pointer_cast<H1ClientConn>(weak.lock());
     auto p = wpr.lock();
     if (!s || !p || s->cur_ != p) return;
+    if (s->taken_ && !s->write_error_) {
+      s->taken_->look();
+      if (p->deadline.is_set()) return;  // the server took something since the last look
+    }
     s->fail_current(s->write_error_ && !s->got_bytes_ ? s->write_error_ : p->timeout_error(), true);
   });
   // Cancelled by the application: the response can no longer be skipped
@@ -283,6 +290,7 @@ void H1ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
   writing_ = true;
   cur_->request_starts();
   cur_->arm_deadline();
+  if (taken_) taken_->resume();
   auto self = std::static_pointer_cast<H1ClientConn>(shared_from_this());
   auto pr_keep = cur_;
   t_->write(bufs, [self, pr_keep](const asio::error_code& ec, size_t) {

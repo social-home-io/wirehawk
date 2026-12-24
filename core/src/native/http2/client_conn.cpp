@@ -94,6 +94,7 @@ class H2ClientConn final : public ClientConn {
   void on_write_progress();
   void on_taken(uint64_t before);
   void watch_taken(const PendingRequest& pr);
+  double awaited(uint64_t taken) const;
   void on_written(const asio::error_code& ec);
   void run_pending();
   void maybe_finish();
@@ -286,7 +287,9 @@ void H2ClientConn::on_write_progress() {
 }
 
 void H2ClientConn::watch_taken(const PendingRequest& pr) {
-  if (!taken_) taken_ = std::make_unique<TakenWatch>(*t_, [this](uint64_t before) { on_taken(before); });
+  if (!taken_)
+    taken_ = std::make_unique<TakenWatch>(
+        *t_, [this](uint64_t before) { on_taken(before); }, [this](uint64_t taken) { return awaited(taken); });
   taken_->start(pr.stall_timeout());
 }
 
@@ -298,6 +301,18 @@ void H2ClientConn::on_taken(uint64_t before) {
   if (writing_) on_write_progress();
   for (auto& [id, s] : streams_)
     if (s->pr && !s->pr->done() && s->sent_to > before) s->pr->arm_deadline();
+}
+
+// The shortest timeout of the requests that wait for the server to take what
+// is being written, or a part of theirs that is still in the socket.
+double H2ClientConn::awaited(uint64_t taken) const {
+  double shortest = 0;
+  for (auto& [id, s] : streams_) {
+    if (!s->pr || s->pr->done() || !((writing_ && s->pr->sending()) || s->sent_to > taken)) continue;
+    const double timeout = s->pr->stall_timeout();
+    if (timeout > 0 && (!(shortest > 0) || timeout < shortest)) shortest = timeout;
+  }
+  return shortest;
 }
 
 void H2ClientConn::do_read() {
@@ -348,6 +363,7 @@ void H2ClientConn::flush() {
   in_ng_ = false;
   if (!batch_.empty()) {
     writing_ = true;
+    if (taken_) taken_->resume();
     auto keep = self();
     t_->write(batch_.buffers(), [this, keep](const asio::error_code& ec, size_t) { on_written(ec); });
   }
@@ -578,6 +594,10 @@ void H2ClientConn::on_timeout(int32_t id) {
   auto* s = find(id);
   if (!s || !s->pr || s->pr->done()) return;
   auto pr = s->pr;
+  if (taken_) {
+    taken_->look();
+    if (pr->deadline.is_set()) return;  // the server took something for it since the last look
+  }
   s->pr = nullptr;
   pr->fail(pr->timeout_error());
   reset_stream(id, NGHTTP2_CANCEL);

@@ -6,26 +6,29 @@ buffer is free. That takes such a server longer than the timeouts used here.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import os
 import socket
 import ssl
 import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pytest
 from h2.config import H2Configuration
 from h2.connection import H2Connection
-from h2.events import DataReceived, StreamEnded
+from h2.events import DataReceived, RequestReceived, StreamEnded
 from h2.settings import SettingCodes, Settings
 from wirehawk import ReadTimeout, WriteTimeout
 from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient, Timeout
 
 MIB = 1024 * 1024
 #: More than the socket buffers hold, and less.
-LARGE, SMALL = 10 * MIB, 2 * MIB
+LARGE, SMALL = 10 * MIB, (2 if sys.platform == "darwin" else 1) * MIB
 SLOW = 2.5  # seconds
 LIMITS = Timeout(read=1, write=1, total=20)
 
@@ -45,6 +48,18 @@ def slowly(conn: socket.socket, seconds: float) -> Iterator[bytes]:
         free = max(free, time.monotonic() - 0.2) + len(data) / PACE
         if (now := time.monotonic()) < min(free, end):
             time.sleep(free - now)
+
+
+def in_bursts(conn: socket.socket, gap: float, count: int) -> Iterator[bytes]:
+    """Takes nothing for ``gap`` seconds, then what ``PACE`` allows for them, ``count`` times, then everything."""
+    for _ in range(count):
+        time.sleep(gap)
+        left = int(PACE * gap)
+        while left > 0 and (data := conn.recv(min(left, 65536))):
+            left -= len(data)
+            yield data
+    while data := conn.recv(65536):
+        yield data
 
 
 def http1(conn: socket.socket, chunks: Iterator[bytes]) -> None:
@@ -90,10 +105,13 @@ def slow_server(request: pytest.FixtureRequest, pki: Any) -> Iterator[Callable[.
     config = ClientConfig(trust_env=False, http_version=http_version, tls=pki.client_tls())
 
     @contextlib.contextmanager
-    def make(seconds: float = SLOW, stops: bool = False) -> Iterator[tuple[str, ClientConfig]]:
+    def make(seconds: float = SLOW, stops: bool = False, gap: float = 0) -> Iterator[tuple[str, ClientConfig]]:
         over = threading.Event()
 
         def take(conn: socket.socket) -> Iterator[bytes]:
+            if gap:
+                yield from in_bursts(conn, gap, 4)
+                return
             end = time.monotonic() + seconds
             for data in slowly(conn, seconds):
                 yield data
@@ -172,3 +190,111 @@ async def test_a_slow_server_that_stops_async(
             with pytest.raises(error):
                 await c.post(url, content=bytes(size))
             assert 2 < time.monotonic() - start < 4.5
+
+
+#: The server takes something just before the timeout, each time: after the client's last regular look.
+BURSTS = Timeout(read=2, write=2, total=20)
+PLAIN = pytest.mark.parametrize("slow_server", ["h1", "h2"], indirect=True)
+
+
+@PLAIN
+def test_a_server_that_takes_something_just_in_time_sync(slow_server: Callable[..., Any]) -> None:
+    with slow_server(gap=1.85) as (url, config), SyncClient(config=config, timeout=BURSTS) as c:
+        assert c.post(url, content=bytes(LARGE)).content == b"%d" % LARGE
+
+
+@PLAIN
+async def test_a_server_that_takes_something_just_in_time_async(slow_server: Callable[..., Any]) -> None:
+    with slow_server(gap=1.85) as (url, config):
+        async with AsyncClient(config=config, timeout=BURSTS) as c:
+            assert (await c.post(url, content=bytes(LARGE))).content == b"%d" % LARGE
+
+
+@pytest.fixture
+def half_stuck_server() -> Iterator[str]:
+    """HTTP/2: takes what is sent to /moving, slowly, and next to nothing of other uploads. Accepts one connection."""
+    over = threading.Event()
+
+    def run() -> None:
+        conn, _ = listener.accept()
+        with contextlib.suppress(OSError):
+            h2 = H2Connection(H2Configuration(client_side=False))
+            h2.initiate_connection()
+            h2.increment_flow_control_window(1 << 30)
+            conn.sendall(h2.data_to_send())
+            body: dict[int, int] = {}  # of /moving
+            for data in slowly(conn, 20):
+                for event in h2.receive_data(data):
+                    if isinstance(event, RequestReceived) and dict(event.headers)[b":path"] == b"/moving":
+                        body[event.stream_id] = 0
+                        h2.increment_flow_control_window(64 * MIB, event.stream_id)
+                    elif isinstance(event, DataReceived) and event.stream_id in body:
+                        body[event.stream_id] += len(event.data)
+                    elif isinstance(event, StreamEnded):
+                        h2.send_headers(event.stream_id, [(b":status", b"200")])
+                        h2.send_data(event.stream_id, b"%d" % body[event.stream_id], end_stream=True)
+                if out := h2.data_to_send():
+                    conn.sendall(out)
+        over.wait(20)
+        conn.close()
+
+    with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{listener.getsockname()[1]}"
+        finally:
+            over.set()
+            thread.join(5)
+
+
+HTTP_2 = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_2)
+MOVING = int(PACE * 3.5)
+
+
+def test_a_stuck_upload_next_to_a_moving_one_sync(half_stuck_server: str) -> None:
+    """Progress counts for the uploads that made it, not for all on the connection."""
+    with SyncClient(config=HTTP_2, timeout=LIMITS) as c, ThreadPoolExecutor(1) as threads:
+        moving = threads.submit(c.post, half_stuck_server + "/moving", content=bytes(MOVING))
+        with pytest.raises(WriteTimeout):
+            c.post(half_stuck_server + "/stuck", content=bytes(MIB))
+        assert not moving.done()
+        assert moving.result().content == b"%d" % MOVING
+
+
+async def test_a_stuck_upload_next_to_a_moving_one_async(half_stuck_server: str) -> None:
+    async with AsyncClient(config=HTTP_2, timeout=LIMITS) as c:
+        moving = asyncio.create_task(c.post(half_stuck_server + "/moving", content=bytes(MOVING)))
+        with pytest.raises(WriteTimeout):
+            await c.post(half_stuck_server + "/stuck", content=bytes(MIB))
+        assert not moving.done()
+        assert (await moving).content == b"%d" % MOVING
+
+
+def wakeups() -> int:
+    """How often the other threads of this process have run."""
+    total = 0
+    for task in os.listdir("/proc/self/task"):
+        if int(task) != threading.get_native_id():
+            with contextlib.suppress(OSError), open(f"/proc/self/task/{task}/schedstat") as f:
+                total += int(f.read().split()[2])
+    return total
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/schedstat"), reason="counts wakeups with /proc")
+@pytest.mark.parametrize("slow_server", ["h1", "h2"], indirect=True)
+def test_nothing_looks_after_the_timeout(slow_server: Callable[..., Any]) -> None:
+    """The connection's data stays in the socket, but nobody waits for the server any more."""
+    with (
+        slow_server(0, stops=True) as (url, config),
+        SyncClient(config=config, timeout=Timeout(read=0.04, write=0.04)) as c,  # looks every 10 ms
+    ):
+        with pytest.raises(WriteTimeout):
+            c.post(url, content=bytes(LARGE))
+        time.sleep(0.1)
+        before = wakeups()
+        time.sleep(1)
+        assert wakeups() - before < 30

@@ -326,6 +326,13 @@ streams, set `Limits(pool_shards=1)` to keep all connections on one thread.
   body is sent may last for the longer one of the two. Then `ReadTimeout` is raised.
   If one of them is off, there is no limit.
 
+The server, or a proxy in between, takes something when its system acknowledges it.
+That happens in steps, for example whenever a part of the receive buffer has become
+free (up to 256 KiB on macOS). For a server that needs almost as long as the timeout
+for one step, set a longer one. A server's system also goes on for a moment after
+the server itself has stopped reading: such a stall is noticed that much later, and
+up to a quarter of the timeout more.
+
 Neither of the two runs while you are the slow one: while the client waits for the
 next chunk of an iterator passed as `content=`, or while your code doesn't read a
 streamed response. Only `total` does.

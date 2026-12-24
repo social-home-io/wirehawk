@@ -29,9 +29,13 @@ uint64_t Transport::taken() {
   return sent > queued ? sent - queued : 0;
 }
 
+namespace {
+constexpr double kShortest = 0.01;  // seconds between two looks
+}
+
 void TakenWatch::start(double timeout) {
   if (!(timeout > 0)) return;
-  const double interval = std::max(timeout / 4, 0.01);
+  const double interval = std::max(timeout / 4, kShortest);
   if (on_ && interval_ <= interval) return;
   if (!on_) seen_ = std::max(seen_, t_.taken());
   on_ = true;
@@ -42,8 +46,14 @@ void TakenWatch::start(double timeout) {
 void TakenWatch::look() {
   const uint64_t before = seen_;
   seen_ = std::max(seen_, t_.taken());
-  on_ = seen_ < t_.written();
-  if (on_) tick_.expire_after(interval_);
+  const double timeout = seen_ < t_.written() ? awaited_(seen_) : 0;
+  on_ = timeout > 0;
+  if (on_) {
+    interval_ = std::max(timeout / 4, kShortest);
+    tick_.expire_after(interval_);
+  } else {
+    tick_.clear();
+  }
   if (seen_ != before) moved_(before);
 }
 
