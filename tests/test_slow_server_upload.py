@@ -14,7 +14,7 @@ import ssl
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -165,6 +165,31 @@ async def test_a_slow_server_async(slow_server: Callable[..., Any], size: int) -
             start = time.monotonic()
             assert (await c.post(url, content=bytes(size))).content == b"%d" % size
             assert time.monotonic() - start > 1.5
+
+
+def pieces() -> Iterator[bytes]:
+    """Each goes out with one write of its own."""
+    for _ in range(LARGE // (32 * 1024)):
+        yield bytes(32 * 1024)
+
+
+async def pieces_async() -> AsyncIterator[bytes]:
+    for piece in pieces():
+        yield piece
+
+
+LENGTH = {"Content-Length": str(LARGE)}
+
+
+def test_a_slow_server_and_a_body_in_pieces_sync(slow_server: Callable[..., Any]) -> None:
+    with slow_server() as (url, config), SyncClient(config=config, timeout=LIMITS) as c:
+        assert c.post(url, content=pieces(), headers=LENGTH).content == b"%d" % LARGE
+
+
+async def test_a_slow_server_and_a_body_in_pieces_async(slow_server: Callable[..., Any]) -> None:
+    with slow_server() as (url, config):
+        async with AsyncClient(config=config, timeout=LIMITS) as c:
+            assert (await c.post(url, content=pieces_async(), headers=LENGTH)).content == b"%d" % LARGE
 
 
 STOPS = pytest.mark.parametrize(("size", "error"), [(LARGE, WriteTimeout), (SMALL, ReadTimeout)], ids=["write", "read"])

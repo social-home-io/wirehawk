@@ -82,7 +82,11 @@ class Transport : public ByteStream, public std::enable_shared_from_this<Transpo
   template <class Stream>
   void write_on(Stream& s, const std::vector<asio::const_buffer>& bufs, IoCallback cb) {
     if (progress_)
-      asio::async_write(s, bufs, ProgressCondition{progress_}, std::move(cb));
+      asio::async_write(s, bufs, ProgressCondition{progress_},
+                        [p = progress_, before = progress_->bytes, cb = std::move(cb)](const asio::error_code& ec, size_t n) {
+                          p->bytes = before + n;  // the condition isn't asked after the last part
+                          cb(ec, n);
+                        });
     else
       asio::async_write(s, bufs, std::move(cb));
   }
