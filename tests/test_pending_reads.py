@@ -25,6 +25,9 @@ class FakeNative:
     def __init__(self) -> None:
         self.futs: list[asyncio.Future[Any]] = []
 
+    def take(self) -> None:
+        """No message waits already."""
+
     def receive(self, bridge: object, fut: asyncio.Future[Any]) -> None:
         self.futs.append(fut)
 
