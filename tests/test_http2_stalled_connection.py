@@ -45,6 +45,7 @@ class Server:
         self.listener = listener
         self.url = f"http://127.0.0.1:{listener.getsockname()[1]}"
         self.dead = threading.Event()  # /dead is there
+        self.pauses = threading.Event()  # /pause is there: nothing more is read for a while
         self.hangs = threading.Event()  # /hang is there: it gets no answer
         self.connections = 0
         self.closed = threading.Semaphore(0)  # connections the client has closed
@@ -73,7 +74,7 @@ class Server:
                 for event in h2.receive_data(data):
                     if isinstance(event, RequestReceived):
                         paths[event.stream_id] = dict(event.headers)[b":path"]
-                        if paths[event.stream_id] in (b"/dead", b"/early", b"/moving"):
+                        if paths[event.stream_id] in (b"/dead", b"/early", b"/moving", b"/pause"):
                             h2.increment_flow_control_window(64 * MIB, event.stream_id)
                         if paths[event.stream_id] == b"/early":
                             h2.send_headers(event.stream_id, [(b":status", b"200")])
@@ -89,6 +90,9 @@ class Server:
                         ticks = paths[event.stream_id] == b"/ticks"
                         h2.send_data(event.stream_id, b"ok", end_stream=not ticks)
                 conn.sendall(h2.data_to_send())
+                if b"/pause" in paths.values() and not self.pauses.is_set():
+                    self.pauses.set()
+                    time.sleep(1.2)
                 if b"/dead" in paths.values() or b"/early" in paths.values():
                     self.dead.set()
                     self.stall(conn, h2, [i for i, path in paths.items() if path == b"/ticks"])
@@ -467,6 +471,40 @@ async def test_a_request_given_up_on_a_connection_that_moves_async(server: Serve
                 async with asyncio.timeout(0.2):
                     await c.post(server.url + "/moving", content=bytes(10 * MIB))
         await asyncio.sleep(1.5)
+        assert (await c.get(server.url + "/", timeout=Timeout(read=5))).content == b"ok"
+        assert server.connections == 1
+
+
+#: Of a request that is given up while the server pauses for longer than ``TIMEOUT`` allows.
+PATIENT = Timeout(read=30, write=30, total=0.3)
+
+
+def test_the_timeout_of_a_request_ends_with_what_it_sent_sync(server: Server) -> None:
+    """The server takes all of the first request. What it still has to take is of one that has more time."""
+    with SyncClient(config=SHARED, timeout=TIMEOUT) as c:
+        assert c.get(server.url + "/").content == b"ok"
+        with pytest.raises(TotalTimeout):
+            c.post(server.url + "/moving", content=bytes(10 * MIB), timeout=Timeout(read=0.5, write=0.5, total=0.1))
+        time.sleep(0.15)
+        with pytest.raises(TotalTimeout):
+            c.post(server.url + "/pause", content=bytes(10 * MIB), timeout=PATIENT)
+        assert server.pauses.wait(5)
+        time.sleep(1)
+        assert c.get(server.url + "/", timeout=Timeout(read=5)).content == b"ok"
+        assert server.connections == 1
+
+
+async def test_the_timeout_of_a_request_ends_with_what_it_sent_async(server: Server) -> None:
+    async with AsyncClient(config=SHARED, timeout=TIMEOUT) as c:
+        assert (await c.get(server.url + "/")).content == b"ok"
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.1):
+                await c.post(server.url + "/moving", content=bytes(10 * MIB))
+        await asyncio.sleep(0.15)
+        with pytest.raises(TotalTimeout):
+            await c.post(server.url + "/pause", content=bytes(10 * MIB), timeout=PATIENT)
+        assert await asyncio.to_thread(server.pauses.wait, 5)
+        await asyncio.sleep(1)
         assert (await c.get(server.url + "/", timeout=Timeout(read=5))).content == b"ok"
         assert server.connections == 1
 

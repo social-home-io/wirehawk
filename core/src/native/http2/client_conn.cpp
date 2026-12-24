@@ -109,6 +109,7 @@ class H2ClientConn final : public ClientConn {
   double awaited(uint64_t taken) const;
   bool stuck(const CStream& s, double timeout) const;
   void left(const CStream& s);
+  double owed_timeout() const;  // the shortest
   void arm_owed();
   void on_owed();
   void on_stalled();
@@ -127,10 +128,14 @@ class H2ClientConn final : public ClientConn {
   std::shared_ptr<Transport> t_;
   std::unique_ptr<TakenWatch> taken_;  // made for the first request
   // Requests that the caller gave up while the server had still to take something for them: up to
-  // where in Transport::written(), and their shortest timeout. They tell of a stall like the others.
-  uint64_t owed_to_ = 0;
-  double owed_timeout_ = 0;
-  std::unique_ptr<Deadline> owed_;
+  // where in Transport::written(), and their timeout. They tell of a stall like the others.
+  // Only those that matter: whatever reaches further has a longer timeout.
+  struct Owed {
+    uint64_t to;
+    double timeout;
+  };
+  std::vector<Owed> owed_;
+  std::unique_ptr<Deadline> owed_deadline_;
   std::shared_ptr<const TlsInfo> tls_;
   ClientConnLimits limits_;
   std::unique_ptr<uint8_t[]> rbuf_;
@@ -349,7 +354,9 @@ void H2ClientConn::on_taken(uint64_t before) {
 // The shortest timeout of the requests that wait for the server to take what
 // is being written, or a part of theirs that is still in the socket.
 double H2ClientConn::awaited(uint64_t taken) const {
-  double shortest = owed_to_ > taken ? owed_timeout_ : 0;
+  double shortest = 0;
+  for (const auto& o : owed_)
+    if (o.to > taken && (!(shortest > 0) || o.timeout < shortest)) shortest = o.timeout;
   for (auto& [id, s] : streams_) {
     if (!s->pr || s->pr->done() || !(behind_write(*s) || s->sent_to > taken)) continue;
     const double timeout = s->pr->stall_timeout();
@@ -376,32 +383,35 @@ void H2ClientConn::left(const CStream& s) {
   const double timeout = s.pr->stall_timeout();
   const uint64_t to = behind_write(s) ? batch_start_ + batch_.bytes() : s.sent_to;
   if (!(timeout > 0) || to <= t_->taken()) return;
-  owed_timeout_ = owed_to_ ? std::min(owed_timeout_, timeout) : timeout;
-  owed_to_ = std::max(owed_to_, to);
-  watch(owed_timeout_);
-  if (!owed_) {
-    owed_ = std::make_unique<Deadline>(t_->io());
-    owed_->on_expire([this] { on_owed(); });  // a member: it doesn't outlive this
+  if (std::any_of(owed_.begin(), owed_.end(), [&](const Owed& o) { return o.to >= to && o.timeout <= timeout; })) return;
+  std::erase_if(owed_, [&](const Owed& o) { return o.to <= to && o.timeout >= timeout; });
+  owed_.push_back({to, timeout});
+  watch(timeout);
+  if (!owed_deadline_) {
+    owed_deadline_ = std::make_unique<Deadline>(t_->io());
+    owed_deadline_->on_expire([this] { on_owed(); });  // a member: it doesn't outlive this
   }
   arm_owed();
+}
+
+double H2ClientConn::owed_timeout() const {
+  return std::min_element(owed_.begin(), owed_.end(), [](auto& a, auto& b) { return a.timeout < b.timeout; })->timeout;
 }
 
 // A moment before the requests whose time began with the same look at the
 // socket: those that wait for their turn can still go to another connection.
 void H2ClientConn::arm_owed() {
   const std::chrono::duration<double> passed = Clock::now() - moved_at_ + kSlack;
-  owed_->expire_after(std::max(owed_timeout_ - passed.count(), 0.001));
+  owed_deadline_->expire_after(std::max(owed_timeout() - passed.count(), 0.001));
 }
 
 void H2ClientConn::on_owed() {
-  if (closed_ || stalled_ || write_error_ || !owed_to_) return;
+  if (closed_ || stalled_ || write_error_) return;
   auto keep = self();
   taken_->look();
-  if (owed_to_ <= taken_->seen()) {
-    owed_to_ = 0;
-    return;
-  }
-  if (Clock::now() - moved_at_ < timer_duration(owed_timeout_) - kSlack) return arm_owed();
+  std::erase_if(owed_, [&](const Owed& o) { return o.to <= taken_->seen(); });
+  if (owed_.empty()) return;
+  if (Clock::now() - moved_at_ < timer_duration(owed_timeout()) - kSlack) return arm_owed();
   stalled_ = true;
   on_stalled();
 }
@@ -665,7 +675,8 @@ void H2ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
     if (auto c = weak.lock()) c->cancel_stream(id);
   });
   if (r.upload) pull_upload(id);
-  if (writing_) watch_taken();
+  // It waits for the write in flight. (The others are watched already.)
+  if (const double timeout = pr->stall_timeout(); writing_ && !pr->done() && timeout > 0) watch(timeout);
   flush();
 }
 
