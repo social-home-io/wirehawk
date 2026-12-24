@@ -119,7 +119,7 @@ def delete_user(request: SyncRequest) -> Response: ...
 
 Wirehawk brings no user database, sessions, token formats or roles. It calls your
 functions at the right moment and makes sure that no route is forgotten. Without
-an `AuthConfig`, all routes are open.
+an `AuthConfig`, no route needs a login.
 
 | Option | |
 | --- | --- |
@@ -138,6 +138,7 @@ Every route decorator, `app.websocket()`, `add_route()`, `add_view()` and
 | *(nothing)* | Any principal may call the route |
 | `permissions=["users:delete"]` | `authorize` must agree. It gets all names as one `frozenset` and decides what they mean, for example whether one is enough. |
 | `public=True` | Open to everybody. `verify` isn't called, so `request.get(USER)` is `None`. |
+| `networks=["192.168.0.0/16"]` | Only for clients in one of these [networks](route-networks), in addition to the above |
 
 - A static directory is guarded as a whole, before looking for the file. Without
   credentials, a missing file gets a 401 as well.
@@ -151,11 +152,95 @@ Every route decorator, `app.websocket()`, `add_route()`, `add_view()` and
 A server doesn't start if a route has `permissions` that nobody would check, because
 the application has no `AuthConfig` or it has no `authorize`.
 
+(route-networks)=
+## Only from some networks
+
+With `networks`, a route can only be called from the networks and addresses you
+list, for example those of your LAN. It is a condition of its own: it works
+without an `AuthConfig`, and with one the client needs the login and the
+`permissions` as well.
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+from wirehawk.web import Application, AsyncRequest, Response, ServerConfig
+
+LAN = ["192.168.0.0/16", "fd00::/8"]
+
+app = Application(config=ServerConfig(trusted_proxies=["10.0.0.2"]))
+
+
+@app.post("/setup", networks=LAN)
+async def setup(request: AsyncRequest) -> Response:
+    return Response(text=f"hello {request.client_ip}")
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk.web import Application, Response, ServerConfig, SyncRequest
+
+LAN = ["192.168.0.0/16", "fd00::/8"]
+
+app = Application(config=ServerConfig(trusted_proxies=["10.0.0.2"]))
+
+
+@app.post("/setup", networks=LAN)
+def setup(request: SyncRequest) -> Response:
+    return Response(text=f"hello {request.client_ip}")
+```
+
+:::
+::::
+
+- Combine it with the other options: `networks=LAN, permissions=["admin"]` needs
+  all three, network, login and permission. `networks=LAN, public=True` needs the
+  network only.
+- [`request.client_ip`](behind-a-reverse-proxy) decides. Without `trusted_proxies`
+  that is the peer of the connection, and `X-Forwarded-For` is ignored.
+- List IPv4 and IPv6 networks separately. `0.0.0.0/0` covers only IPv4.
+  An IPv4 client of a `"::"` listener
+  (`::ffff:192.0.2.1`) counts as IPv4. Devices in a LAN often use global IPv6
+  addresses: add the prefix of your network for them, and `fe80::/10` for link-local ones.
+- Nothing is included by itself. For the machine the server runs on, add
+  `127.0.0.0/8` and `::1`.
+- `None`, the default, is any client. An empty list is a `ValueError`, and so is
+  a network with host bits such as `192.168.1.1/24`.
+
+:::{warning}
+Behind a reverse proxy, the check is only as good as the
+[proxy setup](behind-a-reverse-proxy):
+
+- **List every proxy in `trusted_proxies`.** The clients of one that is missing
+  all have the proxy's address. If that is in `networks`, as with a proxy on the same
+  machine or LAN, **the whole internet passes**.
+- **Every listed proxy must set or extend `X-Forwarded-For`.** Without a usable
+  entry the proxy itself counts as the client.
+- **Name the proxies exactly.** Every host in `trusted_proxies` can claim to be any
+  client. If clients can be in these networks, set `proxy_hops`, and don't let them
+  reach the server directly.
+- NAT hides clients as well. A container network or load balancer that replaces the
+  source address without the header makes all of them look local.
+
+Leaving the proxy's own address out of `networks` protects against the first two mistakes.
+:::
+
+An address says where a request comes from, not who sends it. Any device or
+compromised host in the network passes, and so does a web page that a browser there
+opens. Keep the login for anything that matters.
+
 ## Answers
 
 | Answer | |
 | --- | --- |
 | 404, 405 | No route for the path, or for this method. Nothing is verified. |
+| 403 | The client is in none of the route's `networks`. Nothing is verified, so it isn't asked to log in. |
 | 401 with `WWW-Authenticate` | `verify` returned `None`: the client should authenticate |
 | 403 | `authorize` returned `False`: other credentials might help, the same ones don't |
 | 500 | One of the functions failed, or returned something else, such as `True` instead of a principal. The handler doesn't run. |

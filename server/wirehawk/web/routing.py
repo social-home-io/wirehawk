@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, NoReturn, TypeAlias, TypedDict, Unpack, cast
 
 from ._fields import check_timeout, is_async_callable, is_token
-from .auth import check_access
+from .auth import NetworksOption, check_access, check_networks
 from .cors import CORSConfig, check_cors
 from .view import AsyncView, SyncView, View, _call_sync_view, _handler_attribute, _serving_method
 
@@ -112,10 +112,13 @@ class Route:
     public: bool = False
     #: What ``AuthConfig.authorize`` must grant the principal (a ``frozenset`` once the route is made).
     permissions: Collection[str] = ()
+    #: Which clients may call it, by ``Request.client_ip`` (a tuple of networks once the route is made); ``None``: all.
+    networks: NetworksOption = None
 
     def __post_init__(self) -> None:
         self.method = _route_method(self.method)
         self.permissions = check_access(self.public, self.permissions)
+        self.networks = check_networks(self.networks)
         _check_options(self.max_body_size, self.body_read_timeout, self.write_timeout, self.cors)
         if not self.path.startswith("/"):
             raise ValueError(f"route path must start with '/': {self.path!r}")
@@ -303,6 +306,7 @@ class Router:
         cors: CORSConfig | None = None,
         public: bool = False,
         permissions: Collection[str] = (),
+        networks: NetworksOption = None,
     ) -> Route:
         return self.add(
             Route(
@@ -316,6 +320,7 @@ class Router:
                 cors=cors,
                 public=public,
                 permissions=permissions,
+                networks=networks,
             )
         )
 
@@ -331,6 +336,7 @@ class Router:
         cors: CORSConfig | None = None,
         public: bool = False,
         permissions: Collection[str] = (),
+        networks: NetworksOption = None,
     ) -> Route:
         """Route every method at ``path`` to a :class:`~wirehawk.web.AsyncView` or :class:`~wirehawk.web.SyncView`.
 
@@ -349,6 +355,7 @@ class Router:
                 cors=cors,
                 public=public,
                 permissions=permissions,
+                networks=networks,
             )
         )
 
@@ -418,6 +425,7 @@ class RouteDef:
     cors: CORSConfig | None = None
     public: bool = False
     permissions: Collection[str] = ()
+    networks: NetworksOption = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "method", _route_method(self.method))
@@ -440,6 +448,7 @@ class RouteOptions(TypedDict, total=False):
     cors: CORSConfig | None
     public: bool
     permissions: Collection[str]
+    networks: NetworksOption
 
 
 class RouteDecorators(ABC):
@@ -465,6 +474,7 @@ class RouteDecorators(ABC):
         cors: CORSConfig | None = None,
         public: bool = False,
         permissions: Collection[str] = (),
+        networks: NetworksOption = None,
     ) -> None: ...
 
     def route[H: Handler](
@@ -479,6 +489,7 @@ class RouteDecorators(ABC):
         cors: CORSConfig | None = None,
         public: bool = False,
         permissions: Collection[str] = (),
+        networks: NetworksOption = None,
     ) -> Callable[[H], H]:
         """Register a handler.
 
@@ -489,10 +500,13 @@ class RouteDecorators(ABC):
         :class:`~wirehawk.web.CORSConfig`. With an
         :class:`~wirehawk.web.AuthConfig`, a ``public`` route needs no
         credentials, and ``permissions`` are what the caller must have.
+        ``networks`` refuses clients whose :attr:`Request.client_ip` is in none
+        of them, ``public`` or not. ``None``: any client.
         """
         _check_path(path)
         _check_options(max_body_size, body_read_timeout, write_timeout, cors)
         check_access(public, permissions)
+        networks = check_networks(networks)
 
         def decorator(handler: H) -> H:
             self._register(
@@ -506,6 +520,7 @@ class RouteDecorators(ABC):
                 cors=cors,
                 public=public,
                 permissions=permissions,
+                networks=networks,
             )
             return handler
 
@@ -554,19 +569,26 @@ class RouteDecorators(ABC):
         return self.route("*", path, name=name, **options)
 
     def websocket[H: Handler](
-        self, path: str, *, name: str | None = None, public: bool = False, permissions: Collection[str] = ()
+        self,
+        path: str,
+        *,
+        name: str | None = None,
+        public: bool = False,
+        permissions: Collection[str] = (),
+        networks: NetworksOption = None,
     ) -> Callable[[H], H]:
         """Route for WebSocket handlers (GET upgrades and HTTP/2-3 extended CONNECT).
 
-        ``public`` and ``permissions`` as in :meth:`route`; the guard answers the handshake.
+        ``public``, ``permissions`` and ``networks`` as in :meth:`route`; the guard answers the handshake.
         """
         _check_path(path)
         check_access(public, permissions)
+        networks = check_networks(networks)
 
         def decorator(handler: H) -> H:
-            self._register("GET", path, handler, name, public=public, permissions=permissions)
+            self._register("GET", path, handler, name, public=public, permissions=permissions, networks=networks)
             # A tunnel: never body-capped.
-            self._register("CONNECT", path, handler, None, public=public, permissions=permissions)
+            self._register("CONNECT", path, handler, None, public=public, permissions=permissions, networks=networks)
             return handler
 
         return decorator
@@ -591,6 +613,7 @@ class RouteTableDef(RouteDecorators):
         cors: CORSConfig | None = None,
         public: bool = False,
         permissions: Collection[str] = (),
+        networks: NetworksOption = None,
     ) -> None:
         self.routes.append(
             RouteDef(
@@ -604,6 +627,7 @@ class RouteTableDef(RouteDecorators):
                 cors,
                 public,
                 permissions,
+                networks,
             )
         )
 

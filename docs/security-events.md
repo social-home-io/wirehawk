@@ -126,6 +126,8 @@ the moment of the decision.
   `forbidden`. With `LoginProtection` inside `verify`, both report what they
   decided, so count `login_failed` or `unauthenticated`, not all denials.
 - `check_failed` includes a client that disconnects while `verify` reads the body.
+- A [route network](route-networks) refusal returns 403 before authentication runs.
+  It does not emit a security event.
 - What decides nothing is not reported: `public` routes, a 404 or 405, CORS
   preflights, a login attempt that ends without an outcome, a cancelled async check.
   A blocking verifier can finish on its worker thread and report a decision even
