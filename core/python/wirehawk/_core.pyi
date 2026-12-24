@@ -1169,9 +1169,13 @@ class Pool:
     def crowded(self) -> bool:
         """A connection limit is reached, for some origin at least."""
 
+    @property
+    def tight(self) -> bool:
+        """The same, if idle connections count as well: shortage() may not be 0."""
+
     def shortage(self, scheme: str, host: str, port: int, alone: bool = False) -> int:
         """
-        A request for that origin now: 0 gets a connection, 1 waits for one, 2 waits and streamed responses have them all. `alone`: it never shares a connection.
+        A request for that origin now: 0 gets a connection, 1 closes an idle one of another origin for it, 2 waits for one, 3 waits and streamed responses have them all. `alone`: it never shares a connection.
         """
 
     @property

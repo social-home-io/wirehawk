@@ -320,7 +320,8 @@ moment may share a thread: use `stream()` for parallel downloads.
 
 `max_connections` and `max_connections_per_host` hold for all threads together
 (with proxies: for each proxy) and are split between the threads. A request
-goes to a thread that has a connection to spare. If none has, it waits on one
+goes to a thread that has a connection to spare, and rather to one with room than to one that
+would have to close an idle connection to another host. If none has one to spare, it waits on one
 of them, if possible not behind streamed responses only. It stays there when a
 connection of another thread becomes free first. With a small limit and long
 streams, set `Limits(pool_shards=1)` to keep all connections on one thread.
