@@ -6,7 +6,7 @@ from typing import Any, assert_type
 
 from wirehawk.client import AsyncClient, SyncClient
 from wirehawk.web import Application, AsyncRequest, SyncRequest, WebSocketConfig, WSMessage, WSMsgType
-from wirehawk.websocket import AsyncWebSocket, CloseCode, SyncWebSocket, validate_close
+from wirehawk.websocket import AsyncWebSocket, CloseCode, SyncWebSocket, WebSocket, validate_close
 
 app = Application()
 per_socket = WebSocketConfig(ping_interval=30, ping_timeout=15, max_message_size=64 * 1024)
@@ -14,6 +14,11 @@ same_origin = WebSocketConfig(allowed_origins={"same-origin"}, require_origin=Tr
 assert_type(same_origin.require_origin, bool | None)
 assert_type(same_origin.origin_allowed("https://a.example", public_origin="https://a.example"), bool)
 WebSocketConfig(require_origin="yes")  # type: ignore[arg-type]
+
+
+def limit_of(ws: WebSocket) -> None:
+    """The base takes either form: the call waits for nothing."""
+    assert_type(ws.set_max_message_size(4096), None)
 
 
 @app.websocket("/async")
@@ -26,6 +31,15 @@ async def async_ws(request: AsyncRequest) -> None:
     assert_type(ws.exception(), BaseException | None)
     assert_type(ws.close_reason, str | None)
     assert_type(ws.close_code, int | None)
+    # Text is a str or its UTF-8 encoding; the limit of a session changes without an await in both forms.
+    assert_type(await ws.send_text("text"), None)
+    assert_type(await ws.send_text(b"encoded"), None)
+    await ws.send_text(bytearray(b"encoded"))
+    await ws.send_text(memoryview(b"encoded"))
+    await ws.send_text(1)  # type: ignore[arg-type]
+    assert_type(ws.set_max_message_size(1024 * 1024), None)
+    ws.set_max_message_size("1024")  # type: ignore[arg-type]
+    limit_of(ws)
     await ws.close(4401, "auth-failed")
     await ws.close(CloseCode.POLICY_VIOLATION, b"signed out")
     await ws.close(code=4000)
@@ -41,6 +55,14 @@ def sync_ws(request: SyncRequest) -> None:
     assert_type(ws.receive_json(timeout=None), Any)
     assert_type(ws.exception(), BaseException | None)
     assert_type(ws.close_reason, str | None)
+    assert_type(ws.send_text("text"), None)
+    assert_type(ws.send_text(b"encoded"), None)
+    ws.send_text(bytearray(b"encoded"))
+    ws.send_text(memoryview(b"encoded"))
+    ws.send_text(1)  # type: ignore[arg-type]
+    assert_type(ws.set_max_message_size(1024 * 1024), None)
+    ws.set_max_message_size("1024")  # type: ignore[arg-type]
+    limit_of(ws)
     ws.close(4401, "auth-failed")
     ws.close(CloseCode.POLICY_VIOLATION, b"signed out")
 

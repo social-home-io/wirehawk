@@ -169,6 +169,12 @@ void init_websocket(nb::module_& m) {
       }, nb::arg("bridge"), nb::arg("future"), nb::arg("drain") = false,
          nb::sig("def receive(self, bridge: Bridge, future: " WH_FUTURE("tuple[int, str | bytes | None, int, str]")
                  ", drain: bool = False) -> int"))
+      .def("take", [](WsPtr ws) -> nb::object {
+        auto m = ws->take();
+        if (!m) return nb::none();
+        return ws_message_to_py(*m);
+      }, nb::sig("def take(self) -> tuple[int, str | bytes | None, int, str] | None"),
+         "The next message if one waits already; not while a `receive` has not been answered.")
       .def("interrupt_receive", &wh::WebSocket::interrupt_receive)
       .def("receive_sync", [](WsPtr ws, std::optional<double> timeout, bool drain) -> nb::object {
         double t = -1.0;  // no limit: None, inf, NaN or beyond any real wait
@@ -189,6 +195,8 @@ void init_websocket(nb::module_& m) {
         wh::Payload p = to_payload(data);
         done_sync([&](wh::WebSocket::DoneCb cb) { ws->send(opcode, std::move(p), std::move(cb)); });
       }, nb::arg("opcode"), nb::arg("data"), nb::sig("def send_sync(self, opcode: int, data: " WH_BODY ") -> None"))
+      .def("set_max_message_size", [](WsPtr ws, uint64_t size) { ws->set_max_message_size(size); },
+           nb::arg("size"))
       .def("close", [](WsPtr ws, uint16_t code, std::string reason, std::shared_ptr<Bridge> b, nb::handle fut) {
         done_to_future(b, fut, [&](wh::WebSocket::DoneCb cb) { ws->close(code, std::move(reason), std::move(cb)); });
       }, nb::arg("code"), nb::arg("reason"), nb::arg("bridge"), nb::arg("future").none(),

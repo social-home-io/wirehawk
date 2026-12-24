@@ -50,6 +50,8 @@ class WSMsgType(IntEnum):
 
 #: Receives answered CLOSING / CLOSED before the next one raises WebSocketClosed (aiohttp: 5).
 _ENDED_READS_LIMIT = 5
+#: Waiting messages that ``AsyncWebSocket.receive()`` returns in a row before other tasks get a turn.
+_MAX_AT_ONCE = 32
 #: Receive timeouts above this (seconds, ~31 years) wait without a limit.
 _MAX_TIMEOUT = 1e9
 
@@ -182,6 +184,8 @@ class WebSocketConfig:
     """Limits, keepalive and compression for WebSocket sessions."""
 
     max_message_size: int = 4 * 1024 * 1024
+    #: Inbound messages buffered ahead of ``receive()`` before reading pauses.
+    #: It goes on once no more than half of either limit is left.
     max_queue: int = 32
     #: Inbound bytes buffered ahead of ``receive()`` before reading pauses.
     max_queue_bytes: int = 4 * 1024 * 1024
@@ -294,6 +298,21 @@ class WebSocketConfig:
         return o
 
 
+def _utf8(data: bytes | bytearray | memoryview) -> bytes:
+    """The payload of a text message that is already encoded, checked to be UTF-8 (RFC 6455 5.6)."""
+    if not isinstance(data, bytes):
+        if not isinstance(data, (bytearray, memoryview)):
+            raise TypeError("send_text expects str, bytes, bytearray or memoryview")
+        data = bytes(data)
+    # ASCII, as most JSON is, takes one scan and no copy. Anything else is decoded once to check it.
+    if not bytes.isascii(data):
+        try:
+            bytes.decode(data, "utf-8")
+        except UnicodeDecodeError as e:
+            raise ValueError(f"text message is not valid UTF-8: {e.reason} at byte {e.start}") from None
+    return data
+
+
 class WebSocket:
     """The common base of :class:`AsyncWebSocket` and :class:`SyncWebSocket`: an open WebSocket session.
 
@@ -363,6 +382,24 @@ class WebSocket:
             return self._closed_msg.reason
         reason = self._native.close_reason
         return "" if reason is None and self._aborted else reason
+
+    def set_max_message_size(self, size: int) -> None:
+        """Change ``WebSocketConfig.max_message_size`` for this session (bytes; 0: no limit).
+
+        It applies when the I/O thread parses a frame, including buffered
+        frames it has not parsed yet. Messages the peer
+        sends once it has seen a message sent after this call are under the
+        new limit. Start a session that logs in by message with a small limit,
+        and raise it before you answer the login. Nothing waits, so the call
+        is the same in both forms. On a session that has ended it does nothing.
+        """
+        if isinstance(size, bool) or not isinstance(size, int):
+            raise TypeError(f"size must be an int, not {type(size).__name__}")
+        if size < 0:
+            raise ValueError("size must be >= 0 (0: no limit)")
+        if size >= 2**64:
+            raise ValueError("size must fit in an unsigned 64-bit integer")
+        self._native.set_max_message_size(size)
 
     def exception(self) -> BaseException | None:
         """The error that ended or disturbed the session, or ``None``.
@@ -454,7 +491,7 @@ class AsyncWebSocket(WebSocket):
     # the error's traceback the method's frame and those of its callers, which
     # would stay until the garbage collector runs.
 
-    __slots__ = ("_bridge", "_pending", "_waiting")
+    __slots__ = ("_at_once", "_bridge", "_pending", "_waiting")
 
     def __init__(self, native: _core.WebSocket, bridge: LoopBridge, **kw: Any) -> None:
         super().__init__(native, **kw)
@@ -463,6 +500,7 @@ class AsyncWebSocket(WebSocket):
         #: cancellation): the next ``receive()`` takes its message, so none is lost.
         self._pending: asyncio.Future[Any] | None = None
         self._waiting = False  # a caller is awaiting ``_pending``
+        self._at_once = 0  # receives in a row that found their message waiting
 
     def _future(self) -> asyncio.Future[Any]:
         return self._bridge.loop.create_future()
@@ -478,6 +516,9 @@ class AsyncWebSocket(WebSocket):
         The fifth receive answered CLOSING/CLOSED raises ``WebSocketClosed``.
         """
         timeout = self._timeout(timeout)
+        if self._at_once >= _MAX_AT_ONCE:  # messages that come as fast as they are read must not starve the loop
+            self._at_once = 0
+            await asyncio.sleep(0)
         done = self._after_close()
         if done is not None:
             await asyncio.sleep(0)  # a loop polling a closed socket must not starve the event loop
@@ -492,6 +533,11 @@ class AsyncWebSocket(WebSocket):
                 del other
         fut = self._pending
         if fut is None:
+            raw = self._native.take()
+            if raw is not None:
+                self._at_once += 1
+                return self._note(WSMessage._from_native(raw))
+            self._at_once = 0
             fut = self._pending = self._future()
             self._native.receive(self._bridge.native, fut)
         # Kept: cancelling the caller must not cancel the native receive,
@@ -539,8 +585,14 @@ class AsyncWebSocket(WebSocket):
         finally:
             del fut
 
-    async def send_text(self, data: str) -> None:
-        await self._send(WSMsgType.TEXT, data)
+    async def send_text(self, data: str | bytes | bytearray | memoryview) -> None:
+        """Send a text message: a ``str``, or its UTF-8 encoding.
+
+        Encoded once, the same bytes can go to any number of sockets without
+        being encoded again for each. The peer receives a text message either
+        way. Bytes that are not UTF-8 raise ``ValueError`` and send nothing.
+        """
+        await self._send(WSMsgType.TEXT, data if isinstance(data, str) else _utf8(data))
 
     async def send_bytes(self, data: bytes | bytearray | memoryview) -> None:
         await self._send(WSMsgType.BINARY, bytes(data) if not isinstance(data, bytes) else data)
@@ -550,7 +602,7 @@ class AsyncWebSocket(WebSocket):
         if binary:
             await self._send(WSMsgType.BINARY, payload)
         else:
-            await self._send(WSMsgType.TEXT, payload.decode("utf-8"))
+            await self._send(WSMsgType.TEXT, _utf8(payload))
 
     async def ping(self, payload: bytes = b"") -> None:
         await self._send(WSMsgType.PING, payload)
@@ -638,7 +690,9 @@ class SyncWebSocket(WebSocket):
         done = self._after_close()
         if done is not None:
             return done
-        raw = self._native.receive_sync(timeout)
+        raw = self._native.take()
+        if raw is None:
+            raw = self._native.receive_sync(timeout)
         if raw is None:
             raise TimeoutError(f"no WebSocket message within {timeout} s")
         return self._note(WSMessage._from_native(raw))
@@ -658,15 +712,21 @@ class SyncWebSocket(WebSocket):
         self._check_open()
         self._native.send_sync(opcode, data)
 
-    def send_text(self, data: str) -> None:
-        self._send(WSMsgType.TEXT, data)
+    def send_text(self, data: str | bytes | bytearray | memoryview) -> None:
+        """Send a text message: a ``str``, or its UTF-8 encoding.
+
+        Encoded once, the same bytes can go to any number of sockets without
+        being encoded again for each. The peer receives a text message either
+        way. Bytes that are not UTF-8 raise ``ValueError`` and send nothing.
+        """
+        self._send(WSMsgType.TEXT, data if isinstance(data, str) else _utf8(data))
 
     def send_bytes(self, data: bytes | bytearray | memoryview) -> None:
         self._send(WSMsgType.BINARY, bytes(data) if not isinstance(data, bytes) else data)
 
     def send_json(self, obj: Any, *, binary: bool = False) -> None:
         payload = self._codec.dumps(obj)
-        self._send(WSMsgType.BINARY if binary else WSMsgType.TEXT, payload if binary else payload.decode("utf-8"))
+        self._send(WSMsgType.BINARY if binary else WSMsgType.TEXT, payload if binary else _utf8(payload))
 
     def ping(self, payload: bytes = b"") -> None:
         self._send(WSMsgType.PING, payload)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import operator
 import re
 import threading
 from abc import ABC, abstractmethod
@@ -93,7 +94,10 @@ class MatchInfo(dict[str, str]):
 
 @dataclass(slots=True)
 class Route:
-    """One (method, path) -> handler mapping."""
+    """One (method, path) -> handler mapping. A router reads it when it is added: don't change it afterwards.
+
+    A subclass with its own :meth:`match`, and a route with its own ``regex``, are tried for every path.
+    """
 
     method: str  # "*" matches any method
     path: str
@@ -129,6 +133,9 @@ class Route:
     #: Whether the application's ``auth`` config must find a principal (an :class:`AuthPolicy` once the
     #: route is made). ``None``: :attr:`AuthPolicy.REQUIRED`, or :attr:`AuthPolicy.PUBLIC` with ``public``.
     auth_policy: AuthPolicy | None = None
+    #: What each path of a dynamic route begins with, up to a "/" (a file tree also has its root, without it).
+    #: Empty: unknown.
+    _begins: str = field(default="", init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self.method = _route_method(self.method)
@@ -146,8 +153,13 @@ class Route:
         else:
             self.call = cast("AsyncRouteHandler | SyncRouteHandler", self.handler)
         self.is_async = _is_async(self.handler)
-        if not self.prefix and _PARAM.search(self.path):
+        if self.prefix:
+            self._begins = self.path.rstrip("/") + "/"
+        elif param := _PARAM.search(self.path):
             self.regex = _compile(self.path)
+            self._begins = self.path[: self.path.rindex("/", 0, param.start()) + 1]
+        if type(self).match is not Route.match:
+            self._begins = ""
 
     @property
     def dynamic(self) -> bool:
@@ -300,11 +312,31 @@ class _RouteTable:
     takes the table once and uses it for its preflight check and its route.
     """
 
-    __slots__ = ("by_name", "cors", "dynamic", "dynamic_methods", "siblings", "static")
+    __slots__ = (
+        "by_name",
+        "by_prefix",
+        "candidates",
+        "cors",
+        "dynamic",
+        "dynamic_methods",
+        "longest_prefix",
+        "mounts",
+        "siblings",
+        "static",
+    )
 
     def __init__(self) -> None:
         self.static: dict[str, dict[str, Route]] = {}
         self.dynamic: list[Route] = []
+        # The dynamic routes, with their place in that list, by the literal prefix of their paths: it ends with
+        # "/", or is empty for those to try for every path. File trees also by the path of their root, which
+        # has no "/" at its end.
+        self.by_prefix: dict[str, list[tuple[int, Route]]] = {"": []}
+        self.mounts: dict[str, list[tuple[int, Route]]] = {}
+        self.longest_prefix = 0
+        # Per longest of these prefixes (or root) that a path has: all routes that may match, in the order of
+        # their registration. Each is put together when it is needed first, in any thread: they come out alike.
+        self.candidates: dict[str, tuple[Route, ...]] = {}
         # Dynamic routes by path and method: a method route beside a "*" route
         # (an AsyncView) on the same pattern wins for its method, as on static paths.
         self.dynamic_methods: dict[str, dict[str, Route]] = {}
@@ -323,7 +355,9 @@ class _RouteTable:
         if route.cors is not None:
             self.cors = True
         if route.dynamic:
+            self._index(route)
             self.dynamic.append(route)
+            self.candidates = {}
             if route.prefix:
                 return
             methods = self.dynamic_methods.setdefault(route.path, {})
@@ -334,6 +368,34 @@ class _RouteTable:
                 raise ValueError(f"duplicate route {route.method} {route.path}")
             methods[route.method] = route
         self.siblings[route.path] = frozenset(methods).difference(("*",))
+
+    def _index(self, route: Route) -> None:
+        entry = (len(self.dynamic), route)
+        begins = route._begins
+        if route.prefix and begins:
+            self.mounts.setdefault(begins[:-1], []).append(entry)
+        self.by_prefix.setdefault(begins, []).append(entry)
+        self.longest_prefix = max(self.longest_prefix, len(begins))
+
+    def _candidates(self, path: str) -> tuple[Route, ...]:
+        """The dynamic routes that may match, in registration order."""
+        longest = path
+        if path not in self.mounts:
+            # No further than the longest prefix: a path may consist of thousands of slashes.
+            end = path.rfind("/", 0, self.longest_prefix) + 1
+            while (longest := path[:end]) not in self.by_prefix:
+                end = path.rfind("/", 0, end - 1) + 1
+        if (routes := self.candidates.get(longest)) is None:
+            routes = self.candidates[longest] = self._put_together(longest)
+        return routes
+
+    def _put_together(self, longest: str) -> tuple[Route, ...]:
+        found = [*self.by_prefix[""], *self.mounts.get(longest, ())]
+        end = longest.find("/") + 1
+        while end:
+            found += self.by_prefix.get(longest[:end], ())
+            end = longest.find("/", end) + 1
+        return tuple(route for _, route in sorted(found, key=_place))
 
     def __iter__(self) -> Iterator[Route]:
         for methods in self.static.values():
@@ -354,7 +416,7 @@ class _RouteTable:
         # Dynamic routes are tried in registration order, one at a time; the
         # routes of the same pattern are consulted only once the walked route
         # itself serves the request (so a pattern never jumps ahead of another).
-        for route in self.dynamic:
+        for route in self._candidates(path):
             params = route.match(path)
             if params is None:
                 continue
@@ -376,7 +438,8 @@ class _RouteTable:
 
 
 class Router:
-    """Resolves requests to routes. Static paths are O(1) dict lookups.
+    """Resolves requests to routes. Static paths are O(1) dict lookups; of the dynamic patterns, only
+    those are tried whose text up to the last ``/`` before the first parameter begins the path.
 
     The routes of one path (a static path, or one dynamic pattern) resolve
     as: the request method, then GET for HEAD, then ``*``. Dynamic patterns
@@ -536,6 +599,9 @@ class Router:
 
     def resolve(self, method: str, path: str) -> RouteMatch:
         return self._table.resolve(method, path)
+
+
+_place = operator.itemgetter(0)
 
 
 def _pick(methods: Mapping[str, Route], method: str) -> Route | None:

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import random
+import re
+import time
 from email.message import Message
 
 import pytest
@@ -38,6 +40,7 @@ UNUSUAL = [
     "text/plain; charset=",
     'text/plain; charset="utf-8"',
     "text/plain; charset*=utf-8''x",
+    "text/plain; charset*=utf-8",
     "text/plain; charset*0=ut; charset*1=f-8",
     "text/plain; charset=a; charset=b",
     "text/plain; charset = utf-8",
@@ -71,6 +74,25 @@ def test_same_result_as_email_for_random_values():
         assert multipart._parse_content_type(value) == expected, value
         direct += multipart._PLAIN_CONTENT_TYPE.fullmatch(value) is not None
     assert direct > 1000
+
+
+@pytest.mark.parametrize("value", ["{}(", "a/{}(", "a/b;{}(", "a/b;c={}("])
+def test_long_values_cost_little(value):
+    """A client may send 64 KiB of it with each request."""
+    value = value.format("a" * 1_000_000)
+
+    def search() -> float:
+        start = time.perf_counter()
+        assert multipart._PLAIN_CONTENT_TYPE.fullmatch(value) is None
+        return time.perf_counter() - start
+
+    def scan() -> float:
+        start = time.perf_counter()
+        assert re.compile("[A-Za-z0-9_/;=-]++").match(value)
+        return time.perf_counter() - start
+
+    # One pass over it. A search that goes back character by character takes 10 times as long.
+    assert min(search() for _ in range(5)) < 4 * min(scan() for _ in range(5))
 
 
 def test_usual_forms_need_no_message(monkeypatch):

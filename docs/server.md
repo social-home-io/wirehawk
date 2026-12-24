@@ -203,11 +203,11 @@ With the option, `app.add_route()` and the decorators also work on a running
 server, each as an update of one route. Without it, `app.update_routes()` works
 until the server starts.
 
-Publishing an update builds the lookup tables anew, which takes about 0.4 µs
+Publishing an update builds the lookup tables anew, which takes about 1 to 3 µs
 per registered route, whatever the size of the update. Add the routes of one
 plugin in one update rather than one by one. Requests take no lock and their
 lookup costs the same as with fixed routes; see
-[route lookups](route-lookups) for what many patterns cost.
+[route lookups](route-lookups) for how patterns are found.
 
 Each worker process (`WorkersConfig.processes > 1`) has its own routes, like its
 own [application state](requests.md). An update changes the process that makes
