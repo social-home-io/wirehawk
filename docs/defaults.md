@@ -7,7 +7,8 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   never merge into request headers; Host / `:authority` syntax checked and
   `request.secure` taken from the transport; `X-Forwarded-For` believed only
   from [`trusted_proxies`](behind-a-reverse-proxy), by default from nobody, and
-  `X-Forwarded-Proto` and `X-Forwarded-Host` only if you [turn that on](public-origin); header, body-read, h2c-sniff,
+  `X-Forwarded-Proto` and `X-Forwarded-Host` only if you [turn that on](public-origin)
+  (others are ignored, or [refused](strict-forwarded) if you want); header, body-read, h2c-sniff,
   write and keep-alive timeouts; HTTP/2 rapid-reset, CONTINUATION and
   SETTINGS flood limits; at most 10,000 connections per process by default
   (`ServerLimits.max_connections`, TCP and QUIC together, counting handshakes
@@ -38,11 +39,13 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   and only `None` or 0 turn `write_timeout` and `ping_interval` off. The server does **not**
   check the `Origin` header by default. Browsers send cookies with
   cross-site WebSocket handshakes, so cookie-authenticated endpoints must set
-  `WebSocketConfig(allowed_origins={"https://app.example"})` (a handshake
-  with another `Origin` gets 403; one without `Origin`, from a non-browser
-  client, is accepted) or check `request.headers["Origin"]` themselves. The
-  application's `allowed_origins` also apply where a handler passes a config
-  of its own [without them](#websocket-per-socket-settings).
+  `WebSocketConfig(allowed_origins={"same-origin"}, require_origin=True)` or list
+  exact origins (a handshake with another `Origin` gets 403). Without
+  `require_origin`, a handshake that has no `Origin`, from a non-browser client, is
+  accepted. Behind a proxy, `"same-origin"` needs the [public origin](public-origin). The
+  application's settings also apply where a handler passes a config
+  of its own [without them](#websocket-per-socket-settings). See
+  [origins and authentication](websocket-origins).
 * **Client, responses:** an HTTP/1 body without a length ends with its connection.
   If the connection is reset, or a TLS connection ends without `close_notify`, the
   body may be cut short and the request fails. So does a response with a transfer

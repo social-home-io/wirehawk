@@ -87,6 +87,10 @@ response had already started, it is cut off and logged as `aborted` there. The
 A refused [signed link](signed-links-logging) is one DEBUG line with the reason, without
 the path or the query.
 
+With [`strict_forwarded`](diagnosing-forwarded), requests refused for their
+forwarding headers are warnings on the same logger. They name the peer and the reason, but
+nothing of the request, at most once a minute per reason.
+
 (secrets-in-output)=
 ## Secrets in messages and representations
 

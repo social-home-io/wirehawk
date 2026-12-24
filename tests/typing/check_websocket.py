@@ -10,6 +10,10 @@ from wirehawk.websocket import AsyncWebSocket, CloseCode, SyncWebSocket, validat
 
 app = Application()
 per_socket = WebSocketConfig(ping_interval=30, ping_timeout=15, max_message_size=64 * 1024)
+same_origin = WebSocketConfig(allowed_origins={"same-origin"}, require_origin=True)
+assert_type(same_origin.require_origin, bool | None)
+assert_type(same_origin.origin_allowed("https://a.example", public_origin="https://a.example"), bool)
+WebSocketConfig(require_origin="yes")  # type: ignore[arg-type]
 
 
 @app.websocket("/async")

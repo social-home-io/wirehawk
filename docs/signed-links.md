@@ -128,7 +128,7 @@ A link is a credential until it expires, so Wirehawk keeps it out of its logs:
   `formatter` of your own, and in the logs of a reverse proxy.
 - Pages opened by a link pass it on in the `Referer` header of requests to the same site,
   and depending on the browser to others. The
-  [security headers](security-headers) turn that off with `Referrer-Policy: no-referrer`.
+  optional [security headers](security-headers) turn that off with `Referrer-Policy: no-referrer`.
 
 ## Together with a login
 

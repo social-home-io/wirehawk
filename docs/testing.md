@@ -308,6 +308,8 @@ def test_middleware():
 For a middleware that uses `request.client_ip`, also pass
 `app=Application(config=ServerConfig(trusted_proxies=["10.0.0.0/8"]))`. For
 `request.public_origin`, set `public_origin` or `forwarded_origin` there, too.
+A mocked request is not checked for `strict_forwarded` or `strict_paths`: that
+needs a test server.
 
 You can also pass an application, route parameters and a request body.
 

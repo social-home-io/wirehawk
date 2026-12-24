@@ -46,9 +46,11 @@ class WebSocketHandshake:
         ``config``: that of this WebSocket, if it isn't the application's.
         """
         default = request.app.config.websocket
-        # A config that says nothing about origins, but raises a limit, must not open the server to every site.
-        origin_check = default if config is None or config.allowed_origins is None else config
         config = config or default
+        # A config that says nothing about origins, but raises a limit, must not open the server to every site.
+        # Each setting is taken over on its own.
+        origin_check = default if config.allowed_origins is None else config
+        require_origin = default.require_origin if config.require_origin is None else config.require_origin
         ex = request._channel.exchange
         h = request.headers
         out: list[tuple[str, str]] = []
@@ -66,10 +68,7 @@ class WebSocketHandshake:
             out.append(("Sec-WebSocket-Accept", _core.ws_accept_key(key)))
         if h.get("sec-websocket-version", "").strip() != "13":
             raise HTTPBadRequest(text="unsupported WebSocket version", headers={"Sec-WebSocket-Version": "13"})
-        if origin_check.allowed_origins is not None and "*" not in origin_check.allowed_origins:
-            origins = h.get_all("origin")
-            if len(origins) > 1 or not origin_check.origin_allowed(origins[0] if origins else None):
-                raise HTTPForbidden(text="WebSocket origin not allowed")
+        cls._check_origin(request, origin_check, bool(require_origin))
 
         subprotocol = None
         if subprotocols:
@@ -91,3 +90,21 @@ class WebSocketHandshake:
         for k, v in (extra_headers or {}).items():
             out.append((k, v))
         return cls(out, options, subprotocol, extensions)
+
+    @staticmethod
+    def _check_origin(request: Request, config: WebSocketConfig, required: bool) -> None:
+        """Refuse the handshake unless ``config.allowed_origins`` allows its ``Origin``."""
+        origins = request.headers.get_all("origin")
+        if required and not (origins and origins[0].strip()):
+            raise HTTPForbidden(text="WebSocket handshake without Origin")
+        allowed = config.allowed_origins
+        if allowed is not None and "*" in allowed:
+            allowed = None
+        if len(origins) > 1 and (required or allowed is not None):
+            raise HTTPForbidden(text="WebSocket origin not allowed")
+        if allowed is None or not origins or config.origin_allowed(origins[0]):
+            return
+        # Only now: reading the public origin fails (400) if the proxy's headers are ambiguous.
+        if "same-origin" in allowed and config.origin_allowed(origins[0], public_origin=request.public_origin):
+            return
+        raise HTTPForbidden(text="WebSocket origin not allowed")
