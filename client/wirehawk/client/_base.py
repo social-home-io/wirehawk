@@ -20,7 +20,14 @@ from urllib.parse import urlsplit
 
 from wirehawk import _core
 from wirehawk._runtime import abandon_after_fork, on_fork_child
-from wirehawk.exceptions import ConnectError, ConnectTimeout, InvalidRequestError, TotalTimeout, WebSocketHandshakeError
+from wirehawk.exceptions import (
+    ConnectError,
+    ConnectionClosedError,
+    ConnectTimeout,
+    InvalidRequestError,
+    TotalTimeout,
+    WebSocketHandshakeError,
+)
 from wirehawk.http import URL, Headers, HeadersInput, QueryParams
 from wirehawk.http.cookies import iter_cookie_pairs
 from wirehawk.http.url import _shown
@@ -454,6 +461,19 @@ class Client:
             raise RuntimeError("client is closed")
         return self._pool._pick(self._proxy_for(url), url, stream, alone)
 
+    def _pool_now(self, request: Request, stream: bool = False) -> _core.Pool:
+        """The pool for a request that is being sent; the client may be closed meanwhile."""
+        try:
+            return self._pool_for(request.url, stream, request.fresh_connection)
+        except RuntimeError:
+            self._check_not_closed()
+            raise
+
+    def _check_not_closed(self) -> None:
+        """For a request that is being sent, a redirect or retry included. A new one raises ``RuntimeError``."""
+        if self.is_closed:
+            raise ConnectionClosedError("client is closed") from None
+
     def _wire_headers(self, request: Request) -> list[tuple[str, str]]:
         """The header list to send: ``request.headers`` plus the jar's cookies (``request`` is not modified).
 
@@ -731,6 +751,8 @@ class Client:
         )
 
     def _begin_send(self, request: Request, auth: AuthArg, follow_redirects: FollowArg) -> SendFlow:
+        if self.is_closed:
+            raise RuntimeError("client is closed")
         auth_obj = self._effective_auth(auth)
         flow = self._flow(request, auth_obj, self._resolve_redirects(follow_redirects))
         return SendFlow(flow, next(flow), type(auth_obj) is NoAuth)

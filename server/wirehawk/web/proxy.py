@@ -326,6 +326,8 @@ class ProxyResponse(StreamResponse):
 
         if self._sent:
             raise RuntimeError("a ProxyResponse answers one request: create one for each")
+        if self._client.is_closed:  # an error of the application, not of the upstream
+            raise RuntimeError("client is closed")
         self._sent = True
         if request.method == "CONNECT" and not request.is_websocket:
             raise HTTPNotImplemented(text="501: CONNECT is not proxied")
