@@ -175,11 +175,11 @@ class _DispatchBase:
             return
         log.error("Error handling %s %s", request.method, _route_label(request), exc_info=exc)
 
-    def no_route(self, request: Request, allowed: frozenset[str]) -> Response:
+    def no_route(self, request: Request, allowed: frozenset[str], *, method: str | None = None) -> Response:
         if request._body_too_large():  # the server-wide cap applies to unrouted requests
             return HTTPRequestEntityTooLarge().to_response()
         if allowed:
-            return HTTPMethodNotAllowed(request.method, allowed).to_response()
+            return HTTPMethodNotAllowed(method or request.method, allowed).to_response()
         return HTTPNotFound().to_response()
 
     def preflight(self, request: Request) -> Response | None:
@@ -205,10 +205,8 @@ class _DispatchBase:
         if implemented is not None and _serving_method(implemented, method, websocket=False) is None:
             route, allowed = None, allowed | implemented
         if route is None:
-            exc = HTTPMethodNotAllowed(method, allowed) if allowed else HTTPNotFound()
-            return exc.to_response()
-        reason = policy._refusal(request, method)
-        if reason is None:
+            response = self.no_route(request, allowed, method=method)
+        elif (reason := policy._refusal(request, method)) is None:
             response = Response(status=204, headers=policy._preflight_headers(method))
         else:
             response = Response(status=403, text=f"403: CORS preflight refused: {reason}")

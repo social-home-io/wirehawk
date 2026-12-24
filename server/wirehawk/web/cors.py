@@ -88,6 +88,8 @@ class CORSConfig:
     max_age: int | None = None
 
     def __post_init__(self) -> None:
+        if not isinstance(self.allow_credentials, bool):
+            raise TypeError(f"allow_credentials must be a bool, got {type(self.allow_credentials).__name__}")
         origins = _strings("allowed_origins", self.allowed_origins)
         if "*" in origins:
             if len(origins) > 1:

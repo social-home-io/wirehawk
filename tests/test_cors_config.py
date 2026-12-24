@@ -105,3 +105,9 @@ def test_the_cors_options_take_a_cors_config():
         app.get("/", cors=APP)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="CORSConfig"):
         app.add_static("/s", ".", cors=APP)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("value", ["false", 1, 0, None])
+def test_allow_credentials_requires_bool(value):
+    with pytest.raises(TypeError, match="allow_credentials"):
+        CORSConfig(allowed_origins=[APP], allow_credentials=value)

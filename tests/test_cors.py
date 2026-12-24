@@ -29,6 +29,7 @@ from wirehawk.web import (
     RouteTableDef,
     SecurityHeadersConfig,
     ServerConfig,
+    ServerLimits,
     StreamResponse,
     SyncRequest,
     SyncStreamResponse,
@@ -492,3 +493,17 @@ def test_cors_with_security_headers(serve, mode):
         for response in (preflight(c, url, "GET"), c.get(url, headers={"Origin": APP})):
             assert response.headers.get_all(ACAO) == [APP]
             assert response.headers.get_all("x-content-type-options") == ["nosniff"]
+
+
+def test_unrouted_preflight_respects_body_limit(serve, mode):
+    app = make_app(mode, CORSConfig(allowed_origins=[APP]), limits=ServerLimits(max_body_size=4))
+    add(app, "GET", "/")
+    headers = {"Origin": APP, "Access-Control-Request-Method": "PUT"}
+    with serve(app, mode=mode) as srv, SyncClient(config=CFG) as c:
+        for path, status in [("/", 405), ("/missing", 404)]:
+            url = srv.url() + path
+            r = c.request("OPTIONS", url, headers=headers, content=b"large")
+            assert r.status_code == 413
+            r = preflight(c, url)
+            assert r.status_code == status
+            assert {"access-control-request-method", "access-control-request-headers"} <= vary(r)
