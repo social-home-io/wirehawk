@@ -58,6 +58,7 @@ from .response import (
 from .routing import MatchInfo, Route, Router, RouteTableDef
 from .security import SecurityEvent
 from .server import AsyncServer, BoundAddress, Server, SyncServer, run_app
+from .signed_links import SignedLinks
 from .static import StaticFiles
 from .streams import AsyncBodyReader, BodyReader, SyncBodyReader
 from .throttle import AsyncBanMiddleware, BanList, BanMiddleware, RateLimiter, SyncBanMiddleware
@@ -122,6 +123,7 @@ __all__ = [
     "ServerLimits",
     "ServerSentEvent",
     "ServerTimeouts",
+    "SignedLinks",
     "StaticFiles",
     "StreamResponse",
     "SyncBanMiddleware",

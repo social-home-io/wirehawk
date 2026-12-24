@@ -119,6 +119,7 @@ requests
 proxying
 views
 authentication
+signed-links
 cors
 protection
 security-events

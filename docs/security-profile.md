@@ -62,6 +62,13 @@ If the proxy's address is in a route's `networks`, **every client behind that
 proxy passes the network check**. Any login and permission checks still apply.
 :::
 
+Your application chooses the key, lifetime and resources to share with
+[signed links](signed-links.md). To accept a link or a login, use
+`links.is_valid(request)` in `verify` and continue with login verification if it
+returns false. To require a valid link, call `links.check(request)` in the handler.
+It raises `HTTPForbidden` for a missing or invalid link. In the [policy order](policy-order),
+`strict_paths` rejects paths containing an encoded slash before either check runs.
+
 ## A complete example
 
 An API with bearer tokens behind a reverse proxy that ends TLS. A web app on another

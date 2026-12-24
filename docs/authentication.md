@@ -119,7 +119,8 @@ def delete_user(request: SyncRequest) -> Response: ...
 
 Wirehawk brings no user database, sessions, token formats or roles. It calls your
 functions at the right moment and makes sure that no route is forgotten. Without
-an `AuthConfig`, no route needs a login.
+an `AuthConfig`, no route needs a login. To share a single resource without a login, see
+[Signed links](signed-links.md).
 
 | Option | |
 | --- | --- |
