@@ -7,8 +7,10 @@ annotations that accept either form.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from asyncio import AbstractEventLoop
+from collections.abc import Callable, Mapping
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
+from threading import Event
 from typing import Any, assert_type
 
 from wirehawk.client import AsyncClient, Client, SyncClient, Timeout
@@ -135,7 +137,9 @@ def is_middleware(obj: object) -> bool:
     return isinstance(obj, Middleware)
 
 
-def throttled(request: Request, limiter: RateLimiter, bans: BanList, mw: BanMiddleware) -> None:
+def throttled(
+    request: Request, limiter: RateLimiter, bans: BanList, mw: BanMiddleware, loop: AbstractEventLoop
+) -> None:
     """The same calls in both forms: nothing here is awaited."""
     assert_type(limiter.hit(request.client_network), float)
     assert_type(limiter.retry_after(("login", "ada")), float)
@@ -145,6 +149,10 @@ def throttled(request: Request, limiter: RateLimiter, bans: BanList, mw: BanMidd
     bans.ban("198.51.100.0/24", 60)
     bans.ban(request.client_ip)
     assert_type(bans.active(), dict[IPv4Network | IPv6Network, float])
+    bans.on_change = Event().set
+    bans.on_change = lambda: loop.call_soon_threadsafe(print)  # the result is ignored
+    bans.on_change = None
+    assert_type(BanList(on_change=lambda: None).on_change, Callable[[], object] | None)
     assert_type(mw.bans, BanList)
 
 
