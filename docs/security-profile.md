@@ -45,6 +45,7 @@ The profile can't know your proxies, users or sites, so it doesn't guess:
 | [Public origin](public-origin) | That of the connection | `public_origin` or `forwarded_origin` |
 | [Authentication](authentication.md) | **No login required** | `Application(auth=...)` |
 | [Allowed networks](route-networks) | **Every address can call the routes** | `Application(networks=...)`, `networks=...` on the route |
+| [Signed links](signed-routes) | No route needs one | `signed=links` on a route |
 | [CORS](cors.md) | No other origin can read responses | `Application(cors=...)` |
 | [Login limits and bans](protection.md) | **Guesses are not limited** | `LoginProtection`, `AsyncBanMiddleware` or `SyncBanMiddleware` |
 
@@ -59,17 +60,19 @@ Behind a reverse proxy, list only your [trusted proxies](behind-a-reverse-proxy)
 in `trusted_proxies`. Otherwise wirehawk sees the proxy's address for every client
 behind it. They share the 100-connection limit and a ban applies to all of them.
 If the proxy's address is in the `networks` of a route or the application, **every
-client behind that proxy passes the network check**. Any login and permission checks
-still apply. A [warning in the log](route-networks) names such a proxy if it sends forwarding
+client behind that proxy passes the network check**. Any signed link, login and
+permission checks still apply. A [warning in the log](route-networks) names such a proxy if it sends forwarding
 headers, and [`strict_forwarded`](strict-forwarded) refuses its requests.
 :::
 
-Your application chooses the key, lifetime and resources to share with
-[signed links](signed-links.md). To accept a link or a login, use
-`links.is_valid(request)` in `verify` and continue with login verification if it
-returns false. To require a valid link, call `links.check(request)` in the handler.
-It raises `HTTPForbidden` for a missing or invalid link. In the [policy order](policy-order),
-`strict_paths` rejects paths containing an encoded slash before either check runs.
+The profile doesn't require [signed links](signed-links.md) anywhere: only your
+application knows which routes need one, which key signs them and how long they last.
+Set `signed=links` on [each of these routes](signed-routes). The server then answers 403
+without a valid link, before the handler runs. `public=True` skips the login, not the
+link. To accept a link or a login instead, use `links.is_valid(request)` in `verify` and
+continue with login verification if it returns false. In the
+[policy order](policy-order), `strict_paths` rejects paths containing an encoded slash
+before either check runs.
 
 ## A complete example
 
@@ -305,9 +308,11 @@ and the later ones don't run.
 | 4 | [CORS preflights](cors.md) are answered | 403, 404, 405 |
 | 5 | Middlewares, in the order of the list: put the bans first | 403 for a banned client |
 | 6 | A route for the path and method | 404, 405 |
-| 7 | [`networks`](route-networks) of the route or else the application, then `verify` with login limits, then `authorize` | 403, 401, 429 |
-| 8 | The handler checks the query and reads the body | 400, 413 |
-| 9 | The `Origin` of a WebSocket, when the handler accepts it | 403 |
+| 7 | The [`networks`](route-networks) of the route or else the application | 403 |
+| 8 | The [signed link](signed-routes) of a route with `signed=links` | 403 |
+| 9 | The login: `verify`, with the login limits in it, then `authorize` | 401, 429, 403 |
+| 10 | The handler checks the query and reads the body | 400, 413 |
+| 11 | The `Origin` of a WebSocket, when the handler accepts it | 403 |
 
 Every response from step 3 on then gets, in this order, the changes of your
 [`on_response_prepare` hooks](response-hooks), the security headers it doesn't have
@@ -323,8 +328,9 @@ yet, and the CORS headers. So a script of an allowed origin can read the status 
   [`Application(networks=...)`](application-networks), so that a route is open to
   others only if it says so.
 - The network check applies even to `public` routes and routes without `AuthConfig`.
-  A client outside the allowed networks gets a 403 before `verify` runs, so the
-  refusal does not count as a failed login. CORS preflights are answered before this check.
+  A client outside the allowed networks gets a 403 before a signed link is checked or
+  `verify` runs, so the refusal does not count as a failed login. CORS preflights are
+  answered before this check.
 - Bodies up to `ServerLimits.inline_body_limit` (256 KiB) are received before step 3.
   Larger ones are held back until the handler reads them, so a client without
   credentials can't make the server take in more than the buffers.

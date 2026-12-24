@@ -4,7 +4,18 @@ from __future__ import annotations
 
 from typing import assert_type
 
-from wirehawk.web import Application, AsyncRequest, Request, Response, SignedLinks, SyncRequest
+from wirehawk.web import (
+    Application,
+    AsyncRequest,
+    AsyncView,
+    NetworkList,
+    Request,
+    Response,
+    RouteTableDef,
+    SignedLinks,
+    SyncRequest,
+    SyncView,
+)
 
 links = SignedLinks(bytes(32))
 SignedLinks(bytes(32), clock=lambda: 1.0)
@@ -29,6 +40,43 @@ def either(request: Request) -> bool:
     return assert_type(links.is_valid(request), bool)
 
 
+routes = RouteTableDef()
+
+
+@app.get("/signed-async", public=True, signed=links)
+async def signed_async(request: AsyncRequest) -> Response:
+    return Response()
+
+
+@routes.head("/signed-sync", permissions=["read"], signed=links)
+def signed_sync(request: SyncRequest) -> Response:
+    return Response()
+
+
+class AView(AsyncView):
+    async def get(self) -> Response:
+        return Response()
+
+
+class SView(SyncView):
+    def get(self) -> Response:
+        return Response()
+
+
+app.view("/view", signed=links)(AView)
+app.add_view("/a", AView, signed=links)
+app.router.add_view("/s", SView, signed=links)
+app.add_static("/static", ".", signed=links)
+app.router.add_route("GET", "/router", signed_async, signed=None)
+app.add_route("GET", "/lan", signed_async, networks=["10.0.0.0/8"], signed=links)
+app.add_view("/lan-view", SView, networks=("fd00::/8",), signed=links)
+app.add_route("GET", "/list", signed_async, networks=NetworkList(), signed=links)
+app.add_view("/list-view", SView, networks=NetworkList(["10.0.0.0/8"]), signed=links)
+assert_type(app.add_route("GET", "/route", signed_sync, signed=links).signed, SignedLinks | None)
+
+app.get("/", signed=True)  # type: ignore[arg-type]
+app.add_static("/s", ".", signed=bytes(32))  # type: ignore[arg-type]
+app.websocket("/ws", signed=links)  # type: ignore[call-arg]
 SignedLinks("0" * 32)  # type: ignore[arg-type]
 links.sign("/a")  # type: ignore[call-arg]
 links.sign(b"/a", 60)  # type: ignore[arg-type]

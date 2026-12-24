@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from .exceptions import HTTPException
     from .request import AsyncRequest, SyncRequest
     from .response import StreamResponse
+    from .signed_links import SignedLinks
 
 __all__ = [
     "AsyncRouteHandler",
@@ -115,11 +116,14 @@ class Route:
     #: Which clients may call it, by ``Request.client_ip``: a :class:`NetworkList`, or fixed networks (a tuple
     #: once the route is made). ``None``: the application's ``networks``.
     networks: NetworksOption = None
+    #: Requires a valid link of these, besides what ``public`` and ``permissions`` ask for.
+    signed: SignedLinks | None = None
 
     def __post_init__(self) -> None:
         self.method = _route_method(self.method)
         self.permissions = check_access(self.public, self.permissions)
         self.networks = check_networks(self.networks)
+        _check_signed(self.signed, self.method, self.handler)
         _check_options(self.max_body_size, self.body_read_timeout, self.write_timeout, self.cors)
         if not self.path.startswith("/"):
             raise ValueError(f"route path must start with '/': {self.path!r}")
@@ -192,6 +196,7 @@ def _check_view(cls: type, method: str) -> None:
         )
 
 
+_SIGNED_METHODS = frozenset({"GET", "HEAD"})
 _MAX_BODY_SIZE = 2**63 - 1  # the native cap is a uint64; Content-Length fits an int64
 
 
@@ -213,6 +218,32 @@ def _check_options(max_body_size: object, body_read_timeout: object, write_timeo
     if write_timeout is not None:
         check_timeout("write_timeout", write_timeout)
     check_cors(cors)
+
+
+def _check_signed(signed: object, method: str, handler: Handler | None = None) -> None:
+    """Validate the ``signed`` option (``None``: not set): links are for ``GET`` and ``HEAD`` only.
+
+    A ``*`` route needs a view that has no other methods. Decorators don't know the handler yet (``None``).
+    """
+    if signed is None:
+        return
+    from .signed_links import SignedLinks  # import cycle
+
+    if not isinstance(signed, SignedLinks):
+        raise TypeError(f"signed must be a SignedLinks, got {type(signed).__name__}")
+    method = _route_method(method)
+    if method != "*":
+        if method not in _SIGNED_METHODS:
+            raise ValueError(f"signed links allow GET and HEAD only, not {method}")
+    elif handler is not None:
+        methods = handler.allowed_methods if isinstance(handler, type) and issubclass(handler, View) else None
+        if not methods:
+            raise ValueError("signed links allow GET and HEAD only, but this route takes every method")
+        if other := methods - _SIGNED_METHODS:
+            raise ValueError(
+                f"signed links allow GET and HEAD only, but {getattr(handler, '__qualname__', handler)} "
+                f"also has {', '.join(sorted(other))}"
+            )
 
 
 def _is_async(handler: Handler) -> bool:
@@ -308,6 +339,7 @@ class Router:
         public: bool = False,
         permissions: Collection[str] = (),
         networks: NetworksOption = None,
+        signed: SignedLinks | None = None,
     ) -> Route:
         return self.add(
             Route(
@@ -322,6 +354,7 @@ class Router:
                 public=public,
                 permissions=permissions,
                 networks=networks,
+                signed=signed,
             )
         )
 
@@ -338,6 +371,7 @@ class Router:
         public: bool = False,
         permissions: Collection[str] = (),
         networks: NetworksOption = None,
+        signed: SignedLinks | None = None,
     ) -> Route:
         """Route every method at ``path`` to a :class:`~wirehawk.web.AsyncView` or :class:`~wirehawk.web.SyncView`.
 
@@ -357,6 +391,7 @@ class Router:
                 public=public,
                 permissions=permissions,
                 networks=networks,
+                signed=signed,
             )
         )
 
@@ -427,6 +462,7 @@ class RouteDef:
     public: bool = False
     permissions: Collection[str] = ()
     networks: NetworksOption = None
+    signed: SignedLinks | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "method", _route_method(self.method))
@@ -450,6 +486,7 @@ class RouteOptions(TypedDict, total=False):
     public: bool
     permissions: Collection[str]
     networks: NetworksOption
+    signed: SignedLinks | None
 
 
 class RouteDecorators(ABC):
@@ -476,6 +513,7 @@ class RouteDecorators(ABC):
         public: bool = False,
         permissions: Collection[str] = (),
         networks: NetworksOption = None,
+        signed: SignedLinks | None = None,
     ) -> None: ...
 
     def route[H: Handler](
@@ -491,6 +529,7 @@ class RouteDecorators(ABC):
         public: bool = False,
         permissions: Collection[str] = (),
         networks: NetworksOption = None,
+        signed: SignedLinks | None = None,
     ) -> Callable[[H], H]:
         """Register a handler.
 
@@ -504,11 +543,14 @@ class RouteDecorators(ABC):
         ``networks`` refuses clients whose :attr:`Request.client_ip` is in none
         of them, ``public`` or not. A :class:`~wirehawk.web.NetworkList` can
         change at runtime. ``None``: the application's ``networks``.
+        ``signed`` requires a valid link of these
+        :class:`~wirehawk.web.SignedLinks` as well (``GET`` and ``HEAD`` only).
         """
         _check_path(path)
         _check_options(max_body_size, body_read_timeout, write_timeout, cors)
         check_access(public, permissions)
         networks = check_networks(networks)
+        _check_signed(signed, method)
 
         def decorator(handler: H) -> H:
             self._register(
@@ -523,6 +565,7 @@ class RouteDecorators(ABC):
                 public=public,
                 permissions=permissions,
                 networks=networks,
+                signed=signed,
             )
             return handler
 
@@ -616,6 +659,7 @@ class RouteTableDef(RouteDecorators):
         public: bool = False,
         permissions: Collection[str] = (),
         networks: NetworksOption = None,
+        signed: SignedLinks | None = None,
     ) -> None:
         self.routes.append(
             RouteDef(
@@ -630,6 +674,7 @@ class RouteTableDef(RouteDecorators):
                 public,
                 permissions,
                 networks,
+                signed,
             )
         )
 

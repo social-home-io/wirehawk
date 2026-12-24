@@ -119,7 +119,7 @@ def delete_user(request: SyncRequest) -> Response: ...
 
 Wirehawk brings no user database, sessions, token formats or roles. It calls your
 functions at the right moment and makes sure that no route is forgotten. Without
-an `AuthConfig`, no route needs a login. To share a single resource without a login, see
+an `AuthConfig`, no route needs a login. To share a single resource without one, see
 [Signed links](signed-links.md).
 
 | Option | |
@@ -138,8 +138,9 @@ Every route decorator, `app.websocket()`, `add_route()`, `add_view()` and
 | --- | --- |
 | *(nothing)* | Any principal may call the route |
 | `permissions=["users:delete"]` | `authorize` must agree. It gets all names as one `frozenset` and decides what they mean, for example whether one is enough. |
-| `public=True` | Open to everybody. `verify` isn't called, so `request.get(USER)` is `None`. |
+| `public=True` | Skips login only. Network and signed-link checks still apply. `verify` isn't called, so `request.get(USER)` is `None`. |
 | `networks=["192.168.0.0/16"]` | Only for clients in one of these [networks](route-networks), in addition to the above. Replaces the networks of the application. |
+| `signed=links` | Also needs a valid [signed link](signed-routes), on public routes too. Not for `app.websocket()`. |
 
 - A static directory is guarded as a whole, before looking for the file. Without
   credentials, a missing file gets a 401 as well.
@@ -203,6 +204,8 @@ def setup(request: SyncRequest) -> Response:
 - Combine it with the other options: `networks=LAN, permissions=["admin"]` needs
   all three, network, login and permission. `networks=LAN, public=True` needs the
   network only.
+- A route with [`signed=links`](signed-routes) needs a valid link as well. The
+  network is checked before it: a link doesn't work from another network.
 - [`request.client_ip`](behind-a-reverse-proxy) decides. Without `trusted_proxies`
   that is the peer of the connection, and `X-Forwarded-For` is ignored.
 - List IPv4 and IPv6 networks separately. `0.0.0.0/0` covers only IPv4.
@@ -367,9 +370,9 @@ def change(request: SyncRequest) -> Response:
 | Answer | |
 | --- | --- |
 | 404, 405 | No route for the path, or for this method. Nothing is verified. |
-| 403 | The client is in none of the `networks` of the route or, if it has none, of the application. Nothing is verified, so it isn't asked to log in. |
+| 403 | The client is in none of the `networks` of the route or, if it has none, of the application. Or the route needs a [signed link](signed-routes) and the request has no valid one. The network is checked first, then the link. Nothing is verified, so the client isn't asked to log in. |
 | 401 with `WWW-Authenticate` | `verify` returned `None`: the client should authenticate |
-| 403 | `authorize` returned `False`: other credentials might help, the same ones don't |
+| 403 | `authorize` returned `False`: other credentials might help, the same ones don't. |
 | 500 | One of the functions failed, or returned something else, such as `True` instead of a principal. The handler doesn't run. |
 
 The guard goes by the route that was found, never by the text of the path, so another

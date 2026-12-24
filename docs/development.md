@@ -68,6 +68,13 @@ CPU time for a cached 32 MiB file with one and eight clients.
 CI runs both on macOS with Python 3.14. Rates are informational and have no
 pass threshold.
 
+## Signed route benchmark
+
+Run `python benchmarks/signed_routes.py` to measure the server's CPU time per request
+for routes without a [signed link](signed-links.md), with a check in the handler and
+with `signed=links`, for `async def` and `def` handlers and in threaded mode. Pass
+`plain` to run only the first case, for example to compare two versions of the server.
+
 ## Forwarding header benchmark
 
 Run `python benchmarks/forwarded_bench.py` to measure what `strict_forwarded`,

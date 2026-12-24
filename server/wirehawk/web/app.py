@@ -22,6 +22,7 @@ from .view import View
 if TYPE_CHECKING:
     from ._prepare import ResponsePrepare
     from .server import AsyncServer, SyncServer
+    from .signed_links import SignedLinks
 
 __all__ = ["Application", "LifecycleHook", "ResponsePrepareHook"]
 
@@ -174,6 +175,7 @@ class Application(RouteDecorators):
         public: bool = False,
         permissions: Collection[str] = (),
         networks: NetworksOption = None,
+        signed: SignedLinks | None = None,
     ) -> Route:
         """Register ``handler``; ``max_body_size`` caps the route's request bodies.
 
@@ -193,6 +195,11 @@ class Application(RouteDecorators):
         ``networks``: only clients whose :attr:`Request.client_ip` is in one of
         them may call the route, ``public`` or not. A :class:`NetworkList` can
         change at runtime. ``None``: the application's :attr:`networks`.
+
+        ``signed`` also requires a valid link of these
+        :class:`~wirehawk.web.SignedLinks`, on ``public`` routes too: without
+        one, the answer is 403 and the handler doesn't run. It is for ``GET``,
+        ``HEAD`` and views without other methods.
         """
         return self.router.add_route(
             method,
@@ -206,6 +213,7 @@ class Application(RouteDecorators):
             public=public,
             permissions=permissions,
             networks=networks,
+            signed=signed,
         )
 
     def add_view(
@@ -221,6 +229,7 @@ class Application(RouteDecorators):
         public: bool = False,
         permissions: Collection[str] = (),
         networks: NetworksOption = None,
+        signed: SignedLinks | None = None,
     ) -> Route:
         """Route every method at ``path`` to a :class:`~wirehawk.web.AsyncView` or :class:`~wirehawk.web.SyncView`."""
         return self.router.add_view(
@@ -234,6 +243,7 @@ class Application(RouteDecorators):
             public=public,
             permissions=permissions,
             networks=networks,
+            signed=signed,
         )
 
     def add_routes(self, routes: Iterable[RouteDef]) -> None:
@@ -250,6 +260,7 @@ class Application(RouteDecorators):
                 public=r.public,
                 permissions=r.permissions,
                 networks=r.networks,
+                signed=r.signed,
             )
 
     def _register(
@@ -266,6 +277,7 @@ class Application(RouteDecorators):
         public: bool = False,
         permissions: Collection[str] = (),
         networks: NetworksOption = None,
+        signed: SignedLinks | None = None,
     ) -> None:
         self.add_route(
             method,
@@ -279,6 +291,7 @@ class Application(RouteDecorators):
             public=public,
             permissions=permissions,
             networks=networks,
+            signed=signed,
         )
 
     def add_static(
@@ -296,10 +309,12 @@ class Application(RouteDecorators):
         public: bool = False,
         permissions: Collection[str] = (),
         networks: NetworksOption = None,
+        signed: SignedLinks | None = None,
     ) -> Route:
         """Serve files below ``directory`` at ``prefix/...`` (options: see :class:`StaticFiles`).
 
-        ``write_timeout``, ``cors``, ``public``, ``permissions`` and ``networks`` as in :meth:`add_route`.
+        ``write_timeout``, ``cors``, ``public``, ``permissions``, ``networks`` and
+        ``signed`` as in :meth:`add_route`.
         """
         files = StaticFiles(
             Path(directory),
@@ -320,6 +335,7 @@ class Application(RouteDecorators):
                 public=public,
                 permissions=permissions,
                 networks=networks,
+                signed=signed,
             )
         )
 

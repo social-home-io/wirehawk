@@ -194,23 +194,26 @@ class _DispatchBase:
         return HTTPNotFound().to_response()
 
     def guards(self, route: Route) -> bool:
-        """Whether :meth:`guard` has anything to check for ``route``."""
+        """Whether ``route`` has networks to check or needs a login. A link alone is checked where the handler runs."""
         return route.networks is not None or self.networks is not None or (self.auth is not None and not route.public)
 
     def guard(self, request: Request, route: Route) -> AuthConfig[Any] | None:
-        """Refuse clients outside the networks; returns what else must let ``request`` pass (``None``: nothing).
+        """Check the networks, then the route's signed link; returns the login that must follow (``None``: none).
 
-        The route's networks, or the application's if it has none. They come
-        before anything that looks at credentials. A method that a view does
-        not implement is a 405 before that, as one without a route.
+        The route's networks, or the application's if it has none. A method
+        that a view does not implement is a 405 before that, as one without a
+        route. The cheap checks come first: a client that they refuse costs
+        no login attempt.
         """
-        if not self.guards(route):
+        if not self.guards(route) and route.signed is None:
             return None
         if _view_methods(route) is not None:
             cast("type[View]", route.handler)._handler_name(request)
         networks = self.networks if route.networks is None else cast("CheckedNetworks", route.networks)
         if networks is not None:
             self.require_network(request, networks)
+        if route.signed is not None:
+            route.signed.check(request)
         return None if route.public else self.auth
 
     def require_network(self, request: Request, networks: CheckedNetworks) -> None:
@@ -439,11 +442,13 @@ class AsyncDispatcher(_DispatchBase):
                 return
             if self.guards(route):
                 handler = self._call_route
-            elif route.is_async:
-                handler = cast("AsyncRouteHandler", route.call)
-            else:
+            elif not route.is_async:
                 self.workers.submit(self._run_sync, request, route)
                 return
+            elif route.signed is not None:
+                handler = self._call_route
+            else:
+                handler = cast("AsyncRouteHandler", route.call)
         else:
             request.match_info = MatchInfo(route, match.params, match.allowed)
         self._start(request, handler)
@@ -544,7 +549,7 @@ class AsyncDispatcher(_DispatchBase):
                 response = fallback
 
     def _run_sync(self, request: AsyncRequest, route: Route) -> None:
-        """Plain handler without middlewares: the whole exchange runs in the worker thread."""
+        """Plain handler without middlewares, networks or a login: the whole exchange runs in the worker thread."""
         _handler_thread.dispatcher = self
         sreq = _sync_view(request)
         start = time.perf_counter()
@@ -552,6 +557,8 @@ class AsyncDispatcher(_DispatchBase):
         token = request_json_codec.set(self.codec) if self.codec is not None else None
         scope = enter_request(sreq) if self.request_context else None
         try:
+            if route.signed is not None:
+                self.guard(sreq, route)
             result = cast("SyncRouteHandler", route.call)(sreq)
             if not sreq._channel.aborted:
                 response = self.finalize(sreq, result)

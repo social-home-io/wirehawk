@@ -2,7 +2,8 @@
 
 `SignedLinks` makes links that open one resource for a limited time, for example
 a download in a mail. Whoever has the link can use it, without a login. It
-allows `GET` and `HEAD` only. Nothing is signed or checked until you use it.
+allows `GET` and `HEAD` only. A route with `signed=links` needs a valid one; other
+routes check nothing.
 
 ::::{tab-set}
 
@@ -25,9 +26,8 @@ async def share(request: AsyncRequest) -> Response:
     return Response(text=request.public_origin + links.sign(target, 24 * 3600))
 
 
-@app.get("/files/{name}")
+@app.get("/files/{name}", signed=links)
 async def file(request: AsyncRequest) -> FileResponse:
-    links.check(request)
     return FileResponse(find_file(request.match_info["name"]))  # yours
 ```
 
@@ -52,14 +52,39 @@ def share(request: SyncRequest) -> Response:
     return Response(text=request.public_origin + links.sign(target, 24 * 3600))
 
 
-@app.get("/files/{name}")
+@app.get("/files/{name}", signed=links)
 def file(request: SyncRequest) -> FileResponse:
-    links.check(request)
     return FileResponse(find_file(request.match_info["name"]))  # yours
 ```
 
 :::
 ::::
+
+(signed-routes)=
+## Routes that need a link
+
+With `signed=links` the server checks the link before the handler runs. Without a
+valid link the answer is 403, whether it is missing, changed or expired.
+
+- Every route decorator, `add_route()`, `add_view()` and `add_static()` take the option.
+  Each route can have its own `SignedLinks`, with a key of its own.
+- It is for `GET` and `HEAD`. Another method is a `ValueError` when you register the
+  route, and so is a view that also implements another method, or a function for every
+  method (`*`). Register other methods as routes [beside it](views.md).
+  `app.websocket()` doesn't take the option.
+- A `HEAD` request needs a link too, as the `GET` route answers it. If you register
+  a `HEAD` route of its own, give it the option as well.
+- The option adds to the [login and permissions](authentication.md) of a route and
+  replaces none of them, see [below](signed-links-login).
+- With [`networks`](route-networks) of the route or the
+  [application](application-networks), a link only works from these networks. A client
+  outside them gets the 403 before its link is checked.
+- Like the login, it guards what the route's handler answers. Middlewares run before
+  the check, so one that caches responses must not hand them to others.
+
+## In a handler
+
+To decide in your own code, for example because a link is only one way in, use the methods:
 
 | | |
 | --- | --- |
@@ -130,10 +155,20 @@ A link is a credential until it expires, so Wirehawk keeps it out of its logs:
   and depending on the browser to others. The
   optional [security headers](security-headers) turn that off with `Referrer-Policy: no-referrer`.
 
+(signed-links-login)=
 ## Together with a login
 
-With an [`AuthConfig`](authentication.md), make the route `public=True` and call
-`check()` as above. To accept a link or a login on the same route, ask in `verify`:
+With an [`AuthConfig`](authentication.md), a route with `signed=links` needs both:
+
+| Route | Needs |
+| --- | --- |
+| `signed=links, public=True` | A link. `public` skips the login only. |
+| `signed=links` | A link and a login |
+| `signed=links, permissions=[...]` | A link and a login with these permissions |
+
+The link is checked before the login, so a request without one gets a 403 and `verify` isn't called.
+
+To accept a link *or* a login, leave `signed` out and ask in `verify`:
 
 ::::{tab-set}
 
