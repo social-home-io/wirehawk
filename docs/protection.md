@@ -380,7 +380,10 @@ async def start_saving(app: Application) -> None:
 
 async def stop_saving(app: Application) -> None:
     bans.on_change = None  # the loop is about to close
+    if SAVER not in app:
+        return
     app[SAVER].cancel()
+    del app[SAVER]
     await asyncio.to_thread(save)
 
 
@@ -400,13 +403,12 @@ An `asyncio.Event` isn't thread-safe, hence `call_soon_threadsafe()`.
 import logging
 import threading
 
-from wirehawk.web import Application, SyncBanMiddleware
+from wirehawk.web import Application, AppKey, SyncBanMiddleware
 
-changed = threading.Event()
-stopping = threading.Event()
+STOPPING: AppKey[threading.Event] = AppKey("stopping")
 
 
-def save_changes() -> None:
+def save_changes(changed: threading.Event, stopping: threading.Event) -> None:
     while not stopping.wait(1):  # at most one write a second
         if changed.is_set():
             changed.clear()  # before saving: a change made meanwhile is saved next
@@ -419,12 +421,18 @@ def save_changes() -> None:
 
 def start_saving(app: Application) -> None:
     restore()
+    changed, stopping = threading.Event(), threading.Event()
+    app[STOPPING] = stopping
     bans.on_change = changed.set
-    threading.Thread(target=save_changes, daemon=True).start()
+    threading.Thread(target=save_changes, args=(changed, stopping), daemon=True).start()
 
 
 def stop_saving(app: Application) -> None:
-    stopping.set()
+    bans.on_change = None
+    if STOPPING not in app:
+        return
+    app[STOPPING].set()
+    del app[STOPPING]
     save()
 
 
