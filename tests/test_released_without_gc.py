@@ -9,6 +9,7 @@ gives a stream back to its client only when the exchange is released.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import logging
 import socket
@@ -23,7 +24,19 @@ from typing import Any, cast
 import pytest
 from wirehawk import URL, ConnectionClosedError, WirehawkError
 from wirehawk._runtime.bridge import LoopBridge
-from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, Limits, RetryConfig, SyncClient, Timeout, _dns
+from wirehawk.client import (
+    AsyncClient,
+    ClientConfig,
+    HTTPVersion,
+    Limits,
+    RetryConfig,
+    SyncClient,
+    Timeout,
+    _dns,
+    async_client,
+    sync_client,
+)
+from wirehawk.client._upload import UploadBody
 from wirehawk.web import (
     Application,
     AsyncRequest,
@@ -54,7 +67,7 @@ def no_gc(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         gc.collect()
 
 
-def released(refs: list[weakref.ref[Local]]) -> bool:
+def released(refs: list[weakref.ref[Any]]) -> bool:
     until = time.monotonic() + 5
     while any(ref() is not None for ref in refs) and time.monotonic() < until:
         time.sleep(0.01)  # other threads may still hold them for a moment
@@ -253,25 +266,36 @@ async def test_a_refused_connection_leaves_no_error_async(refused_port, no_gc, r
 RESOLVERS = pytest.mark.parametrize("own", [False, True], ids=["system", "own"])
 
 
-def unresolved(monkeypatch: pytest.MonkeyPatch, own: bool) -> ClientConfig:
+#: With a total timeout, that one ends the retries.
+LOOKUPS = pytest.mark.parametrize(("retries", "total"), [(0, None), (2, None), (1000, 0.2)])
+
+
+def unresolved(monkeypatch: pytest.MonkeyPatch, own: bool, retries: int, total: float | None) -> ClientConfig:
     def fail(host: str, port: int = 0) -> Any:
         raise OSError("no such host")
 
-    monkeypatch.setattr(_dns, "_getaddrinfo", fail)
+    for module in (sync_client, async_client):
+        monkeypatch.setattr(module, "system_resolver", _dns.SystemResolver(fail))
     return ClientConfig(
-        trust_env=False, resolver=fail if own else None, address_filter=lambda host, address, port: True
+        trust_env=False,
+        resolver=fail if own else None,
+        address_filter=lambda host, address, port: True,
+        retries=RetryConfig(connect_retries=retries, backoff_factor=0.001),
+        timeout=Timeout(5, total=total),
     )
 
 
+@LOOKUPS
 @RESOLVERS
-def test_a_failed_lookup_leaves_no_error_sync(monkeypatch, no_gc, own):
-    with SyncClient(config=unresolved(monkeypatch, own)) as c:
+def test_a_failed_lookup_leaves_no_error_sync(monkeypatch, no_gc, own, retries, total):
+    with SyncClient(config=unresolved(monkeypatch, own, retries, total)) as c:
         assert drop_sync(lambda: c.get("http://nowhere.test/"))
 
 
+@LOOKUPS
 @RESOLVERS
-async def test_a_failed_lookup_leaves_no_error_async(monkeypatch, no_gc, own):
-    async with AsyncClient(config=unresolved(monkeypatch, own)) as c:
+async def test_a_failed_lookup_leaves_no_error_async(monkeypatch, no_gc, own, retries, total):
+    async with AsyncClient(config=unresolved(monkeypatch, own, retries, total)) as c:
         assert await drop_async(lambda: c.get("http://nowhere.test/"))
 
 
@@ -292,10 +316,12 @@ def breaking() -> Iterator[int]:
 
         thread = threading.Thread(target=run, daemon=True)
         thread.start()
-        yield listener.getsockname()[1]
-        stopping.set()
-        socket.create_connection(listener.getsockname()).close()  # macOS can't shut a listener down
-        thread.join(5)
+        try:
+            yield listener.getsockname()[1]
+        finally:
+            stopping.set()
+            socket.create_connection(listener.getsockname()).close()  # macOS can't shut a listener down
+            thread.join(5)
 
 
 def test_a_body_that_breaks_off_leaves_no_error_sync(no_gc):
@@ -359,3 +385,60 @@ async def test_every_awaited_operation_lets_go_of_its_error(no_gc, operation):
     native: Any = FailingNative()
     channel, ws = AsyncChannel(native, bridge), AsyncWebSocket(native, bridge)
     assert await drop_async(lambda: operation(channel, ws))
+
+
+async def test_an_upload_cancelled_again_while_its_source_ends_lets_go_of_its_error(no_gc):
+    ending, end = asyncio.Event(), asyncio.Event()
+
+    class Body(UploadBody):
+        async def produce(self, *args: Any) -> None:
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                ending.set()
+                await end.wait()  # a clean-up that takes its time
+
+    refs: list[weakref.ref[Any]] = []
+
+    async def caller(response: asyncio.Future[Any]) -> None:
+        body = Body(iter([b"x"]))
+        refs.append(weakref.ref(body))
+        await body.exchange(cast(Any, None), LoopBridge.current(), response, None)
+
+    response = asyncio.get_running_loop().create_future()
+    task = asyncio.create_task(caller(response))
+    response.set_exception(ConnectionClosedError("connection closed"))
+    del response
+    async with asyncio.timeout(5):
+        await ending.wait()
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+    del task
+    end.set()
+    await asyncio.sleep(0.05)
+    assert released(refs)
+
+
+async def test_a_close_without_a_loop_still_ends_the_websocket(serve):
+    app = Application()
+
+    @app.websocket("/")
+    async def ws(request: AsyncRequest) -> None:
+        async for _ in await request.websocket():
+            pass
+
+    class Gone:
+        native = None
+
+        @property
+        def loop(self) -> Any:
+            raise RuntimeError("the bridge's event loop was garbage-collected")
+
+    with serve(app) as srv:
+        async with AsyncClient(config=ClientConfig(trust_env=False)) as c:
+            session = await c.websocket(srv.url().replace("http", "ws") + "/")
+            session._bridge = cast(Any, Gone())
+            with pytest.raises(RuntimeError, match="garbage-collected"):
+                await session.close()
+            assert not c._sockets

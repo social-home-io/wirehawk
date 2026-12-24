@@ -533,8 +533,9 @@ class AsyncWebSocket(WebSocket):
         # Wake a receive() waiting in another task first (I/O-thread order):
         # it answers CLOSING, and the peer's close frame comes to the drain below.
         self._native.interrupt_receive()
-        fut = self._future()
+        fut = None
         try:
+            fut = self._future()
             self._native.close(int(code), text, self._bridge.native, fut)
             await fut
             # Drain until the peer's close frame (bounded natively by close_timeout).

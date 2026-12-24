@@ -100,61 +100,64 @@ class SyncClient(Client):
         backoff: Iterator[float] | None = None
         native: NativeResponseLike
         last: ConnectError | None = None  # kept as the cause when the deadline ends the retries
-        while True:
-            start = time.perf_counter()
-            try:
-                if deadline is not None:
-                    remaining = self._remaining(deadline, last)
-                if interceptor is None:
-                    if self._pinning:
-                        pin, opts = self._connect_to(self._pool_now(request), request.url, args[-1], deadline)
-                        call = (*args[:-1], opts)
-                        if deadline is not None:
-                            call = self._with_total(call, self._remaining(deadline))
-                        # Chosen now, not before the lookup: others may have started since.
-                        pool = self._pool_now(request, stream)
-                        native = pool.request_sync(*call, connect_to=pin)
-                    else:
-                        call = args if deadline is None else self._with_total(args, remaining)
-                        pool = self._pool_now(request, stream)
-                        native = pool.request_sync(*call)
-                    if isinstance(request.content, UploadBody) and request.content.remaining == 0:
-                        next(chunks, None)  # check for excess data even if the peer already answered
-                else:
-                    self._check_not_closed()
-                    native = interceptor._send_sync(self, request, stream)
+        try:
+            while True:
+                start = time.perf_counter()
+                try:
                     if deadline is not None:
-                        self._remaining(deadline)
-                break
-            except TotalTimeout as exc:
-                if last is not None and exc.__cause__ is None:
-                    raise exc from last
-                raise
-            except AddressBlockedError:
-                raise  # a policy decision: retrying cannot change it
-            except ConnectError as exc:
-                if isinstance(request.content, UploadBody) and request.content.started:
+                        remaining = self._remaining(deadline, last)
+                    if interceptor is None:
+                        if self._pinning:
+                            pin, opts = self._connect_to(self._pool_now(request), request.url, args[-1], deadline)
+                            call = (*args[:-1], opts)
+                            if deadline is not None:
+                                call = self._with_total(call, self._remaining(deadline))
+                            # Chosen now, not before the lookup: others may have started since.
+                            pool = self._pool_now(request, stream)
+                            native = pool.request_sync(*call, connect_to=pin)
+                        else:
+                            call = args if deadline is None else self._with_total(args, remaining)
+                            pool = self._pool_now(request, stream)
+                            native = pool.request_sync(*call)
+                        if isinstance(request.content, UploadBody) and request.content.remaining == 0:
+                            next(chunks, None)  # check for excess data even if the peer already answered
+                    else:
+                        self._check_not_closed()
+                        native = interceptor._send_sync(self, request, stream)
+                        if deadline is not None:
+                            self._remaining(deadline)
+                    break
+                except TotalTimeout as exc:
+                    if last is not None and exc.__cause__ is None:
+                        raise exc from last
                     raise
-                if backoff is None:
-                    backoff = self._connect_backoff()
-                delay = next(backoff, None)
-                if delay is None:
-                    raise
-                last = exc.with_traceback(None)  # the traceback holds this frame, which holds "last"
-                if deadline is not None:
-                    delay = min(delay, max(0.0, deadline - time.monotonic()))
-                if isinstance(request.content, UploadBody):
-                    # A failed dial settles the native channel. The source
-                    # has not been touched, so retry with a fresh channel.
-                    request.content.used = False
-                    args = self._native_call(request, stream)
-                    upload = args[-2]
-                    assert isinstance(upload, _core.Upload)
-                    upload.set_iterator(chunks)
-                time.sleep(delay)
-            finally:
-                if isinstance(request.content, UploadBody) and request.content.started:
-                    chunks.close()
+                except AddressBlockedError:
+                    raise  # a policy decision: retrying cannot change it
+                except ConnectError as exc:
+                    if isinstance(request.content, UploadBody) and request.content.started:
+                        raise
+                    if backoff is None:
+                        backoff = self._connect_backoff()
+                    delay = next(backoff, None)
+                    if delay is None:
+                        raise
+                    last = exc
+                    if deadline is not None:
+                        delay = min(delay, max(0.0, deadline - time.monotonic()))
+                    if isinstance(request.content, UploadBody):
+                        # A failed dial settles the native channel. The source
+                        # has not been touched, so retry with a fresh channel.
+                        request.content.used = False
+                        args = self._native_call(request, stream)
+                        upload = args[-2]
+                        assert isinstance(upload, _core.Upload)
+                        upload.set_iterator(chunks)
+                    time.sleep(delay)
+                finally:
+                    if isinstance(request.content, UploadBody) and request.content.started:
+                        chunks.close()
+        finally:
+            del last  # its traceback, or that of its cause, holds this frame
         response = SyncResponse(native, request, elapsed=time.perf_counter() - start, codec=self.config.json)
         self._store_cookies(response)
         return response
