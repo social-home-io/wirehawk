@@ -707,7 +707,7 @@ async def test_pinned_retries_resolve_natively_within_total(kind: str, monkeypat
         vetted.append(address)
         return True
 
-    monkeypatch.setattr(Client, "_pool_for", lambda self, url: RecordingPool(original(self, url)))
+    monkeypatch.setattr(Client, "_pool_for", lambda self, *args: RecordingPool(original(self, *args)))
     with fake_dns({"svc.test": {"a": ["127.0.0.1"]}}) as dns, socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         sock.listen()  # TCP connects, but no response arrives before the deadline

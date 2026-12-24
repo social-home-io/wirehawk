@@ -41,7 +41,9 @@ std::shared_ptr<Pool> Pool::create(std::shared_ptr<Engine> engine, PoolOptions o
 }
 
 Pool::Pool(std::shared_ptr<Engine> engine, PoolOptions opts)
-    : engine_(std::move(engine)), io_(engine_->next()), opts_(std::move(opts)), reaper_(io_.context()) {
+    : engine_(std::move(engine)), io_(engine_->next()), opts_(std::move(opts)),
+      slots_(std::make_shared<PoolSlots>(opts_.max_connections, opts_.max_connections_per_host)),
+      reaper_(io_.context()) {
   if (!opts_.proxy.scheme.empty()) proxy_ = std::make_shared<const ProxyOptions>(opts_.proxy);
   if (opts_.dns.enabled) dns_ = DnsResolver::create(io_, opts_.dns);
 }
@@ -78,7 +80,11 @@ RequestHandlePtr Pool::request(ClientRequest req, ResponseCb user_cb) {
     if (auto pool = weak.lock()) pool->inflight_.fetch_sub(1, std::memory_order_relaxed);
     user_cb(std::move(r), std::move(e));
   };
-  io_.submit([self, handle, req = std::move(req), cb = std::move(cb)]() mutable {
+  const Sharing sharing = req.version == 1 || req.fresh_connection || opts_.force_close ? Sharing::never
+                          : req.version                                                 ? Sharing::yes
+                                                                                        : Sharing::maybe;
+  auto slot = slots_->take(req.origin, req.stream, sharing);
+  io_.submit([self, handle, req = std::move(req), cb = std::move(cb), slot = std::move(slot)]() mutable {
     if (self->closed_) {
       cb(nullptr, Error::make(ErrorKind::closed, "client is closed"));
       return;
@@ -113,6 +119,7 @@ RequestHandlePtr Pool::request(ClientRequest req, ResponseCb user_cb) {
     if (req.fresh_connection) req.origin.pin_id.insert(0, "fresh,");
     auto pr = std::make_shared<PendingRequest>(self->io_, std::move(req), std::move(cb));
     pr->bulk = self->bulk_;
+    pr->slot = std::move(slot);
     handle->pr_ = pr;
     if (pr->req.total_timeout > 0) {
       // One deadline for the whole exchange: queueing, connecting, retries,
@@ -255,6 +262,29 @@ std::shared_ptr<ClientConn> Pool::detach_idle(Host& h, Pred pred) {
 
 void Pool::dispatch(Host& h) {
   if (closed_) return;
+  serve(h);
+  tell_slots(h);
+}
+
+void Pool::tell_slots(Host& h) {
+  std::pair<size_t, size_t> now{0, 0};
+  for (auto& c : h.conns) {
+    if (!c->multiplexed() || one_request(*c)) continue;
+    ++now.first;
+    now.second += c->usable() ? c->capacity() : c->active();
+  }
+  if (now == h.multiplexed) return;
+  h.multiplexed = now;
+  slots_->multiplexed(h.origin.key(), now.first, now.second);
+}
+
+void Pool::erase_host(std::unordered_map<std::string, Host>::iterator it) {
+  if (it->second.multiplexed.first) slots_->multiplexed(it->first, 0, 0);
+  hosts_.erase(it);
+  count_origins();
+}
+
+void Pool::serve(Host& h) {
   // Alt-Svc advertised HTTP/3 while we already talk TCP to this origin: dial
   // QUIC in the background and keep using the TCP connection meanwhile.
   if (!h.h3_racing && !h.conns.empty() && !h.waiting.empty() && h.waiting.front()->req.version == 0 &&
@@ -426,6 +456,7 @@ void Pool::dispatch(Host& h) {
           unlist_idle(*victim);
           oc.erase(pos);
           --total_conns_;
+          tell_slots(other->second);
           forget_if_unused(other_key);
         }
       }
@@ -687,6 +718,11 @@ void Pool::conn_available(ClientConn* c) {
   if (c->active() == 0) wake_starved();
 }
 
+void Pool::conn_changed(ClientConn* c) {
+  auto it = hosts_.find(c->origin.key());
+  if (it != hosts_.end()) dispatch(it->second);
+}
+
 void Pool::conn_closed(ClientConn* c) {
   auto it = hosts_.find(c->origin.key());
   if (it == hosts_.end()) return;
@@ -706,8 +742,7 @@ void Pool::conn_closed(ClientConn* c) {
   }
   if (v.empty() && h.waiting.empty() && h.connecting == 0) {
     forget_starved(it->first);
-    hosts_.erase(it);
-    count_origins();
+    erase_host(it);
   }
 }
 
@@ -717,8 +752,7 @@ void Pool::forget_if_unused(const std::string& key) {
   const Host& h = it->second;
   if (!h.conns.empty() || !h.waiting.empty() || h.connecting || h.h3_racing) return;
   forget_starved(it->first);
-  hosts_.erase(it);
-  count_origins();
+  erase_host(it);
 }
 
 void Pool::mark_starved(const Host& h, uint64_t seq) {

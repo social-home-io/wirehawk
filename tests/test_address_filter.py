@@ -887,7 +887,7 @@ async def test_pinned_retries_share_total(kind: str, monkeypatch, fail_first: bo
             self.record(connect_to)
             return self.pool.request_sync(*args, connect_to=connect_to)
 
-    monkeypatch.setattr(Client, "_pool_for", lambda self, url: RecordingPool(original(self, url)))
+    monkeypatch.setattr(Client, "_pool_for", lambda self, *args: RecordingPool(original(self, *args)))
     rec = Recorder(lambda *_: True)
     retries = RetryConfig(connect_retries=10, backoff_factor=0.05)
     with socket.socket() as sock:

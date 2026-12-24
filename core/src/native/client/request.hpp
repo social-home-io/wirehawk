@@ -256,6 +256,8 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   bool dialing = false;
   // Counts this response while its body moves much data (count_bulk()).
   BulkCounter bulk;
+  // Its part in the pool's connection limits, until it ends (PoolSlots).
+  std::shared_ptr<void> slot;
   // Read deadline management (pool: the wait for a connection)
   Deadline deadline;
   // ClientRequest::total_timeout (armed by the pool, never moved)

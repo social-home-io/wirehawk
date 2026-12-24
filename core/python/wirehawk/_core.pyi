@@ -1155,6 +1155,15 @@ class Pool:
         """
 
     @property
+    def crowded(self) -> bool:
+        """A connection limit is reached, for some origin at least."""
+
+    def shortage(self, scheme: str, host: str, port: int, alone: bool = False) -> int:
+        """
+        A request for that origin now: 0 gets a connection, 1 waits for one, 2 waits and streamed responses have them all. `alone`: it never shares a connection.
+        """
+
+    @property
     def origins(self) -> int: ...
 
 def parse_url(input: str, base: str | None = None) -> tuple[str, str, int | None, str, str, str, str, str] | None:

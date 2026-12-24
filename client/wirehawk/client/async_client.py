@@ -85,7 +85,6 @@ class AsyncClient(Client):
         if interceptor is not None and not interceptor._intercepts(self, request):
             interceptor = None
         if interceptor is None:
-            pool = self._pool_for(request.url)
             args = self._native_call(request, stream)
         else:
             request = self._intercepted_request(request)
@@ -103,15 +102,18 @@ class AsyncClient(Client):
                     remaining = self._remaining(deadline, last)
                 if interceptor is None:
                     if self._pinning:
-                        pin, opts = await self._connect_to(pool, request.url, args[-1], deadline)
+                        pin, opts = await self._connect_to(self._pool_for(request.url), request.url, args[-1], deadline)
                         call = (*args[:-1], opts)
                         if deadline is not None:
                             call = self._with_total(call, self._remaining(deadline))
                         fut = bridge.loop.create_future()
+                        # Chosen now, not before the lookup: others may have started since.
+                        pool = self._pool_for(request.url, stream, request.fresh_connection)
                         handle = pool.request(*call, bridge.native, fut, connect_to=pin)
                     else:
                         fut = bridge.loop.create_future()
                         call = args if deadline is None else self._with_total(args, remaining)
+                        pool = self._pool_for(request.url, stream, request.fresh_connection)
                         handle = pool.request(*call, bridge.native, fut)
                     try:
                         if isinstance(request.content, UploadBody):

@@ -16,6 +16,7 @@
 #include "client/conn.hpp"
 #include "client/dns.hpp"
 #include "client/request.hpp"
+#include "client/slots.hpp"
 #include "net/transport.hpp"
 #include "websocket/websocket.hpp"
 
@@ -112,10 +113,13 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   // moves much data weighs as much as eight requests that wait for theirs
   // (PoolGroup.SPILL).
   uint32_t load() const noexcept { return inflight() + 8 * bulk_->load(std::memory_order_relaxed); }
+  // Any thread; what was submitted counts at once.
+  const PoolSlots& slots() const noexcept { return *slots_; }
   const PoolOptions& options() const noexcept { return opts_; }
 
   // ConnOwner
   void conn_available(ClientConn* c) override;
+  void conn_changed(ClientConn* c) override;
   void conn_closed(ClientConn* c) override;
   void alt_svc(const Origin& o, const std::string& value) override;
   bool retry(std::shared_ptr<PendingRequest> pr) override;
@@ -137,6 +141,8 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
     std::unordered_map<std::string, size_t> connecting_by_pin;
     bool h2_known = false;  // previous ALPN said h2: don't open parallel conns
     bool h3_racing = false;  // Alt-Svc upgrade dialling next to a TCP connection
+    // What slots_ knows of the HTTP/2 and HTTP/3 connections: how many, and their capacity.
+    std::pair<size_t, size_t> multiplexed{0, 0};
   };
   struct AltSvc {
     uint16_t port = 0;
@@ -148,6 +154,9 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   void enqueue(std::shared_ptr<PendingRequest> pr);
   void unqueue(const std::shared_ptr<PendingRequest>& pr);
   void dispatch(Host& h);
+  void serve(Host& h);  // the part of dispatch() that serves requests
+  void tell_slots(Host& h);
+  void erase_host(std::unordered_map<std::string, Host>::iterator it);
   // auto: HTTP/3 when forced or advertised, else TCP; race: background
   // Alt-Svc dial next to TCP (not counted in Host::connecting); tcp: never QUIC.
   enum class Dial { auto_, race, tcp };
@@ -202,6 +211,7 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   const BulkCounter bulk_ = std::make_shared<std::atomic<uint32_t>>(0);
   IoThread& io_;
   PoolOptions opts_;
+  const std::shared_ptr<PoolSlots> slots_;
   std::shared_ptr<const ProxyOptions> proxy_;  // shared by dials that can outlive this pool
   std::shared_ptr<DnsResolver> dns_;  // opts_.dns.enabled; I/O thread only
   std::unordered_map<std::string, Host> hosts_;

@@ -1,18 +1,25 @@
-"""Which I/O thread serves a request: large bodies spread out, light use shares one."""
+"""Which I/O thread serves a request: large bodies spread out, light use shares one, a full one is avoided."""
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import threading
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import Any
 
+import h2.config
+import h2.connection
+import h2.events
+import h2.settings
 import pytest
-from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
+from wirehawk import ConnectError, PoolTimeout, TimeoutException
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, Limits, SyncClient, Timeout
 from wirehawk.client._pool import PoolGroup
-from wirehawk.web import Application, AsyncRequest, AsyncStreamResponse, Response
+from wirehawk.web import Application, AsyncRequest, AsyncStreamResponse, HTTP2Config, Response, ServerTimeouts
 
 THREADS = 4
 MIB = 1024 * 1024
@@ -21,7 +28,7 @@ IDS = ["h1", "h2"]
 
 
 @contextmanager
-def running(serve: Any) -> Iterator[Any]:
+def running(serve: Any, **options: Any) -> Iterator[Any]:
     app = Application()
     left = threading.Event()  # the client is gone: quiet handlers end
 
@@ -32,6 +39,15 @@ def running(serve: Any) -> Iterator[Any]:
     @app.get("/")
     async def small(request: AsyncRequest) -> Response:
         return Response(text="small")
+
+    @app.get("/moved")
+    async def moved(request: AsyncRequest) -> Response:
+        return Response(status=302, headers={"Location": "/"})
+
+    @app.get("/slow")
+    async def slow(request: AsyncRequest) -> Response:
+        await asyncio.sleep(0.5)
+        return Response(text="slow")
 
     @app.get("/endless")
     async def endless(request: AsyncRequest) -> AsyncStreamResponse:
@@ -65,7 +81,7 @@ def running(serve: Any) -> Iterator[Any]:
         await until_left()
         return resp
 
-    with serve(app) as srv:
+    with serve(app, **options) as srv:
         try:
             yield srv
         finally:
@@ -211,3 +227,575 @@ def test_light_use_stays_on_one_thread(serve):
             for _ in range(20):
                 c.get(srv.url() + "/")
             assert connections(c) == [2] + [0] * (THREADS - 1)
+
+
+@pytest.mark.parametrize("version", VERSIONS, ids=IDS)
+def test_streams_that_start_together_spread_sync(serve, version):
+    """None of them has shown yet that it is large."""
+    together = threading.Barrier(THREADS)
+
+    def first() -> bytes:
+        together.wait()
+        with c.stream("GET", srv.url() + "/slow") as r:
+            return next(r.iter_bytes())
+
+    with running(serve) as srv, SyncClient(config=config(version)) as c, ThreadPoolExecutor(THREADS) as threads:
+        c.get(srv.url() + "/")
+        assert [f.result() for f in [threads.submit(first) for _ in range(THREADS)]] == [b"slow"] * THREADS
+        assert connections(c) == [1] * THREADS
+
+
+@pytest.mark.parametrize("version", VERSIONS, ids=IDS)
+async def test_streams_that_start_together_spread_async(serve, version):
+    async def first() -> bytes:
+        async with c.stream("GET", srv.url() + "/slow") as r:
+            return await anext(r.iter_bytes())
+
+    with running(serve) as srv:
+        async with AsyncClient(config=config(version)) as c:
+            assert await asyncio.gather(*(first() for _ in range(THREADS))) == [b"slow"] * THREADS
+            assert connections(c) == [1] * THREADS
+
+
+# Three connections on two threads: 2 + 1.
+SMALL = pytest.mark.parametrize(
+    "limits", [{"max_connections_per_host": 3}, {"max_connections": 3}], ids=["host", "all"]
+)
+
+
+def small(limits: dict[str, int], version: HTTPVersion = HTTPVersion.HTTP_1_1, **options: Any) -> ClientConfig:
+    return ClientConfig(
+        trust_env=False, io_threads=2, http_version=version, limits=Limits(**limits), timeout=Timeout(pool=1), **options
+    )
+
+
+@SMALL
+def test_a_request_avoids_a_full_thread_sync(serve, limits):
+    """Two event streams have all connections of the first thread, whose load is 0."""
+    with running(serve) as srv, SyncClient(config=small(limits)) as c:
+        with c.stream("GET", srv.url() + "/events") as r:
+            next(r.iter_bytes())
+            with c.stream("GET", srv.url() + "/events") as other:
+                next(other.iter_bytes())
+                assert loads(c) == [0, 0]
+                for _ in range(3):
+                    assert c.get(srv.url() + "/").text == "small"
+                assert connections(c) == [2, 1]
+        wait_for(lambda: nothing_held(c))
+
+
+@SMALL
+async def test_a_request_avoids_a_full_thread_async(serve, limits):
+    with running(serve) as srv:
+        async with AsyncClient(config=small(limits)) as c:
+            async with (
+                c.stream("GET", srv.url() + "/events") as r,
+                c.stream("GET", srv.url() + "/events") as other,
+            ):
+                await anext(r.iter_bytes())
+                await anext(other.iter_bytes())
+                assert loads(c) == [0, 0]
+                for _ in range(3):
+                    assert (await c.get(srv.url() + "/")).text == "small"
+                assert connections(c) == [2, 1]
+            async with asyncio.timeout(5):
+                while not nothing_held(c):
+                    await asyncio.sleep(0.01)
+
+
+@SMALL
+def test_every_thread_is_full_sync(serve, limits):
+    """The request waits where a request ends, not behind event streams."""
+    with running(serve) as srv, SyncClient(config=small(limits)) as c, ThreadPoolExecutor(1) as threads:
+        with c.stream("GET", srv.url() + "/events") as r, c.stream("GET", srv.url() + "/events") as other:
+            next(r.iter_bytes())
+            next(other.iter_bytes())
+            slow = threads.submit(c.get, srv.url() + "/slow")
+            wait_for(lambda: all(p.crowded for p in c._pool._groups[None].pools))
+            assert c.get(srv.url() + "/").text == "small"
+            assert slow.result().text == "slow"
+        assert connections(c)[1] == 1
+
+
+@SMALL
+async def test_every_thread_is_full_async(serve, limits):
+    with running(serve) as srv:
+        async with AsyncClient(config=small(limits)) as c:
+            async with (
+                c.stream("GET", srv.url() + "/events") as r,
+                c.stream("GET", srv.url() + "/events") as other,
+            ):
+                await anext(r.iter_bytes())
+                await anext(other.iter_bytes())
+                slow = asyncio.create_task(c.get(srv.url() + "/slow"))
+                async with asyncio.timeout(5):
+                    while not all(p.crowded for p in c._pool._groups[None].pools):
+                        await asyncio.sleep(0.01)
+                assert (await c.get(srv.url() + "/")).text == "small"
+                assert (await slow).text == "slow"
+            assert connections(c)[1] == 1
+
+
+def nothing_held(c: AsyncClient | SyncClient) -> bool:
+    return not any(p.crowded for p in c._pool._groups[None].pools)
+
+
+def stuck_on_streams(c: AsyncClient | SyncClient, url: str) -> bool:
+    parsed = c._merge_url(url)
+    pools = c._pool._groups[None].pools
+    return all(p.shortage(parsed.scheme, parsed.host, parsed.effective_port) == 2 for p in pools)
+
+
+@SMALL
+def test_every_thread_has_streams_only_sync(serve, limits):
+    """The requests that wait are spread: whichever stream ends first, some of them go on."""
+    with running(serve) as srv, SyncClient(config=small(limits)) as c, ThreadPoolExecutor(6) as threads:
+        with contextlib.ExitStack() as streams:
+            for _ in range(3):
+                next(streams.enter_context(c.stream("GET", srv.url() + "/events")).iter_bytes())
+            assert stuck_on_streams(c, srv.url())
+            waiting = [threads.submit(c.get, srv.url() + "/") for _ in range(6)]
+            wait_for(lambda: sum(loads(c)) == 6)
+            assert loads(c) == [3, 3]
+        assert [w.result().text for w in waiting] == ["small"] * 6
+
+
+@SMALL
+async def test_every_thread_has_streams_only_async(serve, limits):
+    with running(serve) as srv:
+        async with AsyncClient(config=small(limits)) as c:
+            async with contextlib.AsyncExitStack() as streams:
+                for _ in range(3):
+                    r = await streams.enter_async_context(c.stream("GET", srv.url() + "/events"))
+                    await anext(r.iter_bytes())
+                assert stuck_on_streams(c, srv.url())
+                waiting = [asyncio.create_task(c.get(srv.url() + "/")) for _ in range(6)]
+                async with asyncio.timeout(5):
+                    while sum(loads(c)) < 6:
+                        await asyncio.sleep(0.01)
+                assert loads(c) == [3, 3]
+            assert [r.text for r in await asyncio.gather(*waiting)] == ["small"] * 6
+
+
+# Two connections on two threads.
+PAIR = pytest.mark.parametrize("limits", [{"max_connections_per_host": 2}, {"max_connections": 2}], ids=["host", "all"])
+
+
+def slow_answer(host: str, port: int) -> list[str]:
+    time.sleep(0.02)
+    return ["127.0.0.1"]
+
+
+async def slow_answer_async(host: str, port: int) -> list[str]:
+    await asyncio.sleep(0.02)
+    return ["127.0.0.1"]
+
+
+def lookups(resolver: Any) -> pytest.MarkDecorator:
+    """The addresses of a name are looked up first, for all requests at once."""
+    ways = [{}, {"address_filter": lambda host, address, port: True}, {"resolver": resolver}]
+    return pytest.mark.parametrize("lookup", ways, ids=["plain", "filter", "resolver"])
+
+
+@lookups(slow_answer)
+@PAIR
+def test_requests_that_start_with_a_stream_sync(serve, limits, lookup):
+    """The stream's connection isn't open yet, but the thread is taken at once."""
+    with running(serve) as srv, SyncClient(config=small(limits, **lookup)) as c, ThreadPoolExecutor(3) as threads:
+        url = srv.url(host="localhost")
+        for _ in range(5):
+            go = threading.Barrier(4)
+
+            def get(go: threading.Barrier = go) -> str:
+                go.wait()
+                return c.get(url + "/").text
+
+            waiting = [threads.submit(get) for _ in range(3)]
+            go.wait()
+            with c.stream("GET", url + "/events") as r:
+                next(r.iter_bytes())
+                assert [w.result() for w in waiting] == ["small"] * 3
+            wait_for(lambda: nothing_held(c))
+
+
+@lookups(slow_answer_async)
+@PAIR
+async def test_requests_that_start_with_a_stream_async(serve, limits, lookup):
+    with running(serve) as srv:
+        url = srv.url(host="localhost")
+        async with AsyncClient(config=small(limits, **lookup)) as c:
+            for _ in range(5):
+                done = asyncio.Event()
+
+                async def events(done: asyncio.Event = done) -> None:
+                    async with c.stream("GET", url + "/events") as r:
+                        await anext(r.iter_bytes())
+                        await done.wait()
+
+                stream = asyncio.create_task(events())
+                try:
+                    answers = await asyncio.gather(*(c.get(url + "/") for _ in range(3)))
+                    assert [r.text for r in answers] == ["small"] * 3
+                finally:
+                    done.set()
+                    await stream
+                async with asyncio.timeout(5):
+                    while not nothing_held(c):
+                        await asyncio.sleep(0.001)
+
+
+ENDS = pytest.mark.parametrize("end", ["left", "read timeout", "total timeout", "waiting", "refused", "redirect"])
+
+
+@ENDS
+@PAIR
+def test_every_end_gives_the_connection_back_sync(serve, limits, end):
+    with running(serve) as srv, SyncClient(config=small(limits)) as c, contextlib.ExitStack() as streams:
+        url = srv.url()
+        if end == "left":
+            for _ in range(2):
+                with c.stream("GET", url + "/events") as r:
+                    next(r.iter_bytes())
+        elif end == "redirect":
+            assert c.get(url + "/moved", follow_redirects=True).text == "small"
+        elif end == "refused":
+            with pytest.raises(ConnectError):
+                c.get("http://127.0.0.1:9/")
+        elif end == "waiting":
+            for _ in range(2):
+                next(streams.enter_context(c.stream("GET", url + "/events")).iter_bytes())
+            with pytest.raises(PoolTimeout):
+                c.get(url + "/", timeout=Timeout(pool=0.1))
+            streams.close()
+        else:
+            with pytest.raises(TimeoutException):
+                c.get(url + "/slow", timeout=Timeout(read=0.1) if end == "read timeout" else Timeout(total=0.1))
+        wait_for(lambda: nothing_held(c))
+
+
+@ENDS
+@PAIR
+async def test_every_end_gives_the_connection_back_async(serve, limits, end):
+    with running(serve) as srv:
+        async with AsyncClient(config=small(limits)) as c, contextlib.AsyncExitStack() as streams:
+            url = srv.url()
+            if end == "left":
+                async with c.stream("GET", url + "/events") as r:
+                    await anext(r.iter_bytes())
+                with pytest.raises(TimeoutError):
+                    async with asyncio.timeout(0.1):  # cancels it
+                        await c.get(url + "/slow")
+            elif end == "redirect":
+                assert (await c.get(url + "/moved", follow_redirects=True)).text == "small"
+            elif end == "refused":
+                with pytest.raises(ConnectError):
+                    await c.get("http://127.0.0.1:9/")
+            elif end == "waiting":
+                for _ in range(2):
+                    r = await streams.enter_async_context(c.stream("GET", url + "/events"))
+                    await anext(r.iter_bytes())
+                with pytest.raises(PoolTimeout):
+                    await c.get(url + "/", timeout=Timeout(pool=0.1))
+                await streams.aclose()
+            else:
+                timeout = Timeout(read=0.1) if end == "read timeout" else Timeout(total=0.1)
+                with pytest.raises(TimeoutException):
+                    await c.get(url + "/slow", timeout=timeout)
+            async with asyncio.timeout(5):
+                while not nothing_held(c):
+                    await asyncio.sleep(0.01)
+
+
+@PAIR
+def test_one_request_after_the_other_sync(serve, limits):
+    """A connection is free again before the caller has the response."""
+    with running(serve) as srv, SyncClient(config=small(limits)) as c:
+        for _ in range(200):
+            c.get(srv.url() + "/")
+            with c.stream("GET", srv.url() + "/") as r:
+                r.read()
+        assert connections(c) == [1, 0]
+
+
+@PAIR
+async def test_one_request_after_the_other_async(serve, limits):
+    with running(serve) as srv:
+        async with AsyncClient(config=small(limits)) as c:
+            for _ in range(200):
+                await c.get(srv.url() + "/")
+                async with c.stream("GET", srv.url() + "/") as r:
+                    await r.read()
+            assert connections(c) == [1, 0]
+
+
+@PAIR
+def test_a_multiplexed_connection_with_room_sync(serve, limits):
+    """It takes the requests, whatever the limits say about further connections."""
+    with running(serve) as srv, SyncClient(config=small(limits, HTTPVersion.HTTP_2)) as c, ThreadPoolExecutor(6) as t:
+        for _ in range(2):
+            assert [r.text for r in t.map(lambda _: c.get(srv.url() + "/slow"), range(6))] == ["slow"] * 6
+        with c.stream("GET", srv.url() + "/events") as r, c.stream("GET", srv.url() + "/events") as other:
+            next(r.iter_bytes())
+            next(other.iter_bytes())
+            assert c.get(srv.url() + "/").text == "small"
+        assert connections(c) == [1, 0]
+
+
+@PAIR
+async def test_a_multiplexed_connection_with_room_async(serve, limits):
+    with running(serve) as srv:
+        async with AsyncClient(config=small(limits, HTTPVersion.HTTP_2)) as c:
+            for _ in range(2):
+                answers = await asyncio.gather(*(c.get(srv.url() + "/slow") for _ in range(6)))
+                assert [r.text for r in answers] == ["slow"] * 6
+            async with (
+                c.stream("GET", srv.url() + "/events") as r,
+                c.stream("GET", srv.url() + "/events") as other,
+            ):
+                await anext(r.iter_bytes())
+                await anext(other.iter_bytes())
+                assert (await c.get(srv.url() + "/")).text == "small"
+            assert connections(c) == [1, 0]
+
+
+@lookups(slow_answer)
+def test_streams_that_look_up_their_host_together_spread_sync(serve, lookup):
+    together = threading.Barrier(2)
+
+    def first() -> bytes:
+        together.wait()
+        with c.stream("GET", srv.url(host="localhost") + "/slow") as r:
+            return next(r.iter_bytes())
+
+    with running(serve) as srv, SyncClient(config=small({}, **lookup)) as c, ThreadPoolExecutor(2) as threads:
+        assert [f.result() for f in [threads.submit(first) for _ in range(2)]] == [b"slow"] * 2
+        assert connections(c) == [1, 1]
+
+
+@lookups(slow_answer_async)
+async def test_streams_that_look_up_their_host_together_spread_async(serve, lookup):
+    async def first() -> bytes:
+        async with c.stream("GET", srv.url(host="localhost") + "/slow") as r:
+            return await anext(r.iter_bytes())
+
+    with running(serve) as srv:
+        async with AsyncClient(config=small({}, **lookup)) as c:
+            assert await asyncio.gather(first(), first()) == [b"slow"] * 2
+            assert connections(c) == [1, 1]
+
+
+def shortages(c: AsyncClient | SyncClient, url: str, alone: bool = False) -> list[int]:
+    u = c._merge_url(url)
+    return [p.shortage(u.scheme, u.host, u.effective_port, alone) for p in c._pool._groups[None].pools]
+
+
+SHARED = pytest.mark.parametrize("version", [HTTPVersion.HTTP_2, HTTPVersion.HTTP_3], ids=["h2", "h3"])
+
+
+@contextmanager
+def stopping(srv: Any) -> Iterator[None]:
+    """The server says goodbye (GOAWAY) and lets its streams go on."""
+    thread = threading.Thread(target=srv.server.stop)
+    thread.start()
+    yield
+    assert thread.is_alive()
+
+
+def tls(pki: Any) -> dict[str, Any]:
+    return {"tls": pki.server_tls(), "http3": True, "timeouts": ServerTimeouts(shutdown_grace=5)}
+
+
+@SHARED
+@PAIR
+def test_a_connection_after_goaway_is_full_sync(serve, pki, limits, version):
+    """It takes no more requests, and the thread may not open another one."""
+    with (
+        SyncClient(config=small(limits, version, tls=pki.client_tls())) as c,
+        running(serve, **tls(pki)) as srv,
+        c.stream("GET", srv.url() + "/events") as r,
+    ):
+        next(r.iter_bytes())
+        assert shortages(c, srv.url()) == [0, 0]
+        with stopping(srv):
+            wait_for(lambda: shortages(c, srv.url()) == [2, 0])
+
+
+@SHARED
+@PAIR
+async def test_a_connection_after_goaway_is_full_async(serve, pki, limits, version):
+    async with AsyncClient(config=small(limits, version, tls=pki.client_tls())) as c:
+        with running(serve, **tls(pki)) as srv:
+            async with c.stream("GET", srv.url() + "/events") as r:
+                await anext(r.iter_bytes())
+                assert shortages(c, srv.url()) == [0, 0]
+                with stopping(srv):
+                    async with asyncio.timeout(5):
+                        while shortages(c, srv.url()) != [2, 0]:
+                            await asyncio.sleep(0.01)
+
+
+@PAIR
+async def test_the_server_changes_how_many_requests_it_takes(limits):
+    """Fewer: its thread is full. More: a request that waits goes on."""
+    peers: list[tuple[h2.connection.H2Connection, asyncio.StreamWriter]] = []
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        conn = h2.connection.H2Connection(h2.config.H2Configuration(client_side=False))
+        conn.initiate_connection()
+        peers.append((conn, writer))
+        with contextlib.closing(writer):
+            while True:
+                writer.write(conn.data_to_send())
+                data = await reader.read(65536)
+                if not data:
+                    return
+                for event in conn.receive_data(data):
+                    if isinstance(event, h2.events.RequestReceived):
+                        conn.send_headers(event.stream_id, [(":status", "200")])
+                        conn.send_data(event.stream_id, b"first", end_stream=(b":path", b"/") in event.headers)
+
+    def allow(streams: int) -> None:
+        for conn, writer in peers:
+            conn.update_settings({h2.settings.SettingCodes.MAX_CONCURRENT_STREAMS: streams})
+            writer.write(conn.data_to_send())
+
+    async def until(expected: list[int]) -> None:
+        while shortages(c, url) != expected:
+            await asyncio.sleep(0.01)
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    async with server, asyncio.timeout(10), AsyncClient(config=small(limits, HTTPVersion.HTTP_2)) as c:
+        async with c.stream("GET", url + "/events") as r:
+            await anext(r.iter_bytes())
+            await until([0, 0])
+            allow(1)
+            await until([2, 0])
+            assert (await c.get(url + "/")).text == "first"
+            assert connections(c) == [1, 1]
+            async with c.stream("GET", url + "/events") as other:
+                await anext(other.iter_bytes())
+                allow(1)
+                await until([2, 2])
+                waiting = [asyncio.create_task(c.get(url + "/")) for _ in range(4)]
+                while loads(c) != [2, 2]:
+                    await asyncio.sleep(0.01)
+                allow(5)
+                assert [r.text for r in await asyncio.gather(*waiting)] == ["first"] * 4
+
+
+@PAIR
+def test_a_connection_at_its_stream_limit_sync(serve, limits):
+    """A place on it is free again before the caller has the response."""
+    http2 = HTTP2Config(max_concurrent_streams=2)
+    with running(serve, http2=http2) as srv, SyncClient(config=small(limits, HTTPVersion.HTTP_2)) as c:
+        with c.stream("GET", srv.url() + "/events") as r:
+            next(r.iter_bytes())
+            for _ in range(300):
+                c.get(srv.url() + "/")
+            assert connections(c) == [1, 0]
+            with c.stream("GET", srv.url() + "/events") as other:
+                next(other.iter_bytes())
+                assert shortages(c, srv.url()) == [2, 0]
+                assert c.get(srv.url() + "/").text == "small"
+
+
+@PAIR
+async def test_a_connection_at_its_stream_limit_async(serve, limits):
+    with running(serve, http2=HTTP2Config(max_concurrent_streams=2)) as srv:
+        async with AsyncClient(config=small(limits, HTTPVersion.HTTP_2)) as c:
+            async with c.stream("GET", srv.url() + "/events") as r:
+                await anext(r.iter_bytes())
+                for _ in range(300):
+                    await c.get(srv.url() + "/")
+                assert connections(c) == [1, 0]
+                async with c.stream("GET", srv.url() + "/events") as other:
+                    await anext(other.iter_bytes())
+                    assert shortages(c, srv.url()) == [2, 0]
+                    assert (await c.get(srv.url() + "/")).text == "small"
+
+
+@PAIR
+def test_the_server_chooses_http2_sync(serve, pki, limits):
+    """Which version it speaks shows with the first connection."""
+    options = {"tls": pki.client_tls()}
+    with (
+        running(serve, tls=pki.server_tls()) as srv,
+        SyncClient(config=small(limits, HTTPVersion.AUTO, **options)) as c,
+    ):
+        assert c.get(srv.url() + "/").http_version == "HTTP/2"
+        with c.stream("GET", srv.url() + "/events") as r, c.stream("GET", srv.url() + "/events") as other:
+            next(r.iter_bytes())
+            next(other.iter_bytes())
+            assert c.get(srv.url() + "/").text == "small"
+            assert connections(c) == [1, 0]
+            # A connection of its own is another matter.
+            assert shortages(c, srv.url(), alone=True) == [1, 0]
+            assert c.get(srv.url() + "/", fresh_connection=True).text == "small"
+
+
+@PAIR
+async def test_the_server_chooses_http2_async(serve, pki, limits):
+    options = {"tls": pki.client_tls()}
+    with running(serve, tls=pki.server_tls()) as srv:
+        async with AsyncClient(config=small(limits, HTTPVersion.AUTO, **options)) as c:
+            assert (await c.get(srv.url() + "/")).http_version == "HTTP/2"
+            async with (
+                c.stream("GET", srv.url() + "/events") as r,
+                c.stream("GET", srv.url() + "/events") as other,
+            ):
+                await anext(r.iter_bytes())
+                await anext(other.iter_bytes())
+                assert (await c.get(srv.url() + "/")).text == "small"
+                assert connections(c) == [1, 0]
+                assert shortages(c, srv.url(), alone=True) == [1, 0]
+                assert (await c.get(srv.url() + "/", fresh_connection=True)).text == "small"
+
+
+async def test_requests_behind_the_limit_of_their_host_leave_the_others_alone(serve):
+    """Two connections for each thread, one of them for each host."""
+    limits = {"max_connections": 4, "max_connections_per_host": 2}
+    with running(serve) as srv, running(serve) as other:
+        async with AsyncClient(config=small(limits)) as c, contextlib.AsyncExitStack() as streams:
+            for _ in range(2):
+                r = await streams.enter_async_context(c.stream("GET", srv.url() + "/events"))
+                await anext(r.iter_bytes())
+            waiting = [asyncio.create_task(c.get(srv.url() + "/")) for _ in range(6)]
+            async with asyncio.timeout(5):
+                while sum(loads(c)) < 6:
+                    await asyncio.sleep(0.01)
+            assert shortages(c, srv.url()) == [2, 2]
+            assert shortages(c, other.url()) == [0, 0]
+            await streams.aclose()
+            assert [r.text for r in await asyncio.gather(*waiting)] == ["small"] * 6
+
+
+def test_an_idle_connection_to_another_host_gives_way(serve):
+    """max_connections is reached, but the pool has room: it can close the idle connection."""
+    with (
+        running(serve) as srv,
+        running(serve) as other,
+        SyncClient(config=small({"max_connections": 2, "max_connections_per_host": 2})) as c,
+    ):
+        c.get(srv.url() + "/")
+        assert connections(c) == [1, 0]
+        pool = c._pool._groups[None].pools[0]
+        assert not pool.crowded
+        c.get(other.url() + "/")
+        assert connections(c) == [1, 0]
+        with c.stream("GET", other.url() + "/events") as r:
+            next(r.iter_bytes())
+            assert pool.crowded and pool.shortage("http", "elsewhere", 80) == 2
+            assert c.get(srv.url() + "/").text == "small"
+            assert connections(c) == [1, 1]
+
+
+def test_only_the_origin_at_its_limit_is_full(serve):
+    with running(serve) as srv, SyncClient(config=small({"max_connections_per_host": 2})) as c:
+        with c.stream("GET", srv.url() + "/events") as r:
+            next(r.iter_bytes())
+            pool = c._pool._groups[None].pools[0]
+            url = c._merge_url(srv.url())
+            assert pool.crowded
+            assert pool.shortage(url.scheme, url.host, url.effective_port) == 2
+            assert pool.shortage(url.scheme, url.host, 1) == 0
