@@ -297,6 +297,12 @@ interrupting a sync one (Ctrl-C) never loses a message either. One task or
 thread receives at a time: a second concurrent `receive()` gets an `ERROR`
 message.
 
+Messages that have arrived already are returned at once, whatever the
+timeout. After 32 of them in a row an async `receive()` gives other tasks a
+turn. While `max_queue` messages or `max_queue_bytes` (default 32 and 4 MiB)
+wait to be received, the connection isn't read; it goes on once no more than
+half of either is left.
+
 ## Closing states
 
 a session ends with exactly one `CLOSE` message, whose

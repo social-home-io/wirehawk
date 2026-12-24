@@ -65,6 +65,10 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   // Returns an id for cancel_receive(). After interrupt_receive(), only a
   // `drain` receive (the closing side's) reads; others get `closing`.
   uint64_t receive(RecvCb cb, bool drain = false);
+  // The next message if one waits, at once on the calling thread. Not for a caller
+  // whose receive() has not been answered yet: that one has the message before.
+  // Nothing also if only receive() can tell what comes next (unreceive(), interrupt_receive()).
+  std::optional<WsMessage> take();
   // Withdraw a receive() that has not been given a message yet: its callback
   // is never called. No-op if it already ran (or another receive() waits).
   void cancel_receive(uint64_t id);
@@ -196,14 +200,29 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   bool frag_compressed_ = false;
   std::string frag_;
 
+  std::mutex inbox_mu_;  // guards the fields below up to interrupted_, never held while a callback runs
   std::deque<WsMessage> inbox_;
   uint64_t inbox_bytes_ = 0;
-  bool inbox_full() const noexcept {
+  // The inbox was full: rbuf_ may hold whole frames, and nothing is read before resume() has parsed
+  // them. Changed on the I/O thread alone: a read must not start because take() has made room meanwhile.
+  bool paused_ = false;
+  bool resuming_ = false;     // take() has asked for resume()
+  int putting_back_ = 0;      // calls of unreceive() whose message isn't in inbox_ yet
+  bool interrupted_ = false;  // interrupt_receive() was called
+  bool full() const noexcept {
     return inbox_.size() >= opts_.max_queue || (opts_.max_queue_bytes && inbox_bytes_ >= opts_.max_queue_bytes);
   }
+  // Room for more than a message or two, so that take() doesn't wake the I/O thread for each.
+  bool roomy() const noexcept {
+    return inbox_.size() <= opts_.max_queue / 2 &&
+           (!opts_.max_queue_bytes || inbox_bytes_ <= opts_.max_queue_bytes / 2);
+  }
+  // Whether to stop; if so, whoever makes room sees to it that resume() runs.
+  bool pause_if_full();
+  std::optional<WsMessage> pop_locked();
+  void resume();
   RecvCb waiter_;
   uint64_t waiter_id_ = 0;
-  bool interrupted_ = false;  // interrupt_receive() was called
   std::atomic<uint64_t> next_receive_id_{0};
 
   struct Out {

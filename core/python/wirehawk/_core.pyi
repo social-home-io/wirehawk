@@ -326,6 +326,11 @@ class WebSocket:
 
     def receive(self, bridge: Bridge, future: asyncio.Future[tuple[int, str | bytes | None, int, str]], drain: bool = False) -> int: ...
 
+    def take(self) -> tuple[int, str | bytes | None, int, str] | None:
+        """
+        The next message if one waits already; not while a `receive` has not been answered.
+        """
+
     def interrupt_receive(self) -> None: ...
 
     def receive_sync(self, timeout: float | None = None, drain: bool = False) -> tuple[int, str | bytes | None, int, str] | None: ...

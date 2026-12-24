@@ -169,6 +169,12 @@ void init_websocket(nb::module_& m) {
       }, nb::arg("bridge"), nb::arg("future"), nb::arg("drain") = false,
          nb::sig("def receive(self, bridge: Bridge, future: " WH_FUTURE("tuple[int, str | bytes | None, int, str]")
                  ", drain: bool = False) -> int"))
+      .def("take", [](WsPtr ws) -> nb::object {
+        auto m = ws->take();
+        if (!m) return nb::none();
+        return ws_message_to_py(*m);
+      }, nb::sig("def take(self) -> tuple[int, str | bytes | None, int, str] | None"),
+         "The next message if one waits already; not while a `receive` has not been answered.")
       .def("interrupt_receive", &wh::WebSocket::interrupt_receive)
       .def("receive_sync", [](WsPtr ws, std::optional<double> timeout, bool drain) -> nb::object {
         double t = -1.0;  // no limit: None, inf, NaN or beyond any real wait

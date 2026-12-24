@@ -50,6 +50,8 @@ class WSMsgType(IntEnum):
 
 #: Receives answered CLOSING / CLOSED before the next one raises WebSocketClosed (aiohttp: 5).
 _ENDED_READS_LIMIT = 5
+#: Waiting messages that ``AsyncWebSocket.receive()`` returns in a row before other tasks get a turn.
+_MAX_AT_ONCE = 32
 #: Receive timeouts above this (seconds, ~31 years) wait without a limit.
 _MAX_TIMEOUT = 1e9
 
@@ -182,6 +184,8 @@ class WebSocketConfig:
     """Limits, keepalive and compression for WebSocket sessions."""
 
     max_message_size: int = 4 * 1024 * 1024
+    #: Inbound messages buffered ahead of ``receive()`` before reading pauses.
+    #: It goes on once no more than half of either limit is left.
     max_queue: int = 32
     #: Inbound bytes buffered ahead of ``receive()`` before reading pauses.
     max_queue_bytes: int = 4 * 1024 * 1024
@@ -454,7 +458,7 @@ class AsyncWebSocket(WebSocket):
     # the error's traceback the method's frame and those of its callers, which
     # would stay until the garbage collector runs.
 
-    __slots__ = ("_bridge", "_pending", "_waiting")
+    __slots__ = ("_at_once", "_bridge", "_pending", "_waiting")
 
     def __init__(self, native: _core.WebSocket, bridge: LoopBridge, **kw: Any) -> None:
         super().__init__(native, **kw)
@@ -463,6 +467,7 @@ class AsyncWebSocket(WebSocket):
         #: cancellation): the next ``receive()`` takes its message, so none is lost.
         self._pending: asyncio.Future[Any] | None = None
         self._waiting = False  # a caller is awaiting ``_pending``
+        self._at_once = 0  # receives in a row that found their message waiting
 
     def _future(self) -> asyncio.Future[Any]:
         return self._bridge.loop.create_future()
@@ -478,6 +483,9 @@ class AsyncWebSocket(WebSocket):
         The fifth receive answered CLOSING/CLOSED raises ``WebSocketClosed``.
         """
         timeout = self._timeout(timeout)
+        if self._at_once >= _MAX_AT_ONCE:  # messages that come as fast as they are read must not starve the loop
+            self._at_once = 0
+            await asyncio.sleep(0)
         done = self._after_close()
         if done is not None:
             await asyncio.sleep(0)  # a loop polling a closed socket must not starve the event loop
@@ -492,6 +500,11 @@ class AsyncWebSocket(WebSocket):
                 del other
         fut = self._pending
         if fut is None:
+            raw = self._native.take()
+            if raw is not None:
+                self._at_once += 1
+                return self._note(WSMessage._from_native(raw))
+            self._at_once = 0
             fut = self._pending = self._future()
             self._native.receive(self._bridge.native, fut)
         # Kept: cancelling the caller must not cancel the native receive,
@@ -638,7 +651,9 @@ class SyncWebSocket(WebSocket):
         done = self._after_close()
         if done is not None:
             return done
-        raw = self._native.receive_sync(timeout)
+        raw = self._native.take()
+        if raw is None:
+            raw = self._native.receive_sync(timeout)
         if raw is None:
             raise TimeoutError(f"no WebSocket message within {timeout} s")
         return self._note(WSMessage._from_native(raw))
