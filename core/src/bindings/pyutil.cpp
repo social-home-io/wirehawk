@@ -25,12 +25,12 @@ bool future_done(nb::handle fut) {
 
 void Bridge::set_signal(nb::object fn) {
   if (fn.is_none()) {
-    q_.set_signal(nullptr);
+    q_->set_signal(nullptr);
     return;
   }
   auto h = ref(fn);
   // Called on I/O threads (not noexcept: see with_gil).
-  q_.set_signal([h] {
+  q_->set_signal([h] {
     with_gil([&] {
       try {
         h->get()();
@@ -44,7 +44,7 @@ void Bridge::set_signal(nb::object fn) {
 void Bridge::drain() {
   for (;;) {
     batch_.clear();
-    q_.take(batch_);
+    q_->take(batch_);
     if (batch_.empty()) return;
     for (auto& fn : batch_) {
       try {

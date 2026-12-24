@@ -288,17 +288,24 @@ def test_the_time_of_a_file(serve, tree, ns):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX limits")
-def test_without_a_free_descriptor_nothing_is_missing(tree):
-    """It is an error, not a 404."""
+async def test_without_a_free_descriptor_nothing_is_missing(tree):
+    """It is an error, not a 404, and the same one in every mode."""
     import resource
 
     limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, limits)  # fails here, not at the end
+    loop = asyncio.get_running_loop()
+    bridge, workers = LoopBridge.for_loop(loop), _core.FileWorkers(1)
+    future: asyncio.Future[_core.FoundFile | None] = loop.create_future()
     with open(tree / "small.txt", "rb") as file:
         lowest = file.fileno()
     try:
         resource.setrlimit(resource.RLIMIT_NOFILE, (lowest, limits[1]))
         with pytest.raises(OSError, match="open files"):
             find(tree, "small.txt")
+        workers.find_file(os.fsencode(tree), b"small.txt", None, 100, bridge.native, future)
+        with pytest.raises(OSError, match="open files"):
+            await future
     finally:
         resource.setrlimit(resource.RLIMIT_NOFILE, limits)
 
@@ -314,10 +321,9 @@ async def test_the_threads_never_wait_for_the_gil(tree):
     try:
         for future in futures:
             workers.find_file(os.fsencode(tree), b"small.txt", None, 100, bridge.native, future)
-        end = time.monotonic() + 0.3
-        while time.monotonic() < end:
-            pass
-        bridge.native.drain()
+        end = time.monotonic() + 5
+        while time.monotonic() < end and not futures[-1].done():
+            bridge.native.drain()
         done = [f.done() for f in futures]
     finally:
         sys.setswitchinterval(interval)

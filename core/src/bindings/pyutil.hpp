@@ -119,14 +119,17 @@ inline PyRef ref(nb::handle h) { return std::make_shared<PyHandle>(h); }
 // queued from I/O threads and executed by drain() on the loop thread.
 class Bridge {
  public:
-  void post(std::function<void()> fn) { q_.push(std::move(fn)); }
-  int fd() const noexcept { return q_.fd(); }
+  ~Bridge() { q_->close(); }
+  void post(std::function<void()> fn) { q_->push(std::move(fn)); }
+  // For a thread that must not wait for the GIL, which the end of a bridge needs.
+  std::shared_ptr<wh::CompletionQueue> queue() const { return q_; }
+  int fd() const noexcept { return q_->fd(); }
   void set_signal(nb::object fn);
   void drain();
-  void close() { q_.close(); }
+  void close() { q_->close(); }
 
  private:
-  wh::CompletionQueue q_;
+  const std::shared_ptr<wh::CompletionQueue> q_ = std::make_shared<wh::CompletionQueue>();
   std::vector<wh::CompletionQueue::Fn> batch_;
 };
 

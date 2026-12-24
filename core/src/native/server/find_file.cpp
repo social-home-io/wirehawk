@@ -48,8 +48,10 @@ bool found_nothing() {
     case ENOTDIR:
     case ELOOP:  // a symlink
     case EACCES:
+    case EPERM:
     case ENAMETOOLONG:
-    case EILSEQ:  // not a name on this file system (macOS)
+    case EINVAL:  // not a name on this file system
+    case EILSEQ:  // the same (macOS)
       return false;
     default:
       throw std::system_error(errno, std::generic_category(), "static file");
@@ -124,8 +126,9 @@ std::optional<FoundFile> find_file(const std::string& root, const std::string& p
   if (S_ISDIR(st.st_mode) && index) {
     f.is_index = true;
     if (name != ".") {
-      dir = open_at(dir.get(), name.c_str(), kDirectory | O_NOFOLLOW);
-      if (!dir && !found_nothing()) return std::nullopt;
+      Fd next = open_at(dir.get(), name.c_str(), kDirectory | O_NOFOLLOW);
+      if (!next && !found_nothing()) return std::nullopt;
+      dir = std::move(next);
     }
     if (!walk(dir, *index, name, st)) return std::nullopt;
   }

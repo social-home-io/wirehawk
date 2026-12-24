@@ -234,19 +234,39 @@ struct FoundFile {
   std::optional<nb::bytes> content;
 };
 
-struct FileQuery {
-  std::string root, path;
-  std::optional<std::string> index;
-  int64_t max_read;
-
+// A call of wh::find_file(): run() without the GIL, then result() with it.
+class FileQuery {
+ public:
   FileQuery(const nb::bytes& r, const nb::bytes& p, const std::optional<nb::bytes>& i, int64_t max)
-      : root(r.c_str(), r.size()), path(p.c_str(), p.size()), max_read(max) {
-    if (i) index.emplace(i->c_str(), i->size());
+      : root_(r.c_str(), r.size()), path_(p.c_str(), p.size()), max_read_(max) {
+    if (i) index_.emplace(i->c_str(), i->size());
   }
-  std::optional<wh::FoundFile> run() const { return wh::find_file(root, path, index, max_read); }
+  void run() noexcept {
+    try {
+      found_ = wh::find_file(root_, path_, index_, max_read_);
+    } catch (const std::system_error& e) {
+      error_ = e.code().value();
+    } catch (const std::bad_alloc&) {
+      error_ = ENOMEM;
+    }
+  }
+  std::optional<FoundFile> result();
+
+ private:
+  const std::string root_, path_;
+  std::optional<std::string> index_;
+  const int64_t max_read_;
+  std::optional<wh::FoundFile> found_;
+  int error_ = 0;
 };
 
-std::optional<FoundFile> found_to_py(std::optional<wh::FoundFile> f) {
+std::optional<FoundFile> FileQuery::result() {
+  if (error_) {
+    errno = error_;
+    PyErr_SetFromErrno(PyExc_OSError);
+    throw nb::python_error();
+  }
+  auto& f = found_;
   if (!f) return std::nullopt;
   std::optional<nb::bytes> content;
   if (f->content) content = nb::bytes(f->content.get(), static_cast<size_t>(f->size));
@@ -345,16 +365,11 @@ void init_server(nb::module_& m) {
       .def_ro("content", &FoundFile::content, "The whole file, or None if it was not read.");
   m.def("find_file", [](nb::bytes root, nb::bytes path, std::optional<nb::bytes> index, int64_t max_read) {
     FileQuery q(root, path, index, max_read);
-    std::optional<wh::FoundFile> f;
-    try {
+    {
       nb::gil_scoped_release release;
-      f = q.run();
-    } catch (const std::system_error& e) {
-      errno = e.code().value();
-      PyErr_SetFromErrno(PyExc_OSError);
-      throw nb::python_error();
+      q.run();
     }
-    return found_to_py(std::move(f));
+    return q.result();
   }, nb::arg("root"), nb::arg("path"), nb::arg("index").none(), nb::arg("max_read"),
      "The regular file `path` below the directory `root` (`index`: if that is a directory, this one in it), without "
      "following symlinks. Its content comes with it if it has at most `max_read` bytes (-1: never). Blocks.");
@@ -363,21 +378,12 @@ void init_server(nb::module_& m) {
       .def(nb::init<unsigned>(), nb::arg("threads"))
       .def("find_file", [](wh::FileWorkers& w, nb::bytes root, nb::bytes path, std::optional<nb::bytes> index,
                            int64_t max_read, std::shared_ptr<Bridge> b, nb::handle fut) {
-        auto f = ref(fut);
-        // The thread hands `b` and `f` on: to release one of them it would have to wait for the GIL.
-        bool queued = w.post([q = FileQuery(root, path, index, max_read), b = std::move(b), f = std::move(f)]() mutable {
-          std::shared_ptr<std::optional<wh::FoundFile>> found;
-          wh::Error error;
-          try {
-            found = std::make_shared<std::optional<wh::FoundFile>>(q.run());
-          } catch (const std::exception& e) {
-            error = wh::Error::make(wh::ErrorKind::internal, e.what());
-          }
-          Bridge& bridge = *b;
-          bridge.post([b = std::move(b), f = std::move(f), found = std::move(found), error] {
-            settle(f->get(), [&] {
-              settle_error(f->get(), error, [&] { return nb::cast(found_to_py(std::move(*found))); });
-            });
+        auto q = std::make_shared<FileQuery>(root, path, index, max_read);
+        // The thread hands `f` on, and doesn't hold `b`: to release one of them it would have to wait for the GIL.
+        bool queued = w.post([q = std::move(q), done = b->queue(), f = ref(fut)]() mutable {
+          q->run();
+          done->push([q = std::move(q), f = std::move(f)] {
+            settle(f->get(), [&] { resolve(f->get(), nb::cast(q->result())); });
           });
         });
         if (!queued) throw std::runtime_error("no thread for file operations");
