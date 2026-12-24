@@ -170,7 +170,7 @@ from wirehawk.web import Application, AsyncRequest, Response, ServerConfig
 
 LAN = ["192.168.0.0/16", "fd00::/8"]
 
-app = Application(config=ServerConfig(trusted_proxies=["192.168.1.2"]))
+app = Application(config=ServerConfig(trusted_proxies=["10.0.0.2"]))
 
 
 @app.post("/setup", networks=LAN)
@@ -188,7 +188,7 @@ from wirehawk.web import Application, Response, ServerConfig, SyncRequest
 
 LAN = ["192.168.0.0/16", "fd00::/8"]
 
-app = Application(config=ServerConfig(trusted_proxies=["192.168.1.2"]))
+app = Application(config=ServerConfig(trusted_proxies=["10.0.0.2"]))
 
 
 @app.post("/setup", networks=LAN)
@@ -204,7 +204,8 @@ def setup(request: SyncRequest) -> Response:
   network only.
 - [`request.client_ip`](behind-a-reverse-proxy) decides. Without `trusted_proxies`
   that is the peer of the connection, and `X-Forwarded-For` is ignored.
-- List IPv4 and IPv6 networks separately. An IPv4 client of a `"::"` listener
+- List IPv4 and IPv6 networks separately. `0.0.0.0/0` covers only IPv4.
+  An IPv4 client of a `"::"` listener
   (`::ffff:192.0.2.1`) counts as IPv4. Devices in a LAN often use global IPv6
   addresses: add the prefix of your network for them, and `fe80::/10` for link-local ones.
 - Nothing is included by itself. For the machine the server runs on, add
