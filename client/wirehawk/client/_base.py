@@ -292,6 +292,8 @@ class Client:
 
     #: Whether ``ClientConfig.resolver`` may be a coroutine function (only the async client awaits it).
     _awaits_resolver: ClassVar[bool] = True
+    #: For how many origins the proxy of the environment is remembered.
+    _MAX_ENV_PROXIES: ClassVar[int] = 4096
     #: Which form sends requests; for code that takes either one.
     _is_async: ClassVar[bool]
 
@@ -446,8 +448,9 @@ class Client:
                 return self._env_proxies[key]
             except KeyError:
                 proxy = ProxyConfig.from_environment(url.scheme, url.host, url.effective_port)
-                if len(self._env_proxies) < 256:
-                    self._env_proxies[key] = proxy
+                if len(self._env_proxies) >= self._MAX_ENV_PROXIES:
+                    self._env_proxies = {}  # not emptied in place: other threads may use it
+                self._env_proxies[key] = proxy
                 return proxy
         return None
 

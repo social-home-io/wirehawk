@@ -1,6 +1,7 @@
 #include "client/request.hpp"
 
 #include <algorithm>
+#include <charconv>
 
 namespace wh {
 
@@ -182,6 +183,16 @@ bool PendingRequest::deliver_head(int status, Headers headers, const char* versi
       }
     }
   }
+  if (!req.stream && !decoder_ && has_body) {
+    for (auto& [k, v] : resp_->headers) {
+      if (!iequals(k, "content-length")) continue;
+      uint64_t n = 0;
+      if (std::from_chars(v.data(), v.data() + v.size(), n).ec != std::errc()) break;
+      if (req.max_body_size) n = std::min<uint64_t>(n, req.max_body_size);
+      announced_ = static_cast<size_t>(std::min<uint64_t>(n, resp_->body.max_size()));
+      break;
+    }
+  }
   if (req.stream) {
     resp_->stream = std::make_shared<ResponseBody>(io);
     // The caller drives the producer until this callback fires. An early
@@ -216,7 +227,11 @@ bool PendingRequest::deliver_data(const char* data, size_t n) {
         fail(Error::make(ErrorKind::too_large, "response body exceeds max_body_size"));
         return false;
       }
-      resp_->body.append(data, n);
+      std::string& body = resp_->body;
+      // Not all of what the server announced at once: that is only its claim.
+      if (const size_t size = body.size() + n; size > body.capacity() && size <= announced_)
+        body.reserve(size > announced_ / 16 ? announced_ : size * 16);
+      body.append(data, n);
     }
     return true;
   }

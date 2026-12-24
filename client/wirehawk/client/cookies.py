@@ -64,6 +64,10 @@ class Cookie:
 
 
 def _is_ip(host: str) -> bool:
+    # Asked for each cookie of a parent domain. The error for a name is the slow part, and only
+    # an address has a colon or ends with a digit.
+    if ":" not in host and not host[-1:].isdigit():
+        return False
     try:
         ipaddress.ip_address(host)
         return True
