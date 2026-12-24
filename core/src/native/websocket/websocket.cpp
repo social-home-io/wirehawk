@@ -757,10 +757,15 @@ void WebSocket::send(int opcode, Payload data, DoneCb done) {
   const size_t n = data.size + kMessageCost;
   unsent_.fetch_add(n, std::memory_order_relaxed);
   // The session outlives its callbacks: it calls each of them itself, or drops it.
-  post_message(opcode, std::move(data), [this, n, done = std::move(done)](Error e) {
+  try {
+    post_message(opcode, std::move(data), [this, n, done = std::move(done)](Error e) {
+      unsent_.fetch_sub(n, std::memory_order_relaxed);
+      if (done) done(std::move(e));
+    });
+  } catch (...) {  // no memory
     unsent_.fetch_sub(n, std::memory_order_relaxed);
-    if (done) done(std::move(e));
-  });
+    throw;
+  }
 }
 
 void WebSocket::post_message(int opcode, Payload data, DoneCb done) {
@@ -796,13 +801,19 @@ void WebSocket::post_message(int opcode, Payload data, DoneCb done) {
 
 bool WebSocket::try_send(int opcode, Payload& data) {
   if (state_ != State::open || data.size > kMaxUnsent) return false;
+  if (opcode != WsMessage::text && opcode != WsMessage::binary) return false;  // send() may refuse it
   const size_t n = data.size + kMessageCost;
   if (unsent_.fetch_add(n, std::memory_order_relaxed) + n > kMaxUnsent) {
     unsent_.fetch_sub(n, std::memory_order_relaxed);
     return false;
   }
   // As in send(), but small enough for std::function to hold without an allocation.
-  post_message(opcode, std::move(data), [this, n](Error) { unsent_.fetch_sub(n, std::memory_order_relaxed); });
+  try {
+    post_message(opcode, std::move(data), [this, n](Error) { unsent_.fetch_sub(n, std::memory_order_relaxed); });
+  } catch (...) {  // no memory
+    unsent_.fetch_sub(n, std::memory_order_relaxed);
+    throw;
+  }
   return true;
 }
 

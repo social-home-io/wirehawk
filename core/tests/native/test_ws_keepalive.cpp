@@ -782,6 +782,27 @@ void test_a_bounded_amount_waits_to_be_written() {
   s.turn();
   CHECK_EQ(answered, 1);
   CHECK_EQ(fill(), all);
+  while (s.stream->writing()) {
+    s.stream->complete();
+    s.turn();
+  }
+  // What can't be queued for want of memory doesn't count.
+  int thrown = 0;
+  for (int i = 0; i < 100; ++i) {
+    auto p = Payload::from_string(std::string(1000, 'x'));
+    t_fail_in = 1;
+    try {
+      if (i % 2)
+        s.ws->try_send(WsMessage::text, p);
+      else
+        s.ws->send(WsMessage::text, std::move(p), [](Error) {});
+    } catch (const std::bad_alloc&) {
+      ++thrown;
+    }
+    t_fail_in = 0;
+  }
+  CHECK_EQ(thrown, 100);
+  CHECK_EQ(fill(), all);
   s.ws->abort();
   s.turn();
   CHECK_EQ(fill(), 0);  // ended: send() tells why
