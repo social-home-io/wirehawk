@@ -1,0 +1,165 @@
+"""The router tries only routes whose literal prefix the path has: with the same result as trying all."""
+
+from __future__ import annotations
+
+import random
+import re
+import time
+
+import pytest
+from wirehawk.web import AsyncRequest
+from wirehawk.web.routing import _ENCODED_SLASH, Route, RouteMatch, Router, _pick
+
+
+async def handler(request: AsyncRequest) -> None:
+    pass
+
+
+def resolve_all(router: Router, method: str, path: str) -> RouteMatch:
+    """What resolve() must return: every dynamic route is tried in registration order."""
+    table = router._table
+    allowed: set[str] = set()
+    if (methods := table.static.get(path)) is not None:
+        if (route := _pick(methods, method)) is not None:
+            return table._match(route, {})
+        allowed.update(methods)
+    for route in table.dynamic:
+        params = route.match(path)
+        if params is None:
+            continue
+        if route.method == method:
+            return table._match(route, params)
+        if route.method == "*" or (method == "HEAD" and route.method == "GET"):
+            if route.prefix:
+                return RouteMatch(route, params)
+            return table._match(_pick(table.dynamic_methods[route.path], method) or route, params)
+        allowed.add(route.method)
+    return RouteMatch(None, {}, frozenset(allowed))
+
+
+SEGMENTS = ("a", "b", "ab", "{x}", "a{x}", "{x}b", "{x:.*}", "{x:[^/]*}", "{x:a/b}", "{x:[ab]{1,2}}", "a{", "")
+
+
+class AnyCase(Route):
+    """Matches what its path doesn't tell."""
+
+    def match(self, path: str) -> dict[str, str] | None:
+        return super().match(path.lower())
+
+
+def random_router(rng: random.Random) -> Router:
+    router = Router()
+    for _ in range(rng.randrange(1, 40)):
+        parts = [rng.choice(SEGMENTS) for _ in range(rng.randrange(1, 5))]
+        path = "/" + "/".join(p.replace("x", f"x{i}", 1) for i, p in enumerate(parts))
+        try:
+            kind = rng.random()
+            if kind < 0.05:
+                router.add(AnyCase("GET", path, handler))
+            elif kind < 0.2:
+                router.add(Route("GET", "/" + "/".join(p for p in parts if "{" not in p), handler, prefix=True))
+            else:
+                router.add_route(rng.choice(("GET", "POST", "HEAD", "*")), path, handler)
+        except ValueError:  # the same static route twice
+            pass
+    return router
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_same_result_as_trying_all_routes(seed):
+    rng = random.Random(seed)
+    names = ("a", "b", "A", "ab", "aab", "", "c", "a{", f"a{_ENCODED_SLASH}b", "ü")
+    matches = 0
+    for _ in range(10):
+        router = random_router(rng)
+        for _ in range(200):
+            path = "/" + "/".join(rng.choice(names) for _ in range(rng.randrange(1, 6)))
+            for method in ("GET", "HEAD", "POST", "PUT"):
+                got, expected = router.resolve(method, path), resolve_all(router, method, path)
+                assert got.route is expected.route, (method, path)
+                assert (got.params, got.allowed) == (expected.params, expected.allowed), (method, path)
+                matches += got.route is not None
+        for path in ("", "*", "/"):
+            assert router.resolve("OPTIONS", path) == resolve_all(router, "OPTIONS", path)
+    assert matches > 100
+
+
+def test_the_first_registered_wins_across_prefixes():
+    for paths in (["/{rest:.*}", "/api/{name}"], ["/api/{name}", "/{rest:.*}"]):
+        router = Router()
+        for path in paths:
+            router.add_route("GET", path, handler)
+        route = router.resolve("GET", "/api/x").route
+        assert route is not None
+        assert route.path == paths[0]
+
+
+def test_a_mount_answers_for_its_root_in_order():
+    router = Router()
+    tree = router.add(Route("GET", "/files/", handler, prefix=True))
+    router.add_route("GET", "/{name}", handler)
+    assert router.resolve("GET", "/files") == RouteMatch(tree, {"tail": ""})
+    assert router.resolve("GET", "/files/a/b") == RouteMatch(tree, {"tail": "a/b"})
+
+
+def test_routes_with_their_own_matching_are_tried_for_every_path():
+    router = Router()
+    guarded = router.add(AnyCase("GET", "/api/{name}", handler))
+    pattern = router.add(Route("GET", "/item", handler, regex=re.compile("/item-(?P<id>[0-9]+)")))
+    tree = router.add(AnyCase("GET", "/files", handler, prefix=True))
+    router.add_route("GET", "/{rest:.*}", handler)
+    assert router.resolve("GET", "/API/x") == RouteMatch(guarded, {"name": "x"})
+    assert router.resolve("GET", "/item-7") == RouteMatch(pattern, {"id": "7"})
+    assert router.resolve("GET", "/FILES/a") == RouteMatch(tree, {"tail": "a"})
+
+
+def test_a_route_added_after_a_lookup_is_found():
+    router = Router()
+    router.add_route("GET", "/api/{name}", handler)
+    assert router.resolve("GET", "/api/x/y").route is None
+    route = router.add_route("GET", "/api/{name}/y", handler)
+    assert router.resolve("GET", "/api/x/y").route is route
+
+
+def test_only_routes_with_the_prefix_are_tried(monkeypatch):
+    router = Router()
+    for i in range(300):
+        router.add_route("GET", f"/api/area{i}/{{name}}", handler)
+    tried = []
+    match = Route.match
+    monkeypatch.setattr(Route, "match", lambda self, path: tried.append(self.path) or match(self, path))
+    assert router.resolve("GET", "/api/area299/x").params == {"name": "x"}
+    assert router.resolve("GET", "/api/nothing/x").route is None
+    assert tried == ["/api/area299/{name}"]
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_same_result_after_updates_while_the_server_runs(seed):
+    rng = random.Random(seed)
+    router = Router(runtime_routes=True)
+    router.freeze()
+    matches = 0
+    for _ in range(30):
+        with router.update_routes() as update:
+            routes = list(router)
+            for route in rng.sample(routes, len(routes) // 2):
+                update.remove(route)
+            for _ in range(5):
+                prefix = "/".join(rng.choice(("a", "b")) for _ in range(rng.randrange(1, 4)))
+                update.add_route(rng.choice(("GET", "POST")), f"/{prefix}/{{name}}", handler)
+        for _ in range(50):
+            path = "/" + "/".join(rng.choice(("a", "b")) for _ in range(rng.randrange(1, 5)))
+            got, expected = router.resolve("GET", path), resolve_all(router, "GET", path)
+            assert got.route is expected.route, path
+            assert (got.params, got.allowed) == (expected.params, expected.allowed), path
+            matches += got.route is not None
+    assert matches > 100
+
+
+def test_a_path_of_slashes_is_cheap():
+    router = Router()
+    router.add_route("GET", "/api/{name}", handler)
+    path = "/" * 200_000
+    start = time.perf_counter()
+    assert router.resolve("GET", path).route is None
+    assert time.perf_counter() - start < 0.5  # with every prefix of it: tens of seconds

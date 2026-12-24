@@ -33,11 +33,12 @@ HTTP/2 (native engine, h2load, 4 I/O threads): ~1.2M req/s.
 (route-lookups)=
 ## Route lookups
 
-A static path is one dictionary lookup. Patterns (`/api/{id}`) are tried in the
-order of their registration until one matches, so a request for a late pattern,
-and a 404, cost more the more patterns the application has. Register the
-patterns that serve most requests first, and prefer static paths where the
-path has no parameter.
+A static path is one dictionary lookup. Patterns (`/api/users/{id}`) and file
+trees are found by the text up to the last `/` before their first parameter
+(`/api/users/`): only those whose text begins the path are tried, in the order of
+their registration, until one matches. So the number of patterns doesn't matter,
+but the number that begin alike does: patterns such as `/{name}/a` and
+`/{name}/b` are all tried for every path that has no static route.
 
 ```bash
 python benchmarks/route_updates_bench.py
@@ -50,19 +51,19 @@ paths and 300 patterns. `fixed` are routes registered before the start,
 
 | Lookup, µs | fixed | updated |
 |---|---|---|
-| static path | 0.45 | 0.46 |
-| first pattern | 0.71 | 0.71 |
-| pattern 100 | 10.4 | 10.3 |
-| last pattern | 30.0 | 30.9 |
-| 405 on a pattern | 32.7 | 31.6 |
-| 404 | 32.4 | 30.9 |
+| static path | 1.0 | 1.0 |
+| first pattern | 1.8 | 1.9 |
+| pattern 100 | 1.9 | 1.9 |
+| last pattern | 1.9 | 1.9 |
+| 405 on a pattern | 2.2 | 2.1 |
+| 404 | 1.6 | 1.6 |
 
 `Application(runtime_routes=True)` adds nothing to a lookup: an update
 publishes a new table and requests read the current one without a lock.
-Publishing takes 0.04 ms for a table of 100 routes, 0.15 ms for 400, about
-1 ms for 2,000 and 7 to 11 ms for 10,000, on the thread that makes the update.
-The size of the update adds little: 50 routes at once cost 0.3 ms with 400
-routes registered.
+Publishing takes 0.1 to 0.2 ms for a table of 100 routes, about 0.5 ms for 400,
+3 to 4 ms for 2,000 and about 30 ms for 10,000, on the thread that makes the
+update. The size of the update adds little: 50 routes at once cost 0.9 ms
+with 400 routes registered.
 
 ## Proxying
 
