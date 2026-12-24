@@ -48,7 +48,11 @@ The profile can't know your proxies, users or sites, so it doesn't guess:
 | [CORS](cors.md) | No other origin can read responses | `Application(cors=...)` |
 | [Login limits and bans](protection.md) | **Guesses are not limited** | `LoginProtection`, `AsyncBanMiddleware` or `SyncBanMiddleware` |
 
-Your application also decides who is banned, and stores and reports it.
+Your application decides who is banned and stores the bans. It also decides where to
+send [security events](security-events.md) and how long to keep client addresses.
+The profile leaves `on_security_event` unset. Pass a callback to `Application` to
+receive decisions about logins, permissions, login limits and bans. The callback
+cannot change a decision. It receives no events for `strict_paths` or CORS refusals.
 
 :::{warning}
 Behind a reverse proxy, list only your [trusted proxies](behind-a-reverse-proxy)

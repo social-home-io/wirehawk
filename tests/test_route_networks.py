@@ -181,7 +181,8 @@ def test_networks_come_before_authentication_and_permissions(serve, mode, is_asy
         if async_auth
         else AuthConfig(principal=USER, verify=verify, authorize=authorize, challenges=["Bearer"])
     )
-    app = Application(config=PROXIED, auth=auth)
+    events = []
+    app = Application(config=PROXIED, auth=auth, on_security_event=events.append)
     handler = handler_of(is_async, ok)
     app.add_route("GET", "/user", handler, networks=LOCAL)
     app.add_route("GET", "/admin", handler, networks=LOCAL, permissions=["admin"])
@@ -197,7 +198,9 @@ def test_networks_come_before_authentication_and_permissions(serve, mode, is_asy
             assert get(path, OUTSIDE, ann) == (403, "")
             assert get(path, OUTSIDE) == (403, "")
         assert verified == []  # no credentials are asked for or looked at
+        assert events == []  # a network refusal is not a login decision
         assert get("/user", INSIDE) == (401, "")  # the network replaces no login
+        assert events[-1].reason == "unauthenticated"
         assert get("/user", INSIDE, bob) == (200, "bob")
         assert get("/admin", INSIDE, bob) == (403, "")
         assert get("/admin", INSIDE, ann) == (200, "ann")

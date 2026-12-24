@@ -61,6 +61,8 @@ failures); the response is never affected. With the access log disabled (the
 default) the formatter is never called, nor while the logger filters the
 configured `level` out.
 
+For logins, permissions, limits and bans, see [security events](security-events.md).
+
 (error-log)=
 ## Error log
 

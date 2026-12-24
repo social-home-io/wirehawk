@@ -14,6 +14,7 @@ from .cors import CORSConfig, check_cors
 from .keys import AppKey, AppState
 from .middleware import MiddlewareFunc
 from .routing import Handler, Route, RouteDecorators, RouteDef, Router
+from .security import SecurityEvent, SecurityEvents
 from .static import StaticFiles
 from .view import View
 
@@ -54,6 +55,7 @@ class Application(RouteDecorators):
         middlewares: Iterable[MiddlewareFunc] = (),
         cors: CORSConfig | None = None,
         auth: AuthConfig[Any] | None = None,
+        on_security_event: Callable[[SecurityEvent], None] | None = None,
         request_context: bool = False,
     ) -> None:
         check_cors(cors)
@@ -62,6 +64,7 @@ class Application(RouteDecorators):
             raise TypeError(f"request_context must be a bool, got {type(request_context).__name__}")
         self._cors = cors
         self._auth = auth
+        self._security_events = None if on_security_event is None else SecurityEvents(on_security_event)
         self._request_context = request_context
         self.config = config or ServerConfig()
         self.router = Router()
@@ -90,6 +93,16 @@ class Application(RouteDecorators):
     def auth(self) -> AuthConfig[Any] | None:
         """Who may call the routes that are not ``public`` (``None``: no route needs a login)."""
         return self._auth
+
+    @property
+    def on_security_event(self) -> Callable[[SecurityEvent], None] | None:
+        """Called with each :class:`SecurityEvent` (``None``: nothing is reported).
+
+        A plain ``def``, called where the decision is made: on the event loop or
+        a worker thread, so it must not block. An ``Exception`` it raises is
+        logged and changes nothing about the request.
+        """
+        return None if self._security_events is None else self._security_events.callback
 
     @property
     def request_context(self) -> bool:

@@ -219,6 +219,11 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
     sending_ = true;
     arm_deadline();
   }
+  // The shorter one of the timeouts that bound a stall of the server (0: none).
+  double stall_timeout() const {
+    const double read = std::max(req.read_timeout, 0.0), write = std::max(req.write_timeout, 0.0);
+    return read > 0 && write > 0 ? std::min(read, write) : std::max(read, write);
+  }
   // What an expired deadline of this request means.
   Error timeout_error() const {
     if (sending_ && !head_delivered()) return Error::make(ErrorKind::timeout, "write timeout", ErrorDetail::write_timeout);

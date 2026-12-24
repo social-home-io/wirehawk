@@ -58,8 +58,13 @@ class H2ClientConn final : public ClientConn {
     size_t held = 0;          // received, but not yet returned to the stream's window
     h2::OutQueue out;         // request body
     bool out_eof = true;
+    bool end_due = false;     // the upload has ended, but the empty frame that says so waits to go out
 
     uint64_t batch = 0;       // the last write with a part of the body in it
+    uint64_t sent_to = 0;     // where that part ends in Transport::written(), or the empty frame after it starts
+
+    // The rest of the request waits for the server to take what is ahead of it.
+    bool unsent() const { return pr->sending() || end_due; }
   };
   CStream* find(int32_t id) {
     auto it = streams_.find(id);
@@ -79,6 +84,7 @@ class H2ClientConn final : public ClientConn {
   nghttp2_session* ng_ = nullptr;
   h2::OutBatch batch_;
   uint64_t batch_no_ = 1;
+  uint64_t batch_start_ = 0;  // in Transport::written()
   uint64_t body_batch_ = 0;  // the last batch with a part of a body in it
 
  private:
@@ -90,6 +96,9 @@ class H2ClientConn final : public ClientConn {
   void pull_upload(int32_t id);
   void flush();
   void on_write_progress();
+  void on_taken(uint64_t before);
+  void watch_taken();
+  double awaited(uint64_t taken) const;
   void on_written(const asio::error_code& ec);
   void run_pending();
   void maybe_finish();
@@ -103,6 +112,7 @@ class H2ClientConn final : public ClientConn {
   void notify_closed();
 
   std::shared_ptr<Transport> t_;
+  std::unique_ptr<TakenWatch> taken_;  // made for the first request with a body
   std::shared_ptr<const TlsInfo> tls_;
   ClientConnLimits limits_;
   std::unique_ptr<uint8_t[]> rbuf_;
@@ -271,13 +281,45 @@ void H2ClientConn::start() {
 void H2ClientConn::on_write_progress() {
   const bool turns = body_batch_ == batch_no_ || nghttp2_session_get_remote_window_size(ng_) > 0;
   for (auto& [id, s] : streams_) {
-    if (!s->pr || s->pr->done() || !s->pr->sending()) continue;
+    if (!s->pr || s->pr->done() || !s->unsent()) continue;
     // Without a stream not even its head is out. The pool keeps to the stream
     // limit, so that waits for our writes, or for a limit lowered since.
     if (!nghttp2_session_find_stream(ng_, id) ||
         s->batch == batch_no_ || (turns && nghttp2_session_get_stream_remote_window_size(ng_, id) > 0))
       s->pr->arm_deadline();
   }
+}
+
+// Before each write, and for what comes to wait for the one in flight.
+void H2ClientConn::watch_taken() {
+  const double timeout = awaited(t_->written());
+  if (!(timeout > 0)) return;
+  if (!taken_)
+    taken_ = std::make_unique<TakenWatch>(
+        *t_, [this](uint64_t before) { on_taken(before); }, [this](uint64_t taken) { return awaited(taken); });
+  taken_->start(timeout);
+}
+
+// The server took more of what is in the socket, which may have no room for
+// more yet. That counts for what is being written, and for each body with a
+// part that was still in there.
+void H2ClientConn::on_taken(uint64_t before) {
+  if (closed_) return;
+  if (writing_) on_write_progress();
+  for (auto& [id, s] : streams_)
+    if (s->pr && !s->pr->done() && s->sent_to > before) s->pr->arm_deadline();
+}
+
+// The shortest timeout of the requests that wait for the server to take what
+// is being written, or a part of theirs that is still in the socket.
+double H2ClientConn::awaited(uint64_t taken) const {
+  double shortest = 0;
+  for (auto& [id, s] : streams_) {
+    if (!s->pr || s->pr->done() || !((writing_ && s->unsent()) || s->sent_to > taken)) continue;
+    const double timeout = s->pr->stall_timeout();
+    if (timeout > 0 && (!(shortest > 0) || timeout < shortest)) shortest = timeout;
+  }
+  return shortest;
 }
 
 void H2ClientConn::do_read() {
@@ -328,6 +370,7 @@ void H2ClientConn::flush() {
   in_ng_ = false;
   if (!batch_.empty()) {
     writing_ = true;
+    watch_taken();
     auto keep = self();
     t_->write(batch_.buffers(), [this, keep](const asio::error_code& ec, size_t) { on_written(ec); });
   }
@@ -337,6 +380,7 @@ void H2ClientConn::flush() {
 void H2ClientConn::on_written(const asio::error_code& ec) {
   writing_ = false;
   ++batch_no_;
+  batch_start_ = t_->written();
   auto dones = batch_.take_dones();
   batch_.clear();
   for (auto& d : dones) d(ec ? Error::make(ErrorKind::closed, ec.message()) : Error{});
@@ -515,6 +559,7 @@ void H2ClientConn::submit(std::shared_ptr<PendingRequest> pr) {
     if (auto c = weak.lock()) c->cancel_stream(id);
   });
   if (r.upload) pull_upload(id);
+  if (writing_ && (r.has_body || r.upload)) watch_taken();
   flush();
 }
 
@@ -530,6 +575,7 @@ void H2ClientConn::pull_upload(int32_t id) {
     if (!s || !s->pr || s->pr->done()) return;
     s->out_eof = chunk.empty();
     if (s->out_eof) {
+      s->end_due = true;
       s->pr->producer_done();
       s->pr->arm_deadline();
       s->pr->upload_complete();
@@ -542,6 +588,7 @@ void H2ClientConn::pull_upload(int32_t id) {
       });
     }
     nghttp2_session_resume_data(c->ng_, id);
+    if (c->writing_) c->watch_taken();
     c->flush();
   });
 }
@@ -557,6 +604,10 @@ void H2ClientConn::on_timeout(int32_t id) {
   auto* s = find(id);
   if (!s || !s->pr || s->pr->done()) return;
   auto pr = s->pr;
+  if (taken_) {
+    taken_->look();
+    if (pr->deadline.is_set()) return;  // the server took something for it since the last look
+  }
   s->pr = nullptr;
   pr->fail(pr->timeout_error());
   reset_stream(id, NGHTTP2_CANCEL);
@@ -569,6 +620,8 @@ void H2ClientConn::on_frame_send(const nghttp2_frame* f) {
   if (!s || !s->pr) return;
   if (f->hd.type == NGHTTP2_HEADERS) s->pr->sent_any = true;
   if (f->hd.type != NGHTTP2_DATA || s->pr->done()) return;
+  if (f->hd.flags & NGHTTP2_FLAG_END_STREAM) s->end_due = false;
+  s->sent_to = batch_start_ + batch_.bytes();
   s->pr->arm_deadline();  // the server opened the window for it
 }
 

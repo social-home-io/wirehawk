@@ -136,6 +136,11 @@ class Route:
     def dynamic(self) -> bool:
         return self.regex is not None or self.prefix
 
+    @property
+    def _label(self) -> str:
+        """What names the route in logs and events: its pattern."""
+        return self.path.rstrip("/") + "/{tail}" if self.prefix else self.path
+
     def match(self, path: str) -> dict[str, str] | None:
         if self.prefix:
             if _ENCODED_SLASH in path:
