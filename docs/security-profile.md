@@ -1,0 +1,357 @@
+# Security profile
+
+`HardenedServerConfig` is a [`ServerConfig`](server.md) with stricter defaults for
+a server that faces the internet. Nothing changes unless you use it:
+
+```python
+from wirehawk.web import Application, HardenedServerConfig
+
+app = Application(config=HardenedServerConfig())
+```
+
+| Setting | `ServerConfig` | `HardenedServerConfig` |
+| --- | --- | --- |
+| [`strict_paths`](strict-paths) | Off | On: 404 for paths with an encoded slash, a backslash, an empty segment or a dot segment |
+| [`security_headers`](security-headers) | None | `SecurityHeadersConfig()`: `nosniff`, `no-referrer` and no framing |
+| [`limits.max_body_size`](requests.md) | 64 MiB | 1 MiB |
+| [`limits.max_connections_per_client`](connections-per-client) | No limit | 100 |
+| [`websocket.allowed_origins`](websockets.md) | Not checked | None: browsers get a 403 until you list an origin |
+
+All other settings and their defaults are those of `ServerConfig`, and it works the
+same in both execution modes. Every setting you pass wins, so you can turn off one
+policy and keep the rest. A section replaces the profile's as a whole:
+`limits=ServerLimits(max_body_size=...)` has no limit per client. To change one
+limit, start from the profile's:
+
+```python
+from dataclasses import replace
+
+from wirehawk.web import HardenedServerConfig
+
+limits = replace(HardenedServerConfig().limits, max_body_size=8 * 1024 * 1024)
+config = HardenedServerConfig(limits=limits)
+```
+
+The same goes for `websocket`. If you pass a `WebSocketConfig`, set its
+`allowed_origins` too.
+
+## What stays yours
+
+The profile can't know your proxies, users or sites, so it doesn't guess:
+
+| Policy | Without it | Where |
+| --- | --- | --- |
+| [Proxy trust](behind-a-reverse-proxy) | No forwarding header is believed | `trusted_proxies`, `proxy_hops` |
+| [Public origin](public-origin) | That of the connection | `public_origin` or `forwarded_origin` |
+| [Authentication](authentication.md) | **All routes are open** | `Application(auth=...)` |
+| [CORS](cors.md) | No other origin can read responses | `Application(cors=...)` |
+| [Login limits and bans](protection.md) | **Guesses are not limited** | `LoginProtection`, `AsyncBanMiddleware` or `SyncBanMiddleware` |
+
+Your application also decides who is banned, and stores and reports it.
+
+:::{warning}
+Behind a reverse proxy, set `trusted_proxies`. Otherwise all clients together count
+as one: they share 100 connections, and a ban of one is a ban of all.
+:::
+
+## A complete example
+
+An API with bearer tokens behind a reverse proxy that ends TLS. A web app on another
+origin uses it.
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+from dataclasses import dataclass
+
+from wirehawk.web import (
+    Application,
+    AsyncBanMiddleware,
+    AsyncRequest,
+    AuthConfig,
+    BanList,
+    CORSConfig,
+    HardenedServerConfig,
+    HTTPBadRequest,
+    LoginProtection,
+    RateLimiter,
+    Request,
+    RequestKey,
+    Response,
+    json_response,
+)
+
+
+@dataclass(frozen=True)
+class User:
+    name: str
+    permissions: frozenset[str] = frozenset()
+
+
+USER = RequestKey("user", User)
+protection = LoginProtection(
+    networks=RateLimiter(100, 15 * 60),
+    accounts=RateLimiter(5, 15 * 60),  # for logins with a user name; tokens name none
+    bans=BanList(strikes=300, window=3600),
+)
+
+
+async def find_user(token: str) -> User | None: ...  # yours: look up a hash of the token
+
+
+async def verify(request: AsyncRequest) -> User | None:
+    scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+    if scheme.lower() != "bearer":
+        return None  # no credentials: nothing to count
+    with protection.attempt(request, None) as attempt:
+        user = await find_user(token)
+        if user is None:
+            attempt.failed()
+        else:
+            attempt.succeeded()
+    return user
+
+
+async def authorize(request: AsyncRequest, user: User, permissions: frozenset[str]) -> bool:
+    return permissions <= user.permissions
+
+
+def page_size(request: Request) -> int:
+    """The query: nothing but one optional ``limit`` from 1 to 100."""
+    values = request.query_all("limit") or ["20"]
+    if set(request.query) - {"limit"} or len(values) > 1:
+        raise HTTPBadRequest(text="unknown or repeated parameter")
+    value = values[0]
+    if not (value.isascii() and value.isdecimal() and len(value) <= 3 and 1 <= int(value) <= 100):
+        raise HTTPBadRequest(text="limit must be a number from 1 to 100")
+    return int(value)
+
+
+app = Application(
+    config=HardenedServerConfig(
+        trusted_proxies=["192.0.2.10"],  # the address of your reverse proxy
+        public_origin="https://api.example",
+    ),
+    middlewares=[AsyncBanMiddleware(protection.bans)],  # first
+    auth=AuthConfig(principal=USER, verify=verify, authorize=authorize, challenges=['Bearer realm="api"']),
+    cors=CORSConfig(allowed_origins=["https://app.example"], allowed_headers=["Authorization", "Content-Type"]),
+)
+
+
+@app.get("/health", public=True)
+async def health(request: AsyncRequest) -> Response:
+    return Response(text="ok")
+
+
+@app.get("/items")
+async def items(request: AsyncRequest) -> Response:
+    return json_response({"user": request[USER].name, "limit": page_size(request)})
+
+
+@app.put("/avatar", permissions=["avatars:write"], max_body_size=4 * 1024 * 1024)
+async def avatar(request: AsyncRequest) -> Response:
+    image = await request.read()
+    ...  # check and store it
+    return Response(status=204)
+
+
+if __name__ == "__main__":
+    app.run()
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from dataclasses import dataclass
+
+from wirehawk.web import (
+    Application,
+    AuthConfig,
+    BanList,
+    CORSConfig,
+    ExecutionConfig,
+    ExecutionMode,
+    HardenedServerConfig,
+    HTTPBadRequest,
+    LoginProtection,
+    RateLimiter,
+    Request,
+    RequestKey,
+    Response,
+    SyncBanMiddleware,
+    SyncRequest,
+    json_response,
+)
+
+
+@dataclass(frozen=True)
+class User:
+    name: str
+    permissions: frozenset[str] = frozenset()
+
+
+USER = RequestKey("user", User)
+protection = LoginProtection(
+    networks=RateLimiter(100, 15 * 60),
+    accounts=RateLimiter(5, 15 * 60),  # for logins with a user name; tokens name none
+    bans=BanList(strikes=300, window=3600),
+)
+
+
+def find_user(token: str) -> User | None: ...  # yours: look up a hash of the token
+
+
+def verify(request: SyncRequest) -> User | None:
+    scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+    if scheme.lower() != "bearer":
+        return None  # no credentials: nothing to count
+    with protection.attempt(request, None) as attempt:
+        user = find_user(token)
+        if user is None:
+            attempt.failed()
+        else:
+            attempt.succeeded()
+    return user
+
+
+def authorize(request: SyncRequest, user: User, permissions: frozenset[str]) -> bool:
+    return permissions <= user.permissions
+
+
+def page_size(request: Request) -> int:
+    """The query: nothing but one optional ``limit`` from 1 to 100."""
+    values = request.query_all("limit") or ["20"]
+    if set(request.query) - {"limit"} or len(values) > 1:
+        raise HTTPBadRequest(text="unknown or repeated parameter")
+    value = values[0]
+    if not (value.isascii() and value.isdecimal() and len(value) <= 3 and 1 <= int(value) <= 100):
+        raise HTTPBadRequest(text="limit must be a number from 1 to 100")
+    return int(value)
+
+
+app = Application(
+    config=HardenedServerConfig(
+        trusted_proxies=["192.0.2.10"],  # the address of your reverse proxy
+        public_origin="https://api.example",
+        execution=ExecutionConfig(mode=ExecutionMode.THREADED),
+    ),
+    middlewares=[SyncBanMiddleware(protection.bans)],  # first
+    auth=AuthConfig(principal=USER, verify=verify, authorize=authorize, challenges=['Bearer realm="api"']),
+    cors=CORSConfig(allowed_origins=["https://app.example"], allowed_headers=["Authorization", "Content-Type"]),
+)
+
+
+@app.get("/health", public=True)
+def health(request: SyncRequest) -> Response:
+    return Response(text="ok")
+
+
+@app.get("/items")
+def items(request: SyncRequest) -> Response:
+    return json_response({"user": request[USER].name, "limit": page_size(request)})
+
+
+@app.put("/avatar", permissions=["avatars:write"], max_body_size=4 * 1024 * 1024)
+def avatar(request: SyncRequest) -> Response:
+    image = request.read()
+    ...  # check and store it
+    return Response(status=204)
+
+
+if __name__ == "__main__":
+    app.run()
+```
+
+:::
+::::
+
+The limit per network also bounds how many tokens of one network are checked at the
+same time, since each check reserves an attempt until it is done. Set it above that.
+
+(policy-order)=
+## Order
+
+A request passes the policies in this order. The first one that refuses it answers,
+and the later ones don't run.
+
+| | Policy | Refused with |
+| --- | --- | --- |
+| 1 | Connection limits | A closed connection |
+| 2 | Syntax and size of the request line and headers | 400, 414, 431 and other [native errors](native-errors) |
+| 3 | `strict_paths` | 404 |
+| 4 | [CORS preflights](cors.md) are answered | 403, 404, 405 |
+| 5 | Middlewares, in the order of the list: put the bans first | 403 for a banned client |
+| 6 | A route for the path and method | 404, 405 |
+| 7 | The guard: `verify`, with the login limits in it, then `authorize` | 401, 429, 403 |
+| 8 | The handler checks the query and reads the body | 400, 413 |
+| 9 | The `Origin` of a WebSocket, when the handler accepts it | 403 |
+
+Every response from step 3 on then gets, in this order, the changes of your
+[`on_response_prepare` hooks](response-hooks), the security headers it doesn't have
+yet, and the CORS headers. So a script of an allowed origin can read the status of a
+401, 413 or 429, too. The errors of step 2 get the security headers and
+`error_headers`, but no CORS headers.
+
+- A ban doesn't stop preflights or refused paths: they are answered before the
+  middlewares, and reach no code of yours but the hooks.
+- Bodies up to `ServerLimits.inline_body_limit` (256 KiB) are received before step 3.
+  Larger ones are held back until the handler reads them, so a client without
+  credentials can't make the server take in more than the buffers.
+- An allowed CORS origin is not an allowed WebSocket origin. List it in both.
+
+## Strict paths
+
+`strict_paths` keeps proxies, middlewares and the router from reading one path in two
+ways. Before you use the profile, check that no client needs such paths:
+
+- Identifiers with a slash in one segment, such as `/files/a%2Fb` or a package name
+  like `@scope%2Fname`. Pass them in the query, or use a `{path:.+}` parameter with
+  plain slashes.
+- Clients that join URLs carelessly and send `//items`.
+- A server that passes any path on with a [`ProxyResponse`](proxying.md).
+
+If you need them, set `strict_paths=False`. The other policies stay. Then decide by
+`request.match_info.route`, as the guard does, and not by the text of the path.
+
+## The query
+
+`strict_paths` doesn't look at the query, and no option filters it. Lists of "bad"
+patterns refuse harmless text and miss attacks, because only the handler knows what a
+value is used for. The server limits its size, with the path, to
+`ServerLimits.max_request_line` (8 KiB). Check the rest in the handler, as `page_size()`
+does above:
+
+- Accept what you expect, and answer everything else with 400.
+- `request.query` has the first value of a repeated name, while a proxy or another
+  server may use the last one. Refuse repeats with `request.query_all()`.
+- Values are decoded once, and bytes that are not UTF-8 become `U+FFFD`. Don't decode
+  them again.
+- Bound the length before `int()`: it raises a `ValueError` for thousands of digits,
+  which would be a 500.
+- Then use each value as data: SQL parameters, not text put into a statement.
+
+## Without a reverse proxy
+
+Leave `trusted_proxies` empty and end TLS in the server:
+
+```python
+from wirehawk.web import HardenedServerConfig, ListenConfig, TLSConfig
+
+config = HardenedServerConfig(
+    listen=[ListenConfig(host="0.0.0.0", port=443, tls=TLSConfig(cert_file="server.pem", key_file="server.key"))],
+    public_origin="https://api.example",
+)
+```
+
+The profile doesn't send `Strict-Transport-Security`, because browsers remember it for
+the whole host. Set it in a [hook](response-hooks) or at the proxy once all of the host
+uses HTTPS.
+
+If browsers log in with cookies, also read [CORS is not CSRF protection](cors-and-csrf).
+The limits and bans count per process: see [the note on workers](login-protection).

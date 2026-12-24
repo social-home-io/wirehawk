@@ -32,20 +32,25 @@ HTTP/2 (native engine, h2load, 4 I/O threads): ~1.2M req/s.
 
 ## Proxying
 
-[`ProxyResponse`](proxying.md) against the same proxy written by hand, reproduced with
-`python benchmarks/proxy_bench.py`. Every server is one process on loopback, HTTP/1.1 on both
-sides, with uvloop. Requests carry a 13-byte answer over 64 connections; downloads are 64 MiB
-each over 4 connections. CPU time is that of the proxy process.
+To measure passing requests on to another server on your own machine (Linux), run
 
-| Proxy | req/s | CPU per request | download | CPU per GiB |
-|---|---|---|---|---|
-| none (direct) | 138k | 19 µs | 8.2 GB/s | 0.28 s |
-| aiohttp server and client | 12.6k | 80 µs | 2.1 GB/s | 0.51 s |
-| wirehawk, body passed on in Python | 14.2k | 127 µs | 1.6 GB/s | 1.78 s |
-| wirehawk, `ProxyResponse`, `async def` handler | 16.6k | 116 µs | 5.5 GB/s | 0.86 s |
-| wirehawk, `ProxyResponse`, `def` handler | 9.2k | 177 µs | 5.2 GB/s | 0.90 s |
+```bash
+python benchmarks/proxy_bench.py
+```
 
-wirehawk's I/O threads work beside the event loop. That raises throughput and costs more CPU
-time per request and per GiB than aiohttp's single thread. With `io_threads=1` for the server
-and the client, the `async def` handler reached 18.7k req/s at 79 µs per request, and
-3.1 GB/s at 0.60 s per GiB.
+It needs `h2load` (from nghttp2), uvloop and aiohttp. It compares five cases:
+
+- `direct`: the upstream without a proxy
+- `aiohttp`: a proxy made of aiohttp's server and client
+- `wirehawk-python`: a handler that passes the body on in Python
+- `ProxyResponse-async` and `ProxyResponse-def`: [`ProxyResponse`](proxying.md) from an
+  `async def` and a `def` handler
+
+Every server is one process on loopback, HTTP/1.1 on both sides. Each case answers requests
+with a 13-byte body over 64 connections, then 64 MiB downloads over 4 connections. The script
+prints the better of two runs for throughput and for the CPU time of the proxy process (of the
+upstream for `direct`).
+
+This is about wirehawk as the proxy. Running wirehawk [behind a reverse
+proxy](behind-a-reverse-proxy), where it reads the client's address from `X-Forwarded-For`, is
+something else, and this benchmark doesn't measure it.

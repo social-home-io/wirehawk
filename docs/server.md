@@ -94,7 +94,8 @@ any middleware or handler runs, if its path has
 The path is decoded once for this, as for routing, and the query is not
 checked. Like any 404, it goes through `on_response_prepare`
 and the access log. The option is off by default, because a path such as
-`/files/a%2Fb` is valid and some APIs use it.
+`/files/a%2Fb` is valid and some APIs use it. It is on in
+[`HardenedServerConfig`](security-profile.md).
 
 Also included: routing with `{param}` / `{param:regex}`, middlewares,
 `AsyncStreamResponse` / `SyncStreamResponse`, `FileResponse` (ETag,
@@ -171,6 +172,9 @@ Application(config=config).run()
 `ExecutionConfig` also sets the thread counts: `io_threads` for the network,
 `handler_threads` for `def` handlers and `file_threads` for
 [sending files](file-responses).
+
+[`HardenedServerConfig`](security-profile.md) is a `ServerConfig` with stricter
+defaults.
 
 Execution modes: `AUTO` (asyncio loop; `async def` handlers on the loop, plain
 `def` handlers on native worker threads) or `THREADED` (no event loop, lowest
@@ -749,7 +753,7 @@ The chain passes `handler` by keyword, so the parameter must be named
 `isinstance()` checks and annotations; it declares no `__call__` and cannot be
 instantiated.
 
-See [authentication](authentication.md), [CORS](cors.md), [rate limits and bans](protection.md), [request limits and state](requests.md), [class-based views](views.md) and [access logging](logging.md).
+See [authentication](authentication.md), [CORS](cors.md), [rate limits and bans](protection.md), [request limits and state](requests.md), [the current request](current-request), [class-based views](views.md) and [access logging](logging.md).
 
 (security-headers)=
 ## Security headers

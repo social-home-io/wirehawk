@@ -286,7 +286,7 @@ def test_an_async_hook_that_fails_releases_the_request_of_a_sync_handler(serve, 
     handlers.app = lambda: app  # type: ignore[method-assign]
     with running(serve, pki, HTTPVersion.HTTP_3, handlers, mode=mode) as (url, cfg), SyncClient(config=cfg) as c:
         for _ in range(5):
-            with contextlib.suppress(ProtocolError):  # nothing is sent after a hook that failed
+            with pytest.raises(ProtocolError):  # nothing is sent after a hook that failed
                 c.get(url)
         assert handlers.gone()
 

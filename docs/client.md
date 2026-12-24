@@ -198,6 +198,11 @@ it has handed to the pool, but a retry, redirect or authentication round that
 would follow raises `ConnectionClosedError`. A closed client raises
 `RuntimeError` for new requests.
 
+A WebSocket handshake under way raises `ConnectionClosedError` in each of these
+cases. If a borrowing client closes, that is once the server has accepted; the
+new WebSocket is closed. A connection attempt that nobody waits for any more keeps
+its socket until it ends, after the connect timeout at the latest.
+
 Set transport options on the pool. Use `wirehawk.ConnectionPoolOptions` to
 type a dictionary of keyword arguments for the constructor. Clients inherit
 them unless you supply a full `ClientConfig`, in which case the transport

@@ -449,11 +449,11 @@ class ProxyResponse(StreamResponse):
         return handshake
 
     async def _join_async(self, request: AsyncRequest, outgoing: _ForwardRequest) -> None:
-        opening = self._open_websocket(request, outgoing)
         client = self._client
         prep = request.app._response_prepare
         upstream: WebSocket
         try:
+            opening = self._open_websocket(request, outgoing)
             if client._is_async:
                 upstream, head = await cast("AsyncClient", client)._connect_websocket(opening)
             else:
@@ -505,10 +505,10 @@ class ProxyResponse(StreamResponse):
             del connecting  # it holds the error, whose traceback holds this frame
 
     def _join_sync(self, request: SyncRequest, outgoing: _ForwardRequest) -> None:
-        opening = self._open_websocket(request, outgoing)
         client = self._client
         prep = request.app._response_prepare
         try:
+            opening = self._open_websocket(request, outgoing)
             upstream, head = cast("SyncClient", client)._connect_websocket(opening)
         except WirehawkError as exc:
             body = self._handshake_failed(request, outgoing, exc)
