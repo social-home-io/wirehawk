@@ -16,10 +16,11 @@ namespace wh {
 
 // What a request for an origin has to put up with, the least first.
 enum class Shortage : int {
-  none = 0,     // there is a connection to the origin, or room for one
-  evicts = 1,   // an idle connection to another origin is closed to make room
-  waits = 2,    // a limit is reached: the request waits for another one to end
-  streams = 3,  // and streamed responses have all connections, perhaps for long
+  none = 0,     // there is a connection to the origin
+  opens = 1,    // there is room for a new one
+  evicts = 2,   // an idle connection is closed to make room: to another origin, or one that can't be used
+  waits = 3,    // a limit is reached: the request waits for another one to end
+  streams = 4,  // and streamed responses have all connections, perhaps for long
 };
 
 // Whether a request shares a connection with others.
@@ -44,8 +45,7 @@ class PoolSlots : public std::enable_shared_from_this<PoolSlots> {
   // `others`: how many it has that carry one request at a time.
   void connections(const std::string& key, size_t conns, size_t capacity, size_t others = 0);
 
-  // Some limit is reached: by requests, or by them and idle connections together.
-  bool crowded() const noexcept { return crowded_.load(std::memory_order_relaxed); }
+  // Some limit is reached, by requests and idle connections together.
   bool tight() const noexcept { return tight_.load(std::memory_order_relaxed); }
   // `alone`: for a request that never shares a connection.
   Shortage shortage(const Origin& o, bool alone = false) const;
@@ -93,9 +93,9 @@ class PoolSlots : public std::enable_shared_from_this<PoolSlots> {
 
   const size_t total_, per_host_;
   mutable std::mutex mu_;
-  Hosts hosts_;  // with a request or a multiplexed connection
+  Hosts hosts_;  // with a request or a connection
   size_t used_ = 0, held_ = 0, kept_ = 0, full_hosts_ = 0;
-  std::atomic<bool> crowded_{false}, tight_{false};
+  std::atomic<bool> tight_{false};
 };
 
 }  // namespace wh

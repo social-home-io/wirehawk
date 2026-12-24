@@ -505,10 +505,8 @@ void init_client(nb::module_& m) {
       .def_prop_ro("connection_count", &wh::Pool::connection_count)
       .def_prop_ro("inflight", &wh::Pool::inflight)
       .def_prop_ro("load", &wh::Pool::load, "Requests waiting for a response, plus 8 for each response that moves much data right now.")
-      .def_prop_ro("crowded", [](const wh::Pool& p) { return p.slots().crowded(); },
-                   "A connection limit is reached, for some origin at least.")
       .def_prop_ro("tight", [](const wh::Pool& p) { return p.slots().tight(); },
-                   "The same, if idle connections count as well: shortage() may not be 0.")
+                   "A connection limit is reached, by requests and idle connections together.")
       .def("shortage", [](const wh::Pool& p, std::string scheme, std::string host, uint16_t port, bool alone) {
         wh::Origin o;
         o.scheme = std::move(scheme);
@@ -516,8 +514,9 @@ void init_client(nb::module_& m) {
         o.port = port;
         return static_cast<int>(p.slots().shortage(o, alone));
       }, nb::arg("scheme"), nb::arg("host"), nb::arg("port"), nb::arg("alone") = false,
-         "A request for that origin now: 0 gets a connection, 1 closes an idle one of another origin for it, "
-         "2 waits for one, 3 waits and streamed responses have them all. "
+         "A request for that origin now: 0 gets a connection that is there, 1 opens one, 2 closes an idle one "
+         "for it (to another origin, or one it can't use), 3 waits for one, 4 waits and streamed responses "
+         "have them all. Always 0 without limits. "
          "`alone`: it never shares a connection.")
       .def_prop_ro("origins", &wh::Pool::origin_count);
 }

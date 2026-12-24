@@ -26,36 +26,36 @@ Origin origin(const char* host) {
 }
 const Origin A = origin("a"), B = origin("b");
 constexpr auto never = Sharing::never, maybe = Sharing::maybe, yes = Sharing::yes;
-constexpr auto none = Shortage::none, evicts = Shortage::evicts, waits = Shortage::waits, streams = Shortage::streams;
+constexpr auto none = Shortage::none, opens = Shortage::opens, evicts = Shortage::evicts, waits = Shortage::waits, streams = Shortage::streams;
 
 void test_without_limits() {
   auto s = std::make_shared<PoolSlots>(0, 0);
   CHECK(!s->take(A, true, maybe));
   s->connections(A.key(), 1, 1);
-  CHECK(!s->crowded() && s->shortage(A) == none);
+  CHECK(!s->tight() && s->shortage(A) == none);
 }
 
 void test_one_connection_each() {
   auto s = std::make_shared<PoolSlots>(2, 0);
   auto first = s->take(A, true, maybe);
-  CHECK(!s->crowded());
+  CHECK(!s->tight() && s->shortage(A) == opens && s->shortage(B) == opens);
   auto second = s->take(B, false, never);
-  CHECK(s->crowded() && s->shortage(A) == waits && s->shortage(B) == waits);
+  CHECK(s->tight() && s->shortage(A) == waits && s->shortage(B) == waits);
   second = s->take(B, true, never);  // the old one ends after the new one began
   CHECK(s->shortage(A) == streams);
   first.reset();
-  CHECK(!s->crowded() && s->shortage(A) == none);
+  CHECK(!s->tight() && s->shortage(A) == opens);
 }
 
 void test_the_limit_of_a_host_spares_the_others() {
   auto s = std::make_shared<PoolSlots>(2, 1);
   std::vector<std::shared_ptr<void>> uses;
   for (int i = 0; i < 5; ++i) uses.push_back(s->take(A, true, maybe));
-  CHECK(s->shortage(A) == streams && s->shortage(B) == none);
+  CHECK(s->shortage(A) == streams && s->shortage(B) == opens);
   auto other = s->take(B, false, maybe);
   CHECK(s->shortage(origin("c")) == waits);
   uses.clear();
-  CHECK(s->shortage(A) == none && s->shortage(B) == waits);
+  CHECK(s->shortage(A) == opens && s->shortage(B) == waits);
 }
 
 void test_shared_connections() {
@@ -71,9 +71,9 @@ void test_shared_connections() {
   second.reset();
   CHECK(s->shortage(A) == none);  // at once, without another word from the pool
   first.reset();
-  CHECK(!s->crowded());  // an idle connection holds nothing
+  CHECK(!s->tight() && s->shortage(A) == none);  // an idle connection holds nothing
   s->connections(A.key(), 0, 0);
-  CHECK(!s->crowded());
+  CHECK(!s->tight() && s->shortage(A) == opens);
 }
 
 void test_a_connection_that_takes_no_more() {
@@ -81,11 +81,11 @@ void test_a_connection_that_takes_no_more() {
   auto stream = s->take(A, true, yes);
   s->connections(A.key(), 1, 100);
   s->connections(A.key(), 1, 1);  // GOAWAY: it has its stream only
-  CHECK(s->shortage(A) == none);  // another one may be opened
+  CHECK(s->shortage(A) == opens);  // another one may be opened
   auto next = s->take(A, false, yes);
   CHECK(s->shortage(B) == waits);
   next.reset();
-  CHECK(s->shortage(B) == none);
+  CHECK(s->shortage(B) == opens);
 }
 
 void test_requests_of_both_kinds() {
@@ -95,16 +95,16 @@ void test_requests_of_both_kinds() {
   s->connections(A.key(), 1, 100);
   CHECK(s->shortage(A) == none && s->shortage(A, true) == waits);
   shared.reset();
-  CHECK(s->shortage(A, true) == none);
+  CHECK(s->shortage(A, true) == opens);
 }
 
 // They count for the limit of the pool until another origin takes their place.
 void test_idle_connections() {
   auto s = std::make_shared<PoolSlots>(2, 0);
   s->connections(A.key(), 0, 0, 1);
-  CHECK(!s->tight() && s->shortage(B) == none);
+  CHECK(!s->tight() && s->shortage(A) == none && s->shortage(B) == opens);
   s->connections(B.key(), 1, 100);
-  CHECK(s->tight() && !s->crowded());
+  CHECK(s->tight());
   CHECK(s->shortage(A) == none && s->shortage(B) == none);  // they have one
   CHECK(s->shortage(origin("c")) == evicts);
   CHECK(s->shortage(A, true) == evicts);  // it shares none
@@ -118,7 +118,7 @@ void test_idle_connections() {
   CHECK(s->shortage(A) == none && s->shortage(B) == evicts);
   more.reset();
   s->connections(A.key(), 0, 0);
-  CHECK(!s->tight() && s->shortage(B) == none);
+  CHECK(!s->tight() && s->shortage(B) == opens);
 }
 
 // A dial for HTTP/2 goes on while the old HTTP/1.1 connections close.
@@ -146,9 +146,9 @@ void test_threads() {
   for (auto& t : threads) t.join();
   s->connections(A.key(), 0, 0);
   s->connections(B.key(), 0, 0);
-  CHECK(!s->crowded() && !s->tight());
+  CHECK(!s->tight());
   auto one = s->take(A, false, maybe);
-  CHECK(!s->crowded());
+  CHECK(!s->tight());
 }
 }  // namespace
 

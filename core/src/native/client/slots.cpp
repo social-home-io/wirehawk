@@ -33,7 +33,6 @@ void PoolSlots::change(Hosts::value_type& entry, F f) {
   held_ += capped(h.held());
   kept_ += capped(h.kept());
   full_hosts_ += full(h);
-  crowded_.store(full_hosts_ || (total_ && used_ >= total_), std::memory_order_relaxed);
   tight_.store(full_hosts_ || (total_ && kept_ >= total_), std::memory_order_relaxed);
   if (h.empty()) hosts_.erase(hosts_.find(entry.first));
 }
@@ -79,15 +78,17 @@ void PoolSlots::connections(const std::string& key, size_t conns, size_t capacit
 }
 
 Shortage PoolSlots::shortage(const Origin& o, bool alone) const {
-  if (!tight()) return Shortage::none;
+  if (!total_ && !per_host_) return Shortage::none;  // nothing is counted
   const std::string key = o.key();
   std::lock_guard lk(mu_);
   auto it = hosts_.find(key);
   const Host h = it == hosts_.end() ? Host{} : it->second;
   if (!alone && h.room()) return Shortage::none;
   const bool all = total_ && used_ >= total_;
-  if (!all && !full(h))
-    return total_ && kept_ >= total_ && (alone || !h.idle()) ? Shortage::evicts : Shortage::none;
+  if (!all && !full(h)) {
+    if (!alone && h.idle()) return Shortage::none;
+    return total_ && kept_ >= total_ ? Shortage::evicts : Shortage::opens;
+  }
   return (all && held_ >= total_) || (per_host_ && h.held() >= per_host_) ? Shortage::streams : Shortage::waits;
 }
 
