@@ -733,19 +733,25 @@ void WebSocket::unreceive(WsMessage m) {
     std::lock_guard lk(inbox_mu_);
     ++putting_back_;  // take() must not overtake it
   }
-  on_io([self = shared_from_this(), m = std::move(m)]() mutable {
-    {
-      std::lock_guard lk(self->inbox_mu_);
-      --self->putting_back_;
-      if (!self->waiter_) {
-        self->inbox_bytes_ += m.data.size();
-        self->inbox_.push_front(std::move(m));
-        return;
+  try {
+    on_io([self = shared_from_this(), m = std::move(m)]() mutable {
+      {
+        std::lock_guard lk(self->inbox_mu_);
+        --self->putting_back_;
+        if (!self->waiter_) {
+          self->inbox_bytes_ += m.data.size();
+          self->inbox_.push_front(std::move(m));
+          return;
+        }
       }
-    }
-    auto cb = std::exchange(self->waiter_, nullptr);
-    cb(std::move(m));
-  });
+      auto cb = std::exchange(self->waiter_, nullptr);
+      cb(std::move(m));
+    });
+  } catch (...) {  // no memory: this message is lost, but take() still gives the others
+    std::lock_guard lk(inbox_mu_);
+    --putting_back_;
+    throw;
+  }
 }
 
 void WebSocket::set_max_message_size(uint64_t size) {

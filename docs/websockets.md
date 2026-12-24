@@ -804,8 +804,10 @@ delivered: the next `send_*()` raises `ConnectionClosedError` or
 that a message arrived needs an answer from the peer.
 
 `close()` sends what is queued first, at most for `close_timeout`; so does closing
-the client, and a server's handler that returns. `abort()` drops it. After 32
-sends in a row that didn't wait, an async one gives other tasks a turn.
+the client, and a server's handler that returns. `abort()` drops it, and so does a
+program that ends without closing the socket or its client: use `with` or
+`async with`. After 32 sends in a row that didn't wait, an async one gives other
+tasks a turn.
 
 (websocket-per-socket-settings)=
 ## Per-socket settings

@@ -1,5 +1,6 @@
 // Messages taken from a session's inbox without the I/O thread, while that
 // thread fills it, pauses on a full one and goes on.
+#include "test_alloc_fail.hpp"
 #include "test_h2_common.hpp"
 #include "websocket/websocket.hpp"
 
@@ -158,6 +159,41 @@ void test_a_receive_that_gave_up_comes_first() {
   for (int i = 0; i < 3; ++i) CHECK_EQ(s.next(), std::to_string(i));
 }
 
+// take() can't ask the I/O thread to go on for want of memory: the message isn't lost, and the
+// next call asks again.
+void test_a_take_without_memory() {
+  const std::string one = frame("0");
+  Session s(numbers(9), one.size(), options(/*max_queue=*/4));
+  CHECK_EQ(s.next(), "0");
+  const size_t failed = t_failed;
+  t_fail_in = 1;
+  auto m = s.ws->take();
+  t_fail_in = 0;
+  CHECK_EQ(t_failed, failed + 1);
+  CHECK(m && m->data == "1");
+  s.turn();
+  CHECK_EQ(s.stream->reads, 4);
+  CHECK_EQ(s.next(), "2");
+  s.turn();
+  CHECK_EQ(s.stream->reads, 7);
+  for (int i = 3; i < 7; ++i) CHECK_EQ(s.next(), std::to_string(i));
+}
+
+void test_a_message_that_cannot_be_put_back() {
+  Session s(numbers(3), 1024, options(16));
+  auto first = s.ws->take();
+  bool thrown = false;
+  t_fail_in = 1;
+  try {
+    s.ws->unreceive(std::move(*first));
+  } catch (const std::bad_alloc&) {
+    thrown = true;
+  }
+  t_fail_in = 0;
+  CHECK(thrown);
+  CHECK_EQ(s.next(), "1");
+}
+
 void test_a_local_close_takes_the_rest() {
   Session s(numbers(3), 1024, options(16));
   CHECK_EQ(s.next(), "0");
@@ -218,6 +254,8 @@ int main() {
   test_a_queue_of_one();
   test_what_is_put_back_comes_next();
   test_a_receive_that_gave_up_comes_first();
+  test_a_take_without_memory();
+  test_a_message_that_cannot_be_put_back();
   test_a_local_close_takes_the_rest();
   test_messages_outlast_the_session();
   for (uint32_t max_queue : {1u, 2u, 3u, 5u}) test_no_message_is_left_behind(max_queue);

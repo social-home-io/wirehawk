@@ -764,6 +764,11 @@ void test_a_bounded_amount_waits_to_be_written() {
   CHECK_EQ(fill(), 0);
   auto big = Payload::from_string(std::string(WebSocket::kMaxUnsent + 1, 'x'));
   CHECK(!s.ws->try_send(WsMessage::text, big));
+  for (int opcode : {int(WsMessage::ping), int(WsMessage::pong)}) {  // these are always waited for
+    Session other(/*ping_interval=*/0, kNever);
+    auto p = Payload::from_string("x");
+    CHECK(!other.ws->try_send(opcode, p));
+  }
   int answered = 0;
   while (s.stream->writing()) {
     s.stream->complete();
