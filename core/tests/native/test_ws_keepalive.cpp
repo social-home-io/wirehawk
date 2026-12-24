@@ -482,8 +482,8 @@ std::string burst(int from, int to) {
   return s;
 }
 
-// `peer` was sent the messages of burst(0, n) and then a close frame.
-void check_burst_and_close(const FakeStream& peer, int n) {
+// `peer` was sent the messages of burst(0, n) and then a close frame with `code`.
+void check_burst_and_close(const FakeStream& peer, int n, int code = 4001) {
   std::string got;
   for (auto& w : peer.writes) got += w;
   size_t at = 0;
@@ -494,7 +494,9 @@ void check_burst_and_close(const FakeStream& peer, int n) {
     CHECK_EQ(int(static_cast<char>(got[at + 6] ^ got[at + 2])), '0' + i);
   }
   CHECK_EQ(got.size(), at + 8);
-  if (at < got.size()) CHECK_EQ(int(static_cast<uint8_t>(got[at])), 0x88);
+  if (got.size() != at + 8) return;
+  CHECK_EQ(int(static_cast<uint8_t>(got[at])), 0x88);
+  CHECK_EQ((static_cast<uint8_t>(got[at + 6] ^ got[at + 2]) << 8) + static_cast<uint8_t>(got[at + 7] ^ got[at + 3]), code);
 }
 
 // One side sends more than the other takes, then closes and lets go of its I/O
@@ -530,10 +532,10 @@ struct TwoThreads {
   std::weak_ptr<int> held;  // by a, until it lets go of its thread
   std::atomic<int> done{0};
 
-  TwoThreads() {
+  explicit TwoThreads(double close_timeout = kNever) {
     WsOptions opts;
     opts.ping_interval = opts.write_timeout = 0;
-    opts.close_timeout = kNever;
+    opts.close_timeout = close_timeout;
     a = WebSocket::create(stream, opts, "");
     opts.is_client = true;
     b = WebSocket::create(peer, opts, "");
@@ -600,24 +602,35 @@ void test_a_relay_between_two_threads_keeps_the_order() {
   r.on_loop(1, [&] { check_burst_and_close(*r.peer, 40); });
 }
 
-// Our side stops while the relay is paused: the other peer is told before the connection to it is cut.
-void test_a_relay_that_stops_says_so_first() {
-  TwoThreads r;
-  // One message as large as the relay's limit: it pauses, and all it has to send is in one write.
-  r.feed(std::string("\x82\xff\0\0\0\0\0\x04\0\0\0\0\0\0", 14));
-  for (int i = 0; i < 64; ++i) r.feed(std::string(4096, 'x'));
+// Our side stops while messages from it still wait, with the relay paused or not. The other
+// peer gets them and is told, before the connection to it is cut. It has the close timeout for that.
+// `behind`: its I/O thread has not seen them yet, and its write is over just then.
+void test_a_relay_that_stops_says_so_first(int messages, bool behind, bool taken = true) {
+  TwoThreads r(taken ? kNever : 2 * kSoon);
+  r.feed(burst(0, 1));
   r.settle();
+  std::promise<void> go;
+  if (behind)
+    asio::post(r.engine->at(1).context(), [&] {
+      go.get_future().wait();
+      r.peer->complete();
+    });
+  if (messages > 1) r.feed(burst(1, messages));
+  if (!behind) r.settle();
   r.a->interrupt_receive();
   r.a->abort();
   r.wait_for_release();
-  r.take();
-  r.on_loop(1, [&] {
-    const std::string& last = r.peer->writes.back();
-    CHECK_EQ(last.size(), 8u);
-    if (last.size() != 8) return;
-    CHECK_EQ(int(static_cast<uint8_t>(last[0])), 0x88);
-    CHECK_EQ((static_cast<uint8_t>(last[6] ^ last[2]) << 8) + static_cast<uint8_t>(last[7] ^ last[3]), 1001);
-  });
+  if (!taken) {
+    std::this_thread::sleep_for(kPast);
+    r.settle();
+    CHECK(r.b->closed());
+    return;
+  }
+  if (behind) go.set_value();
+  r.settle();
+  CHECK(!r.b->closed());
+  for (int i = 0; i < 20 && !r.b->closed(); ++i) r.take();
+  r.on_loop(1, [&] { check_burst_and_close(*r.peer, messages, 1001); });
   CHECK(r.b->closed());
 }
 
@@ -991,7 +1004,9 @@ int main() {
   test_change_limit_between_fragments();
   for (bool lets_go : {false, true}) test_a_relay_of_a_backlog_after_the_end(lets_go);
   test_a_relay_between_two_threads_keeps_the_order();
-  test_a_relay_that_stops_says_so_first();
+  for (int messages : {1, 5, 32})
+    for (bool behind : {false, true}) test_a_relay_that_stops_says_so_first(messages, behind);
+  test_a_relay_that_stops_says_so_first(1, false, /*taken=*/false);
   test_a_bounded_amount_waits_to_be_written();
   test_nothing_is_queued_after_a_failed_write();
   test_nothing_is_queued_after_a_failed_read();

@@ -227,6 +227,7 @@ is lost, the other one is dropped without a close frame, which its peer
 sees as code 1006. Your handler ends when both have ended. A side that closes is sent
 the answer to its close frame first; if it doesn't read, that takes up to
 `close_timeout` (5 seconds; 0: no wait). If you close the client, both sides are closed with 1001.
+A side that still has messages to take gets those first, which takes up to its `close_timeout` too.
 
 `allowed_origins` and `require_origin` are checked before the upstream is asked: those of
 `websocket=`, or the application's where it has none (`{"*"}` allows every origin). If the login
