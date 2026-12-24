@@ -138,7 +138,7 @@ Every route decorator, `app.websocket()`, `add_route()`, `add_view()` and
 | *(nothing)* | Any principal may call the route |
 | `permissions=["users:delete"]` | `authorize` must agree. It gets all names as one `frozenset` and decides what they mean, for example whether one is enough. |
 | `public=True` | Open to everybody. `verify` isn't called, so `request.get(USER)` is `None`. |
-| `networks=["192.168.0.0/16"]` | Only for clients in one of these [networks](route-networks), in addition to the above |
+| `networks=["192.168.0.0/16"]` | Only for clients in one of these [networks](route-networks), in addition to the above. Replaces the networks of the application. |
 
 - A static directory is guarded as a whole, before looking for the file. Without
   credentials, a missing file gets a 401 as well.
@@ -210,8 +210,10 @@ def setup(request: SyncRequest) -> Response:
   addresses: add the prefix of your network for them, and `fe80::/10` for link-local ones.
 - Nothing is included by itself. For the machine the server runs on, add
   `127.0.0.0/8` and `::1`.
-- `None`, the default, is any client. An empty list is a `ValueError`, and so is
+- `None`, the default, is what the [application](application-networks) allows: any
+  client, unless it has `networks`. An empty list is a `ValueError`, and so is
   a network with host bits such as `192.168.1.1/24`.
+- A refusal is a [security event](security-events.md).
 
 :::{warning}
 Behind a reverse proxy, the check is only as good as the
@@ -229,18 +231,142 @@ Behind a reverse proxy, the check is only as good as the
   source address without the header makes all of them look local.
 
 Leaving the proxy's own address out of `networks` protects against the first two mistakes.
+
+If a request passes the check with a forwarding header, but its peer is not in
+`trusted_proxies`, a warning on the `wirehawk.web` logger names that peer, at most once a
+minute. Add it to `trusted_proxies` if it is your proxy. Otherwise a client sent the header
+itself. With [`strict_forwarded`](strict-forwarded) such requests get a 400 instead.
+A proxy that sends no such header can't be noticed.
 :::
 
 An address says where a request comes from, not who sends it. Any device or
 compromised host in the network passes, and so does a web page that a browser there
 opens. Keep the login for anything that matters.
 
+(application-networks)=
+### For the whole application
+
+`Application(networks=...)` applies to every route that has no `networks` of its own, so
+that a forgotten option doesn't open a route. That includes `public` routes, views, static
+directories and WebSockets. The networks of a route replace those of the application, they
+are not combined. To open a route to every address, say so:
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+from wirehawk.web import Application, AsyncRequest, Response
+
+app = Application(networks=["192.168.0.0/16", "fd00::/8"])
+
+
+@app.get("/status")
+async def status(request: AsyncRequest) -> Response:  # from the LAN only
+    return Response(text="ok")
+
+
+@app.post("/webhook", networks=["0.0.0.0/0", "::/0"])
+async def webhook(request: AsyncRequest) -> Response:  # from everywhere
+    return Response(status=204)
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk.web import Application, Response, SyncRequest
+
+app = Application(networks=["192.168.0.0/16", "fd00::/8"])
+
+
+@app.get("/status")
+def status(request: SyncRequest) -> Response:  # from the LAN only
+    return Response(text="ok")
+
+
+@app.post("/webhook", networks=["0.0.0.0/0", "::/0"])
+def webhook(request: SyncRequest) -> Response:  # from everywhere
+    return Response(status=204)
+```
+
+:::
+::::
+
+It guards routes, not the server: a 404 or 405, a CORS preflight, and what a middleware
+answers itself reach clients outside the networks, too.
+
+(network-list)=
+### Networks that change at runtime
+
+Pass a `NetworkList` instead of a list, to one route, several, or the application. All
+of them use its current networks, and `replace()` changes these while the server runs:
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+from wirehawk.web import Application, AsyncRequest, HTTPBadRequest, NetworkList, Response
+
+lan = NetworkList(["127.0.0.0/8", "::1"])
+app = Application(networks=lan)
+
+
+@app.put("/settings/networks")
+async def change(request: AsyncRequest) -> Response:
+    try:
+        lan.replace((await request.text()).split())
+    except ValueError as exc:
+        raise HTTPBadRequest(text=str(exc)) from exc
+    return Response(status=204)
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk.web import Application, HTTPBadRequest, NetworkList, Response, SyncRequest
+
+lan = NetworkList(["127.0.0.0/8", "::1"])
+app = Application(networks=lan)
+
+
+@app.put("/settings/networks")
+def change(request: SyncRequest) -> Response:
+    try:
+        lan.replace(request.text().split())
+    except ValueError as exc:
+        raise HTTPBadRequest(text=str(exc)) from exc
+    return Response(status=204)
+```
+
+:::
+::::
+
+- **An empty `NetworkList` lets nobody pass**, not even the machine itself. An
+  administrator can lock themselves out: check for that before you call `replace()`.
+- `replace()` takes the complete new networks. A request sees either the old or the new
+  ones. If one of them is invalid, it raises an error and the old ones stay.
+- It doesn't block, and any thread may call it. `lan.networks` is a tuple of the
+  current networks.
+- The next check uses the new networks. Handlers that already run go on, and so do open
+  WebSockets and streams: close them yourself if they must end.
+- With several [worker processes](server.md), each one has its own copy. Tell all of them
+  about a change.
+
 ## Answers
 
 | Answer | |
 | --- | --- |
 | 404, 405 | No route for the path, or for this method. Nothing is verified. |
-| 403 | The client is in none of the route's `networks`. Nothing is verified, so it isn't asked to log in. |
+| 403 | The client is in none of the `networks` of the route or, if it has none, of the application. Nothing is verified, so it isn't asked to log in. |
 | 401 with `WWW-Authenticate` | `verify` returned `None`: the client should authenticate |
 | 403 | `authorize` returned `False`: other credentials might help, the same ones don't |
 | 500 | One of the functions failed, or returned something else, such as `True` instead of a principal. The handler doesn't run. |

@@ -76,6 +76,9 @@ and behind one or two trusted proxies. It uses mocked requests without a
 network, once with a single client and once with another client per request.
 Compare runs on the same machine only.
 
+Run `python benchmarks/networks_bench.py` in the same way to measure the
+`networks` of routes and applications, and what requests pay that don't use them.
+
 ## Checks
 
 Before pushing, run what the CI lint job runs:

@@ -112,7 +112,8 @@ class Route:
     public: bool = False
     #: What ``AuthConfig.authorize`` must grant the principal (a ``frozenset`` once the route is made).
     permissions: Collection[str] = ()
-    #: Which clients may call it, by ``Request.client_ip`` (a tuple of networks once the route is made); ``None``: all.
+    #: Which clients may call it, by ``Request.client_ip``: a :class:`NetworkList`, or fixed networks (a tuple
+    #: once the route is made). ``None``: the application's ``networks``.
     networks: NetworksOption = None
 
     def __post_init__(self) -> None:
@@ -501,7 +502,8 @@ class RouteDecorators(ABC):
         :class:`~wirehawk.web.AuthConfig`, a ``public`` route needs no
         credentials, and ``permissions`` are what the caller must have.
         ``networks`` refuses clients whose :attr:`Request.client_ip` is in none
-        of them, ``public`` or not. ``None``: any client.
+        of them, ``public`` or not. A :class:`~wirehawk.web.NetworkList` can
+        change at runtime. ``None``: the application's ``networks``.
         """
         _check_path(path)
         _check_options(max_body_size, body_read_timeout, write_timeout, cors)

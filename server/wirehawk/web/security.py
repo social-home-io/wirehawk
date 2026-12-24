@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
 __all__ = ["SecurityEvent"]
 
-_Kind: TypeAlias = Literal["authentication", "authorization", "throttling", "ban"]
+_Kind: TypeAlias = Literal["authentication", "authorization", "throttling", "ban", "network"]
 _Outcome: TypeAlias = Literal["allowed", "denied", "error", "imposed"]
 _Reason: TypeAlias = Literal[
     "account_limit",
@@ -28,6 +28,7 @@ _Reason: TypeAlias = Literal[
     "login_failed",
     "login_succeeded",
     "network_limit",
+    "outside_networks",
     "permitted",
     "refused",
     "too_many_failures",

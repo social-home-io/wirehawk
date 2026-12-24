@@ -10,7 +10,7 @@ from wirehawk.web import Application, SecurityEvent
 
 
 def callback(event: SecurityEvent) -> None:
-    assert_type(event.kind, Literal["authentication", "authorization", "throttling", "ban"])
+    assert_type(event.kind, Literal["authentication", "authorization", "throttling", "ban", "network"])
     assert_type(event.outcome, Literal["allowed", "denied", "error", "imposed"])
     assert_type(event.method, str)
     assert_type(event.route, str | None)

@@ -1,0 +1,68 @@
+"""Time per request that the ``networks`` of a route or an application take, from the resolved route on.
+
+No network. ``no networks`` is what every request without the feature pays.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from contextlib import suppress
+from statistics import median
+from typing import Any
+
+from wirehawk.testing import make_mocked_sync_request
+from wirehawk.web import Application, HTTPForbidden, NetworkList, Request, Response, Route, ServerConfig
+from wirehawk.web._dispatch import _DispatchBase
+
+REQUESTS = 4096
+ROUNDS = 51
+LAN = ["10.0.0.0/8", "192.168.0.0/16", "fd00::/8"]
+PROXY, CLIENT, OUTSIDE = "10.0.0.1", "192.168.1.20", "203.0.113.7"
+
+#: Name: (ServerConfig, the application's networks, the route's, peer, X-Forwarded-For)
+CASES: dict[str, tuple[dict[str, Any], Any, Any, str, str | None]] = {
+    "no networks": ({}, None, None, CLIENT, None),
+    "route list": ({}, None, LAN, CLIENT, None),
+    "route list, strict_forwarded": ({"strict_forwarded": True}, None, LAN, CLIENT, None),
+    "NetworkList": ({}, None, NetworkList(LAN), CLIENT, None),
+    "application default": ({}, LAN, None, CLIENT, None),
+    "opened route": ({}, LAN, ["0.0.0.0/0", "::/0"], OUTSIDE, None),
+    "trusted proxy": ({"trusted_proxies": [PROXY]}, None, LAN, PROXY, CLIENT),
+    "unlisted proxy": ({}, None, LAN, PROXY, OUTSIDE),
+    "refused": ({}, None, LAN, OUTSIDE, None),
+}
+
+
+def measure(dispatcher: _DispatchBase, route: Route, made: list[Request]) -> float:
+    """Median microseconds per request."""
+    times = []
+    for _ in range(ROUNDS):
+        start = time.perf_counter()
+        for request in made:
+            if dispatcher.guards(route):
+                with suppress(HTTPForbidden):
+                    dispatcher.guard(request, route)
+        times.append(time.perf_counter() - start)
+    return median(times) / len(made) * 1e6
+
+
+def main() -> None:
+    logging.getLogger("wirehawk.web").setLevel(logging.ERROR)  # the warning about an unlisted proxy
+    print("| Case | us per request |\n|---|---:|")
+    for name, (config, default, networks, peer, forwarded) in CASES.items():
+        app = Application(config=ServerConfig(**config), networks=default)
+        route = app.add_route("GET", "/", lambda request: Response(), networks=networks)
+        headers = [("Host", "example.org"), *((f"X-Test-{n}", "test") for n in range(12))]
+        if forwarded:
+            headers.append(("X-Forwarded-For", forwarded))
+        made: list[Request] = [
+            make_mocked_sync_request("GET", "/", headers, remote=peer, app=app) for _ in range(REQUESTS)
+        ]
+        for request in made:
+            _ = request.headers.raw()  # not measured: most handlers read them
+        print(f"| {name} | {measure(_DispatchBase(app, None), route, made):.3f} |")
+
+
+if __name__ == "__main__":
+    main()
