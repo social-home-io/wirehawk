@@ -6,6 +6,7 @@
 
 #include <cerrno>
 #include <string_view>
+#include <system_error>
 #include <utility>
 
 namespace wh {
@@ -39,6 +40,22 @@ class Fd {
   int fd_;
 };
 
+// After a failed call: false if that means that there is no such file. Throws if
+// it says nothing about the file.
+bool found_nothing() {
+  switch (errno) {
+    case ENOENT:
+    case ENOTDIR:
+    case ELOOP:  // a symlink
+    case EACCES:
+    case ENAMETOOLONG:
+    case EILSEQ:  // not a name on this file system (macOS)
+      return false;
+    default:
+      throw std::system_error(errno, std::generic_category(), "static file");
+  }
+}
+
 Fd open_at(int dir, const char* name, int flags) {
   int fd;
   do {
@@ -61,12 +78,12 @@ bool walk(Fd& dir, std::string_view path, std::string& name, struct stat& st) {
     if (part == "..") return false;
     if (name != ".") {
       Fd next = open_at(dir.get(), name.c_str(), kDirectory | O_NOFOLLOW);
-      if (!next) return false;
+      if (!next) return found_nothing();
       dir = std::move(next);
     }
     name = part;
   }
-  return ::fstatat(dir.get(), name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0;
+  return ::fstatat(dir.get(), name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 || found_nothing();
 }
 
 void describe(FoundFile& f, const struct stat& st) {
@@ -77,7 +94,8 @@ void describe(FoundFile& f, const struct stat& st) {
 #endif
   f.mode = st.st_mode;
   f.size = st.st_size;
-  f.mtime_ns = static_cast<int64_t>(t.tv_sec) * 1'000'000'000 + t.tv_nsec;
+  f.mtime = t.tv_sec;
+  f.mtime_ns = t.tv_nsec;
 }
 
 // `size` bytes and no more.
@@ -101,13 +119,13 @@ std::optional<FoundFile> find_file(const std::string& root, const std::string& p
   Fd dir = open_at(AT_FDCWD, root.c_str(), kDirectory);
   std::string name;
   struct stat st{};
-  if (!dir || !walk(dir, path, name, st)) return std::nullopt;
+  if (!(dir || found_nothing()) || !walk(dir, path, name, st)) return std::nullopt;
   FoundFile f;
   if (S_ISDIR(st.st_mode) && index) {
     f.is_index = true;
     if (name != ".") {
       dir = open_at(dir.get(), name.c_str(), kDirectory | O_NOFOLLOW);
-      if (!dir) return std::nullopt;
+      if (!dir && !found_nothing()) return std::nullopt;
     }
     if (!walk(dir, *index, name, st)) return std::nullopt;
   }

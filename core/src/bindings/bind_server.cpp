@@ -229,7 +229,7 @@ struct FileRange {
 
 struct FoundFile {
   mode_t mode;
-  int64_t size, mtime_ns;
+  int64_t size, mtime, mtime_ns;
   bool is_index;
   std::optional<nb::bytes> content;
 };
@@ -250,7 +250,7 @@ std::optional<FoundFile> found_to_py(std::optional<wh::FoundFile> f) {
   if (!f) return std::nullopt;
   std::optional<nb::bytes> content;
   if (f->content) content = nb::bytes(f->content.get(), static_cast<size_t>(f->size));
-  return FoundFile{f->mode, f->size, f->mtime_ns, f->is_index, std::move(content)};
+  return FoundFile{f->mode, f->size, f->mtime, f->mtime_ns, f->is_index, std::move(content)};
 }
 
 nb::bytes chunk_to_py(const wh::Payload& p, bool eof) {
@@ -338,15 +338,21 @@ void init_server(nb::module_& m) {
   nb::class_<FoundFile>(m, "FoundFile", "What find_file() found, with the names of os.stat_result.")
       .def_ro("st_mode", &FoundFile::mode)
       .def_ro("st_size", &FoundFile::size)
-      .def_ro("st_mtime_ns", &FoundFile::mtime_ns)
+      .def_prop_ro("st_mtime_ns", [](const FoundFile& f) {  // after the year 2262 it needs more than 64 bits
+        return nb::int_(f.mtime) * nb::int_(1'000'000'000) + nb::int_(f.mtime_ns);
+      }, nb::sig("def st_mtime_ns(self) -> int"))
       .def_ro("is_index", &FoundFile::is_index, "The path is a directory, and this its index file.")
       .def_ro("content", &FoundFile::content, "The whole file, or None if it was not read.");
   m.def("find_file", [](nb::bytes root, nb::bytes path, std::optional<nb::bytes> index, int64_t max_read) {
     FileQuery q(root, path, index, max_read);
     std::optional<wh::FoundFile> f;
-    {
+    try {
       nb::gil_scoped_release release;
       f = q.run();
+    } catch (const std::system_error& e) {
+      errno = e.code().value();
+      PyErr_SetFromErrno(PyExc_OSError);
+      throw nb::python_error();
     }
     return found_to_py(std::move(f));
   }, nb::arg("root"), nb::arg("path"), nb::arg("index").none(), nb::arg("max_read"),
@@ -358,16 +364,20 @@ void init_server(nb::module_& m) {
       .def("find_file", [](wh::FileWorkers& w, nb::bytes root, nb::bytes path, std::optional<nb::bytes> index,
                            int64_t max_read, std::shared_ptr<Bridge> b, nb::handle fut) {
         auto f = ref(fut);
-        bool queued = w.post([q = FileQuery(root, path, index, max_read), b = std::move(b), f] {
+        // The thread hands `b` and `f` on: to release one of them it would have to wait for the GIL.
+        bool queued = w.post([q = FileQuery(root, path, index, max_read), b = std::move(b), f = std::move(f)]() mutable {
           std::shared_ptr<std::optional<wh::FoundFile>> found;
           wh::Error error;
           try {
             found = std::make_shared<std::optional<wh::FoundFile>>(q.run());
-          } catch (const std::exception& e) {  // no memory
+          } catch (const std::exception& e) {
             error = wh::Error::make(wh::ErrorKind::internal, e.what());
           }
-          post_settle(b, f, [found, error](nb::handle fu) {
-            settle_error(fu, error, [&] { return nb::cast(found_to_py(std::move(*found))); });
+          Bridge& bridge = *b;
+          bridge.post([b = std::move(b), f = std::move(f), found = std::move(found), error] {
+            settle(f->get(), [&] {
+              settle_error(f->get(), error, [&] { return nb::cast(found_to_py(std::move(*found))); });
+            });
           });
         });
         if (!queued) throw std::runtime_error("no thread for file operations");

@@ -41,6 +41,8 @@ class StaticFiles:
         if not root.is_dir():
             raise ValueError(f"not a directory: {self.directory}")
         object.__setattr__(self, "directory", root)
+        if self.index is not None:
+            os.fsencode(self.index)  # ValueError: no file can have this name
         if not mimetypes.inited:
             mimetypes.init()  # reads files: not at the first response, which may be sent on an event loop
 

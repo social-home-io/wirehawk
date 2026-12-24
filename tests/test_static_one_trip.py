@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 import mimetypes
 import os
+import socket
 import sys
 import threading
+import time
 from collections.abc import Callable
+from datetime import UTC, datetime
+from email.utils import format_datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 from wirehawk import _core
-from wirehawk.client import ClientConfig, SyncClient
+from wirehawk._runtime.bridge import LoopBridge
+from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
 from wirehawk.web import (
     Application,
     AsyncMiddleware,
@@ -215,6 +221,164 @@ def test_a_directory_that_is_swapped_for_a_symlink_never_leads_out(tree):
         thread.join()
     assert seen <= {None, b"inside"}
     assert b"inside" in seen
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX files")
+@pytest.mark.parametrize("other", ["symlink", "pipe", "sizes"])
+def test_a_file_that_changes_during_the_lookup(tree, other):
+    """The content is all of the file, with its size, or there is none; and a pipe is no wait."""
+    file, spare = tree / "small.txt", tree / "spare"
+    if other == "symlink":
+        spare.symlink_to(tree.parent / "outside.txt")
+    elif other == "pipe":
+        os.mkfifo(spare)
+    stop = threading.Event()
+
+    def change() -> None:
+        while not stop.is_set():
+            if other == "sizes":
+                file.write_bytes(b"x" * 50)
+                file.write_bytes(b"y" * 7)
+            else:
+                file.rename(tree / "kept")
+                spare.rename(file)
+                file.rename(spare)
+                (tree / "kept").rename(file)
+
+    thread = threading.Thread(target=change)
+    thread.start()
+    seen = set()
+    try:
+        for _ in range(20_000):
+            found = find(tree, "small.txt")
+            if found is not None and found.content is not None:
+                assert len(found.content) == found.st_size
+                seen.add(found.content)
+    finally:
+        stop.set()
+        thread.join()
+    if other != "sizes":
+        assert seen == {SMALL}
+
+
+@pytest.mark.parametrize(
+    "ns", [-1_500_000_000, 1_000_000_000_999_999_999, 9_300_000_000 * 10**9], ids=["1969", "fraction", "2264"]
+)
+def test_the_time_of_a_file(serve, tree, ns):
+    """Also outside of what 64 bits of nanoseconds can hold, and the same for a FileResponse without StaticFiles."""
+    try:
+        os.utime(tree / "small.txt", ns=(ns, ns))
+    except (OSError, OverflowError):
+        pytest.skip("the file system has no such time")
+    if (tree / "small.txt").stat().st_mtime_ns != ns:
+        pytest.skip("the file system has no such time")
+    app = Application()
+    app.add_static("/s", tree)
+
+    @app.get("/direct")
+    async def direct(request: AsyncRequest) -> FileResponse:
+        return FileResponse(tree / "small.txt")
+
+    with serve(app) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        for path in ("/s/small.txt", "/direct"):
+            headers = c.get(path).headers
+            assert headers["etag"] == f'"{ns:x}-a"'
+            assert headers["last-modified"] == format_datetime(datetime.fromtimestamp(ns // 10**9, UTC), usegmt=True)
+            assert c.get(path, headers={"If-None-Match": headers["etag"]}).status_code == 304
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX limits")
+def test_without_a_free_descriptor_nothing_is_missing(tree):
+    """It is an error, not a 404."""
+    import resource
+
+    limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+    with open(tree / "small.txt", "rb") as file:
+        lowest = file.fileno()
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (lowest, limits[1]))
+        with pytest.raises(OSError, match="open files"):
+            find(tree, "small.txt")
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, limits)
+
+
+async def test_the_threads_never_wait_for_the_gil(tree):
+    """One of them finishes all lookups while the event loop keeps the GIL."""
+    loop = asyncio.get_running_loop()
+    bridge = LoopBridge.for_loop(loop)
+    workers = _core.FileWorkers(1)
+    interval = sys.getswitchinterval()
+    futures: list[asyncio.Future[_core.FoundFile | None]] = [loop.create_future() for _ in range(5)]
+    sys.setswitchinterval(100)
+    try:
+        for future in futures:
+            workers.find_file(os.fsencode(tree), b"small.txt", None, 100, bridge.native, future)
+        end = time.monotonic() + 0.3
+        while time.monotonic() < end:
+            pass
+        bridge.native.drain()
+        done = [f.done() for f in futures]
+    finally:
+        sys.setswitchinterval(interval)
+    assert done == [True] * 5
+    for future in futures:
+        found = future.result()
+        assert found is not None
+        assert found.content == SMALL
+
+
+async def test_a_lookup_whose_request_is_cancelled(tree):
+    loop = asyncio.get_running_loop()
+    bridge, workers = LoopBridge.for_loop(loop), _core.FileWorkers(1)
+    cancelled: asyncio.Future[_core.FoundFile | None] = loop.create_future()
+    workers.find_file(os.fsencode(tree), b"small.txt", None, 100, bridge.native, cancelled)
+    cancelled.cancel()
+    missing: asyncio.Future[_core.FoundFile | None] = loop.create_future()
+    workers.find_file(os.fsencode(tree), b"missing", None, 100, bridge.native, missing)
+    assert await missing is None
+    assert cancelled.cancelled()
+
+
+@pytest.mark.parametrize("version", [HTTPVersion.HTTP_1_1, HTTPVersion.HTTP_2, HTTPVersion.HTTP_3])
+@MODES
+def test_all_protocols(serve, tree, pki, version, mode):
+    app = Application()
+    app.add_static("/s", tree)
+    config = ClientConfig(trust_env=False, tls=pki.client_tls(), http3=True, http_version=version)
+    with (
+        serve(app, mode=mode, tls=pki.server_tls(), http3=True) as srv,
+        SyncClient(config=config, base_url=srv.url()) as c,
+    ):
+        r = c.get("/s/small.txt")
+        assert r.http_version.startswith(f"HTTP/{int(version)}")
+        assert r.content == SMALL
+        assert c.get("/s/small.txt", headers={"If-None-Match": r.headers["etag"]}).status_code == 304
+        assert c.head("/s/large.bin").headers["content-length"] == str(len(LARGE))
+        assert c.get("/s/large.bin").content == LARGE
+        assert c.get("/s/large.bin", headers={"Range": "bytes=5-300004"}).content == LARGE[5:300005]
+        assert c.get("/s/missing").status_code == 404
+
+
+def test_the_server_stops_during_lookups(serve, tree):
+    """And its clients are gone."""
+    app = Application()
+    app.add_static("/s", tree)
+    for _ in range(5):
+        with serve(app) as srv:
+            address = ("127.0.0.1", int(srv.url().rsplit(":", 1)[1].strip("/")))
+            clients = [socket.create_connection(address) for _ in range(20)]
+            for sock in clients:
+                sock.sendall(b"GET /s/small.txt HTTP/1.1\r\nHost: x\r\n\r\n" * 10)
+            for sock in clients[::2]:
+                sock.close()
+        for sock in clients:
+            sock.close()
+
+
+def test_an_index_that_no_file_can_have(tree):
+    with pytest.raises(ValueError, match="surrogates"):
+        StaticFiles(tree, index="\ud800")
 
 
 @pytest.mark.skipif(not os.path.exists("/proc/version"), reason="needs a file with a wrong size")
