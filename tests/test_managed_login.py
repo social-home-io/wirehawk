@@ -31,6 +31,7 @@ from wirehawk.web import (
     Route,
     SecurityEvent,
     ServerConfig,
+    SignedLinks,
 )
 
 AUTO, THREADED = ExecutionMode.AUTO, ExecutionMode.THREADED
@@ -451,6 +452,51 @@ def test_networks_and_middlewares_come_first(serve, form):
         del seen[:]
         assert_challenged(c.get(srv.url() + "/admin", headers=bearer("ada.wrong")))
         assert seen == ["middleware", "identify", "verify"]
+
+
+@forms
+def test_signed_route_checks_link_before_login(serve, form):
+    protection, verify = protect(), Verifier()
+    seen = []
+
+    def hook(request: Request) -> LoginCredentials | None:
+        seen.append(request.path)
+        return identify(request)
+
+    app = make_app(form, protection, verify, hook)
+    links = SignedLinks(bytes(range(32)))
+    add(app, form, "GET", "/download", signed=links)
+    with serve(app, mode=form.mode) as srv, SyncClient(config=CFG) as client:
+        headers = bearer("ada.wrong")
+        assert client.get(srv.url() + "/download", headers=headers).status_code == 403
+        assert seen == [] and verify.calls == 0 and counted(protection) == (0, 0, 0)
+        assert_challenged(client.get(srv.url() + links.sign("/download", 60), headers=headers))
+    assert seen == ["/download"] and verify.calls == 1 and counted(protection) == (1, 1, 1)
+
+
+async def test_parallel_valid_bearer_tokens_use_only_network_slots():
+    """The bearer example allows a burst from one account even when its password limit is five."""
+    barrier = asyncio.Barrier(12)
+
+    def network_only(request: Request) -> LoginCredentials | None:
+        return LoginCredentials() if token(request) else None
+
+    async def verify(request: Request) -> str:
+        await barrier.wait()
+        return "ada"
+
+    protection = LoginProtection(
+        networks=RateLimiter(100, 15 * 60), accounts=RateLimiter(5, 15 * 60), bans=BanList(strikes=300, window=3600)
+    )
+    auth = AuthConfig(principal=USER, verify=verify, challenges=[CHALLENGE], identify=network_only)
+    app = Application(auth=auth, login_protection=protection)
+    requests = [
+        make_mocked_async_request("GET", "/", bearer("ada.right"), remote="127.0.0.1", app=app) for _ in range(12)
+    ]
+    async with asyncio.timeout(5):
+        await asyncio.gather(*(auth._check_async(request, frozenset()) for request in requests))
+    assert all(request[USER] == "ada" for request in requests)
+    assert counted(protection) == (0, 0, 0)
 
 
 @pytest.mark.parametrize("form", [FORMS[0], FORMS[2], FORMS[4]])

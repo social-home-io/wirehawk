@@ -166,6 +166,19 @@ With `identify`, wirehawk counts the wrong ones for you. It opens a
 `identify` only looks at the request. It returns `LoginCredentials` if the request
 presents something to verify, and `None` if it presents nothing:
 
+:::{warning}
+Each verification reserves a slot until it finishes. With a network limit of
+100 and 20 recent failures, only 80 checks can run at once. Further requests
+get 429 even with valid tokens. Allow for peak concurrency across all clients
+sharing an address, including clients behind NAT.
+
+Use `LoginCredentials()` for bearer tokens checked on every request. Reserve
+`LoginCredentials(account=...)` for password logins. With a five-attempt
+account limit, five simultaneous checks can block a sixth, and five failures
+from another network can lock out the owner for 15 minutes. Applying that
+limit to bearer tokens would also block sessions already signed in.
+:::
+
 ::::{tab-set}
 
 :::{tab-item} Async
@@ -194,9 +207,7 @@ def identify(request: Request) -> LoginCredentials | None:
     token = bearer_token(request)
     if token is None:
         return None  # nothing to verify: a 401 that counts nowhere
-    # Tokens such as "ada.5f2c…" name their account, others don't.
-    account, dot, _ = token.partition(".")
-    return LoginCredentials(account=account[:200].casefold()) if dot else LoginCredentials()
+    return LoginCredentials()  # limit bearer tokens by network only
 
 
 async def verify(request: AsyncRequest) -> User | None:
@@ -214,8 +225,8 @@ app = Application(
         identify=identify,
     ),
     login_protection=LoginProtection(
-        networks=RateLimiter(100, 15 * 60),  # wrong tokens per client network
-        accounts=RateLimiter(5, 15 * 60),  # and per account, from anywhere
+        networks=RateLimiter(100, 15 * 60),  # failures plus checks in flight per network
+        accounts=RateLimiter(5, 15 * 60),  # for password logins only
         bans=BanList(strikes=300, window=3600),
     ),
 )
@@ -249,9 +260,7 @@ def identify(request: Request) -> LoginCredentials | None:
     token = bearer_token(request)
     if token is None:
         return None  # nothing to verify: a 401 that counts nowhere
-    # Tokens such as "ada.5f2c…" name their account, others don't.
-    account, dot, _ = token.partition(".")
-    return LoginCredentials(account=account[:200].casefold()) if dot else LoginCredentials()
+    return LoginCredentials()  # limit bearer tokens by network only
 
 
 def verify(request: SyncRequest) -> User | None:
@@ -269,8 +278,8 @@ app = Application(
         identify=identify,
     ),
     login_protection=LoginProtection(
-        networks=RateLimiter(100, 15 * 60),  # wrong tokens per client network
-        accounts=RateLimiter(5, 15 * 60),  # and per account, from anywhere
+        networks=RateLimiter(100, 15 * 60),  # failures plus checks in flight per network
+        accounts=RateLimiter(5, 15 * 60),  # for password logins only
         bans=BanList(strikes=300, window=3600),
     ),
 )
@@ -291,9 +300,6 @@ when credentials are absent. Otherwise, the two functions determine the outcome.
 | Either | Raises, or returns something else | Its HTTP error, or a 500 | Nothing: the attempt is given back |
 | Either | Not called: no attempt is left, or the network is banned | 429 with `Retry-After`, or 403 | Nothing |
 
-- The attempt is reserved before `verify` runs and held until it is done. So guesses
-  sent at the same time can't exceed the limit, and a limit also bounds how many
-  credentials of one network or account are verified at once.
 - Only `None` from `verify` is a failed login. If `verify` raises `HTTPUnauthorized`
   itself, for example for an expired token, the client gets that response and nothing
   is counted. Return `None` for whatever a guess looks like.
@@ -307,8 +313,8 @@ when credentials are absent. Otherwise, the two functions determine the outcome.
 - `identify` is always a plain `def`, also next to an `async def verify`, and is
   refused otherwise. It runs where `verify` runs, on the event loop or a worker
   thread, before anything is reserved. So it must only read the request: no body,
-  no database, no hashing. If it raises or returns something else, the request
-  fails with a 500, and `verify` is not called.
+  no database, no hashing. If it raises, `verify` is skipped and the usual HTTP
+  error handling applies. An invalid return value produces a 500.
 - `verify` must not open an attempt of its own for the request, with
   `request.login_attempt()` or `attempt()` of the same `LoginProtection`: the failure
   would count twice. That is a `RuntimeError`, and the request fails with a 500.
