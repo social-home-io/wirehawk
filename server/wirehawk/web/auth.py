@@ -1,0 +1,129 @@
+"""Route guards: who may call a route. The application verifies credentials and decides on permissions."""
+
+from __future__ import annotations
+
+import inspect
+from collections.abc import Awaitable, Callable, Collection
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, cast
+
+from ._fields import is_async_callable, is_token, valid_field_value
+from .exceptions import HTTPException, HTTPForbidden, HTTPUnauthorized
+from .keys import RequestKey
+
+if TYPE_CHECKING:
+    from .request import AsyncRequest, Request, SyncRequest
+
+__all__ = ["AuthConfig"]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class AuthConfig[P]:
+    """Protects every route that is not ``public`` (``Application(auth=...)``).
+
+    The guard runs right before the handler of the route that was resolved,
+    so after the middlewares, a 404 or 405, and the answers to CORS
+    preflights. :attr:`verify` and :attr:`authorize` are both ``async def``
+    or both plain ``def``. Plain functions run on worker threads. The
+    threaded execution mode needs plain ones.
+    """
+
+    #: Where handlers find what :attr:`verify` returned: ``request[principal]``.
+    principal: RequestKey[P]
+    #: Returns who makes the request, or ``None`` without valid credentials (answered with 401).
+    verify: Callable[[AsyncRequest], Awaitable[P | None]] | Callable[[SyncRequest], P | None]
+    #: ``WWW-Authenticate`` values of the 401, such as ``'Bearer realm="api"'``.
+    challenges: Collection[str]
+    #: Whether the principal has the route's ``permissions`` (``False``: 403).
+    #: Called only for routes that have some, which need it.
+    authorize: (
+        Callable[[AsyncRequest, P, frozenset[str]], Awaitable[bool]]
+        | Callable[[SyncRequest, P, frozenset[str]], bool]
+        | None
+    ) = None
+    #: Whether the two functions are ``async def``.
+    _is_async: bool = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.principal, RequestKey):
+            raise TypeError(f"principal must be a RequestKey, got {type(self.principal).__name__}")
+        if not callable(self.verify):
+            raise TypeError(f"verify must be callable, got {type(self.verify).__name__}")
+        object.__setattr__(self, "_is_async", is_async_callable(self.verify))
+        if self.authorize is not None:
+            if not callable(self.authorize):
+                raise TypeError(f"authorize must be callable, got {type(self.authorize).__name__}")
+            if is_async_callable(self.authorize) is not self._is_async:
+                raise TypeError("verify and authorize must both be async def or both plain def")
+        challenges = self.challenges
+        if isinstance(challenges, (str, bytes)) or not isinstance(challenges, Collection):
+            raise TypeError(f"challenges must be a collection of strings, got {type(challenges).__name__}")
+        if not challenges:
+            raise ValueError("challenges must not be empty: a 401 response needs a WWW-Authenticate header")
+        for challenge in challenges:
+            if not isinstance(challenge, str):
+                raise TypeError(f"challenges: expected a string, got {type(challenge).__name__}")
+            if not is_token(challenge.partition(" ")[0]) or not valid_field_value(challenge, ascii_only=True):
+                raise ValueError(f"challenges: {challenge!r} is not a scheme with optional parameters")
+        object.__setattr__(self, "challenges", tuple(challenges))
+
+    async def _check_async(self, request: AsyncRequest, permissions: frozenset[str]) -> None:
+        """Let ``request`` pass with its principal stored, or raise."""
+        verify = cast("Callable[[AsyncRequest], Awaitable[P | None]]", self.verify)
+        principal = self._accept(request, await verify(request))
+        if permissions:
+            authorize = cast("Callable[[AsyncRequest, P, frozenset[str]], Awaitable[bool]]", self.authorize)
+            _require(await authorize(request, principal, permissions))
+
+    def _check_sync(self, request: SyncRequest, permissions: frozenset[str]) -> None:
+        verify = cast("Callable[[SyncRequest], P | None]", self.verify)
+        principal = self._accept(request, verify(request))
+        if permissions:
+            authorize = cast("Callable[[SyncRequest, P, frozenset[str]], bool]", self.authorize)
+            _require(authorize(request, principal, permissions))
+
+    def _accept(self, request: Request, principal: P | None) -> P:
+        from .response import StreamResponse  # import cycle
+
+        if principal is None:
+            raise HTTPUnauthorized(headers=[("WWW-Authenticate", challenge) for challenge in self.challenges])
+        # Mistakes that would let everybody in: a forgotten await, or an error or a verdict instead of a principal.
+        if isinstance(principal, (bool, HTTPException, StreamResponse)) or inspect.isawaitable(principal):
+            raise _wrong_result("verify", principal, "the principal or None")
+        request[self.principal] = principal
+        return principal
+
+
+def _require(allowed: object) -> None:
+    if not isinstance(allowed, bool):  # a coroutine is true, too
+        raise _wrong_result("authorize", allowed, "a bool")
+    if not allowed:
+        raise HTTPForbidden()
+
+
+def _wrong_result(name: str, result: Any, expected: str) -> TypeError:
+    if inspect.iscoroutine(result):
+        result.close()
+    return TypeError(f"AuthConfig.{name} returned {type(result).__name__}, expected {expected}")
+
+
+def check_auth(value: object) -> None:
+    """Validate an ``auth`` option (``None``: not set)."""
+    if value is not None and not isinstance(value, AuthConfig):
+        raise TypeError(f"auth must be an AuthConfig, got {type(value).__name__}")
+
+
+def check_access(public: object, permissions: object) -> frozenset[str]:
+    """Validate the ``public`` and ``permissions`` of a route; returns the permissions."""
+    if not isinstance(public, bool):
+        raise TypeError(f"public must be a bool, got {type(public).__name__}")
+    if isinstance(permissions, (str, bytes)) or not isinstance(permissions, Collection):
+        raise TypeError(f"permissions must be a collection of strings, got {type(permissions).__name__}")
+    for permission in permissions:
+        if not isinstance(permission, str):
+            raise TypeError(f"permissions: expected a string, got {type(permission).__name__}")
+        if not permission:
+            raise ValueError("permissions: empty name")
+    if public and permissions:
+        raise ValueError("a public route cannot have permissions")
+    return frozenset(permissions)

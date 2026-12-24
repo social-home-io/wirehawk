@@ -289,9 +289,11 @@ async def test_cancelled_request_leaves_no_connection(serve, pki) -> None:
         release = asyncio.Event()
 
         async def pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-            while data := await reader.read(65536):
-                writer.write(data)
-            writer.close()
+            try:
+                while data := await reader.read(65536):
+                    writer.write(data)
+            finally:  # also after a reset: the client may close with something unread
+                writer.close()
 
         async def relay(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
             await release.wait()  # holds the TLS handshake back

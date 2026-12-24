@@ -295,15 +295,17 @@ class ProxyResponse(StreamResponse):
         if cookies:
             out.append(("Cookie", "; ".join(cookies)))
         chain = [*(request.headers.get_all("x-forwarded-for") if trusted else ()), str(peer)]
-        host = request.headers.get("x-forwarded-host") if trusted else None
-        proto = request.headers.get("x-forwarded-proto") if trusted else None
-        for name, value in (
-            ("X-Forwarded-For", ", ".join(chain)),
-            ("X-Forwarded-Host", host or request.host),
-            ("X-Forwarded-Proto", proto or request.scheme),
-        ):
-            if value and _key(name) not in replaced:
-                out.append((name, value))
+        if "x-forwarded-for" not in replaced:
+            out.append(("X-Forwarded-For", ", ".join(chain)))
+        for name, fallback in (("X-Forwarded-Host", request.host), ("X-Forwarded-Proto", request.scheme)):
+            if _key(name) in replaced:
+                continue
+            # Preserve every line so the upstream can reject ambiguous values.
+            values = request.headers.get_all(name) if trusted else ()
+            if values:
+                out.extend((name, value) for value in values)
+            elif fallback:
+                out.append((name, fallback))
         out.extend(self._set)
         return out
 
@@ -479,7 +481,7 @@ class ProxyResponse(StreamResponse):
             except ConnectionClosedError:  # the client is gone
                 request.abort()
                 return
-            request._websocket = AsyncWebSocket(
+            ws = request._websocket = AsyncWebSocket(
                 native, ch._bridge, subprotocol=handshake.subprotocol, extensions=handshake.extensions
             )
             try:
@@ -487,7 +489,7 @@ class ProxyResponse(StreamResponse):
                 _core.relay_websockets(native, upstream._native, ch._native, done)
                 await done
             finally:
-                native.abort()  # nothing to do if it has ended
+                ws.abort()  # nothing to do if it has ended
         finally:
             upstream.abort()
 
@@ -530,13 +532,13 @@ class ProxyResponse(StreamResponse):
             except ConnectionClosedError:
                 request.abort()
                 return
-            request._websocket = SyncWebSocket(
+            ws = request._websocket = SyncWebSocket(
                 native, subprotocol=handshake.subprotocol, extensions=handshake.extensions
             )
             try:
                 _core.relay_websockets_sync(native, upstream._native)
             finally:
-                native.abort()
+                ws.abort()
         finally:
             upstream.abort()
 

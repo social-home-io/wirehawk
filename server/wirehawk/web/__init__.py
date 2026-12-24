@@ -8,6 +8,7 @@ from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocket, WebSock
 from ._prepare import ResponsePrepareHook
 from .access_log import AccessLogFormatter, format_access_log, log_safe
 from .app import Application
+from .auth import AuthConfig
 from .config import (
     AccessLogConfig,
     CompressionConfig,
@@ -28,6 +29,7 @@ from .exceptions import *  # noqa: F403
 from .exceptions import __all__ as _exceptions_all
 from .forms import FormData, UploadedFile
 from .keys import AppKey, RequestKey
+from .login import LoginAttempt, LoginProtection
 from .middleware import AsyncMiddleware, Middleware, SyncMiddleware
 from .multipart import (
     AsyncBodyPartReader,
@@ -74,6 +76,7 @@ __all__ = [
     "AsyncStreamResponse",
     "AsyncView",
     "AsyncWebSocket",
+    "AuthConfig",
     "BanList",
     "BanMiddleware",
     "BodyPartReader",
@@ -93,6 +96,8 @@ __all__ = [
     "HTTPStatus",
     "Headers",
     "ListenConfig",
+    "LoginAttempt",
+    "LoginProtection",
     "MatchInfo",
     "Middleware",
     "MultipartError",

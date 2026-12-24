@@ -4,6 +4,8 @@ The [safe defaults](defaults.md) need no setup. This page covers what depends on
 your deployment and application. Everything here works the same in `async def`
 and `def` handlers.
 
+To require a login, see [Authentication and permissions](authentication.md).
+
 To let pages of other sites read responses, see [CORS](cors.md). It is no
 protection against [forged requests](cors-and-csrf).
 
@@ -74,9 +76,133 @@ number: with a higher one that can still happen, with a lower one `client_ip`
 is a proxy's address. The peer still has to be in `trusted_proxies`, and a host
 in there that reaches the server directly can still name any client.
 
-`X-Forwarded-Proto`, `X-Forwarded-Host` and `Forwarded` are not evaluated:
-`request.scheme`, `request.secure` and `request.host` describe the connection
-to the proxy.
+`request.scheme`, `request.secure`, `request.host` and `request.url` always
+describe the connection to the proxy. For the address clients use, see the
+[public origin](public-origin).
+
+(public-origin)=
+### The public origin
+
+Behind a proxy that ends TLS, `request.url` may be `http://10.0.0.5:8080/x`,
+while the client asked for `https://app.example/x`. For absolute links and
+redirects, use:
+
+| | |
+| --- | --- |
+| `request.public_origin` | The scheme, host and port the client uses, as a `str` without a trailing slash: `"https://app.example"` |
+| `request.public_url` | The same with the request's path and query, as a `URL` |
+
+Both are properties of `AsyncRequest` and `SyncRequest`. By default, they are
+those of the connection, which is right for a server that clients reach
+directly, over HTTP or HTTPS. Behind a proxy, there are two ways to set them.
+
+#### One known address
+
+If clients use one address, configure it. This is the safest way, as nothing a
+client or a proxy sends can change it:
+
+::::{tab-set}
+:::{tab-item} Async
+:sync: async
+
+```python
+from wirehawk.web import Application, AsyncRequest, Response, ServerConfig
+
+app = Application(config=ServerConfig(public_origin="https://app.example"))
+
+
+@app.get("/invite")
+async def invite(request: AsyncRequest) -> Response:
+    return Response(text=f"{request.public_origin}/join/1234")
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk.web import Application, Response, ServerConfig, SyncRequest
+
+app = Application(config=ServerConfig(public_origin="https://app.example"))
+
+
+@app.get("/invite")
+def invite(request: SyncRequest) -> Response:
+    return Response(text=f"{request.public_origin}/join/1234")
+```
+
+:::
+::::
+
+It applies to every request, also to one that reaches the server directly or
+under another name, and needs no `trusted_proxies`. The value is
+`http(s)://host[:port]`. A path, query or user name is refused with a
+`ValueError`.
+
+#### Several addresses
+
+If the address differs between requests, let the proxies name it with
+`X-Forwarded-Proto` and `X-Forwarded-Host`:
+
+```python
+config = ServerConfig(trusted_proxies=["10.0.0.0/8"], forwarded_origin=True)
+```
+
+The outermost proxy, the edge, must **replace** both headers. With nginx:
+
+```nginx
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header X-Forwarded-Host  $host;
+proxy_set_header X-Forwarded-For   $remote_addr;
+```
+
+`$host` has no port: on another port than 80 and 443, write `$host:$server_port`.
+
+Further proxies between the edge and the server must pass both on unchanged, and append the
+address they were called from to `X-Forwarded-For`
+(`$proxy_add_x_forwarded_for`). They must not set `X-Forwarded-Proto` to their
+own `$scheme`: that is the connection from the edge. A
+[`ProxyResponse`](proxying.md) preserves every line of both headers when the
+edge is in its application's `trusted_proxies`. This lets the server reject
+repeated values when it reads the public origin. With two proxies:
+
+```python
+config = ServerConfig(trusted_proxies=["10.0.0.0/8"], proxy_hops=2, forwarded_origin=True)
+```
+
+:::{warning}
+An edge that passes on what the client sent, or appends to it, lets every client
+choose the address in your links, such as the one in a password reset mail. If
+the edge sets only one of the headers, make it remove the other one. The host is
+checked for its form only: an edge that accepts any `Host` passes any on. Let it
+refuse unknown names, or set `public_origin`.
+:::
+
+- The headers count only if the peer is a trusted proxy. From anybody else they
+  are ignored.
+- A header that is missing leaves the value of the connection: `request.scheme`,
+  or `request.host`, if the proxy passes `Host` on.
+- Each header must hold one value. A list (`https, http`) or a repeated header is
+  refused, even if the values are the same: it doesn't tell which proxy wrote what.
+- The scheme is `http` or `https`. `ws` and `wss`, which some proxies send for
+  WebSockets, count as these.
+- The host is a name, an IPv4 address or an IPv6 address in brackets, and
+  optionally a port. It must be in canonical form: `%65vil.example`, `127.1` and
+  `a.example:080` are refused.
+- With `proxy_hops`, the request must have passed that many proxies according to
+  `X-Forwarded-For`. With fewer, it went around the edge, and nobody replaced
+  what the client sent. Without `proxy_hops` this is not checked: make sure that
+  clients can't reach the inner proxies.
+
+If a value is refused, reading `public_origin` or `public_url` raises
+`HTTPBadRequest`, which the client gets as a 400. Requests whose handlers don't
+read them are answered as usual. The same happens if the host has to come from
+`Host` and that is missing or invalid.
+
+`forwarded_origin` without `trusted_proxies`, or together with `public_origin`,
+is a `ValueError`. `Forwarded` (RFC 7239), `X-Forwarded-Port` and
+`X-Forwarded-Prefix` are not evaluated.
 
 (rate-limits)=
 ## Limiting attempts
@@ -92,7 +218,8 @@ seconds. The key is whatever you count by: the client, a user name, an API key.
 call. Use it for a limit that changes, such as the share of one node in a cluster
 (`logins.hit(client, limit=max(1, 100 // nodes))`): the hits counted before stay.
 
-For a login, count every attempt *before* the password check and take it back
+[`LoginProtection`](login-protection) does the following for a login, together
+with bans. By hand, count every attempt *before* the password check and take it back
 if the password was right. Then only failures add up, and many guesses sent at
 once can't all pass while the first is still being checked:
 
@@ -280,8 +407,134 @@ address, and a few wrong passwords from one of them ban everybody.
 A ban refuses new requests; WebSockets and responses under way continue. Errors
 the server answers itself never reach the middleware.
 
+(login-protection)=
+## Protecting a login
+
+`LoginProtection` combines both for a login: a limit per client network, one per
+account, and bans for networks that go on. It is off until you use it, and it
+checks no credentials: your handler or verifier does, and reports the outcome.
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+from wirehawk.web import (
+    Application,
+    AsyncBanMiddleware,
+    AsyncRequest,
+    BanList,
+    HTTPUnauthorized,
+    LoginProtection,
+    RateLimiter,
+    Response,
+    ServerConfig,
+)
+
+protection = LoginProtection(
+    networks=RateLimiter(20, 15 * 60),
+    accounts=RateLimiter(5, 15 * 60),
+    bans=BanList(strikes=30, window=3600),
+)
+app = Application(
+    config=ServerConfig(trusted_proxies=["10.0.0.0/8"]),
+    middlewares=[AsyncBanMiddleware(protection.bans)],
+)
+
+
+@app.post("/login")
+async def login(request: AsyncRequest) -> Response:
+    form = await request.post()
+    user = str(form.get("user", ""))[:200].casefold()
+    with protection.attempt(request, user) as attempt:
+        if not await check_password(user, form.get("password")):
+            attempt.failed()
+            raise HTTPUnauthorized()
+        attempt.succeeded()
+    return Response(text="welcome")
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk.web import (
+    Application,
+    BanList,
+    HTTPUnauthorized,
+    LoginProtection,
+    RateLimiter,
+    Response,
+    ServerConfig,
+    SyncBanMiddleware,
+    SyncRequest,
+)
+
+protection = LoginProtection(
+    networks=RateLimiter(20, 15 * 60),
+    accounts=RateLimiter(5, 15 * 60),
+    bans=BanList(strikes=30, window=3600),
+)
+app = Application(
+    config=ServerConfig(trusted_proxies=["10.0.0.0/8"]),
+    middlewares=[SyncBanMiddleware(protection.bans)],
+)
+
+
+@app.post("/login")
+def login(request: SyncRequest) -> Response:
+    form = request.post()
+    user = str(form.get("user", ""))[:200].casefold()
+    with protection.attempt(request, user) as attempt:
+        if not check_password(user, form.get("password")):
+            attempt.failed()
+            raise HTTPUnauthorized()
+        attempt.succeeded()
+    return Response(text="welcome")
+```
+
+:::
+::::
+
+Entering the block reserves an attempt for `request.client_network` and for the
+account, so parallel guesses can't pass while the first is still being checked.
+If one of the two has none left, it raises `HTTPTooManyRequests`, with the seconds until both
+have one in `Retry-After`. A banned client gets `HTTPForbidden`, also without the
+middleware, which extends the ban to all other routes. A refused attempt counts nowhere.
+
+What the attempt counts as depends on how it ends:
+
+| | |
+| --- | --- |
+| `attempt.failed()` | The credentials were checked and are wrong. The attempt stays counted, and the network gets a strike. Returns `True` if that banned it: the moment to log or notify. |
+| `attempt.succeeded()` | The credentials are right. This attempt is taken back at once; earlier failures and strikes stay. |
+| No outcome | The same, at the end of the block. This is for a challenge to a request without credentials, a directory that can't be reached, a cancellation or any other exception. |
+
+- Only `failed()` counts. An `HTTPUnauthorized` raised without it does not, so
+  call it wherever a verifier finds wrong credentials. You can pass `attempt` to
+  the verifier.
+- If the credentials are right but the account may not do something, call
+  `succeeded()` and then raise `HTTPForbidden`.
+- An attempt takes one outcome, inside its block. Anything else is a
+  `RuntimeError`. Call `protection.attempt()` again for a second factor.
+- It is a plain `with` in `async def` handlers too: nothing in it waits.
+- Reserve for accounts that don't exist as well, or the answers tell which do.
+  Use one spelling per account, as `casefold()` does here, and keep it short.
+- For credentials that name no account, such as an API key, pass `None`: only
+  the network is limited.
+- If a cancellation ends the block while a thread still checks the password,
+  the attempt is taken back and the outcome of that thread comes too late:
+  `failed()` raises there.
+
+The advice on [limits](rate-limits) and [bans](bans) applies here too: list your
+proxies in `trusted_proxies`, choose `strikes` well above honest mistakes, and
+remember that anyone can use up the attempts of an account.
+
 :::{note}
-`RateLimiter` and `BanList` live in the memory of one process. With several
+`RateLimiter`, `BanList` and `LoginProtection` live in the memory of one process. With several
 [worker processes](server.md) each one counts for itself, and a restart
 forgets everything. Their methods never block, and async and blocking handlers
 can share an instance.

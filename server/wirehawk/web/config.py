@@ -35,6 +35,7 @@ from wirehawk.tls import TLSConfig
 from wirehawk.websocket import WebSocketConfig
 
 from ._fields import is_token, valid_field_value
+from ._forwarded import parse_origin
 from .access_log import AccessLogFormatter
 
 __all__ = [
@@ -538,6 +539,18 @@ class ServerConfig:
     #: that has networks in which clients can be, too. ``None``: no bound.
     proxy_hops: int | None = None
 
+    #: The one origin clients use, such as ``"https://app.example"``:
+    #: ``Request.public_origin`` and ``Request.public_url`` have it for every
+    #: request, whatever its headers say. No path. Normalized (lower case,
+    #: IDNA, no default port).
+    public_origin: str | None = None
+
+    #: Take ``Request.public_origin`` and ``Request.public_url`` from the
+    #: ``X-Forwarded-Proto`` and ``X-Forwarded-Host`` of ``trusted_proxies``.
+    #: Only for proxies whose outermost one replaces both headers. With
+    #: ``proxy_hops`` they count only if the request passed that many proxies.
+    forwarded_origin: bool = False
+
     #: Answer 404, before middlewares and handlers, to a path with an encoded
     #: slash, a backslash (encoded or not), an empty segment (``//``) or a
     #: ``.`` or ``..`` segment (encoded or not).
@@ -556,6 +569,7 @@ class ServerConfig:
             if isinstance(self.proxy_hops, bool) or not isinstance(self.proxy_hops, int):
                 raise TypeError(f"proxy_hops must be an int or None, not {type(self.proxy_hops).__name__}")
             _positive("proxy_hops", self.proxy_hops)
+        self._check_origin()
         if not self.listen:
             raise ValueError("at least one ListenConfig is required")
         if not (self.http1.enabled or self.http2.enabled or self.uses_http3):
@@ -571,6 +585,22 @@ class ServerConfig:
             for spec in self.listen:
                 if spec.port == 0:
                     raise ValueError("multi-process workers need fixed ports (port=0 given)")
+
+    def _check_origin(self) -> None:
+        if not isinstance(self.forwarded_origin, bool):
+            raise TypeError(f"forwarded_origin must be a bool, not {type(self.forwarded_origin).__name__}")
+        if self.forwarded_origin and not self.trusted_proxies:
+            raise ValueError("forwarded_origin needs trusted_proxies: nobody's headers are believed without")
+        if self.public_origin is None:
+            return
+        if not isinstance(self.public_origin, str):
+            raise TypeError(f"public_origin must be a str or None, not {type(self.public_origin).__name__}")
+        if self.forwarded_origin:
+            raise ValueError("public_origin and forwarded_origin exclude each other: a fixed origin needs no headers")
+        try:
+            object.__setattr__(self, "public_origin", parse_origin(self.public_origin))
+        except ValueError as exc:
+            raise ValueError(f"public_origin: {exc}") from None
 
     def _check_versions(self, which: str, spec: ListenConfig) -> None:
         """Refuse a listener that would accept connections but serve no HTTP version on them."""

@@ -127,22 +127,7 @@ class RateLimiter:
         ``limit`` replaces that of the limiter for this call, for one that
         changes: the hits counted before stay.
         """
-        limit = self._limit(limit)
-        with self._lock:
-            now = self._time()
-            hits = self._live(key, now)
-            if hits is None:
-                wait = self._until_one_frees(now)
-                if wait and self._when_full == "refuse":
-                    return wait
-                self._make_room(now)
-                hits = _Hits()
-            elif wait := self._over(key, hits, limit, now):
-                return wait
-            hits.times.append(now)
-            hits.limit = limit
-            self._file(key, hits)
-            return 0.0
+        return self._reserve(key, self._limit(limit))[0]
 
     def retry_after(self, key: Hashable, limit: int | None = None) -> float:
         """What :meth:`hit` would return, without counting a hit."""
@@ -156,20 +141,45 @@ class RateLimiter:
 
     def refund(self, key: Hashable) -> None:
         """Take back the newest hit of ``key``, if there is one."""
-        with self._lock:
-            hits = self._live(key, self._time())
-            if hits is None:
-                return
-            hits.times.pop()
-            if not hits.times:
-                self._forget(key)
-            elif key in self._used_up:
-                self._file(key, hits)
+        self._take_back(key)
 
     def reset(self, key: Hashable) -> None:
         """Forget all hits of ``key``."""
         with self._lock:
             self._forget(key)
+
+    def _reserve(self, key: Hashable, limit: int) -> tuple[float, float]:
+        """:meth:`hit`, and the time of the hit for :meth:`_take_back`."""
+        with self._lock:
+            now = self._time()
+            hits = self._live(key, now)
+            if hits is None:
+                wait = self._until_one_frees(now)
+                if wait and self._when_full == "refuse":
+                    return wait, now
+                self._make_room(now)
+                hits = _Hits()
+            elif wait := self._over(key, hits, limit, now):
+                return wait, now
+            hits.times.append(now)
+            hits.limit = limit
+            self._file(key, hits)
+            return 0.0, now
+
+    def _take_back(self, key: Hashable, hit: float | None = None) -> None:
+        """Take back the hit of that time, unless it is gone already; ``None``: the newest."""
+        with self._lock:
+            hits = self._live(key, self._time())
+            if hits is None:
+                return
+            if hit is None:
+                hits.times.pop()
+            elif hit in hits.times:
+                hits.times.remove(hit)
+            if not hits.times:
+                self._forget(key)
+            elif key in self._used_up:
+                self._file(key, hits)
 
     def _limit(self, limit: int | None) -> int:
         if limit is None:
@@ -426,6 +436,18 @@ def _client(value: str | _Address | _Network) -> _Network:
     return networks("client", (value,))[0]
 
 
+def _refuse_banned(bans: BanList, request: Request) -> None:
+    # The address, not client_network: a ban may be smaller than that.
+    ip = request.client_ip
+    if bans.is_banned(ip) and not _is_proxy(ip, request):
+        raise HTTPForbidden()
+
+
+def _is_proxy(ip: _Address, request: Request) -> bool:
+    """The client is unknown and a trusted proxy stands for it, and for everybody else in the same case."""
+    return any(ip in network for network in cast("Sequence[_Network]", request.app.config.trusted_proxies))
+
+
 class BanMiddleware(Middleware):
     """The common base of :class:`AsyncBanMiddleware` and :class:`SyncBanMiddleware`."""
 
@@ -442,17 +464,6 @@ class BanMiddleware(Middleware):
     def __init__(self, bans: BanList) -> None:
         self.bans = bans
 
-    def _check(self, request: Request) -> None:
-        # The address, not client_network: a ban may be smaller than that.
-        ip = request.client_ip
-        if self.bans.is_banned(ip) and not self._is_proxy(ip, request):
-            raise HTTPForbidden()
-
-    @staticmethod
-    def _is_proxy(ip: _Address, request: Request) -> bool:
-        """The client is unknown and a trusted proxy stands for it, and for everybody else in the same case."""
-        return any(ip in network for network in cast("Sequence[_Network]", request.app.config.trusted_proxies))
-
 
 class AsyncBanMiddleware(BanMiddleware, AsyncMiddleware):
     """Answers 403 to the clients in ``bans``. Put it first in ``Application(middlewares=...)``.
@@ -464,7 +475,7 @@ class AsyncBanMiddleware(BanMiddleware, AsyncMiddleware):
     __slots__ = ()
 
     async def __call__(self, request: AsyncRequest, handler: AsyncHandler) -> StreamResponse:
-        self._check(request)
+        _refuse_banned(self.bans, request)
         return await handler(request)
 
 
@@ -474,5 +485,5 @@ class SyncBanMiddleware(BanMiddleware, SyncMiddleware):
     __slots__ = ()
 
     def __call__(self, request: SyncRequest, handler: SyncHandler) -> StreamResponse:
-        self._check(request)
+        _refuse_banned(self.bans, request)
         return handler(request)
