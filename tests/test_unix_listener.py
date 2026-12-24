@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import errno
+import gc
 import http.client
 import json
 import os
@@ -518,7 +519,17 @@ def test_group_the_process_is_not_in(running: Callable[..., Running], sock_dir: 
         ({"path": "/tmp/a.sock", "group": -1}, ValueError, "group name or id"),
         ({"path": "/tmp/a.sock", "group": ""}, ValueError, "must not be empty"),
         ({"path": "/tmp/a.sock", "group": True}, ValueError, "group name or id"),
-        ({"path": "/tmp/a.sock", "backlog": 0}, ValueError, "backlog"),
+        ({"path": "/tmp/a.sock", "group": 2**32 - 1}, ValueError, "group name or id"),  # (gid_t)-1: "keep it"
+        ({"path": "/tmp/a.sock", "group": 7.0}, TypeError, "group must be a str, an int or None, not float"),
+        ({"path": "/tmp/a.sock", "group": b"www"}, TypeError, "group must be a str, an int or None, not bytes"),
+        ({"path": "/tmp/a.sock", "group": ("www",)}, TypeError, "group must be a str, an int or None, not tuple"),
+        ({"path": "/tmp/a.sock", "backlog": 0}, ValueError, "backlog must be between 1 and 2147483647"),
+        ({"path": "/tmp/a.sock", "backlog": -5}, ValueError, "backlog must be between 1 and 2147483647"),
+        ({"path": "/tmp/a.sock", "backlog": 2**31}, ValueError, "backlog must be between 1 and 2147483647"),
+        ({"path": "/tmp/a.sock", "backlog": 16.0}, TypeError, "backlog must be an int, not float"),
+        ({"path": "/tmp/a.sock", "backlog": "16"}, TypeError, "backlog must be an int, not str"),
+        ({"path": "/tmp/a.sock", "backlog": None}, TypeError, "backlog must be an int, not NoneType"),
+        ({"path": "/tmp/a.sock", "backlog": True}, TypeError, "backlog must be an int, not bool"),
     ],
 )
 def test_config_checks(kwargs: dict[str, Any], error: type[Exception], match: str) -> None:
@@ -532,6 +543,8 @@ def test_config_takes_a_path_object() -> None:
     assert (config.mode, config.group, config.backlog) == (0o600, None, 1024)
     assert config._group_id() is None
     assert UnixListenConfig(path="/x", group=7)._group_id() == 7
+    assert UnixListenConfig(path="/x", group=0, backlog=1).group == 0
+    assert UnixListenConfig(path="/x", group=2**32 - 2, backlog=2**31 - 1).backlog == 2**31 - 1
 
 
 # ------------------------------------------------------------ lifecycle
@@ -1033,8 +1046,6 @@ def test_file_already_gone_at_stop(running: Callable[..., Running], sock_dir: Pa
 
 def test_dropped_server_removes_the_socket(sock_dir: Path) -> None:
     """Without stop(): the socket file still goes with the server."""
-    import gc
-
     path = sock_dir / "api.sock"
     server = SyncServer(Application(), ServerConfig(listen=(ListenConfig(port=0),)))
     server.start()
@@ -1046,6 +1057,163 @@ def test_dropped_server_removes_the_socket(sock_dir: Path) -> None:
     del native
     gc.collect()
     wait_until(lambda: not path.exists())
+
+
+# ------------------------------------------------------------ the identity of a listener, as long as a request has it
+class Kept:
+    """A handler on "/keep" that hands its requests to the test, which asks them later."""
+
+    def __init__(self, server: Running) -> None:
+        self.requests: list[AsyncRequest | SyncRequest] = []
+        #: ``request.listener`` as the handler saw it, or the error it got.
+        self.seen: list[Listener | BaseException] = []
+        self.read_in_handler = True
+
+        def keep(request: AsyncRequest | SyncRequest) -> Response:
+            self.requests.append(request)
+            if self.read_in_handler:
+                try:
+                    self.seen.append(request.listener)
+                except Exception as e:
+                    self.seen.append(e)
+            return Response(text="kept")
+
+        if server.mode is ExecutionMode.THREADED:
+
+            @server.app.get("/keep")
+            def keep_sync(request: SyncRequest) -> Response:
+                return keep(request)
+
+        else:
+
+            @server.app.get("/keep")
+            async def keep_async(request: AsyncRequest) -> Response:
+                return keep(request)
+
+
+@pytest.fixture
+def kept(request: pytest.FixtureRequest) -> Iterator[Callable[..., tuple[Running, Kept]]]:
+    """Like ``running``, with a "/keep" route (routes are fixed once the server started)."""
+    form, mode = request.param
+    made: list[Running] = []
+
+    def make(**config: Any) -> tuple[Running, Kept]:
+        server = Running(form, mode, **config)
+        made.append(server)
+        keeper = Kept(server)
+        server.call("start")
+        return server, keeper
+
+    yield make
+    for server in made:
+        server.close()
+
+
+@pytest.mark.parametrize("kept", FORMS, indirect=True)
+def test_a_request_keeps_its_listener_after_a_restart(
+    kept: Callable[..., tuple[Running, Kept]], sock_dir: Path
+) -> None:
+    """A request that asks late gets the listener that accepted it, not one a restarted server made since."""
+    server, keeper = kept()
+    keeper.read_in_handler = False
+    old = server.start_unix(sock_dir / "old.sock")
+    assert unix_get(sock_dir / "old.sock", "/keep") == b"kept"
+    assert tcp_get(server, "/keep") == b"kept"
+    server.call("stop")
+    assert server.server.unix_listeners == ()
+
+    server.call("start")
+    new = server.start_unix(sock_dir / "new.sock")
+    assert unix_get(sock_dir / "new.sock", "/keep") == b"kept"
+    assert tcp_get(server, "/keep") == b"kept"
+    server.stop_unix(new)
+    # The first read of each: long after the answer, and for the first two after their server is gone.
+    by_unix_old, by_tcp_old, by_unix_new, by_tcp_new = (request.listener for request in keeper.requests)
+    assert by_unix_old is old
+    assert by_unix_old.path == str(sock_dir / "old.sock")
+    assert by_unix_new is new
+    assert by_tcp_old is by_tcp_new
+    assert by_tcp_old.kind is ListenerKind.IP
+    assert keeper.requests[0].listener is old  # and the same on every read
+
+
+@pytest.mark.parametrize("kept", FORMS, indirect=True)
+def test_a_request_before_the_listener_is_returned(kept: Callable[..., tuple[Running, Kept]], sock_dir: Path) -> None:
+    """A client may connect as soon as the socket listens, before start_unix_listener() has returned."""
+    server, keeper = kept()
+    real = server.server._native
+    answers: list[bytes] = []
+    # An AsyncServer starts the listener on its loop, which serves nothing meanwhile: there the request is
+    # answered once the loop is free again, and everywhere else while the start is still under way.
+    on_the_loop = isinstance(server.server, AsyncServer) and server.mode is ExecutionMode.AUTO
+    clients: list[threading.Thread] = []
+
+    class Early:
+        def listen_unix(self, path: str, *args: Any) -> int:
+            native_id: int = real.listen_unix(path, *args)
+            client = threading.Thread(target=lambda: answers.append(unix_get(path, "/keep")), daemon=True)
+            client.start()
+            clients.append(client)
+            if not on_the_loop:
+                client.join(DEADLINE)
+            return native_id
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+    server.server._native = Early()
+    try:
+        listener = server.start_unix(sock_dir / "early.sock")
+    finally:
+        server.server._native = real
+    clients[0].join(DEADLINE)
+    assert answers == [b"kept"]
+    assert keeper.seen == [listener]
+    assert keeper.seen[0] is listener
+    assert keeper.requests[0].listener is listener
+    assert server.server.unix_listeners == (listener,)
+    assert unix_get(sock_dir / "early.sock")["index"] == 0
+
+
+def _listeners_alive(sock_dir: Path) -> int:
+    """How many Unix listeners with a socket in ``sock_dir`` something still refers to."""
+    gc.collect()
+    return sum(
+        1 for item in gc.get_objects() if type(item) is Listener and str(item.path).startswith(f"{sock_dir}{os.sep}")
+    )
+
+
+def test_stopped_listeners_are_released(running: Callable[..., Running], sock_dir: Path) -> None:
+    """Nothing keeps a listener once it stopped and its requests are gone, however many come and go."""
+    server = running()
+    for number in range(20):
+        listener = server.start_unix(sock_dir / f"{number}.sock")
+        who = unix_get(sock_dir / f"{number}.sock")
+        assert (who["path"], who["index"]) == (listener.path, 0)
+        server.stop_unix(listener)
+    assert _listeners_alive(sock_dir) >= 1
+    del listener
+    # The connections' last references go on the I/O threads.
+    wait_until(lambda: _listeners_alive(sock_dir) == 0)
+    assert not hasattr(server.app, "_listeners")
+
+
+@pytest.mark.parametrize("kept", FORMS, indirect=True)
+def test_a_kept_request_keeps_its_listener_alive(kept: Callable[..., tuple[Running, Kept]], sock_dir: Path) -> None:
+    """...and a request that somebody still holds is reason enough to keep its listener."""
+    server, keeper = kept()
+    keeper.read_in_handler = False
+    listener = server.start_unix(sock_dir / "api.sock")
+    assert unix_get(sock_dir / "api.sock", "/keep") == b"kept"
+    server.stop_unix(listener)
+    path = listener.path
+    del listener
+    time.sleep(0.2)
+    assert _listeners_alive(sock_dir) == 1
+    assert keeper.requests[0].listener.path == path
+    assert keeper.requests[0].listener is keeper.requests[0].listener
+    keeper.requests.clear()
+    wait_until(lambda: _listeners_alive(sock_dir) == 0)
 
 
 # ------------------------------------------------------------ a stop() of the server at the same moment
@@ -1093,6 +1261,34 @@ def test_server_stopped_right_after_the_listener_started(sock_dir: Path) -> None
         server._native = real
         server.stop()
     assert not (sock_dir / "api.sock").exists()
+
+
+def test_server_restarted_while_the_listener_starts(sock_dir: Path) -> None:
+    """The next native server numbers its listeners from 1 again: a late start must not take the place of one."""
+    server = SyncServer(Application(), ServerConfig(listen=(ListenConfig(port=0),)))
+    server.start()
+    real = server._native
+    assert real is not None
+    restarted_with = Listener(kind=ListenerKind.UNIX, path=str(sock_dir / "new.sock"))
+
+    class Restarting:
+        def listen_unix(self, *args: Any) -> int:
+            native_id: int = real.listen_unix(*args)
+            # A stop() and a start(), and a listener of the new server that got the same number.
+            server._forget_unix()
+            server._native = real
+            server._unix[native_id] = restarted_with
+            return native_id
+
+    try:
+        server._native = Restarting()  # type: ignore[assignment]
+        with pytest.raises(RuntimeError, match="server is not running"):
+            server.start_unix_listener(UnixListenConfig(path=sock_dir / "api.sock"))
+        assert server.unix_listeners == (restarted_with,)
+    finally:
+        server._native = real
+        server._forget_unix()
+        server.stop()
 
 
 @pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])

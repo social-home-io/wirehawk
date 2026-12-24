@@ -187,6 +187,7 @@ void Impl::start(std::string initial) {
   peer_port = t->remote_port();
   local_addr = t->local_address();
   peer_listener = t->listener();
+  peer_listener_tag = t->listener_tag();
   const auto& h2c = cfg.http2;
 
   nghttp2_option* opt = nullptr;
@@ -606,6 +607,7 @@ void Impl::on_begin_request(int32_t id) {
   ex.peer.port = peer_port;
   ex.peer.local_address = local_addr;
   ex.peer.listener = peer_listener;
+  ex.peer.listener_tag = peer_listener_tag;
   ex.peer.tls = tls;
   ex.head.version_major = 2;
   ex.head.version_minor = 0;

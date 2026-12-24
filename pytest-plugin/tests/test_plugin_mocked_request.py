@@ -115,8 +115,11 @@ def test_listener(make) -> None:
     assert request.remote_address == Address("::", 0)
     assert str(request.client_ip) == "::"
     assert make("GET", "/", app=app, listener=other).listener is other
-    assert make("GET", "/", app=app, listener=local).listener is local  # registered once
-    assert len(app._listeners) == 2
+    assert make("GET", "/", app=app, listener=local).listener is local
+    # The request has its listener itself: the application keeps none, and another application changes nothing.
+    assert not hasattr(app, "_listeners")
+    assert make("GET", "/", listener=local).listener is local
+    assert request.listener is local
     assert make("GET", "/", app=app).listener.kind is ListenerKind.IP
     # A header says nothing about the listener, and an explicit peer address is kept.
     spoofed = make("GET", "/", {"X-Forwarded-For": "::", "Forwarded": "for=unix"}, app=app, remote="10.0.0.1")

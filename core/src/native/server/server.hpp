@@ -126,7 +126,7 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   // The same for a connection that the Unix listener `listener` accepted;
   // `fd` is the connected socket, which this takes over. Closed at once if
   // the listener was closed since the accept (`slots.pending` tells).
-  void serve_unix(IoThread& io, int fd, uint32_t listener, ConnectionSlots slots);
+  void serve_unix(IoThread& io, int fd, uint32_t listener, std::shared_ptr<const void> tag, ConnectionSlots slots);
 
  private:
   void serve_plain(std::shared_ptr<Transport> t, ConnectionSlots slots);
@@ -176,6 +176,11 @@ struct UnixListenSpec {
   unsigned mode = 0600;   // permission bits of the socket file
   int64_t group = -1;     // group id that gets the socket file; -1: the process's
   int backlog = 1024;
+  // Anything the application wants to find again as PeerInfo::listener_tag of
+  // the listener's requests. The listener, its connections and their
+  // exchanges share it: it is released when the last of them is gone, on
+  // whatever thread that happens.
+  std::shared_ptr<const void> tag;
 };
 
 class Http3Listener;

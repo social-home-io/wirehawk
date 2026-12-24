@@ -44,6 +44,11 @@ struct PeerInfo {
   // QUIC), otherwise the id of a Unix domain socket listener
   // (Server::listen_unix). `address` is kUnixPeerAddress then.
   uint32_t listener = 0;
+  // What the application attached to that listener (UnixListenSpec::tag);
+  // null for an IP listener. The id is only unique among the listeners of one
+  // Server while they run; this tells the listener itself, and is owned by
+  // the exchange for as long as that lives.
+  std::shared_ptr<const void> listener_tag;
 };
 
 // One request/response exchange.

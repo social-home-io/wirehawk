@@ -465,8 +465,10 @@ class Request:
         Its peer has no IP address: :attr:`remote_address` and
         :attr:`client_ip` are ``::`` there.
         """
+        # The native connection carries the Listener object itself, from before its first request, and the
+        # exchange keeps it: there is no table to look it up in, to grow, or to be behind a new connection.
         listener = self._channel.exchange.listener
-        return self.app._listeners[listener] if listener else IP_LISTENER
+        return IP_LISTENER if listener is None else cast("Listener", listener)
 
     def login_attempt(self, account: Hashable | None) -> LoginAttempt:
         """One verification of credentials under the application's ``login_protection``, as a context manager.

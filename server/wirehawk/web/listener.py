@@ -15,6 +15,9 @@ __all__ = ["IP_LISTENER", "UNIX_PEER", "Listener", "ListenerKind", "UnixListenCo
 #: unspecified IPv6 address. No TCP connection has it.
 UNIX_PEER: Final = "::"
 
+#: listen(2) takes a C int.
+_MAX_BACKLOG: Final = 2**31 - 1
+
 
 class ListenerKind(StrEnum):
     """The kind of socket a :class:`Listener` accepts connections on."""
@@ -74,6 +77,8 @@ class UnixListenConfig:
     #: proxy that runs as another user). ``None``: the process's own. The
     #: process must be a member of the group, or root.
     group: str | int | None = None
+    #: How many connections may wait to be accepted, from 1 to 2147483647 (a C
+    #: ``int``). The system caps it (``net.core.somaxconn`` on Linux).
     backlog: int = 1024
 
     def __post_init__(self) -> None:
@@ -91,10 +96,14 @@ class UnixListenConfig:
             )
         if isinstance(self.group, bool) or (isinstance(self.group, int) and not 0 <= self.group < 2**32 - 1):
             raise ValueError(f"UnixListenConfig.group must be a group name or id, got {self.group!r}")
+        if self.group is not None and not isinstance(self.group, (str, int)):
+            raise TypeError(f"UnixListenConfig.group must be a str, an int or None, not {type(self.group).__name__}")
         if isinstance(self.group, str) and not self.group:
             raise ValueError("UnixListenConfig.group must not be empty (None keeps the process's group)")
-        if isinstance(self.backlog, bool) or self.backlog < 1:
-            raise ValueError(f"UnixListenConfig.backlog must be > 0, got {self.backlog!r}")
+        if isinstance(self.backlog, bool) or not isinstance(self.backlog, int):
+            raise TypeError(f"UnixListenConfig.backlog must be an int, not {type(self.backlog).__name__}")
+        if not 1 <= self.backlog <= _MAX_BACKLOG:
+            raise ValueError(f"UnixListenConfig.backlog must be between 1 and {_MAX_BACKLOG}, got {self.backlog!r}")
 
     def _group_id(self) -> int | None:
         """The id of :attr:`group`; ``ValueError`` if the system has no group of that name."""

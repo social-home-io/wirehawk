@@ -224,7 +224,8 @@ void ServerCore::serve_tcp(IoThread& io, tcp::socket sock, const tcp::endpoint& 
   });
 }
 
-void ServerCore::serve_unix(IoThread& io, int fd, uint32_t listener, ConnectionSlots slots) {
+void ServerCore::serve_unix(IoThread& io, int fd, uint32_t listener, std::shared_ptr<const void> tag,
+                            ConnectionSlots slots) {
   asio::error_code ec;
   // The transports are written for TCP sockets, and all they do with one works
   // on any stream socket: reading, writing, waiting, shutdown and close. Only
@@ -241,7 +242,7 @@ void ServerCore::serve_unix(IoThread& io, int fd, uint32_t listener, ConnectionS
     return;
   }
   auto t = std::make_shared<TcpTransport>(io, std::move(sock));
-  t->set_unix_listener(listener);
+  t->set_unix_listener(listener, std::move(tag));
   // The listener closes the connection from here on, also in the sniff, which
   // would wait for the request-header timeout otherwise. Refused if it was
   // closed while the socket waited for this thread.
@@ -476,7 +477,7 @@ struct Server::UnixListener : std::enable_shared_from_this<UnixListener> {
       return;
     }
     target->try_submit([self = shared_from_this(), target, fd, slots = std::move(slots)]() mutable {
-      self->core->serve_unix(*target, std::exchange(fd->fd, -1), self->id, std::move(slots));
+      self->core->serve_unix(*target, std::exchange(fd->fd, -1), self->id, self->tag, std::move(slots));
     });
   }
 
@@ -564,6 +565,7 @@ struct Server::UnixListener : std::enable_shared_from_this<UnixListener> {
   protocol::acceptor acceptor;
   std::shared_ptr<ServerCore> core;
   uint32_t id = 0;
+  std::shared_ptr<const void> tag;  // UnixListenSpec::tag; written before the first accept only
   std::string path;
   dev_t dev = 0;
   ino_t ino = 0;
@@ -750,6 +752,7 @@ Error Server::listen_unix(const UnixListenSpec& spec, uint32_t& id) {
   auto l = std::make_shared<UnixListener>(core_->engine->at(listeners_.size() + next_unix_id_), core_);
   if (Error e = l->open(spec)) return e;
   id = l->id = next_unix_id_++;
+  l->tag = spec.tag;
   core_->open_listener(id);  // before the first accept
   unix_listeners_.push_back(l);
   if (started_)

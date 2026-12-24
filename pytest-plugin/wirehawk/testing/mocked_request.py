@@ -100,7 +100,7 @@ class _MockExchange:
         valid = cl.isascii() and cl.isdigit() and len(cl) <= _MAX_LENGTH_DIGITS
         self.content_length = int(cl) if valid else -1
         self.remote = remote
-        self.listener = 0  # Request.listener: the one for TCP and QUIC
+        self.listener: Listener | None = None  # Request.listener: None is the one for TCP and QUIC
         self.tls = None
         self.response_claimed = False
         self.body_complete = True  # the whole body is inline: read() / iter_chunks() take it
@@ -289,7 +289,7 @@ def make_mocked_async_request(
     """
     app = app or Application()
     ex = _exchange(method, path, headers, remote=remote, body=body, http_version=http_version, scheme=scheme)
-    _set_listener(ex, app, listener, remote)
+    _set_listener(ex, listener, remote)
     ex.max_body_size = app.config.limits.max_body_size
     ex.body_read_timeout = app.config.timeouts.body_read
     return AsyncRequest(_MockAsyncChannel(ex), app, MatchInfo(None, match_info))
@@ -314,7 +314,7 @@ def make_mocked_sync_request(
     """
     app = app or Application()
     ex = _exchange(method, path, headers, remote=remote, body=body, http_version=http_version, scheme=scheme)
-    _set_listener(ex, app, listener, remote)
+    _set_listener(ex, listener, remote)
     ex.max_body_size = app.config.limits.max_body_size
     ex.body_read_timeout = app.config.timeouts.body_read
     return SyncRequest(_MockSyncChannel(ex), app, MatchInfo(None, match_info))
@@ -363,18 +363,15 @@ def _exchange(
     )
 
 
-def _set_listener(ex: _MockExchange, app: Application, listener: Listener | None, remote: RemoteInput) -> None:
-    """Make ``listener`` the request's, as a server's Unix listener registers itself with the application."""
+def _set_listener(ex: _MockExchange, listener: Listener | None, remote: RemoteInput) -> None:
+    """Make ``listener`` the request's: the exchange has the object itself, as a server's has."""
     if listener is None:
         return
     if not isinstance(listener, Listener):
         raise TypeError(f"listener must be a Listener, not {type(listener).__name__}")
     if listener.kind is ListenerKind.IP:
         return
-    known = app._listeners
-    # Below the ids of a server's listeners, which count up from 1.
-    ex.listener = next((key for key, value in known.items() if value is listener), -len(known) - 1)
-    known[ex.listener] = listener
+    ex.listener = listener
     if remote is None:
         ex.remote = (UNIX_PEER, 0)
 

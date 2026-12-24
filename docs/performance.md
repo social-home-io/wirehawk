@@ -33,7 +33,8 @@ HTTP/2 (native engine, h2load, 4 I/O threads): ~1.2M req/s.
 ## Unix domain sockets
 
 Use `request.listener` to tell whether a request arrived over IP or a
-[Unix domain socket](unix-listeners).
+[Unix domain socket](unix-listeners). Each request retains its listener so
+you can still identify it after the server restarts.
 `benchmarks/unix_listener_bench.py` measures the same server over TCP, over a
 Unix socket and over TCP while the Unix listener runs:
 

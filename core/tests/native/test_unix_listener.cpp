@@ -202,6 +202,57 @@ void test_listener_on_a_running_server() {
   CHECK(!exists(a));
 }
 
+// The tag is the listener's identity for the application: every exchange has its own listener's, also one
+// that is asked after the listener closed and another one got its path, and nothing keeps it afterwards.
+void test_tag_lives_as_long_as_its_exchanges() {
+  TempDir dir;
+  auto engine = Engine::create(2);
+  auto held = std::make_shared<Held>();
+  TestServer srv(engine, {}, [held](std::shared_ptr<Exchange> ex) { held->take(std::move(ex)); });
+  const std::string path = dir.file("a.sock");
+
+  auto first_tag = std::make_shared<const int>(1);
+  auto second_tag = std::make_shared<const int>(2);
+  std::weak_ptr<const int> first_weak = first_tag, second_weak = second_tag;
+  UnixListenSpec spec = spec_for(path);
+  spec.tag = first_tag;
+  uint32_t first = 0, second = 0;
+  CHECK(!srv.server->listen_unix(spec, first));
+  spec = {};
+  Client a(path);
+  CHECK(a.connected);
+  a.send("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+  CHECK(wait_for([&] { return held->size() == 1; }));
+  close_and_wait(*srv.server, first, 0.0);
+
+  spec = spec_for(path);
+  spec.tag = second_tag;
+  CHECK(!srv.server->listen_unix(spec, second));
+  spec = {};
+  Client b(path);
+  CHECK(b.connected);
+  b.send("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+  CHECK(wait_for([&] { return held->size() == 2; }));
+  {
+    std::lock_guard lk(held->mu);
+    CHECK(held->exchanges[0]->peer.listener_tag == first_tag);
+    CHECK(held->exchanges[1]->peer.listener_tag == second_tag);
+    CHECK(held->exchanges[0]->peer.listener != 0 && held->exchanges[1]->peer.listener != 0);
+  }
+  first_tag.reset();
+  second_tag.reset();
+  CHECK(!first_weak.expired());  // its exchange has it, though listener and connection are gone
+  CHECK(!second_weak.expired());
+  srv.stop();
+  CHECK(!first_weak.expired());
+  CHECK(!second_weak.expired());
+  {
+    std::lock_guard lk(held->mu);
+    held->exchanges.clear();
+  }
+  CHECK(wait_for([&] { return first_weak.expired() && second_weak.expired(); }));
+}
+
 void test_listener_before_start() {
   TempDir dir;
   auto engine = Engine::create(1);
@@ -598,6 +649,8 @@ void test_dropped_with_an_accept_that_waits() {
 int main() {
   std::fprintf(stderr, "[listener on a running server]\n");
   test_listener_on_a_running_server();
+  std::fprintf(stderr, "[tag lives as long as its exchanges]\n");
+  test_tag_lives_as_long_as_its_exchanges();
   std::fprintf(stderr, "[listener before start]\n");
   test_listener_before_start();
   std::fprintf(stderr, "[tcp is listener zero]\n");

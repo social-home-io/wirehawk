@@ -151,6 +151,7 @@ struct H2ServerSession::Impl {
   std::string peer_addr, local_addr;
   uint16_t peer_port = 0;
   uint32_t peer_listener = 0;  // PeerInfo::listener
+  std::shared_ptr<const void> peer_listener_tag;  // PeerInfo::listener_tag
 
   std::unordered_map<int32_t, std::unique_ptr<SStream>> streams;
   std::vector<std::function<void()>> pending;

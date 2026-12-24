@@ -401,16 +401,20 @@ class Server:
                 "(not from a startup hook, which runs before the server listens)"
             )
         path = str(config.path)
+        # The native listener gets the object before it accepts (the call releases the GIL, and a client may
+        # be served before it returns) and hands it to its requests: Request.listener. `native_id` only
+        # names the listener to this native server, for _stop_unix(); the next server counts from 1 again.
+        listener = Listener(kind=ListenerKind.UNIX, path=path)
         try:
-            native_id = native.listen_unix(path, config.mode, config._group_id(), config.backlog)
+            native_id = native.listen_unix(path, config.mode, config._group_id(), config.backlog, listener)
         except ConnectionClosedError:  # stopped meanwhile
             raise RuntimeError("server is not running") from None
-        listener = Listener(kind=ListenerKind.UNIX, path=path)
-        self.app._listeners[native_id] = listener
         with self._unix_lock:
-            self._unix[native_id] = listener
-            # A stop() that began meanwhile closed the socket and may have forgotten the listeners before this one.
-            stopped = self._native is not native and self._unix.pop(native_id, None) is not None
+            # A stop() that began meanwhile closed the socket already. Its listeners are not this server's any
+            # more, and `native_id` may be the one of a listener that a server started since has.
+            stopped = self._native is not native
+            if not stopped:
+                self._unix[native_id] = listener
         if stopped:
             raise RuntimeError("server is not running")
         log.info("listening on %s", listener)
@@ -422,8 +426,9 @@ class Server:
             grace = self.config.timeouts.shutdown_grace
         elif isinstance(grace, bool) or not isinstance(grace, (int, float)) or not 0 <= grace < math.inf:
             raise ValueError(f"grace must be a finite number of seconds >= 0, got {grace!r}")
-        native = self._native
         with self._unix_lock:
+            # Together: the ids are those of this native server only.
+            native = self._native
             native_id = next((key for key, value in self._unix.items() if value is listener), None)
             if native_id is not None:
                 del self._unix[native_id]

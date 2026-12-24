@@ -49,13 +49,16 @@ class Transport : public ByteStream, public std::enable_shared_from_this<Transpo
   // The connection came in on the Unix domain socket listener `listener`
   // (UnixListenSpec). The socket has no IP address then: remote_address() is
   // kUnixPeerAddress, remote_port() 0 and local_address() empty.
-  void set_unix_listener(uint32_t listener) noexcept {
+  // `tag` is the listener's UnixListenSpec::tag, for PeerInfo::listener_tag.
+  void set_unix_listener(uint32_t listener, std::shared_ptr<const void> tag = nullptr) noexcept {
     unix_ = true;
     listener_ = listener;
+    listener_tag_ = std::move(tag);
   }
   bool is_unix() const noexcept { return unix_; }
   // The id of the listener that accepted the connection; 0: an IP listener (or a client's connection).
   uint32_t listener() const noexcept { return listener_; }
+  const std::shared_ptr<const void>& listener_tag() const noexcept { return listener_tag_; }
 
   // Called on the I/O thread whenever a write in flight moves bytes, so a
   // write timeout can bound a stall rather than the whole write.
@@ -106,6 +109,7 @@ class Transport : public ByteStream, public std::enable_shared_from_this<Transpo
   const std::optional<tcp::endpoint> peer_;
   std::shared_ptr<Progress> progress_;
   uint32_t listener_ = 0;
+  std::shared_ptr<const void> listener_tag_;
   bool unix_ = false;
 };
 

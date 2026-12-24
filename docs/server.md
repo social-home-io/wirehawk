@@ -555,6 +555,11 @@ proxy setting changes it. For a Unix listener it is the very object that
 `start_unix_listener()` returned, so `request.listener is local` is true for
 its requests only. `request.listener.kind` is `ListenerKind.UNIX` or
 `ListenerKind.IP` (TCP and QUIC), and `request.listener.path` the socket file.
+A request has its listener from the first one on, which may arrive before
+`start_unix_listener()` returned, and keeps it for as long as the request
+object lives: also after the listener stopped, after the server restarted and
+when a new listener took over the path. Compare with `is`: two listeners on
+the same path are equal, but not the same.
 wirehawk only reports the listener: whether a request is allowed stays your
 application's decision, and a Unix listener skips no check. Authentication,
 `networks`, CORS and the limits apply as on TCP.
@@ -581,8 +586,12 @@ is in place before the first connection is possible.
 |---|---|---|
 | `path` | required | The socket file, as an absolute path of at most about 100 bytes. The directory must exist. |
 | `mode` | `0o600` | Permission bits. Connecting needs write permission: `0o600` is the server's user only, `0o660` adds `group`, `0o666` is everybody who can reach the directory. |
-| `group` | `None` | A group name or id that gets the file. The process must be a member of it, or root. `None` keeps the process's group. |
-| `backlog` | `1024` | As for `ListenConfig`. |
+| `group` | `None` | A group name (`str`) or id (`int`) that gets the file. The process must be a member of it, or root. `None` keeps the process's group. |
+| `backlog` | `1024` | How many connections may wait to be accepted: an `int` from 1 to 2147483647. The system caps it. |
+
+A value of the wrong type or out of range raises `TypeError` or `ValueError`
+when the `UnixListenConfig` is made, before any socket is touched. Only a
+group name the system does not know is found when the listener starts.
 
 Put the socket in a directory that only the service can write to, such as a
 `RuntimeDirectory=` of systemd: whoever can write to the directory can replace
