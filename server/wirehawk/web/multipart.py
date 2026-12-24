@@ -53,8 +53,9 @@ class MultipartError(HTTPBadRequest, ValueError):
 
 
 #: The usual form: a media type and at most one parameter, without quotes, comments or RFC 2231 encoding.
+#: Possessive (``++``): a long value that isn't one costs no more for the expression.
 _PLAIN_CONTENT_TYPE: Final = re.compile(
-    r"([A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+)(?:; ?([A-Za-z0-9_-]+)=([A-Za-z0-9_.:+-]+))?"
+    r"([A-Za-z0-9!#$&^_.+-]++/[A-Za-z0-9!#$&^_.+-]++)(?:; ?([A-Za-z0-9_-]++)=([A-Za-z0-9_.:+-]++))?"
 )
 
 
