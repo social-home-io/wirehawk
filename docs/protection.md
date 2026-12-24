@@ -85,7 +85,8 @@ describe the connection to the proxy. For the address clients use, see the
 
 Behind a proxy that ends TLS, `request.url` may be `http://10.0.0.5:8080/x`,
 while the client asked for `https://app.example/x`. For absolute links and
-redirects, use:
+redirects, use the properties below. The
+[same-origin check of WebSockets](websocket-origins) uses them, too.
 
 | | |
 | --- | --- |

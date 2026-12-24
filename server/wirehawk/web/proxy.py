@@ -170,7 +170,7 @@ class ProxyResponse(StreamResponse):
     * ``timeout``: as in the client's methods; by default the client's.
     * ``websocket``: limits, pings and compression of both sides of a
       WebSocket; by default those of the application's and the client's
-      configuration. Without ``allowed_origins`` the application's apply.
+      configuration. Without ``allowed_origins`` or ``require_origin`` the application's apply.
 
     ``X-Forwarded-For``, ``X-Forwarded-Host`` and ``X-Forwarded-Proto`` are
     set. What a client claims in them counts only if it is one of
