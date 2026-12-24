@@ -27,6 +27,7 @@ from typing import Any
 import pytest
 from wirehawk import ConnectionClosedError, WebSocketClosed, WebSocketError, WirehawkError
 from wirehawk.client import AsyncClient, ClientConfig, ConnectionPool, SyncClient
+from wirehawk.client.config import TLSContextCache
 from wirehawk.web import Application, AsyncRequest, ServerTimeouts, SyncRequest, WebSocketConfig, WSMsgType
 from wirehawk.websocket import WebSocket, validate_close
 
@@ -1610,18 +1611,87 @@ async def test_a_finalizer_may_close_the_pool_while_it_is_first_used_async(serve
         assert not pool._groups and not len(pool._tls_contexts)
 
 
-def test_a_finalizer_may_use_the_pool_while_it_is_first_used(serve, monkeypatch):
+def test_a_finalizer_may_use_the_pool_while_it_is_first_used_sync(serve, monkeypatch):
     with serve(ending_app()) as srv, SyncClient(config=CFG) as c:
         closing_while_built(monkeypatch, lambda: c.get(srv.url()))
         c.get(srv.url())
         assert len(c._pool._groups) == 1
 
 
+async def test_a_finalizer_may_use_the_pool_while_it_is_first_used_async(serve, monkeypatch):
+    with serve(ending_app()) as srv:
+        pool = ConnectionPool(CFG)
+        async with AsyncClient(config=CFG, pool=pool) as c:
+            with SyncClient(config=CFG, pool=pool) as other:
+                closing_while_built(monkeypatch, lambda: other.get(srv.url()))
+                await c.get(srv.url())
+            assert len(pool._groups) == 1
+        pool.close()
+
+
+class Context:
+    """Stands in for a TLS context; the garbage collector may run when its key log ends."""
+
+    def __init__(self, on_stop=lambda: None):
+        self.on_stop, self.stopped = on_stop, 0
+
+    def _stop_keylog(self):
+        self.stopped += 1
+        self.on_stop()
+
+
+@pytest.mark.parametrize("shared", [False, True], ids=["client", "pool"])
+def test_a_finalizer_may_close_the_pool_while_it_is_closed_sync(serve, shared):
+    with serve(ending_app()) as srv:
+        pool = ConnectionPool(CFG) if shared else None
+        c = SyncClient(config=CFG, pool=pool)
+        c.get(srv.url())
+        close = pool.close if pool else c.close
+        contexts = [Context(close), Context()]
+        c._pool._tls_contexts._contexts.update(enumerate(contexts))
+        close()
+        assert [context.stopped for context in contexts] == [1, 1]
+        assert not c._pool._groups and not len(c._pool._tls_contexts)
+        c.close()
+
+
+async def test_a_finalizer_may_close_the_pool_while_it_is_closed_async(serve):
+    with serve(ending_app()) as srv:
+        c = AsyncClient(config=CFG)
+        await c.get(srv.url())
+        contexts = [Context(c._pool.close), Context()]
+        c._pool._tls_contexts._contexts.update(enumerate(contexts))
+        await c.close()
+        assert [context.stopped for context in contexts] == [1, 1]
+        assert not c._pool._groups and not len(c._pool._tls_contexts)
+
+
+def test_a_finalizer_may_use_the_pool_while_a_tls_context_is_built():
+    """Its context is the one the cache keeps: clear() has to reach every context in use."""
+    made = []
+
+    class Config:
+        def build(self, **kwargs):
+            if not made:
+                made.append(None)
+                assert cache.get(["h2"]) is made[1]
+            made.append(Context())
+            return made[-1]
+
+    cache = TLSContextCache(Config())
+    assert cache.get(["h2"]) is made[1]
+    assert [context.stopped for context in made[1:]] == [0, 1]
+    cache.clear()
+    assert [context.stopped for context in made[1:]] == [1, 1]
+
+
 def test_closed_right_after_abort_sync(serve):
     with serve(ending_app()) as srv, SyncClient(config=CFG) as c:
         ws = c.websocket(ws_url(srv, "/echo"))
+        assert (ws.close_code, ws.close_reason) == (None, None)
         ws.abort()
         assert ws.closed
+        assert (ws.close_code, ws.close_reason) == (1006, "")
         assert ws.receive(5).type is WSMsgType.CLOSE
 
 
@@ -1629,9 +1699,23 @@ async def test_closed_right_after_abort_async(serve):
     with serve(ending_app()) as srv:
         async with AsyncClient(config=CFG) as c:
             ws = await c.websocket(ws_url(srv, "/echo"))
+            assert (ws.close_code, ws.close_reason) == (None, None)
             ws.abort()
             assert ws.closed
+            assert (ws.close_code, ws.close_reason) == (1006, "")
             assert (await ws.receive(5)).type is WSMsgType.CLOSE
+
+
+@pytest.mark.filterwarnings("ignore:unclosed")
+async def test_closed_right_after_its_client_is_finalized(serve):
+    with serve(ending_app()) as srv:
+        sync, client = SyncClient(config=CFG), AsyncClient(config=CFG)
+        sockets = [sync.websocket(ws_url(srv, "/echo")), await client.websocket(ws_url(srv, "/echo"))]
+        for c in (sync, client):
+            c._abort_sockets()
+        assert [ws.closed for ws in sockets] == [True, True]
+        sync.close()
+        await client.close()
 
 
 def test_a_fork_child_starts_with_an_empty_registry():

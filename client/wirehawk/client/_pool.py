@@ -192,9 +192,9 @@ class ConnectionPool:
                 # context (connections shutting down, a kept WebSocket or traceback), and drops the key
                 # material of the unused ones. Not for borrowers, nor at exit: the pool goes on there.
                 self._tls_contexts.clear()
-            groups = list(self._groups.values())
-            self._groups.clear()
-            return groups
+            empty: dict[str | None, PoolGroup] = {}
+            groups, self._groups = self._groups, empty
+            return list(groups.values())
 
     def close(self) -> None:
         """Reject new work and schedule native shutdown. Safe on the event loop."""

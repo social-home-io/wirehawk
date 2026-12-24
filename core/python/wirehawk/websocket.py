@@ -211,7 +211,8 @@ class WebSocketConfig:
     #: ``:443`` for https are ignored on both sides). A handshake whose
     #: ``Origin`` header names another origin is refused with 403; requests
     #: without ``Origin`` (non-browser clients) are accepted. ``{"*"}`` allows
-    #: every origin. ``None`` (the default) does so in ``ServerConfig``, and in
+    #: every origin; there are no other patterns. Write a non-ASCII host as
+    #: browsers send it (``xn--...``). ``None`` (the default) does so in ``ServerConfig``, and in
     #: the config of one WebSocket it means what ``ServerConfig`` says.
     #: Browsers send cookies with cross-site WebSocket handshakes, so
     #: cookie-authenticated endpoints must set this or check
@@ -324,14 +325,15 @@ class WebSocket:
         """The close code (the peer's once its close frame arrived); ``None`` while open."""
         if self._closed_msg is not None:
             return self._closed_msg.close_code
-        return self._native.close_code or None
+        return self._native.close_code or (1006 if self._aborted else None)
 
     @property
     def close_reason(self) -> str | None:
         """The close reason matching ``close_code`` (the peer's, ours, or the failure); ``None`` while open."""
         if self._closed_msg is not None:
             return self._closed_msg.reason
-        return self._native.close_reason
+        reason = self._native.close_reason
+        return "" if reason is None and self._aborted else reason
 
     def exception(self) -> BaseException | None:
         """The error that ended or disturbed the session, or ``None``.

@@ -270,7 +270,8 @@ class TLSContextCache:
     Building a context loads the CA store and key material, so a client
     shares its contexts between all of its pools (one per proxy) instead of
     building two or three per pool. Not thread-safe: the client fills and
-    clears it while holding its pool lock.
+    clears it while holding its pool lock. A finalizer that the garbage
+    collector runs in the thread that holds it may do so in between, though.
     """
 
     __slots__ = ("_contexts", "tls")
@@ -283,7 +284,10 @@ class TLSContextCache:
         key = (tuple(alpn), quic)
         ctx = self._contexts.get(key)
         if ctx is None:
-            ctx = self._contexts[key] = self.tls.build(server=False, alpn=alpn, quic=quic)
+            built = self.tls.build(server=False, alpn=alpn, quic=quic)
+            ctx = self._contexts.setdefault(key, built)
+            if ctx is not built:  # a finalizer was first: clear() wouldn't reach this one
+                built._stop_keylog()
         return ctx
 
     def clear(self) -> None:
@@ -294,9 +298,10 @@ class TLSContextCache:
         it logs nothing any more and has closed its ``keylog_file``. A
         handshake that is still running may therefore not be logged.
         """
-        for context in self._contexts.values():
+        empty: dict[tuple[tuple[str, ...], bool], _core.TlsContext] = {}
+        contexts, self._contexts = self._contexts, empty
+        for context in contexts.values():
             context._stop_keylog()
-        self._contexts.clear()
 
     def __len__(self) -> int:
         return len(self._contexts)
