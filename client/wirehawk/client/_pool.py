@@ -94,6 +94,8 @@ class PoolGroup:
         for pool in pools:
             shortage, load = pool.shortage(scheme, host, port, alone), pool.load
             if pool is first and load < spill and shortage < _Shortage.EVICTS:
+                if shortage == _Shortage.NONE:
+                    return first  # nothing can be better
                 load = 0  # light use stays there
             cost = (max(shortage, _Shortage.EVICTS), shortage * spill + load)
             if cost < least:
