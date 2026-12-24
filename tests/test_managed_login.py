@@ -139,11 +139,13 @@ def counted(protection: LoginProtection, account: Hashable = "ada") -> tuple[int
     )
 
 
-def make_auth(form: Form, verify: Callable[..., Any], hook: Callable[..., Any] | None = identify) -> AuthConfig[str]:
+def make_auth(
+    form: Form, verify: Callable[..., Any], hook: Callable[..., Any] | None = identify, challenges: Any = (CHALLENGE,)
+) -> AuthConfig[str]:
     authorize: Callable[..., Any] = allow
     if form.async_auth:
         verify, authorize = as_async(verify), as_async(authorize)
-    return AuthConfig(principal=USER, verify=verify, authorize=authorize, challenges=[CHALLENGE], identify=hook)
+    return AuthConfig(principal=USER, verify=verify, authorize=authorize, challenges=challenges, identify=hook)
 
 
 def make_app(
@@ -154,7 +156,8 @@ def make_app(
     **options: Any,
 ) -> Application:
     config = ServerConfig(execution=ExecutionConfig(mode=form.mode))
-    app = Application(config=config, auth=make_auth(form, verify, hook), login_protection=protection, **options)
+    auth = make_auth(form, verify, hook, options.pop("challenges", (CHALLENGE,)))
+    app = Application(config=config, auth=auth, login_protection=protection, **options)
     add(app, form, "GET", "/")
     add(app, form, "GET", "/admin", permissions=["admin"])
     return app
@@ -195,6 +198,47 @@ def test_missing_credentials_are_no_attempt(serve, form):
     assert verify.calls == 0
     assert counted(protection, "") == (0, 0, 0)
     assert reasons(events) == ["authentication denied unauthenticated"] * 9
+
+
+@forms
+def test_challenges_made_for_the_request_follow_the_count(serve, form):
+    events: list[SecurityEvent] = []
+    seen: list[tuple[str, tuple[int, int, int]]] = []
+    protection, verify = protect(), Verifier()
+
+    def challenges(request: Request) -> list[str]:
+        seen.append((request.path_qs, counted(protection)))
+        if "down" in request.query:
+            raise OSError("metadata down")
+        return [f'Bearer realm="{request.raw_path}"']
+
+    app = make_app(form, protection, verify, challenges=challenges, on_security_event=events.append)
+    with serve(app, mode=form.mode) as srv, SyncClient(config=CFG) as c:
+        # Nothing presented: no guess, and verify is not asked.
+        r = c.get(srv.url() + "/")
+        assert (r.status_code, r.headers.get_all("www-authenticate")) == (401, ['Bearer realm="/"'])
+        assert (verify.calls, counted(protection)) == (0, (0, 0, 0))
+        # Rejected: the failure is counted before the challenge is made, so one that fails can't undo it.
+        r = c.get(srv.url() + "/admin", headers=bearer("ada.wrong"))
+        assert (r.status_code, r.headers.get_all("www-authenticate")) == (401, ['Bearer realm="/admin"'])
+        r = c.get(srv.url() + "/?down=1", headers=bearer("ada.wrong"))
+        assert r.status_code == 500 and "www-authenticate" not in r.headers
+        assert counted(protection) == (2, 2, 2)
+        # A 401 of verify itself and a principal need none.
+        r = c.get(srv.url() + "/", headers=bearer("ada.expired"))
+        assert r.headers.get_all("www-authenticate") == ['Bearer error="invalid_token"']
+        assert c.get(srv.url() + "/", headers=bearer("ada.right")).text == "ada"
+    assert seen == [("/", (0, 0, 0)), ("/admin", (1, 1, 1)), ("/?down=1", (2, 2, 2))]
+    assert reasons(events) == [
+        "authentication denied unauthenticated",
+        "authentication denied login_failed",
+        "authentication denied unauthenticated",
+        "authentication denied login_failed",
+        "authentication error check_failed",
+        "authentication denied unauthenticated",
+        "authentication allowed login_succeeded",
+        "authentication allowed verified",
+    ]
 
 
 @forms

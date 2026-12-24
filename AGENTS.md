@@ -58,6 +58,10 @@ streaming and context-manager behaviour.
   underscore), so they never count as public API.
 - Callbacks (lifecycle hooks, event hooks, `on_response_prepare` and the like) accept
   `async def` in the async form and plain `def` in the sync form.
+- The exception is a callback of the route guard that only reads the request and must
+  not wait (`AuthConfig.identify`, a function as `AuthConfig.challenges`). It is one plain
+  `def` that takes the `Request` base, serves both forms and runs where `verify` runs.
+  Refuse `async def` at setup with a `TypeError` that says where awaiting belongs.
 - Pairs:
 
   | Area | Base | Async | Sync |
@@ -106,6 +110,12 @@ operate them in production. Apply the points below where they fit the change.
   with several workers or during a restart. Decide what happens when something it depends
   on is slow, full or unavailable, and make failures visible to operators.
 - Show realistic examples that users can adapt for production.
+- Check what an application callback returns for a response header or a security decision
+  each time it is used, as strictly as the same value given at setup. Fail closed: a 500
+  that is logged, never a response without the header or a request that is let through.
+  When an example builds such a value from the request, take the origin from
+  `request.public_origin` and encode what the client sent (see "Challenges that depend on
+  the request" in `docs/authentication.md`).
 
 ## Typed data
 

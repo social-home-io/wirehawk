@@ -8,6 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import pytest
 import wirehawk
@@ -28,6 +29,7 @@ from wirehawk.web import (
     Response,
     Route,
     RouteTableDef,
+    SecurityEvent,
     ServerConfig,
     StreamResponse,
     SyncRequest,
@@ -90,11 +92,14 @@ def allow(request: Request, user: User, permissions: frozenset[str]) -> bool:
 
 
 def make_auth(
-    form: Form, verify: Callable[..., Any] = verify_user, authorize: Callable[..., Any] | None = allow
+    form: Form,
+    verify: Callable[..., Any] = verify_user,
+    authorize: Callable[..., Any] | None = allow,
+    challenges: Any = (CHALLENGE,),
 ) -> AuthConfig[User]:
     if form.async_auth:
         verify, authorize = as_async(verify), authorize and as_async(authorize)
-    return AuthConfig(principal=USER, verify=verify, authorize=authorize, challenges=[CHALLENGE])
+    return AuthConfig(principal=USER, verify=verify, authorize=authorize, challenges=challenges)
 
 
 def make_app(form: Form, auth: AuthConfig[Any] | None = None, **options: Any) -> Application:
@@ -301,6 +306,106 @@ def test_the_callables_answer_themselves(serve, form):
 
 async def _coroutine() -> User:  # pragma: no cover - never awaited
     return USERS["ann"]
+
+
+def metadata_challenge(request: Request) -> list[str]:
+    """RFC 9728: where the client finds the metadata of the resource it asked for."""
+    metadata = f"{request.public_origin}/.well-known/oauth-protected-resource{quote(request.path)}"
+    return [f'Bearer resource_metadata="{metadata}"', "Basic"]
+
+
+@forms
+def test_challenges_are_made_for_the_request(serve, form):
+    calls: list[tuple[str, bool]] = []
+    main = threading.main_thread()
+
+    def verify(request: Request) -> User | None:
+        if "x-expired" in request.headers:
+            raise HTTPUnauthorized(headers={"WWW-Authenticate": 'Bearer error="invalid_token"'})
+        return verify_user(request)
+
+    def challenges(request: Request) -> list[str]:
+        calls.append((request.raw_path, threading.current_thread() is main))
+        return metadata_challenge(request)
+
+    app = make_app(form, make_auth(form, verify, challenges=challenges))
+    add(app, form, "GET", "/files/{name}")
+    add(app, form, "GET", "/admin", permissions=["admin"])
+    add(app, form, "GET", "/health", public=True)
+    well_known = APP + "/.well-known/oauth-protected-resource"
+    with serve(app, mode=form.mode, public_origin=APP) as srv, SyncClient(config=CFG) as c:
+        # The origin is the configured one, whatever Host says, and the path can't end the quoted string.
+        for headers in ({}, {"X-Test-User": "eve"}, {"Host": "evil.example"}):
+            r = c.get(srv.url() + '/files/a%20"b%22%5C%0D%0A%C3%A9', headers=headers)
+            assert r.status_code == 401
+            assert r.headers.get_all("www-authenticate") == [
+                f'Bearer resource_metadata="{well_known}/files/a%20%22b%22%5C%0D%0A%C3%A9"',
+                "Basic",
+            ]
+        made = c.get(srv.url() + "/admin").headers.get_all("www-authenticate")
+        assert made == [f'Bearer resource_metadata="{well_known}/admin"', "Basic"]
+        assert len(calls) == 4
+        # It runs where verify runs, and for no other answer.
+        assert {on_main for _, on_main in calls} == {False}
+        assert c.get(srv.url() + "/files/x", headers=ANN).text == "ann"
+        assert c.get(srv.url() + "/admin", headers=ANN).status_code == 403
+        assert c.get(srv.url() + "/health").text == "anonymous"
+        assert c.get(srv.url() + "/missing").status_code == 404
+        r = c.get(srv.url() + "/files/x", headers={"X-Expired": "1"})
+        assert r.headers.get_all("www-authenticate") == ['Bearer error="invalid_token"']
+    assert len(calls) == 4
+
+
+@forms
+@pytest.mark.parametrize(
+    "result",
+    [None, [], "Bearer", [b"Bearer"], ["Bearer\r\nX: y"], ['realm="x"'], ["Bearer é"], iter(["Bearer"]), _coroutine],
+    ids=["none", "empty", "str", "bytes", "crlf", "no-scheme", "non-ascii", "iterator", "coro"],
+)
+def test_what_is_no_challenge_fails_closed(serve, form, result, caplog):
+    events: list[SecurityEvent] = []
+    auth = make_auth(form, challenges=lambda request: result() if callable(result) else result)
+    app = make_app(form, auth, on_security_event=events.append)
+    add(app, form, "GET", "/")
+    with serve(app, mode=form.mode) as srv, SyncClient(config=CFG) as c:
+        r = c.get(srv.url() + "/")
+        assert r.status_code == 500 and "www-authenticate" not in r.headers
+        assert c.get(srv.url() + "/", headers=ANN).text == "ann"
+    assert "AuthConfig.challenges" in caplog.text
+    assert [f"{event.kind} {event.outcome} {event.reason}" for event in events] == [
+        "authentication error check_failed",
+        "authentication allowed verified",
+    ]
+
+
+@forms
+def test_a_challenge_function_answers_itself(serve, form):
+    events: list[SecurityEvent] = []
+
+    def challenges(request: Request) -> list[str]:
+        match request.query.get("as"):
+            case "401":
+                raise HTTPUnauthorized(headers={"WWW-Authenticate": 'Bearer error="invalid_request"'})
+            case "403":
+                raise HTTPForbidden(text="not from here")
+        raise RuntimeError("metadata down")
+
+    app = make_app(form, make_auth(form, challenges=challenges), on_security_event=events.append)
+    add(app, form, "GET", "/")
+    with serve(app, mode=form.mode) as srv, SyncClient(config=CFG) as c:
+        r = c.get(srv.url() + "/?as=401")
+        assert (r.status_code, r.headers.get_all("www-authenticate")) == (401, ['Bearer error="invalid_request"'])
+        r = c.get(srv.url() + "/?as=403")
+        assert (r.status_code, r.text) == (403, "not from here")
+        r = c.get(srv.url() + "/")
+        assert r.status_code == 500 and "metadata" not in r.text and "www-authenticate" not in r.headers
+        assert c.get(srv.url() + "/", headers=ANN).text == "ann"
+    assert [f"{event.kind} {event.outcome} {event.reason}" for event in events] == [
+        "authentication denied unauthenticated",
+        "authentication denied refused",
+        "authentication error check_failed",
+        "authentication allowed verified",
+    ]
 
 
 @forms
@@ -511,9 +616,15 @@ def test_config_is_checked():
         ("challenges", ["Bearer\r\nX: y"], ValueError),
         ("challenges", ['realm="x"'], ValueError),
         ("challenges", ["Bearer é"], ValueError),
+        ("challenges", None, TypeError),
+        ("challenges", as_async(metadata_challenge), TypeError),  # a plain def, also next to an async verify
+        ("challenges", functools.partial(as_async(metadata_challenge)), TypeError),
     ):
         with pytest.raises(error, match=field):
             AuthConfig(**base | {field: value})
+    for verify in (verify_user, as_async(verify_user)):
+        made = AuthConfig(principal=USER, verify=verify, challenges=metadata_challenge)
+        assert made.challenges is metadata_challenge
     assert Application().auth is None
     assert Application(auth=config).auth is config
     with pytest.raises(TypeError, match="AuthConfig"):

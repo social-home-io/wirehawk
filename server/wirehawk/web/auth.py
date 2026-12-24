@@ -91,8 +91,12 @@ class AuthConfig[P]:
     principal: RequestKey[P]
     #: Returns who makes the request, or ``None`` without valid credentials (answered with 401).
     verify: Callable[[AsyncRequest], Awaitable[P | None]] | Callable[[SyncRequest], P | None]
-    #: ``WWW-Authenticate`` values of the 401, such as ``'Bearer realm="api"'``.
-    challenges: Collection[str]
+    #: ``WWW-Authenticate`` values of the 401, such as ``'Bearer realm="api"'``: at least one. Or a
+    #: plain ``def`` that returns them for the request it is called with, if they differ between
+    #: requests. It is called for each 401 of the guard, where :attr:`verify` runs, and only
+    #: reads the request. What it returns is checked like fixed values. Whatever it raises is the
+    #: answer instead: an HTTP error as it is, anything else as a 500.
+    challenges: Collection[str] | Callable[[Request], Collection[str]]
     #: Whether the principal has the route's ``permissions`` (``False``: 403).
     #: Called only for routes that have some, which need it.
     authorize: (
@@ -130,17 +134,13 @@ class AuthConfig[P]:
                     "identify must be a plain def, also next to an async def verify: it only reads what the "
                     "request presents, and whatever needs await belongs in verify"
                 )
-        challenges = self.challenges
-        if isinstance(challenges, (str, bytes)) or not isinstance(challenges, Collection):
-            raise TypeError(f"challenges must be a collection of strings, got {type(challenges).__name__}")
-        if not challenges:
-            raise ValueError("challenges must not be empty: a 401 response needs a WWW-Authenticate header")
-        for challenge in challenges:
-            if not isinstance(challenge, str):
-                raise TypeError(f"challenges: expected a string, got {type(challenge).__name__}")
-            if not is_token(challenge.partition(" ")[0]) or not valid_field_value(challenge, ascii_only=True):
-                raise ValueError(f"challenges: {challenge!r} is not a scheme with optional parameters")
-        object.__setattr__(self, "challenges", tuple(challenges))
+        if not callable(self.challenges):
+            object.__setattr__(self, "challenges", _check_challenges("challenges", self.challenges))
+        elif is_async_callable(self.challenges):
+            raise TypeError(
+                "challenges must be a plain def, also next to an async def verify: it only reads the request, "
+                "and whatever needs await belongs in verify"
+            )
 
     async def _check_async(self, request: AsyncRequest, permissions: frozenset[str]) -> None:
         """Let ``request`` pass with its principal stored, or raise."""
@@ -189,7 +189,7 @@ class AuthConfig[P]:
         """The attempt to verify what ``request`` presents in; a 401 if that is nothing."""
         credentials = cast("Callable[[Request], LoginCredentials | None]", self.identify)(request)
         if credentials is None:
-            raise self._unauthorized()
+            raise self._unauthorized(request)
         if not isinstance(credentials, LoginCredentials):
             raise _wrong_result("identify", credentials, "LoginCredentials or None")
         attempt = request.login_attempt(credentials.account)
@@ -200,24 +200,45 @@ class AuthConfig[P]:
         """Report what ``verify`` returned. What is neither a principal nor ``None`` raises, and counts as neither."""
         if principal is None:
             attempt.failed()
-            raise self._unauthorized()
+            raise self._unauthorized(request)
         principal = self._accept(request, principal)
         attempt.succeeded()
         return principal
 
-    def _unauthorized(self) -> HTTPUnauthorized:
-        return HTTPUnauthorized(headers=[("WWW-Authenticate", challenge) for challenge in self.challenges])
+    def _unauthorized(self, request: Request) -> HTTPUnauthorized:
+        """The 401 of the guard for ``request``. The values of a function are checked: none may leave unchecked."""
+        challenges = self.challenges
+        if not isinstance(challenges, tuple):
+            made = cast("Callable[[Request], Collection[str]]", challenges)(request)
+            if inspect.isawaitable(made):
+                raise _wrong_result("challenges", made, "a collection of strings")
+            challenges = _check_challenges("the result of AuthConfig.challenges", made)
+        return HTTPUnauthorized(headers=[("WWW-Authenticate", challenge) for challenge in challenges])
 
     def _accept(self, request: Request, principal: P | None) -> P:
         from .response import StreamResponse  # import cycle
 
         if principal is None:
-            raise self._unauthorized()
+            raise self._unauthorized(request)
         # Mistakes that would let everybody in: a forgotten await, or an error or a verdict instead of a principal.
         if isinstance(principal, (bool, HTTPException, StreamResponse)) or inspect.isawaitable(principal):
             raise _wrong_result("verify", principal, "the principal or None")
         request[self.principal] = principal
         return principal
+
+
+def _check_challenges(name: str, challenges: object) -> tuple[str, ...]:
+    """Validate ``WWW-Authenticate`` values, fixed ones or those made for a request; returns them."""
+    if isinstance(challenges, (str, bytes)) or not isinstance(challenges, Collection):
+        raise TypeError(f"{name} must be a collection of strings, got {type(challenges).__name__}")
+    if not challenges:
+        raise ValueError(f"{name} must not be empty: a 401 response needs a WWW-Authenticate header")
+    for challenge in challenges:
+        if not isinstance(challenge, str):
+            raise TypeError(f"{name}: expected a string, got {type(challenge).__name__}")
+        if not is_token(challenge.partition(" ")[0]) or not valid_field_value(challenge, ascii_only=True):
+            raise ValueError(f"{name}: {challenge!r} is not a scheme with optional parameters")
+    return tuple(challenges)
 
 
 def _require(allowed: object) -> None:

@@ -127,7 +127,7 @@ an `AuthConfig`, no route needs a login. To share a single resource without one,
 | `principal` | The [`RequestKey`](requests.md) under which handlers find what `verify` returned: `request[USER]` |
 | `verify` | `verify(request)` returns the principal, or `None` without valid credentials |
 | `authorize` | `authorize(request, principal, permissions)` returns `True` or `False`. Needed once a route has `permissions`, and only called for those. |
-| `challenges` | The `WWW-Authenticate` values of a 401 response, which has to have at least one. Each names a scheme, such as `Bearer` or `Basic realm="files"`. |
+| `challenges` | The `WWW-Authenticate` values of a 401 response, which has to have at least one. Each names a scheme, such as `Bearer` or `Basic realm="files"`. Or a function that [returns them for a request](request-challenges). |
 | `identify` | Optional. `identify(request)` says what the request presents before `verify` looks at it, and wirehawk [limits wrong guesses](limiting-guesses) around `verify`. Without it, nothing is counted unless `verify` does it. |
 
 ## Routes
@@ -154,6 +154,133 @@ Every route decorator, `app.websocket()`, `add_route()`, `add_view()` and
 
 A server doesn't start if a route has `permissions` that nobody would check, because
 the application has no `AuthConfig` or it has no `authorize`.
+
+(request-challenges)=
+## Challenges that depend on the request
+
+`challenges` can be a function instead of fixed values: `challenges(request)` returns
+the `WWW-Authenticate` values for the request it is called with. Use it when a value
+names the resource that was asked for. With OAuth, a 401 tells the client where the
+metadata of the protected resource is (`resource_metadata`,
+[RFC 9728](https://www.rfc-editor.org/rfc/rfc9728)): the well-known path, followed by
+the path of the resource.
+
+::::{tab-set}
+:::{tab-item} Async
+:sync: async
+
+```python
+from urllib.parse import quote
+
+from wirehawk.web import Application, AsyncRequest, AuthConfig, Request, Response, ServerConfig, json_response
+
+WELL_KNOWN = "/.well-known/oauth-protected-resource"
+
+
+async def verify(request: AsyncRequest) -> User | None:
+    scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+    if scheme.lower() != "bearer":
+        return None
+    return await find_user_by_token(token)  # yours: None if the token is not valid
+
+
+def challenges(request: Request) -> list[str]:
+    metadata = request.public_origin + WELL_KNOWN + quote(request.path)
+    return [f'Bearer resource_metadata="{metadata}"']
+
+
+app = Application(
+    config=ServerConfig(public_origin="https://api.example"),
+    auth=AuthConfig(principal=USER, verify=verify, challenges=challenges),
+)
+
+
+@app.get(WELL_KNOWN + "/{resource:.+}", public=True)
+async def resource_metadata(request: AsyncRequest) -> Response:
+    resource = f"{request.public_origin}/{quote(request.match_info['resource'])}"
+    return json_response({"resource": resource, "authorization_servers": ["https://login.example"]})
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from urllib.parse import quote
+
+from wirehawk.web import Application, SyncRequest, AuthConfig, Request, Response, ServerConfig, json_response
+
+WELL_KNOWN = "/.well-known/oauth-protected-resource"
+
+
+def verify(request: SyncRequest) -> User | None:
+    scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+    if scheme.lower() != "bearer":
+        return None
+    return find_user_by_token(token)  # yours: None if the token is not valid
+
+
+def challenges(request: Request) -> list[str]:
+    metadata = request.public_origin + WELL_KNOWN + quote(request.path)
+    return [f'Bearer resource_metadata="{metadata}"']
+
+
+app = Application(
+    config=ServerConfig(public_origin="https://api.example"),
+    auth=AuthConfig(principal=USER, verify=verify, challenges=challenges),
+)
+
+
+@app.get(WELL_KNOWN + "/{resource:.+}", public=True)
+def resource_metadata(request: SyncRequest) -> Response:
+    resource = f"{request.public_origin}/{quote(request.match_info['resource'])}"
+    return json_response({"resource": resource, "authorization_servers": ["https://login.example"]})
+```
+
+:::
+::::
+
+`GET /files/a%20b` without a token is answered with:
+
+```text
+HTTP/1.1 401 Unauthorized
+WWW-Authenticate: Bearer resource_metadata="https://api.example/.well-known/oauth-protected-resource/files/a%20b"
+```
+
+The function builds a header from what a client sent, so take care with both parts of
+the URL:
+
+- **The origin.** Use `request.public_origin` with the [public origin](public-origin)
+  configured: `ServerConfig.public_origin` for one known address, or `forwarded_origin`
+  behind an edge that accepts only your host names. Without either, the origin is the
+  `Host` header of the request, and any client could make your server point at an
+  address of its choice. Don't read `Host` or `X-Forwarded-Host` yourself.
+- **The path.** Encode it again with `quote(request.path)`. `request.raw_path` is what
+  the client sent and may hold a `"`, which would end the quoted value and let the
+  client add parameters of its own. `request.path` is decoded, so `quote()` gives one
+  spelling for every way to write a path, and nothing but ASCII without quotes.
+
+The function is a plain `def` that only reads the request, also next to an `async def`
+`verify`. It runs where `verify` runs, so on the event loop in that case: whatever needs
+`await` or takes time belongs in `verify`. An `async def` is refused when the
+`AuthConfig` is made. It is called for each 401 of the guard, with or without
+[`identify`](limiting-guesses):
+
+| | `challenges(request)` |
+| --- | --- |
+| The request has no credentials (`verify` or `identify` returned `None`) | Called |
+| The credentials are wrong (`verify` returned `None`) | Called, after the failed attempt is counted |
+| `verify` or `identify` raised an [HTTP exception](server.md), such as a 401 of its own | Not called: that answer is sent as it is |
+| `authorize` returned `False`, a `public` route, a 404 or a refused network | Not called |
+
+What it returns is checked like fixed values, each time: a collection with at least one
+string, each of them a scheme with optional parameters in ASCII, without line breaks or
+other control characters. Anything else is a 500 that is logged and reported as a
+[security event](security-events.md), never a 401 without the header or with a broken
+one. The check doesn't parse the parameters, so quoting and encoding as above stay with
+you. If the function raises an HTTP exception, that is the answer. Any other exception
+is a 500.
 
 (limiting-guesses)=
 ## Limiting wrong guesses
@@ -551,7 +678,7 @@ def change(request: SyncRequest) -> Response:
 | 403 | The client is in none of the `networks` of the route or, if it has none, of the application. Or the route needs a [signed link](signed-routes) and the request has no valid one. The network is checked first, then the link. Nothing is verified, so the client isn't asked to log in. |
 | 401 with `WWW-Authenticate` | `verify` returned `None`: the client should authenticate |
 | 403 | `authorize` returned `False`: other credentials might help, the same ones don't. |
-| 500 | One of the functions failed, or returned something else, such as `True` instead of a principal. The handler doesn't run. |
+| 500 | One of the functions failed, or returned something else, such as `True` instead of a principal or a [challenge](request-challenges) that is no valid header value. The handler doesn't run. |
 
 The guard goes by the route that was found, never by the text of the path, so another
 spelling of a path doesn't get around it.
@@ -582,7 +709,9 @@ The guard runs after all middlewares, right before the handler:
 | `AUTO` mode | On the event loop, for all handlers | On a worker thread, for all handlers |
 | `THREADED` mode | Refused when the server starts | On the thread of the handler |
 
-They get an `AsyncRequest` or a `SyncRequest` accordingly. To check a signature
+They get an `AsyncRequest` or a `SyncRequest` accordingly. `identify` and a
+[`challenges` function](request-challenges) are always plain `def` and run in the same
+place. To check a signature
 over the body, use `request.read()`. The handler can then read the body again.
 
 Compare secrets with `hmac.compare_digest()`, and

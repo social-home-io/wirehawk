@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Hashable
+from collections.abc import Callable, Collection, Hashable
 from ipaddress import IPv4Network, IPv6Network
 from typing import Any, assert_type
 
@@ -136,6 +136,35 @@ LoginCredentials(account="ann").account = "bob"  # type: ignore[misc]
 LoginCredentials(account=["ann"])  # type: ignore[arg-type]
 AuthConfig(principal=USER, verify=verify_async, challenges=["Bearer"], identify=identify_async)  # type: ignore[arg-type]
 AuthConfig(principal=USER, verify=verify_sync, challenges=["Bearer"], identify=identify_name)  # type: ignore[arg-type]
+
+
+def challenges(request: Request) -> list[str]:
+    return [f'Bearer resource_metadata="{request.public_origin}/.well-known/oauth-protected-resource"']
+
+
+def challenges_tuple(request: Request) -> tuple[str, ...]:
+    return ("Bearer", "Basic")
+
+
+async def challenges_async(request: AsyncRequest) -> list[str]:
+    return ["Bearer"]
+
+
+def challenges_sync_only(request: SyncRequest) -> list[str]:
+    return ["Bearer"]
+
+
+# One plain def for both forms of verify, like identify.
+made_async = AuthConfig(principal=USER, verify=verify_async, challenges=challenges)
+made_sync = AuthConfig(principal=USER, verify=verify_sync, challenges=challenges_tuple, identify=identify)
+assert_type(made_async, AuthConfig[User])
+assert_type(made_sync, AuthConfig[User])
+assert_type(made_async.challenges, Collection[str] | Callable[[Request], Collection[str]])
+Application(auth=made_async)
+Application(auth=made_sync, login_protection=protection)
+AuthConfig(principal=USER, verify=verify_async, challenges=challenges_async)  # type: ignore[arg-type]
+AuthConfig(principal=USER, verify=verify_sync, challenges=challenges_sync_only)  # type: ignore[arg-type]
+AuthConfig(principal=USER, verify=verify_sync, challenges=[1])  # type: ignore[list-item]
 
 AuthConfig(principal=USER, verify=verify_sync)  # type: ignore[call-arg]
 AuthConfig(principal=USER, verify=verify_other, challenges=["Bearer"])  # type: ignore[arg-type]
