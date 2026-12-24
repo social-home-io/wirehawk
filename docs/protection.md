@@ -4,7 +4,8 @@ The [safe defaults](defaults.md) need no setup. This page covers what depends on
 your deployment and application. Everything here works the same in `async def`
 and `def` handlers.
 
-To require a login, see [Authentication and permissions](authentication.md).
+To require a login, see [Authentication and permissions](authentication.md). To
+allow a route from some networks only, see its [`networks`](route-networks).
 
 To let pages of other sites read responses, see [CORS](cors.md). It is no
 protection against [forged requests](cors-and-csrf).

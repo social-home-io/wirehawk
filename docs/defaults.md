@@ -30,6 +30,7 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   origins are [listed exactly](cors.md); a wildcard with credentials is refused.
 * **Authentication:** none, so all routes are open. With an
   [`AuthConfig`](authentication.md), every route that is not `public` needs a login.
+  Routes are open to all addresses unless they list their [`networks`](route-networks).
 * **Security headers** such as `X-Content-Type-Options` are not sent by default. Turn
   on the [preset](security-headers) with `ServerConfig.security_headers`.
 * **WebSocket:** per-message and per-connection inbound byte caps

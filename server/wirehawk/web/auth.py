@@ -5,7 +5,8 @@ from __future__ import annotations
 import inspect
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, cast
+from ipaddress import IPv4Network, IPv6Network
+from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
 from ._fields import is_async_callable, is_token, valid_field_value
 from .exceptions import HTTPException, HTTPForbidden, HTTPUnauthorized
@@ -15,6 +16,9 @@ if TYPE_CHECKING:
     from .request import AsyncRequest, Request, SyncRequest
 
 __all__ = ["AuthConfig"]
+
+#: The ``networks`` of a route: networks and addresses, or ``None`` for any client.
+NetworksOption: TypeAlias = Collection[str | IPv4Network | IPv6Network] | None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -127,3 +131,23 @@ def check_access(public: object, permissions: object) -> frozenset[str]:
     if public and permissions:
         raise ValueError("a public route cannot have permissions")
     return frozenset(permissions)
+
+
+def check_networks(networks: NetworksOption) -> tuple[IPv4Network | IPv6Network, ...] | None:
+    """Validate the ``networks`` of a route; returns them parsed, IPv4-mapped ones as IPv4."""
+    from .config import networks as parse_networks  # import cycle
+
+    if networks is None:
+        return None
+    if isinstance(networks, (str, bytes)) or not isinstance(networks, Collection):
+        raise TypeError(f"networks must be a collection of networks or None, got {type(networks).__name__}")
+    if not networks:
+        raise ValueError("networks must not be empty: nobody could call the route (None: any client)")
+    return parse_networks("networks", tuple(networks))
+
+
+def require_network(request: Request, networks: Collection[IPv4Network | IPv6Network]) -> None:
+    """Refuse a client that is in none of a route's ``networks``."""
+    ip = request.client_ip
+    if not any(ip in network for network in networks):
+        raise HTTPForbidden()

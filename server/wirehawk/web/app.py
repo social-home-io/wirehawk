@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, cast, overload
 
 from ._prepare import ResponsePrepareHook
-from .auth import AuthConfig, check_auth
+from .auth import AuthConfig, NetworksOption, check_auth
 from .config import ServerConfig
 from .cors import CORSConfig, check_cors
 from .keys import AppKey, AppState
@@ -84,7 +84,7 @@ class Application(RouteDecorators):
 
     @property
     def auth(self) -> AuthConfig[Any] | None:
-        """Who may call the routes that are not ``public`` (``None``: everybody may call every route)."""
+        """Who may call the routes that are not ``public`` (``None``: no route needs a login)."""
         return self._auth
 
     @property
@@ -139,6 +139,7 @@ class Application(RouteDecorators):
         cors: CORSConfig | None = None,
         public: bool = False,
         permissions: Collection[str] = (),
+        networks: NetworksOption = None,
     ) -> Route:
         """Register ``handler``; ``max_body_size`` caps the route's request bodies.
 
@@ -154,6 +155,9 @@ class Application(RouteDecorators):
 
         If the application has an :attr:`auth` config, a ``public`` route needs
         no credentials, and ``permissions`` are what the caller must have.
+
+        ``networks``: only clients whose :attr:`Request.client_ip` is in one of
+        them may call the route, ``public`` or not. ``None``: any client.
         """
         return self.router.add_route(
             method,
@@ -166,6 +170,7 @@ class Application(RouteDecorators):
             cors=cors,
             public=public,
             permissions=permissions,
+            networks=networks,
         )
 
     def add_view(
@@ -180,6 +185,7 @@ class Application(RouteDecorators):
         cors: CORSConfig | None = None,
         public: bool = False,
         permissions: Collection[str] = (),
+        networks: NetworksOption = None,
     ) -> Route:
         """Route every method at ``path`` to a :class:`~wirehawk.web.AsyncView` or :class:`~wirehawk.web.SyncView`."""
         return self.router.add_view(
@@ -192,6 +198,7 @@ class Application(RouteDecorators):
             cors=cors,
             public=public,
             permissions=permissions,
+            networks=networks,
         )
 
     def add_routes(self, routes: Iterable[RouteDef]) -> None:
@@ -207,6 +214,7 @@ class Application(RouteDecorators):
                 cors=r.cors,
                 public=r.public,
                 permissions=r.permissions,
+                networks=r.networks,
             )
 
     def _register(
@@ -222,6 +230,7 @@ class Application(RouteDecorators):
         cors: CORSConfig | None = None,
         public: bool = False,
         permissions: Collection[str] = (),
+        networks: NetworksOption = None,
     ) -> None:
         self.add_route(
             method,
@@ -234,6 +243,7 @@ class Application(RouteDecorators):
             cors=cors,
             public=public,
             permissions=permissions,
+            networks=networks,
         )
 
     def add_static(
@@ -250,10 +260,11 @@ class Application(RouteDecorators):
         cors: CORSConfig | None = None,
         public: bool = False,
         permissions: Collection[str] = (),
+        networks: NetworksOption = None,
     ) -> Route:
         """Serve files below ``directory`` at ``prefix/...`` (options: see :class:`StaticFiles`).
 
-        ``write_timeout``, ``cors``, ``public`` and ``permissions`` as in :meth:`add_route`.
+        ``write_timeout``, ``cors``, ``public``, ``permissions`` and ``networks`` as in :meth:`add_route`.
         """
         files = StaticFiles(
             Path(directory),
@@ -273,6 +284,7 @@ class Application(RouteDecorators):
                 cors=cors,
                 public=public,
                 permissions=permissions,
+                networks=networks,
             )
         )
 
