@@ -23,6 +23,7 @@ from wirehawk.websocket import AsyncWebSocket, CloseCode, SyncWebSocket
 from ._channel import AsyncChannel, SyncChannel
 from ._prepare import HookCancelled, ResponsePrepare
 from .access_log import access_log_args
+from .cors import cors_policy, requested_method
 from .exceptions import (
     HTTPException,
     HTTPMethodNotAllowed,
@@ -33,6 +34,7 @@ from .exceptions import (
 from .request import AsyncRequest, Request, SyncRequest
 from .response import Response, StreamResponse, request_json_codec
 from .routing import AsyncRouteHandler, MatchInfo, Route, RouteMatch, SyncRouteHandler
+from .view import AsyncView, SyncView, _serving_method
 
 if TYPE_CHECKING:
     from .app import Application
@@ -99,6 +101,8 @@ class _DispatchBase:
         self.prepare = ResponsePrepare.install(app, loop, self.tasks)
         #: 404/405 without middlewares go through a task only when hooks may change them.
         self.hooked = self.prepare is not None and bool(self.prepare.hooks)
+        #: Whether any route has a CORS config: only then can a request be a preflight to answer.
+        self.cors = app.cors is not None or any(route.cors is not None for route in app.router)
         access = self.config.access_log
         #: None when the access log is disabled: log_access() is then a single check.
         self.access_log = logging.getLogger(access.logger) if access.enabled else None
@@ -171,12 +175,43 @@ class _DispatchBase:
             return
         log.error("Error handling %s %s", request.method, _route_label(request), exc_info=exc)
 
-    def no_route(self, request: Request, allowed: frozenset[str]) -> Response:
+    def no_route(self, request: Request, allowed: frozenset[str], *, method: str | None = None) -> Response:
         if request._body_too_large():  # the server-wide cap applies to unrouted requests
             return HTTPRequestEntityTooLarge().to_response()
         if allowed:
-            return HTTPMethodNotAllowed(request.method, allowed).to_response()
+            return HTTPMethodNotAllowed(method or request.method, allowed).to_response()
         return HTTPNotFound().to_response()
+
+    def preflight(self, request: Request) -> Response | None:
+        """The answer to a CORS preflight; ``None``: not one, or its target has no CORS config.
+
+        The browser asks before the actual request, without credentials: the
+        answer depends on the route for the *requested* method, and neither
+        middlewares nor a handler see it.
+        """
+        method = requested_method(request)
+        if method is None:
+            return None
+        match = self.router.resolve(method, request._routing_path())
+        previous = request.match_info
+        # The hooks and the response's CORS headers go by the target's route.
+        request.match_info = MatchInfo(match.route, match.params, match.allowed)
+        policy = cors_policy(request)
+        if policy is None:
+            request.match_info = previous
+            return None
+        route, allowed = match.route, match.allowed
+        implemented = _view_methods(route) if route is not None else None
+        if implemented is not None and _serving_method(implemented, method, websocket=False) is None:
+            route, allowed = None, allowed | implemented
+        if route is None:
+            response = self.no_route(request, allowed, method=method)
+        elif (reason := policy._refusal(request, method)) is None:
+            response = Response(status=204, headers=policy._preflight_headers(method))
+        else:
+            response = Response(status=403, text=f"403: CORS preflight refused: {reason}")
+        response.headers["Vary"] = "Access-Control-Request-Method, Access-Control-Request-Headers"
+        return response
 
     def finalize(self, request: Request, response: object) -> StreamResponse | None:
         """Validate a handler result; ``None`` means nothing to send (WebSocket)."""
@@ -311,36 +346,45 @@ class AsyncDispatcher(_DispatchBase):
             request._channel.log_bridge = self.bridge.native
         if self.refuses(request):
             match, handler = _REFUSED, None
+        elif self.cors and (preflight := self.preflight(request)) is not None:
+            self._answer(request, preflight)
+            return
         else:
             match, handler = self.router.resolve(ex.method, request._routing_path()), self.chain
         route = match.route
         if route is not None:
             _apply_options(ex, route)  # before middlewares, which may change them again
         if handler is None:  # no middlewares, or a refused path: answer unmatched requests and sync handlers right here
+            request.match_info = MatchInfo(route, match.params, match.allowed)
             if route is None:
-                if not self.hooked:  # (compression: 404/405 bodies are tiny)
-                    start = time.perf_counter() if self.access_log is not None else 0.0
-                    response = self.no_route(request, match.allowed)
-                    response._respond(request)
-                    self.log_access(request, response, start)
-                    return
-                request.match_info = MatchInfo(None, match.params, match.allowed)
-                handler = self._unmatched  # the 404/405 goes through the hooks: needs a task
-            else:
-                request.match_info = MatchInfo(route, match.params, match.allowed)
-                if not route.is_async:
-                    self.workers.submit(self._run_sync, request, route)
-                    return
-                handler = cast("AsyncRouteHandler", route.call)
+                self._answer(request, self.no_route(request, match.allowed))
+                return
+            if not route.is_async:
+                self.workers.submit(self._run_sync, request, route)
+                return
+            handler = cast("AsyncRouteHandler", route.call)
         else:
             request.match_info = MatchInfo(route, match.params, match.allowed)
+        self._start(request, handler)
+
+    def _answer(self, request: AsyncRequest, response: Response) -> None:
+        """Send the server's own answer: no middleware or handler runs."""
+        if self.hooked:  # it goes through the hooks: needs a task
+
+            async def answer(_request: AsyncRequest) -> Response:
+                return response
+
+            self._start(request, answer)
+            return
+        start = time.perf_counter() if self.access_log is not None else 0.0
+        response._respond(request)  # (compression: these bodies are tiny)
+        self.log_access(request, response, start)
+
+    def _start(self, request: AsyncRequest, handler: Callable[[AsyncRequest], Awaitable[Any]]) -> None:
         task = asyncio.Task(self._run(request, handler), loop=self.loop, eager_start=True)
         if not task.done():
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)
-
-    async def _unmatched(self, request: AsyncRequest) -> Response:
-        return self.no_route(request, request.match_info.allowed)
 
     async def _run(self, request: AsyncRequest, handler: Callable[[AsyncRequest], Awaitable[Any]]) -> None:
         start = time.perf_counter()
@@ -505,6 +549,8 @@ class ThreadedDispatcher(_DispatchBase):
             result: object
             if self.refuses(request):
                 result = self.no_route(request, frozenset())
+            elif self.cors and (preflight := self.preflight(request)) is not None:
+                result = preflight
             else:
                 match = self.router.resolve(ex.method, request._routing_path())
                 request.match_info = MatchInfo(match.route, match.params, match.allowed)
@@ -537,6 +583,16 @@ def _apply_options(ex: _core.Exchange, route: Route) -> None:
         ex.set_body_read_timeout(route.body_read_timeout)
     if route.write_timeout is not None:
         ex.set_write_timeout(route.write_timeout)
+
+
+def _view_methods(route: Route) -> frozenset[str] | None:
+    """The methods a view class implements; ``None`` for other handlers and views that decide themselves."""
+    handler = route.handler
+    if not isinstance(handler, type) or not issubclass(handler, (AsyncView, SyncView)):
+        return None
+    if handler.dispatch not in (AsyncView.dispatch, SyncView.dispatch):
+        return None
+    return handler.allowed_methods
 
 
 def _route_label(request: Request) -> str:

@@ -418,6 +418,20 @@ async def test_hooks_run_before_compression(serve):
     assert r.text == body or gzip.decompress(r.content).decode() == body
 
 
+async def test_compression_keeps_every_vary_field(serve):
+    app = Application()
+
+    @app.get("/")
+    async def index(request: AsyncRequest) -> Response:
+        return Response(text="compress me", headers=[("Vary", "Cookie"), ("Vary", "Origin")])
+
+    with serve(app, compression=CompressionConfig(enabled=True, min_size=1)) as srv:
+        async with AsyncClient(config=CFG) as c:
+            r = await c.get(srv.url(), headers={"Accept-Encoding": "gzip"})
+    assert r.headers["content-encoding"] == "gzip"
+    assert r.headers.get_all("vary") == ["Cookie, Origin, Accept-Encoding"]
+
+
 # ------------------------------------------------------------------ failing hooks
 async def test_failing_hook_answers_500_without_its_changes(serve, caplog):
     app = Application()

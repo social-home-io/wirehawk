@@ -118,6 +118,7 @@ destinations
 requests
 proxying
 views
+cors
 protection
 logging
 defaults

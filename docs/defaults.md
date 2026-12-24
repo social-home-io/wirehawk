@@ -25,6 +25,8 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   refused with a `ValueError` when it is made: timeouts that are not finite, a
   [listener without an HTTP version](http-versions), certificate pins on a
   server, a `server_header` that is no valid header value.
+* **CORS:** off, so scripts on other origins can't read responses. Allowed
+  origins are [listed exactly](cors.md); a wildcard with credentials is refused.
 * **Security headers** such as `X-Content-Type-Options` are not sent by default. Turn
   on the [preset](security-headers) with `ServerConfig.security_headers`.
 * **WebSocket:** per-message and per-connection inbound byte caps

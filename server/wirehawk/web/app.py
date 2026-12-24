@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast, overload
 
 from ._prepare import ResponsePrepareHook
 from .config import ServerConfig
+from .cors import CORSConfig, check_cors
 from .keys import AppKey, AppState
 from .middleware import MiddlewareFunc
 from .routing import Handler, Route, RouteDecorators, RouteDef, Router
@@ -45,7 +46,15 @@ class Application(RouteDecorators):
     >>> app.run()
     """
 
-    def __init__(self, *, config: ServerConfig | None = None, middlewares: Iterable[MiddlewareFunc] = ()) -> None:
+    def __init__(
+        self,
+        *,
+        config: ServerConfig | None = None,
+        middlewares: Iterable[MiddlewareFunc] = (),
+        cors: CORSConfig | None = None,
+    ) -> None:
+        check_cors(cors)
+        self._cors = cors
         self.config = config or ServerConfig()
         self.router = Router()
         self.middlewares: list[MiddlewareFunc] = list(middlewares)
@@ -63,6 +72,11 @@ class Application(RouteDecorators):
         self._response_prepare: ResponsePrepare | None = None
         self._state: dict[Any, Any] = AppState()
         self._frozen = False
+
+    @property
+    def cors(self) -> CORSConfig | None:
+        """Which other web origins may read responses (``None``: no CORS); a route's ``cors`` replaces it."""
+        return self._cors
 
     @property
     def state(self) -> AppState:
@@ -113,6 +127,7 @@ class Application(RouteDecorators):
         max_body_size: int | None = None,
         body_read_timeout: float | None = None,
         write_timeout: float | None = None,
+        cors: CORSConfig | None = None,
     ) -> Route:
         """Register ``handler``; ``max_body_size`` caps the route's request bodies.
 
@@ -123,6 +138,8 @@ class Application(RouteDecorators):
         server's ``ServerTimeouts.body_read`` and ``ServerTimeouts.write`` for
         the route; a request or response may set its own
         (:meth:`Request.set_body_read_timeout`, :attr:`StreamResponse.write_timeout`).
+
+        ``cors`` replaces the application's :attr:`cors` for the route.
         """
         return self.router.add_route(
             method,
@@ -132,6 +149,7 @@ class Application(RouteDecorators):
             max_body_size=max_body_size,
             body_read_timeout=body_read_timeout,
             write_timeout=write_timeout,
+            cors=cors,
         )
 
     def add_view(
@@ -143,6 +161,7 @@ class Application(RouteDecorators):
         max_body_size: int | None = None,
         body_read_timeout: float | None = None,
         write_timeout: float | None = None,
+        cors: CORSConfig | None = None,
     ) -> Route:
         """Route every method at ``path`` to a :class:`~wirehawk.web.AsyncView` or :class:`~wirehawk.web.SyncView`."""
         return self.router.add_view(
@@ -152,6 +171,7 @@ class Application(RouteDecorators):
             max_body_size=max_body_size,
             body_read_timeout=body_read_timeout,
             write_timeout=write_timeout,
+            cors=cors,
         )
 
     def add_routes(self, routes: Iterable[RouteDef]) -> None:
@@ -164,6 +184,7 @@ class Application(RouteDecorators):
                 max_body_size=r.max_body_size,
                 body_read_timeout=r.body_read_timeout,
                 write_timeout=r.write_timeout,
+                cors=r.cors,
             )
 
     def _register(
@@ -176,6 +197,7 @@ class Application(RouteDecorators):
         max_body_size: int | None = None,
         body_read_timeout: float | None = None,
         write_timeout: float | None = None,
+        cors: CORSConfig | None = None,
     ) -> None:
         self.add_route(
             method,
@@ -185,6 +207,7 @@ class Application(RouteDecorators):
             max_body_size=max_body_size,
             body_read_timeout=body_read_timeout,
             write_timeout=write_timeout,
+            cors=cors,
         )
 
     def add_static(
@@ -198,10 +221,11 @@ class Application(RouteDecorators):
         index: str | None = "index.html",
         chunk_size: int | None = None,
         write_timeout: float | None = None,
+        cors: CORSConfig | None = None,
     ) -> Route:
         """Serve files below ``directory`` at ``prefix/...`` (options: see :class:`StaticFiles`).
 
-        ``write_timeout`` as in :meth:`add_route`.
+        ``write_timeout`` and ``cors`` as in :meth:`add_route`.
         """
         files = StaticFiles(
             Path(directory),
@@ -211,7 +235,7 @@ class Application(RouteDecorators):
             chunk_size=chunk_size,
         )
         return self.router.add(
-            Route("GET", "/" + prefix.strip("/"), files, name, prefix=True, write_timeout=write_timeout)
+            Route("GET", "/" + prefix.strip("/"), files, name, prefix=True, write_timeout=write_timeout, cors=cors)
         )
 
     def url_for(self, name: str, **params: str) -> str:

@@ -10,7 +10,7 @@ from typing import Any, BinaryIO
 
 import pytest
 from wirehawk.http import Headers
-from wirehawk.web import FileResponse, ServerConfig
+from wirehawk.web import FileResponse, MatchInfo, ServerConfig
 
 SIZE = FileResponse.INLINE_LIMIT + 1  # streamed, not sent inline
 
@@ -99,7 +99,8 @@ async def test_cancel_during_file_operation_closes_after_it(big_file, monkeypatc
         headers=Headers(),
         method="GET",
         _channel=FakeChannel(),
-        app=SimpleNamespace(_response_prepare=None, config=ServerConfig()),
+        app=SimpleNamespace(_response_prepare=None, config=ServerConfig(), cors=None),
+        match_info=MatchInfo(),
     )
     task = asyncio.ensure_future(FileResponse(big_file)._send_async(request))  # type: ignore[arg-type]
     assert await asyncio.to_thread(gate.entered.wait, 5)
