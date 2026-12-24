@@ -54,6 +54,12 @@ Behind a reverse proxy, set `trusted_proxies`. Otherwise all clients together co
 as one: they share 100 connections, and a ban of one is a ban of all.
 :::
 
+[Signed links](signed-links.md) are your choice as well. The profile has no key and
+doesn't know which resources may be shared, so no link is signed or checked until you
+use `SignedLinks`. Its check is not a step of its own in the [order](policy-order)
+below: it runs where you call it, in the handler or in `verify`.
+Bans and the other earlier policies still come first.
+
 ## A complete example
 
 An API with bearer tokens behind a reverse proxy that ends TLS. A web app on another
