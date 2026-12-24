@@ -45,6 +45,7 @@ class SecurityEventReason(StrEnum):
     """Why a :class:`SecurityEvent` was decided. The documentation lists the reasons of each kind."""
 
     ACCOUNT_LIMIT = "account_limit"
+    ANONYMOUS = "anonymous"
     BANNED = "banned"
     CHECK_FAILED = "check_failed"
     FORBIDDEN = "forbidden"

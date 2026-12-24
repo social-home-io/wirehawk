@@ -14,7 +14,7 @@ from types import TracebackType
 from typing import TYPE_CHECKING, NoReturn, Self, TypeAlias, TypedDict, Unpack, cast
 
 from ._fields import check_timeout, is_async_callable, is_token
-from .auth import NetworksOption, check_access, check_networks
+from .auth import AuthPolicy, NetworksOption, check_access, check_networks
 from .cors import CORSConfig, check_cors
 from .view import AsyncView, SyncView, View, _call_sync_view, _handler_attribute, _serving_method
 
@@ -126,10 +126,14 @@ class Route:
     networks: NetworksOption = None
     #: Requires a valid link of these, besides what ``public`` and ``permissions`` ask for.
     signed: SignedLinks | None = None
+    #: Whether the application's ``auth`` config must find a principal (an :class:`AuthPolicy` once the
+    #: route is made). ``None``: :attr:`AuthPolicy.REQUIRED`, or :attr:`AuthPolicy.PUBLIC` with ``public``.
+    auth_policy: AuthPolicy | None = None
 
     def __post_init__(self) -> None:
         self.method = _route_method(self.method)
-        self.permissions = check_access(self.public, self.permissions)
+        self.permissions, self.auth_policy = check_access(self.public, self.permissions, self.auth_policy)
+        self.public = self.auth_policy is AuthPolicy.PUBLIC
         self.networks = check_networks(self.networks)
         _check_signed(self.signed, self.method, self.handler)
         _check_options(self.max_body_size, self.body_read_timeout, self.write_timeout, self.cors)
@@ -460,6 +464,7 @@ class Router:
         permissions: Collection[str] = (),
         networks: NetworksOption = None,
         signed: SignedLinks | None = None,
+        auth_policy: AuthPolicy | None = None,
     ) -> Route:
         return self.add(
             Route(
@@ -475,6 +480,7 @@ class Router:
                 permissions=permissions,
                 networks=networks,
                 signed=signed,
+                auth_policy=auth_policy,
             )
         )
 
@@ -492,6 +498,7 @@ class Router:
         permissions: Collection[str] = (),
         networks: NetworksOption = None,
         signed: SignedLinks | None = None,
+        auth_policy: AuthPolicy | None = None,
     ) -> Route:
         """Route every method at ``path`` to a :class:`~wirehawk.web.AsyncView` or :class:`~wirehawk.web.SyncView`.
 
@@ -511,6 +518,7 @@ class Router:
                 permissions=permissions,
                 networks=networks,
                 signed=signed,
+                auth_policy=auth_policy,
             )
         )
 
@@ -552,6 +560,7 @@ class RouteDef:
     permissions: Collection[str] = ()
     networks: NetworksOption = None
     signed: SignedLinks | None = None
+    auth_policy: AuthPolicy | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "method", _route_method(self.method))
@@ -576,6 +585,7 @@ class RouteOptions(TypedDict, total=False):
     permissions: Collection[str]
     networks: NetworksOption
     signed: SignedLinks | None
+    auth_policy: AuthPolicy | None
 
 
 class RouteDecorators(ABC):
@@ -603,6 +613,7 @@ class RouteDecorators(ABC):
         permissions: Collection[str] = (),
         networks: NetworksOption = None,
         signed: SignedLinks | None = None,
+        auth_policy: AuthPolicy | None = None,
     ) -> None: ...
 
     def route[H: Handler](
@@ -619,6 +630,7 @@ class RouteDecorators(ABC):
         permissions: Collection[str] = (),
         networks: NetworksOption = None,
         signed: SignedLinks | None = None,
+        auth_policy: AuthPolicy | None = None,
     ) -> Callable[[H], H]:
         """Register a handler.
 
@@ -629,6 +641,8 @@ class RouteDecorators(ABC):
         :class:`~wirehawk.web.CORSConfig`. With an
         :class:`~wirehawk.web.AuthConfig`, a ``public`` route needs no
         credentials, and ``permissions`` are what the caller must have.
+        ``auth_policy=AuthPolicy.OPTIONAL`` verifies credentials without
+        requiring them: the handler decides (:meth:`AuthConfig.identity`).
         ``networks`` refuses clients whose :attr:`Request.client_ip` is in none
         of them, ``public`` or not. A :class:`~wirehawk.web.NetworkList` can
         change at runtime. ``None``: the application's ``networks``.
@@ -637,7 +651,7 @@ class RouteDecorators(ABC):
         """
         _check_path(path)
         _check_options(max_body_size, body_read_timeout, write_timeout, cors)
-        check_access(public, permissions)
+        check_access(public, permissions, auth_policy)
         networks = check_networks(networks)
         _check_signed(signed, method)
 
@@ -655,6 +669,7 @@ class RouteDecorators(ABC):
                 permissions=permissions,
                 networks=networks,
                 signed=signed,
+                auth_policy=auth_policy,
             )
             return handler
 
@@ -710,19 +725,27 @@ class RouteDecorators(ABC):
         public: bool = False,
         permissions: Collection[str] = (),
         networks: NetworksOption = None,
+        auth_policy: AuthPolicy | None = None,
     ) -> Callable[[H], H]:
         """Route for WebSocket handlers (GET upgrades and HTTP/2-3 extended CONNECT).
 
-        ``public``, ``permissions`` and ``networks`` as in :meth:`route`; the guard answers the handshake.
+        ``public``, ``permissions``, ``networks`` and ``auth_policy`` as in :meth:`route`; the guard answers
+        the handshake.
         """
         _check_path(path)
-        check_access(public, permissions)
+        check_access(public, permissions, auth_policy)
         networks = check_networks(networks)
+        access: RouteOptions = {
+            "public": public,
+            "permissions": permissions,
+            "networks": networks,
+            "auth_policy": auth_policy,
+        }
 
         def decorator(handler: H) -> H:
-            self._register("GET", path, handler, name, public=public, permissions=permissions, networks=networks)
+            self._register("GET", path, handler, name, **access)
             # A tunnel: never body-capped.
-            self._register("CONNECT", path, handler, None, public=public, permissions=permissions, networks=networks)
+            self._register("CONNECT", path, handler, None, **access)
             return handler
 
         return decorator
@@ -749,6 +772,7 @@ class RouteTableDef(RouteDecorators):
         permissions: Collection[str] = (),
         networks: NetworksOption = None,
         signed: SignedLinks | None = None,
+        auth_policy: AuthPolicy | None = None,
     ) -> None:
         self.routes.append(
             RouteDef(
@@ -764,6 +788,7 @@ class RouteTableDef(RouteDecorators):
                 permissions,
                 networks,
                 signed,
+                auth_policy,
             )
         )
 
@@ -794,6 +819,7 @@ class RouteMethods(RouteDecorators):
         permissions: Collection[str] = (),
         networks: NetworksOption = None,
         signed: SignedLinks | None = None,
+        auth_policy: AuthPolicy | None = None,
     ) -> Route:
         """Register ``handler``; ``max_body_size`` caps the route's request bodies.
 
@@ -809,6 +835,8 @@ class RouteMethods(RouteDecorators):
 
         If the application has an ``auth`` config, a ``public`` route needs
         no credentials, and ``permissions`` are what the caller must have.
+        ``auth_policy=AuthPolicy.OPTIONAL`` verifies credentials without
+        requiring them: the handler decides, see :meth:`AuthConfig.identity`.
 
         ``networks``: only clients whose :attr:`Request.client_ip` is in one of
         them may call the route, ``public`` or not. A :class:`NetworkList` can
@@ -833,6 +861,7 @@ class RouteMethods(RouteDecorators):
                 permissions=permissions,
                 networks=networks,
                 signed=signed,
+                auth_policy=auth_policy,
             )
         )
 
@@ -850,6 +879,7 @@ class RouteMethods(RouteDecorators):
         permissions: Collection[str] = (),
         networks: NetworksOption = None,
         signed: SignedLinks | None = None,
+        auth_policy: AuthPolicy | None = None,
     ) -> Route:
         """Route every method at ``path`` to a :class:`~wirehawk.web.AsyncView` or :class:`~wirehawk.web.SyncView`."""
         return self._add(
@@ -866,6 +896,7 @@ class RouteMethods(RouteDecorators):
                 permissions=permissions,
                 networks=networks,
                 signed=signed,
+                auth_policy=auth_policy,
             )
         )
 
@@ -884,6 +915,7 @@ class RouteMethods(RouteDecorators):
                 permissions=r.permissions,
                 networks=r.networks,
                 signed=r.signed,
+                auth_policy=r.auth_policy,
             )
 
     def _register(
@@ -901,6 +933,7 @@ class RouteMethods(RouteDecorators):
         permissions: Collection[str] = (),
         networks: NetworksOption = None,
         signed: SignedLinks | None = None,
+        auth_policy: AuthPolicy | None = None,
     ) -> None:
         self.add_route(
             method,
@@ -915,6 +948,7 @@ class RouteMethods(RouteDecorators):
             permissions=permissions,
             networks=networks,
             signed=signed,
+            auth_policy=auth_policy,
         )
 
     def add_static(
@@ -937,7 +971,8 @@ class RouteMethods(RouteDecorators):
         """Serve files below ``directory`` at ``prefix/...`` (options: see :class:`StaticFiles`).
 
         ``write_timeout``, ``cors``, ``public``, ``permissions``, ``networks`` and
-        ``signed`` as in :meth:`add_route`.
+        ``signed`` as in :meth:`add_route`. There is no ``auth_policy``: no handler
+        of yours would decide about a request without a principal.
         """
         from .static import StaticFiles  # import cycle
 
@@ -978,7 +1013,8 @@ class RouteUpdate(RouteMethods):
     once: a request sees all of them or none. If the block raises, or a
     route is refused (a duplicate path or name, a route to remove that is
     not registered, an ``async def`` handler in threaded mode, ``permissions``
-    without ``AuthConfig.authorize``), the routes stay as they were.
+    without ``AuthConfig.authorize``, ``AuthPolicy.OPTIONAL`` without
+    ``AuthConfig.identify``), the routes stay as they were.
 
     Removals come first, so one update can replace a route by another with
     the same method and path, or the same name. Requests that already run

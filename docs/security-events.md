@@ -116,6 +116,7 @@ the moment of the decision.
 | `kind` | `outcome` | `reason` | |
 | --- | --- | --- | --- |
 | `AUTHENTICATION` | `ALLOWED` | `VERIFIED` | [`AuthConfig.verify`](authentication.md) returned a principal |
+| | `ALLOWED` | `ANONYMOUS` | A route with [`AuthPolicy.OPTIONAL`](optional-login) goes on without a principal: the credentials were absent or rejected |
 | | `DENIED` | `UNAUTHENTICATED` | `identify` or `verify` returned `None` or raised `HTTPUnauthorized` |
 | | `DENIED` | `REFUSED` | It raised another HTTP exception below 500, such as a redirect to a login page |
 | | `ERROR` | `CHECK_FAILED` | It raised anything else, or returned something wrong |
@@ -140,6 +141,10 @@ the moment of the decision.
   `UNAUTHENTICATED`. A limit or ban that blocks an attempt inside the guard
   also produces `REFUSED`. An application-wide ban stops the request before
   the guard and produces only `BANNED`.
+- On an optional route, a wrong credential produces `LOGIN_FAILED` before `ANONYMOUS`.
+  What the handler answers after that, such as a 401 of its own, is no event. With
+  [several credential sources](alternative-credentials) a request still produces one
+  login event, and no event names the source.
 - `CHECK_FAILED` includes a client that disconnects while `verify` reads the body.
 - `OUTSIDE_NETWORKS` is the only event of its request: the 403 comes before
   authentication. A client that passes the network check isn't reported for that.
