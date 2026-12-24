@@ -383,6 +383,7 @@ struct Server::UnixListener : std::enable_shared_from_this<UnixListener> {
     // The file is this listener's from here on: remove_file() tells by these.
     struct stat st {};
     if (::lstat(path.c_str(), &st) != 0) return fail("bind", errno);
+    if (!S_ISSOCK(st.st_mode)) return fail("bind", EBUSY, "the path was replaced while the listener started");
     dev = st.st_dev;
     ino = st.st_ino;
     pid = ::getpid();
@@ -391,8 +392,8 @@ struct Server::UnixListener : std::enable_shared_from_this<UnixListener> {
     // permissions are in place when the first connection is possible.
     if (spec.group >= 0 && ::lchown(path.c_str(), static_cast<uid_t>(-1), static_cast<gid_t>(spec.group)) != 0)
       return fail("chown", errno);
-    if (::chmod(path.c_str(), static_cast<mode_t>(spec.mode)) != 0) return fail("chmod", errno);
-    // chmod() follows a symbolic link: the path must still be the socket.
+    if (::fchmodat(AT_FDCWD, path.c_str(), static_cast<mode_t>(spec.mode), AT_SYMLINK_NOFOLLOW) != 0)
+      return fail("chmod", errno);
     if (!is_own_file()) return fail("bind", EBUSY, "the path was replaced while the listener started");
     acceptor.listen(spec.backlog > 0 ? spec.backlog : asio::socket_base::max_listen_connections, ec);
     if (ec) return fail("listen", ec.value());
@@ -418,6 +419,12 @@ struct Server::UnixListener : std::enable_shared_from_this<UnixListener> {
     const uid_t me = ::geteuid();
     if (st.st_uid != me && me != 0)
       return in_the_way(EADDRINUSE, "a socket of another user is left there; remove it");
+    // The probe may have taken long enough for another process to replace the file.
+    struct stat current {};
+    if (::lstat(path.c_str(), &current) != 0)
+      return errno == ENOENT ? Error{} : in_the_way(errno, std::strerror(errno));
+    if (current.st_dev != st.st_dev || current.st_ino != st.st_ino || !S_ISSOCK(current.st_mode))
+      return in_the_way(EADDRINUSE, "the path changed while checking the stale socket");
     if (::unlink(path.c_str()) != 0 && errno != ENOENT) return in_the_way(errno, std::strerror(errno));
     return {};
   }

@@ -853,11 +853,13 @@ def test_a_file_that_is_no_socket_is_never_replaced(running: Callable[..., Runni
     assert directory.is_dir()
 
     link = sock_dir / "link.sock"
+    path.chmod(0o640)
     link.symlink_to(path)
     with pytest.raises(BindError) as info:
         server.start_unix(link)
     assert info.value.errno == errno.EEXIST
     assert link.is_symlink()
+    assert stat.S_IMODE(path.stat().st_mode) == 0o640
     assert path.read_text() == "precious"
 
 
