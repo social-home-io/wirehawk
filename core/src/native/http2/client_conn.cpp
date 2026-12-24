@@ -266,10 +266,12 @@ void H2ClientConn::start() {
 // that only waits for its turn. If there is none in it and the connection's
 // window is closed, they don't wait for their turn, but for that window.
 void H2ClientConn::on_write_progress() {
-  if (body_batch_ != batch_no_ && nghttp2_session_get_remote_window_size(ng_) <= 0) return;
+  const bool turns = body_batch_ == batch_no_ || nghttp2_session_get_remote_window_size(ng_) > 0;
   for (auto& [id, s] : streams_) {
     if (!s->pr || s->pr->done() || !s->pr->sending()) continue;
-    if (s->batch == batch_no_ || nghttp2_session_get_stream_remote_window_size(ng_, id) > 0) s->pr->arm_deadline();
+    if (!nghttp2_session_find_stream(ng_, id) ||  // not even its head is out
+        s->batch == batch_no_ || (turns && nghttp2_session_get_stream_remote_window_size(ng_, id) > 0))
+      s->pr->arm_deadline();
   }
 }
 

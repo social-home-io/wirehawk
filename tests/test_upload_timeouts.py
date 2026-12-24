@@ -529,7 +529,8 @@ def slowly(conn: socket.socket) -> Iterator[bytes]:
     free = 0.0  # when the server is done with what it has
     while data := conn.recv(65536):
         yield data
-        free = max(free, time.monotonic()) + len(data) / STEADY * 2.4
+        # Sleeps may take longer than asked for: that is made up for, unlike a pause of the client.
+        free = max(free, time.monotonic() - 0.2) + len(data) / STEADY * 2.4
         if (busy := free - time.monotonic()) > 0.005:
             time.sleep(busy)
 
@@ -598,10 +599,12 @@ async def test_uploads_that_share_a_slow_connection_async() -> None:
             assert [r.status_code for r in answers] == [200] * 4
 
 
-#: Large enough that the server takes the requests in several steps.
-PAD = {"x-pad": "p" * 57344}
+#: Large enough that the server takes the requests in several steps. Not Huffman-coded, which is slow to decode here.
+PAD = {"x-pad": "#" * 57344}
 #: Heads that take the server a second.
 MANY = 120
+#: More than the socket buffers and a write of the client take: some two seconds.
+HEADS = 240
 
 
 def test_an_upload_behind_many_requests() -> None:
@@ -627,6 +630,30 @@ async def test_an_upload_behind_many_requests_async() -> None:
             assert (await upload).status_code == 200
 
 
+def test_an_upload_whose_head_waits() -> None:
+    """HTTP/2: the heads of earlier requests are on their way, so not even its own is out yet."""
+    with (
+        raw_server(steady_h2) as url,
+        SyncClient(config=H2C, timeout=Timeout(read=10, write=0.6)) as c,
+        ThreadPoolExecutor(HEADS) as threads,
+    ):
+        c.get(url)  # now the client knows that one connection takes them all
+        others = [threads.submit(c.get, url, headers=PAD) for _ in range(HEADS)]
+        time.sleep(0.2)
+        assert c.post(url, content=b"x" * 1000).content == b"1000"
+        assert [r.result().status_code for r in others] == [200] * HEADS
+
+
+async def test_an_upload_whose_head_waits_async() -> None:
+    with raw_server(steady_h2) as url:
+        async with AsyncClient(config=H2C, timeout=Timeout(read=10, write=0.6)) as c:
+            await c.get(url)
+            others = [asyncio.create_task(c.get(url, headers=PAD)) for _ in range(HEADS)]
+            await asyncio.sleep(0.2)
+            assert (await c.post(url, content=b"x" * 1000)).content == b"1000"
+            assert [r.status_code for r in await asyncio.gather(*others)] == [200] * HEADS
+
+
 def busy_h2(conn: socket.socket) -> None:
     """Never returns the connection window, though each stream has a large one. Answers requests without a body."""
     h2 = H2Connection(H2Configuration(client_side=False))
@@ -643,12 +670,16 @@ def busy_h2(conn: socket.socket) -> None:
         conn.sendall(h2.data_to_send())
 
 
+#: Heads that fill the socket buffer, so that a write takes several steps.
+BUSY = 24
+
+
 def test_a_stuck_body_on_a_busy_connection() -> None:
     """HTTP/2: what the server takes of other requests is nothing of this one."""
     with (
         raw_server(busy_h2) as url,
         SyncClient(config=H2C, timeout=Timeout(read=5, write=0.8, total=6)) as c,
-        ThreadPoolExecutor(9) as threads,
+        ThreadPoolExecutor(BUSY + 1) as threads,
     ):
 
         def upload() -> float:
@@ -660,7 +691,7 @@ def test_a_stuck_body_on_a_busy_connection() -> None:
         stuck = threads.submit(upload)
         while not stuck.done():
             time.sleep(0.25)
-            assert [r.status_code for r in threads.map(lambda _: c.get(url, headers=PAD), range(8))] == [200] * 8
+            assert [r.status_code for r in threads.map(lambda _: c.get(url, headers=PAD), range(BUSY))] == [200] * BUSY
         assert 0.7 < stuck.result() < 1.8
 
 
@@ -677,6 +708,6 @@ async def test_a_stuck_body_on_a_busy_connection_async() -> None:
             stuck = asyncio.create_task(upload())
             while not stuck.done():
                 await asyncio.sleep(0.25)
-                answers = await asyncio.gather(*(c.get(url, headers=PAD) for _ in range(8)))
-                assert [r.status_code for r in answers] == [200] * 8
+                answers = await asyncio.gather(*(c.get(url, headers=PAD) for _ in range(BUSY)))
+                assert [r.status_code for r in answers] == [200] * BUSY
             assert 0.7 < await stuck < 1.8
