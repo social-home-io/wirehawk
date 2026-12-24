@@ -51,6 +51,17 @@ The profile can't know your proxies, users or sites, so it doesn't guess:
 | [Login limits and bans](login-protection) | **Guesses are not limited** | `Application(login_protection=LoginProtection(...))` with [`identify`](limiting-guesses) or `request.login_attempt()` |
 | [Logins by WebSocket message](websocket-login) | A stranger may send messages up to `websocket.max_message_size`, for as long as it likes | A deadline and a small `max_message_size` in the handler, `ws.set_max_message_size()` after the login |
 
+The profile also leaves every route at the default `AuthPolicy.REQUIRED` and adds no
+credential sources. Which routes may go on without a login
+([`AuthPolicy.OPTIONAL`](optional-login)) and which other credentials stand for a login
+([`fallbacks`](alternative-credentials)) depends on the application, and both make access
+wider, not stricter. An optional route needs `identify` and `login_protection`, so its
+wrong credentials are limited like those of other routes.
+
+A valid fallback settles the whole request as a success, even if an earlier
+credential was rejected. If each password guess must count, reject mixed
+credentials before verification or keep password checks on a separate login route.
+
 Your application decides who is banned and stores the bans. It also decides where to
 send [security events](security-events.md) and how long to keep client addresses.
 The profile leaves `on_security_event` unset. Pass a callback to `Application` to
@@ -76,8 +87,9 @@ The profile doesn't require [signed links](signed-links.md) anywhere: only your
 application knows which routes need one, which key signs them and how long they last.
 Set `signed=links` on [each of these routes](signed-routes). The server then answers 403
 without a valid link, before the handler runs. `public=True` skips the login, not the
-link. To accept a link or a login instead, use `links.is_valid(request)` in `verify` and
-continue with login verification if it returns false. In the
+link, and neither does a route with `AuthPolicy.OPTIONAL`. To accept a signed request
+or a login instead, make the signature one of the
+[credential sources](alternative-credentials) of the `AuthConfig`. In the
 [policy order](policy-order), `strict_paths` rejects paths containing an encoded slash
 before either check runs.
 
@@ -338,7 +350,7 @@ and the later ones don't run.
 | 7 | A route for the path and method | 404, 405 |
 | 8 | The [`networks`](route-networks) of the route or else the application | 403 |
 | 9 | The [signed link](signed-routes) of a route with `signed=links` | 403 |
-| 10 | Optional `identify`, then `verify` with login limits, then `authorize` | 401, 429, 403 |
+| 10 | Optional `identify`, then `verify` with login limits, each for the config and its [`fallbacks`](alternative-credentials), then `authorize`. On an [optional route](optional-login) the handler runs without a principal too. | 401, 429, 403 |
 | 11 | The handler checks the query and reads the body | 400, 413 |
 | 12 | The `Origin` of a WebSocket, when the handler accepts it | 403 |
 

@@ -27,6 +27,7 @@ from wirehawk.exceptions import ConnectionClosedError
 from wirehawk.http import Address
 
 from ._dispatch import AsyncDispatcher, ThreadedDispatcher, _handler_thread
+from .auth import AuthPolicy
 from .config import ExecutionMode, ServerConfig, ip_version
 from .listener import Listener, ListenerKind, UnixListenConfig
 from .login import BanScope
@@ -316,6 +317,14 @@ class Server:
                 raise ValueError(
                     f"routes with permissions: {', '.join(unchecked)}; "
                     "they need Application(auth=AuthConfig(..., authorize=...))"
+                )
+        if auth is None or not auth._managed:  # nothing would tell absent credentials from wrong ones
+            undecided = [f"{r.method} {r.path}" for r in routes if r.auth_policy is AuthPolicy.OPTIONAL]
+            if undecided:
+                raise ValueError(
+                    f"routes with AuthPolicy.OPTIONAL: {', '.join(undecided)}; they need "
+                    "Application(auth=AuthConfig(..., identify=...), login_protection=...): identify tells a "
+                    "request without credentials from one with wrong ones"
                 )
         if self.mode is ExecutionMode.THREADED:
             bad = [f"{r.method} {r.path}" for r in routes if r.is_async]

@@ -25,7 +25,7 @@ from ._error_log import ERROR_INTERVAL, _ErrorRateLimit
 from ._forwarded import forwarding_error, has_forwarding_headers, peer_ip, scan_client
 from ._prepare import HookCancelled, ResponsePrepare
 from .access_log import access_log_args
-from .auth import AuthConfig, CheckedNetworks, NetworkList
+from .auth import AuthConfig, AuthPolicy, CheckedNetworks, NetworkList
 from .context import call_with_request, enter_request, request_scope
 from .cors import cors_policy, requested_method
 from .exceptions import (
@@ -407,19 +407,20 @@ class AsyncDispatcher(_DispatchBase):
             _raise_unmatched(request)
         auth = self.guard(request, route)
         permissions = cast("frozenset[str]", route.permissions)
+        optional = route.auth_policy is AuthPolicy.OPTIONAL
         if auth is not None and auth._is_async:
-            await auth._check_async(request, permissions)
+            await auth._check_async(request, permissions, optional)
             auth = None
         if route.is_async:
             if auth is not None:
-                await self._in_thread(request, lambda sreq: auth._check_sync(sreq, permissions))
+                await self._in_thread(request, lambda sreq: auth._check_sync(sreq, permissions, optional))
             return _route_response(await cast("AsyncRouteHandler", route.call)(request))
         sync_handler = cast("SyncRouteHandler", route.call)
         if auth is None:
             return _route_response(await self._in_thread(request, sync_handler))
 
         def guarded(sreq: SyncRequest) -> StreamResponse | HTTPException | None:
-            auth._check_sync(sreq, permissions)
+            auth._check_sync(sreq, permissions, optional)
             return sync_handler(sreq)
 
         return _route_response(await self._in_thread(request, guarded))
@@ -653,7 +654,9 @@ class ThreadedDispatcher(_DispatchBase):
             _raise_unmatched(request)
         auth = self.guard(request, route)
         if auth is not None:
-            auth._check_sync(request, cast("frozenset[str]", route.permissions))
+            auth._check_sync(
+                request, cast("frozenset[str]", route.permissions), route.auth_policy is AuthPolicy.OPTIONAL
+            )
         return _route_response(cast("SyncRouteHandler", route.call)(request))
 
     def __call__(self, ex: _core.Exchange) -> None:

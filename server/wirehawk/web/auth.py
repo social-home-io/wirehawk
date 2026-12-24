@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 from collections.abc import Awaitable, Callable, Collection, Hashable
 from dataclasses import dataclass, field
+from enum import StrEnum
 from ipaddress import IPv4Network, IPv6Network
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
@@ -17,7 +18,15 @@ if TYPE_CHECKING:
     from .login import LoginAttempt
     from .request import AsyncRequest, Request, SyncRequest
 
-__all__ = ["AuthConfig", "LoginCredentials", "NetworkList"]
+__all__ = [
+    "AuthConfig",
+    "AuthPolicy",
+    "CredentialSource",
+    "CredentialStatus",
+    "Identity",
+    "LoginCredentials",
+    "NetworkList",
+]
 
 
 class NetworkList:
@@ -76,6 +85,79 @@ class LoginCredentials:
             raise TypeError(f"account must be hashable, got {type(self.account).__name__}") from None
 
 
+class AuthPolicy(StrEnum):
+    """What a route asks of the application's :class:`AuthConfig`: its ``auth_policy``."""
+
+    #: Only with a principal, and with the route's ``permissions``. The default.
+    REQUIRED = "required"
+    #: With or without one: the handler sees what became of the credentials (:meth:`AuthConfig.identity`)
+    #: and decides. Wrong credentials still count as a failed login.
+    OPTIONAL = "optional"
+    #: Nothing is verified. The same as ``public=True``.
+    PUBLIC = "public"
+
+
+class CredentialStatus(StrEnum):
+    """What became of the credentials of a request: :attr:`Identity.status`."""
+
+    #: The request presented none: no ``identify`` returned credentials.
+    ABSENT = "absent"
+    #: It presented some, and no ``verify`` that was asked accepted them.
+    REJECTED = "rejected"
+    #: A ``verify`` returned the principal.
+    ACCEPTED = "accepted"
+
+
+@dataclass(frozen=True, slots=True)
+class Identity[P]:
+    """Who makes a request, if anybody was verified: what :meth:`AuthConfig.identity` returns."""
+
+    status: CredentialStatus
+    #: Who it is, with :attr:`CredentialStatus.ACCEPTED`. Otherwise ``None``.
+    principal: P | None = None
+
+
+#: The two without a principal. Private objects: no ``verify`` can return them.
+_ABSENT: Identity[Any] = Identity(CredentialStatus.ABSENT)
+_REJECTED: Identity[Any] = Identity(CredentialStatus.REJECTED)
+#: Where the guard keeps the identity of a request to an optional route, when there is no principal.
+_IDENTITY: RequestKey[Identity[Any]] = RequestKey("wirehawk.identity")
+
+_AsyncVerify: TypeAlias = "Callable[[AsyncRequest], Awaitable[Any]]"
+_SyncVerify: TypeAlias = "Callable[[SyncRequest], Any]"
+_Identify: TypeAlias = "Callable[[Request], LoginCredentials | None]"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CredentialSource[P]:
+    """Another place a request can carry credentials, for ``AuthConfig(fallbacks=...)``.
+
+    Such as a signed query next to the bearer token that :attr:`AuthConfig.verify` checks.
+    """
+
+    #: As :attr:`AuthConfig.verify`, and written like it: ``async def`` or a plain ``def``.
+    verify: Callable[[AsyncRequest], Awaitable[P | None]] | Callable[[SyncRequest], P | None]
+    #: As :attr:`AuthConfig.identify`: whether the request presents credentials of this kind.
+    #: All sources of a config have it, or none.
+    identify: Callable[[Request], LoginCredentials | None] | None = None
+
+    def __post_init__(self) -> None:
+        _check_source("CredentialSource", self.verify, self.identify)
+
+
+def _check_source(owner: str, verify: object, identify: object) -> None:
+    if not callable(verify):
+        raise TypeError(f"{owner}.verify must be callable, got {type(verify).__name__}")
+    if identify is not None:
+        if not callable(identify):
+            raise TypeError(f"{owner}.identify must be callable, got {type(identify).__name__}")
+        if is_async_callable(identify):
+            raise TypeError(
+                f"{owner}.identify must be a plain def, also next to an async def verify: it only reads what "
+                "the request presents, and whatever needs await belongs in verify"
+            )
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class AuthConfig[P]:
     """Protects every route that is not ``public`` (``Application(auth=...)``).
@@ -121,31 +203,54 @@ class AuthConfig[P]:
     #: ``Application(login_protection=...)``. Always a plain ``def`` that only reads the request:
     #: it runs before the attempt is reserved, on the event loop if :attr:`verify` is ``async def``.
     identify: Callable[[Request], LoginCredentials | None] | None = None
-    #: Whether the two functions are ``async def``.
+    #: Other credentials a request may present instead, tried in this order after :attr:`verify`.
+    #: The first principal that one of them returns is the principal of the request. The request
+    #: is one login attempt, whatever the number of sources: it failed if all that were asked
+    #: returned ``None``. With :attr:`identify`, each source needs one, and only those that say
+    #: the request presents their credentials are asked.
+    fallbacks: Collection[CredentialSource[P]] = ()
+    #: Whether the functions are ``async def``.
     _is_async: bool = field(init=False, repr=False, compare=False)
     #: :attr:`challenges` if it is a function, and whether that is ``async def``.
     _make_challenges: Callable[[Any], Any] | None = field(init=False, repr=False, compare=False)
     _challenges_async: bool = field(init=False, repr=False, compare=False)
+    #: ``verify`` of every source, in order.
+    _verifiers: tuple[Any, ...] = field(init=False, repr=False, compare=False)
+    #: ``identify`` and ``verify`` of every source, if they have ``identify``. Otherwise empty.
+    _managed: tuple[tuple[_Identify, Any], ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.principal, RequestKey):
             raise TypeError(f"principal must be a RequestKey, got {type(self.principal).__name__}")
-        if not callable(self.verify):
-            raise TypeError(f"verify must be callable, got {type(self.verify).__name__}")
+        _check_source("AuthConfig", self.verify, self.identify)
         object.__setattr__(self, "_is_async", is_async_callable(self.verify))
+        fallbacks = self.fallbacks
+        if isinstance(fallbacks, (str, bytes)) or not isinstance(fallbacks, Collection):
+            raise TypeError(f"fallbacks must be a collection of CredentialSource, got {type(fallbacks).__name__}")
+        fallbacks = tuple(fallbacks)
+        for source in fallbacks:
+            if not isinstance(source, CredentialSource):
+                raise TypeError(f"fallbacks: expected a CredentialSource, got {type(source).__name__}")
+            if is_async_callable(source.verify) is not self._is_async:
+                raise TypeError("verify of the config and of its fallbacks must all be async def or all plain def")
+            if (source.identify is None) is not (self.identify is None):
+                raise ValueError(
+                    "identify must be set for the config and all its fallbacks, or for none: otherwise a wrong "
+                    "credential of one source would be counted and that of another not"
+                )
+        object.__setattr__(self, "fallbacks", fallbacks)
+        object.__setattr__(self, "_verifiers", (self.verify, *(source.verify for source in fallbacks)))
+        managed = (
+            ()
+            if self.identify is None
+            else ((self.identify, self.verify), *((s.identify, s.verify) for s in fallbacks))
+        )
+        object.__setattr__(self, "_managed", managed)
         if self.authorize is not None:
             if not callable(self.authorize):
                 raise TypeError(f"authorize must be callable, got {type(self.authorize).__name__}")
             if is_async_callable(self.authorize) is not self._is_async:
                 raise TypeError("verify and authorize must both be async def or both plain def")
-        if self.identify is not None:
-            if not callable(self.identify):
-                raise TypeError(f"identify must be callable, got {type(self.identify).__name__}")
-            if is_async_callable(self.identify):
-                raise TypeError(
-                    "identify must be a plain def, also next to an async def verify: it only reads what the "
-                    "request presents, and whatever needs await belongs in verify"
-                )
         made = self.challenges if callable(self.challenges) else None
         object.__setattr__(self, "_make_challenges", made)
         object.__setattr__(self, "_challenges_async", made is not None and is_async_callable(made))
@@ -157,89 +262,147 @@ class AuthConfig[P]:
                 "challenges must be a plain def next to a plain def verify: an async def needs an async def verify"
             )
 
-    async def _check_async(self, request: AsyncRequest, permissions: frozenset[str]) -> None:
-        """Let ``request`` pass with its principal stored, or raise."""
-        verify = cast("Callable[[AsyncRequest], Awaitable[P | None]]", self.verify)
+    def identity(self, request: Request) -> Identity[P]:
+        """What became of the credentials of ``request``: absent, rejected, or accepted with the principal.
+
+        For handlers of routes with :attr:`AuthPolicy.OPTIONAL`, and of those that need a principal. A
+        :class:`LookupError` where nothing was verified: on a ``public`` route, or before the guard ran.
+        """
+        principal = request.get(self.principal)
+        if principal is not None:
+            return Identity(CredentialStatus.ACCEPTED, principal)
+        found = request.get(_IDENTITY)
+        if found is None:
+            raise LookupError(
+                "the credentials of this request were not verified: its route is public, or the guard has not "
+                "run yet (it runs after the middlewares, right before the handler)"
+            )
+        return found
+
+    async def _check_async(self, request: AsyncRequest, permissions: frozenset[str], optional: bool = False) -> None:
+        """Let ``request`` pass with its principal stored, or raise. ``optional``: also without a principal."""
         try:
-            principal: P | None = None
-            if self.identify is None:
-                principal = self._accept(request, await verify(request))
-            elif (attempt := self._attempt(request)) is not None:
-                with attempt:
-                    principal = self._settle(request, attempt, await verify(request))
-            if principal is None:
-                # Outside of the attempt, which is settled: waiting for the challenges can't change it.
-                made = self._make_challenges
-                if made is None:
-                    raise _unauthorized(cast("tuple[str, ...]", self.challenges))
-                result = made(request)
-                raise _unauthorized(_made_challenges(await result if self._challenges_async else result))
+            found = await self._verify_async(request)
+            if found is _ABSENT or found is _REJECTED:
+                if not optional:
+                    # Outside of the attempt, which is settled: waiting for the challenges can't change it.
+                    made = self._make_challenges
+                    if made is None:
+                        raise _unauthorized(cast("tuple[str, ...]", self.challenges))
+                    result = made(request)
+                    raise _unauthorized(_made_challenges(await result if self._challenges_async else result))
+                request[_IDENTITY] = found
         except Exception as exc:
             _emit_refusal(request, SecurityEventKind.AUTHENTICATION, exc)
             raise
+        if found is _ABSENT or found is _REJECTED:
+            emit(request, SecurityEventKind.AUTHENTICATION, SecurityEventOutcome.ALLOWED, SecurityEventReason.ANONYMOUS)
+            return
         emit(request, SecurityEventKind.AUTHENTICATION, SecurityEventOutcome.ALLOWED, SecurityEventReason.VERIFIED)
         if permissions:
             authorize = cast("Callable[[AsyncRequest, P, frozenset[str]], Awaitable[bool]]", self.authorize)
             try:
-                _require(await authorize(request, principal, permissions))
+                _require(await authorize(request, found, permissions))
             except Exception as exc:
                 _emit_refusal(request, SecurityEventKind.AUTHORIZATION, exc)
                 raise
             emit(request, SecurityEventKind.AUTHORIZATION, SecurityEventOutcome.ALLOWED, SecurityEventReason.PERMITTED)
 
-    def _check_sync(self, request: SyncRequest, permissions: frozenset[str]) -> None:
-        verify = cast("Callable[[SyncRequest], P | None]", self.verify)
+    def _check_sync(self, request: SyncRequest, permissions: frozenset[str], optional: bool = False) -> None:
         try:
-            principal: P | None = None
-            if self.identify is None:
-                principal = self._accept(request, verify(request))
-            elif (attempt := self._attempt(request)) is not None:
-                with attempt:
-                    principal = self._settle(request, attempt, verify(request))
-            if principal is None:
-                made = self._make_challenges
-                if made is None:
-                    raise _unauthorized(cast("tuple[str, ...]", self.challenges))
-                raise _unauthorized(_made_challenges(made(request)))
+            found = self._verify_sync(request)
+            if found is _ABSENT or found is _REJECTED:
+                if not optional:
+                    made = self._make_challenges
+                    if made is None:
+                        raise _unauthorized(cast("tuple[str, ...]", self.challenges))
+                    raise _unauthorized(_made_challenges(made(request)))
+                request[_IDENTITY] = found
         except Exception as exc:
             _emit_refusal(request, SecurityEventKind.AUTHENTICATION, exc)
             raise
+        if found is _ABSENT or found is _REJECTED:
+            emit(request, SecurityEventKind.AUTHENTICATION, SecurityEventOutcome.ALLOWED, SecurityEventReason.ANONYMOUS)
+            return
         emit(request, SecurityEventKind.AUTHENTICATION, SecurityEventOutcome.ALLOWED, SecurityEventReason.VERIFIED)
         if permissions:
             authorize = cast("Callable[[SyncRequest, P, frozenset[str]], bool]", self.authorize)
             try:
-                _require(authorize(request, principal, permissions))
+                _require(authorize(request, found, permissions))
             except Exception as exc:
                 _emit_refusal(request, SecurityEventKind.AUTHORIZATION, exc)
                 raise
             emit(request, SecurityEventKind.AUTHORIZATION, SecurityEventOutcome.ALLOWED, SecurityEventReason.PERMITTED)
 
-    def _attempt(self, request: Request) -> LoginAttempt | None:
-        """The attempt to verify what ``request`` presents in; ``None`` if that is nothing."""
-        credentials = cast("Callable[[Request], LoginCredentials | None]", self.identify)(request)
-        if credentials is None:
-            return None
-        if not isinstance(credentials, LoginCredentials):
-            raise _wrong_result("identify", credentials, "LoginCredentials or None")
-        attempt = request.login_attempt(credentials.account)
-        attempt._managed = True
-        return attempt
-
-    def _settle(self, request: Request, attempt: LoginAttempt, principal: P | None) -> P | None:
-        """Report what ``verify`` returned. What is neither a principal nor ``None`` raises, and counts as neither."""
-        if principal is None:
+    async def _verify_async(self, request: AsyncRequest) -> Any:
+        """The principal, stored, or one of ``_ABSENT`` and ``_REJECTED``. One login attempt for all sources."""
+        verify: _AsyncVerify
+        if not self._managed:
+            for verify in self._verifiers:
+                if (result := await verify(request)) is not None:
+                    return self._accept(request, result)
+            return _ABSENT  # or rejected: nothing tells them apart without identify
+        verifiers, attempt = self._attempt(request)
+        if attempt is None:
+            return _ABSENT
+        with attempt:
+            for verify in verifiers:
+                if (result := await verify(request)) is not None:
+                    # What is no principal raises, and counts as neither outcome.
+                    principal = self._accept(request, result)
+                    attempt.succeeded()
+                    return principal
             attempt.failed()
-            return None
-        principal = self._accept(request, principal)
-        attempt.succeeded()
-        return principal
+        return _REJECTED
 
-    def _accept(self, request: Request, principal: P | None) -> P | None:
-        """Store the principal that ``verify`` returned; ``None`` stays ``None``, for the 401 of the caller."""
+    def _verify_sync(self, request: SyncRequest) -> Any:
+        verify: _SyncVerify
+        if not self._managed:
+            for verify in self._verifiers:
+                if (result := verify(request)) is not None:
+                    return self._accept(request, result)
+            return _ABSENT
+        verifiers, attempt = self._attempt(request)
+        if attempt is None:
+            return _ABSENT
+        with attempt:
+            for verify in verifiers:
+                if (result := verify(request)) is not None:
+                    principal = self._accept(request, result)
+                    attempt.succeeded()
+                    return principal
+            attempt.failed()
+        return _REJECTED
+
+    def _attempt(self, request: Request) -> tuple[list[Any], LoginAttempt | None]:
+        """Whom to ask about what ``request`` presents, and the attempt to do it in (``None``: it presents nothing).
+
+        Every ``identify`` is asked before anything is reserved: the attempt
+        counts for each account they name, so that credentials of one source
+        don't keep the guesses at another from being counted.
+        """
+        verifiers: list[Any] = []
+        accounts: list[Hashable] = []
+        for identify, verify in self._managed:
+            credentials = identify(request)
+            if credentials is None:
+                continue
+            if not isinstance(credentials, LoginCredentials):
+                raise _wrong_result("identify", credentials, "LoginCredentials or None")
+            verifiers.append(verify)
+            if credentials.account is not None:
+                accounts.append(credentials.account)
+        if not verifiers:
+            return verifiers, None
+        attempt = request.login_attempt(accounts[0] if accounts else None)
+        if len(accounts) > 1:
+            attempt._accounts = tuple(dict.fromkeys(accounts))
+        attempt._managed = True
+        return verifiers, attempt
+
+    def _accept(self, request: Request, principal: P) -> P:
         from .response import StreamResponse  # import cycle
 
-        if principal is None:
-            return None
         # Mistakes that would let everybody in: a forgotten await, or an error or a verdict instead of a principal.
         if isinstance(principal, (bool, HTTPException, StreamResponse)) or inspect.isawaitable(principal):
             raise _wrong_result("verify", principal, "the principal or None")
@@ -311,10 +474,15 @@ def check_auth(value: object) -> None:
         raise TypeError(f"auth must be an AuthConfig, got {type(value).__name__}")
 
 
-def check_access(public: object, permissions: object) -> frozenset[str]:
-    """Validate the ``public`` and ``permissions`` of a route; returns the permissions."""
+def check_access(public: object, permissions: object, auth_policy: object = None) -> tuple[frozenset[str], AuthPolicy]:
+    """Validate the access options of a route; returns the permissions and the policy."""
     if not isinstance(public, bool):
         raise TypeError(f"public must be a bool, got {type(public).__name__}")
+    if auth_policy is not None and not isinstance(auth_policy, AuthPolicy):
+        raise TypeError(
+            "auth_policy must be an AuthPolicy (AuthPolicy.REQUIRED, AuthPolicy.OPTIONAL or AuthPolicy.PUBLIC) "
+            f"or None, got {type(auth_policy).__name__}"
+        )
     if isinstance(permissions, (str, bytes)) or not isinstance(permissions, Collection):
         raise TypeError(f"permissions must be a collection of strings, got {type(permissions).__name__}")
     for permission in permissions:
@@ -322,9 +490,18 @@ def check_access(public: object, permissions: object) -> frozenset[str]:
             raise TypeError(f"permissions: expected a string, got {type(permission).__name__}")
         if not permission:
             raise ValueError("permissions: empty name")
-    if public and permissions:
+    if public and auth_policy not in (None, AuthPolicy.PUBLIC):
+        raise ValueError(f"public=True contradicts auth_policy=AuthPolicy.{auth_policy.name}: pass one of them")
+    policy = AuthPolicy.PUBLIC if public else auth_policy or AuthPolicy.REQUIRED
+    if permissions and policy is AuthPolicy.PUBLIC:
         raise ValueError("a public route cannot have permissions")
-    return frozenset(permissions)
+    if permissions and policy is AuthPolicy.OPTIONAL:
+        raise ValueError(
+            "a route with AuthPolicy.OPTIONAL cannot have permissions: requests without a principal reach its "
+            "handler, and nothing would check them for those. Check them in the handler with "
+            "AuthConfig.identity(request), or register a route of its own that requires the login"
+        )
+    return frozenset(permissions), policy
 
 
 def _parse_networks(networks: Collection[str | IPv4Network | IPv6Network]) -> tuple[IPv4Network | IPv6Network, ...]:

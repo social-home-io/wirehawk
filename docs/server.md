@@ -172,15 +172,17 @@ as they were, when
   name is taken,
 - a route to remove is not registered (removal goes by the `Route` object that
   `add_route()` returned, or by `app.router.named(name)`),
-- a route has `permissions` but the application has no `AuthConfig.authorize`, or
+- a route has `permissions` but the application has no `AuthConfig.authorize`,
+- a route has [`AuthPolicy.OPTIONAL`](optional-login) but the application has no
+  `AuthConfig.identify`, or
 - an `async def` handler or `AsyncView` is added to a server in threaded mode.
 
-The last two are the checks of a server start. The exception is the one the
+The last three are the checks of a server start. The exception is the one the
 start would raise, and it reaches the code that made the update: log it there.
 
 Removals are applied first, so one update can replace a route by another with the
 same method and path or the same name. To change the options of a route (`cors`,
-`public`, `permissions`, `networks`, `signed`, limits), replace the route in one
+`public`, `auth_policy`, `permissions`, `networks`, `signed`, limits), replace the route in one
 update; there is no moment at which the path has no route or a route without
 its guard. Each request takes the published routes once and uses them for the
 CORS preflight check, the route and its guards. A request that already runs keeps

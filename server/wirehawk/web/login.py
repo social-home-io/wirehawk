@@ -123,13 +123,14 @@ class LoginAttempt:
     exception or a cancellation, gives the attempt back.
     """
 
-    __slots__ = ("_account", "_managed", "_network", "_protection", "_request", "_reserved", "_state")
+    __slots__ = ("_accounts", "_managed", "_network", "_protection", "_request", "_reserved", "_state")
 
     def __init__(self, protection: LoginProtection, request: Request, account: Hashable | None) -> None:
         self._protection = protection
         self._request = request
         self._network = request.client_network
-        self._account = account
+        #: The keys to count by. ``AuthConfig`` sets several, if its credential sources name more than one.
+        self._accounts: tuple[Hashable, ...] = () if account is None else (account,)
         #: Set by ``AuthConfig``: no other attempt for the request may begin inside the block.
         self._managed = False
         self._state = "new"  # -> "open" -> "settled"
@@ -207,22 +208,24 @@ class LoginAttempt:
         Also which of the limits was reached, the network's if both were.
         """
         networks, accounts = self._protection.networks, self._protection.accounts
-        hash(self._account)  # raises before anything is reserved
+        hash(self._accounts)  # raises before anything is reserved
         # The network first: one that is used up must not fill ``accounts`` with new keys.
         wait, hit = networks._reserve(self._network, networks.limit)
         if wait:
-            if self._account is not None:
-                wait = max(wait, accounts.retry_after(self._account))
+            for account in self._accounts:
+                wait = max(wait, accounts.retry_after(account))
             return wait, SecurityEventReason.NETWORK_LIMIT
         self._reserved.append((networks, self._network, hit))
-        if self._account is None:
-            return 0.0, SecurityEventReason.NETWORK_LIMIT
-        wait, hit = accounts._reserve(self._account, accounts.limit)
-        if wait:
-            self._give_back()
-        else:
-            self._reserved.append((accounts, self._account, hit))
-        return wait, SecurityEventReason.ACCOUNT_LIMIT
+        for account in self._accounts:
+            wait, hit = accounts._reserve(account, accounts.limit)
+            if wait:
+                self._give_back()
+                if len(self._accounts) > 1:
+                    for remaining in self._accounts:
+                        wait = max(wait, accounts.retry_after(remaining))
+                return wait, SecurityEventReason.ACCOUNT_LIMIT
+            self._reserved.append((accounts, account, hit))
+        return 0.0, SecurityEventReason.ACCOUNT_LIMIT
 
     def _settle(self) -> None:
         with self._protection._lock:

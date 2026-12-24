@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Collection, Hashable
+from dataclasses import dataclass
 from ipaddress import IPv4Network, IPv6Network
 from typing import Any, assert_type
 
@@ -11,7 +12,11 @@ from wirehawk.web import (
     AsyncRequest,
     AsyncView,
     AuthConfig,
+    AuthPolicy,
     BanList,
+    CredentialSource,
+    CredentialStatus,
+    Identity,
     LoginCredentials,
     LoginProtection,
     NetworkList,
@@ -19,6 +24,7 @@ from wirehawk.web import (
     Request,
     RequestKey,
     Response,
+    Route,
     RouteTableDef,
     SyncRequest,
 )
@@ -199,6 +205,120 @@ AuthConfig(principal=USER, verify=verify_async, challenges=challenges_async_name
 AuthConfig(principal=USER, verify=verify_async, challenges=challenges_async_sync_request)  # type: ignore[arg-type]
 AuthConfig(principal=USER, verify=verify_sync, challenges=[1])  # type: ignore[list-item]
 
+
+# Other credentials: sources of the same principal, written like verify.
+key_async = CredentialSource(verify=verify_async, identify=identify_key)
+key_sync = CredentialSource(verify=verify_sync, identify=identify_key)
+assert_type(key_async, CredentialSource[User])
+assert_type(key_sync.identify, Callable[[Request], LoginCredentials | None] | None)
+either_async = AuthConfig(
+    principal=USER, verify=verify_async, challenges=["Bearer"], identify=identify, fallbacks=[key_async]
+)
+either_sync = AuthConfig(
+    principal=USER, verify=verify_sync, challenges=["Bearer"], identify=identify, fallbacks=(key_sync,)
+)
+assert_type(either_async, AuthConfig[User])
+assert_type(either_sync, AuthConfig[User])
+AuthConfig(principal=USER, verify=verify_any, challenges=["Bearer"], fallbacks=[CredentialSource(verify=verify_any)])
+Application(auth=either_async, login_protection=protection)
+CredentialSource(verify=verify_sync, identify=identify_async)  # type: ignore[arg-type]
+CredentialSource(verify=verify_sync, identify=identify_name)  # type: ignore[arg-type]
+CredentialSource(verify_sync)  # type: ignore[call-arg]
+key_sync.verify = verify_sync  # type: ignore[misc]
+AuthConfig(principal=USER, verify=verify_sync, challenges=["Bearer"], fallbacks=[verify_sync])  # type: ignore[list-item]
+other_key = CredentialSource(verify=verify_other)
+assert_type(other_key, CredentialSource[int])
+# Another principal than the key holds.
+AuthConfig(principal=USER, verify=verify_sync, challenges=["Bearer"], fallbacks=[other_key])  # type: ignore[misc]
+
+
+# The token of one resource: a principal of its own kind, next to the user, with challenges made for the request.
+@dataclass(frozen=True)
+class CameraGuest:
+    camera_id: str
+
+
+VIEWER: RequestKey[User | CameraGuest] = RequestKey("viewer")
+
+
+async def verify_camera_async(request: AsyncRequest) -> CameraGuest | None:
+    return CameraGuest(request.match_info["id"])
+
+
+def verify_camera_sync(request: SyncRequest) -> CameraGuest | None:
+    return CameraGuest(request.match_info["id"])
+
+
+scoped_async = AuthConfig(
+    principal=VIEWER,
+    verify=verify_async,
+    challenges=challenges_async,
+    identify=identify,
+    fallbacks=[CredentialSource(verify=verify_camera_async, identify=identify_key)],
+)
+scoped_sync = AuthConfig(
+    principal=VIEWER,
+    verify=verify_sync,
+    challenges=challenges_sync_only,
+    identify=identify,
+    fallbacks=[CredentialSource(verify=verify_camera_sync, identify=identify_key)],
+)
+assert_type(scoped_async, AuthConfig[User | CameraGuest])
+assert_type(scoped_sync, AuthConfig[User | CameraGuest])
+
+
+@app.get("/cameras/{id}/snapshot")
+async def snapshot_async(request: AsyncRequest) -> Response:
+    assert_type(request[VIEWER], User | CameraGuest)
+    assert_type(scoped_async.identity(request), Identity[User | CameraGuest])
+    return Response()
+
+
+@app.get("/cameras/{id}/snapshot")
+def snapshot_sync(request: SyncRequest) -> Response:
+    assert_type(scoped_sync.identity(request).principal, User | CameraGuest | None)
+    return Response()
+
+
+# The key holds users only: a guest can't be its principal.
+AuthConfig(  # type: ignore[misc]
+    principal=USER,
+    verify=verify_sync,
+    challenges=["Bearer"],
+    fallbacks=[CredentialSource(verify=verify_camera_sync)],
+)
+
+
+# Optional routes: the handler asks the config, in both forms.
+@app.get("/camera/{id}", auth_policy=AuthPolicy.OPTIONAL)
+async def camera_async(request: AsyncRequest) -> Response:
+    identity = either_async.identity(request)
+    assert_type(identity, Identity[User])
+    assert_type(identity.status, CredentialStatus)
+    assert_type(identity.principal, User | None)
+    assert_type(request.get(USER), User | None)
+    either_async.require(request)  # type: ignore[attr-defined]
+    identity.status = CredentialStatus.ACCEPTED  # type: ignore[misc]
+    return Response()
+
+
+@routes.get("/camera/{id}", auth_policy=AuthPolicy.OPTIONAL, networks=lan)
+def camera_sync(request: SyncRequest) -> Response:
+    assert_type(either_sync.identity(request), Identity[User])
+    either_sync.require(request)  # type: ignore[attr-defined]
+    return Response()
+
+
+app.add_route("GET", "/optional", camera_sync, auth_policy=AuthPolicy.OPTIONAL)
+app.add_route("GET", "/required", camera_sync, auth_policy=AuthPolicy.REQUIRED, permissions=["read"])
+app.add_view("/optional-view", AView, auth_policy=AuthPolicy.OPTIONAL)
+app.websocket("/optional-ws", auth_policy=AuthPolicy.OPTIONAL)(ws)
+routes.websocket("/public-ws", auth_policy=AuthPolicy.PUBLIC)(ws)
+assert_type(app.router.add_route("GET", "/policy", camera_sync).auth_policy, AuthPolicy | None)
+app.get("/", auth_policy="optional")  # type: ignore[arg-type]
+app.get("/", auth_policy=True)  # type: ignore[arg-type]
+app.add_static("/static", ".", auth_policy=AuthPolicy.OPTIONAL)  # type: ignore[call-arg]
+
 AuthConfig(principal=USER, verify=verify_sync)  # type: ignore[call-arg]
 AuthConfig(principal=USER, verify=verify_other, challenges=["Bearer"])  # type: ignore[arg-type]
 Application(auth=verify_sync)  # type: ignore[arg-type]
@@ -209,3 +329,14 @@ Application(networks=[10])  # type: ignore[list-item]
 NetworkList([10])  # type: ignore[list-item]
 NetworkList(None)  # type: ignore[arg-type]
 lan.networks = ()  # type: ignore[misc]
+
+# The same options in an update of the routes (Application(runtime_routes=True)), in both forms.
+with app.update_routes() as update:
+    assert_type(update.add_route("GET", "/later", camera_sync, auth_policy=AuthPolicy.OPTIONAL), Route)
+    update.add_route("GET", "/later-async", camera_async, auth_policy=AuthPolicy.OPTIONAL)
+    update.add_view("/later-view", AView, auth_policy=AuthPolicy.OPTIONAL)
+    update.get("/later-get", auth_policy=AuthPolicy.OPTIONAL)(camera_async)
+    update.websocket("/later-ws", auth_policy=AuthPolicy.OPTIONAL)(ws)
+    update.add_routes(routes)
+    update.get("/", auth_policy="optional")  # type: ignore[arg-type]
+    update.add_static("/static", ".", auth_policy=AuthPolicy.OPTIONAL)  # type: ignore[call-arg]

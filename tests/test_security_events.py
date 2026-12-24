@@ -140,6 +140,7 @@ VERIFIED = (Kind.AUTHENTICATION, Outcome.ALLOWED, Reason.VERIFIED)
             Reason,
             [
                 "account_limit",
+                "anonymous",
                 "banned",
                 "check_failed",
                 "forbidden",
