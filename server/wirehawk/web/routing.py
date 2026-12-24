@@ -404,10 +404,11 @@ class Router:
         return self._runtime_routes
 
     def add(self, route: Route) -> Route:
-        if self._frozen:
-            self._apply((route,), ())
-        else:
-            self._table.add(route)
+        with self._lock:
+            if not self._frozen:
+                self._table.add(route)
+                return route
+        self._apply((route,), ())
         return route
 
     def update_routes(self) -> RouteUpdate:

@@ -27,6 +27,7 @@ from wirehawk.web import (
     RouteTableDef,
     RouteUpdate,
     ServerConfig,
+    SyncServer,
     SyncView,
 )
 
@@ -651,3 +652,55 @@ def test_requests_during_updates_see_whole_updates(serve, form):
     assert not problems
     assert len(seen) >= 5  # the clients did see the handlers change
     assert len(app.router) == 3
+
+
+def test_registration_during_start_is_validated(monkeypatch):
+    """The last startup check and enabling the live checks must cover every registration."""
+    app = Application(runtime_routes=True)
+    app.add_route("GET", "/", ok)
+    server = SyncServer(app)
+    checked = threading.Event()
+    started = threading.Event()
+    finished = threading.Event()
+    errors = []
+    check = server._check_routes
+
+    def check_routes(routes):
+        check(routes)
+        checked.set()
+        assert started.wait(2)
+        finished.wait(0.1)  # a serialized writer can finish only after startup releases the router
+
+    def register():
+        assert checked.wait(2)
+        started.set()
+        try:
+            app.add_route("GET", "/admin", ok, permissions=["manage"])
+        except ValueError as exc:
+            errors.append(str(exc))
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(server, "_check_routes", check_routes)
+    writer = threading.Thread(target=register)
+    writer.start()
+    server._claim_routes()
+    try:
+        writer.join(2)
+        assert finished.is_set()
+        assert errors and "authorize" in errors[0]
+        assert app.router.resolve("GET", "/admin").route is None
+    finally:
+        server._release_routes()
+
+
+def test_second_server_cannot_replace_runtime_checks():
+    app = Application(runtime_routes=True)
+    app.add_route("GET", "/", ok)
+    first, second = SyncServer(app), SyncServer(app)
+    first._claim_routes()
+    try:
+        with pytest.raises(RuntimeError, match="already"):
+            second._claim_routes()
+    finally:
+        first._release_routes()

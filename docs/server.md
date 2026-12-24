@@ -192,9 +192,10 @@ where the order matters: patterns are tried in the order of registration, and
 static paths win over patterns.
 
 `app.update_routes()` is the same in blocking and `asyncio` code, in both
-execution modes: it neither blocks nor awaits. Call it from an `async def`
+execution modes. It runs synchronously and can wait for another update to finish.
+Call it from an `async def`
 handler or hook on the event loop, a `def` handler on a worker thread or any
-other thread; concurrent updates are published one after the other.
+other thread. Only one server at a time can serve an application with runtime routes.
 `add_static()` resolves the directory on the file system when it is called.
 With the option, `app.add_route()` and the decorators also work on a running
 server, each as an update of one route. Without it, `app.update_routes()` works

@@ -269,7 +269,6 @@ class Server:
         if not len(self.app.router):
             log.warning("starting a server without routes")
         auth = self.app.auth
-        self._check_routes(self.app.router)
         protection = self.app.login_protection
         if (
             protection is not None
@@ -318,12 +317,20 @@ class Server:
     def _claim_routes(self) -> None:
         """Check the routes, fix them and check every later update (``Application(runtime_routes=True)``)."""
         self._check_app()
-        self.app.freeze()
-        self.app.router._check = self._check_routes
+        router = self.app.router
+        # No registration can slip between the initial validation and the checks on live updates.
+        with router._lock:
+            if router.runtime_routes and router._check is not None:
+                raise RuntimeError("another server is already serving this application with runtime routes")
+            self._check_routes(router)
+            self.app.freeze()
+            router._check = self._check_routes
 
     def _release_routes(self) -> None:
-        if self.app.router._check == self._check_routes:
-            self.app.router._check = None
+        router = self.app.router
+        with router._lock:
+            if router._check == self._check_routes:
+                router._check = None
 
     def _begin_start(self) -> None:
         """Claim the start (one at a time, never twice); :meth:`_end_start` releases the claim."""
