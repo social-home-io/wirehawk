@@ -27,6 +27,8 @@ _REQUIRED = {
         "View",
         "Middleware",
         "BanMiddleware",
+        "BanPersistence",
+        "BanStore",
         "StreamResponse",
         "Server",
         "WebSocket",

@@ -651,6 +651,7 @@ annotations that accept either form. The base cannot be instantiated.
 | Class-based views | `View` | `AsyncView` | `SyncView` |
 | Middleware classes | `Middleware` | `AsyncMiddleware` (`AUTO` mode) | `SyncMiddleware` (`THREADED` mode) |
 | [Bans](bans) | `BanMiddleware` | `AsyncBanMiddleware` (`AUTO` mode) | `SyncBanMiddleware` (`THREADED` mode) |
+| [Storing bans](storing-bans) | `BanPersistence`, `BanStore` | `AsyncBanPersistence`, `AsyncBanStore` | `SyncBanPersistence`, `SyncBanStore` |
 | Streaming responses | `StreamResponse` | `AsyncStreamResponse` | `SyncStreamResponse` |
 | Request body streams | `BodyReader` | `AsyncBodyReader` | `SyncBodyReader` |
 | Multipart readers | `MultipartReader` | `AsyncMultipartReader` | `SyncMultipartReader` |

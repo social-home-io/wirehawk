@@ -274,14 +274,16 @@ class BanList:
     from being banned by strikes.
 
     At most ``max_bans`` are kept, in the memory of this process: beyond that
-    the ban that ends first goes. The methods never block, and any thread may
-    call them.
+    the ban that ends first goes. :class:`AsyncBanPersistence` and
+    :class:`SyncBanPersistence` keep them over a restart. The methods never
+    block, and any thread may call them.
     """
 
     __slots__ = (
         "_bans",
         "_clock",
         "_expiry",
+        "_journal",
         "_lock",
         "_order",
         "_sizes",
@@ -316,9 +318,12 @@ class BanList:
         # The bans by their end. Entries whose end isn't the one in _bans are stale.
         self._expiry: list[tuple[float, int, _Network]] = []
         self._order = 0  # breaks ties: IPv4 and IPv6 networks don't compare
+        #: Set by a BanPersistence: takes each network and the duration of its ban, None if it was
+        #: lifted. Called with the lock held, so it must not block. Not called when a ban expires.
+        self._journal: Callable[[_Network, float | None], None] | None = None
 
     def strike(self, client: str | _Address | _Network) -> bool:
-        """Record a failure. True if it got the client banned: the moment to log, notify or save it."""
+        """Record a failure. True if it got the client banned: the moment to log or notify."""
         network = _client(client)
         if self._exempts(network):
             return False
@@ -331,6 +336,8 @@ class BanList:
                 return False
             self._strikes.reset(network)
             self._add(network, now + self.duration, now)
+            if self._journal is not None:
+                self._journal(network, self.duration)
             return True
 
     def ban(self, client: str | _Address | _Network, duration: float | None = None) -> None:
@@ -345,6 +352,8 @@ class BanList:
         with self._lock:
             now = self._clock()
             self._add(network, now + duration, now)
+            if self._journal is not None:
+                self._journal(network, duration)
 
     def unban(self, client: str | _Address | _Network) -> bool:
         """End a ban and forget the strikes. False if exactly this client or network was not banned."""
@@ -352,6 +361,8 @@ class BanList:
         self._strikes.reset(network)
         with self._lock:
             self._purge(self._clock())
+            if self._journal is not None:
+                self._journal(network, None)  # also if it isn't banned here: a shared store may know it
             return self._remove(network)
 
     def is_banned(self, client: str | _Address | _Network) -> bool:
@@ -364,7 +375,7 @@ class BanList:
         return banned and not self._exempts(network)
 
     def active(self) -> dict[IPv4Network | IPv6Network, float]:
-        """The bans and the seconds left of each. To restore them later, pass each pair to :meth:`ban`."""
+        """The bans and the seconds left of each."""
         with self._lock:
             now = self._clock()
             self._purge(now)
