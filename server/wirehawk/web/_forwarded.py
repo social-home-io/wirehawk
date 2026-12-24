@@ -1,12 +1,22 @@
-"""The client's address behind trusted reverse proxies (``X-Forwarded-For``)."""
+"""The client's address and the public origin behind trusted reverse proxies (``X-Forwarded-*``)."""
 
 from __future__ import annotations
 
 import functools
+import re
 from collections.abc import Sequence
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address
 
-__all__ = ["client_ip", "peer_ip"]
+from wirehawk.exceptions import InvalidURL
+from wirehawk.http import URL
+
+__all__ = ["client_ip", "forwarded_host", "forwarded_scheme", "origin_of", "parse_origin", "passed_hops", "peer_ip"]
+
+#: A host name, an IPv4 address or an IPv6 one in brackets, and a port. The URL
+#: parser allows more in a host ("'", ";", ","); no public host name needs it.
+_HOST = re.compile(r"(?:[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.?|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?")
+#: Some proxies name a WebSocket handshake's scheme ``ws`` or ``wss``.
+_SCHEMES = {"http": "http", "https": "https", "ws": "http", "wss": "https"}
 
 
 def _parse(text: str) -> IPv4Address | IPv6Address | None:
@@ -47,7 +57,21 @@ def peer_ip(peer: str) -> IPv4Address | IPv6Address:
 def client_ip(
     peer: str, forwarded: Sequence[str], trusted: Sequence[IPv4Network | IPv6Network], hops: int | None = None
 ) -> IPv4Address | IPv6Address:
-    """The first address that is no trusted proxy, seen from this server, or the one ``hops`` proxies away.
+    """The first address that is no trusted proxy, seen from this server, or the one ``hops`` proxies away."""
+    return _walk(peer, forwarded, trusted, hops)[0]
+
+
+def passed_hops(
+    peer: str, forwarded: Sequence[str], trusted: Sequence[IPv4Network | IPv6Network], hops: int | None = None
+) -> int:
+    """How many proxies the client of :func:`client_ip` is away (0: it is the peer), at most ``hops``."""
+    return _walk(peer, forwarded, trusted, hops)[1]
+
+
+def _walk(
+    peer: str, forwarded: Sequence[str], trusted: Sequence[IPv4Network | IPv6Network], hops: int | None
+) -> tuple[IPv4Address | IPv6Address, int]:
+    """The client's address and its distance.
 
     Each proxy appends the address it was called from, so only the right end
     of the list is reliable: everything left of the first untrusted address is
@@ -55,13 +79,49 @@ def client_ip(
     """
     ip = peer_ip(peer)
     if not forwarded or not any(ip in network for network in trusted):
-        return ip
+        return ip, 0
+    passed = 0
     # Several header lines are one list (RFC 9110, section 5.3).
     for n, entry in enumerate(reversed(",".join(forwarded).split(",")), 1):
         hop = _parse_entry(entry)
         if hop is None:
             break  # nothing beyond it can be trusted: the last proxy stands for the client
-        ip = hop
+        ip, passed = hop, n
         if n == hops or not any(ip in network for network in trusted):
             break
-    return ip
+    return ip, passed
+
+
+def forwarded_scheme(values: Sequence[str]) -> str | None:
+    """The scheme in the lines of ``X-Forwarded-Proto``; ``None`` unless they are one known scheme."""
+    return _SCHEMES.get(values[0].lower()) if len(values) == 1 else None
+
+
+def forwarded_host(values: Sequence[str]) -> str | None:
+    """The host and port in the lines of ``X-Forwarded-Host``; ``None`` unless they are one canonical host.
+
+    Of a list, or of several lines, nobody can say which proxy wrote what.
+    """
+    if len(values) != 1 or not _HOST.fullmatch(values[0]):
+        return None
+    try:
+        URL.parse(f"http://{values[0]}", strict=True)
+    except InvalidURL:
+        return None
+    return values[0]
+
+
+def origin_of(url: URL) -> str:
+    """``scheme://host[:port]``, as browsers write it in ``Origin``."""
+    return f"{url.scheme}://{url.netloc}"
+
+
+def parse_origin(text: str) -> str:
+    """The canonical form of a configured origin; :class:`ValueError` if ``text`` is more or less than one."""
+    url = URL.parse(text, strict=True)  # its error is a ValueError that hides credentials
+    _, _, rest = text.partition("://")
+    if url.scheme not in ("http", "https") or rest.partition("/")[2] or "?" in rest or "#" in rest:
+        raise ValueError("expected http(s)://host[:port] without path, query and fragment")
+    if not _HOST.fullmatch(url.netloc):
+        raise ValueError("invalid host name")
+    return origin_of(url)
