@@ -481,7 +481,7 @@ class ProxyResponse(StreamResponse):
             except ConnectionClosedError:  # the client is gone
                 request.abort()
                 return
-            request._websocket = AsyncWebSocket(
+            ws = request._websocket = AsyncWebSocket(
                 native, ch._bridge, subprotocol=handshake.subprotocol, extensions=handshake.extensions
             )
             try:
@@ -489,7 +489,7 @@ class ProxyResponse(StreamResponse):
                 _core.relay_websockets(native, upstream._native, ch._native, done)
                 await done
             finally:
-                native.abort()  # nothing to do if it has ended
+                ws.abort()  # nothing to do if it has ended
         finally:
             upstream.abort()
 
@@ -532,13 +532,13 @@ class ProxyResponse(StreamResponse):
             except ConnectionClosedError:
                 request.abort()
                 return
-            request._websocket = SyncWebSocket(
+            ws = request._websocket = SyncWebSocket(
                 native, subprotocol=handshake.subprotocol, extensions=handshake.extensions
             )
             try:
                 _core.relay_websockets_sync(native, upstream._native)
             finally:
-                native.abort()
+                ws.abort()
         finally:
             upstream.abort()
 

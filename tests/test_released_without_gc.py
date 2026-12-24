@@ -22,7 +22,7 @@ from dataclasses import replace
 from typing import Any, cast
 
 import pytest
-from wirehawk import URL, ConnectionClosedError, WirehawkError
+from wirehawk import URL, ConnectionClosedError, ProtocolError, WirehawkError
 from wirehawk._files import AsyncFileReader, _Queue
 from wirehawk._runtime.bridge import LoopBridge
 from wirehawk.client import (
@@ -43,6 +43,7 @@ from wirehawk.web import (
     Application,
     AsyncRequest,
     AsyncStreamResponse,
+    ExecutionMode,
     FileResponse,
     HTTP3Config,
     ProxyResponse,
@@ -149,7 +150,7 @@ VERSIONS = pytest.mark.parametrize("version", [HTTPVersion.HTTP_1_1, HTTPVersion
 
 
 @contextmanager
-def running(serve, pki, version, handlers):
+def running(serve, pki, version, handlers, **server):
     app = handlers.app()
     app.config = replace(app.config, http3=HTTP3Config(max_streams_bidi=2))
     h3 = version is HTTPVersion.HTTP_3
@@ -161,7 +162,7 @@ def running(serve, pki, version, handlers):
         limits=Limits(max_connections_per_host=1, pool_shards=1),
         timeout=Timeout(10, pool=5),
     )
-    with serve(app, tls=pki.server_tls(), http3=h3) as srv:
+    with serve(app, tls=pki.server_tls(), http3=h3, **server) as srv:
         yield srv.url(host="localhost"), cfg
 
 
@@ -217,14 +218,11 @@ def failing_responses(refused_port: int, tmp_path: Any, clients: list[Any]) -> H
         def respond(request: Any) -> StreamResponse:
             local = handlers.local()
             request["local"] = local
-            if request.path == "/missing":
+            if "missing" in request.path:
                 return FileResponse(tmp_path / "missing")
             return ProxyResponse(clients["blocking" in request.path], f"http://127.0.0.1:{refused_port}")
 
         async def respond_async(request: AsyncRequest) -> StreamResponse:
-            if not clients:
-                cfg = ClientConfig(trust_env=False)
-                clients.extend((AsyncClient(config=cfg), SyncClient(config=cfg)))
             return respond(request)
 
         def respond_sync(request: SyncRequest) -> StreamResponse:
@@ -233,11 +231,15 @@ def failing_responses(refused_port: int, tmp_path: Any, clients: list[Any]) -> H
         app.router.add_route("GET", "/sync/{path:.*}", respond_sync)
         app.router.add_route("GET", "/{path:.*}", respond_async)
 
-        async def close(app: Application) -> None:
-            if clients:
-                await clients[0].close()
-                clients[1].close()
+        async def start(app: Application) -> None:
+            cfg = ClientConfig(trust_env=False)
+            clients.extend((AsyncClient(config=cfg), SyncClient(config=cfg)))
 
+        async def close(app: Application) -> None:
+            await clients[0].close()
+            clients[1].close()
+
+        app.on_startup.append(start)
         app.on_cleanup.append(close)
         return app
 
@@ -245,11 +247,11 @@ def failing_responses(refused_port: int, tmp_path: Any, clients: list[Any]) -> H
     return handlers
 
 
-@pytest.mark.parametrize("path", ["missing", "async-client", "blocking-client"])
+@pytest.mark.parametrize("path", ["missing", "async-client", "blocking-client", "sync/missing", "sync/blocking-client"])
 def test_a_response_that_fails_releases_its_request(serve, pki, refused_port, tmp_path, no_gc, path):
     """More of them than the HTTP/3 connection has streams."""
     handlers = failing_responses(refused_port, tmp_path, [])
-    status = 404 if path == "missing" else 502
+    status = 404 if "missing" in path else 502
     with (
         running(serve, pki, HTTPVersion.HTTP_3, handlers) as (url, cfg),
         SyncClient(config=cfg) as c,
@@ -258,12 +260,34 @@ def test_a_response_that_fails_releases_its_request(serve, pki, refused_port, tm
         assert handlers.gone()
 
 
-@pytest.mark.parametrize("path", ["async-client", "blocking-client"])
+@pytest.mark.parametrize("path", ["async-client", "blocking-client", "sync/blocking-client"])
 def test_a_proxied_websocket_that_fails_releases_its_request(serve, refused_port, tmp_path, no_gc, path):
     handlers = failing_responses(refused_port, tmp_path, [])
     with serve(handlers.app()) as srv, SyncClient(config=ClientConfig(trust_env=False)) as c:
         with pytest.raises(WirehawkError):
             c.websocket(f"{srv.url()}/{path}".replace("http", "ws", 1))
+        assert handlers.gone()
+
+
+@pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
+def test_an_async_hook_that_fails_releases_the_request_of_a_sync_handler(serve, pki, no_gc, mode):
+    """More of them than the HTTP/3 connection has streams."""
+    handlers, app = Handlers(), Application()
+
+    def handler(request: SyncRequest) -> Response:
+        request["local"] = handlers.local()
+        return Response()
+
+    async def hook(request: Any, response: Any) -> None:
+        raise ValueError("a bug in the hook")
+
+    app.router.add_route("GET", "/", handler)
+    app.on_response_prepare.append(hook)
+    handlers.app = lambda: app  # type: ignore[method-assign]
+    with running(serve, pki, HTTPVersion.HTTP_3, handlers, mode=mode) as (url, cfg), SyncClient(config=cfg) as c:
+        for _ in range(5):
+            with contextlib.suppress(ProtocolError):  # nothing is sent after a hook that failed
+                c.get(url)
         assert handlers.gone()
 
 

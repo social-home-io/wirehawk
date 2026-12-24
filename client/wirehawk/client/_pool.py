@@ -168,8 +168,12 @@ class ConnectionPool:
                         io = self._config.io_threads
                         engine = self._engine = EngineProvider.dedicated(io) if io else EngineProvider.shared()
                     shards = self._config.limits.pool_shards or engine.threads
-                    group = PoolGroup(engine, self._config.pool_options(proxy, self._tls_contexts), shards)
-                    # A finalizer may have used or closed this pool meanwhile, in this thread.
+                    # A finalizer may use or close this pool meanwhile, in this thread.
+                    try:
+                        group = PoolGroup(engine, self._config.pool_options(proxy, self._tls_contexts), shards)
+                    except BaseException:
+                        self._drop_late_contexts()
+                        raise
                     group = self._keep(key, group)
         return group.pick(url, stream, alone)
 
@@ -178,9 +182,13 @@ class ConnectionPool:
         if kept is not group or self._closed:
             group.close_nowait()
         if self._closed:
-            self._tls_contexts.clear()  # those built since
+            self._drop_late_contexts()
             raise RuntimeError("connection pool is closed")
         return kept
+
+    def _drop_late_contexts(self) -> None:
+        if self._closed:
+            self._tls_contexts.clear()  # those built since
 
     def _detach(self, *, at_exit: bool = False) -> list[PoolGroup]:
         with self._pool_lock:
