@@ -13,6 +13,18 @@ namespace {
 
 enum class End { close, cancel, drop, stop, halt };
 
+// Whether the other side of `peer` is closed, or will be soon.
+bool is_closed(asio::ip::tcp::socket& peer) {
+  peer.non_blocking(true);
+  asio::error_code ec = asio::error::would_block;
+  char c;
+  for (int i = 0; i < 5000 && ec == asio::error::would_block; ++i) {
+    peer.read_some(asio::buffer(&c, 1), ec);
+    if (ec == asio::error::would_block) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  return ec == asio::error::eof || ec == asio::error::connection_reset;
+}
+
 void test_a_handshake_that_ends_leaves_nothing(End how, bool then_close) {
   using asio::ip::tcp;
   asio::io_context ctx;
@@ -52,10 +64,7 @@ void test_a_handshake_that_ends_leaves_nothing(End how, bool then_close) {
     const bool ready = ended.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
     CHECK(ready);
     if (ready) CHECK(ended.get().kind == (how == End::close ? ErrorKind::closed : ErrorKind::cancelled));
-    asio::error_code ec;
-    char c;
-    peer.read_some(asio::buffer(&c, 1), ec);
-    CHECK(ec == asio::error::eof || ec == asio::error::connection_reset);
+    CHECK(is_closed(peer));
   }
   handle.reset();
   pool.reset();
@@ -65,6 +74,7 @@ void test_a_handshake_that_ends_leaves_nothing(End how, bool then_close) {
   CHECK(engine_alive.expired());
   CHECK(pool_alive.expired());
   CHECK(callback_alive.expired());
+  CHECK(is_closed(peer));  // the transport is gone too
 }
 
 }  // namespace
