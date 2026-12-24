@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import functools
-import inspect
 import re
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, NoReturn, TypeAlias, TypedDict, Unpack, cast
 
-from ._fields import check_timeout, is_token
+from ._fields import check_timeout, is_async_callable, is_token
+from .auth import check_access
 from .cors import CORSConfig, check_cors
 from .view import AsyncView, SyncView, View, _call_sync_view, _handler_attribute, _serving_method
 
@@ -108,9 +108,14 @@ class Route:
     write_timeout: float | None = None
     #: Which other web origins may read the responses; ``None``: the application's ``cors``.
     cors: CORSConfig | None = None
+    #: Callable without credentials, although the application has an ``auth`` config.
+    public: bool = False
+    #: What ``AuthConfig.authorize`` must grant the principal (a ``frozenset`` once the route is made).
+    permissions: Collection[str] = ()
 
     def __post_init__(self) -> None:
         self.method = _route_method(self.method)
+        self.permissions = check_access(self.public, self.permissions)
         _check_options(self.max_body_size, self.body_read_timeout, self.write_timeout, self.cors)
         if not self.path.startswith("/"):
             raise ValueError(f"route path must start with '/': {self.path!r}")
@@ -204,12 +209,7 @@ def _check_options(max_body_size: object, body_read_timeout: object, write_timeo
 def _is_async(handler: Handler) -> bool:
     if isinstance(handler, type):  # a view class (checked by _check_view); calling an AsyncView returns an awaitable
         return issubclass(handler, AsyncView)
-    while isinstance(handler, functools.partial):
-        handler = handler.func
-    if inspect.iscoroutinefunction(handler):
-        return True
-    call = getattr(handler, "__call__", None)  # noqa: B004 - callable objects
-    return call is not None and inspect.iscoroutinefunction(call)
+    return is_async_callable(handler)
 
 
 def _compile(path: str) -> re.Pattern[str]:
@@ -296,6 +296,8 @@ class Router:
         body_read_timeout: float | None = None,
         write_timeout: float | None = None,
         cors: CORSConfig | None = None,
+        public: bool = False,
+        permissions: Collection[str] = (),
     ) -> Route:
         return self.add(
             Route(
@@ -307,6 +309,8 @@ class Router:
                 body_read_timeout=body_read_timeout,
                 write_timeout=write_timeout,
                 cors=cors,
+                public=public,
+                permissions=permissions,
             )
         )
 
@@ -320,6 +324,8 @@ class Router:
         body_read_timeout: float | None = None,
         write_timeout: float | None = None,
         cors: CORSConfig | None = None,
+        public: bool = False,
+        permissions: Collection[str] = (),
     ) -> Route:
         """Route every method at ``path`` to a :class:`~wirehawk.web.AsyncView` or :class:`~wirehawk.web.SyncView`.
 
@@ -336,6 +342,8 @@ class Router:
                 body_read_timeout=body_read_timeout,
                 write_timeout=write_timeout,
                 cors=cors,
+                public=public,
+                permissions=permissions,
             )
         )
 
@@ -403,6 +411,8 @@ class RouteDef:
     body_read_timeout: float | None = None
     write_timeout: float | None = None
     cors: CORSConfig | None = None
+    public: bool = False
+    permissions: Collection[str] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "method", _route_method(self.method))
@@ -423,6 +433,8 @@ class RouteOptions(TypedDict, total=False):
     body_read_timeout: float | None
     write_timeout: float | None
     cors: CORSConfig | None
+    public: bool
+    permissions: Collection[str]
 
 
 class RouteDecorators(ABC):
@@ -446,6 +458,8 @@ class RouteDecorators(ABC):
         body_read_timeout: float | None = None,
         write_timeout: float | None = None,
         cors: CORSConfig | None = None,
+        public: bool = False,
+        permissions: Collection[str] = (),
     ) -> None: ...
 
     def route[H: Handler](
@@ -458,6 +472,8 @@ class RouteDecorators(ABC):
         body_read_timeout: float | None = None,
         write_timeout: float | None = None,
         cors: CORSConfig | None = None,
+        public: bool = False,
+        permissions: Collection[str] = (),
     ) -> Callable[[H], H]:
         """Register a handler.
 
@@ -465,10 +481,13 @@ class RouteDecorators(ABC):
         ``body_read_timeout`` and ``write_timeout`` (seconds) bound a client
         that stops sending the body or taking the response. ``None``: the
         server's values. ``cors`` replaces the application's
-        :class:`~wirehawk.web.CORSConfig`.
+        :class:`~wirehawk.web.CORSConfig`. With an
+        :class:`~wirehawk.web.AuthConfig`, a ``public`` route needs no
+        credentials, and ``permissions`` are what the caller must have.
         """
         _check_path(path)
         _check_options(max_body_size, body_read_timeout, write_timeout, cors)
+        check_access(public, permissions)
 
         def decorator(handler: H) -> H:
             self._register(
@@ -480,6 +499,8 @@ class RouteDecorators(ABC):
                 body_read_timeout=body_read_timeout,
                 write_timeout=write_timeout,
                 cors=cors,
+                public=public,
+                permissions=permissions,
             )
             return handler
 
@@ -527,13 +548,20 @@ class RouteDecorators(ABC):
         """Every method (``*``): the handler dispatches on ``request.method`` itself (e.g. an :class:`AsyncView`)."""
         return self.route("*", path, name=name, **options)
 
-    def websocket[H: Handler](self, path: str, *, name: str | None = None) -> Callable[[H], H]:
-        """Route for WebSocket handlers (GET upgrades and HTTP/2-3 extended CONNECT)."""
+    def websocket[H: Handler](
+        self, path: str, *, name: str | None = None, public: bool = False, permissions: Collection[str] = ()
+    ) -> Callable[[H], H]:
+        """Route for WebSocket handlers (GET upgrades and HTTP/2-3 extended CONNECT).
+
+        ``public`` and ``permissions`` as in :meth:`route`; the guard answers the handshake.
+        """
         _check_path(path)
+        check_access(public, permissions)
 
         def decorator(handler: H) -> H:
-            self._register("GET", path, handler, name)
-            self._register("CONNECT", path, handler, None)  # a tunnel: never body-capped
+            self._register("GET", path, handler, name, public=public, permissions=permissions)
+            # A tunnel: never body-capped.
+            self._register("CONNECT", path, handler, None, public=public, permissions=permissions)
             return handler
 
         return decorator
@@ -556,8 +584,23 @@ class RouteTableDef(RouteDecorators):
         body_read_timeout: float | None = None,
         write_timeout: float | None = None,
         cors: CORSConfig | None = None,
+        public: bool = False,
+        permissions: Collection[str] = (),
     ) -> None:
-        self.routes.append(RouteDef(method, path, handler, name, max_body_size, body_read_timeout, write_timeout, cors))
+        self.routes.append(
+            RouteDef(
+                method,
+                path,
+                handler,
+                name,
+                max_body_size,
+                body_read_timeout,
+                write_timeout,
+                cors,
+                public,
+                permissions,
+            )
+        )
 
     def __iter__(self) -> Iterator[RouteDef]:
         return iter(self.routes)

@@ -79,7 +79,8 @@ also match an encoded slash. Static file routes never match a path with one.
 `request.path` is decoded as a whole and doesn't show the difference:
 `/public%2Fx/secrets` reads `/public/x/secrets` there, but can match
 `/{tenant}/secrets`. A middleware that decides by path, such as one that skips
-authentication, should look at `request.match_info.route` instead.
+authentication, should look at `request.match_info.route` instead. An
+[`AuthConfig`](authentication.md) does.
 
 (strict-paths)=
 If your application has no use for such paths, refuse them all with
@@ -743,7 +744,7 @@ The chain passes `handler` by keyword, so the parameter must be named
 `isinstance()` checks and annotations; it declares no `__call__` and cannot be
 instantiated.
 
-See [CORS](cors.md), [rate limits and bans](protection.md), [request limits and state](requests.md), [class-based views](views.md) and [access logging](logging.md).
+See [authentication](authentication.md), [CORS](cors.md), [rate limits and bans](protection.md), [request limits and state](requests.md), [class-based views](views.md) and [access logging](logging.md).
 
 (security-headers)=
 ## Security headers

@@ -1,11 +1,13 @@
-"""Checks of what applications set: RFC 9110 field syntax of headers, timeouts."""
+"""Checks of what applications set: RFC 9110 field syntax of headers, timeouts, callables."""
 
 from __future__ import annotations
 
+import functools
+import inspect
 import math
 import re
 
-__all__ = ["check_timeout", "is_token", "valid_field_value", "valid_reason"]
+__all__ = ["check_timeout", "is_async_callable", "is_token", "valid_field_value", "valid_reason"]
 
 #: RFC 9110 5.6.2 token (a field name).
 _TOKEN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
@@ -32,6 +34,16 @@ def check_timeout(name: str, seconds: object) -> float:
     if not 0 < value < math.inf:
         raise ValueError(f"{name} must be a finite number of seconds > 0, got {value!r}")
     return value
+
+
+def is_async_callable(function: object) -> bool:
+    """Whether calling ``function`` returns a coroutine: an ``async def``, or an object with such a ``__call__``."""
+    while isinstance(function, functools.partial):
+        function = function.func
+    if inspect.iscoroutinefunction(function):
+        return True
+    call = getattr(function, "__call__", None)  # noqa: B004 - callable objects
+    return call is not None and inspect.iscoroutinefunction(call)
 
 
 def is_token(name: object) -> bool:

@@ -8,6 +8,7 @@ from wirehawk.websocket import AsyncWebSocket, SyncWebSocket, WebSocket, WebSock
 from ._prepare import ResponsePrepareHook
 from .access_log import AccessLogFormatter, format_access_log, log_safe
 from .app import Application
+from .auth import AuthConfig
 from .config import (
     AccessLogConfig,
     CompressionConfig,
@@ -74,6 +75,7 @@ __all__ = [
     "AsyncStreamResponse",
     "AsyncView",
     "AsyncWebSocket",
+    "AuthConfig",
     "BanList",
     "BanMiddleware",
     "BodyPartReader",

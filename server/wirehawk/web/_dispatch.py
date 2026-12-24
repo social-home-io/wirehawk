@@ -23,6 +23,7 @@ from wirehawk.websocket import AsyncWebSocket, CloseCode, SyncWebSocket
 from ._channel import AsyncChannel, SyncChannel
 from ._prepare import HookCancelled, ResponsePrepare
 from .access_log import access_log_args
+from .auth import AuthConfig
 from .cors import cors_policy, requested_method
 from .exceptions import (
     HTTPException,
@@ -34,7 +35,7 @@ from .exceptions import (
 from .request import AsyncRequest, Request, SyncRequest
 from .response import Response, StreamResponse, request_json_codec
 from .routing import AsyncRouteHandler, MatchInfo, Route, RouteMatch, SyncRouteHandler
-from .view import AsyncView, SyncView, _serving_method
+from .view import AsyncView, SyncView, View, _serving_method
 
 if TYPE_CHECKING:
     from .app import Application
@@ -103,6 +104,7 @@ class _DispatchBase:
         self.hooked = self.prepare is not None and bool(self.prepare.hooks)
         #: Whether any route has a CORS config: only then can a request be a preflight to answer.
         self.cors = app.cors is not None or any(route.cors is not None for route in app.router)
+        self.auth = app.auth
         access = self.config.access_log
         #: None when the access log is disabled: log_access() is then a single check.
         self.access_log = logging.getLogger(access.logger) if access.enabled else None
@@ -181,6 +183,17 @@ class _DispatchBase:
         if allowed:
             return HTTPMethodNotAllowed(method or request.method, allowed).to_response()
         return HTTPNotFound().to_response()
+
+    def guard(self, request: Request, route: Route) -> AuthConfig[Any] | None:
+        """What must let ``request`` pass before the handler of ``route`` runs; ``None``: nothing.
+
+        A method that a view does not implement is a 405 before that, as one without a route.
+        """
+        if self.auth is None or route.public:
+            return None
+        if _view_methods(route) is not None:
+            cast("type[View]", route.handler)._handler_name(request)
+        return self.auth
 
     def preflight(self, request: Request) -> Response | None:
         """The answer to a CORS preflight; ``None``: not one, or its target has no CORS config.
@@ -312,25 +325,7 @@ class AsyncDispatcher(_DispatchBase):
         if not self.app.middlewares:
             return None
 
-        async def call_route(request: AsyncRequest) -> Any:
-            route = request.match_info.route
-            if route is None:
-                _raise_unmatched(request)
-            if route.is_async:
-                return _route_response(await cast("AsyncRouteHandler", route.call)(request))
-            sreq = _sync_view(request)
-            # copy_context(): the handler sees the request's context variables (JSON codec, user vars).
-            ctx = contextvars.copy_context()
-            sync_handler = cast("SyncRouteHandler", route.call)
-            try:
-                return _route_response(await self.loop.run_in_executor(self.executor, ctx.run, sync_handler, sreq))
-            finally:
-                if request._body is None:
-                    request._body = sreq._body  # a ProxyResponse sends it on
-                if sreq._websocket is not None:
-                    request._websocket = sreq._websocket
-
-        handler: Callable[[AsyncRequest], Awaitable[Any]] = call_route
+        handler: Callable[[AsyncRequest], Awaitable[Any]] = self._call_route
         for mw in reversed(self.app.middlewares):
             # Async mode: every middleware is async (the Server checks it), so the
             # partial is the async rest of the chain. A Callable type cannot name
@@ -338,6 +333,43 @@ class AsyncDispatcher(_DispatchBase):
             chained = functools.partial(mw, handler=handler)  # type: ignore[call-arg]
             handler = cast("Callable[[AsyncRequest], Awaitable[Any]]", chained)
         return handler
+
+    async def _call_route(self, request: AsyncRequest) -> Any:
+        """The end of the chain: the guard, then the route's handler."""
+        route = request.match_info.route
+        if route is None:
+            _raise_unmatched(request)
+        auth = self.guard(request, route)
+        permissions = cast("frozenset[str]", route.permissions)
+        if auth is not None and auth._is_async:
+            await auth._check_async(request, permissions)
+            auth = None
+        if route.is_async:
+            if auth is not None:
+                await self._in_thread(request, lambda sreq: auth._check_sync(sreq, permissions))
+            return _route_response(await cast("AsyncRouteHandler", route.call)(request))
+        sync_handler = cast("SyncRouteHandler", route.call)
+        if auth is None:
+            return _route_response(await self._in_thread(request, sync_handler))
+
+        def guarded(sreq: SyncRequest) -> StreamResponse | HTTPException | None:
+            auth._check_sync(sreq, permissions)
+            return sync_handler(sreq)
+
+        return _route_response(await self._in_thread(request, guarded))
+
+    async def _in_thread[R](self, request: AsyncRequest, function: Callable[[SyncRequest], R]) -> R:
+        """Run blocking code for ``request`` in the executor."""
+        sreq = _sync_view(request)
+        # copy_context(): the code sees the request's context variables (JSON codec, user vars).
+        ctx = contextvars.copy_context()
+        try:
+            return await self.loop.run_in_executor(self.executor, ctx.run, function, sreq)
+        finally:
+            if request._body is None:
+                request._body = sreq._body  # a ProxyResponse, or the handler after a guard, uses it
+            if sreq._websocket is not None:
+                request._websocket = sreq._websocket
 
     # Called by the native bridge, on the loop thread, once per request.
     def __call__(self, ex: _core.Exchange) -> None:
@@ -359,10 +391,13 @@ class AsyncDispatcher(_DispatchBase):
             if route is None:
                 self._answer(request, self.no_route(request, match.allowed))
                 return
-            if not route.is_async:
+            if self.auth is not None and not route.public:
+                handler = self._call_route
+            elif route.is_async:
+                handler = cast("AsyncRouteHandler", route.call)
+            else:
                 self.workers.submit(self._run_sync, request, route)
                 return
-            handler = cast("AsyncRouteHandler", route.call)
         else:
             request.match_info = MatchInfo(route, match.params, match.allowed)
         self._start(request, handler)
@@ -530,11 +565,13 @@ class ThreadedDispatcher(_DispatchBase):
             handler = cast("Callable[[SyncRequest], Any]", chained)
         self.chain = handler
 
-    @staticmethod
-    def _call_route(request: SyncRequest) -> Any:
+    def _call_route(self, request: SyncRequest) -> Any:
         route = request.match_info.route
         if route is None:
             _raise_unmatched(request)
+        auth = self.guard(request, route)
+        if auth is not None:
+            auth._check_sync(request, cast("frozenset[str]", route.permissions))
         return _route_response(cast("SyncRouteHandler", route.call)(request))
 
     def __call__(self, ex: _core.Exchange) -> None:
@@ -619,6 +656,7 @@ def _sync_view(request: AsyncRequest) -> SyncRequest:
     """A blocking view of an async request (shares state and match info)."""
     sreq = SyncRequest(SyncChannel(request._channel.exchange, request._channel), request.app, request.match_info)
     sreq._state = request.state  # created here so both views share one dict
+    sreq._body = request._body  # read already, by a middleware or a guard
     return sreq
 
 
