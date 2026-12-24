@@ -25,6 +25,8 @@ from wirehawk.web import (
     Response,
     Route,
     RouteTableDef,
+    SecurityEventKind,
+    SecurityEventReason,
     ServerConfig,
     StreamResponse,
     SyncRequest,
@@ -198,9 +200,11 @@ def test_networks_come_before_authentication_and_permissions(serve, mode, is_asy
             assert get(path, OUTSIDE, ann) == (403, "")
             assert get(path, OUTSIDE) == (403, "")
         assert verified == []  # no credentials are asked for or looked at
-        assert {(e.kind, e.reason) for e in events} == {("network", "outside_networks")}  # not a login decision
+        assert {(e.kind, e.reason) for e in events} == {
+            (SecurityEventKind.NETWORK, SecurityEventReason.OUTSIDE_NETWORKS)
+        }  # not a login decision
         assert get("/user", INSIDE) == (401, "")  # the network replaces no login
-        assert events[-1].reason == "unauthenticated"
+        assert events[-1].reason is SecurityEventReason.UNAUTHENTICATED
         assert get("/user", INSIDE, bob) == (200, "bob")
         assert get("/admin", INSIDE, bob) == (403, "")
         assert get("/admin", INSIDE, ann) == (200, "ann")

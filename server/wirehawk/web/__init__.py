@@ -56,7 +56,7 @@ from .response import (
     json_response,
 )
 from .routing import MatchInfo, Route, Router, RouteTableDef
-from .security import SecurityEvent
+from .security import SecurityEvent, SecurityEventKind, SecurityEventOutcome, SecurityEventReason
 from .server import AsyncServer, BoundAddress, Server, SyncServer, run_app
 from .signed_links import SignedLinks
 from .static import StaticFiles
@@ -118,6 +118,9 @@ __all__ = [
     "RouteTableDef",
     "Router",
     "SecurityEvent",
+    "SecurityEventKind",
+    "SecurityEventOutcome",
+    "SecurityEventReason",
     "SecurityHeadersConfig",
     "Server",
     "ServerConfig",

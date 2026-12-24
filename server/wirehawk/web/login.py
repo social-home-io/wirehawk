@@ -5,10 +5,10 @@ from __future__ import annotations
 import math
 import threading
 from collections.abc import Hashable
-from typing import TYPE_CHECKING, Literal, Self
+from typing import TYPE_CHECKING, Self
 
 from .exceptions import HTTPForbidden, HTTPTooManyRequests
-from .security import emit
+from .security import SecurityEventKind, SecurityEventOutcome, SecurityEventReason, emit
 from .throttle import BanList, RateLimiter, _is_refused
 
 if TYPE_CHECKING:
@@ -87,16 +87,31 @@ class LoginAttempt:
         """
         self._settle()
         banned = self._protection.bans.strike(self._network)
-        emit(self._request, "authentication", "denied", "login_failed")
+        emit(
+            self._request,
+            SecurityEventKind.AUTHENTICATION,
+            SecurityEventOutcome.DENIED,
+            SecurityEventReason.LOGIN_FAILED,
+        )
         if banned:
-            emit(self._request, "ban", "imposed", "too_many_failures")
+            emit(
+                self._request,
+                SecurityEventKind.BAN,
+                SecurityEventOutcome.IMPOSED,
+                SecurityEventReason.TOO_MANY_FAILURES,
+            )
         return banned
 
     def succeeded(self) -> None:
         """The credentials are right: give this attempt back. Failures before it stay."""
         self._settle()
         self._give_back()
-        emit(self._request, "authentication", "allowed", "login_succeeded")
+        emit(
+            self._request,
+            SecurityEventKind.AUTHENTICATION,
+            SecurityEventOutcome.ALLOWED,
+            SecurityEventReason.LOGIN_SUCCEEDED,
+        )
 
     def __enter__(self) -> Self:
         with self._protection._lock:
@@ -110,9 +125,9 @@ class LoginAttempt:
                     return self
         # Without the lock: the callback for the events may take its time, or use the protection.
         if banned:
-            emit(self._request, "ban", "denied", "banned")
+            emit(self._request, SecurityEventKind.BAN, SecurityEventOutcome.DENIED, SecurityEventReason.BANNED)
             raise HTTPForbidden()
-        emit(self._request, "throttling", "denied", limit)
+        emit(self._request, SecurityEventKind.THROTTLING, SecurityEventOutcome.DENIED, limit)
         raise HTTPTooManyRequests(headers={"Retry-After": str(math.ceil(wait))})
 
     def __exit__(
@@ -124,7 +139,7 @@ class LoginAttempt:
         if undecided:
             self._give_back()
 
-    def _reserve(self) -> tuple[float, Literal["network_limit", "account_limit"]]:
+    def _reserve(self) -> tuple[float, SecurityEventReason]:
         """Count the attempt for both and return 0, or for none and return the seconds until both have one left.
 
         Also which of the limits was reached, the network's if both were.
@@ -136,16 +151,16 @@ class LoginAttempt:
         if wait:
             if self._account is not None:
                 wait = max(wait, accounts.retry_after(self._account))
-            return wait, "network_limit"
+            return wait, SecurityEventReason.NETWORK_LIMIT
         self._reserved.append((networks, self._network, hit))
         if self._account is None:
-            return 0.0, "network_limit"
+            return 0.0, SecurityEventReason.NETWORK_LIMIT
         wait, hit = accounts._reserve(self._account, accounts.limit)
         if wait:
             self._give_back()
         else:
             self._reserved.append((accounts, self._account, hit))
-        return wait, "account_limit"
+        return wait, SecurityEventReason.ACCOUNT_LIMIT
 
     def _settle(self) -> None:
         with self._protection._lock:

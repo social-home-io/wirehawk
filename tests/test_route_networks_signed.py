@@ -25,6 +25,8 @@ from wirehawk.web import (
     Response,
     RouteTableDef,
     SecurityEvent,
+    SecurityEventKind,
+    SecurityEventReason,
     ServerConfig,
     SignedLinks,
     StreamResponse,
@@ -240,7 +242,7 @@ def test_the_default_comes_before_the_link(serve, form, shared, cfg, steps, link
             (INSIDE, "/other", [], []),
             (OUTSIDE, "/plain", [], []),
         ):
-            refused = [] if link_first else [("network", "outside_networks", path)]
+            refused = [] if link_first else [(SecurityEventKind.NETWORK, SecurityEventReason.OUTSIDE_NETWORKS, path)]
             for method in ("GET", "HEAD"):
                 for target, status, expected in (
                     (path, 403, link_first),
@@ -269,7 +271,7 @@ def test_the_default_comes_before_the_link_and_the_login(serve, form, async_auth
     app.get("/admin", permissions=["admin"], signed=links)(handler)
     with serve(app, mode=form.mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
 
-        def get(target: str, *headers: dict[str, str]) -> tuple[int, list[str], list[str]]:
+        def get(target: str, *headers: dict[str, str]) -> tuple[int, list[str], list[SecurityEventReason]]:
             steps.clear()
             events.clear()
             r = c.get(target, headers={k: v for h in headers for k, v in h.items()})
@@ -277,13 +279,21 @@ def test_the_default_comes_before_the_link_and_the_login(serve, form, async_auth
 
         for path in ("/public", "/admin"):
             for target in (path, links.sign(path, 60)):
-                assert get(target, OUTSIDE, ANN) == (403, [], ["outside_networks"])
+                assert get(target, OUTSIDE, ANN) == (403, [], [SecurityEventReason.OUTSIDE_NETWORKS])
             assert get(path, INSIDE, ANN) == (403, ["link"], [])
         assert get(links.sign("/public", 60), INSIDE) == (200, ["link", "handler"], [])
         link = links.sign("/admin", 60)
-        assert get(link, INSIDE) == (401, ["link", "verify"], ["unauthenticated"])
-        assert get(link, INSIDE, BOB) == (403, ["link", "verify", "authorize"], ["verified", "forbidden"])
-        assert get(link, INSIDE, ANN) == (200, ["link", "verify", "authorize", "handler"], ["verified", "permitted"])
+        assert get(link, INSIDE) == (401, ["link", "verify"], [SecurityEventReason.UNAUTHENTICATED])
+        assert get(link, INSIDE, BOB) == (
+            403,
+            ["link", "verify", "authorize"],
+            [SecurityEventReason.VERIFIED, SecurityEventReason.FORBIDDEN],
+        )
+        assert get(link, INSIDE, ANN) == (
+            200,
+            ["link", "verify", "authorize", "handler"],
+            [SecurityEventReason.VERIFIED, SecurityEventReason.PERMITTED],
+        )
 
 
 @forms

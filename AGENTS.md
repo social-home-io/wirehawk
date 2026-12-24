@@ -97,8 +97,8 @@ operate them in production. Apply the points below where they fit the change.
 - Document what each option does, its default and how it interacts with related options.
   Reject combinations that contradict each other during setup, with an error that says what
   to change.
-- Leave room for requirements to grow. Prefer a typed option such as an enum, a `Literal`
-  or a configuration dataclass when there are, or are likely to be, more than two choices.
+- Leave room for requirements to grow. Prefer an enum or a configuration dataclass when
+  there are, or are likely to be, more than two choices (see [Typed data](#typed-data)).
   A `bool` is fine for a real on/off switch.
 - Keep it as simple as today's needs allow. Don't add hooks, options or abstractions for
   needs nobody has yet.
@@ -106,6 +106,22 @@ operate them in production. Apply the points below where they fit the change.
   with several workers or during a restart. Decide what happens when something it depends
   on is slow, full or unavailable, and make failures visible to operators.
 - Show realistic examples that users can adapt for production.
+
+## Typed data
+
+Use types that make the meaning of data clear in public APIs and internal code.
+
+- Prefer typed dataclasses for records with named fields. See [Style](#style) for
+  dataclass options. Use objects with methods to manage state and enforce invariants.
+- Prefer `enum.StrEnum` for a closed set of string choices and `enum.Enum` for other
+  fixed choices. Use `IntEnum` or `Flag` where numeric or bitwise behaviour matters.
+  Use uppercase member names and preserve the exact values expected by protocols,
+  configuration files and JSON.
+- Pass and compare enum members. A plain string can compare equal to a `StrEnum`
+  member, so tests for emitted values should also check the type or member identity.
+- Keep open-ended values such as paths and custom HTTP methods as strings. Use bytes
+  for raw data and mappings for user-defined keys. Convert validated input to domain
+  types at the boundary. On hot paths, measure the cost of conversions and allocations.
 
 ## Hardened server configuration
 

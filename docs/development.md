@@ -85,6 +85,8 @@ Compare runs on the same machine only.
 
 Run `python benchmarks/networks_bench.py` in the same way to measure the
 `networks` of routes and applications, and what requests pay that don't use them.
+`python benchmarks/security_events_bench.py` measures the route guard without and
+with `Application(on_security_event=...)`.
 
 ## Checks
 
