@@ -12,7 +12,7 @@ import asyncio
 import math
 import threading
 import time
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import pytest
 from wirehawk import ConnectError, ConnectionClosedError, TimeoutException, TotalTimeout, _core
@@ -21,6 +21,7 @@ from wirehawk.client import (
     Client,
     ClientConfig,
     ConnectionPool,
+    DigestAuth,
     HTTPVersion,
     Limits,
     RetryConfig,
@@ -540,18 +541,35 @@ def redirecting() -> tuple[Application, threading.Event, threading.Event]:
         go.wait(5)
         return Response(status=302, headers={"Location": "/next"})
 
+    @app.get("/login")
+    def login(request: SyncRequest) -> Response:
+        asked.set()
+        go.wait(5)
+        return Response(status=401, headers={"WWW-Authenticate": 'Digest realm="r", nonce="n", qop="auth"'})
+
     return app, asked, go
 
 
-BORROWS = pytest.mark.parametrize("follow", [False, True], ids=["last", "redirect"])
+#: What to ask for, and the status if nothing should follow it.
+BORROWS = pytest.mark.parametrize(
+    ("path", "options", "status"),
+    [
+        ("/", {"follow_redirects": False}, 302),
+        ("/", {"follow_redirects": True}, None),
+        ("/login", {"auth": DigestAuth("u", "p")}, None),
+    ],
+    ids=["last", "redirect", "auth"],
+)
 
 
 @BORROWS
-def test_a_borrowing_client_closed_during_a_request_sync(serve, follow: bool) -> None:
+def test_a_borrowing_client_closed_during_a_request_sync(
+    serve, path: str, options: dict[str, Any], status: int | None
+) -> None:
     """What it handed to the pool goes on, but nothing follows."""
     app, asked, go = redirecting()
     pool = ConnectionPool(trust_env=False)
-    c = SyncClient(pool=pool, follow_redirects=follow)
+    c = SyncClient(pool=pool)
 
     def close() -> None:
         asked.wait(5)
@@ -561,11 +579,11 @@ def test_a_borrowing_client_closed_during_a_request_sync(serve, follow: bool) ->
     closing = threading.Thread(target=close)
     closing.start()
     with serve(app) as srv:
-        if follow:
+        if status is None:
             with pytest.raises(ConnectionClosedError, match="client is closed"):
-                c.get(srv.url())
+                c.get(srv.url() + path, **options)
         else:
-            assert c.get(srv.url()).status_code == 302
+            assert c.get(srv.url() + path, **options).status_code == status
         with pytest.raises(RuntimeError, match="client is closed"):
             c.get(srv.url())
     closing.join()
@@ -573,20 +591,22 @@ def test_a_borrowing_client_closed_during_a_request_sync(serve, follow: bool) ->
 
 
 @BORROWS
-async def test_a_borrowing_client_closed_during_a_request_async(serve, follow: bool) -> None:
+async def test_a_borrowing_client_closed_during_a_request_async(
+    serve, path: str, options: dict[str, Any], status: int | None
+) -> None:
     app, asked, go = redirecting()
     pool = ConnectionPool(trust_env=False)
-    c = AsyncClient(pool=pool, follow_redirects=follow)
+    c = AsyncClient(pool=pool)
     with serve(app) as srv:
-        request = asyncio.create_task(c.get(srv.url()))
+        request = asyncio.create_task(c.get(srv.url() + path, **options))
         assert await asyncio.to_thread(asked.wait, 5)
         await c.close()
         go.set()
-        if follow:
+        if status is None:
             with pytest.raises(ConnectionClosedError, match="client is closed"):
                 await request
         else:
-            assert (await request).status_code == 302
+            assert (await request).status_code == status
         with pytest.raises(RuntimeError, match="client is closed"):
             await c.get(srv.url())
     pool.close()
