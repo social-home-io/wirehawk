@@ -540,7 +540,7 @@ def test_a_client_that_sends_faster_than_the_upstream_reads_and_closes(serve, fo
     def upstream(conn: socket.socket) -> None:
         conn.sendall(accepting(read_head(conn)))
         assert reads.wait(10)
-        while received[-8:-6] != b"\x88\x82" and (part := conn.recv(16 * 1024)):
+        while len(received) < count * (8 + size) + 8 and (part := conn.recv(16 * 1024)):
             received.extend(part)
             time.sleep(0.001)  # slower than the proxy
         conn.sendall(b"\x88\x02\x0f\xa1")

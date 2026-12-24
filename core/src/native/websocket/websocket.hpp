@@ -78,9 +78,11 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   void close(uint16_t code, std::string reason, DoneCb done);
   void abort();
 
-  // On the I/O thread: call `cb` once, there, when the session has ended.
+  // "In the session's order" is inside its callbacks and on_io(): on the I/O
+  // thread, until release_io().
+  // In the session's order: call `cb` once, there, when the session has ended.
   void add_on_close(std::function<void()> cb) { on_close_.push_back(std::move(cb)); }
-  // On the I/O thread, after the peer's close frame: call `cb` once, there,
+  // In the session's order, after the peer's close frame: call `cb` once, there,
   // when our answer to it was written or the session has ended, after the
   // close timeout at the latest (0: at once, as in close()).
   void when_answered(std::function<void()> cb);
@@ -93,7 +95,7 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   void set_keepalive(std::shared_ptr<void> k) { keepalive_ = std::move(k); }
   bool closed() const noexcept { return state_ == State::closed; }
   uint16_t close_code() const noexcept { return close_code_; }
-  // On the I/O thread: the peer has sent its close frame.
+  // In the session's order: the peer has sent its close frame.
   bool peer_closed() const noexcept { return close_received_; }
   // Why the session ends (any thread): the peer's close reason, the local
   // close() reason, or the failure that ended it. Unset while open.
@@ -108,7 +110,8 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   void on_io(F&& f) {
     route(std::forward<F>(f), /*here=*/true);
   }
-  // on_io(), but not inside another callback of the session.
+  // on_io(), but not inside another callback of the session. After release_io() it
+  // may run `f` before it returns, on the caller's thread: also one of another session.
   template <class F>
   void post_io(F&& f) {
     route(std::forward<F>(f), /*here=*/false);

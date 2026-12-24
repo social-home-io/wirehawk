@@ -22,8 +22,8 @@ namespace wh {
 // its close timeout.
 //
 // Nobody else may receive from the sessions meanwhile. To stop early, abort
-// both. Thread-safe; `done` runs exactly once: on an I/O thread, or inside this call if both
-// sessions have ended before.
+// both. Thread-safe; `done` runs exactly once, in the order of one of the sessions: on an
+// I/O thread, or on any thread that calls a session which has let go of it, this call included.
 void relay_websockets(std::shared_ptr<WebSocket> a, std::shared_ptr<WebSocket> b, std::function<void()> done);
 
 }  // namespace wh

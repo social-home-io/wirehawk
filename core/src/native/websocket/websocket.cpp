@@ -935,6 +935,17 @@ void WebSocket::release_when_idle() {
 }
 
 void WebSocket::release_io() {
+  // Calls submitted before `draining_` is set are still queued: the end goes behind
+  // them. It also comes if the loop doesn't run it any more, when the loop drops it.
+  struct End {
+    std::shared_ptr<void> keepalive;  // destroyed last: the loop may go with it
+    std::shared_ptr<WebSocket> ws;
+    void operator()() {
+      if (auto s = std::exchange(ws, {})) s->finish_release();
+    }
+    ~End() { (*this)(); }
+  };
+  auto end = std::make_shared<End>();  // first: without memory the session keeps what it has
   ping_timer_.reset();
   close_timer_.reset();
   write_timer_.reset();
@@ -949,17 +960,8 @@ void WebSocket::release_io() {
     std::lock_guard lk(io_mu_);
     draining_ = true;
   }
-  // Calls submitted before that are still queued: the end goes behind them. It
-  // also comes if the loop doesn't run it any more, when the loop drops it.
-  struct End {
-    std::shared_ptr<void> keepalive;  // destroyed last: the loop may go with it
-    std::shared_ptr<WebSocket> ws;
-    void operator()() {
-      if (auto s = std::exchange(ws, {})) s->finish_release();
-    }
-    ~End() { (*this)(); }
-  };
-  auto end = std::make_shared<End>(std::exchange(keepalive_, {}), shared_from_this());
+  end->keepalive = std::exchange(keepalive_, {});
+  end->ws = shared_from_this();
   io_->try_submit([end] { (*end)(); });
 }
 

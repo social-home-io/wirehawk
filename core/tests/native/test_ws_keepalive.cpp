@@ -6,6 +6,7 @@
 #include <future>
 
 #include "proxy/ws_relay.hpp"
+#include "test_alloc_fail.hpp"
 #include "test_h2_common.hpp"
 #include "websocket/websocket.hpp"
 
@@ -507,64 +508,104 @@ void test_a_relay_of_a_backlog_after_the_end(bool lets_go) {
   check_burst_and_close(*r.peer, 40);
 }
 
-// The same with two I/O threads: the first one is gone while messages from it
-// still wait for the second. What the second one then sends itself comes after them.
-void test_a_relay_between_two_threads_keeps_the_order() {
-  auto engine = Engine::create(2);
-  auto on_loop = [&](int thread, std::function<void()> f) {
-    std::promise<void> done;
+// A server's session `a` joined to a client's `b`, each with an I/O thread. Writes to b's peer wait for take().
+struct TwoThreads {
+  std::shared_ptr<Engine> engine = Engine::create(2);
+  std::shared_ptr<FakeStream> stream = std::make_shared<FakeStream>(engine->at(0));
+  std::shared_ptr<FakeStream> peer = std::make_shared<FakeStream>(engine->at(1));
+  std::shared_ptr<WebSocket> a, b;
+  std::weak_ptr<int> held;  // by a, until it lets go of its thread
+  std::atomic<int> done{0};
+
+  TwoThreads() {
+    WsOptions opts;
+    opts.ping_interval = opts.write_timeout = 0;
+    opts.close_timeout = kNever;
+    a = WebSocket::create(stream, opts, "");
+    opts.is_client = true;
+    b = WebSocket::create(peer, opts, "");
+    auto keepalive = std::make_shared<int>();
+    held = keepalive;
+    a->set_keepalive(std::move(keepalive));
+    peer->hold = true;
+    a->start();
+    b->start();
+    relay_websockets(a, b, [this] { ++done; });
+    settle();
+  }
+  ~TwoThreads() {
+    b->abort();
+    settle();
+    take();
+    CHECK_EQ(done.load(), 1);
+  }
+  void on_loop(int thread, std::function<void()> f) {
+    std::promise<void> ran;
     asio::post(engine->at(thread).context(), [&] {
       f();
-      done.set_value();
+      ran.set_value();
     });
-    done.get_future().wait();
-  };
-  auto settle = [&] {
+    ran.get_future().wait();
+  }
+  void settle() {
     for (int i = 0; i < 20; ++i) on_loop(i % 2, [] {});
-  };
-  WsOptions opts;
-  opts.ping_interval = opts.write_timeout = 0;
-  opts.close_timeout = kNever;
-  auto stream = std::make_shared<FakeStream>(engine->at(0)), peer = std::make_shared<FakeStream>(engine->at(1));
-  auto a = WebSocket::create(stream, opts, "");
-  opts.is_client = true;
-  auto b = WebSocket::create(peer, opts, "");
-  auto keepalive = std::make_shared<int>();
-  std::weak_ptr<int> held = keepalive;
-  a->set_keepalive(std::move(keepalive));
-  peer->hold = true;
-  std::atomic<int> done{0};
-  a->start();
-  b->start();
-  relay_websockets(a, b, [&] { ++done; });
-  settle();
-  on_loop(0, [&] { stream->feed(burst(0, 1)); });
-  settle();
-  std::promise<void> go;
-  asio::post(engine->at(1).context(), [&] {  // busy meanwhile, then its write is over
-    go.get_future().wait();
-    CHECK(peer->writing());
-    peer->complete();
-  });
-  on_loop(0, [&] { stream->feed(burst(1, 32)); });  // the relay pauses
-  on_loop(0, [&] { stream->feed(burst(32, 40) + std::string(kMaskedBye)); });
-  for (const auto end = Clock::now() + kGuard; !held.expired() && Clock::now() < end;)
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  CHECK(held.expired());  // `a` has let go of its thread
-  go.set_value();
-  for (int i = 0; i < 20; ++i) {
-    settle();
+  }
+  void feed(std::string data) {
+    on_loop(0, [&] { stream->feed(data); });
+  }
+  void take() {
     on_loop(1, [&] {
       if (peer->writing()) peer->complete();
     });
+    settle();
   }
-  on_loop(1, [&] {
-    check_burst_and_close(*peer, 40);
-    peer->feed(kBye);
+  void wait_for_release() {
+    for (const auto end = Clock::now() + kGuard; !held.expired() && Clock::now() < end;)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(held.expired());
+  }
+};
+
+// The first I/O thread is gone while messages from it still wait for the second
+// one. What that one then sends itself comes after them.
+void test_a_relay_between_two_threads_keeps_the_order() {
+  TwoThreads r;
+  r.feed(burst(0, 1));
+  r.settle();
+  std::promise<void> go;
+  asio::post(r.engine->at(1).context(), [&] {  // busy meanwhile, then its write is over
+    go.get_future().wait();
+    CHECK(r.peer->writing());
+    r.peer->complete();
   });
-  b->abort();
-  settle();
-  CHECK_EQ(done.load(), 1);
+  r.feed(burst(1, 32));  // the relay pauses
+  r.feed(burst(32, 40) + std::string(kMaskedBye));
+  r.wait_for_release();
+  go.set_value();
+  r.settle();
+  for (int i = 0; i < 20; ++i) r.take();
+  r.on_loop(1, [&] { check_burst_and_close(*r.peer, 40); });
+}
+
+// Our side stops while the relay is paused: the other peer is told before the connection to it is cut.
+void test_a_relay_that_stops_says_so_first() {
+  TwoThreads r;
+  // One message as large as the relay's limit: it pauses, and all it has to send is in one write.
+  r.feed(std::string("\x82\xff\0\0\0\0\0\x04\0\0\0\0\0\0", 14));
+  for (int i = 0; i < 64; ++i) r.feed(std::string(4096, 'x'));
+  r.settle();
+  r.a->interrupt_receive();
+  r.a->abort();
+  r.wait_for_release();
+  r.take();
+  r.on_loop(1, [&] {
+    const std::string& last = r.peer->writes.back();
+    CHECK_EQ(last.size(), 8u);
+    if (last.size() != 8) return;
+    CHECK_EQ(int(static_cast<uint8_t>(last[0])), 0x88);
+    CHECK_EQ((static_cast<uint8_t>(last[6] ^ last[2]) << 8) + static_cast<uint8_t>(last[7] ^ last[3]), 1001);
+  });
+  CHECK(r.b->closed());
 }
 
 // What follows a close frame is ignored: a second one, or bytes that are no frame.
@@ -724,31 +765,102 @@ void test_calls_keep_their_order_during_the_release() {
   CHECK(Engine::wait_deferred_deletes(kGuard));
 }
 
-// The loop is stopped before the session has let go of it: calls are answered all the same.
+// Runs the loop of `io` until the session has let go of the stream: what is left of the release waits in the loop.
+void run_until_released(IoThread& io, const std::weak_ptr<FakeStream>& stream) {
+  for (int i = 0; i < 50 && !stream.expired(); ++i) io.context().poll_one();
+  CHECK(stream.expired());
+}
+
+// The loop is stopped in the middle of the release: calls are answered all the same.
 void test_a_stop_during_the_release() {
-  for (int round = 0; round < 300; ++round) {
-    bool answered = false;
-    auto engine = Engine::create(1);
+  IoThread io;  // never started
+  auto keepalive = std::make_shared<int>();
+  std::weak_ptr<int> held = keepalive;
+  WsOptions opts;
+  opts.ping_interval = 0;
+  auto stream = std::make_shared<FakeStream>(io);
+  std::weak_ptr<FakeStream> peer = stream;
+  auto ws = WebSocket::create(std::move(stream), opts, "");
+  ws->set_keepalive(std::move(keepalive));
+  ws->start();
+  ws->abort();
+  run_until_released(io, peer);
+  int answers = 0;
+  ws->receive([&](WsMessage) { ++answers; });
+  CHECK_EQ(answers, 0);
+  CHECK(!held.expired());
+  io.stop();  // drops what waits in it
+  CHECK_EQ(answers, 1);
+  CHECK(held.expired());
+  ws->receive([&](WsMessage) { ++answers; });
+  CHECK_EQ(answers, 2);
+}
+
+// No memory in the middle of the release: calls are answered, whether it went on or not.
+void test_no_memory_during_the_release() {
+  for (size_t nth = 1; nth <= 6; ++nth) {
+    IoThread io;  // never started
+    auto step = [&] {
+      try {
+        return io.context().poll_one() > 0;
+      } catch (const std::bad_alloc&) {  // as on an I/O thread
+        return true;
+      }
+    };
+    auto keepalive = std::make_shared<int>();
+    std::weak_ptr<int> held = keepalive;
     WsOptions opts;
     opts.ping_interval = 0;
-    auto stream = std::make_shared<FakeStream>(engine->at(0));
+    auto stream = std::make_shared<FakeStream>(io);
     auto ws = WebSocket::create(stream, opts, "");
-    ws->set_keepalive(engine);
+    ws->set_keepalive(std::move(keepalive));
     ws->start();
     ws->abort();
-    std::this_thread::sleep_for(std::chrono::microseconds(round / 3));
-    engine->stop();
-    // Stopped before the session has ended: as without a release.
-    if (ws->closed()) {
-      ws->receive([&](WsMessage) { answered = true; });
-      if (engine.use_count() == 1) CHECK(answered);
-      stream.reset();
+    while (stream->closes == 0) step();
+    t_fail_in = nth;  // of what is left: the end of the read, and the release
+    while (step()) {
     }
-    // What is left in the loop would keep all of it.
-    engine->at(0).context().restart();
-    engine->at(0).context().poll();
-    if (stream) stream->forget_read();
+    t_fail_in = 0;
+    io.context().restart();
+    int answers = 0;
+    ws->receive([&](WsMessage) { ++answers; });
+    ws->send(WsMessage::text, Payload::from_string("x"), [&](Error) { ++answers; });
+    while (step()) {
+    }
+    CHECK_EQ(answers, 2);
   }
+}
+
+// The stream reports a write, and its callback sends more: still one write at a time.
+void test_a_callback_that_sends_starts_one_write() {
+  auto engine = Engine::create(1);
+  auto stream = std::make_shared<FakeStream>(engine->at(0));
+  stream->hold = true;  // checks it
+  WsOptions opts;
+  opts.ping_interval = 0;
+  auto ws = WebSocket::create(stream, opts, "");
+  ws->start();
+  auto on_loop = [&](std::function<void()> f) {
+    std::promise<void> done;
+    asio::post(engine->at(0).context(), [&] {
+      f();
+      done.set_value();
+    });
+    done.get_future().wait();
+  };
+  auto text = [](const char* s) { return Payload::from_string(s); };
+  ws->send(WsMessage::text, text("a"), [&](Error) {
+    ws->send(WsMessage::text, text("b"), nullptr);
+    ws->send(WsMessage::text, text("c"), nullptr);
+  });
+  on_loop([] {});
+  for (int i = 0; i < 3; ++i) on_loop([&] { stream->complete(); });
+  on_loop([&] {
+    CHECK((stream->writes == std::vector<std::string>{"\x81\x01" "a", "\x81\x01" "b", "\x81\x01" "c"}));
+    CHECK(!stream->writing());
+  });
+  ws->abort();
+  on_loop([] {});
 }
 
 }  // namespace
@@ -756,8 +868,11 @@ void test_a_stop_during_the_release() {
 int main() {
   for (bool lets_go : {false, true}) test_a_relay_of_a_backlog_after_the_end(lets_go);
   test_a_relay_between_two_threads_keeps_the_order();
+  test_a_relay_that_stops_says_so_first();
   test_calls_keep_their_order_during_the_release();
   test_a_stop_during_the_release();
+  test_a_callback_that_sends_starts_one_write();
+  test_no_memory_during_the_release();
   test_nothing_counts_after_a_close_frame();
   test_an_ended_session_releases_its_engine();
   test_calls_race_with_the_release();
