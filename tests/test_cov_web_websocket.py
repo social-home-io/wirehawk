@@ -217,8 +217,8 @@ def test_the_applications_origins_apply_to_a_config_without(serve, path, own, st
         with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
             s.sendall(over_h2)
             block = next(payload for kind, stream, payload in _h2_frames(s) if stream == 1 and kind == 1)
-        # :status 200 is an entry of HPACK's static table, 403 is not.
-        assert (b"\x88" in block, b"403" in block) == (status == b"101", status == b"403"), block
+        # :status comes first: 200 is an entry of HPACK's static table, 403 a literal with the name of entry 8.
+        assert block.startswith(b"\x88" if status == b"101" else b"\x48\x03403"), block
 
 
 def test_every_origin():

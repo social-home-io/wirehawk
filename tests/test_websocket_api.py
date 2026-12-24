@@ -26,7 +26,8 @@ from typing import Any
 
 import pytest
 from wirehawk import ConnectionClosedError, WebSocketClosed, WebSocketError, WirehawkError
-from wirehawk.client import AsyncClient, ClientConfig, ConnectionPool, SyncClient
+from wirehawk.client import AsyncClient, ClientConfig, ConnectionPool, SyncClient, TLSConfig
+from wirehawk.client._pool import PoolGroup
 from wirehawk.client.config import TLSContextCache
 from wirehawk.web import Application, AsyncRequest, ServerTimeouts, SyncRequest, WebSocketConfig, WSMsgType
 from wirehawk.websocket import WebSocket, validate_close
@@ -1573,17 +1574,36 @@ def test_a_finalizer_may_close_the_client_while_a_websocket_starts(serve, monkey
         assert first.closed and second.closed and not c._sockets
 
 
-def closing_while_built(monkeypatch, close):
-    """Runs ``close()`` once while a client makes its first connection pool, as the garbage collector may do."""
-    todo, real = [close], ClientConfig.pool_options
+def while_built(monkeypatch, finalizer, error=None):
+    """Runs ``finalizer()`` once while a client makes its first group of pools, as the garbage collector may do.
 
-    def pool_options(*args):
-        options = real(*args)
-        if todo:
-            todo.pop()()
-        return options
+    One TLS context exists by then, the others are made afterwards, or making them raises ``error``.
+    Returns the groups in the order of their creation, and those that were closed.
+    """
+    made, closed, contexts = [], [], []
+    build, init, close = TLSConfig.build, PoolGroup.__init__, PoolGroup.close_nowait
 
-    monkeypatch.setattr(ClientConfig, "pool_options", pool_options)
+    def building(*args, **kwargs):
+        if error is not None and contexts:
+            raise error
+        context = build(*args, **kwargs)
+        contexts.append(context)
+        if len(contexts) == 1:
+            finalizer()
+        return context
+
+    def making(group, *args):
+        init(group, *args)
+        made.append(group)
+
+    def closing(group):
+        closed.append(group)
+        close(group)
+
+    monkeypatch.setattr(TLSConfig, "build", building)
+    monkeypatch.setattr(PoolGroup, "__init__", making)
+    monkeypatch.setattr(PoolGroup, "close_nowait", closing)
+    return made, closed
 
 
 CALLS = pytest.mark.parametrize("call", ["get", "websocket"])
@@ -1593,9 +1613,10 @@ CALLS = pytest.mark.parametrize("call", ["get", "websocket"])
 def test_a_finalizer_may_close_the_pool_while_it_is_first_used_sync(serve, monkeypatch, call):
     with serve(ending_app()) as srv:
         c = SyncClient(config=CFG)
-        closing_while_built(monkeypatch, c.close)
-        with pytest.raises((RuntimeError, WirehawkError), match="is closed"):
+        made, closed = while_built(monkeypatch, c.close)
+        with pytest.raises(RuntimeError, match="connection pool is closed"):
             getattr(c, call)(ws_url(srv, "/echo") if call == "websocket" else srv.url())
+        assert len(made) == 1 and closed == made
         assert not c._pool._groups and not len(c._pool._tls_contexts)
 
 
@@ -1605,17 +1626,18 @@ async def test_a_finalizer_may_close_the_pool_while_it_is_first_used_async(serve
     with serve(ending_app()) as srv:
         pool = ConnectionPool(CFG)
         async with AsyncClient(config=CFG, pool=pool) as c:
-            closing_while_built(monkeypatch, pool.close)
-            with pytest.raises((RuntimeError, WirehawkError), match="is closed"):
+            made, closed = while_built(monkeypatch, pool.close)
+            with pytest.raises(RuntimeError, match="connection pool is closed"):
                 await getattr(c, call)(ws_url(srv, "/echo") if call == "websocket" else srv.url())
+            assert len(made) == 1 and closed == made
         assert not pool._groups and not len(pool._tls_contexts)
 
 
 def test_a_finalizer_may_use_the_pool_while_it_is_first_used_sync(serve, monkeypatch):
     with serve(ending_app()) as srv, SyncClient(config=CFG) as c:
-        closing_while_built(monkeypatch, lambda: c.get(srv.url()))
+        made, closed = while_built(monkeypatch, lambda: c.get(srv.url()))
         c.get(srv.url())
-        assert len(c._pool._groups) == 1
+        assert list(c._pool._groups.values()) == made[:1] and closed == made[1:] and len(made) == 2
 
 
 async def test_a_finalizer_may_use_the_pool_while_it_is_first_used_async(serve, monkeypatch):
@@ -1623,10 +1645,73 @@ async def test_a_finalizer_may_use_the_pool_while_it_is_first_used_async(serve, 
         pool = ConnectionPool(CFG)
         async with AsyncClient(config=CFG, pool=pool) as c:
             with SyncClient(config=CFG, pool=pool) as other:
-                closing_while_built(monkeypatch, lambda: other.get(srv.url()))
+                made, closed = while_built(monkeypatch, lambda: other.get(srv.url()))
                 await c.get(srv.url())
-            assert len(pool._groups) == 1
+            assert list(pool._groups.values()) == made[:1] and closed == made[1:] and len(made) == 2
         pool.close()
+
+
+def test_a_failed_setup_leaves_nothing_in_a_pool_closed_meanwhile_sync(monkeypatch):
+    c = SyncClient(config=CFG)
+    made, _ = while_built(monkeypatch, c.close, OSError("no key log"))
+    with pytest.raises(OSError, match="no key log"):
+        c.get("http://127.0.0.1/")
+    assert not made and not len(c._pool._tls_contexts)
+
+
+async def test_a_failed_setup_leaves_nothing_in_a_pool_closed_meanwhile_async(monkeypatch):
+    pool = ConnectionPool(CFG)
+    async with AsyncClient(config=CFG, pool=pool) as c:
+        made, _ = while_built(monkeypatch, pool.close, OSError("no key log"))
+        with pytest.raises(OSError, match="no key log"):
+            await c.get("http://127.0.0.1/")
+    assert not made and not len(pool._tls_contexts)
+
+
+def test_a_failed_setup_keeps_the_tls_contexts_of_an_open_pool(monkeypatch):
+    with SyncClient(config=CFG) as c:
+        while_built(monkeypatch, lambda: None, OSError("no key log"))
+        with pytest.raises(OSError, match="no key log"):
+            c.get("http://127.0.0.1/")
+        assert len(c._pool._tls_contexts) == 1
+
+
+def detached_at(step, at_exit):
+    """Takes a pool's groups; a finalizer adds one before instruction ``step``: did it run, and is it lost?"""
+    pool, group, code, count = ConnectionPool(CFG), object(), ConnectionPool._detach.__code__, 0
+
+    def finalizer(called, offset):
+        nonlocal count
+        count += 1
+        if count == step:
+            pool._groups["used by the finalizer"] = group
+
+    monitoring, event = sys.monitoring, sys.monitoring.events.INSTRUCTION
+    tool = next(i for i in range(6) if monitoring.get_tool(i) is None)
+    pool._groups["used before"] = object()
+    monitoring.use_tool_id(tool, "finalizer")
+    try:
+        monitoring.register_callback(tool, event, finalizer)
+        monitoring.set_local_events(tool, code, event)
+        taken = pool._detach(at_exit=at_exit)
+    finally:
+        monitoring.set_local_events(tool, code, 0)
+        monitoring.register_callback(tool, event, None)
+        monitoring.free_tool_id(tool)
+    lost = group not in taken and group not in pool._groups.values()
+    pool._groups.clear()
+    pool.close()
+    return count >= step, lost
+
+
+@pytest.mark.parametrize("at_exit", [False, True], ids=["close", "exit"])
+def test_a_finalizer_may_use_the_pool_while_its_groups_are_taken(at_exit):
+    """Whenever it runs, its group is closed with the others or stays in the pool. The same for both forms."""
+    step = 1
+    while (result := detached_at(step, at_exit))[0]:
+        assert result == (True, False), step
+        step += 1
+    assert step > 10
 
 
 class Context:

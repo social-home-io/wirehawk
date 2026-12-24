@@ -112,7 +112,7 @@ message.
 
 a session ends with exactly one `CLOSE` message, whose
 `close_code` and `reason` say why (the peer's close frame; 1006 when none
-arrived, i.e. a lost connection or a peer that did not answer our close
+arrived, i.e. a lost connection, a local `abort()` or a peer that did not answer our close
 frame within `close_timeout`; 1002, 1007, 1009 or 1011 for a protocol
 error, an oversized message or a missed pong). Later receives return
 `CLOSED` (same code and reason). A `receive()` waiting in another task or
