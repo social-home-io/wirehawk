@@ -24,7 +24,7 @@ from h2.connection import H2Connection
 from h2.events import DataReceived, RequestReceived, StreamEnded
 from h2.settings import SettingCodes, Settings
 from wirehawk import ReadTimeout, WriteTimeout
-from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient, Timeout
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, Limits, SyncClient, Timeout
 
 MIB = 1024 * 1024
 #: More than the socket buffers hold, and less.
@@ -295,13 +295,13 @@ def half_stuck_server(request: pytest.FixtureRequest) -> Iterator[str]:
             thread.join(5)
 
 
-HTTP_2 = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_2)
+ONE = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_2, limits=Limits(max_connections=1))
 MOVING = int(PACE * 3.5)
 
 
 def test_a_stuck_upload_next_to_a_moving_one_sync(half_stuck_server: str) -> None:
     """Progress counts for the uploads that made it, not for all on the connection."""
-    with SyncClient(config=HTTP_2, timeout=LIMITS) as c, ThreadPoolExecutor(1) as threads:
+    with SyncClient(config=ONE, timeout=LIMITS) as c, ThreadPoolExecutor(1) as threads:
         moving = threads.submit(c.post, half_stuck_server + "/moving", content=bytes(MOVING))
         with pytest.raises(WriteTimeout):
             c.post(half_stuck_server + "/stuck", content=bytes(MIB))
@@ -310,7 +310,7 @@ def test_a_stuck_upload_next_to_a_moving_one_sync(half_stuck_server: str) -> Non
 
 
 async def test_a_stuck_upload_next_to_a_moving_one_async(half_stuck_server: str) -> None:
-    async with AsyncClient(config=HTTP_2, timeout=LIMITS) as c:
+    async with AsyncClient(config=ONE, timeout=LIMITS) as c:
         moving = asyncio.create_task(c.post(half_stuck_server + "/moving", content=bytes(MOVING)))
         with pytest.raises(WriteTimeout):
             await c.post(half_stuck_server + "/stuck", content=bytes(MIB))
@@ -320,7 +320,7 @@ async def test_a_stuck_upload_next_to_a_moving_one_async(half_stuck_server: str)
 
 def test_the_end_of_an_upload_waits_behind_another_one_sync(half_stuck_server: str) -> None:
     """All of its data was taken, but not what tells the server that this was all."""
-    with SyncClient(config=HTTP_2, timeout=LIMITS) as c, ThreadPoolExecutor(1) as threads:
+    with SyncClient(config=ONE, timeout=LIMITS) as c, ThreadPoolExecutor(1) as threads:
         others = []
 
         def body() -> Iterator[bytes]:
@@ -333,7 +333,7 @@ def test_the_end_of_an_upload_waits_behind_another_one_sync(half_stuck_server: s
 
 
 async def test_the_end_of_an_upload_waits_behind_another_one_async(half_stuck_server: str) -> None:
-    async with AsyncClient(config=HTTP_2, timeout=LIMITS) as c:
+    async with AsyncClient(config=ONE, timeout=LIMITS) as c:
         others = []
 
         async def body() -> AsyncIterator[bytes]:
@@ -351,7 +351,7 @@ SLOW_AT_FIRST = pytest.mark.parametrize("half_stuck_server", [SLOW], indirect=Tr
 @SLOW_AT_FIRST
 def test_an_upload_ends_before_it_gets_its_turn_sync(half_stuck_server: str) -> None:
     """Nothing of it is in the socket yet: it waits for the write of another one."""
-    with SyncClient(config=HTTP_2, timeout=LIMITS) as c, ThreadPoolExecutor(1) as threads:
+    with SyncClient(config=ONE, timeout=LIMITS) as c, ThreadPoolExecutor(1) as threads:
         other = threads.submit(c.post, half_stuck_server + "/other", content=bytes(LARGE))
         time.sleep(0.5)
         assert c.post(half_stuck_server + "/empty", content=pieces(0, 1)).content == b"0"
@@ -360,7 +360,7 @@ def test_an_upload_ends_before_it_gets_its_turn_sync(half_stuck_server: str) -> 
 
 @SLOW_AT_FIRST
 async def test_an_upload_ends_before_it_gets_its_turn_async(half_stuck_server: str) -> None:
-    async with AsyncClient(config=HTTP_2, timeout=LIMITS) as c:
+    async with AsyncClient(config=ONE, timeout=LIMITS) as c:
         other = asyncio.create_task(c.post(half_stuck_server + "/other", content=bytes(LARGE)))
         await asyncio.sleep(0.5)
         assert (await c.post(half_stuck_server + "/empty", content=pieces_async(0, 1))).content == b"0"
