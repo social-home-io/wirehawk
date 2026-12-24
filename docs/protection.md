@@ -453,7 +453,8 @@ def wrong_password(request: SyncRequest) -> None:
 | `strike(client)` | Records a failure. `strikes` of them in `window` seconds ban the client for `duration` seconds. Returns `True` for the one that did: the moment to log, notify or save it. |
 | `ban(client, duration)`, `unban(client)` | For a client or a network such as `"198.51.100.0/24"`. `math.inf` bans until `unban()`, which also forgets the strikes. |
 | `is_banned(client)` | Also true for a part of a banned network |
-| `active()` | The bans with the seconds left of each. To keep them over a restart, save them and pass them to `ban()` again. |
+| `active()` | The bans with the seconds left of each |
+| `on_change` | A function to call after each change, to [store the bans](storing-bans) |
 
 A ban hits everyone behind the address, such as a household or a company. A rate limit
 on logins stops guessing just as well and only affects logins, so prefer it, and
@@ -610,6 +611,178 @@ remember that anyone can use up the attempts of an account.
 :::{note}
 `RateLimiter`, `BanList` and `LoginProtection` live in the memory of one process. With several
 [worker processes](server.md) each one counts for itself, and a restart
-forgets everything. Their methods never block, and async and blocking handlers
+forgets everything, unless the application [stores the bans](storing-bans). Their methods never block, and async and blocking handlers
 can share an instance.
 :::
+
+(storing-bans)=
+### Storing bans
+
+wirehawk doesn't store bans. To keep them over a restart, save them where your
+application keeps its data. `BanList` has what you need for it:
+
+- `on_change`, an argument or attribute, is called after a ban began, was
+  replaced or was lifted: by strikes, `ban()` or `unban()`. It gets no arguments.
+  It only says that `active()` is different now.
+- `active()` returns all bans. Save them as a whole, in place of those saved
+  before: then lifted and shortened bans are right as well, and changes that pile
+  up while the storage is slow or down need no queue.
+- `ban()` restores them at startup.
+
+Save the time of day at which each ban ends, not the seconds left, so that bans
+also run out while the server is down. These functions do it with a JSON file:
+
+```python
+import json
+import os
+import threading
+import time
+from pathlib import Path
+
+from wirehawk.web import BanList
+
+FILE = Path("bans.json")
+bans = BanList(strikes=30, window=3600, duration=6 * 3600)
+saving = threading.Lock()
+
+
+def save() -> None:
+    with saving:  # one at a time, so that the newest bans are written last
+        now = time.time()
+        ends = {str(network): now + left for network, left in bans.active().items()}
+        new = FILE.with_suffix(".new")
+        new.write_text(json.dumps(ends))
+        os.replace(new, FILE)
+
+
+def restore() -> None:
+    if not FILE.exists():  # the first start
+        return
+    for network, end in json.loads(FILE.read_text()).items():
+        left = end - time.time()
+        if left > 0:
+            bans.ban(network, left)
+```
+
+With a database, replace all rows in one transaction instead. Bans without an end
+are `math.inf`, which Python's `json` can read back but other programs may not.
+
+`on_change` runs in the thread that made the change, before `strike()`, `ban()`
+or `unban()` returns. That is the event loop for `async def` handlers and a worker
+thread for `def` handlers, and several threads may call it at once. So don't save
+in it, but wake up a task or a thread that does:
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+import asyncio
+import logging
+
+from wirehawk.web import Application, AppKey, AsyncBanMiddleware
+
+SAVER: AppKey[asyncio.Task[None]] = AppKey("saver")
+
+
+async def save_changes(changed: asyncio.Event) -> None:
+    while True:
+        await changed.wait()
+        changed.clear()  # before saving: a change made meanwhile is saved next
+        try:
+            await asyncio.to_thread(save)
+        except Exception:
+            logging.exception("the bans were not saved")
+            changed.set()
+        await asyncio.sleep(1)  # at most one write a second
+
+
+async def start_saving(app: Application) -> None:
+    await asyncio.to_thread(restore)
+    loop, changed = asyncio.get_running_loop(), asyncio.Event()
+    bans.on_change = lambda: loop.call_soon_threadsafe(changed.set)
+    app[SAVER] = asyncio.create_task(save_changes(changed))
+
+
+async def stop_saving(app: Application) -> None:
+    bans.on_change = None  # the loop is about to close
+    if SAVER not in app:
+        return
+    app[SAVER].cancel()
+    del app[SAVER]
+    await asyncio.to_thread(save)
+
+
+app = Application(middlewares=[AsyncBanMiddleware(bans)])
+app.on_startup.append(start_saving)
+app.on_cleanup.append(stop_saving)
+```
+
+An `asyncio.Event` isn't thread-safe, hence `call_soon_threadsafe()`.
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+import logging
+import threading
+
+from wirehawk.web import Application, AppKey, SyncBanMiddleware
+
+STOPPING: AppKey[threading.Event] = AppKey("stopping")
+
+
+def save_changes(changed: threading.Event, stopping: threading.Event) -> None:
+    while not stopping.wait(1):  # at most one write a second
+        if changed.is_set():
+            changed.clear()  # before saving: a change made meanwhile is saved next
+            try:
+                save()
+            except Exception:
+                logging.exception("the bans were not saved")
+                changed.set()
+
+
+def start_saving(app: Application) -> None:
+    restore()
+    changed, stopping = threading.Event(), threading.Event()
+    app[STOPPING] = stopping
+    bans.on_change = changed.set
+    threading.Thread(target=save_changes, args=(changed, stopping), daemon=True).start()
+
+
+def stop_saving(app: Application) -> None:
+    bans.on_change = None
+    if STOPPING not in app:
+        return
+    app[STOPPING].set()
+    del app[STOPPING]
+    save()
+
+
+app = Application(middlewares=[SyncBanMiddleware(bans)])
+app.on_startup.append(start_saving)
+app.on_cleanup.append(stop_saving)
+```
+
+:::
+::::
+
+- Set `on_change` after restoring. Otherwise each restored ban calls it, and a
+  crash in between could leave only some of them saved.
+- If `restore()` raises, the server doesn't start. Catch the error if starting
+  without bans is better for you.
+- A killed process loses the changes since the last save. Leave the cleanup
+  [enough time](shutdown-in-containers).
+- An exception in `on_change` is logged, and the ban applies all the same. The
+  callback may use the list, but a change it makes calls it again. An `async
+  def` function raises a `TypeError`.
+- `on_change` isn't called when a ban expires. A saved ban that is over does no
+  harm: `restore()` skips it.
+- Each [worker process](server.md) has its own list, and a snapshot only has the
+  bans of its process. Workers that save to the same place overwrite each other,
+  so give each one its own.
+- Strikes aren't part of `active()`, so a restart forgets them.

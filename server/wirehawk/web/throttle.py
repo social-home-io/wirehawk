@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import heapq
+import inspect
+import logging
 import math
 import threading
 import time
@@ -21,6 +23,8 @@ if TYPE_CHECKING:
     from .request import AsyncRequest, Request, SyncRequest
 
 __all__ = ["AsyncBanMiddleware", "BanList", "BanMiddleware", "RateLimiter", "SyncBanMiddleware"]
+
+log = logging.getLogger("wirehawk.web")
 
 _Address: TypeAlias = IPv4Address | IPv6Address
 _Network: TypeAlias = IPv4Network | IPv6Network
@@ -286,6 +290,9 @@ class BanList:
     At most ``max_bans`` are kept, in the memory of this process: beyond that
     the ban that ends first goes. The methods never block, and any thread may
     call them.
+
+    To store the bans, set :attr:`on_change` and save :meth:`active` when it is
+    called.
     """
 
     __slots__ = (
@@ -293,6 +300,7 @@ class BanList:
         "_clock",
         "_expiry",
         "_lock",
+        "_on_change",
         "_order",
         "_sizes",
         "_strikes",
@@ -310,6 +318,7 @@ class BanList:
         exempt: Sequence[str | IPv4Network | IPv6Network] = ("127.0.0.0/8", "::1"),
         max_bans: int = 50_000,
         clock: Callable[[], float] = time.monotonic,
+        on_change: Callable[[], object] | None = None,
     ) -> None:
         _count("strikes", strikes)
         _count("max_bans", max_bans)
@@ -326,6 +335,32 @@ class BanList:
         # The bans by their end. Entries whose end isn't the one in _bans are stale.
         self._expiry: list[tuple[float, int, _Network]] = []
         self._order = 0  # breaks ties: IPv4 and IPv6 networks don't compare
+        self.on_change = on_change
+
+    @property
+    def on_change(self) -> Callable[[], object] | None:
+        """Called without arguments after a ban began, was replaced or was lifted, not when one expires.
+
+        It runs in the thread of the :meth:`strike`, :meth:`ban` or :meth:`unban`
+        that made the change, before that returns: on the event loop for ``async
+        def`` handlers. So it must not block; have it wake up whatever saves
+        :meth:`active`. Several threads may call it at once. It may use the list,
+        but a change made in it calls it again. An exception is logged, and the
+        change stays.
+        """
+        return self._on_change
+
+    @on_change.setter
+    def on_change(self, hook: Callable[[], object] | None) -> None:
+        if hook is not None:
+            if not callable(hook):
+                raise TypeError(f"on_change must be callable or None, not {type(hook).__name__}")
+            if inspect.iscoroutinefunction(hook) or inspect.iscoroutinefunction(getattr(hook, "__call__", None)):  # noqa: B004
+                raise TypeError(
+                    "on_change must be a plain function: any thread may call it. "
+                    "Use loop.call_soon_threadsafe() in it to wake up a task"
+                )
+        self._on_change = hook
 
     def strike(self, client: str | _Address | _Network) -> bool:
         """Record a failure. True if it got the client banned: the moment to log, notify or save it."""
@@ -341,7 +376,8 @@ class BanList:
                 return False
             self._strikes.reset(network)
             self._add(network, now + self.duration, now)
-            return True
+        self._changed()
+        return True
 
     def ban(self, client: str | _Address | _Network, duration: float | None = None) -> None:
         """Ban a client or a network now, for ``duration`` seconds (``math.inf``: until :meth:`unban`).
@@ -355,6 +391,7 @@ class BanList:
         with self._lock:
             now = self._clock()
             self._add(network, now + duration, now)
+        self._changed()
 
     def unban(self, client: str | _Address | _Network) -> bool:
         """End a ban and forget the strikes. False if exactly this client or network was not banned."""
@@ -362,7 +399,10 @@ class BanList:
         self._strikes.reset(network)
         with self._lock:
             self._purge(self._clock())
-            return self._remove(network)
+            lifted = self._remove(network)
+        if lifted:
+            self._changed()
+        return lifted
 
     def is_banned(self, client: str | _Address | _Network) -> bool:
         """Whether a client is banned, itself or as part of a banned network."""
@@ -374,11 +414,24 @@ class BanList:
         return banned and not self._exempts(network)
 
     def active(self) -> dict[IPv4Network | IPv6Network, float]:
-        """The bans and the seconds left of each. To restore them later, pass each pair to :meth:`ban`."""
+        """The bans and the seconds left of each, as a copy. To restore them later, pass each pair to :meth:`ban`.
+
+        For a restart, save the time of day each one ends (``time.time()`` plus the seconds left).
+        """
         with self._lock:
             now = self._clock()
             self._purge(now)
             return {network: end - now for network, end in self._bans.items()}
+
+    def _changed(self) -> None:
+        """Tell the application. Never with the lock held: the hook may use the list."""
+        hook = self._on_change
+        if hook is None:
+            return
+        try:
+            hook()
+        except Exception:
+            log.exception("error in BanList.on_change; the change to the bans stays")
 
     def _exempts(self, network: _Network) -> bool:
         # overlaps(): the client network of ::1 is ::/64.
