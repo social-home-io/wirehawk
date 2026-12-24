@@ -745,10 +745,68 @@ instantiated.
 
 See [rate limits and bans](protection.md), [request limits and state](requests.md), [class-based views](views.md) and [access logging](logging.md).
 
+(security-headers)=
+## Security headers
+
+`ServerConfig.security_headers` adds a preset of security headers to the
+application's responses and to the [errors the server sends itself](native-errors).
+It is off by default and works the same with `async def` and `def` handlers in
+both execution modes.
+
+```python
+from wirehawk.web import Application, SecurityHeadersConfig, ServerConfig
+
+app = Application(config=ServerConfig(security_headers=SecurityHeadersConfig()))
+```
+
+| Header | Value |
+| --- | --- |
+| `X-Content-Type-Options` | `nosniff` |
+| `Referrer-Policy` | `no-referrer` |
+| `X-Frame-Options` | `frame_options`: `"DENY"` (default), `"SAMEORIGIN"` or `None` to leave the header out |
+
+The preset covers every response of the application: complete, streamed and
+[proxied](proxying.md) ones, files, HTTP exceptions, 404, 405 and the 500 page of
+a failing handler.
+
+A header you set yourself wins. The preset only adds a header whose name
+(in any case) the response doesn't have, so there are no duplicates:
+
+- In application responses, headers of the handler, of a middleware, of an
+  [`on_response_prepare` hook](response-hooks) or of a `ProxyResponse`'s upstream win. The preset is
+  applied after the hooks: they don't see its headers and can't remove them, but
+  can set another value.
+- In the server's own errors, `ServerConfig.error_headers` win. These don't
+  apply to application responses.
+
+A dashboard that is embedded in pages of the same origin needs
+`frame_options="SAMEORIGIN"`. `X-Frame-Options` can't name other origins. To
+allow those, leave it out and send a `Content-Security-Policy` instead:
+
+```python
+from wirehawk.web import Application, Request, SecurityHeadersConfig, ServerConfig, StreamResponse
+
+app = Application(config=ServerConfig(security_headers=SecurityHeadersConfig(frame_options=None)))
+
+
+def allow_dashboard(request: Request, response: StreamResponse) -> None:
+    response.headers.setdefault("Content-Security-Policy", "frame-ancestors 'self' https://home.example")
+
+
+app.on_response_prepare.append(allow_dashboard)
+```
+
+A successful WebSocket handshake (101) doesn't get the preset, as it has no document to
+protect. Pass `headers=` to `request.websocket()` to add headers there. A
+refused handshake, such as the 403 for an `Origin` that isn't allowed, is an ordinary
+response and gets the preset. The preset doesn't check `Origin`: for that, set
+[`WebSocketConfig.allowed_origins`](defaults.md).
+
 (response-hooks)=
 ## Response hooks
 
-Register hooks on `app.on_response_prepare` to set security or CORS headers.
+Register hooks on `app.on_response_prepare` to set CORS headers or your own
+security headers. For common ones there is a [preset](security-headers).
 As in aiohttp, the server calls `hook(request, response)` just before it
 sends the status line and headers.
 
@@ -819,13 +877,15 @@ compression are both disabled, the server skips this step entirely.
   whitespace. Invalid fields cause a 500 because HTTP/2 and HTTP/3 would
   otherwise drop them silently.
 
+(native-errors)=
 ### Native errors and static headers
 
 Hooks skip WebSocket handshakes (101) and native errors. These include
 400, 408, 413 (a `Content-Length` of 2^63 or more), 414, 431, 501 and 505 on
 HTTP/1, and 400, 431 and 500 on HTTP/2 and HTTP/3.
 
-Use `ServerConfig.error_headers` to set static headers on native errors.
+Use `ServerConfig.error_headers` to set static headers on native errors. The
+[security header preset](security-headers) covers these errors, too.
 
 ```python
 from wirehawk.web import ServerConfig
