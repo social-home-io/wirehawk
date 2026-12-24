@@ -461,7 +461,8 @@ ServerConfig(
 ```
 
 It is one port for the whole server. A response that sets its own `Alt-Svc`
-header keeps it.
+header keeps it. Responses on [adopted connections](adopted-listeners) get no
+automatic `Alt-Svc`: their clients reached another host and port than this server's.
 
 ### Listen addresses
 

@@ -80,10 +80,16 @@ struct Pair {
   }
   // The body of the answer to one request.
   std::string get(const char* target = "/") const {
+    const std::string got = response(target);
+    auto body = body_of(got);
+    return body.first ? body.second : got;  // or what went wrong
+  }
+  // The whole answer to one request.
+  std::string response(const char* target = "/") const {
     send(std::string("GET ") + target + " HTTP/1.1\r\nHost: x\r\n\r\n");
     std::string got;
     for (;;) {
-      if (auto body = body_of(got); body.first) return body.second;
+      if (body_of(got).first) return got;
       pollfd p{fd, POLLIN, 0};
       char buf[4096];
       if (::poll(&p, 1, 5000) <= 0) return "<timeout>";
@@ -657,6 +663,25 @@ void test_tag_and_nothing_kept() {
 // and closed with the task that is refused. (Connections that are open at
 // that moment are another matter, and the same for every listener: stop()
 // is what closes them.)
+// The client of an adopted connection reached a relay, not this server's
+// ports: the HTTP/3 listener is advertised on TCP only.
+void test_http3_is_advertised_on_tcp_only() {
+  auto engine = Engine::create(1);
+  ServerConfig cfg;
+  cfg.alt_svc = "h3=\":4433\"; ma=60";
+  TestServer srv(engine, cfg, who);
+  const uint32_t id = open_adopted(*srv.server);
+  Pair a(*srv.server, id);
+  for (int i = 0; i < 2; i++) {  // kept alive
+    const std::string adopted = a.response();
+    CHECK(adopted.rfind("HTTP/1.1 200", 0) == 0);
+    CHECK(adopted.find("Alt-Svc") == std::string::npos);
+    const std::string tcp = run_cmd("curl -si --max-time 5 http://127.0.0.1:" + std::to_string(srv.port) + "/");
+    CHECK(tcp.find("Alt-Svc: h3=\":4433\"; ma=60\r\n") != std::string::npos);
+  }
+  srv.stop();
+}
+
 void test_dropped_while_sockets_are_handed_over() {
   TempCert cert;
   for (int variant = 0; variant < 4; ++variant) {
@@ -702,6 +727,8 @@ int main() {
   test_close_ends_the_connections_without_a_request();
   std::fprintf(stderr, "[tag, and nothing kept of a closed listener]\n");
   test_tag_and_nothing_kept();
+  std::fprintf(stderr, "[http3 is advertised on tcp only]\n");
+  test_http3_is_advertised_on_tcp_only();
   std::fprintf(stderr, "[dropped while sockets are handed over]\n");
   test_dropped_while_sockets_are_handed_over();
   return finish_tests("test_adopted_listener");

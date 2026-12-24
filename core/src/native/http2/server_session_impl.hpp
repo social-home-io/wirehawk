@@ -135,7 +135,7 @@ struct H2ServerSession::Impl {
   Impl(H2ServerSession* o, std::shared_ptr<ServerCore> c, std::shared_ptr<Transport> tr,
        std::shared_ptr<const TlsInfo> ti)
       : owner(o), core(std::move(c)), t(std::move(tr)), tls(std::move(ti)), cfg(core->config),
-        timer(t->io()), rbuf(std::make_unique<uint8_t[]>(kReadBuf)) {}
+        alt_svc(!t->is_adopted()), timer(t->io()), rbuf(std::make_unique<uint8_t[]>(kReadBuf)) {}
   ~Impl() {
     if (ng) nghttp2_session_del(ng);
   }
@@ -145,6 +145,9 @@ struct H2ServerSession::Impl {
   std::shared_ptr<Transport> t;
   std::shared_ptr<const TlsInfo> tls;
   const ServerConfig& cfg;
+  // Whether responses advertise the server's HTTP/3 listener: not on an
+  // adopted connection, see Transport::set_adopted_listener().
+  const bool alt_svc;
   nghttp2_session* ng = nullptr;
   Deadline timer;
   std::unique_ptr<uint8_t[]> rbuf;

@@ -56,6 +56,7 @@ FORMS = [
     for form in (AsyncServer, SyncServer)
     for mode in (ExecutionMode.AUTO, ExecutionMode.THREADED)
 ]
+OWN_ALT_SVC = 'h3="relay.example:443"; ma=60'
 BIG = os.urandom(256 * 1024) * 16  # 4 MiB: more than a socketpair buffers
 
 
@@ -122,6 +123,10 @@ class Running:
             def big_sync(request: SyncRequest) -> Response:
                 return Response(body=BIG)
 
+            @app.get("/alt")
+            def alt_sync(request: SyncRequest) -> Response:
+                return Response(text="own", headers={"Alt-Svc": OWN_ALT_SVC})
+
             @app.post("/echo")
             def echo_sync(request: SyncRequest) -> Response:
                 return Response(body=request.read())
@@ -149,6 +154,10 @@ class Running:
             @app.get("/big")
             async def big_async(request: AsyncRequest) -> Response:
                 return Response(body=BIG)
+
+            @app.get("/alt")
+            async def alt_async(request: AsyncRequest) -> Response:
+                return Response(text="own", headers={"Alt-Svc": OWN_ALT_SVC})
 
             @app.post("/echo")
             async def echo_async(request: AsyncRequest) -> Response:
@@ -494,6 +503,44 @@ def test_file_response(tmp_path: Path, pki: Any, mode: ExecutionMode, secure: bo
         server.stop()
 
 
+@pytest.mark.parametrize("mode", [ExecutionMode.AUTO, ExecutionMode.THREADED])
+@pytest.mark.parametrize("secure", [False, True])
+def test_static_files(tmp_path: Path, pki: Any, mode: ExecutionMode, secure: bool) -> None:
+    """add_static(): found by the native threads in AUTO mode, sent over the socket pair (sendfile() or TLS)."""
+    data = os.urandom(2 * 1024 * 1024 + 5)
+    (tmp_path / "blob.bin").write_bytes(data)
+    (tmp_path / "small.txt").write_text("small")
+    app = Application()
+    app.add_static("/static", tmp_path)
+    server = SyncServer(app, ServerConfig(listen=(ListenConfig(port=0),), execution=ExecutionConfig(mode=mode)))
+    server.start()
+    try:
+        listener = server.start_adopted_listener(
+            AdoptedListenConfig(name="files", tls=pki.server_tls() if secure else None)
+        )
+        ours, theirs = socket.socketpair()
+        ours.settimeout(DEADLINE)
+        server.adopt_connection(listener, theirs, remote_address=PEER)
+        if secure:
+            ours = client_context(pki).wrap_socket(ours, server_hostname="localhost")
+        conn = SocketConnection(ours)
+        try:  # one connection, kept alive: a file, a miss, a range and the file again
+            assert get(conn, "/static/small.txt") == b"small"
+            conn.request("GET", "/static/none.txt")
+            missing = conn.getresponse()
+            missing.read()
+            assert missing.status == 404
+            assert get(conn, "/static/blob.bin") == data
+            conn.request("GET", "/static/blob.bin", headers={"Range": "bytes=1048570-1048589"})
+            part = conn.getresponse()
+            assert (part.status, part.read()) == (206, data[1048570:1048590])
+            assert get(conn, "/static/blob.bin") == data
+        finally:
+            conn.close()
+    finally:
+        server.stop()
+
+
 # ------------------------------------------------------------ TLS
 def tls_connect(
     server: Running, listener: Listener, pki: Any, *, hostname: str = "localhost", **context: Any
@@ -524,35 +571,92 @@ def test_tls_is_ended_by_the_server(running: Callable[..., Running], pki: Any) -
     assert sock_get(server.connect(plain))["secure"] is False
 
 
-def test_http2_over_tls(running: Callable[..., Running], pki: Any) -> None:
+def h2_get(tls: ssl.SSLSocket, path: str = "/who") -> tuple[list[tuple[str, str]], bytes]:
+    """The headers and the body of one HTTP/2 response on a connection made for it."""
     h2_connection = pytest.importorskip("h2.connection")
     h2_events = pytest.importorskip("h2.events")
+    conn = h2_connection.H2Connection()
+    conn.initiate_connection()
+    conn.send_headers(
+        1,
+        [(":method", "GET"), (":path", path), (":scheme", "https"), (":authority", "localhost")],
+        end_stream=True,
+    )
+    tls.sendall(conn.data_to_send())
+    headers: list[tuple[str, str]] = []
+    body, ended = b"", False
+    while not ended:
+        data = tls.recv(65536)
+        assert data, "connection closed before the response"
+        for event in conn.receive_data(data):
+            if isinstance(event, h2_events.ResponseReceived):
+                headers = [(_text(k), _text(v)) for k, v in event.headers]
+            elif isinstance(event, h2_events.DataReceived):
+                body += event.data
+                conn.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
+            elif isinstance(event, h2_events.StreamEnded):
+                ended = True
+        tls.sendall(conn.data_to_send())
+    assert (":status", "200") in headers, headers
+    return headers, body
+
+
+def _text(value: str | bytes) -> str:
+    return value.decode("latin-1") if isinstance(value, bytes) else value
+
+
+def test_http2_over_tls(running: Callable[..., Running], pki: Any) -> None:
     server = running()
     listener = server.start_adopted("cloud", tls=pki.server_tls())
     with tls_connect(server, listener, pki, alpn=("h2",)) as tls:
         assert tls.selected_alpn_protocol() == "h2"
-        conn = h2_connection.H2Connection()
-        conn.initiate_connection()
-        conn.send_headers(
-            1,
-            [(":method", "GET"), (":path", "/who"), (":scheme", "https"), (":authority", "localhost")],
-            end_stream=True,
-        )
-        tls.sendall(conn.data_to_send())
-        body, ended = b"", False
-        while not ended:
-            data = tls.recv(65536)
-            assert data, "connection closed before the response"
-            for event in conn.receive_data(data):
-                if isinstance(event, h2_events.DataReceived):
-                    body += event.data
-                    conn.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
-                elif isinstance(event, h2_events.StreamEnded):
-                    ended = True
-            tls.sendall(conn.data_to_send())
+        _, body = h2_get(tls)
     seen = json.loads(body)
     assert (seen["version"], seen["alpn"], seen["kind"], seen["remote"]) == ("HTTP/2", "h2", "adopted", [PEER, 0])
     assert seen["index"] == 0
+
+
+def alt_svc_of(conn: http.client.HTTPConnection, target: str = "/who") -> list[str]:
+    conn.request("GET", target)
+    response = conn.getresponse()
+    response.read()
+    assert response.status == 200
+    return response.headers.get_all("Alt-Svc") or []
+
+
+def test_http3_is_not_advertised_on_adopted_connections(running: Callable[..., Running], pki: Any) -> None:
+    """The client reached another host and port (the relay's): the UDP port of this server means nothing to it."""
+    server = running(listen=(ListenConfig(host="127.0.0.1", port=0, tls=pki.server_tls(), http3=True),))
+    advertised = [f'h3=":{server.port}"; ma=86400']
+    cloud = server.start_adopted("cloud", tls=pki.server_tls())
+    plain = server.start_adopted("plain")
+
+    def tcp() -> http.client.HTTPSConnection:
+        return http.client.HTTPSConnection("localhost", server.port, timeout=DEADLINE, context=client_context(pki))
+
+    # A TCP connection of the same server is told, before and after: HTTP/1.1 and HTTP/2.
+    for _ in range(2):
+        conn = tcp()
+        assert alt_svc_of(conn) == advertised
+        assert alt_svc_of(conn, "/alt") == [OWN_ALT_SVC]
+        conn.close()
+        raw = socket.create_connection(("127.0.0.1", server.port), timeout=DEADLINE)
+        with client_context(pki, alpn=("h2",)).wrap_socket(raw, server_hostname="localhost") as tls:
+            assert [v for k, v in h2_get(tls)[0] if k == "alt-svc"] == advertised
+
+        # HTTP/1.1 over an adopted TLS connection and a plaintext one, kept alive.
+        for sock in (tls_connect(server, cloud, pki), server.connect(plain)):
+            conn = SocketConnection(sock)
+            assert alt_svc_of(conn) == []
+            assert alt_svc_of(conn, "/alt") == [OWN_ALT_SVC]  # what the handler says itself is its business
+            assert alt_svc_of(conn) == []
+            conn.close()
+        # HTTP/2.
+        with tls_connect(server, cloud, pki, alpn=("h2",)) as tls:
+            assert [v for k, v in h2_get(tls)[0] if k == "alt-svc"] == []
+        with tls_connect(server, cloud, pki, alpn=("h2",)) as tls:
+            headers, body = h2_get(tls, "/alt")
+            assert ([v for k, v in headers if k == "alt-svc"], body) == ([OWN_ALT_SVC], b"own")
 
 
 def test_http1_disabled_serves_http2_only(running: Callable[..., Running], pki: Any) -> None:

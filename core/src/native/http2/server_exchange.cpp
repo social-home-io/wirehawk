@@ -61,7 +61,7 @@ bool Impl::build_head(const std::string& method, int status, const Headers& head
   char num[24];
   auto r = std::to_chars(num, num + sizeof(num), status);
   nv.add(":status", std::string(num, r.ptr));
-  bool ok = build_response_head(cfg, method, status, headers, body_size, /*http1=*/false, /*alt_svc=*/true, f,
+  bool ok = build_response_head(cfg, method, status, headers, body_size, /*http1=*/false, alt_svc, f,
                                 [&nv](std::string_view k, std::string_view v) {
                                   std::string name(k);
                                   to_lower_inplace(name);

@@ -55,6 +55,14 @@ class Transport : public ByteStream, public std::enable_shared_from_this<Transpo
     listener_ = listener;
     listener_tag_ = std::move(tag);
   }
+  // The same for an adopted listener. Its client reached some other host
+  // and port than this server's (a relay's), so nothing of the server's own
+  // addresses is told to it: no automatic Alt-Svc for the HTTP/3 listener.
+  void set_adopted_listener(uint32_t listener, std::shared_ptr<const void> tag = nullptr) noexcept {
+    adopted_ = true;
+    set_listener(listener, std::move(tag));
+  }
+  bool is_adopted() const noexcept { return adopted_; }
   // The same for a Unix domain socket listener, whose peers have no IP
   // address either: remote_address() is kUnixPeerAddress, remote_port() 0.
   void set_unix_listener(uint32_t listener, std::shared_ptr<const void> tag = nullptr) noexcept {
@@ -117,6 +125,7 @@ class Transport : public ByteStream, public std::enable_shared_from_this<Transpo
   uint32_t listener_ = 0;
   std::shared_ptr<const void> listener_tag_;
   bool unix_ = false;
+  bool adopted_ = false;
 };
 
 // What stands for the peer of a Unix domain socket connection wherever an IP

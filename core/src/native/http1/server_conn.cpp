@@ -355,7 +355,7 @@ struct H1Callbacks {
 H1ServerConn::H1ServerConn(std::shared_ptr<ServerCore> core, std::shared_ptr<Transport> t,
                            std::shared_ptr<const TlsInfo> tls)
     : core_(std::move(core)), t_(std::move(t)), tls_(std::move(tls)), cfg_(core_->config),
-      deadline_(t_->io()), write_deadline_(t_->io()) {
+      alt_svc_(!t_->is_adopted()), deadline_(t_->io()), write_deadline_(t_->io()) {
   io = &t_->io();
   llhttp_init(&parser_, HTTP_REQUEST, &H1Callbacks::settings());
   parser_.data = this;
@@ -670,7 +670,7 @@ bool H1ServerConn::build_head(int status, const Headers& headers, int64_t body_s
   out += response_reason(status, headers);
   out += "\r\n";
   bool ok = build_response_head(cfg_, cur_->head.method, status, headers, body_size, /*http1=*/true,
-                                /*alt_svc=*/true, f, [&out](std::string_view k, std::string_view v) {
+                                alt_svc_, f, [&out](std::string_view k, std::string_view v) {
                                   out += k;
                                   out += ": ";
                                   out += v;

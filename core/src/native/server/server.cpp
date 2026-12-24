@@ -282,7 +282,7 @@ void ServerCore::serve_adopted(IoThread& io, int fd, const tcp::endpoint& peer, 
     t = secure = std::make_shared<TlsTransport>(io, std::move(sock), std::move(tls), peer);
   else
     t = std::make_shared<TcpTransport>(io, std::move(sock), peer);
-  t->set_listener(listener, std::move(tag));
+  t->set_adopted_listener(listener, std::move(tag));
   // The listener closes the connection from here on, also in the handshake
   // and the sniff. Refused if it was closed while the socket waited for this thread.
   if (!watch(*slots.pending, t)) {
