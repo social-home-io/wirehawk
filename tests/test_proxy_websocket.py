@@ -463,6 +463,15 @@ def test_handshakes_the_server_refuses_itself(serve, form, up, browser, upstream
         browser.websocket(srv.url() + "/echo", headers={"Origin": "https://good.example"}).close()
 
 
+def test_a_route_for_every_origin(serve, form, up, browser):
+    def make(client: Any, request: Any) -> ProxyResponse:
+        return ProxyResponse(client, up, websocket=WebSocketConfig(allowed_origins={"*"}))
+
+    server = {"websocket": WebSocketConfig(allowed_origins={"https://good.example"})}
+    with proxied(serve, form, up, make, server=server) as srv:
+        browser.websocket(srv.url() + "/echo", headers={"Origin": "https://evil.example"}).close()
+
+
 @pytest.mark.parametrize("own", [None, WebSocketConfig(max_message_size=64 << 20)], ids=["default", "limits"])
 def test_the_applications_origins(serve, form, up, browser, upstream, own):
     """Other limits for one route don't open it to every site."""

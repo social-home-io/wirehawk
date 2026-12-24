@@ -176,6 +176,46 @@ def test_handshake_origin_not_checked_by_default(serve):
     assert head.startswith(b"HTTP/1.1 101")
 
 
+LIMITS = {"max_message_size": 64 << 20}
+
+
+@pytest.mark.parametrize(
+    ("own", "status"),
+    [
+        (None, b"403"),
+        (WebSocketConfig(**LIMITS), b"403"),  # raises a limit and nothing else
+        (WebSocketConfig(allowed_origins={"https://other.example"}), b"101"),
+        (WebSocketConfig(allowed_origins={"https://third.example"}), b"403"),
+        (WebSocketConfig(allowed_origins=[]), b"403"),
+        (WebSocketConfig(allowed_origins={"*"}), b"101"),
+    ],
+    ids=["default", "limits", "own", "another", "nobody", "everybody"],
+)
+@pytest.mark.parametrize("path", ["/async", "/sync"])
+def test_the_applications_origins_apply_to_a_config_without(serve, path, own, status):
+    app = Application()
+
+    @app.websocket("/async")
+    async def ws(request: AsyncRequest) -> None:
+        await (await request.websocket(config=own)).close()
+
+    @app.websocket("/sync")
+    def sync_ws(request: SyncRequest) -> None:
+        request.websocket(config=own).close()
+
+    with serve(app, websocket=WebSocketConfig(allowed_origins={"https://app.example"})) as srv:
+        port = srv.server.addresses[0].port
+        head = raw_request(port, handshake(path, extra="Origin: https://other.example\r\n"))
+        assert head.split(b" ")[1] == status, head
+        head = raw_request(port, handshake(path))
+        assert head.split(b" ")[1] == b"101"
+
+
+def test_every_origin():
+    cfg = WebSocketConfig(allowed_origins={"*", "https://a.example"})
+    assert cfg.origin_allowed("https://b.example") and cfg.origin_allowed("null") and cfg.origin_allowed(None)
+
+
 def test_allowed_origins_validation():
     cfg = WebSocketConfig(allowed_origins=(" https://A.example ", "null", "http://[::1]:8000"))
     assert cfg.allowed_origins == frozenset({"https://a.example", "null", "http://[::1]:8000"})
@@ -189,7 +229,7 @@ def test_allowed_origins_validation():
     v6 = WebSocketConfig(allowed_origins=["http://[::1]:80", "http://[::1]:8080"])
     assert v6.allowed_origins == frozenset({"http://[::1]", "http://[::1]:8080"})
     assert WebSocketConfig().origin_allowed("https://anything.example")
-    for bad in ("https://a.example/", "a.example", "https://a.example/path", "https://u@a.example", "*"):
+    for bad in ("https://a.example/", "a.example", "https://a.example/path", "https://u@a.example", "**", "https://*"):
         with pytest.raises(ValueError, match="invalid origin"):
             WebSocketConfig(allowed_origins=[bad])
     with pytest.raises(TypeError, match="not a string"):
