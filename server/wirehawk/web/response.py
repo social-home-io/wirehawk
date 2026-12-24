@@ -779,6 +779,9 @@ class FileResponse(StreamResponse):
                 byte_range = ByteRange.parse(rng, size)
             except RangeNotSatisfiableError:
                 self.headers["Content-Range"] = f"bytes */{size}"
+                # The file's freshness lifetime must not apply to the range error.
+                if "cache-control" in self.headers:
+                    self.headers["Cache-Control"] = "no-store"
                 raise HTTPRequestRangeNotSatisfiable(headers=self._wire_headers()) from None
             if byte_range is not None:
                 self.headers["Content-Range"] = f"bytes {byte_range.start}-{byte_range.end}/{size}"

@@ -648,3 +648,47 @@ def test_the_types_are_loaded_before_the_first_response(tree, monkeypatch):
     monkeypatch.setattr(mimetypes, "inited", False)
     StaticFiles(tree)
     assert mimetypes.inited
+
+
+@MODES
+def test_static_cache_control(serve, tree, mode):
+    app = Application()
+    policy = "public, max-age=31536000, immutable"
+    app.add_static("/assets", tree, cache_control=policy)
+    app.add_static("/plain", tree)
+    with serve(app, mode=mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        url = "/assets/small.txt"
+        full = c.get(url)
+        assert full.headers["cache-control"] == policy
+        assert c.head(url).headers["cache-control"] == policy
+        partial = c.get(url, headers={"Range": "bytes=0-2"})
+        assert (partial.status_code, partial.headers["cache-control"]) == (206, policy)
+        cached = c.get(url, headers={"If-None-Match": full.headers["etag"]})
+        assert (cached.status_code, cached.headers["cache-control"]) == (304, policy)
+        assert "cache-control" not in c.get("/plain/small.txt").headers
+        assert "cache-control" not in c.get("/assets/missing.txt").headers
+        invalid = c.get(url, headers={"Range": "bytes=500-"})
+        assert invalid.status_code == 416
+        assert invalid.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize("value", ["", " public", "max-age=0\r\nBad: value", True])
+def test_invalid_static_cache_control(tree, value):
+    with pytest.raises(ValueError, match="cache_control"):
+        Application().add_static("/assets", tree, cache_control=value)
+
+
+class OwnRules(StaticFiles):
+    def resolve(self, tail: str) -> Path:
+        return self.directory / "small.txt"
+
+
+@MODES
+def test_static_cache_control_off_the_native_path(serve, tree, mode):
+    """Symlinks and a subclass with its own rules are served by a worker thread, with the same policy."""
+    app = Application()
+    app.add_static("/links", tree, follow_symlinks=True, cache_control="no-cache")
+    app.router.add_route("GET", "/own/{tail}", OwnRules(tree, cache_control="no-store"))
+    with serve(app, mode=mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        assert c.get("/links/small.txt").headers["cache-control"] == "no-cache"
+        assert c.get("/own/anything").headers["cache-control"] == "no-store"

@@ -12,6 +12,7 @@ from wirehawk import _core
 from wirehawk._files import validate_chunk_size
 from wirehawk._runtime.bridge import LoopBridge
 
+from ._fields import valid_field_value
 from .exceptions import HTTPForbidden, HTTPNotFound
 from .request import AsyncRequest, Request
 from .response import FileResponse
@@ -33,10 +34,16 @@ class StaticFiles:
     follow_symlinks: bool = False
     index: str | None = "index.html"
     chunk_size: int | None = None
+    #: Cache-Control for files in this tree. None leaves caching to the application.
+    cache_control: str | None = None
 
     def __post_init__(self) -> None:
         if self.chunk_size is not None:
             validate_chunk_size(self.chunk_size)
+        if self.cache_control is not None and (
+            not self.cache_control or not valid_field_value(self.cache_control, ascii_only=True)
+        ):
+            raise ValueError("cache_control must be a non-empty ASCII header value or None")
         root = Path(self.directory).resolve(strict=True)
         if not root.is_dir():
             raise ValueError(f"not a directory: {self.directory}")
@@ -128,7 +135,7 @@ class StaticFiles:
     def __call__(self, request: Request) -> FileResponse:
         tail = self._tail(request)
         if type(self).resolve is not StaticFiles.resolve:  # a subclass with its own rules
-            return FileResponse(self.resolve(tail), chunk_size=self.chunk_size)
+            return self._with_policy(FileResponse(self.resolve(tail), chunk_size=self.chunk_size))
         # On a worker thread, unless an async handler calls this.
         max_read = -1 if asyncio._get_running_loop() is not None else FileResponse._read_ahead(request, self.chunk_size)
         return self._response(*self._locate(tail, max_read))
@@ -136,4 +143,9 @@ class StaticFiles:
     def _response(self, path: Path, found: _core.FoundFile) -> FileResponse:
         response = FileResponse(path, chunk_size=self.chunk_size)
         response._known = response.path, found
+        return self._with_policy(response)
+
+    def _with_policy(self, response: FileResponse) -> FileResponse:
+        if self.cache_control is not None:
+            response.headers["Cache-Control"] = self.cache_control
         return response

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import assert_type
+
 from wirehawk.client import BasicAuth, ClientConfig
 from wirehawk.testing import (
     AsyncTestClient,
@@ -33,7 +35,7 @@ def direct_clients() -> None:
 async def mocked_requests() -> None:
     from wirehawk.http import Address
     from wirehawk.testing import make_mocked_async_request, make_mocked_sync_request
-    from wirehawk.web import AsyncRequest, SyncRequest
+    from wirehawk.web import AsyncRequest, Listener, ListenerKind, SyncRequest
 
     req: AsyncRequest = make_mocked_async_request(
         "GET", "/", {"X": "1"}, match_info={"id": "1"}, app=app, remote="10.0.0.1"
@@ -45,4 +47,8 @@ async def mocked_requests() -> None:
     sreq.abort()
     aborted: bool = req.aborted or sreq.aborted
     make_mocked_async_request("GET", "/", body="text")  # type: ignore[arg-type]
+    local = Listener(kind=ListenerKind.UNIX, path="/run/app.sock")
+    assert_type(make_mocked_async_request("GET", "/", listener=local).listener, Listener)
+    assert_type(make_mocked_sync_request("GET", "/", listener=local).listener, Listener)
+    make_mocked_sync_request("GET", "/", listener="unix")  # type: ignore[arg-type]
     del body, sbody, aborted

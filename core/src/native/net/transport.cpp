@@ -61,6 +61,7 @@ void TakenWatch::look() {
 }
 
 std::string Transport::remote_address() {
+  if (unix_) return kUnixPeerAddress;
   if (peer_) return peer_->address().to_string();
   asio::error_code ec;
   auto ep = socket().remote_endpoint(ec);
@@ -68,6 +69,7 @@ std::string Transport::remote_address() {
 }
 
 uint16_t Transport::remote_port() {
+  if (unix_) return 0;
   if (peer_) return peer_->port();
   asio::error_code ec;
   auto ep = socket().remote_endpoint(ec);
@@ -75,6 +77,7 @@ uint16_t Transport::remote_port() {
 }
 
 std::string Transport::local_address() {
+  if (unix_) return {};
   asio::error_code ec;
   auto ep = socket().local_endpoint(ec);
   return ec ? std::string() : ep.address().to_string();

@@ -311,6 +311,11 @@ For a middleware that uses `request.client_ip`, also pass
 A mocked request is not checked for `strict_forwarded` or `strict_paths`: that
 needs a test server.
 
+For code that looks at [`request.listener`](unix-listeners), pass
+`listener=Listener(kind=ListenerKind.UNIX, path="/run/myapp/control.sock")`: the
+request then has that very object as its listener and `::` as its address.
+Without it, the listener is the one for TCP and QUIC. Both functions take it.
+
 You can also pass an application, route parameters and a request body.
 
 ```python
