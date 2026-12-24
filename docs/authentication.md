@@ -139,6 +139,7 @@ Every route decorator, `app.websocket()`, `add_route()`, `add_view()` and
 | *(nothing)* | Any principal may call the route |
 | `permissions=["users:delete"]` | `authorize` must agree. It gets all names as one `frozenset` and decides what they mean, for example whether one is enough. |
 | `public=True` | Open to everybody. `verify` isn't called, so `request.get(USER)` is `None`. |
+| `signed=links` | Also needs a valid [signed link](signed-routes), on public routes too. Not for `app.websocket()`. |
 
 - A static directory is guarded as a whole, before looking for the file. Without
   credentials, a missing file gets a 401 as well.
@@ -158,7 +159,7 @@ the application has no `AuthConfig` or it has no `authorize`.
 | --- | --- |
 | 404, 405 | No route for the path, or for this method. Nothing is verified. |
 | 401 with `WWW-Authenticate` | `verify` returned `None`: the client should authenticate |
-| 403 | `authorize` returned `False`: other credentials might help, the same ones don't |
+| 403 | `authorize` returned `False`: other credentials might help, the same ones don't. Or the route needs a [signed link](signed-routes) and the request has no valid one, which is checked before `verify`. |
 | 500 | One of the functions failed, or returned something else, such as `True` instead of a principal. The handler doesn't run. |
 
 The guard goes by the route that was found, never by the text of the path, so another

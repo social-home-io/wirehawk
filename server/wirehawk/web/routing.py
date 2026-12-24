@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from .exceptions import HTTPException
     from .request import AsyncRequest, SyncRequest
     from .response import StreamResponse
+    from .signed_links import SignedLinks
 
 __all__ = [
     "AsyncRouteHandler",
@@ -112,10 +113,13 @@ class Route:
     public: bool = False
     #: What ``AuthConfig.authorize`` must grant the principal (a ``frozenset`` once the route is made).
     permissions: Collection[str] = ()
+    #: Requires a valid link of these, besides what ``public`` and ``permissions`` ask for.
+    signed: SignedLinks | None = None
 
     def __post_init__(self) -> None:
         self.method = _route_method(self.method)
         self.permissions = check_access(self.public, self.permissions)
+        _check_signed(self.signed, self.method, self.handler)
         _check_options(self.max_body_size, self.body_read_timeout, self.write_timeout, self.cors)
         if not self.path.startswith("/"):
             raise ValueError(f"route path must start with '/': {self.path!r}")
@@ -183,6 +187,7 @@ def _check_view(cls: type, method: str) -> None:
         )
 
 
+_SIGNED_METHODS = frozenset({"GET", "HEAD"})
 _MAX_BODY_SIZE = 2**63 - 1  # the native cap is a uint64; Content-Length fits an int64
 
 
@@ -204,6 +209,32 @@ def _check_options(max_body_size: object, body_read_timeout: object, write_timeo
     if write_timeout is not None:
         check_timeout("write_timeout", write_timeout)
     check_cors(cors)
+
+
+def _check_signed(signed: object, method: str, handler: Handler | None = None) -> None:
+    """Validate the ``signed`` option (``None``: not set): links are for ``GET`` and ``HEAD`` only.
+
+    A ``*`` route needs a view that has no other methods. Decorators don't know the handler yet (``None``).
+    """
+    if signed is None:
+        return
+    from .signed_links import SignedLinks  # import cycle
+
+    if not isinstance(signed, SignedLinks):
+        raise TypeError(f"signed must be a SignedLinks, got {type(signed).__name__}")
+    method = _route_method(method)
+    if method != "*":
+        if method not in _SIGNED_METHODS:
+            raise ValueError(f"signed links allow GET and HEAD only, not {method}")
+    elif handler is not None:
+        methods = handler.allowed_methods if isinstance(handler, type) and issubclass(handler, View) else None
+        if not methods:
+            raise ValueError("signed links allow GET and HEAD only, but this route takes every method")
+        if other := methods - _SIGNED_METHODS:
+            raise ValueError(
+                f"signed links allow GET and HEAD only, but {getattr(handler, '__qualname__', handler)} "
+                f"also has {', '.join(sorted(other))}"
+            )
 
 
 def _is_async(handler: Handler) -> bool:
@@ -298,6 +329,7 @@ class Router:
         cors: CORSConfig | None = None,
         public: bool = False,
         permissions: Collection[str] = (),
+        signed: SignedLinks | None = None,
     ) -> Route:
         return self.add(
             Route(
@@ -311,6 +343,7 @@ class Router:
                 cors=cors,
                 public=public,
                 permissions=permissions,
+                signed=signed,
             )
         )
 
@@ -326,6 +359,7 @@ class Router:
         cors: CORSConfig | None = None,
         public: bool = False,
         permissions: Collection[str] = (),
+        signed: SignedLinks | None = None,
     ) -> Route:
         """Route every method at ``path`` to a :class:`~wirehawk.web.AsyncView` or :class:`~wirehawk.web.SyncView`.
 
@@ -344,6 +378,7 @@ class Router:
                 cors=cors,
                 public=public,
                 permissions=permissions,
+                signed=signed,
             )
         )
 
@@ -413,6 +448,7 @@ class RouteDef:
     cors: CORSConfig | None = None
     public: bool = False
     permissions: Collection[str] = ()
+    signed: SignedLinks | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "method", _route_method(self.method))
@@ -435,6 +471,7 @@ class RouteOptions(TypedDict, total=False):
     cors: CORSConfig | None
     public: bool
     permissions: Collection[str]
+    signed: SignedLinks | None
 
 
 class RouteDecorators(ABC):
@@ -460,6 +497,7 @@ class RouteDecorators(ABC):
         cors: CORSConfig | None = None,
         public: bool = False,
         permissions: Collection[str] = (),
+        signed: SignedLinks | None = None,
     ) -> None: ...
 
     def route[H: Handler](
@@ -474,6 +512,7 @@ class RouteDecorators(ABC):
         cors: CORSConfig | None = None,
         public: bool = False,
         permissions: Collection[str] = (),
+        signed: SignedLinks | None = None,
     ) -> Callable[[H], H]:
         """Register a handler.
 
@@ -484,10 +523,13 @@ class RouteDecorators(ABC):
         :class:`~wirehawk.web.CORSConfig`. With an
         :class:`~wirehawk.web.AuthConfig`, a ``public`` route needs no
         credentials, and ``permissions`` are what the caller must have.
+        ``signed`` requires a valid link of these
+        :class:`~wirehawk.web.SignedLinks` as well (``GET`` and ``HEAD`` only).
         """
         _check_path(path)
         _check_options(max_body_size, body_read_timeout, write_timeout, cors)
         check_access(public, permissions)
+        _check_signed(signed, method)
 
         def decorator(handler: H) -> H:
             self._register(
@@ -501,6 +543,7 @@ class RouteDecorators(ABC):
                 cors=cors,
                 public=public,
                 permissions=permissions,
+                signed=signed,
             )
             return handler
 
@@ -586,6 +629,7 @@ class RouteTableDef(RouteDecorators):
         cors: CORSConfig | None = None,
         public: bool = False,
         permissions: Collection[str] = (),
+        signed: SignedLinks | None = None,
     ) -> None:
         self.routes.append(
             RouteDef(
@@ -599,6 +643,7 @@ class RouteTableDef(RouteDecorators):
                 cors,
                 public,
                 permissions,
+                signed,
             )
         )
 

@@ -20,6 +20,7 @@ from .view import View
 if TYPE_CHECKING:
     from ._prepare import ResponsePrepare
     from .server import AsyncServer, SyncServer
+    from .signed_links import SignedLinks
 
 __all__ = ["Application", "LifecycleHook", "ResponsePrepareHook"]
 
@@ -148,6 +149,7 @@ class Application(RouteDecorators):
         cors: CORSConfig | None = None,
         public: bool = False,
         permissions: Collection[str] = (),
+        signed: SignedLinks | None = None,
     ) -> Route:
         """Register ``handler``; ``max_body_size`` caps the route's request bodies.
 
@@ -163,6 +165,11 @@ class Application(RouteDecorators):
 
         If the application has an :attr:`auth` config, a ``public`` route needs
         no credentials, and ``permissions`` are what the caller must have.
+
+        ``signed`` also requires a valid link of these
+        :class:`~wirehawk.web.SignedLinks`, on ``public`` routes too: without
+        one, the answer is 403 and the handler doesn't run. It is for ``GET``,
+        ``HEAD`` and views without other methods.
         """
         return self.router.add_route(
             method,
@@ -175,6 +182,7 @@ class Application(RouteDecorators):
             cors=cors,
             public=public,
             permissions=permissions,
+            signed=signed,
         )
 
     def add_view(
@@ -189,6 +197,7 @@ class Application(RouteDecorators):
         cors: CORSConfig | None = None,
         public: bool = False,
         permissions: Collection[str] = (),
+        signed: SignedLinks | None = None,
     ) -> Route:
         """Route every method at ``path`` to a :class:`~wirehawk.web.AsyncView` or :class:`~wirehawk.web.SyncView`."""
         return self.router.add_view(
@@ -201,6 +210,7 @@ class Application(RouteDecorators):
             cors=cors,
             public=public,
             permissions=permissions,
+            signed=signed,
         )
 
     def add_routes(self, routes: Iterable[RouteDef]) -> None:
@@ -216,6 +226,7 @@ class Application(RouteDecorators):
                 cors=r.cors,
                 public=r.public,
                 permissions=r.permissions,
+                signed=r.signed,
             )
 
     def _register(
@@ -231,6 +242,7 @@ class Application(RouteDecorators):
         cors: CORSConfig | None = None,
         public: bool = False,
         permissions: Collection[str] = (),
+        signed: SignedLinks | None = None,
     ) -> None:
         self.add_route(
             method,
@@ -243,6 +255,7 @@ class Application(RouteDecorators):
             cors=cors,
             public=public,
             permissions=permissions,
+            signed=signed,
         )
 
     def add_static(
@@ -259,10 +272,12 @@ class Application(RouteDecorators):
         cors: CORSConfig | None = None,
         public: bool = False,
         permissions: Collection[str] = (),
+        signed: SignedLinks | None = None,
     ) -> Route:
         """Serve files below ``directory`` at ``prefix/...`` (options: see :class:`StaticFiles`).
 
-        ``write_timeout``, ``cors``, ``public`` and ``permissions`` as in :meth:`add_route`.
+        ``write_timeout``, ``cors``, ``public``, ``permissions`` and ``signed`` as in
+        :meth:`add_route`.
         """
         files = StaticFiles(
             Path(directory),
@@ -282,6 +297,7 @@ class Application(RouteDecorators):
                 cors=cors,
                 public=public,
                 permissions=permissions,
+                signed=signed,
             )
         )
 

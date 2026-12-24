@@ -229,12 +229,17 @@ class _DispatchBase:
         """What must let ``request`` pass before the handler of ``route`` runs; ``None``: nothing.
 
         A method that a view does not implement is a 405 before that, as one without a route.
+        The signed link that the route may need is checked here: a login attempt costs more.
         """
-        if self.auth is None or route.public:
+        auth = None if route.public else self.auth
+        signed = route.signed
+        if auth is None and signed is None:
             return None
         if _view_methods(route) is not None:
             cast("type[View]", route.handler)._handler_name(request)
-        return self.auth
+        if signed is not None:
+            signed.check(request)
+        return auth
 
     def preflight(self, request: Request) -> Response | None:
         """The answer to a CORS preflight; ``None``: not one, or its target has no CORS config.
@@ -436,11 +441,13 @@ class AsyncDispatcher(_DispatchBase):
                 return
             if self.auth is not None and not route.public:
                 handler = self._call_route
-            elif route.is_async:
-                handler = cast("AsyncRouteHandler", route.call)
-            else:
+            elif not route.is_async:
                 self.workers.submit(self._run_sync, request, route)
                 return
+            elif route.signed is not None:
+                handler = self._call_route
+            else:
+                handler = cast("AsyncRouteHandler", route.call)
         else:
             request.match_info = MatchInfo(route, match.params, match.allowed)
         self._start(request, handler)
@@ -541,7 +548,7 @@ class AsyncDispatcher(_DispatchBase):
                 response = fallback
 
     def _run_sync(self, request: AsyncRequest, route: Route) -> None:
-        """Plain handler without middlewares: the whole exchange runs in the worker thread."""
+        """Plain handler without middlewares or a login: the whole exchange runs in the worker thread."""
         _handler_thread.dispatcher = self
         sreq = _sync_view(request)
         start = time.perf_counter()
@@ -549,6 +556,8 @@ class AsyncDispatcher(_DispatchBase):
         token = request_json_codec.set(self.codec) if self.codec is not None else None
         scope = enter_request(sreq) if self.request_context else None
         try:
+            if route.signed is not None:
+                self.guard(sreq, route)
             result = cast("SyncRouteHandler", route.call)(sreq)
             if not sreq._channel.aborted:
                 response = self.finalize(sreq, result)

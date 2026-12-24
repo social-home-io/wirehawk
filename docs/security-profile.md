@@ -44,6 +44,7 @@ The profile can't know your proxies, users or sites, so it doesn't guess:
 | [Proxy trust](behind-a-reverse-proxy) | No forwarding header is believed | `trusted_proxies`, `proxy_hops` |
 | [Public origin](public-origin) | That of the connection | `public_origin` or `forwarded_origin` |
 | [Authentication](authentication.md) | **All routes are open** | `Application(auth=...)` |
+| [Signed links](signed-routes) | No route needs one | `signed=links` on a route |
 | [CORS](cors.md) | No other origin can read responses | `Application(cors=...)` |
 | [Login limits and bans](protection.md) | **Guesses are not limited** | `LoginProtection`, `AsyncBanMiddleware` or `SyncBanMiddleware` |
 
@@ -54,12 +55,14 @@ Behind a reverse proxy, set `trusted_proxies`. Otherwise all clients together co
 as one: they share 100 connections, and a ban of one is a ban of all.
 :::
 
-Your application chooses the key, lifetime and resources to share with
-[signed links](signed-links.md). To accept a link or a login, use
-`links.is_valid(request)` in `verify` and continue with login verification if it
-returns false. To require a valid link, call `links.check(request)` in the handler.
-It raises `HTTPForbidden` for a missing or invalid link. In the [policy order](policy-order),
-`strict_paths` rejects paths containing an encoded slash before either check runs.
+The profile doesn't require [signed links](signed-links.md) anywhere: only your
+application knows which routes need one, which key signs them and how long they last.
+Set `signed=links` on [each of these routes](signed-routes). The server then answers 403
+without a valid link, before the handler runs. `public=True` skips the login, not the
+link. To accept a link or a login instead, use `links.is_valid(request)` in `verify` and
+continue with login verification if it returns false. In the
+[policy order](policy-order), `strict_paths` rejects paths containing an encoded slash
+before either check runs.
 
 ## A complete example
 
@@ -295,9 +298,10 @@ and the later ones don't run.
 | 4 | [CORS preflights](cors.md) are answered | 403, 404, 405 |
 | 5 | Middlewares, in the order of the list: put the bans first | 403 for a banned client |
 | 6 | A route for the path and method | 404, 405 |
-| 7 | The guard: `verify`, with the login limits in it, then `authorize` | 401, 429, 403 |
-| 8 | The handler checks the query and reads the body | 400, 413 |
-| 9 | The `Origin` of a WebSocket, when the handler accepts it | 403 |
+| 7 | The [signed link](signed-routes) of a route with `signed=links` | 403 |
+| 8 | The guard: `verify`, with the login limits in it, then `authorize` | 401, 429, 403 |
+| 9 | The handler checks the query and reads the body | 400, 413 |
+| 10 | The `Origin` of a WebSocket, when the handler accepts it | 403 |
 
 Every response from step 3 on then gets, in this order, the changes of your
 [`on_response_prepare` hooks](response-hooks), the security headers it doesn't have

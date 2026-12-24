@@ -49,7 +49,7 @@ class SignedLinks:
     >>> links.sign("/files/report.pdf", 3600)
     '/files/report.pdf?link_expires=1798110000&link_signature=...'
 
-    The handler of ``/files/{name}`` then begins with ``links.check(request)``.
+    A route with ``signed=links`` needs such a link. A handler can also call ``links.check(request)``.
     Nothing here blocks or is awaited, and any thread may use it.
     """
 
