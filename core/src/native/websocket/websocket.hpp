@@ -141,6 +141,7 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   bool process_frames();
   bool handle_frame(int opcode, bool fin, bool rsv1, std::string_view payload);
   void deliver(WsMessage m);
+  void put_back(WsMessage m);  // the end of unreceive()
   void fail(uint16_t code, std::string reason);
   void queue_frame(int opcode, std::string_view payload, Payload keep, bool rsv1, DoneCb done,
                    bool keepalive = false);

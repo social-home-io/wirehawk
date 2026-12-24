@@ -735,17 +735,12 @@ void WebSocket::unreceive(WsMessage m) {
   }
   try {
     on_io([self = shared_from_this(), m = std::move(m)]() mutable {
-      {
-        std::lock_guard lk(self->inbox_mu_);
-        --self->putting_back_;
-        if (!self->waiter_) {
-          self->inbox_bytes_ += m.data.size();
-          self->inbox_.push_front(std::move(m));
-          return;
-        }
+      try {
+        self->put_back(std::move(m));
       }
-      auto cb = std::exchange(self->waiter_, nullptr);
-      cb(std::move(m));
+      WH_RETHROW_FORCED_UNWIND
+      catch (...) {  // as on the I/O thread, also if that is this one: on_io() throws only if this never ran
+      }
     });
   } catch (...) {  // no memory: this message is lost, but take() still gives the others
     std::lock_guard lk(inbox_mu_);
@@ -757,6 +752,21 @@ void WebSocket::unreceive(WsMessage m) {
 void WebSocket::set_max_message_size(uint64_t size) {
   auto self = shared_from_this();
   on_io([self, size] { self->opts_.max_message_size = size; });
+}
+
+void WebSocket::put_back(WsMessage m) {
+  {
+    std::lock_guard lk(inbox_mu_);
+    --putting_back_;
+    if (!waiter_) {
+      const size_t n = m.data.size();
+      inbox_.push_front(std::move(m));
+      inbox_bytes_ += n;
+      return;
+    }
+  }
+  auto cb = std::exchange(waiter_, nullptr);
+  cb(std::move(m));
 }
 
 void WebSocket::send(int opcode, Payload data, DoneCb done) {

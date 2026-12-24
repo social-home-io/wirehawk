@@ -4,6 +4,8 @@
 #include "test_h2_common.hpp"
 #include "websocket/websocket.hpp"
 
+#include <future>
+
 using namespace wh;
 using namespace wh::test;
 
@@ -194,6 +196,63 @@ void test_a_message_that_cannot_be_put_back() {
   CHECK_EQ(s.next(), "1");
 }
 
+// The same on the I/O thread, where a receive() that gave up puts its message back at once. Each
+// allocation of it fails once, also that of the queue, which it makes only now and then.
+void test_a_message_that_cannot_be_put_back_at_once() {
+  constexpr int kMessages = 40;
+  int lost = 0;
+  for (int before = 0; before < 20; ++before)
+    for (size_t nth = 1; nth <= 4; ++nth) {
+      auto engine = Engine::create(1);
+      auto& io = engine->at(0);
+      auto stream = std::make_shared<Source>(io, "", 64 * 1024);
+      auto ws = WebSocket::create(stream, options(kMessages * 2), "");
+      ws->start();
+      std::promise<bool> put_back;
+      std::vector<std::string> got;
+      io.submit([&] {
+        stream->feed(numbers(kMessages));
+        asio::post(io.context(), [&] {  // after what the read has posted
+          for (int i = 0; i < before; ++i) got.push_back(ws->take().value().data);
+          ws->receive([&](WsMessage m) {
+            const size_t failed = t_failed;
+            t_fail_in = nth;
+            try {
+              ws->unreceive(std::move(m));
+            } catch (const std::bad_alloc&) {
+            }
+            t_fail_in = 0;
+            put_back.set_value(t_failed == failed);
+          });
+        });
+      });
+      const bool kept = put_back.get_future().get();
+      lost += !kept;
+      std::promise<void> ready;
+      std::promise<void> go;
+      io.submit([&] {
+        ready.set_value();
+        go.get_future().wait();
+      });
+      ready.get_future().wait();
+      // take() goes on with the next one, and not while a message is on its way back.
+      auto next = ws->take();
+      CHECK(next && next->data == std::to_string(before + !kept));
+      if (next) ws->unreceive(std::move(*next));
+      CHECK(!ws->take());
+      go.set_value();
+      std::promise<void> done;
+      io.submit([&] { done.set_value(); });
+      done.get_future().wait();
+      for (int i = before + !kept; i < kMessages; ++i) {
+        auto m = ws->take();
+        CHECK(m && m->data == std::to_string(i));
+      }
+      ws->abort();
+    }
+  CHECK(lost > 0);
+}
+
 void test_a_local_close_takes_the_rest() {
   Session s(numbers(3), 1024, options(16));
   CHECK_EQ(s.next(), "0");
@@ -256,6 +315,7 @@ int main() {
   test_a_receive_that_gave_up_comes_first();
   test_a_take_without_memory();
   test_a_message_that_cannot_be_put_back();
+  test_a_message_that_cannot_be_put_back_at_once();
   test_a_local_close_takes_the_rest();
   test_messages_outlast_the_session();
   for (uint32_t max_queue : {1u, 2u, 3u, 5u}) test_no_message_is_left_behind(max_queue);
