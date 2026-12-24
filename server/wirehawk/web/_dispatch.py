@@ -384,6 +384,8 @@ class AsyncDispatcher(_DispatchBase):
         self.loop = bridge.loop
         self.executor = executor  # sync handlers behind async middlewares (need a result future)
         self.workers = workers  # native pool: sync handlers that send their own response
+        #: Finds static files. These threads don't hold the GIL, so they don't compete with the event loop.
+        self.files = _core.FileWorkers(app.config.execution.resolved_handler_threads)
         self.chain = self._build_chain()
 
     def _build_chain(self) -> Callable[[AsyncRequest], Awaitable[Any]] | None:
@@ -411,9 +413,11 @@ class AsyncDispatcher(_DispatchBase):
         if auth is not None and auth._is_async:
             await auth._check_async(request, permissions, optional)
             auth = None
-        if route.is_async:
+        if route.is_async or route._static is not None:
             if auth is not None:
                 await self._in_thread(request, lambda sreq: auth._check_sync(sreq, permissions, optional))
+            if route._static is not None:
+                return await self._static(request)
             return _route_response(await cast("AsyncRouteHandler", route.call)(request))
         sync_handler = cast("SyncRouteHandler", route.call)
         if auth is None:
@@ -424,6 +428,12 @@ class AsyncDispatcher(_DispatchBase):
             return sync_handler(sreq)
 
         return _route_response(await self._in_thread(request, guarded))
+
+    async def _static(self, request: AsyncRequest) -> StreamResponse:
+        """The handler of a route with ``StaticFiles``: it needs no worker thread that runs Python."""
+        files = cast("Route", request.match_info.route)._static
+        assert files is not None
+        return await files._serve(request, self.files, self.bridge)
 
     async def _in_thread[R](self, request: AsyncRequest, function: Callable[[SyncRequest], R]) -> R:
         """Run blocking code for ``request`` in the executor."""
@@ -467,6 +477,8 @@ class AsyncDispatcher(_DispatchBase):
                 return
             if self.guards(route):
                 handler = self._call_route
+            elif route._static is not None:
+                handler = self._call_route if route.signed is not None else self._static
             elif not route.is_async:
                 self.workers.submit(self._run_sync, request, route)
                 return

@@ -116,6 +116,12 @@ The default is 4, started on demand; a client that reads slowly occupies none
 of them. Files on a file system without `sendfile()` support are read and
 sent by the same threads.
 
+In `AUTO` mode, `add_static()` finds and reads files on native threads too, and the event
+loop sends the response: a static file takes no `handler_threads`, and
+`on_response_prepare` hooks for it run on the event loop. There are at most as many
+of these threads as `handler_threads`, started on demand. With `follow_symlinks=True`, and for
+a subclass of `StaticFiles` with its own rules, it runs like any `def` handler.
+
 With TLS, HTTP/2 and HTTP/3, and when an `on_response_prepare` hook changed
 `Content-Length`, `FileResponse` streams the file through the
 [regular-file reader](file-streaming) that client uploads use, too.

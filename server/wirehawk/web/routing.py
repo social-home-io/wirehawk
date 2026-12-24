@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from .request import AsyncRequest, SyncRequest
     from .response import StreamResponse
     from .signed_links import SignedLinks
+    from .static import StaticFiles
 
 __all__ = [
     "AsyncRouteHandler",
@@ -136,6 +137,8 @@ class Route:
     #: What each path of a dynamic route begins with, up to a "/" (a file tree also has its root, without it).
     #: Empty: unknown.
     _begins: str = field(default="", init=False, repr=False, compare=False)
+    #: The handler, if it is a ``StaticFiles`` that an event loop can serve without a worker thread.
+    _static: StaticFiles | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self.method = _route_method(self.method)
@@ -153,6 +156,7 @@ class Route:
         else:
             self.call = cast("AsyncRouteHandler | SyncRouteHandler", self.handler)
         self.is_async = _is_async(self.handler)
+        self._static = _static_files(self.handler)
         if self.prefix:
             self._begins = self.path.rstrip("/") + "/"
         elif param := _PARAM.search(self.path):
@@ -280,6 +284,12 @@ def _check_signed(signed: object, method: str, handler: Handler | None = None) -
                 f"signed links allow GET and HEAD only, but {getattr(handler, '__qualname__', handler)} "
                 f"also has {', '.join(sorted(other))}"
             )
+
+
+def _static_files(handler: Handler) -> StaticFiles | None:
+    from .static import StaticFiles  # import cycle
+
+    return handler if isinstance(handler, StaticFiles) and handler._is_native else None
 
 
 def _is_async(handler: Handler) -> bool:

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import errno
 import functools
 import inspect
 import mimetypes
@@ -696,6 +695,9 @@ class EventSourceResponse(StreamResponse):
         return gen()
 
 
+_FileStat = os.stat_result | _core.FoundFile
+
+
 @dataclass(frozen=True, slots=True)
 class _FilePlan:
     """What to send for a file request after conditional/range evaluation (headers are set on the response)."""
@@ -726,37 +728,27 @@ class FileResponse(StreamResponse):
         if chunk_size is not None:
             validate_chunk_size(chunk_size)
         self.chunk_size = chunk_size
-        #: For the next send: which ``path``, its ``stat()``, and maybe the whole content (see ``_found()``).
-        self._known: tuple[Path, os.stat_result, bytes | None] | None = None
+        #: For the next send: which ``path``, and what StaticFiles found there (see ``_read_ahead()``).
+        self._known: tuple[Path, _core.FoundFile] | None = None
 
-    def _found(self, request: Request, st: os.stat_result) -> None:
-        """Keep the ``stat()`` of ``path``, and read a small file now, on this worker thread.
+    @classmethod
+    def _read_ahead(cls, request: Request, chunk_size: int | None) -> int:
+        """How large a file may be that :class:`StaticFiles` reads right away (-1: none).
 
-        If that is all it takes to answer the request, the response is sent without file system calls on the
-        way, with the file as it was now. Middlewares may still change the response before that, so nothing
-        else is decided here.
+        If its content is all it takes to answer the request, the response is sent without file system calls
+        on the way, with the file as it was then. Middlewares may still change the response before that, so
+        nothing else is decided in advance.
         """
-        data = None
         rh = request.headers
         if (
-            # An async handler may call StaticFiles itself: its event loop must not wait for the read.
-            asyncio._get_running_loop() is None
-            and st.st_size <= min(self.INLINE_LIMIT, self._chunk_size(request))
-            and request.method == "GET"
-            and "if-none-match" not in rh  # most likely a 304
-            and "if-modified-since" not in rh
+            request.method != "GET"
+            or "if-none-match" in rh  # most likely a 304
+            or "if-modified-since" in rh
         ):
-            try:
-                data = _read_whole(self.path, st.st_size)
-            except OSError as exc:
-                if exc.errno == errno.ELOOP:  # a symlink took its place after the path was checked
-                    raise HTTPNotFound() from exc
-                return  # sending it finds out again, and reports it
-            if data is None:
-                return  # it has changed since
-        self._known = self.path, st, data
+            return -1
+        return min(cls.INLINE_LIMIT, chunk_size or request.app.config.file_chunk_size)
 
-    def _plan(self, request: Request, st: os.stat_result | None = None) -> _FilePlan:
+    def _plan(self, request: Request, st: _FileStat | None = None) -> _FilePlan:
         if st is None:
             try:
                 st = self.path.stat()
@@ -774,7 +766,7 @@ class FileResponse(StreamResponse):
             self.headers["Content-Type"] = (
                 _ARCHIVE_TYPES.get(enc, "application/octet-stream") if enc else ctype or "application/octet-stream"
             )
-        self.headers.setdefault("Last-Modified", _http_date(int(st.st_mtime)))
+        self.headers.setdefault("Last-Modified", _http_date(st.st_mtime_ns // 10**9))
         self.headers.setdefault("ETag", etag)
         self.headers.setdefault("Accept-Ranges", "bytes")
 
@@ -814,7 +806,7 @@ class FileResponse(StreamResponse):
         return self.chunk_size or request.app.config.file_chunk_size
 
     def _at_hand(self, request: Request) -> tuple[_FilePlan, bytes | None] | None:
-        """The plan and its body from what ``_found()`` kept, or ``None`` if that isn't all it takes.
+        """The plan and its body from what StaticFiles found, or ``None`` if that isn't all it takes.
 
         Never a part of it: the file may be another one by the time it is opened, so whoever opens it plans
         anew. It counts once: a response that is sent again looks at the file again.
@@ -822,7 +814,8 @@ class FileResponse(StreamResponse):
         known, self._known = self._known, None
         if known is None or known[0] is not self.path:  # (another path was set since)
             return None
-        _, st, content = known
+        st = known[1]
+        content = st.content
         if content is None and request.method != "HEAD" and not _not_modified(request.headers, *_validators(st)):
             return None
         plan = self._plan(request, st)
@@ -968,9 +961,9 @@ def _http_date(seconds: int) -> str:
     return format_datetime(datetime.fromtimestamp(seconds, UTC), usegmt=True)
 
 
-def _validators(st: os.stat_result) -> tuple[str, datetime]:
+def _validators(st: _FileStat) -> tuple[str, datetime]:
     """The ``ETag`` and the time of ``Last-Modified`` of a file."""
-    return f'"{st.st_mtime_ns:x}-{st.st_size:x}"', datetime.fromtimestamp(int(st.st_mtime), UTC)
+    return f'"{st.st_mtime_ns:x}-{st.st_size:x}"', datetime.fromtimestamp(st.st_mtime_ns // 10**9, UTC)
 
 
 def _not_modified(headers: Headers, etag: str, mtime: datetime) -> bool:
@@ -981,19 +974,6 @@ def _not_modified(headers: Headers, etag: str, mtime: datetime) -> bool:
         with contextlib.suppress(TypeError, ValueError):
             return mtime <= parsedate_to_datetime(ims)
     return False
-
-
-_READ_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-
-
-def _read_whole(path: Path, size: int) -> bytes | None:
-    """The content of a resolved path, or ``None`` if it isn't a file of ``size`` bytes any more."""
-    fd = os.open(path, _READ_FLAGS)
-    try:
-        data = os.read(fd, size + 1)
-    finally:
-        os.close(fd)
-    return data if len(data) == size else None
 
 
 def _close_quietly(f: BinaryIO) -> None:

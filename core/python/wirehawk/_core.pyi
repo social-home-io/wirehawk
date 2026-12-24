@@ -654,6 +654,38 @@ class FileRange:
 
     def __init__(self, fd: int, offset: int, length: int, chunk_size: int) -> None: ...
 
+class FoundFile:
+    """What find_file() found, with the names of os.stat_result."""
+
+    @property
+    def st_mode(self) -> int: ...
+
+    @property
+    def st_size(self) -> int: ...
+
+    @property
+    def st_mtime_ns(self) -> int: ...
+
+    @property
+    def is_index(self) -> bool:
+        """The path is a directory, and this its index file."""
+
+    @property
+    def content(self) -> bytes | None:
+        """The whole file, or None if it was not read."""
+
+def find_file(root: bytes, path: bytes, index: bytes | None, max_read: int) -> FoundFile | None:
+    """
+    The regular file `path` below the directory `root` (`index`: if that is a directory, this one in it), without following symlinks. Its content comes with it if it has at most `max_read` bytes (-1: never). Blocks.
+    """
+
+class FileWorkers:
+    """Threads for file system calls, without the GIL. Started on demand."""
+
+    def __init__(self, threads: int) -> None: ...
+
+    def find_file(self, root: bytes, path: bytes, index: bytes | None, max_read: int, bridge: Bridge, future: asyncio.Future[FoundFile | None]) -> None: ...
+
 class WorkerPool:
     def __init__(self, threads: int) -> None: ...
 

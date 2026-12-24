@@ -6,6 +6,8 @@
 #include <optional>
 #include <utility>
 #include "proxy/forward.hpp"
+#include "server/file_send.hpp"
+#include "server/find_file.hpp"
 #include "server/server.hpp"
 #include "worker_pool.hpp"
 
@@ -225,6 +227,32 @@ struct FileRange {
   }
 };
 
+struct FoundFile {
+  mode_t mode;
+  int64_t size, mtime_ns;
+  bool is_index;
+  std::optional<nb::bytes> content;
+};
+
+struct FileQuery {
+  std::string root, path;
+  std::optional<std::string> index;
+  int64_t max_read;
+
+  FileQuery(const nb::bytes& r, const nb::bytes& p, const std::optional<nb::bytes>& i, int64_t max)
+      : root(r.c_str(), r.size()), path(p.c_str(), p.size()), max_read(max) {
+    if (i) index.emplace(i->c_str(), i->size());
+  }
+  std::optional<wh::FoundFile> run() const { return wh::find_file(root, path, index, max_read); }
+};
+
+std::optional<FoundFile> found_to_py(std::optional<wh::FoundFile> f) {
+  if (!f) return std::nullopt;
+  std::optional<nb::bytes> content;
+  if (f->content) content = nb::bytes(f->content.get(), static_cast<size_t>(f->size));
+  return FoundFile{f->mode, f->size, f->mtime_ns, f->is_index, std::move(content)};
+}
+
 nb::bytes chunk_to_py(const wh::Payload& p, bool eof) {
   if (eof) return nb::bytes("", 0);
   return nb::bytes(p.data, p.size);
@@ -306,6 +334,47 @@ void init_server(nb::module_& m) {
         }
         new (self) FileRange{std::make_shared<wh::FileBody>(own, offset, static_cast<uint64_t>(length), chunk)};
       }, nb::arg("fd"), nb::arg("offset"), nb::arg("length"), nb::arg("chunk_size"));
+
+  nb::class_<FoundFile>(m, "FoundFile", "What find_file() found, with the names of os.stat_result.")
+      .def_ro("st_mode", &FoundFile::mode)
+      .def_ro("st_size", &FoundFile::size)
+      .def_ro("st_mtime_ns", &FoundFile::mtime_ns)
+      .def_ro("is_index", &FoundFile::is_index, "The path is a directory, and this its index file.")
+      .def_ro("content", &FoundFile::content, "The whole file, or None if it was not read.");
+  m.def("find_file", [](nb::bytes root, nb::bytes path, std::optional<nb::bytes> index, int64_t max_read) {
+    FileQuery q(root, path, index, max_read);
+    std::optional<wh::FoundFile> f;
+    {
+      nb::gil_scoped_release release;
+      f = q.run();
+    }
+    return found_to_py(std::move(f));
+  }, nb::arg("root"), nb::arg("path"), nb::arg("index").none(), nb::arg("max_read"),
+     "The regular file `path` below the directory `root` (`index`: if that is a directory, this one in it), without "
+     "following symlinks. Its content comes with it if it has at most `max_read` bytes (-1: never). Blocks.");
+
+  nb::class_<wh::FileWorkers>(m, "FileWorkers", "Threads for file system calls, without the GIL. Started on demand.")
+      .def(nb::init<unsigned>(), nb::arg("threads"))
+      .def("find_file", [](wh::FileWorkers& w, nb::bytes root, nb::bytes path, std::optional<nb::bytes> index,
+                           int64_t max_read, std::shared_ptr<Bridge> b, nb::handle fut) {
+        auto f = ref(fut);
+        bool queued = w.post([q = FileQuery(root, path, index, max_read), b = std::move(b), f] {
+          std::shared_ptr<std::optional<wh::FoundFile>> found;
+          wh::Error error;
+          try {
+            found = std::make_shared<std::optional<wh::FoundFile>>(q.run());
+          } catch (const std::exception& e) {  // no memory
+            error = wh::Error::make(wh::ErrorKind::internal, e.what());
+          }
+          post_settle(b, f, [found, error](nb::handle fu) {
+            settle_error(fu, error, [&] { return nb::cast(found_to_py(std::move(*found))); });
+          });
+        });
+        if (!queued) throw std::runtime_error("no thread for file operations");
+      }, nb::arg("root"), nb::arg("path"), nb::arg("index").none(), nb::arg("max_read"), nb::arg("bridge"),
+         nb::arg("future"),
+         nb::sig("def find_file(self, root: bytes, path: bytes, index: bytes | None, max_read: int, bridge: Bridge, "
+                 "future: " WH_FUTURE("FoundFile | None") ") -> None"));
 
   // Held by shared_ptr so the exit hook can reach (and outlive) live pools.
   nb::class_<WorkerPool>(m, "WorkerPool")

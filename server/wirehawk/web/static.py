@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import mimetypes
 import os
-import stat
 from dataclasses import dataclass
 from pathlib import Path
 
+from wirehawk import _core
 from wirehawk._files import validate_chunk_size
+from wirehawk._runtime.bridge import LoopBridge
 
 from .exceptions import HTTPForbidden, HTTPNotFound
-from .request import Request
+from .request import AsyncRequest, Request
 from .response import FileResponse
 
 __all__ = ["StaticFiles"]
@@ -46,60 +48,90 @@ class StaticFiles:
         """The file that ``<prefix>/<tail>`` stands for; ``HTTPNotFound`` or ``HTTPForbidden`` if there is none."""
         return self._locate(tail)[0]
 
-    def _locate(self, tail: str) -> tuple[Path, os.stat_result]:
-        """:meth:`resolve`, with the ``stat()`` of the file."""
+    def _locate(self, tail: str, max_read: int = -1) -> tuple[Path, _core.FoundFile]:
+        """:meth:`resolve`, with the file's metadata, and its content if it has at most ``max_read`` bytes."""
+        path, index, is_index = self._parts(tail), self.index, False
+        if self.follow_symlinks:
+            try:
+                path, is_index = self._follow(path)
+            except (OSError, ValueError):  # ValueError: a name that the file system can't encode
+                raise HTTPNotFound() from None
+            index = None
+        # Without the GIL, and in one call: each system call that releases it has to win it back.
+        found = _core.find_file(*self._names(path, index), max_read)
+        return self._result(tail, path, found, is_index)
+
+    async def _serve(self, request: AsyncRequest, workers: _core.FileWorkers, bridge: LoopBridge) -> FileResponse:
+        """:meth:`__call__` on an event loop."""
+        tail = self._tail(request)
+        path = self._parts(tail)
+        future: asyncio.Future[_core.FoundFile | None] = bridge.loop.create_future()
+        max_read = FileResponse._read_ahead(request, self.chunk_size)
+        workers.find_file(*self._names(path, self.index), max_read, bridge.native, future)
+        return self._response(*self._result(tail, path, await future))
+
+    @property
+    def _is_native(self) -> bool:
+        """Whether :meth:`_serve` does the same as a call: no symlinks to follow, no subclass with its own rules."""
+        cls = type(self)
+        return not self.follow_symlinks and cls.resolve is StaticFiles.resolve and cls.__call__ is StaticFiles.__call__
+
+    def _parts(self, tail: str) -> str:
+        """The path below the directory that ``tail`` asks for."""
         if "\0" in tail or "\\" in tail:
             raise HTTPForbidden()
         parts = [p for p in tail.split("/") if p not in ("", ".")]
         for p in parts:
             if p == ".." or (p.startswith(".") and not self.show_hidden):
                 raise HTTPForbidden() if p == ".." else HTTPNotFound()
-        target, st = self._check(parts)
-        if st is not None and stat.S_ISDIR(st.st_mode):
-            if self.index is None:
-                raise HTTPNotFound()
-            # The index file goes through the same symlink / containment
-            # checks as any other path component.
-            target, st = self._check([*parts, self.index])
-        elif tail.endswith("/"):
-            raise HTTPNotFound()  # "/a.txt/" is not a directory
-        if st is None or not stat.S_ISREG(st.st_mode):
-            raise HTTPNotFound()
-        return target, st
+        return "/".join(parts)
 
-    def _check(self, parts: list[str]) -> tuple[Path, os.stat_result | None]:
-        """The path below the directory and its ``stat()`` (``None``: it can't be read)."""
-        candidate = self.directory.joinpath(*parts)
-        target = candidate.resolve() if self.follow_symlinks else Path(os.path.abspath(candidate))
+    def _names(self, path: str, index: str | None) -> tuple[bytes, bytes, bytes | None]:
         try:
-            # Without symlinks on the way, the last lstat() is the stat() of the target.
-            st = os.stat(target) if self.follow_symlinks or not parts else _lstat_each(self.directory, parts)
-            if stat.S_ISLNK(st.st_mode):
-                raise HTTPNotFound()
-        except (OSError, ValueError):  # ValueError: a name that the file system can't encode
-            st = None
-        if target != self.directory and not target.is_relative_to(self.directory):
-            raise HTTPForbidden()
-        return target, st
+            return os.fsencode(self.directory), os.fsencode(path), None if index is None else os.fsencode(index)
+        except ValueError:  # the file system can't encode it
+            raise HTTPNotFound() from None
 
-    def __call__(self, request: Request) -> FileResponse:
+    def _result(
+        self, tail: str, path: str, found: _core.FoundFile | None, is_index: bool = False
+    ) -> tuple[Path, _core.FoundFile]:
+        if found is None or (tail.endswith("/") and not (is_index or found.is_index)):
+            raise HTTPNotFound()  # "/a.txt/" is not a directory
+        if found.is_index:
+            path = f"{path}/{self.index}"
+        return self.directory.joinpath(*path.split("/")), found
+
+    def _follow(self, path: str) -> tuple[str, bool]:
+        """Where the symlinks on ``path`` lead to, below the directory; and whether that is an index file."""
+        target = self._inside(self.directory / path)
+        is_index = self.index is not None and target.is_dir()
+        if is_index:
+            assert self.index is not None
+            # The index file goes through the same containment check as any other path component.
+            target = self._inside(target / self.index)
+        return str(target.relative_to(self.directory)), is_index
+
+    def _inside(self, path: Path) -> Path:
+        target = path.resolve()
+        if not target.is_relative_to(self.directory):
+            raise HTTPForbidden()
+        return target
+
+    @staticmethod
+    def _tail(request: Request) -> str:
         if request.method not in ("GET", "HEAD"):
             raise HTTPNotFound()
-        tail = request.match_info.get("tail", "")
+        return request.match_info.get("tail", "")
+
+    def __call__(self, request: Request) -> FileResponse:
+        tail = self._tail(request)
         if type(self).resolve is not StaticFiles.resolve:  # a subclass with its own rules
             return FileResponse(self.resolve(tail), chunk_size=self.chunk_size)
-        path, st = self._locate(tail)
+        # On a worker thread, unless an async handler calls this.
+        max_read = -1 if asyncio._get_running_loop() is not None else FileResponse._read_ahead(request, self.chunk_size)
+        return self._response(*self._locate(tail, max_read))
+
+    def _response(self, path: Path, found: _core.FoundFile) -> FileResponse:
         response = FileResponse(path, chunk_size=self.chunk_size)
-        response._found(request, st)  # on a worker thread, as here, unless an async handler calls this
+        response._known = response.path, found
         return response
-
-
-def _lstat_each(root: Path, parts: list[str]) -> os.stat_result:
-    """``lstat()`` of the path below ``root``, or of the first symlink on the way to it."""
-    path = str(root)
-    for part in parts:
-        path = os.path.join(path, part)
-        st = os.lstat(path)
-        if stat.S_ISLNK(st.st_mode):
-            break
-    return st
