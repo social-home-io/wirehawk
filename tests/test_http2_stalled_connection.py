@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import socket
 import ssl
+import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -21,6 +22,7 @@ from wirehawk import ReadTimeout, TotalTimeout, WriteTimeout
 from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, Limits, SyncClient, Timeout
 
 MIB = 1024 * 1024
+PACE = 4 * MIB  # bytes a second that the server takes of /moving
 CONFIG = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_2)
 #: All requests share the connection, also those of the start.
 ONE = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_2, limits=Limits(max_connections=1))
@@ -57,18 +59,21 @@ class Server:
         h2.initiate_connection()
         h2.increment_flow_control_window(1 << 30)
         paths: dict[int, bytes] = {}
+        free = 0.0  # when the server is done with what it has of /moving
         with contextlib.suppress(OSError):
             if self.tls:
                 conn = self.tls.wrap_socket(conn, server_side=True)
             conn.sendall(h2.data_to_send())
-            while data := conn.recv(65536):
+            while data := conn.recv(16384):
                 for event in h2.receive_data(data):
                     if isinstance(event, RequestReceived):
                         paths[event.stream_id] = dict(event.headers)[b":path"]
                         if paths[event.stream_id] in (b"/dead", b"/moving"):
                             h2.increment_flow_control_window(64 * MIB, event.stream_id)
                     elif isinstance(event, DataReceived) and paths[event.stream_id] == b"/moving":
-                        time.sleep(0.004)  # 16 KiB each: slow, but not for the timeout
+                        # Slow, but not for the timeout. Sleeps that take longer than asked for are made up for.
+                        free = max(free, time.monotonic() - 0.1) + len(event.data) / PACE
+                        time.sleep(max(0, free - time.monotonic()))
                     elif isinstance(event, StreamEnded) and paths[event.stream_id] == b"/hang":
                         self.hangs.set()
                     elif isinstance(event, StreamEnded):
@@ -118,13 +123,21 @@ def server() -> Iterator[Server]:
         finally:
             server.release.set()
             server.over.set()
-            listener.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):  # macOS: it isn't connected
+                listener.shutdown(socket.SHUT_RDWR)
 
 
-#: A body that fills the socket, and one that fits into it.
-SIZES = pytest.mark.parametrize(
-    ("size", "error"), [(10 * MIB, WriteTimeout), (MIB, ReadTimeout)], ids=["write", "read"]
-)
+def sizes(fits: int) -> pytest.MarkDecorator:
+    """A body that fills the socket, and one that fits into it: more than the server takes, but no write waits."""
+    return pytest.mark.parametrize(
+        ("size", "error"), [(10 * MIB, WriteTimeout), (fits, ReadTimeout)], ids=["write", "read"]
+    )
+
+
+#: macOS doubles the buffer of the server at its first read, though not with TLS. Of a plain connection it takes
+#: 590 KB then, and the client's side holds 155 KB more; with TLS it is 344 KB and as much more.
+SIZES = sizes(640 * 1024 if sys.platform == "darwin" else MIB)
+TLS_SIZES = sizes(432 * 1024 if sys.platform == "darwin" else MIB)
 
 
 @SIZES
@@ -156,7 +169,7 @@ def tls_config(server: Server, pki: Any) -> ClientConfig:
     return ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_2, tls=pki.client_tls())
 
 
-@SIZES
+@TLS_SIZES
 def test_a_new_connection_after_a_stalled_upload_with_tls_sync(
     server: Server, tls_config: ClientConfig, size: int, error: type[Exception]
 ) -> None:
@@ -167,7 +180,7 @@ def test_a_new_connection_after_a_stalled_upload_with_tls_sync(
         assert server.connections == 2
 
 
-@SIZES
+@TLS_SIZES
 async def test_a_new_connection_after_a_stalled_upload_with_tls_async(
     server: Server, tls_config: ClientConfig, size: int, error: type[Exception]
 ) -> None:
