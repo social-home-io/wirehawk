@@ -177,6 +177,27 @@ def test_header_limits_are_configurable() -> None:
         parse_chunks([body], max_header_size=8)
 
 
+@pytest.mark.parametrize("header", [b"", b"X: 1", b"X: 1\r\nY: 2"])
+def test_header_limit_does_not_depend_on_the_chunks(header):
+    """The end of the headers doesn't count, also while only a part of it is there."""
+    body = b"--b\r\n" + header + b"\r\n" * (2 if header else 1) + b"v\r\n--b--\r\n"
+    for at in range(len(body) + 1):
+        core = _MultipartCore("b", max_header_size=len(header))
+        core.feed(body[:at])
+        headers = core.next_headers()
+        if headers is None:
+            core.feed(body[at:])
+            headers = core.next_headers()
+        assert headers == [tuple(line.split(": ")) for line in header.decode().splitlines()]
+        if header:
+            small = _MultipartCore("b", max_header_size=len(header) - 1)
+            small.feed(body[:at])
+            with pytest.raises(MultipartError, match="headers too large"):
+                if small.next_headers() is None:
+                    small.feed(body[at:])
+                    small.next_headers()
+
+
 def test_header_values_are_utf8_and_trimmed() -> None:
     body = build(['Content-Disposition:  form-data; name="ü" \t\r\nX-Y:\r\n\r\nv'.encode()])
     assert parse_chunks([body]) == [([("Content-Disposition", 'form-data; name="ü"'), ("X-Y", "")], b"v")]

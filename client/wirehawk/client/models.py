@@ -332,10 +332,21 @@ class Response:
         return f"<{type(self).__name__} [{self.status_code} {self.reason_phrase}] {self.http_version}>"
 
 
-def _split_lines(pending: str, text: str) -> tuple[list[str], str]:
-    """Complete lines (``\\r\\n`` or ``\\n`` stripped) of ``pending + text``, and the unterminated rest."""
-    *lines, rest = (pending + text).split("\n")
-    return [line.rstrip("\r") for line in lines], rest
+def _split_lines(pending: list[str], text: str) -> list[str]:
+    """The lines that ``text`` completes, without ``\\r\\n`` or ``\\n``.
+
+    ``pending`` has the pieces of the unterminated line before ``text``, and
+    then of the one after it. They are joined once the line ends: a long line
+    in many chunks would otherwise be copied and searched again with each one.
+    """
+    *lines, rest = text.split("\n")
+    if lines:
+        pending.append(lines[0])
+        lines[0] = "".join(pending)
+        pending.clear()
+    if rest:
+        pending.append(rest)
+    return [line.rstrip("\r") for line in lines]
 
 
 class SyncResponse(Response):
@@ -390,12 +401,11 @@ class SyncResponse(Response):
 
     def iter_lines(self) -> Iterator[str]:
         """The body's lines, without their ``\\n`` / ``\\r\\n``."""
-        pending = ""
+        pending: list[str] = []
         for text in self.iter_text():
-            lines, pending = _split_lines(pending, text)
-            yield from lines
+            yield from _split_lines(pending, text)
         if pending:
-            yield pending
+            yield "".join(pending)
 
     def close(self) -> None:
         """Abort an unfinished streamed body (frees the connection/stream)."""
@@ -477,13 +487,12 @@ class AsyncResponse(Response):
 
     async def iter_lines(self) -> AsyncIterator[str]:
         """The body's lines, without their ``\\n`` / ``\\r\\n``."""
-        pending = ""
+        pending: list[str] = []
         async for text in self.iter_text():
-            lines, pending = _split_lines(pending, text)
-            for line in lines:
+            for line in _split_lines(pending, text):
                 yield line
         if pending:
-            yield pending
+            yield "".join(pending)
 
     async def close(self) -> None:
         """Abort an unfinished streamed body (frees the connection/stream)."""

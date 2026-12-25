@@ -407,7 +407,9 @@ class _MultipartCore:
         else:
             k = buf.find(b"\r\n\r\n", max(self._scan, pos))
             if k < 0 or k - pos > self._max_header_size:
-                if len(buf) - pos > self._max_header_size:
+                # The end of the headers doesn't count, also if only a part of it is there yet.
+                end = next((n for n in (3, 2, 1) if buf.endswith(b"\r\n\r"[:n], pos)), 0) if k < 0 else 0
+                if len(buf) - end - pos > self._max_header_size:
                     raise MultipartError("multipart part headers too large")
                 if self._eof:
                     raise MultipartError("multipart part without header terminator")
