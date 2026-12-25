@@ -20,6 +20,7 @@ import pytest
 from wirehawk import _core
 from wirehawk._runtime.bridge import LoopBridge
 from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
+from wirehawk.testing import make_mocked_sync_request
 from wirehawk.web import (
     Application,
     AsyncMiddleware,
@@ -27,12 +28,14 @@ from wirehawk.web import (
     ExecutionMode,
     FileResponse,
     HTTPNotFound,
+    HTTPRequestRangeNotSatisfiable,
     Response,
     StaticFiles,
     StreamResponse,
     SyncMiddleware,
     SyncRequest,
 )
+from wirehawk.web import response as _response
 
 CFG = ClientConfig(trust_env=False)
 SMALL, LARGE = b"0123456789", bytes(range(256)) * 2048
@@ -616,6 +619,63 @@ def test_a_large_file_is_closed(serve, tree, monkeypatch, mode, fate):
             time.sleep(0.01)
         assert open_files(tree) == []
         assert len(opened) == (2 if fate == "streamed" else 0)
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
+def test_an_error_does_not_keep_a_large_file_open(tree, monkeypatch):
+    """Not even while somebody keeps the error, and the frames of its traceback."""
+    path = tree / "large.bin"
+
+    def response() -> tuple[FileResponse, _core.FoundFile]:
+        found = find(tree, "large.bin")
+        assert found is not None
+        r = FileResponse(path)
+        r._known = (r.path, found)
+        return r, found
+
+    r, found = response()
+    request = make_mocked_sync_request("GET", "/", headers={"Range": "bytes=9999999-"})
+    with pytest.raises(HTTPRequestRangeNotSatisfiable) as kept:
+        r._at_hand(request)
+    assert (found.is_open, open_files(tree)) == (False, [])
+    del kept
+
+    def fail(*args: Any) -> None:
+        raise OSError("no")
+
+    _, found = response()
+    monkeypatch.setattr(os, "lseek", fail)
+    with pytest.raises(OSError, match="no"):
+        r._open_found(found, 5)
+    assert open_files(tree) == []
+
+
+def test_a_large_file_is_never_closed_on_the_loop(serve, tree, monkeypatch):
+    threads: list[threading.Thread] = []
+    closing = threading.Event()
+    close = _response._close_quietly
+
+    def spy(file: Any) -> None:
+        if isinstance(file, _core.FoundFile):
+            threads.append(threading.current_thread())
+            closing.set()
+        close(file)
+
+    monkeypatch.setattr(_response, "_close_quietly", spy)
+    app = Application()
+    app.add_static("/s", tree)
+    loops: list[threading.Thread] = []
+
+    @app.on_response_prepare.append
+    def hook(request: Any, response: StreamResponse) -> None:
+        loops.append(threading.current_thread())
+        response.status = 304
+
+    with serve(app) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        assert c.get("/s/large.bin").status_code == 304
+        assert closing.wait(5)
+    assert len(threads) == 1
+    assert threads[0] is not loops[0]
 
 
 @MODES

@@ -17,6 +17,7 @@ import pytest
 from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
 from wirehawk.web import (
     Application,
+    AsyncMiddleware,
     AsyncRequest,
     ExecutionConfig,
     ExecutionMode,
@@ -65,6 +66,8 @@ def make_app(path: Path) -> Application:
     @app.get("/sync")
     def s(request: SyncRequest) -> FileResponse:
         return FileResponse(path)
+
+    app.add_static("/static", path.parent)
 
     @app.get("/ping")
     async def ping(request: AsyncRequest) -> Response:
@@ -179,7 +182,7 @@ def test_pipelined_files_open_one_at_a_time(serve, path, data, mode, handler) ->
             got += len(s.recv(1 << 20))
 
 
-@pytest.mark.parametrize("handler", ["async", "sync"])
+@pytest.mark.parametrize("handler", ["async", "sync", "static/file.bin"])
 def test_disconnect_releases_everything(serve, path, mode, handler) -> None:
     with serve(make_app(path)) as srv:
         for _ in range(8):
@@ -192,7 +195,7 @@ def test_disconnect_releases_everything(serve, path, mode, handler) -> None:
             assert _drain(s).endswith(b"pong")
 
 
-@pytest.mark.parametrize("handler", ["async", "sync"])
+@pytest.mark.parametrize("handler", ["async", "sync", "static/file.bin"])
 def test_stalled_client_hits_the_write_timeout(serve, path, mode, handler) -> None:
     with serve(make_app(path), timeouts=ServerTimeouts(write=0.5)) as srv, _connect(srv) as s:
         s.sendall(f"GET /{handler} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
@@ -216,10 +219,11 @@ def test_slow_client_is_not_timed_out(serve, path, mode) -> None:
         assert got > SIZE
 
 
-def test_shutdown_during_a_stalled_transfer(serve, path, mode) -> None:
+@pytest.mark.parametrize("handler", ["async", "static/file.bin"])
+def test_shutdown_during_a_stalled_transfer(serve, path, mode, handler) -> None:
     srv = serve(make_app(path), timeouts=ServerTimeouts(shutdown_grace=0.2))
     with srv as running, _connect(running) as s:
-        s.sendall(b"GET /async HTTP/1.1\r\nHost: x\r\n\r\n")
+        s.sendall(f"GET /{handler} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
         assert s.recv(1000)
         start = time.monotonic()
         running.__exit__(None, None, None)
@@ -294,19 +298,26 @@ def test_hooks_that_change_the_framing(serve, path, data, mode, handler) -> None
         assert eventually(lambda: open_files(path) == 0)
 
 
-def test_cancelled_transfer_drops_the_connection(serve, path, mode) -> None:
-    app = make_app(path)
+@pytest.mark.parametrize("target", ["cancel", "static/file.bin"])
+def test_cancelled_transfer_drops_the_connection(serve, path, mode, target) -> None:
     tasks: list[asyncio.Task[None]] = []
+
+    class Track(AsyncMiddleware):
+        async def __call__(self, request, handler):
+            task = asyncio.current_task()
+            assert task is not None
+            tasks.append(task)
+            return await handler(request)
+
+    app = Application(middlewares=[Track()])
+    app.add_static("/static", path.parent)
 
     @app.get("/cancel")
     async def cancel(request: AsyncRequest) -> FileResponse:
-        task = asyncio.current_task()
-        assert task is not None
-        tasks.append(task)
         return FileResponse(path)
 
     with serve(app) as srv, _connect(srv) as s:
-        s.sendall(b"GET /cancel HTTP/1.1\r\nHost: x\r\n\r\n")
+        s.sendall(f"GET /{target} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
         assert s.recv(1000)
         assert srv._loop is not None
         srv._loop.call_soon_threadsafe(tasks[0].cancel)

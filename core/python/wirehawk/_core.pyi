@@ -649,7 +649,7 @@ class ServerConfig:
 
 class FileRange:
     """
-    Part of a file for Exchange.respond_file(), on its own duplicate of `fd`.
+    Part of a file for Exchange.respond_file(). The constructor duplicates `fd`.
     """
 
     def __init__(self, fd: int, offset: int, length: int, chunk_size: int) -> None: ...

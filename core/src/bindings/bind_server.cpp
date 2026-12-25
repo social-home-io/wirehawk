@@ -380,7 +380,7 @@ void init_server(nb::module_& m) {
       .def_rw("file_threads", &wh::ServerConfig::file_threads)
       .def_rw("error_headers", &wh::ServerConfig::error_headers);
 
-  nb::class_<FileRange>(m, "FileRange", "Part of a file for Exchange.respond_file(), on its own duplicate of `fd`.")
+  nb::class_<FileRange>(m, "FileRange", "Part of a file for Exchange.respond_file(). The constructor duplicates `fd`.")
       .def("__init__", [](FileRange* self, int fd, int64_t offset, int64_t length, size_t chunk) {
         wh::Fd own(::fcntl(fd, F_DUPFD_CLOEXEC, 0));
         if (!own) {
