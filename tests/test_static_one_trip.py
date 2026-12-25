@@ -321,7 +321,7 @@ async def test_nested_files_on_the_worker_threads(tree, base):
 @MODES
 def test_nested_files_are_served(serve, tree, base, mode):
     (tree / base / "f").write_bytes(b"f")
-    (tree / base / "l").symlink_to(tree / base)
+    (tree / base / "l").symlink_to(".")
     app = Application()
     app.add_static("/s", tree)
     with serve(app, mode=mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
@@ -374,13 +374,19 @@ def test_how_much_is_read(tree):
 
 @pytest.mark.parametrize("where", ["file", "directory", "above", "index"])
 def test_symlinks_are_not_followed(tree, base, where):
+    """Relative ones neither: they don't leave the root, so openat2() would follow them if it were allowed to."""
     root, tree = tree, tree / base
     inside = tree / "a" / "b"
     inside.mkdir(parents=True)
     (inside / "f").write_bytes(b"f")
     link = {"file": tree / "l", "directory": tree / "l", "above": tree / "l", "index": inside / "l"}[where]
-    link.symlink_to({"file": inside / "f", "directory": inside, "above": tree / "a", "index": inside / "f"}[where])
+    target = {"file": inside / "f", "directory": inside, "above": tree / "a", "index": inside / "f"}[where]
+    link.symlink_to(target)
     path, index = {"file": ("l", None), "directory": ("l", "f"), "above": ("l/b/f", None), "index": ("a/b", "l")}[where]
+    assert find(root, base + path, index) is None
+    link.unlink()
+    link.symlink_to(os.path.relpath(target, link.parent))
+    assert link.resolve() == target.resolve()
     assert find(root, base + path, index) is None
 
 

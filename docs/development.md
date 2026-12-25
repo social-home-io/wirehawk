@@ -208,8 +208,8 @@ under ASan and UBSan.
 
 `find_file()` uses `openat2()` for two or more nested directories if the build found it
 in the Linux headers. After `ENOSYS` or `EPERM` the process never tries it again, and after
-an unexpected error the directories are opened one by one for that lookup. As that gives the same
-result, a mistake in the call would go unnoticed: `test_linux_has_openat2` fails if a Linux
+an unexpected error the directories are opened one by one for that lookup only: a system that always
+answers with such an error costs one more call per nested lookup. As the result is the same, a mistake in the call would go unnoticed: `test_linux_has_openat2` fails if a Linux
 build doesn't have it, or if it doesn't work. `_core._openat2()` is for these tests only.
 
 ### Terminal halt at interpreter exit

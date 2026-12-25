@@ -42,7 +42,8 @@ struct FoundFile {
 // The regular file `path` below the directory `root`, or `index` below it if it
 // is a directory. Nothing if there is none, and if `path` or `index` contains
 // ".." or a symlink. Each directory is opened from the one before it, so one
-// that is replaced by a symlink meanwhile doesn't lead out of `root`. The file
+// that is replaced by a symlink meanwhile doesn't lead out of `root`; or Linux
+// opens several at once with openat2(), under the same rules. The file
 // is read if it has at most `max_read` bytes, and left open otherwise (-1: neither
 // of both); there is nothing of it if that fails, or if the size changes
 // meanwhile. Throws std::system_error if it can't be known, e.g. without a free
@@ -52,11 +53,9 @@ std::optional<FoundFile> find_file(const std::string& root, const std::string& p
 
 // Whether find_file() opens nested directories with openat2(). Without it, it opens
 // them one by one, with the same result.
-enum Openat2State : int {
-  kOpenat2Untried = 0,
-  kOpenat2Works = -1,
-  kOpenat2Unavailable = -2,  // for the rest of the process
-};
+inline constexpr int kOpenat2Untried = 0;
+inline constexpr int kOpenat2Works = -1;
+inline constexpr int kOpenat2Unavailable = -2;  // for the rest of the process
 
 // For the tests only: the state, and set it to `state`. A positive one is the errno
 // of every call from then on. Nothing if this build has no openat2().

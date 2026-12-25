@@ -127,7 +127,7 @@ raise `handler_threads`, not `file_threads`: it is the limit for them, too. They
 file is handled like any `def` handler.
 
 On Linux, a static file in nested directories is found with `openat2()`, which opens them in one system
-call. This is automatic. Where the call is missing or blocked (macOS, Linux before 5.6, some seccomp filters,
+call. This is automatic. Where the call is missing or blocked (macOS, most Linux kernels before 5.6, some seccomp filters,
 systemd's `RestrictSUIDSGID=`), the directories are opened one by one, with the same result:
 neither way follows a symlink or leaves the directory.
 
