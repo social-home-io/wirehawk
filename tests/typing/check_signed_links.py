@@ -8,6 +8,7 @@ from wirehawk.web import (
     Application,
     AsyncRequest,
     AsyncView,
+    AuthPolicy,
     NetworkList,
     Request,
     Response,
@@ -24,13 +25,13 @@ assert_type(links.sign("/a", 60), str)
 links.sign("/a", expires_in=0.5)
 
 
-@app.get("/async", public=True)
+@app.get("/async", auth_policy=AuthPolicy.PUBLIC)
 async def async_handler(request: AsyncRequest) -> Response:
     links.check(request)
     return Response()
 
 
-@app.get("/sync", public=True)
+@app.get("/sync", auth_policy=AuthPolicy.PUBLIC)
 def sync_handler(request: SyncRequest) -> Response:
     links.check(request)
     return Response()
@@ -43,7 +44,7 @@ def either(request: Request) -> bool:
 routes = RouteTableDef()
 
 
-@app.get("/signed-async", public=True, signed=links)
+@app.get("/signed-async", auth_policy=AuthPolicy.PUBLIC, signed=links)
 async def signed_async(request: AsyncRequest) -> Response:
     return Response()
 

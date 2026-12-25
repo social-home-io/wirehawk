@@ -17,6 +17,7 @@ from wirehawk.http import URL
 
 from ._dispatch import _route_label
 from .exceptions import HTTPForbidden
+from .security import SecurityEventKind, SecurityEventOutcome, SecurityEventReason, emit
 from .throttle import _seconds
 
 if TYPE_CHECKING:
@@ -91,8 +92,12 @@ class SignedLinks:
         return False
 
     def check(self, request: Request) -> None:
-        """Raise :class:`HTTPForbidden` unless :meth:`is_valid`. The response doesn't tell why."""
+        """Raise :class:`HTTPForbidden` unless :meth:`is_valid`, and report a :class:`SecurityEvent`.
+
+        The response doesn't tell why.
+        """
         if not self.is_valid(request):
+            emit(request, SecurityEventKind.SIGNED_LINK, SecurityEventOutcome.DENIED, SecurityEventReason.INVALID_LINK)
             raise HTTPForbidden()
 
     def _refusal(self, request: Request, target: str) -> str | None:

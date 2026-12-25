@@ -18,6 +18,7 @@ from wirehawk.web import (
     EventSourceResponse,
     ExecutionMode,
     FileResponse,
+    FrameOptions,
     HTTPConflict,
     ProxyResponse,
     Request,
@@ -259,7 +260,7 @@ def test_a_shared_response_is_not_changed(serve):
 
 
 @pytest.mark.parametrize("mode", MODES)
-@pytest.mark.parametrize("frame_options", ["SAMEORIGIN", None])
+@pytest.mark.parametrize("frame_options", [FrameOptions.SAMEORIGIN, None])
 def test_frame_options(serve, mode, frame_options):
     preset = SecurityHeadersConfig(frame_options=frame_options)
     app = Application(config=ServerConfig(security_headers=preset))
@@ -403,16 +404,17 @@ def test_proxied_responses(serve, form):
 # ------------------------------------------------------------------ configuration
 def test_config():
     preset = SecurityHeadersConfig()
-    assert preset.frame_options == "DENY" and preset == SecurityHeadersConfig(frame_options="DENY")
+    assert preset.frame_options is FrameOptions.DENY
+    assert preset == SecurityHeadersConfig(frame_options=FrameOptions.DENY)
     with pytest.raises(FrozenInstanceError):
         preset.frame_options = None  # type: ignore[misc]
     assert ServerConfig().security_headers is None
     assert ServerConfig().to_native().error_headers == []
 
 
-@pytest.mark.parametrize("bad", ["deny", "ALLOW-FROM https://x.example", "", "DENY\r\nX: 1", False, ["DENY"]])
+@pytest.mark.parametrize("bad", ["DENY", "", "DENY\r\nX: 1", False, ["DENY"]])
 def test_invalid_frame_options(bad):
-    with pytest.raises(ValueError, match="frame_options"):
+    with pytest.raises(TypeError, match="frame_options"):
         SecurityHeadersConfig(frame_options=bad)
 
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import re
 import weakref
 from collections.abc import AsyncIterator, Callable, Collection, Iterator
 from dataclasses import dataclass
@@ -12,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import _core
 from ._checks import check_duration
+from ._origin import canonical_origin
 from ._runtime.bridge import wait_kept
 from .exceptions import WebSocketClosed, WebSocketError
 from .json import JSONCodec, default_codec
@@ -141,10 +141,6 @@ class WSMessage:
 _CLOSING = WSMessage(WSMsgType.CLOSING, None)
 
 
-#: A serialized origin (RFC 6454 6.2): ``scheme://host[:port]``, or ``null``.
-_ORIGIN = re.compile(r"null|[a-z][a-z0-9+.-]*://(\[[0-9a-f:.]+\]|[^/?#@:\[\]\s]+)(:[0-9]{1,5})?")
-
-
 #: Ports a serialized origin omits (browsers send ``https://a.example``, never ``:443``).
 _DEFAULT_PORT_SUFFIX = {"http": ":80", "ws": ":80", "https": ":443", "wss": ":443"}
 
@@ -172,11 +168,12 @@ def _normalize_origin(origin: str) -> str:
         return value
     if "*" in value:
         raise ValueError(f"invalid origin {origin!r}: patterns are not supported, only '*' alone for every origin")
-    if not _ORIGIN.fullmatch(value):
-        raise ValueError(f"invalid origin {origin!r}: expected scheme://host[:port]")
-    if not value.isascii():
-        raise ValueError(f"invalid origin {origin!r}: write the host as browsers send it (xn--...)")
-    return value
+    if value == "null":  # what sandboxed frames and file: pages send
+        return value
+    try:
+        return canonical_origin(origin.strip())
+    except ValueError as exc:
+        raise ValueError(f"invalid origin {origin!r}: {exc}") from None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -225,8 +222,8 @@ class WebSocketConfig:
     #: allows the server's own origin, ``Request.public_origin``: behind a
     #: proxy that ends TLS, set ``ServerConfig.public_origin`` or
     #: ``forwarded_origin``. ``{"*"}`` allows
-    #: every origin; there are no other patterns. Write a non-ASCII host as
-    #: browsers send it (``xn--...``). ``None`` (the default) allows every origin in ``ServerConfig``,
+    #: every origin; there are no other patterns. Origins are
+    #: normalized (lower case, IDNA, no default port). ``None`` (the default) allows every origin in ``ServerConfig``,
     #: and in the config of one WebSocket it means what ``ServerConfig`` says.
     #: Browsers send cookies with cross-site WebSocket handshakes, so
     #: cookie-authenticated endpoints must set this or check

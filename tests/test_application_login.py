@@ -20,6 +20,7 @@ from wirehawk.web import (
     AsyncBanMiddleware,
     AsyncRequest,
     AuthConfig,
+    AuthPolicy,
     BanList,
     BanScope,
     ExecutionMode,
@@ -206,7 +207,7 @@ def test_application_scope_refuses_banned_clients_everywhere(serve: Any, form: A
     app = login_app(form, protection, on_security_event=events.append)
     links = SignedLinks(bytes(range(32)))
     target = links.sign("/download", 60)
-    app.get("/download", public=True, signed=links)(lambda request: Response(text="ok"))
+    app.get("/download", auth_policy=AuthPolicy.PUBLIC, signed=links)(lambda request: Response(text="ok"))
     if more_middlewares:
 
         async def note_async(request: AsyncRequest, handler: Any) -> StreamResponse:

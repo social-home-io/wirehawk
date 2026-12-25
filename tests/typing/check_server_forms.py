@@ -72,6 +72,7 @@ from wirehawk.web import (
     View,
     WebSocket,
     WebSocketConfig,
+    WhenFull,
 )
 from wirehawk.web.middleware import AsyncHandler, SyncHandler
 
@@ -160,7 +161,7 @@ def throttled(
     assert_type(limiter.hit(request.client_network), float)
     assert_type(limiter.retry_after(("login", "ada")), float)
     assert_type(limiter.hit("ada", limit=3) + limiter.retry_after("ada", 3), float)
-    assert_type(RateLimiter(1, 1, when_full="refuse"), RateLimiter)
+    assert_type(RateLimiter(1, 1, when_full=WhenFull.REFUSE), RateLimiter)
     assert_type(bans.strike(request.client_network), bool)
     bans.ban("198.51.100.0/24", 60)
     bans.ban(request.client_ip)

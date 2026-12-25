@@ -17,6 +17,7 @@ from wirehawk.testing import make_mocked_async_request, make_mocked_sync_request
 from wirehawk.web import (
     Application,
     AuthConfig,
+    AuthPolicy,
     BanList,
     BanScope,
     ExecutionConfig,
@@ -454,7 +455,7 @@ def test_a_public_login_route_reports_its_own_outcome(serve, form):
             attempt.succeeded()
         return Response(text="in")
 
-    add(app, form, "POST", "/login", login, public=True)
+    add(app, form, "POST", "/login", login, auth_policy=AuthPolicy.PUBLIC)
     with serve(app, mode=form.mode) as srv, SyncClient(config=CFG) as c:
         # Credentials for the other routes don't matter here: nothing identifies or verifies them.
         assert c.post(srv.url() + "/login", headers=bearer("ada.wrong")).status_code == 401
@@ -497,10 +498,10 @@ def test_networks_and_middlewares_come_first(serve, form):
     add(app, form, "GET", "/elsewhere", networks=["203.0.113.0/24"])
     with serve(app, mode=form.mode) as srv, SyncClient(config=CFG) as c:
         assert c.get(srv.url() + "/elsewhere", headers=bearer("ada.wrong")).status_code == 403
-        assert seen == ["middleware"] and counted(protection) == (0, 0, 0)
+        assert seen == [] and counted(protection) == (0, 0, 0)
         assert c.get(srv.url() + "/missing", headers=bearer("ada.wrong")).status_code == 404
         assert c.post(srv.url() + "/", headers=bearer("ada.wrong")).status_code == 405
-        assert seen == ["middleware"] * 3 and counted(protection) == (0, 0, 0)
+        assert seen == ["middleware"] * 2 and counted(protection) == (0, 0, 0)
         del seen[:]
         assert_challenged(c.get(srv.url() + "/admin", headers=bearer("ada.wrong")))
         assert seen == ["middleware", "identify", "verify"]

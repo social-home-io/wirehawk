@@ -12,7 +12,7 @@ decides whether they may use a route.
 ```python
 from dataclasses import dataclass
 
-from wirehawk.web import Application, AsyncRequest, AuthConfig, RequestKey, Response
+from wirehawk.web import Application, AsyncRequest, AuthConfig, AuthPolicy, RequestKey, Response
 
 
 @dataclass(frozen=True)
@@ -40,7 +40,7 @@ app = Application(
 )
 
 
-@app.get("/health", public=True)
+@app.get("/health", auth_policy=AuthPolicy.PUBLIC)
 async def health(request: AsyncRequest) -> Response:
     return Response(text="ok")
 
@@ -63,6 +63,7 @@ async def delete_user(request: AsyncRequest) -> Response: ...
 from dataclasses import dataclass
 
 from wirehawk.web import (
+    AuthPolicy,
     Application,
     AuthConfig,
     ExecutionConfig,
@@ -100,7 +101,7 @@ app = Application(
 )
 
 
-@app.get("/health", public=True)
+@app.get("/health", auth_policy=AuthPolicy.PUBLIC)
 def health(request: SyncRequest) -> Response:
     return Response(text="ok")
 
@@ -140,7 +141,7 @@ Every route decorator, `app.websocket()`, `add_route()`, `add_view()` and
 | --- | --- |
 | *(nothing)* | Any principal may call the route |
 | `permissions=["users:delete"]` | `authorize` must agree. It gets all names as one `frozenset` and decides what they mean, for example whether one is enough. |
-| `public=True` | Skips login only. Network and signed-link checks still apply. `verify` isn't called, so `request.get(USER)` is `None`. |
+| `auth_policy=AuthPolicy.PUBLIC` | Skips login only. Network and signed-link checks still apply. `verify` isn't called, so `request.get(USER)` is `None`. |
 | `auth_policy=AuthPolicy.OPTIONAL` | Verifies credentials without requiring them: [the handler decides](optional-login). Not for `add_static()`. |
 | `networks=["192.168.0.0/16"]` | Only for clients in one of these [networks](route-networks), in addition to the above. Replaces the networks of the application. |
 | `signed=links` | Also needs a valid [signed link](signed-routes), on public routes too. Not for `app.websocket()`. |
@@ -153,8 +154,8 @@ Every route decorator, `app.websocket()`, `add_route()`, `add_view()` and
   [beside it](views.md) for one that differs, or look at `request.method` in
   `authorize`.
 - An `OPTIONS` route is a route like any other.
-- `auth_policy` takes an `AuthPolicy`: `REQUIRED` is the default, and `PUBLIC` is the
-  same as `public=True`. Passing `public=True` with another policy is a `ValueError`.
+- `auth_policy` takes an `AuthPolicy`: `REQUIRED` (the default), `OPTIONAL` or `PUBLIC`.
+  `Route.public` tells whether it is `PUBLIC`.
 
 A server doesn't start if a route has `permissions` that nobody would check, because
 the application has no `AuthConfig` or it has no `authorize`.
@@ -176,7 +177,16 @@ the path of the resource.
 ```python
 from urllib.parse import quote
 
-from wirehawk.web import Application, AsyncRequest, AuthConfig, Request, Response, ServerConfig, json_response
+from wirehawk.web import (
+    Application,
+    AsyncRequest,
+    AuthConfig,
+    AuthPolicy,
+    Request,
+    Response,
+    ServerConfig,
+    json_response,
+)
 
 WELL_KNOWN = "/.well-known/oauth-protected-resource"
 #: What a path may hold as it is, and "%": what the client encoded stays encoded.
@@ -206,7 +216,7 @@ app = Application(
 )
 
 
-@app.get(WELL_KNOWN + "/{resource:.+}", public=True)
+@app.get(WELL_KNOWN + "/{resource:.+}", auth_policy=AuthPolicy.PUBLIC)
 async def resource_metadata(request: AsyncRequest) -> Response:
     resource = request.public_origin + sent_path(request).removeprefix(WELL_KNOWN)
     return json_response({"resource": resource, "authorization_servers": ["https://login.example"]})
@@ -220,7 +230,16 @@ async def resource_metadata(request: AsyncRequest) -> Response:
 ```python
 from urllib.parse import quote
 
-from wirehawk.web import Application, SyncRequest, AuthConfig, Request, Response, ServerConfig, json_response
+from wirehawk.web import (
+    Application,
+    AuthConfig,
+    AuthPolicy,
+    Request,
+    Response,
+    ServerConfig,
+    SyncRequest,
+    json_response,
+)
 
 WELL_KNOWN = "/.well-known/oauth-protected-resource"
 #: What a path may hold as it is, and "%": what the client encoded stays encoded.
@@ -250,7 +269,7 @@ app = Application(
 )
 
 
-@app.get(WELL_KNOWN + "/{resource:.+}", public=True)
+@app.get(WELL_KNOWN + "/{resource:.+}", auth_policy=AuthPolicy.PUBLIC)
 def resource_metadata(request: SyncRequest) -> Response:
     resource = request.public_origin + sent_path(request).removeprefix(WELL_KNOWN)
     return json_response({"resource": resource, "authorization_servers": ["https://login.example"]})
@@ -318,7 +337,7 @@ It is called for each 401 of the guard, with or without [`identify`](limiting-gu
 | A fallback returned the principal, also after `verify` returned `None` | Not called |
 | A route with [`AuthPolicy.OPTIONAL`](optional-login), with or without credentials | Not called: the handler answers |
 | `verify` or `identify` raised an [HTTP exception](server.md), such as a 401 of its own | Not called: that answer is sent as it is |
-| `authorize` returned `False`, a `public` route, a 404 or a refused network | Not called |
+| `authorize` returned `False`, a public route, a 404 or a refused network | Not called |
 
 What it returns is checked like fixed values, each time: a collection with at least one
 string, each of them a scheme with optional parameters in ASCII, without line breaks or
@@ -421,7 +440,7 @@ is the same call in both forms, and nothing is awaited:
 - Whatever else ends `verify` ends the request as on other routes: its own HTTP error,
   or a 500. Networks and [signed links](signed-routes) are checked before, as always.
 - `auth.identity(request)` also works on routes that require the login, where the status
-  is always `ACCEPTED`. On a `public` route, and in a middleware before the guard ran,
+  is always `ACCEPTED`. On a public route, and in a middleware before the guard ran,
   nothing was verified and it raises a `LookupError`.
 
 (limiting-guesses)=
@@ -891,7 +910,7 @@ def me(request: SyncRequest) -> Response:
   opens, let the owner of the camera replace it, and prefer a [signed link](signed-links.md)
   that expires where the client can ask for a new one.
 
-Routes that are `public` are not verified, so nothing is counted for them either. A
+Routes with `AuthPolicy.PUBLIC` are not verified, so nothing is counted for them either. A
 login form that issues the tokens is such a route. It opens
 [its own attempt](login-protection) with `request.login_attempt(account)` and reports
 the outcome, and shares the limits and bans with the tokens. Without `identify`,
@@ -950,7 +969,7 @@ def setup(request: SyncRequest) -> Response:
 ::::
 
 - Combine it with the other options: `networks=LAN, permissions=["admin"]` needs
-  all three, network, login and permission. `networks=LAN, public=True` needs the
+  all three, network, login and permission. `networks=LAN, auth_policy=AuthPolicy.PUBLIC` needs the
   network only.
 - A route with [`signed=links`](signed-routes) needs a valid link as well. The
   network is checked before it: a link doesn't work from another network.
@@ -965,6 +984,7 @@ def setup(request: SyncRequest) -> Response:
 - `None`, the default, is what the [application](application-networks) allows: any
   client, unless it has `networks`. An empty list is a `ValueError`, and so is
   a network with host bits such as `192.168.1.1/24`.
+- The check comes [before the middlewares](policy-order), like that of the application's bans.
 - A refusal is a [security event](security-events.md).
 
 :::{warning}
@@ -999,7 +1019,7 @@ opens. Keep the login for anything that matters.
 ### For the whole application
 
 `Application(networks=...)` applies to every route that has no `networks` of its own, so
-that a forgotten option doesn't open a route. That includes `public` routes, views, static
+that a forgotten option doesn't open a route. That includes public routes, views, static
 directories and WebSockets. The networks of a route replace those of the application, they
 are not combined. To open a route to every address, say so:
 
@@ -1048,8 +1068,9 @@ def webhook(request: SyncRequest) -> Response:  # from everywhere
 :::
 ::::
 
-It guards routes, not the server: a 404 or 405, a CORS preflight, and what a middleware
-answers itself reach clients outside the networks, too.
+A client outside these networks gets a 403 for every path whose route has no `networks` of its own,
+also where a client inside gets a 404 or 405: it doesn't learn which paths exist, and none of your
+middlewares runs for it. Only CORS preflights are answered before.
 
 (network-list)=
 ### Networks that change at runtime
@@ -1117,7 +1138,7 @@ def change(request: SyncRequest) -> Response:
 
 | Answer | |
 | --- | --- |
-| 404, 405 | No route for the path, or for this method. Nothing is verified. |
+| 404, 405 | No route for the path, or for this method. Nothing is verified. A client outside the `networks` of the application gets a 403 instead. |
 | 403 | The client is in none of the `networks` of the route or, if it has none, of the application. Or the route needs a [signed link](signed-routes) and the request has no valid one. The network is checked first, then the link. Nothing is verified, so the client isn't asked to log in. |
 | 401 with `WWW-Authenticate` | `verify` returned `None`, as did every [fallback](alternative-credentials) that was asked: the client should authenticate. On an [optional route](optional-login) the handler runs instead. |
 | 403 | `authorize` returned `False`: other credentials might help, the same ones don't. |
@@ -1129,6 +1150,8 @@ spelling of a path doesn't get around it.
 For a different answer, raise an [HTTP exception](server.md) in either function: a
 redirect to a login page, or a 401 with details such as
 `HTTPUnauthorized(headers={"WWW-Authenticate": 'Bearer error="invalid_token"'})`.
+With `identify`, only `None` from `verify` counts as a failed login: see
+[how guesses are limited](limiting-guesses) before you raise an error there.
 
 [CORS preflights](cors.md) are answered before the guard, since browsers send them
 without credentials. With `CORSConfig`, scripts can read the status of a 401 or
@@ -1137,7 +1160,8 @@ without credentials. With `CORSConfig`, scripts can read the status of a 401 or
 (how-the-guard-runs)=
 ## Order and execution
 
-The guard runs after all middlewares, right before the handler:
+The [`networks`](route-networks) are checked before the middlewares. The rest of the guard,
+the signed link and the login, runs after all of them, right before the handler:
 
 - Middlewares see requests that are not verified yet. They can load a session for
   `verify`, [refuse banned clients](bans), and replace the 401 page: it reaches

@@ -8,6 +8,7 @@ from wirehawk.web import (
     Application,
     AsyncRequest,
     AsyncView,
+    AuthPolicy,
     Response,
     Route,
     Router,
@@ -45,7 +46,7 @@ assert_type(app.update_routes(), RouteUpdate)
 # The same from blocking and asyncio code: a plain context manager, with what Application registers routes with.
 with app.update_routes() as update:
     assert_type(update, RouteUpdate)
-    assert_type(update.add_route("GET", "/a", async_handler, name="a", public=True), Route)
+    assert_type(update.add_route("GET", "/a", async_handler, name="a", auth_policy=AuthPolicy.PUBLIC), Route)
     assert_type(update.add_route("GET", "/s", sync_handler, permissions=["read"]), Route)
     assert_type(update.add_view("/view", Async), Route)
     assert_type(update.add_view("/sync-view", Sync), Route)

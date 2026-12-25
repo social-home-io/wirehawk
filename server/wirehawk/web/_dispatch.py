@@ -95,6 +95,9 @@ class _DispatchBase:
         protection = app.login_protection
         #: The bans to refuse every request by (BanScope.APPLICATION); None: nothing to check per request.
         self.bans = protection.bans if protection is not None and protection.ban_scope is BanScope.APPLICATION else None
+        #: Whether bans or networks can refuse any request. Without, only the networks of a route can
+        #: (``_RouteTable.networks``).
+        self.bars = self.bans is not None or self.networks is not None
         self.request_context = app.request_context
         access = self.config.access_log
         #: None when the access log is disabled: log_access() is then a single check.
@@ -199,44 +202,47 @@ class _DispatchBase:
             return HTTPMethodNotAllowed(method or request.method, allowed).to_response()
         return HTTPNotFound().to_response()
 
-    def banned(self, request: Request, match: RouteMatch) -> Response | None:
-        """The 403 for a client that the application's ``login_protection`` has banned; ``None``: go on.
+    def barred(self, request: Request, match: RouteMatch) -> Response | None:
+        """The 403 for a client that is banned or in none of the allowed networks; ``None``: go on.
 
-        Before the middlewares, the route's guards and the handler, also where no route matches.
+        Before the middlewares, the route's guard and the handler, also where no route matches: what
+        a client learns there must not depend on whether the path exists. The networks are the
+        route's, or else the application's.
         """
-        bans = self.bans
+        bans, route = self.bans, match.route
+        networks = route.networks if route is not None and route.networks is not None else self.networks
         # No ban at all is the usual case: then the client's address isn't worked out.
-        if bans is None or not bans._bans or not _is_refused(bans, request):
+        if bans is not None and bans._bans and _is_refused(bans, request):
+            kind, reason = SecurityEventKind.BAN, SecurityEventReason.BANNED
+        elif networks is not None and not self.in_networks(request, cast("CheckedNetworks", networks)):
+            kind, reason = SecurityEventKind.NETWORK, SecurityEventReason.OUTSIDE_NETWORKS
+        else:
             return None
-        request.match_info = MatchInfo(match.route, match.params, match.allowed)  # the event names the route
-        emit(request, SecurityEventKind.BAN, SecurityEventOutcome.DENIED, SecurityEventReason.BANNED)
+        request.match_info = MatchInfo(route, match.params, match.allowed)  # the event names the route
+        emit(request, kind, SecurityEventOutcome.DENIED, reason)
         return HTTPForbidden().to_response()
 
     def guards(self, route: Route) -> bool:
-        """Whether ``route`` has networks to check or needs a login. A link alone is checked where the handler runs."""
-        return route.networks is not None or self.networks is not None or (self.auth is not None and not route.public)
+        """Whether ``route`` needs a login. A link alone is checked where the handler runs."""
+        return self.auth is not None and route.auth_policy is not AuthPolicy.PUBLIC
 
     def guard(self, request: Request, route: Route) -> AuthConfig[Any] | None:
-        """Check the networks, then the route's signed link; returns the login that must follow (``None``: none).
+        """Check the route's signed link; returns the login that must follow (``None``: none).
 
-        The route's networks, or the application's if it has none. A method
-        that a view does not implement is a 405 before that, as one without a
-        route. The cheap checks come first: a client that they refuse costs
-        no login attempt.
+        A method that a view does not implement is a 405 before that, as one
+        without a route. The cheap check comes first: a client that it
+        refuses costs no login attempt.
         """
         if not self.guards(route) and route.signed is None:
             return None
         if _view_methods(route) is not None:
             cast("type[View]", route.handler)._handler_name(request)
-        networks = self.networks if route.networks is None else cast("CheckedNetworks", route.networks)
-        if networks is not None:
-            self.require_network(request, networks)
         if route.signed is not None:
             route.signed.check(request)
-        return None if route.public else self.auth
+        return self.auth if self.guards(route) else None
 
-    def require_network(self, request: Request, networks: CheckedNetworks) -> None:
-        """Refuse a client that is in none of ``networks``; warn if one passes that may be an unlisted proxy."""
+    def in_networks(self, request: Request, networks: CheckedNetworks) -> bool:
+        """Whether the client is in one of ``networks``; warns if one passes that may be an unlisted proxy."""
         config = self.config
         peer = request._channel.exchange.remote[0]
         unlisted: bool | None = None
@@ -247,8 +253,7 @@ class _DispatchBase:
         if isinstance(networks, NetworkList):
             networks = networks.networks
         if not any(ip in network for network in networks):
-            emit(request, SecurityEventKind.NETWORK, SecurityEventOutcome.DENIED, SecurityEventReason.OUTSIDE_NETWORKS)
-            raise HTTPForbidden()
+            return False
         if unlisted is None and not self.strict_forwarded:  # which has refused such requests already
             unlisted = has_forwarding_headers(peer, request.headers)
         if unlisted and (suppressed := self.unlisted_proxies.due()) is not None:
@@ -260,6 +265,7 @@ class _DispatchBase:
                 peer,
                 f" ({suppressed} more suppressed)" if suppressed else "",
             )
+        return True
 
     def preflight(self, request: Request, table: _RouteTable) -> Response | None:
         """The answer to a CORS preflight; ``None``: not one, or its target has no CORS config.
@@ -458,7 +464,7 @@ class AsyncDispatcher(_DispatchBase):
             self._answer(request, preflight)
             return
         match, handler = table.resolve(ex.method, request._routing_path()), self.chain
-        if self.bans is not None and (refusal := self.banned(request, match)) is not None:
+        if (self.bars or table.networks) and (refusal := self.barred(request, match)) is not None:
             self._answer(request, refusal)
             return
         route = match.route
@@ -682,7 +688,7 @@ class ThreadedDispatcher(_DispatchBase):
                 result = preflight
             else:
                 match = table.resolve(ex.method, request._routing_path())
-                if self.bans is not None and (refusal := self.banned(request, match)) is not None:
+                if (self.bars or table.networks) and (refusal := self.barred(request, match)) is not None:
                     result = refusal
                 else:
                     request.match_info = MatchInfo(match.route, match.params, match.allowed)

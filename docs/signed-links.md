@@ -162,11 +162,12 @@ With an [`AuthConfig`](authentication.md), a route with `signed=links` needs bot
 
 | Route | Needs |
 | --- | --- |
-| `signed=links, public=True` | A link. `public` skips the login only. |
+| `signed=links, auth_policy=AuthPolicy.PUBLIC` | A link. The policy skips the login only. |
 | `signed=links` | A link and a login |
 | `signed=links, permissions=[...]` | A link and a login with these permissions |
 
 The link is checked before the login, so a request without one gets a 403 and `verify` isn't called.
+The refusal is a [security event](security-events.md).
 
 To accept a link *or* a login, leave `signed` out and ask in `verify`:
 

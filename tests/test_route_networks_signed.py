@@ -17,6 +17,7 @@ from wirehawk.web import (
     AsyncRequest,
     AsyncView,
     AuthConfig,
+    AuthPolicy,
     CORSConfig,
     ExecutionMode,
     NetworkList,
@@ -146,11 +147,11 @@ def login(steps: list[str], *, is_async: bool) -> AuthConfig[str]:
 
 # ------------------------------------------------------------------ the order
 @forms
-@pytest.mark.parametrize("public", [True, False], ids=["public", "not-public"])
+@pytest.mark.parametrize("policy", [AuthPolicy.PUBLIC, AuthPolicy.REQUIRED])
 @pytest.mark.parametrize("cfg", [CFG, H2], ids=["h1", "h2"])
-def test_without_an_auth_config(serve, form, public, cfg, steps, links) -> None:
+def test_without_an_auth_config(serve, form, policy, cfg, steps, links) -> None:
     app = make_app(form)
-    app.get("/a", public=public, networks=LAN, signed=links)(make_handler(form, steps))
+    app.get("/a", auth_policy=policy, networks=LAN, signed=links)(make_handler(form, steps))
     link = links.sign("/a", 60)
     with serve(app, mode=form.mode) as srv, SyncClient(config=cfg, base_url=srv.url()) as c:
         for method in ("GET", "HEAD"):
@@ -172,7 +173,7 @@ def test_with_a_login_and_permissions(serve, form, async_auth, steps, links) -> 
     if async_auth and form.mode is THREADED:
         pytest.skip("threaded mode needs plain functions")
     app, handler = make_app(form, auth=login(steps, is_async=async_auth)), make_handler(form, steps)
-    app.get("/public", public=True, networks=LAN, signed=links)(handler)
+    app.get("/public", auth_policy=AuthPolicy.PUBLIC, networks=LAN, signed=links)(handler)
     app.get("/login", networks=LAN, signed=links)(handler)
     app.get("/admin", permissions=["admin"], networks=LAN, signed=links)(handler)
     with serve(app, mode=form.mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
@@ -226,7 +227,7 @@ def test_the_default_comes_before_the_link(serve, form, shared, cfg, steps, link
     app = make_app(form, networks=NetworkList(LAN) if shared else LAN, on_security_event=events.append)
     handler = make_handler(form, steps)
     app.get("/signed", signed=links)(handler)
-    app.get("/public", public=True, signed=links)(handler)
+    app.get("/public", auth_policy=AuthPolicy.PUBLIC, signed=links)(handler)
     app.get("/anywhere", networks=ANYWHERE, signed=links)(handler)
     app.get("/other", networks=["203.0.113.0/24"], signed=links)(handler)
     app.get("/plain")(handler)
@@ -242,11 +243,12 @@ def test_the_default_comes_before_the_link(serve, form, shared, cfg, steps, link
             (INSIDE, "/other", [], []),
             (OUTSIDE, "/plain", [], []),
         ):
-            refused = [] if link_first else [(SecurityEventKind.NETWORK, SecurityEventReason.OUTSIDE_NETWORKS, path)]
+            outside = [(SecurityEventKind.NETWORK, SecurityEventReason.OUTSIDE_NETWORKS, path)]
+            no_link = [(SecurityEventKind.SIGNED_LINK, SecurityEventReason.INVALID_LINK, path)]
             for method in ("GET", "HEAD"):
-                for target, status, expected in (
-                    (path, 403, link_first),
-                    (links.sign(path, 60), 200 if ran else 403, ran),
+                for target, status, expected, refused in (
+                    (path, 403, link_first, no_link if link_first else outside),
+                    (links.sign(path, 60), 200 if ran else 403, ran, [] if ran else outside),
                 ):
                     steps.clear()
                     events.clear()
@@ -267,7 +269,7 @@ def test_the_default_comes_before_the_link_and_the_login(serve, form, async_auth
     auth = login(steps, is_async=async_auth)
     app = make_app(form, networks=NetworkList(LAN), auth=auth, on_security_event=events.append)
     handler = make_handler(form, steps)
-    app.get("/public", public=True, signed=links)(handler)
+    app.get("/public", auth_policy=AuthPolicy.PUBLIC, signed=links)(handler)
     app.get("/admin", permissions=["admin"], signed=links)(handler)
     with serve(app, mode=form.mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
 
@@ -280,7 +282,7 @@ def test_the_default_comes_before_the_link_and_the_login(serve, form, async_auth
         for path in ("/public", "/admin"):
             for target in (path, links.sign(path, 60)):
                 assert get(target, OUTSIDE, ANN) == (403, [], [SecurityEventReason.OUTSIDE_NETWORKS])
-            assert get(path, INSIDE, ANN) == (403, ["link"], [])
+            assert get(path, INSIDE, ANN) == (403, ["link"], [SecurityEventReason.INVALID_LINK])
         assert get(links.sign("/public", 60), INSIDE) == (200, ["link", "handler"], [])
         link = links.sign("/admin", 60)
         assert get(link, INSIDE) == (401, ["link", "verify"], [SecurityEventReason.UNAUTHENTICATED])
@@ -297,15 +299,15 @@ def test_the_default_comes_before_the_link_and_the_login(serve, form, async_auth
 
 
 @forms
-@pytest.mark.parametrize("public", [True, False], ids=["public", "login"])
-def test_replaced_networks_apply_to_signed_routes(serve, form, public, steps, links) -> None:
+@pytest.mark.parametrize("policy", [AuthPolicy.PUBLIC, AuthPolicy.REQUIRED])
+def test_replaced_networks_apply_to_signed_routes(serve, form, policy, steps, links) -> None:
     """The same link, while the list of the application and of a route changes."""
     default, own = NetworkList(), NetworkList(LAN)
     app = make_app(form, networks=default, auth=login(steps, is_async=form.async_handler))
     handler = make_handler(form, steps)
-    app.get("/default", public=public, signed=links)(handler)
-    app.get("/own", public=public, networks=own, signed=links)(handler)
-    ran = ["link", "handler"] if public else ["link", "verify", "handler"]
+    app.get("/default", auth_policy=policy, signed=links)(handler)
+    app.get("/own", auth_policy=policy, networks=own, signed=links)(handler)
+    ran = ["link", "handler"] if policy is AuthPolicy.PUBLIC else ["link", "verify", "handler"]
     with serve(app, mode=form.mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
 
         def check(path: str, passes: bool) -> None:
@@ -338,7 +340,7 @@ def test_an_unlisted_proxy_is_warned_about_before_the_link(serve, caplog, form, 
     """The proxy passes for its clients, which a missing link must not hide."""
     nets = NetworkList()
     app = make_app(form, networks=nets, config=ServerConfig())
-    app.get("/a", public=True, signed=links)(make_handler(form, steps))
+    app.get("/a", auth_policy=AuthPolicy.PUBLIC, signed=links)(make_handler(form, steps))
     with serve(app, mode=form.mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
 
         def warnings() -> list[str]:
@@ -372,7 +374,8 @@ def test_views_and_static_files(serve, form, default, own, steps, links, tmp_pat
     app.add_view("/page", AsyncPage if form.async_handler else SyncPage, networks=own, signed=links)
     app.add_static("/files", tmp_path, networks=own, signed=links)
     with serve(app, mode=form.mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
-        assert c.post("/page", headers=OUTSIDE).status_code == 405  # as without a view, before both checks
+        assert c.post("/page", headers=OUTSIDE).status_code == 403
+        assert c.post("/page", headers=INSIDE).status_code == 405  # as without a view, before the link
         for target in ("/page", "/files/a.txt", "/files/missing"):
             assert c.get(links.sign(target, 60), headers=OUTSIDE).status_code == 403
         assert steps == []

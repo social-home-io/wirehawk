@@ -26,6 +26,7 @@ from wirehawk.web import (
     Response,
     SyncBanMiddleware,
     SyncRequest,
+    WhenFull,
 )
 
 CFG = ClientConfig(trust_env=False)
@@ -159,7 +160,7 @@ def test_a_limit_per_call_is_checked(limit, error: type[Exception]) -> None:
             method("a", limit)
 
 
-@pytest.mark.parametrize("when_full", ["forget", "refuse"])
+@pytest.mark.parametrize("when_full", WhenFull)
 @pytest.mark.parametrize("method", ["hit", "retry_after"])
 def test_a_key_over_a_lower_limit_is_not_flushed(clock: Clock, when_full, method: str) -> None:
     limiter = RateLimiter(4, 10, max_keys=5, when_full=when_full, clock=clock)
@@ -187,7 +188,7 @@ def test_a_lockout_that_is_over_goes_before_one_that_is_not(clock: Clock) -> Non
 
 
 def test_when_full_refuse_keeps_every_lockout(clock: Clock) -> None:
-    limiter = RateLimiter(2, 10, max_keys=3, when_full="refuse", clock=clock)
+    limiter = RateLimiter(2, 10, max_keys=3, when_full=WhenFull.REFUSE, clock=clock)
     for key in "abc":
         limiter.hit(key)
         clock.now += 1
@@ -207,15 +208,15 @@ def test_when_full_refuse_keeps_every_lockout(clock: Clock) -> None:
 
 
 def test_when_full_refuse_forgets_keys_that_are_not_used_up(clock: Clock) -> None:
-    limiter = RateLimiter(2, 10, max_keys=3, when_full="refuse", clock=clock)
+    limiter = RateLimiter(2, 10, max_keys=3, when_full=WhenFull.REFUSE, clock=clock)
     for key in ("a", "a", "b", "c", "d"):
         assert limiter.hit(key) == 0
     assert size(limiter) == 3 and limiter.retry_after("a") == 10
-    assert (limiter.when_full, RateLimiter(1, 1).when_full) == ("refuse", "forget")
+    assert (limiter.when_full, RateLimiter(1, 1).when_full) == (WhenFull.REFUSE, WhenFull.FORGET)
 
 
 def test_when_full_refuse_uses_no_memory_for_keys_that_are_gone(clock: Clock) -> None:
-    limiter = RateLimiter(1, 10, when_full="refuse", clock=clock)
+    limiter = RateLimiter(1, 10, when_full=WhenFull.REFUSE, clock=clock)
     for i in range(5000):
         limiter.hit(i % 7)
         limiter.refund(i % 7)
@@ -224,7 +225,7 @@ def test_when_full_refuse_uses_no_memory_for_keys_that_are_gone(clock: Clock) ->
 
 
 @pytest.mark.parametrize("max_keys", [2, 5])
-@pytest.mark.parametrize("when_full", ["forget", "refuse"])
+@pytest.mark.parametrize("when_full", WhenFull)
 def test_against_a_plain_model(clock: Clock, when_full, max_keys: int) -> None:
     """Five keys: with room for all, both options are the same."""
     rng = random.Random(7)
@@ -244,7 +245,7 @@ def test_against_a_plain_model(clock: Clock, when_full, max_keys: int) -> None:
         key, limit = rng.randrange(5), rng.choice([1, 2, 3, 3, 3, 4])
         want = wait(key, limit)
         others = [k for k in model if model[k]]
-        if when_full == "refuse" and not model[key] and len(others) == max_keys:
+        if when_full is WhenFull.REFUSE and not model[key] and len(others) == max_keys:
             want = min(wait(k, held[k]) for k in others)
             refused += want > 0
         op = rng.randrange(6)
@@ -268,13 +269,13 @@ def test_against_a_plain_model(clock: Clock, when_full, max_keys: int) -> None:
             for k in range(5):
                 tables = limiter._free.get(k) or limiter._used_up.get(k)
                 if model[k] and tables is None:
-                    assert when_full == "forget" or not wait(k, held[k])
+                    assert when_full is WhenFull.FORGET or not wait(k, held[k])
                     model[k].clear()
     assert size(limiter) <= max_keys
-    assert (refused > 100) == (when_full == "refuse" and max_keys < 5)
+    assert (refused > 100) == (when_full is WhenFull.REFUSE and max_keys < 5)
 
 
-@pytest.mark.parametrize("when_full", ["forget", "refuse"])
+@pytest.mark.parametrize("when_full", WhenFull)
 def test_a_clock_that_goes_back_stands_still(clock: Clock, when_full) -> None:
     limiter = RateLimiter(2, 10, max_keys=1, when_full=when_full, clock=clock)
     limiter.hit("a")
@@ -282,13 +283,13 @@ def test_a_clock_that_goes_back_stands_still(clock: Clock, when_full) -> None:
     limiter.hit("a")
     assert limiter.hit("a", 1) == 10
     clock.now += 10
-    assert limiter.hit("b") == (5 if when_full == "refuse" else 0)
+    assert limiter.hit("b") == (5 if when_full is WhenFull.REFUSE else 0)
     clock.now += 5
     assert limiter.hit("c") == 0
 
 
 def test_threads_fill_the_table() -> None:
-    limiter = RateLimiter(2, 600, max_keys=50, when_full="refuse")
+    limiter = RateLimiter(2, 600, max_keys=50, when_full=WhenFull.REFUSE)
     passed: list[int] = []
     start = threading.Barrier(8)
 
@@ -341,8 +342,8 @@ def test_limiter_arguments(args, error: type[Exception]) -> None:
         RateLimiter(*args)
     with pytest.raises(ValueError, match="max_keys"):
         RateLimiter(1, 1, max_keys=0)
-    with pytest.raises(ValueError, match="when_full"):
-        RateLimiter(1, 1, when_full="drop")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match=r"when_full must be a WhenFull"):
+        RateLimiter(1, 1, when_full="refuse")  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------- BanList

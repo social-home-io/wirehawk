@@ -17,6 +17,7 @@ from wirehawk.web import (
     AsyncBanMiddleware,
     AsyncRequest,
     AuthConfig,
+    AuthPolicy,
     BanList,
     CORSConfig,
     ExecutionMode,
@@ -68,13 +69,25 @@ def test_the_native_config_has_them():
     assert ("X-Frame-Options", "DENY") in native.error_headers
 
 
-@pytest.mark.parametrize("name", sorted(CHANGED))
+@pytest.mark.parametrize("name", sorted(CHANGED - {"websocket"}))  # which has a test of its own
 def test_an_explicit_setting_wins_also_if_it_is_the_usual_default(name):
     usual = getattr(ServerConfig(), name)
     config = HardenedServerConfig(**{name: usual})
     assert getattr(config, name) == usual
     for other in CHANGED - {name}:
         assert getattr(config, other) == getattr(HardenedServerConfig(), other)
+
+
+def test_a_websocket_section_for_something_else_keeps_the_origin_check():
+    """None is "not set": the most natural change of the profile must not open WebSockets to every site."""
+    config = HardenedServerConfig(websocket=WebSocketConfig(ping_interval=30))
+    assert config.websocket == WebSocketConfig(ping_interval=30, allowed_origins=())
+    assert not config.websocket.origin_allowed(APP)
+    for origins in ({"*"}, {APP}):
+        chosen = WebSocketConfig(allowed_origins=origins)
+        assert HardenedServerConfig(websocket=chosen).websocket is chosen
+        assert chosen.origin_allowed(APP)
+    assert ServerConfig(websocket=WebSocketConfig(ping_interval=30)).websocket.allowed_origins is None
 
 
 def test_replace_keeps_every_setting():
@@ -160,7 +173,7 @@ def build(mode: ExecutionMode, config: ServerConfig | None = None) -> Setup:
         async def upload(request: AsyncRequest) -> Response:
             return Response(text=str(len(await request.read())))
 
-        @app.get("/files/{name}", public=True)
+        @app.get("/files/{name}", auth_policy=AuthPolicy.PUBLIC)
         async def file(request: AsyncRequest) -> Response:
             return Response(text=request.match_info["name"])
 
@@ -198,7 +211,7 @@ def build(mode: ExecutionMode, config: ServerConfig | None = None) -> Setup:
         def upload_sync(request: SyncRequest) -> Response:
             return Response(text=str(len(request.read())))
 
-        @app.get("/files/{name}", public=True)
+        @app.get("/files/{name}", auth_policy=AuthPolicy.PUBLIC)
         def file_sync(request: SyncRequest) -> Response:
             return Response(text=request.match_info["name"])
 

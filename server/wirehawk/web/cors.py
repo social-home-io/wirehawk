@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass
-from ipaddress import IPv6Address
 from typing import TYPE_CHECKING
+
+from wirehawk._origin import canonical_origin
 
 from ._fields import is_token
 
@@ -14,12 +14,6 @@ if TYPE_CHECKING:
     from .request import Request
 
 __all__ = ["CORSConfig"]
-
-#: An origin as browsers serialize it: lower case, ASCII (IDNs in punycode), no path.
-_ORIGIN = re.compile(
-    r"(?P<scheme>[a-z][a-z0-9+.-]*)://(?:[a-z0-9._-]+|\[(?P<ipv6>[0-9a-f:]+)\])(?::(?P<port>0|[1-9][0-9]{0,4}))?"
-)
-_DEFAULT_PORTS = {"http": "80", "https": "443", "ws": "80", "wss": "443", "ftp": "21"}
 
 #: What the policy decides alone: fields a handler or upstream set are dropped.
 _OWNED = frozenset({"access-control-allow-origin", "access-control-allow-credentials", "access-control-expose-headers"})
@@ -44,21 +38,11 @@ def _tokens(name: str, values: Collection[str]) -> tuple[str, ...]:
     return values
 
 
-def _check_origin(origin: str) -> None:
-    m = _ORIGIN.fullmatch(origin)
-    valid = m is not None
-    if m is not None and m["ipv6"] is not None:
-        try:
-            IPv6Address(m["ipv6"])
-        except ValueError:
-            valid = False
-    if m is not None and m["port"] is not None:
-        valid = valid and int(m["port"]) <= 65535 and m["port"] != _DEFAULT_PORTS.get(m["scheme"])
-    if not valid:
-        raise ValueError(
-            f"allowed_origins: {origin!r} is not an origin as browsers send it: 'https://app.example' or "
-            "'http://localhost:3000', in lower case, without a path, a trailing '/' or the scheme's default port"
-        )
+def _origin(origin: str) -> str:
+    try:
+        return canonical_origin(origin)
+    except ValueError as exc:
+        raise ValueError(f"allowed_origins: {origin!r} is not an origin such as 'https://app.example': {exc}") from None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -74,7 +58,8 @@ class CORSConfig:
     """
 
     #: Exact origins such as ``"https://app.example"``, or only ``"*"`` for
-    #: any site (not with :attr:`allow_credentials`). Empty: no other origin.
+    #: any site (not with :attr:`allow_credentials`). Empty: no other origin. Normalized
+    #: (lower case, IDNA, no default port).
     allowed_origins: Collection[str]
     #: Methods a preflight may ask for; ``None``: all that the path has a route for. ``GET`` includes ``HEAD``.
     allowed_methods: Collection[str] | None = None
@@ -97,8 +82,7 @@ class CORSConfig:
             if self.allow_credentials:
                 raise ValueError("allow_credentials needs exact allowed_origins, not '*'")
         else:
-            for origin in origins:
-                _check_origin(origin)
+            origins = tuple(dict.fromkeys(map(_origin, origins)))
         methods = self.allowed_methods
         if methods is not None:
             methods = tuple(dict.fromkeys(str.upper(m) for m in _tokens("allowed_methods", methods)))

@@ -14,6 +14,7 @@ from .config import (
     CompressionConfig,
     ExecutionConfig,
     ExecutionMode,
+    FrameOptions,
     HardenedServerConfig,
     HTTP1Config,
     HTTP2Config,
@@ -62,7 +63,7 @@ from .server import AsyncServer, BoundAddress, Server, SyncServer, run_app
 from .signed_links import SignedLinks
 from .static import StaticFiles
 from .streams import AsyncBodyReader, BodyReader, SyncBodyReader
-from .throttle import AsyncBanMiddleware, BanList, BanMiddleware, RateLimiter, SyncBanMiddleware
+from .throttle import AsyncBanMiddleware, BanList, BanMiddleware, RateLimiter, SyncBanMiddleware, WhenFull
 from .view import AsyncView, SyncView, View
 
 __all__ = [
@@ -97,6 +98,7 @@ __all__ = [
     "EventSourceResponse",
     "ExecutionConfig",
     "ExecutionMode",
+    "FrameOptions",
     "FileResponse",
     "FormData",
     "HTTP1Config",
@@ -160,6 +162,7 @@ __all__ = [
     "WSMsgType",
     "WebSocket",
     "WebSocketConfig",
+    "WhenFull",
     "WorkersConfig",
     "current_request",
     "format_access_log",

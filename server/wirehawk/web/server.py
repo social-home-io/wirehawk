@@ -126,7 +126,8 @@ class Server:
         self._tls_reload_pending = False
         #: A SIGHUP reload waits for its turn: it will read the files, so further signals need none.
         self._tls_reload_queued = False
-        #: The running Unix listeners by their native id, and what guards them: they start and stop on any thread.
+        #: The running Unix listeners by their native id. The lock also guards the adopted ones: both kinds
+        #: start and stop on any thread.
         self._unix: dict[int, Listener] = {}
         self._unix_lock = threading.Lock()
         #: The running adopted listeners with their native id and TLS settings (for reload_tls()), under

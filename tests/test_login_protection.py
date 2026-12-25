@@ -435,3 +435,11 @@ def test_only_confirmed_failures_count(serve, mode: ExecutionMode) -> None:
         assert [login("wrong", f"2001:db8:0:1::{i}") for i in range(3)] == [401] * 3
         assert login("right", "2001:db8:0:1::99") == 403  # banned
         assert login("right", "2001:db8:0:2::1") == 429  # the account
+
+
+@pytest.mark.parametrize("name", ["networks", "accounts"])
+@pytest.mark.parametrize("value", [None, "x", 20])
+def test_the_limiters_are_checked_when_the_protection_is_made(name: str, value: object) -> None:
+    limiters: dict[str, Any] = {"networks": RateLimiter(1, 1), "accounts": RateLimiter(1, 1), name: value}
+    with pytest.raises(TypeError, match=f"{name} must be a RateLimiter, not {type(value).__name__}"):
+        LoginProtection(**limiters)

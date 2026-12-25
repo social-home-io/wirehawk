@@ -32,8 +32,9 @@ limits = replace(HardenedServerConfig().limits, max_body_size=8 * 1024 * 1024)
 config = HardenedServerConfig(limits=limits)
 ```
 
-The same goes for `websocket`. If you pass a `WebSocketConfig`, set its
-`allowed_origins` too.
+The origins of WebSockets are the exception: they stay checked if you pass a
+`WebSocketConfig` for something else. Without `allowed_origins` it lets no web page in, as
+the profile does. List your origins there, or allow every one with `{"*"}`.
 
 ## What stays yours
 
@@ -66,7 +67,7 @@ credentials before verification or keep password checks on a separate login rout
 Your application decides who is banned and stores the bans. It also decides where to
 send [security events](security-events.md) and how long to keep client addresses.
 The profile leaves `on_security_event` unset. Pass a callback to `Application` to
-receive decisions about logins, permissions, login limits and bans, and refusals by `networks`. The callback
+receive decisions about logins, permissions, login limits and bans, and refusals by `networks` and signed links. The callback
 cannot change a decision. It receives no events for `strict_paths` or CORS refusals.
 
 :::{warning}
@@ -78,6 +79,10 @@ client behind that proxy passes the network check**. Any signed link, login and
 permission checks still apply. A [warning in the log](route-networks) names such a proxy if it sends forwarding
 headers, and [`strict_forwarded`](strict-forwarded) refuses its requests.
 :::
+
+[`strict_forwarded`](strict-forwarded) stays off, too. Without `trusted_proxies` it refuses every
+request with a forwarding header, and clients behind a company's web proxy may send one
+without knowing. Turn it on where all clients come through your proxy.
 
 The profile has no setting for [Unix domain socket listeners](unix-listeners): they
 are started at run time, and their default is the strictest there is. Every check of
@@ -98,7 +103,7 @@ server ends TLS itself and `request.secure` is true for them.
 The profile doesn't require [signed links](signed-links.md) anywhere: only your
 application knows which routes need one, which key signs them and how long they last.
 Set `signed=links` on [each of these routes](signed-routes). The server then answers 403
-without a valid link, before the handler runs. `public=True` skips the login, not the
+without a valid link, before the handler runs. `auth_policy=AuthPolicy.PUBLIC` skips the login, not the
 link, and neither does a route with `AuthPolicy.OPTIONAL`. To accept a signed request
 or a login instead, make the signature one of the
 [credential sources](alternative-credentials) of the `AuthConfig`. In the
@@ -119,6 +124,7 @@ origin uses it.
 from dataclasses import dataclass
 
 from wirehawk.web import (
+    AuthPolicy,
     Application,
     AsyncRequest,
     AuthConfig,
@@ -200,7 +206,7 @@ app = Application(
 )
 
 
-@app.get("/health", public=True)
+@app.get("/health", auth_policy=AuthPolicy.PUBLIC)
 async def health(request: AsyncRequest) -> Response:
     return Response(text="ok")
 
@@ -230,6 +236,7 @@ if __name__ == "__main__":
 from dataclasses import dataclass
 
 from wirehawk.web import (
+    AuthPolicy,
     Application,
     AuthConfig,
     BanList,
@@ -314,7 +321,7 @@ app = Application(
 )
 
 
-@app.get("/health", public=True)
+@app.get("/health", auth_policy=AuthPolicy.PUBLIC)
 def health(request: SyncRequest) -> Response:
     return Response(text="ok")
 
@@ -358,9 +365,9 @@ and the later ones don't run.
 | 3 | `strict_paths` | 404 |
 | 4 | [CORS preflights](cors.md) are answered | 403, 404, 405 |
 | 5 | The bans of [`login_protection`](ban-scope), unless its `ban_scope` is `BanScope.LOGIN` | 403 for a banned client |
-| 6 | Middlewares, in the order of the list: put a ban middleware of your own first | 403 for a banned client |
-| 7 | A route for the path and method | 404, 405 |
-| 8 | The [`networks`](route-networks) of the route or else the application | 403 |
+| 6 | The [`networks`](route-networks) of the route, or else the application, also if no route matches | 403 |
+| 7 | Middlewares, in the order of the list: put a ban middleware of your own first | 403 for a banned client |
+| 8 | A route for the path and method | 404, 405 |
 | 9 | The [signed link](signed-routes) of a route with `signed=links` | 403 |
 | 10 | Optional `identify`, then `verify` with login limits, each for the config and its [`fallbacks`](alternative-credentials), then `authorize`. On an [optional route](optional-login) the handler runs without a principal too. | 401, 429, 403 |
 | 11 | The handler checks the query and reads the body | 400, 413 |
@@ -381,9 +388,10 @@ yet, and the CORS headers. So a script of an allowed origin can read the status 
   server and one for a LAN need opposite answers. If the server is for some networks only, set
   [`Application(networks=...)`](application-networks), so that a route is open to
   others only if it says so.
-- The network check applies even to `public` routes and routes without `AuthConfig`.
-  A client outside the allowed networks gets a 403 before a signed link is checked or
-  `identify` or `verify` runs, so the refusal does not count as a failed login. CORS preflights are
+- The network check applies even to public routes and routes without `AuthConfig`.
+  A client outside the allowed networks gets a 403 before a middleware, a signed link or
+  `identify` and `verify`, so the refusal does not count as a failed login. With networks for
+  the application, it gets that also for a path that doesn't exist. CORS preflights are
   answered before this check.
 - Bodies up to `ServerLimits.inline_body_limit` (256 KiB) are received before step 3.
   Larger ones are held back until the handler reads them, so a client without

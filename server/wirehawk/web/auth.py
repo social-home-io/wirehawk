@@ -93,7 +93,7 @@ class AuthPolicy(StrEnum):
     #: With or without one: the handler sees what became of the credentials (:meth:`AuthConfig.identity`)
     #: and decides. Wrong credentials still count as a failed login.
     OPTIONAL = "optional"
-    #: Nothing is verified. The same as ``public=True``.
+    #: Nothing is verified: the route needs no credentials.
     PUBLIC = "public"
 
 
@@ -160,7 +160,7 @@ def _check_source(owner: str, verify: object, identify: object) -> None:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class AuthConfig[P]:
-    """Protects every route that is not ``public`` (``Application(auth=...)``).
+    """Protects every route without :attr:`AuthPolicy.PUBLIC` (``Application(auth=...)``).
 
     The guard runs right before the handler of the route that was resolved,
     so after the middlewares, a 404 or 405, and the answers to CORS
@@ -266,7 +266,7 @@ class AuthConfig[P]:
         """What became of the credentials of ``request``: absent, rejected, or accepted with the principal.
 
         For handlers of routes with :attr:`AuthPolicy.OPTIONAL`, and of those that need a principal. A
-        :class:`LookupError` where nothing was verified: on a ``public`` route, or before the guard ran.
+        :class:`LookupError` where nothing was verified: on a public route, or before the guard ran.
         """
         principal = request.get(self.principal)
         if principal is not None:
@@ -474,14 +474,12 @@ def check_auth(value: object) -> None:
         raise TypeError(f"auth must be an AuthConfig, got {type(value).__name__}")
 
 
-def check_access(public: object, permissions: object, auth_policy: object = None) -> tuple[frozenset[str], AuthPolicy]:
-    """Validate the access options of a route; returns the permissions and the policy."""
-    if not isinstance(public, bool):
-        raise TypeError(f"public must be a bool, got {type(public).__name__}")
-    if auth_policy is not None and not isinstance(auth_policy, AuthPolicy):
+def check_access(permissions: object, auth_policy: object) -> frozenset[str]:
+    """Validate the access options of a route; returns the permissions."""
+    if not isinstance(auth_policy, AuthPolicy):
         raise TypeError(
-            "auth_policy must be an AuthPolicy (AuthPolicy.REQUIRED, AuthPolicy.OPTIONAL or AuthPolicy.PUBLIC) "
-            f"or None, got {type(auth_policy).__name__}"
+            "auth_policy must be an AuthPolicy (AuthPolicy.REQUIRED, AuthPolicy.OPTIONAL or AuthPolicy.PUBLIC), "
+            f"got {type(auth_policy).__name__}"
         )
     if isinstance(permissions, (str, bytes)) or not isinstance(permissions, Collection):
         raise TypeError(f"permissions must be a collection of strings, got {type(permissions).__name__}")
@@ -490,18 +488,15 @@ def check_access(public: object, permissions: object, auth_policy: object = None
             raise TypeError(f"permissions: expected a string, got {type(permission).__name__}")
         if not permission:
             raise ValueError("permissions: empty name")
-    if public and auth_policy not in (None, AuthPolicy.PUBLIC):
-        raise ValueError(f"public=True contradicts auth_policy=AuthPolicy.{auth_policy.name}: pass one of them")
-    policy = AuthPolicy.PUBLIC if public else auth_policy or AuthPolicy.REQUIRED
-    if permissions and policy is AuthPolicy.PUBLIC:
+    if permissions and auth_policy is AuthPolicy.PUBLIC:
         raise ValueError("a public route cannot have permissions")
-    if permissions and policy is AuthPolicy.OPTIONAL:
+    if permissions and auth_policy is AuthPolicy.OPTIONAL:
         raise ValueError(
             "a route with AuthPolicy.OPTIONAL cannot have permissions: requests without a principal reach its "
             "handler, and nothing would check them for those. Check them in the handler with "
             "AuthConfig.identity(request), or register a route of its own that requires the login"
         )
-    return frozenset(permissions), policy
+    return frozenset(permissions)
 
 
 def _parse_networks(networks: Collection[str | IPv4Network | IPv6Network]) -> tuple[IPv4Network | IPv6Network, ...]:

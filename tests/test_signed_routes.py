@@ -16,6 +16,7 @@ from wirehawk.web import (
     AsyncRequest,
     AsyncView,
     AuthConfig,
+    AuthPolicy,
     CORSConfig,
     ExecutionMode,
     HTTPForbidden,
@@ -145,12 +146,12 @@ def login(calls: list[str], *, is_async: bool) -> AuthConfig[str]:
 
 # ------------------------------------------------------------------ the check
 @forms
-@pytest.mark.parametrize("public", [True, False])
+@pytest.mark.parametrize("policy", [AuthPolicy.PUBLIC, AuthPolicy.REQUIRED])
 @pytest.mark.parametrize("cfg", [CFG, H2], ids=["h1", "h2"])
-def test_a_link_is_required(serve, form, public, cfg, links, clock):
+def test_a_link_is_required(serve, form, policy, cfg, links, clock):
     app, handler = make_app(form), Handler(form)  # no AuthConfig
-    app.get("/files/{name}", public=public, signed=links)(handler.call)
-    app.get("/static-path", public=public, signed=links)(handler.call)
+    app.get("/files/{name}", auth_policy=policy, signed=links)(handler.call)
+    app.get("/static-path", auth_policy=policy, signed=links)(handler.call)
     with serve(app, mode=form.mode) as srv, SyncClient(config=cfg, base_url=srv.url()) as c:
         for path in ("/files/a", "/static-path"):
             link = links.sign(path + "?v=1", 60)
@@ -258,7 +259,7 @@ def test_a_link_and_a_login_are_both_required(serve, form, async_auth, links):
         pytest.skip("threaded mode needs plain functions")
     calls: list[str] = []
     app, handler = make_app(form, auth=login(calls, is_async=async_auth)), Handler(form)
-    app.get("/public", public=True, signed=links)(handler.call)
+    app.get("/public", auth_policy=AuthPolicy.PUBLIC, signed=links)(handler.call)
     app.get("/login", signed=links)(handler.call)
     app.get("/admin", permissions=["admin"], signed=links)(handler.call)
     with serve(app, mode=form.mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
@@ -314,9 +315,11 @@ class SyncOwnDispatch(SyncPage):
 @pytest.mark.parametrize("auth", [True, False])
 def test_views(serve, form, auth, links):
     app = make_app(form, auth=login([], is_async=False) if auth else None)
-    app.add_view("/page", AsyncPage if form.async_handler else SyncPage, public=True, signed=links)
-    app.add_view("/own", AsyncOwnDispatch if form.async_handler else SyncOwnDispatch, public=True, signed=links)
-    app.put("/page", public=True)(Handler(form).call)
+    app.add_view("/page", AsyncPage if form.async_handler else SyncPage, auth_policy=AuthPolicy.PUBLIC, signed=links)
+    app.add_view(
+        "/own", AsyncOwnDispatch if form.async_handler else SyncOwnDispatch, auth_policy=AuthPolicy.PUBLIC, signed=links
+    )
+    app.put("/page", auth_policy=AuthPolicy.PUBLIC)(Handler(form).call)
     with serve(app, mode=form.mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         link = links.sign("/page", 60)
         assert c.get("/page").status_code == 403

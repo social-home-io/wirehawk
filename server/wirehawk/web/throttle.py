@@ -11,8 +11,9 @@ import time
 from array import array
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Sequence
+from enum import StrEnum
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
-from typing import TYPE_CHECKING, Any, Literal, Self, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, Self, TypeAlias, cast
 
 from .config import networks
 from .exceptions import HTTPForbidden
@@ -23,7 +24,7 @@ from .security import SecurityEventKind, SecurityEventOutcome, SecurityEventReas
 if TYPE_CHECKING:
     from .request import AsyncRequest, Request, SyncRequest
 
-__all__ = ["AsyncBanMiddleware", "BanList", "BanMiddleware", "RateLimiter", "SyncBanMiddleware"]
+__all__ = ["AsyncBanMiddleware", "BanList", "BanMiddleware", "RateLimiter", "SyncBanMiddleware", "WhenFull"]
 
 log = logging.getLogger("wirehawk.web")
 
@@ -59,6 +60,15 @@ class _Hits:
         return self.times[over] if over >= 0 else None
 
 
+class WhenFull(StrEnum):
+    """What a :class:`RateLimiter` does with a new key when all of its ``max_keys`` keys are used up."""
+
+    #: It forgets the key hit longest ago, which can then try again before its time.
+    FORGET = "forget"
+    #: It refuses the new key until one of the others isn't used up any more.
+    REFUSE = "refuse"
+
+
 class RateLimiter:
     """At most ``limit`` hits per key in any ``window`` seconds.
 
@@ -74,8 +84,8 @@ class RateLimiter:
     It keeps up to ``limit`` timestamps (the largest one used) for each of up to ``max_keys`` keys, in
     the memory of this process. Beyond ``max_keys`` it forgets the key hit
     longest ago that isn't used up. If all are, ``when_full`` decides:
-    ``"forget"`` the one hit longest ago, or ``"refuse"`` new keys until one
-    isn't, so that no key is let go before its time. A key is used up by the
+    :attr:`WhenFull.FORGET` the one hit longest ago, or :attr:`WhenFull.REFUSE`
+    new keys until one isn't, so that no key is let go before its time. A key is used up by the
     limit of the last call that refused it or counted a hit. The methods never
     block, and any thread may call them.
     """
@@ -100,18 +110,20 @@ class RateLimiter:
         window: float,
         *,
         max_keys: int = 50_000,
-        when_full: Literal["forget", "refuse"] = "forget",
+        when_full: WhenFull = WhenFull.FORGET,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         _count("limit", limit)
         _count("max_keys", max_keys)
         _seconds("window", window)
-        if when_full not in ("forget", "refuse"):
-            raise ValueError(f"when_full must be 'forget' or 'refuse', got {when_full!r}")
+        if not isinstance(when_full, WhenFull):
+            raise TypeError(
+                f"when_full must be a WhenFull (WhenFull.FORGET or WhenFull.REFUSE), not {type(when_full).__name__}"
+            )
         self.limit = limit
         self.window = window
         self.max_keys = max_keys
-        self._when_full: Literal["forget", "refuse"] = when_full
+        self._when_full = when_full
         self._clock = clock
         self._now = -math.inf
         self._lock = threading.Lock()
@@ -123,7 +135,7 @@ class RateLimiter:
         self._order = 0  # breaks ties: keys don't compare
 
     @property
-    def when_full(self) -> Literal["forget", "refuse"]:
+    def when_full(self) -> WhenFull:
         return self._when_full
 
     def hit(self, key: Hashable, limit: int | None = None) -> float:
@@ -141,7 +153,7 @@ class RateLimiter:
             now = self._time()
             hits = self._live(key, now)
             if hits is None:
-                return self._until_one_frees(now) if self._when_full == "refuse" else 0.0
+                return self._until_one_frees(now) if self._when_full is WhenFull.REFUSE else 0.0
             return self._over(key, hits, limit, now)
 
     def refund(self, key: Hashable) -> None:
@@ -160,7 +172,7 @@ class RateLimiter:
             hits = self._live(key, now)
             if hits is None:
                 wait = self._until_one_frees(now)
-                if wait and self._when_full == "refuse":
+                if wait and self._when_full is WhenFull.REFUSE:
                     return wait, now
                 self._make_room(now)
                 hits = _Hits()

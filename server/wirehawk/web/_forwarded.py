@@ -8,6 +8,7 @@ from collections.abc import Iterable, Sequence
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address
 
 from wirehawk import _core
+from wirehawk._origin import HOST, canonical_origin
 from wirehawk.exceptions import InvalidURL
 from wirehawk.http import URL, Headers
 
@@ -24,9 +25,6 @@ __all__ = [
     "scan_client",
 ]
 
-#: A host name, an IPv4 address or an IPv6 one in brackets, and a port. The URL
-#: parser allows more in a host ("'", ";", ","); no public host name needs it.
-_HOST = re.compile(r"(?:[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.?|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?")
 #: Those the URL parser never refuses or changes but for letter case: no IDNA
 #: label, no last label that could be a number (IPv4), and an ordinary port.
 _PLAIN_HOST = re.compile(
@@ -86,7 +84,7 @@ def forwarded_host(values: Sequence[str]) -> str | None:
         return None
     if _PLAIN_HOST.fullmatch(values[0]):
         return values[0]
-    if not _HOST.fullmatch(values[0]):
+    if not HOST.fullmatch(values[0]):
         return None
     try:
         URL.parse(f"http://{values[0]}", strict=True)
@@ -124,11 +122,7 @@ def origin_of(url: URL) -> str:
 
 
 def parse_origin(text: str) -> str:
-    """The canonical form of a configured origin; :class:`ValueError` if ``text`` is more or less than one."""
-    url = URL.parse(text, strict=True)  # its error is a ValueError that hides credentials
-    _, _, rest = text.partition("://")
-    if url.scheme not in ("http", "https") or rest.partition("/")[2] or "?" in rest or "#" in rest:
-        raise ValueError("expected http(s)://host[:port] without path, query and fragment")
-    if not _HOST.fullmatch(url.netloc):
-        raise ValueError("invalid host name")
-    return origin_of(url)
+    """The canonical form of a server's own origin; :class:`ValueError` if ``text`` is more or less than one."""
+    if text.partition("://")[0].lower() not in ("http", "https"):
+        raise ValueError("expected http(s)://host[:port]")
+    return canonical_origin(text)
