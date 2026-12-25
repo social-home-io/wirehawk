@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import functools
 import inspect
+import io
 import mimetypes
 import os
 import stat
@@ -849,10 +850,11 @@ class FileResponse(StreamResponse):
         assert fd is not None
         try:
             os.lseek(fd, offset, os.SEEK_SET)
-            return os.fdopen(fd, "rb")
+            raw = io.FileIO(fd)
         except BaseException:
             os.close(fd)
             raise
+        return io.BufferedReader(raw)  # closes it on an error
 
     def _prepare_file(self, request: Request) -> tuple[_FilePlan, bytes | None, BinaryIO | None]:
         """The plan with its small body read, or with the file opened at its offset (one trip to a worker thread)."""

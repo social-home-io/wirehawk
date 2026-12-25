@@ -403,7 +403,11 @@ void init_server(nb::module_& m) {
         return f.file.release();
       }, "The descriptor of a file that is too large to be read, once: the caller closes it. None: it isn't open.")
       .def_prop_ro("is_open", [](const FoundFile& f) { return static_cast<bool>(f.file); })
-      .def("close", [](FoundFile& f) { wh::Fd gone(std::move(f.file)); }, "Close the file if it is still open.")
+      .def("close", [](FoundFile& f) {
+        wh::Fd file(std::move(f.file));
+        nb::gil_scoped_release release;  // it may block
+        file = wh::Fd();
+      }, "Close the file if it is still open.")
       .def("range", [](FoundFile& f, int64_t offset, int64_t length, size_t chunk) {
         if (!f.file) throw nb::value_error("the file is not open");
         return FileRange::of(f.file, offset, length, chunk);
