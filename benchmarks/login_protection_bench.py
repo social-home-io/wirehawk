@@ -75,7 +75,7 @@ def main() -> None:
         match = RouteMatch(route, {}, frozenset())
 
         def check(request: Request, dispatcher: _DispatchBase = dispatcher, match: RouteMatch = match) -> None:
-            # As the dispatchers do: nothing is called without bans or networks to enforce.
+            # As the dispatchers do, which also look at the networks of the path's routes: this one has none.
             if dispatcher.bars:
                 dispatcher.barred(request, match)
 

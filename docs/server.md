@@ -288,6 +288,10 @@ Application(config=config).run()
 `handler_threads` for `def` handlers and `file_threads` for
 [sending files](file-responses).
 
+A section of the wrong type, such as `execution="threaded"` or
+`websocket=None`, raises `TypeError` when the `ServerConfig` is made. Leave a
+section out to keep its defaults.
+
 [`HardenedServerConfig`](security-profile.md) is a `ServerConfig` with stricter
 defaults.
 
