@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <future>
@@ -187,6 +188,16 @@ struct Dial {
     if (!ready()) return Error::make(ErrorKind::internal, "<no outcome>");
     return future.get().error;
   }
+  // The attempt and its callback are destroyed. Not at a moment that a test could name: a handler
+  // that was cancelled still holds the attempt until the loop has come to it.
+  bool gone(int ms = 5000) const {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (!attempt.expired() || !alive.expired()) {
+      if (std::chrono::steady_clock::now() >= until) return false;
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return true;
+  }
 };
 
 void test_resolve_and_connect_failures_differ() {
@@ -205,7 +216,18 @@ void test_resolve_and_connect_failures_differ() {
     CHECK(e.kind == ErrorKind::connect);
     CHECK(e.detail == ErrorDetail::none);
     CHECK(e.message.find("cannot connect to 127.0.0.1:") == 0);
+    CHECK(e.os_errno == ECONNREFUSED);  // why, for a caller that acts on it
     CHECK(!d.inside);
+  }
+  // The same for a Unix socket that is not there.
+  {
+    Dial d;
+    ConnectSpec spec = Dial::to(80);
+    spec.unix_path = "/nonexistent/wirehawk-test.sock";
+    on_io(io, [&] { d.start(io, std::move(spec)); });
+    const Error e = d.error();
+    CHECK(e.kind == ErrorKind::connect && e.detail == ErrorDetail::none);
+    CHECK(e.os_errno == ENOENT);
   }
   // No such name, by the system's resolver and by the native one.
   NameServer names(true);
@@ -219,8 +241,9 @@ void test_resolve_and_connect_failures_differ() {
     CHECK(e.kind == ErrorKind::connect);
     CHECK(e.detail == ErrorDetail::resolve);
     CHECK(e.message.find("cannot resolve nowhere.invalid") == 0);
+    CHECK(e.os_errno == 0);  // no system call failed
     CHECK(!d.inside);
-    on_io(io, [&] { CHECK(d.attempt.expired()); });
+    CHECK(d.gone());
   }
   // The same failures through a proxy are the proxy's name and address.
   {
@@ -282,8 +305,7 @@ void test_the_deadline_leaves_nothing_open() {
     CHECK(e.kind == ErrorKind::timeout && e.detail == ErrorDetail::connect_timeout);
     // Closed with the deadline, not when the peer says something or the engine goes.
     CHECK(Silent::closed(conn));
-    on_io(io, [&] { CHECK(d.attempt.expired()); });
-    CHECK(d.alive.expired());
+    CHECK(d.gone());
     engine->stop();
   }
 }
@@ -312,9 +334,8 @@ void test_cancel() {
     CHECK(e.kind == ErrorKind::cancelled);
     CHECK(!d.inside);
     if (conn >= 0) CHECK(Silent::closed(conn));
-    on_io(io, [&] { CHECK(d.attempt.expired()); });
+    CHECK(d.gone());
     CHECK(d.calls->load() == 1);
-    CHECK(d.alive.expired());
     engine->stop();
   }
   auto engine = Engine::create(1);

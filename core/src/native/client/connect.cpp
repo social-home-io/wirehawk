@@ -32,6 +32,11 @@ Endpoints interleave(const Endpoints& in) {
   return out;
 }
 
+// The errno of the system call that failed; 0 for an error that is not one of the system's.
+int os_errno_of(const asio::error_code& ec) {
+  return ec.category() == asio::error::get_system_category() ? ec.value() : 0;
+}
+
 struct Connector final : ConnectAttempt, std::enable_shared_from_this<Connector> {
   IoThread& io;
   ConnectSpec spec;
@@ -55,6 +60,7 @@ struct Connector final : ConnectAttempt, std::enable_shared_from_this<Connector>
   std::weak_ptr<TlsTransport> handshaking;
   bool done = false;
   std::string last_error;
+  int last_errno = 0;  // of the system call behind it; 0 if there was none
   std::string connect_host;
   uint16_t connect_port = 0;
   bool via_proxy = false;
@@ -180,6 +186,7 @@ struct Connector final : ConnectAttempt, std::enable_shared_from_this<Connector>
                            [self](const asio::error_code& ec, tcp::resolver::results_type res) {
                              if (self->done) return;
                              if (ec || res.empty()) {
+                               // No errno: the resolver's codes are its own.
                                self->finish(nullptr, nullptr,
                                             Error::make(ErrorKind::connect,
                                                         "cannot resolve " + self->connect_host + ": " +
@@ -199,8 +206,10 @@ struct Connector final : ConnectAttempt, std::enable_shared_from_this<Connector>
     if (next >= eps.size()) {
       if (inflight == 0)
         finish(nullptr, nullptr,
-               Error::make(ErrorKind::connect, "cannot connect to " + connect_host + ":" + std::to_string(connect_port) +
-                                                   (last_error.empty() ? "" : ": " + last_error)));
+               Error{ErrorKind::connect,
+                     "cannot connect to " + connect_host + ":" + std::to_string(connect_port) +
+                         (last_error.empty() ? "" : ": " + last_error),
+                     ErrorDetail::none, last_errno});
       return;
     }
     auto ep = eps[next++];
@@ -213,6 +222,7 @@ struct Connector final : ConnectAttempt, std::enable_shared_from_this<Connector>
     }
     if (ec) {
       last_error = ec.message();
+      last_errno = os_errno_of(ec);
       attempt();
       return;
     }
@@ -225,6 +235,7 @@ struct Connector final : ConnectAttempt, std::enable_shared_from_this<Connector>
       if (self->done) return;
       if (e) {
         self->last_error = e.message();
+        self->last_errno = os_errno_of(e);
         // Failure: start the next attempt immediately (RFC 8305 5).
         self->stagger.cancel();
         self->attempt();
@@ -251,8 +262,10 @@ struct Connector final : ConnectAttempt, std::enable_shared_from_this<Connector>
   // ---- Unix domain socket
   void fail_unix(const char* step, int err) {
     finish(nullptr, nullptr,
-           Error::make(ErrorKind::connect, std::string("cannot ") + step + " Unix socket " + unix_path_shown(spec.unix_path) +
-                                               ": " + std::strerror(err)));
+           Error{ErrorKind::connect,
+                 std::string("cannot ") + step + " Unix socket " + unix_path_shown(spec.unix_path) + ": " +
+                     std::strerror(err),
+                 ErrorDetail::none, err});
   }
 
   void open_unix() {
