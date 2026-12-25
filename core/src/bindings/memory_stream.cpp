@@ -189,10 +189,14 @@ class StreamLoop : public std::enable_shared_from_this<StreamLoop> {
     if (--depth_) return;
     depth_ = 1;  // what the callbacks below call is inside
     // Bounded, as IoThread::pump() is: the event loop gets its turn.
-    for (int round = 0; round < 8; ++round) {
+    for (int round = 0;; ++round) {
       io_->pump();
       bridge_->drain_into(batch_);  // Python callbacks; they may submit to the loop again
-      if (!io_->has_tasks()) break;
+      // The promise of a take() only where the next round keeps it. After
+      // the last round nothing may be promised: the call that continues is
+      // not certain (the loop is retired first, or stopped), and the event
+      // loop would never be woken again, for anything.
+      if (round == 7 || !io_->has_tasks()) break;
       queue_->expect_take();
     }
     if (retire_at_leave_) {

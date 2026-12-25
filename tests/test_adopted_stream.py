@@ -33,6 +33,8 @@ import h2.config
 import h2.connection
 import h2.events
 import pytest
+from wirehawk import _core
+from wirehawk._runtime.bridge import LoopBridge
 from wirehawk.tls import TLSConfig
 from wirehawk.web import (
     AdoptedListenConfig,
@@ -749,6 +751,52 @@ async def test_a_peer_that_answers_inside_write(env: Env, eof: bool) -> None:
     assert wire.answers == 50
     assert wire.stream.closed
     wire.lose()
+
+
+@pytest.mark.parametrize("inside", [False, True], ids=["after-the-call", "inside-the-call"])
+@pytest.mark.parametrize("tls", [False, True], ids=["plain", "tls"])
+async def test_the_loop_is_woken_after_a_burst_that_ended_with_the_stream_loop(
+    tls: bool, inside: bool, ca: dict[str, Any]
+) -> None:
+    """What serves the streams is retired while a burst still has work to do: the event loop's
+    bridge wakes it for whatever else completes, as before.
+
+    Handlers on the event loop: only they answer inside the call that feeds the request.
+    """
+
+    class Retiring(Answering):
+        retire: Callable[[], None] | None = None
+
+        def next(self) -> None:
+            if self.retire is not None and self.answers == 2:
+                self.retire()  # inside a call that serves the streams: it ends them when it is done
+            super().next()
+
+    async with _env(tls, ExecutionMode.AUTO, ca) as env:
+        loop = asyncio.get_running_loop()
+        bridge = LoopBridge.current().native
+        wire = Retiring(await env.server.adopt_stream(env.listener, remote_address=PEER), env.client)
+        wire.requests = 50
+        if wire.ssl is not None:
+            with contextlib.suppress(ssl.SSLWantReadError):
+                wire.ssl.do_handshake()
+            wire._flush()
+        streams = env.server._stream_loops[loop][1]
+        if inside:
+            wire.retire = streams.retire
+        wire.next()
+        assert 2 < wire.answers < 50  # the call returned with work left, for a later turn of the event loop
+        streams.retire()  # as a stop does, before that turn
+        assert streams.retired
+        workers = _core.FileWorkers(1)
+        found: asyncio.Future[Any] = loop.create_future()
+        here = Path(__file__)
+        workers.find_file(os.fsencode(here.parent), os.fsencode(here.name), None, 0, bridge, found)
+        try:
+            assert await asyncio.wait_for(found, 2.0) is not None
+        finally:
+            bridge.drain()  # for the end of the test, if nothing woke the event loop
+            wire.lose()
 
 
 async def test_eof_gets_the_response_and_then_the_close(env: Env) -> None:
