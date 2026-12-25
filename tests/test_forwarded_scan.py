@@ -11,11 +11,12 @@ from typing import NamedTuple
 
 import pytest
 from wirehawk import _core
+from wirehawk._origin import HOST
 from wirehawk.exceptions import InvalidURL
 from wirehawk.http import URL
 from wirehawk.testing import make_mocked_async_request, make_mocked_sync_request
 from wirehawk.web import Application, HTTPBadRequest, ServerConfig, ServerLimits
-from wirehawk.web._forwarded import _HOST, forwarded_host, pack_networks
+from wirehawk.web._forwarded import forwarded_host, pack_networks
 
 FORMS = pytest.mark.parametrize("make", [make_mocked_async_request, make_mocked_sync_request], ids=["async", "sync"])
 PROXY = "10.0.0.1"
@@ -291,7 +292,7 @@ def test_changed_headers_are_read_again(make) -> None:
 
 
 def slow_host(value: str) -> str | None:
-    if not _HOST.fullmatch(value):
+    if not HOST.fullmatch(value):
         return None
     try:
         URL.parse(f"http://{value}", strict=True)

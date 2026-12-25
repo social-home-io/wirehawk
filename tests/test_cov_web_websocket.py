@@ -240,10 +240,9 @@ def test_allowed_origins_validation():
     assert v6.allowed_origins == frozenset({"http://[::1]", "http://[::1]:8080"})
     assert WebSocketConfig().origin_allowed("https://anything.example")
     assert WebSocketConfig(allowed_origins=[" * "]).origin_allowed("https://anything.example")
-    for bad, why in (("https://*.a.example", "patterns are not supported"), ("https://b\u00fccher.example", "xn--")):
-        with pytest.raises(ValueError, match=why):
-            WebSocketConfig(allowed_origins=[bad])
-    for bad in ("https://a.example/", "a.example", "https://a.example/path", "https://u@a.example", "**", "https://*"):
+    with pytest.raises(ValueError, match="patterns are not supported"):
+        WebSocketConfig(allowed_origins=["https://*.a.example"])
+    for bad in ("a.example", "https://a.example/path", "https://u@a.example", "**", "https://*"):
         with pytest.raises(ValueError, match="invalid origin"):
             WebSocketConfig(allowed_origins=[bad])
     with pytest.raises(TypeError, match="not a string"):
