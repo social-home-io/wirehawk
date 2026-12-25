@@ -9,8 +9,17 @@ peers); CI and the wheel builds install the same files.
 python -m venv .venv && . .venv/bin/activate
 pip install -r requirements-dev.txt
 pip install -e ./core -e ./client -e ./server -e ./pytest-plugin
+pip install --no-build-isolation ./plugin_connector/snitun
 python -m pytest -n 4
 ```
+
+The last install is the connector plugin `wirehawk-plugin-snitun`.
+`--no-build-isolation` makes its build use the `wirehawk-core` of the
+environment: the build requirement `wirehawk-core==0.0.0.dev0` is on no index.
+The plugin is installed as a copy, so run the command again after changing it;
+its build refuses `-e` (`plugin_connector/README.md` says why).
+Without the plugin its tests (`plugin_connector/snitun/tests`) are skipped. CI
+sets `WH_PLUGINS_REQUIRED=1`, which turns the skip into a failure.
 
 The full suite runs on four workers in the command above and in the regular CI jobs.
 Omit `-n 4` for a serial run when debugging or running a few tests. Each test
@@ -109,7 +118,7 @@ Before pushing, run what the CI lint job runs:
 
 ```bash
 ruff check . && ruff format --check .
-mypy -p wirehawk.client -p wirehawk.web -p wirehawk.http -p wirehawk.tls -p wirehawk.websocket -p wirehawk.testing
+mypy -p wirehawk.client -p wirehawk.web -p wirehawk.http -p wirehawk.tls -p wirehawk.websocket -p wirehawk.testing -p wirehawk.plugins
 mypy tests/typing                       # typing checks of the public API (expected errors are type: ignore'd)
 python scripts/check_version.py
 python scripts/sync_readme.py --check   # meta/README.md is generated: edit README.md, then run it without --check
@@ -119,7 +128,8 @@ CI (`.github/workflows/`): `ci.yml` runs lint, the test suite on Linux
 x86_64/aarch64 for CPython 3.12–3.15 (with a 99% Python line coverage
 gate on Linux x86_64 with CPython 3.14), ASan/UBSan, ThreadSanitizer and fuzz smoke tests.
 The ThreadSanitizer job runs the native tests only. It and the ASan/UBSan job run only for pull requests and pushes to `main` that change
-the C++ core: native sources, headers and tests, CMake files or the nanobind
+the C++ core or the native side of a connector plugin: native sources, headers
+and tests, CMake files or the nanobind
 version. Changes to Python code (including `core/python`) or documentation skip
 them, and so do the weekly and manual runs. To check other changes with the
 sanitizers, run the commands of the `sanitizers` and `thread-sanitizer` jobs in `ci.yml` locally.
@@ -137,8 +147,13 @@ fire exactly once, file sending (`test_file_send`, `test_file_pump`), the TLS ke
 the full pytest suite against every `wirehawk-core` wheel, including musllinux.
 Each of its jobs compiles the libraries and the engine once and links them into
 the wheels of all CPython versions; no build cache is shared between runs.
+The `wirehawk-plugin-snitun` wheels are built after them, one per platform,
+against the core and server wheels of the same run, and tested with every
+CPython version. The CI jobs build the core as a wheel first for the same
+reason: the plugin's build requires it.
 `native-deps.yml` checks the C/C++ libraries pinned in
-`core/cmake/WirehawkDeps.cmake` weekly (`python scripts/check_native_deps.py`)
+`core/cmake/WirehawkDeps.cmake` and in `plugin_connector/*/cmake/` weekly
+(`python scripts/check_native_deps.py`)
 and keeps one issue listing outdated ones; `release-drafter.yml` keeps the
 draft release and labels pull requests, and `labels.yml` syncs
 `.github/labels.yml`. Dependabot covers GitHub Actions and Python

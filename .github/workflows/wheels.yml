@@ -5,6 +5,8 @@ name: Wheels
 # tag (YYYY.M.D[.PATCH][bN]), is written into every package in each build job
 # (not committed) and the artefacts are uploaded to PyPI.
 # Manual runs build with the committed 0.0.0.dev0 placeholder and never publish.
+# A release is refused in the version job while a connector plugin is not ready
+# for one (scripts/check_version.py --release): nothing is built then.
 
 on:
   release:
@@ -39,7 +41,8 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" = release ]; then
             version="${TAG#v}"
             python scripts/bump_version.py "$version"
-            # CalVer YYYY.M.D[.PATCH], not .devN/placeholder, not a future date, newer than all other tags.
+            # CalVer YYYY.M.D[.PATCH], not .devN/placeholder, not a future date, newer than all other tags;
+            # and no connector plugin that is still a stub or has an unpinned native dependency.
             python scripts/check_version.py --tag "$TAG" --release
           else
             version="$(cat VERSION)"
@@ -107,6 +110,92 @@ jobs:
           name: core-sdist
           path: dist/*.tar.gz
 
+  # One abi3 wheel per platform, built with CPython 3.12 and tested with each
+  # version. Same platforms as core-wheels: the build requires wirehawk-core and
+  # the test installs wirehawk-core and wirehawk-server, in the version of this
+  # run, which PyPI doesn't have yet. They come from .this-run
+  # (PIP_FIND_LINKS and before-test in plugin_connector/snitun/pyproject.toml).
+  plugin-wheels:
+    name: wirehawk-plugin-snitun (${{ matrix.os }}${{ matrix.libc && format(', {0}', matrix.libc) || '' }})
+    needs: [version, core-wheels, pure]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, libc: manylinux }
+          - { os: ubuntu-latest, libc: musllinux }
+          - { os: ubuntu-24.04-arm, libc: manylinux }
+          - { os: ubuntu-24.04-arm, libc: musllinux }
+          - { os: macos-15 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/set-version
+        with:
+          version: ${{ needs.version.outputs.version }}
+      - name: This run's wirehawk-core wheels for the platform
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: core-${{ matrix.os }}-${{ matrix.libc || 'native' }}
+          path: .this-run
+      - name: This run's wirehawk-server wheel
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: pure
+          path: .this-run
+      - name: Build (Linux, ${{ matrix.libc }})
+        if: matrix.libc
+        uses: pypa/cibuildwheel@c00fd09edf27d24e38c7ca523f71e198115bee93  # v4.4.0
+        with:
+          package-dir: plugin_connector/snitun
+          output-dir: dist
+        env:
+          CIBW_BUILD: cp312-${{ matrix.libc }}* cp313-${{ matrix.libc }}* cp314-${{ matrix.libc }}* cp315-${{ matrix.libc }}*
+      - name: Build
+        if: ${{ !matrix.libc }}
+        uses: pypa/cibuildwheel@c00fd09edf27d24e38c7ca523f71e198115bee93  # v4.4.0
+        with:
+          package-dir: plugin_connector/snitun
+          output-dir: dist
+      - name: One abi3 wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -l dist
+          [ "$(find dist -type f | wc -l)" -eq 1 ]
+          [ "$(find dist -name 'wirehawk_plugin_snitun-*-cp312-abi3-*.whl' | wc -l)" -eq 1 ]
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: plugin-snitun-${{ matrix.os }}-${{ matrix.libc || 'native' }}
+          path: dist/*.whl
+
+  # The sdist build installs the build requirements too, so it needs this
+  # run's wirehawk-core like the wheels.
+  plugin-sdist:
+    name: wirehawk-plugin-snitun (sdist)
+    needs: [version, core-wheels]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/set-version
+        with:
+          version: ${{ needs.version.outputs.version }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: core-ubuntu-latest-manylinux
+          path: .this-run
+      - run: pipx run build --sdist plugin_connector/snitun --outdir dist
+        env:
+          PIP_FIND_LINKS: ${{ github.workspace }}/.this-run
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: plugin-snitun-sdist
+          path: dist/*.tar.gz
+
   pure:
     name: client / server / pytest-plugin / meta
     needs: version
@@ -128,7 +217,7 @@ jobs:
   # Checks and splits the artefacts; the publish jobs only download and upload.
   release-dists:
     if: github.event_name == 'release'
-    needs: [version, core-wheels, core-sdist, pure]
+    needs: [version, core-wheels, core-sdist, pure, plugin-wheels, plugin-sdist]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
@@ -144,14 +233,25 @@ jobs:
           case "$VERSION" in *dev*|0.0.0*|"") echo "::error::refusing to publish $VERSION"; exit 1 ;; esac
           bad=$(find dist -type f ! -name "*-${VERSION}-*.whl" ! -name "*-${VERSION}.tar.gz" -print)
           if [ -n "$bad" ]; then echo "::error::unexpected files: $bad"; exit 1; fi
-          # 5 distributions: 4 pure wheels + 5 sdists + the core wheels.
-          [ "$(find dist -name '*.tar.gz' | wc -l)" -eq 5 ]
+          # 6 distributions: 6 sdists, 4 pure wheels, the core wheels (one per
+          # platform and CPython) and the plugin wheels (one per platform, abi3).
+          [ "$(find dist -name '*.tar.gz' | wc -l)" -eq 6 ]
+          [ "$(find dist -name '*-py3-none-any.whl' | wc -l)" -eq 4 ]
+          [ "$(find dist -name 'wirehawk_plugin_snitun-*.whl' | wc -l)" -eq 5 ]
+          [ "$(find dist -name 'wirehawk_plugin_snitun-*-cp312-abi3-*.whl' | wc -l)" -eq 5 ]
+      - name: No packaging stub of a connector plugin
+        run: |
+          set -euo pipefail
+          for f in dist/wirehawk_plugin_*; do
+            case "$f" in *.whl) names=$(unzip -Z1 "$f") ;; *) names=$(tar -tzf "$f") ;; esac
+            if grep -qE '(^|/)STUB$' <<<"$names"; then echo "::error::$f is a packaging stub"; exit 1; fi
+          done
       - name: Split uploads
         run: |
           set -euo pipefail
           mkdir -p upload/base upload/extras
           mv dist/wirehawk_core-* dist/wirehawk_client-* dist/wirehawk-* upload/base/
-          mv dist/wirehawk_server-* dist/pytest_wirehawk-* upload/extras/
+          mv dist/wirehawk_server-* dist/pytest_wirehawk-* dist/wirehawk_plugin_snitun-* upload/extras/
           [ -z "$(ls -A dist)" ] || { echo "::error::unassigned files: $(ls dist)"; exit 1; }
           ls -l upload/*
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
@@ -169,6 +269,8 @@ jobs:
   # so a first release may need two rounds), publish-extras fails without
   # blocking publish-base; add the publisher and re-run the failed job:
   # skip-existing makes a re-run upload only what is missing.
+  # wirehawk-plugin-snitun is in publish-extras: it requires wirehawk-server,
+  # which requires wirehawk-core, so the core is on PyPI first.
   publish-base:
     name: publish wirehawk-core, wirehawk-client, wirehawk
     if: github.event_name == 'release'
@@ -191,7 +293,7 @@ jobs:
           skip-existing: true
 
   publish-extras:
-    name: publish wirehawk-server, pytest-wirehawk
+    name: publish wirehawk-server, pytest-wirehawk, wirehawk-plugin-snitun
     if: github.event_name == 'release'
     needs: [version, publish-base]
     runs-on: ubuntu-latest

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -181,3 +182,127 @@ def test_release_drafter_config_matches_v8():
     assert "disable-" not in workflow
     assert 'change-template: "- $CHANGE_TITLE ($CHANGE_REFERENCE) @$CHANGE_AUTHOR"' in config
     assert "- type: pre-exclude\n    when:\n      label: skip-changelog\n" in config
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SNITUN = "plugin_connector/snitun"
+
+
+def test_plugins_are_versioned_with_the_other_distributions():
+    assert ROOT / SNITUN / "pyproject.toml" in _versioning.STATIC_PYPROJECTS
+    assert "wirehawk-plugin-snitun" in _versioning.INTERNAL_DISTS
+    # The plugin's name starts with the meta package's: each pin is read with its full name.
+    found = _versioning.PIN_RE.findall('"wirehawk-plugin-snitun==1", "wirehawk==2", "wirehawk-core==3"')
+    assert found == [("wirehawk-plugin-snitun", "1"), ("wirehawk", "2"), ("wirehawk-core", "3")]
+
+
+def _copy_of_the_versioned_files(tmp_path: Path) -> Path:
+    for path in (_versioning.VERSION_FILE, _versioning.VERSION_PY, *_versioning.ALL_PYPROJECTS):
+        target = tmp_path / path.relative_to(ROOT)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(path, target)
+    shutil.copytree(ROOT / "scripts", tmp_path / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
+    return tmp_path
+
+
+def _script(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([sys.executable, *args], check=False, cwd=root, capture_output=True, text=True, timeout=60)
+
+
+def test_bump_sets_the_plugin_and_every_pin_on_it(tmp_path):
+    root = _copy_of_the_versioned_files(tmp_path)
+    done = _script(root, "scripts/bump_version.py", "2026.12.19")
+    assert done.returncode == 0, done.stderr
+    plugin = (root / SNITUN / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "2026.12.19"' in plugin
+    assert 'dependencies = ["wirehawk-server==2026.12.19"]' in plugin
+    assert '"wirehawk-core==2026.12.19"]\nbuild-backend' in plugin  # the build requirement
+    meta = (root / "meta/pyproject.toml").read_text(encoding="utf-8")
+    assert 'snitun = ["wirehawk-plugin-snitun==2026.12.19"]' in meta
+    assert "0.0.0.dev0" not in plugin
+    assert _script(root, "scripts/check_version.py").returncode == 0
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "error"),
+    [
+        ('version = "0.0.0.dev0"', 'version = "0.0.1"', "version is '0.0.1', expected '0.0.0.dev0'"),
+        ("wirehawk-server==0.0.0.dev0", "wirehawk-server==0.0.1", "'wirehawk-server==0.0.1' pins 0.0.1"),
+        ("wirehawk-server==0.0.0.dev0", "wirehawk-server>=0.0.0.dev0", "must be an exact pin"),
+        ("wirehawk-core==0.0.0.dev0", "wirehawk-core==0.0.1", "'wirehawk-core==0.0.1' pins 0.0.1"),  # build-system
+        ("wirehawk-core==0.0.0.dev0", "wirehawk-core", "'wirehawk-core' must be an exact pin"),
+    ],
+)
+def test_check_covers_the_plugin(tmp_path, old, new, error):
+    root = _copy_of_the_versioned_files(tmp_path)
+    pyproject = root / SNITUN / "pyproject.toml"
+    text = pyproject.read_text(encoding="utf-8")
+    assert text.count(old) == 1
+    pyproject.write_text(text.replace(old, new), encoding="utf-8")
+    done = _script(root, "scripts/check_version.py")
+    assert done.returncode == 1
+    assert f"{SNITUN}/pyproject.toml: " in done.stderr and error in done.stderr
+
+
+PINNED_DEP = """
+set(WH_LIB_VERSION "{version}")
+set(WH_LIB_SHA256 "{sha256}")
+wh_dep_url(_u lib-${{WH_LIB_VERSION}}.tar.gz
+  https://github.com/o/lib/archive/refs/tags/v${{WH_LIB_VERSION}}.tar.gz ${{WH_LIB_SHA256}})
+"""
+STUB = "no release: wirehawk-plugin-x is still the packaging stub (plugin_connector/x/wirehawk/plugins/x/STUB exists)"
+UNPINNED = "no release: wirehawk-plugin-x: plugin_connector/x/cmake/Deps.cmake: LIB: not pinned yet (empty: {})"
+
+
+@pytest.mark.parametrize(
+    ("stub", "version", "sha256", "expected"),
+    [
+        (True, "", "", [STUB, UNPINNED.format("WH_LIB_VERSION, WH_LIB_SHA256")]),
+        (True, "1.0.0", "00", [STUB]),
+        (False, "", "", [UNPINNED.format("WH_LIB_VERSION, WH_LIB_SHA256")]),
+        (False, "1.0.0", "", [UNPINNED.format("WH_LIB_SHA256")]),
+        (False, "", "00", [UNPINNED.format("WH_LIB_VERSION")]),
+        (False, "1.0.0", "00", []),
+    ],
+)
+def test_plugin_release_blockers(monkeypatch, tmp_path, stub, version, sha256, expected):
+    plugin = _versioning.Plugin(
+        name="x", dist="wirehawk-plugin-x", deps_cmake="cmake/Deps.cmake", stub_marker="wirehawk/plugins/x/STUB"
+    )
+    monkeypatch.setattr(_versioning, "ROOT", tmp_path)
+    monkeypatch.setattr(check_version, "PLUGINS", (plugin,))
+    (plugin.folder / "cmake").mkdir(parents=True)
+    (plugin.folder / "cmake/Deps.cmake").write_text(PINNED_DEP.format(version=version, sha256=sha256), encoding="utf-8")
+    if stub:
+        marker = plugin.folder / plugin.stub_marker
+        marker.parent.mkdir(parents=True)
+        marker.touch()
+    assert check_version.plugin_release_blockers() == expected
+
+
+def test_a_release_is_refused_while_a_plugin_blocks_it(monkeypatch):
+    """Only ``--release`` asks; the ordinary check in CI passes with a stub in the tree."""
+    monkeypatch.setattr(check_version, "read_version", lambda: "2026.12.19")
+    monkeypatch.setattr(check_version, "raw_release_tags", lambda: [])
+    monkeypatch.setattr(check_version, "plugin_release_blockers", lambda: ["no release: reason"])
+    version_only = [e for e in check_version.check() if "expected '2026.12.19'" not in e and "pins 0.0.0.dev0" not in e]
+    assert version_only == []
+    assert "no release: reason" in check_version.check("2026.12.19", release=True)
+
+
+def test_every_plugin_has_its_files():
+    for plugin in _versioning.PLUGINS:
+        assert plugin.pyproject.is_file()
+        assert (plugin.folder / plugin.deps_cmake).is_file()
+        # The marker is inside the package, so wheels and sdists of a stub carry it (wheels.yml looks for it).
+        assert plugin.stub_marker == f"wirehawk/plugins/{plugin.name}/STUB"
+
+
+def test_release_workflow_counts_every_distribution():
+    workflow = (ROOT / ".github/workflows/wheels.yml").read_text(encoding="utf-8")
+    checks, split = workflow.split("      - name: Split uploads\n")
+    assert f"""[ "$(find dist -name '*.tar.gz' | wc -l)" -eq {len(_versioning.ALL_PYPROJECTS)} ]""" in checks
+    assert "(^|/)STUB$" in checks
+    for dist in _versioning.INTERNAL_DISTS:
+        built = "wirehawk-" if dist == "wirehawk" else dist.replace("-", "_") + "-"  # file names use underscores
+        assert f" dist/{built}* " in split, dist

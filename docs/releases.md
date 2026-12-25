@@ -1,18 +1,23 @@
 # Versioning and releases
 
-All five distributions are released together with one
+All six distributions are released together with one
 [CalVer](https://calver.org/) version, `YYYY.M.D` without zero padding: the
 UTC release date, e.g. `2026.12.19`. A further release on the same day adds a
 fourth number, `YYYY.M.D.PATCH` (`2026.12.19.1`, `2026.12.19.2`, ...). Betas
 append `bN` (`2026.12.19b1`). All of these are valid PEP 440 versions and sort
 correctly on PyPI. The distributions pin each other exactly
 (`wirehawk-client` requires `wirehawk-core==` the same version, and so on).
+The sixth is the connector plugin `wirehawk-plugin-snitun`
+(`plugin_connector/snitun`): it requires `wirehawk-server==` the same version,
+and has `wirehawk-core==` that version as a build requirement, for the header
+it compiles against.
 
 The version committed to the repository is the placeholder `0.0.0.dev0`:
 the real version only ever comes from the release tag. The root `VERSION` file
 is the single source; `scripts/bump_version.py` writes it into
 `core/python/wirehawk/_version.py` (read by scikit-build-core at build time),
-the pure-Python `pyproject.toml` files and the exact pins, and
+the `pyproject.toml` files of the pure-Python distributions and of the plugin,
+and the exact pins, and
 `scripts/check_version.py` (run in CI) fails if any location disagrees.
 
 Cutting a release:
@@ -35,11 +40,30 @@ Cutting a release:
    than every earlier release tag, writes it into every package in each build
    job (not committed), builds the `wirehawk-core` wheels with cibuildwheel
    (running the test suite against each), the sdists and pure-Python wheels,
-   and uploads them to PyPI with trusted publishing (environment `pypi`).
+   then the `wirehawk-plugin-snitun` wheels against the core and server wheels
+   of the same run, and uploads everything to PyPI with trusted publishing
+   (environment `pypi`).
    Running it again for the same tag is fine, but a version has only one tag:
    if `v2026.12.19` (the historical spelling) exists, `2026.12.19` is
    rejected, and the other way around.
    Manual runs of that workflow build `0.0.0.dev0` artefacts and never upload.
+
+A release is refused, before anything is built, while a connector plugin
+cannot be published: its packaging stub is still in the tree
+(`plugin_connector/<name>/wirehawk/plugins/<name>/STUB`), or a native
+dependency in `plugin_connector/<name>/cmake/` has no version or no SHA-256.
+`python scripts/check_version.py --release` reports both. The plugins have no
+release of their own and the `wirehawk` package has an extra for each, so
+the other distributions are not released without them.
+
+## The plugin's wheels
+
+`wirehawk-plugin-snitun` has one wheel per platform, tagged `cp312-abi3`: its
+binding uses CPython's limited C API, so the wheel built with CPython 3.12
+serves every later version, and the workflow tests it with each. Every
+distribution on PyPI needs its own trusted publisher; for this one it is the
+repository `social-home-io/wirehawk`, workflow `wheels.yml`, environment
+`pypi`, the same as for the others.
 
 Setting a version by hand (local builds; not to be committed):
 

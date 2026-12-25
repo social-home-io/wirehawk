@@ -37,7 +37,7 @@ jobs:
       - run: ruff check .
       - run: ruff format --check .
       - name: mypy
-        run: mypy -p wirehawk.client -p wirehawk.web -p wirehawk.http -p wirehawk.tls -p wirehawk.websocket -p wirehawk.testing
+        run: mypy -p wirehawk.client -p wirehawk.web -p wirehawk.http -p wirehawk.tls -p wirehawk.websocket -p wirehawk.testing -p wirehawk.plugins
       - name: mypy (typing checks of the public API)
         run: mypy tests/typing
 
@@ -157,9 +157,13 @@ jobs:
           # Everything in core/ counts unless excluded here, so new native
           # directories are covered. --no-renames lists a file moved out of
           # core/ as deleted. nanobind is compiled into the extension.
+          # The native side of the connector plugins counts too: the macOS job
+          # is the only one that builds them there.
           # An unknown base (after a force push) makes git fail: run the jobs then.
-          if git diff --quiet --no-renames "$BASE" HEAD -- core \
-              ':!core/python' ':!core/*.md' ':!core/LICENSE' ':!core/pyproject.toml' &&
+          if git diff --quiet --no-renames "$BASE" HEAD -- core plugin_connector \
+              ':!core/python' ':!core/*.md' ':!core/LICENSE' ':!core/pyproject.toml' \
+              ':!plugin_connector/*.md' ':!plugin_connector/*.py' ':!plugin_connector/*.pyi' \
+              ':!plugin_connector/*/LICENSE' ':!plugin_connector/*/pyproject.toml' &&
             git diff --quiet --no-renames -G'^nanobind' "$BASE" HEAD -- requirements-dev.txt
           then changed=false; else changed=true; fi
           echo "changed=$changed" | tee -a "$GITHUB_OUTPUT"
@@ -220,6 +224,7 @@ jobs:
           PYTHONMALLOC: malloc
         run: |
           ln -sf "$PWD"/core/build/asan/_core*.so core/python/wirehawk/
+          # No connector plugin here: it isn't built with the sanitizers, and its tests skip.
           export PYTHONPATH="$PWD/core/python:$PWD/client:$PWD/server:$PWD/pytest-plugin"
           export LD_PRELOAD="$(gcc -print-file-name=libasan.so) $(gcc -print-file-name=libubsan.so)"
           python -m pytest -q

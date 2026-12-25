@@ -19,7 +19,13 @@ is derived from it by ``scripts/bump_version.py`` and verified in CI by
 * ``version = "..."`` in the [project] table of the pure-Python distributions
   (client, server, pytest-plugin, meta). They are static because their exact
   ``==`` pins on each other cannot be dynamic with plain hatchling;
-* every exact pin between the distributions (``wirehawk-core==X`` ...).
+* the same line in the connector plugins (``plugin_connector/<name>``), which
+  are released with the other distributions;
+* every exact pin between the distributions (``wirehawk-core==X`` ...), in
+  dependencies, extras and build requirements.
+
+A connector plugin can block every release: see ``PLUGINS`` below and
+``plugin_release_blockers()`` in ``check_version.py``.
 """
 
 from __future__ import annotations
@@ -27,17 +33,57 @@ from __future__ import annotations
 import datetime as dt
 import re
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 VERSION_FILE = ROOT / "VERSION"
 VERSION_PY = ROOT / "core" / "python" / "wirehawk" / "_version.py"
 CORE_PYPROJECT = ROOT / "core" / "pyproject.toml"
-STATIC_PYPROJECTS = [ROOT / d / "pyproject.toml" for d in ("client", "server", "pytest-plugin", "meta")]
+
+
+@dataclass(frozen=True, slots=True)
+class Plugin:
+    """A connector plugin released from this repository (``plugin_connector/<name>``)."""
+
+    name: str  # the folder, and the last part of wirehawk.plugins.<name>
+    dist: str  # the distribution
+    deps_cmake: str  # in the folder: its pinned native dependencies (check_native_deps.py)
+    stub_marker: str  # in the folder: exists while the plugin is a packaging stub
+
+    @property
+    def folder(self) -> Path:
+        return ROOT / "plugin_connector" / self.name
+
+    @property
+    def pyproject(self) -> Path:
+        return self.folder / "pyproject.toml"
+
+
+PLUGINS = (
+    Plugin(
+        name="snitun",
+        dist="wirehawk-plugin-snitun",
+        deps_cmake="cmake/SnitunDeps.cmake",
+        stub_marker="wirehawk/plugins/snitun/STUB",
+    ),
+)
+
+STATIC_PYPROJECTS = [
+    *(ROOT / d / "pyproject.toml" for d in ("client", "server", "pytest-plugin", "meta")),
+    *(p.pyproject for p in PLUGINS),
+]
 ALL_PYPROJECTS = [CORE_PYPROJECT, *STATIC_PYPROJECTS]
 
 # Distributions released in lockstep; requirements on them must be exact pins.
-INTERNAL_DISTS = ("wirehawk-core", "wirehawk-client", "wirehawk-server", "pytest-wirehawk", "wirehawk")
+INTERNAL_DISTS = (
+    "wirehawk-core",
+    "wirehawk-client",
+    "wirehawk-server",
+    "pytest-wirehawk",
+    *(p.dist for p in PLUGINS),
+    "wirehawk",
+)
 
 # The committed development placeholder: valid PEP 440, never a release.
 DEV_PLACEHOLDER = "0.0.0.dev0"

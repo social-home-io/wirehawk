@@ -7,7 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
-from check_native_deps import DEPS_CMAKE, parse_cmake
+from check_native_deps import ALL_DEPS_CMAKE, DEPS_CMAKE, PLUGIN_DEPS_CMAKE, ROOT, parse_all, parse_cmake
 
 
 def test_every_pin_parses() -> None:
@@ -49,3 +49,38 @@ def test_third_party_notices_match_native_pins() -> None:
     for dep in deps:
         url = "https://think-async.com/Asio/" if dep.key == "ASIO" else f"https://github.com/{dep.repo}"
         assert f"]({url}) | {dep.version} |" in notices
+
+
+PINNED = """
+set(WH_BAZ_VERSION "1.2.3")
+set(WH_BAZ_SHA256 "00")
+wh_dep_url(_u baz-${WH_BAZ_VERSION}.tar.gz
+  https://github.com/o/baz/archive/refs/tags/v${WH_BAZ_VERSION}.tar.gz ${WH_BAZ_SHA256})
+"""
+
+
+def test_quoted_pin_parses() -> None:
+    deps, errors = parse_cmake(PINNED)
+    assert errors == []
+    assert [(d.key, d.version, d.repo) for d in deps] == [("BAZ", "1.2.3", "o/baz")]
+
+
+def test_empty_pin_is_an_error() -> None:
+    """A pin that is still to be filled in is reported, whichever half is missing."""
+    both = PINNED.replace('"1.2.3"', '""').replace('"00"', '""')
+    assert parse_cmake(both) == ([], ["BAZ: not pinned yet (empty: WH_BAZ_VERSION, WH_BAZ_SHA256)"])
+    assert parse_cmake(PINNED.replace('"1.2.3"', '""')) == ([], ["BAZ: not pinned yet (empty: WH_BAZ_VERSION)"])
+    assert parse_cmake(PINNED.replace('"00"', '""')) == ([], ["BAZ: not pinned yet (empty: WH_BAZ_SHA256)"])
+
+
+def test_plugin_pins_are_read_with_the_core() -> None:
+    assert [DEPS_CMAKE, *PLUGIN_DEPS_CMAKE] == ALL_DEPS_CMAKE
+    deps, errors = parse_all()
+    assert {d.source for d in deps} >= {"core/cmake/WirehawkDeps.cmake"}
+    for path in PLUGIN_DEPS_CMAKE:
+        source = path.relative_to(ROOT).as_posix()
+        found, problems = parse_cmake(path.read_text(encoding="utf-8"))
+        # Complete, or not filled in yet: nothing else may be wrong with a plugin's pins.
+        assert all("not pinned yet" in p for p in problems), problems
+        assert [d.key for d in deps if d.source == source] == [d.key for d in found]
+        assert [e for e in errors if e.startswith(source)] == [f"{source}: {p}" for p in problems]

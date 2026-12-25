@@ -14,13 +14,18 @@ pip install wirehawk-server
 
 # pytest fixtures and client mocking
 pip install pytest-wirehawk
+
+# server with the SniTun connector plugin
+pip install "wirehawk[server,snitun]"
 ```
 
 Python 3.12+ · Linux (x86_64, aarch64, glibc and musl), macOS (arm64). Windows is not supported yet.
 `wirehawk-core` ships one binary wheel per CPython version (3.12–3.15)
 and platform (manylinux_2_28, musllinux_1_2, macOS 11+); there is no
-abi3 wheel, and free-threaded builds are not shipped yet. The other packages
-are pure Python. All five are released together with the same version.
+abi3 wheel, and free-threaded builds are not shipped yet.
+`wirehawk-plugin-snitun` ships one abi3 wheel per platform, for CPython 3.12
+and every later version. The other packages
+are pure Python. All six are released together with the same version.
 
 (file-streaming)=
 ## File streaming
@@ -51,6 +56,7 @@ closing the file while a transfer is active.
 | `wirehawk-server` | `wirehawk.web` |
 | `wirehawk` | core + client; `wirehawk[server]` adds the server |
 | `pytest-wirehawk` | `wirehawk.testing`: pytest fixtures, test server/client, client mocking |
+| `wirehawk-plugin-snitun` | `wirehawk.plugins.snitun`: SniTun connector plugin for the server; `wirehawk[snitun]` adds it |
 
 ## License
 
