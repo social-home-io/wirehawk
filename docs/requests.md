@@ -200,6 +200,10 @@ async def blob(request: AsyncRequest) -> StreamResponse:
     return resp
 ```
 
+To learn that the client dropped the request, see
+[client disconnects](client-disconnects): `request.disconnected`, and
+cancellation of `async def` handlers.
+
 ## Typed state keys
 
 Shared application state lives in `app.state` (a `dict`) and per-request

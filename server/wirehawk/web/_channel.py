@@ -80,6 +80,7 @@ class AsyncChannel:
         "released",
         "response",
         "scope",
+        "watched",
     )
 
     is_async = True
@@ -106,6 +107,9 @@ class AsyncChannel:
         self.prepare_state: tuple[Any, int] | None = None
         #: The response whose head was sent (see response.py): the access log reports it.
         self.response: Any = None
+        #: Where the dispatcher keeps this exchange's task, to cancel it if the client goes away
+        #: (``ClientDisconnect.CANCEL``); None: it doesn't.
+        self.watched: dict[_core.Exchange, asyncio.Task[None]] | None = None
 
     @property
     def exchange(self) -> _core.Exchange:
@@ -276,6 +280,8 @@ class SyncChannel:
     )
 
     is_async = False
+    #: Only the task of an async request is cancelled when the client goes away (see AsyncChannel).
+    watched: None = None
 
     def __init__(self, ex: _core.Exchange, parent: AsyncChannel | None = None) -> None:
         self._ex = ex

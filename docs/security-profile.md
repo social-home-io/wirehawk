@@ -51,6 +51,7 @@ The profile can't know your proxies, users or sites, so it doesn't guess:
 | [Unix domain sockets](unix-listeners) | None is opened; one you start is owner-only (`0o600`) | `start_unix_listener()`, `request.listener` |
 | [Adopted connections](adopted-listeners) | None is taken; the address you declare for one is believed | `start_adopted_listener()`, `adopt_connection(..., remote_address=...)` |
 | [Login limits and bans](login-protection) | **Guesses are not limited** | `Application(login_protection=LoginProtection(...))` with [`identify`](limiting-guesses) or `request.login_attempt()` |
+| [Cancelling on disconnect](client-disconnects) | A handler runs to its end after its client left | `client_disconnect=ClientDisconnect.CANCEL`, once the handlers shield the steps they must finish |
 | [Logins by WebSocket message](websocket-login) | A stranger may send messages up to `websocket.max_message_size`, for as long as it likes | A deadline and a small `max_message_size` in the handler, `ws.set_max_message_size()` after the login |
 
 The profile also leaves every route at the default `AuthPolicy.REQUIRED` and adds no
@@ -99,6 +100,15 @@ it. Declare the address that the component which accepted the client reports, an
 don't put it in `trusted_proxies` unless that peer really is a proxy of yours. If a
 tunnel delivers the clients' TLS streams, set `AdoptedListenConfig.tls`, so the
 server ends TLS itself and `request.secure` is true for them.
+
+The profile keeps `client_disconnect` at `ClientDisconnect.CONTINUE`. Cancelling
+frees what a handler holds as soon as its client leaves, which helps against
+clients that start expensive requests and drop them. But it is only safe if no
+`async def` handler can be left half done: a cancelled handler stops wherever it
+waits, and any client can cause that at will. Only your application knows whether
+its handlers [shield what they must finish](client-disconnects). The limits of
+the profile (connections per client, body size, timeouts) bound abandoned
+requests either way.
 
 The profile doesn't require [signed links](signed-links.md) anywhere: only your
 application knows which routes need one, which key signs them and how long they last.

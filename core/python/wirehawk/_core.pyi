@@ -729,8 +729,18 @@ class WorkerPool:
 
     def stop(self) -> None: ...
 
+class DisconnectHook:
+    """
+    Calls `callback(exchange)` on the bridge's loop when the client of an exchange went away before its response was handed over (Server(on_disconnect=...)). The callback must not refer to the server: Python's garbage collector can't see through this.
+    """
+
+    def __init__(self, bridge: Bridge, callback: Callable[[Exchange], object]) -> None: ...
+
 class Server:
-    def __init__(self, engine: Engine, config: ServerConfig, handler: Callable[[Exchange], object], bridge: Bridge | None, workers: int = 0) -> None: ...
+    def __init__(self, engine: Engine, config: ServerConfig, handler: Callable[[Exchange], object], bridge: Bridge | None, workers: int = 0, on_disconnect: DisconnectHook | None = None) -> None:
+        """
+        With `on_disconnect` (and a bridge), every exchange is watched from its dispatch on.
+        """
 
     def listen(self, addresses: Sequence[str], port: int, tls: TlsContext | None, reuse_port: bool = False, backlog: int = 1024, http3: bool = False, quic_tls: TlsContext | None = None, ipv6_only: bool = False) -> tuple[int, list[str]]: ...
 
@@ -846,6 +856,12 @@ class Exchange:
 
     @property
     def tls(self, /) -> TlsInfo | None: ...
+
+    @property
+    def disconnected(self) -> bool:
+        """
+        Whether the client went away before the response was handed over completely (or a WebSocket accepted, or the exchange aborted). Unless the server watches every exchange, the first read starts watching and answers False.
+        """
 
     @property
     def response_claimed(self) -> bool:

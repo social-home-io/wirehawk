@@ -91,11 +91,23 @@ struct PendingDispatch {
   ExPtr ex;
 };
 
+// Tells the dispatcher of exchanges whose client went away (Exchange::on_disconnect), through the queue that
+// also brings it the exchanges. One per server: an exchange only shares `state`, so that the I/O thread that
+// drops it has nothing of Python's to release (which takes the GIL).
+struct DisconnectHook {
+  struct State {
+    std::shared_ptr<wh::CompletionQueue> loop;  // of the bridge
+    PyRef callback;
+  };
+  std::shared_ptr<const State> state;
+};
+
 class PyServer {
  public:
   PyServer(std::shared_ptr<wh::Engine> engine, wh::ServerConfig cfg, nb::object handler,
-           std::shared_ptr<Bridge> bridge, unsigned workers)
+           std::shared_ptr<Bridge> bridge, unsigned workers, const DisconnectHook* on_disconnect)
       : bridge_(std::move(bridge)), handler_(ref(handler)) {
+    if (on_disconnect && !bridge_) throw nb::value_error("on_disconnect requires a bridge");
     // Weak: a WebSocket or request that the application keeps holds the native
     // server, and that would hold the application, in a cycle that Python's
     // garbage collector can't see. This object goes when the server has stopped.
@@ -103,14 +115,21 @@ class PyServer {
     wh::RequestHandler native;
     if (bridge_) {
       auto b = bridge_;
-      native = [b, weak](ExPtr ex) {
+      auto gone = on_disconnect ? on_disconnect->state : nullptr;
+      native = [b, weak, gone](ExPtr ex) {
         auto h = weak.lock();
         if (!h) return ex->abort();  // the server object is gone
-        auto pd = std::make_shared<PendingDispatch>(std::move(ex));
+        auto pd = std::make_shared<PendingDispatch>(ex);
         b->post([h = std::move(h), pd] {
           ExPtr e = std::move(pd->ex);
           call_handler(h, e, "wirehawk handler");
         });
+        // Watched from here on, without another trip to this thread. After the post: the same queue
+        // carries both, so the dispatcher knows the exchange before it hears that its client left.
+        if (gone)
+          ex->on_disconnect([gone](const ExPtr& lost) {
+            gone->loop->push([gone, lost] { gone->callback->get()(nb::cast(lost)); });
+          });
       };
     } else {
       check_running();
@@ -532,13 +551,25 @@ void init_server(nb::module_& m) {
         p.stop();
       });
 
+  nb::class_<DisconnectHook>(m, "DisconnectHook",
+                             "Calls `callback(exchange)` on the bridge's loop when the client of an exchange went "
+                             "away before its response was handed over (Server(on_disconnect=...)). The callback "
+                             "must not refer to the server: Python's garbage collector can't see through this.")
+      .def("__init__", [](DisconnectHook* self, const Bridge& bridge, nb::callable callback) {
+        new (self) DisconnectHook{
+            std::make_shared<DisconnectHook::State>(DisconnectHook::State{bridge.queue(), ref(callback)})};
+      }, nb::arg("bridge"), nb::arg("callback"),
+         nb::sig("def __init__(self, bridge: Bridge, callback: collections.abc.Callable[[Exchange], object]) -> None"));
+
   nb::class_<PyServer>(m, "Server")
-      .def(nb::init<std::shared_ptr<wh::Engine>, wh::ServerConfig, nb::object, std::shared_ptr<Bridge>, unsigned>(),
+      .def(nb::init<std::shared_ptr<wh::Engine>, wh::ServerConfig, nb::object, std::shared_ptr<Bridge>, unsigned,
+                    const DisconnectHook*>(),
            nb::arg("engine"), nb::arg("config"), nb::arg("handler"), nb::arg("bridge").none(),
-           nb::arg("workers") = 0,
+           nb::arg("workers") = 0, nb::arg("on_disconnect").none() = nb::none(),
            nb::sig("def __init__(self, engine: Engine, config: ServerConfig, "
                    "handler: collections.abc.Callable[[Exchange], object], bridge: Bridge | None, "
-                   "workers: int = 0) -> None"))
+                   "workers: int = 0, on_disconnect: DisconnectHook | None = None) -> None"),
+           "With `on_disconnect` (and a bridge), every exchange is watched from its dispatch on.")
       .def("listen", &PyServer::listen, nb::arg("addresses"), nb::arg("port"), nb::arg("tls").none(),
            nb::arg("reuse_port") = false, nb::arg("backlog") = 1024, nb::arg("http3") = false,
            nb::arg("quic_tls").none() = nb::none(), nb::arg("ipv6_only") = false)
@@ -635,6 +666,10 @@ void init_server(nb::module_& m) {
         if (!e.peer.tls) return nb::none();
         return nb::cast(*e.peer.tls);
       }, nb::for_getter(nb::sig("def tls(self, /) -> TlsInfo | None")))
+      .def_prop_ro("disconnected", [](wh::Exchange& e) { return e.disconnected(); },
+                   "Whether the client went away before the response was handed over completely (or a WebSocket "
+                   "accepted, or the exchange aborted). Unless the server watches every exchange, the first "
+                   "read starts watching and answers False.")
       .def_prop_ro("response_claimed", &wh::Exchange::response_claimed,
                    "A response (or WebSocket) was accepted for sending. One with an invalid head never is.")
       .def("respond", [](ExPtr ex, int status, nb::handle headers, nb::handle body,

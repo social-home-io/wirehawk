@@ -544,6 +544,34 @@ class Request:
         return self._channel.aborted
 
     @property
+    def disconnected(self) -> bool:
+        """Whether the client went away before the response was handed over. Never blocks; for both forms.
+
+        ``True`` once the request's connection or stream ended (closed or
+        reset by the client, lost, or closed by the server) while the handler
+        still owed the response. It stays ``False`` once the complete response
+        was handed over (a ``Response`` returned, ``write_eof()`` called, a
+        file or proxied response started), a WebSocket was accepted (which
+        reports its own end) or the request was aborted: what happens to the
+        connection after that is no news.
+
+        A request is watched from the first time this is read, so that read
+        answers ``False`` even if the client is gone already: ask again, as a
+        loop does. With ``ServerConfig(client_disconnect=ClientDisconnect.CANCEL)``
+        and an event loop (``ExecutionMode.AUTO``) every request is watched
+        from the start. A ``def`` handler, which can't be cancelled, polls it:
+
+        >>> def events(request: SyncRequest) -> Response:
+        ...     while not request.disconnected:
+        ...         if (item := queue.get(timeout=1)) is not None:
+        ...             return json_response(item)
+        ...     return Response(status=204)  # discarded: nobody is left to read it
+
+        What HTTP/1.1 can't tell is described in the server guide ("Client disconnects").
+        """
+        return self._channel.exchange.disconnected
+
+    @property
     def is_websocket(self) -> bool:
         return WebSocketHandshake.is_request(self)
 

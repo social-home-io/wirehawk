@@ -21,6 +21,7 @@ void Exchange::respond(int status, Headers headers, Payload body, DoneCb done, b
       if (done) done(closed_error());
       return;
     }
+    self->response_over();
     self->do_respond(status, std::move(headers), std::move(body), std::move(done), notify_head);
   });
 }
@@ -51,6 +52,7 @@ void Exchange::finish(Headers trailers, DoneCb done) {
       if (done) done(closed_error());
       return;
     }
+    self->response_over();
     self->do_finish(std::move(trailers), std::move(done));
   });
 }
@@ -62,6 +64,7 @@ void Exchange::respond_file(int status, Headers headers, std::shared_ptr<FileBod
       if (done) done(closed_error());
       return;
     }
+    self->response_over();
     self->do_respond_file(status, std::move(headers), std::move(file), std::move(done));
   });
 }
@@ -79,6 +82,7 @@ void Exchange::run_on_io(std::function<void()> f) {
 void Exchange::abort(bool connection) {
   on_io([self = shared_from_this(), connection](bool live) {
     if (!live) return;
+    self->response_over();
     if (self->attached())
       self->do_abort(connection);
     else
@@ -92,6 +96,7 @@ void Exchange::accept_websocket(Headers headers, WsOptions opts, WsCb cb) {
       cb(nullptr, closed_error());
       return;
     }
+    self->response_over();
     self->do_accept_websocket(std::move(headers), opts, std::move(cb));
   });
 }
@@ -111,7 +116,51 @@ void Exchange::watch_peer(std::function<void()> lost) {
 }
 
 void Exchange::peer_lost() {
+  if (!gone_watched_) {
+    if (auto lost = std::exchange(lost_, {})) lost();
+    return;
+  }
+  auto keep = shared_from_this();  // `lost` may drop the caller's reference
+  // All of it before `lost` runs: a relay aborts the exchange there, which is no answer of the
+  // application's, and that comes back here.
+  gone_watched_ = false;
+  auto gone = std::exchange(on_gone_, {});
+  const bool over = response_over_.load(std::memory_order_relaxed);
   if (auto lost = std::exchange(lost_, {})) lost();
+  if (over) return;  // complete, upgraded or aborted: no loss
+  gone_.store(true, std::memory_order_release);
+  if (gone) gone(keep);
+}
+
+bool Exchange::disconnected() {
+  if (!gone_asked_.test_and_set(std::memory_order_relaxed)) watch_gone({});
+  return gone_.load(std::memory_order_acquire);
+}
+
+void Exchange::on_disconnect(GoneCb gone) {
+  gone_asked_.test_and_set(std::memory_order_relaxed);
+  watch_gone(std::move(gone));
+}
+
+void Exchange::watch_gone(GoneCb gone) {
+  on_io([self = shared_from_this(), gone = std::move(gone)](bool live) mutable {
+    if (self->gone_.load(std::memory_order_acquire)) {
+      if (gone) gone(self);
+      return;
+    }
+    if (self->response_over_.load(std::memory_order_relaxed)) return;
+    if (!live) {  // the server was stopped and released: nobody is left to answer
+      self->gone_.store(true, std::memory_order_release);
+      if (gone) gone(self);
+      return;
+    }
+    self->gone_watched_ = true;
+    if (gone) self->on_gone_ = std::move(gone);
+    if (self->attached())
+      self->on_watch_peer();
+    else
+      self->peer_lost();
+  });
 }
 
 void Exchange::read_body(ChunkCb cb) {
@@ -247,7 +296,7 @@ void Exchange::release_body(Error why) {
 void Exchange::pump() {
   // A reader usually asks for the next chunk from inside its callback; the
   // loop below serves it instead of recursing once per queued chunk.
-  if (lost_ && !attached()) {
+  if (peer_watched() && !attached()) {
     auto self = shared_from_this();  // the callback may drop the last reference
     peer_lost();
   }

@@ -80,6 +80,11 @@ without a traceback. The same goes for an exception group, as
 as an outgoing request of the handler, is logged as an error and answered with
 500 as usual.
 
+With [`ClientDisconnect.CANCEL`](client-disconnects), a handler that is cancelled
+because its client left is one DEBUG line, `Cancelled GET /join/{token}: the
+client disconnected`, and `aborted` in the access log. A handler that shutdown
+cancels has no such line.
+
 Neither is a client that stops sending in the middle of the body: a
 `ReadTimeout` of the handler's own body read is
 [answered with 408](timeouts), which only the access log shows. If the

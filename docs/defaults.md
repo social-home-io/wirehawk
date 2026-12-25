@@ -26,7 +26,9 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   server hold at most 16 of them (`HTTP1Config.max_pipelined`), and the next
   request waits while a file or more than 64 KiB is still to be written;
   `repr(request)` and the access log leave out the query, which often holds
-  secrets.
+  secrets. A handler is not cancelled when its client disconnects, so no step of
+  it is cut short; [`ClientDisconnect.CANCEL`](client-disconnects) changes that
+  for `async def` handlers.
 * **Server configuration** that could not work, or would silently not apply, is
   refused with a `ValueError` when it is made: timeouts that are not finite, a
   [listener without an HTTP version](http-versions), certificate pins on a

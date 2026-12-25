@@ -119,6 +119,7 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   using DoneCb = std::function<void(Error)>;
   using ChunkCb = std::function<void(Payload chunk, bool eof, Error err)>;
   using WsCb = std::function<void(std::shared_ptr<WebSocket>, Error)>;
+  using GoneCb = std::function<void(const std::shared_ptr<Exchange>&)>;
 
   // Received body bytes are sealed into one chunk at this size (or when a
   // reader takes them): many tiny DATA frames must not become many heap
@@ -169,6 +170,22 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   // counts as gone. Replaces the former watcher. May also run after the
   // response was completed.
   void watch_peer(std::function<void()> lost);
+  // ---- the client went away, for the application; thread-safe. Next to
+  // watch_peer(), which stays the proxy's: neither replaces the other.
+  //
+  // "Gone" is: the exchange left its connection or stream (as for
+  // watch_peer(), with its limits on HTTP/1.x) before the application handed
+  // the complete response over (respond, respond_file, finish), accepted a
+  // WebSocket or aborted the exchange. After that nothing is reported: the
+  // end of a complete response is no loss, and a WebSocket reports its own.
+  //
+  // Whether that happened. The first call starts watching and so answers
+  // false; a client that was gone before it shows in a later call.
+  bool disconnected();
+  // Also call `gone` once (on the I/O thread) when it happens, at once if it
+  // already did. Replaces a former callback. Never called for an exchange
+  // whose response is over, and dropped with the exchange.
+  void on_disconnect(GoneCb gone);
   virtual const char* http_version() const noexcept = 0;
   // False once the connection/stream carrying the exchange is gone (I/O thread).
   virtual bool attached() const noexcept = 0;
@@ -214,7 +231,7 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   // Protocol side, before dispatch: the server-wide default cap.
   void init_body_limit(uint64_t n) noexcept { body_limit_.store(n, std::memory_order_relaxed); }
 
-  bool peer_watched() const noexcept { return static_cast<bool>(lost_); }  // I/O thread
+  bool peer_watched() const noexcept { return lost_ || gone_watched_; }  // I/O thread
   void peer_lost();  // I/O thread, outside any protocol-library callback
 
   size_t body_queued() const noexcept { return queued_; }
@@ -291,6 +308,15 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   Error error_;
   ChunkCb waiter_;
   std::function<void()> lost_;  // watch_peer()
+  // disconnected() / on_disconnect()
+  void watch_gone(GoneCb gone);
+  // The application is done with the response: its client can't be lost any more.
+  void response_over() noexcept { response_over_.store(true, std::memory_order_relaxed); }
+  std::atomic_flag gone_asked_{};          // somebody started the watch
+  std::atomic<bool> gone_{false};
+  std::atomic<bool> response_over_{false};  // written on the I/O thread
+  bool gone_watched_ = false;              // I/O thread
+  GoneCb on_gone_;                         // I/O thread
   std::atomic<double> body_timeout_{0};
   std::atomic<double> write_timeout_{0};
   std::unique_ptr<Deadline> deadline_;

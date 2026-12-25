@@ -319,6 +319,11 @@ For an [adopted listener](adopted-listeners), pass
 `listener=Listener(kind=ListenerKind.ADOPTED, name="cloud")` and the address that
 `adopt_connection()` would be told as `remote=`.
 
+For code that asks whether its client left, pass `disconnected=True`:
+[`request.disconnected`](client-disconnects) is then `True` from the start. A
+mocked request has no connection, so nothing else changes it, and nothing
+cancels the code under test; cancel its task yourself to test that path.
+
 You can also pass an application, route parameters and a request body.
 
 ```python
