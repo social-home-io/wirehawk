@@ -77,7 +77,7 @@ uint16_t Transport::remote_port() {
 }
 
 std::string Transport::local_address() {
-  if (listener_) return {};  // a Unix domain socket or an adopted one: not an address of this server
+  if (unix_ || listener_) return {};  // a Unix domain socket or an adopted one: not an address of this host
   asio::error_code ec;
   auto ep = socket().local_endpoint(ec);
   return ec ? std::string() : ep.address().to_string();

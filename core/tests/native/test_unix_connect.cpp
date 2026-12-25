@@ -491,6 +491,8 @@ void test_pool_goes_to_the_socket() {
     server.join();
     ::close(fd);
   }
+  // The engine is deleted by a helper thread if an I/O thread of its own let go of it last.
+  for (int i = 0; i < 400 && open_fds() != before; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
   CHECK(open_fds() == before);
 }
 
