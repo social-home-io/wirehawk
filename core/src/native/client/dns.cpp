@@ -109,11 +109,7 @@ DnsAnswer to_answer(const ares_addrinfo* res) {
       const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(n->ai_addr);
       asio::ip::address_v6::bytes_type b;
       std::memcpy(b.data(), &sin6->sin6_addr, b.size());
-      auto v6 = asio::ip::address_v6(b, sin6->sin6_scope_id);
-      if (v6.is_v4_mapped())
-        addr = asio::ip::make_address_v4(asio::ip::v4_mapped, v6);
-      else
-        addr = v6;
+      addr = unmapped(asio::ip::address_v6(b, sin6->sin6_scope_id));
     } else {
       continue;
     }
@@ -664,9 +660,7 @@ std::shared_ptr<DnsWaiter> DnsResolver::resolve(const std::string& host, double 
     auto literal = asio::ip::make_address(host, ec);
     if (!ec) {
       DnsAnswer a;
-      if (literal.is_v6() && literal.to_v6().is_v4_mapped())
-        literal = asio::ip::make_address_v4(asio::ip::v4_mapped, literal.to_v6());
-      a.addresses.push_back(literal);
+      a.addresses.push_back(unmapped(literal));
       w->settle(std::move(a), {});
       return w;
     }

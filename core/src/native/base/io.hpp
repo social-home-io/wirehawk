@@ -21,6 +21,14 @@
 
 namespace wh {
 
+// An IPv4-mapped IPv6 address (what a dual-stack socket reports for an IPv4
+// peer) as the IPv4 address it stands for; any other as it is. What decides
+// about a peer by its address, or shows it, asks for this one.
+inline asio::ip::address unmapped(const asio::ip::address& a) {
+  if (a.is_v6() && a.to_v6().is_v4_mapped()) return asio::ip::make_address_v4(asio::ip::v4_mapped, a.to_v6());
+  return a;
+}
+
 // One event loop running on one OS thread. Every connection lives on exactly
 // one IoThread, so protocol state needs no locking.
 class Timer;

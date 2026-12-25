@@ -18,14 +18,6 @@
 
 namespace wh {
 
-// An IPv4-mapped IPv6 address (what a dual-stack socket reports for an IPv4
-// peer) as the IPv4 address it stands for; any other as it is. What decides
-// about a peer by its address asks for this one.
-inline asio::ip::address unmapped(const asio::ip::address& a) {
-  if (a.is_v6() && a.to_v6().is_v4_mapped()) return asio::ip::make_address_v4(asio::ip::v4_mapped, a.to_v6());
-  return a;
-}
-
 // Counts the open connections of each client: one IPv4 address, or one IPv6
 // network of `client_ipv6_prefix` bits. Thread-safe.
 class ClientLimiter : public std::enable_shared_from_this<ClientLimiter> {
