@@ -138,6 +138,21 @@ with 16 cores, Linux, CPython 3.14 and the default event loop, per message and s
   Checking that the bytes are UTF-8 costs 0.1 µs for 450 bytes and 4 µs for 64 KiB.
 - With `permessage-deflate` (`--deflate`) each socket compresses the message itself, which
   adds 30 to 50 µs per socket at 64 KiB to every case.
+
+## WebSocket echo
+
+For the round trip of a small message, which is what a request and its answer over a WebSocket
+cost, run
+
+```bash
+python benchmarks/websocket_echo_bench.py                    # async def and def handlers, 1 and 8 sockets
+python benchmarks/websocket_echo_bench.py --mode auto --sockets 1,8,64 --messages 100000
+```
+
+The server is a child process, and the script reports messages per second, the latency of a
+round trip and the CPU time of the server process per message (user and system, all threads).
+Each socket sends a 400-byte text message, waits for the echo and sends the next one, so one
+socket shows the latency and more sockets the throughput. Compare runs on the same machine only.
 - `--slow` shows what one client that doesn't read does to a broadcast of 64 KiB events. A
   loop that awaits every socket in turn reached the 30 others with 40 events and then waited:
   for ever without a `write_timeout`, and until it ended the slow socket with one. With a
