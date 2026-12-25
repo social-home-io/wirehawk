@@ -1304,13 +1304,20 @@ def test_fork_with_open_streams(form: str) -> None:
             stream.connection_lost(None)
             await server.stop()
 
+        def answered(stream):
+            got = b""
+            while not got.endswith(b"ok"):  # the head and the body may come one after the other
+                data = stream.read()
+                assert data, got
+                got += data
+
         def run_sync():
             server = SyncServer(app, config)
             server.start()
             listener = server.start_adopted_listener(AdoptedListenConfig(name="cloud"))
             stream = server.adopt_stream(listener, remote_address="203.0.113.7")
             stream.write(REQUEST)
-            assert b"ok" in stream.read()
+            answered(stream)
 
             def child():
                 stream.write_eof()
@@ -1319,7 +1326,7 @@ def test_fork_with_open_streams(form: str) -> None:
 
             forked(child, sys.exit)  # a normal exit: no hook may hang
             stream.write(REQUEST)
-            assert b"ok" in stream.read()
+            answered(stream)
             stream.close()
             server.stop()
 
