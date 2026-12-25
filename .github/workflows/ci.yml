@@ -58,7 +58,8 @@ jobs:
           python: ${{ matrix.python }}
       - name: Install nanobind (for the stubs, and tests/test_extension_symbols.py, which skips without it)
         if: ${{ matrix.os == 'ubuntu-latest' && matrix.python == '3.14' }}
-        run: pip install "$(grep -oE '^nanobind[^ #]*' requirements-dev.txt)"
+        run: |
+          pip install "$(grep -oE '^nanobind[^ #]*' requirements-dev.txt)"
       - name: Test
         if: ${{ !(matrix.os == 'ubuntu-latest' && matrix.python == '3.14') }}
         run: python -m pytest -q -n 4
