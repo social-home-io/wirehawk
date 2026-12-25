@@ -547,6 +547,13 @@ class ClientConfig:
 _CONFIG_FIELDS = frozenset(f.name for f in fields(ClientConfig))
 
 
+def _changed[T: (TLSConfig, RedirectConfig)](name: str, given: Mapping[str, Any], default: T, **changes: Any) -> T:
+    """The section ``name`` of ``given``, or ``default``, with what a short form changes."""
+    section: T = given.get(name, default)
+    check_type(name, section, _SECTIONS[name])  # before replace(), whose error names neither
+    return replace(section, **changes)
+
+
 def resolve_config(config: ClientConfig | None, overrides: Mapping[str, Any]) -> ClientConfig:
     """Merge keyword overrides (incl. requests-style shortcuts) into a config."""
     cfg = config or ClientConfig()
@@ -583,14 +590,13 @@ def resolve_config(config: ClientConfig | None, overrides: Mapping[str, Any]) ->
         elif key == "proxy":
             direct["proxy"] = ProxyConfig(value) if isinstance(value, str) else value
         elif key == "follow_redirects":
-            direct["redirects"] = replace(direct.get("redirects", cfg.redirects), follow=bool(value))
+            direct["redirects"] = _changed("redirects", direct, cfg.redirects, follow=bool(value))
         elif key == "max_redirects":
-            direct["redirects"] = replace(direct.get("redirects", cfg.redirects), max_redirects=int(value))
+            direct["redirects"] = _changed("redirects", direct, cfg.redirects, max_redirects=int(value))
         elif key in _CONFIG_FIELDS:
             direct[key] = value
         else:
             raise TypeError(f"unexpected client option: {key!r}")
     if tls_changes:
-        base_tls: TLSConfig = direct.get("tls", cfg.tls)
-        direct["tls"] = replace(base_tls, **tls_changes)
+        direct["tls"] = _changed("tls", direct, cfg.tls, **tls_changes)
     return replace(cfg, **direct)
