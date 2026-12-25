@@ -207,7 +207,8 @@ its socket until it ends, after the connect timeout at the latest. With
 Set transport options on the pool. Use `wirehawk.ConnectionPoolOptions` to
 type a dictionary of keyword arguments for the constructor. Clients inherit
 them unless you supply a full `ClientConfig`, in which case the transport
-settings must match. Conflicting TLS, proxy, protocol, local address, I/O
+settings must match. Conflicting TLS, proxy, protocol, local address,
+[Unix socket](client-unix-socket), I/O
 thread, connection limit or resolver settings raise `ValueError`. Resolvers
 and address filters must be identical or compare equal. For example, you can
 pass `guard.check` separately to the pool and to a client using the same
@@ -217,6 +218,109 @@ destination policies.
 `ConnectionPool(config)` takes only transport settings from the configuration.
 Credentials sent in request headers, cookies, base URLs, retries and timeouts
 belong to individual clients. Each client also keeps its own DNS cache and TTL.
+
+(client-unix-socket)=
+## Unix domain sockets
+
+`unix_path=` sends every connection of a client to one Unix domain socket: for a
+supervisor, a container runtime or a sidecar on the same machine. The URL still
+says `http://` or `https://`, a host and a path. Only where the connection goes
+changes.
+
+::::{tab-set}
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk.client import SyncClient
+
+with SyncClient(unix_path="/run/supervisor/api.sock", base_url="http://supervisor") as client:
+    info = client.get("/info").json()
+    with client.stream("GET", "/logs/follow") as response:
+        for line in response.iter_lines():
+            print(line)
+    with client.websocket("/events") as ws:
+        print(ws.receive_json())
+```
+
+:::
+
+:::{tab-item} Async
+:sync: async
+
+```python
+from wirehawk.client import AsyncClient
+
+async with AsyncClient(unix_path="/run/supervisor/api.sock", base_url="http://supervisor") as client:
+    info = (await client.get("/info")).json()
+    async with client.stream("GET", "/logs/follow") as response:
+        async for line in response.iter_lines():
+            print(line)
+    async with await client.websocket("/events") as ws:
+        print(await ws.receive_json())
+```
+
+:::
+::::
+
+Both forms take the same option, as a `str` or a path object. It is also a
+`ClientConfig` field and a [`ConnectionPool`](shared-connection-pool) option.
+There is no setting per request: use one client for the socket and another one
+for the network.
+
+Everything else works as over TCP: keep-alive and the connection limits, request
+and response streaming, WebSockets, timeouts, retries, cookies, `auth` and
+[`ProxyResponse`](proxying.md). In detail:
+
+- **The URL** gives the `Host` header, the path, and the name cookies and `auth`
+  go by. Its host is never resolved and its port only appears in `Host`. Requests
+  to several hosts all go to the socket, each host over connections of its own.
+- **HTTP versions.** `http://` URLs speak HTTP/1.1, or HTTP/2 with prior knowledge
+  if you ask for it (`http_version=HTTPVersion.HTTP_2`, for the client or a
+  request), which a wirehawk [Unix listener](unix-listeners) understands.
+- **`https://` URLs** run TLS over the socket, and negotiate HTTP/2 with ALPN as
+  usual. The certificate is verified for the host name in the URL, with the
+  client's `tls` settings: the socket file says who you reach, the certificate
+  still has to say who answers.
+- **HTTP/3** has no way to a Unix socket. `http3=True` and
+  `http_version=HTTPVersion.HTTP_3` are refused when the client is made, a request
+  with `http_version=HTTPVersion.HTTP_3` raises `InvalidRequestError`, and an
+  `Alt-Svc` header is ignored.
+- **Redirects** within the origin (scheme, host and port) are followed. One to
+  another origin raises `InvalidRequestError` and nothing is sent: the client
+  can reach nothing but the socket, and sending the request there under another
+  name (as aiohttp does) would give the local service a request that was meant
+  for another server. Pass `follow_redirects=False` to get the 3xx response and
+  follow it with a client for that origin.
+- **Proxies** don't apply: the proxies of the environment (`HTTP_PROXY` and the
+  like, `trust_env`) are not used, and `proxy=` is refused.
+- **Settings that need an IP address** are refused when the client is made, with
+  a `ValueError` that names the setting: `proxy`, `address_filter`, `resolver`,
+  `local_address` and HTTP/3. An address filter in particular would vet nothing,
+  so it is not silently skipped. Who may connect to a Unix socket is decided by
+  the permissions of its file.
+- **`response.remote_address`** is `Address("::", 0)`: a Unix peer has no IP
+  address, and `::` stands for one here as it does [on the server](unix-listeners).
+- **The path** must be absolute and at most 107 bytes long on Linux (103 on macOS);
+  the system has no room for more. Anything else raises `ValueError` (or
+  `TypeError`) when the client is made. On Linux a name that starts with a NUL
+  (`"\0name"`) is an abstract socket, which has no file; error messages show it
+  as `@name`.
+- **Errors.** A socket file that is missing, one you may not write to, and one
+  nobody listens on raise `ConnectError`, with the path and the system's reason
+  (`No such file or directory`, `Permission denied`, `Connection refused`).
+  `RetryConfig(connect_retries=)` retries them, which bridges the restart of a
+  service. A server that accepts no connections runs into `Timeout(connect=)`
+  (`ConnectTimeout`).
+- **Restarts.** When the service comes back on the same path, the client's
+  pooled connections to the old process are closed or found dead, and the next
+  request opens a new one, as over TCP.
+
+A shared `ConnectionPool` has one socket, or none: `ConnectionPool(unix_path=...)`.
+A client with another `unix_path`, or without one, can't borrow it
+(`ValueError`), so a connection through a socket is never used for the same host
+name over TCP, or for another socket.
 
 ## Sync and async forms
 
@@ -568,7 +672,8 @@ Features: HTTP/2 via ALPN, HTTP/3 via Alt-Svc (or forced), Happy Eyeballs,
 HTTP CONNECT and SOCKS5 proxies (`HTTP(S)_PROXY`/`NO_PROXY`), Basic/Bearer/Digest
 auth, cookie jar, redirects that drop credentials across origins, gzip/deflate/br/zstd
 decoding with size limits, multipart uploads, timeouts and retries, and an
-[outbound address filter with DNS pinning](destinations.md).
+[outbound address filter with DNS pinning](destinations.md), and
+[Unix domain sockets](client-unix-socket).
 
 ## Request and response bodies
 

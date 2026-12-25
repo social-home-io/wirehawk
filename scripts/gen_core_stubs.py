@@ -24,6 +24,7 @@ def generate() -> str:
         )
         text = out.read_text()
     # Build-specific values must not end up in the committed stub.
+    text = re.sub(r"^UNIX_PATH_MAX: int = .*$", "UNIX_PATH_MAX: int", text, flags=re.M)
     return re.sub(r"^tls_library: str = .*$", "tls_library: str", text, flags=re.M)
 
 

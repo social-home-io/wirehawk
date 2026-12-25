@@ -69,6 +69,9 @@ class Transport : public ByteStream, public std::enable_shared_from_this<Transpo
     unix_ = true;
     set_listener(listener, std::move(tag));
   }
+  // A client's connection to a Unix domain socket (ConnectSpec::unix_path):
+  // the addresses read as above, and listener() stays 0.
+  void set_unix_peer() noexcept { unix_ = true; }
   bool is_unix() const noexcept { return unix_; }
   // The id of the listener the connection belongs to; 0: an IP listener (or a client's connection).
   uint32_t listener() const noexcept { return listener_; }

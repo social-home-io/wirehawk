@@ -205,6 +205,8 @@ T wait_or_cancel(const std::shared_ptr<wh::SyncSlot<T>>& slot, const wh::Request
 }  // namespace
 
 void init_client(nb::module_& m) {
+  // The longest ClientConfig.unix_path in bytes: 107 on Linux, 103 on macOS.
+  m.attr("UNIX_PATH_MAX") = wh::kUnixPathMax;
   nb::class_<PyUpload>(m, "Upload")
       .def(nb::init<>())
       .def("set_iterator", [](PyUpload& u, nb::handle it) { u.iterator = ref(it); },
@@ -299,6 +301,7 @@ void init_client(nb::module_& m) {
       .def_rw("http3", &wh::PoolOptions::http3)
       .def_rw("happy_eyeballs_delay", &wh::PoolOptions::happy_eyeballs_delay)
       .def_rw("local_address", &wh::PoolOptions::local_address)
+      .def_rw("unix_path", &wh::PoolOptions::unix_path)
       .def_rw("proxy", &wh::PoolOptions::proxy)
       .def_rw("limits", &wh::PoolOptions::limits)
       .def_prop_rw("dns", [](const wh::PoolOptions& o) { return o.dns; },

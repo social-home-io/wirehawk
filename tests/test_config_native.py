@@ -260,6 +260,7 @@ SPECS: list[ConfigSpec] = [
             "http3": "0.http3",
             "happy_eyeballs_delay": "0.happy_eyeballs_delay",
             "local_address": "0.local_address",
+            "unix_path": "0.unix_path",
             "decompress": "1.decompress",
             "http_version": "1.version",
         },
@@ -283,8 +284,8 @@ SPECS: list[ConfigSpec] = [
             "timeout": "nested: see Timeout",
             "limits": "nested: see Limits",
         },
-        convert={"local_address": _none_as_empty, "http_version": int},
-        values={"local_address": "127.0.0.1", "http_version": 2},
+        convert={"local_address": _none_as_empty, "unix_path": _none_as_empty, "http_version": int},
+        values={"local_address": "127.0.0.1", "unix_path": Path("/run/api.sock"), "http_version": 2},
         base={"trust_env": False},
     ),
     # ------------------------------------------------------------------ shared

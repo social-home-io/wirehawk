@@ -46,6 +46,19 @@ run:
 python benchmarks/unix_listener_bench.py 5 8   # 5 s per run, 8 pipelining connections
 ```
 
+The client connects to such a socket with [`unix_path=`](client-unix-socket).
+Compare it with TCP against one server that listens on both:
+
+```bash
+WH_UNIX=/run/bench.sock python benchmarks/servers.py wirehawk-async 8080 &
+python benchmarks/client_bench.py http://127.0.0.1:8080/ 40000 64
+python benchmarks/client_bench.py http://127.0.0.1:8080/ 40000 64 --unix /run/bench.sock
+```
+
+Small requests are about as fast over either: the async client makes as many
+per second, the sync client some 5–10% more over the socket. A client without
+`unix_path` does nothing for the feature per request.
+
 (route-lookups)=
 ## Route lookups
 

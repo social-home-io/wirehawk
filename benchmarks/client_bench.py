@@ -1,6 +1,9 @@
-"""Client throughput and memory: ``python client_bench.py <url> [requests] [concurrency]``.
+"""Client throughput and memory: ``python client_bench.py <url> [requests] [concurrency] [--unix PATH]``.
 
 Each client runs in a fresh subprocess so RSS numbers are independent.
+``--unix PATH`` sends the requests to that Unix domain socket instead of the
+URL's address (``WH_UNIX=PATH python servers.py wirehawk-async <port>`` listens
+on one); ``requests`` has no such option and is left out then.
 """
 
 from __future__ import annotations
@@ -17,12 +20,13 @@ def peak_mib() -> float:
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
 
 
-async def async_run(name: str, url: str, n: int, conc: int) -> float:
+async def async_run(name: str, url: str, n: int, conc: int, unix: str | None) -> float:
     sem_n = n // conc
     if name == "wirehawk":
         from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion
 
-        client = AsyncClient(config=ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_1_1))
+        extra = {"unix_path": unix} if unix else {}
+        client = AsyncClient(config=ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_1_1, **extra))
 
         async def get():
             return (await client.get(url)).content
@@ -31,7 +35,8 @@ async def async_run(name: str, url: str, n: int, conc: int) -> float:
     elif name == "aiohttp":
         import aiohttp
 
-        client = aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=conc))
+        connector = aiohttp.UnixConnector(path=unix, limit=conc) if unix else aiohttp.TCPConnector(limit=conc)
+        client = aiohttp.ClientSession(connector=connector)
 
         async def get():
             async with client.get(url) as r:
@@ -41,7 +46,9 @@ async def async_run(name: str, url: str, n: int, conc: int) -> float:
     else:
         import httpx
 
-        client = httpx.AsyncClient(limits=httpx.Limits(max_connections=conc), trust_env=False)
+        limits = httpx.Limits(max_connections=conc)
+        transport = httpx.AsyncHTTPTransport(uds=unix, limits=limits) if unix else None
+        client = httpx.AsyncClient(limits=limits, trust_env=False, transport=transport)
 
         async def get():
             return (await client.get(url)).content
@@ -60,11 +67,12 @@ async def async_run(name: str, url: str, n: int, conc: int) -> float:
     return sem_n * conc / elapsed
 
 
-def sync_run(name: str, url: str, n: int) -> float:
+def sync_run(name: str, url: str, n: int, unix: str | None) -> float:
     if name == "wirehawk":
         from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
 
-        s = SyncClient(config=ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_1_1))
+        extra = {"unix_path": unix} if unix else {}
+        s = SyncClient(config=ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_1_1, **extra))
     elif name == "requests":
         import requests
 
@@ -73,7 +81,7 @@ def sync_run(name: str, url: str, n: int) -> float:
     else:
         import httpx
 
-        s = httpx.Client(trust_env=False)
+        s = httpx.Client(trust_env=False, transport=httpx.HTTPTransport(uds=unix) if unix else None)
     s.get(url)
     start = time.perf_counter()
     for _ in range(n):
@@ -81,31 +89,42 @@ def sync_run(name: str, url: str, n: int) -> float:
     return n / (time.perf_counter() - start)
 
 
-def child(kind: str, name: str, url: str, n: int, conc: int) -> None:
+def child(kind: str, name: str, url: str, n: int, conc: int, unix: str | None) -> None:
     if kind == "async":
         try:
             import uvloop
 
-            rps = uvloop.run(async_run(name, url, n, conc))
+            rps = uvloop.run(async_run(name, url, n, conc, unix))
         except ImportError:
-            rps = asyncio.run(async_run(name, url, n, conc))
+            rps = asyncio.run(async_run(name, url, n, conc, unix))
     else:
-        rps = sync_run(name, url, n)
+        rps = sync_run(name, url, n, unix)
     print(json.dumps({"rps": rps, "peak_mib": peak_mib()}))
 
 
-def main() -> None:
-    url = sys.argv[1]
-    n = int(sys.argv[2]) if len(sys.argv) > 2 else 20000
-    conc = int(sys.argv[3]) if len(sys.argv) > 3 else 64
+def take_unix(args: list[str]) -> str | None:
+    """Remove ``--unix PATH`` from ``args`` and return the path."""
+    if "--unix" not in args:
+        return None
+    at = args.index("--unix")
+    path = args[at + 1]
+    del args[at : at + 2]
+    return path
+
+
+def main(args: list[str], unix: str | None) -> None:
+    url = args[0]
+    n = int(args[1]) if len(args) > 1 else 20000
+    conc = int(args[2]) if len(args) > 2 else 64
     print(f"{'mode':6} {'client':10} {'req/s':>10} {'peak MiB':>9}")
     for kind, names, count in (
         ("async", ("aiohttp", "httpx", "wirehawk"), n),
-        ("sync", ("requests", "httpx", "wirehawk"), n // 4),
+        ("sync", ("httpx", "wirehawk") if unix else ("requests", "httpx", "wirehawk"), n // 4),
     ):
         for name in names:
             out = subprocess.run(
-                [sys.executable, __file__, "--child", kind, name, url, str(count), str(conc)],
+                [sys.executable, __file__, "--child", kind, name, url, str(count), str(conc)]
+                + (["--unix", unix] if unix else []),
                 capture_output=True,
                 text=True,
                 check=False,
@@ -118,7 +137,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] == "--child":
-        child(sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), int(sys.argv[6]))
+    argv = sys.argv[1:]
+    unix_path = take_unix(argv)
+    if argv and argv[0] == "--child":
+        child(argv[1], argv[2], argv[3], int(argv[4]), int(argv[5]), unix_path)
     else:
-        main()
+        main(argv, unix_path)
