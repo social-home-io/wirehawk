@@ -418,6 +418,26 @@ void test_request_error_after_response_started(bool malformed) {
   srv.stop();
 }
 
+// Who waits for a write may reuse the memory of what was written.
+void test_a_written_body_is_released_first() {
+  auto engine = Engine::create(1);
+  ServerConfig cfg;
+  std::promise<bool> released;
+  TestServer srv(engine, cfg, [&](std::shared_ptr<Exchange> ex) {
+    ex->start_response(200, {{"Content-Length", "5"}}, nullptr);
+    Payload p = Payload::from_string("hello");
+    ex->write(p, [ex, &released, owner = std::weak_ptr<const void>(p.owner)](Error e) {
+      released.set_value(!e && owner.expired());
+      ex->finish({}, nullptr);
+    });
+  });
+  int fd = connect_to(srv.port);
+  send_all(fd, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+  CHECK_EQ(read_responses(fd, 1).size(), 1u);
+  CHECK(released.get_future().get());
+  ::close(fd);
+}
+
 // A response head that cannot be built and has no callback to report to
 // (fire-and-forget respond) must not leave the client waiting forever.
 void test_unbuildable_head_without_callback() {
@@ -866,6 +886,8 @@ int main() {
   std::fprintf(stderr, "[request error after the response started]\n");
   test_request_error_after_response_started(false);
   test_request_error_after_response_started(true);
+  std::fprintf(stderr, "[a written body is released before its callback]\n");
+  test_a_written_body_is_released_first();
   std::fprintf(stderr, "[unbuildable head without callback]\n");
   test_unbuildable_head_without_callback();
   std::fprintf(stderr, "[websocket shutdown]\n");

@@ -7,6 +7,7 @@ import contextlib
 import gc
 import os
 import socket
+import ssl
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -514,15 +515,62 @@ def test_tls_truncated_file_fails_the_transfer(peer, path, mode, handler) -> Non
         assert c.get(f"{srv.url()}/ping").text == "pong"
 
 
-def test_tls_shutdown_during_a_stalled_transfer(peer, path, mode) -> None:
-    srv = peer.serve(make_app(path), timeouts=ServerTimeouts(shutdown_grace=0.2))
-    with srv as running, peer.client() as c, c.stream("GET", f"{running.url()}/async") as r:
+@pytest.mark.parametrize(
+    ("handler", "execution"),
+    [("async", ExecutionMode.AUTO), ("sync", ExecutionMode.AUTO), ("sync", ExecutionMode.THREADED)],
+)
+def test_tls_shutdown_during_a_stalled_transfer(peer, path, mode, handler, execution) -> None:
+    app = Application()
+    if handler == "async":
+
+        @app.get("/file")
+        async def a(request: AsyncRequest) -> FileResponse:
+            return FileResponse(path)
+    else:
+
+        @app.get("/file")
+        def s(request: SyncRequest) -> FileResponse:
+            return FileResponse(path)
+
+    srv = peer.serve(app, mode=execution, timeouts=ServerTimeouts(shutdown_grace=0.2))
+    with srv as running, peer.client() as c, c.stream("GET", f"{running.url()}/file") as r:
         assert eventually(lambda: open_files(path) > 0)
         start = time.monotonic()
         running.__exit__(None, None, None)
         assert time.monotonic() - start < 4
         assert _rest(r) < SIZE
     assert eventually(lambda: open_files(path) == 0)
+
+
+@pytest.mark.parametrize("handler", ["async", "sync"])
+def test_tls_pipelining_and_http_1_0(serve, pki, path, data, mode, handler) -> None:
+    context = ssl.create_default_context(cafile=pki.ca)
+    with serve(make_app(path), tls=pki.server_tls()) as srv:
+        port = int(srv.url().rsplit(":", 1)[1])
+
+        def exchange(requests: str) -> bytes:
+            with (
+                socket.create_connection(("127.0.0.1", port), 10) as raw,
+                context.wrap_socket(raw, server_hostname="localhost") as s,
+            ):
+                s.sendall(requests.encode())
+                return _drain(s)
+
+        get = "GET /{} HTTP/1.1\r\nHost: x\r\n{}\r\n"
+        got = exchange(
+            get.format(handler, f"Range: bytes=5-{SIZE - 9}\r\n")
+            + get.format("ping", "")
+            + get.format(handler, "Connection: close\r\n")
+        )
+        for body in (data[5 : SIZE - 8], b"pong", data):
+            head, _, got = got.partition(b"\r\n\r\n")
+            assert f"content-length: {len(body)}" in head.decode().lower()
+            assert got[: len(body)] == body
+            got = got[len(body) :]
+        assert got == b""
+        head, _, body = exchange(f"GET /{handler} HTTP/1.0\r\nHost: x\r\n\r\n").partition(b"\r\n\r\n")
+        assert b" 200 " in head
+        assert body == data
 
 
 def test_tls_cancelled_transfer_fails(peer, path, mode) -> None:

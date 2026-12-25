@@ -35,6 +35,7 @@ struct FakeExchange final : Exchange {
   void do_write(Payload, DoneCb) override {}
   void do_finish(Headers, DoneCb) override {}
   void do_abort(bool) override {}
+  std::shared_ptr<FileWorkers> file_workers() const override { return nullptr; }
   void do_accept_websocket(Headers, WsOptions, WsCb) override {}
 };
 

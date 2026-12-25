@@ -11,6 +11,7 @@
 #include <deque>
 #include <functional>
 #include <future>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -60,6 +61,7 @@ class FakeExchange final : public Exchange {
   std::deque<std::pair<Payload, DoneCb>> writes;
   int responds = 0, starts = 0, finishes = 0, aborts = 0;
   size_t most = 0;
+  std::set<const char*> buffers;
   Error refuse_head;
 
  protected:
@@ -73,6 +75,7 @@ class FakeExchange final : public Exchange {
     done(refuse_head);
   }
   void do_write(Payload p, DoneCb done) override {
+    buffers.insert(p.data);
     writes.emplace_back(std::move(p), std::move(done));
     most = std::max(most, writes.size());
   }
@@ -173,7 +176,7 @@ void a_stalled_client_holds_one_chunk() {
     if (!t.ex->writes.empty()) t.ex->complete({});
     return t.calls == 1;
   }));
-  CHECK(!t.result && t.ex->finishes == 1 && t.ex->aborts == 0 && t.ex->most == 2);
+  CHECK(!t.result && t.ex->finishes == 1 && t.ex->aborts == 0 && t.ex->most == 2 && t.ex->buffers.size() == 2);
   CHECK(t.ex->body == content().substr(7, 90001));
 }
 

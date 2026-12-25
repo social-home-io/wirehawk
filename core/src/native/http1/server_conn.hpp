@@ -227,7 +227,7 @@ class H1Exchange final : public Exchange {
 
  private:
   std::shared_ptr<H1ServerConn> conn_;
-  // The file this exchange sends; it outlives the attachment (see send_file).
+  // The file this exchange sends, with sendfile() or in parts. It outlives the attachment (see send_file).
   std::weak_ptr<FileBody> file_;
   std::weak_ptr<H1ServerConn> file_conn_;
 };

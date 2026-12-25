@@ -114,7 +114,8 @@ macOS, from the page cache to the socket. With TLS, HTTP/2 and HTTP/3
 they read it in parts for the connection, one part ahead of the client.
 `ExecutionConfig(file_threads=8)` sets how many there are per server process.
 The default is 4, started on demand; a client that reads slowly occupies none
-of them. Files on a file system without `sendfile()` support are read and
+of them. More threads help if many files come from a slow disk or a network file
+system. Files on a file system without `sendfile()` support are read and
 sent by the same threads, too.
 
 In `AUTO` mode, static files (`add_static()`, or a route with a `StaticFiles` handler) are
@@ -137,8 +138,9 @@ Set `ServerConfig(file_chunk_size=512 * 1024)` to read up to
 512 KiB at a time in both server forms. The default is 1 MiB. An explicit
 `chunk_size` on `FileResponse`, `StaticFiles` or `Application.add_static()`
 overrides the server setting. Sizes are positive integers in bytes.
-A file response holds at most one chunk of the file in memory while the client
-is slow, so smaller chunks reduce the memory per response. With `sendfile()` the
+While the client is slow, a file response holds about one chunk of the file in
+memory, besides the send buffer of an HTTP/3 connection. Smaller chunks reduce
+the memory per response. With `sendfile()` the
 chunk size only limits a single system call.
 Responses of at most 256 KiB can be sent inline if they fit in one chunk.
 
