@@ -1,0 +1,7 @@
+wirehawk-plugin-snitun is the packaging stub: it builds, installs and imports,
+and does nothing else.
+
+While this file exists, scripts/check_version.py --release refuses every
+wirehawk release, and the release workflow refuses any artefact that contains
+it. Delete it in the change that replaces src/stub_module.cpp with the
+connector.
