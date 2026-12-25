@@ -63,6 +63,13 @@ class Transport : public ByteStream, public std::enable_shared_from_this<Transpo
     socket().shutdown(tcp::socket::shutdown_send, ec);
   }
 
+  // The close that follows tells the peer that the connection broke: a
+  // reset (SO_LINGER 0), not an orderly end.
+  virtual void reset_on_close() {
+    asio::error_code ec;
+    socket().set_option(asio::socket_base::linger(true, 0), ec);
+  }
+
   IoThread& io() noexcept override { return io_; }
   std::string remote_address();
   uint16_t remote_port();
@@ -80,6 +87,8 @@ class Transport : public ByteStream, public std::enable_shared_from_this<Transpo
   void set_unix_peer() noexcept { kind_ = ListenerKind::unix_socket; }
   bool is_unix() const noexcept { return kind_ == ListenerKind::unix_socket; }
   bool is_adopted() const noexcept { return kind_ == ListenerKind::adopted; }
+  // No socket behind it (MemoryTransport): socket() is one that is never opened.
+  bool is_memory() const noexcept { return memory_; }
   // The id of the listener the connection belongs to; 0: an IP listener (or a client's connection).
   uint32_t listener() const noexcept { return listener_; }
   const std::shared_ptr<const void>& listener_tag() const noexcept { return listener_tag_; }
@@ -93,7 +102,7 @@ class Transport : public ByteStream, public std::enable_shared_from_this<Transpo
   uint64_t written() const noexcept { return progress_ ? progress_->bytes : 0; }
   // Bytes in the socket that the peer's kernel has not acknowledged yet (0 if
   // the platform doesn't tell).
-  size_t unacked();
+  virtual size_t unacked();
   // How much of written() it has acknowledged. TLS records make it look a
   // little less while some are on their way.
   uint64_t taken();
@@ -135,6 +144,7 @@ class Transport : public ByteStream, public std::enable_shared_from_this<Transpo
   ListenerKind kind_ = ListenerKind::ip;
   uint32_t listener_ = 0;
   std::shared_ptr<const void> listener_tag_;
+  bool memory_ = false;
 };
 
 // What stands for the peer of a Unix domain socket connection wherever an IP

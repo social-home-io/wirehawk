@@ -258,7 +258,7 @@ class Relay : public std::enable_shared_from_this<Relay> {
   // or about to arrive; one that never ends its stream doesn't get to keep it.
   void let_go() {
     body_->io().submit([body = body_] {
-      auto timer = std::make_shared<asio::steady_timer>(body->io().context());
+      auto timer = std::make_shared<Timer>(body->io());
       timer->expires_after(std::chrono::seconds(1));
       timer->async_wait([body](const asio::error_code& ec) {
         if (!ec) body->cancel();

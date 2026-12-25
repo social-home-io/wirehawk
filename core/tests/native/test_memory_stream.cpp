@@ -1,0 +1,884 @@
+// Connections without a socket (Server::adopt_memory, MemoryTransport), served
+// on an engine thread and on a manual loop that the test's own thread serves:
+// plain and TLS, output and input flow control, the peer going away, the
+// listener, the loop and the engine ending, the timers of a manual loop, and
+// nothing left behind.
+#include <atomic>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#include "net/deadline.hpp"
+#include "test_h2_common.hpp"
+
+using namespace wh;
+using namespace wh::test;
+
+namespace {
+
+const asio::ip::address kPeer = asio::ip::make_address("203.0.113.7");
+const std::string kBig = [] {
+  std::string s(4 * 1024 * 1024, '\0');
+  for (size_t i = 0; i < s.size(); ++i) s[i] = static_cast<char>((i * 31 + i / 251) & 0xff);
+  return s;
+}();
+
+// What the application's end saw. Shared with the transport's Peer, which the transport owns.
+struct Seen {
+  std::mutex mu;
+  std::string out;
+  int closed = 0, resets = 0, abandoned = 0;
+  int not_wanted = 0, wanted_again = 0;
+  int after_end = 0;  // calls after closed(), or after lost()
+  bool ended = false;
+  size_t pause_at = 0;  // pause_output(true) from inside output() once this much arrived
+  bool paused = false;
+  MemoryTransport* t = nullptr;
+  std::string take() {
+    std::lock_guard lk(mu);
+    return std::exchange(out, {});
+  }
+  size_t size() {
+    std::lock_guard lk(mu);
+    return out.size();
+  }
+};
+
+struct TestPeer final : MemoryTransport::Peer {
+  explicit TestPeer(std::shared_ptr<Seen> s) : seen(std::move(s)) {}
+  std::shared_ptr<Seen> seen;
+  void output(std::string_view data) override {
+    MemoryTransport* pause = nullptr;
+    {
+      std::lock_guard lk(seen->mu);
+      if (seen->ended) ++seen->after_end;
+      seen->out.append(data);
+      if (seen->pause_at && seen->out.size() >= seen->pause_at && !seen->paused) {
+        seen->paused = true;
+        pause = seen->t;
+      }
+    }
+    if (pause) pause->pause_output(true);  // on the transport's thread, as the contract allows
+  }
+  void input_wanted(bool wanted) override {
+    std::lock_guard lk(seen->mu);
+    if (seen->ended) ++seen->after_end;
+    ++(wanted ? seen->wanted_again : seen->not_wanted);
+  }
+  void closed(bool reset) override {
+    std::lock_guard lk(seen->mu);
+    if (seen->ended) ++seen->after_end;
+    seen->ended = true;
+    ++seen->closed;
+    if (reset) ++seen->resets;
+  }
+  void abandoned() override {
+    std::lock_guard lk(seen->mu);
+    if (seen->ended) ++seen->after_end;
+    seen->ended = true;
+    ++seen->abandoned;
+  }
+};
+
+// One server and the thread that serves its memory connections: an engine
+// thread, or a manual loop that this (the test's) thread serves.
+struct Rig {
+  std::shared_ptr<Engine> engine = Engine::create(2);
+  std::unique_ptr<TestServer> srv;
+  IoThread* loop = nullptr;  // manual
+  std::atomic<int> wakes{0};
+  uint32_t id = 0;
+  Rig(bool manual, RequestHandler h, std::shared_ptr<TlsContext> tls = nullptr, ServerConfig cfg = {}) {
+    srv = std::make_unique<TestServer>(engine, std::move(cfg), std::move(h));
+    if (manual) {
+      loop = &engine->add_manual([this] { ++wakes; });
+    }
+    AdoptedListenSpec spec;
+    spec.tls = std::move(tls);
+    CHECK(!srv->server->open_adopted(spec, id));
+  }
+  void pump() {
+    if (!loop || !loop->enter()) return;
+    loop->pump();
+    loop->leave();
+  }
+  template <class Pred>
+  bool wait(Pred pred, int timeout_ms = 10000) {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+      pump();
+      if (pred()) return true;
+      if (std::chrono::steady_clock::now() >= deadline) return false;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+  bool idle() {
+    return wait([&] { return srv->server->connection_count() == 0; });
+  }
+};
+
+struct Conn {
+  Rig& rig;
+  std::shared_ptr<Seen> seen = std::make_shared<Seen>();
+  std::shared_ptr<MemoryTransport> t;
+  Adopted result;
+  SSL* ssl = nullptr;
+  std::shared_ptr<TlsContext> ctx;
+  BIO* in = nullptr;
+  BIO* out = nullptr;
+  std::string plain;  // decrypted, or the output itself
+
+  explicit Conn(Rig& r, const asio::ip::address& peer = kPeer) : rig(r) {
+    result = rig.srv->server->adopt_memory(rig.id, peer, std::make_unique<TestPeer>(seen), rig.loop, t);
+    if (t) {
+      std::lock_guard lk(seen->mu);
+      seen->t = t.get();
+    }
+    rig.pump();
+  }
+  ~Conn() {
+    if (ssl) SSL_free(ssl);
+  }
+  Conn(const Conn&) = delete;
+  Conn& operator=(const Conn&) = delete;
+
+  // Run `f` on the transport's thread, and wait for it.
+  template <class F>
+  void on_io(F f) {
+    if (rig.loop) {
+      if (!rig.loop->enter()) return;  // stopped
+      f();
+      rig.loop->pump();
+      rig.loop->leave();
+      return;
+    }
+    std::promise<void> done;
+    t->io().submit([&] {
+      f();
+      done.set_value();
+    });
+    done.get_future().wait();
+  }
+  void feed(std::string data) {
+    on_io([&] { t->feed(data); });
+  }
+  void lose() {
+    on_io([&] { t->lost(); });
+  }
+  bool start_tls(std::vector<std::string> alpn = {"http/1.1"}) {
+    TlsOptions o;
+    o.verify = false;
+    o.check_hostname = false;
+    o.use_system_store = false;
+    o.alpn = std::move(alpn);
+    Error err;
+    ctx = TlsContext::create(o, err);
+    CHECK(!err);
+    ssl = SSL_new(ctx->native());
+    in = BIO_new(BIO_s_mem());
+    out = BIO_new(BIO_s_mem());
+    BIO_set_mem_eof_return(in, -1);
+    SSL_set_bio(ssl, in, out);
+    SSL_set_connect_state(ssl);
+    return rig.wait([&] {
+      const int r = SSL_do_handshake(ssl);
+      flush();
+      if (r == 1) return true;
+      absorb();
+      return false;
+    });
+  }
+  void flush() {
+    char* p = nullptr;
+    const long n = BIO_get_mem_data(out, &p);
+    if (n > 0) {
+      std::string data(p, static_cast<size_t>(n));
+      (void)BIO_reset(out);
+      feed(std::move(data));
+    }
+  }
+  // Moves what the server wrote to `plain`.
+  void absorb() {
+    std::string got = seen->take();
+    if (!ssl) {
+      plain += got;
+      return;
+    }
+    if (!got.empty()) BIO_write(in, got.data(), static_cast<int>(got.size()));
+    if (!SSL_is_init_finished(ssl)) return;
+    char buf[16384];
+    for (;;) {
+      const int n = SSL_read(ssl, buf, sizeof(buf));
+      if (n <= 0) break;
+      plain.append(buf, static_cast<size_t>(n));
+    }
+    flush();
+  }
+  void send(std::string_view data) {
+    if (!ssl) return feed(std::string(data));
+    while (!data.empty()) {
+      const int n = SSL_write(ssl, data.data(), static_cast<int>(std::min<size_t>(data.size(), 16384)));
+      CHECK(n > 0);
+      if (n <= 0) return;
+      data.remove_prefix(static_cast<size_t>(n));
+      flush();
+    }
+  }
+  // The body of the next response, or what went wrong.
+  std::string body(int timeout_ms = 10000) {
+    std::string result = "<timeout>";
+    rig.wait(
+        [&] {
+          absorb();
+          auto head = plain.find("\r\n\r\n");
+          if (head == std::string::npos) return false;
+          auto cl = plain.find("Content-Length: ");
+          const size_t n = cl == std::string::npos || cl > head ? 0 : std::stoul(plain.substr(cl + 16));
+          if (plain.size() < head + 4 + n) return false;
+          result = plain.substr(head + 4, n);
+          plain.erase(0, head + 4 + n);
+          return true;
+        },
+        timeout_ms);
+    return result;
+  }
+  std::string get(const char* target = "/") {
+    send(std::string("GET ") + target + " HTTP/1.1\r\nHost: x\r\n\r\n");
+    return body();
+  }
+  bool closed() {
+    return rig.wait([&] {
+      std::lock_guard lk(seen->mu);
+      return seen->closed == 1;
+    });
+  }
+};
+
+void who(std::shared_ptr<Exchange> ex) {
+  if (ex->head.target == "/big") return ex->respond(200, {}, Payload::from_string(std::string(kBig)), nullptr);
+  ex->respond(200, {},
+              Payload::from_string(std::to_string(ex->peer.listener) + " " + ex->peer.address + " " +
+                                   std::to_string(ex->peer.port) + (ex->peer.tls ? " " + ex->peer.tls->alpn : "") +
+                                   (ex->peer.local_address.empty() ? "" : " local=" + ex->peer.local_address)),
+              nullptr);
+}
+
+struct Held {
+  std::mutex mu;
+  std::vector<std::shared_ptr<Exchange>> exchanges;
+  void take(std::shared_ptr<Exchange> ex) {
+    std::lock_guard lk(mu);
+    exchanges.push_back(std::move(ex));
+  }
+  size_t size() {
+    std::lock_guard lk(mu);
+    return exchanges.size();
+  }
+  void drop() {
+    std::lock_guard lk(mu);
+    for (auto& ex : exchanges) ex->abort();
+    exchanges.clear();
+  }
+};
+
+void test_plain_and_tls(bool manual) {
+  TempCert cert;
+  {
+    Rig rig(manual, who);
+    Conn c(rig);
+    CHECK(c.result == Adopted::taken);
+    CHECK(c.t != nullptr);
+    const std::string expect = std::to_string(rig.id) + " 203.0.113.7 0";
+    CHECK_EQ(c.get(), expect);
+    CHECK_EQ(c.get(), expect);  // keep-alive
+    // In small pieces, and two requests at once.
+    for (char ch : std::string("GET / HTTP/1.1\r\nHost: x\r\n\r\n")) c.feed(std::string(1, ch));
+    CHECK_EQ(c.body(), expect);
+    c.send("GET / HTTP/1.1\r\nHost: x\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    CHECK_EQ(c.body(), expect);
+    CHECK_EQ(c.body(), expect);
+    CHECK_EQ(rig.srv->server->connection_count(), size_t{1});
+    c.lose();
+    CHECK(rig.idle());
+    CHECK_EQ(c.seen->closed, 0);  // nothing is said to a peer that is gone
+    CHECK_EQ(c.seen->after_end, 0);
+    rig.srv->stop(0);
+  }
+  {
+    Rig rig(manual, who, server_tls(cert));
+    Conn c(rig);
+    CHECK(c.start_tls());
+    CHECK_EQ(c.get(), std::to_string(rig.id) + " 203.0.113.7 0 http/1.1");
+    CHECK(c.get("/big") == kBig);
+    // The server closes: close_notify reaches the peer before closed().
+    Conn d(rig);
+    CHECK(d.start_tls());
+    d.send("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(d.body(), std::to_string(rig.id) + " 203.0.113.7 0 http/1.1");
+    CHECK(d.closed());
+    d.absorb();
+    CHECK((SSL_get_shutdown(d.ssl) & SSL_RECEIVED_SHUTDOWN) != 0);
+    // A handshake that is no TLS ends the connection.
+    Conn bad(rig);
+    bad.feed("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    CHECK(bad.closed());
+    c.lose();
+    d.lose();
+    bad.lose();
+    CHECK(rig.idle());
+    rig.srv->stop(0);
+  }
+}
+
+void test_output_stops_while_paused(bool manual, bool tls) {
+  TempCert cert;
+  Rig rig(manual, who, tls ? server_tls(cert) : nullptr);
+  Conn c(rig);
+  if (tls) CHECK(c.start_tls());
+  std::string got;
+  int stalls = 0;
+  {
+    std::lock_guard lk(c.seen->mu);
+    c.seen->pause_at = 1;
+  }
+  c.send("GET /big HTTP/1.1\r\nHost: x\r\n\r\n");
+  const bool done = rig.wait([&] {
+    bool paused;
+    size_t before;
+    {
+      std::lock_guard lk(c.seen->mu);
+      paused = c.seen->paused;
+      before = c.seen->out.size();
+    }
+    if (paused) {
+      // Nothing more comes while it is paused: the write waits where it stopped.
+      for (int i = 0; i < 3; ++i) {
+        rig.pump();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+      CHECK_EQ(c.seen->size(), before);
+      CHECK(before <= MemoryTransport::kOutputChunk + 32 * 1024);  // one part, about
+      ++stalls;
+      c.absorb();
+      {
+        std::lock_guard lk(c.seen->mu);
+        c.seen->paused = false;
+        c.seen->pause_at = 200 * 1024;
+      }
+      c.on_io([&] { c.t->pause_output(false); });
+    }
+    c.absorb();
+    return c.plain.size() >= kBig.size() + 20;
+  });
+  CHECK(done);
+  auto head = c.plain.find("\r\n\r\n");
+  CHECK(head != std::string::npos);
+  CHECK(c.plain.substr(head + 4) == kBig);
+  CHECK(stalls >= 10);
+  // Paused for good in the middle of a response, then the listener closes: the write ends, nothing hangs.
+  {
+    std::lock_guard lk(c.seen->mu);
+    c.seen->paused = false;
+    c.seen->pause_at = 1;
+  }
+  c.on_io([&] { c.t->pause_output(false); });  // it may have paused at the very end
+  c.plain.clear();
+  c.send("GET /big HTTP/1.1\r\nHost: x\r\n\r\n");
+  CHECK(rig.wait([&] {
+    std::lock_guard lk(c.seen->mu);
+    return c.seen->paused;
+  }));
+  std::promise<void> p;
+  CHECK(rig.srv->server->close_adopted(rig.id, 0, [&p] { p.set_value(); }));
+  auto closed = p.get_future();
+  CHECK(rig.wait([&] { return closed.wait_for(std::chrono::seconds(0)) == std::future_status::ready; }));
+  CHECK(c.closed());
+  CHECK(rig.idle());
+  CHECK_EQ(c.seen->after_end, 0);
+  Conn late(rig);
+  CHECK(late.result == Adopted::no_listener);
+  CHECK(late.t == nullptr);
+  rig.srv->stop(0);
+}
+
+void test_input_is_bounded(bool manual, bool tls) {
+  TempCert cert;
+  Held held;
+  ServerConfig cfg;
+  cfg.limits.max_body_size = 1 << 30;
+  Rig rig(manual, [&](std::shared_ptr<Exchange> ex) { held.take(std::move(ex)); }, tls ? server_tls(cert) : nullptr, cfg);
+  Conn c(rig);
+  if (tls) CHECK(c.start_tls());
+  c.send("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: " + std::to_string(64 * kBig.size()) + "\r\n\r\n");
+  CHECK(rig.wait([&] { return held.size() == 1; }));
+  // Nobody reads the body: the transport says "enough" long before all of it was fed.
+  size_t fed = 0;
+  for (int i = 0; i < 64; ++i) {
+    {
+      std::lock_guard lk(c.seen->mu);
+      if (c.seen->not_wanted) break;
+    }
+    c.send(std::string_view(kBig).substr(0, 256 * 1024));
+    fed += 256 * 1024;
+  }
+  {
+    std::lock_guard lk(c.seen->mu);
+    CHECK_EQ(c.seen->not_wanted, 1);
+    CHECK_EQ(c.seen->wanted_again, 0);
+  }
+  CHECK(fed <= 8 * 1024 * 1024);
+  held.drop();
+  c.lose();
+  CHECK(rig.idle());
+  CHECK_EQ(c.seen->after_end, 0);
+  rig.srv->stop(0);
+}
+
+void test_churn_limits_and_stop(bool manual) {
+  ServerConfig cfg;
+  cfg.limits.max_connections = 8;
+  Held held;
+  Rig rig(manual, [&](std::shared_ptr<Exchange> ex) {
+    if (ex->head.target == "/hold") return held.take(std::move(ex));
+    who(std::move(ex));
+  }, nullptr, cfg);
+  for (int round = 0; round < 60; ++round) {
+    std::vector<std::unique_ptr<Conn>> conns;
+    for (int i = 0; i < 8; ++i) conns.push_back(std::make_unique<Conn>(rig));
+    Conn refused(rig);  // the ninth: a limit, no connection, and nothing of its Peer was called
+    CHECK(refused.result == Adopted::taken);
+    CHECK(refused.t == nullptr);
+    for (size_t i = 0; i < conns.size(); ++i) {
+      auto& c = *conns[i];
+      CHECK(c.t != nullptr);
+      if (i % 4 == 0) {
+        CHECK_EQ(c.get(), std::to_string(rig.id) + " 203.0.113.7 0");
+      } else if (i % 4 == 1) {
+        c.send("GET / HTTP/1.1\r\nHo");  // gone in the middle of a head
+      } else if (i % 4 == 2) {
+        c.send("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        CHECK(c.closed());
+      }
+      c.lose();
+    }
+    CHECK(rig.idle());
+  }
+  // Stopped with connections in every state: each hears closed() once, or nothing after lost().
+  std::vector<std::unique_ptr<Conn>> left;
+  for (int i = 0; i < 6; ++i) left.push_back(std::make_unique<Conn>(rig));
+  left[0]->send("GET /hold HTTP/1.1\r\nHost: x\r\n\r\n");
+  left[1]->send("GET / HTTP/1.1\r\nHo");
+  CHECK_EQ(left[2]->get(), std::to_string(rig.id) + " 203.0.113.7 0");
+  CHECK(rig.wait([&] { return held.size() == 1; }));
+  std::promise<void> p;
+  rig.srv->server->stop(0, [&p] { p.set_value(); });
+  auto stopped = p.get_future();
+  CHECK(rig.wait([&] { return stopped.wait_for(std::chrono::seconds(0)) == std::future_status::ready; }));
+  for (auto& c : left) {
+    CHECK(c->closed());
+    c->lose();
+    CHECK_EQ(c->seen->after_end, 0);
+  }
+  held.drop();
+  rig.pump();
+}
+
+// The engine goes while connections and tasks of a manual loop are left, also from inside a pump().
+void test_engine_dropped() {
+  for (int variant = 0; variant < 3; ++variant) {
+    auto rig = std::make_unique<Rig>(true, who);
+    std::vector<std::unique_ptr<Conn>> conns;
+    for (int i = 0; i < 4; ++i) conns.push_back(std::make_unique<Conn>(*rig));
+    CHECK_EQ(conns[0]->get(), std::to_string(rig->id) + " 203.0.113.7 0");
+    IoThread* loop = rig->loop;
+    // The engine is stopped before it is let go, as everywhere: what waits on its loops is dropped then.
+    if (variant == 0) {
+      rig->srv->stop(0);  // its close of the connections waits for a pump() that never comes
+      rig->engine->stop();
+    } else if (variant == 1) {
+      // Tasks that never run are dropped with the loop.
+      for (auto& c : conns) loop->submit([t = c->t] { t->feed("GET / HTTP/1.1\r\n"); });
+      rig->engine->stop();
+    } else {
+      // stop() from inside pump(): it ends at once, and leave() drops what waits.
+      std::weak_ptr<Engine> weak = rig->engine;
+      loop->submit([weak] {
+        if (auto e = weak.lock()) e->stop();
+      });
+      loop->submit([t = conns[1]->t] { t->feed("GET / HTTP/1.1\r\n"); });
+      rig->pump();
+      CHECK(!loop->enter());  // stopped
+    }
+    // Each open connection was told once, and nothing after it.
+    for (auto& c : conns) {
+      std::lock_guard lk(c->seen->mu);
+      CHECK_EQ(c->seen->abandoned + c->seen->closed, 1);
+      CHECK_EQ(c->seen->after_end, 0);
+    }
+    // A read or a write that begins now is not kept: its callback goes at once,
+    // and with it what it holds.
+    auto held = std::make_shared<int>(0);
+    char buf[8];
+    conns[0]->t->read_some(asio::buffer(buf), [held](const asio::error_code&, size_t) {});
+    conns[0]->t->write({asio::buffer(buf)}, [held](const asio::error_code&, size_t) {});
+    CHECK_EQ(held.use_count(), 1L);
+    // So is a task, and a transport that is made for the stopped loop comes to nothing.
+    loop->submit([held] {});
+    CHECK_EQ(held.use_count(), 1L);
+    CHECK(!loop->try_submit([held] {}));
+    Conn late(*rig);
+    CHECK(late.t == nullptr);
+    // A transport may outlive its loop and its engine (the bindings keep one
+    // for as long as the application keeps its stream): it has nothing of
+    // them to let go of. What the stopped loop still holds goes with the engine.
+    std::vector<std::weak_ptr<MemoryTransport>> weak;
+    for (auto& c : conns) weak.push_back(c->t);
+    auto outlives = std::move(conns[3]->t);
+    conns.clear();
+    rig->srv.reset();
+    rig.reset();
+    CHECK(Engine::wait_deferred_deletes(std::chrono::seconds(10)));
+    for (size_t i = 0; i < 3; ++i) CHECK(weak[i].expired());
+    CHECK(!weak[3].expired());
+    outlives.reset();
+    CHECK(weak[3].expired());
+  }
+}
+
+// A manual loop ends while its server and engine go on: its connections are
+// lost first, what that leaves is served, and then nothing of it is left in
+// the server.
+void test_loop_retired() {
+  Held held;
+  ServerConfig cfg;
+  cfg.limits.max_connections = 4;
+  Rig rig(true, [&](std::shared_ptr<Exchange> ex) {
+    if (ex->head.target == "/hold") return held.take(std::move(ex));
+    who(std::move(ex));
+  }, nullptr, cfg);
+  std::vector<std::unique_ptr<Conn>> conns;
+  for (int i = 0; i < 4; ++i) conns.push_back(std::make_unique<Conn>(rig));
+  CHECK_EQ(conns[0]->get(), std::to_string(rig.id) + " 203.0.113.7 0");
+  conns[1]->send("GET /hold HTTP/1.1\r\nHost: x\r\n\r\n");
+  conns[2]->send("GET / HTTP/1.1\r\nHo");
+  CHECK(rig.wait([&] { return held.size() == 1; }));
+  CHECK_EQ(rig.srv->server->connection_count(), size_t{3});  // the fourth has sent nothing: plain or h2c?
+  // From another thread, which waits for the one that serves the loop.
+  CHECK(rig.loop->enter());
+  std::atomic<bool> retired{false};
+  std::thread other([&] {
+    CHECK(!rig.loop->enter());  // served by the main thread
+    CHECK(rig.loop->enter_wait());
+    for (auto& c : conns) c->t->lost();
+    for (int i = 0; i < 8 && (i == 0 || rig.loop->has_tasks()); ++i) rig.loop->pump();
+    CHECK_EQ(rig.srv->server->connection_count(), size_t{1});  // the one whose exchange the handler holds
+    rig.srv->server->core()->forsake(*rig.loop);
+    for (int i = 0; i < 8 && (i == 0 || rig.loop->has_tasks()); ++i) rig.loop->pump();
+    rig.loop->stop();
+    rig.loop->leave();
+    retired = true;
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  CHECK(!retired.load());
+  rig.loop->leave();
+  other.join();
+  CHECK(retired.load());
+  CHECK(!rig.loop->enter());
+  CHECK(!rig.loop->enter_wait());
+  CHECK_EQ(rig.srv->server->connection_count(), size_t{0});
+  for (auto& c : conns) {
+    std::lock_guard lk(c->seen->mu);
+    CHECK_EQ(c->seen->closed + c->seen->abandoned, 0);  // lost() came first: nothing is said
+    CHECK_EQ(c->seen->after_end, 0);
+  }
+  held.drop();  // an exchange that outlived its loop: its end is not kept
+  // The slots are free again, for connections that an engine thread serves.
+  rig.loop = nullptr;
+  std::vector<std::unique_ptr<Conn>> again;
+  for (int i = 0; i < 4; ++i) {
+    again.push_back(std::make_unique<Conn>(rig));
+    CHECK(again.back()->t != nullptr);
+  }
+  CHECK_EQ(again[0]->get(), std::to_string(rig.id) + " 203.0.113.7 0");
+  for (auto& c : again) c->lose();
+  CHECK(rig.idle());
+  rig.srv->stop(0);
+}
+
+// The server gives up a response whose end the peer could not tell from its framing: closed(reset).
+void test_reset(bool manual, bool tls) {
+  TempCert cert;
+  Rig rig(manual, [](std::shared_ptr<Exchange> ex) {
+    ex->start_response(200, {}, nullptr);
+    ex->write(Payload::from_string("part of it"), [ex](Error) { ex->abort(); });
+  }, tls ? server_tls(cert) : nullptr);
+  Conn c(rig);
+  if (tls) CHECK(c.start_tls());
+  c.send("GET / HTTP/1.0\r\n\r\n");  // no Content-Length, no chunks: the body ends where the connection does
+  CHECK(c.closed());
+  c.absorb();
+  CHECK(c.plain.find("part of it") != std::string::npos);
+  {
+    std::lock_guard lk(c.seen->mu);
+    CHECK_EQ(c.seen->resets, 1);
+  }
+  if (tls) CHECK((SSL_get_shutdown(c.ssl) & SSL_RECEIVED_SHUTDOWN) == 0);  // no close_notify either
+  // A response that ends as it should is closed, not reset.
+  Conn d(rig);
+  if (tls) CHECK(d.start_tls());
+  d.send("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\nGET /pipelined HTTP/1.1\r\n");
+  CHECK(d.closed());
+  d.absorb();
+  CHECK(d.plain.find("part of it") != std::string::npos);
+  {
+    std::lock_guard lk(d.seen->mu);
+    CHECK_EQ(d.seen->resets, 0);
+  }
+  CHECK(rig.idle());
+  rig.srv->stop(0);
+}
+
+// Other threads submit to a manual loop while its thread serves it: every task runs once, on that thread.
+void test_manual_loop_from_other_threads() {
+  auto engine = Engine::create(1);
+  std::atomic<int> wakes{0};
+  IoThread& loop = engine->add_manual([&] { ++wakes; });
+  const auto me = std::this_thread::get_id();
+  std::atomic<int> ran{0}, wrong{0};
+  constexpr int kThreads = 4, kEach = 5000;
+  std::vector<std::thread> threads;
+  for (int i = 0; i < kThreads; ++i)
+    threads.emplace_back([&] {
+      for (int j = 0; j < kEach; ++j)
+        loop.submit([&] {
+          if (std::this_thread::get_id() != me || !loop.in_thread()) ++wrong;
+          // A task submits another: pump() runs it before it returns, without a wake.
+          loop.submit([&] { ++ran; });
+        });
+    });
+  while (ran.load() < kThreads * kEach) {
+    CHECK(loop.enter());
+    CHECK(!loop.enter());  // not twice
+    loop.pump();
+    loop.leave();
+    CHECK(!loop.in_thread());
+  }
+  for (auto& t : threads) t.join();
+  CHECK_EQ(ran.load(), kThreads * kEach);
+  CHECK_EQ(wrong.load(), 0);
+  CHECK(wakes.load() >= 1);
+  CHECK(!engine->on_engine_thread());
+  // A task that is submitted while the loop is served and not pumped: leave() asks for a wake.
+  int before = wakes.load();
+  CHECK(loop.enter());
+  CHECK(engine->on_engine_thread());
+  loop.submit([] {});
+  CHECK_EQ(wakes.load(), before);
+  CHECK(loop.has_tasks());
+  loop.leave();
+  CHECK_EQ(wakes.load(), before + 1);
+  // From outside it is asked for at once, and once for all that follow.
+  loop.submit([] {});
+  CHECK_EQ(wakes.load(), before + 1);
+  CHECK(loop.enter());
+  loop.pump();
+  loop.leave();
+  CHECK(!loop.has_tasks());
+  before = wakes.load();
+  loop.submit([] {});
+  loop.submit([] {});
+  CHECK_EQ(wakes.load(), before + 1);
+  // More tasks than one pump() runs: the rest gets its wake.
+  std::function<void()> again;
+  int rounds = 0;
+  again = [&] {
+    if (++rounds < 100) loop.submit(again);
+  };
+  loop.submit(again);
+  before = wakes.load();
+  CHECK(loop.enter());
+  loop.pump();
+  CHECK(rounds < 100);
+  loop.leave();
+  CHECK_EQ(wakes.load(), before + 1);
+  while (rounds < 100) {
+    CHECK(loop.enter());
+    loop.pump();
+    loop.leave();
+  }
+  engine->stop();
+  CHECK(!loop.try_submit([] {}));
+  CHECK(!loop.enter());
+}
+
+// The timers of a manual loop: the loop knows when the earliest is due, so
+// that it is served then and at no other time.
+void test_manual_loop_timers() {
+  auto engine = Engine::create(1);
+  std::atomic<int> wakes{0};
+  IoThread& loop = engine->add_manual([&] { ++wakes; });
+  const auto never = Clock::time_point::max();
+  auto serve = [&] {
+    CHECK(loop.enter());
+    loop.pump();
+    loop.leave();
+  };
+  CHECK(loop.next_timer() == never);
+  int fired = 0, aborted = 0;
+  auto count = [&](const asio::error_code& ec) { ++(ec ? aborted : fired); };
+  {
+    Timer a(loop), b(loop, std::chrono::milliseconds(40));
+    CHECK(loop.next_timer() == never);  // nobody waits for it yet
+    CHECK(loop.enter());
+    a.expires_after(std::chrono::seconds(60));
+    a.async_wait(count);
+    CHECK(loop.next_timer() == a.expiry());
+    b.async_wait(count);
+    CHECK(loop.next_timer() == b.expiry());
+    loop.leave();
+    CHECK_EQ(wakes.load(), 0);  // whoever serves the loop looks at next_timer() itself
+    serve();
+    CHECK_EQ(fired, 0);
+    std::this_thread::sleep_until(b.expiry());
+    serve();
+    CHECK_EQ(fired, 1);
+    CHECK(loop.next_timer() == a.expiry());
+    // Put off, and put off again: the earliest follows, and nothing fires.
+    CHECK(loop.enter());
+    CHECK_EQ(a.expires_after(std::chrono::seconds(30)), size_t{1});
+    CHECK(loop.next_timer() == never);
+    a.async_wait(count);
+    CHECK(loop.next_timer() == a.expiry());
+    loop.leave();
+    CHECK_EQ(wakes.load(), 1);  // the cancelled wait has a handler that is ready
+    serve();
+    CHECK_EQ(aborted, 1);
+    // Cancelled from another thread, as the last owner of a connection may be anywhere: the loop is woken for the handler.
+    const int before = wakes.load();
+    std::thread([&] { a.cancel(); }).join();
+    CHECK(loop.next_timer() == never);
+    CHECK_EQ(wakes.load(), before + 1);
+    serve();
+    CHECK_EQ(aborted, 2);
+    // Armed from another thread: the loop is woken to learn of it.
+    std::thread([&] {
+      b.expires_after(std::chrono::milliseconds(1));
+      b.async_wait(count);
+    }).join();
+    CHECK_EQ(wakes.load(), before + 2);
+    std::this_thread::sleep_until(b.expiry());
+    serve();
+    CHECK_EQ(fired, 2);
+    CHECK(loop.next_timer() == never);
+    // Two with the same deadline, and one of them goes.
+    const auto at = Clock::now() + std::chrono::seconds(5);
+    CHECK(loop.enter());
+    a.expires_at(at);
+    a.async_wait(count);
+    b.expires_at(at);
+    b.async_wait(count);
+    a.cancel();
+    CHECK(loop.next_timer() == at);
+    b.cancel();
+    CHECK(loop.next_timer() == never);
+    loop.pump();
+    loop.leave();
+    CHECK_EQ(aborted, 4);
+    // A Deadline is such a timer; moving it later arms nothing new.
+    Deadline d(loop);
+    int expired = 0;
+    d.on_expire([&] { ++expired; });
+    CHECK(loop.enter());
+    d.expire_after(0.03);
+    const auto first = loop.next_timer();
+    CHECK(first != never);
+    d.expire_after(0.06);
+    CHECK(loop.next_timer() == first);
+    loop.leave();
+    std::this_thread::sleep_until(first);
+    serve();  // early: armed again for the rest
+    CHECK_EQ(expired, 0);
+    CHECK(loop.next_timer() > first);
+    CHECK(loop.next_timer() != never);
+    std::this_thread::sleep_until(loop.next_timer());
+    serve();
+    CHECK_EQ(expired, 1);
+    CHECK(loop.next_timer() == never);
+    // One that is destroyed while it waits is forgotten.
+    {
+      Timer gone(loop, std::chrono::seconds(9));
+      gone.async_wait(count);
+      CHECK(loop.next_timer() == gone.expiry());
+    }
+    CHECK(loop.next_timer() == never);
+    serve();
+    CHECK_EQ(aborted, 5);
+  }
+  // A timer of a thread's loop is asio's: nothing is noted.
+  Timer plain(engine->at(0), std::chrono::milliseconds(1));
+  std::promise<void> done;
+  plain.async_wait([&](const asio::error_code&) { done.set_value(); });
+  done.get_future().wait();
+  engine->stop();
+}
+
+// An idle connection with its keep-alive timeout: the loop is not woken until that is due, and closes it then.
+void test_manual_loop_is_quiet(bool tls) {
+  TempCert cert;
+  ServerConfig cfg;
+  cfg.timeouts.keepalive = 0.3;
+  Rig rig(true, who, tls ? server_tls(cert) : nullptr, cfg);
+  Conn c(rig);
+  if (tls) CHECK(c.start_tls());
+  CHECK(!c.get().empty());
+  const auto due = rig.loop->next_timer();
+  CHECK(due != Clock::time_point::max());
+  CHECK(due > Clock::now() + std::chrono::milliseconds(150));
+  CHECK(due < Clock::now() + std::chrono::milliseconds(400));
+  const int wakes = rig.wakes.load();
+  std::this_thread::sleep_until(due);
+  CHECK_EQ(rig.wakes.load(), wakes);  // nothing asked for the loop meanwhile
+  CHECK(c.closed());
+  CHECK(rig.idle());
+  // Nothing is left that would need the loop again.
+  rig.pump();
+  CHECK(rig.loop->next_timer() == Clock::time_point::max());
+  CHECK(!rig.loop->has_tasks());
+  rig.srv->stop(0);
+}
+
+}  // namespace
+
+int main() {
+  for (bool manual : {false, true}) {
+    const char* where = manual ? "manual loop" : "engine thread";
+    std::fprintf(stderr, "[plain and tls, %s]\n", where);
+    test_plain_and_tls(manual);
+    for (bool tls : {false, true}) {
+      std::fprintf(stderr, "[output stops while paused, %s, %s]\n", where, tls ? "tls" : "plain");
+      test_output_stops_while_paused(manual, tls);
+      std::fprintf(stderr, "[input is bounded, %s, %s]\n", where, tls ? "tls" : "plain");
+      test_input_is_bounded(manual, tls);
+    }
+    std::fprintf(stderr, "[churn, limits and stop, %s]\n", where);
+    test_churn_limits_and_stop(manual);
+  }
+  for (bool manual : {false, true})
+    for (bool tls : {false, true}) {
+      std::fprintf(stderr, "[reset, %s, %s]\n", manual ? "manual loop" : "engine thread", tls ? "tls" : "plain");
+      test_reset(manual, tls);
+    }
+  std::fprintf(stderr, "[engine dropped with a manual loop]\n");
+  test_engine_dropped();
+  std::fprintf(stderr, "[a manual loop is retired]\n");
+  test_loop_retired();
+  std::fprintf(stderr, "[manual loop from other threads]\n");
+  test_manual_loop_from_other_threads();
+  std::fprintf(stderr, "[timers of a manual loop]\n");
+  test_manual_loop_timers();
+  for (bool tls : {false, true}) {
+    std::fprintf(stderr, "[a manual loop is quiet, %s]\n", tls ? "tls" : "plain");
+    test_manual_loop_is_quiet(tls);
+  }
+  return finish_tests("test_memory_stream");
+}

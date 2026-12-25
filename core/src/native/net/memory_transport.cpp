@@ -1,0 +1,419 @@
+#include "net/memory_transport.hpp"
+
+#include <asio/ssl/error.hpp>
+
+#include <algorithm>
+#include <climits>
+#include <cstring>
+
+namespace wh {
+
+namespace {
+constexpr size_t kTlsRecord = 16384;
+}
+
+MemoryTransport::MemoryTransport(IoThread& io, const tcp::endpoint& peer, std::shared_ptr<TlsContext> tls,
+                                 std::unique_ptr<Peer> app)
+    : Transport(io, peer), app_(std::move(app)), none_(io.context()), tls_(std::move(tls)) {
+  memory_ = true;
+  app_->attached(*this);
+  if (!tls_) return;
+  ssl_ = SSL_new(tls_->native());
+  rbio_ = BIO_new(BIO_s_mem());
+  wbio_ = BIO_new(BIO_s_mem());
+  if (!ssl_ || !rbio_ || !wbio_) {
+    if (ssl_) SSL_free(ssl_);
+    if (rbio_) BIO_free(rbio_);
+    if (wbio_) BIO_free(wbio_);
+    throw std::bad_alloc();
+  }
+  BIO_set_mem_eof_return(rbio_, -1);  // empty is "not yet", never the end
+  BIO_set_mem_eof_return(wbio_, -1);
+  SSL_set_bio(ssl_, rbio_, wbio_);
+  SSL_set_mode(ssl_, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+  SSL_set_mode(ssl_, SSL_MODE_RELEASE_BUFFERS);
+}
+
+MemoryTransport::~MemoryTransport() {
+  parked_.release();
+  if (ssl_) SSL_free(ssl_);
+}
+
+bool MemoryTransport::watch_loop() {
+  parked_ = io_.park([weak = weak_from_this()] {
+    if (auto t = std::static_pointer_cast<MemoryTransport>(weak.lock())) t->abandon();
+  });
+  if (!parked_) abandoned_ = told_ = true, open_ = false;
+  return static_cast<bool>(parked_);
+}
+
+void MemoryTransport::abandon() {
+  // Moved out first: destroying one may destroy the connection, and this with it.
+  auto keep = shared_from_this();
+  abandoned_ = true;
+  open_ = false;
+  auto r = std::exchange(rcb_, nullptr);
+  auto w = std::exchange(wcb_, nullptr);
+  auto h = std::exchange(hcb_, nullptr);
+  wbufs_.clear();
+  if (!std::exchange(told_, true)) app_->abandoned();
+}
+
+void MemoryTransport::later(IoCallback cb, asio::error_code ec, size_t n) {
+  if (!cb || abandoned_) return;  // a stopped loop keeps no callback: it would never let go of it
+  io_.submit([keep = shared_from_this(), cb = std::move(cb), ec, n] { cb(ec, n); });
+}
+
+size_t MemoryTransport::buffered() const {
+  return ssl_ ? BIO_ctrl_pending(rbio_) : rx_.size() - rpos_;
+}
+
+asio::error_code MemoryTransport::tls_error(int result) {
+  const int err = SSL_get_error(ssl_, result);
+  if (err == SSL_ERROR_ZERO_RETURN) return asio::error::eof;
+  const unsigned long code = ERR_get_error();
+  ERR_clear_error();
+  if (code) return asio::error_code(static_cast<int>(code), asio::error::get_ssl_category());
+  if (eof_) return asio::error::eof;
+  return asio::error::connection_reset;
+}
+
+size_t MemoryTransport::take_input(asio::mutable_buffer buf, asio::error_code& ec) {
+  if (!ssl_) {
+    const size_t n = std::min(buf.size(), rx_.size() - rpos_);
+    if (n) {
+      std::memcpy(buf.data(), rx_.data() + rpos_, n);
+      rpos_ += n;
+      if (rpos_ == rx_.size()) {
+        rx_.clear();
+        rpos_ = 0;
+      }
+    } else if (eof_) {
+      ec = asio::error::eof;
+    }
+    return n;
+  }
+  if (tls_eof_) {
+    ec = asio::error::eof;
+    return 0;
+  }
+  ERR_clear_error();
+  const int r = SSL_read(ssl_, buf.data(), static_cast<int>(std::min<size_t>(buf.size(), INT_MAX)));
+  if (BIO_ctrl_pending(wbio_)) flush_tls();  // a KeyUpdate's answer
+  if (r > 0) return static_cast<size_t>(r);
+  const int err = SSL_get_error(ssl_, r);
+  if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+    if (eof_) ec = asio::error::eof;  // the peer went without close_notify
+    return 0;
+  }
+  ec = tls_error(r);
+  if (ec == asio::error::eof) tls_eof_ = true;
+  return 0;
+}
+
+void MemoryTransport::input_taken() {
+  if (in_paused_ && open_ && !lost_ && buffered() <= kInputLow) {
+    in_paused_ = false;
+    app_->input_wanted(true);
+  }
+}
+
+void MemoryTransport::read_some(asio::mutable_buffer buf, IoCallback cb) {
+  if (abandoned_) return;
+  if (!open_) return later(std::move(cb), asio::error::operation_aborted, 0);
+  if (rcb_) return later(std::move(cb), asio::error::already_started, 0);
+  if (handshaking_) {  // not before the handshake is over
+    rbuf_ = buf;
+    rcb_ = std::move(cb);
+    return;
+  }
+  asio::error_code ec;
+  const size_t n = take_input(buf, ec);
+  if (n || ec) {
+    later(std::move(cb), ec, n);
+    if (n) input_taken();
+    return;
+  }
+  rbuf_ = buf;
+  rcb_ = std::move(cb);
+}
+
+void MemoryTransport::on_input() {
+  if (handshaking_) {
+    advance_handshake();
+    if (handshaking_ || !open_) return;
+  }
+  if (write_wants_input_) {
+    write_wants_input_ = false;
+    drain_output();
+  }
+  if (!rcb_ || !open_) return;
+  asio::error_code ec;
+  const size_t n = take_input(rbuf_, ec);
+  if (!n && !ec) return;
+  auto cb = std::move(rcb_);
+  rcb_ = nullptr;
+  if (n) input_taken();
+  cb(ec, n);  // may close, or ask for the next read
+}
+
+void MemoryTransport::feed(std::string_view data) {
+  if (!open_ || eof_ || data.empty()) return;
+  auto keep = shared_from_this();
+  if (ssl_) {
+    // A memory BIO takes all of it or fails for want of memory.
+    if (BIO_write(rbio_, data.data(), static_cast<int>(std::min<size_t>(data.size(), INT_MAX))) <= 0) return abort();
+  } else if (rcb_ && rx_.empty()) {
+    // Straight to the read that waits; the rest, if any, is kept.
+    const size_t n = std::min(data.size(), rbuf_.size());
+    std::memcpy(rbuf_.data(), data.data(), n);
+    rx_.assign(data.substr(n));
+    rpos_ = 0;
+    auto cb = std::move(rcb_);
+    rcb_ = nullptr;
+    if (!in_paused_ && rx_.size() > kInputHigh) {
+      in_paused_ = true;
+      app_->input_wanted(false);
+    }
+    cb({}, n);
+    return;
+  } else {
+    if (rpos_ && rpos_ == rx_.size()) {
+      rx_.clear();
+      rpos_ = 0;
+    }
+    rx_.append(data);
+  }
+  on_input();
+  if (open_ && !lost_ && !in_paused_ && buffered() > kInputHigh) {
+    in_paused_ = true;
+    app_->input_wanted(false);
+  }
+}
+
+void MemoryTransport::feed_eof() {
+  if (!open_ || eof_) return;
+  auto keep = shared_from_this();
+  eof_ = true;
+  on_input();
+}
+
+void MemoryTransport::lost() {
+  if (lost_) return;
+  auto keep = shared_from_this();
+  lost_ = true;
+  eof_ = true;
+  told_ = true;
+  if (!open_) return;
+  if (wcb_) {
+    wbufs_.clear();
+    later(std::exchange(wcb_, nullptr), asio::error::connection_reset, 0);
+  }
+  on_input();  // what was fed is still read; then the end
+}
+
+void MemoryTransport::pause_output(bool paused) {
+  if (out_paused_ == paused) return;
+  out_paused_ = paused;
+  if (!paused) {
+    auto keep = shared_from_this();
+    drain_output();
+  }
+}
+
+void MemoryTransport::flush_tls() {
+  if (lost_) {
+    (void)BIO_reset(wbio_);
+    return;
+  }
+  char* p = nullptr;
+  const long n = BIO_get_mem_data(wbio_, &p);
+  if (n > 0) {
+    app_->output(std::string_view(p, static_cast<size_t>(n)));  // may call pause_output() or lost()
+    (void)BIO_reset(wbio_);
+  }
+}
+
+void MemoryTransport::advance_handshake() {
+  ERR_clear_error();
+  const int r = SSL_do_handshake(ssl_);
+  if (BIO_ctrl_pending(wbio_)) flush_tls();
+  if (!handshaking_) return;  // lost() or close() from inside output()
+  asio::error_code ec;
+  if (r != 1) {
+    const int err = SSL_get_error(ssl_, r);
+    if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+      if (!eof_) return;
+      ec = asio::error::eof;
+    } else {
+      ec = tls_error(r);
+    }
+  }
+  handshaking_ = false;
+  handshaken_ = !ec;
+  auto cb = std::move(hcb_);
+  hcb_ = nullptr;
+  if (cb) io_.submit([keep = shared_from_this(), cb = std::move(cb), ec] { cb(ec); });
+}
+
+void MemoryTransport::handshake(asio::ssl::stream_base::handshake_type type,
+                                std::function<void(const asio::error_code&)> cb) {
+  if (abandoned_) return;
+  if (!ssl_ || !open_ || handshaking_ || handshaken_) {
+    io_.submit([cb = std::move(cb)] { cb(asio::error::operation_aborted); });
+    return;
+  }
+  if (type == asio::ssl::stream_base::server)
+    SSL_set_accept_state(ssl_);
+  else
+    SSL_set_connect_state(ssl_);
+  hcb_ = std::move(cb);
+  handshaking_ = true;
+  advance_handshake();
+}
+
+void MemoryTransport::write(const std::vector<asio::const_buffer>& bufs, IoCallback cb) {
+  if (abandoned_) return;
+  if (!open_) return later(std::move(cb), asio::error::operation_aborted, 0);
+  if (lost_) return later(std::move(cb), asio::error::connection_reset, 0);
+  if (wcb_) return later(std::move(cb), asio::error::already_started, 0);
+  wbufs_ = bufs;
+  wi_ = woff_ = wtotal_ = 0;
+  wcb_ = std::move(cb);
+  drain_output();
+}
+
+void MemoryTransport::drain_output() {
+  if (draining_) return;  // pause_output(false) from inside output(): the loop below goes on
+  draining_ = true;
+  while (wcb_ && !out_paused_ && open_ && !lost_) {
+    while (wi_ < wbufs_.size() && woff_ == wbufs_[wi_].size()) {
+      ++wi_;
+      woff_ = 0;
+    }
+    if (wi_ == wbufs_.size()) {
+      if (ssl_ && BIO_ctrl_pending(wbio_)) flush_tls();
+      if (!wcb_) break;  // lost() from inside output()
+      wbufs_.clear();
+      later(std::exchange(wcb_, nullptr), {}, wtotal_);
+      break;
+    }
+    const char* p = static_cast<const char*>(wbufs_[wi_].data()) + woff_;
+    size_t n = wbufs_[wi_].size() - woff_;
+    if (!ssl_) {
+      n = std::min(n, kOutputChunk);
+      woff_ += n;
+      wtotal_ += n;
+      if (progress_) {
+        progress_->bytes += n;
+        progress_->fn();
+      }
+      app_->output(std::string_view(p, n));  // may call pause_output() or lost()
+      continue;
+    }
+    // One record for what is small (a frame's head and its payload), no copy for what is large.
+    size_t parts = 1;
+    if (n < kTlsRecord && wi_ + 1 < wbufs_.size()) {
+      scratch_.assign(p, n);
+      for (size_t i = wi_ + 1; i < wbufs_.size() && scratch_.size() < kTlsRecord; ++i, ++parts) {
+        const size_t take = std::min(wbufs_[i].size(), kTlsRecord - scratch_.size());
+        scratch_.append(static_cast<const char*>(wbufs_[i].data()), take);
+        if (take < wbufs_[i].size()) {
+          ++parts;
+          break;
+        }
+      }
+      p = scratch_.data();
+      n = scratch_.size();
+    } else {
+      n = std::min(n, kTlsRecord);
+    }
+    ERR_clear_error();
+    const int r = SSL_write(ssl_, p, static_cast<int>(n));
+    if (r <= 0) {
+      const int err = SSL_get_error(ssl_, r);
+      if (BIO_ctrl_pending(wbio_)) flush_tls();
+      if (err == SSL_ERROR_WANT_READ) {  // a renegotiation: goes on with the next input
+        write_wants_input_ = true;
+        break;
+      }
+      const asio::error_code ec = tls_error(r);
+      if (wcb_) {
+        wbufs_.clear();
+        later(std::exchange(wcb_, nullptr), ec, 0);
+      }
+      break;
+    }
+    // Advance by what was written, over the parts it came from.
+    size_t left = static_cast<size_t>(r);
+    wtotal_ += left;
+    while (left) {
+      const size_t step = std::min(left, wbufs_[wi_].size() - woff_);
+      woff_ += step;
+      left -= step;
+      if (woff_ == wbufs_[wi_].size() && left) {
+        ++wi_;
+        woff_ = 0;
+      }
+    }
+    (void)parts;
+    if (progress_) {
+      progress_->bytes += static_cast<size_t>(r);
+      progress_->fn();
+    }
+    if (BIO_ctrl_pending(wbio_) >= kOutputChunk - kTlsRecord) flush_tls();
+  }
+  draining_ = false;
+}
+
+void MemoryTransport::end(bool notify) {
+  if (!open_) return;
+  auto keep = shared_from_this();
+  open_ = false;
+  if (hcb_) {
+    handshaking_ = false;
+    io_.submit([cb = std::exchange(hcb_, nullptr)] { cb(asio::error::operation_aborted); });
+  }
+  if (rcb_) later(std::exchange(rcb_, nullptr), asio::error::operation_aborted, 0);
+  if (wcb_) {
+    wbufs_.clear();
+    later(std::exchange(wcb_, nullptr), asio::error::operation_aborted, 0);
+  }
+  if (ssl_ && !lost_) {
+    if (notify && !reset_ && handshaken_ && !notified_) {
+      notified_ = true;
+      ERR_clear_error();
+      (void)SSL_shutdown(ssl_);
+      ERR_clear_error();
+    }
+    if (BIO_ctrl_pending(wbio_)) flush_tls();
+  }
+  parked_.release();
+  if (!told_) {
+    told_ = true;
+    app_->closed(reset_);
+  }
+}
+
+void MemoryTransport::close() { end(true); }
+
+void MemoryTransport::abort() { end(false); }
+
+void MemoryTransport::shutdown(std::function<void()> done) {
+  end(true);
+  if (done) done();
+}
+
+void MemoryTransport::send_close_notify(std::function<void()> done) {
+  if (ssl_ && open_ && !lost_ && handshaken_ && !notified_) {
+    auto keep = shared_from_this();
+    notified_ = true;
+    ERR_clear_error();
+    (void)SSL_shutdown(ssl_);
+    ERR_clear_error();
+    if (BIO_ctrl_pending(wbio_)) flush_tls();
+  }
+  if (done) done();
+}
+
+}  // namespace wh

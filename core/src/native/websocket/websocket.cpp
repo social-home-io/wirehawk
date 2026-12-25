@@ -268,9 +268,9 @@ WebSocket::WebSocket(std::shared_ptr<ByteStream> s, WsOptions opts, std::string 
       io_(&stream_->io()),
       opts_(opts),
       rbuf_(std::move(leftover)),
-      ping_timer_(std::in_place, io_->context()),
-      close_timer_(std::in_place, io_->context()),
-      write_timer_(std::in_place, io_->context()) {
+      ping_timer_(std::in_place, *io_),
+      close_timer_(std::in_place, *io_),
+      write_timer_(std::in_place, *io_) {
   readchunk_.resize(kReadChunk);
   if (opts_.compress) {
     bool client = opts_.is_client;

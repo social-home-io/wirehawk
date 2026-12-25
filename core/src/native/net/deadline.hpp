@@ -16,7 +16,7 @@ namespace wh {
 
 class Deadline {
  public:
-  explicit Deadline(IoThread& io) : timer_(io.context()), alive_(std::make_shared<char>(0)) {}
+  explicit Deadline(IoThread& io) : timer_(io), alive_(std::make_shared<char>(0)) {}
   ~Deadline() {
     alive_.reset();
     timer_.cancel();
@@ -63,7 +63,7 @@ class Deadline {
     });
   }
 
-  asio::steady_timer timer_;
+  Timer timer_;
   std::shared_ptr<char> alive_;
   std::function<void()> cb_;
   Clock::time_point at_ = Clock::time_point::max();

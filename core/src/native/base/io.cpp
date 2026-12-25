@@ -13,13 +13,156 @@
 
 #include <cerrno>
 #include <new>
+#include <utility>
 
 namespace wh {
 
 // ---------------------------------------------------------------- IoThread
 IoThread::IoThread() : ctx_(1), guard_(asio::make_work_guard(ctx_)) {}
 
-IoThread::~IoThread() { stop(); }
+IoThread::IoThread(Wake wake) : ctx_(1), guard_(asio::make_work_guard(ctx_)), manual_(true), wake_(std::move(wake)) {}
+
+IoThread::~IoThread() {
+  stop();
+  if (manual_) drop_timers();  // halt() kept them: their handlers end here, while the loop is whole
+}
+
+bool IoThread::enter() {
+  if (!manual_ || stopped_.load(std::memory_order_relaxed) || in_thread()) return false;
+  if (!serve_mu_.try_lock()) return false;
+  return entered();
+}
+
+bool IoThread::enter_wait() {
+  if (!manual_ || in_thread()) return false;
+  serve_mu_.lock();
+  return entered();
+}
+
+bool IoThread::entered() {
+  if (stopped_.load(std::memory_order_relaxed)) {
+    serve_mu_.unlock();
+    return false;
+  }
+  thread_id_.store(std::this_thread::get_id(), std::memory_order_relaxed);
+  return true;
+}
+
+void IoThread::leave() {
+  if (!manual_ || !in_thread()) return;
+  bool drop, more;
+  {
+    std::lock_guard lk(mu_);
+    drop = std::exchange(drop_at_leave_, false);
+    more = !pending_.empty();
+    scheduled_ = more;  // the wake() below is on its way
+  }
+  more = (more || timers_due()) && !stopped_.load(std::memory_order_relaxed);
+  thread_id_.store(std::thread::id(), std::memory_order_relaxed);
+  serve_mu_.unlock();
+  if (drop)
+    drop_all();  // stop() from inside
+  else if (more && wake_)
+    wake_();
+}
+
+bool IoThread::timers_due() const noexcept {
+  const Clock::rep next = next_timer_.load(std::memory_order_relaxed);
+  return next != Clock::time_point::max().time_since_epoch().count() &&
+         next <= Clock::now().time_since_epoch().count();
+}
+
+void IoThread::pump() {
+  if (!manual_ || pumping_ || !in_thread()) return;
+  pumping_ = true;
+  // Bounded: tasks that submit tasks for ever must not keep the thread from its own loop.
+  bool more = true;
+  for (int round = 0; more && round < 32 && !stopped_.load(std::memory_order_relaxed); ++round) {
+    try {
+      drain();
+      if (timers_due()) run_timers();
+    }
+    WH_RETHROW_FORCED_UNWIND
+    catch (...) {
+      // As on a thread of its own: a handler that threw does not end the loop.
+    }
+    std::lock_guard lk(mu_);
+    more = !pending_.empty();
+  }
+  pumping_ = false;
+}
+
+bool IoThread::has_tasks() {
+  std::lock_guard lk(mu_);
+  return !pending_.empty();
+}
+
+void IoThread::timer_wait(Timer& timer, std::function<void(const asio::error_code&)> handler) {
+  timer_cancel(timer);
+  bool earliest;
+  {
+    std::lock_guard lk(timers_mu_);
+    if (timers_dropped_) return;  // `handler` goes unlocked, by the caller's frame
+    earliest = waits_.empty() || timer.at_ < waits_.begin()->first;
+    timer.wait_ = waits_.emplace(timer.at_, Wait{&timer, std::move(handler)});
+    timer.waiting_ = true;
+    if (earliest) next_timer_.store(timer.at_.time_since_epoch().count(), std::memory_order_release);
+  }
+  // Armed from elsewhere: the thread that serves the loop has to learn of it.
+  if (earliest && !in_thread() && wake_ && !stopped_.load(std::memory_order_relaxed)) wake_();
+}
+
+size_t IoThread::timer_cancel(Timer& timer) {
+  std::function<void(const asio::error_code&)> handler;
+  {
+    std::lock_guard lk(timers_mu_);
+    if (!timer.waiting_) return 0;
+    timer.waiting_ = false;
+    handler = std::move(timer.wait_->second.handler);
+    waits_.erase(timer.wait_);
+    next_timer_.store((waits_.empty() ? Clock::time_point::max() : waits_.begin()->first).time_since_epoch().count(),
+                      std::memory_order_release);
+  }
+  // Told later, as asio does; a loop that has stopped destroys it instead.
+  submit([handler = std::move(handler)] { handler(asio::error::operation_aborted); });
+  return 1;
+}
+
+void IoThread::run_timers() {
+  // All that are due now, and then the tasks again: a handler that arms its
+  // timer for at once gets its turn in the next round.
+  std::vector<std::function<void(const asio::error_code&)>> due;
+  {
+    std::lock_guard lk(timers_mu_);
+    const auto end = waits_.upper_bound(Clock::now());
+    for (auto it = waits_.begin(); it != end; ++it) {
+      it->second.timer->waiting_ = false;
+      due.push_back(std::move(it->second.handler));
+    }
+    waits_.erase(waits_.begin(), end);
+    next_timer_.store((waits_.empty() ? Clock::time_point::max() : waits_.begin()->first).time_since_epoch().count(),
+                      std::memory_order_release);
+  }
+  for (auto& handler : due) {
+    try {
+      handler(asio::error_code{});
+    }
+    WH_RETHROW_FORCED_UNWIND
+    catch (...) {
+      // As on a thread of its own: a handler that threw does not end the loop.
+    }
+    handler = nullptr;  // what it holds goes before the next one runs
+  }
+}
+
+void IoThread::drop_timers() {
+  Waits gone;  // destroyed unlocked: a handler may hold the last reference to its own timer
+  std::lock_guard lk(timers_mu_);
+  for (auto& [at, wait] : waits_) wait.timer->waiting_ = false;
+  gone.swap(waits_);
+  timers_dropped_ = true;
+  next_timer_.store(Clock::time_point::max().time_since_epoch().count(), std::memory_order_release);
+}
 
 void IoThread::start() {
   thread_ = std::thread([this] {
@@ -41,6 +184,7 @@ void IoThread::start() {
 
 void IoThread::halt() {
   refuse_tasks();
+  stopped_.store(true);
   guard_.reset();
   ctx_.stop();
   if (thread_.joinable()) {
@@ -48,11 +192,13 @@ void IoThread::halt() {
       thread_.detach();
     else
       thread_.join();
-  }
+  }  // A manual loop: the thread that serves it leaves first, as a thread of its own is joined.
+  if (manual_ && !in_thread()) std::lock_guard sl(serve_mu_);
 }
 
 void IoThread::abandon() {
   refuse_tasks();
+  stopped_.store(true);
   guard_.reset();
   ctx_.stop();
   if (thread_.joinable()) thread_.detach();
@@ -60,6 +206,7 @@ void IoThread::abandon() {
 
 void IoThread::stop() {
   refuse_tasks();
+  stopped_.store(true);
   guard_.reset();
   ctx_.stop();
   if (thread_.joinable()) {
@@ -69,37 +216,103 @@ void IoThread::stop() {
     }
     thread_.join();
   }
+  if (manual_) {
+    if (in_thread()) {  // from the thread that serves it: pump() ends at its next step, leave() drops
+      std::lock_guard lk(mu_);
+      drop_at_leave_ = true;
+      return;
+    }
+    std::lock_guard sl(serve_mu_);  // another thread serves it: it leaves first
+  }
   // Tasks submitted after the loop stopped will never run; drop them now so
   // objects they capture (which may own this Engine) are released.
+  drop_all();
+}
+
+void IoThread::drop_all() {
+  if (manual_) drop_timers();
   std::vector<std::function<void()>> dropped;
+  std::unordered_map<uint64_t, std::function<void()>> parked;
   {
     std::lock_guard lk(mu_);
     dropped.swap(pending_);
+    dropped_ = true;
   }
+  {
+    std::lock_guard lk(parked_->mu);
+    parked.swap(parked_->drops);
+    parked_->dropped = true;
+  }
+  for (auto& [id, drop] : parked) {
+    try {
+      drop();
+    }
+    WH_RETHROW_FORCED_UNWIND
+    catch (...) {
+    }
+  }
+}
+
+IoThread::Ticket IoThread::park(std::function<void()> drop) {
+  Ticket ticket;
+  std::lock_guard lk(parked_->mu);
+  if (parked_->dropped) return ticket;
+  ticket.list_ = parked_;
+  ticket.id_ = parked_->next++;
+  parked_->drops.emplace(ticket.id_, std::move(drop));
+  return ticket;
+}
+
+void IoThread::Ticket::release() noexcept {
+  if (!id_) return;
+  std::function<void()> gone;  // destroyed unlocked
+  {
+    std::lock_guard lk(list_->mu);
+    if (auto it = list_->drops.find(id_); it != list_->drops.end()) {
+      gone.swap(it->second);
+      list_->drops.erase(it);
+    }
+  }
+  id_ = 0;
+  list_.reset();
 }
 
 // In both, `fn` outlives the lock: if it is refused or enqueue() throws, its
 // captures are released unlocked. Their cleanup may submit again.
 void IoThread::submit(std::function<void()> fn) {
-  std::lock_guard lk(mu_);
-  enqueue(fn);
+  bool wake_manual;
+  {
+    std::lock_guard lk(mu_);
+    if (manual_ && dropped_) return;
+    wake_manual = enqueue(fn);
+  }
+  if (wake_manual) wake_();
 }
 
 bool IoThread::try_submit(std::function<void()> fn) {
-  std::lock_guard lk(mu_);
-  if (refusing_) return false;
-  enqueue(fn);
+  bool wake_manual;
+  {
+    std::lock_guard lk(mu_);
+    if (refusing_) return false;
+    wake_manual = enqueue(fn);
+  }
+  if (wake_manual) wake_();
   return true;
 }
 
-void IoThread::enqueue(std::function<void()>& fn) {
+bool IoThread::enqueue(std::function<void()>& fn) {
   // Without memory, either step throws and leaves `fn` with the caller.
+  bool wake_manual = false;
   if (!scheduled_) {
-    asio::post(ctx_, [this] { drain(); });  // drain() waits for the lock
-    scheduled_ = true;                      // only now: a wakeup is on its way
+    if (manual_)
+      wake_manual = wake_ && !in_thread();  // the thread that serves it looks again before it leaves
+    else
+      asio::post(ctx_, [this] { drain(); });  // drain() waits for the lock
+    scheduled_ = true;                        // only now: a wakeup is on its way
   }
   pending_.emplace_back();  // if this throws, the wakeup finds nothing, or later tasks
   pending_.back().swap(fn);
+  return wake_manual;
 }
 
 void IoThread::refuse_tasks() {
@@ -114,6 +327,9 @@ void IoThread::drain() {
     scheduled_ = false;
   }
   for (auto& fn : running_) {
+    // A manual loop that a task stopped ends at once, as run() of an
+    // io_context does: the rest of the batch is dropped below.
+    if (manual_ && stopped_.load(std::memory_order_relaxed)) break;
     try {
       fn();
     }
@@ -139,6 +355,7 @@ Engine::~Engine() { stop(); }
 bool Engine::inherited() const noexcept { return static_cast<long>(::getpid()) != pid_; }
 
 namespace {
+std::atomic<unsigned> g_fork_generation{0};
 std::atomic<bool (*)()> g_abandon{nullptr};
 std::atomic<void (*)(void (*)(void*), void*)> g_blocking{nullptr};
 
@@ -168,7 +385,10 @@ void Engine::set_teardown_hooks(TeardownHooks hooks) noexcept {
   g_blocking.store(hooks.blocking);
 }
 
+unsigned Engine::fork_generation() noexcept { return g_fork_generation.load(std::memory_order_relaxed); }
+
 void Engine::after_fork_child() noexcept {
+  g_fork_generation.fetch_add(1, std::memory_order_relaxed);
   // A parent thread may have held these at fork(): start over (leaking the
   // old ones; destroying a locked mutex is undefined).
   auto& d = deferred();
@@ -202,6 +422,7 @@ std::shared_ptr<Engine> Engine::create(unsigned threads) {
       // waiting for its lock, so never join. The engine is leaked.
       e->stopped_.store(true);
       for (auto& t : e->threads_) t->abandon();
+      for (auto& t : e->manual_) t->abandon();
       return;
     }
     if (auto blocking = g_blocking.load()) {
@@ -216,7 +437,32 @@ std::shared_ptr<Engine> Engine::create(unsigned threads) {
 bool Engine::on_engine_thread() const noexcept {
   for (auto& t : threads_)
     if (t->in_thread()) return true;
+  // The thread of a manual loop is the application's: it is an engine thread while it serves the loop.
+  std::lock_guard lk(manual_mu_);
+  for (auto& t : manual_)
+    if (t->in_thread()) return true;
   return false;
+}
+
+IoThread& Engine::add_manual(IoThread::Wake wake) {
+  auto t = std::make_unique<IoThread>(std::move(wake));
+  std::lock_guard lk(manual_mu_);
+  manual_.push_back(std::move(t));
+  IoThread& loop = *manual_.back();
+  // Under the lock: a stop() that began before sees the loop, or the flag is set already.
+  if (stopped_.load()) loop.stop();
+  return loop;
+}
+
+// stop() waits for the thread that serves a manual loop, which may ask
+// on_engine_thread() meanwhile: never with manual_mu_ held. The loops stay
+// where they are until the engine is destroyed.
+std::vector<IoThread*> Engine::manual_loops() const {
+  std::vector<IoThread*> loops;
+  std::lock_guard lk(manual_mu_);
+  loops.reserve(manual_.size());
+  for (auto& t : manual_) loops.push_back(t.get());
+  return loops;
 }
 
 void Engine::stop() {
@@ -224,12 +470,14 @@ void Engine::stop() {
   std::lock_guard lk(teardown_mu_);
   if (stopped_.exchange(true)) return;
   for (auto& t : threads_) t->stop();
+  for (auto* t : manual_loops()) t->stop();
 }
 
 void Engine::halt() {
   if (inherited()) return;
   std::lock_guard lk(teardown_mu_);
   for (auto& t : threads_) t->halt();
+  for (auto* t : manual_loops()) t->halt();
 }
 
 IoThread& Engine::next() noexcept {
@@ -344,6 +592,11 @@ void CompletionQueue::take(std::vector<Fn>& out) {
   out.swap(q_);
   signaled_ = false;
   if (fd_written_) read_fd();
+}
+
+void CompletionQueue::expect_take() {
+  std::lock_guard lk(mu_);
+  signaled_ = true;
 }
 
 }  // namespace wh

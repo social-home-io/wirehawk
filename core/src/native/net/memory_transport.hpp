@@ -1,0 +1,151 @@
+// wirehawk core: a byte-stream transport without a socket. The application
+// feeds it what the peer sent and is handed what the peer shall get, as
+// bytes in memory: for connections that reach the process inside another
+// one (a tunnel's channels). Plain, or the server side of TLS.
+#pragma once
+
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "net/transport.hpp"
+
+namespace wh {
+
+class MemoryTransport final : public Transport {
+ public:
+  // The application's end. Called on the transport's I/O thread, also from
+  // inside feed() and the other calls of the application; abandoned() alone
+  // comes from the thread that stops the loop.
+  class Peer {
+   public:
+    virtual ~Peer() = default;
+    // Once, from the constructor of the transport that owns this.
+    virtual void attached(MemoryTransport&) {}
+    // Bytes for the peer, in order (TLS: records). Always taken; a peer that
+    // has enough says so with pause_output(), also from inside this call.
+    virtual void output(std::string_view data) = 0;
+    // false: enough input waits to be read, feed no more (what still comes is
+    // kept). true: feed again.
+    virtual void input_wanted(bool wanted) = 0;
+    // The server closed the connection: all its output was handed over, no
+    // call follows. `reset`: it gave up in the middle of a response whose
+    // end the peer cannot tell from its framing, and must not take what it
+    // got for the whole (what SO_LINGER 0 and a RST are to a socket). Not
+    // after lost().
+    virtual void closed(bool reset) = 0;
+    // The loop of the transport stopped with the connection open: nothing
+    // of it runs any more, and no call follows.
+    virtual void abandoned() = 0;
+  };
+
+  // `tls`: null for plaintext.
+  MemoryTransport(IoThread& io, const tcp::endpoint& peer, std::shared_ptr<TlsContext> tls,
+                  std::unique_ptr<Peer> app);
+  ~MemoryTransport() override;
+  // Once, from any thread, before the first call below and before the
+  // connection is served: from now on the loop tells the transport when it
+  // stops (Peer::abandoned()). false: it is stopped already, and nothing
+  // will come of this transport.
+  bool watch_loop();
+
+  // ---- The application's side. On the I/O thread, and not from inside a
+  // callback of the transport's user (the connection): they complete reads.
+  // What the peer sent. Kept until it is read, whatever input_wanted() said.
+  void feed(std::string_view data);
+  // The peer sends no more; it still takes output.
+  void feed_eof();
+  // The connection is gone: no more input, and output has nowhere to go.
+  // Nothing of Peer is called from now on.
+  void lost();
+  // The peer takes no more output for now (true), or again (false). A write
+  // in flight stops after the part it hands over, and goes on later: this is
+  // what a full socket is to the connection, write timeout included.
+  void pause_output(bool paused);
+
+  // ---- TLS
+  bool secure() const noexcept { return ssl_ != nullptr; }
+  // The server side of the handshake; `cb` like TlsTransport::handshake()'s.
+  void handshake(asio::ssl::stream_base::handshake_type type, std::function<void(const asio::error_code&)> cb);
+
+  // ---- Transport
+  void read_some(asio::mutable_buffer buf, IoCallback cb) override;
+  void write(const std::vector<asio::const_buffer>& bufs, IoCallback cb) override;
+  // Output that was handed over is the peer's; a write in flight ends
+  // unfinished. TLS: close_notify goes out first.
+  void close() override;
+  void abort() override;
+  void shutdown(std::function<void()> done) override;
+  void send_close_notify(std::function<void()> done) override;
+  bool is_open() override { return open_; }
+  // Never open. What a connection does with its socket beyond reading and
+  // writing is for the kernel's sake and fails here, each in the way that
+  // suits a stream in memory: the half-close and the drain of unread input
+  // before a close (a TCP close with unread input resets the connection and
+  // may cost the peer the response) end at once in close(), which hands over
+  // all output first; available() reports nothing; sendfile() is not tried
+  // (is_memory()). Nothing is ever started on it, so nothing of it waits in
+  // the io_context.
+  tcp::socket& socket() override { return none_; }
+  void reset_on_close() override { reset_ = true; }
+  size_t unacked() override { return 0; }
+  SSL* ssl() override { return ssl_; }
+
+  static constexpr size_t kInputHigh = 256 * 1024;  // input_wanted(false) above
+  static constexpr size_t kInputLow = 64 * 1024;    // input_wanted(true) at or below
+  static constexpr size_t kOutputChunk = 64 * 1024;  // one output() call, about
+
+ private:
+  std::shared_ptr<MemoryTransport> self() { return std::static_pointer_cast<MemoryTransport>(shared_from_this()); }
+  // Completions never run inside the call that asked: as with a socket.
+  void later(IoCallback cb, asio::error_code ec, size_t n);
+  size_t buffered() const;
+  // Moves input to `buf`. 0 with `ec` unset: nothing yet.
+  size_t take_input(asio::mutable_buffer buf, asio::error_code& ec);
+  void on_input();        // complete the handshake or the read that waits, inline
+  void input_taken();     // input_wanted(true) once enough was read
+  void drain_output();    // go on with the write in flight
+  void flush_tls();       // records from the TLS engine to the peer
+  void advance_handshake();
+  void end(bool notify);  // close() / abort()
+  // The callbacks that wait here own the connection, which owns this: a loop
+  // that stops without closing its connections lets go of them (IoThread::park).
+  void abandon();
+  asio::error_code tls_error(int result);
+
+  const std::unique_ptr<Peer> app_;
+  tcp::socket none_;
+  std::shared_ptr<TlsContext> tls_;
+  SSL* ssl_ = nullptr;
+  BIO* rbio_ = nullptr;  // owned by ssl_
+  BIO* wbio_ = nullptr;
+
+  bool open_ = true;
+  bool eof_ = false;         // no more input will come
+  bool lost_ = false;
+  bool told_ = false;        // Peer::closed() was called, or must not be
+  bool reset_ = false;       // reset_on_close()
+  bool abandoned_ = false;   // the loop stopped: callbacks are not kept any more
+  bool out_paused_ = false;
+  bool in_paused_ = false;   // input_wanted(false) was said
+  bool draining_ = false;    // inside drain_output()
+  bool handshaking_ = false;
+  bool handshaken_ = false;
+  bool tls_eof_ = false;     // close_notify arrived
+  bool notified_ = false;    // ours was sent
+  bool write_wants_input_ = false;
+
+  std::string rx_;  // plaintext input not read yet (TLS: it waits in rbio_)
+  size_t rpos_ = 0;
+  asio::mutable_buffer rbuf_;
+  IoCallback rcb_;
+  std::vector<asio::const_buffer> wbufs_;
+  size_t wi_ = 0, woff_ = 0, wtotal_ = 0;
+  IoCallback wcb_;
+  std::function<void(const asio::error_code&)> hcb_;
+  std::string scratch_;  // small parts of one write, as one TLS record
+  IoThread::Ticket parked_;
+};
+
+}  // namespace wh

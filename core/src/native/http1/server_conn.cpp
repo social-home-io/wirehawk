@@ -841,7 +841,7 @@ void H1ServerConn::send_file_part(std::shared_ptr<FileBody> file) {
   });
   if (!queued) {
     // Not from here: flush() runs inside send_file().
-    asio::post(t_->io().context(), [self = shared_from_this()] {
+    t_->io().submit([self = shared_from_this()] {
       self->on_output(Error::make(ErrorKind::internal, "cannot start a file worker thread"));
     });
   }
@@ -917,8 +917,7 @@ void H1ServerConn::abort_exchange(H1Exchange* ex) {
   // and a WebSocket handshake (upgraded) has no body to pass off.
   if (phase_ != Phase::upgraded && response_started_ && !response_ending_ && !response_head_only_ && !response_chunked_ &&
       response_remaining_ < 0) {
-    asio::error_code ec;
-    t_->socket().set_option(asio::socket_base::linger(true, 0), ec);
+    t_->reset_on_close();
   }
   close_now();
 }
