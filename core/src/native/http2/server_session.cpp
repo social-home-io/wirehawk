@@ -499,20 +499,31 @@ double Impl::stalled_write_limit() const {
 void Impl::expire_batched(Clock::time_point now) {
   std::vector<int32_t> ids;
   auto dones = batch.take_expired(since(write_started, now), ids);
+  for (int32_t id : ids)
+    if (SStream* s = find(id)) lost_to_write_timeout(s);
   for (auto& d : dones) defer([d = std::move(d)] { d(Error::make(ErrorKind::closed, "response write timeout")); });
   for (int32_t id : ids)
     if (SStream* s = find(id)) write_timed_out(s);
 }
 
+void Impl::lost_to_write_timeout(SStream* s) {
+  if (!s->ex) return;
+  s->ex->lost_to(Loss::write_timeout);
+  if (s->ex->peer_watched())
+    defer([ex = s->ex] {
+      if (ex->peer_watched()) ex->peer_lost();
+    });
+}
+
 void Impl::write_timed_out(SStream* s) {
   if (s->write_expired) return;
   s->write_expired = true;
+  lost_to_write_timeout(s);
   std::vector<h2::DoneFn> dones;
   s->out.fail_all(dones);
   if (s->head_done) dones.push_back(std::exchange(s->head_done, {}));
   if (s->finish_done) dones.push_back(std::exchange(s->finish_done, {}));
   for (auto& d : dones) defer([d = std::move(d)] { d(Error::make(ErrorKind::closed, "response write timeout")); });
-  if (s->ex) s->ex->lost_to(Loss::write_timeout);
   stream_timeout(s, "response write timeout");
 }
 

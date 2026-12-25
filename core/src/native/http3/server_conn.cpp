@@ -697,6 +697,12 @@ void H3ServerConn::on_idle() {
 void H3ServerConn::stream_timeout(const std::shared_ptr<H3Exchange>& ex, const char* why) {
   ex->body_fail(Error::make(ErrorKind::timeout, why));
   ex_abort(ex.get(), NGHTTP3_H3_REQUEST_CANCELLED);
+  // Told first, as on HTTP/1.1 and HTTP/2: who gets the error of a write knows that the client is lost,
+  // and hears nothing more about it when the stream closes.
+  if (ex->loss_known() && ex->peer_watched())
+    post(io_, [ex] {
+      if (ex->peer_watched()) ex->peer_lost();
+    });
   fail_writes(ex.get(), closed_error(why));
   if (ex->body_waiting()) post_pump(ex);
 }

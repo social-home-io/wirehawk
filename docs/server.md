@@ -2071,7 +2071,8 @@ async def snapshot(request: AsyncRequest) -> Response:
   awaits something else is cancelled, with the cause as the message. With a
   write timeout on HTTP/1.1 that is a handler whose write runs in another task;
   on HTTP/2 and HTTP/3 also one whose connection stalled on another stream. A
-  handler that catches such an error and goes on is not cancelled afterwards.
+  handler that catches such an error and goes on is not cancelled afterwards;
+  after a write timeout, `request.disconnected` is `True` by then.
 - **The [body read timeout](#timeouts) cancels nobody.** It does not end the
   connection: the read raises `ReadTimeout`, and the handler answers or the
   client gets the 408, as without `CANCEL`.

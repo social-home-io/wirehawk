@@ -15,11 +15,13 @@ import gc
 import logging
 import socket
 import ssl
+import tempfile
 import threading
 import time
 import weakref
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 
 import h2.config
@@ -28,7 +30,7 @@ import h2.events
 import h2.settings
 import pytest
 from wirehawk import _core
-from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, SyncClient
 from wirehawk.exceptions import ConnectionClosedError, ReadTimeout
 from wirehawk.web import (
     AccessLogConfig,
@@ -404,12 +406,19 @@ def test_def_handler_is_never_interrupted_but_told(serve, pki, caplog, peer, mod
     assert problems(caplog) == []
 
 
+@pytest.fixture
+def sock_dir() -> Iterator[Path]:
+    """A short directory: a socket path has room for about 100 bytes only, and macOS has long temporary ones."""
+    with tempfile.TemporaryDirectory(prefix="wh-", ignore_cleanup_errors=True) as path:
+        yield Path(path)
+
+
 @pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="needs Unix domain sockets")
 @pytest.mark.parametrize("path", ["/async", "/sync"])
-def test_unix_listener(serve, pki, tmp_path, path):
+def test_unix_listener(serve, pki, sock_dir, path):
     probe = Probe()
     with start(serve, pki, make_app(probe, CANCEL)) as srv:
-        where = str(tmp_path / "s")
+        where = str(sock_dir / "s")
         srv.server.start_unix_listener(UnixListenConfig(path=where))
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.connect(where)
@@ -421,12 +430,12 @@ def test_unix_listener(serve, pki, tmp_path, path):
 
 
 @pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="needs Unix domain sockets")
-def test_connection_closed_by_the_server_counts(serve, pki, tmp_path, caplog):
+def test_connection_closed_by_the_server_counts(serve, pki, sock_dir, caplog):
     """Stopping a listener closes its connections after the grace: their handlers have nobody to answer."""
     caplog.set_level(logging.DEBUG)
     probe = Probe()
     with start(serve, pki, make_app(probe, CANCEL)) as srv:
-        where = str(tmp_path / "s")
+        where = str(sock_dir / "s")
         listener = srv.server.start_unix_listener(UnixListenConfig(path=where))
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.connect(where)
@@ -790,6 +799,8 @@ class Got:
         self.over = threading.Event()
         self.error: BaseException | None = None
         self.cancelling = -1  # of the handler's task when the error came
+        self.told: bool | None = None  # Request.disconnected when the handler caught the error
+        self.finished = False  # the handler went on to its end after that
 
     def failed(self, exc: BaseException) -> None:
         task = asyncio.current_task()
@@ -821,13 +832,27 @@ def timeout_app(what: ClientDisconnect, got: dict[str, Got]) -> Application:
 
         return register
 
-    @watched("/write")
     async def write(request: AsyncRequest) -> StreamResponse:
         resp = AsyncStreamResponse()
         await resp.prepare(request)
         for _ in range(64):  # more than the buffers between here and a client that stopped reading hold
             await resp.write(MEGABYTE)
         return resp
+
+    watched("/write")(write)
+
+    @watched("/write-and-go-on")
+    async def write_and_go_on(request: AsyncRequest) -> Response:
+        assert not request.disconnected  # watches from here on, with CONTINUE too
+        try:
+            await write(request)
+        except ConnectionClosedError as exc:
+            mine = got["/write-and-go-on"]
+            mine.failed(exc)
+            mine.told = request.disconnected
+            await asyncio.sleep(0.5)  # longer than the client takes to confirm the end of the stream
+            mine.finished = True
+        return Response()
 
     @watched("/write-in-a-task")
     async def write_in_a_task(request: AsyncRequest) -> StreamResponse:
@@ -927,29 +952,60 @@ def _h2_status(s: socket.socket, conn: h2.connection.H2Connection, seconds: floa
     return None
 
 
-@pytest.mark.parametrize("version", ["h1", "h2"])
+def stop_reading(serve, pki, app: Application, version: str, path: str, over: threading.Event) -> None:
+    """GET ``path``, take the head of the response and nothing of its body until the handler is ``over``."""
+    h3 = version == "h3"
+    with serve(app, tls=pki.server_tls() if h3 else None, http3=h3) as srv:
+        if version == "h1":
+            with socket.create_connection(_addr(srv), timeout=5) as s:
+                s.sendall(_h1_request(path))
+                assert s.recv(1000).startswith(b"HTTP/1.1 200")
+                assert over.wait(5)
+        elif version == "h2":
+            s, conn = _h2_client(srv, [("GET", path)])
+            with s:
+                assert _h2_status(s, conn) == "200"
+                assert over.wait(5)  # the stream's window stays closed
+        else:
+            cfg = ClientConfig(trust_env=False, tls=pki.client_tls(), http3=True, http_version=HTTPVersion.HTTP_3)
+            with SyncClient(config=cfg) as client, client.stream("GET", srv.url(host="localhost") + path) as resp:
+                assert resp.status_code == 200
+                assert over.wait(5)
+        assert settled(srv)
+
+
+@pytest.mark.parametrize("version", ["h1", "h2", "h3"])
 @pytest.mark.parametrize("what", [CONTINUE, CANCEL], ids=["continue", "cancel"])
 def test_write_timeout_fails_the_awaited_write(serve, pki, caplog, what, version):
     """No CancelledError beats the error of the write: the handler and the log get the cause."""
     caplog.set_level(logging.DEBUG)
     got: dict[str, Got] = {}
-    with serve(timeout_app(what, got)) as srv:
-        if version == "h1":
-            with socket.create_connection(_addr(srv), timeout=5) as s:
-                s.sendall(_h1_request("/write"))
-                assert s.recv(1000).startswith(b"HTTP/1.1 200")
-                assert got["/write"].over.wait(5)  # the client reads no more
-        else:
-            s, conn = _h2_client(srv, [("GET", "/write")])
-            with s:
-                assert _h2_status(s, conn) == "200"
-                assert got["/write"].over.wait(5)  # the stream's window stays closed
-        assert settled(srv)
+    app = timeout_app(what, got)
+    stop_reading(serve, pki, app, version, "/write", got["/write"].over)
     mine = got["/write"]
     assert type(mine.error) is ConnectionClosedError
     assert str(mine.error) == WRITE_TIMEOUT
     assert mine.cancelling == 0
     assert web_lines(caplog) == [f"Aborted GET /write: {WRITE_TIMEOUT}"]
+    assert statuses(caplog) == ["aborted"]
+    assert problems(caplog) == []
+
+
+@pytest.mark.parametrize("version", ["h1", "h2", "h3"])
+@pytest.mark.parametrize("what", [CONTINUE, CANCEL], ids=["continue", "cancel"])
+def test_handler_that_catches_the_write_timeout_goes_on(serve, pki, caplog, what, version):
+    """It knows by then that the client is lost, and nothing cancels it later."""
+    caplog.set_level(logging.DEBUG)
+    got: dict[str, Got] = {}
+    app = timeout_app(what, got)
+    mine = got["/write-and-go-on"]
+    stop_reading(serve, pki, app, version, "/write-and-go-on", mine.over)
+    assert type(mine.error) is ConnectionClosedError, repr(mine.error)
+    assert str(mine.error) == WRITE_TIMEOUT
+    assert mine.told is True
+    assert mine.finished
+    assert mine.cancelling == 0
+    assert not [m for m in web_lines(caplog) if m.startswith("Cancelled")]
     assert statuses(caplog) == ["aborted"]
     assert problems(caplog) == []
 

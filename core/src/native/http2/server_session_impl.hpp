@@ -220,6 +220,8 @@ struct H2ServerSession::Impl {
   // Fails what the application waits for, and resets the stream. (While a
   // write stalls, the reset itself waits: nothing else would tell it.)
   void write_timed_out(SStream* s);
+  // Before the errors of its writes: who gets one knows that the client is lost.
+  void lost_to_write_timeout(SStream* s);
   // GOAWAY (INTERNAL_ERROR), then close once it is written: an application
   // dropping the whole connection (Exchange::abort(true)). A peer that does
   // not read is cut off by the write timeout like any stalled connection.

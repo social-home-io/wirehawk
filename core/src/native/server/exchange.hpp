@@ -262,6 +262,7 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   void lost_to(Loss why) noexcept {
     if (loss_ == Loss::none) loss_ = why;
   }
+  bool loss_known() const noexcept { return loss_ != Loss::none; }  // I/O thread
 
   size_t body_queued() const noexcept { return queued_; }
   bool body_eof() const noexcept { return eof_; }
