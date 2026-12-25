@@ -1285,12 +1285,11 @@ def test_websocket_ends_with_its_listener(running: Callable[..., Running], pki: 
         stopper = threading.Thread(target=server.stop_adopted, args=(listener,), kwargs={"grace": 5})
         stopper.start()
         tail = b""
-        while b"\x88" not in tail:
+        while (at := tail.find(b"\x88")) < 0 or len(tail) < at + 4:  # the frame may arrive in pieces
             chunk = s.recv(4096)
             assert chunk, "connection ended without a close frame"
             tail += chunk
-        frame = tail[tail.index(b"\x88") :]
-        assert int.from_bytes(frame[2:4], "big") == 1001
+        assert int.from_bytes(tail[at + 2 : at + 4], "big") == 1001
         s.close()
         stopper.join(DEADLINE)
         assert not stopper.is_alive()
