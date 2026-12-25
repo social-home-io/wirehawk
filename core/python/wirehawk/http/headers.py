@@ -128,14 +128,19 @@ class Headers(MutableMapping[str, str]):
         replace those of the same name here, repeated ones (``Set-Cookie``)
         included. Mappings and pairs set one value per name, like ``h[k] = v``.
         """
-        if isinstance(other, Headers):
-            incoming = list(other._items)  # a copy: other may be self
-            replaced = {n.lower() for n, _ in incoming}
+        if other is not None:
+            if isinstance(other, Headers):
+                incoming = list(other._items)  # a copy: other may be self
+                replaced = {n.lower() for n, _ in incoming}
+            else:
+                pairs = other.items() if isinstance(other, Mapping) else other
+                incoming = [(k, str(v)) for k, v in pairs]
+                replaced = {n.lower() for n, _ in incoming}
+                if len(replaced) != len(incoming):  # the last value of a name wins, in its place
+                    last = {n.lower(): i for i, (n, _) in enumerate(incoming)}
+                    incoming = [incoming[i] for i in sorted(last.values())]
             self._items = [(n, v) for n, v in self._items if n.lower() not in replaced]
             self._items.extend(incoming)
-        elif other is not None:
-            for k, v in other.items() if isinstance(other, Mapping) else other:
-                self[k] = v
         for k, v in kwargs.items():
             self[k] = v
 

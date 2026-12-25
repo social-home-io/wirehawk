@@ -131,12 +131,12 @@ class Response:
     __slots__ = (
         "_codec",
         "_content",
+        "_elapsed",
         "_headers",
         "_native",
         "_stream",
         "_streamed",
         "_tls",
-        "elapsed",
         "history",
         "request",
         "status_code",
@@ -153,7 +153,7 @@ class Response:
         self._native = native
         self.request = request
         self.status_code: int = native.status
-        self.elapsed = timedelta(seconds=elapsed)
+        self._elapsed = elapsed
         #: The redirect responses before this one (oldest first), of the same class.
         self.history: list[Self] = []
         self._codec = codec
@@ -164,6 +164,11 @@ class Response:
         self._content: bytes | None = None if self._stream is not None else native.take_body()
 
     # ------------------------------------------------------------- metadata
+    @property
+    def elapsed(self) -> timedelta:
+        """The time from sending the request to its response (without the body of a streamed one)."""
+        return timedelta(seconds=self._elapsed)
+
     @property
     def headers(self) -> Headers:
         if self._headers is None:

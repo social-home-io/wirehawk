@@ -192,31 +192,43 @@ NativeCall: TypeAlias = tuple[
 ]
 
 
-@dataclass(slots=True)
 class SendFlow:
     """Drives :meth:`Client._flow` for one ``send()``: the client only performs the I/O.
 
     >>> flow = client._begin_send(request, auth, follow)
     >>> while (done := flow.advance(transport(flow.outgoing))) is None:
     ...     pass
+
+    Most requests have no auth and get no redirect. They do without the
+    generator, which starts only with the first redirect then.
     """
 
-    flow: Generator[Request, Response, Response]
-    outgoing: Request
-    #: No auth flow and no response seen yet: a non-redirect answer ends the
-    #: exchange without resuming the generator.
-    fast: bool
+    __slots__ = ("_auth", "_client", "_flow", "_redirects", "outgoing")
+
+    def __init__(self, client: Client, request: Request, auth: Auth, redirects: RedirectConfig) -> None:
+        self._client = client
+        self._auth = auth
+        self._redirects = redirects
+        self._flow: Generator[Request, Response, Response] | None = None
+        #: The request to send next.
+        self.outgoing = request
+        if type(auth) is not NoAuth:
+            self._start()
+
+    def _start(self) -> Generator[Request, Response, Response]:
+        flow = self._flow = self._client._flow(self.outgoing, self._auth, self._redirects)
+        self.outgoing = next(flow)
+        return flow
 
     def advance(self, response: Response) -> Response | None:
         """Feed the response to :attr:`outgoing`; the final response, or ``None`` to send :attr:`outgoing` next."""
-        if self.fast:
-            self.fast = False
+        flow = self._flow
+        if flow is None:
             if response.status_code not in REDIRECT_STATUSES:
-                self.flow.close()
-                response.history = []
                 return response
+            flow = self._start()  # without auth it yields the request that was sent
         try:
-            self.outgoing = self.flow.send(response)
+            self.outgoing = flow.send(response)
         except StopIteration as done:
             final: Response = done.value
             return final
@@ -378,7 +390,7 @@ class Client:
 
     @property
     def is_closed(self) -> bool:
-        return self._closed or self._pool.is_closed
+        return self._closed or self._pool._closed
 
     # ------------------------------------------------------- request build
     def _merge_url(self, url: str | URL) -> URL:
@@ -779,8 +791,7 @@ class Client:
         if self.is_closed:
             raise RuntimeError("client is closed")
         auth_obj = self._effective_auth(auth)
-        flow = self._flow(request, auth_obj, self._resolve_redirects(follow_redirects))
-        return SendFlow(flow, next(flow), type(auth_obj) is NoAuth)
+        return SendFlow(self, request, auth_obj, self._resolve_redirects(follow_redirects))
 
     def _connect_backoff(self) -> Iterator[float]:
         """Delays before each connect retry (``RetryConfig``), doubling every time.

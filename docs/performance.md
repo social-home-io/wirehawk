@@ -59,6 +59,17 @@ Small requests are about as fast over either: the async client makes as many
 per second, the sync client some 5–10% more over the socket. A client without
 `unix_path` does nothing for the feature per request.
 
+(client-overhead)=
+## Client overhead
+
+`benchmarks/client_overhead.py` measures the CPU time a request costs the thread
+that calls the client. Give it several interpreters to compare installations:
+
+```bash
+python benchmarks/servers.py wirehawk-async 8080 &
+python benchmarks/client_overhead.py http://127.0.0.1:8080/ --headers 8 before/bin/python after/bin/python
+```
+
 (disconnect-performance)=
 ## Client disconnects
 

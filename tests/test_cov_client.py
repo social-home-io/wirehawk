@@ -6,7 +6,9 @@ import asyncio
 import gc
 import inspect
 from dataclasses import replace
+from datetime import timedelta
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import wirehawk
@@ -1042,3 +1044,31 @@ assert sync._pool._groups
     )
     assert not result.stderr
     assert result.stdout.strip() == "done"
+
+
+def no_flow(*args: Any) -> Any:
+    raise AssertionError("a request without auth and redirects needs no generator")
+
+
+def test_an_ordinary_request_needs_no_flow_sync(srv, cfg, monkeypatch):
+    monkeypatch.setattr(SyncClient, "_flow", no_flow)
+    with SyncClient(cfg, base_url=srv.url()) as c:
+        r = c.get("/status/204")
+        assert (r.status_code, r.history) == (204, [])
+        assert timedelta(0) < r.elapsed < timedelta(seconds=30)
+        with pytest.raises(AssertionError, match="no generator"):
+            c.get("/status/204", auth=("u", "p"))
+        with pytest.raises(AssertionError, match="no generator"):
+            c.get("/redirect/302")
+
+
+async def test_an_ordinary_request_needs_no_flow_async(srv, cfg, monkeypatch):
+    monkeypatch.setattr(AsyncClient, "_flow", no_flow)
+    async with AsyncClient(cfg, base_url=srv.url()) as c:
+        r = await c.get("/status/204")
+        assert (r.status_code, r.history) == (204, [])
+        assert timedelta(0) < r.elapsed < timedelta(seconds=30)
+        with pytest.raises(AssertionError, match="no generator"):
+            await c.get("/status/204", auth=("u", "p"))
+        with pytest.raises(AssertionError, match="no generator"):
+            await c.get("/redirect/302")
