@@ -760,6 +760,11 @@ def find_file(root: bytes, path: bytes, index: bytes | None, max_read: int) -> F
     The regular file `path` below the directory `root` (`index`: if that is a directory, this one in it), without following symlinks. Its content comes with it if it has at most `max_read` bytes; a larger one is open (-1: neither). Blocks.
     """
 
+def _openat2(state: int | None = None) -> int | None:
+    """
+    For the tests only: how find_file() uses openat2(), and set that. None: this build doesn't have it.
+    """
+
 class FileWorkers:
     """Threads for file system calls, without the GIL. Started on demand."""
 

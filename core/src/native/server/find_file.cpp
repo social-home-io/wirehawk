@@ -4,6 +4,15 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#if defined(__linux__) && __has_include(<linux/openat2.h>)
+#include <linux/openat2.h>
+#include <sys/syscall.h>
+#if defined(__NR_openat2) && defined(RESOLVE_BENEATH) && defined(RESOLVE_NO_SYMLINKS)
+#define WH_HAVE_OPENAT2 1
+#endif
+#endif
+
+#include <atomic>
 #include <cerrno>
 #include <string_view>
 #include <system_error>
@@ -52,25 +61,94 @@ Fd open_at(int dir, const char* name, int flags) {
   return Fd(fd);
 }
 
-// What `path` is, without following a symlink; `dir` becomes the directory of
-// its last part, `name`. An empty path is `dir` itself.
-bool walk(Fd& dir, std::string_view path, std::string& name, struct stat& st) {
-  if (path.find('\0') != std::string_view::npos) return false;
-  name = ".";
-  for (size_t at = 0; at < path.size();) {
+// The next part of `path` from `at` on, which moves behind it. Empty: there is none.
+std::string_view next_part(std::string_view path, size_t& at) {
+  while (at < path.size()) {
     size_t end = path.find('/', at);
     if (end == std::string_view::npos) end = path.size();
     std::string_view part = path.substr(at, end - at);
     at = end + 1;
-    if (part.empty() || part == ".") continue;
-    if (part == "..") return false;
-    if (name != ".") {
-      Fd next = open_at(dir.get(), name.c_str(), kDirectory | O_NOFOLLOW);
-      if (!next) return found_nothing();
-      dir = std::move(next);
-    }
-    name = part;
+    if (!part.empty() && part != ".") return part;
   }
+  return {};
+}
+
+#ifdef WH_HAVE_OPENAT2
+std::atomic<int> openat2_state{kOpenat2Untried};
+
+// `path` below `dir`, a directory, in one call. Like open_at() for each part of it.
+Fd open_beneath(int dir, const char* path) {
+  if (int error = openat2_state.load(std::memory_order_relaxed); error > 0) {  // of a test
+    errno = error;
+    return Fd();
+  }
+  open_how how{};
+  how.flags = kDirectory | O_NOFOLLOW;
+  how.resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS;
+  long fd;
+  do {
+    fd = ::syscall(__NR_openat2, dir, path, &how, sizeof(how));
+  } while (fd < 0 && errno == EINTR);
+  return Fd(static_cast<int>(fd));
+}
+#endif
+
+// `dir` becomes the directory `path` below it, which has `depth` parts, without
+// following a symlink. False with errno if there is none. Overwrites `buf`.
+bool descend(Fd& dir, std::string_view path, size_t depth, std::string& buf) {
+#ifdef WH_HAVE_OPENAT2
+  // A single directory takes one call either way.
+  if (depth > 1 && openat2_state.load(std::memory_order_relaxed) != kOpenat2Unavailable) {
+    buf = path;
+    if (Fd next = open_beneath(dir.get(), buf.c_str())) {
+      int untried = kOpenat2Untried;
+      openat2_state.compare_exchange_strong(untried, kOpenat2Works, std::memory_order_relaxed);
+      dir = std::move(next);
+      return true;
+    }
+    switch (errno) {
+      case ENOENT:
+      case ENOTDIR:
+      case ELOOP:
+        return false;
+      case ENOSYS:  // an old kernel, or a seccomp filter
+      case EPERM:   // a seccomp filter
+        openat2_state.store(kOpenat2Unavailable, std::memory_order_relaxed);
+        break;
+      default:
+        break;
+    }
+    // Anything else may be about the call, not the path: the loop below finds out.
+  }
+#endif
+  size_t at = 0;
+  for (; depth > 0; --depth) {
+    buf = next_part(path, at);
+    Fd next = open_at(dir.get(), buf.c_str(), kDirectory | O_NOFOLLOW);
+    if (!next) return false;
+    dir = std::move(next);
+  }
+  return true;
+}
+
+// What `path` is, without following a symlink; `dir` becomes the directory of
+// its last part, `name`. An empty path is `dir` itself.
+bool walk(Fd& dir, std::string_view path, std::string& name, struct stat& st) {
+  if (path.find('\0') != std::string_view::npos) return false;
+  std::string_view first, last;
+  size_t parts = 0;
+  for (size_t at = 0;; ++parts) {
+    std::string_view part = next_part(path, at);
+    if (part.empty()) break;
+    if (part == "..") return false;
+    if (parts == 0) first = part;
+    last = part;
+  }
+  if (parts > 1) {
+    std::string_view parents(first.data(), static_cast<size_t>(last.data() - first.data()));
+    if (!descend(dir, parents, parts - 1, name)) return found_nothing();
+  }
+  name = parts ? last : ".";
   return ::fstatat(dir.get(), name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 || found_nothing();
 }
 
@@ -101,6 +179,16 @@ std::unique_ptr<char[]> read_all(int fd, size_t size) {
 }
 
 }  // namespace
+
+std::optional<int> openat2_for_tests(std::optional<int> state) {
+#ifdef WH_HAVE_OPENAT2
+  if (state) return openat2_state.exchange(*state);
+  return openat2_state.load();
+#else
+  (void)state;
+  return std::nullopt;
+#endif
+}
 
 std::optional<FoundFile> find_file(const std::string& root, const std::string& path,
                                    const std::optional<std::string>& index, int64_t max_read) {

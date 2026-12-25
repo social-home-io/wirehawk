@@ -11,7 +11,7 @@ import socket
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from email.utils import format_datetime
 from pathlib import Path
@@ -161,6 +161,175 @@ def content(found: _core.FoundFile) -> bytes | None:
     return None if found.content is None else bytes(found.content)
 
 
+# States of _core._openat2(); a positive one is the error that the call answers with.
+UNTRIED, WORKS, UNAVAILABLE = 0, -1, -2
+HAS_OPENAT2 = _core._openat2() is not None
+needs_openat2 = pytest.mark.skipif(not HAS_OPENAT2, reason="built without openat2()")
+
+
+@pytest.fixture
+def openat2() -> Iterator[None]:
+    """The test may change the state."""
+    before = _core._openat2(UNTRIED)
+    yield
+    _core._openat2(before)
+
+
+@pytest.fixture(params=["flat", "nested", "nested-openat2"])
+def base(request, tree, openat2) -> str:
+    """Where the test puts its files: nested directories are opened one by one, or with openat2()."""
+    if request.param == "flat":
+        return ""
+    (tree / "x" / "y").mkdir(parents=True)
+    if request.param == "nested":
+        _core._openat2(UNAVAILABLE)
+    elif not HAS_OPENAT2:
+        pytest.skip("built without openat2()")
+    return "x/y/"
+
+
+def test_what_is_found_in_directories(tree, base):
+    """The same with and without openat2()."""
+    top = tree / base
+    (top / "a" / "b").mkdir(parents=True)
+    (top / "a" / "b" / "index.html").write_bytes(b"index")
+    (top / "a" / "f").write_bytes(b"f")
+    for path in ("a/f", "a//f", "./a/./f", "/a/f", "//a/f"):
+        found = find(tree, base + path, "index.html")
+        assert found is not None
+        assert (content(found), found.is_index) == (b"f", False)
+    for path, index in (("a/b", "index.html"), ("a//b/", "index.html"), ("a", "b/index.html"), ("", "a/b/index.html")):
+        found = find(tree, base + path, index)
+        assert found is not None
+        assert (content(found), found.is_index) == (b"index", True)
+    assert find(tree, f"{base}a/b", "../b/index.html") is None
+    for path in (
+        "a/b",
+        "a/missing",
+        "missing/b/f",
+        "a/f/f",
+        "a/f/f/f",
+        "../a/f",
+        "a/../a/f",
+        "a/f\0",
+        "a/b/" + "n" * 300,
+    ):
+        assert find(tree, base + path) is None
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux")
+def test_linux_has_openat2(tree, openat2):
+    """The fallback would hide it if the call were missing or wrong."""
+    assert HAS_OPENAT2, "built without <linux/openat2.h>: find_file() opens directories one by one"
+    (tree / "a" / "b").mkdir(parents=True)
+    (tree / "a" / "b" / "f").write_bytes(b"f")
+    assert find(tree, "a/b/f") is not None
+    state = _core._openat2()
+    if state == UNAVAILABLE and not (os.environ.get("CI") or os.environ.get("CIBUILDWHEEL")):
+        pytest.skip("the system doesn't allow openat2()")
+    assert state == WORKS
+
+
+@needs_openat2
+@pytest.mark.parametrize("path", ["f", "a/f", "/./a//f"])
+def test_openat2_is_for_nested_directories(tree, openat2, path):
+    (tree / "a").mkdir()
+    for file in (tree / "f", tree / "a" / "f"):
+        file.write_bytes(b"f")
+    _core._openat2(errno.ENOENT)
+    assert find(tree, path) is not None
+    assert find(tree, "", path) is not None
+    (tree / "a" / "b").mkdir()
+    (tree / "a" / "b" / "f").write_bytes(b"f")
+    assert find(tree, "a/b/f") is None
+    assert find(tree, "", "a/b/f") is None
+
+
+@needs_openat2
+@pytest.mark.parametrize(
+    "name", ["ENOSYS", "EPERM", "EACCES", "EXDEV", "EAGAIN", "EINVAL", "E2BIG", "EMFILE", "ENOMEM"]
+)
+def test_openat2_that_fails(tree, openat2, name):
+    """The directories are opened one by one then, and that decides."""
+    (tree / "a" / "b").mkdir(parents=True)
+    (tree / "a" / "b" / "f").write_bytes(b"f")
+    (tree / "l").symlink_to(tree / "a")
+    code = getattr(errno, name)
+    for path, expected in (("a/b/f", b"f"), ("a/b/missing", None), ("a/x/f", None), ("l/b/f", None)):
+        _core._openat2(code)
+        for _ in range(2):
+            found = find(tree, path)
+            assert (None if found is None else content(found)) == expected
+        # Not tried again if the system doesn't have it.
+        assert _core._openat2() == (UNAVAILABLE if name in ("ENOSYS", "EPERM") else code)
+
+
+@needs_openat2
+@pytest.mark.parametrize("name", ["ENOENT", "ENOTDIR", "ELOOP"])
+def test_openat2_that_finds_nothing(tree, openat2, name):
+    (tree / "a" / "b").mkdir(parents=True)
+    (tree / "a" / "b" / "f").write_bytes(b"f")
+    _core._openat2(getattr(errno, name))
+    assert find(tree, "a/b/f") is None
+
+
+@needs_openat2
+def test_openat2_stays_unavailable(tree, openat2):
+    """Also if it still worked for a lookup at the same time."""
+    (tree / "a" / "b").mkdir(parents=True)
+    (tree / "a" / "b" / "f").write_bytes(b"f")
+    results: list[bool] = []
+
+    def look() -> None:
+        results.append(all(find(tree, "a/b/f") is not None for _ in range(500)))
+
+    for _ in range(20):
+        _core._openat2(UNTRIED)
+        threads = [threading.Thread(target=look) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        _core._openat2(errno.ENOSYS)
+        for thread in threads:
+            thread.join()
+        find(tree, "a/b/f")
+        assert _core._openat2() == UNAVAILABLE
+    assert results == [True] * 80
+
+
+def test_a_path_that_is_too_long_for_one_call(tree, base):
+    (tree / base / "a" / "b").mkdir(parents=True)
+    (tree / base / "a" / "b" / "f").write_bytes(b"f")
+    long = "a/" + "./" * 5000 + "b/f"
+    found = find(tree, base + long)
+    assert found is not None
+    assert content(found) == b"f"
+    assert find(tree, base + long + "/f") is None
+
+
+async def test_nested_files_on_the_worker_threads(tree, base):
+    (tree / base / "f").write_bytes(b"f")
+    (tree / base / "l").symlink_to(tree / base)
+    loop = asyncio.get_running_loop()
+    bridge, workers = LoopBridge.for_loop(loop), _core.FileWorkers(1)
+    for path, expected in (("f", b"f"), ("missing", None), ("l/f", None), ("l/l/f", None)):
+        future: asyncio.Future[_core.FoundFile | None] = loop.create_future()
+        workers.find_file(os.fsencode(tree), os.fsencode(base + path), None, 100, bridge.native, future)
+        found = await future
+        assert (None if found is None else content(found)) == expected
+
+
+@MODES
+def test_nested_files_are_served(serve, tree, base, mode):
+    (tree / base / "f").write_bytes(b"f")
+    (tree / base / "l").symlink_to(".")
+    app = Application()
+    app.add_static("/s", tree)
+    with serve(app, mode=mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        assert c.get(f"/s/{base}f").content == b"f"
+        for path in ("missing", "l/f", "l/l/f"):
+            assert c.get(f"/s/{base}{path}").status_code == 404
+
+
 def test_what_is_found(tree):
     (tree / "a" / "b").mkdir(parents=True)
     (tree / "a" / "b" / "index.html").write_bytes(b"index")
@@ -204,18 +373,26 @@ def test_how_much_is_read(tree):
 
 
 @pytest.mark.parametrize("where", ["file", "directory", "above", "index"])
-def test_symlinks_are_not_followed(tree, where):
+def test_symlinks_are_not_followed(tree, base, where):
+    """Relative ones neither: they don't leave the root, so openat2() would follow them if it were allowed to."""
+    root, tree = tree, tree / base
     inside = tree / "a" / "b"
     inside.mkdir(parents=True)
     (inside / "f").write_bytes(b"f")
     link = {"file": tree / "l", "directory": tree / "l", "above": tree / "l", "index": inside / "l"}[where]
-    link.symlink_to({"file": inside / "f", "directory": inside, "above": tree / "a", "index": inside / "f"}[where])
+    target = {"file": inside / "f", "directory": inside, "above": tree / "a", "index": inside / "f"}[where]
+    link.symlink_to(target)
     path, index = {"file": ("l", None), "directory": ("l", "f"), "above": ("l/b/f", None), "index": ("a/b", "l")}[where]
-    assert find(tree, path, index) is None
+    assert find(root, base + path, index) is None
+    link.unlink()
+    link.symlink_to(os.path.relpath(target, link.parent))
+    assert link.resolve() == target.resolve()
+    assert find(root, base + path, index) is None
 
 
-def test_a_directory_that_is_swapped_for_a_symlink_never_leads_out(tree):
+def test_a_directory_that_is_swapped_for_a_symlink_never_leads_out(tree, base):
     """Whenever it happens: the content is that of the file inside, or there is none."""
+    root, tree = tree, tree / base
     (tree / "d").mkdir()
     (tree / "d" / "f").write_bytes(b"inside")
     outside = tree.parent / "outside"
@@ -234,7 +411,7 @@ def test_a_directory_that_is_swapped_for_a_symlink_never_leads_out(tree):
     thread = threading.Thread(target=swap)
     thread.start()
     try:
-        seen = {None if (found := find(tree, "d/f")) is None else content(found) for _ in range(20_000)}
+        seen = {None if (found := find(root, f"{base}d/f")) is None else content(found) for _ in range(20_000)}
     finally:
         stop.set()
         thread.join()
@@ -307,7 +484,7 @@ def test_the_time_of_a_file(serve, tree, ns):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX limits")
-async def test_without_a_free_descriptor_nothing_is_missing(tree):
+async def test_without_a_free_descriptor_nothing_is_missing(tree, base):
     """It is an error, not a 404, and the same one in every mode."""
     import resource
 
@@ -316,17 +493,26 @@ async def test_without_a_free_descriptor_nothing_is_missing(tree):
     loop = asyncio.get_running_loop()
     bridge, workers = LoopBridge.for_loop(loop), _core.FileWorkers(1)
     future: asyncio.Future[_core.FoundFile | None] = loop.create_future()
+    (tree / base / "f").write_bytes(b"f")
     with open(tree / "small.txt", "rb") as file:
         lowest = file.fileno()
     try:
         resource.setrlimit(resource.RLIMIT_NOFILE, (lowest, limits[1]))
         with pytest.raises(OSError) as at_once:
-            find(tree, "small.txt")
-        workers.find_file(os.fsencode(tree), b"small.txt", None, 100, bridge.native, future)
+            find(tree, f"{base}f")
+        workers.find_file(os.fsencode(tree), os.fsencode(f"{base}f"), None, 100, bridge.native, future)
         with pytest.raises(OSError) as later:
             await future
     finally:
         resource.setrlimit(resource.RLIMIT_NOFILE, limits)
+    if base:  # with a descriptor for the root, but none for the directory of the file
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (lowest + 1, limits[1]))
+            with pytest.raises(OSError) as nested:
+                find(tree, f"{base}f")
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, limits)
+        assert nested.value.errno == errno.EMFILE
     # The number, as the text depends on the C library.
     assert (at_once.value.errno, later.value.errno) == (errno.EMFILE, errno.EMFILE)
 
@@ -470,26 +656,32 @@ def test_who_closes_an_open_file(tree):
 
 
 @pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
-def test_no_descriptor_stays_open(tree):
+def test_no_descriptor_stays_open(tree, base):
+    root, tree = tree, tree / base
     (tree / "a" / "b").mkdir(parents=True)
     (tree / "a" / "b" / "index.html").write_bytes(b"index")
     (tree / "a" / "l").symlink_to(tree)
+    (tree / "large.bin").write_bytes(LARGE)
     before = len(os.listdir("/proc/self/fd"))
     for path in ("small.txt", "a/b", "a/b/index.html", "a/l/small.txt", "a/b/missing", "large.bin", "a/../x"):
         for _ in range(50):
-            find(tree, path, "index.html")
+            find(root, base + path, "index.html")
     assert len(os.listdir("/proc/self/fd")) < before + 50
 
 
 @pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root reads everything")
-def test_a_directory_that_can_not_be_listed(tree):
+def test_a_directory_that_can_not_be_listed(tree, base):
+    root, tree = tree, tree / base
     (tree / "d").mkdir()
     (tree / "d" / "f").write_bytes(b"f")
     (tree / "d").chmod(0o311)
     try:
-        found = find(tree, "d/f")
+        found = find(root, f"{base}d/f")
         assert found is not None
         assert content(found) == b"f"
+        (tree / "d").chmod(0o600)  # nor searched
+        assert find(root, f"{base}d/f") is None
+        assert find(root, f"{base}d/d/f") is None
     finally:
         (tree / "d").chmod(0o755)
 

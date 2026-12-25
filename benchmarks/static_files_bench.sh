@@ -2,14 +2,25 @@
 # Usage: static_files_bench.sh [python]...
 # Requests/s of static files by size (wrk, HTTP/1.1 keep-alive). Several interpreters, each with its own build
 # of wirehawk, take turns, so that they can be compared: static_files_bench.sh main/.venv/bin/python .venv/bin/python
-# ROUNDS (5), CONNS (32), SIZES ("2K 100K 300K 1M 10M") and FILE_THREADS (the default of ExecutionConfig) come from the environment.
+# ROUNDS (5), CONNS (32), SIZES ("2K 100K 300K 1M 10M"), DEPTHS ("0": the number of directories above a file) and FILE_THREADS (the default of ExecutionConfig) come from the environment.
 set -euo pipefail
 ROUNDS=${ROUNDS:-5} CONNS=${CONNS:-32}
 [ $# -gt 0 ] || set -- "$(dirname "$0")/../.venv/bin/python"
 tree=$(mktemp -d) pids=() port=18090
 trap 'kill "${pids[@]}" 2>/dev/null; rm -rf "$tree"' EXIT
 read -ra sizes <<<"${SIZES:-2K 100K 300K 1M 10M}"
-for size in "${sizes[@]}"; do head -c "$size" /dev/urandom >"$tree/$size"; done
+read -ra depths <<<"${DEPTHS:-0}"
+files=() dir=""
+for ((depth = 0; depth <= $(printf '%s\n' "${depths[@]}" | sort -n | tail -1); depth++)); do
+  mkdir -p "$tree/$dir"
+  if [[ " ${depths[*]} " == *" $depth "* ]]; then
+    for size in "${sizes[@]}"; do
+      head -c "$size" /dev/urandom >"$tree/$dir$size"
+      files+=("$dir$size")
+    done
+  fi
+  dir+="directory/"
+done
 for py in "$@"; do
   "$py" - "$tree" $((port + ${#pids[@]})) >/dev/null <<'PY' &
 import os, sys
@@ -25,18 +36,19 @@ PY
 done
 rate() { wrk -t4 -c"$CONNS" -d1s "http://127.0.0.1:$1/$2" | awk '/Requests\/sec/ {print int($2)}'; }
 for n in "${!pids[@]}"; do
-  curl -s -o /dev/null --retry 50 --retry-delay 1 --retry-connrefused "http://127.0.0.1:$((port + n))/${sizes[0]}"
+  curl -s -o /dev/null --retry 50 --retry-delay 1 --retry-connrefused "http://127.0.0.1:$((port + n))/${files[0]}"
 done
-for size in "${sizes[@]}"; do
-  for n in "${!pids[@]}"; do rate $((port + n)) "$size" >/dev/null; : >"$tree/$size.$n"; done  # warm-up
+for file in "${files[@]}"; do
+  for n in "${!pids[@]}"; do rate $((port + n)) "$file" >/dev/null; : >"$tree/$file.$n"; done  # warm-up
   for ((round = 0; round < ROUNDS; round++)); do
     for ((i = 0; i < $#; i++)); do
       n=$(((i + round) % $#))
-      rate $((port + n)) "$size" >>"$tree/$size.$n"
+      rate $((port + n)) "$file" >>"$tree/$file.$n"
     done
   done
+  slashes=${file//[!\/]/}
   for n in "${!pids[@]}"; do
-    printf '%-5s build %d  median %6d  runs %s\n' "$size" $((n + 1)) \
-      "$(sort -n "$tree/$size.$n" | sed -n "$((ROUNDS / 2 + 1))p")" "$(paste -sd' ' "$tree/$size.$n")"
+    printf '%-5s depth %d  build %d  median %6d  runs %s\n' "${file##*/}" ${#slashes} $((n + 1)) \
+      "$(sort -n "$tree/$file.$n" | sed -n "$((ROUNDS / 2 + 1))p")" "$(paste -sd' ' "$tree/$file.$n")"
   done
 done
