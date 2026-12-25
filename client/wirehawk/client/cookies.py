@@ -24,7 +24,7 @@ from __future__ import annotations
 import ipaddress
 import threading
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Container, Iterator, Mapping
 from dataclasses import dataclass, field
 
 from wirehawk.http import URL
@@ -53,18 +53,19 @@ class Cookie:
 
     def matches(self, url: URL) -> bool:
         host = _canonical(url.host)
-        if self.host_only:
-            if host != self.domain:
-                return False
-        elif not _domain_match(host, self.domain):
+        return self._matches(host, dict.fromkeys(_domains_of(host)), url.path or "/", _secure_scheme(url))
+
+    def _matches(self, host: str, domains: Container[str], path: str, secure: bool) -> bool:
+        """:meth:`matches` for a URL taken apart, which the jar does once; ``domains``: :func:`_domains_of` its host."""
+        if self.domain != host and (self.host_only or self.domain not in domains):
             return False
-        if self.secure and url.scheme not in ("https", "wss"):
+        if self.secure and not secure:
             return False
-        return _path_match(url.path or "/", self.path)
+        return _path_match(path, self.path)
 
 
 def _is_ip(host: str) -> bool:
-    # Asked for each cookie of a parent domain. The error for a name is the slow part, and only
+    # Asked for many domains when a cookie is stored. The error for a name is the slow part, and only
     # an address has a colon or ends with a digit.
     if ":" not in host and not host[-1:].isdigit():
         return False
@@ -349,19 +350,22 @@ class CookieJar:
         if self._origin is not None and not self._count:  # bound: no cookie is pending
             return []
         now = time.time()
+        # What all cookies are compared with; the domains in order, and quick to look up.
+        domains, path, secure = dict.fromkeys(_domains_of(host)), url.path or "/", _secure_scheme(url)
         matching: list[Cookie] = []
         with self._lock:
             self._bind_locked(url)
-            for domain in _domains_of(host):
+            for domain in domains:
                 bucket = self._domains.get(domain)
                 if bucket is None:
                     continue
                 for c in list(bucket.values()):
-                    if c.expired(now):
+                    if c.expires is not None and c.expired(now):
                         self._remove(c)
-                    elif c.matches(url):
+                    elif c._matches(host, domains, path, secure):
                         matching.append(c)
-            matching.sort(key=lambda c: (-len(c.path), c.created))
+            if len(matching) > 1:
+                matching.sort(key=lambda c: (-len(c.path), c.created))
             for c in matching:
                 c.last_access = now
         return matching
