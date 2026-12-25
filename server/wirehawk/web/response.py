@@ -809,7 +809,7 @@ class FileResponse(StreamResponse):
     def _chunk_size(self, request: Request) -> int:
         return self.chunk_size or request.app.config.file_chunk_size
 
-    def _at_hand(self, request: Request) -> tuple[_FilePlan, bytes | None, _core.FoundFile | None] | None:
+    def _at_hand(self, request: Request) -> tuple[_FilePlan, _core.Content | None, _core.FoundFile | None] | None:
         """The plan and its body, or the open file, from what StaticFiles found; ``None`` if that isn't all it takes.
 
         Never a part of it: the file may be another one by the time it is opened, so whoever opens it plans
@@ -822,7 +822,9 @@ class FileResponse(StreamResponse):
         content = st.content
         if content is not None:
             plan = self._plan(request, st)
-            return plan, None if plan.status == 304 else content[plan.offset : plan.offset + plan.length], None
+            if plan.status == 206:
+                content = content.part(plan.offset, plan.length)
+            return plan, None if plan.status == 304 else content, None
         if request.method == "HEAD" or _not_modified(request.headers, *_validators(st)):
             return self._plan(request, st), None, None
         if not st.is_open:
@@ -886,7 +888,7 @@ class FileResponse(StreamResponse):
     async def _send_async(self, request: AsyncRequest) -> None:
         if self._abort_started(request):
             return
-        data: bytes | None
+        data: bytes | _core.Content | None
         file: _ExecutorFile | None = None
         found: _core.FoundFile | None = None
         if (known := self._at_hand(request)) is not None:
@@ -953,7 +955,7 @@ class FileResponse(StreamResponse):
     def _send_sync(self, request: SyncRequest) -> None:
         if self._abort_started(request):
             return
-        data: bytes | None
+        data: bytes | _core.Content | None
         file: BinaryIO | None = None
         found: _core.FoundFile | None = None
         if (known := self._at_hand(request)) is not None:

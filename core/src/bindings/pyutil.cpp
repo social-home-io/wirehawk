@@ -170,6 +170,7 @@ wh::Payload to_payload(nb::handle obj, bool borrow_small) {
     if (!s) throw nb::python_error();
     return wh::Payload::from_string(std::string(s, static_cast<size_t>(n)));
   }
+  if (const Content* content; nb::try_cast(obj, content) && content) return content->data;
   Py_buffer view;
   if (PyObject_GetBuffer(obj.ptr(), &view, PyBUF_SIMPLE) != 0) throw nb::python_error();
   std::string copy(static_cast<const char*>(view.buf), static_cast<size_t>(view.len));

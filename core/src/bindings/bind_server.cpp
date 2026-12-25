@@ -265,7 +265,7 @@ struct FoundFile {
   mode_t mode;
   int64_t size, mtime, mtime_ns;
   bool is_index;
-  std::optional<nb::bytes> content;
+  std::optional<Content> content;
   wh::Fd file;
 };
 
@@ -303,8 +303,14 @@ std::optional<FoundFile> FileQuery::result() {
   }
   auto& f = found_;
   if (!f) return std::nullopt;
-  std::optional<nb::bytes> content;
-  if (f->content) content = nb::bytes(f->content.get(), static_cast<size_t>(f->size));
+  std::optional<Content> content;
+  if (f->content) {
+    std::shared_ptr<const char[]> data = std::move(f->content);
+    auto& p = content.emplace().data;
+    p.data = data.get();
+    p.size = static_cast<size_t>(f->size);
+    p.owner = std::move(data);
+  }
   return FoundFile{f->mode, f->size, f->mtime, f->mtime_ns, f->is_index, std::move(content),
                    std::move(f->file)};
 }
@@ -390,6 +396,16 @@ void init_server(nb::module_& m) {
         new (self) FileRange(FileRange::of(own, offset, length, chunk));
       }, nb::arg("fd"), nb::arg("offset"), nb::arg("length"), nb::arg("chunk_size"));
 
+  nb::class_<Content>(m, "Content", "What a native thread read of a file. Exchange.respond() sends it without a copy.")
+      .def("__len__", [](const Content& c) { return c.data.size; })
+      .def("__bytes__", [](const Content& c) { return to_bytes(c.data.view()); })
+      .def("part", [](const Content& c, size_t offset, size_t length) {
+        if (offset > c.data.size || length > c.data.size - offset) throw nb::value_error("not a part of the content");
+        Content part = c;
+        part.data.data += offset;
+        part.data.size = length;
+        return part;
+      }, nb::arg("offset"), nb::arg("length"), "A part of it, which shares the memory.");
   nb::class_<FoundFile>(m, "FoundFile", "What find_file() found, with the names of os.stat_result.")
       .def_ro("st_mode", &FoundFile::mode)
       .def_ro("st_size", &FoundFile::size)
@@ -581,7 +597,7 @@ void init_server(nb::module_& m) {
         return true;
       }, nb::arg("status"), nb::arg("headers"), nb::arg("body").none(),
          nb::arg("bridge") = nb::none(), nb::arg("on_head") = nb::none(), nb::arg("write_timeout") = nb::none(),
-         nb::sig("def respond(self, status: int, headers: " WH_HEADERS ", body: " WH_BODY
+         nb::sig("def respond(self, status: int, headers: " WH_HEADERS ", body: Content | " WH_BODY
                  " | None, bridge: Bridge | None = None, on_head: collections.abc.Callable[[bool], None] | None = None, "
                  "write_timeout: float | None = None) -> bool"))
       .def("start_response", [](ExPtr ex, int status, nb::handle headers, std::shared_ptr<Bridge> b, nb::handle fut,

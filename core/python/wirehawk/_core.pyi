@@ -654,6 +654,18 @@ class FileRange:
 
     def __init__(self, fd: int, offset: int, length: int, chunk_size: int) -> None: ...
 
+class Content:
+    """
+    What a native thread read of a file. Exchange.respond() sends it without a copy.
+    """
+
+    def __len__(self) -> int: ...
+
+    def __bytes__(self) -> bytes: ...
+
+    def part(self, offset: int, length: int) -> Content:
+        """A part of it, which shares the memory."""
+
 class FoundFile:
     """What find_file() found, with the names of os.stat_result."""
 
@@ -671,7 +683,7 @@ class FoundFile:
         """The path is a directory, and this its index file."""
 
     @property
-    def content(self) -> bytes | None:
+    def content(self) -> Content | None:
         """The whole file, or None if it was not read."""
 
     def detach(self) -> int | None:
@@ -815,7 +827,7 @@ class Exchange:
         A response (or WebSocket) was accepted for sending. One with an invalid head never is.
         """
 
-    def respond(self, status: int, headers: Iterable[tuple[str | bytes, str | bytes]], body: Buffer | str | None, bridge: Bridge | None = None, on_head: Callable[[bool], None] | None = None, write_timeout: float | None = None) -> bool: ...
+    def respond(self, status: int, headers: Iterable[tuple[str | bytes, str | bytes]], body: Content | Buffer | str | None, bridge: Bridge | None = None, on_head: Callable[[bool], None] | None = None, write_timeout: float | None = None) -> bool: ...
 
     def start_response(self, status: int, headers: Iterable[tuple[str | bytes, str | bytes]], bridge: Bridge, future: asyncio.Future[None] | None, write_timeout: float | None = None) -> bool: ...
 
