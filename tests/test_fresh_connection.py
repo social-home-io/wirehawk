@@ -177,7 +177,8 @@ def closing_server() -> Iterator[int]:
             # The thread ends before the listener closes, or its accept() could take a connection of the next
             # test, whose listener may have the same descriptor (seen with musl, which calls the system twice).
             over.set()
-            socket.create_connection(listener.getsockname(), timeout=5).close()
+            with contextlib.suppress(OSError):
+                socket.create_connection(listener.getsockname(), timeout=5).close()
             accepting.join(5)
 
 

@@ -20,7 +20,8 @@ class StreamLoop;
 
 // PyObject_CallOneArg() is not among the symbols that nanobind lets a macOS extension import.
 static PyObject* call_one(PyObject* fn, PyObject* arg) noexcept {
-  return PyObject_Vectorcall(fn, &arg, 1, nullptr);
+  PyObject* args[] = {nullptr, arg};  // room for the `self` of a bound method
+  return PyObject_Vectorcall(fn, args + 1, 1 | PY_VECTORCALL_ARGUMENTS_OFFSET, nullptr);
 }
 
 // The methods of the asyncio transport, called on the loop's thread.
