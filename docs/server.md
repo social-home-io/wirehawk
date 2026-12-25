@@ -1015,12 +1015,12 @@ call that takes a protocol factory, connects the two.
 | `connection_made(transport)` | Once, first. The server serves the connection from here on. |
 | `data_received(data)` | Bytes from the peer. The requests they complete are dispatched before it returns. |
 | `eof_received()` | The peer sends no more. Returns `True`: the transport stays open for the response (HTTP/1.1; an HTTP/2 connection ends with it). |
-| `pause_writing()`, `resume_writing()` | The transport cannot take more output, or can again. While paused, the server writes nothing and its [write timeout](timeouts) runs. |
+| `pause_writing()`, `resume_writing()` | The transport cannot take more output, or can again. While paused, the server writes nothing and its [write timeout](timeouts) runs. That holds for what TLS sends of its own as well: a handshake that is paused goes on when the transport takes output again, within `tls_handshake`. Only the end of the connection writes what still waited, right before `close()` or `abort()`. |
 | `connection_lost(exc)` | The connection is gone, from either side. Call it after the server's `close()` or `abort()` too, as asyncio's transports do. |
 
 | The server calls | |
 |---|---|
-| `transport.write(data)` | Bytes for the peer, in order. |
+| `transport.write(data)` | Bytes for the peer, in order, at most 64 KiB a call. With TLS a call need not end where a record ends. |
 | `transport.pause_reading()`, `resume_reading()` | It has enough input that its handler has not read, or wants more again. Stop calling `data_received()` in between. |
 | `transport.close()` | It is done with the connection: the response is out, a timeout ended it, a limit refused it, or the listener or the server stopped. |
 | `transport.abort()` | It gave up a response whose end only the end of the connection marks (HTTP/1.0 without `Content-Length`): the peer must see a reset, not an end. Also for connections that are still open when the server has stopped. |
@@ -1136,7 +1136,9 @@ descriptor per connection matters at some point too: a stream has none.
   `connection_made()`, or a `SyncAdoptedStream` that has ended already
   (`closed` is true, `read()` returns `b""`).
 - *TLS.* With `AdoptedListenConfig(tls=...)` the server ends TLS on the
-  stream: the bytes that pass through it are the TLS records.
+  stream: the bytes that pass through it are the TLS records. At most 2 GiB
+  of them may wait to be read: a `data_received()` call that would make it
+  more ends the connection and takes nothing of its data.
 - *Files.* `FileResponse` and static files are read by the server's file
   threads, never on the event loop. `sendfile` needs a socket.
 - *HTTP/3.* None, and no `Alt-Svc` header, as for every adopted connection.
