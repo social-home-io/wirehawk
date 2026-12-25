@@ -402,7 +402,9 @@ HTTP/3 only after its TCP connection has closed, for example when
 (`pool_shards`), and what counts here is the share of one thread.
 
 Without a connection to a server that has advertised HTTP/3, the client tries
-HTTP/3 first, for at most 2 seconds and half of the time that `connect` leaves.
+HTTP/3 first, for at most 2 seconds and half of the time that `connect` leaves. If the
+server has several addresses, they share that time equally. A request that joins with a shorter `connect`
+shortens the attempt for all that wait for it.
 If nobody answers, the request goes over TCP, and the client ignores the
 advertisement for 5 minutes.
 

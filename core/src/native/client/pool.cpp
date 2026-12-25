@@ -1,6 +1,7 @@
 #include "client/pool.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <charconv>
 
 #include "http1/client_conn.hpp"
@@ -372,7 +373,8 @@ void Pool::erase_host(std::unordered_map<std::string, Host>::iterator it) {
 void Pool::serve(Host& h, bool race) {
   // While HTTP/3 is only being raced in the background, size the TCP side
   // as if it did not exist: requests must not queue behind a QUIC dial.
-  const bool racing = race || h.h3_racing;
+  // Nor behind one that follows a race which gave way, before the next race.
+  const bool racing = race || h.h3_racing || (!h.conns.empty() && h.race_after > Clock::now());
   // Hand out connections in queue order. A request no connection can take
   // now (all busy, or none to one of its vetted addresses) stays queued;
   // later ones (another pin, another version) may still be served.
@@ -524,9 +526,22 @@ void Pool::serve(Host& h, bool race) {
         timeout = shortest = dial_timeout(*members[next]);
       }
       // Nobody asked for HTTP/3, and UDP may be blocked: leave them time for TCP.
-      if (advertised && shortest > 0) timeout = std::min(shortest / 2, kAdvertisedDial);
+      if (advertised && shortest > 0) timeout = advertised_dial(shortest);
       open_connection(h, front.origin, timeout, front.version, front.fresh_connection,
                       advertised ? Dial::advertised : Dial::requested);
+    }
+    // A request that joins an advertised dial may have less time than those it was made for.
+    // (One that needs a connection of its own doesn't join: it waits for its own dial.)
+    const auto dial = advertised && multiplexed ? h.h3_dials.find(g.pin) : h.h3_dials.end();
+    if (dial != h.h3_dials.end()) {
+      double shortest = 0;
+      for (auto* m : members) {
+        if (m->dialing) continue;  // counted when it joined
+        start_connect_clock(*m);
+        const double left = dial_timeout(*m);
+        if (left > 0 && (!(shortest > 0) || left < shortest)) shortest = left;
+      }
+      if (shortest > 0) dial->second(advertised_dial(shortest));
     }
     // The dials in flight for this pin serve its oldest waiters (a
     // multiplexed one serves them all): their connect timeouts run.
@@ -572,7 +587,7 @@ void Pool::open_connection(Host& h, const Origin& dial, double timeout, int vers
     if (version != 3 && it != alt_svc_.end()) port = it->second.port;
     // A background race is never abandoned with the origin's dials (it
     // would mark the Alt-Svc endpoint broken): no tag.
-    auto give_up = connect_h3(io_, dial, port, opts_.quic_tls, opts_.limits, timeout, owner,
+    auto h3 = connect_h3(io_, dial, port, opts_.quic_tls, opts_.limits, timeout, owner,
                DnsUse{dns_, race ? std::string() : dial_dns_tag(key)},
                [weak, key, dial_pin, dial_seq, dial_until, version, fresh, race](std::shared_ptr<ClientConn> c, Error e) {
                  auto self = weak.lock();
@@ -584,7 +599,10 @@ void Pool::open_connection(Host& h, const Origin& dial, double timeout, int vers
                  // 3 = HTTP/3 forced by the request, 13 = chosen via Alt-Svc
                  self->on_connected(key, dial_pin, dial_seq, dial_until, std::move(c), std::move(e), version == 3 ? 3 : 13, race);
                });
-    if (race) races_[key] = std::move(give_up);  // (it doesn't fail before this returns)
+    assert(h3.give_up && h3.hurry);  // on the I/O thread
+    // (It doesn't fail before this returns.)
+    if (race) races_[key] = std::move(h3.give_up);
+    if (mode == Dial::advertised && !fresh) h.h3_dials[dial.pin_id] = std::move(h3.hurry);
     return;
   }
 
@@ -674,6 +692,7 @@ void Pool::on_connected(const std::string& key, const std::string& dial_pin, uin
     if (cp != h.connecting_by_pin.end() && --cp->second == 0) h.connecting_by_pin.erase(cp);
   }
   bool h3_auto = version == 13;  // HTTP/3 chosen through Alt-Svc
+  if (h3_auto && !race) h.h3_dials.erase(dial_pin);  // (or that of requests which share theirs: it isn't shortened then)
   if (race) {  // (a dial for a request may end while the race goes on)
     h.h3_racing = false;
     h.race_pause = 0;

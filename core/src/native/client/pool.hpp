@@ -140,6 +140,8 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
     size_t connecting = 0;
     // Dials in flight per Origin::pin_id ("" = unpinned, any version), counted in `connecting`.
     std::unordered_map<std::string, size_t> connecting_by_pin;
+    // Advertised HTTP/3 dials in flight by pin_id: to shorten one for a request that joins it.
+    std::unordered_map<std::string, std::function<void(double seconds)>> h3_dials;
     bool h2_known = false;  // previous ALPN said h2: don't open parallel conns
     bool h3_racing = false;  // Alt-Svc upgrade dialling next to a TCP connection
     // No new one before this, after requests took the slot of the last ones.
@@ -182,6 +184,8 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   // The longest an advertised HTTP/3 dial keeps requests from TCP, in seconds:
   // a lost first packet is sent again after about one.
   static constexpr double kAdvertisedDial = 2.0;
+  // How long such a dial may take, given the shortest connect timeout of those that wait.
+  static double advertised_dial(double shortest) { return std::min(shortest / 2, kAdvertisedDial); }
   // Dial for `dial` (a waiting request's origin: its pin decides the addresses).
   // `fresh`: the connection is for one request with fresh_connection.
   void open_connection(Host& h, const Origin& dial, double timeout, int version, bool fresh, Dial mode);
