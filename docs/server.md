@@ -1014,7 +1014,7 @@ call that takes a protocol factory, connects the two.
 |---|---|
 | `connection_made(transport)` | Once, first. The server serves the connection from here on. |
 | `data_received(data)` | Bytes from the peer. The requests they complete are dispatched before it returns. |
-| `eof_received()` | The peer sends no more. Returns `True`: the transport stays open for the response. |
+| `eof_received()` | The peer sends no more. Returns `True`: the transport stays open for the response (HTTP/1.1; an HTTP/2 connection ends with it). |
 | `pause_writing()`, `resume_writing()` | The transport cannot take more output, or can again. While paused, the server writes nothing and its [write timeout](timeouts) runs. |
 | `connection_lost(exc)` | The connection is gone, from either side. Call it after the server's `close()` or `abort()` too, as asyncio's transports do. |
 
@@ -1071,7 +1071,7 @@ def serve_channel(server: SyncServer, cloud: Listener, channel) -> None:
 | `SyncAdoptedStream` | |
 |---|---|
 | `write(data)` | Bytes from the peer (`bytes`, `bytearray` or `memoryview`). Waits while about 256 KiB wait for the handler to read them. `BrokenPipeError` once the connection has ended. |
-| `write_eof()` | The peer sends no more; the response is still read. |
+| `write_eof()` | The peer sends no more; the response is still read (HTTP/1.1; an HTTP/2 connection ends with it). |
 | `read()` | Waits for the next bytes for the peer and returns all there are. `b""` once the connection has ended and everything was read. `ConnectionResetError` in place of that if the server gave up a response whose end only the end of the connection marks. |
 | `close()` | The peer is gone. Ends the connection and releases a `read()` or `write()` that waits in another thread. Leaving the `with` block calls it. |
 
@@ -1098,7 +1098,7 @@ class of a pair have the same methods, awaited in one and blocking in the
 other. Here they do not, on purpose. The async form is driven by a
 transport, and asyncio has defined that contract: a protocol with
 `data_received()`, `pause_writing()` and the rest. An `AsyncAdoptedStream`
-that follows it works with every transport that exists, and none of its
+that follows it works with every transport of asyncio, and none of its
 methods is awaited, because the event loop calls them. Blocking code has no
 such contract; a pair of blocking calls is its natural shape, and they would
 be wrong on an event loop. The arguments of `adopt_stream()`, the limits, the
@@ -1169,6 +1169,8 @@ nothing: the server that served them is in the parent.
 - `AsyncAdoptedStream.connection_made()` raises `RuntimeError` on another
   thread or event loop than the one that awaited `adopt_stream()`, and when
   it is called twice. `data_received()` before it raises too.
+- The transport derives from `asyncio.Transport`; `connection_made()` raises
+  `TypeError` for anything else.
 - `data_received()` takes `bytes`, as asyncio's transports give it.
 - The transport's `write()` must not block and must accept `bytes`. If it
   raises, the error goes to `sys.unraisablehook` and the connection is
