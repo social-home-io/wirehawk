@@ -336,11 +336,14 @@ streams, set `Limits(pool_shards=1)` to keep all connections on one thread.
 - `write` is the longest time in which the server takes nothing of the request,
   not the whole upload. Then `WriteTimeout` is raised. An interim response such
   as 103 doesn't extend it. An upload that waits for its turn on a shared HTTP/2
-  connection isn't timed out while the server takes what is ahead of it.
+  connection isn't timed out while the server takes what is ahead of it, and neither
+  is a request without a body.
 - `read` is the longest gap between response bytes, not the whole download. It
   starts once the request with its body is sent, and again whenever the server
-  takes more of what the socket still holds. Then `ReadTimeout` is raised. After a
+  takes more of its body that the socket still holds. Then `ReadTimeout` is raised. After a
   request with a body that can be up to a quarter of the timeout later, see below.
+  A request without a body that had to wait for its turn on a shared HTTP/2
+  connection gets the whole time from then on.
 - If the server answers before it has taken the whole body, each stall until the
   body is sent may last for the longer one of the two. Then `ReadTimeout` is raised.
   If one of them is off, there is no limit.
@@ -354,9 +357,13 @@ up to a quarter of the timeout more.
 
 After such a stall an HTTP/2 connection gets no new requests: they go to a new one.
 Responses that are still arriving on it go on, and it keeps its place in
-`max_connections` until they have ended. Only the `read` or `write` timeout of a
-request with a body shows a stall. `total`, a cancelled request, a streamed response that
-you close before that timeout and a request without a body don't.
+`max_connections` until they have ended. Requests that still wait for their turn on it
+move to another connection. One whose head is already in the socket isn't sent again, as
+it may have arrived, and neither is one with an iterator as `content=` that has begun: they
+stay, each with its own timeouts. The shortest `read` or `write` timeout of the requests that the
+server has something to take for decides when it is a stall. That also holds after you have given up
+such a request: by `total`, by cancelling it or by closing its streamed response. So a timeout
+shorter than the way to the server and back costs an HTTP/2 connection.
 
 Neither of the two runs while you are the slow one: while the client waits for the
 next chunk of an iterator passed as `content=`, or while your code doesn't read a
