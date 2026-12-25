@@ -257,7 +257,13 @@ def encode_query(params: QueryParams) -> str:
             pairs.extend((str(key), _stringify(v)) for v in value)
         elif value is not None:
             pairs.append((str(key), _stringify(value)))
-    return urlencode(pairs)
+    return _encode_pairs(pairs)
+
+
+def _encode_pairs(pairs: list[tuple[str, str]]) -> str:
+    """Leave str subclasses with custom conversion or encoding to urllib."""
+    encoded = _core._urlencode(pairs)
+    return urlencode(pairs) if encoded is None else encoded
 
 
 @dataclass(frozen=True, slots=True)

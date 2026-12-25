@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from urllib.parse import parse_qsl
 
+from wirehawk import _core
 from wirehawk.http import Headers
 from wirehawk.http.charset import text_codec
 
@@ -72,16 +74,27 @@ class FormData:
         charset = _checked_charset(charset)
         if media == "application/x-www-form-urlencoded":
             text = body.decode(charset, errors="replace")
-            pairs = parse_qsl(
-                text, keep_blank_values=True, max_num_fields=max_fields, encoding=charset, errors="replace"
-            )
-            return cls(list(pairs))
+            return cls(list(_parse_pairs(text, charset, max_fields)))
         if media == "multipart/form-data":
             boundary = params.get("boundary")
             if not boundary:
                 raise ValueError("multipart/form-data without boundary")
             return cls(list(MultipartParser(boundary, charset=charset, max_parts=max_fields).parse(body)))
         raise ValueError(f"not a form content type: {media or '(none)'}")
+
+
+def _parse_pairs(text: str, charset: str = "utf-8", max_fields: int = sys.maxsize) -> list[tuple[str, str]]:
+    # urllib decodes escapes in ASCII runs separately from literal non-ASCII.
+    # Only send plain ASCII text, UTF-8 escapes and a native-sized limit to the core.
+    if (
+        charset == "utf-8"
+        and type(text) is str
+        and text.isascii()
+        and type(max_fields) is int
+        and 0 < max_fields <= sys.maxsize
+    ):
+        return _core._parse_form(text, max_fields)
+    return parse_qsl(text, keep_blank_values=True, max_num_fields=max_fields, encoding=charset, errors="replace")
 
 
 def _checked_charset(label: str) -> str:
