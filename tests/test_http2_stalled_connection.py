@@ -587,9 +587,15 @@ async def test_requests_behind_a_stuck_upload_move_on_async(server: Server) -> N
         assert server.connections == 2
 
 
+#: On macOS the server's own buffer holds most of what is ahead of the head. A server that is slow enough for the
+#: head to wait for longer than ``read`` then needs about as long for that buffer, when the head counts as taken.
+SMALL_BUFFER = pytest.mark.skipif(sys.platform == "darwin", reason="the receive buffer of the server grows")
+
+
+@SMALL_BUFFER
 def test_a_head_behind_a_slow_upload_sync(server: Server) -> None:
     """It waits for longer than ``read``, but the server takes what is ahead of it all the time."""
-    server.pace = MIB  # macOS holds less than 1 MiB ahead of it
+    server.pace = MIB
     with SyncClient(config=ONE, timeout=TIMEOUT) as c, ThreadPoolExecutor(1) as threads:
         assert c.get(server.url + "/").content == b"ok"
         moving = threads.submit(c.post, server.url + "/moving", content=bytes(4 * MIB))
@@ -601,8 +607,9 @@ def test_a_head_behind_a_slow_upload_sync(server: Server) -> None:
         assert server.connections == 1
 
 
+@SMALL_BUFFER
 async def test_a_head_behind_a_slow_upload_async(server: Server) -> None:
-    server.pace = MIB  # macOS holds less than 1 MiB ahead of it
+    server.pace = MIB
     async with AsyncClient(config=ONE, timeout=TIMEOUT) as c:
         assert (await c.get(server.url + "/")).content == b"ok"
         moving = asyncio.create_task(c.post(server.url + "/moving", content=bytes(4 * MIB)))
