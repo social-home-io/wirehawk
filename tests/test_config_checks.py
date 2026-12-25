@@ -13,7 +13,8 @@ import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from wirehawk import InvalidRequestError, TransportError, _core
-from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, Limits, SyncClient
+from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, Limits, ProxyConfig, SyncClient
+from wirehawk.json import JSONCodec
 from wirehawk.tls import ClientAuth, TLSConfig
 from wirehawk.web import (
     Application,
@@ -354,6 +355,59 @@ SECTIONS = {
 def test_a_section_must_be_its_config(config, bad, section, expected):
     with pytest.raises(TypeError, match=f"^{section} must be an? {expected}, not {type(bad).__name__}$"):
         config(**{section: bad})
+
+
+CLIENT_SECTIONS = {
+    "timeout": "Timeout",
+    "limits": "Limits",
+    "tls": "TLSConfig",
+    "redirects": "RedirectConfig",
+    "retries": "RetryConfig",
+    "websocket": "WebSocketConfig",
+    "json": "JSONCodec",
+}
+
+
+class NoCodec:
+    """Has the methods of a codec, but is none."""
+
+    dumps = loads = staticmethod(str)
+
+
+@pytest.mark.parametrize("bad", [None, "x", {}, ClientConfig, NoCodec()], ids=["none", "str", "dict", "class", "duck"])
+@pytest.mark.parametrize(("section", "expected"), CLIENT_SECTIONS.items())
+def test_a_client_section_must_be_its_config(bad, section, expected):
+    message = f"^{section} must be an? {expected}, not {type(bad).__name__}$"
+    with pytest.raises(TypeError, match=message):
+        ClientConfig(**{section: bad})
+    if section != "timeout":  # an option of the client takes numbers, None and tuples, too
+        for client in (SyncClient, AsyncClient):
+            with pytest.raises(TypeError, match=message):
+                client(**{section: bad})
+
+
+def test_a_proxy_must_be_its_config():
+    assert ClientConfig(proxy=None).proxy is None
+    for proxy in ("http://user:hunter2@proxy.example", {"url": "http://user:hunter2@proxy.example"}):
+        with pytest.raises(TypeError, match=f"^proxy must be a ProxyConfig, not {type(proxy).__name__}$"):
+            ClientConfig(proxy=proxy)  # type: ignore[arg-type]
+    # As an option of the client a URL is fine.
+    with SyncClient(proxy="http://user:hunter2@proxy.example") as client:
+        assert isinstance(client.config.proxy, ProxyConfig)
+
+
+def test_a_section_may_be_a_subclass():
+    class Codec(JSONCodec):
+        __slots__ = ()
+
+    codec = Codec()
+    assert ClientConfig(json=codec).json is codec
+    assert ServerConfig(json=codec).json is codec
+
+
+def test_every_client_section_is_checked():
+    made = {f.name for f in fields(ClientConfig) if f.init and is_dataclass(getattr(ClientConfig(), f.name))}
+    assert made == set(CLIENT_SECTIONS)
 
 
 def test_every_section_is_checked():
