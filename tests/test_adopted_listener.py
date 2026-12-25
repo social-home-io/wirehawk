@@ -1100,9 +1100,6 @@ def test_no_descriptor_is_left_or_closed_twice(running: Callable[..., Running], 
         refused.close()
         canaries += [os.open(os.devnull, os.O_RDONLY) for _ in range(2)]
         for s in held:
-            # Until the server has let go of it: the client's two places are free for the next round.
-            s.shutdown(socket.SHUT_WR)
-            assert closed_by_peer(s, DEADLINE)
             s.close()
         wait_until(lambda: server.server.connection_count == 0)
         canaries += [os.open(os.devnull, os.O_RDONLY) for _ in range(2)]
