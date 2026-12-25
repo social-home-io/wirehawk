@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import functools
 import inspect
+import io
 import mimetypes
 import os
 import stat
@@ -808,7 +809,7 @@ class FileResponse(StreamResponse):
     def _chunk_size(self, request: Request) -> int:
         return self.chunk_size or request.app.config.file_chunk_size
 
-    def _at_hand(self, request: Request) -> tuple[_FilePlan, bytes | None, BinaryIO | None] | None:
+    def _at_hand(self, request: Request) -> tuple[_FilePlan, bytes | None, _core.FoundFile | None] | None:
         """The plan and its body, or the open file, from what StaticFiles found; ``None`` if that isn't all it takes.
 
         Never a part of it: the file may be another one by the time it is opened, so whoever opens it plans
@@ -824,16 +825,36 @@ class FileResponse(StreamResponse):
             return plan, None if plan.status == 304 else content[plan.offset : plan.offset + plan.length], None
         if request.method == "HEAD" or _not_modified(request.headers, *_validators(st)):
             return self._plan(request, st), None, None
-        if (fd := st.detach()) is None:
+        if not st.is_open:
             return None
-        file = os.fdopen(fd, "rb")
         try:
-            plan = self._plan(request, st)
-            file.seek(plan.offset)
+            return self._plan(request, st), None, st
         except BaseException:
-            file.close()
+            st.close()
             raise
-        return plan, None, file
+
+    @staticmethod
+    def _range(
+        plan: _FilePlan, file: _core.FoundFile | _ExecutorFile | BinaryIO | None, chunk_size: int
+    ) -> _core.FileRange:
+        """The body for the connection. It takes the file over that StaticFiles found, and duplicates another one."""
+        assert file is not None
+        if isinstance(file, _core.FoundFile):
+            return file.range(plan.offset, plan.length, chunk_size)
+        return _core.FileRange(file.fileno(), plan.offset, plan.length, chunk_size)
+
+    @staticmethod
+    def _open_found(found: _core.FoundFile, offset: int) -> BinaryIO:
+        """The open file that StaticFiles found, to read it here."""
+        fd = found.detach()
+        assert fd is not None
+        try:
+            os.lseek(fd, offset, os.SEEK_SET)
+            raw = io.FileIO(fd)
+        except BaseException:
+            os.close(fd)
+            raise
+        return io.BufferedReader(raw)  # closes it on an error
 
     def _prepare_file(self, request: Request) -> tuple[_FilePlan, bytes | None, BinaryIO | None]:
         """The plan with its small body read, or with the file opened at its offset (one trip to a worker thread)."""
@@ -867,10 +888,9 @@ class FileResponse(StreamResponse):
             return
         data: bytes | None
         file: _ExecutorFile | None = None
+        found: _core.FoundFile | None = None
         if (known := self._at_hand(request)) is not None:
-            plan, data, opened = known
-            if opened is not None:
-                file = _ExecutorFile(asyncio.get_running_loop(), opened)
+            plan, data, found = known
         else:
             # File system calls (stat, open, read) run in the default executor:
             # on a slow or network file system they would stall the event loop.
@@ -897,16 +917,20 @@ class FileResponse(StreamResponse):
             ch = request._channel
             if not self._claim(request):
                 return
-            if file is None or status == 304:
+            if (file is None and found is None) or status == 304:
                 ch.respond(status, headers, None if status == 304 else data, self._write_timeout)
                 return
             chunk_size = self._chunk_size(request)
             if self._sent_by_connection(ch, status, headers, plan.length):
-                body = _core.FileRange(file.fileno(), plan.offset, plan.length, chunk_size)
-                file.close_now()  # the connection has its own descriptor
+                body = self._range(plan, found or file, chunk_size)
+                if file is not None:
+                    file.close_now()  # the connection has its own descriptor
                 if not await ch.respond_file(status, headers, body, self._write_timeout):
                     request.abort()
                 return
+            if found is not None:
+                file = _ExecutorFile(asyncio.get_running_loop(), self._open_found(found, plan.offset))
+            assert file is not None
             if not await ch.start(status, headers, self._write_timeout):
                 request.abort()
                 return
@@ -921,6 +945,8 @@ class FileResponse(StreamResponse):
             await file.close()
             await ch.finish(None)
         finally:
+            if found is not None and found.is_open:
+                _close_soon(asyncio.get_running_loop(), found)
             if file is not None:
                 file.close_soon()  # never waits; does nothing once closed
 
@@ -929,11 +955,12 @@ class FileResponse(StreamResponse):
             return
         data: bytes | None
         file: BinaryIO | None = None
+        found: _core.FoundFile | None = None
         if (known := self._at_hand(request)) is not None:
-            plan, data, file = known
+            plan, data, found = known
         else:
             plan, data, file = self._prepare_file(request)
-        with file if file is not None else contextlib.nullcontext():
+        try:
             self.status = plan.status
             prep = request.app._response_prepare
             if prep is not None:  # the hooks see the final metadata (type, ETag, length, range)
@@ -942,16 +969,20 @@ class FileResponse(StreamResponse):
             ch = request._channel
             if not self._claim(request):
                 return
-            if file is None or status == 304:
+            if (file is None and found is None) or status == 304:
                 ch.respond(status, headers, None if status == 304 else data, self._write_timeout)
                 return
             chunk_size = self._chunk_size(request)
             if self._sent_by_connection(ch, status, headers, plan.length):
-                body = _core.FileRange(file.fileno(), plan.offset, plan.length, chunk_size)
-                file.close()  # the connection has its own descriptor
+                body = self._range(plan, found or file, chunk_size)
+                if file is not None:
+                    file.close()  # the connection has its own descriptor
                 if not ch.respond_file(status, headers, body, self._write_timeout):
                     request.abort()
                 return
+            if found is not None:
+                file = self._open_found(found, plan.offset)
+            assert file is not None
             if not ch.start(status, headers, self._write_timeout):
                 request.abort()
                 return
@@ -962,6 +993,11 @@ class FileResponse(StreamResponse):
                 ch.write(chunk)
                 del chunk
             ch.finish(None)
+        finally:
+            if found is not None:
+                found.close()
+            if file is not None:
+                file.close()
 
 
 def _discard_prepared(preparing: asyncio.Future[tuple[_FilePlan, bytes | None, _ExecutorFile | None]]) -> None:
@@ -990,7 +1026,7 @@ def _not_modified(headers: Headers, etag: str, mtime: datetime) -> bool:
     return False
 
 
-def _close_quietly(f: BinaryIO) -> None:
+def _close_quietly(f: BinaryIO | _core.FoundFile) -> None:
     with contextlib.suppress(OSError):
         f.close()
 
@@ -1049,12 +1085,16 @@ class _ExecutorFile:
 
     def _close_after(self, _done: asyncio.Future[Any] | None) -> None:
         f, self._file = self._file, None
-        if f is None:
-            return
-        try:
-            self._loop.run_in_executor(None, _close_quietly, f)
-        except RuntimeError:  # the loop or its executor is shutting down
-            _close_quietly(f)
+        if f is not None:
+            _close_soon(self._loop, f)
+
+
+def _close_soon(loop: asyncio.AbstractEventLoop, file: BinaryIO | _core.FoundFile) -> None:
+    """Close the file on another thread: that may block."""
+    try:
+        loop.run_in_executor(None, _close_quietly, file)
+    except RuntimeError:  # the loop or its executor is shutting down
+        _close_quietly(file)
 
 
 #: Media types of compressed files (mimetypes' "encodings" of .gz, .bz2, ...).

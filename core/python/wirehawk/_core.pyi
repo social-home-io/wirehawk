@@ -649,7 +649,7 @@ class ServerConfig:
 
 class FileRange:
     """
-    Part of a file for Exchange.respond_file(), on its own duplicate of `fd`.
+    Part of a file for Exchange.respond_file(). The constructor duplicates `fd`.
     """
 
     def __init__(self, fd: int, offset: int, length: int, chunk_size: int) -> None: ...
@@ -677,6 +677,17 @@ class FoundFile:
     def detach(self) -> int | None:
         """
         The descriptor of a file that is too large to be read, once: the caller closes it. None: it isn't open.
+        """
+
+    @property
+    def is_open(self) -> bool: ...
+
+    def close(self) -> None:
+        """Close the file if it is still open."""
+
+    def range(self, offset: int, length: int, chunk_size: int) -> FileRange:
+        """
+        Part of the open file for Exchange.respond_file(), which takes its descriptor.
         """
 
 def find_file(root: bytes, path: bytes, index: bytes | None, max_read: int) -> FoundFile | None:
