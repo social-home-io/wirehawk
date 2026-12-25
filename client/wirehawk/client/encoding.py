@@ -8,8 +8,8 @@ import secrets
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import IO, Any, TypeAlias
-from urllib.parse import urlencode
 
+from wirehawk.http.url import _encode_pairs
 from wirehawk.json import JSONCodec
 
 from ._upload import Content, UploadBody
@@ -101,7 +101,7 @@ class RequestBodyEncoder:
         if json_given:
             return EncodedBody(self._json.dumps(json), "application/json")
         if data is not None:
-            return EncodedBody(urlencode(_form_pairs(data)).encode("ascii"), "application/x-www-form-urlencoded")
+            return EncodedBody(_encode_pairs(_form_pairs(data)).encode("ascii"), "application/x-www-form-urlencoded")
         return EncodedBody(None, None)
 
     @staticmethod

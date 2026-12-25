@@ -1390,6 +1390,10 @@ class PoolShards:
         The index of the first pool if its load is below `spill`, else of the least loaded one. -1 if `limited` and a pool has reached a connection limit.
         """
 
+def _urlencode(pairs: list[tuple[str, str]], /) -> str | None: ...
+
+def _parse_form(text: str, max_fields: int, /) -> list[tuple[str, str]]: ...
+
 def parse_url(input: str, base: str | None = None) -> tuple[str, str, int | None, str, str, str, str, str] | None:
     """
     Parse ``input`` (resolved against ``base``) as a WHATWG URL with ada.

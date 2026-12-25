@@ -6,7 +6,7 @@ import re
 from collections.abc import AsyncIterator, Hashable, Iterator, Mapping, Sequence
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
 from typing import TYPE_CHECKING, Any, TypeVar, cast, overload
-from urllib.parse import parse_qsl, unquote
+from urllib.parse import unquote
 
 from wirehawk import _core
 from wirehawk.exceptions import InvalidRequestError
@@ -21,7 +21,7 @@ from ._channel import AsyncChannel, SyncChannel
 from ._fields import check_timeout
 from ._forwarded import client_ip, forwarded_host, forwarded_scheme, origin_of, peer_ip
 from .exceptions import HTTPBadRequest, HTTPUnsupportedMediaType
-from .forms import FormData
+from .forms import FormData, _parse_pairs
 from .keys import RequestKey, RequestState
 from .listener import IP_LISTENER, Listener
 from .multipart import (
@@ -221,11 +221,11 @@ class Request:
     def query(self) -> dict[str, str]:
         """Query parameters (first value wins; use :meth:`query_all` for repeats)."""
         if self._query is None:
-            self._query = dict(reversed(parse_qsl(self._query_string, keep_blank_values=True)))
+            self._query = dict(reversed(_parse_pairs(self._query_string)))
         return self._query
 
     def query_all(self, name: str) -> list[str]:
-        return [v for k, v in parse_qsl(self._query_string, keep_blank_values=True) if k == name]
+        return [v for k, v in _parse_pairs(self._query_string) if k == name]
 
     @property
     def scheme(self) -> str:
