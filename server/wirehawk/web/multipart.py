@@ -65,7 +65,9 @@ def _parse_content_type(value: str) -> tuple[str, dict[str, str]]:
         return media.lower(), {name.lower(): param} if name else {}
     msg = Message()
     msg["content-type"] = value
-    params = {k.lower(): v for k, v in msg.get_params(failobj=[])[1:]}
+    # RFC 2231 (``charset*=utf-8''x``): a tuple of charset, language and value. No parameter of interest has other
+    # characters than ASCII, so the value is used as it is.
+    params = {k.lower(): v[2] if isinstance(v, tuple) else v for k, v in msg.get_params(failobj=[])[1:]}
     return msg.get_content_type(), params
 
 

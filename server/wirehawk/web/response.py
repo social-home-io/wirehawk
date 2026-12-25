@@ -23,12 +23,14 @@ from wirehawk import _core
 from wirehawk._files import AsyncFileReader, SyncFileReader, validate_chunk_size
 from wirehawk.exceptions import ConnectionClosedError, InvalidRequestError, WirehawkError
 from wirehawk.http import Headers, HeadersInput, reason_phrase
+from wirehawk.http.charset import text_codec
 from wirehawk.http.cookies import SameSite, SetCookie
 from wirehawk.json import JSONCodec, default_codec
 
 from ._fields import check_timeout
 from .cors import cors_policy
 from .exceptions import HTTPNotFound, HTTPRequestRangeNotSatisfiable
+from .multipart import _parse_content_type
 
 if TYPE_CHECKING:
     from ._channel import AsyncChannel, HeaderList, SyncChannel
@@ -579,7 +581,10 @@ class Response(StreamResponse):
 
     @property
     def text(self) -> str:
-        return bytes(self.body).decode("utf-8", errors="replace")
+        """The body as text, by the charset of ``Content-Type``; UTF-8 without a usable one."""
+        content_type = self.headers.get("content-type")
+        label = _parse_content_type(content_type)[1].get("charset") if content_type else None
+        return bytes(self.body).decode(text_codec(label) or "utf-8", errors="replace")
 
     def _respond(self, request: Request) -> None:
         if self._abort_started(request):  # again: a stream may have started while the hooks ran
@@ -633,7 +638,11 @@ class ServerSentEvent:
                 lines.append(f"{name}: {value}")
         if self.retry is not None:
             lines.append(f"retry: {int(self.retry)}")
-        lines.extend(f"data: {line}" for line in self.data.splitlines() or [""])
+        # Only CRLF, LF and CR end a line of an event stream; str.splitlines() knows more, such as U+2028.
+        data = self.data
+        if "\r" in data:
+            data = data.replace("\r\n", "\n").replace("\r", "\n")
+        lines.extend(f"data: {line}" for line in data.split("\n"))
         return ("\n".join(lines) + "\n\n").encode()
 
 

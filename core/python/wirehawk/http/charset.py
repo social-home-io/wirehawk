@@ -17,7 +17,7 @@ _NOT_CHARSETS = frozenset({"undefined", "unicode-escape", "raw-unicode-escape", 
 def _lookup(label: str) -> str | None:
     try:
         info = codecs.lookup(label)
-    except LookupError:
+    except (LookupError, ValueError):  # ValueError: a NUL in the label
         return None
     # Never bytes-to-bytes / str-to-str codecs (base64, zlib, rot13, ...).
     if not getattr(info, "_is_text_encoding", True) or info.name in _NOT_CHARSETS:

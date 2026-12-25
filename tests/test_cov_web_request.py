@@ -216,6 +216,19 @@ def test_body_helpers(serve, side):
             ctype = f"application/x-www-form-urlencoded; charset={charset}"
             r = c.post(f"/{side}/form", content=b"a=1", headers={"Content-Type": ctype})
             assert r.status_code == 415
+        # Extended parameters (RFC 2231), too.
+        ctype = "text/plain; charset*=utf-8''latin-1"
+        r = c.post(f"/{side}/text", content=b"\xe9", headers={"Content-Type": ctype})
+        assert (r.status_code, r.json()["text"]) == (200, "\u00e9")
+        r = c.post(f"/{side}/text", content=b"x", headers={"Content-Type": f"{ctype}%00"})
+        assert (r.status_code, r.text) == (415, "unsupported charset: 'latin-1\\x00'")
+        ctype = "application/x-www-form-urlencoded; charset*=utf-8''latin-1"
+        r = c.post(f"/{side}/form", content=b"a=%E9", headers={"Content-Type": ctype})
+        assert (r.status_code, r.json()) == (200, {"a": ["\u00e9"]})
+        part = b'--zz\r\nContent-Disposition: form-data; name="a"\r\n\r\nx\r\n--zz--'
+        ctype = "multipart/form-data; boundary*=utf-8''zz"
+        r = c.post(f"/{side}/form", content=part, headers={"Content-Type": ctype})
+        assert (r.status_code, r.json()) == (200, {"a": ["x"]})
         part = (
             b'--zz\r\nContent-Disposition: form-data; name="a"\r\n'
             b"Content-Type: text/plain; charset=nope\r\n\r\nx\r\n--zz--"
