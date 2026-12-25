@@ -144,13 +144,13 @@ def test_lookup_and_store_touch_only_the_hosts_domains(monkeypatch):
     jar.set("ip", "1", domain="10.0.0.1")
     assert len(jar) == 1003
     checked: list[str] = []
-    matches = Cookie.matches
+    matches = Cookie._matches
 
-    def spy(self: Cookie, url: URL) -> bool:
+    def spy(self: Cookie, *args: object) -> bool:
         checked.append(self.name)
-        return matches(self, url)
+        return matches(self, *args)
 
-    monkeypatch.setattr(Cookie, "matches", spy)
+    monkeypatch.setattr(Cookie, "_matches", spy)
     assert jar.header_for(U("http://www.example.com/")) == "mine=1; dom=2"
     assert sorted(checked) == ["dom", "mine"]  # not the 1000 other cookies
     checked.clear()

@@ -109,9 +109,12 @@ class StreamResponse:
         self.status = status
         #: An explicit reason phrase; ``None``: the standard phrase of the current status.
         self._reason = reason or None
-        self.headers = Headers(headers)
-        if content_type and "content-type" not in self.headers:
-            self.headers["Content-Type"] = content_type
+        if headers is None:  # the usual case: nothing to copy or to look through
+            self.headers = Headers._from_list([("Content-Type", str(content_type))] if content_type else [])
+        else:
+            self.headers = Headers(headers)
+            if content_type and "content-type" not in self.headers:
+                self.headers.add("Content-Type", content_type)
         #: Cookies to set, by (name, domain, path): setting one again replaces it.
         self._cookies: dict[tuple[str, str, str], SetCookie] | None = None
         self._content = content
@@ -567,15 +570,13 @@ class Response(StreamResponse):
     ) -> None:
         if body is not None and text is not None:
             raise ValueError("pass either body or text, not both")
-        super().__init__(status=status, reason=reason, headers=headers)
         if text is not None:
             charset = charset or "utf-8"
             body = text.encode(charset)
             content_type = content_type or "text/plain"
-        if content_type and "content-type" not in self.headers:
-            if charset and "charset=" not in content_type:
-                content_type = f"{content_type}; charset={charset}"
-            self.headers["Content-Type"] = content_type
+        if content_type and charset and "charset=" not in content_type:
+            content_type = f"{content_type}; charset={charset}"
+        super().__init__(status=status, reason=reason, headers=headers, content_type=content_type)
         self._from_http_exception = False
         self.body: bytes | bytearray | memoryview = body if body is not None else b""
 

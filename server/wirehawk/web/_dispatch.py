@@ -77,6 +77,8 @@ class _DispatchBase:
         self.router = app.router
         self.strict_paths = self.config.strict_paths
         self.strict_forwarded = self.config.strict_forwarded
+        #: Whether refusal() can refuse any request.
+        self.strict = self.strict_paths or self.strict_forwarded
         #: By reason: one kind of failure must not hide another. forwarding_error() has only a few.
         self.forwarding_errors: dict[str, _ErrorRateLimit] = {}
         #: ServerConfig.json for json_response(); None for the default codec (nothing to set per request).
@@ -466,7 +468,7 @@ class AsyncDispatcher(_DispatchBase):
         request = AsyncRequest(AsyncChannel(ex, self.bridge), self.app, MatchInfo())
         if self.access_log is not None and ex.version == "2":
             request._channel.log_bridge = self.bridge.native
-        if (refusal := self.refusal(request)) is not None:
+        if self.strict and (refusal := self.refusal(request)) is not None:
             self._answer(request, refusal)
             return
         # One table for the whole request: routes that change meanwhile (runtime_routes) don't split it.
@@ -481,8 +483,8 @@ class AsyncDispatcher(_DispatchBase):
         route = match.route
         if route is not None:
             _apply_options(ex, route)  # before middlewares, which may change them again
+        request.match_info._set(match)
         if handler is None:  # no middlewares: answer unmatched requests and sync handlers right here
-            request.match_info = MatchInfo(route, match.params, match.allowed)
             if route is None:
                 self._answer(request, self.no_route(request, match.allowed))
                 return
@@ -495,8 +497,6 @@ class AsyncDispatcher(_DispatchBase):
                 handler = self._call_route
             else:
                 handler = cast("AsyncRouteHandler", route.call)
-        else:
-            request.match_info = MatchInfo(route, match.params, match.allowed)
         self._start(request, handler)
 
     def _answer(self, request: AsyncRequest, response: Response) -> None:
@@ -723,7 +723,7 @@ class ThreadedDispatcher(_DispatchBase):
             result: object
             # One table for the whole request: routes that change meanwhile (runtime_routes) don't split it.
             table = self.router._table
-            if (refusal := self.refusal(request)) is not None:
+            if self.strict and (refusal := self.refusal(request)) is not None:
                 result = refusal
             elif (self.cors or table.cors) and (preflight := self.preflight(request, table)) is not None:
                 result = preflight
@@ -732,7 +732,7 @@ class ThreadedDispatcher(_DispatchBase):
                 if (self.bars or table.networks) and (refusal := self.barred(request, match)) is not None:
                     result = refusal
                 else:
-                    request.match_info = MatchInfo(match.route, match.params, match.allowed)
+                    request.match_info._set(match)
                     if match.route is not None:
                         _apply_options(ex, match.route)
                     result = self.chain(request)
