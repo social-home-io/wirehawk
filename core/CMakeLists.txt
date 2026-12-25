@@ -95,6 +95,8 @@ if(WIREHAWK_NATIVE_TESTS)
   endforeach()
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(test_unix_listener PRIVATE -Wl,--wrap=fchmodat)
+    # Counts the system calls on the wakeup descriptor.
+    target_link_options(test_completion_queue PRIVATE -Wl,--wrap=read -Wl,--wrap=write)
   endif()
 endif()
 
