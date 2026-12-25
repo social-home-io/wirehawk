@@ -183,25 +183,15 @@ wh::Payload to_payload(nb::handle obj, bool borrow_small) {
 namespace {
 std::string to_str(nb::handle o) {
   if (PyUnicode_Check(o.ptr())) {
+    // Latin-1, the inverse of how we decode; UTF-8 if there is any other character.
+    // CPython stores a string of one byte per character as Latin-1.
+    if (PyUnicode_KIND(o.ptr()) == PyUnicode_1BYTE_KIND)
+      return std::string(reinterpret_cast<const char*>(PyUnicode_1BYTE_DATA(o.ptr())),
+                         static_cast<size_t>(PyUnicode_GET_LENGTH(o.ptr())));
     Py_ssize_t n = 0;
     const char* s = PyUnicode_AsUTF8AndSize(o.ptr(), &n);
     if (!s) throw nb::python_error();
-    bool ascii = true;
-    for (Py_ssize_t i = 0; i < n; ++i)
-      if (static_cast<unsigned char>(s[i]) >= 0x80) {
-        ascii = false;
-        break;
-      }
-    if (ascii) return std::string(s, static_cast<size_t>(n));
-    // Non-ASCII: Latin-1 (the inverse of how we decode); UTF-8 otherwise.
-    PyObject* l1 = PyUnicode_AsEncodedString(o.ptr(), "latin-1", "strict");
-    if (!l1) {
-      PyErr_Clear();
-      return std::string(s, static_cast<size_t>(n));
-    }
-    std::string out(PyBytes_AsString(l1), static_cast<size_t>(PyBytes_Size(l1)));
-    Py_DECREF(l1);
-    return out;
+    return std::string(s, static_cast<size_t>(n));
   }
   if (PyBytes_Check(o.ptr())) {
     char* d = nullptr;

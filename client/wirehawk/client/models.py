@@ -169,6 +169,10 @@ class Response:
         """The time from sending the request to its response (without the body of a streamed one)."""
         return timedelta(seconds=self._elapsed)
 
+    @elapsed.setter
+    def elapsed(self, value: timedelta) -> None:
+        self._elapsed = value.total_seconds()
+
     @property
     def headers(self) -> Headers:
         if self._headers is None:

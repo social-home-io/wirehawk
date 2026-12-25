@@ -21,6 +21,7 @@ from wirehawk.client import (
     ClientConfig,
     DigestAuth,
     HTTPStatusError,
+    HTTPVersion,
     Limits,
     Request,
     Response,
@@ -197,6 +198,14 @@ def fake_response(status=200, headers=None, body=b"", stream=None, bridge=None) 
     if bridge is None:
         return SyncResponse(native, req, elapsed=0.25)
     return AsyncResponse(native, req, elapsed=0.25, bridge=bridge)
+
+
+@pytest.mark.parametrize("bridge", [None, object()])
+def test_response_elapsed(bridge):
+    response = fake_response(bridge=bridge)
+    assert response.elapsed == timedelta(seconds=0.25)
+    response.elapsed = timedelta(milliseconds=1234)
+    assert response.elapsed == timedelta(milliseconds=1234)
 
 
 @pytest.mark.parametrize(
@@ -1072,3 +1081,27 @@ async def test_an_ordinary_request_needs_no_flow_async(srv, cfg, monkeypatch):
             await c.get("/status/204", auth=("u", "p"))
         with pytest.raises(AssertionError, match="no generator"):
             await c.get("/redirect/302")
+
+
+async def test_request_fields_and_header_encodings(srv, cfg):
+    url = srv.url() + "/echo#fragment"
+    headers = {"X-ASCII": "text", "X-Latin": "café", "X-Wide": "€"}
+    with SyncClient(cfg) as sync:
+        first = sync.put(
+            url, headers=headers, content=b"abc", timeout=3, http_version=HTTPVersion.HTTP_1_1, fresh_connection=True
+        )
+    async with AsyncClient(cfg) as asynchronous:
+        second = await asynchronous.put(
+            url, headers=headers, content=b"abc", timeout=3, http_version=HTTPVersion.HTTP_1_1, fresh_connection=True
+        )
+    for response in (first, second):
+        request = response.request
+        assert request.method == "PUT" and request.url.fragment == ""
+        assert request.timeout == Timeout.of(3)
+        assert request.http_version is HTTPVersion.HTTP_1_1
+        assert request.fresh_connection is True
+        assert response.json()["body"] == "abc"
+        seen = response.json()["headers"]
+        assert seen["x-ascii"] == "text"
+        assert seen["x-latin"] == "café"
+        assert seen["x-wide"] == "€".encode().decode("latin-1")

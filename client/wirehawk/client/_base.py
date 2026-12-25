@@ -448,14 +448,14 @@ class Client:
             if "authorization" not in merged:  # an explicit header wins
                 merged["Authorization"] = BasicAuth(target.username, target.password).header
             target = target.without_credentials()
-        return Request(
-            method=method,
-            url=target.without_fragment(),
-            headers=merged,
-            content=body.content,
-            timeout=None if isinstance(timeout, UseClientDefault) else Timeout.of(timeout),
-            http_version=http_version,
-            fresh_connection=fresh_connection,
+        return Request(  # by position, which is measurably faster for a dataclass
+            method,
+            target.without_fragment(),
+            merged,
+            body.content,
+            None if isinstance(timeout, UseClientDefault) else Timeout.of(timeout),
+            http_version,
+            fresh_connection,
         )
 
     # ----------------------------------------------------------- transport
