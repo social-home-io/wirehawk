@@ -434,7 +434,7 @@ void H1ServerConn::on_write_deadline() {
     cur_->body_fail(Error::make(ErrorKind::timeout, "response write timeout"));
     cur_->pump();
   }
-  close_now();
+  close_now(Loss::write_timeout);
 }
 
 void H1ServerConn::do_read() {
@@ -481,6 +481,7 @@ void H1ServerConn::on_read(const asio::error_code& ec, size_t n) {
   if (phase_ == Phase::closed) return;
   if (ec) {
     read_eof_ = true;
+    if (cur_) cur_->lost_to(Loss::client);  // whatever ends the exchange from here on
     if (cur_ && streaming_ && !cur_->body_eof()) {
       cur_->body_fail(Error::make(ErrorKind::closed, "client closed connection during body"));
       cur_->pump();
@@ -962,7 +963,11 @@ void H1ServerConn::flush() {
 }
 
 void H1ServerConn::on_written(const asio::error_code& ec) {
-  on_output(ec ? Error::make(ErrorKind::closed, "write failed: " + ec.message()) : Error{});
+  if (!ec) return on_output({});
+  // The write that close_now() cut off: its caller gets the cause, not "operation aborted".
+  if (write_timed_out_) return on_output(Error::make(ErrorKind::closed, loss_text(Loss::write_timeout)));
+  if (cur_) cur_->lost_to(Loss::client);  // the socket took no more
+  on_output(Error::make(ErrorKind::closed, "write failed: " + ec.message()));
 }
 
 void H1ServerConn::on_output(const Error& err) {
@@ -1271,7 +1276,7 @@ void H1ServerConn::finish_linger() {
   core_->remove(id);
 }
 
-void H1ServerConn::close_now() {
+void H1ServerConn::close_now(Loss why) {
   if (lingering_) {  // force_close() during the drain
     finish_linger();
     return;
@@ -1282,12 +1287,15 @@ void H1ServerConn::close_now() {
   phase_ = Phase::closed;
   deadline_.cancel();
   write_deadline_.cancel();
+  write_timed_out_ = why == Loss::write_timeout;
+  const char* text = write_timed_out_ ? loss_text(why) : "connection closed";
   if (cur_) {
-    release_exchange(*cur_, "connection closed");
+    cur_->lost_to(why);
+    release_exchange(*cur_, text);
     cur_.reset();
   }
   for (auto& it : outq_)
-    if (it.done) it.done(Error::make(ErrorKind::closed, "connection closed"));
+    if (it.done) it.done(Error::make(ErrorKind::closed, text));
   outq_.clear();
   if (writing_file_) {
     // The worker's duplicate would keep the connection open until its call
@@ -1308,7 +1316,7 @@ void H1ServerConn::graceful_shutdown() {
   if (phase_ == Phase::idle) close_after_output();
 }
 
-void H1ServerConn::force_close() { close_now(); }
+void H1ServerConn::force_close() { close_now(Loss::stopped); }
 
 void H1ServerConn::upgrade_websocket(H1Exchange* ex, Headers headers, WsOptions opts,
                                      Exchange::WsCb cb) {

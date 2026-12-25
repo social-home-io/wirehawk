@@ -864,6 +864,12 @@ class Exchange:
         """
 
     @property
+    def loss(self) -> str:
+        """
+        Why, once `disconnected` is true: 'client disconnected', 'response write timeout' (the client took none of the response for its write timeout), 'listener stopped' (the server closed the connection) or 'connection closed' (nothing says who ended it). Empty until then.
+        """
+
+    @property
     def response_claimed(self) -> bool:
         """
         A response (or WebSocket) was accepted for sending. One with an invalid head never is.

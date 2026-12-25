@@ -92,6 +92,7 @@ void test_h1_close(bool with_callback, bool half_close) {
   CHECK(ex != nullptr);
   if (!ex) return;
   CHECK(!ex->disconnected());  // the first question starts the watch (if no callback did)
+  CHECK(ex->loss() == Loss::none);
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
   CHECK(!ex->disconnected());  // the client is still there
   CHECK_EQ(parked.gone.load(), 0);
@@ -100,6 +101,7 @@ void test_h1_close(bool with_callback, bool half_close) {
   else
     ::close(fd);
   CHECK(eventually([&] { return ex->disconnected(); }));
+  CHECK(ex->loss() == Loss::client);  // known as soon as the loss is
   CHECK(eventually([&] { return parked.gone.load() == (with_callback ? 1 : 0); }));
   if (half_close) {
     // The answer still reaches a client that only closed its sending side.
@@ -189,6 +191,7 @@ void test_h1_nothing_after_the_response(Over how, bool watch_first) {
   if (ws) ws->abort();
   srv.stop(0.05);
   CHECK(!ex->disconnected());  // nor does the end of the server change it
+  CHECK(ex->loss() == Loss::none);
   CHECK_EQ(gone.load(), 0);
 }
 
@@ -208,6 +211,47 @@ void test_h1_close_during_a_streamed_response() {
   ::close(fd);
   CHECK(eventually([&] { return parked.gone.load() == 1; }));
   CHECK(ex->disconnected());
+  CHECK(ex->loss() == Loss::client);
+  srv.stop(0.05);
+}
+
+// The response's write timeout closes the connection: that is the cause, for the write that waited
+// and for who asks why the client is gone.
+void test_h1_write_timeout() {
+  auto engine = Engine::create(1);
+  ServerConfig cfg;
+  cfg.timeouts.write = 0.2;
+  Parked parked;
+  Loss at_callback = Loss::none;
+  TestServer srv(engine, cfg, [&](std::shared_ptr<Exchange> ex) {
+    ex->on_disconnect([&](const std::shared_ptr<Exchange>& lost) {
+      at_callback = lost->loss();
+      ++parked.gone;
+    });
+    std::lock_guard lk(parked.mu);
+    parked.all.push_back(std::move(ex));
+  });
+  int fd = connect_to(srv.port);
+  send_all(fd, kGet);
+  auto ex = parked.wait();
+  CHECK(ex != nullptr);
+  if (!ex) return;
+  std::promise<Error> written;
+  ex->start_response(200, {}, nullptr);
+  // More than the socket buffers hold, and the client reads none of it.
+  ex->write(Payload::from_string(std::string(64 * 1024 * 1024, 'x')), [&](Error e) { written.set_value(std::move(e)); });
+  auto f = written.get_future();
+  CHECK(f.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+  if (f.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+    Error e = f.get();
+    CHECK(e.kind == ErrorKind::closed);
+    CHECK_EQ(e.message, std::string("response write timeout"));
+  }
+  CHECK(eventually([&] { return parked.gone.load() == 1; }));
+  CHECK(at_callback == Loss::write_timeout);
+  CHECK(ex->loss() == Loss::write_timeout);
+  CHECK_EQ(std::string(loss_text(ex->loss())), std::string("response write timeout"));
+  ::close(fd);
   srv.stop(0.05);
 }
 
@@ -255,6 +299,7 @@ void test_server_stop_counts() {
   srv.stop(0.05);
   CHECK(eventually([&] { return parked.gone.load() == 1; }));
   CHECK(ex->disconnected());
+  CHECK(ex->loss() == Loss::stopped);  // the client is still there
   ::close(fd);
 }
 
@@ -283,9 +328,11 @@ void test_after_the_engine_is_gone() {
   ex->on_disconnect([&](const std::shared_ptr<Exchange>&) { ++gone; });
   CHECK_EQ(gone, 1);
   CHECK(ex->disconnected());
+  CHECK(ex->loss() != Loss::none);
   answered->on_disconnect([&](const std::shared_ptr<Exchange>&) { ++gone; });
   CHECK_EQ(gone, 1);  // its response was handed over
   CHECK(!answered->disconnected());
+  CHECK(answered->loss() == Loss::none);
 }
 
 // Bytes after the request are the next request's: they are kept, parsed in their turn, and nothing is
@@ -368,15 +415,18 @@ void test_h2(std::shared_ptr<TlsContext> server_ctx, std::shared_ptr<TlsContext>
   CHECK(f_reset.get().err.kind == ErrorKind::timeout);
   CHECK(eventually([&] { return count("/reset") == 1; }));
   CHECK(ex_reset->disconnected());
+  CHECK(ex_reset->loss() == Loss::client);  // RST_STREAM
   CHECK(!ex_stay->disconnected());
   CHECK_EQ(count("/stay"), 0);
   // The connection goes: the request that waited is gone, the answered one is not.
   cio.submit([conn] { conn->close(); });
   CHECK(eventually([&] { return count("/stay") == 1; }));
   CHECK(ex_stay->disconnected());
+  CHECK(ex_stay->loss() == Loss::client);  // the connection's end
   CHECK(f_stay.get().err);
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
   CHECK(!ex_done->disconnected());
+  CHECK(ex_done->loss() == Loss::none);
   CHECK_EQ(count("/done"), 0);
   CHECK_EQ(count("/reset"), 1);
   srv.stop(0.05);
@@ -440,6 +490,8 @@ int main(int argc, char** argv) {
     for (bool watch_first : {false, true}) test_h1_nothing_after_the_response(how, watch_first);
   std::fprintf(stderr, "[h1 streamed response]\n");
   test_h1_close_during_a_streamed_response();
+  std::fprintf(stderr, "[h1 write timeout]\n");
+  test_h1_write_timeout();
   std::fprintf(stderr, "[both watchers]\n");
   test_both_watchers(true);
   test_both_watchers(false);

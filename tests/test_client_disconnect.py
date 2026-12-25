@@ -19,14 +19,17 @@ import threading
 import time
 import weakref
 from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import h2.config
 import h2.connection
+import h2.events
+import h2.settings
 import pytest
 from wirehawk import _core
 from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion
+from wirehawk.exceptions import ConnectionClosedError, ReadTimeout
 from wirehawk.web import (
     AccessLogConfig,
     Application,
@@ -37,6 +40,7 @@ from wirehawk.web import (
     ExecutionMode,
     FileResponse,
     HardenedServerConfig,
+    HTTPRequestEntityTooLarge,
     ProxyResponse,
     Request,
     Response,
@@ -291,9 +295,10 @@ def settled(srv) -> bool:
     """No handler task is left, and nothing waits to be cancelled."""
     d = dispatcher(srv)
     deadline = time.monotonic() + 5
-    while (d.tasks or d.cancellable.tasks) and time.monotonic() < deadline:
+    left = lambda: d.tasks or d.cancellable.tasks or d.cancellable.ended  # noqa: E731
+    while left() and time.monotonic() < deadline:
         time.sleep(0.01)
-    return not d.tasks and not d.cancellable.tasks
+    return not left()
 
 
 def access_lines(caplog) -> list[str]:
@@ -303,6 +308,11 @@ def access_lines(caplog) -> list[str]:
 def statuses(caplog) -> list[str]:
     """What the access log has where the status is: a number, or ``aborted``."""
     return [line.split('"')[2].split()[0] for line in access_lines(caplog)]
+
+
+def web_lines(caplog) -> list[str]:
+    """What the server logged about requests, apart from the access log."""
+    return [r.getMessage() for r in caplog.records if r.name == "wirehawk.web" and "listening on" not in r.getMessage()]
 
 
 def problems(caplog) -> list[str]:
@@ -357,8 +367,8 @@ def test_async_handler_is_cancelled(serve, pki, caplog, peer):
     assert probe.cleanup == ["handler"]
     assert probe.cancel_message == "client disconnected"
     assert statuses(caplog) == ["aborted"]
-    told = [r for r in caplog.records if r.name == "wirehawk.web" and "the client disconnected" in r.getMessage()]
-    line = "Cancelled GET /async: the client disconnected"
+    told = [r for r in caplog.records if r.name == "wirehawk.web" and "client disconnected" in r.getMessage()]
+    line = "Cancelled GET /async: client disconnected"
     assert [(r.levelno, r.getMessage()) for r in told] == [(logging.DEBUG, line)]
     assert problems(caplog) == []
 
@@ -422,7 +432,9 @@ def test_connection_closed_by_the_server_counts(serve, pki, tmp_path, caplog):
             srv.server.stop_unix_listener(listener, grace=0.05)  # the client is still there
             assert probe.cancelled.wait(SOON)
         assert settled(srv)
-    assert probe.cancel_message == "client disconnected"
+    # Not the client's doing, and the log does not blame it.
+    assert probe.cancel_message == "listener stopped"
+    assert "Cancelled GET /async: listener stopped" in web_lines(caplog)
     assert statuses(caplog) == ["aborted"]
     assert problems(caplog) == []
 
@@ -645,6 +657,314 @@ def test_aborted_request_is_not_reported(serve, pki):
         assert probe.finished.wait(5)
     assert not probe.cancelled.is_set()
     assert not any(answers)
+
+
+# ------------------------------------------------------------ what the server ends itself
+# A timeout or a limit is the server's doing: what the handler gets and what the log says names it,
+# with CANCEL as with CONTINUE. The read or write that waited fails by itself in both.
+SHORT = 0.5  # ServerTimeouts.write and body_read here
+WRITE_TIMEOUT = "response write timeout"
+BODY_TIMEOUT = "request body read timeout"
+MEGABYTE = b"x" * (1024 * 1024)
+
+
+class Got:
+    """What ended the wait of one handler."""
+
+    def __init__(self) -> None:
+        self.entered = threading.Event()
+        self.over = threading.Event()
+        self.error: BaseException | None = None
+        self.cancelling = -1  # of the handler's task when the error came
+
+    def failed(self, exc: BaseException) -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        self.error, self.cancelling = exc, task.cancelling()
+
+
+def timeout_app(what: ClientDisconnect, got: dict[str, Got]) -> Application:
+    timeouts = ServerTimeouts(write=SHORT, body_read=SHORT, shutdown_grace=0.2)
+    app = Application(config=replace(config(what), timeouts=timeouts))
+
+    def watched(path: str, method: str = "GET", **options: Any) -> Callable[..., Any]:
+        """Register ``handler(request)``, and note what ended it."""
+
+        def register(handler: Callable[[AsyncRequest], Any]) -> None:
+            got[path] = mine = Got()
+
+            async def wrapped(request: AsyncRequest) -> Any:
+                mine.entered.set()
+                try:
+                    return await handler(request)
+                except BaseException as exc:
+                    mine.failed(exc)
+                    raise
+                finally:
+                    mine.over.set()
+
+            app.add_route(method, path, wrapped, **options)
+
+        return register
+
+    @watched("/write")
+    async def write(request: AsyncRequest) -> StreamResponse:
+        resp = AsyncStreamResponse()
+        await resp.prepare(request)
+        for _ in range(64):  # more than the buffers between here and a client that stopped reading hold
+            await resp.write(MEGABYTE)
+        return resp
+
+    @watched("/write-in-a-task")
+    async def write_in_a_task(request: AsyncRequest) -> StreamResponse:
+        resp = AsyncStreamResponse()
+        await resp.prepare(request)
+
+        async def feed() -> None:
+            for _ in range(64):
+                await resp.write(MEGABYTE)
+
+        async with asyncio.TaskGroup() as group:
+            group.create_task(feed())
+        return resp
+
+    @watched("/wait")
+    async def wait(request: AsyncRequest) -> Response:
+        await asyncio.sleep(3)  # longer than the timeout takes
+        return Response(text="late")
+
+    @watched("/read", "POST")
+    async def read(request: AsyncRequest) -> Response:
+        return Response(text=str(len(await request.read())))
+
+    @watched("/read-patiently", "POST", body_read_timeout=30)
+    async def read_patiently(request: AsyncRequest) -> Response:
+        return Response(text=str(len(await request.read())))
+
+    @watched("/small-upload", "POST", max_body_size=10)
+    async def small_upload(request: AsyncRequest) -> StreamResponse:
+        resp = AsyncStreamResponse()
+        await resp.prepare(request)
+        await resp.write(b"started")
+        await request.read()  # more than allowed, and too late for a 413
+        return resp
+
+    @watched("/large-head")
+    async def large_head(request: AsyncRequest) -> StreamResponse:
+        resp = AsyncStreamResponse(headers={"x-large": "a" * (128 * 1024)})  # more than HTTP/2 can send
+        await resp.prepare(request)
+        return resp
+
+    @watched("/read-and-answer", "POST")
+    async def read_and_answer(request: AsyncRequest) -> Response:
+        try:
+            await request.read()
+        except ReadTimeout:
+            return Response(status=422, text="too slow")
+        return Response(text="read")
+
+    return app
+
+
+def _h1_upload(path: str) -> bytes:
+    """The head and the first part of a body that never ends."""
+    head = f"POST {path} HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+    return head.encode() + b"3e8\r\n" + b"a" * 1000 + b"\r\n"
+
+
+def _h2_client(srv, requests: list[tuple[str, str]], *, window: int | None = None, rcvbuf: int | None = None):
+    """An HTTP/2 connection with one stream per (method, path): 1, 3, ... A POST sends 1000 bytes and no end."""
+    s = socket.socket()
+    if rcvbuf is not None:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+    s.settimeout(5)
+    s.connect(_addr(srv))
+    conn = h2.connection.H2Connection(h2.config.H2Configuration(client_side=True))
+    conn.initiate_connection()
+    if window is not None:  # flow control never holds the server back: only the socket does
+        conn.update_settings({h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: window})
+        conn.increment_flow_control_window(window - 65535)
+    for n, (method, path) in enumerate(requests):
+        head = [(":method", method), (":path", path), (":scheme", "http"), (":authority", "x")]
+        conn.send_headers(2 * n + 1, head, end_stream=method == "GET")
+        if method != "GET":
+            conn.send_data(2 * n + 1, b"a" * 1000)
+    s.sendall(conn.data_to_send())
+    return s, conn
+
+
+def _h2_status(s: socket.socket, conn: h2.connection.H2Connection, seconds: float = 5) -> str | None:
+    """The status of the first response, taking no body (the stream's window is never reopened)."""
+    deadline = time.monotonic() + seconds
+    s.settimeout(0.1)
+    while time.monotonic() < deadline:
+        try:
+            data = s.recv(65536)
+        except TimeoutError:
+            continue
+        except OSError:
+            return None
+        if not data:
+            return None
+        for event in conn.receive_data(data):
+            if isinstance(event, h2.events.ResponseReceived):
+                return dict(event.headers)[b":status"].decode()
+        s.sendall(conn.data_to_send())
+    return None
+
+
+@pytest.mark.parametrize("version", ["h1", "h2"])
+@pytest.mark.parametrize("what", [CONTINUE, CANCEL], ids=["continue", "cancel"])
+def test_write_timeout_fails_the_awaited_write(serve, pki, caplog, what, version):
+    """No CancelledError beats the error of the write: the handler and the log get the cause."""
+    caplog.set_level(logging.DEBUG)
+    got: dict[str, Got] = {}
+    with serve(timeout_app(what, got)) as srv:
+        if version == "h1":
+            with socket.create_connection(_addr(srv), timeout=5) as s:
+                s.sendall(_h1_request("/write"))
+                assert s.recv(1000).startswith(b"HTTP/1.1 200")
+                assert got["/write"].over.wait(5)  # the client reads no more
+        else:
+            s, conn = _h2_client(srv, [("GET", "/write")])
+            with s:
+                assert _h2_status(s, conn) == "200"
+                assert got["/write"].over.wait(5)  # the stream's window stays closed
+        assert settled(srv)
+    mine = got["/write"]
+    assert type(mine.error) is ConnectionClosedError
+    assert str(mine.error) == WRITE_TIMEOUT
+    assert mine.cancelling == 0
+    assert web_lines(caplog) == [f"Aborted GET /write: {WRITE_TIMEOUT}"]
+    assert statuses(caplog) == ["aborted"]
+    assert problems(caplog) == []
+
+
+def test_write_timeout_cancels_a_handler_whose_task_awaits_something_else(serve, pki, caplog):
+    """Here another task writes: the handler's own is cancelled, with the cause, and ends that task."""
+    caplog.set_level(logging.DEBUG)
+    got: dict[str, Got] = {}
+    with serve(timeout_app(CANCEL, got)) as srv:
+        with socket.create_connection(_addr(srv), timeout=5) as s:
+            s.sendall(_h1_request("/write-in-a-task"))
+            assert s.recv(1000).startswith(b"HTTP/1.1 200")
+            assert got["/write-in-a-task"].over.wait(5)
+        assert settled(srv)
+    mine = got["/write-in-a-task"]
+    assert type(mine.error) is asyncio.CancelledError
+    assert mine.error.args == (WRITE_TIMEOUT,)
+    assert web_lines(caplog) == [f"Cancelled GET /write-in-a-task: {WRITE_TIMEOUT}"]
+    assert statuses(caplog) == ["aborted"]
+    assert problems(caplog) == []
+
+
+def test_loss_without_a_known_cause_blames_nobody(serve, pki, caplog):
+    """The server ends an HTTP/2 connection for a protocol error: "connection closed", not "client disconnected"."""
+    caplog.set_level(logging.DEBUG)
+    probe = Probe()
+    with start(serve, pki, make_app(probe, CANCEL)) as srv:
+        s, _ = _h2_open(srv, pki, "/async", tls=False)
+        with s:
+            assert probe.entered.wait(5)
+            s.sendall(b"\x00\x00\x04\x08\x00\x00\x00\x00\x00" + bytes(4))  # WINDOW_UPDATE by 0: PROTOCOL_ERROR
+            assert probe.cancelled.wait(SOON)
+            assert settled(srv)
+    assert probe.cancel_message == "connection closed"
+    assert web_lines(caplog) == ["Cancelled GET /async: connection closed"]
+    assert statuses(caplog) == ["aborted"]
+    assert problems(caplog) == []
+
+
+@pytest.mark.parametrize("what", [CONTINUE, CANCEL], ids=["continue", "cancel"])
+def test_write_timeout_of_the_connection(serve, pki, caplog, what):
+    """An HTTP/2 client that stops reading the socket: every stream ends, whatever its handler awaits.
+
+    The write and the body read fail by themselves. A handler that awaits
+    something else is cancelled under CANCEL, with the cause, and is not told
+    under CONTINUE.
+    """
+    caplog.set_level(logging.DEBUG)
+    got: dict[str, Got] = {}
+    with serve(timeout_app(what, got)) as srv:
+        requests = [("GET", "/wait"), ("POST", "/read-patiently"), ("GET", "/write")]
+        s, _ = _h2_client(srv, requests, window=2**31 - 1, rcvbuf=4096)
+        with s:
+            assert all(got[path].over.wait(8) for _, path in requests)  # nothing is read meanwhile
+        assert settled(srv)
+    for path in ("/write", "/read-patiently"):
+        assert type(got[path].error) is ConnectionClosedError, path
+        assert str(got[path].error) == WRITE_TIMEOUT
+        assert got[path].cancelling == 0
+    aborted = [f"Aborted GET /write: {WRITE_TIMEOUT}", f"Aborted POST /read-patiently: {WRITE_TIMEOUT}"]
+    waiting = got["/wait"]
+    if what is CANCEL:
+        assert type(waiting.error) is asyncio.CancelledError
+        assert waiting.error.args == (WRITE_TIMEOUT,)
+        assert sorted(web_lines(caplog)) == sorted([*aborted, f"Cancelled GET /wait: {WRITE_TIMEOUT}"])
+    else:
+        assert waiting.error is None  # it worked to its end, for nobody
+        assert sorted(web_lines(caplog)) == sorted(aborted)
+    assert statuses(caplog) == ["aborted"] * 3
+    assert problems(caplog) == []
+
+
+@pytest.mark.parametrize(
+    ("path", "error", "line"),
+    [
+        ("/small-upload", HTTPRequestEntityTooLarge, None),
+        ("/large-head", ConnectionClosedError, "Aborted GET /large-head: stream reset (INTERNAL_ERROR)"),
+    ],
+)
+@pytest.mark.parametrize("what", [CONTINUE, CANCEL], ids=["continue", "cancel"])
+def test_stream_that_the_server_resets_fails_the_awaited_operation(serve, pki, caplog, what, path, error, line):
+    """HTTP/2: a body over its limit after the response began, and a response head that can't be sent."""
+    caplog.set_level(logging.DEBUG)
+    got: dict[str, Got] = {}
+    with serve(timeout_app(what, got)) as srv:
+        s, conn = _h2_client(srv, [("POST" if path == "/small-upload" else "GET", path)])
+        with s:
+            _h2_status(s, conn, 1)
+            assert got[path].over.wait(5)
+            assert settled(srv)
+    mine = got[path]
+    assert type(mine.error) is error, repr(mine.error)
+    assert mine.cancelling == 0
+    assert not [m for m in web_lines(caplog) if m.startswith("Cancelled")]
+    if line is not None:
+        assert web_lines(caplog) == [line]
+    assert statuses(caplog) == ["aborted"]
+    assert problems(caplog) == []
+
+
+@pytest.mark.parametrize("path", ["/read", "/read-and-answer"])
+@pytest.mark.parametrize("version", ["h1", "h2"])
+@pytest.mark.parametrize("what", [CONTINUE, CANCEL], ids=["continue", "cancel"])
+def test_body_read_timeout_is_the_handlers_to_answer(serve, pki, caplog, what, version, path):
+    """The connection stays: the read fails, and the client gets the handler's answer or a 408."""
+    caplog.set_level(logging.DEBUG)
+    got: dict[str, Got] = {}
+    status = "408" if path == "/read" else "422"
+    with serve(timeout_app(what, got)) as srv:
+        if version == "h1":
+            with socket.create_connection(_addr(srv), timeout=5) as s:
+                s.sendall(_h1_upload(path))
+                assert s.recv(1000).startswith(f"HTTP/1.1 {status}".encode())
+        else:
+            s, conn = _h2_client(srv, [("POST", path)])
+            with s:
+                assert _h2_status(s, conn) == status
+        assert got[path].over.wait(5)
+        assert settled(srv)
+    mine = got[path]
+    if path == "/read":
+        assert type(mine.error) is ReadTimeout
+        assert str(mine.error) == BODY_TIMEOUT
+        assert mine.cancelling == 0
+    else:
+        assert mine.error is None
+    assert web_lines(caplog) == []
+    assert statuses(caplog) == [status]
+    assert problems(caplog) == []
 
 
 # ------------------------------------------------------------ HTTP/1.1 request bodies and pipelining
@@ -916,7 +1236,7 @@ def test_shutdown_cancellation_is_not_called_a_disconnect(serve, pki, caplog):
         srv.server.stop()  # the client is still there
         assert probe.cancelled.is_set()
     assert probe.cancel_message != "client disconnected"
-    assert not [r for r in caplog.records if "the client disconnected" in r.getMessage()]
+    assert not [r for r in caplog.records if "Cancelled" in r.getMessage()]
     assert statuses(caplog) == ["aborted"]
     assert problems(caplog) == []
 
@@ -965,7 +1285,7 @@ def test_shutdown_cancels_once_and_lets_the_handler_clean_up(serve, pki, caplog,
             srv.server.stop()
         assert cleaned.is_set()
     assert cancellations == ["first"]
-    assert not [r for r in caplog.records if "the client disconnected" in r.getMessage()]
+    assert not [r for r in caplog.records if "Cancelled" in r.getMessage()]
     assert statuses(caplog) == ["aborted"]
     assert problems(caplog) == []
 

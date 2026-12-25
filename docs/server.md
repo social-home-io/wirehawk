@@ -375,9 +375,11 @@ after their own timeout. A response that the server has already handed to the
 stalled connection still arrives if the client reads again, but is logged as
 `aborted`.
 
-For the handler, a write timeout is a lost client: its next write raises
-`ConnectionClosedError`, and if it lets that pass, the request is logged as
-aborted, without a traceback.
+For the handler, a write timeout is a lost client: its write raises
+`ConnectionClosedError` with the message `response write timeout`, and if it
+lets that pass, the request is logged as aborted, without a traceback: one
+DEBUG line, `Aborted GET /videos/{name}: response write timeout`. That holds
+with [`ClientDisconnect.CANCEL`](client-disconnects) as well.
 
 Bodies up to `ServerLimits.inline_body_limit` with a declared length are
 received before the route is known: the server's `body_read` applies to them,
@@ -671,7 +673,9 @@ was accepted just before the stop. None of them stays until
 `ServerTimeouts.request_header` is over. It returns when they are gone. Lifecycle hooks do not run: they belong to the server. Calling
 it again, or after `stop()`, does nothing. A handler that came in on the
 listener may stop it, but waits for its own request then: it gets the whole
-`grace` and loses its connection.
+`grace` and loses its connection. With
+[`ClientDisconnect.CANCEL`](client-disconnects) it is cancelled at that moment
+(`listener stopped`), and the listener stops all the same.
 In an async handler, use `await server.stop_unix_listener(...)` with an
 `AsyncServer`. The blocking `SyncServer` method can stall the event loop for
 the entire grace period.
@@ -1739,8 +1743,10 @@ wait for two things at a time anyway.
   after `request.abort()`, and after a WebSocket was accepted: the
   [WebSocket](websockets.md) reports its own end. What happens to the connection
   after that is no news.
-- When the server itself closes the connection of an unanswered request (at
-  the end of `shutdown_grace`), it is `True` as well: nobody is left to answer.
+- When the server itself ends the connection or stream of an unanswered
+  request (at the end of `shutdown_grace`, after a write timeout), it is `True`
+  as well: nobody is left to answer. The property does not say why; the
+  failed read or write of the request does.
 
 ### Cancelling: `ClientDisconnect.CANCEL`
 
@@ -1791,18 +1797,40 @@ async def snapshot(request: AsyncRequest) -> Response:
   that answers without waiting is not even registered for cancellation
   ([measured](disconnect-cost)).
 - **In the logs:** one DEBUG line on `wirehawk.web`, `Cancelled GET /camera/{name}:
-  the client disconnected`, and `aborted` in the access log. The
-  `CancelledError` carries the message `client disconnected`. A handler that
+  client disconnected`, and `aborted` in the access log. The `CancelledError`
+  carries the same message, `client disconnected`. Both name the cause, which
+  need not be the client (see the table below). A handler that
   [shutdown](shutdown-in-containers) cancels gets neither the line nor the
   message.
 - **While the server stops,** only the shutdown cancels: a handler whose client
   leaves during `shutdown_grace` runs until the grace ends and is cancelled
   then, once, like every handler that is still running. Its cleanup is not
   interrupted by a second cancellation when the server closes the connection.
-- **A connection that the server closes** counts like one that the client
-  closed, for example after a timeout of `ServerTimeouts`, or after
-  `stop_unix_listener()` once its grace is over. The handler has nobody to
-  answer, so it is cancelled, with the same line and message.
+- **What the server ends itself** leaves the handler nobody to answer either,
+  so it is cancelled as well. The line and the message then say what happened,
+  not that the client left:
+
+  | Line and message | What happened |
+  | --- | --- |
+  | `client disconnected` | The client closed or reset the connection or the stream, or stopped sending ([below](what-counts)). |
+  | `response write timeout` | The client took none of the response for its [write timeout](#timeouts), and the server closed the connection or reset the stream. |
+  | `listener stopped` | `stop_unix_listener()` closed the connection when its grace was over. A handler that stops its own listener is cancelled then, too; the listener stops all the same. |
+  | `connection closed` | The connection or stream ended and nothing says that the client ended it: the server reset an HTTP/2 stream (a request body over its limit after the response began, a response head it can't send), or closed the connection for a protocol error. |
+
+- **Errors of the server's doing stay errors.** Unless the client left, a read
+  or write of the request that the handler awaits at that moment raises its own
+  error, exactly as without `CANCEL`, and no `CancelledError` takes its place:
+  `ConnectionClosedError` (`response write timeout`) from the write that the
+  client did not take, `HTTPRequestEntityTooLarge` from the read of a body over
+  its limit. The log then has the line it has without `CANCEL`, such as
+  `Aborted GET /videos/{name}: response write timeout`. Only a handler that
+  awaits something else is cancelled, with the cause as the message. With a
+  write timeout on HTTP/1.1 that is a handler whose write runs in another task;
+  on HTTP/2 and HTTP/3 also one whose connection stalled on another stream. A
+  handler that catches such an error and goes on is not cancelled afterwards.
+- **The [body read timeout](#timeouts) cancels nobody.** It does not end the
+  connection: the read raises `ReadTimeout`, and the handler answers or the
+  client gets the 408, as without `CANCEL`.
 
 :::{warning}
 A cancelled handler stops in the middle of whatever it awaited. If it has to
@@ -1826,6 +1854,7 @@ which is usually what you want. Handlers that ran under aiohttp without
 `handler_cancellation=True` have never been cancelled this way before.
 :::
 
+(what-counts)=
 ### What counts as a disconnect
 
 | | Reported when |

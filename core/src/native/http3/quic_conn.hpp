@@ -38,6 +38,8 @@ class QuicConnBase {
   bool send_blocked() const noexcept { return blocked_; }
   State state() const noexcept { return state_; }
   bool closed() const noexcept { return state_ == State::closed; }
+  // The peer ended the connection (its CONNECTION_CLOSE arrived): also true once closed.
+  bool peer_closed() const noexcept { return peer_closed_; }
   bool usable_state() const noexcept { return state_ == State::handshaking || state_ == State::active; }
   ngtcp2_conn* native() noexcept { return conn_; }
   IoThread& thread() noexcept { return io_; }
@@ -84,6 +86,7 @@ class QuicConnBase {
   ngtcp2_crypto_conn_ref conn_ref_{};
   ngtcp2_ccerr last_error_{};
   State state_ = State::handshaking;
+  bool peer_closed_ = false;
   Error terminal_error_;  // set before close for a precise report
   SockAddr remote_;
   SockAddr local_;

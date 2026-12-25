@@ -139,6 +139,7 @@ void QuicConnBase::send_close_packet() {
 void QuicConnBase::start_draining() {
   if (state_ == State::draining || state_ == State::closed) return;
   state_ = State::draining;
+  peer_closed_ = conn_ && ngtcp2_conn_in_draining_period2(conn_);  // not the closing period of this side's own close
   blocked_ = false;
   pending_.clear();
   arm_close_timer();

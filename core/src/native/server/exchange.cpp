@@ -128,8 +128,13 @@ void Exchange::peer_lost() {
   const bool over = response_over_.load(std::memory_order_relaxed);
   if (auto lost = std::exchange(lost_, {})) lost();
   if (over) return;  // complete, upgraded or aborted: no loss
-  gone_.store(true, std::memory_order_release);
+  set_gone();
   if (gone) gone(keep);
+}
+
+void Exchange::set_gone() noexcept {
+  gone_why_.store(loss_ == Loss::none ? Loss::closed : loss_, std::memory_order_release);
+  gone_.store(true, std::memory_order_release);
 }
 
 bool Exchange::disconnected() {
@@ -150,7 +155,8 @@ void Exchange::watch_gone(GoneCb gone) {
     }
     if (self->response_over_.load(std::memory_order_relaxed)) return;
     if (!live) {  // the server was stopped and released: nobody is left to answer
-      self->gone_.store(true, std::memory_order_release);
+      self->lost_to(Loss::stopped);
+      self->set_gone();
       if (gone) gone(self);
       return;
     }

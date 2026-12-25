@@ -561,10 +561,13 @@ class Request:
         and an event loop (``ExecutionMode.AUTO``) every request is watched
         from the start. A ``def`` handler, which can't be cancelled, polls it:
 
+        >>> updates: queue.Queue[dict[str, object]] = queue.Queue()
         >>> def events(request: SyncRequest) -> Response:
         ...     while not request.disconnected:
-        ...         if (item := queue.get(timeout=1)) is not None:
-        ...             return json_response(item)
+        ...         try:
+        ...             return json_response(updates.get(timeout=1))
+        ...         except queue.Empty:
+        ...             continue  # nothing yet: look again whether the client still waits
         ...     return Response(status=204)  # discarded: nobody is left to read it
 
         What HTTP/1.1 can't tell is described in the server guide ("Client disconnects").

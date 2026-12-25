@@ -20,7 +20,7 @@ from wirehawk.exceptions import ConnectionClosedError
 from wirehawk.json import default_codec
 from wirehawk.websocket import AsyncWebSocket, CloseCode, SyncWebSocket
 
-from ._channel import AsyncChannel, SyncChannel
+from ._channel import AsyncChannel, Cancellable, SyncChannel
 from ._error_log import ERROR_INTERVAL, _ErrorRateLimit
 from ._forwarded import forwarding_error, has_forwarding_headers, peer_ip, scan_client
 from ._prepare import HookCancelled, ResponsePrepare
@@ -396,7 +396,7 @@ class AsyncDispatcher(_DispatchBase):
         self.chain = self._build_chain()
         #: The tasks to cancel when their client goes away. Empty unless
         #: ``ServerConfig.client_disconnect`` is ``CANCEL``.
-        self.cancellable = _Cancellable()
+        self.cancellable = Cancellable()
         #: For the native server: how it reports a client that went away. None (one check per task that
         #: waits): nobody is cancelled. It must not hold this dispatcher (see ``_core.DisconnectHook``).
         self.gone = (
@@ -537,8 +537,8 @@ class AsyncDispatcher(_DispatchBase):
         channel = request._channel
         # Until _release(): an entry that stayed until the task is done would keep the exchange for
         # one turn of the loop longer, and this thread would be the one to free it.
-        channel.watched = tasks = self.cancellable.tasks
-        tasks[channel.exchange] = task
+        channel.watched = watch = self.cancellable
+        watch.tasks[channel.exchange] = task
 
     async def _run(self, request: AsyncRequest, handler: Callable[[AsyncRequest], Awaitable[Any]]) -> None:
         start = time.perf_counter()
@@ -563,9 +563,10 @@ class AsyncDispatcher(_DispatchBase):
                 response = channel.response
             elif ws is None or not ws.closed:
                 channel.abort()
-            if self.gone is not None and not self.cancellable.stopping and channel.exchange.disconnected:
-                # Not an error, and anyone can cause it. Shutdown cancels without this line.
-                log.debug("Cancelled %s %s: the client disconnected", request.method, _route_label(request))
+            if self.gone is not None and not self.cancellable.stopping and (why := channel.exchange.loss):
+                # Not an error of the handler's, and anyone can cause it: the client that left, or a
+                # timeout of the server's, which the line names. Shutdown cancels without this line.
+                log.debug("Cancelled %s %s: %s", request.method, _route_label(request), why)
             self.log_access(request, response, start)
             raise
         except Exception as exc:
@@ -756,28 +757,6 @@ class ThreadedDispatcher(_DispatchBase):
         self.log_access(request, response, start)
 
 
-class _Cancellable:
-    """The tasks of ``async def`` handlers that are cancelled when their client goes away.
-
-    Apart from the dispatcher, so that the engine's hook can hold it.
-    """
-
-    __slots__ = ("stopping", "tasks")
-
-    def __init__(self) -> None:
-        #: By exchange: the handlers that did not finish at once, until their exchange is over.
-        self.tasks: dict[_core.Exchange, asyncio.Task[None]] = {}
-        #: The server stops: it gives the handlers its grace period, then closes their connections and
-        #: cancels them itself. A cancellation from here as well would be a second one, in their cleanup.
-        self.stopping = False
-
-    def gone(self, ex: _core.Exchange) -> None:
-        """The client of ``ex`` went away (on the loop): cancel the task that still owes it the response, once."""
-        task = self.tasks.pop(ex, None)
-        if task is not None and not self.stopping:
-            task.cancel("client disconnected")
-
-
 def _apply_options(ex: _core.Exchange, route: Route) -> None:
     if route.max_body_size is not None:
         ex.set_max_body_size(route.max_body_size)
@@ -846,7 +825,7 @@ def _release(request: Request) -> StreamResponse | None:
     channel.response = None
     channel.prepare_state = None
     if channel.watched is not None:  # no longer to be cancelled when the client goes away
-        channel.watched.pop(channel.exchange, None)
+        channel.watched.forget(channel.exchange)
         channel.watched = None
     if channel.scope is not None:  # background tasks may still hold it
         channel.scope.request = None

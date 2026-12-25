@@ -670,6 +670,10 @@ void init_server(nb::module_& m) {
                    "Whether the client went away before the response was handed over completely (or a WebSocket "
                    "accepted, or the exchange aborted). Unless the server watches every exchange, the first "
                    "read starts watching and answers False.")
+      .def_prop_ro("loss", [](const wh::Exchange& e) { return wh::loss_text(e.loss()); },
+                   "Why, once `disconnected` is true: 'client disconnected', 'response write timeout' (the client "
+                   "took none of the response for its write timeout), 'listener stopped' (the server closed the "
+                   "connection) or 'connection closed' (nothing says who ended it). Empty until then.")
       .def_prop_ro("response_claimed", &wh::Exchange::response_claimed,
                    "A response (or WebSocket) was accepted for sending. One with an invalid head never is.")
       .def("respond", [](ExPtr ex, int status, nb::handle headers, nb::handle body,
