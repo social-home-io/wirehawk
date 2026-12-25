@@ -62,6 +62,9 @@ enum class ErrorDetail : int {
   write_timeout = 4,
   decoding = 5,
   total_timeout = 6,
+  // ErrorKind::connect: the name was not resolved, so nothing was dialled.
+  // For native callers; Python has no type of its own for it and maps the kind.
+  resolve = 7,
 };
 
 struct Error {

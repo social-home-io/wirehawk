@@ -10,7 +10,7 @@
 #include <cstddef>
 #include <cstring>
 
-#include "client/pool.hpp"
+#include "client/connect.hpp"
 
 namespace wh {
 
@@ -32,7 +32,7 @@ Endpoints interleave(const Endpoints& in) {
   return out;
 }
 
-struct Connector : std::enable_shared_from_this<Connector> {
+struct Connector final : ConnectAttempt, std::enable_shared_from_this<Connector> {
   IoThread& io;
   ConnectSpec spec;
   ConnectCb cb;
@@ -83,8 +83,18 @@ struct Connector : std::enable_shared_from_this<Connector> {
     attempts.clear();
     if (auto s = std::exchange(tunnel_sock, nullptr)) s->close(ec);
     if (auto h = std::exchange(handshaking, {}).lock(); h && h != t) h->close();
-    auto c = std::move(cb);
+    auto c = std::exchange(cb, {});
     c(std::move(t), std::move(info), std::move(e));
+  }
+
+  void cancel() override {
+    if (done) return;
+    // Everything is given up here; the callback hears of it as of any failure.
+    auto c = std::exchange(cb, [](std::shared_ptr<Transport>, std::shared_ptr<const TlsInfo>, Error) {});
+    finish(nullptr, nullptr, {});
+    asio::post(io.context(), [c = std::move(c)]() mutable {
+      c(nullptr, nullptr, Error::make(ErrorKind::cancelled, "connect cancelled"));
+    });
   }
 
   // Fail from a later task: the caller never sees its callback run from
@@ -154,6 +164,8 @@ struct Connector : std::enable_shared_from_this<Connector> {
         if (self->done) return;
         self->dns_wait.reset();
         if (e) {
+          // Whatever the resolver could not do: no address, so nothing was dialled.
+          if (e.kind == ErrorKind::connect) e.detail = ErrorDetail::resolve;
           self->finish(nullptr, nullptr, std::move(e));
           return;
         }
@@ -169,8 +181,10 @@ struct Connector : std::enable_shared_from_this<Connector> {
                              if (self->done) return;
                              if (ec || res.empty()) {
                                self->finish(nullptr, nullptr,
-                                            Error::make(ErrorKind::connect, "cannot resolve " + self->connect_host + ": " +
-                                                                                (ec ? ec.message() : "no addresses")));
+                                            Error::make(ErrorKind::connect,
+                                                        "cannot resolve " + self->connect_host + ": " +
+                                                            (ec ? ec.message() : "no addresses"),
+                                                        ErrorDetail::resolve));
                                return;
                              }
                              Endpoints all;
@@ -545,9 +559,10 @@ std::string unix_path_shown(const std::string& path) {
   return path;
 }
 
-void connect_transport(IoThread& io, ConnectSpec spec, ConnectCb cb) {
+std::weak_ptr<ConnectAttempt> connect_transport(IoThread& io, ConnectSpec spec, ConnectCb cb) {
   auto c = std::make_shared<Connector>(io, std::move(spec), std::move(cb));
   c->start();
+  return c;
 }
 
 }  // namespace wh
