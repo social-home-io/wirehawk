@@ -1,6 +1,7 @@
 // application/x-www-form-urlencoded, at the byte level. Python handles character encodings.
 #pragma once
 
+#include <algorithm>
 #include <string>
 #include <string_view>
 
@@ -50,12 +51,12 @@ inline std::string_view unquote(std::string_view input, std::string& scratch) {
 
 // As in parse_qsl(keep_blank_values=True), even empty segments count towards
 // the limit, including a trailing one. Only non-empty segments produce pairs.
+// Counted first: a form with too many fields costs no decoding.
 template <class Emit>
-bool parse(std::string_view input, size_t remaining, Emit emit) {
+bool parse(std::string_view input, size_t max_fields, Emit emit) {
   if (input.empty()) return true;
+  if (static_cast<size_t>(std::count(input.begin(), input.end(), '&')) >= max_fields) return false;
   for (;;) {
-    if (!remaining) return false;
-    --remaining;
     const size_t end = input.find('&');
     const auto field = input.substr(0, end);
     if (!field.empty()) {

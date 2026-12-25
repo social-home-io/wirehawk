@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import random
+import sys
+import time
 from typing import Any
 from urllib.parse import parse_qsl, urlencode
 
@@ -41,6 +44,24 @@ def test_string_subclass() -> None:
     assert _core._urlencode(pairs) is None
     assert encode_query(pairs) == urlencode(pairs)
     assert ENCODER.encode(data=dict(pairs)).content == urlencode(pairs).encode("ascii")
+
+
+def test_only_plain_pairs_are_encoded_natively() -> None:
+    class Pairs(list[Any]):
+        pass
+
+    class Pair(tuple[str, str]):
+        __slots__ = ()
+
+    for pairs in (Pairs([("a", "b")]), [("a", "b"), Pair(("c", "d"))], [("a", "b", "c")], [["a", "b"]], [("a", 1)]):
+        assert _core._urlencode(pairs) is None  # type: ignore[arg-type]
+
+
+def test_encoding_leaves_no_copy_in_the_strings() -> None:
+    text = "\u00e9" * 100_000
+    size = sys.getsizeof(text)
+    assert encode_query({text: text}) == "=".join(["%C3%A9" * 100_000] * 2)
+    assert sys.getsizeof(text) == size
 
 
 @pytest.mark.parametrize("bad", ["\ud800", "a\udc80b", "💡\ud800\udfff!", "a \udfff\ud800\ud800"])
@@ -93,6 +114,23 @@ def test_max_fields(text: str) -> None:
             assert actual.value.args == exc.args
         else:
             assert FormData.parse(text.encode(), FORM, max_fields=limit).items == expected
+
+
+def test_too_many_fields_are_refused_before_they_are_decoded() -> None:
+    fields = ["x=" + "%41" * 100_000] * 20
+    body = "&".join(fields).encode()
+    assert len(FormData.parse(body, FORM, max_fields=20).items) == 20
+
+    def cost(max_fields: int) -> float:
+        best = 1.0
+        for _ in range(5):
+            start = time.thread_time()
+            with contextlib.suppress(ValueError):
+                _core._parse_form(body.decode(), max_fields)
+            best = min(best, time.thread_time() - start)
+        return best
+
+    assert cost(19) < cost(20) / 3
 
 
 def test_random_pairs_and_wire_text() -> None:

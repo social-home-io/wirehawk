@@ -10,10 +10,15 @@ namespace whpy {
 namespace {
 
 void quote_into(std::string& out, PyObject* text) {
-  Py_ssize_t size;
-  const char* bytes = PyUnicode_AsUTF8AndSize(text, &size);
-  if (!bytes) throw nb::python_error();
-  wh::form::quote_into(out, {bytes, static_cast<size_t>(size)});
+  if (PyUnicode_IS_ASCII(text)) {
+    wh::form::quote_into(out, {static_cast<const char*>(PyUnicode_DATA(text)),
+                               static_cast<size_t>(PyUnicode_GET_LENGTH(text))});
+    return;
+  }
+  // Not PyUnicode_AsUTF8AndSize(): it would keep the UTF-8 copy in the caller's string.
+  nb::object utf8 = nb::steal(PyUnicode_AsUTF8String(text));
+  if (!utf8.is_valid()) throw nb::python_error();
+  wh::form::quote_into(out, {PyBytes_AS_STRING(utf8.ptr()), static_cast<size_t>(PyBytes_GET_SIZE(utf8.ptr()))});
 }
 
 nb::object urlencode(nb::list pairs) {
