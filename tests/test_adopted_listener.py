@@ -276,6 +276,7 @@ def tcp_get(server: Running, target: str = "/who", headers: dict[str, str] | Non
 
 def client_context(pki: Any, *, alpn: tuple[str, ...] = ("http/1.1",), cert: bool = False) -> ssl.SSLContext:
     ctx = ssl.create_default_context(cafile=str(pki.ca))
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.set_alpn_protocols(list(alpn))
     if cert:
         ctx.load_cert_chain(str(pki.client_cert), str(pki.client_key))
@@ -1600,6 +1601,7 @@ class Files:
 
 def certificate_of(sock: socket.socket, pki: Any) -> bytes:
     ctx = ssl.create_default_context(cafile=str(pki.ca))
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.check_hostname = False  # the "other" certificate is for another name; the CA is checked
     with ctx.wrap_socket(sock) as tls:
         der = tls.getpeercert(binary_form=True)
