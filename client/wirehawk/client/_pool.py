@@ -129,6 +129,7 @@ class ConnectionPoolOptions(TypedDict, total=False):
     proxy: ProxyConfig | str | None
     trust_env: bool
     local_address: str | None
+    unix_path: StrPath | None
     happy_eyeballs_delay: float
     io_threads: int | None
     address_filter: AddressFilter | None

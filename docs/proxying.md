@@ -81,6 +81,68 @@ TLS, proxy, HTTP version, retry and
 [address](destinations.md) settings apply. Its default headers, cookies, `auth`
 and redirects don't: those belong to the browser and the upstream.
 
+(proxy-unix-upstream)=
+## An upstream on a Unix domain socket
+
+An upstream on the same machine can listen on a Unix domain socket instead of a
+port: an add-on, a supervisor, a sidecar. Give it a client of its own with
+[`unix_path=`](client-unix-socket). `url` then only says how to ask: its scheme,
+the `Host` to send and a path prefix. Requests, streamed bodies and WebSockets
+are passed on as to any other upstream.
+
+::::{tab-set}
+:::{tab-item} Async
+:sync: async
+
+```python
+from wirehawk.client import AsyncClient
+from wirehawk.web import Application, AsyncRequest, ProxyResponse
+
+app = Application()
+# One client per socket: each keeps the connections to its upstream open.
+notes = AsyncClient(unix_path="/run/addons/notes.sock", trust_env=False)
+
+
+@app.route("*", "/addon/notes/{path:.*}")
+async def addon(request: AsyncRequest) -> ProxyResponse:
+    # HTTP and WebSocket handshakes alike: "*" covers both.
+    return ProxyResponse(notes, "http://notes.addon", path=request.match_info["path"])
+
+
+app.run()
+```
+:::
+:::{tab-item} Sync
+:sync: sync
+
+```python
+from wirehawk.client import SyncClient
+from wirehawk.web import Application, ProxyResponse, SyncRequest
+
+app = Application()
+# One client per socket: each keeps the connections to its upstream open.
+notes = SyncClient(unix_path="/run/addons/notes.sock", trust_env=False)
+
+
+@app.route("*", "/addon/notes/{path:.*}")
+def addon(request: SyncRequest) -> ProxyResponse:
+    # HTTP and WebSocket handshakes alike: "*" covers both.
+    return ProxyResponse(notes, "http://notes.addon", path=request.match_info["path"])
+
+
+app.run()
+```
+:::
+::::
+
+A browser that opens `wss://your.host/addon/notes/live` gets the WebSocket of
+`/live` on the socket; the upstream is asked over HTTP/1.1, as always. If the
+socket file is missing or nobody listens on it, the answer is a 502. A redirect
+of the upstream is passed on to the browser as it is, so the
+[rule for redirects](client-unix-socket) of such a client doesn't come into
+play. The upstream sees `::` as the address of its peer; `X-Forwarded-For`
+carries the browser's.
+
 ## Arguments
 
 | | |

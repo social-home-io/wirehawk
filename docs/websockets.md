@@ -691,6 +691,9 @@ For longer sessions, use `async for msg in ws` or `for msg in ws`. Iteration
 ends on `CLOSE`, `CLOSING`, `CLOSED` or `ERROR`. Check `ws.exception()` and
 `ws.close_code` afterward to diagnose failures.
 
+With [`unix_path=`](client-unix-socket) the client opens its WebSockets over a
+Unix domain socket; `ws://host/path` then gives the `Host` header and the path.
+
 ## Receiving
 
 `receive()`, `receive_text()`, `receive_bytes()` and

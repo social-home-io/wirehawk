@@ -45,6 +45,16 @@ Pool::Pool(std::shared_ptr<Engine> engine, PoolOptions opts)
     : engine_(std::move(engine)), io_(engine_->next()), opts_(std::move(opts)),
       slots_(std::make_shared<PoolSlots>(opts_.max_connections, opts_.max_connections_per_host)),
       reaper_(io_.context()) {
+  if (!opts_.unix_path.empty()) {
+    // Everything goes to the socket. What needs an IP address is off, here
+    // and once: no request and no dial then asks whether the pool is such a
+    // one (the client's configuration refuses these settings beforehand).
+    opts_.http3 = false;       // no Alt-Svc is recorded
+    opts_.quic_tls = nullptr;  // use_h3() is false
+    opts_.proxy = {};
+    opts_.dns = {};
+    opts_.local_address.clear();
+  }
   if (!opts_.proxy.scheme.empty()) proxy_ = std::make_shared<const ProxyOptions>(opts_.proxy);
   if (opts_.dns.enabled) dns_ = DnsResolver::create(io_, opts_.dns);
 }
@@ -107,6 +117,10 @@ RequestHandlePtr Pool::request(ClientRequest req, ResponseCb user_cb) {
     }
     if (req.version == 3 && !self->opts_.proxy.scheme.empty()) {
       cb(nullptr, Error::make(ErrorKind::invalid, "HTTP/3 cannot be used through a proxy"));
+      return;
+    }
+    if (req.version == 3 && !self->opts_.unix_path.empty()) {
+      cb(nullptr, Error::make(ErrorKind::invalid, "HTTP/3 cannot be used over a Unix domain socket"));
       return;
     }
     if (req.origin.secure() && !self->opts_.tls) {
@@ -611,6 +625,7 @@ void Pool::open_connection(Host& h, const Origin& dial, double timeout, int vers
   spec.timeout = timeout;
   spec.happy_eyeballs_delay = opts_.happy_eyeballs_delay;
   spec.local_address = opts_.local_address;
+  spec.unix_path = opts_.unix_path;
   spec.proxy = proxy_;
   spec.dns = DnsUse{dns_, dial_dns_tag(key)};
   if (h.origin.secure()) spec.tls = (version == 1 || !opts_.http2) ? opts_.tls_h1 : opts_.tls;
@@ -1118,6 +1133,7 @@ RequestHandlePtr Pool::websocket(ClientRequest req, WsOptions opts, WsConnectCb 
     spec.timeout = req.connect_timeout;
     spec.happy_eyeballs_delay = self->opts_.happy_eyeballs_delay;
     spec.local_address = self->opts_.local_address;
+    spec.unix_path = self->opts_.unix_path;
     spec.dns = DnsUse{self->dns_, ws_dns_tag(*handle)};
     // Proxies tunnel WebSockets via CONNECT/SOCKS for both ws and wss.
     if (self->proxy_) {

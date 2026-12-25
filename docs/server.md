@@ -599,6 +599,10 @@ wirehawk only reports the listener: whether a request is allowed stays your
 application's decision, and a Unix listener skips no check. Authentication,
 `networks`, CORS and the limits apply as on TCP.
 
+wirehawk's own clients connect to such a socket with
+[`unix_path=`](client-unix-socket), also as the upstream of a
+[`ProxyResponse`](proxy-unix-upstream).
+
 **Addresses.** A Unix peer has no IP address. Where one is expected,
 `request.remote_address` and `request.client_ip` are `::`, the unspecified
 address, which no TCP client has. So:

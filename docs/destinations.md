@@ -108,6 +108,9 @@ the waiting requests may not use are closed to make room.
   are vetted and sent as addresses.
 * Requests answered by a `wirehawk.testing` interceptor make no connection
   and are not filtered.
+* A client for a [Unix domain socket](client-unix-socket) (`unix_path=`)
+  resolves nothing and has no address to vet: `address_filter=` and
+  `resolver=` are refused there (`ValueError`), not ignored.
 
 (vetting-a-url)=
 ## Vetting a URL

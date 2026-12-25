@@ -1,6 +1,13 @@
 // TCP connect with Happy Eyeballs (RFC 8305), HTTP CONNECT / SOCKS5 proxy
-// tunnels and the TLS handshake.
+// tunnels, the connect to a Unix domain socket and the TLS handshake.
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include <cerrno>
 #include <charconv>
+#include <cstddef>
 #include <cstring>
 
 #include "client/pool.hpp"
@@ -47,6 +54,11 @@ struct Connector : std::enable_shared_from_this<Connector> {
   uint16_t connect_port = 0;
   bool via_proxy = false;
   bool tunnel = false;
+  // Unix domain socket: where to, and the wait before the next try while the
+  // server's backlog is full.
+  sockaddr_un unix_addr{};
+  socklen_t unix_len = 0;
+  double unix_wait = 0.001;
 
   Connector(IoThread& i, ConnectSpec s, ConnectCb c)
       : io(i), spec(std::move(s)), cb(std::move(c)), resolver(i.context()), deadline(i.context()),
@@ -82,6 +94,14 @@ struct Connector : std::enable_shared_from_this<Connector> {
     deadline.async_wait([self](const asio::error_code& ec) {
       if (!ec) self->finish(nullptr, nullptr, Error::make(ErrorKind::timeout, "connect timeout", ErrorDetail::connect_timeout));
     });
+    if (!spec.unix_path.empty()) {
+      // Asynchronously, like a lookup: the caller never sees its callback
+      // run from inside connect_transport().
+      asio::post(io.context(), [self] {
+        if (!self->done) self->open_unix();
+      });
+      return;
+    }
     const auto& px = spec.proxy;
     if (px && !px->scheme.empty()) {
       via_proxy = true;
@@ -205,6 +225,113 @@ struct Connector : std::enable_shared_from_this<Connector> {
         if (!e && !self->done) self->attempt();
       });
     }
+  }
+
+  // ---- Unix domain socket
+  void fail_unix(const char* step, int err) {
+    finish(nullptr, nullptr,
+           Error::make(ErrorKind::connect, std::string("cannot ") + step + " Unix socket " + unix_path_shown(spec.unix_path) +
+                                               ": " + std::strerror(err)));
+  }
+
+  void open_unix() {
+    const std::string& path = spec.unix_path;
+    const bool abstract = path.front() == '\0';
+#ifndef __linux__
+    if (abstract) {
+      finish(nullptr, nullptr, Error::make(ErrorKind::invalid, "abstract Unix socket names exist on Linux only"));
+      return;
+    }
+#endif
+    // A path is a C string, so nothing follows a NUL in it and one ends it; an
+    // abstract name is all of its bytes after the first.
+    if (path.size() > kUnixPathMax + (abstract ? 1 : 0) || path.find('\0', 1) != std::string::npos) {
+      finish(nullptr, nullptr,
+             Error::make(ErrorKind::invalid, "invalid Unix socket path (a NUL byte, or longer than " +
+                                                 std::to_string(kUnixPathMax) + " bytes): " + unix_path_shown(path)));
+      return;
+    }
+    unix_addr.sun_family = AF_UNIX;
+    std::memcpy(unix_addr.sun_path, path.data(), path.size());
+    unix_len = abstract ? static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + path.size())
+                        : static_cast<socklen_t>(sizeof(unix_addr));
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+      fail_unix("open a socket for", errno);
+      return;
+    }
+    ::fcntl(fd, F_SETFD, FD_CLOEXEC);
+#ifdef SO_NOSIGPIPE
+    // Asio sets it on the sockets it opens itself (elsewhere each send says so).
+    const int on = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+#endif
+    // The transports are written for TCP sockets, and all they do with one
+    // works on any stream socket (ServerCore::serve_unix does the same). The
+    // addresses would be read wrongly: Transport answers for them itself
+    // (set_unix_peer, in secure()).
+    auto sock = std::make_shared<tcp::socket>(io.context());
+    asio::error_code ec;
+    sock->assign(tcp::v6(), fd, ec);
+    if (ec) {
+      ::close(fd);
+      fail_unix("open a socket for", ec.value());
+      return;
+    }
+    sock->native_non_blocking(true, ec);
+    if (ec) {
+      const int err = ec.value();
+      sock->close(ec);
+      fail_unix("open a socket for", err);
+      return;
+    }
+    attempts.push_back(sock);  // finish() closes it: the deadline, a cancelled dial
+    connect_unix(std::move(sock));
+  }
+
+  void connect_unix(std::shared_ptr<tcp::socket> sock) {
+    if (done) return;
+    const int fd = sock->native_handle();
+    if (::connect(fd, reinterpret_cast<const sockaddr*>(&unix_addr), unix_len) == 0) {
+      unix_connected(std::move(sock));
+      return;
+    }
+    const int err = errno;
+    auto self = shared_from_this();
+    if (err == EAGAIN) {
+      // Linux: the server's backlog is full. Nothing tells when there is room
+      // again (the socket never becomes writable for it), so ask again, at
+      // first soon and then every 50 ms, until the connect timeout.
+      stagger.expires_after(timer_duration(unix_wait));
+      unix_wait = std::min(unix_wait * 2, 0.05);
+      stagger.async_wait([self, sock = std::move(sock)](const asio::error_code& e) mutable {
+        if (!e) self->connect_unix(std::move(sock));
+      });
+      return;
+    }
+    if (err == EINPROGRESS || err == EINTR) {
+      // The connect goes on in the kernel: the socket is writable once it ended.
+      tcp::socket& s = *sock;
+      s.async_wait(tcp::socket::wait_write, [self, sock = std::move(sock)](const asio::error_code& e) mutable {
+        if (self->done) return;
+        int soerr = e ? e.value() : 0;
+        socklen_t len = sizeof(soerr);
+        if (!e && ::getsockopt(sock->native_handle(), SOL_SOCKET, SO_ERROR, &soerr, &len) != 0) soerr = errno;
+        if (soerr)
+          self->fail_unix("connect to", soerr);
+        else
+          self->unix_connected(std::move(sock));
+      });
+      return;
+    }
+    // ENOENT: no such file; EACCES: no write permission on it, or no search
+    // permission on a directory; ECONNREFUSED: nobody listens (any more).
+    fail_unix("connect to", err);
+  }
+
+  void unix_connected(std::shared_ptr<tcp::socket> sock) {
+    attempts.clear();
+    secure(std::move(*sock));
   }
 
   void connected(tcp::socket sock) {
@@ -362,11 +489,16 @@ struct Connector : std::enable_shared_from_this<Connector> {
 
   // ---- TLS (or plaintext)
   void secure(tcp::socket sock) {
+    const bool unix_peer = !spec.unix_path.empty();
     if (!spec.tls) {
-      finish(std::make_shared<TcpTransport>(io, std::move(sock)), nullptr, {});
+      auto plain = std::make_shared<TcpTransport>(io, std::move(sock));
+      if (unix_peer) plain->set_unix_peer();
+      finish(std::move(plain), nullptr, {});
       return;
     }
+    // (Over a Unix domain socket too: the name to verify is the origin's.)
     auto t = std::make_shared<TlsTransport>(io, std::move(sock), spec.tls);
+    if (unix_peer) t->set_unix_peer();
     Error err;
     if (!spec.tls->prepare_client(t->ssl(), spec.origin.host, err)) {
       finish(nullptr, nullptr, err);
@@ -394,6 +526,15 @@ struct Connector : std::enable_shared_from_this<Connector> {
 };
 
 }  // namespace
+
+const size_t kUnixPathMax = sizeof(sockaddr_un{}.sun_path) - 1;
+
+std::string unix_path_shown(const std::string& path) {
+  // As ss(8) and lsof(8) show an abstract name; a path as it is (it is the
+  // caller's own setting).
+  if (!path.empty() && path.front() == '\0') return "@" + printable(std::string_view(path).substr(1), 108);
+  return path;
+}
 
 void connect_transport(IoThread& io, ConnectSpec spec, ConnectCb cb) {
   auto c = std::make_shared<Connector>(io, std::move(spec), std::move(cb));

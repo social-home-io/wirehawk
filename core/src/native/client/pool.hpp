@@ -47,6 +47,14 @@ struct PoolOptions {
   bool http3 = false;  // use HTTP/3 when forced or advertised via Alt-Svc
   double happy_eyeballs_delay = 0.25;
   std::string local_address;
+  // Not empty: every connection of the pool goes to this Unix domain socket
+  // (ConnectSpec::unix_path), whatever the origin of the request; the origin
+  // still gives Host, TLS name and the key of the connection. One pool has
+  // one such target or none, so a connection through a socket is never
+  // handed to a request meant for TCP, or for another socket. What needs an
+  // IP address is off then (Pool::Pool): HTTP/3 and Alt-Svc, the proxy, the
+  // resolver and local_address.
+  std::string unix_path;
   ProxyOptions proxy;
   ClientConnLimits limits;
   // enabled: resolve names with the native resolver (client/dns.hpp)
@@ -274,13 +282,25 @@ struct ConnectSpec {
   double timeout = 10.0;
   double happy_eyeballs_delay = 0.25;
   std::string local_address;
+  // Not empty: connect to this Unix domain socket instead of the origin's
+  // address. A path of at most kUnixPathMax bytes, or on Linux an abstract
+  // name: a NUL and up to kUnixPathMax more bytes. No lookup, no proxy and no
+  // local_address; `origin` still names the host for TLS. The transport
+  // reports kUnixPeerAddress as its peer.
+  std::string unix_path;
   std::shared_ptr<const ProxyOptions> proxy;
   bool force_tunnel = false;  // CONNECT even for plaintext origins (WebSocket)
   std::shared_ptr<TlsContext> tls;  // null: plaintext
   DnsUse dns;  // no resolver: getaddrinfo (asio resolver)
 };
 using ConnectCb = std::function<void(std::shared_ptr<Transport>, std::shared_ptr<const TlsInfo>, Error)>;
-// TCP (+proxy) (+TLS) connect with Happy Eyeballs (RFC 8305).
+// TCP (+proxy) (+TLS) connect with Happy Eyeballs (RFC 8305), or a connect to
+// a Unix domain socket (+TLS).
 void connect_transport(IoThread& io, ConnectSpec spec, ConnectCb cb);
+
+// The longest path of a Unix domain socket, in bytes (sun_path less its NUL).
+extern const size_t kUnixPathMax;
+// `path` (ConnectSpec::unix_path) for a message: an abstract name as "@name".
+std::string unix_path_shown(const std::string& path);
 
 }  // namespace wh

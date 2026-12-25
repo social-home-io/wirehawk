@@ -1,6 +1,9 @@
 """Hello-world servers for load testing: ``python servers.py <impl> <port>``.
 
 impl: wirehawk-async | wirehawk-sync | wirehawk-threaded | aiohttp
+
+``WH_UNIX=/run/bench.sock`` makes a wirehawk server listen on that Unix domain
+socket as well (one process), for ``client_bench.py --unix``.
 """
 
 from __future__ import annotations
@@ -70,7 +73,21 @@ def wirehawk(port: int, mode: str) -> None:
         def echo(request):
             return Response(body=request.read())
 
-    app.run()
+    unix = os.environ.get("WH_UNIX")
+    if not unix:
+        app.run()
+        return
+    import threading
+
+    from wirehawk.web import SyncServer, UnixListenConfig
+
+    server = SyncServer(app)
+    server.start()
+    server.start_unix_listener(UnixListenConfig(path=unix))
+    try:
+        threading.Event().wait()
+    finally:
+        server.stop()
 
 
 def aiohttp_server(port: int) -> None:
