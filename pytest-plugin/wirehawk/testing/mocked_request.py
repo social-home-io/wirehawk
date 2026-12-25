@@ -162,7 +162,6 @@ class _MockAsyncChannel(AsyncChannel):
         self._loop = cast("asyncio.AbstractEventLoop", None)
         self._pending_read = None
         self._reading = False
-        self._ahead = False
         self.released = False
         self.prepare_state = None
         self.response = None

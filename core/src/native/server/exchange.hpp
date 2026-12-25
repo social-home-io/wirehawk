@@ -75,6 +75,10 @@ constexpr const char* loss_text(Loss why) noexcept {
   return "";
 }
 
+inline Error short_response_error() {
+  return Error::make(ErrorKind::invalid, "response ended before the declared Content-Length was sent");
+}
+
 // One request/response exchange.
 //
 // Application API (respond ... accept_websocket, read_body): thread-safe. Each
@@ -180,9 +184,6 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   // failed or the exchange was aborted. The first failure is what every later
   // write() and finish() reports; nothing is sent after it.
   bool write_ahead(Payload chunk);
-  // `done` runs once every chunk that write_ahead() took has been written or
-  // has failed, with the first failure. An abort by itself is none.
-  void drain(DoneCb done);
   void finish(Headers trailers, DoneCb done);
   // The whole response with `file` as its body, with a Content-Length header
   // of exactly file->remaining; `done` runs once it was written. Plaintext
@@ -199,7 +200,8 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   // `connection`, HTTP/2 and HTTP/3 also end the whole connection (GOAWAY /
   // CONNECTION_CLOSE with INTERNAL_ERROR), failing its other exchanges.
   // Chunks that write_ahead() took are written first, for at most
-  // kAbortGrace seconds, unless the sender already waits in write().
+  // kAbortGrace seconds, unless the sender still waits in write(). finish()
+  // drops a response that is too short in the same way.
   void abort(bool connection = false);
   void accept_websocket(Headers headers, WsOptions opts, WsCb cb);
   // Call `lost` once (on the I/O thread) when the peer goes away: the
@@ -298,6 +300,10 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   virtual void do_write_ahead(Payload chunk, DoneCb done) { do_write(std::move(chunk), std::move(done)); }
   virtual void do_finish(Headers trailers, DoneCb done) = 0;
   virtual void do_abort(bool connection) = 0;
+  // Ends the connection as do_abort(true) does, but also after the exchange
+  // left it (I/O thread). Doesn't keep the connection alive. HTTP/1.x: none,
+  // the exchange leaves its connection only when that is over.
+  virtual std::function<void()> connection_abort() { return {}; }
   // Abort after the exchange left its connection (e.g. while its file is sent).
   virtual void do_abort_detached() {}
   virtual void do_respond_file(int status, Headers headers, std::shared_ptr<FileBody> file, DoneCb done);
@@ -353,8 +359,9 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   bool fail_too_large();
 
   // Whether the application can still send (I/O thread).
-  bool sendable(bool live) const noexcept { return live && attached() && abort_ == Abort::none; }
+  bool sendable() const noexcept { return attached() && abort_ == Abort::none; }
   void ahead_done(size_t size, Error e);
+  void abort_after_chunks(bool connection);
   void abort_now(bool connection);
 
   std::atomic_flag response_claimed_{};
@@ -363,11 +370,11 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   std::atomic<uint32_t> ahead_chunks_{0};
   std::atomic<bool> ahead_closed_{false};
   // I/O thread
-  Error ahead_error_;           // of the first chunk that failed
-  bool ahead_awaited_ = false;  // a write() is queued behind them
-  DoneCb ahead_drained_;        // drain(), or a finish() that waits for them
+  Error ahead_error_;     // of the first chunk that failed
+  bool awaited_ = false;  // a write() behind such chunks has not reported yet
   enum class Abort : uint8_t { none, stream, connection };
-  Abort abort_ = Abort::none;  // waits for them
+  Abort abort_ = Abort::none;               // waits for the chunks
+  std::function<void()> abort_connection_;  // for Abort::connection
   std::deque<Payload> chunks_;
   std::string acc_;  // received bytes not yet sealed into chunks_
   size_t queued_ = 0;

@@ -93,16 +93,16 @@ struct Fixture {
 void test_window() {
   {  // chunks
     Fixture f;
-    Result big, drained;
+    Result big, waited;
     f.stall(big);
     for (uint32_t i = 0; i < Exchange::kAheadChunks; ++i) CHECK(f.ex->write_ahead(fill('a', 10)));
     CHECK(!f.ex->write_ahead(fill('a', 10)));
-    f.ex->drain(drained.cb());
-    CHECK(!drained.ready(50));  // nothing of it was written
+    f.ex->write(fill('b', 10), waited.cb());
+    CHECK(!waited.ready(50));  // nothing of it was written
     bool closed = false;
     std::string body;
     std::thread reader([&] { body = read_all(f.fd, closed); });
-    CHECK(!drained.get());
+    CHECK(!waited.get());
     CHECK(f.ex->write_ahead(fill('z', 10)));  // there is room again
     f.ex->abort();
     reader.join();
@@ -122,29 +122,46 @@ void test_window() {
   }
 }
 
-// What the application handed over before the abort still reaches a client that reads.
-void test_abort_after_chunks() {
-  Fixture f;
-  Result big, late, drained;
-  f.stall(big);
-  for (int i = 0; i < 6; ++i) CHECK(f.ex->write_ahead(fill(static_cast<char>('0' + i), 10000)));
-  f.ex->abort();
-  CHECK(!f.ex->write_ahead(fill('x', 1)));
-  f.ex->write(fill('x', 1), late.cb());
-  CHECK(late.get().kind == ErrorKind::closed);
-  f.ex->drain(drained.cb());
-  CHECK(!drained.ready(50));
-  bool closed = false;
-  const std::string body = read_all(f.fd, closed);
-  CHECK(closed);
+void check_six(const std::string& body) {
   size_t at = 0;
   for (int i = 0; i < 6; ++i) {
     const size_t next = body.find(std::string(10000, static_cast<char>('0' + i)), at);
     CHECK(next != std::string::npos);
     at = next == std::string::npos ? at : next;
   }
+}
+
+// What the application handed over before the abort still reaches a client that reads.
+void test_abort_after_chunks() {
+  Fixture f;
+  Result big, late;
+  f.stall(big);
+  for (int i = 0; i < 6; ++i) CHECK(f.ex->write_ahead(fill(static_cast<char>('0' + i), 10000)));
+  f.ex->abort();
+  CHECK(!f.ex->write_ahead(fill('x', 1)));
+  f.ex->write(fill('x', 1), late.cb());
+  CHECK(late.get().kind == ErrorKind::closed);
+  bool closed = false;
+  const std::string body = read_all(f.fd, closed);
+  CHECK(closed);
+  check_six(body);
   CHECK(body.find("\r\nx\r\n") == std::string::npos);
-  CHECK(!drained.get());  // they were written: the abort isn't their failure
+}
+
+// The sender waited for a chunk that was refused at once: it doesn't wait any
+// more when the abort comes, so what was taken before that is still written.
+void test_abort_after_a_refused_write() {
+  Fixture f({{"content-length", std::to_string(Fixture::kBig + 100000)}});
+  Result big, refused;
+  f.stall(big);
+  for (int i = 0; i < 6; ++i) CHECK(f.ex->write_ahead(fill(static_cast<char>('0' + i), 10000)));
+  f.ex->write(fill('x', 80000), refused.cb());  // 40000 are left
+  CHECK(refused.get().kind == ErrorKind::invalid);
+  f.ex->abort();
+  bool closed = false;
+  const std::string body = read_all(f.fd, closed);
+  CHECK(closed);
+  check_six(body);
 }
 
 // A client that reads nothing keeps an aborted connection for kAbortGrace at
@@ -173,14 +190,13 @@ void test_abort_of_a_stalled_client() {
 // The first failure is what later calls report, and no later chunk is sent, even one that would fit.
 void test_first_failure() {
   Fixture f({{"content-length", "10"}});
-  Result drained, write, finish;
+  Result write, finish;
   CHECK(f.ex->write_ahead(fill('a', 4)));
   CHECK(f.ex->write_ahead(fill('b', 20)));
   f.ex->write_ahead(fill('c', 6));  // (refused if the failure is known already)
-  f.ex->drain(drained.cb());
   f.ex->write(fill('d', 6), write.cb());
   f.ex->finish({}, finish.cb());
-  for (Result* r : {&drained, &write, &finish}) {
+  for (Result* r : {&write, &finish}) {
     const Error e = r->get();
     CHECK(e.kind == ErrorKind::invalid);
     CHECK_EQ(e.message, std::string("write exceeds the declared Content-Length"));
@@ -217,6 +233,7 @@ void test_server_stops() {
 int main() {
   test_window();
   test_abort_after_chunks();
+  test_abort_after_a_refused_write();
   test_abort_of_a_stalled_client();
   test_first_failure();
   test_server_stops();

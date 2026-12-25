@@ -147,6 +147,7 @@ class H3Exchange final : public Exchange {
   void do_write_ahead(Payload chunk, DoneCb done) override;
   void do_finish(Headers trailers, DoneCb done) override;
   void do_abort(bool connection) override;
+  std::function<void()> connection_abort() override;
   bool finish_resets() const noexcept override { return out_remaining > 0; }
   std::shared_ptr<FileWorkers> file_workers() const override;
   void do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) override;

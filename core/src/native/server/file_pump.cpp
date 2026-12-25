@@ -99,7 +99,7 @@ class FilePump : public std::enable_shared_from_this<FilePump> {
       return fail(Error::make(ErrorKind::internal,
                               "file read failed: " + asio::error_code(error, asio::system_category()).message()));
     if (got < n)
-      return fail(Error::make(ErrorKind::invalid, "response ended before the declared Content-Length was sent"));
+      return fail(short_response_error());
     file_->offset += static_cast<int64_t>(n);
     file_->remaining -= n;
     Payload chunk;

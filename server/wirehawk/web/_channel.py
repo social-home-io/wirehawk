@@ -131,7 +131,6 @@ class AsyncChannel:
     """
 
     __slots__ = (
-        "_ahead",
         "_ahead_until",
         "_bridge",
         "_ex",
@@ -172,8 +171,7 @@ class AsyncChannel:
         #: A native body read whose caller was cancelled: the next read() takes its chunk.
         self._pending_read: asyncio.Future[bytes] | None = None
         self._reading = False  # a caller is awaiting ``_pending_read``
-        self._ahead = False  # write_ahead() took a chunk since the last write()
-        self._ahead_until = 0.0  # and takes more until then
+        self._ahead_until = 0.0  # write_ahead() takes chunks until then
         #: (response, state) of the on_response_prepare step (see response.py).
         self.prepare_state: tuple[Any, int] | None = None
         #: The response whose head was sent (see response.py): the access log reports it.
@@ -304,18 +302,9 @@ class AsyncChannel:
         ``Exchange::write_ahead`` in the core for the bound), after an abort
         and once an earlier chunk failed, which that ``write()`` then raises.
         """
-        if monotonic() < self._ahead_until and self._ex.write_ahead(data):
-            self._ahead = True
-            return True
-        return False
-
-    async def settle(self) -> None:
-        """Wait for what :meth:`write_ahead` took; raises the error of the first chunk that failed."""
-        if self._ahead:
-            await self.write(b"")
+        return monotonic() < self._ahead_until and self._ex.write_ahead(data)
 
     async def write(self, data: bytes) -> None:
-        self._ahead = False
         fut: asyncio.Future[None] = self._loop.create_future()
         self._ex.write(data, self._native, fut)
         try:
@@ -417,7 +406,6 @@ class SyncChannel:
 
     __slots__ = (
         "_aborted",
-        "_ahead",
         "_ahead_until",
         "_body_timeout",
         "_ex",
@@ -443,8 +431,7 @@ class SyncChannel:
         #: The async channel of the same exchange (a sync handler behind async
         #: middlewares): its start, abort and completion state is shared with it.
         self._parent = parent
-        self._ahead = False  # (see AsyncChannel)
-        self._ahead_until = 0.0
+        self._ahead_until = 0.0  # (see AsyncChannel)
         self.log_bridge = parent.log_bridge if parent is not None else None
         self._aborted = False
         self._finished = False
@@ -571,18 +558,9 @@ class SyncChannel:
 
     def write_ahead(self, data: bytes) -> bool:
         """As :meth:`AsyncChannel.write_ahead`; never blocks."""
-        if monotonic() < self._ahead_until and self._ex.write_ahead(data):
-            self._ahead = True
-            return True
-        return False
-
-    def settle(self) -> None:
-        """Blocking :meth:`AsyncChannel.settle`."""
-        if self._ahead:
-            self.write(b"")
+        return monotonic() < self._ahead_until and self._ex.write_ahead(data)
 
     def write(self, data: bytes) -> None:
-        self._ahead = False
         try:
             self._ex.write_sync(data)
         except ConnectionClosedError as exc:

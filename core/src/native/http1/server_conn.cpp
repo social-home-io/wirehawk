@@ -857,7 +857,7 @@ void H1ServerConn::on_file_part(std::shared_ptr<FileBody> file, FileProgress pro
       file.reset();  // before the callbacks: nothing is left to abort
       return on_written({});
     case State::truncated:
-      return on_output(Error::make(ErrorKind::invalid, "response ended before the declared Content-Length was sent"));
+      return on_output(short_response_error());
     case State::read_failed:
       return on_output(Error::make(ErrorKind::internal, "file read failed: " +
                                                             asio::error_code(progress.error, asio::system_category()).message()));
@@ -886,7 +886,7 @@ void H1ServerConn::send_end(H1Exchange* ex, Headers trailers, Exchange::DoneCb d
     // Fewer bytes than declared: the peer would read the next response as
     // the rest of this body. Flush what was sent, then close.
     keep_alive_ = false;
-    shortfall = Error::make(ErrorKind::invalid, "response ended before the declared Content-Length was sent");
+    shortfall = short_response_error();
   }
   OutItem it;
   if (response_chunked_) {

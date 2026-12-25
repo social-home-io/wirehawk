@@ -1932,10 +1932,16 @@ a small chunk. The same rules hold for async and sync content, in both execution
   wait. Events that come further apart are waited for one by one, so the first
   one that fails because the client is gone stops the content.
 - **Fast content** can be asked for up to 16 more chunks before a failed one stops it.
-- **Order.** What the content yielded before it raised an exception or called
-  `request.abort()` is sent first. A client that doesn't take it delays the
-  abort for at most 5 seconds. If a chunk could not be sent, that is
-  the error of the response, even if the content raised another one later.
+- **Order.** Chunks are sent in the order they were yielded. If the content
+  raises an exception or calls `request.abort()`, the chunks handed over ahead
+  are sent before the response is dropped, for at most 5 seconds if the client
+  doesn't take them. Over HTTP/3 this doesn't cover a chunk that was waited
+  for: dropping the stream can discard the part of it that is still in transit,
+  as after `write()`.
+- **Errors.** An exception that the content raises is the error of the
+  response, at once. The handler doesn't wait for the chunks under way, so
+  the error is logged even if the client was gone already. If the content goes
+  on or ends instead, the first chunk that could not be sent is the error.
 
 To act once a chunk was handed to the connection, use `write()` of
 `AsyncStreamResponse` or `SyncStreamResponse`, which waits for each.

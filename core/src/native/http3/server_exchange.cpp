@@ -66,6 +66,12 @@ void H3Exchange::do_abort(bool connection) {
   if (connection) c->abort_connection();
 }
 
+std::function<void()> H3Exchange::connection_abort() {
+  return [w = std::weak_ptr(conn)] {
+    if (auto c = w.lock()) c->abort_connection();
+  };
+}
+
 std::shared_ptr<FileWorkers> H3Exchange::file_workers() const { return conn->file_workers(); }
 
 void H3Exchange::do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) {
@@ -210,7 +216,7 @@ void H3ServerConn::ex_finish(H3Exchange* ex, Headers trailers, Exchange::DoneCb 
   if (ex->out_remaining > 0) {
     // Fewer bytes than declared: never end the stream as if complete.
     ex_abort(ex, NGHTTP3_H3_INTERNAL_ERROR);
-    if (done) done(Error::make(ErrorKind::invalid, "response ended before the declared Content-Length was sent"));
+    if (done) done(short_response_error());
     return;
   }
   ex->resp_finished = true;

@@ -13,6 +13,8 @@ import asyncio
 import logging
 import queue
 import socket
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -192,6 +194,12 @@ def server_lines(caplog: pytest.LogCaptureFixture, level: int = logging.WARNING)
     return [r.getMessage() for r in caplog.records if r.name.startswith("wirehawk") and r.levelno >= level]
 
 
+def logged_error(caplog: pytest.LogCaptureFixture) -> BaseException | None:
+    """What the server logged as the handler's error."""
+    error = next(r for r in caplog.records if r.levelno >= logging.ERROR).exc_info
+    return error[1] if error is not None else None
+
+
 # --------------------------------------------------------- order and content
 @pytest.mark.parametrize("version", VERSIONS)
 @pytest.mark.usefixtures("always_ahead")
@@ -292,7 +300,7 @@ def test_a_stalled_client_bounds_what_is_handed_over(serve, pki, caplog, form, s
 
     app = Application()
     add(app, form, "/", chunks)
-    with start(serve, pki, app, form, timeouts=ServerTimeouts(write=1.0)) as srv:
+    with start(serve, pki, app, form, timeouts=ServerTimeouts(write=2.0)) as srv:
         stalled = RawH2(srv, "/", window=0)  # takes not one byte of the body
         assert eventually(lambda: len(taken) == ahead + 1)
         assert stable(lambda: len(taken)) == ahead + 1
@@ -369,6 +377,85 @@ def test_slow_content_stops_at_the_first_event_after_the_client_left(serve, pki,
         )
         c.sock.close()
     assert server_lines(caplog) == []
+
+
+def test_slow_content_stops_at_the_first_event_after_an_http3_client_left(serve, pki, caplog, form):
+    """The client resets the stream (one that just vanishes is found out by the idle timeout only)."""
+    events: queue.Queue[int] = queue.Queue()
+    asked: list[int] = []
+    closed = threading.Event()
+
+    def content(request: Request) -> Iterator[str]:
+        try:
+            while True:
+                asked.append(len(asked))
+                yield f"event {events.get(timeout=10)}"
+        finally:
+            closed.set()
+
+    app = Application()
+    add(app, form, "/", content, EventSourceResponse)
+    with start(serve, pki, app, form, "h3") as srv, client(pki, "h3") as c:
+        with c.stream("GET", srv.url(host="localhost") + "/"):
+            for i in range(3):
+                events.put(i)
+                assert eventually(lambda n=i + 2: len(asked) == n)
+        time.sleep(0.2)  # the server knows, and _AHEAD_SECONDS are over
+        events.put(3)
+        assert closed.wait(5)
+        assert len(asked) == 4
+    assert server_lines(caplog) == []
+
+
+#: One HTTP/3 request; says so when the first bytes of the body are there, and waits to be killed.
+VANISHING_CLIENT = """
+import sys, time
+from wirehawk.client import ClientConfig, HTTPVersion, SyncClient, TLSConfig
+
+config = ClientConfig(trust_env=False, tls=TLSConfig(ca_file=sys.argv[2]), http3=True, http_version=HTTPVersion.HTTP_3)
+with SyncClient(config=config) as client, client.stream("GET", sys.argv[1]) as response:
+    next(response.iter_bytes())
+    print("reading", flush=True)
+    time.sleep(60)
+"""
+
+
+@pytest.mark.parametrize("end", ["raise", "abort", "short"])
+@pytest.mark.usefixtures("always_ahead")
+def test_content_that_fails_after_an_http3_client_vanished(serve, pki, caplog, form, end):
+    """Nothing acknowledges the chunks any more. The handler doesn't wait for that, and its error is logged."""
+    vanished = threading.Event()
+
+    def content(request: Request) -> Iterator[bytes]:
+        yield b"first"
+        vanished.wait(20)
+        for _ in range(4):
+            yield b"x" * 100
+        if end == "short":
+            return
+        if end == "abort":
+            request.abort()
+        raise RuntimeError("content failed")
+
+    headers = {"Content-Length": "1000"} if end == "short" else None
+    app = Application()
+    add(app, form, "/", content, lambda c: StreamResponse(headers=headers, content=c))
+    # The write timeout (60 s) and the idle timeout (30 s) stay as they are; only stopping needn't wait for the client.
+    with start(serve, pki, app, form, "h3", timeouts=ServerTimeouts(shutdown_grace=0.2)) as srv:
+        url = srv.url(host="localhost") + "/"
+        with subprocess.Popen([sys.executable, "-c", VANISHING_CLIENT, url, str(pki.ca)], stdout=subprocess.PIPE) as c:
+            assert c.stdout is not None
+            assert c.stdout.readline() == b"reading\n"
+            c.kill()
+        since = time.monotonic()
+        vanished.set()
+        assert eventually(lambda: server_lines(caplog) != [], 15)
+        assert time.monotonic() - since < 3  # it takes milliseconds; less than Exchange::kAbortGrace
+    assert server_lines(caplog) == ["Error handling GET /"]
+    if end == "short":
+        assert str(logged_error(caplog)) == "response ended before the declared Content-Length was sent"
+    else:
+        assert type(logged_error(caplog)) is RuntimeError
 
 
 def test_fast_content_stops_when_the_client_leaves(serve, pki, caplog, form, raw):
@@ -458,8 +545,7 @@ def test_an_error_after_an_abort_is_logged(serve, pki, caplog, form, raw):
         assert raw(srv, "/").body() == b"1234"
         assert eventually(lambda: server_lines(caplog) != [])
     assert server_lines(caplog) == ["Error handling GET /"]
-    error = next(r for r in caplog.records if r.levelno >= logging.ERROR).exc_info
-    assert error is not None and type(error[1]) is RuntimeError
+    assert type(logged_error(caplog)) is RuntimeError
 
 
 @pytest.mark.usefixtures("always_ahead")
@@ -477,8 +563,7 @@ def test_chunks_before_an_error_reach_the_client(serve, pki, caplog, form, raw):
         assert raw is RawH1 or not c.ended
         assert eventually(lambda: server_lines(caplog) != [])
     assert server_lines(caplog) == ["Error handling GET /"]
-    error = next(r for r in caplog.records if r.levelno >= logging.ERROR).exc_info
-    assert error is not None and type(error[1]) is RuntimeError
+    assert type(logged_error(caplog)) is RuntimeError
 
 
 @pytest.mark.parametrize("end", ["abort", "raise", "short"])
@@ -506,16 +591,59 @@ def test_a_reset_does_not_overtake_the_chunks_on_http3(serve, pki, form, end):
             assert got == b"".join(parts)
 
 
+@pytest.mark.usefixtures("always_ahead")
+def test_chunks_before_a_refused_one_reach_the_client(serve, pki, caplog, form, raw):
+    """The last chunk is too large to go ahead, and refused at once: the others may still be under way."""
+    parts = [bytes([65 + i]) * 5000 for i in range(8)]
+
+    def content(request: Request) -> Iterator[bytes]:
+        yield from parts
+        yield b"z" * 80_000  # 60000 are left of the declared length
+
+    app = Application()
+    add(app, form, "/", content, lambda c: StreamResponse(headers={"Content-Length": "100000"}, content=c))
+    rounds = 60
+    with start(serve, pki, app, form) as srv:
+        for _ in range(rounds):
+            assert raw(srv, "/").body() == b"".join(parts)
+        assert eventually(lambda: len(server_lines(caplog)) == rounds)
+    assert str(logged_error(caplog)) == "write exceeds the declared Content-Length"
+
+
+@pytest.mark.usefixtures("always_ahead")
+def test_an_abort_of_the_connection_outlives_the_stream(serve, pki, form):
+    """The client can't save its connection by a reset of the stream while the chunks before the abort are under way."""
+    aborted = threading.Event()
+
+    def content(request: Request) -> Iterator[bytes]:
+        for _ in range(3):
+            yield b"x"
+        request.abort(connection=True)
+        aborted.set()
+
+    app = Application()
+    add(app, form, "/", content)
+    with start(serve, pki, app, form) as srv:
+        c = RawH2(srv, "/", window=0)  # the chunks can't go out
+        assert aborted.wait(5)
+        c.leave()
+        c.sock.settimeout(3)
+        events: list[Any] = []
+        while data := c.sock.recv(65536):
+            events += c.conn.receive_data(data)
+        assert any(isinstance(event, h2.events.ConnectionTerminated) and event.error_code == 2 for event in events)
+
+
 @pytest.mark.parametrize("then", ["raise", "return", "more"])
 @pytest.mark.usefixtures("always_ahead")
 def test_a_chunk_beyond_the_content_length(serve, pki, caplog, form, raw, then):
-    """The refused chunk is the error, whatever the content does after it, and nothing follows it."""
+    """The refused chunk is the error, unless the content itself raises first. Nothing follows it."""
 
     def content(request: Request) -> Iterator[bytes]:
         yield b"1234"
         yield b"too long for that"
         if then == "raise":
-            raise RuntimeError("not reached if every chunk were waited for")
+            raise RuntimeError("content failed")
         if then == "more":
             yield b"567890"  # would fit
 
@@ -525,9 +653,12 @@ def test_a_chunk_beyond_the_content_length(serve, pki, caplog, form, raw, then):
         assert raw(srv, "/").body() == b"1234"
         assert eventually(lambda: server_lines(caplog) != [])
     assert server_lines(caplog) == ["Error handling GET /"]
-    error = next(r for r in caplog.records if r.levelno >= logging.ERROR).exc_info
-    assert error is not None and isinstance(error[1], WirehawkError)
-    assert str(error[1]) == "write exceeds the declared Content-Length"
+    error = logged_error(caplog)
+    if then == "raise":
+        assert type(error) is RuntimeError
+    else:
+        assert isinstance(error, WirehawkError)
+        assert str(error) == "write exceeds the declared Content-Length"
 
 
 @pytest.mark.usefixtures("always_ahead")
@@ -538,9 +669,7 @@ def test_content_that_ends_early(serve, pki, caplog, form, raw):
     with start(serve, pki, app, form) as srv:
         assert raw(srv, "/").body() == b"1234"
         assert eventually(lambda: server_lines(caplog) != [])
-    error = next(r for r in caplog.records if r.levelno >= logging.ERROR).exc_info
-    assert error is not None
-    assert str(error[1]) == "response ended before the declared Content-Length was sent"
+    assert str(logged_error(caplog)) == "response ended before the declared Content-Length was sent"
 
 
 @pytest.mark.usefixtures("always_ahead")

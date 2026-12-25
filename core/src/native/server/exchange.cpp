@@ -38,12 +38,16 @@ void Exchange::start_response(int status, Headers headers, DoneCb done) {
 
 void Exchange::write(Payload chunk, DoneCb done) {
   on_io([self = shared_from_this(), chunk = std::move(chunk), done = std::move(done)](bool live) mutable {
-    if (self->ahead_error_ || !self->sendable(live)) {
-      if (done) done(self->ahead_error_ ? self->ahead_error_ : closed_error());
+    if (!live || self->ahead_error_ || !self->sendable()) {
+      if (done) done(live && self->ahead_error_ ? self->ahead_error_ : closed_error());
       return;
     }
-    if (self->ahead_chunks_.load(std::memory_order_relaxed)) self->ahead_awaited_ = true;
-    self->do_write(std::move(chunk), std::move(done));
+    if (!self->ahead_chunks_.load(std::memory_order_relaxed)) return self->do_write(std::move(chunk), std::move(done));
+    self->awaited_ = true;
+    self->do_write(std::move(chunk), [self, done = std::move(done)](Error e) {
+      self->awaited_ = false;
+      if (done) done(std::move(e));
+    });
   });
 }
 
@@ -56,19 +60,11 @@ bool Exchange::write_ahead(Payload chunk) {
   ahead_bytes_.fetch_add(size, std::memory_order_relaxed);
   ahead_chunks_.fetch_add(1, std::memory_order_relaxed);
   on_io([self = shared_from_this(), chunk = std::move(chunk), size](bool live) mutable {
-    if (self->ahead_error_ || !self->sendable(live)) return self->ahead_done(size, closed_error());
-    self->ahead_awaited_ = false;  // the sender went on
+    if (!live) return self->ahead_closed_.store(true, std::memory_order_relaxed);
+    if (self->ahead_error_ || !self->sendable()) return self->ahead_done(size, closed_error());
     self->do_write_ahead(std::move(chunk), [self, size](Error e) { self->ahead_done(size, std::move(e)); });
   });
   return true;
-}
-
-void Exchange::drain(DoneCb done) {
-  on_io([self = shared_from_this(), done = std::move(done)](bool live) mutable {
-    if (!live || !self->ahead_chunks_.load(std::memory_order_relaxed)) return done(self->ahead_error_);
-    self->ahead_awaited_ = true;
-    self->ahead_drained_ = std::move(done);
-  });
 }
 
 void Exchange::ahead_done(size_t size, Error e) {
@@ -78,8 +74,6 @@ void Exchange::ahead_done(size_t size, Error e) {
   }
   ahead_bytes_.fetch_sub(size, std::memory_order_relaxed);
   if (ahead_chunks_.fetch_sub(1, std::memory_order_relaxed) != 1) return;
-  ahead_awaited_ = false;
-  if (auto drained = std::exchange(ahead_drained_, {})) drained(ahead_error_);
   // Not from here: the protocol is still busy with its written output.
   if (abort_ == Abort::none) return;
   if (auto engine = engine_.lock())
@@ -88,18 +82,17 @@ void Exchange::ahead_done(size_t size, Error e) {
 
 void Exchange::finish(Headers trailers, DoneCb done) {
   on_io([self = shared_from_this(), trailers = std::move(trailers), done = std::move(done)](bool live) mutable {
-    if (self->ahead_error_ || !self->sendable(live)) {
-      if (done) done(self->ahead_error_ ? self->ahead_error_ : closed_error());
-      return;
-    }
-    if (self->ahead_chunks_.load(std::memory_order_relaxed) && self->finish_resets()) {
-      self->ahead_awaited_ = true;
-      self->ahead_drained_ = [self, trailers = std::move(trailers), done = std::move(done)](Error) mutable {
-        self->finish(std::move(trailers), std::move(done));
-      };
+    if (!live || self->ahead_error_ || !self->sendable()) {
+      if (done) done(live && self->ahead_error_ ? self->ahead_error_ : closed_error());
       return;
     }
     self->response_over();
+    if (self->ahead_chunks_.load(std::memory_order_relaxed) && self->finish_resets()) {
+      self->ahead_closed_.store(true, std::memory_order_relaxed);
+      self->abort_after_chunks(false);
+      if (done) done(short_response_error());
+      return;
+    }
     self->do_finish(std::move(trailers), std::move(done));
   });
 }
@@ -131,22 +124,34 @@ void Exchange::abort(bool connection) {
   on_io([self = shared_from_this(), connection](bool live) {
     if (!live) return;
     self->response_over();
-    if (!self->ahead_chunks_.load(std::memory_order_relaxed) || self->ahead_awaited_ || !self->attached())
+    if (!self->ahead_chunks_.load(std::memory_order_relaxed) || self->awaited_ || !self->attached())
       return self->abort_now(connection);
-    if (self->abort_ != Abort::connection) self->abort_ = connection ? Abort::connection : Abort::stream;
-    if (self->abort_deadline_) return;
-    self->abort_deadline_ = std::make_unique<Deadline>(self->io_);
-    self->abort_deadline_->on_expire([weak = self->weak_from_this()] {
-      if (auto ex = weak.lock()) ex->abort_now(ex->abort_ == Abort::connection);
-    });
-    self->abort_deadline_->expire_after(kAbortGrace);
+    self->abort_after_chunks(connection);
   });
+}
+
+void Exchange::abort_after_chunks(bool connection) {
+  if (connection && abort_ != Abort::connection) {
+    abort_ = Abort::connection;
+    abort_connection_ = connection_abort();
+  } else if (abort_ == Abort::none) {
+    abort_ = Abort::stream;
+  }
+  if (abort_deadline_) return;
+  abort_deadline_ = std::make_unique<Deadline>(io_);
+  abort_deadline_->on_expire([weak = weak_from_this()] {
+    if (auto ex = weak.lock()) ex->abort_now(ex->abort_ == Abort::connection);
+  });
+  abort_deadline_->expire_after(kAbortGrace);
 }
 
 void Exchange::abort_now(bool connection) {
   if (abort_deadline_) drop_deadline(abort_deadline_);
+  auto abort_connection = std::exchange(abort_connection_, {});
   if (attached())
     do_abort(connection);
+  else if (abort_connection)  // the stream ended while the abort waited
+    abort_connection();
   else
     do_abort_detached();
 }
