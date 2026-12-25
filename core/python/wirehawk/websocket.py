@@ -239,8 +239,14 @@ class WebSocketConfig:
 
     def __post_init__(self) -> None:
         if self.allowed_origins is not None:
-            if isinstance(self.allowed_origins, str):
-                raise TypeError("allowed_origins must be a collection of origins, not a string")
+            # Only the types in the errors: an origin could hold credentials.
+            if isinstance(self.allowed_origins, (str, bytes)) or not isinstance(self.allowed_origins, Collection):
+                raise TypeError(
+                    f"allowed_origins must be a collection of strings, not {type(self.allowed_origins).__name__}"
+                )
+            for origin in self.allowed_origins:
+                if not isinstance(origin, str):
+                    raise TypeError(f"allowed_origins: expected a string, got {type(origin).__name__}")
             origins = frozenset(_normalize_origin(o) for o in self.allowed_origins)
             object.__setattr__(self, "allowed_origins", origins)
         if self.require_origin is not None and not isinstance(self.require_origin, bool):

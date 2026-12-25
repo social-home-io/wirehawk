@@ -7,7 +7,7 @@ import base64
 import hashlib
 import math
 import socket
-from dataclasses import replace
+from dataclasses import fields, is_dataclass, replace
 
 import pytest
 from cryptography import x509
@@ -21,6 +21,7 @@ from wirehawk.web import (
     AsyncServer,
     ExecutionConfig,
     ExecutionMode,
+    HardenedServerConfig,
     HTTP1Config,
     HTTP2Config,
     HTTP3Config,
@@ -330,3 +331,41 @@ def test_server_header(value, mode):
             assert c.get(server.addresses[0].url + "/").headers.get("server") == (value or None)
     finally:
         server.stop()
+
+
+SECTIONS = {
+    "limits": "ServerLimits",
+    "timeouts": "ServerTimeouts",
+    "http1": "HTTP1Config",
+    "http2": "HTTP2Config",
+    "http3": "HTTP3Config",
+    "execution": "ExecutionConfig",
+    "workers": "WorkersConfig",
+    "compression": "CompressionConfig",
+    "access_log": "AccessLogConfig",
+    "websocket": "WebSocketConfig",
+    "json": "JSONCodec",
+}
+
+
+@pytest.mark.parametrize("config", [ServerConfig, HardenedServerConfig])
+@pytest.mark.parametrize("bad", [None, "threaded", {}, ServerConfig], ids=["none", "str", "dict", "class"])
+@pytest.mark.parametrize(("section", "expected"), SECTIONS.items())
+def test_a_section_must_be_its_config(config, bad, section, expected):
+    with pytest.raises(TypeError, match=f"^{section} must be an? {expected}, not {type(bad).__name__}$"):
+        config(**{section: bad})
+
+
+def test_every_section_is_checked():
+    made = {f.name for f in fields(ServerConfig) if f.init and is_dataclass(getattr(ServerConfig(), f.name))}
+    assert made == set(SECTIONS)
+
+
+@pytest.mark.parametrize("config", [ServerConfig, HardenedServerConfig])
+def test_listen_holds_listen_configs(config):
+    with pytest.raises(TypeError, match=r"^listen must be a sequence of ListenConfig, not ListenConfig$"):
+        config(listen=ListenConfig())
+    with pytest.raises(TypeError, match=r"^listen must be a sequence of ListenConfig, not str$"):
+        config(listen="127.0.0.1:8080")
+    with pytest.raises(TypeError, match=r"^listen\[1\] must be a ListenConfig, not int$"):
+        config(listen=[ListenConfig(), 8080])

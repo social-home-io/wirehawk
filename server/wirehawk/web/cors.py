@@ -20,11 +20,12 @@ _OWNED = frozenset({"access-control-allow-origin", "access-control-allow-credent
 
 
 def _strings(name: str, values: Collection[str]) -> tuple[str, ...]:
+    # Only the types in the errors: an origin could hold credentials.
     if isinstance(values, (str, bytes)) or not isinstance(values, Collection):
-        raise TypeError(f"{name} must be a collection of strings, got {values!r}")
+        raise TypeError(f"{name} must be a collection of strings, not {type(values).__name__}")
     for value in values:
         if not isinstance(value, str):
-            raise TypeError(f"{name}: expected a string, got {value!r}")
+            raise TypeError(f"{name}: expected a string, got {type(value).__name__}")
     return tuple(values)
 
 

@@ -519,6 +519,28 @@ class SecurityHeadersConfig:
         return [item for item in fields if item[0].lower() not in present]
 
 
+#: The sections of a :class:`ServerConfig`: anything else would only fail in use, or be ignored.
+_SECTIONS: dict[str, type] = {
+    "limits": ServerLimits,
+    "timeouts": ServerTimeouts,
+    "http1": HTTP1Config,
+    "http2": HTTP2Config,
+    "http3": HTTP3Config,
+    "execution": ExecutionConfig,
+    "workers": WorkersConfig,
+    "compression": CompressionConfig,
+    "access_log": AccessLogConfig,
+    "websocket": WebSocketConfig,
+    "json": JSONCodec,
+}
+
+
+def _check_type(name: str, value: object, expected: type) -> None:
+    if not isinstance(value, expected):
+        article = "an" if expected.__name__[0] in "AEIOU" else "a"
+        raise TypeError(f"{name} must be {article} {expected.__name__}, not {type(value).__name__}")
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ServerConfig:
     """Complete server configuration."""
@@ -591,6 +613,12 @@ class ServerConfig:
     _trusted: bytes = field(init=False, repr=False, compare=False, default=b"")
 
     def __post_init__(self) -> None:
+        for name, expected in _SECTIONS.items():
+            _check_type(name, getattr(self, name), expected)
+        if isinstance(self.listen, (str, bytes)) or not isinstance(self.listen, Sequence):
+            raise TypeError(f"listen must be a sequence of ListenConfig, not {type(self.listen).__name__}")
+        for i, spec in enumerate(self.listen):
+            _check_type(f"listen[{i}]", spec, ListenConfig)
         validate_chunk_size(self.file_chunk_size, "file_chunk_size")
         object.__setattr__(self, "error_headers", _error_headers(self.error_headers))
         if self.security_headers is not None and not isinstance(self.security_headers, SecurityHeadersConfig):
@@ -717,8 +745,7 @@ class HardenedServerConfig(ServerConfig):
     strict_paths: bool = True
 
     def __post_init__(self) -> None:
-        if not isinstance(self.websocket, WebSocketConfig):
-            raise TypeError(f"websocket must be a WebSocketConfig, not {type(self.websocket).__name__}")
+        _check_type("websocket", self.websocket, WebSocketConfig)
         if self.websocket.allowed_origins is None:  # not set: a section for something else must not open this
             object.__setattr__(self, "websocket", replace(self.websocket, allowed_origins=()))
         ServerConfig.__post_init__(self)  # no super(): slots=True makes another class

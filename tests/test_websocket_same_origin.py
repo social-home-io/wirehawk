@@ -251,7 +251,7 @@ def test_invalid_settings():
     for bad in ("same_origin", "same-origin:443", "sameorigin", "self"):
         with pytest.raises(ValueError, match="invalid origin"):
             WebSocketConfig(allowed_origins=[bad])
-    with pytest.raises(TypeError, match="not a string"):
+    with pytest.raises(TypeError, match="must be a collection of strings, not str"):
         WebSocketConfig(allowed_origins="same-origin")
     for value in (1, "yes"):
         with pytest.raises(TypeError, match="require_origin must be a bool or None"):

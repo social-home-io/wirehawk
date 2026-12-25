@@ -77,6 +77,19 @@ def test_errors_hide_credentials(read, text: str) -> None:
     assert "hunter2" not in str(info.value)
 
 
+@pytest.mark.parametrize("config", [CORSConfig, WebSocketConfig])
+@pytest.mark.parametrize(
+    "wrap",
+    [str, str.encode, lambda text: [text.encode()], lambda text: [[text]]],
+    ids=["str", "bytes", "bytes entry", "nested"],
+)
+def test_errors_about_the_type_hide_credentials(config, wrap) -> None:
+    """One text instead of a list is an easy slip."""
+    with pytest.raises(TypeError, match="allowed_origins") as info:
+        config(allowed_origins=wrap("https://user:hunter2@app.example"))
+    assert "hunter2" not in str(info.value)
+
+
 def test_null_is_for_websockets_only() -> None:
     assert websocket("null") == "null"
     with pytest.raises(ValueError, match="origin"):

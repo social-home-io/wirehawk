@@ -245,7 +245,7 @@ def test_allowed_origins_validation():
     for bad in ("a.example", "https://a.example/path", "https://u@a.example", "**", "https://*"):
         with pytest.raises(ValueError, match="invalid origin"):
             WebSocketConfig(allowed_origins=[bad])
-    with pytest.raises(TypeError, match="not a string"):
+    with pytest.raises(TypeError, match="must be a collection of strings, not str"):
         WebSocketConfig(allowed_origins="https://a.example")
 
 
