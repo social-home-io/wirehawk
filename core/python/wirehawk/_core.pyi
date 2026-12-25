@@ -679,6 +679,17 @@ class FoundFile:
         The descriptor of a file that is too large to be read, once: the caller closes it. None: it isn't open.
         """
 
+    @property
+    def is_open(self) -> bool: ...
+
+    def close(self) -> None:
+        """Close the file if it is still open."""
+
+    def range(self, offset: int, length: int, chunk_size: int) -> FileRange:
+        """
+        Part of the open file for Exchange.respond_file(), which takes its descriptor.
+        """
+
 def find_file(root: bytes, path: bytes, index: bytes | None, max_read: int) -> FoundFile | None:
     """
     The regular file `path` below the directory `root` (`index`: if that is a directory, this one in it), without following symlinks. Its content comes with it if it has at most `max_read` bytes; a larger one is open (-1: neither). Blocks.

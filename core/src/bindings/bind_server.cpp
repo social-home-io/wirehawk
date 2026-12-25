@@ -252,6 +252,13 @@ struct FileRange {
     if (!body) throw nb::value_error("the file range was sent already");
     return std::exchange(body, nullptr);
   }
+  // Takes the descriptor, unless it throws.
+  static FileRange of(wh::Fd& file, int64_t offset, int64_t length, size_t chunk) {
+    if (offset < 0 || length < 0 || chunk == 0) throw nb::value_error("invalid file range or chunk size");
+    FileRange r{std::make_shared<wh::FileBody>(file.get(), offset, static_cast<uint64_t>(length), chunk)};
+    file.release();
+    return r;
+  }
 };
 
 struct FoundFile {
@@ -375,13 +382,12 @@ void init_server(nb::module_& m) {
 
   nb::class_<FileRange>(m, "FileRange", "Part of a file for Exchange.respond_file(), on its own duplicate of `fd`.")
       .def("__init__", [](FileRange* self, int fd, int64_t offset, int64_t length, size_t chunk) {
-        if (offset < 0 || length < 0 || chunk == 0) throw nb::value_error("invalid file range or chunk size");
-        int own = ::fcntl(fd, F_DUPFD_CLOEXEC, 0);
-        if (own < 0) {
+        wh::Fd own(::fcntl(fd, F_DUPFD_CLOEXEC, 0));
+        if (!own) {
           PyErr_SetFromErrno(PyExc_OSError);
           throw nb::python_error();
         }
-        new (self) FileRange{std::make_shared<wh::FileBody>(own, offset, static_cast<uint64_t>(length), chunk)};
+        new (self) FileRange(FileRange::of(own, offset, length, chunk));
       }, nb::arg("fd"), nb::arg("offset"), nb::arg("length"), nb::arg("chunk_size"));
 
   nb::class_<FoundFile>(m, "FoundFile", "What find_file() found, with the names of os.stat_result.")
@@ -395,7 +401,14 @@ void init_server(nb::module_& m) {
       .def("detach", [](FoundFile& f) -> std::optional<int> {
         if (!f.file) return std::nullopt;
         return f.file.release();
-      }, "The descriptor of a file that is too large to be read, once: the caller closes it. None: it isn't open.");
+      }, "The descriptor of a file that is too large to be read, once: the caller closes it. None: it isn't open.")
+      .def_prop_ro("is_open", [](const FoundFile& f) { return static_cast<bool>(f.file); })
+      .def("close", [](FoundFile& f) { wh::Fd gone(std::move(f.file)); }, "Close the file if it is still open.")
+      .def("range", [](FoundFile& f, int64_t offset, int64_t length, size_t chunk) {
+        if (!f.file) throw nb::value_error("the file is not open");
+        return FileRange::of(f.file, offset, length, chunk);
+      }, nb::arg("offset"), nb::arg("length"), nb::arg("chunk_size"),
+         "Part of the open file for Exchange.respond_file(), which takes its descriptor.");
   m.def("find_file", [](nb::bytes root, nb::bytes path, std::optional<nb::bytes> index, int64_t max_read) {
     FileQuery q(root, path, index, max_read);
     {

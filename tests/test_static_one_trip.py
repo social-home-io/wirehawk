@@ -189,6 +189,7 @@ def test_how_much_is_read(tree):
             with open(fd, "rb") as file:
                 assert file.read() == SMALL
             assert found.detach() is None  # the caller has it
+        assert not found.is_open
     empty = find(tree, "empty.txt", max_read=0)
     assert empty is not None
     assert empty.content == b""
@@ -405,6 +406,37 @@ def test_a_file_with_more_than_its_size_is_not_taken():
 
 
 @pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
+def test_who_closes_an_open_file(tree):
+    def large() -> _core.FoundFile:
+        found = find(tree, "large.bin")
+        assert found is not None
+        assert found.is_open
+        assert len(open_files(tree)) == 1
+        return found
+
+    found = large()
+    for _ in range(2):
+        found.close()
+        assert (found.is_open, found.detach(), open_files(tree)) == (False, None, [])
+    with pytest.raises(ValueError, match="not open"):
+        found.range(0, 10, 10)
+    found = large()
+    for wrong in ((-1, 10, 10), (0, -1, 10), (0, 10, 0)):
+        with pytest.raises(ValueError, match="invalid file range"):
+            found.range(*wrong)
+        assert found.is_open
+    part = found.range(5, 10, 10)
+    assert not found.is_open
+    found.close()
+    assert len(open_files(tree)) == 1  # that of the range, without a duplicate
+    del part
+    assert open_files(tree) == []
+    found = large()
+    del found
+    assert open_files(tree) == []
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
 def test_no_descriptor_stays_open(tree):
     (tree / "a" / "b").mkdir(parents=True)
     (tree / "a" / "b" / "index.html").write_bytes(b"index")
@@ -545,9 +577,17 @@ def open_files(below: Path) -> list[str]:
 
 @pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
 @MODES
-@pytest.mark.parametrize("fate", ["sent", "other response", "other path", "hook fails"])
-def test_a_large_file_is_closed(serve, tree, mode, fate):
-    """Whatever becomes of the response that has it open."""
+@pytest.mark.parametrize("fate", ["sent", "streamed", "other response", "other path", "hook fails", "status 304"])
+def test_a_large_file_is_closed(serve, tree, monkeypatch, mode, fate):
+    """Whatever becomes of the response that has it open. Python gets it only if it has to read it."""
+    opened = []
+    open_found = FileResponse._open_found
+
+    def spy(*args: Any) -> Any:
+        opened.append(args)
+        return open_found(*args)
+
+    monkeypatch.setattr(FileResponse, "_open_found", staticmethod(spy))
 
     def change(response: FileResponse) -> None:
         if fate == "other response":
@@ -558,6 +598,10 @@ def test_a_large_file_is_closed(serve, tree, mode, fate):
     def hook(request: Any, response: StreamResponse) -> None:
         if fate == "hook fails" and isinstance(response, FileResponse):
             raise RuntimeError("hook")
+        if fate == "streamed":
+            response.headers.pop("Content-Length", None)
+        if fate == "status 304":
+            response.status = 304
 
     app = Application(middlewares=[after_the_handler(mode, change)])
     app.on_response_prepare.append(hook)
@@ -565,17 +609,17 @@ def test_a_large_file_is_closed(serve, tree, mode, fate):
     with serve(app, mode=mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         for headers in ({}, {"Range": "bytes=5-300004"}, {"Range": "bytes=9999999-"}):
             r = c.get("/s/large.bin", headers=headers)
-            if fate == "sent":
+            if fate in {"sent", "streamed"}:
                 assert r.content == (LARGE if not headers else LARGE[5:300005]) or r.status_code == 416
         deadline = time.monotonic() + 5
         while open_files(tree) and time.monotonic() < deadline:
             time.sleep(0.01)
         assert open_files(tree) == []
+        assert len(opened) == (2 if fate == "streamed" else 0)
 
 
 @MODES
 def test_a_large_file_over_tls(serve, tree, trips, pki, mode):
-    """The connection can't send the file itself there."""
     app = Application()
     app.add_static("/s", tree)
     config = ClientConfig(trust_env=False, tls=pki.client_tls())
