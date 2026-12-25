@@ -1317,6 +1317,10 @@ signal.
 `start()` and `stop()` run one at a time, in both classes: a `start()` made
 while a `stop()` runs waits for it to finish and then starts the server
 again, and a second `stop()` returns once the server is stopped.
+`stop()` also waits for a listener that `stop_unix_listener()` or
+`stop_adopted_listener()` is still closing. The two share that listener's
+wait: it ends when the shorter of the two grace periods is over, and both calls
+return once its connections are gone.
 When `stop()` returns, the listening sockets are closed: new connections are
 refused and another server can bind the port. Don't rely on this while the
 interpreter exits: a `stop()` from a late `atexit` handler may raise, and the

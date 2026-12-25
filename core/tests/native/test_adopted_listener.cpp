@@ -15,6 +15,7 @@
 #include <atomic>
 #include <future>
 #include <mutex>
+#include <random>
 #include <thread>
 #include <vector>
 
@@ -1298,6 +1299,109 @@ void test_the_engine_stops_thread_by_thread() {
   CHECK_EQ(never.drains.load() + never.forces.load(), 0);
 }
 
+// Two stops and a listener that opens, all at the same moment: both stops report, and no listener
+// is left that the drain did not know.
+void test_stops_race_with_a_listener_that_opens() {
+  for (int round = 0; round < 20; ++round) {
+    auto engine = Engine::create(2);
+    auto held = std::make_shared<Held>();
+    TestServer srv(engine, {}, [held](std::shared_ptr<Exchange> ex) { held->take(std::move(ex)); });
+    const uint32_t id = open_adopted(*srv.server);
+    Waiting conn(*srv.server, id, *held);
+    std::promise<void> gate;
+    const auto go = gate.get_future().share();
+    Waiter first, second;
+    std::vector<std::thread> actors;
+    for (Waiter* w : {&first, &second})
+      actors.emplace_back([&, w] {
+        go.wait();
+        srv.server->stop(0.02, w->done());
+      });
+    actors.emplace_back([&] {
+      go.wait();
+      for (int k = 0; k < 20; ++k) {
+        uint32_t late = 0;
+        (void)srv.server->open_adopted({}, late);
+      }
+    });
+    gate.set_value();
+    for (auto& a : actors) a.join();
+    CHECK(first.ready() && second.ready());
+    CHECK_EQ(srv.server->core()->listener_count(), size_t{0});
+    held->answer();
+  }
+}
+
+// Closes, stops, owners and connections in an order that a seed picks: every close and stop
+// reports once the owners have let go, an owner hears `force` once at most, and one that was
+// refused hears nothing.
+void test_drains_in_any_order() {
+  std::mt19937 rng(20261225);
+  auto pick = [&](int n) { return static_cast<int>(rng() % static_cast<unsigned>(n)); };
+  for (int round = 0; round < 30; ++round) {
+    auto engine = Engine::create(1 + static_cast<unsigned>(pick(3)));
+    auto held = std::make_shared<Held>();
+    TestServer srv(engine, {}, [held](std::shared_ptr<Exchange> ex) { held->take(std::move(ex)); });
+    Server& server = *srv.server;
+    ServerCore& core = *server.core();
+    const uint32_t ids[2] = {open_adopted(server), open_adopted(server)};
+    std::vector<std::unique_ptr<Waiting>> conns;
+    for (int i = pick(4); i > 0; --i) conns.push_back(std::make_unique<Waiting>(server, ids[pick(2)], *held));
+    // Some let go when they hear of the drain, some at the forced end.
+    std::vector<std::unique_ptr<Tunnel>> tunnels;
+    std::mutex tunnels_mu;
+    for (int i = pick(4); i > 0; --i) tunnels.push_back(std::make_unique<Tunnel>(core, ids[pick(2)], pick(2) == 0));
+    const double grace[3] = {0.01 * pick(6), 0.01 * pick(6), 0.01 * pick(6)};
+    const bool stop = pick(4) != 0, again = pick(2) == 0;
+    const int late[3] = {pick(2), pick(2), pick(2)};
+    Waiter closed, joined, other, stopped, rejoined;
+    std::promise<void> gate;
+    const auto go = gate.get_future().share();
+    std::vector<std::thread> actors;
+    actors.emplace_back([&] {
+      go.wait();
+      server.close_adopted(ids[0], grace[0], closed.done());
+    });
+    actors.emplace_back([&] {
+      go.wait();
+      server.close_adopted(ids[0], grace[1], joined.done());
+      server.close_adopted(ids[1], grace[1], other.done());
+    });
+    if (stop)
+      actors.emplace_back([&] {
+        go.wait();
+        server.stop(grace[2], stopped.done());
+        if (again) server.stop(grace[2] / 2, rejoined.done());
+      });
+    actors.emplace_back([&] {
+      go.wait();
+      for (int k = 0; k < 3; ++k) {
+        auto t = std::make_unique<Tunnel>(core, ids[late[k]], k != 1);
+        std::lock_guard lk(tunnels_mu);
+        tunnels.push_back(std::move(t));
+      }
+    });
+    gate.set_value();
+    for (auto& a : actors) a.join();
+    // Both listeners are closed: whoever still owns one hears `force` when the patience is over.
+    for (auto& t : tunnels) {
+      CHECK(wait_for([&] { return !t->owns() || t->forces.load() == 1; }));
+      t->leave();
+    }
+    CHECK(closed.ready() && joined.ready() && other.ready());
+    if (stop) CHECK(stopped.ready());
+    if (stop && again) CHECK(rejoined.ready());
+    CHECK_EQ(core.listener_count(), size_t{0});
+    for (auto& t : tunnels) {
+      CHECK(t->forces.load() <= 1);
+      if (t->owned != Owned::taken) CHECK_EQ(t->drains.load() + t->forces.load(), 0);
+    }
+    for (Waiter* w : {&closed, &joined, &other, &stopped, &rejoined}) CHECK(w->calls.load() <= 1);
+    if (!stop) srv.stop();
+    held->answer();
+  }
+}
+
 // A fork() child has the objects and none of the threads; the owners' code belongs to the parent.
 // Everything is complete at once there, and nobody is called.
 void test_a_fork_child_calls_no_owner() {
@@ -1498,6 +1602,10 @@ int main() {
   test_the_deadline_with_the_first_thread_stuck();
   std::fprintf(stderr, "[the engine stops thread by thread]\n");
   test_the_engine_stops_thread_by_thread();
+  std::fprintf(stderr, "[stops race with a listener that opens]\n");
+  test_stops_race_with_a_listener_that_opens();
+  std::fprintf(stderr, "[drains in any order]\n");
+  test_drains_in_any_order();
   std::fprintf(stderr, "[a fork child calls no owner]\n");
   test_a_fork_child_calls_no_owner();
   std::fprintf(stderr, "[admission without the server]\n");
