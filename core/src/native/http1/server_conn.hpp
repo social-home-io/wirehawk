@@ -33,7 +33,7 @@ class H1ServerConn final : public ServerConnection,
   void send_head(H1Exchange* ex, int status, Headers headers, Exchange::DoneCb done);
   void send_chunk(H1Exchange* ex, Payload chunk, Exchange::DoneCb done);
   void send_file(H1Exchange* ex, int status, Headers headers, std::shared_ptr<FileBody> file, Exchange::DoneCb done);
-  bool can_send_file() const noexcept { return FileBody::supported() && !tls_; }
+  bool can_send_file() const noexcept { return FileBody::supported() && !tls_ && !t_->is_memory(); }
   const std::shared_ptr<FileWorkers>& file_workers() const noexcept { return core_->file_workers; }
   // Close the connection unless the file was sent completely.
   void abort_file(const std::weak_ptr<FileBody>& file);

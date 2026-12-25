@@ -256,9 +256,9 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   std::unique_ptr<ws::Inflater> inflater_;
 
   // Unset after release_io().
-  std::optional<asio::steady_timer> ping_timer_;
-  std::optional<asio::steady_timer> close_timer_;
-  std::optional<asio::steady_timer> write_timer_;
+  std::optional<Timer> ping_timer_;
+  std::optional<Timer> close_timer_;
+  std::optional<Timer> write_timer_;
   bool awaiting_pong_ = false;  // a keepalive ping is due an answer, or still queued
   bool ping_queued_ = false;    // it waits in outq_: no pong can answer it yet
   std::vector<std::function<void()>> on_close_;

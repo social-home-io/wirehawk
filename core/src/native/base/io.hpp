@@ -9,18 +9,33 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
+#include <unordered_map>
 #include <vector>
+
+#include "base/common.hpp"
 
 namespace wh {
 
 // One event loop running on one OS thread. Every connection lives on exactly
 // one IoThread, so protocol state needs no locking.
+class Timer;
+
 class IoThread {
  public:
   IoThread();
+  // A manual loop: one without a thread of its own, for an application that
+  // runs its own event loop and wants connections served on that thread.
+  // Nothing of it runs but between enter() and leave(), on the thread that
+  // entered. `wake` asks for an enter(), pump(), leave() soon: tasks, ready
+  // handlers or an earlier next_timer() wait. It is called from any thread,
+  // also once the loop is stopped, and never with a lock of this class held.
+  using Wake = std::function<void()>;
+  explicit IoThread(Wake wake);
   ~IoThread();
   IoThread(const IoThread&) = delete;
   IoThread& operator=(const IoThread&) = delete;
@@ -31,6 +46,7 @@ class IoThread {
   // Thread-safe: run `fn` on this I/O thread. Submissions made while the
   // thread is busy are coalesced into a single wakeup. If it throws (out of
   // memory), `fn` is gone and never runs; later submissions are not affected.
+  // A manual loop that stop() has emptied destroys `fn` here, unrun.
   void submit(std::function<void()> fn);
   // submit(), unless the loop was told to stop: then `fn` is destroyed here,
   // unrun, and the result is false. For a task that owns the engine (in the
@@ -39,9 +55,72 @@ class IoThread {
   bool try_submit(std::function<void()> fn);
   // Relaxed is enough: only the I/O thread itself can observe its own id
   // (any other thread sees the default id or the I/O thread's, never its own).
+  // A manual loop: between enter() and leave(), on the thread that entered.
   bool in_thread() const noexcept { return std::this_thread::get_id() == thread_id_.load(std::memory_order_relaxed); }
 
   void start();
+
+  // ---- A manual loop only.
+  bool manual() const noexcept { return manual_; }
+  // The calling thread serves the loop until leave(). false, and nothing was
+  // entered: the loop is stopped, another thread serves it right now, or
+  // this one does already. Never waits.
+  bool enter();
+  // enter() that waits for the thread which serves the loop to leave: for
+  // whoever ends the loop from another thread. The caller holds no lock that
+  // the serving thread may wait for.
+  bool enter_wait();
+  // Between enter() and leave(): run the submitted tasks until none is left,
+  // and the timers that are due. Not the io_context: nothing may start an
+  // operation on it. Bounded: what then still waits gets a wake() from leave().
+  void pump();
+  // Submitted tasks wait for pump(). Thread-safe.
+  bool has_tasks();
+  void leave();
+  // When the earliest timer (wh::Timer) of the loop is due; time_point::max()
+  // if there is none. Whoever attached the loop serves it then. Thread-safe.
+  Clock::time_point next_timer() const noexcept {
+    return Clock::time_point(Clock::duration(next_timer_.load(std::memory_order_acquire)));
+  }
+
+  // What a Timer of a manual loop waits with: the loop owns the handler.
+  struct Wait {
+    Timer* timer;
+    std::function<void(const asio::error_code&)> handler;
+  };
+  using Waits = std::multimap<Clock::time_point, Wait>;
+
+  // The parked of a loop. Shared with their tickets: a ticket is given back
+  // without the loop, which may be gone by then.
+  struct Parked {
+    std::mutex mu;
+    std::unordered_map<uint64_t, std::function<void()>> drops;
+    uint64_t next = 1;
+    bool dropped = false;  // stop() ran them
+  };
+  class Ticket {
+   public:
+    Ticket() = default;
+    explicit operator bool() const noexcept { return id_ != 0; }
+    // The `drop` it stands for is not called any more. From any thread; idempotent.
+    void release() noexcept;
+
+   private:
+    friend class IoThread;
+    std::shared_ptr<Parked> list_;
+    uint64_t id_ = 0;
+  };
+  // For an object that keeps callbacks of its own which a stopped loop will
+  // never run (as the io_context keeps those of a socket): `drop` is called
+  // once when stop() has ended the loop, on the stopping thread, unless the
+  // ticket was released first. Thread-safe. An empty ticket: the loop is
+  // stopped, `drop` was not kept.
+  Ticket park(std::function<void()> drop);
+
+  bool stopped() const noexcept { return stopped_.load(std::memory_order_acquire); }
+
+  // A manual loop: waits for the thread that serves it to leave. From that
+  // thread itself, its leave() does what is left to do.
   void stop();
   // Stop the loop and join the thread without dropping queued tasks (they
   // may own objects that must be released elsewhere, see Engine teardown).
@@ -50,9 +129,19 @@ class IoThread {
   void abandon();
 
  private:
+  friend class Timer;
   void drain();
   void refuse_tasks();
-  void enqueue(std::function<void()>& fn);  // with mu_ held; takes `fn` unless it throws
+  // With mu_ held; takes `fn` unless it throws. True: a manual loop needs its wake().
+  bool enqueue(std::function<void()>& fn);
+  void drop_all();  // the end of stop(): queued tasks and the parked
+  bool entered();   // enter(), with serve_mu_ held
+  // wh::Timer of a manual loop.
+  void timer_wait(Timer& timer, std::function<void(const asio::error_code&)> handler);
+  size_t timer_cancel(Timer& timer);
+  void run_timers();   // inside pump(): those that are due
+  void drop_timers();  // destroys every handler that waits, uncalled
+  bool timers_due() const noexcept;
 
   asio::io_context ctx_;
   asio::executor_work_guard<asio::io_context::executor_type> guard_;
@@ -64,6 +153,81 @@ class IoThread {
   std::vector<std::function<void()>> running_;
   bool scheduled_ = false;
   bool refusing_ = false;  // the loop was told to stop, see try_submit()
+  const std::shared_ptr<Parked> parked_ = std::make_shared<Parked>();
+  bool dropped_ = false;           // under mu_: stop() dropped the queued tasks
+  bool drop_at_leave_ = false;     // stop() came from the thread that serves the loop
+  std::atomic<bool> stopped_{false};
+  // A manual loop.
+  const bool manual_ = false;
+  const Wake wake_;
+  std::mutex serve_mu_;  // held from enter() to leave()
+  bool pumping_ = false;  // the serving thread's
+  // Its timers that wait, with their handlers: see Timer.
+  std::mutex timers_mu_;
+  Waits waits_;
+  bool timers_dropped_ = false;  // stop() destroyed the handlers: none is kept any more
+  std::atomic<Clock::rep> next_timer_{Clock::time_point::max().time_since_epoch().count()};
+};
+
+// asio::steady_timer for everything that may live on a manual loop (all of
+// the server side), with its interface. On an I/O thread it is one, and
+// costs a branch. A manual loop keeps the waiting handlers itself: its pump()
+// runs those that are due, and its stop() destroys the rest, with what they
+// hold, as it does with queued tasks (an io_context would keep them until it
+// is destroyed, and with them the connections of a loop that is long gone).
+// As with asio, one timer is not used from two threads at once, and a
+// cancelled handler runs later with operation_aborted. One wait at a time: a
+// second async_wait() cancels the first.
+class Timer {
+ public:
+  using Handler = std::function<void(const asio::error_code&)>;
+
+  explicit Timer(IoThread& io) : io_(io) {
+    if (!io.manual()) timer_.emplace(io.context());
+  }
+  template <class Rep, class Per>
+  Timer(IoThread& io, std::chrono::duration<Rep, Per> after) : Timer(io) {
+    expires_after(after);
+  }
+  ~Timer() {
+    if (!timer_) io_.timer_cancel(*this);
+  }
+  Timer(const Timer&) = delete;
+  Timer& operator=(const Timer&) = delete;
+
+  template <class Rep, class Per>
+  size_t expires_after(std::chrono::duration<Rep, Per> d) {
+    if (timer_) return timer_->expires_after(d);
+    return expires_at(Clock::now() + std::chrono::duration_cast<Clock::duration>(d));
+  }
+  size_t expires_at(Clock::time_point at) {
+    if (timer_) return timer_->expires_at(at);
+    const size_t n = io_.timer_cancel(*this);
+    at_ = at;
+    return n;
+  }
+  size_t cancel() { return timer_ ? timer_->cancel() : io_.timer_cancel(*this); }
+  Clock::time_point expiry() const { return timer_ ? timer_->expiry() : at_; }
+  template <class H>
+  void async_wait(H&& h) {
+    if (timer_) return timer_->async_wait(std::forward<H>(h));
+    if constexpr (std::is_copy_constructible_v<std::decay_t<H>>) {
+      io_.timer_wait(*this, Handler(std::forward<H>(h)));
+    } else {
+      io_.timer_wait(*this, [p = std::make_shared<std::decay_t<H>>(std::forward<H>(h))](const asio::error_code& ec) {
+        (*p)(ec);
+      });
+    }
+  }
+
+ private:
+  friend class IoThread;
+  IoThread& io_;
+  std::optional<asio::steady_timer> timer_;  // on an I/O thread
+  // On a manual loop.
+  Clock::time_point at_{};
+  IoThread::Waits::iterator wait_;  // under the loop's timers_mu_, as waiting_
+  bool waiting_ = false;
 };
 
 class Engine : public std::enable_shared_from_this<Engine> {
@@ -80,6 +244,14 @@ class Engine : public std::enable_shared_from_this<Engine> {
 
   IoThread& next() noexcept;
   IoThread& at(size_t i) noexcept { return *threads_[i % threads_.size()]; }
+  // A manual loop (IoThread(Wake)) that the engine owns like its threads and
+  // stops with them, unless the caller has stopped it before: never among
+  // next() and at(). It lives as long as the engine, because what was served
+  // on it refers to it for as long as anything holds on to that.
+  IoThread& add_manual(IoThread::Wake wake);
+  // Counts the fork() children this process descends from since the library
+  // was loaded: what was set up under another value belongs to a parent.
+  static unsigned fork_generation() noexcept;
   size_t size() const noexcept { return threads_.size(); }
   // Stop the loops, join the threads and drop queued tasks. Idempotent.
   void stop();
@@ -113,7 +285,10 @@ class Engine : public std::enable_shared_from_this<Engine> {
   static void after_fork_child() noexcept;
 
  private:
+  std::vector<IoThread*> manual_loops() const;
   std::vector<std::unique_ptr<IoThread>> threads_;
+  mutable std::mutex manual_mu_;
+  std::vector<std::unique_ptr<IoThread>> manual_;  // under manual_mu_
   const long pid_;
   std::atomic<size_t> rr_{0};
   std::atomic<bool> stopped_{false};
@@ -146,6 +321,9 @@ class CompletionQueue {
   int fd() const noexcept { return read_fd_; }
   void set_signal(std::function<void()> fn);
   void close();
+  // The consumer promises a take() soon, whatever happens: until then a
+  // push() need not wake it, and costs no system call.
+  void expect_take();
 
  private:
   void write_fd() noexcept;  // mu_ held

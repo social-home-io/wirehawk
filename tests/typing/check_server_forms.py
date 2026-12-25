@@ -8,7 +8,7 @@ annotations that accept either form.
 from __future__ import annotations
 
 import socket
-from asyncio import AbstractEventLoop
+from asyncio import AbstractEventLoop, Protocol, get_running_loop
 from collections.abc import Callable, Mapping
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
 from pathlib import Path
@@ -30,7 +30,9 @@ from wirehawk.testing import (
 from wirehawk.tls import TLSConfig
 from wirehawk.web import (
     AdoptedListenConfig,
+    AdoptedStream,
     Application,
+    AsyncAdoptedStream,
     AsyncBanMiddleware,
     AsyncBodyPartReader,
     AsyncBodyReader,
@@ -59,6 +61,7 @@ from wirehawk.web import (
     Response,
     Server,
     StreamResponse,
+    SyncAdoptedStream,
     SyncBanMiddleware,
     SyncBodyPartReader,
     SyncBodyReader,
@@ -328,6 +331,28 @@ async def async_server() -> None:
     await server.adopt_connection(cloud, theirs, "203.0.113.7")  # type: ignore[call-arg]
     await server.adopt_connection(cloud, theirs.fileno(), remote_address="203.0.113.7")  # type: ignore[arg-type]
     await server.adopt_connection(cloud, theirs, remote_address=b"203.0.113.7")  # type: ignore[arg-type]
+    stream = await server.adopt_stream(cloud, remote_address="203.0.113.7")
+    assert_type(stream, AsyncAdoptedStream)
+    assert_type(await server.adopt_stream(cloud, remote_address=IPv6Address("2001:db8::7")), AsyncAdoptedStream)
+    await server.adopt_stream(cloud)  # type: ignore[call-arg]
+    await server.adopt_stream(cloud, "203.0.113.7")  # type: ignore[call-arg]
+    await server.adopt_stream("cloud", remote_address="203.0.113.7")  # type: ignore[arg-type]
+    # An asyncio.Protocol like any other: the event loop connects it to a transport.
+    protocol: Protocol = stream
+    transport, connected = await get_running_loop().create_connection(lambda: stream, sock=ours)
+    assert_type(connected, AsyncAdoptedStream)
+    stream.connection_made(transport)
+    assert_type(stream.data_received(b"GET / HTTP/1.1\r\n\r\n"), None)
+    assert_type(stream.eof_received(), bool)
+    assert_type(stream.connection_lost(None), None)
+    stream.read()  # type: ignore[attr-defined]
+    stream.write(b"")  # type: ignore[attr-defined]
+    either: AdoptedStream = stream
+    assert_type(either.listener, Listener)
+    assert_type(either.remote_address, str)
+    assert_type(either.closed, bool)
+    either.closed = True  # type: ignore[misc]
+    del protocol
     assert_type(await server.stop_adopted_listener(cloud, grace=1.5), None)
     server.stop_adopted_listener(cloud)  # type: ignore[unused-coroutine]
     await server.start_adopted_listener("cloud")  # type: ignore[arg-type]
@@ -357,6 +382,27 @@ def sync_server() -> None:
     server.adopt_connection(cloud, theirs)  # type: ignore[call-arg]
     server.adopt_connection(cloud, theirs, "203.0.113.7")  # type: ignore[call-arg]
     server.adopt_connection(cloud, theirs.fileno(), remote_address="203.0.113.7")  # type: ignore[arg-type]
+    stream = server.adopt_stream(cloud, remote_address="203.0.113.7")
+    assert_type(stream, SyncAdoptedStream)
+    assert_type(server.adopt_stream(cloud, remote_address=IPv4Address("203.0.113.7")), SyncAdoptedStream)
+    server.adopt_stream(cloud)  # type: ignore[call-arg]
+    server.adopt_stream(cloud, "203.0.113.7")  # type: ignore[call-arg]
+    with stream as entered:
+        assert_type(entered, SyncAdoptedStream)
+        assert_type(stream.write(b"GET / HTTP/1.1\r\n\r\n"), None)
+        stream.write(bytearray(b"x"))
+        stream.write(memoryview(b"x"))
+        stream.write("x")  # type: ignore[arg-type]
+        assert_type(stream.write_eof(), None)
+        assert_type(stream.read(), bytes)
+        stream.read(4096)  # type: ignore[call-arg]
+        assert_type(stream.close(), None)
+    stream.data_received(b"")  # type: ignore[attr-defined]
+    sync_protocol: Protocol = stream  # type: ignore[assignment]
+    either: AdoptedStream = stream
+    assert_type(either.listener, Listener)
+    assert_type(either.closed, bool)
+    del sync_protocol
     assert_type(server.stop_adopted_listener(cloud, grace=1.5), None)
     server.stop_adopted_listener("cloud")  # type: ignore[arg-type]
     server.start_adopted_listener(UnixListenConfig(path="/run/app.sock"))  # type: ignore[arg-type]

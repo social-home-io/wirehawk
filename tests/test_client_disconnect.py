@@ -35,6 +35,7 @@ from wirehawk.web import (
     AdoptedListenConfig,
     Application,
     AsyncRequest,
+    AsyncServer,
     AsyncStreamResponse,
     ClientDisconnect,
     EventSourceResponse,
@@ -42,6 +43,7 @@ from wirehawk.web import (
     FileResponse,
     HardenedServerConfig,
     HTTPRequestEntityTooLarge,
+    ListenConfig,
     ProxyResponse,
     Request,
     Response,
@@ -461,6 +463,94 @@ def test_adopted_listener(serve, pki, stop, cause):
             assert probe.cancelled.wait(SOON)
         assert probe.cancel_message == cause
         assert settled(srv)
+
+
+@pytest.mark.parametrize(
+    ("end", "cause"),
+    [("close", "client disconnected"), ("eof", "client disconnected"), ("stop", "listener stopped")],
+)
+def test_sync_adopted_stream(serve, pki, end, cause):
+    """The same without a socket: the application tells what its peer did."""
+    probe = Probe()
+    with start(serve, pki, make_app(probe, CANCEL)) as srv:
+        listener = srv.server.start_adopted_listener(AdoptedListenConfig(name="cloud"))
+        with srv.server.adopt_stream(listener, remote_address="203.0.113.7") as stream:
+            stream.write(_h1_request("/async"))
+            assert probe.entered.wait(5)
+            if end == "close":
+                stream.close()
+            elif end == "eof":
+                stream.write_eof()
+            else:
+                srv.server.stop_adopted_listener(listener, grace=0.05)
+            assert probe.cancelled.wait(SOON)
+        assert probe.cancel_message == cause
+        assert settled(srv)
+
+
+@pytest.mark.parametrize("entered", [True, False], ids=["running", "not-started"])
+@pytest.mark.parametrize(
+    ("end", "cause"),
+    [("lost", "client disconnected"), ("eof", "client disconnected"), ("stop", "listener stopped")],
+)
+def test_async_adopted_stream(end, cause, entered):
+    """Handler and connection share one thread here, also if the peer leaves before the handler began."""
+    probe = Probe()
+
+    async def main() -> None:
+        listen = (ListenConfig(host="127.0.0.1", port=0),)
+        server = AsyncServer(make_app(probe, CANCEL), config(CANCEL, listen=listen))
+        await server.start()
+        try:
+            listener = await server.start_adopted_listener(AdoptedListenConfig(name="cloud"))
+            stream = await server.adopt_stream(listener, remote_address="203.0.113.7")
+            stream.connection_made(_Discard())
+            stream.data_received(_h1_request("/async"))
+            if entered:
+                await _set(probe.entered)
+            if end == "lost":
+                stream.connection_lost(None)
+            elif end == "eof":
+                stream.eof_received()
+            else:
+                await server.stop_adopted_listener(listener, grace=0.0)
+            await _set(probe.cancelled) if entered else await asyncio.sleep(0.3)
+            assert not server._dispatcher.tasks
+            assert not server._dispatcher.cancellable.tasks
+            stream.connection_lost(None)
+        finally:
+            await server.stop()
+
+    asyncio.run(main())
+    assert not probe.finished.is_set()
+    assert probe.cancelled.is_set() == probe.entered.is_set()
+    if entered:
+        assert probe.cancel_message == cause
+
+
+class _Discard(asyncio.Transport):
+    """A peer that takes everything."""
+
+    def write(self, data: bytes) -> None:  # type: ignore[override]
+        pass
+
+    def pause_reading(self) -> None:
+        pass
+
+    def resume_reading(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+    def abort(self) -> None:
+        pass
+
+
+async def _set(event: threading.Event) -> None:
+    async with asyncio.timeout(SOON):
+        while not event.is_set():
+            await asyncio.sleep(0.005)
 
 
 def test_request_without_a_route_is_not_cancelled(serve, pki, caplog):

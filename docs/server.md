@@ -707,9 +707,11 @@ could listen on: the channels of a tunnel that multiplexes many clients over
 one connection, or sockets that another part of the program accepted. An
 *adopted listener* serves them. It has no socket and no accept loop of its
 own: the application hands it connected stream sockets, one per connection,
-each with the address that stands for its peer. Everything else is as on TCP:
-the same application, middlewares, limits and timeouts, HTTP/1.1, HTTP/2 and
-WebSockets, and optionally TLS that the server ends on the adopted socket.
+each with the address that stands for its peer, or, for bytes that are in
+the process already, [streams without a socket](adopted-streams). Everything
+else is as on TCP: the same application, middlewares, limits and timeouts,
+HTTP/1.1, HTTP/2 and WebSockets, and optionally TLS that the server ends on
+the adopted socket.
 
 ::::{tab-set}
 
@@ -801,8 +803,10 @@ The three methods work the same in both forms and both execution modes.
 | `tls` | `None` | A `TLSConfig` with a certificate: the server ends TLS on the adopted sockets. `None`: they carry plaintext HTTP. |
 
 **Bridging a channel.** A channel that is not a socket, such as a queue of
-byte chunks, is bridged with a `socket.socketpair()`: the server gets one
-end, and a small pump copies between the channel and the other end. This one
+byte chunks, is either handed over as an [adopted stream](adopted-streams),
+without a socket, or bridged with a `socket.socketpair()`: the server gets one
+end, and a small pump copies between the channel and the other end
+([which to choose](streams-or-sockets)). This pump
 is for a channel with `await channel.read()` (`b""` at its end),
 `await channel.write(data)` and the client's `ip_address`:
 
@@ -935,6 +939,241 @@ the entire grace period.
 - The async server reads the certificate files in a worker thread.
   Cancelling the start waits for that and closes the new listener before
   returning control to the caller.
+
+(adopted-streams)=
+### Adopted streams
+
+Where the bytes of a peer are in the process already, for instance in the
+frames of a tunnel that carries many clients over one connection,
+`adopt_stream()` serves them without a socket in between. It belongs to an
+adopted listener as `adopt_connection()` does and takes the same
+`remote_address`. In place of a socket, the application gets an object that
+stands for the connection and passes the bytes through it. Everything in
+[adopted connections](adopted-listeners) about the peer's address, the
+listener, TLS, the limits and stopping holds for streams too; what differs is
+said here.
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+`await server.adopt_stream(listener, remote_address=...)` returns an
+`AsyncAdoptedStream`. It is an
+[`asyncio.Protocol`](https://docs.python.org/3/library/asyncio-protocol.html):
+connect it to the transport that carries the peer's bytes, as you would any
+protocol.
+
+```python
+import asyncio
+
+from wirehawk.web import AsyncServer, Listener
+
+
+class ChannelTransport(asyncio.Transport):
+    """The server's view of one channel of a tunnel."""
+
+    def __init__(self, channel, stream) -> None:
+        super().__init__()
+        self._channel = channel
+        self._stream = stream
+
+    def write(self, data: bytes) -> None:
+        self._channel.send(data)  # must not block; see pause_writing() below
+
+    def pause_reading(self) -> None:
+        self._channel.hold()  # the server has enough input for now
+
+    def resume_reading(self) -> None:
+        self._channel.release()
+
+    def close(self) -> None:
+        self._channel.close()  # the server is done with the connection
+        asyncio.get_running_loop().call_soon(self._stream.connection_lost, None)
+
+    def abort(self) -> None:
+        self._channel.reset()  # the peer must not take what it got for a whole response
+        asyncio.get_running_loop().call_soon(self._stream.connection_lost, None)
+
+
+async def serve_channel(server: AsyncServer, cloud: Listener, channel) -> None:
+    stream = await server.adopt_stream(cloud, remote_address=channel.ip_address)
+    stream.connection_made(ChannelTransport(channel, stream))
+    channel.on_data = stream.data_received  # bytes from the peer
+    channel.on_end = stream.eof_received  # the peer sends no more
+    channel.on_full = stream.pause_writing  # the channel cannot take more output
+    channel.on_drained = stream.resume_writing
+    channel.on_lost = lambda: stream.connection_lost(None)
+```
+
+If the bytes already arrive through an asyncio transport, there is nothing to
+write: `await loop.create_connection(lambda: stream, sock=sock)`, or any other
+call that takes a protocol factory, connects the two.
+
+| The application calls | |
+|---|---|
+| `connection_made(transport)` | Once, first. The server serves the connection from here on. |
+| `data_received(data)` | Bytes from the peer. The requests they complete are dispatched before it returns. |
+| `eof_received()` | The peer sends no more. Returns `True`: the transport stays open for the response. |
+| `pause_writing()`, `resume_writing()` | The transport cannot take more output, or can again. While paused, the server writes nothing and its [write timeout](timeouts) runs. |
+| `connection_lost(exc)` | The connection is gone, from either side. Call it after the server's `close()` or `abort()` too, as asyncio's transports do. |
+
+| The server calls | |
+|---|---|
+| `transport.write(data)` | Bytes for the peer, in order. |
+| `transport.pause_reading()`, `resume_reading()` | It has enough input that its handler has not read, or wants more again. Stop calling `data_received()` in between. |
+| `transport.close()` | It is done with the connection: the response is out, a timeout ended it, a limit refused it, or the listener or the server stopped. |
+| `transport.abort()` | It gave up a response whose end only the end of the connection marks (HTTP/1.0 without `Content-Length`): the peer must see a reset, not an end. Also for connections that are still open when the server has stopped. |
+
+Every one of these calls, in both directions, happens on the thread of the
+event loop that awaited `adopt_stream()`. The connection is served on that
+thread: TLS, HTTP parsing and WebSocket framing run inside
+`data_received()`, and a small request costs no thread switch and no system
+call. The handlers run where they always do: `async def` handlers on the
+server's event loop, plain ones and those of the `THREADED` mode on worker
+threads. Several event loops may adopt streams of one server, each for its
+own.
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+`server.adopt_stream(listener, remote_address=...)` returns a
+`SyncAdoptedStream`, connected. One thread writes what the peer sent, another
+reads what the peer shall get:
+
+```python
+import threading
+
+from wirehawk.web import Listener, SyncServer
+
+
+def serve_channel(server: SyncServer, cloud: Listener, channel) -> None:
+    with server.adopt_stream(cloud, remote_address=channel.ip_address) as stream:
+
+        def to_server() -> None:
+            try:
+                while data := channel.read():  # b"": the peer sends no more
+                    stream.write(data)  # waits while the server has enough
+                stream.write_eof()  # the server may still answer
+            except BrokenPipeError:
+                pass  # the connection has ended
+
+        threading.Thread(target=to_server, daemon=True).start()
+        try:
+            while data := stream.read():  # b"": the server closed the connection
+                channel.write(data)
+        except ConnectionResetError:
+            channel.reset()  # the peer must not take what it got for a whole response
+```
+
+| `SyncAdoptedStream` | |
+|---|---|
+| `write(data)` | Bytes from the peer (`bytes`, `bytearray` or `memoryview`). Waits while about 256 KiB wait for the handler to read them. `BrokenPipeError` once the connection has ended. |
+| `write_eof()` | The peer sends no more; the response is still read. |
+| `read()` | Waits for the next bytes for the peer and returns all there are. `b""` once the connection has ended and everything was read. `ConnectionResetError` in place of that if the server gave up a response whose end only the end of the connection marks. |
+| `close()` | The peer is gone. Ends the connection and releases a `read()` or `write()` that waits in another thread. Leaving the `with` block calls it. |
+
+`read()` and `write()` have no timeout argument, like the other blocking
+calls of the server side: the server's own
+[timeouts](timeouts) end a connection that makes no progress, and `close()`
+from another thread, `stop_adopted_listener()` and `stop()` release both
+calls at once. One thread may read while another writes; two threads must not
+read at once, nor write at once. While about 256 KiB wait to be read, the
+server stops writing and its write timeout runs, as for a socket whose peer
+does not read. The connection is served on an I/O thread of the server, in
+both execution modes.
+
+:::
+::::
+
+Both classes derive from `AdoptedStream`, which has what does not depend on
+the form: `listener`, `remote_address` and `closed` (true once the connection
+has ended or was refused). Use it in annotations that take either.
+
+(adopted-stream-forms)=
+**Why the two forms differ.** Elsewhere in wirehawk the async and the sync
+class of a pair have the same methods, awaited in one and blocking in the
+other. Here they do not, on purpose. The async form is driven by a
+transport, and asyncio has defined that contract: a protocol with
+`data_received()`, `pause_writing()` and the rest. An `AsyncAdoptedStream`
+that follows it works with every transport that exists, and none of its
+methods is awaited, because the event loop calls them. Blocking code has no
+such contract; a pair of blocking calls is its natural shape, and they would
+be wrong on an event loop. The arguments of `adopt_stream()`, the limits, the
+errors and what the server does with the connection are the same in both.
+
+(streams-or-sockets)=
+**Streams or sockets.** Both serve the same requests in the same way. Choose
+by where the bytes are and where the work should run:
+
+| | `adopt_stream()` | `adopt_connection()` |
+|---|---|---|
+| The peer's bytes | In the process: a tunnel's frames, another protocol's payload | In a socket that the application accepted |
+| Async form: where TLS and HTTP run | On the event loop that feeds the stream | On the server's I/O threads |
+| Cost of a small request | No system call, no thread switch | Two socket writes, two reads and two wakeups more |
+| Many busy connections, TLS, big bodies | Share the one thread of the event loop | Spread over the I/O threads, in parallel with the event loop |
+| File responses | Read by the server's file threads, copied through the transport | `sendfile` on plaintext sockets |
+| Backpressure | `pause_reading()` / `pause_writing()`, or blocking `read()` / `write()` | The socket buffers |
+
+For an `asyncio` application that takes bytes off a tunnel, the stream is the
+shorter path, and the more so the smaller the requests are: see the
+[measurements](adopted-stream-performance). Where one event loop would not
+keep up with the encryption or the parsing of all connections, a socket pair
+moves that work to the I/O threads. In blocking code the stream saves the
+socket pair and its descriptors, not time: a `SyncAdoptedStream` is served by
+an I/O thread either way, and for big bodies a socket pair is faster. A file
+descriptor per connection matters at some point too: a stream has none.
+
+**What is the same, and what is not.**
+
+- *Limits.* A stream counts for `max_connections` and
+  `max_connections_per_client` like an adopted socket. The async form counts
+  from `connection_made()` on, and a stream that is never connected takes
+  nothing; the sync form counts from `adopt_stream()` on. A refused
+  connection is closed at once: `transport.close()` inside
+  `connection_made()`, or a `SyncAdoptedStream` that has ended already
+  (`closed` is true, `read()` returns `b""`).
+- *TLS.* With `AdoptedListenConfig(tls=...)` the server ends TLS on the
+  stream: the bytes that pass through it are the TLS records.
+- *Files.* `FileResponse` and static files are read by the server's file
+  threads, never on the event loop. `sendfile` needs a socket.
+- *HTTP/3.* None, and no `Alt-Svc` header, as for every adopted connection.
+- *Stopping.* `stop_adopted_listener()` and `stop()` treat streams like
+  sockets: idle ones close at once, requests get the grace period. For a
+  stream "closed" means `transport.close()`, or a `read()` that returns
+  `b""`. An `adopt_stream()` that races with a stop either raises
+  `RuntimeError` or returns a stream that the server closes.
+- *Ownership.* The application owns the transport or the channel, and the
+  server only asks it to close. Dropping a stream without `connection_lost()`
+  or `close()` leaks nothing in the process, but the server keeps the
+  connection until one of its timeouts ends it: tell it.
+
+**The event loop of an async stream.** The event loop that awaited
+`adopt_stream()` serves the stream, and the server arms one timer of that
+loop for the earliest of its timeouts; a server without connections does not
+wake the loop. When the server stops, connections that are still open are
+aborted (`transport.abort()`), and whatever the application calls on their
+streams afterwards is ignored. Stop the server before you close an event
+loop that served streams. If a loop is closed without that, the server
+notices at the next `adopt_stream()` or when it stops: it gives up that
+loop's connections, frees their slots, and their handlers' responses go
+nowhere. After `fork()`, the child's copies of both kinds of stream do
+nothing: the server that served them is in the parent.
+
+**Limits.**
+
+- A running server and a running adopted listener, as for
+  `adopt_connection()`: `RuntimeError` otherwise.
+- `AsyncAdoptedStream.connection_made()` raises `RuntimeError` on another
+  thread or event loop than the one that awaited `adopt_stream()`, and when
+  it is called twice. `data_received()` before it raises too.
+- `data_received()` takes `bytes`, as asyncio's transports give it.
+- The transport's `write()` must not block and must accept `bytes`. If it
+  raises, the error goes to `sys.unraisablehook` and the connection is
+  over: the transport's `abort()` is called and nothing is written any more,
+  because the peer could not tell that a part is missing.
 
 ## Running the server
 

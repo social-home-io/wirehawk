@@ -83,7 +83,7 @@ class FilePump : public std::enable_shared_from_this<FilePump> {
 
   // Not at once: the caller is still busy with the exchange.
   void fail_later(const char* why) {
-    asio::post(ex_->io().context(), [self = shared_from_this(), why] {
+    ex_->io().submit([self = shared_from_this(), why] {
       self->reading_ = false;
       self->fail(Error::make(ErrorKind::internal, why));
     });

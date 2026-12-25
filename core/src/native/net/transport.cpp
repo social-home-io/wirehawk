@@ -104,7 +104,7 @@ void TlsTransport::handshake(asio::ssl::stream_base::handshake_type type,
 
 void TlsTransport::shutdown(std::function<void()> done) {
   auto self = std::static_pointer_cast<TlsTransport>(shared_from_this());
-  auto timer = std::make_shared<asio::steady_timer>(io_.context());
+  auto timer = std::make_shared<Timer>(io_);
   timer->expires_after(std::chrono::seconds(2));
   timer->async_wait([self](const asio::error_code& ec) {
     if (!ec) self->close();

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import re
 from collections.abc import AsyncIterator
@@ -33,6 +34,7 @@ _REQUIRED = {
         "BodyReader",
         "MultipartReader",
         "BodyPartReader",
+        "AdoptedStream",
     },
     websocket: {"WebSocket"},
     testing: {"TestClient", "TestServer"},
@@ -47,6 +49,19 @@ _INTERNAL_CONSTRUCTORS = {
     web.BodyReader,
     web.BodyPartReader,
     web.MultipartReader,  # Bound to the incoming request.
+    web.AdoptedStream,  # Server.adopt_stream() of each form returns it.
+}
+
+# Pairs whose async form is an asyncio.Protocol: the event loop's transport
+# drives it with the callbacks that asyncio defines, so its method names are
+# the standard library's and none of them is awaited, while the sync form
+# blocks in calls of its own (docs/server.md, "Why the two forms differ").
+# Both sets are pinned: a method that is added to either form needs a review.
+_CALLBACK_FORMS: dict[type, tuple[set[str], set[str]]] = {
+    web.AdoptedStream: (
+        {"connection_made", "data_received", "eof_received", "pause_writing", "resume_writing", "connection_lost"},
+        {"read", "write", "write_eof", "close", "__enter__", "__exit__"},
+    ),
 }
 
 # Application is shared across execution modes. The server drives these lifecycle hooks.
@@ -171,6 +186,7 @@ def test_exemption_classes() -> None:
         assert name in {base.__name__ for base in bases}, f"unknown immediate helper class {name}"
     for base in _BASE_COROUTINES:
         assert base in bases, f"unknown base coroutine class {base.__name__}"
+    assert bases >= set(_CALLBACK_FORMS)
 
 
 def test_async_fixture_names() -> None:
@@ -212,6 +228,16 @@ def test_public_pair(module: ModuleType, name: str) -> None:
 
     base_names = set(dir(base))
     am, sm = _public_names(ac), _public_names(sc)
+    if base in _CALLBACK_FORMS:
+        protocols = set(_PROTOCOLS) | set(_PROTOCOLS.values())
+        for cls, names, expected in zip((ac, sc), (am, sm), _CALLBACK_FORMS[base], strict=True):
+            own = {key for key in names - _public_names(base) if not key.startswith("__") or key in protocols}
+            assert own == expected, f"{cls.__name__}: {sorted(own ^ expected)} differ from the pinned methods"
+            for key in own:
+                assert key not in base_names, f"{name}.{key} is form-specific and must not be on the base"
+                assert not _is_async(getattr(cls, key)), f"{cls.__name__}.{key} is a callback or blocks: no coroutine"
+        assert issubclass(ac, asyncio.Protocol) and not issubclass(sc, asyncio.Protocol)
+        return
     if base is web.Request:
         # Request disables sequence iteration despite supporting __getitem__.
         for cls, names in ((ac, am), (sc, sm)):
@@ -274,6 +300,7 @@ def test_public_pair(module: ModuleType, name: str) -> None:
         (testing.TestServer, (web.Application(),)),
         (testing.TestClient, (web.Application(),)),
         (websocket.WebSocket, (None,)),  # Guard runs before accessing the native socket.
+        (web.AdoptedStream, (None, "203.0.113.7")),  # Guard runs before the listener is used.
     ],
 )
 def test_base_requires_form(base: type, args: tuple[Any, ...]) -> None:

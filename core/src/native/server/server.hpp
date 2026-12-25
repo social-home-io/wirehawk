@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "base/io.hpp"
+#include "net/memory_transport.hpp"
 #include "net/transport.hpp"
 #include "server/client_limit.hpp"
 #include "server/config.hpp"
@@ -84,6 +85,13 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   // drains or is gone.
   [[nodiscard]] bool add(const std::shared_ptr<ServerConnection>& c, ConnectionSlots slots, bool always = false);
   void remove(uint64_t id);
+  // A loop that its owner serves (IoThread::enter) ends while the server
+  // goes on. From the thread that serves it, before it stops the loop:
+  // every connection of the loop is closed as stop() without a grace period
+  // closes it. One that waited for its handler lets go of the exchange, which
+  // would otherwise keep it, its slots and this object for ever: a stopped
+  // loop runs nothing that could end it.
+  void forsake(const IoThread& loop);
   // Let `c` answer for the registered connection `id` (an HTTP/1.1
   // connection that became a WebSocket). No-op if `id` is gone.
   void replace(uint64_t id, const std::shared_ptr<ServerConnection>& c);
@@ -134,10 +142,15 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   // tells). With `tls` the server side of a TLS handshake comes first.
   void serve_fd(IoThread& io, int fd, ListenerRef listener, std::optional<tcp::endpoint> peer,
                 std::shared_ptr<TlsContext> tls, ConnectionSlots slots);
+  // The same for a connection without a socket that the adopted listener of
+  // `t` (set_listener) was given; on the I/O thread of `t`.
+  void serve_memory(std::shared_ptr<MemoryTransport> t, ConnectionSlots slots);
 
  private:
   // The TLS handshake, bounded by ServerTimeouts::tls_handshake, then HTTP/2 or HTTP/1.1 as ALPN says.
-  void serve_tls(std::shared_ptr<TlsTransport> t, ConnectionSlots slots);
+  // T: TlsTransport or MemoryTransport.
+  template <class T>
+  void serve_tls(std::shared_ptr<T> t, ConnectionSlots slots);
   void serve_plain(std::shared_ptr<Transport> t, ConnectionSlots slots);
   void start_h1(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info,
                 std::string initial, ConnectionSlots slots);
@@ -265,6 +278,15 @@ class Server {
   // refuses it, as an accepted connection would be. Otherwise it is left
   // alone. Thread-safe, never blocks.
   Adopted adopt(uint32_t id, int fd, const asio::ip::address& peer);
+  // adopt() for a connection without a socket: the application feeds `out`
+  // what the peer sent and is handed its output through `app`, see
+  // MemoryTransport. `io`: the thread that serves it, on which the
+  // application then calls `out` (a manual loop of the engine, for a
+  // connection that is served on the application's own thread); null: one of
+  // the engine's. With Adopted::taken and `out` null a connection limit
+  // refused it: there is no connection, and nothing of `app` was called.
+  Adopted adopt_memory(uint32_t id, const asio::ip::address& peer, std::unique_ptr<MemoryTransport::Peer> app,
+                       IoThread* io, std::shared_ptr<MemoryTransport>& out);
   // Close one adopted listener and nothing else: adopt() takes no more for
   // it, connections in the TLS handshake or the preface sniff are closed,
   // the others finish for up to `grace` seconds and are force-closed then.

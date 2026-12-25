@@ -79,6 +79,19 @@ void ServerCore::remove(uint64_t id) {
   if (cb) cb();
 }
 
+void ServerCore::forsake(const IoThread& loop) {
+  std::vector<std::pair<uint64_t, std::shared_ptr<ServerConnection>>> left;
+  {
+    std::lock_guard lk(mu_);
+    for (auto& [id, entry] : conns_)
+      if (auto conn = entry.conn.lock(); conn && conn->io == &loop) left.emplace_back(id, std::move(conn));
+  }
+  for (auto& [id, conn] : left) {
+    conn->force_close();
+    remove(id);  // whatever its close left to a later step
+  }
+}
+
 size_t ServerCore::connection_count(uint32_t listener) {
   std::lock_guard lk(mu_);
   if (!listener) return conns_.size();
@@ -206,8 +219,9 @@ void ServerCore::serve_tcp(IoThread& io, tcp::socket sock, const tcp::endpoint& 
   serve_tls(std::make_shared<TlsTransport>(io, std::move(sock), std::move(tls), peer), std::move(slots));
 }
 
-void ServerCore::serve_tls(std::shared_ptr<TlsTransport> t, ConnectionSlots slots) {
-  auto timer = std::make_shared<asio::steady_timer>(t->io().context());
+template <class T>
+void ServerCore::serve_tls(std::shared_ptr<T> t, ConnectionSlots slots) {
+  auto timer = std::make_shared<Timer>(t->io());
   timer->expires_after(timer_duration(config.timeouts.tls_handshake));
   timer->async_wait([t](const asio::error_code& e) {
     if (!e) t->close();
@@ -269,6 +283,18 @@ void ServerCore::serve_fd(IoThread& io, int fd, ListenerRef listener, std::optio
     serve_plain(std::move(t), std::move(slots));
 }
 
+void ServerCore::serve_memory(std::shared_ptr<MemoryTransport> t, ConnectionSlots slots) {
+  // As in serve_fd(): the listener closes the connection from here on.
+  if (draining.load() || !slots.pending || !watch(*slots.pending, t)) {
+    t->close();
+    return;
+  }
+  if (t->secure())
+    serve_tls(std::move(t), std::move(slots));
+  else
+    serve_plain(std::move(t), std::move(slots));
+}
+
 void ServerCore::serve_plain(std::shared_ptr<Transport> t, ConnectionSlots slots) {
   if (!config.http2.enabled || !config.http2.cleartext) {
     if (config.http1.enabled)
@@ -279,7 +305,7 @@ void ServerCore::serve_plain(std::shared_ptr<Transport> t, ConnectionSlots slots
   }
   // The sniff is bounded by the request-header timeout, like a partial
   // HTTP/1 head would be.
-  auto timer = std::make_shared<asio::steady_timer>(t->io().context());
+  auto timer = std::make_shared<Timer>(t->io());
   timer->expires_after(timer_duration(config.timeouts.request_header > 0 ? config.timeouts.request_header : 10.0));
   timer->async_wait([t](const asio::error_code& e) {
     if (!e) t->close();
@@ -290,7 +316,7 @@ void ServerCore::serve_plain(std::shared_ptr<Transport> t, ConnectionSlots slots
   struct Sniff : std::enable_shared_from_this<Sniff> {
     std::shared_ptr<ServerCore> core;
     std::shared_ptr<Transport> t;
-    std::shared_ptr<asio::steady_timer> timer;
+    std::shared_ptr<Timer> timer;
     ConnectionSlots slots;
     std::string buf;
     char tmp[4096];
@@ -385,7 +411,7 @@ struct Server::TcpListener : std::enable_shared_from_this<TcpListener> {
         // EMFILE/ENFILE/ENOBUFS/ENOMEM and anything unexpected: back off
         // briefly instead of spinning on a failing accept. A connection the
         // peer reset while queued (ECONNABORTED) is harmless: accept again.
-        auto timer = std::make_shared<asio::steady_timer>(self->io.context(), std::chrono::milliseconds(50));
+        auto timer = std::make_shared<Timer>(self->io, std::chrono::milliseconds(50));
         timer->async_wait([weak, timer](const asio::error_code&) {
           if (auto l = weak.lock()) l->accept();
         });
@@ -456,7 +482,7 @@ struct Server::UnixListener : std::enable_shared_from_this<UnixListener> {
         }
       }
       if (ec && ec != asio::error::connection_aborted) {
-        auto timer = std::make_shared<asio::steady_timer>(self->io.context(), std::chrono::milliseconds(50));
+        auto timer = std::make_shared<Timer>(self->io, std::chrono::milliseconds(50));
         timer->async_wait([weak, timer](const asio::error_code&) {
           if (auto l = weak.lock()) l->accept();
         });
@@ -891,6 +917,34 @@ Adopted Server::adopt(uint32_t id, int fd, const asio::ip::address& peer) {
   return Adopted::taken;
 }
 
+Adopted Server::adopt_memory(uint32_t id, const asio::ip::address& peer, std::unique_ptr<MemoryTransport::Peer> app,
+                             IoThread* io, std::shared_ptr<MemoryTransport>& out) {
+  out.reset();
+  std::shared_ptr<AdoptedListener> l;
+  {
+    std::lock_guard lk(listeners_mu_);
+    auto it = std::find_if(adopted_listeners_.begin(), adopted_listeners_.end(), [id](auto& a) { return a->id == id; });
+    if (it != adopted_listeners_.end()) l = *it;
+  }
+  if (!l) return Adopted::no_listener;
+  ConnectionSlots slots;
+  slots.pending = core_->hold(id);
+  if (!slots.pending) return Adopted::no_listener;
+  if (peer.is_unspecified() || (core_->clients->enabled() && !core_->clients->acquire(peer, slots.client)) ||
+      !core_->connections->acquire(slots.total))
+    return Adopted::taken;
+  IoThread& target = io ? *io : core_->engine->next();
+  auto t = std::make_shared<MemoryTransport>(target, tcp::endpoint(peer, 0), l->tls.get(), std::move(app));
+  t->set_listener({ListenerKind::adopted, l->id, l->tag});
+  // Refused by a loop that stopped, or was told to: no connection, as for a limit.
+  if (!t->watch_loop() || !target.try_submit([core = core_, t, slots = std::move(slots)]() mutable {
+        core->serve_memory(std::move(t), std::move(slots));
+      }))
+    return Adopted::taken;
+  out = std::move(t);
+  return Adopted::taken;
+}
+
 bool Server::close_adopted(uint32_t id, double grace, std::function<void()> done) {
   std::shared_ptr<AdoptedListener> l;
   {
@@ -987,7 +1041,7 @@ void Server::drain(uint32_t listener, double grace, std::shared_ptr<Finish> fini
   struct StopState {
     std::mutex mu;
     bool fired = false;
-    std::shared_ptr<asio::steady_timer> timer;
+    std::shared_ptr<Timer> timer;
   };
   auto st = std::make_shared<StopState>();
   auto& io = core_->engine->at(0);
@@ -998,7 +1052,7 @@ void Server::drain(uint32_t listener, double grace, std::shared_ptr<Finish> fini
   // the ServerCore (and through it the Engine) alive afterwards. It may run
   // after the core is gone (grace timer), so it holds nothing by reference.
   auto fire = [st, finish, weak_core, weak_engine, listener] {
-    std::shared_ptr<asio::steady_timer> timer;
+    std::shared_ptr<Timer> timer;
     {
       std::lock_guard lk(st->mu);
       if (st->fired) return;
@@ -1022,7 +1076,7 @@ void Server::drain(uint32_t listener, double grace, std::shared_ptr<Finish> fini
     fire();
     return;
   }
-  auto timer = std::make_shared<asio::steady_timer>(io.context());
+  auto timer = std::make_shared<Timer>(io);
   {
     std::lock_guard lk(st->mu);
     if (st->fired) return;  // went idle in the meantime
@@ -1039,7 +1093,7 @@ void Server::drain(uint32_t listener, double grace, std::shared_ptr<Finish> fini
       }
       core->broadcast(true, listener);
       // Give force-closed connections a moment to unregister, then report.
-      auto t2 = std::make_shared<asio::steady_timer>(core->engine->at(0).context(), std::chrono::milliseconds(50));
+      auto t2 = std::make_shared<Timer>(core->engine->at(0), std::chrono::milliseconds(50));
       t2->async_wait([t2, fire](const asio::error_code&) { fire(); });
     });
   });

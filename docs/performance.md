@@ -80,6 +80,56 @@ task. A `def` handler that reads `request.disconnected` without `CANCEL` sends
 one message to its I/O thread, which cost about 7% of the requests per second
 of a hello-world handler in threaded mode.
 
+(adopted-stream-performance)=
+## Adopted streams
+
+An [adopted stream](adopted-streams) takes a connection's bytes from the
+application instead of from a socket. `benchmarks/adopted_stream_bench.py`
+serves the same requests over a stream, over an adopted socket pair that a
+relay fills, and over TCP:
+
+```bash
+python benchmarks/adopted_stream_bench.py 2 8              # 2 s per run, 8 connections
+python benchmarks/adopted_stream_bench.py 2 8 --only sync  # one form
+```
+
+The peer of each connection is a loop that sends requests and discards the
+replies, so the numbers show the cost of the path, not of a client. On the
+development machine (Linux, 16 cores, three rounds, range given):
+
+| Server | Workload | Stream | Socket pair | TCP | Stream / pair |
+|---|---|---|---|---|---|
+| `AsyncServer` | small requests | 143–145k req/s | 34–44k | 29–34k | 3.2–4.2× |
+| `AsyncServer` | 16 pipelined | 157–159k req/s | 117–123k | 119–124k | 1.3–1.4× |
+| `AsyncServer` | 4 MiB replies | 45–47k MiB/s | 14–15k | 8.7–10k | 3.0–3.3× |
+| `AsyncServer` | 4 MiB bodies | 3.3–3.4k MiB/s | 2.7–3.0k | 2.8k | 1.1–1.2× |
+| `SyncServer` | small requests | 26–27k req/s | 17–18k | 16k | 1.4–1.6× |
+| `SyncServer` | 16 pipelined | 35–36k req/s | 22–23k | 21–22k | 1.6× |
+| `SyncServer` | 4 MiB replies | 4.8–5.2k MiB/s | 10k | 7.5–7.9k | 0.5× |
+| `SyncServer` | 4 MiB bodies | 3.0k MiB/s | 5.9–6.1k | 4.2–4.5k | 0.5× |
+| `SyncServer`, threaded | small requests | 31–32k req/s | 30k | 29k | 1.05–1.09× |
+| `SyncServer`, threaded | 16 pipelined | 90k req/s | 75–79k | 64–69k | 1.1–1.2× |
+| `SyncServer`, threaded | 4 MiB replies | 6.9–7.1k MiB/s | 11–12k | 7.3–8.3k | 0.6× |
+| `SyncServer`, threaded | 4 MiB bodies | 3.1k MiB/s | 6.3k | 4.0–4.4k | 0.5× |
+
+- An `AsyncAdoptedStream` is served on the event loop without a system call
+  or a thread switch per request, which is where the gain for small requests
+  comes from. Big replies skip the kernel's socket buffers; with a peer
+  that forwards them to a real socket the difference is smaller.
+- A `SyncAdoptedStream` hands every chunk from the calling thread to an I/O
+  thread and back. For small requests that costs about what a socket pair
+  costs (the figures for the default mode vary between runs from equal to 1.6×);
+  for big bodies it is about half as fast as a socket pair, which the kernel
+  copies in larger pieces. Choose the sync form to save the descriptors and
+  the relay threads, not for throughput.
+- All of the work of an async stream happens on one event loop thread. A
+  socket pair spreads TLS and parsing over the I/O threads, which matters
+  more than the shorter path once that one thread is busy.
+
+Connections on sockets don't pay for streams: a server that adopts streams
+serves TCP, Unix and adopted socket connections at the same rate as one that
+doesn't (`benchmarks/unix_listener_bench.py`).
+
 (route-lookups)=
 ## Route lookups
 
