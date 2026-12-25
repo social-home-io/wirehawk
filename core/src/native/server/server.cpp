@@ -14,6 +14,7 @@
 
 #if !defined(_WIN32)
 #include <sys/socket.h>
+#include <unistd.h>
 #endif
 #if defined(ASIO_HAS_LOCAL_SOCKETS)
 #include <fcntl.h>
@@ -201,8 +202,11 @@ void ServerCore::serve_tcp(IoThread& io, tcp::socket sock, const tcp::endpoint& 
     serve_plain(std::make_shared<TcpTransport>(io, std::move(sock), peer), std::move(slots));
     return;
   }
-  auto t = std::make_shared<TlsTransport>(io, std::move(sock), std::move(tls), peer);
-  auto timer = std::make_shared<asio::steady_timer>(io.context());
+  serve_tls(std::make_shared<TlsTransport>(io, std::move(sock), std::move(tls), peer), std::move(slots));
+}
+
+void ServerCore::serve_tls(std::shared_ptr<TlsTransport> t, ConnectionSlots slots) {
+  auto timer = std::make_shared<asio::steady_timer>(t->io().context());
   timer->expires_after(timer_duration(config.timeouts.tls_handshake));
   timer->async_wait([t](const asio::error_code& e) {
     if (!e) t->close();
@@ -252,6 +256,43 @@ void ServerCore::serve_unix(IoThread& io, int fd, uint32_t listener, std::shared
     return;
   }
   serve_plain(std::move(t), std::move(slots));
+}
+
+void ServerCore::serve_adopted(IoThread& io, int fd, const tcp::endpoint& peer, uint32_t listener,
+                               std::shared_ptr<const void> tag, std::shared_ptr<TlsContext> tls,
+                               ConnectionSlots slots) {
+  asio::error_code ec;
+  // As in serve_unix(): whatever the socket's family, the transports only use
+  // what every stream socket offers. Its addresses are never asked: the peer
+  // is `peer`, and Transport knows that the listener has no local address.
+  tcp::socket sock(io.context());
+  sock.assign(tcp::v6(), fd, ec);
+  if (ec) {
+    ::close(fd);
+    return;
+  }
+  if (draining.load() || !slots.pending) {  // stop() ran since adopt()
+    sock.close(ec);
+    return;
+  }
+  sock.set_option(tcp::no_delay(true), ec);  // a TCP socket; any other refuses it, which is fine
+  std::shared_ptr<TlsTransport> secure;
+  std::shared_ptr<Transport> t;
+  if (tls)
+    t = secure = std::make_shared<TlsTransport>(io, std::move(sock), std::move(tls), peer);
+  else
+    t = std::make_shared<TcpTransport>(io, std::move(sock), peer);
+  t->set_adopted_listener(listener, std::move(tag));
+  // The listener closes the connection from here on, also in the handshake
+  // and the sniff. Refused if it was closed while the socket waited for this thread.
+  if (!watch(*slots.pending, t)) {
+    t->close();
+    return;
+  }
+  if (secure)
+    serve_tls(std::move(secure), std::move(slots));
+  else
+    serve_plain(std::move(t), std::move(slots));
 }
 
 void ServerCore::serve_plain(std::shared_ptr<Transport> t, ConnectionSlots slots) {
@@ -318,7 +359,7 @@ void ServerCore::serve_plain(std::shared_ptr<Transport> t, ConnectionSlots slots
 void ServerCore::start_h1(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info,
                           std::string initial, ConnectionSlots slots) {
   auto keep = t;
-  const auto hold = slots.pending;  // a Unix listener's close waits until `t` is closed, if it is refused below
+  const auto hold = slots.pending;  // its listener's close waits until `t` is closed, if it is refused below
   auto c = std::make_shared<H1ServerConn>(shared_from_this(), std::move(t), std::move(info));
   c->listener = keep->listener();
   if (!add(c, std::move(slots))) {  // stop() began after this socket was accepted
@@ -331,7 +372,7 @@ void ServerCore::start_h1(std::shared_ptr<Transport> t, std::shared_ptr<const Tl
 void ServerCore::start_h2(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info,
                           std::string initial, ConnectionSlots slots) {
   auto keep = t;
-  const auto hold = slots.pending;  // a Unix listener's close waits until `t` is closed, if it is refused below
+  const auto hold = slots.pending;  // its listener's close waits until `t` is closed, if it is refused below
   auto c = std::make_shared<H2ServerSession>(shared_from_this(), std::move(t), std::move(info));
   c->listener = keep->listener();
   if (!add(c, std::move(slots))) {  // stop() began after this socket was accepted
@@ -601,6 +642,14 @@ struct Server::UnixListener : std::enable_shared_from_this<UnixListener> {
 #endif
 };
 
+// No socket to accept on: Server::adopt() is given the connections.
+struct Server::AdoptedListener {
+  AdoptedListener(uint32_t id, const AdoptedListenSpec& spec) : id(id), tls(spec.tls), tag(spec.tag) {}
+  const uint32_t id;
+  TlsSlot tls;  // null: plaintext
+  const std::shared_ptr<const void> tag;
+};
+
 // `done` runs when the last holder lets go of this: each listener's thread
 // once it closed its socket (at once if the thread is stopped and refuses the
 // task: ~Server closes the socket then), and Server::drain().
@@ -825,9 +874,93 @@ bool Server::close_unix(uint32_t, double, std::function<void()> done) {
 }
 #endif
 
-Error Server::set_tls(const std::vector<ListenerTls>& contexts) {
+Error Server::open_adopted(const AdoptedListenSpec& spec, uint32_t& id) {
+  std::lock_guard lk(unix_mu_);
+  // As in listen_unix(): seeing it false means stop() will close this one, too.
+  if (stopped_.load()) return Error::make(ErrorKind::closed, "the server is stopped");
+  auto l = std::make_shared<AdoptedListener>(next_unix_id_, spec);
+  core_->open_listener(l->id);  // before the first adopt()
+  adopted_listeners_.push_back(std::move(l));
+  id = next_unix_id_++;
+  return {};
+}
+
+Adopted Server::adopt(uint32_t id, int fd, const asio::ip::address& peer) {
+  std::shared_ptr<AdoptedListener> l;
+  {
+    std::lock_guard lk(unix_mu_);
+    auto it = std::find_if(adopted_listeners_.begin(), adopted_listeners_.end(), [id](auto& a) { return a->id == id; });
+    if (it != adopted_listeners_.end()) l = *it;
+  }
+  if (!l) return Adopted::no_listener;
+  ConnectionSlots slots;
+  // Null if close_adopted() or stop() ran since the lookup. Held until the
+  // connection is registered or closed, as for a Unix listener's.
+  slots.pending = core_->hold(id);
+  if (!slots.pending) return Adopted::no_listener;
+  struct Fd {
+    int fd = -1;
+    ~Fd() {
+      if (fd >= 0) ::close(fd);
+    }
+  };
+  auto owned = std::make_shared<Fd>();  // out of memory: thrown on, and the descriptor is still the caller's
+  // The descriptor is the server's from here on, wherever it ends: closed here
+  // if a limit refuses it, or if the target thread never runs the task or is
+  // refused it.
+  owned->fd = fd;
+  try {
+    // The limits of an accepted connection, taken now for the same reason
+    // (TcpListener::admit). No address: nothing to count the client by.
+    if (peer.is_unspecified() ||
+        (core_->clients->enabled() && !core_->clients->acquire(peer, slots.client)) ||
+        !core_->connections->acquire(slots.total))
+      return Adopted::taken;
+    IoThread* target = &core_->engine->next();
+    target->try_submit([core = core_, l, target, owned, peer, slots = std::move(slots)]() mutable {
+      core->serve_adopted(*target, std::exchange(owned->fd, -1), tcp::endpoint(peer, 0), l->id, l->tag, l->tls.get(),
+                          std::move(slots));
+    });
+  }
+  WH_RETHROW_FORCED_UNWIND
+  catch (...) {  // out of memory: this connection is lost, as an accepted one would be
+  }
+  return Adopted::taken;
+}
+
+bool Server::close_adopted(uint32_t id, double grace, std::function<void()> done) {
+  std::shared_ptr<AdoptedListener> l;
+  {
+    std::lock_guard lk(unix_mu_);
+    auto it = std::find_if(adopted_listeners_.begin(), adopted_listeners_.end(), [id](auto& a) { return a->id == id; });
+    if (it != adopted_listeners_.end()) {
+      l = std::move(*it);
+      adopted_listeners_.erase(it);
+    }
+  }
+  if (!l) {
+    if (done) done();
+    return false;
+  }
+  core_->drain_listener(id);
+  drain(id, grace, std::make_shared<Finish>(std::move(done)));
+  return true;
+}
+
+Error Server::set_tls(const std::vector<ListenerTls>& contexts,
+                      const std::vector<std::pair<uint32_t, std::shared_ptr<TlsContext>>>& adopted) {
   if (contexts.size() != listen_calls_)
     return Error::make(ErrorKind::invalid, "set_tls needs the TLS contexts of every listener");
+  // Held to the end: no adopted listener comes or goes in between.
+  std::lock_guard lk(unix_mu_);
+  std::vector<std::pair<AdoptedListener*, const std::shared_ptr<TlsContext>*>> swaps;
+  for (auto& [id, ctx] : adopted) {
+    auto it = std::find_if(adopted_listeners_.begin(), adopted_listeners_.end(), [&](auto& a) { return a->id == id; });
+    if (it == adopted_listeners_.end()) continue;  // closed meanwhile
+    if (!ctx != !(*it)->tls.get())
+      return Error::make(ErrorKind::invalid, "TLS cannot be turned on or off on a running listener");
+    if (ctx) swaps.emplace_back(it->get(), &ctx);
+  }
   for (auto& l : listeners_) {
     auto& c = contexts[l->group];
     if (!c.tcp != !l->tls.get() || !c.quic != !l->h3)
@@ -840,6 +973,7 @@ Error Server::set_tls(const std::vector<ListenerTls>& contexts) {
     l->tls.set(contexts[l->group].tcp);
     if (l->h3) l->h3->set_tls(contexts[l->group].quic);
   }
+  for (auto& [l, ctx] : swaps) l->tls.set(*ctx);
   return {};
 }
 
@@ -876,6 +1010,13 @@ void Server::stop(double grace, std::function<void()> done) {
     });
   }
 #endif
+  std::vector<std::shared_ptr<AdoptedListener>> adopted;
+  {
+    std::lock_guard lk(unix_mu_);  // open_adopted() and adopt() refuse from here on
+    adopted.swap(adopted_listeners_);
+  }
+  // Their connections in the handshake or the sniff close now, not at their timeout.
+  for (auto& l : adopted) core_->drain_listener(l->id);
   drain(0, grace, std::move(finish));
 }
 

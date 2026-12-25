@@ -1,0 +1,735 @@
+// Adopted listeners: they have no socket of their own and are handed connected
+// stream sockets with a declared peer address. The server owns a descriptor
+// exactly when adopt() says so and closes it once, TLS is ended as on TCP, the
+// limits count the declared address, and a listener's close takes its
+// connections with it wherever they are.
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#include <mutex>
+#include <vector>
+
+#include "test_h2_common.hpp"
+
+using namespace wh;
+using namespace wh::test;
+
+namespace {
+
+template <class Pred>
+bool wait_for(Pred pred, int timeout_ms = 5000) {
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  while (!pred()) {
+    if (std::chrono::steady_clock::now() >= deadline) return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return true;
+}
+
+bool is_open(int fd) { return ::fcntl(fd, F_GETFD) != -1; }
+
+const asio::ip::address kPeer = asio::ip::make_address("203.0.113.7");
+
+// The application's end of a connection. `theirs` is what adopt() is given: it
+// is closed here only if the server did not take it.
+struct Pair {
+  int fd = -1, theirs = -1;
+  Pair() {
+    int fds[2];
+    CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    fd = fds[0];
+    theirs = fds[1];
+    timeval tv{5, 0};  // no test hangs on a read or a write
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+  }
+  // Adopted: served or refused by a limit, but the server's in both cases.
+  Pair(Server& server, uint32_t id, const asio::ip::address& peer = kPeer) : Pair() {
+    CHECK(give(server, id, peer) == Adopted::taken);
+  }
+  ~Pair() {
+    close();
+    if (theirs >= 0) ::close(theirs);
+  }
+  Pair(const Pair&) = delete;
+  Pair& operator=(const Pair&) = delete;
+  Adopted give(Server& server, uint32_t id, const asio::ip::address& peer = kPeer) {
+    const Adopted result = server.adopt(id, theirs, peer);
+    if (result == Adopted::taken) theirs = -1;
+    return result;
+  }
+  void close() {
+    if (fd >= 0) ::close(std::exchange(fd, -1));
+  }
+  // The server closed the connection, after whatever it still had to send.
+  bool closed(int timeout_ms = 5000) const {
+    for (;;) {
+      pollfd p{fd, POLLIN, 0};
+      char buf[4096];
+      if (::poll(&p, 1, timeout_ms) <= 0) return false;
+      if (::recv(fd, buf, sizeof(buf), 0) <= 0) return true;
+    }
+  }
+  void send(std::string_view data) const {
+    CHECK(::send(fd, data.data(), data.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(data.size()));
+  }
+  // The body of the answer to one request.
+  std::string get(const char* target = "/") const {
+    const std::string got = response(target);
+    auto body = body_of(got);
+    return body.first ? body.second : got;  // or what went wrong
+  }
+  // The whole answer to one request.
+  std::string response(const char* target = "/") const {
+    send(std::string("GET ") + target + " HTTP/1.1\r\nHost: x\r\n\r\n");
+    std::string got;
+    for (;;) {
+      if (body_of(got).first) return got;
+      pollfd p{fd, POLLIN, 0};
+      char buf[4096];
+      if (::poll(&p, 1, 5000) <= 0) return "<timeout>";
+      ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+      if (n <= 0) return "<closed>";
+      got.append(buf, static_cast<size_t>(n));
+    }
+  }
+  static std::pair<bool, std::string> body_of(const std::string& got) {
+    auto head = got.find("\r\n\r\n");
+    if (head == std::string::npos) return {false, {}};
+    auto cl = got.find("Content-Length: ");
+    size_t n = cl == std::string::npos ? 0 : std::stoul(got.substr(cl + 16));
+    if (got.size() < head + 4 + n) return {false, {}};
+    return {true, got.substr(head + 4, n)};
+  }
+};
+
+// A TLS client on the application's end of a pair (blocking, bounded by the pair's timeouts).
+struct TlsClient {
+  std::shared_ptr<TlsContext> ctx;
+  SSL* ssl = nullptr;
+  bool connected = false;
+  TlsClient(const Pair& pair, std::vector<std::string> alpn) {
+    TlsOptions o;
+    o.verify = false;
+    o.check_hostname = false;
+    o.use_system_store = false;
+    o.alpn = std::move(alpn);
+    Error err;
+    ctx = TlsContext::create(o, err);
+    CHECK(!err);
+    ssl = SSL_new(ctx->native());
+    SSL_set_fd(ssl, pair.fd);
+    SSL_set_tlsext_host_name(ssl, "localhost");
+    connected = SSL_connect(ssl) == 1;
+  }
+  ~TlsClient() { SSL_free(ssl); }
+  TlsClient(const TlsClient&) = delete;
+  TlsClient& operator=(const TlsClient&) = delete;
+  std::string alpn() const {
+    const unsigned char* data = nullptr;
+    unsigned len = 0;
+    SSL_get0_alpn_selected(ssl, &data, &len);
+    return {reinterpret_cast<const char*>(data), len};
+  }
+  // SHA-256 of the certificate the server showed.
+  std::string certificate() const {
+    X509* cert = SSL_get_peer_certificate(ssl);
+    if (!cert) return {};
+    unsigned char md[EVP_MAX_MD_SIZE];
+    unsigned n = 0;
+    X509_digest(cert, EVP_sha256(), md, &n);
+    X509_free(cert);
+    return {reinterpret_cast<const char*>(md), n};
+  }
+  std::string get(const char* target = "/") const {
+    const std::string request = std::string("GET ") + target + " HTTP/1.1\r\nHost: x\r\n\r\n";
+    if (SSL_write(ssl, request.data(), static_cast<int>(request.size())) <= 0) return "<write failed>";
+    std::string got;
+    for (;;) {
+      if (auto body = Pair::body_of(got); body.first) return body.second;
+      char buf[4096];
+      const int n = SSL_read(ssl, buf, sizeof(buf));
+      if (n <= 0) return "<closed>";
+      got.append(buf, static_cast<size_t>(n));
+    }
+  }
+};
+
+// Answers with what the exchange says about its connection.
+void who(std::shared_ptr<Exchange> ex) {
+  ex->respond(200, {},
+              Payload::from_string(std::to_string(ex->peer.listener) + " " + ex->peer.address + " " +
+                                   std::to_string(ex->peer.port) + (ex->peer.tls ? " " + ex->peer.tls->alpn : "") +
+                                   (ex->peer.local_address.empty() ? "" : " local=" + ex->peer.local_address)),
+              nullptr);
+}
+
+std::string seen(uint32_t id, const char* address = "203.0.113.7") {
+  return std::to_string(id) + " " + address + " 0";
+}
+
+struct Held {
+  std::mutex mu;
+  std::vector<std::shared_ptr<Exchange>> exchanges;
+  void take(std::shared_ptr<Exchange> ex) {
+    std::lock_guard lk(mu);
+    exchanges.push_back(std::move(ex));
+  }
+  size_t size() {
+    std::lock_guard lk(mu);
+    return exchanges.size();
+  }
+  void answer() {
+    std::lock_guard lk(mu);
+    for (auto& ex : exchanges) ex->respond(200, {}, Payload::from_string("late"), nullptr);
+    exchanges.clear();
+  }
+};
+
+uint32_t open_adopted(Server& server, std::shared_ptr<TlsContext> tls = nullptr,
+                      std::shared_ptr<const void> tag = nullptr) {
+  AdoptedListenSpec spec;
+  spec.tls = std::move(tls);
+  spec.tag = std::move(tag);
+  uint32_t id = 0;
+  CHECK(!server.open_adopted(spec, id));
+  CHECK(id != 0);
+  return id;
+}
+
+void close_and_wait(Server& server, uint32_t id, double grace, bool expect = true) {
+  std::promise<void> p;
+  CHECK(server.close_adopted(id, grace, [&p] { p.set_value(); }) == expect);
+  CHECK(p.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+}
+
+ServerConfig slow_config() {
+  ServerConfig cfg;
+  CHECK(cfg.http2.enabled && cfg.http2.cleartext);
+  cfg.timeouts.request_header = 30.0;  // far beyond what a test waits
+  cfg.timeouts.tls_handshake = 30.0;
+  return cfg;
+}
+
+// Blocks I/O thread `index` until released (or destroyed).
+struct Blocked {
+  std::promise<void> release;
+  Blocked(Engine& engine, unsigned index) {
+    std::promise<void> blocked;
+    auto released = release.get_future().share();
+    engine.at(index).submit([released, &blocked] {
+      blocked.set_value();
+      released.wait();
+    });
+    blocked.get_future().wait();
+  }
+  void go() { release.set_value(); }
+};
+
+void test_adopted_on_a_running_server() {
+  auto engine = Engine::create(2);
+  TestServer srv(engine, {}, who);
+  const uint32_t first = open_adopted(*srv.server), second = open_adopted(*srv.server);
+  CHECK(first != second);
+  CHECK_EQ(srv.server->core()->listener_count(), size_t{2});
+
+  Pair a(*srv.server, first), b(*srv.server, second, asio::ip::make_address("2001:db8::9"));
+  CHECK_EQ(a.get(), seen(first));
+  CHECK_EQ(b.get(), seen(second, "2001:db8::9"));
+  CHECK_EQ(a.get(), seen(first));  // keep-alive
+  CHECK(wait_for([&] { return srv.server->core()->connection_count(first) == 1; }));
+  CHECK_EQ(srv.server->core()->connection_count(second), size_t{1});
+  CHECK_EQ(srv.server->core()->connection_count(), size_t{2});
+  // An IPv4-mapped address stays what was declared, as a dual-stack socket reports it.
+  CHECK_EQ(Pair(*srv.server, first, asio::ip::make_address("::ffff:192.0.2.1")).get(), seen(first, "::ffff:192.0.2.1"));
+  // TCP is untouched, and listener 0.
+  const std::string tcp = run_cmd("curl -s --max-time 5 http://127.0.0.1:" + std::to_string(srv.port) + "/");
+  CHECK(tcp.rfind("0 127.0.0.1 ", 0) == 0);
+
+  // Closing one: its (idle) connection goes, the other and the server stay.
+  close_and_wait(*srv.server, first, 5.0);
+  CHECK(a.closed());
+  CHECK_EQ(srv.server->core()->connection_count(first), size_t{0});
+  CHECK_EQ(srv.server->core()->listener_count(), size_t{1});
+  CHECK_EQ(b.get(), seen(second, "2001:db8::9"));
+  close_and_wait(*srv.server, first, 5.0, /*expect=*/false);  // closed already
+
+  const uint32_t third = open_adopted(*srv.server);
+  CHECK(third != first && third != second);
+  CHECK_EQ(Pair(*srv.server, third).get(), seen(third));
+
+  srv.stop();
+  CHECK(b.closed());
+  AdoptedListenSpec spec;
+  uint32_t late = 0;
+  CHECK(srv.server->open_adopted(spec, late).kind == ErrorKind::closed);
+}
+
+// Before start(), and beside a Unix listener: the ids are from the same numbers.
+void test_adopted_before_start_and_other_families() {
+  auto engine = Engine::create(1);
+  auto server = std::make_unique<Server>(engine, ServerConfig{}, who);
+  uint16_t port = 0;
+  CHECK(!server->listen(ListenSpec{}, port));
+  const uint32_t id = open_adopted(*server);
+  Pair early(*server, id);  // queued for its I/O thread like every other
+  server->start();
+  CHECK_EQ(early.get(), seen(id));
+
+  // A connected TCP socket is adopted as well: the declared address is the
+  // peer, not the socket's own, and the listener has no local address.
+  for (int family : {AF_INET, AF_INET6}) {
+    const int listening = ::socket(family, SOCK_STREAM, 0);
+    sockaddr_storage addr{};
+    socklen_t len = 0;
+    if (family == AF_INET) {
+      auto* a = reinterpret_cast<sockaddr_in*>(&addr);
+      a->sin_family = AF_INET;
+      a->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      len = sizeof(sockaddr_in);
+    } else {
+      auto* a = reinterpret_cast<sockaddr_in6*>(&addr);
+      a->sin6_family = AF_INET6;
+      a->sin6_addr = in6addr_loopback;
+      len = sizeof(sockaddr_in6);
+    }
+    if (listening < 0 || ::bind(listening, reinterpret_cast<sockaddr*>(&addr), len) != 0) {
+      CHECK(family == AF_INET6);  // a machine without IPv6
+      if (listening >= 0) ::close(listening);
+      continue;
+    }
+    CHECK(::listen(listening, 1) == 0);
+    CHECK(::getsockname(listening, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+    Pair tcp;
+    ::close(std::exchange(tcp.fd, ::socket(family, SOCK_STREAM, 0)));
+    ::close(tcp.theirs);
+    CHECK(::connect(tcp.fd, reinterpret_cast<sockaddr*>(&addr), len) == 0);
+    tcp.theirs = ::accept(listening, nullptr, nullptr);
+    ::close(listening);
+    CHECK(tcp.give(*server, id) == Adopted::taken);
+    CHECK_EQ(tcp.get(), seen(id));
+  }
+  std::promise<void> p;
+  server->stop(1.0, [&p] { p.set_value(); });
+  p.get_future().wait();
+}
+
+// The descriptor is the caller's until adopt() says "taken", and never afterwards.
+void test_ownership_of_the_descriptor() {
+  auto engine = Engine::create(2);
+  ServerConfig cfg;
+  cfg.limits.max_connections = 2;
+  cfg.limits.max_connections_per_client = 1;
+  TestServer srv(engine, cfg, who);
+  const uint32_t id = open_adopted(*srv.server);
+
+  Pair unknown;
+  CHECK(unknown.give(*srv.server, 9999) == Adopted::no_listener);
+  CHECK(unknown.give(*srv.server, 0) == Adopted::no_listener);
+  CHECK(is_open(unknown.theirs));
+  CHECK(unknown.give(*srv.server, id) == Adopted::taken);  // and then the very same one is served
+  CHECK_EQ(unknown.get(), seen(id));
+
+  // Refused by a limit: taken, and closed at once as an accepted connection is.
+  Pair same(*srv.server, id);  // the second of this client
+  CHECK(same.closed());
+  Pair other(*srv.server, id, asio::ip::make_address("203.0.113.8"));
+  CHECK_EQ(other.get(), seen(id, "203.0.113.8"));
+  Pair mapped(*srv.server, id, asio::ip::make_address("::ffff:203.0.113.8"));  // the same client as IPv4
+  CHECK(mapped.closed());
+  Pair third(*srv.server, id, asio::ip::make_address("203.0.113.9"));  // max_connections
+  CHECK(third.closed());
+  CHECK(srv.server->core()->connections->full());
+  // No address: nothing to count the client by, and never served.
+  Pair nobody(*srv.server, id, asio::ip::address_v6::any());
+  CHECK(nobody.closed());
+  unknown.close();
+  other.close();
+  CHECK(wait_for([&] { return !srv.server->core()->connections->full() && srv.server->connection_count() == 0; }));
+  CHECK_EQ(Pair(*srv.server, id).get(), seen(id));
+
+  close_and_wait(*srv.server, id, 1.0);
+  Pair late;
+  CHECK(late.give(*srv.server, id) == Adopted::no_listener);
+  CHECK(is_open(late.theirs));
+  const uint32_t again = open_adopted(*srv.server);
+  srv.stop();
+  CHECK(late.give(*srv.server, again) == Adopted::no_listener);
+  CHECK(is_open(late.theirs));
+  CHECK(wait_for([&] { return !srv.server->core()->connections->full(); }));
+}
+
+// Many threads hand sockets over while the listener closes: each one is either
+// the server's (and closed by it, once) or still the caller's (and open).
+void test_adopt_races_with_close_and_stop() {
+  for (bool stop_server : {false, true}) {
+    for (int round = 0; round < 10; ++round) {
+      auto engine = Engine::create(2);
+      TempCert cert;
+      TestServer srv(engine, slow_config(), who);
+      const uint32_t id = open_adopted(*srv.server, round % 2 ? server_tls(cert) : nullptr);
+      std::mutex mu;
+      std::vector<std::unique_ptr<Pair>> taken, refused;
+      std::atomic<bool> go{false};
+      std::vector<std::thread> threads;
+      for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&] {
+          while (!go.load()) std::this_thread::yield();
+          int failed = 0;
+          for (int i = 0; i < 200 && failed < 3; ++i) {
+            auto pair = std::make_unique<Pair>();
+            const bool mine = pair->give(*srv.server, id) == Adopted::taken;
+            failed += !mine;
+            std::lock_guard lk(mu);
+            (mine ? taken : refused).push_back(std::move(pair));
+          }
+        });
+      }
+      go.store(true);
+      std::this_thread::sleep_for(std::chrono::microseconds(200 * round));
+      if (stop_server)
+        srv.stop(0.5);
+      else
+        close_and_wait(*srv.server, id, 0.5);
+      for (auto& t : threads) t.join();
+      CHECK(!refused.empty());
+      for (auto& pair : refused) CHECK(is_open(pair->theirs));
+      for (auto& pair : taken) CHECK(pair->closed(3000));
+      if (!stop_server) {
+        CHECK_EQ(srv.server->core()->listener_count(), size_t{0});
+        srv.stop();
+      }
+      CHECK(wait_for([&] { return !srv.server->core()->connections->full() && srv.server->connection_count() == 0; }));
+    }
+  }
+}
+
+void test_tls_is_ended_on_adopted_sockets() {
+  auto engine = Engine::create(2);
+  TempCert cert;
+  ServerConfig cfg;
+  cfg.timeouts.tls_handshake = 0.3;
+  TestServer srv(engine, cfg, who);
+  const uint32_t secure = open_adopted(*srv.server, server_tls(cert)), plain = open_adopted(*srv.server);
+
+  {
+    Pair pair(*srv.server, secure);
+    TlsClient tls(pair, {"http/1.1"});
+    CHECK(tls.connected);
+    CHECK_EQ(tls.alpn(), std::string("http/1.1"));
+    CHECK_EQ(tls.get(), seen(secure) + " http/1.1");
+    CHECK_EQ(tls.get(), seen(secure) + " http/1.1");
+  }
+  {
+    // HTTP/2 by ALPN: the server's SETTINGS answer the preface.
+    Pair pair(*srv.server, secure);
+    TlsClient tls(pair, {"h2", "http/1.1"});
+    CHECK(tls.connected);
+    CHECK_EQ(tls.alpn(), std::string("h2"));
+    const std::string preface = std::string("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") + std::string("\0\0\0\4\0\0\0\0\0", 9);
+    CHECK(SSL_write(tls.ssl, preface.data(), static_cast<int>(preface.size())) > 0);
+    char frame[9] = {};
+    CHECK(SSL_read(tls.ssl, frame, sizeof(frame)) == 9);
+    CHECK_EQ(int{frame[3]}, 4);
+  }
+  CHECK_EQ(Pair(*srv.server, plain).get(), seen(plain));  // no TLS on the other listener
+
+  // The handshake has its timeout: for a silent peer, and for one that stops in the middle.
+  Pair silent(*srv.server, secure), half(*srv.server, secure);
+  half.send(std::string_view("\x16\x03\x01\x02\x00\x01\x00", 7));
+  auto started = std::chrono::steady_clock::now();
+  CHECK(silent.closed(3000));
+  CHECK(half.closed(3000));
+  auto took = std::chrono::steady_clock::now() - started;
+  CHECK(took >= std::chrono::milliseconds(200) && took < std::chrono::seconds(3));
+  // Not TLS at all, and a peer that leaves in the middle of the handshake.
+  Pair garbage(*srv.server, secure);
+  garbage.send("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+  CHECK(garbage.closed(3000));
+  {
+    Pair gone(*srv.server, secure);
+    gone.send(std::string_view("\x16\x03\x01\x02\x00\x01\x00", 7));
+  }
+  CHECK(wait_for([&] { return srv.server->connection_count() == 0; }));
+  Pair after(*srv.server, secure);
+  TlsClient tls(after, {"http/1.1"});
+  CHECK_EQ(tls.get(), seen(secure) + " http/1.1");
+  srv.stop();
+}
+
+void test_set_tls_covers_adopted_listeners() {
+  auto engine = Engine::create(1);
+  TempCert first, second;
+  TestServer srv(engine, {}, who);  // one plaintext TCP listener
+  const uint32_t secure = open_adopted(*srv.server, server_tls(first)), plain = open_adopted(*srv.server);
+  auto shown = [&] {
+    Pair pair(*srv.server, secure);
+    TlsClient tls(pair, {"http/1.1"});
+    CHECK(tls.connected);
+    return tls.certificate();
+  };
+  const std::string before = shown();
+  CHECK(!before.empty());
+  Pair open(*srv.server, secure);
+  TlsClient kept(open, {"http/1.1"});
+  CHECK(kept.connected);
+
+  CHECK(!srv.server->set_tls({ListenerTls{}}, {{secure, server_tls(second)}}));
+  const std::string after = shown();
+  CHECK(!after.empty() && after != before);
+  CHECK_EQ(kept.get(), seen(secure) + " http/1.1");  // an open connection carries on with its own
+  CHECK(kept.certificate() == before);
+
+  // TLS is not turned on or off, and nothing changes when anything is refused.
+  CHECK(srv.server->set_tls({ListenerTls{}}, {{secure, server_tls(first)}, {plain, server_tls(first)}}).kind ==
+        ErrorKind::invalid);
+  CHECK(srv.server->set_tls({ListenerTls{}}, {{secure, nullptr}}).kind == ErrorKind::invalid);
+  CHECK(srv.server->set_tls({ListenerTls{server_tls(first), nullptr}}, {{secure, server_tls(first)}}).kind ==
+        ErrorKind::invalid);
+  CHECK(srv.server->set_tls({}, {{secure, server_tls(first)}}).kind == ErrorKind::invalid);
+  CHECK(shown() == after);
+  // A plaintext listener may be named, and one that is closed meanwhile is skipped.
+  CHECK(!srv.server->set_tls({ListenerTls{}}, {{plain, nullptr}, {9999, server_tls(first)}}));
+  CHECK(!srv.server->set_tls({ListenerTls{}}));  // nothing for the adopted ones: they keep theirs
+  CHECK(shown() == after);
+  CHECK_EQ(Pair(*srv.server, plain).get(), seen(plain));
+  srv.stop();
+}
+
+void test_grace_and_force_close() {
+  auto engine = Engine::create(2);
+  auto held = std::make_shared<Held>();
+  TestServer srv(engine, {}, [held](std::shared_ptr<Exchange> ex) { held->take(std::move(ex)); });
+
+  // Answered within the grace period: the close waits for it.
+  uint32_t id = open_adopted(*srv.server);
+  {
+    Pair c(*srv.server, id);
+    c.send("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    CHECK(wait_for([&] { return held->size() == 1; }));
+    std::promise<void> done;
+    auto finished = done.get_future();
+    CHECK(srv.server->close_adopted(id, 5.0, [&done] { done.set_value(); }));
+    Pair late;
+    CHECK(late.give(*srv.server, id) == Adopted::no_listener);  // at once
+    CHECK(finished.wait_for(std::chrono::milliseconds(200)) == std::future_status::timeout);
+    held->answer();
+    CHECK(finished.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    CHECK(c.closed());
+  }
+
+  // Not answered: force-closed when the grace period is over.
+  id = open_adopted(*srv.server);
+  {
+    Pair c(*srv.server, id);
+    c.send("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    CHECK(wait_for([&] { return held->size() == 1; }));
+    auto started = std::chrono::steady_clock::now();
+    close_and_wait(*srv.server, id, 0.2);
+    auto took = std::chrono::steady_clock::now() - started;
+    CHECK(took >= std::chrono::milliseconds(200) && took < std::chrono::seconds(5));
+    CHECK(c.closed());
+    held->answer();  // too late: goes nowhere
+  }
+  srv.stop();
+}
+
+// Connections without a request yet have nothing a grace period would be for:
+// in the TLS handshake, in the preface sniff, or still waiting for their thread.
+void test_close_ends_the_connections_without_a_request() {
+  TempCert cert;
+  for (bool secure : {false, true}) {
+    auto engine = Engine::create(2);
+    TestServer srv(engine, slow_config(), who);
+    auto tls = secure ? server_tls(cert) : nullptr;
+    const uint32_t first = open_adopted(*srv.server, tls), second = open_adopted(*srv.server, tls);
+
+    Pair silent(*srv.server, first), half(*srv.server, first), other(*srv.server, second);
+    half.send(secure ? std::string_view("\x16\x03\x01\x02\x00\x01\x00", 7) : std::string_view("PRI * HTTP/2.0\r\n"));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK_EQ(srv.server->core()->connection_count(first), size_t{0});  // not registered yet
+
+    auto started = std::chrono::steady_clock::now();
+    close_and_wait(*srv.server, first, 5.0);
+    CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(2));  // nothing of it waits for the grace
+    CHECK(silent.closed(2000));
+    CHECK(half.closed(2000));
+    CHECK(!other.closed(300));  // the other listener's are not its business
+    CHECK_EQ(srv.server->core()->listener_count(), size_t{1});
+
+    // The server's stop ends those of the listeners that are left, too.
+    srv.stop();
+    CHECK(other.closed(2000));
+  }
+
+  // Handed over, but its I/O thread has not come to it when the listener
+  // closes: the close waits for it, and it is closed instead of served.
+  for (bool secure : {false, true}) {
+    auto engine = Engine::create(2);
+    TestServer srv(engine, slow_config(), who);
+    const uint32_t id = open_adopted(*srv.server, secure ? server_tls(cert) : nullptr);
+    Blocked busy(*engine, 1);
+    // The threads take turns, and the TCP listener's accept takes one turn at some moment: of three, one
+    // or two go to thread 1.
+    Pair one(*srv.server, id), two(*srv.server, id), three(*srv.server, id);
+    std::promise<void> done;
+    auto finished = done.get_future();
+    CHECK(srv.server->close_adopted(id, 5.0, [&done] { done.set_value(); }));
+    CHECK(finished.wait_for(std::chrono::milliseconds(300)) == std::future_status::timeout);
+    busy.go();
+    CHECK(finished.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    CHECK(one.closed(2000));
+    CHECK(two.closed(2000));
+    CHECK(three.closed(2000));
+    CHECK_EQ(srv.server->core()->connection_count(), size_t{0});
+    srv.stop();
+  }
+
+  // The grace period is the limit for that one, too.
+  auto engine = Engine::create(2);
+  TestServer srv(engine, slow_config(), who);
+  const uint32_t id = open_adopted(*srv.server);
+  Blocked busy(*engine, 1);
+  Pair one(*srv.server, id), two(*srv.server, id), three(*srv.server, id);
+  auto started = std::chrono::steady_clock::now();
+  close_and_wait(*srv.server, id, 0.3);
+  auto took = std::chrono::steady_clock::now() - started;
+  CHECK(took >= std::chrono::milliseconds(300) && took < std::chrono::seconds(3));
+  busy.go();
+  CHECK(one.closed(2000));
+  CHECK(two.closed(2000));
+  CHECK(three.closed(2000));
+  srv.stop();
+}
+
+// The tag is the listener's identity for the application: every exchange has
+// its own listener's, and nothing keeps it once they are gone.
+void test_tag_and_nothing_kept() {
+  auto engine = Engine::create(2);
+  auto held = std::make_shared<Held>();
+  TestServer srv(engine, slow_config(), [held](std::shared_ptr<Exchange> ex) {
+    if (ex->head.target == "/hold")
+      held->take(std::move(ex));
+    else
+      who(std::move(ex));
+  });
+  auto& core = *srv.server->core();
+  auto tag = std::make_shared<const int>(1);
+  std::weak_ptr<const int> weak = tag;
+  uint32_t id = open_adopted(*srv.server, nullptr, tag);
+  Pair busy(*srv.server, id);
+  busy.send("GET /hold HTTP/1.1\r\nHost: x\r\n\r\n");
+  CHECK(wait_for([&] { return held->size() == 1; }));
+  {
+    std::lock_guard lk(held->mu);
+    CHECK(held->exchanges[0]->peer.listener_tag == tag);
+    CHECK_EQ(held->exchanges[0]->peer.listener, id);
+  }
+  tag.reset();
+  // The grace period ends first: the connection is still registered then, and
+  // leaves later without bringing the listener back.
+  close_and_wait(*srv.server, id, 0.1);
+  CHECK_EQ(core.listener_count(), size_t{0});
+  CHECK_EQ(core.connection_count(id), size_t{0});
+  CHECK(busy.closed(2000));
+  CHECK(!weak.expired());  // its exchange has it, though listener and connection are gone
+  held->answer();
+  CHECK(wait_for([&] { return weak.expired(); }));
+  CHECK(wait_for([&] { return core.connection_count() == 0; }));
+
+  uint32_t last = id;
+  for (int i = 0; i < 20; ++i) {
+    id = open_adopted(*srv.server);
+    CHECK(id > last);
+    last = id;
+    CHECK_EQ(core.listener_count(), size_t{1});
+    Pair used(*srv.server, id), silent(*srv.server, id);
+    CHECK_EQ(used.get(), seen(id));
+    close_and_wait(*srv.server, id, 5.0);
+    CHECK_EQ(core.listener_count(), size_t{0});
+    CHECK(used.closed(2000));
+    CHECK(silent.closed(2000));
+  }
+  srv.stop();
+}
+
+// The server is dropped while it runs, and its engine with it. A socket that
+// is handed over when no thread runs any more is the server's all the same,
+// and closed with the task that is refused. (Connections that are open at
+// that moment are another matter, and the same for every listener: stop()
+// is what closes them.)
+// The client of an adopted connection reached a relay, not this server's
+// ports: the HTTP/3 listener is advertised on TCP only.
+void test_http3_is_advertised_on_tcp_only() {
+  auto engine = Engine::create(1);
+  ServerConfig cfg;
+  cfg.alt_svc = "h3=\":4433\"; ma=60";
+  TestServer srv(engine, cfg, who);
+  const uint32_t id = open_adopted(*srv.server);
+  Pair a(*srv.server, id);
+  for (int i = 0; i < 2; i++) {  // kept alive
+    const std::string adopted = a.response();
+    CHECK(adopted.rfind("HTTP/1.1 200", 0) == 0);
+    CHECK(adopted.find("Alt-Svc") == std::string::npos);
+    const std::string tcp = run_cmd("curl -si --max-time 5 http://127.0.0.1:" + std::to_string(srv.port) + "/");
+    CHECK(tcp.find("Alt-Svc: h3=\":4433\"; ma=60\r\n") != std::string::npos);
+  }
+  srv.stop();
+}
+
+void test_dropped_while_sockets_are_handed_over() {
+  TempCert cert;
+  for (int variant = 0; variant < 4; ++variant) {
+    auto engine = Engine::create(2);
+    ServerConfig cfg = slow_config();
+    cfg.limits.max_connections = 1;  // full() tells whether any is left, registered or not
+    TestServer srv(engine, cfg, who);
+    const uint32_t id =
+        open_adopted(*srv.server, variant % 2 ? server_tls(cert) : nullptr, std::make_shared<const int>(1));
+    if (variant < 2) {
+      Pair served(*srv.server, id);
+      if (variant == 0) CHECK_EQ(served.get(), seen(id));
+    }
+    CHECK(wait_for([&] { return srv.server->connection_count() == 0 && !srv.server->core()->connections->full(); }));
+    engine->stop();  // nothing runs any more
+    std::vector<std::unique_ptr<Pair>> pairs;
+    for (int i = 0; i < 3; ++i) pairs.push_back(std::make_unique<Pair>(*srv.server, id));
+    for (auto& pair : pairs) CHECK(pair->closed(2000));
+    srv.server.reset();
+    srv.engine.reset();
+    engine.reset();
+  }
+}
+
+}  // namespace
+
+int main() {
+  std::fprintf(stderr, "[adopted on a running server]\n");
+  test_adopted_on_a_running_server();
+  std::fprintf(stderr, "[adopted before start, and other socket families]\n");
+  test_adopted_before_start_and_other_families();
+  std::fprintf(stderr, "[ownership of the descriptor]\n");
+  test_ownership_of_the_descriptor();
+  std::fprintf(stderr, "[adopt races with close and stop]\n");
+  test_adopt_races_with_close_and_stop();
+  std::fprintf(stderr, "[tls is ended on adopted sockets]\n");
+  test_tls_is_ended_on_adopted_sockets();
+  std::fprintf(stderr, "[set_tls covers adopted listeners]\n");
+  test_set_tls_covers_adopted_listeners();
+  std::fprintf(stderr, "[grace and force close]\n");
+  test_grace_and_force_close();
+  std::fprintf(stderr, "[close ends the connections without a request]\n");
+  test_close_ends_the_connections_without_a_request();
+  std::fprintf(stderr, "[tag, and nothing kept of a closed listener]\n");
+  test_tag_and_nothing_kept();
+  std::fprintf(stderr, "[http3 is advertised on tcp only]\n");
+  test_http3_is_advertised_on_tcp_only();
+  std::fprintf(stderr, "[dropped while sockets are handed over]\n");
+  test_dropped_while_sockets_are_handed_over();
+  return finish_tests("test_adopted_listener");
+}

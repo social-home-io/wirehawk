@@ -1,4 +1,4 @@
-"""Which listener a request came in on, and Unix domain socket listeners."""
+"""Which listener a request came in on, and the listeners a running server gets: Unix domain socket and adopted."""
 
 from __future__ import annotations
 
@@ -8,7 +8,10 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final
 
-__all__ = ["IP_LISTENER", "UNIX_PEER", "Listener", "ListenerKind", "UnixListenConfig"]
+from wirehawk._checks import check_server_tls
+from wirehawk.tls import TLSConfig
+
+__all__ = ["IP_LISTENER", "UNIX_PEER", "AdoptedListenConfig", "Listener", "ListenerKind", "UnixListenConfig"]
 
 #: What stands for the peer of a Unix domain socket connection wherever an IP
 #: address is expected (``request.remote_address``, ``request.client_ip``): the
@@ -20,22 +23,27 @@ _MAX_BACKLOG: Final = 2**31 - 1
 
 
 class ListenerKind(StrEnum):
-    """The kind of socket a :class:`Listener` accepts connections on."""
+    """Where the connections of a :class:`Listener` come from."""
 
     #: A TCP or QUIC socket on an IP address (``ServerConfig.listen``).
     IP = "ip"
     #: A Unix domain socket (``start_unix_listener()``).
     UNIX = "unix"
+    #: No socket of its own: the application hands it connected sockets
+    #: (``start_adopted_listener()``, ``adopt_connection()``).
+    ADOPTED = "adopted"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Listener:
-    """The listener that accepted a request's connection: :attr:`Request.listener <wirehawk.web.Request.listener>`.
+    """The listener a request's connection belongs to: :attr:`Request.listener <wirehawk.web.Request.listener>`.
 
-    The server records it when it accepts the connection. Nothing the client
-    sends changes it: no header, no address and no proxy setting.
+    The server records it when it accepts the connection, or is handed it.
+    Nothing the client sends changes it: no header, no address and no proxy
+    setting.
 
     A Unix domain socket listener is the object that ``start_unix_listener()``
+    returned, and an adopted one the object that ``start_adopted_listener()``
     returned, so ``request.listener is that_listener`` tells its requests from
     all others. The listeners of ``ServerConfig.listen`` share one
     ``Listener`` of the kind :attr:`ListenerKind.IP`.
@@ -44,9 +52,15 @@ class Listener:
     kind: ListenerKind
     #: The socket file of a Unix domain socket listener; ``None`` for the others.
     path: str | None = None
+    #: The name of an adopted listener (``AdoptedListenConfig.name``); ``None`` for the others.
+    name: str | None = None
 
     def __str__(self) -> str:
-        return f"unix:{self.path}" if self.kind is ListenerKind.UNIX else self.kind.value
+        if self.kind is ListenerKind.UNIX:
+            return f"unix:{self.path}"
+        if self.kind is ListenerKind.ADOPTED:
+            return f"adopted:{self.name}"
+        return self.kind.value
 
 
 #: The listener of every request that came in over TCP or QUIC.
@@ -115,3 +129,43 @@ class UnixListenConfig:
             return grp.getgrnam(self.group).gr_gid
         except KeyError:
             raise ValueError(f"UnixListenConfig.group: the system has no group {self.group!r}") from None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class AdoptedListenConfig:
+    """A listener without a socket: the application hands it connected stream sockets, one per connection.
+
+    For ``AsyncServer.start_adopted_listener()`` and
+    ``SyncServer.start_adopted_listener()``. It is for connections that reach
+    the process in another way than a socket the server could listen on, such
+    as the channels of a tunnel: each is bridged to a ``socket.socketpair()``
+    whose other end goes to ``adopt_connection()``, with the address that
+    stands for its peer.
+    """
+
+    #: What the listener is called in logs and in ``str(listener)``
+    #: (``adopted:<name>``), and :attr:`Listener.name` of its requests. Not
+    #: empty, printable, and not the name of another adopted listener that
+    #: runs on the same server.
+    name: str
+    #: The server ends TLS on the adopted sockets with this certificate, as a
+    #: TLS listener of ``ServerConfig.listen`` does: HTTP/2 or HTTP/1.1 by
+    #: ALPN, client certificates, SNI and the handshake timeout included.
+    #: ``reload_tls()`` reads its files again. ``None``: plaintext HTTP/1.1,
+    #: and HTTP/2 with prior knowledge (``HTTP2Config.cleartext``).
+    tls: TLSConfig | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str):
+            raise TypeError(f"AdoptedListenConfig.name must be a str, not {type(self.name).__name__}")
+        if not self.name:
+            raise ValueError("AdoptedListenConfig.name must not be empty")
+        if not self.name.isprintable():
+            raise ValueError(f"AdoptedListenConfig.name must be printable (it is written to logs): {self.name!r}")
+        if self.tls is None:
+            return
+        if not isinstance(self.tls, TLSConfig):
+            raise TypeError(f"AdoptedListenConfig.tls must be a TLSConfig or None, not {type(self.tls).__name__}")
+        if not self.tls.has_identity:
+            raise ValueError("server TLS needs a certificate (cert_file/key_file or pkcs12)")
+        check_server_tls(self.tls)

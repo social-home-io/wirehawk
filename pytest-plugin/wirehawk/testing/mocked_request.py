@@ -276,7 +276,9 @@ def make_mocked_async_request(
     * ``listener``: :attr:`~wirehawk.web.Request.listener`, default the one
       for TCP and QUIC. Pass ``Listener(kind=ListenerKind.UNIX, path=...)`` for
       a request that came in on a Unix domain socket; ``remote`` is ``::``
-      then unless given.
+      then unless given. Pass ``Listener(kind=ListenerKind.ADOPTED, name=...)``
+      for one on an adopted listener, with the address that
+      ``adopt_connection()`` would be told as ``remote``.
 
     A response can be prepared and written: its output is discarded, but an
     invalid status or header raises the :class:`ValueError` a server raises.
@@ -372,7 +374,7 @@ def _set_listener(ex: _MockExchange, listener: Listener | None, remote: RemoteIn
     if listener.kind is ListenerKind.IP:
         return
     ex.listener = listener
-    if remote is None:
+    if remote is None and listener.kind is ListenerKind.UNIX:
         ex.remote = (UNIX_PEER, 0)
 
 

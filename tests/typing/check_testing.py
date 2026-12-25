@@ -51,4 +51,7 @@ async def mocked_requests() -> None:
     assert_type(make_mocked_async_request("GET", "/", listener=local).listener, Listener)
     assert_type(make_mocked_sync_request("GET", "/", listener=local).listener, Listener)
     make_mocked_sync_request("GET", "/", listener="unix")  # type: ignore[arg-type]
+    cloud = Listener(kind=ListenerKind.ADOPTED, name="cloud")
+    assert_type(make_mocked_async_request("GET", "/", listener=cloud, remote="203.0.113.7").listener, Listener)
+    assert_type(make_mocked_sync_request("GET", "/", listener=cloud, remote="203.0.113.7").listener.name, str | None)
     del body, sbody, aborted

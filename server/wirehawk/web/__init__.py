@@ -31,7 +31,7 @@ from .exceptions import *  # noqa: F403
 from .exceptions import __all__ as _exceptions_all
 from .forms import FormData, UploadedFile
 from .keys import AppKey, RequestKey
-from .listener import Listener, ListenerKind, UnixListenConfig
+from .listener import AdoptedListenConfig, Listener, ListenerKind, UnixListenConfig
 from .login import BanScope, LoginAttempt, LoginProtection
 from .middleware import AsyncMiddleware, Middleware, SyncMiddleware
 from .multipart import (
@@ -69,6 +69,7 @@ __all__ = [
     "CORSConfig",
     "AccessLogConfig",
     "AccessLogFormatter",
+    "AdoptedListenConfig",
     "AppKey",
     "Application",
     "AsyncBanMiddleware",

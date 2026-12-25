@@ -1,11 +1,13 @@
-"""Requests per second over TCP and over a Unix domain socket, on one running server.
+"""Requests per second over TCP, a Unix domain socket and adopted socket pairs, on one running server.
 
 ``python benchmarks/unix_listener_bench.py [seconds] [connections]``
 
 Each connection is kept alive and sends pipelined batches of ``BATCH`` requests,
 so that the server, not this client, does most of the work. The TCP figure is
-the one to compare across versions: a Unix listener must not make requests on
-TCP any slower. Run it a few times; the figures move by a few percent.
+the one to compare across versions: a Unix or adopted listener must not make
+requests on TCP any slower. ``adopted`` hands the server one end of a
+``socket.socketpair()`` per connection and drives the other end. Run it a few
+times; the figures move by a few percent.
 """
 
 from __future__ import annotations
@@ -99,6 +101,17 @@ def main() -> None:
             print(f"{mode.name.lower():<10} {'tcp':<10} {drive(tcp, seconds, connections):>12.0f}")
             if not hasattr(server, "start_unix_listener"):  # a version without Unix listeners, to compare with
                 continue
+            adopted_listener = None
+            if hasattr(server, "start_adopted_listener"):  # not in every version either
+                from wirehawk.web import AdoptedListenConfig
+
+                adopted_listener = server.start_adopted_listener(AdoptedListenConfig(name="bench"))
+
+                def adopted(listener: object = adopted_listener, server: SyncServer = server) -> socket.socket:
+                    ours, theirs = socket.socketpair()
+                    server.adopt_connection(listener, theirs, remote_address="203.0.113.7")
+                    return ours
+
             from wirehawk.web import UnixListenConfig
 
             with tempfile.TemporaryDirectory(prefix="wh-") as directory:
@@ -112,8 +125,11 @@ def main() -> None:
 
                 drive(unix, 0.5, connections)
                 print(f"{mode.name.lower():<10} {'unix':<10} {drive(unix, seconds, connections):>12.0f}")
-                # With the Unix listener running: TCP again.
-                print(f"{mode.name.lower():<10} {'tcp+unix':<10} {drive(tcp, seconds, connections):>12.0f}")
+                if adopted_listener is not None:
+                    drive(adopted, 0.5, connections)
+                    print(f"{mode.name.lower():<10} {'adopted':<10} {drive(adopted, seconds, connections):>12.0f}")
+                # With the other listeners running: TCP again.
+                print(f"{mode.name.lower():<10} {'tcp+others':<10} {drive(tcp, seconds, connections):>12.0f}")
         finally:
             server.stop()
 

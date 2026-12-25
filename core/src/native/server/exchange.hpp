@@ -41,12 +41,14 @@ struct PeerInfo {
   uint16_t port = 0;
   std::string local_address;
   std::shared_ptr<const TlsInfo> tls;  // null for plaintext
-  // The listener that accepted the connection: 0 for an IP listener (TCP or
+  // The listener the connection belongs to: 0 for an IP listener (TCP or
   // QUIC), otherwise the id of a Unix domain socket listener
-  // (Server::listen_unix). `address` is kUnixPeerAddress then.
+  // (Server::listen_unix; `address` is kUnixPeerAddress then) or of an
+  // adopted one (Server::open_adopted; `address` is what Server::adopt() was
+  // told, `port` 0).
   uint32_t listener = 0;
-  // What the application attached to that listener (UnixListenSpec::tag);
-  // null for an IP listener. The id is only unique among the listeners of one
+  // What the application attached to that listener (UnixListenSpec::tag,
+  // AdoptedListenSpec::tag); null for an IP listener. The id is only unique among the listeners of one
   // Server while they run; this tells the listener itself, and is owned by
   // the exchange for as long as that lives.
   std::shared_ptr<const void> listener_tag;

@@ -429,6 +429,8 @@ ServerLimits(max_connections=10_000, max_connections_per_client=100)
   only match IPv4 networks, also on a listener for both.
 - With several worker processes, each one counts for itself, as for
   `max_connections`.
+- An [adopted connection](adopted-listeners) counts for both limits from the
+  moment it is handed over, by the address it is declared with.
 - The address that opened a connection counts, also if a QUIC client later
   moves to another one. QUIC clients must prove their address once half of the
   limit is used, so forged packets can't take all the slots of someone else.
@@ -449,6 +451,9 @@ names the listener:
 - with TLS: HTTP/1.1, HTTP/2 or its own `http3=True`. An HTTP/3-only listener
   still takes the TCP port, but serves nothing there.
 
+[Unix domain socket](unix-listeners) and [adopted](adopted-listeners)
+listeners serve the same versions without HTTP/3.
+
 ### HTTP/3 behind another port
 
 Over HTTP/1.1 and HTTP/2, a server with an `http3=True` listener announces
@@ -463,7 +468,8 @@ ServerConfig(
 ```
 
 It is one port for the whole server. A response that sets its own `Alt-Svc`
-header keeps it.
+header keeps it. Responses on [adopted connections](adopted-listeners) get no
+automatic `Alt-Svc`: their clients reached another host and port than this server's.
 
 ### Listen addresses
 
@@ -679,6 +685,243 @@ the entire grace period.
 - On a platform without Unix domain sockets it raises `NotImplementedError`.
 - The wirehawk client does not connect to Unix sockets.
 
+(adopted-listeners)=
+### Adopted connections
+
+Some connections reach the process in another way than a socket the server
+could listen on: the channels of a tunnel that multiplexes many clients over
+one connection, or sockets that another part of the program accepted. An
+*adopted listener* serves them. It has no socket and no accept loop of its
+own: the application hands it connected stream sockets, one per connection,
+each with the address that stands for its peer. Everything else is as on TCP:
+the same application, middlewares, limits and timeouts, HTTP/1.1, HTTP/2 and
+WebSockets, and optionally TLS that the server ends on the adopted socket.
+
+::::{tab-set}
+
+:::{tab-item} Async
+:sync: async
+
+```python
+import socket
+
+from wirehawk import TLSConfig
+from wirehawk.web import AdoptedListenConfig, Application, AsyncRequest, AsyncServer, Response
+
+app = Application()
+server = AsyncServer(app)
+cloud = None  # the adopted listener, once it runs
+
+
+@app.get("/api/status")
+async def status(request: AsyncRequest) -> Response:
+    via = "the tunnel" if request.listener is cloud else "the network"
+    return Response(text=f"{request.client_ip} over {via}")
+
+
+async def main() -> None:
+    global cloud
+    await server.start()
+    try:
+        cloud = await server.start_adopted_listener(
+            AdoptedListenConfig(name="cloud", tls=TLSConfig(cert_file="fullchain.pem", key_file="privkey.pem"))
+        )
+        ours, theirs = socket.socketpair()
+        await server.adopt_connection(cloud, theirs, remote_address="203.0.113.7")
+        # `theirs` is the server's now. Whatever is written to `ours` is the
+        # client's TLS stream; what is read from it goes back to the client.
+        ...
+        await server.stop_adopted_listener(cloud)  # the other listeners go on
+    finally:
+        await server.stop()  # also stops adopted listeners that still run
+```
+
+:::
+
+:::{tab-item} Sync
+:sync: sync
+
+```python
+import socket
+
+from wirehawk import TLSConfig
+from wirehawk.web import AdoptedListenConfig, Application, Response, SyncRequest, SyncServer
+
+app = Application()
+server = SyncServer(app)
+cloud = None  # the adopted listener, once it runs
+
+
+@app.get("/api/status")
+def status(request: SyncRequest) -> Response:
+    via = "the tunnel" if request.listener is cloud else "the network"
+    return Response(text=f"{request.client_ip} over {via}")
+
+
+def main() -> None:
+    global cloud
+    server.start()
+    try:
+        cloud = server.start_adopted_listener(
+            AdoptedListenConfig(name="cloud", tls=TLSConfig(cert_file="fullchain.pem", key_file="privkey.pem"))
+        )
+        ours, theirs = socket.socketpair()
+        server.adopt_connection(cloud, theirs, remote_address="203.0.113.7")
+        # `theirs` is the server's now. Whatever is written to `ours` is the
+        # client's TLS stream; what is read from it goes back to the client.
+        ...
+        server.stop_adopted_listener(cloud)  # the other listeners go on
+    finally:
+        server.stop()  # also stops adopted listeners that still run
+```
+
+:::
+::::
+
+The three methods work the same in both forms and both execution modes.
+`server.adopted_listeners` lists the adopted listeners that run now.
+
+| `AdoptedListenConfig` | Default | |
+|---|---|---|
+| `name` | required | What the listener is called in logs, `str(listener)` (`adopted:cloud`) and `request.listener.name`. Not empty, printable, and not the name of another adopted listener that runs on the server. |
+| `tls` | `None` | A `TLSConfig` with a certificate: the server ends TLS on the adopted sockets. `None`: they carry plaintext HTTP. |
+
+**Bridging a channel.** A channel that is not a socket, such as a queue of
+byte chunks, is bridged with a `socket.socketpair()`: the server gets one
+end, and a small pump copies between the channel and the other end. This one
+is for a channel with `await channel.read()` (`b""` at its end),
+`await channel.write(data)` and the client's `ip_address`:
+
+```python
+import asyncio
+import socket
+
+from wirehawk.web import AsyncServer, Listener
+
+
+async def serve_channel(server: AsyncServer, cloud: Listener, channel) -> None:
+    ours, theirs = socket.socketpair()
+    try:
+        await server.adopt_connection(cloud, theirs, remote_address=channel.ip_address)
+    except BaseException:
+        ours.close()
+        theirs.close()  # not adopted: both ends are still ours
+        raise
+    reader, writer = await asyncio.open_connection(sock=ours)
+
+    async def to_server() -> None:
+        while data := await channel.read():
+            writer.write(data)
+            await writer.drain()  # waits while the server is not reading
+        writer.write_eof()  # the client is done sending; the server may still answer
+
+    upstream = asyncio.create_task(to_server())
+    try:
+        while data := await reader.read(65536):  # b"": the server closed the connection
+            await channel.write(data)
+    finally:
+        upstream.cancel()
+        writer.close()
+```
+
+The kernel's socket buffers are the only coupling between the two sides, and
+they carry backpressure in both directions. The server stops reading when it
+has enough, the buffer fills, and `writer.drain()` waits. A pump that stops
+reading its end makes the server's write wait, under the usual
+[write timeout](timeouts). Closing the application's end is the end of
+the stream for the server, like a client that closed a TCP connection; the
+server closing its end is the end of the stream for the pump. A `SyncServer`
+is fed the same way from threads with blocking sockets.
+
+**Ownership of the socket.** `adopt_connection()` checks everything first. If
+it raises, the socket is untouched and still yours. Once it returns, the
+server owns the descriptor: the socket object is detached (`sock.fileno()` is
+`-1`), and the server closes the descriptor when the connection ends, when
+the listener or the server stops, or at once if a connection limit refuses
+it. Never close or use it yourself afterwards. The socket must be a connected
+`SOCK_STREAM` socket of `AF_UNIX` (a socket pair), `AF_INET` or `AF_INET6`.
+A listening, unconnected, closed or datagram socket raises `ValueError`.
+The call never blocks, so both forms may call it from any thread, task or handler.
+
+**The peer's address.** `remote_address` is required: a `str` or an
+`ipaddress` object, an IP address and not the unspecified one (`::` stands
+for a [Unix peer](unix-listeners)). The server treats it as the address of
+the connected peer in every respect:
+
+- `request.remote_address` has it, with port 0.
+- `trusted_proxies` and `request.client_ip` work unchanged: forwarding headers
+  on an adopted connection are believed only if the declared address is a
+  trusted proxy. Do not list it there unless the other end really is one.
+- `networks`, rate limits, [bans](login-protection) and
+  `max_connections_per_client` use it like the address of a TCP client.
+- An IPv4-mapped IPv6 address (`::ffff:192.0.2.1`) stays as it is in
+  `request.remote_address` and is the IPv4 address in `request.client_ip` and
+  for the limits, as for a client of a dual-stack TCP listener. A zone
+  (`fe80::1%eth0`) is kept in `request.remote_address` if this machine has
+  the interface, and is never part of `request.client_ip`.
+
+The socket itself says nothing about the address. It is exactly as
+trustworthy as the code that calls `adopt_connection()`: declare what the
+component that accepted the client reports, never something from the
+client's own data.
+
+**Which listener.** `request.listener is cloud` is true for the requests of
+that listener only, as for a [Unix listener](unix-listeners), and no header
+changes it. `request.listener.kind` is `ListenerKind.ADOPTED` and
+`request.listener.name` the configured name. wirehawk only reports the
+listener: an adopted connection skips no check.
+
+**TLS.** With `tls`, the server performs the TLS handshake on the adopted
+socket as on a TLS listener of `ServerConfig.listen`: HTTP/2 or HTTP/1.1 by
+ALPN, SNI and client certificates in `request.tls`,
+`TLSConfig.client_auth`, and `ServerTimeouts.tls_handshake` for a peer that
+does not finish. [`reload_tls()`](renewing-tls-certificates) reads the
+listener's files again together with those of the other listeners, all or
+nothing. Without `tls` the sockets carry plaintext HTTP/1.1 and, with
+`HTTP2Config.cleartext`, HTTP/2 with prior knowledge; `request.secure` is
+false then. Files are sent with `sendfile` on plaintext sockets only, as on TCP.
+
+**Connection limits.** `ServerLimits.max_connections` counts adopted
+connections together with all others, and `max_connections_per_client`
+counts them by the declared address. A connection over a limit is closed at
+once, and `adopt_connection()` still returns normally: it is refused exactly
+like a TCP connection that the server accepts and closes, so the other end of
+the socket sees the end of the stream. No
+[security event](security-events.md) is reported for it, as for TCP.
+
+**Stopping.** `stop_adopted_listener(listener, grace=...)` makes
+`adopt_connection()` refuse further sockets for the listener at once, then
+waits up to `grace` seconds (default `ServerTimeouts.shutdown_grace`) for the
+requests on its connections. Idle connections close at once, WebSockets get a
+close frame (1001), and connections still open after `grace` are closed. A
+connection that is still in the TLS handshake, or has not sent enough to tell
+HTTP/2 from HTTP/1.1, is idle too. It returns when the connections are gone;
+calling it again, or after `stop()`, does nothing. `stop()` ends the adopted
+listeners with the server. A socket that is handed over while the listener
+or the server stops is either adopted and closed by the server, or refused
+with `RuntimeError` and still yours: never both, and never neither.
+In an async handler, use `await server.stop_adopted_listener(...)` with an
+`AsyncServer`. The blocking `SyncServer` method can stall the event loop for
+the entire grace period.
+
+**Limits.**
+
+- It needs a running server: `start_adopted_listener()` and
+  `adopt_connection()` raise `RuntimeError` before `start()` returned (also
+  in a startup hook) and after `stop()`. The listeners end with the server;
+  start them again after a restart.
+- It needs one process. In a worker of `WorkersConfig.processes > 1`
+  `start_adopted_listener()` raises `RuntimeError`: the sockets exist in the
+  process that is handed them, and the workers are several.
+- No HTTP/3: that needs datagrams, not a stream socket.
+- It needs an [HTTP version](http-versions) it can serve: HTTP/1.1 or HTTP/2
+  with TLS, HTTP/1.1 or HTTP/2 with `HTTP2Config.cleartext` without.
+  `start_adopted_listener()` raises `ValueError` on a server that has none of
+  them enabled.
+- The async server reads the certificate files in a worker thread.
+  Cancelling the start waits for that and closes the new listener before
+  returning control to the caller.
+
 ## Running the server
 
 `app.run()` (or `run_app(app)`) serves until SIGINT or SIGTERM and is the
@@ -874,7 +1117,9 @@ either class serve in the current process.
 
 `reload_tls()` replaces the certificate of a running server. It reads the
 files named in `ListenConfig.tls` again (certificate, key and client CAs) and
-uses them for new connections, on every TLS listener and for HTTP/3 too. Open
+uses them for new connections, on every TLS listener and for HTTP/3 too. The
+files of an [adopted listener](adopted-listeners) with
+`AdoptedListenConfig.tls` are part of the same reload. Open
 connections and WebSockets carry on untouched, also those of clients whose CA
 is no longer in the file.
 

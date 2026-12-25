@@ -1241,7 +1241,7 @@ def test_server_stopped_right_after_the_listener_started(sock_dir: Path) -> None
         def listen_unix(self, *args: Any) -> int:
             native_id = real.listen_unix(*args)
             server._native = None  # what stop() does first
-            server._forget_unix()
+            server._forget_listeners()
             return native_id
 
     try:
@@ -1267,7 +1267,7 @@ def test_server_restarted_while_the_listener_starts(sock_dir: Path) -> None:
         def listen_unix(self, *args: Any) -> int:
             native_id: int = real.listen_unix(*args)
             # A stop() and a start(), and a listener of the new server that got the same number.
-            server._forget_unix()
+            server._forget_listeners()
             server._native = real
             server._unix[native_id] = restarted_with
             return native_id
@@ -1279,7 +1279,7 @@ def test_server_restarted_while_the_listener_starts(sock_dir: Path) -> None:
         assert server.unix_listeners == (restarted_with,)
     finally:
         server._native = real
-        server._forget_unix()
+        server._forget_listeners()
         server.stop()
 
 

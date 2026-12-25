@@ -18,6 +18,7 @@ import time
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
+from ipaddress import IPv4Address, IPv6Address, ip_address
 from typing import TYPE_CHECKING, Any
 
 from wirehawk import BindError, _core
@@ -29,13 +30,15 @@ from wirehawk.http import Address
 from ._dispatch import AsyncDispatcher, ThreadedDispatcher, _handler_thread
 from .auth import AuthPolicy
 from .config import ExecutionMode, ServerConfig, ip_version
-from .listener import Listener, ListenerKind, UnixListenConfig
+from .listener import AdoptedListenConfig, Listener, ListenerKind, UnixListenConfig
 from .login import BanScope
 from .middleware import _is_async_middleware
 from .throttle import BanMiddleware
 
 if TYPE_CHECKING:
     from types import FrameType
+
+    from wirehawk.tls import TLSConfig
 
     from .app import Application
     from .routing import Route
@@ -76,7 +79,7 @@ class Server:
     """The common base of :class:`AsyncServer` and :class:`SyncServer`: serves one application.
 
     It holds what doesn't depend on the form: :attr:`app`, :attr:`config`,
-    :attr:`addresses`, :attr:`unix_listeners`, :attr:`mode`, :attr:`running`,
+    :attr:`addresses`, :attr:`unix_listeners`, :attr:`adopted_listeners`, :attr:`mode`, :attr:`running`,
     :attr:`connection_count` and :meth:`request_stop`. Starting, stopping and
     serving are awaited in ``AsyncServer`` and block in ``SyncServer``, so
     they live only there. Both forms serve every :class:`ExecutionMode`. Use
@@ -126,12 +129,21 @@ class Server:
         #: The running Unix listeners by their native id, and what guards them: they start and stop on any thread.
         self._unix: dict[int, Listener] = {}
         self._unix_lock = threading.Lock()
+        #: The running adopted listeners with their native id and TLS settings (for reload_tls()), under
+        #: the same lock. By the object's identity: an equal Listener of another server is not this one.
+        self._adopted: dict[int, tuple[Listener, int, TLSConfig | None]] = {}
 
     @property
     def unix_listeners(self) -> tuple[Listener, ...]:
         """The Unix domain socket listeners that run now, in the order they were started."""
         with self._unix_lock:
             return tuple(self._unix.values())
+
+    @property
+    def adopted_listeners(self) -> tuple[Listener, ...]:
+        """The adopted listeners that run now, in the order they were started."""
+        with self._unix_lock:
+            return tuple(entry[0] for entry in self._adopted.values())
 
     @property
     def mode(self) -> ExecutionMode:
@@ -185,10 +197,15 @@ class Server:
     # ------------------------------------------------------------ TLS reload
     @property
     def _has_tls(self) -> bool:
-        return any(spec.tls is not None for spec in self.config.listen)
+        return any(spec.tls is not None for spec in self.config.listen) or bool(self._adopted_tls())
+
+    def _adopted_tls(self) -> list[tuple[int, TLSConfig]]:
+        """The running adopted listeners that end TLS: their native ids and settings."""
+        with self._unix_lock:
+            return [(native_id, tls) for _, native_id, tls in self._adopted.values() if tls is not None]
 
     def _build_tls(self) -> list[tuple[_core.TlsContext | None, _core.TlsContext | None]]:
-        """The TLS contexts of every listener, from the files as they are now."""
+        """The TLS contexts of every listener of ``ServerConfig.listen``, from the files as they are now."""
         if not self._has_tls:
             raise RuntimeError("the server has no TLS listener")
         built = [self.config.build_tls(spec) for spec in self.config.listen]
@@ -201,7 +218,12 @@ class Server:
             native = self._native
             if native is None:
                 raise RuntimeError("server is not running")
-            native.set_tls(self._build_tls())
+            # Every file is read before the first listener changes. An adopted listener that stops
+            # meanwhile is skipped by the native server; one that starts has read its files just now.
+            adopted = self._adopted_tls()
+            contexts = self._build_tls()
+            alpn = self.config.alpn()
+            native.set_tls(contexts, [(native_id, tls.build(server=True, alpn=alpn)) for native_id, tls in adopted])
         log.info("reloaded the TLS certificates")
 
     def _request_tls_reload(self) -> None:
@@ -437,10 +459,106 @@ class Server:
         if native.close_unix_sync(native_id, grace):
             log.info("stopped listening on %s", listener)
 
-    def _forget_unix(self) -> None:
+    def _forget_listeners(self) -> None:
         """The server stops, and all its listeners with it."""
         with self._unix_lock:
             self._unix.clear()
+            self._adopted.clear()
+
+    # ------------------------------------------------------------ adopted listeners
+    def _start_adopted(self, config: AdoptedListenConfig) -> Listener:
+        """Blocking ``start_adopted_listener()``: reads the certificate files."""
+        if not isinstance(config, AdoptedListenConfig):
+            raise TypeError(f"start_adopted_listener() takes an AdoptedListenConfig, not {type(config).__name__}")
+        if getattr(self, "_supervisor", None) is not None:
+            raise RuntimeError(
+                "an adopted listener belongs to the process that is handed its sockets, and the worker processes "
+                "(WorkersConfig.processes > 1) are several: serve it from a server with one process"
+            )
+        native = self._native
+        if native is None:
+            raise RuntimeError(
+                "server is not running: start_adopted_listener() adds a listener to a started server "
+                "(not from a startup hook, which runs before the server listens)"
+            )
+        cfg = self.config
+        if not cfg.http1.enabled:
+            if config.tls is None and not (cfg.http2.enabled and cfg.http2.cleartext):
+                raise ValueError(
+                    f"adopted listener {config.name!r}: no HTTP version for a plaintext listener: enable http1, or "
+                    "http2 with http2.cleartext, or give the listener a TLSConfig"
+                )
+            if not cfg.http2.enabled:
+                raise ValueError(
+                    f"adopted listener {config.name!r}: no HTTP version for a TLS listener: enable http1 or http2 "
+                    "(HTTP/3 needs a UDP socket, not an adopted one)"
+                )
+        context = config.tls.build(server=True, alpn=cfg.alpn()) if config.tls is not None else None
+        # As for a Unix listener: the native one gets the object that its requests report.
+        listener = Listener(kind=ListenerKind.ADOPTED, name=config.name)
+        # Opening it takes no time, so the lock is held over it: the name is checked and taken at once,
+        # and a stop() of the server, which forgets the listeners under this lock, comes before or after.
+        with self._unix_lock:
+            if self._native is not native:
+                raise RuntimeError("server is not running")
+            if any(known.name == config.name for known, _, _ in self._adopted.values()):
+                raise ValueError(f"an adopted listener named {config.name!r} runs already on this server")
+            try:
+                native_id = native.open_adopted(context, listener)
+            except ConnectionClosedError:  # stopped meanwhile
+                raise RuntimeError("server is not running") from None
+            self._adopted[id(listener)] = (listener, native_id, config.tls)
+        log.info("listening on %s%s", listener, " (TLS)" if config.tls is not None else "")
+        return listener
+
+    def _stop_adopted(self, listener: Listener, grace: float | None) -> None:
+        """Blocking ``stop_adopted_listener()``."""
+        if grace is None:
+            grace = self.config.timeouts.shutdown_grace
+        elif isinstance(grace, bool) or not isinstance(grace, (int, float)) or not 0 <= grace < math.inf:
+            raise ValueError(f"grace must be a finite number of seconds >= 0, got {grace!r}")
+        with self._unix_lock:
+            # Together: the ids are those of this native server only.
+            native = self._native
+            entry = self._adopted.get(id(listener))
+            if entry is not None and entry[0] is listener:
+                del self._adopted[id(listener)]
+            else:
+                entry = None
+        if native is None or entry is None:
+            return
+        if native.close_adopted_sync(entry[1], grace):
+            log.info("stopped listening on %s", listener)
+
+    def _adopt(self, listener: Listener, sock: socket.socket, remote_address: str | IPv4Address | IPv6Address) -> None:
+        """``adopt_connection()`` of both forms: it never blocks.
+
+        Everything is checked before the native server is given the socket,
+        and that one either takes it or leaves it alone: whenever this
+        raises, ``sock`` is as it was.
+        """
+        if not isinstance(listener, Listener):
+            raise TypeError(f"adopt_connection() takes a Listener, not {type(listener).__name__}")
+        if not isinstance(sock, socket.socket):
+            raise TypeError(f"adopt_connection() takes a socket.socket, not {type(sock).__name__}")
+        peer = _peer_address(remote_address)
+        if listener.kind is not ListenerKind.ADOPTED:
+            raise RuntimeError(
+                f"{listener} is not an adopted listener: adopt_connection() takes the Listener that "
+                "start_adopted_listener() returned"
+            )
+        _check_connected_stream(sock)
+        with self._unix_lock:
+            native = self._native
+            entry = self._adopted.get(id(listener))
+        if native is None:
+            raise RuntimeError("server is not running")
+        # The native server refuses as well if the listener was stopped since the lock was released.
+        if entry is None or entry[0] is not listener or not native.adopt(entry[1], sock, peer):
+            raise RuntimeError(
+                f"{listener} is not a running adopted listener of this server: it was stopped, or belongs to "
+                "another server"
+            )
 
     def _engine(self) -> _core.Engine:
         return EngineProvider.dedicated(self.config.execution.resolved_io_threads)
@@ -491,7 +609,7 @@ class Server:
         native, self._native = self._native, None
         if native is None:  # pragma: no cover - both callers check first (no await in between, or a lock)
             return
-        self._forget_unix()
+        self._forget_listeners()
         assert self._bridge is not None
         loop = self._bridge.loop
         grace = self.config.timeouts.shutdown_grace
@@ -580,7 +698,7 @@ class Server:
         native, self._native = self._native, None
         if native is None:  # pragma: no cover - every caller checks first, holding the lifecycle lock
             return
-        self._forget_unix()
+        self._forget_listeners()
         hooks = self._loop_thread
         assert hooks is not None
         try:
@@ -749,11 +867,108 @@ class AsyncServer(Server):
         """
         await _in_thread(functools.partial(self._stop_unix, listener, grace))
 
+    async def start_adopted_listener(self, config: AdoptedListenConfig) -> Listener:
+        """Add a listener that is handed its connections, on the running server.
+
+        It has no socket to accept on: :meth:`adopt_connection` gives it
+        connected stream sockets, each with the address that stands for its
+        peer. The application, its middlewares and its limits are those of
+        the other listeners. With ``config.tls`` the server ends TLS on the
+        adopted sockets, as on a TLS listener of ``ServerConfig.listen``:
+        HTTP/2 or HTTP/1.1 by ALPN, client certificates, SNI,
+        ``ServerTimeouts.tls_handshake``, and :meth:`reload_tls` for a renewed
+        certificate. Without it the sockets carry plaintext HTTP/1.1, or
+        HTTP/2 with prior knowledge (``HTTP2Config.cleartext``). No HTTP/3.
+
+        The returned :class:`Listener` is ``request.listener`` of every
+        request that comes in on it, whatever headers the request has. The
+        listener runs until :meth:`stop_adopted_listener` or :meth:`stop`;
+        the other listeners are not touched by its start or stop.
+
+        Raises ``RuntimeError`` if the server is not running or serves with
+        worker processes, ``ValueError`` if a running adopted listener of
+        this server has the name already, or if the server has no HTTP
+        version that the listener could serve, and :class:`~wirehawk.TLSError`
+        if the certificate files cannot be used. The files are read in a
+        worker thread.
+        """
+        listener: Listener
+
+        def start() -> None:
+            nonlocal listener
+            listener = self._start_adopted(config)
+
+        await _in_thread(start, undo=lambda: self._stop_adopted(listener, 0))
+        return listener
+
+    async def stop_adopted_listener(self, listener: Listener, *, grace: float | None = None) -> None:
+        """Stop one adopted listener; the server and its other listeners go on.
+
+        1. :meth:`adopt_connection` refuses further sockets for it;
+        2. wait up to ``grace`` seconds (default:
+           ``ServerTimeouts.shutdown_grace``) for the requests on its
+           connections; idle connections are closed at once, the others
+           then. A connection that is still in the TLS handshake, or has
+           not sent enough to tell HTTP/2 from HTTP/1.1, is idle as well.
+
+        Returns when the connections are gone: the other end of each adopted
+        socket has seen the end of the stream by then. Does nothing for a
+        listener that is stopped already, also by :meth:`stop`. A handler
+        that came in on the listener itself may call it, but then waits for
+        its own request: it gets the whole ``grace`` and loses its
+        connection.
+        """
+        await _in_thread(functools.partial(self._stop_adopted, listener, grace))
+
+    async def adopt_connection(
+        self, listener: Listener, sock: socket.socket, *, remote_address: str | IPv4Address | IPv6Address
+    ) -> None:
+        """Hand the connected stream socket ``sock`` to the server as a new connection of ``listener``.
+
+        ``listener`` is what :meth:`start_adopted_listener` returned.
+        ``sock`` is an ``AF_UNIX`` (such as one end of a
+        ``socket.socketpair()``), ``AF_INET`` or ``AF_INET6`` socket of the
+        type ``SOCK_STREAM`` that is connected. Whether it is blocking does
+        not matter.
+
+        ``remote_address`` is the peer of the connection, as an IP address
+        (a ``str`` or an :mod:`ipaddress` object; not the unspecified
+        address). The server takes it for the address of the connected peer
+        in every respect: :attr:`Request.remote_address
+        <wirehawk.web.Request.remote_address>` (with port 0),
+        ``trusted_proxies`` and :attr:`Request.client_ip
+        <wirehawk.web.Request.client_ip>`, route networks,
+        ``max_connections_per_client``, rate limits and bans. It is as
+        trustworthy as the code that calls this method: the socket itself
+        says nothing about it. As for a TCP peer, an IPv4-mapped IPv6 address
+        stays as it is in ``remote_address`` and is the IPv4 address in
+        ``client_ip`` and for the limits, and a zone (``%eth0``) is not part
+        of ``client_ip``.
+
+        **Ownership.** If this raises, the socket is untouched and still the
+        caller's. Once it returns, the server owns the descriptor: ``sock`` is
+        detached (``sock.fileno()`` is ``-1``) and the server closes it, when
+        the connection ends, when the listener or the server stops, or at
+        once if ``max_connections`` or ``max_connections_per_client`` has no
+        room for it. That refusal is no error, as it is none for an accepted
+        connection: the other end of the socket sees the end of the stream.
+
+        It never blocks and may be called from any task or thread, also from
+        a handler. Raises ``TypeError`` for an argument of the wrong type,
+        ``ValueError`` for an address that is no IP address or the
+        unspecified one, and for a socket that is closed, not a stream
+        socket, not connected, or listening; ``RuntimeError`` if the server
+        is not running, or ``listener`` is not a running adopted listener of
+        this server.
+        """
+        self._adopt(listener, sock, remote_address)
+
     async def reload_tls(self) -> None:
         """Read the certificate files again and use them for new connections, without a restart.
 
         Every TLS listener gets the certificate, key and client CAs that its
-        :class:`~wirehawk.TLSConfig` names, for HTTP/3 as well (files are read
+        :class:`~wirehawk.TLSConfig` names, for HTTP/3 and for adopted
+        listeners as well (files are read
         again, ``*_data`` stays what it was). Open connections and WebSockets
         carry on untouched. It is all or nothing: if a file is missing,
         unreadable or doesn't match its key, :class:`~wirehawk.TLSError` is
@@ -932,11 +1147,40 @@ class SyncServer(Server):
         """
         self._stop_unix(listener, grace)
 
+    def start_adopted_listener(self, config: AdoptedListenConfig) -> Listener:
+        """Add a listener that is handed its connections, on the running server.
+
+        The blocking :meth:`AsyncServer.start_adopted_listener`: the same
+        arguments, result and errors.
+        """
+        return self._start_adopted(config)
+
+    def stop_adopted_listener(self, listener: Listener, *, grace: float | None = None) -> None:
+        """Stop one adopted listener; the server and its other listeners go on.
+
+        The blocking :meth:`AsyncServer.stop_adopted_listener`: it returns
+        when the listener's connections are gone, after at most ``grace``
+        seconds.
+        """
+        self._stop_adopted(listener, grace)
+
+    def adopt_connection(
+        self, listener: Listener, sock: socket.socket, *, remote_address: str | IPv4Address | IPv6Address
+    ) -> None:
+        """Hand the connected stream socket ``sock`` to the server as a new connection of ``listener``.
+
+        The same as :meth:`AsyncServer.adopt_connection`, called without
+        ``await``: the same arguments, ownership rules and errors. It never
+        blocks either.
+        """
+        self._adopt(listener, sock, remote_address)
+
     def reload_tls(self) -> None:
         """Read the certificate files again and use them for new connections, without a restart.
 
         Every TLS listener gets the certificate, key and client CAs that its
-        :class:`~wirehawk.TLSConfig` names, for HTTP/3 as well (files are read
+        :class:`~wirehawk.TLSConfig` names, for HTTP/3 and for adopted
+        listeners as well (files are read
         again, ``*_data`` stays what it was). Open connections and WebSockets
         carry on untouched. It is all or nothing: if a file is missing,
         unreadable or doesn't match its key, :class:`~wirehawk.TLSError` is
@@ -1066,6 +1310,52 @@ def _running_loop() -> asyncio.AbstractEventLoop | None:
 
 def _current_task() -> asyncio.Task[Any] | None:
     return asyncio.current_task() if _running_loop() is not None else None
+
+
+def _peer_address(remote_address: str | IPv4Address | IPv6Address) -> str:
+    """The declared peer of an adopted connection, as the native server takes it."""
+    if isinstance(remote_address, str):
+        try:
+            ip = ip_address(remote_address)
+        except ValueError:
+            raise ValueError(
+                f"remote_address must be an IP address (a peer has no name, and no port here): {remote_address!r}"
+            ) from None
+    elif isinstance(remote_address, (IPv4Address, IPv6Address)):
+        ip = remote_address
+    else:
+        raise TypeError(
+            f"remote_address must be a str, an IPv4Address or an IPv6Address, not {type(remote_address).__name__}"
+        )
+    mapped = ip.ipv4_mapped if isinstance(ip, IPv6Address) else None
+    if ip.is_unspecified or (mapped is not None and mapped.is_unspecified):
+        raise ValueError(f"remote_address must be the address of the peer, not the unspecified address {str(ip)!r}")
+    return str(ip)
+
+
+_ADOPTED_FAMILIES = tuple(
+    family for family in (getattr(socket, "AF_UNIX", None), socket.AF_INET, socket.AF_INET6) if family is not None
+)
+
+
+def _check_connected_stream(sock: socket.socket) -> None:
+    """Refuse what the server could not serve as a connection: ``ValueError``."""
+    if sock.fileno() < 0:
+        raise ValueError("adopt_connection(): the socket is closed")
+    if sock.type != socket.SOCK_STREAM or sock.family not in _ADOPTED_FAMILIES:
+        raise ValueError(
+            "adopt_connection() takes a connected stream socket (SOCK_STREAM of AF_UNIX, AF_INET or AF_INET6), "
+            f"not {sock.family!r} {sock.type!r}"
+        )
+    try:
+        # Fails for a listening socket as well. SO_ACCEPTCONN would tell the two apart, but macOS has no
+        # getsockopt() for it.
+        sock.getpeername()
+    except OSError as exc:
+        raise ValueError(
+            f"adopt_connection() takes a connected socket: this one is not connected, or is listening "
+            f"({exc.strerror or exc})"
+        ) from None
 
 
 async def _in_thread(step: Callable[[], None], *, undo: Callable[[], None] | None = None) -> None:
