@@ -1348,13 +1348,14 @@ def _check_connected_stream(sock: socket.socket) -> None:
             f"not {sock.family!r} {sock.type!r}"
         )
     try:
-        listening = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
-        if not listening:
-            sock.getpeername()
+        # Fails for a listening socket as well. SO_ACCEPTCONN would tell the two apart, but macOS has no
+        # getsockopt() for it.
+        sock.getpeername()
     except OSError as exc:
-        raise ValueError(f"adopt_connection(): the socket is not connected ({exc.strerror or exc})") from None
-    if listening:
-        raise ValueError("adopt_connection() takes a connected socket, not a listening socket")
+        raise ValueError(
+            f"adopt_connection() takes a connected socket: this one is not connected, or is listening "
+            f"({exc.strerror or exc})"
+        ) from None
 
 
 async def _in_thread(step: Callable[[], None], *, undo: Callable[[], None] | None = None) -> None:

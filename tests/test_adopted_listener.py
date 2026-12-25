@@ -12,6 +12,7 @@ import os
 import shutil
 import socket
 import ssl
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -901,7 +902,15 @@ def test_refused_arguments_leave_the_socket_alone(running: Callable[..., Running
         theirs.close()
 
 
-def test_sockets_that_are_no_connection(running: Callable[..., Running], tmp_path: Path) -> None:
+@pytest.fixture
+def sock_dir() -> Iterator[Path]:
+    """A short directory: a socket path has room for about 100 bytes only."""
+    path = Path(tempfile.mkdtemp(prefix="wh-"))
+    yield path
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def test_sockets_that_are_no_connection(running: Callable[..., Running], sock_dir: Path) -> None:
     server = running()
     listener = server.start_adopted()
     datagram_a, datagram_b = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
@@ -913,7 +922,7 @@ def test_sockets_that_are_no_connection(running: Callable[..., Running], tmp_pat
     listening.bind(("127.0.0.1", 0))
     listening.listen()
     listening_unix = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    listening_unix.bind(str(tmp_path / "l.sock"))
+    listening_unix.bind(str(sock_dir / "l.sock"))
     listening_unix.listen()
     closed = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     closed.close()
@@ -923,8 +932,8 @@ def test_sockets_that_are_no_connection(running: Callable[..., Running], tmp_pat
             (udp, "stream socket"),
             (unconnected, "not connected"),
             (unconnected_tcp, "not connected"),
-            (listening, "listening socket"),
-            (listening_unix, "listening socket"),
+            (listening, "listening"),
+            (listening_unix, "listening"),
             (closed, "closed"),
         ):
             with pytest.raises(ValueError, match=match):
@@ -939,7 +948,7 @@ def test_sockets_that_are_no_connection(running: Callable[..., Running], tmp_pat
             sock.close()
 
 
-def test_listener_of_another_kind_or_server(running: Callable[..., Running], tmp_path: Path) -> None:
+def test_listener_of_another_kind_or_server(running: Callable[..., Running], sock_dir: Path) -> None:
     server, other = running(), running()
     listener = server.start_adopted("cloud")
     twin = other.start_adopted("cloud")  # equal, and not the same listener
@@ -949,7 +958,7 @@ def test_listener_of_another_kind_or_server(running: Callable[..., Running], tmp
         with pytest.raises(RuntimeError, match="not a running adopted listener"):
             server.adopt(twin, theirs, remote_address=PEER)
         if hasattr(socket, "AF_UNIX"):
-            unix = server.call("start_unix_listener", UnixListenConfig(path=tmp_path / "a.sock"))
+            unix = server.call("start_unix_listener", UnixListenConfig(path=sock_dir / "a.sock"))
             with pytest.raises(RuntimeError, match="not an adopted listener"):
                 server.adopt(unix, theirs, remote_address=PEER)
             # Neither stops what it is not: no error, nothing stopped.
