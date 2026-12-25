@@ -62,6 +62,33 @@ _PARAM = re.compile(r"\{(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?::(?P<regex>[^{}]*(?:\
 _ENCODED_SLASH = "\udc2f"
 
 
+class RouteOptions(TypedDict, total=False):
+    """The options of a route, see :meth:`RouteDecorators.route`.
+
+    Every way to register a route passes them on as they are. A new one
+    belongs here, in :class:`Route`, in :class:`RouteDef` and in
+    :meth:`RouteDecorators.route`.
+    """
+
+    max_body_size: int | None
+    body_read_timeout: float | None
+    write_timeout: float | None
+    cors: CORSConfig | None
+    permissions: Collection[str]
+    networks: NetworksOption
+    signed: SignedLinks | None
+    auth_policy: AuthPolicy
+
+
+_ROUTE_OPTIONS = tuple(RouteOptions.__annotations__)
+
+
+def _route(method: str, path: str, handler: Handler, name: str | None, options: RouteOptions) -> Route:
+    if unknown := options.keys() - set(_ROUTE_OPTIONS):  # Route has fields that are none of them
+        raise TypeError(f"unknown route options: {', '.join(sorted(unknown))}")
+    return Route(method, path, handler, name, **options)
+
+
 def _route_method(method: str) -> str:
     # Validate before uppercasing: some non-ASCII characters uppercase to ASCII.
     # The wildcard "*" is itself a valid token.
@@ -122,18 +149,15 @@ class Route:
     write_timeout: float | None = None
     #: Which other web origins may read the responses; ``None``: the application's ``cors``.
     cors: CORSConfig | None = None
-    #: Callable without credentials, although the application has an ``auth`` config.
-    public: bool = False
     #: What ``AuthConfig.authorize`` must grant the principal (a ``frozenset`` once the route is made).
     permissions: Collection[str] = ()
     #: Which clients may call it, by ``Request.client_ip``: a :class:`NetworkList`, or fixed networks (a tuple
     #: once the route is made). ``None``: the application's ``networks``.
     networks: NetworksOption = None
-    #: Requires a valid link of these, besides what ``public`` and ``permissions`` ask for.
+    #: Requires a valid link of these, besides what ``auth_policy`` and ``permissions`` ask for.
     signed: SignedLinks | None = None
-    #: Whether the application's ``auth`` config must find a principal (an :class:`AuthPolicy` once the
-    #: route is made). ``None``: :attr:`AuthPolicy.REQUIRED`, or :attr:`AuthPolicy.PUBLIC` with ``public``.
-    auth_policy: AuthPolicy | None = None
+    #: Whether the application's ``auth`` config must find a principal.
+    auth_policy: AuthPolicy = AuthPolicy.REQUIRED
     #: What each path of a dynamic route begins with, up to a "/" (a file tree also has its root, without it).
     #: Empty: unknown.
     _begins: str = field(default="", init=False, repr=False, compare=False)
@@ -142,8 +166,7 @@ class Route:
 
     def __post_init__(self) -> None:
         self.method = _route_method(self.method)
-        self.permissions, self.auth_policy = check_access(self.public, self.permissions, self.auth_policy)
-        self.public = self.auth_policy is AuthPolicy.PUBLIC
+        self.permissions = check_access(self.permissions, self.auth_policy)
         self.networks = check_networks(self.networks)
         _check_signed(self.signed, self.method, self.handler)
         _check_options(self.max_body_size, self.body_read_timeout, self.write_timeout, self.cors)
@@ -164,6 +187,11 @@ class Route:
             self._begins = self.path[: self.path.rindex("/", 0, param.start()) + 1]
         if type(self).match is not Route.match or not _keeps_to_its_place(self.path, self.regex):
             self._begins = ""
+
+    @property
+    def public(self) -> bool:
+        """Callable without credentials, although the application has an ``auth`` config."""
+        return self.auth_policy is AuthPolicy.PUBLIC
 
     @property
     def dynamic(self) -> bool:
@@ -343,6 +371,7 @@ class _RouteTable:
         "dynamic_methods",
         "longest_prefix",
         "mounts",
+        "networks",
         "siblings",
         "static",
     )
@@ -368,6 +397,8 @@ class _RouteTable:
         #: Whether a route has a CORS config of its own: only then (or with the
         #: application's) can a request be a preflight to answer.
         self.cors = False
+        #: Whether a route has networks of its own: only then (or with the application's) must they be checked.
+        self.networks = False
 
     def add(self, route: Route) -> None:
         if route.name:
@@ -376,6 +407,8 @@ class _RouteTable:
             self.by_name[route.name] = route
         if route.cors is not None:
             self.cors = True
+        if route.networks is not None:
+            self.networks = True
         if route.dynamic:
             self._index(route)
             self.dynamic.append(route)
@@ -467,9 +500,7 @@ class Router:
     The routes of one path (a static path, or one dynamic pattern) resolve
     as: the request method, then GET for HEAD, then ``*``. Dynamic patterns
     are tried in registration order; a pattern's other routes are consulted
-    once one of its routes serves the request. (Behaviour change with views:
-    before, the first matching dynamic route won even if it was ``*`` and a
-    method route of the same pattern followed, and ``*`` beat GET for HEAD.)
+    once one of its routes serves the request.
 
     The routes are fixed once the server started. With ``runtime_routes=True``
     they can still change then: see :meth:`update_routes`.
@@ -542,33 +573,9 @@ class Router:
         handler: Handler,
         *,
         name: str | None = None,
-        max_body_size: int | None = None,
-        body_read_timeout: float | None = None,
-        write_timeout: float | None = None,
-        cors: CORSConfig | None = None,
-        public: bool = False,
-        permissions: Collection[str] = (),
-        networks: NetworksOption = None,
-        signed: SignedLinks | None = None,
-        auth_policy: AuthPolicy | None = None,
+        **options: Unpack[RouteOptions],
     ) -> Route:
-        return self.add(
-            Route(
-                method,
-                path,
-                handler,
-                name,
-                max_body_size=max_body_size,
-                body_read_timeout=body_read_timeout,
-                write_timeout=write_timeout,
-                cors=cors,
-                public=public,
-                permissions=permissions,
-                networks=networks,
-                signed=signed,
-                auth_policy=auth_policy,
-            )
-        )
+        return self.add(_route(method, path, handler, name, options))
 
     def add_view(
         self,
@@ -576,37 +583,14 @@ class Router:
         view: type[View],
         *,
         name: str | None = None,
-        max_body_size: int | None = None,
-        body_read_timeout: float | None = None,
-        write_timeout: float | None = None,
-        cors: CORSConfig | None = None,
-        public: bool = False,
-        permissions: Collection[str] = (),
-        networks: NetworksOption = None,
-        signed: SignedLinks | None = None,
-        auth_policy: AuthPolicy | None = None,
+        **options: Unpack[RouteOptions],
     ) -> Route:
         """Route every method at ``path`` to a :class:`~wirehawk.web.AsyncView` or :class:`~wirehawk.web.SyncView`.
 
         The view answers 405 itself for methods it does not implement.
         """
-        return self.add(
-            Route(
-                "*",
-                path,
-                cast("Handler", view),  # an AsyncView (an AsyncRouteHandler) or a SyncView: _check_view() verifies it
-                name,
-                max_body_size=max_body_size,
-                body_read_timeout=body_read_timeout,
-                write_timeout=write_timeout,
-                cors=cors,
-                public=public,
-                permissions=permissions,
-                networks=networks,
-                signed=signed,
-                auth_policy=auth_policy,
-            )
-        )
+        # An AsyncView (an AsyncRouteHandler) or a SyncView: _check_view() verifies it.
+        return self.add(_route("*", path, cast("Handler", view), name, options))
 
     def freeze(self) -> None:
         self._frozen = True
@@ -645,14 +629,16 @@ class RouteDef:
     body_read_timeout: float | None = None
     write_timeout: float | None = None
     cors: CORSConfig | None = None
-    public: bool = False
     permissions: Collection[str] = ()
     networks: NetworksOption = None
     signed: SignedLinks | None = None
-    auth_policy: AuthPolicy | None = None
+    auth_policy: AuthPolicy = AuthPolicy.REQUIRED
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "method", _route_method(self.method))
+
+    def _options(self) -> RouteOptions:
+        return cast("RouteOptions", {name: getattr(self, name) for name in _ROUTE_OPTIONS})
 
 
 def _check_path(path: object) -> None:
@@ -661,20 +647,6 @@ def _check_path(path: object) -> None:
         raise TypeError(
             f"route path must be a str, not {type(path).__name__}; to read application state use app.state.get(key)"
         )
-
-
-class RouteOptions(TypedDict, total=False):
-    """The options every route decorator takes, see :meth:`RouteDecorators.route`."""
-
-    max_body_size: int | None
-    body_read_timeout: float | None
-    write_timeout: float | None
-    cors: CORSConfig | None
-    public: bool
-    permissions: Collection[str]
-    networks: NetworksOption
-    signed: SignedLinks | None
-    auth_policy: AuthPolicy | None
 
 
 class RouteDecorators(ABC):
@@ -693,16 +665,7 @@ class RouteDecorators(ABC):
         path: str,
         handler: Handler,
         name: str | None,
-        *,
-        max_body_size: int | None = None,
-        body_read_timeout: float | None = None,
-        write_timeout: float | None = None,
-        cors: CORSConfig | None = None,
-        public: bool = False,
-        permissions: Collection[str] = (),
-        networks: NetworksOption = None,
-        signed: SignedLinks | None = None,
-        auth_policy: AuthPolicy | None = None,
+        **options: Unpack[RouteOptions],
     ) -> None: ...
 
     def route[H: Handler](
@@ -715,11 +678,10 @@ class RouteDecorators(ABC):
         body_read_timeout: float | None = None,
         write_timeout: float | None = None,
         cors: CORSConfig | None = None,
-        public: bool = False,
         permissions: Collection[str] = (),
         networks: NetworksOption = None,
         signed: SignedLinks | None = None,
-        auth_policy: AuthPolicy | None = None,
+        auth_policy: AuthPolicy = AuthPolicy.REQUIRED,
     ) -> Callable[[H], H]:
         """Register a handler.
 
@@ -728,38 +690,33 @@ class RouteDecorators(ABC):
         that stops sending the body or taking the response. ``None``: the
         server's values. ``cors`` replaces the application's
         :class:`~wirehawk.web.CORSConfig`. With an
-        :class:`~wirehawk.web.AuthConfig`, a ``public`` route needs no
-        credentials, and ``permissions`` are what the caller must have.
-        ``auth_policy=AuthPolicy.OPTIONAL`` verifies credentials without
+        :class:`~wirehawk.web.AuthConfig`, ``permissions`` are what the caller
+        must have. A route with ``auth_policy=AuthPolicy.PUBLIC`` needs no
+        credentials, and ``AuthPolicy.OPTIONAL`` verifies them without
         requiring them: the handler decides (:meth:`AuthConfig.identity`).
         ``networks`` refuses clients whose :attr:`Request.client_ip` is in none
-        of them, ``public`` or not. A :class:`~wirehawk.web.NetworkList` can
+        of them, whatever the ``auth_policy``. A :class:`~wirehawk.web.NetworkList` can
         change at runtime. ``None``: the application's ``networks``.
         ``signed`` requires a valid link of these
         :class:`~wirehawk.web.SignedLinks` as well (``GET`` and ``HEAD`` only).
         """
         _check_path(path)
         _check_options(max_body_size, body_read_timeout, write_timeout, cors)
-        check_access(public, permissions, auth_policy)
-        networks = check_networks(networks)
+        check_access(permissions, auth_policy)
         _check_signed(signed, method)
+        options: RouteOptions = {
+            "max_body_size": max_body_size,
+            "body_read_timeout": body_read_timeout,
+            "write_timeout": write_timeout,
+            "cors": cors,
+            "permissions": permissions,
+            "networks": check_networks(networks),
+            "signed": signed,
+            "auth_policy": auth_policy,
+        }
 
         def decorator(handler: H) -> H:
-            self._register(
-                method,
-                path,
-                handler,
-                name,
-                max_body_size=max_body_size,
-                body_read_timeout=body_read_timeout,
-                write_timeout=write_timeout,
-                cors=cors,
-                public=public,
-                permissions=permissions,
-                networks=networks,
-                signed=signed,
-                auth_policy=auth_policy,
-            )
+            self._register(method, path, handler, name, **options)
             return handler
 
         return decorator
@@ -811,23 +768,19 @@ class RouteDecorators(ABC):
         path: str,
         *,
         name: str | None = None,
-        public: bool = False,
         permissions: Collection[str] = (),
         networks: NetworksOption = None,
-        auth_policy: AuthPolicy | None = None,
+        auth_policy: AuthPolicy = AuthPolicy.REQUIRED,
     ) -> Callable[[H], H]:
         """Route for WebSocket handlers (GET upgrades and HTTP/2-3 extended CONNECT).
 
-        ``public``, ``permissions``, ``networks`` and ``auth_policy`` as in :meth:`route`; the guard answers
-        the handshake.
+        ``permissions``, ``networks`` and ``auth_policy`` as in :meth:`route`: a refusal answers the handshake.
         """
         _check_path(path)
-        check_access(public, permissions, auth_policy)
-        networks = check_networks(networks)
+        check_access(permissions, auth_policy)
         access: RouteOptions = {
-            "public": public,
             "permissions": permissions,
-            "networks": networks,
+            "networks": check_networks(networks),
             "auth_policy": auth_policy,
         }
 
@@ -852,34 +805,9 @@ class RouteTableDef(RouteDecorators):
         path: str,
         handler: Handler,
         name: str | None,
-        *,
-        max_body_size: int | None = None,
-        body_read_timeout: float | None = None,
-        write_timeout: float | None = None,
-        cors: CORSConfig | None = None,
-        public: bool = False,
-        permissions: Collection[str] = (),
-        networks: NetworksOption = None,
-        signed: SignedLinks | None = None,
-        auth_policy: AuthPolicy | None = None,
+        **options: Unpack[RouteOptions],
     ) -> None:
-        self.routes.append(
-            RouteDef(
-                method,
-                path,
-                handler,
-                name,
-                max_body_size,
-                body_read_timeout,
-                write_timeout,
-                cors,
-                public,
-                permissions,
-                networks,
-                signed,
-                auth_policy,
-            )
-        )
+        self.routes.append(RouteDef(method, path, handler, name, **options))
 
     def __iter__(self) -> Iterator[RouteDef]:
         return iter(self.routes)
@@ -900,15 +828,7 @@ class RouteMethods(RouteDecorators):
         handler: Handler,
         *,
         name: str | None = None,
-        max_body_size: int | None = None,
-        body_read_timeout: float | None = None,
-        write_timeout: float | None = None,
-        cors: CORSConfig | None = None,
-        public: bool = False,
-        permissions: Collection[str] = (),
-        networks: NetworksOption = None,
-        signed: SignedLinks | None = None,
-        auth_policy: AuthPolicy | None = None,
+        **options: Unpack[RouteOptions],
     ) -> Route:
         """Register ``handler``; ``max_body_size`` caps the route's request bodies.
 
@@ -922,37 +842,21 @@ class RouteMethods(RouteDecorators):
 
         ``cors`` replaces the application's ``cors`` for the route.
 
-        If the application has an ``auth`` config, a ``public`` route needs
-        no credentials, and ``permissions`` are what the caller must have.
-        ``auth_policy=AuthPolicy.OPTIONAL`` verifies credentials without
+        If the application has an ``auth`` config, ``permissions`` are what
+        the caller must have. A route with ``auth_policy=AuthPolicy.PUBLIC``
+        needs no credentials, and ``AuthPolicy.OPTIONAL`` verifies them without
         requiring them: the handler decides, see :meth:`AuthConfig.identity`.
 
         ``networks``: only clients whose :attr:`Request.client_ip` is in one of
-        them may call the route, ``public`` or not. A :class:`NetworkList` can
+        them may call the route, whatever its ``auth_policy``. A :class:`NetworkList` can
         change at runtime. ``None``: the application's ``networks``.
 
         ``signed`` also requires a valid link of these
-        :class:`~wirehawk.web.SignedLinks`, on ``public`` routes too: without
+        :class:`~wirehawk.web.SignedLinks`, on public routes too: without
         one, the answer is 403 and the handler doesn't run. It is for ``GET``,
         ``HEAD`` and views without other methods.
         """
-        return self._add(
-            Route(
-                method,
-                path,
-                handler,
-                name,
-                max_body_size=max_body_size,
-                body_read_timeout=body_read_timeout,
-                write_timeout=write_timeout,
-                cors=cors,
-                public=public,
-                permissions=permissions,
-                networks=networks,
-                signed=signed,
-                auth_policy=auth_policy,
-            )
-        )
+        return self._add(_route(method, path, handler, name, options))
 
     def add_view(
         self,
@@ -960,52 +864,15 @@ class RouteMethods(RouteDecorators):
         view: type[View],
         *,
         name: str | None = None,
-        max_body_size: int | None = None,
-        body_read_timeout: float | None = None,
-        write_timeout: float | None = None,
-        cors: CORSConfig | None = None,
-        public: bool = False,
-        permissions: Collection[str] = (),
-        networks: NetworksOption = None,
-        signed: SignedLinks | None = None,
-        auth_policy: AuthPolicy | None = None,
+        **options: Unpack[RouteOptions],
     ) -> Route:
         """Route every method at ``path`` to a :class:`~wirehawk.web.AsyncView` or :class:`~wirehawk.web.SyncView`."""
-        return self._add(
-            Route(
-                "*",
-                path,
-                cast("Handler", view),  # an AsyncView (an AsyncRouteHandler) or a SyncView: _check_view() verifies it
-                name,
-                max_body_size=max_body_size,
-                body_read_timeout=body_read_timeout,
-                write_timeout=write_timeout,
-                cors=cors,
-                public=public,
-                permissions=permissions,
-                networks=networks,
-                signed=signed,
-                auth_policy=auth_policy,
-            )
-        )
+        # An AsyncView (an AsyncRouteHandler) or a SyncView: _check_view() verifies it.
+        return self._add(_route("*", path, cast("Handler", view), name, options))
 
     def add_routes(self, routes: Iterable[RouteDef]) -> None:
         for r in routes:
-            self.add_route(
-                r.method,
-                r.path,
-                r.handler,
-                name=r.name,
-                max_body_size=r.max_body_size,
-                body_read_timeout=r.body_read_timeout,
-                write_timeout=r.write_timeout,
-                cors=r.cors,
-                public=r.public,
-                permissions=r.permissions,
-                networks=r.networks,
-                signed=r.signed,
-                auth_policy=r.auth_policy,
-            )
+            self.add_route(r.method, r.path, r.handler, name=r.name, **r._options())
 
     def _register(
         self,
@@ -1013,32 +880,9 @@ class RouteMethods(RouteDecorators):
         path: str,
         handler: Handler,
         name: str | None,
-        *,
-        max_body_size: int | None = None,
-        body_read_timeout: float | None = None,
-        write_timeout: float | None = None,
-        cors: CORSConfig | None = None,
-        public: bool = False,
-        permissions: Collection[str] = (),
-        networks: NetworksOption = None,
-        signed: SignedLinks | None = None,
-        auth_policy: AuthPolicy | None = None,
+        **options: Unpack[RouteOptions],
     ) -> None:
-        self.add_route(
-            method,
-            path,
-            handler,
-            name=name,
-            max_body_size=max_body_size,
-            body_read_timeout=body_read_timeout,
-            write_timeout=write_timeout,
-            cors=cors,
-            public=public,
-            permissions=permissions,
-            networks=networks,
-            signed=signed,
-            auth_policy=auth_policy,
-        )
+        self.add_route(method, path, handler, name=name, **options)
 
     def add_static(
         self,
@@ -1053,17 +897,22 @@ class RouteMethods(RouteDecorators):
         cache_control: str | None = None,
         write_timeout: float | None = None,
         cors: CORSConfig | None = None,
-        public: bool = False,
         permissions: Collection[str] = (),
         networks: NetworksOption = None,
         signed: SignedLinks | None = None,
+        auth_policy: AuthPolicy = AuthPolicy.REQUIRED,
     ) -> Route:
         """Serve files below ``directory`` at ``prefix/...`` (options: see :class:`StaticFiles`).
 
-        ``write_timeout``, ``cors``, ``public``, ``permissions``, ``networks`` and
-        ``signed`` as in :meth:`add_route`. There is no ``auth_policy``: no handler
-        of yours would decide about a request without a principal.
+        ``write_timeout``, ``cors``, ``permissions``, ``networks``, ``signed`` and
+        ``auth_policy`` as in :meth:`add_route`, but not ``AuthPolicy.OPTIONAL``: no
+        handler of yours would decide about a request without a principal.
         """
+        if auth_policy is AuthPolicy.OPTIONAL:
+            raise ValueError(
+                "files cannot have AuthPolicy.OPTIONAL: no handler decides about requests without a principal; "
+                "pass AuthPolicy.PUBLIC or AuthPolicy.REQUIRED"
+            )
         from .static import StaticFiles  # import cycle
 
         files = StaticFiles(
@@ -1083,10 +932,10 @@ class RouteMethods(RouteDecorators):
                 prefix=True,
                 write_timeout=write_timeout,
                 cors=cors,
-                public=public,
                 permissions=permissions,
                 networks=networks,
                 signed=signed,
+                auth_policy=auth_policy,
             )
         )
 

@@ -135,8 +135,8 @@ class CompletionQueue {
   using Fn = std::function<void()>;
   // PIPE is what every POSIX system but Linux has; Linux uses an eventfd
   // unless asked (the native tests cover the pipe there, too).
-  enum class WakeFd { DEFAULT, PIPE };
-  explicit CompletionQueue(WakeFd kind = WakeFd::DEFAULT);
+  enum class WakeFd { platform, pipe };
+  explicit CompletionQueue(WakeFd kind = WakeFd::platform);
   ~CompletionQueue();
 
   void push(Fn fn);

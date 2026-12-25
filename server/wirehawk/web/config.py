@@ -22,10 +22,9 @@ import asyncio
 import logging
 import os
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
-from enum import Enum
+from dataclasses import dataclass, field, replace
+from enum import StrEnum
 from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
-from typing import Literal
 
 from wirehawk import _core
 from wirehawk._checks import check_duration, check_server_tls
@@ -43,6 +42,7 @@ __all__ = [
     "CompressionConfig",
     "ExecutionConfig",
     "ExecutionMode",
+    "FrameOptions",
     "HTTP1Config",
     "HTTP2Config",
     "HTTP3Config",
@@ -352,7 +352,7 @@ class HTTP3Config:
         return n
 
 
-class ExecutionMode(str, Enum):
+class ExecutionMode(StrEnum):
     """How handlers run.
 
     * ``AUTO``: asyncio loop; ``async def`` handlers run on the loop, plain
@@ -370,11 +370,18 @@ class ExecutionMode(str, Enum):
 class ExecutionConfig:
     mode: ExecutionMode = ExecutionMode.AUTO
     io_threads: int = 0  # native I/O threads; 0 = min(4, cpu count)
-    handler_threads: int = 0  # sync-handler threads; 0 = min(32, cpu + 4)
-    file_threads: int = 4  # native threads reading and sending files, started on demand
+    #: Threads for ``def`` handlers; 0: ``min(32, cpu + 4)``. In ``AUTO`` mode as many native ones find
+    #: static files, and read the small ones.
+    handler_threads: int = 0
+    file_threads: int = 4  # native threads reading and sending all other files, started on demand
     loop_factory: Callable[[], asyncio.AbstractEventLoop] | None = None  # e.g. uvloop.new_event_loop
 
     def __post_init__(self) -> None:
+        if not isinstance(self.mode, ExecutionMode):  # a string would compare equal, but not be the member
+            raise TypeError(
+                "mode must be an ExecutionMode (ExecutionMode.AUTO or ExecutionMode.THREADED), "
+                f"not {type(self.mode).__name__}"
+            )
         if not 1 <= self.file_threads <= 1024:
             raise ValueError("file_threads must be in [1, 1024]")
 
@@ -472,6 +479,15 @@ class AccessLogConfig:
             raise TypeError(f"formatter must be callable, got {type(self.formatter).__name__}")
 
 
+class FrameOptions(StrEnum):
+    """Who may show pages in a frame: the values of ``X-Frame-Options``."""
+
+    #: Nobody.
+    DENY = "DENY"
+    #: Pages of the same origin.
+    SAMEORIGIN = "SAMEORIGIN"
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class SecurityHeadersConfig:
     """Security headers for every response: the application's and the errors the server sends itself.
@@ -485,11 +501,14 @@ class SecurityHeadersConfig:
     #: Who may show the pages in a frame: nobody, pages of the same origin, or
     #: ``None`` to send no ``X-Frame-Options``. To allow other origins, set
     #: that and send ``Content-Security-Policy: frame-ancestors ...``.
-    frame_options: Literal["DENY", "SAMEORIGIN"] | None = "DENY"
+    frame_options: FrameOptions | None = FrameOptions.DENY
 
     def __post_init__(self) -> None:
-        if self.frame_options not in ("DENY", "SAMEORIGIN", None):
-            raise ValueError(f"frame_options must be 'DENY', 'SAMEORIGIN' or None, got {self.frame_options!r}")
+        if self.frame_options is not None and not isinstance(self.frame_options, FrameOptions):
+            raise TypeError(
+                "frame_options must be a FrameOptions (FrameOptions.DENY or FrameOptions.SAMEORIGIN) or None, "
+                f"not {type(self.frame_options).__name__}"
+            )
 
     def _missing(self, headers: Sequence[tuple[str, str]]) -> list[tuple[str, str]]:
         """The preset's fields that ``headers`` has under no spelling."""
@@ -677,10 +696,12 @@ class HardenedServerConfig(ServerConfig):
     """A :class:`ServerConfig` with stricter defaults, for a server that faces the internet.
 
     Only the defaults below differ. A setting you pass wins, and a section
-    such as ``limits`` replaces the one here as a whole. What depends on the
+    such as ``limits`` replaces the one here as a whole. Only the origins of
+    WebSockets stay checked: with ``websocket.allowed_origins=None`` no web
+    page may open one, as without a ``websocket`` section. What depends on the
     deployment or the application stays yours: ``trusted_proxies``,
-    ``public_origin`` and the ``auth``, ``cors`` and ``middlewares`` of the
-    :class:`Application`.
+    ``public_origin`` and the ``auth``, ``networks``, ``login_protection``,
+    ``cors`` and ``middlewares`` of the :class:`Application`.
 
     >>> app = Application(config=HardenedServerConfig(trusted_proxies=["192.0.2.10"]))
     """
@@ -690,10 +711,17 @@ class HardenedServerConfig(ServerConfig):
     limits: ServerLimits = field(
         default_factory=lambda: ServerLimits(max_body_size=1024 * 1024, max_connections_per_client=100)
     )
-    #: No web page may open a WebSocket until its origin is listed.
+    #: No web page may open a WebSocket until its origin is listed; ``{"*"}`` allows every one.
     websocket: WebSocketConfig = field(default_factory=lambda: WebSocketConfig(allowed_origins=()))
     security_headers: SecurityHeadersConfig | None = field(default_factory=SecurityHeadersConfig)
     strict_paths: bool = True
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.websocket, WebSocketConfig):
+            raise TypeError(f"websocket must be a WebSocketConfig, not {type(self.websocket).__name__}")
+        if self.websocket.allowed_origins is None:  # not set: a section for something else must not open this
+            object.__setattr__(self, "websocket", replace(self.websocket, allowed_origins=()))
+        ServerConfig.__post_init__(self)  # no super(): slots=True makes another class
 
 
 @dataclass(frozen=True, slots=True)

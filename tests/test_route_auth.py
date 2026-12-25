@@ -19,6 +19,7 @@ from wirehawk.web import (
     AsyncServer,
     AsyncView,
     AuthConfig,
+    AuthPolicy,
     CORSConfig,
     ExecutionConfig,
     ExecutionMode,
@@ -127,7 +128,7 @@ def test_routes_are_protected_unless_public(serve, form):
     app = make_app(form)
     add(app, form, "GET", "/private")
     add(app, form, "GET", "/items/{id}")
-    add(app, form, "GET", "/public", public=True)
+    add(app, form, "GET", "/public", auth_policy=AuthPolicy.PUBLIC)
     with serve(app, mode=form.mode) as srv, SyncClient(config=CFG) as c:
         for path in ("/private", "/items/1"):
             assert_challenged(c.get(srv.url() + path))
@@ -216,7 +217,7 @@ def test_view_with_its_own_dispatch_is_guarded_for_every_method(serve, form):
 @forms
 def test_the_resolved_route_decides_not_the_path(serve, form):
     app = make_app(form)
-    add(app, form, "GET", "/files/public", public=True)
+    add(app, form, "GET", "/files/public", auth_policy=AuthPolicy.PUBLIC)
     add(app, form, "GET", "/files/{name}")
     with serve(app, mode=form.mode) as srv, SyncClient(config=CFG) as c:
         assert c.get(srv.url() + "/files/public").status_code == 200
@@ -231,7 +232,7 @@ def test_static_files(serve, form, tmp_path: Path):
     app = make_app(form)
     app.add_static("/private", tmp_path)
     app.add_static("/admin", tmp_path, permissions=["write"])
-    app.add_static("/public", tmp_path, public=True)
+    app.add_static("/public", tmp_path, auth_policy=AuthPolicy.PUBLIC)
     with serve(app, mode=form.mode) as srv, SyncClient(config=CFG) as c:
         assert_challenged(c.get(srv.url() + "/private/a.txt"))
         assert_challenged(c.get(srv.url() + "/private/missing"))  # does not tell which files exist
@@ -272,7 +273,7 @@ def test_websocket_handshakes(serve, form, cfg):
     app = make_app(form)
     handler: Any = async_ws if form.async_handler else sync_ws
     app.websocket("/ws", permissions=["read"])(handler)
-    app.websocket("/open", public=True)(handler)
+    app.websocket("/open", auth_policy=AuthPolicy.PUBLIC)(handler)
     with serve(app, mode=form.mode) as srv, SyncClient(config=cfg) as c:
         url = srv.url().replace("http", "ws", 1)
         for headers in ({}, BOB):
@@ -354,7 +355,7 @@ def test_challenges_are_made_for_the_request(serve, form, async_challenges):
     app = make_app(form, make_auth(form, verify, challenges=as_challenges(form, async_challenges, challenges)))
     add(app, form, "GET", "/files/{name}")
     add(app, form, "GET", "/admin", permissions=["admin"])
-    add(app, form, "GET", "/health", public=True)
+    add(app, form, "GET", "/health", auth_policy=AuthPolicy.PUBLIC)
     well_known = APP + WELL_KNOWN
     with serve(app, mode=form.mode, public_origin=APP) as srv, SyncClient(config=CFG) as c:
         # The origin is the configured one, whatever Host says, and the path can't end the quoted string.
@@ -401,7 +402,7 @@ def test_the_challenge_names_the_path_as_it_was_sent(serve, form, sent, named):
     def resource_metadata(request: Request) -> Response:
         return Response(text=request.public_origin + sent_path(request).removeprefix(WELL_KNOWN))
 
-    add(app, form, "GET", WELL_KNOWN + "/{resource:.+}", resource_metadata, public=True)
+    add(app, form, "GET", WELL_KNOWN + "/{resource:.+}", resource_metadata, auth_policy=AuthPolicy.PUBLIC)
     with serve(app, mode=form.mode, public_origin=APP) as srv, SyncClient(config=CFG) as c:
         r = c.get(srv.url() + sent)
         assert r.status_code == 401
@@ -653,14 +654,14 @@ def test_every_registration_takes_the_options():
 
     routes = RouteTableDef()
     routes.get("/table", permissions=["a", "a"])(handler)
-    routes.post("/table", public=True)(handler)
+    routes.post("/table", auth_policy=AuthPolicy.PUBLIC)(handler)
     routes.websocket("/table-ws", permissions=["w"])(handler)
     app = Application()
     app.add_routes(routes)
     app.put("/app", permissions={"b"})(handler)
     app.add_route("GET", "/route", handler, permissions=("c",))
-    app.add_view("/view", V, public=True)
-    app.router.add_route("GET", "/router", handler, public=True)
+    app.add_view("/view", V, auth_policy=AuthPolicy.PUBLIC)
+    app.router.add_route("GET", "/router", handler, auth_policy=AuthPolicy.PUBLIC)
     app.router.add_view("/router-view", V, permissions=["d"])
     app.add_static("/static", ".", permissions=["e"])
     app.get("/plain")(handler)
@@ -687,18 +688,19 @@ def test_every_registration_takes_the_options():
         ({"permissions": None}, TypeError),
         ({"permissions": [1]}, TypeError),
         ({"permissions": [""]}, ValueError),
-        ({"public": 1}, TypeError),
-        ({"public": True, "permissions": ["a"]}, ValueError),
+        ({"auth_policy": "public"}, TypeError),
+        ({"auth_policy": None}, TypeError),
+        ({"auth_policy": AuthPolicy.PUBLIC, "permissions": ["a"]}, ValueError),
     ],
 )
 def test_bad_route_options_fail_at_registration(options, error):
     app = Application()
     for register in (app.get, app.websocket, RouteTableDef().get, RouteTableDef().websocket):
-        with pytest.raises(error, match=r"public|permissions"):
+        with pytest.raises(error, match=r"auth_policy|permissions"):
             register("/", **options)
-    with pytest.raises(error, match=r"public|permissions"):
+    with pytest.raises(error, match=r"auth_policy|permissions"):
         app.add_static("/s", ".", **options)
-    with pytest.raises(error, match=r"public|permissions"):
+    with pytest.raises(error, match=r"auth_policy|permissions"):
         Route("GET", "/", show, **options)
 
 

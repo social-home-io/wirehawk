@@ -28,6 +28,7 @@ class SecurityEventKind(StrEnum):
     THROTTLING = "throttling"
     BAN = "ban"
     NETWORK = "network"
+    SIGNED_LINK = "signed_link"
 
 
 class SecurityEventOutcome(StrEnum):
@@ -49,6 +50,7 @@ class SecurityEventReason(StrEnum):
     BANNED = "banned"
     CHECK_FAILED = "check_failed"
     FORBIDDEN = "forbidden"
+    INVALID_LINK = "invalid_link"
     LOGIN_FAILED = "login_failed"
     LOGIN_SUCCEEDED = "login_succeeded"
     NETWORK_LIMIT = "network_limit"

@@ -193,7 +193,7 @@ def make(
     add(app, form, "GET", "/admin", show, permissions=["admin"])
     if managed:  # a server refuses the route otherwise
         add(app, form, "GET", "/camera", camera, auth_policy=OPTIONAL)
-    add(app, form, "GET", "/open", lambda request: Response(text=str(request.get(USER))), public=True)
+    add(app, form, "GET", "/open", lambda request: Response(text=str(request.get(USER))), auth_policy=AuthPolicy.PUBLIC)
     return setup
 
 
@@ -393,21 +393,15 @@ def test_the_policy_of_a_route_is_checked():
         return Response()
 
     assert Route("GET", "/", handler).auth_policy is AuthPolicy.REQUIRED
-    assert Route("GET", "/", handler, public=True).auth_policy is AuthPolicy.PUBLIC
     assert Route("GET", "/", handler, auth_policy=AuthPolicy.PUBLIC).public is True
-    assert Route("GET", "/", handler, auth_policy=AuthPolicy.PUBLIC, public=True).public is True
     optional = Route("GET", "/", handler, auth_policy=OPTIONAL)
     assert optional.auth_policy is OPTIONAL and optional.public is False
     assert Route("GET", "/", handler, auth_policy=AuthPolicy.REQUIRED, permissions=["a"]).permissions == {"a"}
 
     app = Application()
     for register in (app.get, app.websocket, RouteTableDef().post, RouteTableDef().websocket):
-        with pytest.raises(TypeError, match=r"auth_policy must be an AuthPolicy \(.*\) or None, got str"):
+        with pytest.raises(TypeError, match=r"auth_policy must be an AuthPolicy \(.*\), got str"):
             register("/", auth_policy="optional")
-        with pytest.raises(ValueError, match=r"public=True contradicts auth_policy=AuthPolicy\.OPTIONAL"):
-            register("/", auth_policy=OPTIONAL, public=True)
-        with pytest.raises(ValueError, match=r"public=True contradicts auth_policy=AuthPolicy\.REQUIRED"):
-            register("/", auth_policy=AuthPolicy.REQUIRED, public=True)
         with pytest.raises(ValueError, match=r"AuthPolicy\.OPTIONAL cannot have permissions.*AuthConfig\.identity"):
             register("/", auth_policy=OPTIONAL, permissions=["read"])
         with pytest.raises(ValueError, match="a public route cannot have permissions"):
@@ -416,8 +410,8 @@ def test_the_policy_of_a_route_is_checked():
 
     app.websocket("/ws", auth_policy=OPTIONAL)(handler)
     assert [route.auth_policy for route in app.router] == [OPTIONAL, OPTIONAL]  # the GET and the CONNECT
-    with pytest.raises(TypeError, match="unexpected keyword argument 'auth_policy'"):
-        app.add_static("/static", ".", auth_policy=OPTIONAL)  # type: ignore[call-arg]
+    with pytest.raises(ValueError, match=r"files cannot have AuthPolicy\.OPTIONAL"):
+        app.add_static("/static", ".", auth_policy=OPTIONAL)
 
 
 @pytest.mark.parametrize("mode", [AUTO, THREADED])
@@ -426,7 +420,7 @@ def test_an_optional_route_needs_a_config_that_knows_absent_from_rejected(mode, 
     config = AuthConfig(principal=USER, verify=lambda request: None, challenges=[CHALLENGE])
     app = Application(auth=None if auth == "none" else config)
     app.add_route("GET", "/camera/{id}", lambda request: Response(), auth_policy=OPTIONAL)
-    app.add_route("GET", "/open", lambda request: Response(), public=True)
+    app.add_route("GET", "/open", lambda request: Response(), auth_policy=AuthPolicy.PUBLIC)
     server = app.make_async_server() if mode is AUTO else app.make_sync_server()
     with pytest.raises(ValueError, match=r"AuthPolicy\.OPTIONAL: GET /camera/\{id\}; they need .*identify="):
         server._claim_routes()
@@ -716,7 +710,14 @@ def make_cameras(form: Form, *, challenges: str = "fixed", runtime_routes: bool 
     add(app, form, "GET", "/me", who)
     add(app, form, "GET", "/admin", who, permissions=["admin"])
     add(app, form, "GET", "/cameras/{id}", look, auth_policy=OPTIONAL)
-    add(app, form, "GET", "/open", lambda request: Response(text=repr(request.get(VIEWER))), public=True)
+    add(
+        app,
+        form,
+        "GET",
+        "/open",
+        lambda request: Response(text=repr(request.get(VIEWER))),
+        auth_policy=AuthPolicy.PUBLIC,
+    )
     return Cameras(app, protection, events, asked, made)
 
 
@@ -1160,7 +1161,7 @@ def test_an_optional_route_needs_identify_in_updates_too(serve, form, auth):
         app = Application(config=ServerConfig(execution=ExecutionConfig(mode=form.mode)), runtime_routes=True)
     else:
         app = make(form, managed=False, runtime_routes=True).app
-    add(app, form, "GET", "/first", lambda request: Response(text="first"), public=True)
+    add(app, form, "GET", "/first", lambda request: Response(text="first"), auth_policy=AuthPolicy.PUBLIC)
 
     def look(request: Request) -> Response:
         return Response(text="reached")
@@ -1173,7 +1174,7 @@ def test_an_optional_route_needs_identify_in_updates_too(serve, form, auth):
         before = list(app.router)
         with pytest.raises(ValueError, match=refused):
             with app.update_routes() as update:
-                add(update, form, "GET", "/fine", look, public=True)  # refused with the rest
+                add(update, form, "GET", "/fine", look, auth_policy=AuthPolicy.PUBLIC)  # refused with the rest
                 update.remove(before[-1])
                 add(update, form, "GET", "/camera/{id}", look, auth_policy=OPTIONAL)
         with pytest.raises(ValueError, match=refused):
@@ -1190,7 +1191,7 @@ def test_an_optional_route_needs_identify_in_updates_too(serve, form, auth):
             assert c.get(srv.url() + path).status_code == 404
         # The server still takes updates it can serve.
         with app.update_routes() as update:
-            add(update, form, "GET", "/fine", look, public=True)
+            add(update, form, "GET", "/fine", look, auth_policy=AuthPolicy.PUBLIC)
         assert c.get(srv.url() + "/fine").text == "reached"
 
 
@@ -1221,9 +1222,9 @@ def test_routes_added_and_replaced_in_an_update_are_guarded_like_those_of_the_st
     token = "?token=token-of-1"
     with serve(s.app, mode=form.mode) as srv, SyncClient(config=CFG) as c:
         url = srv.url()
-        with pytest.raises(TypeError, match="unexpected keyword argument 'auth_policy'"):
+        with pytest.raises(ValueError, match=r"files cannot have AuthPolicy\.OPTIONAL"):
             with s.app.update_routes() as update:
-                update.add_static("/frames", tmp_path, auth_policy=OPTIONAL)  # type: ignore[call-arg]
+                update.add_static("/frames", tmp_path, auth_policy=OPTIONAL)
         assert c.get(url + "/frames/frame.txt").status_code == 404
 
         # Newly added: every way of registering takes the policy.

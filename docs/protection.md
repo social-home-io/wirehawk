@@ -398,7 +398,7 @@ def login(request: SyncRequest) -> Response:
   key below its limit can be pushed out. In the example, the limit per client
   bounds how many user names one client can add. Keep keys short.
 - If all keys have reached their limit, the one hit longest ago is forgotten, and
-  a lockout can end early. With `when_full="refuse"` it never does: `hit()`
+  a lockout can end early. With `when_full=WhenFull.REFUSE` it never does: `hit()`
   refuses *new* keys instead, and returns the seconds until the first of the
   others may pass again. That protects a key only once it has reached its limit,
   so `max_keys` matters as before. While an attacker keeps the limiter full, that locks out everyone
@@ -651,7 +651,7 @@ protection = LoginProtection(
 - With `BanScope.APPLICATION`, the check comes after
   [`strict_forwarded`](strict-forwarded), [`strict_paths`](strict-paths) and
   CORS preflights, and before every middleware, the
-  [`networks`](route-networks) of the route, `verify` and the handler. The
+  [`networks`](route-networks), `verify` and the handler. The
   [policy order](policy-order) has the whole list. A request that is refused
   there reaches none of your code but the `on_response_prepare` hooks, and
   causes one `banned` [security event](security-events.md).

@@ -603,15 +603,14 @@ void Pool::open_connection(Host& h, const Origin& dial, double timeout, int vers
     // would mark the Alt-Svc endpoint broken): no tag.
     auto h3 = connect_h3(io_, dial, port, opts_.quic_tls, opts_.limits, timeout, owner,
                DnsUse{dns_, race ? std::string() : dial_dns_tag(key)},
-               [weak, key, dial_pin, dial_seq, dial_until, version, fresh, race](std::shared_ptr<ClientConn> c, Error e) {
+               [weak, key, dial_pin, dial_seq, dial_until, mode, alt_svc = version != 3, fresh](std::shared_ptr<ClientConn> c, Error e) {
                  auto self = weak.lock();
                  if (!self) {
                    if (c) c->close();
                    return;
                  }
                  if (c) c->single_use = fresh;
-                 // 3 = HTTP/3 forced by the request, 13 = chosen via Alt-Svc
-                 self->on_connected(key, dial_pin, dial_seq, dial_until, std::move(c), std::move(e), version == 3 ? 3 : 13, race);
+                 self->on_connected(key, dial_pin, dial_seq, dial_until, std::move(c), std::move(e), mode, alt_svc);
                });
     assert(h3.give_up && h3.hurry);  // on the I/O thread
     // (It doesn't fail before this returns.)
@@ -642,20 +641,20 @@ void Pool::open_connection(Host& h, const Origin& dial, double timeout, int vers
                         return;
                       }
                       if (e) {
-                        self->on_connected(key, dial_pin, dial_seq, dial_until, nullptr, std::move(e), version, false);
+                        self->on_connected(key, dial_pin, dial_seq, dial_until, nullptr, std::move(e), Dial::requested, false);
                         return;
                       }
                       auto hit = self->hosts_.find(key);
                       if (hit == self->hosts_.end() || self->closed_) {
                         t->close();
-                        self->on_connected(key, dial_pin, dial_seq, dial_until, nullptr, Error::make(ErrorKind::cancelled, "pool closed"), version, false);
+                        self->on_connected(key, dial_pin, dial_seq, dial_until, nullptr, Error::make(ErrorKind::cancelled, "pool closed"), Dial::requested, false);
                         return;
                       }
                       const Origin& origin = hit->second.origin;
                       bool h2 = (info && info->alpn == "h2") || (!info && version == 2);
                       if (version == 2 && !h2) {
                         t->close();
-                        self->on_connected(key, dial_pin, dial_seq, dial_until, nullptr, Error::make(ErrorKind::protocol, "server does not support HTTP/2"), version, false);
+                        self->on_connected(key, dial_pin, dial_seq, dial_until, nullptr, Error::make(ErrorKind::protocol, "server does not support HTTP/2"), Dial::requested, false);
                         return;
                       }
                       std::shared_ptr<ClientConn> conn;
@@ -663,7 +662,7 @@ void Pool::open_connection(Host& h, const Origin& dial, double timeout, int vers
                         conn = make_h2_client_conn(t, info, origin, self->opts_.limits, owner);
                         if (!conn) {
                           t->close();
-                          self->on_connected(key, dial_pin, dial_seq, dial_until, nullptr, Error::make(ErrorKind::internal, "HTTP/2 unavailable"), version, false);
+                          self->on_connected(key, dial_pin, dial_seq, dial_until, nullptr, Error::make(ErrorKind::internal, "HTTP/2 unavailable"), Dial::requested, false);
                           return;
                         }
                       } else {
@@ -688,13 +687,14 @@ void Pool::open_connection(Host& h, const Origin& dial, double timeout, int vers
                         auto peer = asio::ip::make_address(t->remote_address(), aec);
                         if (!aec) conn->peer = canonical_address(peer);
                       }
-                      self->on_connected(key, dial_pin, dial_seq, dial_until, std::move(conn), {}, version, false);
+                      self->on_connected(key, dial_pin, dial_seq, dial_until, std::move(conn), {}, Dial::requested, false);
                     });
 }
 
 void Pool::on_connected(const std::string& key, const std::string& dial_pin, uint64_t dial_seq,
-                        Clock::time_point dial_until, std::shared_ptr<ClientConn> c, Error err, int version,
-                        bool race) {
+                        Clock::time_point dial_until, std::shared_ptr<ClientConn> c, Error err, Dial mode,
+                        bool alt_svc) {
+  const bool race = mode == Dial::race;
   auto it = hosts_.find(key);
   if (it == hosts_.end()) {
     if (c) c->close();
@@ -706,8 +706,7 @@ void Pool::on_connected(const std::string& key, const std::string& dial_pin, uin
     auto cp = h.connecting_by_pin.find(dial_pin);
     if (cp != h.connecting_by_pin.end() && --cp->second == 0) h.connecting_by_pin.erase(cp);
   }
-  bool h3_auto = version == 13;  // HTTP/3 chosen through Alt-Svc
-  if (h3_auto && !race) h.h3_dials.erase(dial_pin);  // (or that of requests which share theirs: it isn't shortened then)
+  if (alt_svc && !race) h.h3_dials.erase(dial_pin);  // (or that of requests which share theirs: it isn't shortened then)
   if (race) {  // (a dial for a request may end while the race goes on)
     h.h3_racing = false;
     h.race_pause = 0;
@@ -724,7 +723,7 @@ void Pool::on_connected(const std::string& key, const std::string& dial_pin, uin
       forget_if_unused(key);
       return;
     }
-    if (h3_auto) {
+    if (alt_svc) {
       // Alt-Svc endpoint unreachable: forget it, and ignore re-advertisements
       // for a while so every response does not restart a doomed dial.
       alt_svc_.erase(key);

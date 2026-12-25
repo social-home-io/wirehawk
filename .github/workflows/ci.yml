@@ -120,7 +120,7 @@ jobs:
           echo | tee -a "$GITHUB_STEP_SUMMARY"
           python benchmarks/file_send.py | tee -a "$GITHUB_STEP_SUMMARY"
 
-  # Decides whether the sanitizers and macOS jobs run: only when a pull request
+  # Decides whether the sanitizer and macOS jobs run: only when a pull request
   # or push changes what they compile.
   native-changes:
     name: C++ core changes
@@ -196,6 +196,40 @@ jobs:
           export PYTHONPATH="$PWD/core/python:$PWD/client:$PWD/server:$PWD/pytest-plugin"
           export LD_PRELOAD="$(gcc -print-file-name=libasan.so) $(gcc -print-file-name=libubsan.so)"
           python -m pytest -q
+
+  thread-sanitizer:
+    name: TSan
+    needs: native-changes
+    if: ${{ needs.native-changes.outputs.changed == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: .deps-cache
+          key: deps-${{ hashFiles('core/cmake/WirehawkDeps.cmake') }}
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Configure
+        run: >
+          cmake -S core -B core/build/tsan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DCMAKE_C_FLAGS=-fsanitize=thread
+          "-DCMAKE_CXX_FLAGS=-fsanitize=thread -fno-omit-frame-pointer"
+          -DWIREHAWK_NATIVE_TESTS=ON -DWIREHAWK_PYTHON=OFF
+      - name: Build
+        run: cmake --build core/build/tsan -j4
+      - name: Native tests
+        run: |
+          set -e
+          # More random bits than TSan can map: it would stop before main().
+          sudo sysctl vm.mmap_rnd_bits=28
+          for t in core/build/tsan/test_*; do
+            [ -x "$t" ] || continue
+            # The interop tests run under ASan; they need other programs.
+            case "$t" in *bench*|*interop*) continue ;; esac
+            echo "::group::$t"; "$t"; echo "::endgroup::"
+          done
 
   fuzz-smoke:
     name: fuzz smoke

@@ -75,9 +75,9 @@ def main() -> None:
         match = RouteMatch(route, {}, frozenset())
 
         def check(request: Request, dispatcher: _DispatchBase = dispatcher, match: RouteMatch = match) -> None:
-            # As the dispatchers do: nothing is called without bans to enforce.
-            if dispatcher.bans is not None:
-                dispatcher.banned(request, match)
+            # As the dispatchers do: nothing is called without bans or networks to enforce.
+            if dispatcher.bars:
+                dispatcher.barred(request, match)
 
         print(f"| {name} | {per_request(check, requests(app, config)):.3f} |")
 

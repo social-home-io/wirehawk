@@ -66,7 +66,7 @@ bool readable(int fd, int timeout_ms = 0) {
 // two in one pipe() call). An eventfd is both ends.
 int write_end(const CompletionQueue& q, WakeFd kind) {
 #ifdef __linux__
-  if (kind == WakeFd::DEFAULT) return q.fd();
+  if (kind == WakeFd::platform) return q.fd();
 #endif
   (void)kind;
   for (int fd = q.fd() + 1; fd < q.fd() + 64; ++fd) {
@@ -85,7 +85,7 @@ void watch(const CompletionQueue& q, WakeFd kind) {
   g_writes = 0;
 }
 
-const char* name(WakeFd kind) { return kind == WakeFd::PIPE ? "pipe" : "default"; }
+const char* name(WakeFd kind) { return kind == WakeFd::pipe ? "pipe" : "default"; }
 
 void test_counts(WakeFd kind) {
   CompletionQueue q(kind);
@@ -394,9 +394,9 @@ void test_race_close(WakeFd kind) {
 }  // namespace
 
 int main() {
-  std::vector<WakeFd> kinds{WakeFd::DEFAULT};
+  std::vector<WakeFd> kinds{WakeFd::platform};
 #ifdef __linux__
-  kinds.push_back(WakeFd::PIPE);  // elsewhere the default is the pipe
+  kinds.push_back(WakeFd::pipe);  // elsewhere the default is the pipe
 #endif
   for (WakeFd kind : kinds) {
     std::fprintf(stderr, "wake fd: %s\n", name(kind));

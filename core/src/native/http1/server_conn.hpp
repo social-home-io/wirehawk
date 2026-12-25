@@ -95,7 +95,7 @@ class H1ServerConn final : public ServerConnection,
   std::shared_ptr<const TlsInfo> tls_;
   const ServerConfig& cfg_;
   // Whether responses advertise the server's HTTP/3 listener (ServerConfig::alt_svc):
-  // not on an adopted connection, see Transport::set_adopted_listener().
+  // not on an adopted connection, see ListenerKind::adopted.
   const bool alt_svc_;
   // Read side: keep-alive idle / request head / inline body (one at a time,
   // by phase). Handler time is unbounded.

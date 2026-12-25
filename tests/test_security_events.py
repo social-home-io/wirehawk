@@ -22,6 +22,7 @@ from wirehawk.web import (
     AsyncRequest,
     AsyncView,
     AuthConfig,
+    AuthPolicy,
     BanList,
     CORSConfig,
     ExecutionMode,
@@ -134,7 +135,7 @@ VERIFIED = (Kind.AUTHENTICATION, Outcome.ALLOWED, Reason.VERIFIED)
 @pytest.mark.parametrize(
     ("choices", "values"),
     [
-        (Kind, ["authentication", "authorization", "throttling", "ban", "network"]),
+        (Kind, ["authentication", "authorization", "throttling", "ban", "network", "signed_link"]),
         (Outcome, ["allowed", "denied", "error", "imposed"]),
         (
             Reason,
@@ -144,6 +145,7 @@ VERIFIED = (Kind.AUTHENTICATION, Outcome.ALLOWED, Reason.VERIFIED)
                 "banned",
                 "check_failed",
                 "forbidden",
+                "invalid_link",
                 "login_failed",
                 "login_succeeded",
                 "network_limit",
@@ -230,7 +232,7 @@ def test_guard_decisions(serve, form, user, status, expected):
 def test_what_is_no_decision_is_not_reported(serve, form):
     events: list[SecurityEvent] = []
     app = make_app(form, events.append, cors=CORSConfig(allowed_origins=["https://app.example"]))
-    add(app, form, "GET", "/public", public=True)
+    add(app, form, "GET", "/public", auth_policy=AuthPolicy.PUBLIC)
     add(app, form, "GET", "/private")
     with serve(app, mode=form[0]) as srv, SyncClient(config=CFG) as c:
         assert c.get(srv.url() + "/public").status_code == 200

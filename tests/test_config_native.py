@@ -482,3 +482,10 @@ def _native_reads(field_name: str) -> bool:
 def test_native_engine_reads_server_setting(cls_name: str, field_name: str) -> None:
     # Coarse source scan: the setting is accessed as a member somewhere in the engine.
     assert _native_reads(field_name), f"{cls_name}.{field_name} is copied to the native config but never read"
+
+
+@pytest.mark.parametrize("mode", ["threaded", None])
+def test_the_execution_mode_must_be_a_member(mode: Any) -> None:
+    """A string equals its member without being it: the server would run in the other mode."""
+    with pytest.raises(TypeError, match="mode must be an ExecutionMode"):
+        ExecutionConfig(mode=mode)

@@ -77,7 +77,7 @@ async def async_handler(request: AsyncRequest) -> Response:
     return Response()
 
 
-@routes.put("/sync", public=True, networks=("fd00::/8",))
+@routes.put("/sync", auth_policy=AuthPolicy.PUBLIC, networks=("fd00::/8",))
 def sync_handler(request: SyncRequest) -> Response:
     assert_type(request.get(USER), User | None)
     return Response()
@@ -93,8 +93,8 @@ class AView(AsyncView):
 
 
 app.add_view("/a", AView, permissions=("read",), networks=None)
-app.add_route("GET", "/route", sync_handler, public=True)
-app.add_static("/static", ".", public=True)
+app.add_route("GET", "/route", sync_handler, auth_policy=AuthPolicy.PUBLIC)
+app.add_static("/static", ".", auth_policy=AuthPolicy.PUBLIC)
 
 lan = NetworkList(["10.0.0.0/8", IPv4Network("192.168.0.0/16")])
 assert_type(lan.networks, tuple[IPv4Network | IPv6Network, ...])
@@ -314,15 +314,14 @@ app.add_route("GET", "/required", camera_sync, auth_policy=AuthPolicy.REQUIRED, 
 app.add_view("/optional-view", AView, auth_policy=AuthPolicy.OPTIONAL)
 app.websocket("/optional-ws", auth_policy=AuthPolicy.OPTIONAL)(ws)
 routes.websocket("/public-ws", auth_policy=AuthPolicy.PUBLIC)(ws)
-assert_type(app.router.add_route("GET", "/policy", camera_sync).auth_policy, AuthPolicy | None)
+assert_type(app.router.add_route("GET", "/policy", camera_sync).auth_policy, AuthPolicy)
 app.get("/", auth_policy="optional")  # type: ignore[arg-type]
 app.get("/", auth_policy=True)  # type: ignore[arg-type]
-app.add_static("/static", ".", auth_policy=AuthPolicy.OPTIONAL)  # type: ignore[call-arg]
 
 AuthConfig(principal=USER, verify=verify_sync)  # type: ignore[call-arg]
 AuthConfig(principal=USER, verify=verify_other, challenges=["Bearer"])  # type: ignore[arg-type]
 Application(auth=verify_sync)  # type: ignore[arg-type]
-app.get("/", public="yes")  # type: ignore[arg-type]
+app.get("/", public=True)  # type: ignore[call-arg]
 app.get("/", permissions=None)  # type: ignore[arg-type]
 app.get("/", networks=[10])  # type: ignore[list-item]
 Application(networks=[10])  # type: ignore[list-item]
@@ -339,4 +338,4 @@ with app.update_routes() as update:
     update.websocket("/later-ws", auth_policy=AuthPolicy.OPTIONAL)(ws)
     update.add_routes(routes)
     update.get("/", auth_policy="optional")  # type: ignore[arg-type]
-    update.add_static("/static", ".", auth_policy=AuthPolicy.OPTIONAL)  # type: ignore[call-arg]
+    update.add_static("/static", ".", auth_policy=AuthPolicy.PUBLIC)

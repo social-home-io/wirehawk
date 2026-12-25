@@ -147,7 +147,7 @@ struct H2ServerSession::Impl {
   std::shared_ptr<const TlsInfo> tls;
   const ServerConfig& cfg;
   // Whether responses advertise the server's HTTP/3 listener: not on an
-  // adopted connection, see Transport::set_adopted_listener().
+  // adopted connection, see ListenerKind::adopted.
   const bool alt_svc;
   nghttp2_session* ng = nullptr;
   Deadline timer;

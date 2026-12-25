@@ -85,7 +85,7 @@ same for `async def` and `def` handlers.
 
 | `SecurityEvent` | |
 | --- | --- |
-| `kind` | A `SecurityEventKind`: `AUTHENTICATION`, `AUTHORIZATION`, `THROTTLING`, `BAN` or `NETWORK` |
+| `kind` | A `SecurityEventKind`: `AUTHENTICATION`, `AUTHORIZATION`, `THROTTLING`, `BAN`, `NETWORK` or `SIGNED_LINK` |
 | `outcome` | A `SecurityEventOutcome`: `ALLOWED`; `DENIED`; `ERROR`: the check gave no verdict, and the request was refused; `IMPOSED`: a ban began |
 | `reason` | A `SecurityEventReason`, see below |
 | `method` | The request method. `"_OTHER"` stands for one that is neither a standard method nor the one the route is registered for. |
@@ -131,6 +131,7 @@ the moment of the decision.
 | `BAN` | `DENIED` | `BANNED` | The application's [ban policy](ban-scope), a ban middleware or a login attempt refused the client |
 | | `IMPOSED` | `TOO_MANY_FAILURES` | `attempt.failed()` got the client banned. Follows its `LOGIN_FAILED`. |
 | `NETWORK` | `DENIED` | `OUTSIDE_NETWORKS` | The client is in none of the [`networks`](route-networks) of the route or the application |
+| `SIGNED_LINK` | `DENIED` | `INVALID_LINK` | A route with [`signed=links`](signed-routes) or a call of `links.check(request)` refused the request: it has no link, or one that is changed or expired |
 
 - One request can cause several events: `VERIFIED` comes before `PERMITTED` or
   `FORBIDDEN`. With `LoginProtection` inside `verify`, both report what they
@@ -147,8 +148,12 @@ the moment of the decision.
   login event, and no event names the source.
 - `CHECK_FAILED` includes a client that disconnects while `verify` reads the body.
 - `OUTSIDE_NETWORKS` is the only event of its request: the 403 comes before
-  authentication. A client that passes the network check isn't reported for that.
-- What decides nothing is not reported: `public` routes without a refusal by `networks`, a 404 or 405, CORS
+  the middlewares and authentication. `route` is `None` if no route matched. A client that
+  passes the network check isn't reported for that.
+- `INVALID_LINK` is the only event of its request, too. The event doesn't say what was wrong with
+  the link; the `wirehawk.web` logger does at debug level. A valid link isn't reported, and
+  neither is `links.is_valid(request)`, which refuses nothing.
+- What decides nothing is not reported: public routes without a refusal by `networks` or a signed link, a 404 or 405, CORS
   preflights, a login attempt that ends without an outcome, a cancelled async check.
   A blocking verifier can finish on its worker thread and report a decision even
   after the request is cancelled.

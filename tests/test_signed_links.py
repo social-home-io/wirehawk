@@ -17,6 +17,7 @@ from wirehawk.web import (
     Application,
     AsyncRequest,
     AuthConfig,
+    AuthPolicy,
     ExecutionMode,
     HTTPForbidden,
     Request,
@@ -296,7 +297,7 @@ def file_app(mode: ExecutionMode, links: SignedLinks) -> Application:
         async def either(request: AsyncRequest) -> Response:
             return Response(text=request[VISITOR])
 
-        app.add_route("*", "/files/{name}", file, public=True)
+        app.add_route("*", "/files/{name}", file, auth_policy=AuthPolicy.PUBLIC)
         app.add_route("*", "/either", either)
     else:
         app = Application(auth=AuthConfig(principal=VISITOR, verify=verify, challenges=["Test"]))
@@ -308,7 +309,7 @@ def file_app(mode: ExecutionMode, links: SignedLinks) -> Application:
         def sync_either(request: SyncRequest) -> Response:
             return Response(text=request[VISITOR])
 
-        app.add_route("*", "/files/{name}", sync_file, public=True)
+        app.add_route("*", "/files/{name}", sync_file, auth_policy=AuthPolicy.PUBLIC)
         app.add_route("*", "/either", sync_either)
     return app
 

@@ -267,7 +267,7 @@ struct Connector : std::enable_shared_from_this<Connector> {
     ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
 #endif
     // The transports are written for TCP sockets, and all they do with one
-    // works on any stream socket (ServerCore::serve_unix does the same). The
+    // works on any stream socket (ServerCore::serve_fd does the same). The
     // addresses would be read wrongly: Transport answers for them itself
     // (set_unix_peer, in secure()).
     auto sock = std::make_shared<tcp::socket>(io.context());

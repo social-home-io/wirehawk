@@ -19,6 +19,28 @@ namespace wh {
 
 using tcp = asio::ip::tcp;
 
+// Where the connections of a listener come from. Only the first kind has
+// addresses of this host: for the others local_address() is empty.
+enum class ListenerKind {
+  ip,
+  // A Unix domain socket (UnixListenSpec). Its peers have no IP address
+  // either: remote_address() is kUnixPeerAddress, remote_port() 0. (Not
+  // `unix`, which GCC defines as a macro.)
+  unix_socket,
+  // Sockets that the application hands over (AdoptedListenSpec). The client
+  // reached some other host and port than this server's (a relay's), so
+  // nothing of the server's own addresses is told to it: no automatic Alt-Svc
+  // for the HTTP/3 listener.
+  adopted,
+};
+
+// The listener of a connection. `tag`: for PeerInfo::listener_tag.
+struct ListenerRef {
+  ListenerKind kind = ListenerKind::ip;
+  uint32_t id = 0;
+  std::shared_ptr<const void> tag;
+};
+
 class Transport : public ByteStream, public std::enable_shared_from_this<Transport> {
  public:
   // `peer`: its address, if known already (accept() reports it). Without it
@@ -46,33 +68,18 @@ class Transport : public ByteStream, public std::enable_shared_from_this<Transpo
   uint16_t remote_port();
   std::string local_address();
 
-  // The connection belongs to the listener `listener` of the server, which is
-  // no IP listener: a Unix domain socket one (UnixListenSpec) or an adopted
-  // one (AdoptedListenSpec). The socket's own addresses mean nothing then:
-  // local_address() is empty. `tag` is the listener's tag, for
-  // PeerInfo::listener_tag.
-  void set_listener(uint32_t listener, std::shared_ptr<const void> tag = nullptr) noexcept {
-    listener_ = listener;
-    listener_tag_ = std::move(tag);
-  }
-  // The same for an adopted listener. Its client reached some other host
-  // and port than this server's (a relay's), so nothing of the server's own
-  // addresses is told to it: no automatic Alt-Svc for the HTTP/3 listener.
-  void set_adopted_listener(uint32_t listener, std::shared_ptr<const void> tag = nullptr) noexcept {
-    adopted_ = true;
-    set_listener(listener, std::move(tag));
-  }
-  bool is_adopted() const noexcept { return adopted_; }
-  // The same for a Unix domain socket listener, whose peers have no IP
-  // address either: remote_address() is kUnixPeerAddress, remote_port() 0.
-  void set_unix_listener(uint32_t listener, std::shared_ptr<const void> tag = nullptr) noexcept {
-    unix_ = true;
-    set_listener(listener, std::move(tag));
+  // The connection belongs to this listener of the server. See ListenerKind
+  // for what that says about its addresses.
+  void set_listener(ListenerRef listener) noexcept {
+    kind_ = listener.kind;
+    listener_ = listener.id;
+    listener_tag_ = std::move(listener.tag);
   }
   // A client's connection to a Unix domain socket (ConnectSpec::unix_path):
-  // the addresses read as above, and listener() stays 0.
-  void set_unix_peer() noexcept { unix_ = true; }
-  bool is_unix() const noexcept { return unix_; }
+  // the addresses read as those of a Unix listener's, and listener() stays 0.
+  void set_unix_peer() noexcept { kind_ = ListenerKind::unix_socket; }
+  bool is_unix() const noexcept { return kind_ == ListenerKind::unix_socket; }
+  bool is_adopted() const noexcept { return kind_ == ListenerKind::adopted; }
   // The id of the listener the connection belongs to; 0: an IP listener (or a client's connection).
   uint32_t listener() const noexcept { return listener_; }
   const std::shared_ptr<const void>& listener_tag() const noexcept { return listener_tag_; }
@@ -125,10 +132,9 @@ class Transport : public ByteStream, public std::enable_shared_from_this<Transpo
   IoThread& io_;
   const std::optional<tcp::endpoint> peer_;
   std::shared_ptr<Progress> progress_;
+  ListenerKind kind_ = ListenerKind::ip;
   uint32_t listener_ = 0;
   std::shared_ptr<const void> listener_tag_;
-  bool unix_ = false;
-  bool adopted_ = false;
 };
 
 // What stands for the peer of a Unix domain socket connection wherever an IP

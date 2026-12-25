@@ -156,6 +156,8 @@ class Relay : public std::enable_shared_from_this<Relay> {
 
   void start(int status, Headers headers) {
     std::weak_ptr<Relay> weak = weak_from_this();
+    // Takes over from the ForwardBody, if the request has one: there is one
+    // watcher. peer_gone() cancels the upstream request, which ends the body, too.
     ex_->watch_peer([weak] {
       // The last write reports its own failure, and its success ends the exchange, too.
       if (auto self = weak.lock(); self && !self->ending_) self->peer_gone();

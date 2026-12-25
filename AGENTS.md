@@ -217,7 +217,7 @@ Native changes (`core/src`, bindings):
   the source explicitly. CI runs `test_h2_server` with libc++ on macOS.
 - Rebuild the extension (`pip install -e ./core` with the editable setup above).
 - Regenerate the stubs with `python scripts/gen_core_stubs.py`. CI checks them with `--check`.
-- CI also runs the C++ tests under ASan/UBSan and the macOS tests (both only when the C++ core changes), and a fuzz smoke test. The `sanitizers` and `fuzz-smoke` jobs in `ci.yml` show how to run them locally.
+- CI also runs the C++ tests under ASan/UBSan and ThreadSanitizer and the macOS tests (all only when the C++ core changes), and a fuzz smoke test. The `sanitizers`, `thread-sanitizer` and `fuzz-smoke` jobs in `ci.yml` show how to run them locally.
 
 ## Style
 

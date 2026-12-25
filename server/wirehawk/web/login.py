@@ -69,6 +69,9 @@ class LoginProtection:
         bans: BanList | None = None,
         ban_scope: BanScope | None = None,
     ) -> None:
+        for name, limiter in (("networks", networks), ("accounts", accounts)):
+            if not isinstance(limiter, RateLimiter):
+                raise TypeError(f"{name} must be a RateLimiter, not {type(limiter).__name__}")
         if bans is not None and not isinstance(bans, BanList):
             raise TypeError(f"bans must be a BanList or None, not {type(bans).__name__}")
         if ban_scope is not None and not isinstance(ban_scope, BanScope):

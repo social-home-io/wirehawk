@@ -34,17 +34,11 @@ def test_exact_origins_are_accepted(origin):
         "null",
         "app.example",
         "https://",
-        "https://app.example/",
         "https://app.example/path",
-        "https://App.example",
-        "HTTPS://app.example",
-        "https://app.example:443",
-        "http://app.example:80",
         "https://app.example:0443",
         "https://app.example:70000",
         "https://user@app.example",
         "https://*.app.example",
-        "https://bücher.example",
         "https://app.example\n",
         "http://[::1",
         "http://[::zz]",
@@ -52,7 +46,7 @@ def test_exact_origins_are_accepted(origin):
         " https://app.example",
     ],
 )
-def test_origins_no_browser_sends_are_refused(origin):
+def test_what_is_no_origin_is_refused(origin):
     with pytest.raises(ValueError, match="allowed_origins"):
         CORSConfig(allowed_origins=[origin])
 

@@ -827,8 +827,8 @@ its own. For an endpoint that every site may use, set
 although the application requires it, `require_origin=False`. See
 [origins and authentication](websocket-origins). Apart from `"*"` and
 `"same-origin"`, every entry is one exact origin: patterns such as
-`https://*.example` are refused with a `ValueError`, and so is a host that isn't
-ASCII. Write it as browsers send it (`https://xn--...`).
+`https://*.example` are refused with a `ValueError`. Origins are normalized as in [`CORSConfig`](cors.md): lower
+case, IDNA, no default port.
 
 `ws.set_max_message_size(size)` changes `max_message_size` of an open session, in bytes,
 with 0 for no limit. It is the same call in both forms, and waits for nothing. The new limit

@@ -16,6 +16,7 @@ from wirehawk.web import (
     Application,
     AsyncView,
     AuthConfig,
+    AuthPolicy,
     CORSConfig,
     ExecutionConfig,
     ExecutionMode,
@@ -520,13 +521,13 @@ def test_added_routes_are_guarded(serve, form):
         principal=USER, verify=handler(form, verify), authorize=handler(form, authorize), challenges=["Bearer"]
     )
     app = make_app(form, auth=auth)
-    app.add_route("GET", "/", handler(form, ok), public=True)
+    app.add_route("GET", "/", handler(form, ok), auth_policy=AuthPolicy.PUBLIC)
     with serve(app, mode=form.mode) as srv, SyncClient(config=CFG) as c:
         with app.update_routes() as update:
             update.add_route("GET", "/private", handler(form, ok))
             admin = update.add_route("GET", "/admin", handler(form, ok), permissions=["manage"])
-            update.add_route("GET", "/open", handler(form, ok), public=True)
-            update.add_route("GET", "/lan", handler(form, ok), public=True, networks=["10.0.0.0/8"])
+            update.add_route("GET", "/open", handler(form, ok), auth_policy=AuthPolicy.PUBLIC)
+            update.add_route("GET", "/lan", handler(form, ok), auth_policy=AuthPolicy.PUBLIC, networks=["10.0.0.0/8"])
         assert c.get(srv.url() + "/private").status_code == 401
         assert c.get(srv.url() + "/private", headers={"X-User": "ann"}).status_code == 200
         assert c.get(srv.url() + "/admin", headers={"X-User": "ann"}).status_code == 403
@@ -543,12 +544,12 @@ def test_added_routes_are_guarded(serve, form):
 @forms
 def test_permissions_need_authorize_in_updates_too(serve, form):
     app = make_app(form, auth=AuthConfig(principal=USER, verify=handler(form, verify), challenges=["Bearer"]))
-    app.add_route("GET", "/", handler(form, ok), public=True)
+    app.add_route("GET", "/", handler(form, ok), auth_policy=AuthPolicy.PUBLIC)
     with serve(app, mode=form.mode) as srv, SyncClient(config=CFG) as c:
         table = app.router._table
         with pytest.raises(ValueError, match=r"routes with permissions: GET /admin; they need"):
             with app.update_routes() as update:
-                update.add_route("GET", "/fine", handler(form, ok), public=True)
+                update.add_route("GET", "/fine", handler(form, ok), auth_policy=AuthPolicy.PUBLIC)
                 update.add_route("GET", "/admin", handler(form, ok), permissions=["manage"])
         with pytest.raises(ValueError, match="routes with permissions: GET /admin"):
             app.add_route("GET", "/admin", handler(form, ok), permissions=["manage"])

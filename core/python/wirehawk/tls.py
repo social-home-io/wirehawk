@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from enum import Enum, IntEnum
+from enum import IntEnum, StrEnum
 from typing import TYPE_CHECKING
 
 from . import _core
@@ -25,7 +25,7 @@ class TLSVersion(IntEnum):
     TLSv1_3 = 0x0304
 
 
-class ClientAuth(str, Enum):
+class ClientAuth(StrEnum):
     """Server policy for client certificates (mutual TLS)."""
 
     NONE = "none"

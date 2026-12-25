@@ -4,6 +4,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -126,16 +127,13 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   // `slots` were taken when it was accepted; no limit is checked here.
   void serve_tcp(IoThread& io, tcp::socket sock, const tcp::endpoint& peer, std::shared_ptr<TlsContext> tls,
                  ConnectionSlots slots);
-  // The same for a connection that the Unix listener `listener` accepted;
-  // `fd` is the connected socket, which this takes over. Closed at once if
-  // the listener was closed since the accept (`slots.pending` tells).
-  void serve_unix(IoThread& io, int fd, uint32_t listener, std::shared_ptr<const void> tag, ConnectionSlots slots);
-  // The same for a connection that the adopted listener `listener` was given:
-  // `fd` is a connected stream socket of any family, `peer` the address that
-  // stands for its other end. With `tls` the server side of a TLS handshake
-  // comes first, as in serve_tcp().
-  void serve_adopted(IoThread& io, int fd, const tcp::endpoint& peer, uint32_t listener,
-                     std::shared_ptr<const void> tag, std::shared_ptr<TlsContext> tls, ConnectionSlots slots);
+  // The same for a connection of a Unix or an adopted listener: `fd` is a
+  // connected stream socket of any family, which this takes over, and `peer`
+  // the address that stands for its other end (none: a Unix socket's). Closed
+  // at once if the listener was closed since the accept (`slots.pending`
+  // tells). With `tls` the server side of a TLS handshake comes first.
+  void serve_fd(IoThread& io, int fd, ListenerRef listener, std::optional<tcp::endpoint> peer,
+                std::shared_ptr<TlsContext> tls, ConnectionSlots slots);
 
  private:
   // The TLS handshake, bounded by ServerTimeouts::tls_handshake, then HTTP/2 or HTTP/1.1 as ALPN says.
@@ -291,12 +289,13 @@ class Server {
   size_t listen_calls_ = 0;  // successful ones; TcpListener::group counts them
   std::vector<std::shared_ptr<Http3Listener>> h3_listeners_;
   std::atomic<bool> stopped_{false};
-  // Unix and adopted listeners come and go while the server runs.
-  std::mutex unix_mu_;
+  // Unix and adopted listeners come and go while the server runs. Guards all
+  // that follows.
+  std::mutex listeners_mu_;
   std::vector<std::shared_ptr<UnixListener>> unix_listeners_;
   std::vector<std::shared_ptr<AdoptedListener>> adopted_listeners_;
-  uint32_t next_unix_id_ = 1;  // of both kinds
-  bool started_ = false;  // under unix_mu_
+  uint32_t next_listener_id_ = 1;  // of both kinds
+  bool started_ = false;
 };
 
 }  // namespace wh

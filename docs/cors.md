@@ -76,7 +76,7 @@ the server adds no CORS headers and treats every `OPTIONS` request as usual.
 
 | Option | |
 | --- | --- |
-| `allowed_origins` | Required. Exact origins as browsers send them: lower case, without a path, a trailing `/` or the default port. `["*"]` allows any site, `[]` none. |
+| `allowed_origins` | Required. Exact origins such as `https://app.example`, without a path. They are normalized: lower case, IDNA, no default port. `["*"]` allows any site, `[]` none. |
 | `allowed_methods` | Methods a preflight may ask for. By default all that the path has a route for. `GET` includes `HEAD`. |
 | `allowed_headers` | Request headers a preflight may ask for. A JSON request needs `Content-Type`. Default: none. |
 | `expose_headers` | Response headers scripts may read besides the [safelisted ones](https://developer.mozilla.org/en-US/docs/Glossary/CORS-safelisted_response_header), such as `ETag`. |
@@ -84,7 +84,7 @@ the server adds no CORS headers and treats every `OPTIONS` request as usual.
 | `max_age` | Seconds a browser may reuse a preflight answer. By default the browser decides (5 seconds); 0 turns reuse off. |
 
 Mistakes raise an error when the config is made, so before the server starts:
-an origin no browser sends, `*` together with other origins or with
+an entry that is no origin, `*` together with other origins or with
 `allow_credentials=True`, and `*` as a method or header name. The origin `null`
 is refused, because any site can send it from a sandboxed frame. There are no
 patterns for subdomains; list each origin.

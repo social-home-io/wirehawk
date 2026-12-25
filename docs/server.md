@@ -121,7 +121,8 @@ sent by the same threads, too.
 In `AUTO` mode, static files (`add_static()`, or a route with a `StaticFiles` handler) are
 found by native threads of their own, and the event loop sends the response. A static file
 takes no handler thread, and `on_response_prepare` hooks for it run on the event loop.
-`handler_threads` is also the limit for these threads, which start on demand. With
+These threads also read the files of up to 256 KiB, so for many small files on a slow disk
+raise `handler_threads`, not `file_threads`: it is the limit for them, too. They start on demand. With
 `follow_symlinks=True`, and for a subclass of `StaticFiles` with its own rules, a static
 file is handled like any `def` handler.
 
@@ -168,7 +169,7 @@ one that loads plugins or integrations after startup, opts in with
 `Application(runtime_routes=True)` and changes them in updates:
 
 ```python
-from wirehawk.web import Application, AsyncRequest, Response, Route
+from wirehawk.web import Application, AsyncRequest, AuthPolicy, Response, Route
 
 app = Application(runtime_routes=True)
 plugin_routes: dict[str, list[Route]] = {}
@@ -180,7 +181,7 @@ async def load_plugin(name: str, directory: str) -> None:
 
     with app.update_routes() as update:
         update.add_route("GET", f"/api/{name}/status", status, name=f"{name}-status")
-        update.add_static(f"/local/{name}", directory, public=True)
+        update.add_static(f"/local/{name}", directory, auth_policy=AuthPolicy.PUBLIC)
         # update.add_view(), update.add_routes() and the decorators (@update.get(...)) work as on the application
     plugin_routes[name] = list(update.added)
 
@@ -211,7 +212,7 @@ start would raise, and it reaches the code that made the update: log it there.
 
 Removals are applied first, so one update can replace a route by another with the
 same method and path or the same name. To change the options of a route (`cors`,
-`public`, `auth_policy`, `permissions`, `networks`, `signed`, limits), replace the route in one
+`auth_policy`, `permissions`, `networks`, `signed`, limits), replace the route in one
 update; there is no moment at which the path has no route or a route without
 its guard. Each request takes the published routes once and uses them for the
 CORS preflight check, the route and its guards. A request that already runs keeps
@@ -1332,7 +1333,7 @@ app = Application(config=ServerConfig(security_headers=SecurityHeadersConfig()))
 | --- | --- |
 | `X-Content-Type-Options` | `nosniff` |
 | `Referrer-Policy` | `no-referrer` |
-| `X-Frame-Options` | `frame_options`: `"DENY"` (default), `"SAMEORIGIN"` or `None` to leave the header out |
+| `X-Frame-Options` | `frame_options`: `FrameOptions.DENY` (default), `FrameOptions.SAMEORIGIN` or `None` to leave the header out |
 
 The preset covers every response of the application: complete, streamed and
 [proxied](proxying.md) ones, files, HTTP exceptions, 404, 405 and the 500 page of
@@ -1349,7 +1350,7 @@ A header you set yourself wins. The preset only adds a header whose name
   apply to application responses.
 
 A dashboard that is embedded in pages of the same origin needs
-`frame_options="SAMEORIGIN"`. `X-Frame-Options` can't name other origins. To
+`frame_options=FrameOptions.SAMEORIGIN`. `X-Frame-Options` can't name other origins. To
 allow those, leave it out and send a `Content-Security-Policy` instead:
 
 ```python

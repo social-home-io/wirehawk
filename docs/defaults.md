@@ -34,7 +34,7 @@ Defaults are chosen for internet-facing use; every limit is a config field.
 * **CORS:** off, so scripts on other origins can't read responses. Allowed
   origins are [listed exactly](cors.md); a wildcard with credentials is refused.
 * **Authentication:** no login required by default. With an
-  [`AuthConfig`](authentication.md), every route that is not `public` needs a login.
+  [`AuthConfig`](authentication.md), every route without `AuthPolicy.PUBLIC` needs a login.
   Routes are open to all addresses unless they or the
   [application](application-networks) have [`networks`](route-networks).
 * **Security events:** none are reported. Turn them on with

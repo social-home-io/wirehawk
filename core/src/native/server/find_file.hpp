@@ -11,7 +11,7 @@
 
 namespace wh {
 
-// An open file.
+// Owns a descriptor: an open file, or a socket on its way to its I/O thread.
 class Fd {
  public:
   explicit Fd(int fd = -1) noexcept : fd_(fd) {}

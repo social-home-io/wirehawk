@@ -15,10 +15,10 @@ from wirehawk.web import (
     AsyncRequest,
     AsyncView,
     AuthConfig,
+    AuthPolicy,
     CORSConfig,
     ExecutionConfig,
     ExecutionMode,
-    HTTPForbidden,
     ListenConfig,
     Request,
     RequestKey,
@@ -34,6 +34,7 @@ from wirehawk.web import (
     SyncView,
 )
 from wirehawk.web._dispatch import ThreadedDispatcher
+from wirehawk.web.routing import RouteMatch
 
 AUTO, THREADED = ExecutionMode.AUTO, ExecutionMode.THREADED
 CFG = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_1_1)
@@ -109,10 +110,10 @@ def test_the_resolved_client_decides(make, remote, forwarded, trusted, hops, sta
     request = make("GET", "/", headers, app=app, remote=remote)
     dispatcher = ThreadedDispatcher(app)
     if status == 200:
-        assert dispatcher.guard(request, route) is None
+        assert dispatcher.barred(request, RouteMatch(route, {})) is None
     else:
-        with pytest.raises(HTTPForbidden):
-            dispatcher.guard(request, route)
+        refused = dispatcher.barred(request, RouteMatch(route, {}))
+        assert refused is not None and refused.status == 403
 
 
 @forms
@@ -188,7 +189,7 @@ def test_networks_come_before_authentication_and_permissions(serve, mode, is_asy
     handler = handler_of(is_async, ok)
     app.add_route("GET", "/user", handler, networks=LOCAL)
     app.add_route("GET", "/admin", handler, networks=LOCAL, permissions=["admin"])
-    app.add_route("GET", "/public", handler, networks=LOCAL, public=True)
+    app.add_route("GET", "/public", handler, networks=LOCAL, auth_policy=AuthPolicy.PUBLIC)
     ann, bob = {"X-Test-User": "ann"}, {"X-Test-User": "bob"}
     with serve(app, mode=mode) as srv, SyncClient(config=CFG) as c:
 
@@ -230,7 +231,8 @@ def test_views_and_static_files(serve, mode, is_async, tmp_path) -> None:
     with serve(app, mode=mode) as srv, SyncClient(config=CFG) as c:
         assert c.get(srv.url() + "/view", headers=INSIDE).text == "view"
         assert c.get(srv.url() + "/view", headers=OUTSIDE).status_code == 403
-        assert c.post(srv.url() + "/view", headers=OUTSIDE).status_code == 405  # as without a view
+        assert c.post(srv.url() + "/view", headers=OUTSIDE).status_code == 403
+        assert c.post(srv.url() + "/view", headers=INSIDE).status_code == 405  # as without a view
         assert c.get(srv.url() + "/files/a.txt", headers=INSIDE).text == "content"
         for name in ("a.txt", "missing"):  # does not tell which files exist
             assert c.get(srv.url() + "/files/" + name, headers=OUTSIDE).status_code == 403
@@ -257,23 +259,17 @@ def test_websocket_handshakes(serve, mode, is_async, cfg) -> None:
 
 
 @forms
-def test_middlewares_and_cors_wrap_the_check(serve, mode, is_async) -> None:
-    seen: list[int] = []
+def test_the_check_is_after_preflights_and_before_middlewares(serve, mode, is_async) -> None:
+    seen: list[str] = []
 
     async def async_mw(request: AsyncRequest, handler: Any) -> StreamResponse:
-        try:
-            response: StreamResponse = await handler(request)
-        except HTTPForbidden as exc:
-            seen.append(exc.status)
-            raise
+        seen.append(request.path)
+        response: StreamResponse = await handler(request)
         return response
 
     def sync_mw(request: SyncRequest, handler: Any) -> StreamResponse:
-        try:
-            response: StreamResponse = handler(request)
-        except HTTPForbidden as exc:
-            seen.append(exc.status)
-            raise
+        seen.append(request.path)
+        response: StreamResponse = handler(request)
         return response
 
     app = Application(
@@ -288,7 +284,7 @@ def test_middlewares_and_cors_wrap_the_check(serve, mode, is_async) -> None:
         r = c.put(srv.url() + "/", headers={"Origin": APP} | OUTSIDE)
         assert (r.status_code, r.headers["access-control-allow-origin"]) == (403, APP)
         assert c.put(srv.url() + "/", headers=INSIDE).status_code == 200
-    assert seen == [403]
+    assert seen == ["/"]  # of the client inside
 
 
 # ------------------------------------------------------------------ registration and validation

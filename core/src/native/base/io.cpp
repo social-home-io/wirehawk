@@ -239,7 +239,7 @@ IoThread& Engine::next() noexcept {
 // --------------------------------------------------------- CompletionQueue
 CompletionQueue::CompletionQueue(WakeFd kind) {
 #if defined(__linux__)
-  if (kind == WakeFd::DEFAULT) {
+  if (kind == WakeFd::platform) {
     read_fd_ = write_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     eventfd_ = true;
     return;

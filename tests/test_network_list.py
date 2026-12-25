@@ -17,9 +17,9 @@ from wirehawk.web import (
     AsyncRequest,
     AsyncView,
     AuthConfig,
+    AuthPolicy,
     CORSConfig,
     ExecutionMode,
-    HTTPForbidden,
     NetworkList,
     Request,
     RequestKey,
@@ -36,6 +36,7 @@ from wirehawk.web import (
     SyncView,
 )
 from wirehawk.web._dispatch import ThreadedDispatcher
+from wirehawk.web.routing import RouteMatch
 
 AUTO, THREADED = ExecutionMode.AUTO, ExecutionMode.THREADED
 CFG = ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_1_1)
@@ -128,7 +129,8 @@ def test_a_request_sees_the_old_or_the_new_networks_never_a_mix() -> None:
     thread.start()
     try:
         for _ in range(3000):
-            dispatcher.guard(make_mocked_sync_request("GET", "/", app=app, remote="10.1.2.3"), route)
+            request = make_mocked_sync_request("GET", "/", app=app, remote="10.1.2.3")
+            assert dispatcher.barred(request, RouteMatch(route, {})) is None
     finally:
         done.set()
         thread.join()
@@ -146,7 +148,7 @@ def test_a_replacement_applies_to_all_routes_at_once(serve, mode, is_async) -> N
 
     handler = handler_of(is_async)
     app.add_route("GET", "/a", handler, networks=nets)
-    app.add_route("GET", "/b", handler, networks=nets, public=True)
+    app.add_route("GET", "/b", handler, networks=nets, auth_policy=AuthPolicy.PUBLIC)
     app.add_route("GET", "/fixed", handler, networks=HERE)
     app.add_route("POST", "/admin", handler_of(is_async, admin))
     with serve(app, mode=mode) as srv, SyncClient(config=CFG) as c:
@@ -209,7 +211,7 @@ def test_the_default_applies_to_every_route_without_its_own(serve, mode, is_asyn
     app = Application(config=PROXIED, networks=NetworkList(ELSEWHERE) if shared else ELSEWHERE)
     app.add_routes(routes)
     app.get("/decorated")(ok)
-    app.get("/public", public=True)(ok)
+    app.get("/public", auth_policy=AuthPolicy.PUBLIC)(ok)
     app.get("/none", networks=None)(ok)
     app.get("/item/{name}")(ok)
     app.add_view("/view", AView if is_async else SView)
@@ -230,16 +232,17 @@ def test_the_default_applies_to_every_route_without_its_own(serve, mode, is_asyn
         assert [status("/open", h) for h in (INSIDE, OUTSIDE, {"X-Forwarded-For": "2001:db8::1"})] == [200] * 3
         assert (status("/other", INSIDE), status("/other", OUTSIDE)) == (403, 200)  # replaced, not combined
         assert status("/nobody", INSIDE) == 403
-        # No route, nothing to guard
-        assert (status("/missing", OUTSIDE), status("/decorated", OUTSIDE, "POST")) == (404, 405)
-        assert status("/view", OUTSIDE, "POST") == 405
+        # The answer doesn't depend on whether a route exists.
+        others = [("/missing", "GET"), ("/decorated", "POST"), ("/view", "POST"), ("/open/x", "GET")]
+        assert [status(path, OUTSIDE, method) for path, method in others] == [403] * 4
+        assert [status(path, INSIDE, method) for path, method in others] == [404, 405, 405, 404]
 
 
 @forms
 def test_the_default_changes_at_runtime(serve, mode, is_async) -> None:
     nets = NetworkList(ELSEWHERE)
     app = Application(networks=nets)
-    app.add_route("GET", "/", handler_of(is_async), public=True)
+    app.add_route("GET", "/", handler_of(is_async), auth_policy=AuthPolicy.PUBLIC)
     with serve(app, mode=mode) as srv, SyncClient(config=CFG) as c:
         assert c.get(srv.url()).status_code == 403
         nets.replace(HERE)
@@ -274,23 +277,17 @@ def test_the_default_answers_websocket_handshakes(serve, mode, is_async, cfg) ->
 
 
 @forms
-def test_the_default_behind_middlewares_and_preflights(serve, mode, is_async) -> None:
-    seen: list[int] = []
+def test_the_default_is_checked_after_preflights_and_before_middlewares(serve, mode, is_async) -> None:
+    seen: list[str] = []
 
     async def async_mw(request: AsyncRequest, handler: Any) -> StreamResponse:
-        try:
-            response: StreamResponse = await handler(request)
-        except HTTPForbidden as exc:
-            seen.append(exc.status)
-            raise
+        seen.append(request.path)
+        response: StreamResponse = await handler(request)
         return response
 
     def sync_mw(request: SyncRequest, handler: Any) -> StreamResponse:
-        try:
-            response: StreamResponse = handler(request)
-        except HTTPForbidden as exc:
-            seen.append(exc.status)
-            raise
+        seen.append(request.path)
+        response: StreamResponse = handler(request)
         return response
 
     origin = "https://app.example"
@@ -303,8 +300,10 @@ def test_the_default_behind_middlewares_and_preflights(serve, mode, is_async) ->
     with serve(app, mode=mode) as srv, SyncClient(config=CFG) as c:
         preflight = {"Origin": origin, "Access-Control-Request-Method": "PUT"}
         assert c.request("OPTIONS", srv.url(), headers=preflight).status_code == 204
-        assert c.put(srv.url()).status_code == 403
-    assert seen == [403]
+        for method, path in (("PUT", ""), ("GET", ""), ("GET", "missing")):  # nobody learns which paths exist
+            r = c.request(method, srv.url() + "/" + path, headers={"Origin": origin})
+            assert (r.status_code, r.headers["access-control-allow-origin"]) == (403, origin)
+    assert seen == []
 
 
 def test_the_option_of_the_application() -> None:
@@ -345,7 +344,7 @@ def test_a_refusal_is_a_security_event(serve, mode, is_async, source) -> None:
     )
     options: dict[str, Any] = {} if source == "application" else {"networks": networks}
     app.add_route("GET", "/join/{token}", handler_of(is_async), **options)
-    app.add_route("GET", "/public", handler_of(is_async), public=True, **options)
+    app.add_route("GET", "/public", handler_of(is_async), auth_policy=AuthPolicy.PUBLIC, **options)
     with serve(app, mode=mode) as srv, SyncClient(config=CFG) as c:
         assert c.get(srv.url() + "/join/secret?q=secret", headers=OUTSIDE).status_code == 403
         assert events == [
@@ -403,7 +402,7 @@ def test_an_unlisted_proxy_is_warned_about(caplog, make, trusted, name) -> None:
     app = Application(config=ServerConfig(trusted_proxies=trusted), networks=ELSEWHERE)
     route = app.add_route("GET", "/{secret}", handler_of(False))
     request = make("GET", "/path-secret?secret", {name: "value-secret"}, app=app, remote="10.0.0.1")
-    ThreadedDispatcher(app).guard(request, route)
+    assert ThreadedDispatcher(app).barred(request, RouteMatch(route, {})) is None
     (line,) = warnings(caplog)
     assert "10.0.0.1" in line and UNLISTED in line and "strict_forwarded" in line
     assert "secret" not in line.lower() and "x-" not in line.lower()
@@ -428,11 +427,7 @@ def test_no_warning(caplog, remote, headers, config, networks, passes) -> None:
     route = app.add_route("GET", "/", handler_of(False), networks=networks)
     request = make_mocked_sync_request("GET", "/", headers, app=app, remote=remote)
     dispatcher = ThreadedDispatcher(app)
-    if passes:
-        dispatcher.guard(request, route)
-    else:
-        with pytest.raises(HTTPForbidden):
-            dispatcher.guard(request, route)
+    assert (dispatcher.barred(request, RouteMatch(route, {})) is None) is passes
     assert warnings(caplog) == []
 
 

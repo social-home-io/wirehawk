@@ -104,15 +104,16 @@ class Application(RouteMethods):
 
     @property
     def auth(self) -> AuthConfig[Any] | None:
-        """Who may call the routes that are not ``public`` (``None``: no route needs a login)."""
+        """Who may call the routes without ``AuthPolicy.PUBLIC`` (``None``: no route needs a login)."""
         return self._auth
 
     @property
     def networks(self) -> NetworkList | tuple[IPv4Network | IPv6Network, ...] | None:
-        """Which clients may call the routes without ``networks`` of their own, ``public`` or not (``None``: all).
+        """Which clients may call the routes without ``networks`` of their own (``None``: all).
 
         By :attr:`Request.client_ip`. A route's ``networks`` replace them:
-        ``["0.0.0.0/0", "::/0"]`` opens it to every address.
+        ``["0.0.0.0/0", "::/0"]`` opens it to every address. Others get a 403 also
+        where no route matches.
         """
         return self._networks
 

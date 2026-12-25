@@ -75,6 +75,17 @@ class BoundAddress(Address):
         return f"{self.scheme}://{self}"
 
 
+@dataclass(frozen=True, slots=True)
+class _RunningListener:
+    """A Unix or adopted listener of a running server."""
+
+    listener: Listener
+    #: Names it to the native server that runs now.
+    native_id: int
+    #: Of an adopted listener that ends TLS, for reload_tls().
+    tls: TLSConfig | None = None
+
+
 class Server:
     """The common base of :class:`AsyncServer` and :class:`SyncServer`: serves one application.
 
@@ -126,24 +137,24 @@ class Server:
         self._tls_reload_pending = False
         #: A SIGHUP reload waits for its turn: it will read the files, so further signals need none.
         self._tls_reload_queued = False
-        #: The running Unix listeners by their native id, and what guards them: they start and stop on any thread.
-        self._unix: dict[int, Listener] = {}
-        self._unix_lock = threading.Lock()
-        #: The running adopted listeners with their native id and TLS settings (for reload_tls()), under
-        #: the same lock. By the object's identity: an equal Listener of another server is not this one.
-        self._adopted: dict[int, tuple[Listener, int, TLSConfig | None]] = {}
+        #: The Unix and adopted listeners that run now, in the order they were started, by the identity of
+        #: the object: an equal Listener of another server is not this one. They start and stop on any thread.
+        self._listeners: dict[int, _RunningListener] = {}
+        self._listeners_lock = threading.Lock()
+
+    def _running(self, kind: ListenerKind) -> tuple[Listener, ...]:
+        with self._listeners_lock:
+            return tuple(entry.listener for entry in self._listeners.values() if entry.listener.kind is kind)
 
     @property
     def unix_listeners(self) -> tuple[Listener, ...]:
         """The Unix domain socket listeners that run now, in the order they were started."""
-        with self._unix_lock:
-            return tuple(self._unix.values())
+        return self._running(ListenerKind.UNIX)
 
     @property
     def adopted_listeners(self) -> tuple[Listener, ...]:
         """The adopted listeners that run now, in the order they were started."""
-        with self._unix_lock:
-            return tuple(entry[0] for entry in self._adopted.values())
+        return self._running(ListenerKind.ADOPTED)
 
     @property
     def mode(self) -> ExecutionMode:
@@ -201,8 +212,8 @@ class Server:
 
     def _adopted_tls(self) -> list[tuple[int, TLSConfig]]:
         """The running adopted listeners that end TLS: their native ids and settings."""
-        with self._unix_lock:
-            return [(native_id, tls) for _, native_id, tls in self._adopted.values() if tls is not None]
+        with self._listeners_lock:
+            return [(entry.native_id, entry.tls) for entry in self._listeners.values() if entry.tls is not None]
 
     def _build_tls(self) -> list[tuple[_core.TlsContext | None, _core.TlsContext | None]]:
         """The TLS contexts of every listener of ``ServerConfig.listen``, from the files as they are now."""
@@ -425,45 +436,50 @@ class Server:
         path = str(config.path)
         # The native listener gets the object before it accepts (the call releases the GIL, and a client may
         # be served before it returns) and hands it to its requests: Request.listener. `native_id` only
-        # names the listener to this native server, for _stop_unix(); the next server counts from 1 again.
+        # names the listener to this native server, for _stop_listener(); the next server counts from 1 again.
         listener = Listener(kind=ListenerKind.UNIX, path=path)
         try:
             native_id = native.listen_unix(path, config.mode, config._group_id(), config.backlog, listener)
         except ConnectionClosedError:  # stopped meanwhile
             raise RuntimeError("server is not running") from None
-        with self._unix_lock:
+        with self._listeners_lock:
             # A stop() that began meanwhile closed the socket already. Its listeners are not this server's any
             # more, and `native_id` may be the one of a listener that a server started since has.
             stopped = self._native is not native
             if not stopped:
-                self._unix[native_id] = listener
+                self._listeners[id(listener)] = _RunningListener(listener, native_id)
         if stopped:
             raise RuntimeError("server is not running")
         log.info("listening on %s", listener)
         return listener
 
-    def _stop_unix(self, listener: Listener, grace: float | None) -> None:
-        """Blocking ``stop_unix_listener()``."""
+    def _stop_listener(self, listener: Listener, kind: ListenerKind, grace: float | None) -> None:
+        """Blocking ``stop_unix_listener()`` and ``stop_adopted_listener()``."""
         if grace is None:
             grace = self.config.timeouts.shutdown_grace
         elif isinstance(grace, bool) or not isinstance(grace, (int, float)) or not 0 <= grace < math.inf:
             raise ValueError(f"grace must be a finite number of seconds >= 0, got {grace!r}")
-        with self._unix_lock:
+        with self._listeners_lock:
             # Together: the ids are those of this native server only.
             native = self._native
-            native_id = next((key for key, value in self._unix.items() if value is listener), None)
-            if native_id is not None:
-                del self._unix[native_id]
-        if native is None or native_id is None:
+            entry = self._running_listener(listener, kind)
+            if entry is not None:
+                del self._listeners[id(listener)]
+        if native is None or entry is None:
             return
-        if native.close_unix_sync(native_id, grace):
+        close = native.close_unix_sync if kind is ListenerKind.UNIX else native.close_adopted_sync
+        if close(entry.native_id, grace):
             log.info("stopped listening on %s", listener)
+
+    def _running_listener(self, listener: Listener, kind: ListenerKind) -> _RunningListener | None:
+        """What is known of ``listener`` if it runs here and is of this ``kind``. Under the lock."""
+        entry = self._listeners.get(id(listener))
+        return entry if entry is not None and entry.listener is listener and listener.kind is kind else None
 
     def _forget_listeners(self) -> None:
         """The server stops, and all its listeners with it."""
-        with self._unix_lock:
-            self._unix.clear()
-            self._adopted.clear()
+        with self._listeners_lock:
+            self._listeners.clear()
 
     # ------------------------------------------------------------ adopted listeners
     def _start_adopted(self, config: AdoptedListenConfig) -> Listener:
@@ -498,37 +514,18 @@ class Server:
         listener = Listener(kind=ListenerKind.ADOPTED, name=config.name)
         # Opening it takes no time, so the lock is held over it: the name is checked and taken at once,
         # and a stop() of the server, which forgets the listeners under this lock, comes before or after.
-        with self._unix_lock:
+        with self._listeners_lock:
             if self._native is not native:
                 raise RuntimeError("server is not running")
-            if any(known.name == config.name for known, _, _ in self._adopted.values()):
+            if any(entry.listener.name == config.name for entry in self._listeners.values()):
                 raise ValueError(f"an adopted listener named {config.name!r} runs already on this server")
             try:
                 native_id = native.open_adopted(context, listener)
             except ConnectionClosedError:  # stopped meanwhile
                 raise RuntimeError("server is not running") from None
-            self._adopted[id(listener)] = (listener, native_id, config.tls)
+            self._listeners[id(listener)] = _RunningListener(listener, native_id, config.tls)
         log.info("listening on %s%s", listener, " (TLS)" if config.tls is not None else "")
         return listener
-
-    def _stop_adopted(self, listener: Listener, grace: float | None) -> None:
-        """Blocking ``stop_adopted_listener()``."""
-        if grace is None:
-            grace = self.config.timeouts.shutdown_grace
-        elif isinstance(grace, bool) or not isinstance(grace, (int, float)) or not 0 <= grace < math.inf:
-            raise ValueError(f"grace must be a finite number of seconds >= 0, got {grace!r}")
-        with self._unix_lock:
-            # Together: the ids are those of this native server only.
-            native = self._native
-            entry = self._adopted.get(id(listener))
-            if entry is not None and entry[0] is listener:
-                del self._adopted[id(listener)]
-            else:
-                entry = None
-        if native is None or entry is None:
-            return
-        if native.close_adopted_sync(entry[1], grace):
-            log.info("stopped listening on %s", listener)
 
     def _adopt(self, listener: Listener, sock: socket.socket, remote_address: str | IPv4Address | IPv6Address) -> None:
         """``adopt_connection()`` of both forms: it never blocks.
@@ -548,13 +545,13 @@ class Server:
                 "start_adopted_listener() returned"
             )
         _check_connected_stream(sock)
-        with self._unix_lock:
+        with self._listeners_lock:
             native = self._native
-            entry = self._adopted.get(id(listener))
+            entry = self._running_listener(listener, ListenerKind.ADOPTED)
         if native is None:
             raise RuntimeError("server is not running")
         # The native server refuses as well if the listener was stopped since the lock was released.
-        if entry is None or entry[0] is not listener or not native.adopt(entry[1], sock, peer):
+        if entry is None or not native.adopt(entry.native_id, sock, peer):
             raise RuntimeError(
                 f"{listener} is not a running adopted listener of this server: it was stopped, or belongs to "
                 "another server"
@@ -846,7 +843,7 @@ class AsyncServer(Server):
             nonlocal listener
             listener = self._start_unix(config)
 
-        await _in_thread(start, undo=lambda: self._stop_unix(listener, 0))
+        await _in_thread(start, undo=lambda: self._stop_listener(listener, ListenerKind.UNIX, 0))
         return listener
 
     async def stop_unix_listener(self, listener: Listener, *, grace: float | None = None) -> None:
@@ -865,7 +862,7 @@ class AsyncServer(Server):
         in on the listener itself may call it, but then waits for its own
         request: it gets the whole ``grace`` and loses its connection.
         """
-        await _in_thread(functools.partial(self._stop_unix, listener, grace))
+        await _in_thread(functools.partial(self._stop_listener, listener, ListenerKind.UNIX, grace))
 
     async def start_adopted_listener(self, config: AdoptedListenConfig) -> Listener:
         """Add a listener that is handed its connections, on the running server.
@@ -898,7 +895,7 @@ class AsyncServer(Server):
             nonlocal listener
             listener = self._start_adopted(config)
 
-        await _in_thread(start, undo=lambda: self._stop_adopted(listener, 0))
+        await _in_thread(start, undo=lambda: self._stop_listener(listener, ListenerKind.ADOPTED, 0))
         return listener
 
     async def stop_adopted_listener(self, listener: Listener, *, grace: float | None = None) -> None:
@@ -918,7 +915,7 @@ class AsyncServer(Server):
         its own request: it gets the whole ``grace`` and loses its
         connection.
         """
-        await _in_thread(functools.partial(self._stop_adopted, listener, grace))
+        await _in_thread(functools.partial(self._stop_listener, listener, ListenerKind.ADOPTED, grace))
 
     async def adopt_connection(
         self, listener: Listener, sock: socket.socket, *, remote_address: str | IPv4Address | IPv6Address
@@ -1145,7 +1142,7 @@ class SyncServer(Server):
         The blocking :meth:`AsyncServer.stop_unix_listener`: it returns when
         the listener's connections are gone, after at most ``grace`` seconds.
         """
-        self._stop_unix(listener, grace)
+        self._stop_listener(listener, ListenerKind.UNIX, grace)
 
     def start_adopted_listener(self, config: AdoptedListenConfig) -> Listener:
         """Add a listener that is handed its connections, on the running server.
@@ -1162,7 +1159,7 @@ class SyncServer(Server):
         when the listener's connections are gone, after at most ``grace``
         seconds.
         """
-        self._stop_adopted(listener, grace)
+        self._stop_listener(listener, ListenerKind.ADOPTED, grace)
 
     def adopt_connection(
         self, listener: Listener, sock: socket.socket, *, remote_address: str | IPv4Address | IPv6Address
