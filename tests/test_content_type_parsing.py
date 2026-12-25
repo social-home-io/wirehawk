@@ -16,7 +16,8 @@ from wirehawk.web import multipart
 def by_email(value: str) -> tuple[str, dict[str, str]]:
     msg = Message()
     msg["content-type"] = value
-    return msg.get_content_type(), {k.lower(): v for k, v in msg.get_params(failobj=[])[1:]}
+    params = msg.get_params(failobj=[])[1:]
+    return msg.get_content_type(), {k.lower(): v[2] if isinstance(v, tuple) else v for k, v in params}
 
 
 USUAL = [
@@ -55,6 +56,7 @@ UNUSUAL = [
 
 @pytest.mark.parametrize("value", USUAL + UNUSUAL)
 def test_same_result_as_email(value):
+    assert all(type(param) is str for param in multipart._parse_content_type(value)[1].values())
     assert multipart._parse_content_type(value) == by_email(value)
 
 

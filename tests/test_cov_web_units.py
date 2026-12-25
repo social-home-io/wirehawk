@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import re
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -679,6 +680,46 @@ def test_server_sent_event_encoding():
     for bad in ({"event": "a\nb"}, {"id": "x\r"}, {"id": "\0"}):
         with pytest.raises(ValueError, match="must not contain newlines"):
             ServerSentEvent("x", **bad).encode()
+
+
+def _received(event: bytes) -> str:
+    """The data a client gets, by the rules of the HTML standard: only CRLF, LF and CR end a line."""
+    lines = re.split("\r\n|\n|\r", event.decode())
+    return "\n".join(line.removeprefix("data: ") for line in lines if line.startswith("data"))
+
+
+@pytest.mark.parametrize("char", ["\u2028", "\u2029", "\x85", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e"])
+def test_server_sent_event_keeps_what_is_no_line_break(char):
+    data = f'{{"text": "a{char}b"}}{char}'
+    assert ServerSentEvent(data).encode() == f"data: {data}\n\n".encode()
+    assert _received(ServerSentEvent(data).encode()) == data
+
+
+@pytest.mark.parametrize("data", ["", "a", "a\nb", "a\n", "\n", "\na", "a\n\nb\n\n"])
+def test_server_sent_event_keeps_every_line(data):
+    assert _received(ServerSentEvent(data).encode()) == data
+    for newline in ("\r\n", "\r"):  # the client gets "\n" for each of them
+        assert _received(ServerSentEvent(data.replace("\n", newline)).encode()) == data
+
+
+@pytest.mark.parametrize("charset", ["latin-1", "utf-16", "cp1252", "utf-8"])
+def test_response_text_uses_its_charset(charset):
+    response = Response(text="d\u00e9j\u00e0", charset=charset)
+    assert response.body == "d\u00e9j\u00e0".encode(charset)
+    assert response.text == "d\u00e9j\u00e0"
+    header = {"Content-Type": f'text/html; Charset="{charset}"'}
+    assert Response(body=response.body, headers=header).text == "d\u00e9j\u00e0"
+    response.headers["Content-Type"] = f"text/plain; format=flowed; charset*=utf-8''{charset}"  # RFC 2231
+    assert response.text == "d\u00e9j\u00e0"
+
+
+def test_response_text_without_a_usable_charset_is_utf8():
+    body = "d\u00e9j\u00e0".encode()
+    assert Response(body=body).text == "d\u00e9j\u00e0"
+    for params in ("", "; charset=nope", "; charset=base64", '; charset="utf-8\0"', "; charset*=utf-8''latin-1%00"):
+        assert Response(body=body, headers={"Content-Type": f"text/plain{params}"}).text == "d\u00e9j\u00e0"
+    assert Response(body=b"\xff").text == "\ufffd"
+    assert Response().text == ""
 
 
 def test_redirect_rejects_invalid_location():

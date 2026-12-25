@@ -1878,6 +1878,25 @@ use up the pool and delay every other sync handler. For slow or untrusted
 readers, stream from an `async def` handler: a waiting `await write()` holds
 no thread.
 
+`EventSourceResponse` sends Server-Sent Events from an iterable or async
+iterable of strings and `ServerSentEvent(data, event=..., id=..., retry=...)`.
+The browser gets the data as you yield it, including a line break at its end:
+yield `line.rstrip("\n")` when you send the lines of a file. Only a line break is
+changed, `\r\n` and `\r` arrive as `\n`.
+
+```python
+from wirehawk.web import EventSourceResponse, ServerSentEvent
+
+
+@app.get("/events")
+async def events(request: AsyncRequest) -> EventSourceResponse:
+    async def updates():
+        yield "hello"
+        yield ServerSentEvent('{"progress": 50}', event="progress")
+
+    return EventSourceResponse(updates())
+```
+
 `prepare()` takes the request of its own form: `AsyncStreamResponse.prepare()`
 with a `SyncRequest` raises `TypeError` ("use SyncStreamResponse in sync
 handlers"), and `SyncStreamResponse.prepare()` with an `AsyncRequest` raises
