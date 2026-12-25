@@ -106,15 +106,16 @@ graceful shutdown.
 (file-responses)=
 ### File responses
 
-Over HTTP/1.x without TLS, the server sends `FileResponse` bodies, including
-static files and ranges, with `sendfile()` on Linux and macOS. The content goes
-from the page cache to the socket without passing through Python, for `async def`
-and `def` handlers alike. Native threads make these calls, so a slow disk never holds
-up the event loop or the I/O threads.
+Native threads read the files of `FileResponse`, including static files and
+ranges, for `async def` and `def` handlers alike. The content doesn't pass
+through Python, and a slow disk never holds up the event loop or the I/O threads.
+Over HTTP/1.x without TLS these threads send it with `sendfile()` on Linux and
+macOS, from the page cache to the socket. With TLS, HTTP/2 and HTTP/3
+they read it in parts for the connection, one part ahead of the client.
 `ExecutionConfig(file_threads=8)` sets how many there are per server process.
 The default is 4, started on demand; a client that reads slowly occupies none
 of them. Files on a file system without `sendfile()` support are read and
-sent by the same threads.
+sent by the same threads, too.
 
 In `AUTO` mode, static files (`add_static()`, or a route with a `StaticFiles` handler) are
 found by native threads of their own, and the event loop sends the response. A static file
@@ -127,8 +128,7 @@ A static file that is replaced on disk after it was found is still sent whole, a
 with its own `ETag`. (Only for a request with `If-None-Match` or `If-Modified-Since` that needs the file after
 all, it is opened again.)
 
-With TLS, HTTP/2 and HTTP/3, and when an `on_response_prepare` hook changed
-`Content-Length`, `FileResponse` streams the file through the
+When an `on_response_prepare` hook changed `Content-Length`, `FileResponse` streams the file through the
 [regular-file reader](file-streaming) that client uploads use, too.
 It reads one chunk at a time and waits for the transport before requesting
 another.
@@ -137,8 +137,9 @@ Set `ServerConfig(file_chunk_size=512 * 1024)` to read up to
 512 KiB at a time in both server forms. The default is 1 MiB. An explicit
 `chunk_size` on `FileResponse`, `StaticFiles` or `Application.add_static()`
 overrides the server setting. Sizes are positive integers in bytes.
-Smaller chunks reduce buffer memory per streamed file response; with
-`sendfile()` the chunk size only limits a single system call.
+A file response holds at most one chunk of the file in memory while the client
+is slow, so smaller chunks reduce the memory per response. With `sendfile()` the
+chunk size only limits a single system call.
 Responses of at most 256 KiB can be sent inline if they fit in one chunk.
 
 Set `cache_control` on `app.add_static()`, `update.add_static()` or `StaticFiles`

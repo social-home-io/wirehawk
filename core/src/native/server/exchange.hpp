@@ -18,6 +18,7 @@ namespace wh {
 
 class Deadline;
 struct FileBody;
+class FileWorkers;
 class WebSocket;
 
 struct RequestHead {
@@ -144,12 +145,11 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   void start_response(int status, Headers headers, DoneCb done);
   void write(Payload chunk, DoneCb done);
   void finish(Headers trailers, DoneCb done);
-  // The whole response with `file` as its body, sent without copying it
-  // through the process. Only if can_send_file(), with a Content-Length
-  // header of exactly file->remaining; `done` runs once it was written.
+  // The whole response with `file` as its body, with a Content-Length header
+  // of exactly file->remaining; `done` runs once it was written. Plaintext
+  // HTTP/1.x doesn't copy it through the process (sendfile()); elsewhere
+  // threads for files read it (pump_file()).
   void respond_file(int status, Headers headers, std::shared_ptr<FileBody> file, DoneCb done);
-  // Constant for the exchange; any thread.
-  virtual bool can_send_file() const noexcept { return false; }
   void read_body(ChunkCb cb);
   // A nonblocking EOF probe from the application thread. Only publish an
   // empty stream: nonempty chunks may still be queued or in flight.
@@ -172,6 +172,8 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   virtual bool attached() const noexcept = 0;
 
   IoThread& io() noexcept { return io_; }
+  // Any thread. Dropped if the Engine is gone or being torn down.
+  void run_on_io(std::function<void()> f);
 
   // ---- body queue: protocol side, I/O thread only
   void body_append(const char* data, size_t n);
@@ -230,6 +232,7 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   // Abort after the exchange left its connection (e.g. while its file is sent).
   virtual void do_abort_detached() {}
   virtual void do_respond_file(int status, Headers headers, std::shared_ptr<FileBody> file, DoneCb done);
+  virtual std::shared_ptr<FileWorkers> file_workers() const = 0;
   virtual void do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) = 0;
   // A reader registered (after queued data was offered): e.g. send
   // 100-continue, resume reading the socket.

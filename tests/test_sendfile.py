@@ -1,4 +1,4 @@
-"""File responses sent by the connection (sendfile) or streamed: content, failures, cleanup, in both handler forms."""
+"""File responses sent by the connection (natively) or streamed: content, failures, cleanup, in both handler forms."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from wirehawk import WirehawkError
 from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
 from wirehawk.web import (
     Application,
@@ -46,9 +47,9 @@ def path(tmp_path: Path, data: bytes) -> Path:
     return p
 
 
-@pytest.fixture(params=["sendfile", "stream"])
+@pytest.fixture(params=["native", "stream"])
 def mode(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> str:
-    """Both ways to send a file over plaintext HTTP/1.1 behave the same."""
+    """Both ways to send a file behave the same."""
     if request.param == "stream":
         monkeypatch.setattr(AsyncChannel, "can_send_file", False)
         monkeypatch.setattr(SyncChannel, "can_send_file", False)
@@ -422,6 +423,152 @@ def test_missing_permission_is_an_error_page(serve, path, mode) -> None:
         pytest.skip("running as root")
     with serve(make_app(path)) as srv, _connect(srv) as s:
         assert _get(s, "/async")[0].startswith(b"HTTP/1.1 500")
+
+
+class Peer:
+    """A server with TLS and a client of one HTTP version."""
+
+    def __init__(self, serve, pki, proto: str) -> None:
+        self._serve, self._pki, self.proto = serve, pki, proto
+
+    def serve(self, app: Application, **kw):
+        return self._serve(app, tls=self._pki.server_tls(), http3=self.proto == "h3", **kw)
+
+    def client(self) -> SyncClient:
+        version = {"h2": HTTPVersion.HTTP_2, "h3": HTTPVersion.HTTP_3}.get(self.proto, HTTPVersion.HTTP_1_1)
+        return SyncClient(
+            config=ClientConfig(
+                trust_env=False, http_version=version, http3=self.proto == "h3", tls=self._pki.client_tls()
+            )
+        )
+
+
+@pytest.fixture(params=["h1-tls", "h2", "h3"])
+def peer(request: pytest.FixtureRequest, serve, pki) -> Peer:
+    return Peer(serve, pki, request.param)
+
+
+def _rest(response) -> int:
+    """How much of the body still arrives before the transfer fails."""
+    n = 0
+    with pytest.raises(WirehawkError):
+        for chunk in response.iter_bytes():
+            n += len(chunk)
+    return n
+
+
+@pytest.mark.parametrize("handler", ["async", "sync"])
+def test_the_connection_sends_files_of_every_protocol(peer, path, data, monkeypatch, handler) -> None:
+    calls: list[str] = []
+    for cls in (AsyncChannel, SyncChannel):
+        real = cls.respond_file
+
+        def track(self, *args, _real=real, _name=cls.__name__):
+            calls.append(_name)
+            return _real(self, *args)
+
+        monkeypatch.setattr(cls, "respond_file", track)
+    # An odd size, larger files than a chunk, and one of exactly a chunk.
+    for chunk_size in (99_999, SIZE):
+        calls.clear()
+        with peer.serve(make_app(path), file_chunk_size=chunk_size) as srv, peer.client() as c:
+            assert c.get(f"{srv.url()}/{handler}").content == data
+            r = c.head(f"{srv.url()}/{handler}")
+            assert (r.status_code, r.headers["Content-Length"], r.content) == (200, str(SIZE), b"")
+        assert set(calls) == {"AsyncChannel" if handler == "async" else "SyncChannel"}
+    assert eventually(lambda: open_files(path) == 0)
+
+
+@pytest.mark.parametrize("handler", ["async", "sync"])
+def test_tls_disconnect_releases_everything(peer, path, mode, handler) -> None:
+    with peer.serve(make_app(path)) as srv, peer.client() as c:
+        for _ in range(4):
+            with c.stream("GET", f"{srv.url()}/{handler}") as r:
+                assert next(iter(r.iter_bytes()))
+                assert open_files(path) > 0
+        assert eventually(lambda: open_files(path) == 0), open_files(path)
+        assert c.get(f"{srv.url()}/ping").text == "pong"
+
+
+@pytest.mark.parametrize("handler", ["async", "sync"])
+def test_tls_stalled_client_hits_the_write_timeout(peer, path, mode, handler) -> None:
+    with (
+        peer.serve(make_app(path), timeouts=ServerTimeouts(write=0.5)) as srv,
+        peer.client() as c,
+        c.stream("GET", f"{srv.url()}/{handler}") as r,
+    ):
+        assert eventually(lambda: open_files(path) > 0)
+        assert eventually(lambda: open_files(path) == 0)
+        assert _rest(r) < SIZE
+
+
+@pytest.mark.parametrize("handler", ["async", "sync"])
+def test_tls_truncated_file_fails_the_transfer(peer, path, mode, handler) -> None:
+    with peer.serve(make_app(path)) as srv, peer.client() as c:
+        with c.stream("GET", f"{srv.url()}/{handler}") as r:
+            assert eventually(lambda: open_files(path) > 0)
+            time.sleep(0.2)  # the buffers are full
+            os.truncate(path, 1000)
+            assert _rest(r) < SIZE
+        assert eventually(lambda: open_files(path) == 0)
+        assert c.get(f"{srv.url()}/ping").text == "pong"
+
+
+def test_tls_shutdown_during_a_stalled_transfer(peer, path, mode) -> None:
+    srv = peer.serve(make_app(path), timeouts=ServerTimeouts(shutdown_grace=0.2))
+    with srv as running, peer.client() as c, c.stream("GET", f"{running.url()}/async") as r:
+        assert eventually(lambda: open_files(path) > 0)
+        start = time.monotonic()
+        running.__exit__(None, None, None)
+        assert time.monotonic() - start < 4
+        assert _rest(r) < SIZE
+    assert eventually(lambda: open_files(path) == 0)
+
+
+def test_tls_cancelled_transfer_fails(peer, path, mode) -> None:
+    app = make_app(path)
+    tasks: list[asyncio.Task[None]] = []
+
+    @app.get("/cancel")
+    async def cancel(request: AsyncRequest) -> FileResponse:
+        task = asyncio.current_task()
+        assert task is not None
+        tasks.append(task)
+        return FileResponse(path)
+
+    with peer.serve(app) as srv, peer.client() as c, c.stream("GET", f"{srv.url()}/cancel") as r:
+        assert eventually(lambda: open_files(path) > 0)
+        assert srv._loop is not None
+        srv._loop.call_soon_threadsafe(tasks[0].cancel)
+        assert eventually(lambda: open_files(path) == 0)
+        assert _rest(r) < SIZE
+
+
+def test_tls_stalled_clients_occupy_no_worker(peer, path, data, mode) -> None:
+    with (
+        peer.serve(make_app(path), file_threads=1) as srv,
+        contextlib.ExitStack() as stalled,
+        peer.client() as c,
+    ):
+        for _ in range(6):
+            client = stalled.enter_context(peer.client())
+            response = stalled.enter_context(client.stream("GET", f"{srv.url()}/async"))
+            assert response.status_code == 200
+        assert c.get(f"{srv.url()}/async").content == data
+
+
+def test_tls_threaded_mode_sends_files(peer, path, data, mode) -> None:
+    app = Application()
+
+    @app.get("/sync")
+    def s(request: SyncRequest) -> FileResponse:
+        return FileResponse(path)
+
+    with peer.serve(app, mode=ExecutionMode.THREADED) as srv, peer.client() as c:
+        assert c.get(f"{srv.url()}/sync").content == data
+        with c.stream("GET", f"{srv.url()}/sync") as r:
+            assert next(iter(r.iter_bytes()))
+        assert eventually(lambda: open_files(path) == 0)
 
 
 @pytest.mark.parametrize("threads", [0, -1, 1025])

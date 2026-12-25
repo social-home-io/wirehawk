@@ -1,4 +1,4 @@
-// wirehawk core: file response bodies sent with sendfile() on worker threads.
+// wirehawk core: threads for file response bodies, and sending these with sendfile().
 #pragma once
 
 #include <sys/types.h>

@@ -61,6 +61,8 @@ void H3Exchange::do_abort(bool connection) {
   if (connection) c->abort_connection();
 }
 
+std::shared_ptr<FileWorkers> H3Exchange::file_workers() const { return conn->file_workers(); }
+
 void H3Exchange::do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) {
   auto c = conn;
   c->ex_websocket(std::static_pointer_cast<H3Exchange>(shared_from_this()), std::move(headers), opts, std::move(cb));

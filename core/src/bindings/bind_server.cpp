@@ -596,7 +596,6 @@ void init_server(nb::module_& m) {
         wh::Payload p = to_payload(data, /*borrow_small=*/true);
         op_sync([&](wh::Exchange::DoneCb cb) { ex->write(std::move(p), std::move(cb)); });
       }, nb::arg("data"), nb::sig("def write_sync(self, data: " WH_BODY ") -> None"))
-      .def_prop_ro("can_send_file", &wh::Exchange::can_send_file)
       .def("respond_file", [](ExPtr ex, int status, nb::handle headers, FileRange& file, std::shared_ptr<Bridge> b,
                               nb::handle fut, std::optional<double> write_timeout) {
         auto f = file.take();  // first: closed as well if the head is refused

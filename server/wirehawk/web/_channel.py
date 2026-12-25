@@ -182,8 +182,8 @@ class AsyncChannel:
 
     @property
     def can_send_file(self) -> bool:
-        """The connection sends files itself (plaintext HTTP/1.x): :meth:`respond_file`."""
-        return self._ex.can_send_file
+        """The connection sends files itself: :meth:`respond_file`. (A mocked one doesn't.)"""
+        return True
 
     async def respond_file(
         self, status: int, headers: HeaderList, file: _core.FileRange, write_timeout: float | None = None
@@ -415,8 +415,8 @@ class SyncChannel:
 
     @property
     def can_send_file(self) -> bool:
-        """The connection sends files itself (plaintext HTTP/1.x): :meth:`respond_file`."""
-        return self._ex.can_send_file
+        """The connection sends files itself: :meth:`respond_file`. (A mocked one doesn't.)"""
+        return True
 
     def respond_file(
         self, status: int, headers: HeaderList, file: _core.FileRange, write_timeout: float | None = None

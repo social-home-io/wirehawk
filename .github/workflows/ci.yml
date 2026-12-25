@@ -103,10 +103,11 @@ jobs:
         run: |
           cmake -S core -B core/build/libcxx -G Ninja \
             -DWIREHAWK_NATIVE_TESTS=ON -DWIREHAWK_PYTHON=OFF
-          cmake --build core/build/libcxx --target test_h2_server test_file_send test_keylog -j4
+          cmake --build core/build/libcxx --target test_h2_server test_file_send test_file_pump test_keylog -j4
           # Cleartext HTTP/2 exercises callback ownership without generating a TLS certificate.
           core/build/libcxx/test_h2_server notls
           core/build/libcxx/test_file_send
+          core/build/libcxx/test_file_pump
           core/build/libcxx/test_keylog
       - name: File I/O measurements on macOS
         if: ${{ matrix.python == '3.14' }}
