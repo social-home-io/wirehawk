@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import random
 import sys
-import time
+import tracemalloc
 from typing import Any
 from urllib.parse import parse_qsl, urlencode
 
@@ -117,20 +117,19 @@ def test_max_fields(text: str) -> None:
 
 
 def test_too_many_fields_are_refused_before_they_are_decoded() -> None:
-    fields = ["x=" + "%41" * 100_000] * 20
-    body = "&".join(fields).encode()
-    assert len(FormData.parse(body, FORM, max_fields=20).items) == 20
+    text = "&".join(["x=" + "%41" * 100_000] * 20)
 
-    def cost(max_fields: int) -> float:
-        best = 1.0
-        for _ in range(5):
-            start = time.thread_time()
+    def allocated(max_fields: int) -> int:
+        tracemalloc.start()
+        try:
             with contextlib.suppress(ValueError):
-                _core._parse_form(body.decode(), max_fields)
-            best = min(best, time.thread_time() - start)
-        return best
+                _core._parse_form(text, max_fields)
+            return tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
 
-    assert cost(19) < cost(20) / 3
+    assert allocated(20) >= 20 * 100_000  # the decoded values
+    assert allocated(19) < 100_000  # not even one of them
 
 
 def test_random_pairs_and_wire_text() -> None:
