@@ -194,8 +194,8 @@ void MemoryTransport::feed(std::string_view data) {
   if (!open_ || eof_ || data.empty()) return;
   auto keep = shared_from_this();
   if (ssl_) {
-    // A memory BIO takes all of it or fails: for want of memory, or of room
-    // (it holds INT_MAX bytes at most, and takes no more than that in a call).
+    // A memory BIO takes all of it or fails, for want of memory; a call takes
+    // INT_MAX bytes at most.
     // Never a part of it: the stream would go on with a hole.
     if (data.size() > INT_MAX || BIO_write(rbio_, data.data(), static_cast<int>(data.size())) <= 0) return abort();
   } else if (rcb_ && rx_.empty() && !in_output_) {

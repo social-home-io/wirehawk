@@ -56,8 +56,8 @@ class MemoryTransport final : public Transport {
   // From inside output() they are allowed: they only take note, and a task of
   // the loop does the rest. The connection is never entered from its own write.
   // What the peer sent. Kept until it is read, whatever input_wanted() said.
-  // TLS: all that waits to be read is INT_MAX bytes at most; a call that
-  // would make it more ends the connection (abort()) and takes nothing.
+  // TLS: a call with more than INT_MAX bytes ends the connection (abort())
+  // and takes nothing. That bounds one call, not what waits in all.
   void feed(std::string_view data);
   // The peer sends no more; it still takes output.
   void feed_eof();

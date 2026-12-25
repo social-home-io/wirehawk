@@ -1136,9 +1136,9 @@ descriptor per connection matters at some point too: a stream has none.
   `connection_made()`, or a `SyncAdoptedStream` that has ended already
   (`closed` is true, `read()` returns `b""`).
 - *TLS.* With `AdoptedListenConfig(tls=...)` the server ends TLS on the
-  stream: the bytes that pass through it are the TLS records. At most 2 GiB
-  of them may wait to be read: a `data_received()` call that would make it
-  more ends the connection and takes nothing of its data.
+  stream: the bytes that pass through it are the TLS records. A single
+  `data_received()` call with 2 GiB or more ends the connection and takes
+  nothing of its data.
 - *Files.* `FileResponse` and static files are read by the server's file
   threads, never on the event loop. `sendfile` needs a socket.
 - *HTTP/3.* None, and no `Alt-Svc` header, as for every adopted connection.
