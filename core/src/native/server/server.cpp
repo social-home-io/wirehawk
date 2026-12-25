@@ -668,6 +668,18 @@ Server::Server(std::shared_ptr<Engine> engine, ServerConfig cfg, RequestHandler 
     : core_(std::make_shared<ServerCore>(std::move(engine), std::move(cfg), std::move(handler))) {}
 
 Server::~Server() {
+  if (core_->engine->inherited()) {
+    // fork() child: the listeners belong to I/O threads that do not exist
+    // here. Their locks (the task queue's, the io_context's) may have been
+    // held by such a thread at fork(), so nothing is submitted and nothing
+    // of a listener is destroyed: they are leaked, as the engine is. The
+    // sockets and their files stay the parent's.
+    new std::vector<std::shared_ptr<TcpListener>>(std::move(listeners_));
+#if defined(ASIO_HAS_LOCAL_SOCKETS)
+    new std::vector<std::shared_ptr<UnixListener>>(std::move(unix_listeners_));
+#endif
+    return;
+  }
   // If the I/O thread is stopped, the sockets close with listeners_ instead.
   for (auto& l : listeners_) {
     auto lp = l;
