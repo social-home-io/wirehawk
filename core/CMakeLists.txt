@@ -84,6 +84,12 @@ if(WIREHAWK_PYTHON)
     target_compile_definitions(_core PRIVATE WH_HAVE_LIBURING)
   endif()
   install(TARGETS _core LIBRARY DESTINATION wirehawk)
+  # What connector plugins compile against (plugin_connector/README.md): the
+  # wheel ships core/include as wirehawk/include, and a plugin finds it there
+  # through its build requirement on wirehawk-core.
+  if(IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    install(DIRECTORY include/ DESTINATION wirehawk/include)
+  endif()
 endif()
 
 if(WIREHAWK_NATIVE_TESTS)
