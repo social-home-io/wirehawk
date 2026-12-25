@@ -13,9 +13,10 @@
 //   and never waits.
 #pragma once
 
+#include "pyutil.hpp"  // first: includes Python.h
+
 #include <memory>
 
-#include "pyutil.hpp"
 #include "server/server.hpp"
 
 namespace whpy {
