@@ -280,8 +280,9 @@ struct Connector : std::enable_shared_from_this<Connector> {
     }
     sock->native_non_blocking(true, ec);
     if (ec) {
+      const int err = ec.value();
       sock->close(ec);
-      fail_unix("open a socket for", ec.value());
+      fail_unix("open a socket for", err);
       return;
     }
     attempts.push_back(sock);  // finish() closes it: the deadline, a cancelled dial
