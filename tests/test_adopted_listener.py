@@ -1014,10 +1014,13 @@ def test_no_descriptor_is_left_or_closed_twice(running: Callable[..., Running], 
     # A descriptor that the server closed a second time would be one of these by then: they take the
     # numbers that it has just given back.
     canaries: list[int] = []
-    for _ in range(20):
+    for i in range(20):
         assert sock_get(server.connect(plain, "198.51.100.1"))["kind"] == "adopted"
-        held = [server.connect(plain), server.connect(secure)]  # two of one client
-        refused = server.connect(plain)  # the limit closes it at once
+        # A new client in each round: connection_count leaves out connections in the TLS handshake, so those
+        # of the round before may still take the places of theirs.
+        client = f"203.0.113.{100 + i}"
+        held = [server.connect(plain, client), server.connect(secure, client)]  # two of one client
+        refused = server.connect(plain, client)  # the limit closes it at once
         assert closed_by_peer(refused, DEADLINE)
         refused.close()
         canaries += [os.open(os.devnull, os.O_RDONLY) for _ in range(2)]
