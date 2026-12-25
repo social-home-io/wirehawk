@@ -695,9 +695,10 @@ class Client:
 
     # ----------------------------------------------- redirects + auth flow
     def _resolve_redirects(self, follow: bool | UseClientDefault) -> RedirectConfig:
-        if isinstance(follow, UseClientDefault):
-            return self.config.redirects
-        return replace(self.config.redirects, follow=follow)
+        redirects = self.config.redirects
+        if isinstance(follow, UseClientDefault) or follow == redirects.follow:
+            return redirects
+        return replace(redirects, follow=follow)
 
     @staticmethod
     def _redirect_request(request: Request, response: Response) -> Request:

@@ -1080,3 +1080,20 @@ def test_the_native_choice(serve):
         assert group._shards.pick(8, True) == -1
         assert group._shards.pick(8, False) == 0
         assert group._shards.pick(0, False) == 0  # as busy as the other one: the first of them
+
+
+async def test_the_native_choice_under_load(serve):
+    """The first thread until it is busy, then the least busy one."""
+    with running(serve) as srv:
+        async with AsyncClient(config=config()) as c, asyncio.timeout(8):
+            tasks = [asyncio.create_task(c.get(srv.url() + "/slow")) for _ in range(PoolGroup.SPILL + 1)]
+            while sum(loads(c)) < len(tasks):
+                await asyncio.sleep(0)
+            assert loads(c) == [PoolGroup.SPILL, 1] + [0] * (THREADS - 2)
+            shards = c._pool._groups[None]._shards
+            free = 2 if THREADS > 2 else 1
+            for limited in (True, False):  # far below the limit
+                assert shards.pick(PoolGroup.SPILL, limited) == free
+                assert shards.pick(1, limited) == free
+                assert shards.pick(PoolGroup.SPILL + 1, limited) == 0
+            await asyncio.gather(*tasks)

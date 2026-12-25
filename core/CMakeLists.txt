@@ -72,7 +72,7 @@ if(WIREHAWK_PYTHON)
     OUTPUT_STRIP_TRAILING_WHITESPACE OUTPUT_VARIABLE nanobind_ROOT)
   find_package(nanobind CONFIG REQUIRED)
   file(GLOB WH_BIND_SOURCES CONFIGURE_DEPENDS src/bindings/*.cpp)
-  # NOMINSIZE: nanobind's default is -Os, which costs more per call than the 0.2 MB it saves are worth.
+  # NOMINSIZE: for speed (-O3) instead of size, as the bindings run for each request. 0.2 MB more.
   nanobind_add_module(_core NB_STATIC LTO NOMINSIZE ${WH_BIND_SOURCES})
   target_link_libraries(_core PRIVATE wh_core)
   wh_warnings(_core)

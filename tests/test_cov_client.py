@@ -23,6 +23,7 @@ from wirehawk.client import (
     HTTPStatusError,
     HTTPVersion,
     Limits,
+    RedirectConfig,
     Request,
     Response,
     ResponseNotRead,
@@ -1053,6 +1054,15 @@ assert sync._pool._groups
     )
     assert not result.stderr
     assert result.stdout.strip() == "done"
+
+
+@pytest.mark.parametrize("client", [SyncClient, AsyncClient])
+def test_the_config_is_not_copied_for_the_same_redirect_setting(client):
+    config = ClientConfig(trust_env=False, redirects=RedirectConfig(max_redirects=3))
+    c = client(config)
+    assert c._resolve_redirects(True) is config.redirects
+    assert c._resolve_redirects(False) == RedirectConfig(follow=False, max_redirects=3)
+    c._close_pools()
 
 
 def no_flow(*args: Any) -> Any:
