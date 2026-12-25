@@ -17,7 +17,7 @@ import h2.connection
 import h2.events
 import h2.settings
 import pytest
-from wirehawk import ConnectError, PoolTimeout, TimeoutException
+from wirehawk import ConnectError, PoolTimeout, TimeoutException, _core
 from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, Limits, SyncClient, Timeout
 from wirehawk.client._pool import PoolGroup, _Shortage
 from wirehawk.http import URL
@@ -1037,6 +1037,13 @@ class FakePool:
         return self._shortage
 
 
+class FullShards:
+    """What the native part says once a pool has reached a limit."""
+
+    def pick(self, spill: int, limited: bool) -> int:
+        return -1
+
+
 @pytest.mark.parametrize(
     ("pools", "stream", "expected"),
     [
@@ -1056,5 +1063,37 @@ class FakePool:
 def test_the_choice(pools, stream, expected):
     group = object.__new__(PoolGroup)
     group.limited = True
+    group._shards = FullShards()  # type: ignore[assignment]
     group.pools = [FakePool(*pool) for pool in pools]  # type: ignore[misc]
     assert group.pick(URL.parse("http://a/"), stream) is group.pools[expected]
+
+
+def test_the_native_choice(serve):
+    """Only the load counts without limits and below them. At a limit it says so, and Python looks closer."""
+    with pytest.raises(ValueError, match="no pools"):
+        _core.PoolShards([])
+    with running(serve) as srv, SyncClient(config=local({"max_connections": 2})) as c:
+        c.get(srv.url())
+        group = c._pool._groups[None]
+        assert loads(c) == [0, 0]
+        assert group.pools[0].tight  # one connection each, and the first has it
+        assert group._shards.pick(8, True) == -1
+        assert group._shards.pick(8, False) == 0
+        assert group._shards.pick(0, False) == 0  # as busy as the other one: the first of them
+
+
+async def test_the_native_choice_under_load(serve):
+    """The first thread until it is busy, then the least busy one."""
+    with running(serve) as srv:
+        async with AsyncClient(config=config()) as c, asyncio.timeout(8):
+            tasks = [asyncio.create_task(c.get(srv.url() + "/slow")) for _ in range(PoolGroup.SPILL + 1)]
+            while sum(loads(c)) < len(tasks):
+                await asyncio.sleep(0)
+            assert loads(c) == [PoolGroup.SPILL, 1] + [0] * (THREADS - 2)
+            shards = c._pool._groups[None]._shards
+            free = 2 if THREADS > 2 else 1
+            for limited in (True, False):  # far below the limit
+                assert shards.pick(PoolGroup.SPILL, limited) == free
+                assert shards.pick(1, limited) == free
+                assert shards.pick(PoolGroup.SPILL + 1, limited) == 0
+            await asyncio.gather(*tasks)

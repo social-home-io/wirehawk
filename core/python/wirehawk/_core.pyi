@@ -1380,6 +1380,16 @@ class Pool:
     @property
     def origins(self) -> int: ...
 
+class PoolShards:
+    """The pools of a PoolGroup, one per I/O thread."""
+
+    def __init__(self, pools: Sequence[Pool]) -> None: ...
+
+    def pick(self, spill: int, limited: bool) -> int:
+        """
+        The index of the first pool if its load is below `spill`, else of the least loaded one. -1 if `limited` and a pool has reached a connection limit.
+        """
+
 def parse_url(input: str, base: str | None = None) -> tuple[str, str, int | None, str, str, str, str, str] | None:
     """
     Parse ``input`` (resolved against ``base``) as a WHATWG URL with ada.

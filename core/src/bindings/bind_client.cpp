@@ -152,6 +152,25 @@ wh::RequestHandlePtr submit(const PoolPtr& pool, wh::ClientRequest req, nb::hand
   return h;
 }
 
+// The shards of a PoolGroup, for the choice that needs nothing but their load.
+struct PoolShards {
+  std::vector<PoolPtr> pools;
+
+  // The first shard below `spill`, else the least loaded one. -1: a connection limit is reached somewhere,
+  // so it matters where the host has a connection (PoolGroup.pick() decides).
+  int pick(uint32_t spill, bool limited) const {
+    if (limited)
+      for (auto& p : pools)
+        if (p->slots().tight()) return -1;
+    uint32_t least = pools[0]->load();
+    if (least < spill) return 0;
+    size_t best = 0;
+    for (size_t i = 1; i < pools.size(); ++i)
+      if (uint32_t load = pools[i]->load(); load < least) least = load, best = i;
+    return static_cast<int>(best);
+  }
+};
+
 struct ReqResult {
   RespPtr resp;
   wh::Error err;
@@ -522,6 +541,15 @@ void init_client(nb::module_& m) {
          "have them all. Always 0 without limits. "
          "`alone`: it never shares a connection.")
       .def_prop_ro("origins", &wh::Pool::origin_count);
+
+  nb::class_<PoolShards>(m, "PoolShards", "The pools of a PoolGroup, one per I/O thread.")
+      .def("__init__", [](PoolShards* s, std::vector<PoolPtr> pools) {
+        if (pools.empty()) throw nb::value_error("no pools");
+        new (s) PoolShards{std::move(pools)};
+      }, nb::arg("pools"))
+      .def("pick", &PoolShards::pick, nb::arg("spill"), nb::arg("limited"),
+           "The index of the first pool if its load is below `spill`, else of the least loaded one. "
+           "-1 if `limited` and a pool has reached a connection limit.");
 }
 
 }  // namespace whpy

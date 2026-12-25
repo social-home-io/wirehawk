@@ -965,3 +965,33 @@ def test_url_for_asterisk_form_serialises_the_origin(authority, serialised):
 )
 def test_url_asterisk_path_is_only_special_for_special_schemes(url, serialised):
     assert str(url) == serialised
+
+
+UPDATES: list[list[tuple[str, str]]] = [
+    [],
+    [("X-New", "1")],
+    [("accept", "text/plain"), ("X-New", "1")],
+    [("X-New", "1"), ("Y", "2"), ("x-new", "3")],  # the last one wins, in its place
+    [("X-New", "1"), ("x-new", "2"), ("Y", "3"), ("ACCEPT", "a"), ("Accept", "b")],
+    [("Set-Cookie", "c=3")],  # replaces both
+]
+
+
+@pytest.mark.parametrize("fields", UPDATES)
+@pytest.mark.parametrize("form", [list, dict, iter])
+def test_update_is_the_same_as_setting_each_field(fields, form):
+    base = [("Accept", "*/*"), ("Set-Cookie", "a=1"), ("Host", "h"), ("set-cookie", "b=2")]
+    expected, updated = Headers(base), Headers(base)
+    for name, value in dict(fields).items() if form is dict else fields:
+        expected[name] = value
+    updated.update(form(fields))
+    assert updated.raw() == expected.raw()
+
+
+def test_update_converts_values_and_changes_nothing_if_it_fails():
+    headers = Headers({"A": "1"})
+    headers.update({"B": 2}, C="3")  # type: ignore[dict-item]
+    assert headers.raw() == [("A", "1"), ("B", "2"), ("C", "3")]
+    with pytest.raises(ValueError):
+        headers.update([("A", "9"), ("too", "many", "values")])  # type: ignore[list-item]
+    assert headers.raw() == [("A", "1"), ("B", "2"), ("C", "3")]

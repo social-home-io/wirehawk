@@ -46,7 +46,7 @@ class PoolGroup:
     configured limit), so a limit below the shard count uses fewer shards.
     """
 
-    __slots__ = ("limited", "pools")
+    __slots__ = ("_shards", "limited", "pools")
 
     def __init__(self, engine: _core.Engine, options: _core.PoolOptions, shards: int) -> None:
         total, per_host = options.max_connections, options.max_connections_per_host
@@ -62,6 +62,7 @@ class PoolGroup:
             if per_host:
                 options.max_connections_per_host = _share(per_host, shards, i)
             self.pools.append(_core.Pool.create(engine, options))
+        self._shards = _core.PoolShards(self.pools)
 
     SPILL = 8  # load of the first shard before spreading to the others: 8 waiting requests or one large body
 
@@ -83,12 +84,12 @@ class PoolGroup:
         anyway, and the second request waits for its connection.
         """
         pools = self.pools
-        first = pools[0]
         if len(pools) == 1:
-            return first
+            return pools[0]
         spill = 1 if stream else self.SPILL
-        if not self.limited or not any(pool.tight for pool in pools):
-            return first if first.load < spill else min(pools, key=lambda pool: pool.load)
+        if (index := self._shards.pick(spill, self.limited)) >= 0:
+            return pools[index]
+        first = pools[0]
         scheme, host, port = url.scheme, url.host, url.effective_port
         best, least = first, (_Shortage.STREAMS + 1, 0)
         for pool in pools:
