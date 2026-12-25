@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import mimetypes
 import os
 import socket
@@ -319,13 +320,15 @@ async def test_without_a_free_descriptor_nothing_is_missing(tree):
         lowest = file.fileno()
     try:
         resource.setrlimit(resource.RLIMIT_NOFILE, (lowest, limits[1]))
-        with pytest.raises(OSError, match="open files"):
+        with pytest.raises(OSError) as at_once:
             find(tree, "small.txt")
         workers.find_file(os.fsencode(tree), b"small.txt", None, 100, bridge.native, future)
-        with pytest.raises(OSError, match="open files"):
+        with pytest.raises(OSError) as later:
             await future
     finally:
         resource.setrlimit(resource.RLIMIT_NOFILE, limits)
+    # The number, as the text depends on the C library.
+    assert (at_once.value.errno, later.value.errno) == (errno.EMFILE, errno.EMFILE)
 
 
 async def test_the_threads_never_wait_for_the_gil(tree):

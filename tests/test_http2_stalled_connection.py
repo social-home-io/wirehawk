@@ -56,6 +56,9 @@ class Server:
         with contextlib.suppress(OSError):
             while True:
                 conn, _ = self.listener.accept()
+                if self.over.is_set():
+                    conn.close()
+                    return
                 self.connections += 1
                 threading.Thread(target=self.serve, args=(conn,), daemon=True).start()
 
@@ -129,14 +132,18 @@ def server() -> Iterator[Server]:
         listener.bind(("127.0.0.1", 0))
         listener.listen(5)
         server = Server(listener)
-        threading.Thread(target=server.run, daemon=True).start()
+        accepting = threading.Thread(target=server.run, daemon=True)
+        accepting.start()
         try:
             yield server
         finally:
             server.release.set()
             server.over.set()
-            with contextlib.suppress(OSError):  # macOS: it isn't connected
-                listener.shutdown(socket.SHUT_RDWR)
+            # The thread ends before the listener closes: musl's accept() may call the system twice, and the
+            # second call would take a connection of the next test, whose listener has the same descriptor.
+            with contextlib.suppress(OSError):
+                socket.create_connection(listener.getsockname(), timeout=5).close()
+            accepting.join(5)
 
 
 #: macOS enlarges the buffer of the server at its first read, but not every time. Then the body doesn't fit.

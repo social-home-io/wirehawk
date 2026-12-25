@@ -56,6 +56,10 @@ jobs:
       - uses: ./.github/actions/install
         with:
           python: ${{ matrix.python }}
+      - name: Install nanobind (for the stubs, and tests/test_extension_symbols.py, which skips without it)
+        if: ${{ matrix.os == 'ubuntu-latest' && matrix.python == '3.14' }}
+        run: |
+          pip install "$(grep -oE '^nanobind[^ #]*' requirements-dev.txt)"
       - name: Test
         if: ${{ !(matrix.os == 'ubuntu-latest' && matrix.python == '3.14') }}
         run: python -m pytest -q -n 4
@@ -66,9 +70,7 @@ jobs:
           --cov-report=term-missing:skip-covered --cov-precision=6 --cov-fail-under=99
       - name: _core.pyi matches the built extension
         if: ${{ matrix.os == 'ubuntu-latest' && matrix.python == '3.14' }}
-        run: |
-          pip install "$(grep -oE '^nanobind[^ #]*' requirements-dev.txt)"
-          python scripts/gen_core_stubs.py --check
+        run: python scripts/gen_core_stubs.py --check
 
   # Only five macOS jobs run at once for the whole organization, and release
   # wheels need one of them. So a pull request or push tests macOS only if it

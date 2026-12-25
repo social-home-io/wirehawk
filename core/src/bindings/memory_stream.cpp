@@ -18,6 +18,12 @@ namespace whpy {
 // ------------------------------------------------------------- StreamLoop
 class StreamLoop;
 
+// PyObject_CallOneArg() is not among the symbols that nanobind lets a macOS extension import.
+static PyObject* call_one(PyObject* fn, PyObject* arg) noexcept {
+  PyObject* args[] = {nullptr, arg};  // room for the `self` of a bound method
+  return PyObject_Vectorcall(fn, args + 1, 1 | PY_VECTORCALL_ARGUMENTS_OFFSET, nullptr);
+}
+
 // The methods of the asyncio transport, called on the loop's thread.
 struct LoopPeer final : wh::MemoryTransport::Peer {
   PyRef write, pause_reading, resume_reading, close, abort;
@@ -28,7 +34,7 @@ struct LoopPeer final : wh::MemoryTransport::Peer {
   // `fn` by value: the call may end in release(). False if it raised.
   static bool call(PyRef fn, PyObject* arg) noexcept {
     if (!fn) return true;
-    PyObject* r = arg ? PyObject_CallOneArg(fn->get().ptr(), arg) : PyObject_CallNoArgs(fn->get().ptr());
+    PyObject* r = arg ? call_one(fn->get().ptr(), arg) : PyObject_CallNoArgs(fn->get().ptr());
     if (r) {
       Py_DECREF(r);
       return true;
@@ -216,7 +222,7 @@ class StreamLoop : public std::enable_shared_from_this<StreamLoop> {
           if (own) {
             LoopPeer::call(abort, nullptr);
           } else if (call_threadsafe_) {
-            PyObject* r = PyObject_CallOneArg(call_threadsafe_->get().ptr(), abort->get().ptr());
+            PyObject* r = call_one(call_threadsafe_->get().ptr(), abort->get().ptr());
             if (r) Py_DECREF(r);
             else PyErr_Clear();
           }
@@ -294,7 +300,7 @@ class StreamLoop : public std::enable_shared_from_this<StreamLoop> {
   void wake_soon() {
     if (depth_ || soon_ || !call_soon_) return;
     soon_ = true;
-    PyObject* r = PyObject_CallOneArg(call_soon_->get().ptr(), run_->get().ptr());
+    PyObject* r = call_one(call_soon_->get().ptr(), run_->get().ptr());
     if (r) {
       Py_DECREF(r);
       return;
