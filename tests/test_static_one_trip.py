@@ -367,6 +367,8 @@ async def test_a_lookup_whose_request_is_cancelled(tree):
 @pytest.mark.parametrize("version", [HTTPVersion.HTTP_1_1, HTTPVersion.HTTP_2, HTTPVersion.HTTP_3])
 @MODES
 def test_all_protocols(serve, tree, pki, version, mode):
+    medium = LARGE[:100_003]  # read, and sent in several pieces
+    (tree / "medium.bin").write_bytes(medium)
     app = Application()
     app.add_static("/s", tree)
     config = ClientConfig(trust_env=False, tls=pki.client_tls(), http3=True, http_version=version)
@@ -378,6 +380,9 @@ def test_all_protocols(serve, tree, pki, version, mode):
         assert r.http_version.startswith(f"HTTP/{int(version)}")
         assert r.content == SMALL
         assert c.get("/s/small.txt", headers={"If-None-Match": r.headers["etag"]}).status_code == 304
+        assert c.get("/s/medium.bin").content == medium
+        r = c.get("/s/medium.bin", headers={"Range": "bytes=1001-90000"})
+        assert (r.status_code, r.content) == (206, medium[1001:90001])
         assert c.head("/s/large.bin").headers["content-length"] == str(len(LARGE))
         assert c.get("/s/large.bin").content == LARGE
         assert c.get("/s/large.bin", headers={"Range": "bytes=5-300004"}).content == LARGE[5:300005]
@@ -421,9 +426,9 @@ def test_a_part_of_the_content(tree):
     part = whole.part(2, 5)
     assert (len(part), bytes(part), bytes(part.part(1, 4))) == (5, SMALL[2:7], SMALL[3:7])
     assert bytes(whole.part(10, 0)) == bytes(part.part(5, 0)) == b""
-    for content, offset, length in ((whole, 0, 11), (whole, 11, 0), (part, 1, 5), (whole, 5, 2**64 - 1)):
+    for piece, offset, length in ((whole, 0, 11), (whole, 11, 0), (part, 1, 5), (whole, 5, 2**64 - 1)):
         with pytest.raises(ValueError, match="not a part"):
-            content.part(offset, length)
+            piece.part(offset, length)
     with pytest.raises(TypeError):
         whole.part(-1, 5)
     del found, whole
