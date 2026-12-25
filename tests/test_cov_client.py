@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import inspect
+import time
 from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
@@ -1115,3 +1116,34 @@ async def test_request_fields_and_header_encodings(srv, cfg):
         assert seen["x-ascii"] == "text"
         assert seen["x-latin"] == "café"
         assert seen["x-wide"] == "€".encode().decode("latin-1")
+
+
+def test_iter_lines_in_small_pieces_sync():
+    chunks = [bytes([b]) for b in "one\r\n\n\r\r\né\u20ac\r\ntail\r".encode()]
+    assert list(fake_response(stream=FakeStream(chunks)).iter_lines()) == ["one", "", "", "é\u20ac", "tail\r"]
+
+
+async def test_iter_lines_in_small_pieces_async():
+    chunks = [bytes([b]) for b in "one\r\n\n\r\r\né\u20ac\r\ntail\r".encode()]
+    bridge = SimpleNamespace(loop=asyncio.get_running_loop(), native=None)
+    r = fake_response(stream=FakeStream(chunks), bridge=bridge)
+    assert [line async for line in r.iter_lines()] == ["one", "", "", "é\u20ac", "tail\r"]
+
+
+#: One line of 8 MiB. Reading it again with each chunk takes many seconds, and once some milliseconds.
+LONG_LINE = [b"x" * 1024] * 8192
+
+
+def test_a_long_line_is_read_once_sync():
+    r = fake_response(stream=FakeStream([*LONG_LINE, b"\nend"]))
+    start = time.thread_time()
+    assert [len(line) for line in r.iter_lines()] == [8 << 20, 3]
+    assert time.thread_time() - start < 1
+
+
+async def test_a_long_line_is_read_once_async():
+    bridge = SimpleNamespace(loop=asyncio.get_running_loop(), native=None)
+    r = fake_response(stream=FakeStream([*LONG_LINE, b"\nend"]), bridge=bridge)
+    start = time.thread_time()
+    assert [len(line) async for line in r.iter_lines()] == [8 << 20, 3]
+    assert time.thread_time() - start < 1
