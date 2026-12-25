@@ -1814,7 +1814,7 @@ async def snapshot(request: AsyncRequest) -> Response:
   | --- | --- |
   | `client disconnected` | The client closed or reset the connection or the stream, or stopped sending ([below](what-counts)). |
   | `response write timeout` | The client took none of the response for its [write timeout](#timeouts), and the server closed the connection or reset the stream. |
-  | `listener stopped` | `stop_unix_listener()` closed the connection when its grace was over. A handler that stops its own listener is cancelled then, too; the listener stops all the same. |
+  | `listener stopped` | `stop_unix_listener()` or `stop_adopted_listener()` closed the connection when its grace was over. A handler that stops its own listener is cancelled then, too; the listener stops all the same. |
   | `connection closed` | The connection or stream ended and nothing says that the client ended it: the server reset an HTTP/2 stream (a request body over its limit after the response began, a response head it can't send), or closed the connection for a protocol error. |
 
 - **Errors of the server's doing stay errors.** Unless the client left, a read

@@ -32,6 +32,7 @@ from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion
 from wirehawk.exceptions import ConnectionClosedError, ReadTimeout
 from wirehawk.web import (
     AccessLogConfig,
+    AdoptedListenConfig,
     Application,
     AsyncRequest,
     AsyncStreamResponse,
@@ -437,6 +438,29 @@ def test_connection_closed_by_the_server_counts(serve, pki, tmp_path, caplog):
     assert "Cancelled GET /async: listener stopped" in web_lines(caplog)
     assert statuses(caplog) == ["aborted"]
     assert problems(caplog) == []
+
+
+@pytest.mark.skipif(not hasattr(socket, "socketpair"), reason="needs socket.socketpair()")
+@pytest.mark.parametrize(
+    ("stop", "cause"), [(False, "client disconnected"), (True, "listener stopped")], ids=["client", "listener"]
+)
+def test_adopted_listener(serve, pki, stop, cause):
+    """A connection that the application handed over ends like any other, for either reason."""
+    probe = Probe()
+    with start(serve, pki, make_app(probe, CANCEL)) as srv:
+        listener = srv.server.start_adopted_listener(AdoptedListenConfig(name="cloud"))
+        mine, theirs = socket.socketpair()
+        with mine:
+            srv.server.adopt_connection(listener, theirs, remote_address="203.0.113.7")
+            mine.sendall(_h1_request("/async"))
+            assert probe.entered.wait(5)
+            if stop:
+                srv.server.stop_adopted_listener(listener, grace=0.05)
+            else:
+                mine.close()
+            assert probe.cancelled.wait(SOON)
+        assert probe.cancel_message == cause
+        assert settled(srv)
 
 
 def test_request_without_a_route_is_not_cancelled(serve, pki, caplog):
