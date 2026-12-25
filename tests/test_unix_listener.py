@@ -42,6 +42,7 @@ from wirehawk.web import (
     UnixListenConfig,
     json_response,
 )
+from wirehawk.web.server import _RunningListener
 
 pytestmark = pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="needs Unix domain sockets")
 
@@ -1269,7 +1270,7 @@ def test_server_restarted_while_the_listener_starts(sock_dir: Path) -> None:
             # A stop() and a start(), and a listener of the new server that got the same number.
             server._forget_listeners()
             server._native = real
-            server._unix[native_id] = restarted_with
+            server._listeners[id(restarted_with)] = _RunningListener(restarted_with, native_id)
             return native_id
 
     try:

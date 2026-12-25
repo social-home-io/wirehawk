@@ -7,13 +7,13 @@ from __future__ import annotations
 
 import logging
 import time
-from contextlib import suppress
 from statistics import median
 from typing import Any
 
 from wirehawk.testing import make_mocked_sync_request
-from wirehawk.web import Application, HTTPForbidden, NetworkList, Request, Response, Route, ServerConfig
+from wirehawk.web import Application, NetworkList, Request, Response, Route, ServerConfig
 from wirehawk.web._dispatch import _DispatchBase
+from wirehawk.web.routing import RouteMatch
 
 REQUESTS = 4096
 ROUNDS = 51
@@ -37,12 +37,12 @@ CASES: dict[str, tuple[dict[str, Any], Any, Any, str, str | None]] = {
 def measure(dispatcher: _DispatchBase, route: Route, made: list[Request]) -> float:
     """Median microseconds per request."""
     times = []
+    match, table = RouteMatch(route, {}), dispatcher.router._table
     for _ in range(ROUNDS):
         start = time.perf_counter()
         for request in made:
-            if dispatcher.guards(route):
-                with suppress(HTTPForbidden):
-                    dispatcher.guard(request, route)
+            if dispatcher.bars or table.networks:
+                dispatcher.barred(request, match)
         times.append(time.perf_counter() - start)
     return median(times) / len(made) * 1e6
 

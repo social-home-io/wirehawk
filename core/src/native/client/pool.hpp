@@ -197,10 +197,11 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   // Dial for `dial` (a waiting request's origin: its pin decides the addresses).
   // `fresh`: the connection is for one request with fresh_connection.
   void open_connection(Host& h, const Origin& dial, double timeout, int version, bool fresh, Dial mode);
-  // `dial_seq`: requests queued when the dial started; `dial_until`: its deadline.
+  // `dial_seq`: requests queued when the dial started; `dial_until`: its deadline;
+  // `alt_svc`: HTTP/3 that only Alt-Svc asked for, so TCP is left if it failed.
   void on_connected(const std::string& key, const std::string& dial_pin, uint64_t dial_seq,
-                    Clock::time_point dial_until, std::shared_ptr<ClientConn> c, Error err, int version,
-                    bool race);
+                    Clock::time_point dial_until, std::shared_ptr<ClientConn> c, Error err, Dial mode,
+                    bool alt_svc);
   // A dial now serves `pr`: its connect timeout replaces the pool timeout
   // (once per wait).
   static void start_connect_clock(PendingRequest& pr);

@@ -370,8 +370,10 @@ class ExecutionMode(StrEnum):
 class ExecutionConfig:
     mode: ExecutionMode = ExecutionMode.AUTO
     io_threads: int = 0  # native I/O threads; 0 = min(4, cpu count)
-    handler_threads: int = 0  # sync-handler threads; 0 = min(32, cpu + 4)
-    file_threads: int = 4  # native threads reading and sending files, started on demand
+    #: Threads for ``def`` handlers; 0: ``min(32, cpu + 4)``. In ``AUTO`` mode as many native ones find
+    #: static files, and read the small ones.
+    handler_threads: int = 0
+    file_threads: int = 4  # native threads reading and sending all other files, started on demand
     loop_factory: Callable[[], asyncio.AbstractEventLoop] | None = None  # e.g. uvloop.new_event_loop
 
     def __post_init__(self) -> None:

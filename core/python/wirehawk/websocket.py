@@ -380,6 +380,12 @@ class WebSocket:
         reason = self._native.close_reason
         return "" if reason is None and self._aborted else reason
 
+    def abort(self) -> None:
+        """Drop the connection at once, with what is not written yet (no closing handshake)."""
+        self._aborted = True
+        self._native.abort()
+        self._ended()
+
     def set_max_message_size(self, size: int) -> None:
         """Change ``WebSocketConfig.max_message_size`` for this session (bytes; 0: no limit).
 
@@ -652,12 +658,6 @@ class AsyncWebSocket(WebSocket):
             del fut
             self._ended()
 
-    def abort(self) -> None:
-        """Drop the connection at once, with what is not written yet (no closing handshake)."""
-        self._aborted = True
-        self._native.abort()
-        self._ended()
-
     def __aiter__(self) -> AsyncIterator[WSMessage]:
         return self._iterate()
 
@@ -773,12 +773,6 @@ class SyncWebSocket(WebSocket):
                     break
         finally:
             self._ended()
-
-    def abort(self) -> None:
-        """Drop the connection at once, with what is not written yet (no closing handshake)."""
-        self._aborted = True
-        self._native.abort()
-        self._ended()
 
     def __iter__(self) -> Iterator[WSMessage]:
         while True:

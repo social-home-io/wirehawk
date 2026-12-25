@@ -121,7 +121,8 @@ sent by the same threads, too.
 In `AUTO` mode, static files (`add_static()`, or a route with a `StaticFiles` handler) are
 found by native threads of their own, and the event loop sends the response. A static file
 takes no handler thread, and `on_response_prepare` hooks for it run on the event loop.
-`handler_threads` is also the limit for these threads, which start on demand. With
+These threads also read the files of up to 256 KiB, so for many small files on a slow disk
+raise `handler_threads`, not `file_threads`: it is the limit for them, too. They start on demand. With
 `follow_symlinks=True`, and for a subclass of `StaticFiles` with its own rules, a static
 file is handled like any `def` handler.
 
