@@ -733,9 +733,9 @@ class FileResponse(StreamResponse):
 
     @classmethod
     def _read_ahead(cls, request: Request, chunk_size: int | None) -> int:
-        """How large a file may be that :class:`StaticFiles` reads right away (-1: none).
+        """How large a file may be that :class:`StaticFiles` reads right away; it opens a larger one (-1: neither).
 
-        If its content is all it takes to answer the request, the response is sent without file system calls
+        If that is all it takes to answer the request, the response is sent without file system calls
         on the way, with the file as it was then. Middlewares may still change the response before that, so
         nothing else is decided in advance.
         """
@@ -808,8 +808,8 @@ class FileResponse(StreamResponse):
     def _chunk_size(self, request: Request) -> int:
         return self.chunk_size or request.app.config.file_chunk_size
 
-    def _at_hand(self, request: Request) -> tuple[_FilePlan, bytes | None] | None:
-        """The plan and its body from what StaticFiles found, or ``None`` if that isn't all it takes.
+    def _at_hand(self, request: Request) -> tuple[_FilePlan, bytes | None, BinaryIO | None] | None:
+        """The plan and its body, or the open file, from what StaticFiles found; ``None`` if that isn't all it takes.
 
         Never a part of it: the file may be another one by the time it is opened, so whoever opens it plans
         anew. It counts once: a response that is sent again looks at the file again.
@@ -819,12 +819,21 @@ class FileResponse(StreamResponse):
             return None
         st = known[1]
         content = st.content
-        if content is None and request.method != "HEAD" and not _not_modified(request.headers, *_validators(st)):
+        if content is not None:
+            plan = self._plan(request, st)
+            return plan, None if plan.status == 304 else content[plan.offset : plan.offset + plan.length], None
+        if request.method == "HEAD" or _not_modified(request.headers, *_validators(st)):
+            return self._plan(request, st), None, None
+        if (fd := st.detach()) is None:
             return None
-        plan = self._plan(request, st)
-        if plan.status == 304 or content is None:
-            return plan, None
-        return plan, content[plan.offset : plan.offset + plan.length]
+        file = os.fdopen(fd, "rb")
+        try:
+            plan = self._plan(request, st)
+            file.seek(plan.offset)
+        except BaseException:
+            file.close()
+            raise
+        return plan, None, file
 
     def _prepare_file(self, request: Request) -> tuple[_FilePlan, bytes | None, BinaryIO | None]:
         """The plan with its small body read, or with the file opened at its offset (one trip to a worker thread)."""
@@ -859,7 +868,9 @@ class FileResponse(StreamResponse):
         data: bytes | None
         file: _ExecutorFile | None = None
         if (known := self._at_hand(request)) is not None:
-            plan, data = known
+            plan, data, opened = known
+            if opened is not None:
+                file = _ExecutorFile(asyncio.get_running_loop(), opened)
         else:
             # File system calls (stat, open, read) run in the default executor:
             # on a slow or network file system they would stall the event loop.
@@ -892,7 +903,7 @@ class FileResponse(StreamResponse):
             chunk_size = self._chunk_size(request)
             if self._sent_by_connection(ch, status, headers, plan.length):
                 body = _core.FileRange(file.fileno(), plan.offset, plan.length, chunk_size)
-                file.close_soon()  # the connection has its own descriptor
+                file.close_now()  # the connection has its own descriptor
                 if not await ch.respond_file(status, headers, body, self._write_timeout):
                     request.abort()
                 return
@@ -919,7 +930,7 @@ class FileResponse(StreamResponse):
         data: bytes | None
         file: BinaryIO | None = None
         if (known := self._at_hand(request)) is not None:
-            plan, data = known
+            plan, data, file = known
         else:
             plan, data, file = self._prepare_file(request)
         with file if file is not None else contextlib.nullcontext():
@@ -1021,6 +1032,12 @@ class _ExecutorFile:
             # Shielded: cancelling the caller while the close waits in the
             # executor queue must not drop it (the file would leak until GC).
             await asyncio.shield(self._loop.run_in_executor(None, _close_quietly, f))
+
+    def close_now(self) -> None:
+        """Close the file, which no operation used and of which there is a duplicate: that never blocks."""
+        f, self._file = self._file, None
+        if f is not None:
+            _close_quietly(f)
 
     def close_soon(self) -> None:
         """Close the file once no operation runs; never blocks the loop."""

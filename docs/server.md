@@ -123,6 +123,10 @@ takes no handler thread, and `on_response_prepare` hooks for it run on the event
 `follow_symlinks=True`, and for a subclass of `StaticFiles` with its own rules, a static
 file is handled like any `def` handler.
 
+A static file that is replaced on disk after it was found is still sent whole, as it was then and
+with its own `ETag`. (Only for a request with `If-None-Match` or `If-Modified-Since` that needs the file after
+all, it is opened again.)
+
 With TLS, HTTP/2 and HTTP/3, and when an `on_response_prepare` hook changed
 `Content-Length`, `FileResponse` streams the file through the
 [regular-file reader](file-streaming) that client uploads use, too.

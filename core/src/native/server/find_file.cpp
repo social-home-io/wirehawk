@@ -7,9 +7,13 @@
 #include <cerrno>
 #include <string_view>
 #include <system_error>
-#include <utility>
 
 namespace wh {
+
+Fd::~Fd() {
+  if (fd_ >= 0) ::close(fd_);
+}
+
 namespace {
 
 // To look up names in a directory takes the search permission alone.
@@ -21,24 +25,6 @@ constexpr int kSearch = O_SEARCH;
 constexpr int kSearch = O_RDONLY;
 #endif
 constexpr int kDirectory = kSearch | O_DIRECTORY | O_CLOEXEC;
-
-class Fd {
- public:
-  explicit Fd(int fd = -1) : fd_(fd) {}
-  Fd(Fd&& o) noexcept : fd_(std::exchange(o.fd_, -1)) {}
-  Fd& operator=(Fd&& o) noexcept {
-    std::swap(fd_, o.fd_);
-    return *this;
-  }
-  ~Fd() {
-    if (fd_ >= 0) ::close(fd_);
-  }
-  int get() const { return fd_; }
-  explicit operator bool() const { return fd_ >= 0; }
-
- private:
-  int fd_;
-};
 
 // After a failed call: false if that means that there is no such file. Throws if
 // it says nothing about the file.
@@ -134,7 +120,7 @@ std::optional<FoundFile> find_file(const std::string& root, const std::string& p
   }
   if (!S_ISREG(st.st_mode)) return std::nullopt;
   describe(f, st);
-  if (f.size > max_read) return f;
+  if (max_read < 0) return f;
   // Not blocking: a pipe may have taken its place.
   Fd file = open_at(dir.get(), name.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
   if (!file) {
@@ -143,7 +129,10 @@ std::optional<FoundFile> find_file(const std::string& root, const std::string& p
   }
   if (::fstat(file.get(), &st) != 0 || !S_ISREG(st.st_mode)) return std::nullopt;
   describe(f, st);  // of what is read
-  if (f.size <= max_read) f.content = read_all(file.get(), static_cast<size_t>(f.size));
+  if (f.size <= max_read)
+    f.content = read_all(file.get(), static_cast<size_t>(f.size));
+  else
+    f.file = std::move(file);
   return f;
 }
 

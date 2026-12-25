@@ -674,9 +674,14 @@ class FoundFile:
     def content(self) -> bytes | None:
         """The whole file, or None if it was not read."""
 
+    def detach(self) -> int | None:
+        """
+        The descriptor of a file that is too large to be read, once: the caller closes it. None: it isn't open.
+        """
+
 def find_file(root: bytes, path: bytes, index: bytes | None, max_read: int) -> FoundFile | None:
     """
-    The regular file `path` below the directory `root` (`index`: if that is a directory, this one in it), without following symlinks. Its content comes with it if it has at most `max_read` bytes (-1: never). Blocks.
+    The regular file `path` below the directory `root` (`index`: if that is a directory, this one in it), without following symlinks. Its content comes with it if it has at most `max_read` bytes; a larger one is open (-1: neither). Blocks.
     """
 
 class FileWorkers:

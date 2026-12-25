@@ -259,6 +259,7 @@ struct FoundFile {
   int64_t size, mtime, mtime_ns;
   bool is_index;
   std::optional<nb::bytes> content;
+  wh::Fd file;
 };
 
 // A call of wh::find_file(): run() without the GIL, then result() with it.
@@ -297,7 +298,8 @@ std::optional<FoundFile> FileQuery::result() {
   if (!f) return std::nullopt;
   std::optional<nb::bytes> content;
   if (f->content) content = nb::bytes(f->content.get(), static_cast<size_t>(f->size));
-  return FoundFile{f->mode, f->size, f->mtime, f->mtime_ns, f->is_index, std::move(content)};
+  return FoundFile{f->mode, f->size, f->mtime, f->mtime_ns, f->is_index, std::move(content),
+                   std::move(f->file)};
 }
 
 nb::bytes chunk_to_py(const wh::Payload& p, bool eof) {
@@ -389,7 +391,11 @@ void init_server(nb::module_& m) {
         return nb::int_(f.mtime) * nb::int_(1'000'000'000) + nb::int_(f.mtime_ns);
       }, nb::sig("def st_mtime_ns(self) -> int"))
       .def_ro("is_index", &FoundFile::is_index, "The path is a directory, and this its index file.")
-      .def_ro("content", &FoundFile::content, "The whole file, or None if it was not read.");
+      .def_ro("content", &FoundFile::content, "The whole file, or None if it was not read.")
+      .def("detach", [](FoundFile& f) -> std::optional<int> {
+        if (!f.file) return std::nullopt;
+        return f.file.release();
+      }, "The descriptor of a file that is too large to be read, once: the caller closes it. None: it isn't open.");
   m.def("find_file", [](nb::bytes root, nb::bytes path, std::optional<nb::bytes> index, int64_t max_read) {
     FileQuery q(root, path, index, max_read);
     {
@@ -399,7 +405,7 @@ void init_server(nb::module_& m) {
     return q.result();
   }, nb::arg("root"), nb::arg("path"), nb::arg("index").none(), nb::arg("max_read"),
      "The regular file `path` below the directory `root` (`index`: if that is a directory, this one in it), without "
-     "following symlinks. Its content comes with it if it has at most `max_read` bytes (-1: never). Blocks.");
+     "following symlinks. Its content comes with it if it has at most `max_read` bytes; a larger one is open (-1: neither). Blocks.");
 
   nb::class_<wh::FileWorkers>(m, "FileWorkers", "Threads for file system calls, without the GIL. Started on demand.")
       .def(nb::init<unsigned>(), nb::arg("threads"))

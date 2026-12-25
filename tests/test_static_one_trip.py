@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import mimetypes
 import os
 import socket
@@ -64,7 +65,7 @@ def trips(monkeypatch) -> list[str]:
 
 
 @MODES
-def test_a_small_file_needs_the_file_system_once(serve, tree, trips, mode):
+def test_a_file_needs_the_file_system_once(serve, tree, trips, mode):
     app = Application()
     app.add_static("/s", tree)
     with serve(app, mode=mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
@@ -87,12 +88,15 @@ def test_a_small_file_needs_the_file_system_once(serve, tree, trips, mode):
         r = c.get("/s/small.txt", headers={"Range": "bytes=20-"})
         assert (r.status_code, r.headers["content-range"]) == (416, "bytes */10")
         assert trips == []
-        # A changed file and a large one are read when they are sent.
-        assert c.get("/s/small.txt", headers={"If-None-Match": '"old"'}).content == SMALL
         assert c.get("/s/large.bin").content == LARGE
         r = c.get("/s/large.bin", headers={"Range": "bytes=300000-300009"})
         assert (r.status_code, r.content) == (206, LARGE[300000:300010])
-        assert trips == ["small.txt", "large.bin", "large.bin"]
+        r = c.get("/s/large.bin", headers={"Range": "bytes=9999999-"})
+        assert (r.status_code, r.headers["content-range"]) == (416, f"bytes */{len(LARGE)}")
+        assert trips == []
+        # One that the client has another version of is read when it is sent.
+        assert c.get("/s/small.txt", headers={"If-None-Match": '"old"'}).content == SMALL
+        assert trips == ["small.txt"]
 
 
 class Change(AsyncMiddleware):
@@ -175,10 +179,16 @@ def test_what_is_found(tree):
 
 
 def test_how_much_is_read(tree):
-    for size, limit, content in ((10, 10, SMALL), (10, 9, None), (10, -1, None)):
+    for limit, content, is_open in ((10, SMALL, False), (9, None, True), (-1, None, False)):
         found = find(tree, "small.txt", max_read=limit)
         assert found is not None
-        assert (found.st_size, found.content) == (size, content)
+        assert (found.st_size, found.content) == (len(SMALL), content)
+        fd = found.detach()
+        assert (fd is not None) is is_open
+        if fd is not None:
+            with open(fd, "rb") as file:
+                assert file.read() == SMALL
+            assert found.detach() is None  # the caller has it
     empty = find(tree, "empty.txt", max_read=0)
     assert empty is not None
     assert empty.content == b""
@@ -493,11 +503,14 @@ def after_the_handler(mode: ExecutionMode, change: Callable[[FileResponse], None
 
 @MODES
 @pytest.mark.parametrize(
-    ("name", "headers"), [("small.txt", {"If-None-Match": '"old"'}), ("large.bin", {})], ids=["conditional", "large"]
+    ("name", "headers", "opened"),
+    [("small.txt", {"If-None-Match": '"old"'}, False), ("large.bin", {}, True)],
+    ids=["conditional", "large"],
 )
 @pytest.mark.parametrize("content", [b"n" * 3_000_000, b"n" * 5, None], ids=["longer", "shorter", "gone"])
-def test_a_file_that_is_replaced_after_the_handler(serve, tree, mode, name, headers, content):
-    """It is opened later, and is then described as it is: not by what the handler saw."""
+def test_a_file_that_is_replaced_after_the_handler(serve, tree, mode, name, headers, opened, content):
+    """What is sent is described as it was when it was opened: by the handler, or later."""
+    before = (tree / name).stat()
 
     def change(response: FileResponse) -> None:
         if content is None:
@@ -510,12 +523,67 @@ def test_a_file_that_is_replaced_after_the_handler(serve, tree, mode, name, head
     app.add_static("/s", tree)
     with serve(app, mode=mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
         r = c.get(f"/s/{name}", headers=headers)
+        if opened:
+            assert (r.status_code, r.content) == (200, LARGE)
+            assert r.headers["etag"] == f'"{before.st_mtime_ns:x}-{len(LARGE):x}"'
+            return
         if content is None:
             assert r.status_code == 404
             return
         st = (tree / name).stat()
         assert (r.status_code, r.content) == (200, content)
         assert r.headers["etag"] == f'"{st.st_mtime_ns:x}-{len(content):x}"'
+
+
+def open_files(below: Path) -> list[str]:
+    names = []
+    for fd in os.listdir("/proc/self/fd"):
+        with contextlib.suppress(OSError):
+            names.append(os.readlink(f"/proc/self/fd/{fd}"))
+    return [n for n in names if n.startswith(str(below))]
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
+@MODES
+@pytest.mark.parametrize("fate", ["sent", "other response", "other path", "hook fails"])
+def test_a_large_file_is_closed(serve, tree, mode, fate):
+    """Whatever becomes of the response that has it open."""
+
+    def change(response: FileResponse) -> None:
+        if fate == "other response":
+            raise HTTPNotFound()
+        if fate == "other path":
+            response.path = tree / "small.txt"
+
+    def hook(request: Any, response: StreamResponse) -> None:
+        if fate == "hook fails" and isinstance(response, FileResponse):
+            raise RuntimeError("hook")
+
+    app = Application(middlewares=[after_the_handler(mode, change)])
+    app.on_response_prepare.append(hook)
+    app.add_static("/s", tree)
+    with serve(app, mode=mode) as srv, SyncClient(config=CFG, base_url=srv.url()) as c:
+        for headers in ({}, {"Range": "bytes=5-300004"}, {"Range": "bytes=9999999-"}):
+            r = c.get("/s/large.bin", headers=headers)
+            if fate == "sent":
+                assert r.content == (LARGE if not headers else LARGE[5:300005]) or r.status_code == 416
+        deadline = time.monotonic() + 5
+        while open_files(tree) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert open_files(tree) == []
+
+
+@MODES
+def test_a_large_file_over_tls(serve, tree, trips, pki, mode):
+    """The connection can't send the file itself there."""
+    app = Application()
+    app.add_static("/s", tree)
+    config = ClientConfig(trust_env=False, tls=pki.client_tls())
+    with serve(app, mode=mode, tls=pki.server_tls()) as srv, SyncClient(config=config, base_url=srv.url()) as c:
+        assert c.get("/s/large.bin").content == LARGE
+        r = c.get("/s/large.bin", headers={"Range": "bytes=5-300004"})
+        assert (r.status_code, r.content) == (206, LARGE[5:300005])
+    assert trips == []
 
 
 @MODES
