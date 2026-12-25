@@ -59,6 +59,27 @@ Small requests are about as fast over either: the async client makes as many
 per second, the sync client some 5–10% more over the socket. A client without
 `unix_path` does nothing for the feature per request.
 
+(disconnect-performance)=
+## Client disconnects
+
+[`ClientDisconnect.CANCEL` and `request.disconnected`](client-disconnects) are
+measured with `run_server_bench.sh`. `/wait` is a handler that makes the server watch
+its client: the `async def` one waits once before it answers, the `def` ones read
+`request.disconnected`.
+
+```bash
+PATHS="/ /wait" bash benchmarks/run_server_bench.sh 8s 128                       # the default
+WH_DISCONNECT=cancel PATHS="/ /wait" bash benchmarks/run_server_bench.sh 8s 128  # ClientDisconnect.CANCEL
+```
+
+With the default, and with `CANCEL` for a handler that answers at once, the
+throughput is the same as without the feature, within what two runs differ by
+(a few percent). So it is with `CANCEL` for an `async def` handler that waits:
+the engine watches without a message between threads, and Python only notes the
+task. A `def` handler that reads `request.disconnected` without `CANCEL` sends
+one message to its I/O thread, which cost about 7% of the requests per second
+of a hello-world handler in threaded mode.
+
 (route-lookups)=
 ## Route lookups
 

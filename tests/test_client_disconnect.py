@@ -25,6 +25,7 @@ from typing import Any
 import h2.config
 import h2.connection
 import pytest
+from wirehawk import _core
 from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion
 from wirehawk.web import (
     AccessLogConfig,
@@ -404,6 +405,26 @@ def test_unix_listener(serve, pki, tmp_path, path):
         assert (probe.cancelled if path == "/async" else probe.saw_disconnect).wait(SOON)
         assert probe.left.wait(1)
         assert settled(srv)
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="needs Unix domain sockets")
+def test_connection_closed_by_the_server_counts(serve, pki, tmp_path, caplog):
+    """Stopping a listener closes its connections after the grace: their handlers have nobody to answer."""
+    caplog.set_level(logging.DEBUG)
+    probe = Probe()
+    with start(serve, pki, make_app(probe, CANCEL)) as srv:
+        where = str(tmp_path / "s")
+        listener = srv.server.start_unix_listener(UnixListenConfig(path=where))
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.connect(where)
+            s.sendall(_h1_request("/async"))
+            assert probe.entered.wait(5)
+            srv.server.stop_unix_listener(listener, grace=0.05)  # the client is still there
+            assert probe.cancelled.wait(SOON)
+        assert settled(srv)
+    assert probe.cancel_message == "client disconnected"
+    assert statuses(caplog) == ["aborted"]
+    assert problems(caplog) == []
 
 
 def test_request_without_a_route_is_not_cancelled(serve, pki, caplog):
@@ -900,6 +921,55 @@ def test_shutdown_cancellation_is_not_called_a_disconnect(serve, pki, caplog):
     assert problems(caplog) == []
 
 
+@pytest.mark.parametrize("leaves", [False, True], ids=["client-stays", "client-leaves-in-the-grace"])
+def test_shutdown_cancels_once_and_lets_the_handler_clean_up(serve, pki, caplog, leaves):
+    """The server closing the connection at the end of the grace is no second cancellation.
+
+    A second one would land in the handler's cleanup and cut it short. While
+    the server stops, only the shutdown cancels.
+    """
+    caplog.set_level(logging.DEBUG)
+    probe = Probe()
+    app = make_app(probe, CANCEL)
+    cancellations: list[str] = []
+    cleaned = threading.Event()
+
+    @app.get("/careful")
+    async def careful(request: AsyncRequest) -> Response:
+        probe.entered.set()
+        try:
+            await asyncio.sleep(HOLD)
+        except asyncio.CancelledError:
+            cancellations.append("first")
+            try:
+                await asyncio.sleep(0.3)  # cleanup that waits: a second cancellation would end it
+            except asyncio.CancelledError:
+                cancellations.append("second")
+                raise
+            cleaned.set()
+            raise
+        return Response(text="never")
+
+    with start(serve, pki, app) as srv, socket.create_connection(_addr(srv), timeout=5) as s:
+        s.sendall(_h1_request("/careful"))
+        assert probe.entered.wait(5)
+        if leaves:
+            stopper = threading.Thread(target=srv.server.stop)
+            stopper.start()
+            time.sleep(0.05)  # in the grace period (0.2 s)
+            _reset(s)
+            s.close()
+            stopper.join(30)
+            assert not stopper.is_alive()
+        else:
+            srv.server.stop()
+        assert cleaned.is_set()
+    assert cancellations == ["first"]
+    assert not [r for r in caplog.records if "the client disconnected" in r.getMessage()]
+    assert statuses(caplog) == ["aborted"]
+    assert problems(caplog) == []
+
+
 def test_request_is_released_without_the_garbage_collector(serve, pki):
     """Neither the watch nor the cancellation keeps the request (and its native exchange) in a cycle."""
     probe = Probe()
@@ -1254,3 +1324,14 @@ def test_property_is_on_the_base_class():
     assert isinstance(Request.__dict__["disconnected"], property)
     assert "disconnected" not in AsyncRequest.__dict__
     assert "disconnected" not in SyncRequest.__dict__
+
+
+def test_native_hook_needs_the_loop_bridge():
+    """Worker threads have no loop to call the hook on: the engine refuses the combination."""
+    engine = _core.new_engine(1)
+    try:
+        hook = _core.DisconnectHook(_core.Bridge(), lambda ex: None)
+        with pytest.raises(ValueError, match="on_disconnect requires a bridge"):
+            _core.Server(engine, ServerConfig().to_native(), lambda ex: None, None, on_disconnect=hook)
+    finally:
+        engine.stop()

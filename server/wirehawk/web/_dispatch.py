@@ -662,7 +662,7 @@ class AsyncDispatcher(_DispatchBase):
         )
 
     def stopping(self) -> None:
-        """The server begins to stop: from now on it may be the one that closes a connection."""
+        """The server begins to stop: from now on only the shutdown cancels handlers, once."""
         self.cancellable.stopping = True
 
     async def drain(self, timeout: float) -> None:
@@ -767,14 +767,15 @@ class _Cancellable:
     def __init__(self) -> None:
         #: By exchange: the handlers that did not finish at once, until their exchange is over.
         self.tasks: dict[_core.Exchange, asyncio.Task[None]] = {}
-        #: The server stops: a connection may end because the server closes it, which is no news of the client.
+        #: The server stops: it gives the handlers its grace period, then closes their connections and
+        #: cancels them itself. A cancellation from here as well would be a second one, in their cleanup.
         self.stopping = False
 
     def gone(self, ex: _core.Exchange) -> None:
         """The client of ``ex`` went away (on the loop): cancel the task that still owes it the response, once."""
         task = self.tasks.pop(ex, None)
-        if task is not None:
-            task.cancel(None if self.stopping else "client disconnected")
+        if task is not None and not self.stopping:
+            task.cancel("client disconnected")
 
 
 def _apply_options(ex: _core.Exchange, route: Route) -> None:

@@ -1794,7 +1794,15 @@ async def snapshot(request: AsyncRequest) -> Response:
   the client disconnected`, and `aborted` in the access log. The
   `CancelledError` carries the message `client disconnected`. A handler that
   [shutdown](shutdown-in-containers) cancels gets neither the line nor the
-  message, also if the server closed its connection first.
+  message.
+- **While the server stops,** only the shutdown cancels: a handler whose client
+  leaves during `shutdown_grace` runs until the grace ends and is cancelled
+  then, once, like every handler that is still running. Its cleanup is not
+  interrupted by a second cancellation when the server closes the connection.
+- **A connection that the server closes** counts like one that the client
+  closed, for example after a timeout of `ServerTimeouts`, or after
+  `stop_unix_listener()` once its grace is over. The handler has nobody to
+  answer, so it is cancelled, with the same line and message.
 
 :::{warning}
 A cancelled handler stops in the middle of whatever it awaited. If it has to
