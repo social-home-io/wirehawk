@@ -324,6 +324,12 @@ void op_sync(Op&& op) {
   if (e) raise_error(e);
 }
 
+// Nothing to write: wait for what write_ahead() took.
+void write_or_drain(wh::Exchange& ex, wh::Payload chunk, wh::Exchange::DoneCb done) {
+  if (chunk.empty() && done) return ex.drain(std::move(done));
+  ex.write(std::move(chunk), std::move(done));
+}
+
 // Part of a file to send; `body` is gone once a response took it.
 struct FileRange {
   std::shared_ptr<wh::FileBody> body;
@@ -759,13 +765,20 @@ void init_server(nb::module_& m) {
                  ", write_timeout: float | None = None) -> bool"))
       .def("write", [](ExPtr ex, nb::handle data, std::shared_ptr<Bridge> b, nb::handle fut) {
         wh::Payload p = to_payload(data, /*borrow_small=*/true);
-        op_async(b, fut, [&](wh::Exchange::DoneCb cb) { ex->write(std::move(p), std::move(cb)); });
+        op_async(b, fut, [&](wh::Exchange::DoneCb cb) { write_or_drain(*ex, std::move(p), std::move(cb)); });
       }, nb::arg("data"), nb::arg("bridge"), nb::arg("future").none(),
          nb::sig("def write(self, data: " WH_BODY ", bridge: Bridge, future: " WH_FUTURE("None") " | None) -> None"))
       .def("write_sync", [](ExPtr ex, nb::handle data) {
         wh::Payload p = to_payload(data, /*borrow_small=*/true);
-        op_sync([&](wh::Exchange::DoneCb cb) { ex->write(std::move(p), std::move(cb)); });
+        op_sync([&](wh::Exchange::DoneCb cb) { write_or_drain(*ex, std::move(p), std::move(cb)); });
       }, nb::arg("data"), nb::sig("def write_sync(self, data: " WH_BODY ") -> None"))
+      .def("write_ahead", [](ExPtr ex, nb::handle data) {
+        // Small chunks are copied: freeing a borrowed one takes the GIL, and the sender goes on using that.
+        return ex->write_ahead(to_payload(data));
+      }, nb::arg("data"), nb::sig("def write_ahead(self, data: " WH_BODY ") -> bool"),
+         "Hand over a chunk without waiting until it is written. False: it was not taken, because too much is "
+         "under way, an earlier chunk failed or the exchange was aborted; use write(), which reports that. An "
+         "empty write() waits for all chunks handed over like this, and reports the first that failed.")
       .def("respond_file", [](ExPtr ex, int status, nb::handle headers, FileRange& file, std::shared_ptr<Bridge> b,
                               nb::handle fut, std::optional<double> write_timeout) {
         auto f = file.take();  // first: closed as well if the head is refused

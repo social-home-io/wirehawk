@@ -945,6 +945,11 @@ class Exchange:
 
     def write_sync(self, data: Buffer | str) -> None: ...
 
+    def write_ahead(self, data: Buffer | str) -> bool:
+        """
+        Hand over a chunk without waiting until it is written. False: it was not taken, because too much is under way, an earlier chunk failed or the exchange was aborted; use write(), which reports that. An empty write() waits for all chunks handed over like this, and reports the first that failed.
+        """
+
     def respond_file(self, status: int, headers: Iterable[tuple[str | bytes, str | bytes]], file: FileRange, bridge: Bridge, future: asyncio.Future[None], write_timeout: float | None = None) -> bool: ...
 
     def respond_file_sync(self, status: int, headers: Iterable[tuple[str | bytes, str | bytes]], file: FileRange, write_timeout: float | None = None) -> bool: ...

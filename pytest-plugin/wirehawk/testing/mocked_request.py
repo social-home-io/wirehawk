@@ -162,6 +162,7 @@ class _MockAsyncChannel(AsyncChannel):
         self._loop = cast("asyncio.AbstractEventLoop", None)
         self._pending_read = None
         self._reading = False
+        self._ahead = False
         self.released = False
         self.prepare_state = None
         self.response = None
@@ -186,6 +187,9 @@ class _MockAsyncChannel(AsyncChannel):
         _check_open(self)
         _claim(self, status, headers)
         return True
+
+    def write_ahead(self, data: bytes) -> bool:
+        return False  # every chunk goes through write()
 
     async def write(self, data: bytes) -> None:
         _check_open(self)
@@ -226,6 +230,9 @@ class _MockSyncChannel(SyncChannel):
         _check_open(self)
         _claim(self, status, headers)
         return True
+
+    def write_ahead(self, data: bytes) -> bool:
+        return False
 
     def write(self, data: bytes) -> None:
         _check_open(self)

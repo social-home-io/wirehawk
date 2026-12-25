@@ -7,6 +7,7 @@ import enum
 import weakref
 from collections.abc import Sequence
 from concurrent.futures import Future
+from time import monotonic
 from typing import Any
 
 from wirehawk import _core
@@ -18,6 +19,11 @@ from .context import RequestScope
 __all__ = ["AsyncChannel", "Cancellable", "Loss", "SyncChannel"]
 
 HeaderList = Sequence[tuple[str, str]]
+
+#: Seconds after a wait for the connection in which write_ahead() takes chunks. Content that comes slower is
+#: written chunk by chunk: it is told at once that its client is gone. Content that never waits by itself
+#: gives way to the event loop after that long.
+_AHEAD_SECONDS = 0.01
 
 
 def _respond(
@@ -125,6 +131,8 @@ class AsyncChannel:
     """
 
     __slots__ = (
+        "_ahead",
+        "_ahead_until",
         "_bridge",
         "_ex",
         "_loop",
@@ -164,6 +172,8 @@ class AsyncChannel:
         #: A native body read whose caller was cancelled: the next read() takes its chunk.
         self._pending_read: asyncio.Future[bytes] | None = None
         self._reading = False  # a caller is awaiting ``_pending_read``
+        self._ahead = False  # write_ahead() took a chunk since the last write()
+        self._ahead_until = 0.0  # and takes more until then
         #: (response, state) of the on_response_prepare step (see response.py).
         self.prepare_state: tuple[Any, int] | None = None
         #: The response whose head was sent (see response.py): the access log reports it.
@@ -283,9 +293,29 @@ class AsyncChannel:
             raise
         finally:
             del fut
+        self._ahead_until = monotonic() + _AHEAD_SECONDS
         return True
 
+    def write_ahead(self, data: bytes) -> bool:
+        """Hand over a chunk of ``content=`` without waiting until it is written.
+
+        ``False``: it was not taken, so ``await write()`` it. That is so when
+        the last wait is too long ago, when too much is under way (see
+        ``Exchange::write_ahead`` in the core for the bound), after an abort
+        and once an earlier chunk failed, which that ``write()`` then raises.
+        """
+        if monotonic() < self._ahead_until and self._ex.write_ahead(data):
+            self._ahead = True
+            return True
+        return False
+
+    async def settle(self) -> None:
+        """Wait for what :meth:`write_ahead` took; raises the error of the first chunk that failed."""
+        if self._ahead:
+            await self.write(b"")
+
     async def write(self, data: bytes) -> None:
+        self._ahead = False
         fut: asyncio.Future[None] = self._loop.create_future()
         self._ex.write(data, self._native, fut)
         try:
@@ -299,6 +329,7 @@ class AsyncChannel:
             raise
         finally:
             del fut
+        self._ahead_until = monotonic() + _AHEAD_SECONDS
 
     @property
     def can_send_file(self) -> bool:
@@ -386,6 +417,8 @@ class SyncChannel:
 
     __slots__ = (
         "_aborted",
+        "_ahead",
+        "_ahead_until",
         "_body_timeout",
         "_ex",
         "_finished",
@@ -410,6 +443,8 @@ class SyncChannel:
         #: The async channel of the same exchange (a sync handler behind async
         #: middlewares): its start, abort and completion state is shared with it.
         self._parent = parent
+        self._ahead = False  # (see AsyncChannel)
+        self._ahead_until = 0.0
         self.log_bridge = parent.log_bridge if parent is not None else None
         self._aborted = False
         self._finished = False
@@ -525,19 +560,35 @@ class SyncChannel:
 
     def start(self, status: int, headers: HeaderList, write_timeout: float | None = None) -> bool:
         try:
-            return self._ex.start_response_sync(status, headers, write_timeout)
+            accepted = self._ex.start_response_sync(status, headers, write_timeout)
         except ConnectionClosedError as exc:
             _lost(self, exc)
             if self._ex.version == "2":
                 self.aborted = True
             raise
+        self._ahead_until = monotonic() + _AHEAD_SECONDS
+        return accepted
+
+    def write_ahead(self, data: bytes) -> bool:
+        """As :meth:`AsyncChannel.write_ahead`; never blocks."""
+        if monotonic() < self._ahead_until and self._ex.write_ahead(data):
+            self._ahead = True
+            return True
+        return False
+
+    def settle(self) -> None:
+        """Blocking :meth:`AsyncChannel.settle`."""
+        if self._ahead:
+            self.write(b"")
 
     def write(self, data: bytes) -> None:
+        self._ahead = False
         try:
             self._ex.write_sync(data)
         except ConnectionClosedError as exc:
             _lost(self, exc)
             raise
+        self._ahead_until = monotonic() + _AHEAD_SECONDS
 
     @property
     def can_send_file(self) -> bool:

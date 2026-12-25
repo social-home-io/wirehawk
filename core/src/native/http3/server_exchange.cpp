@@ -50,6 +50,11 @@ void H3Exchange::do_write(Payload chunk, DoneCb done) {
   c->ex_write(this, std::move(chunk), std::move(done));
 }
 
+void H3Exchange::do_write_ahead(Payload chunk, DoneCb done) {
+  auto c = conn;
+  c->ex_write(this, std::move(chunk), std::move(done), /*until_acked=*/true);
+}
+
 void H3Exchange::do_finish(Headers trailers, DoneCb done) {
   auto c = conn;
   c->ex_finish(this, std::move(trailers), std::move(done));
@@ -176,7 +181,7 @@ Error H3ServerConn::not_writable_error(const H3Exchange* ex) const {
   return closed_error("response not writable");
 }
 
-void H3ServerConn::ex_write(H3Exchange* ex, Payload chunk, Exchange::DoneCb done) {
+void H3ServerConn::ex_write(H3Exchange* ex, Payload chunk, Exchange::DoneCb done, bool until_acked) {
   if (ex->closed || ex->aborted || !ex->resp_started || ex->resp_finished || !usable_state()) {
     if (done) done(not_writable_error(ex));
     return;
@@ -192,7 +197,7 @@ void H3ServerConn::ex_write(H3Exchange* ex, Payload chunk, Exchange::DoneCb done
   }
   if (ex->out_remaining >= 0) ex->out_remaining -= static_cast<int64_t>(chunk.size);
   if (ex->outq.empty() && ex->unacked == 0) ex->last_out = Clock::now();
-  ex->outq.push_back({std::move(chunk), std::move(done)});
+  ex->outq.push_back({std::move(chunk), std::move(done), until_acked});
   nghttp3_conn_resume_stream(h3_, ex->sid);
   schedule_flush();
 }
@@ -234,7 +239,7 @@ nghttp3_ssize H3ServerConn::read_data(H3Exchange* ex, nghttp3_vec* vec, size_t v
     ex->unacked += o.data.size;
     H3Exchange::Inflight inf{std::move(o.data), 0, nullptr};
     if (o.done) {
-      if (ex->unacked <= kSendHighWater)
+      if (!o.until_acked && ex->unacked <= kSendHighWater)
         post(io_, [d = std::move(o.done)] { d({}); });
       else
         inf.done = std::move(o.done);

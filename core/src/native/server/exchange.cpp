@@ -11,7 +11,7 @@ Error closed_error() { return Error::make(ErrorKind::closed, "connection closed"
 }  // namespace
 
 Exchange::Exchange(IoThread& io, std::weak_ptr<Engine> engine) : io_(io), engine_(std::move(engine)) {}
-Exchange::~Exchange() { drop_deadline(); }
+Exchange::~Exchange() { drop_deadlines(); }
 
 // ------------------------------------------------------------- application
 void Exchange::respond(int status, Headers headers, Payload body, DoneCb done, bool notify_head) {
@@ -38,18 +38,65 @@ void Exchange::start_response(int status, Headers headers, DoneCb done) {
 
 void Exchange::write(Payload chunk, DoneCb done) {
   on_io([self = shared_from_this(), chunk = std::move(chunk), done = std::move(done)](bool live) mutable {
-    if (!live || !self->attached()) {
-      if (done) done(closed_error());
+    if (self->ahead_error_ || !self->sendable(live)) {
+      if (done) done(self->ahead_error_ ? self->ahead_error_ : closed_error());
       return;
     }
+    if (self->ahead_chunks_.load(std::memory_order_relaxed)) self->ahead_awaited_ = true;
     self->do_write(std::move(chunk), std::move(done));
   });
 }
 
+bool Exchange::write_ahead(Payload chunk) {
+  const size_t size = chunk.size;
+  // Only the sender adds, so the window can only have become larger since these loads.
+  if (ahead_closed_.load(std::memory_order_relaxed) || ahead_chunks_.load(std::memory_order_relaxed) >= kAheadChunks ||
+      size > kAheadBytes || ahead_bytes_.load(std::memory_order_relaxed) > kAheadBytes - size)
+    return false;
+  ahead_bytes_.fetch_add(size, std::memory_order_relaxed);
+  ahead_chunks_.fetch_add(1, std::memory_order_relaxed);
+  on_io([self = shared_from_this(), chunk = std::move(chunk), size](bool live) mutable {
+    if (self->ahead_error_ || !self->sendable(live)) return self->ahead_done(size, closed_error());
+    self->ahead_awaited_ = false;  // the sender went on
+    self->do_write_ahead(std::move(chunk), [self, size](Error e) { self->ahead_done(size, std::move(e)); });
+  });
+  return true;
+}
+
+void Exchange::drain(DoneCb done) {
+  on_io([self = shared_from_this(), done = std::move(done)](bool live) mutable {
+    if (!live || !self->ahead_chunks_.load(std::memory_order_relaxed)) return done(self->ahead_error_);
+    self->ahead_awaited_ = true;
+    self->ahead_drained_ = std::move(done);
+  });
+}
+
+void Exchange::ahead_done(size_t size, Error e) {
+  if (e && !ahead_error_) {
+    ahead_error_ = std::move(e);
+    ahead_closed_.store(true, std::memory_order_relaxed);
+  }
+  ahead_bytes_.fetch_sub(size, std::memory_order_relaxed);
+  if (ahead_chunks_.fetch_sub(1, std::memory_order_relaxed) != 1) return;
+  ahead_awaited_ = false;
+  if (auto drained = std::exchange(ahead_drained_, {})) drained(ahead_error_);
+  // Not from here: the protocol is still busy with its written output.
+  if (abort_ == Abort::none) return;
+  if (auto engine = engine_.lock())
+    io_.submit([self = shared_from_this()] { self->abort_now(self->abort_ == Abort::connection); });
+}
+
 void Exchange::finish(Headers trailers, DoneCb done) {
   on_io([self = shared_from_this(), trailers = std::move(trailers), done = std::move(done)](bool live) mutable {
-    if (!live || !self->attached()) {
-      if (done) done(closed_error());
+    if (self->ahead_error_ || !self->sendable(live)) {
+      if (done) done(self->ahead_error_ ? self->ahead_error_ : closed_error());
+      return;
+    }
+    if (self->ahead_chunks_.load(std::memory_order_relaxed) && self->finish_resets()) {
+      self->ahead_awaited_ = true;
+      self->ahead_drained_ = [self, trailers = std::move(trailers), done = std::move(done)](Error) mutable {
+        self->finish(std::move(trailers), std::move(done));
+      };
       return;
     }
     self->response_over();
@@ -80,14 +127,28 @@ void Exchange::run_on_io(std::function<void()> f) {
 }
 
 void Exchange::abort(bool connection) {
+  ahead_closed_.store(true, std::memory_order_relaxed);  // the sender's next chunk fails, not a later one
   on_io([self = shared_from_this(), connection](bool live) {
     if (!live) return;
     self->response_over();
-    if (self->attached())
-      self->do_abort(connection);
-    else
-      self->do_abort_detached();
+    if (!self->ahead_chunks_.load(std::memory_order_relaxed) || self->ahead_awaited_ || !self->attached())
+      return self->abort_now(connection);
+    if (self->abort_ != Abort::connection) self->abort_ = connection ? Abort::connection : Abort::stream;
+    if (self->abort_deadline_) return;
+    self->abort_deadline_ = std::make_unique<Deadline>(self->io_);
+    self->abort_deadline_->on_expire([weak = self->weak_from_this()] {
+      if (auto ex = weak.lock()) ex->abort_now(ex->abort_ == Abort::connection);
+    });
+    self->abort_deadline_->expire_after(kAbortGrace);
   });
+}
+
+void Exchange::abort_now(bool connection) {
+  if (abort_deadline_) drop_deadline(abort_deadline_);
+  if (attached())
+    do_abort(connection);
+  else
+    do_abort_detached();
 }
 
 void Exchange::accept_websocket(Headers headers, WsOptions opts, WsCb cb) {
@@ -296,7 +357,7 @@ void Exchange::body_to_inline() {
 
 void Exchange::release_body(Error why) {
   body_fail(std::move(why));
-  drop_deadline();
+  drop_deadlines();
 }
 
 void Exchange::pump() {
@@ -352,8 +413,7 @@ void Exchange::arm_body_deadline() {
   deadline_->expire_after(timeout);
 }
 
-void Exchange::drop_deadline() {
-  if (!deadline_) return;
+void Exchange::drop_deadline(std::unique_ptr<Deadline>& deadline) {
   // Never destroyed in place: this may run inside the deadline's own expiry
   // callback, or on a non-I/O thread (the application dropped the last
   // reference). The timer belongs to the I/O thread. Protocols release the
@@ -363,11 +423,11 @@ void Exchange::drop_deadline() {
   if (!engine) {
     // The I/O thread and its io_context are gone: the timer can be neither
     // cancelled nor destroyed safely. Leak it (only reachable when an
-    // exchange outlived its server's engine with a read deadline armed).
-    static_cast<void>(deadline_.release());
+    // exchange outlived its server's engine with a deadline armed).
+    static_cast<void>(deadline.release());
     return;
   }
-  std::shared_ptr<Deadline> d(std::move(deadline_));
+  std::shared_ptr<Deadline> d(std::move(deadline));
   if (io_.in_thread()) d->cancel();
   io_.submit([d] {});
 }

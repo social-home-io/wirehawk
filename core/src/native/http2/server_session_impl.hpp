@@ -110,6 +110,7 @@ class H2Exchange final : public Exchange {
   void do_write(Payload chunk, DoneCb done) override;
   void do_finish(Headers trailers, DoneCb done) override;
   void do_abort(bool connection) override;
+  bool finish_resets() const noexcept override;
   std::shared_ptr<FileWorkers> file_workers() const override;
   void do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) override;
   void on_body_consumed(size_t n) override;

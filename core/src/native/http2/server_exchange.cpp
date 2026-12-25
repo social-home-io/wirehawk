@@ -39,6 +39,11 @@ void H2Exchange::do_abort(bool connection) {
   if (connection) impl->abort_connection();
 }
 
+bool H2Exchange::finish_resets() const noexcept {
+  const SStream* s = impl_->find(id_);
+  return s && s->out_remaining > 0;
+}
+
 std::shared_ptr<FileWorkers> H2Exchange::file_workers() const { return impl_->core->file_workers; }
 
 void H2Exchange::do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) {
