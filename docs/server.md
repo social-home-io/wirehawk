@@ -126,6 +126,11 @@ raise `handler_threads`, not `file_threads`: it is the limit for them, too. They
 `follow_symlinks=True`, and for a subclass of `StaticFiles` with its own rules, a static
 file is handled like any `def` handler.
 
+On Linux, a static file in nested directories is found with `openat2()`, which opens them in one system
+call. This is automatic. Where the call is missing or blocked (macOS, Linux before 5.6, some seccomp filters,
+systemd's `RestrictSUIDSGID=`), the directories are opened one by one, with the same result:
+neither way follows a symlink or leaves the directory.
+
 A static file that is replaced on disk after it was found is still sent whole, as it was then and
 with its own `ETag`. (Only for a request with `If-None-Match` or `If-Modified-Since` that needs the file after
 all, it is opened again.)

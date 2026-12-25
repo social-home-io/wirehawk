@@ -50,4 +50,16 @@ struct FoundFile {
 std::optional<FoundFile> find_file(const std::string& root, const std::string& path,
                                    const std::optional<std::string>& index, int64_t max_read);
 
+// Whether find_file() opens nested directories with openat2(). Without it, it opens
+// them one by one, with the same result.
+enum Openat2State : int {
+  kOpenat2Untried = 0,
+  kOpenat2Works = -1,
+  kOpenat2Unavailable = -2,  // for the rest of the process
+};
+
+// For the tests only: the state, and set it to `state`. A positive one is the errno
+// of every call from then on. Nothing if this build has no openat2().
+std::optional<int> openat2_for_tests(std::optional<int> state);
+
 }  // namespace wh

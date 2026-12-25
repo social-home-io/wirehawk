@@ -71,6 +71,7 @@ interpreters of other builds to compare them. It needs Linux and the `openssl` c
 
 Run `benchmarks/static_files_bench.sh` for the requests per second of static files from 2 KiB
 to 10 MiB over plain HTTP/1.1. It takes interpreters to compare as well, and needs `wrk`.
+`DEPTHS="0 1 2 4"` measures files with that many directories above them.
 
 CI runs the first two on macOS with Python 3.14. Rates are informational and have no
 pass threshold.
@@ -202,6 +203,14 @@ for code on the server side:
 
 `core/tests/native/test_memory_stream.cpp` covers these; the `sanitizers` job runs it
 under ASan and UBSan.
+
+### Directories of static files
+
+`find_file()` uses `openat2()` for two or more nested directories if the build found it
+in the Linux headers. After `ENOSYS` or `EPERM` the process never tries it again, and after
+an unexpected error the directories are opened one by one for that lookup. As that gives the same
+result, a mistake in the call would go unnoticed: `test_linux_has_openat2` fails if a Linux
+build doesn't have it, or if it doesn't work. `_core._openat2()` is for these tests only.
 
 ### Terminal halt at interpreter exit
 
