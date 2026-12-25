@@ -140,6 +140,12 @@ Defaults are chosen for internet-facing use; every limit is a config field.
   then they are stored one after another and the caps apply: of 60, the 50
   newest are kept and sent. With `base_url` they are bound from the start.
   Cookies set with `domain=` are stored, and capped, at once.
+* **Client, Unix domain sockets:** off unless you set
+  [`unix_path`](client-unix-socket). A client with one connects to nothing
+  else: it refuses a redirect to another origin, uses no proxy (those of the
+  environment included) and never HTTP/3, and it refuses `address_filter`,
+  `resolver`, `proxy` and `local_address` when it is made rather than ignore
+  them. `https://` URLs still verify the certificate for the URL's host.
 * **Secrets in output:** error messages of `raise_for_status()` and the
   `repr()` of requests, headers, cookies and configuration leave out
   credentials; see [what is hidden](secrets-in-output). `TLSConfig.keylog_file`
