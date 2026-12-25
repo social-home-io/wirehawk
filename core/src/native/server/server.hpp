@@ -17,6 +17,7 @@
 #include "server/connection_limit.hpp"
 #include "server/exchange.hpp"
 #include "server/file_send.hpp"
+#include "tls/tls.hpp"
 
 namespace wh {
 
@@ -60,18 +61,57 @@ struct ConnectionSlots {
   std::shared_ptr<ListenerHold> pending;
 };
 
+// Why an owner must let go at once.
+enum class Forced {
+  deadline,          // the patience of a close or a stop is over
+  server_destroyed,  // the Server object went without a stop: nobody drains the listener any more
+  engine_stopped,    // the last of the engine's threads has stopped: nothing is served any more
+};
+
 // Somebody that a Unix or adopted listener must wait for although it has no
 // connection of it (yet): what feeds the listener, while it is idle. Both are
-// called at most once, from any thread and without a lock of the server held,
-// and possibly while or after the owner lets go: they hold nothing that this
-// would make dangle, and neither blocks.
+// called from any thread and without a lock of the server held, and possibly
+// while or after the owner lets go: they hold nothing that this would make
+// dangle, and neither blocks. They may call into the server. Their order is
+// not promised: `drain` may still come, or be running, when `force` was called.
+// Nothing is called in a fork() child, and nothing of an owner that own() refused.
 struct ListenerOwner {
-  // The listener drains: finish, and let go by `deadline` at the latest. The
-  // forced end may come before it (a later close or stop with less patience).
+  // The listener drains: finish, and let go by `deadline` at the latest. Again,
+  // with the new one, each time the deadline moves to an earlier time (a later
+  // close or stop with less patience). Not after `force`, except as said above.
   std::function<void(Clock::time_point deadline)> drain;
-  // The patience is over, or the server or its engine is gone: let go now.
-  std::function<void()> force;
+  // Let go now. At most once, and whether the listener drains or not.
+  std::function<void(Forced why)> force;
 };
+
+// What ServerCore::own() says.
+enum class Owned {
+  taken,    // the listener waits for the owner
+  closed,   // no such listener: it is being closed, its close is done, or it never was
+  stopped,  // the server stops, is stopped or destroyed, the engine has stopped, or this is a fork() child
+};
+
+// What became of a connection given to adopt() or adopt_memory(): served, or
+// why not. Of the reasons that hold, the server's (stopped) is given before
+// the listener's (draining, no_listener), and those before the connection's,
+// in this order.
+enum class Adopted {
+  taken,             // it is served
+  no_listener,       // no such adopted listener: there never was one, or its close is done
+  draining,          // the listener is being closed and takes no more
+  stopped,           // the server is stopped or destroyed, or stops
+  address,           // the declared peer is no address of a peer: the unspecified one
+  client_limit,      // ServerLimits::max_connections_per_client
+  connection_limit,  // ServerLimits::max_connections
+  loop_stopped,      // the thread that was to serve it has stopped, or was told to
+};
+
+// Whether a listener answered for the connection. If none did, nothing was
+// done at all: a descriptor given to adopt() is still the caller's then, and
+// otherwise the server's, which closes it (at once, if it refused it).
+constexpr bool took_descriptor(Adopted a) noexcept {
+  return a != Adopted::no_listener && a != Adopted::draining && a != Adopted::stopped;
+}
 
 class ServerCore : public std::enable_shared_from_this<ServerCore> {
  public:
@@ -80,7 +120,9 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
         file_workers(std::make_shared<FileWorkers>(config.file_threads)),
         connections(std::make_shared<ConnectionLimiter>(config.limits.max_connections)),
         clients(std::make_shared<ClientLimiter>(config.limits)) {}
-  ~ServerCore() { parked_.release(); }
+  ~ServerCore() {
+    for (auto& ticket : parked_) ticket.release();
+  }
 
   // Mutated only by Server::listen() before start(); read-only afterwards.
   ServerConfig config;
@@ -89,6 +131,7 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   const std::shared_ptr<FileWorkers> file_workers;
   const std::shared_ptr<ConnectionLimiter> connections;
   const std::shared_ptr<ClientLimiter> clients;
+  // Set when the server's stop begins, and never cleared.
   std::atomic<bool> draining{false};
 
   // Registers `c`. Returns false (and does not register it) once stop() has
@@ -121,27 +164,41 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   // The life of a Unix or adopted listener here: open_listener() when it is
   // bound or opened, drain() when it is closed. Nothing is kept of it once its
   // drain is complete: what it took and still comes late (add(), hold(),
-  // own(), watch()) is refused like that of a draining one.
-  void open_listener(uint32_t listener, ListenerKind kind);
-  // Whether `listener` is an adopted listener whose close is not done yet.
-  bool closing_adopted(uint32_t listener);
+  // own(), watch(), adopt()) is refused like that of a draining one. `tls`
+  // and `tag` are those of an adopted listener (AdoptedListenSpec). False, and
+  // nothing is opened: the server stops, is stopped or was destroyed.
+  [[nodiscard]] bool open_listener(uint32_t listener, ListenerKind kind, std::shared_ptr<TlsContext> tls = nullptr,
+                                   std::shared_ptr<const void> tag = nullptr);
+  // Whether the adopted listener ends TLS. None: there is no such adopted
+  // listener (any more), or it is being closed.
+  std::optional<bool> ends_tls(uint32_t listener);
+  // Another context for its new connections. Not to turn TLS on or off
+  // (ends_tls() tells); no-op where that gives none.
+  void set_tls(uint32_t listener, std::shared_ptr<TlsContext> tls);
+  // Server::adopt() and Server::adopt_memory(), which say what these do. Here
+  // for a caller that has no Server to ask: these need this object alone, on
+  // any thread, and whatever becomes of the Server meanwhile (stopped, or
+  // destroyed on another thread: Adopted::stopped from then on).
+  Adopted adopt(uint32_t listener, int fd, const tcp::endpoint& peer);
+  Adopted adopt_memory(uint32_t listener, const tcp::endpoint& peer, std::unique_ptr<MemoryTransport::Peer> app,
+                       IoThread* io, std::shared_ptr<MemoryTransport>& out);
   // The one drain of `listener` (a Unix or adopted one), or with 0 of the
   // whole server, which is that of every such listener and of all connections.
-  // The first call begins it: add(), hold(), own() and watch() take no more,
-  // connections in the TLS handshake or the h2c preface sniff are closed (they
-  // have no request yet that patience would be for), owners are told
-  // (ListenerOwner::drain) and the registered connections shut down
+  // The first call begins it (true): add(), hold(), own(), watch() and adopt()
+  // take no more, connections in the TLS handshake or the h2c preface sniff
+  // are closed (they have no request yet that patience would be for), owners
+  // are told (ListenerOwner::drain) and the registered connections shut down
   // gracefully. At `deadline` what is left is force-closed and the owners are
   // told so. The drain is complete when the last registered connection, hold
   // and owner has let go; `done` runs then, once, on the thread that sees it.
   // Thread-safe.
   //
-  // Every later call joins: its `done` runs with the first one's, and a
-  // `deadline` before the current one replaces it (never a later one: nobody
-  // is told twice, and the first was a promise to its caller). The server's
+  // Every later call joins (false): its `done` runs with the first one's, and
+  // a `deadline` before the current one replaces it, which the owners are told
+  // (never a later one: the first was a promise to its caller). The server's
   // drain joins every listener's that runs, and a listener's that begins is
-  // part of the server's. `done` runs at once for a drain that is complete or
-  // a listener that never was.
+  // part of the server's. `done` runs at once for a drain that is complete, a
+  // listener that never was, or one that is not of `kind` where that is given.
   //
   // The deadline bounds it for everything but an owner, whose code may still
   // run and which the drain always waits for. After the forced end these are
@@ -150,21 +207,34 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   // more; the close waits in its queue), and after kForcedWait more a
   // registered connection whose I/O thread did not get to close it. A thread
   // that is not stuck closes its connections long before that, and the drain
-  // is complete the moment the last one is gone. Once the engine's threads are
-  // stopped, or in a fork() child, nothing makes progress: every drain is
-  // complete then, on the stopping thread, and owners are told `force`.
-  void drain(uint32_t listener, Clock::time_point deadline, std::function<void()> done);
+  // is complete the moment the last one is gone. The deadline is kept by
+  // every thread of the engine, so one of them that is stuck delays nothing.
+  //
+  // Once the last of the engine's threads has stopped nothing makes progress:
+  // every drain is complete then, on the stopping thread, and all owners are
+  // told `force`. Not before that: while one thread runs, what it serves may
+  // still be in use. In a fork() child every drain is complete at once and no
+  // owner is called: their code and their threads belong to the parent.
+  bool drain(uint32_t listener, Clock::time_point deadline, std::function<void()> done,
+             std::optional<ListenerKind> kind = std::nullopt);
   static constexpr std::chrono::milliseconds kForcedWait{50};
   // The Unix and adopted listeners that are open or drain.
   size_t listener_count();
   // For a connection that `listener` just accepted or was given. Null: the
   // listener is closed, close the socket.
   [[nodiscard]] std::shared_ptr<ListenerHold> hold(uint32_t listener);
-  // For an owner of `listener` that has no connection: the drain waits until
-  // the result is let go of. Null: the listener drains or is gone, or the
-  // engine is stopped, and nothing of `owner` is called after that.
-  [[nodiscard]] std::shared_ptr<ListenerHold> own(uint32_t listener, ListenerOwner owner);
-  // The server object is destroyed without a stop: the owners are told `force`.
+  // For a listening socket of `listener` (0: one of the server's own) that is
+  // about to be closed: the drain is complete only when the result is let go
+  // of, deadline or not. Null: nothing would wait for it (the engine has
+  // stopped, a fork() child, no such listener).
+  [[nodiscard]] std::shared_ptr<ListenerHold> closing(uint32_t listener);
+  // For an owner of `listener` that has no connection. With Owned::taken the
+  // drain waits until `out` is let go of, the deadline or not. With any other
+  // result `out` is null and nothing of `owner` is ever called.
+  [[nodiscard]] Owned own(uint32_t listener, ListenerOwner owner, std::shared_ptr<ListenerHold>& out);
+  // The server object is destroyed: every owner that has not heard `force` is
+  // told so (Forced::server_destroyed), and from now on own(), adopt() and
+  // open_listener() answer as for a stopped server. Drains that run go on.
   void forsake_owners();
   // `t` is the transport of the held connection, to close with the listener.
   // False: the listener is closed, close `t`.
@@ -208,56 +278,77 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
     bool forced = false;     // the deadline came
     bool abandoned = false;  // and kForcedWait after it
     std::vector<std::function<void()>> waiters;
-    std::shared_ptr<Timer> timer;  // used on the engine's first thread only
-  };
-  // What a completed drain leaves to do once the lock is released.
-  struct Ended {
-    std::vector<std::function<void()>> waiters;
+    // The deadline on each of the engine's threads, by its index: whichever
+    // comes to it first forces the end. A timer is used on its thread only.
     std::vector<std::shared_ptr<Timer>> timers;
   };
   struct Held {
     std::weak_ptr<Transport> transport;  // once watch() knows it
-    std::shared_ptr<const ListenerOwner> owner;  // own()
+    std::shared_ptr<const ListenerOwner> owner;  // own(), closing()
     bool forced = false;  // the owner was told
   };
-  // The connections of one Unix or adopted listener, from open_listener() until its drain is complete.
+  // What a Unix or adopted listener has, from open_listener() until its drain
+  // is complete. The server has one as well (server_), for all connections
+  // and its own listening sockets.
   struct Group {
     ListenerKind kind = ListenerKind::unix_socket;
-    size_t count = 0;         // registered
+    std::shared_ptr<TlsSlot> tls;     // adopted; holds null for plaintext
+    std::shared_ptr<const void> tag;  // adopted: AdoptedListenSpec::tag
+    size_t count = 0;         // registered connections
     size_t manual_count = 0;  // of them, on a manual loop
     size_t owners = 0;        // of `pending`
     std::unique_ptr<Drain> drain;
     std::unordered_map<uint64_t, Held> pending;  // by ListenerHold::key
-    bool complete() const {
-      if (!drain) return false;
-      if (!drain->forced) return count == 0 && pending.empty();
-      return owners == 0 && (drain->abandoned || count == manual_count);
-    }
   };
+  using Groups = std::unordered_map<uint32_t, Group>;
   using Owners = std::vector<std::shared_ptr<const ListenerOwner>>;
+  // What is left to do, and to destroy, once the lock is released: an owner's
+  // callbacks and a listener's tag are the application's, and their
+  // destructors may come back here.
+  struct Ended {
+    std::vector<std::function<void()>> waiters;
+    std::vector<std::pair<size_t, std::shared_ptr<Timer>>> timers;  // with the index of their thread
+    std::vector<Groups::node_type> groups;
+  };
   friend struct ListenerHold;
   void release(const ListenerHold& hold);
+  std::shared_ptr<ListenerHold> new_hold(uint32_t listener);
   // With mu_ held.
-  std::shared_ptr<ListenerHold> hold_for(uint32_t listener, std::shared_ptr<const ListenerOwner> owner);
-  void end(std::unique_ptr<Drain>& drain, Ended& ended);
-  void settle(std::unordered_map<uint32_t, Group>::iterator group, Ended& ended);
-  void settle(Ended& ended);  // the server's
+  Group* find(uint32_t which);  // 0: the server's
+  bool refuses() const { return forsaken_ || draining.load(); }  // as a stopped server does
+  static void keep(Group& group, const ListenerHold& hold, std::shared_ptr<const ListenerOwner> owner);
+  bool complete(const Group& group) const;
+  // Ends the drain of `which` if it is complete (`every`: of each listener), and then the server's.
+  void settle(uint32_t which, Ended& ended, bool every = false);
   static void force_owners(Group& group, Owners& owners);
   // Without it.
   void finish(Ended& ended);
-  void park();            // once: give_up() when the engine stops
-  void arm(uint32_t which);    // the deadline of that drain, on the engine's first thread
-  void force(uint32_t which);  // its forced end
+  void park();            // once: thread_stopped() as each of the engine's threads stops
+  void thread_stopped();
+  void arm(uint32_t which, size_t thread);    // the deadline of that drain, on that thread of the engine
+  void force(uint32_t which, size_t thread);  // its forced end
   void abandon(uint32_t which);  // kForcedWait later: no connection is waited for any more
-  void give_up();         // nothing makes progress any more: every drain is complete
+  // Nothing makes progress any more: every drain is complete, now and from
+  // here on. The owners hear `why`, or nothing at all (a fork() child).
+  void give_up(std::optional<Forced> why);
+  // What adopt() and adopt_memory() have in common: the hold of the connection
+  // and what it needs of its listener, or why it is refused.
+  struct Admission {
+    ConnectionSlots slots;
+    std::shared_ptr<TlsContext> tls;
+    std::shared_ptr<const void> tag;
+  };
+  Adopted admit(uint32_t listener, const asio::ip::address& peer, Admission& admission);
   std::unordered_map<uint64_t, Entry> conns_;
-  size_t manual_conns_ = 0;  // of conns_, on a manual loop
-  std::unordered_map<uint32_t, Group> groups_;
+  Groups groups_;
+  Group server_;  // count: all of conns_
   std::atomic<uint64_t> next_id_{1};
-  std::unique_ptr<Drain> stop_;  // the server's drain while it runs
-  bool stop_done_ = false;
+  bool stop_done_ = false;  // the server's drain is complete
+  bool forsaken_ = false;   // forsake_owners()
+  bool over_ = false;       // give_up()
   std::once_flag park_once_;
-  IoThread::Ticket parked_;
+  std::vector<IoThread::Ticket> parked_;  // one per thread of the engine
+  std::atomic<size_t> running_{0};        // of those threads, once parked
 };
 
 struct ListenSpec {
@@ -293,26 +384,6 @@ struct AdoptedListenSpec {
   std::shared_ptr<TlsContext> tls;  // null: plaintext
   std::shared_ptr<const void> tag;  // as UnixListenSpec::tag
 };
-
-// What became of a connection given to Server::adopt() or adopt_memory():
-// served, or why not. The first reason that holds, in this order.
-enum class Adopted {
-  taken,             // it is served
-  no_listener,       // no such adopted listener: there never was one, or its close is done
-  draining,          // the listener is being closed and takes no more
-  stopped,           // the server is stopped, or stops
-  address,           // the declared peer is no address of a peer: the unspecified one
-  client_limit,      // ServerLimits::max_connections_per_client
-  connection_limit,  // ServerLimits::max_connections
-  loop_stopped,      // the thread that was to serve it has stopped, or was told to
-};
-
-// Whether a listener answered for the connection. If none did, nothing was
-// done at all: a descriptor given to adopt() is still the caller's then, and
-// otherwise the server's, which closes it (at once, if it refused it).
-constexpr bool took_descriptor(Adopted a) noexcept {
-  return a != Adopted::no_listener && a != Adopted::draining && a != Adopted::stopped;
-}
 
 class Http3Listener;
 
@@ -377,7 +448,7 @@ class Server {
   // result says what became of it, and took_descriptor() whose the descriptor
   // is: the server closes it in every case that it took it, at once if it
   // refused the connection, as an accepted one would be. Thread-safe, never blocks.
-  Adopted adopt(uint32_t id, int fd, const tcp::endpoint& peer);
+  Adopted adopt(uint32_t id, int fd, const tcp::endpoint& peer) { return core_->adopt(id, fd, peer); }
   // adopt() for a connection without a socket: the application feeds `out`
   // what the peer sent and is handed its output through `app`, see
   // MemoryTransport. `io`: the thread that serves it, on which the
@@ -386,7 +457,9 @@ class Server {
   // the engine's. `out` is set with Adopted::taken only: with any other
   // result there is no connection, and nothing of `app` was called.
   Adopted adopt_memory(uint32_t id, const tcp::endpoint& peer, std::unique_ptr<MemoryTransport::Peer> app,
-                       IoThread* io, std::shared_ptr<MemoryTransport>& out);
+                       IoThread* io, std::shared_ptr<MemoryTransport>& out) {
+    return core_->adopt_memory(id, peer, std::move(app), io, out);
+  }
   // Close one adopted listener and nothing else: adopt() takes no more for
   // it, connections in the TLS handshake or the preface sniff are closed,
   // the others finish for up to `grace` seconds and are force-closed then.
@@ -398,25 +471,19 @@ class Server {
  private:
   struct TcpListener;
   struct UnixListener;
-  struct AdoptedListener;
-  struct Finish;
-  // The admission of a connection for the adopted listener `id`, the same for
-  // adopt() and adopt_memory(): `l` and what the connection holds from now on
-  // (`slots`), or why it is refused.
-  Adopted admit(uint32_t id, const asio::ip::address& peer, std::shared_ptr<AdoptedListener>& l,
-                ConnectionSlots& slots);
   Error bind(const ListenSpec& spec, const asio::ip::address& addr, uint16_t port, IoThread& io, bool v6_only,
              std::shared_ptr<TcpListener>& out);
   std::shared_ptr<ServerCore> core_;
   std::vector<std::shared_ptr<TcpListener>> listeners_;
   size_t listen_calls_ = 0;  // successful ones; TcpListener::group counts them
   std::vector<std::shared_ptr<Http3Listener>> h3_listeners_;
-  std::atomic<bool> stopped_{false};
   // Unix and adopted listeners come and go while the server runs. Guards all
   // that follows.
   std::mutex listeners_mu_;
+  // stop() was called. Under the lock, so that a listener is opened either
+  // before it, and closed by it, or not at all.
+  bool stopped_ = false;
   std::vector<std::shared_ptr<UnixListener>> unix_listeners_;
-  std::vector<std::shared_ptr<AdoptedListener>> adopted_listeners_;
   uint32_t next_listener_id_ = 1;  // of both kinds
   bool started_ = false;
 };
