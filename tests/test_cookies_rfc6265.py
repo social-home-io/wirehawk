@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ipaddress
+import random
 import threading
 import time
 from collections.abc import Callable
@@ -537,6 +539,95 @@ async def test_restrictions_of_cookies_set_before_the_first_request(
         mock.get(url, text="ok")
     await _get_each(form, fill, *urls)
     assert [call.request.headers.get("cookie") for call in mock.calls] == sent
+
+
+# ================================================================== lookup: the rules, one by one
+
+
+def _applies(c: Cookie, url: URL) -> bool:
+    """RFC 6265 5.4 step 1 as it is written, for one cookie."""
+    host = url.host.removesuffix(".")
+    try:
+        ipaddress.ip_address(host)
+        is_address = True
+    except ValueError:
+        is_address = False
+    in_domain = host == c.domain or (not c.host_only and not is_address and host.endswith(f".{c.domain}"))
+    path = url.path or "/"
+    under = c.path if c.path.endswith("/") else c.path + "/"
+    return in_domain and (path == c.path or path.startswith(under)) and (not c.secure or url.scheme in ("https", "wss"))
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_lookup_goes_by_the_rfc_for_every_cookie(seed: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    rng = random.Random(seed)
+    now = 1_800_000_000.0
+    monkeypatch.setattr(cookies_module.time, "time", lambda: now)
+    hosts = ["example.com", "a.example.com", "b.a.example.com", "ample.com", "10.0.0.1", "0.0.1", "[::1]", "localhost"]
+    paths = ["/", "/a", "/a/", "/a/b", "/ab", "/a//b", ""]
+    cookie_paths = [*paths[:-1], "a", "/a/b/"]
+    found = 0
+    for _ in range(40):
+        jar = CookieJar(max_per_domain=8, max_total=25)
+        jar.bind(U("https://bound.test/"))
+        for i in range(rng.randrange(40)):
+            now += rng.choice((0.0, 1.0))
+            host, name = rng.choice(hosts), f"k{rng.randrange(8)}"
+            attributes = [f"Path={rng.choice(cookie_paths)}"]
+            if rng.random() < 0.5:
+                attributes.append(f"Domain={rng.choice(hosts)}")
+            if rng.random() < 0.3:
+                attributes.append("Secure")
+            if rng.random() < 0.3:
+                attributes.append(f"Max-Age={rng.randrange(30)}")
+            jar.extract(U(f"{rng.choice(('http', 'https'))}://{host}/a/b"), ["; ".join([f"{name}={i}", *attributes])])
+        stored = [c for bucket in jar._domains.values() for c in bucket.values()]
+        for c in stored:  # the cookies of a jar are the application's to change
+            if rng.random() < 0.05:
+                c.domain = rng.choice(hosts)
+        for _ in range(10):
+            now += rng.choice((0.0, 5.0))
+            scheme, dot = rng.choice(("http", "https", "wss")), rng.choice(("", "", "."))
+            host = rng.choice(hosts)
+            url = U(f"{scheme}://{host}{dot if host[0] != '[' else ''}{rng.choice(paths)}")
+            known = {url.host.removesuffix(".")}
+            if not cookies_module._is_ip(url.host.removesuffix(".")):
+                labels = url.host.removesuffix(".").split(".")
+                known = {".".join(labels[i:]) for i in range(len(labels))}
+            kept = [b for d, b in jar._domains.items() if d in known]
+            expected = [
+                c for b in kept for c in b.values() if (c.expires is None or c.expires > now) and _applies(c, url)
+            ]
+            got = jar.cookies_for(url)
+            assert {id(c) for c in got} == {id(c) for c in expected}, url
+            assert [(-len(c.path), c.created) for c in got] == sorted((-len(c.path), c.created) for c in got)
+            assert all(c.last_access == now for c in got)
+            found += len(got)
+    assert found > 100
+
+
+def test_the_host_is_worked_out_once_for_all_cookies(monkeypatch: pytest.MonkeyPatch) -> None:
+    jar = CookieJar()
+    url = U("https://api.example.com./v1")
+    jar.bind(url)
+    for i in range(50):
+        jar.set(f"k{i}", "v", domain="example.com")
+    calls: list[str] = []
+    canonical = cookies_module._canonical
+    monkeypatch.setattr(cookies_module, "_canonical", lambda host: calls.append(host) or canonical(host))
+    assert len(jar.cookies_for(url)) == 50
+    assert calls == ["api.example.com."]
+
+
+def test_a_cookie_moved_by_the_application_goes_only_to_its_new_domain() -> None:
+    jar = CookieJar()
+    jar.set("k", "v", domain="example.com")
+    (cookie,) = jar
+    cookie.domain = "elsewhere.com"
+    assert jar.header_for(U("https://api.example.com/")) is None
+    cookie.domain = "api.example.com"
+    assert jar.header_for(U("https://example.com/")) is None
+    assert jar.header_for(U("https://api.example.com/")) == "k=v"
 
 
 # ================================================================== the first request binds the jar, whatever it holds

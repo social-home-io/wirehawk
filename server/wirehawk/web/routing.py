@@ -9,7 +9,7 @@ import re
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, NoReturn, Self, TypeAlias, TypedDict, Unpack, cast
@@ -105,11 +105,19 @@ class MatchInfo(dict[str, str]):
     def __init__(
         self, route: Route | None = None, params: Mapping[str, str] | None = None, allowed: frozenset[str] = frozenset()
     ) -> None:
-        super().__init__(params or {})
+        if params:
+            super().__init__(params)
         self.route = route
         # Methods valid for the path when no route matched (405), or for a "*"
         # route (a view) the method routes beside it, which its own 405 includes.
         self.allowed = allowed
+
+    def _set(self, match: RouteMatch) -> None:
+        """Take over what the router found: the dispatcher makes this object before it knows the route."""
+        self.route = match.route
+        self.allowed = match.allowed
+        if match.params:
+            self.update(match.params)
 
     def _raise_unmatched(self, method: str) -> NoReturn:
         """Raise 404/405 for a request without a matching route."""
@@ -374,10 +382,14 @@ class _RouteTable:
         "networks",
         "siblings",
         "static",
+        "static_matches",
     )
 
     def __init__(self) -> None:
         self.static: dict[str, dict[str, Route]] = {}
+        #: By method and path: what a request for a static route gets, made with the route (GET also for HEAD).
+        #: Requests share these and must not change them. Not for "*" routes, which take any method.
+        self.static_matches: dict[tuple[str, str], RouteMatch] = {}
         self.dynamic: list[Route] = []
         # The dynamic routes, with their place in that list, by the literal prefix of their paths: it ends with
         # "/", or is empty for those to try for every path. File trees also by the path of their root, which
@@ -422,6 +434,10 @@ class _RouteTable:
             if route.method in methods:
                 raise ValueError(f"duplicate route {route.method} {route.path}")
             methods[route.method] = route
+            if route.method != "*":
+                match = self.static_matches[route.method, route.path] = RouteMatch(route, {})
+                if route.method == "GET":
+                    self.static_matches.setdefault(("HEAD", route.path), match)
         self.siblings[route.path] = frozenset(methods).difference(("*",))
 
     def _index(self, route: Route) -> None:
@@ -462,11 +478,14 @@ class _RouteTable:
         return sum(len(m) for m in self.static.values()) + len(self.dynamic)
 
     def resolve(self, method: str, path: str) -> RouteMatch:
+        """The match, which may be shared with other requests: read it only."""
+        match = self.static_matches.get((method, path))
+        if match is not None:
+            return match
         allowed: set[str] = set()
         methods = self.static.get(path)
         if methods is not None:
-            route = _pick(methods, method)
-            if route is not None:
+            if (route := methods.get("*")) is not None:
                 return self._match(route, {})
             allowed.update(methods)
         # Dynamic routes are tried in registration order, one at a time; the
@@ -605,7 +624,8 @@ class Router:
         return self._table.by_name[name]
 
     def resolve(self, method: str, path: str) -> RouteMatch:
-        return self._table.resolve(method, path)
+        match = self._table.resolve(method, path)
+        return replace(match, params=dict(match.params))  # the table's own is shared by all requests
 
 
 _place = operator.itemgetter(0)

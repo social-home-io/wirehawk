@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import random
 import re
 import time
@@ -74,7 +75,7 @@ def test_same_result_as_trying_all_routes(seed):
         router = random_router(rng)
         for _ in range(200):
             path = "/" + "/".join(rng.choice(names) for _ in range(rng.randrange(1, 6)))
-            for method in ("GET", "HEAD", "POST", "PUT"):
+            for method in ("GET", "HEAD", "POST", "PUT", "*", "get", "BREW"):
                 got, expected = router.resolve(method, path), resolve_all(router, method, path)
                 assert got.route is expected.route, (method, path)
                 assert (got.params, got.allowed) == (expected.params, expected.allowed), (method, path)
@@ -127,6 +128,74 @@ def test_a_route_added_after_a_lookup_is_found():
     assert router.resolve("GET", "/api/x/y").route is None
     route = router.add_route("GET", "/api/{name}/y", handler)
     assert router.resolve("GET", "/api/x/y").route is route
+
+
+def test_static_matches_are_ready_and_requests_add_none():
+    router = Router()
+    get = router.add_route("GET", "/", handler)
+    anym = router.add_route("*", "/any", handler)
+    table = router._table
+    ready = dict(table.static_matches)
+    assert ready.keys() == {("GET", "/"), ("HEAD", "/")}
+    assert table.resolve("GET", "/") is table.resolve("GET", "/") is table.resolve("HEAD", "/")
+    for i in range(1000):
+        assert router.resolve(f"M{i}", "/any").route is anym
+        assert router.resolve(f"M{i}", "/").allowed == {"GET"}
+        assert router.resolve("GET", f"/{i}").route is None
+        assert router.resolve("HEAD", "/").route is get
+    assert table.static_matches == ready  # whatever clients ask for
+
+
+@pytest.mark.parametrize("order", list(itertools.permutations(("GET", "HEAD", "*", "POST"))))
+def test_static_precedence_does_not_depend_on_the_order(order):
+    router = Router()
+    routes = {}
+    for method in order:
+        assert router.resolve("GET", "/x").route is (routes.get("GET") or routes.get("*"))
+        assert router.resolve("HEAD", "/x").route is (routes.get("HEAD") or routes.get("GET") or routes.get("*"))
+        routes[method] = router.add_route(method, "/x", handler)
+    for method in order:
+        assert router.resolve(method, "/x").route is routes[method]
+    put = router.resolve("PUT", "/x")
+    assert put.route is routes["*"] and put.allowed == {"GET", "HEAD", "POST"}
+    assert router.resolve("GET", "/x").allowed == frozenset()
+
+
+def test_a_refused_duplicate_changes_no_match():
+    router = Router()
+    first = router.add_route("GET", "/x", handler)
+    with pytest.raises(ValueError, match="duplicate route GET /x"):
+        router.add_route("GET", "/x", handler)
+    assert router.resolve("GET", "/x").route is router.resolve("HEAD", "/x").route is first
+
+
+def test_params_of_a_result_are_the_callers_own():
+    router = Router()
+    router.add_route("GET", "/x", handler)
+    for method in ("GET", "HEAD"):
+        router.resolve(method, "/x").params["spoiled"] = "1"
+        assert router.resolve(method, "/x").params == {}
+
+
+def test_static_matches_follow_updates():
+    router = Router(runtime_routes=True)
+    get = router.add_route("GET", "/x", handler)
+    router.freeze()
+    before = router._table
+    assert router.resolve("GET", "/x").route is router.resolve("HEAD", "/x").route is get
+    with router.update_routes() as update:
+        update.remove(get)
+        head = update.add_route("HEAD", "/x", handler)
+    assert router.resolve("HEAD", "/x").route is head
+    assert router.resolve("GET", "/x").route is None and router.resolve("GET", "/x").allowed == {"HEAD"}
+    with router.update_routes() as update:
+        update.remove(head)
+        new = update.add_route("GET", "/x", handler)
+    assert router.resolve("GET", "/x").route is router.resolve("HEAD", "/x").route is new
+    with router.update_routes() as update:
+        update.remove(new)
+    assert router.resolve("GET", "/x") == RouteMatch(None, {})
+    assert before.resolve("GET", "/x").route is get  # a request that took the old table keeps to it
 
 
 def test_only_routes_with_the_prefix_are_tried(monkeypatch):
