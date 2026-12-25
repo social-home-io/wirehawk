@@ -1110,6 +1110,9 @@ async def test_misuse(ca: dict[str, Any]) -> None:
         thread.start()
         thread.join(DEADLINE)
         assert len(errors) == 2 and all("event loop that awaited adopt_stream()" in str(e) for e in errors)
+        with pytest.raises(TypeError, match=r"takes an asyncio\.Transport, not object"):
+            stream.connection_made(object())  # type: ignore[arg-type]
+        assert not stream.closed  # as if it had not been called
         wire = Wire(stream, None)
         with pytest.raises(RuntimeError, match="already"):
             stream.connection_made(wire)

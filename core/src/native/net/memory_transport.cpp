@@ -338,16 +338,12 @@ void MemoryTransport::drain_output() {
       continue;
     }
     // One record for what is small (a frame's head and its payload), no copy for what is large.
-    size_t parts = 1;
     if (n < kTlsRecord && wi_ + 1 < wbufs_.size()) {
       scratch_.assign(p, n);
-      for (size_t i = wi_ + 1; i < wbufs_.size() && scratch_.size() < kTlsRecord; ++i, ++parts) {
+      for (size_t i = wi_ + 1; i < wbufs_.size() && scratch_.size() < kTlsRecord; ++i) {
         const size_t take = std::min(wbufs_[i].size(), kTlsRecord - scratch_.size());
         scratch_.append(static_cast<const char*>(wbufs_[i].data()), take);
-        if (take < wbufs_[i].size()) {
-          ++parts;
-          break;
-        }
+        if (take < wbufs_[i].size()) break;
       }
       p = scratch_.data();
       n = scratch_.size();
@@ -383,7 +379,6 @@ void MemoryTransport::drain_output() {
         woff_ = 0;
       }
     }
-    (void)parts;
     if (progress_) {
       progress_->bytes += static_cast<size_t>(r);
       progress_->fn();

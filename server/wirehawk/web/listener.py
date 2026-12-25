@@ -272,7 +272,8 @@ class AsyncAdoptedStream(AdoptedStream, asyncio.Protocol):
         A connection that a limit refuses, or whose listener or server
         stopped meanwhile, is closed at once (``transport.close()``), as an
         accepted one would be. ``RuntimeError`` on another thread than the
-        event loop's that awaited ``adopt_stream()``, or when called twice.
+        event loop's that awaited ``adopt_stream()``, or when called twice;
+        ``TypeError`` for anything but an :class:`asyncio.Transport`.
         """
         if self._native is not None or self._closed:
             raise RuntimeError("connection_made() was called already")
@@ -281,7 +282,8 @@ class AsyncAdoptedStream(AdoptedStream, asyncio.Protocol):
                 "connection_made() belongs on the event loop that awaited adopt_stream(): the connection is "
                 "served on that loop's thread"
             )
-        assert isinstance(transport, asyncio.Transport)
+        if not isinstance(transport, asyncio.Transport):
+            raise TypeError(f"connection_made() takes an asyncio.Transport, not {type(transport).__name__}")
         native = self._open(self, transport)
         if native is None:
             self._closed = True
@@ -361,7 +363,10 @@ class SyncAdoptedStream(AdoptedStream):
         self._native.write(data if isinstance(data, bytes) else bytes(data))
 
     def write_eof(self) -> None:
-        """The peer sends no more; it still takes the response. Nothing if the connection has ended."""
+        """The peer sends no more; it still takes the response (HTTP/1.1; an HTTP/2 connection ends with it).
+
+        Nothing if the connection has ended.
+        """
         if self._native is not None:
             self._native.write_eof()
 
