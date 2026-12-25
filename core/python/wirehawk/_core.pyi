@@ -368,6 +368,48 @@ def relay_websockets(a: WebSocket, b: WebSocket, bridge: Bridge, future: asyncio
 def relay_websockets_sync(a: WebSocket, b: WebSocket) -> None:
     """Blocking :func:`relay_websockets`."""
 
+class StreamLoop:
+    def retire(self) -> None:
+        """
+        End the loop: its connections are lost and nothing of it runs afterwards. From any thread; idempotent.
+        """
+
+    @property
+    def retired(self) -> bool: ...
+
+class LoopStream:
+    def feed(self, data: bytes) -> None:
+        """What the peer sent."""
+
+    def eof(self) -> None:
+        """The peer sends no more."""
+
+    def lost(self) -> None:
+        """The connection is gone."""
+
+    def pause(self, paused: bool) -> None:
+        """The peer takes no more output for now, or again."""
+
+class BlockingStream:
+    def read(self) -> bytes:
+        """
+        Wait for the next bytes for the peer. b'' once the connection has ended and all was read; ConnectionResetError if the server gave it up in the middle of a response.
+        """
+
+    def write(self, data: bytes) -> None:
+        """
+        What the peer sent. Waits while the connection has enough input; BrokenPipeError once it has ended.
+        """
+
+    def write_eof(self) -> None:
+        """The peer sends no more."""
+
+    def close(self) -> None:
+        """The connection is gone. Releases read() and write() of other threads."""
+
+    @property
+    def ended(self) -> bool: ...
+
 def check_response_head(status: int, headers: Iterable[tuple[str | bytes, str | bytes]]) -> None:
     """
     Raise the ValueError with which an exchange refuses this head (for mocked requests).
@@ -776,6 +818,21 @@ class Server:
     def adopt(self, listener: int, sock: socket.socket, address: str) -> bool:
         """
         Serve the connected stream socket `sock` as a connection of the adopted listener whose peer is `address`, an IP address. True: the server owns the descriptor and `sock` is detached. False: no such listener; `sock` is untouched, as it is when this raises (ValueError for the address).
+        """
+
+    def stream_loop(self, bridge: Bridge, call_soon: Callable[..., object], call_later: Callable[..., object], call_soon_threadsafe: Callable[..., object]) -> StreamLoop:
+        """
+        On the thread of a running event loop: that loop as an I/O thread of the server's engine, on which adopt_loop_stream() serves connections. `bridge`: the loop's.
+        """
+
+    def adopt_loop_stream(self, listener: int, address: str, loop: StreamLoop, write: Callable[[bytes], object], pause_reading: Callable[[], object], resume_reading: Callable[[], object], close: Callable[[], object], abort: Callable[[], object]) -> LoopStream | bool | None:
+        """
+        A connection of an adopted listener without a socket, served on the thread of `loop`: feed the result; the callables (an asyncio transport's methods) get its output. False: no such listener. None: a connection limit refused it.
+        """
+
+    def adopt_blocking_stream(self, listener: int, address: str) -> BlockingStream | bool | None:
+        """
+        A connection of an adopted listener without a socket, served on an I/O thread: read() and write() the result. False: no such listener. None: a connection limit refused it.
         """
 
     def close_adopted_sync(self, listener: int, grace: float) -> bool:

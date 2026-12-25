@@ -41,12 +41,14 @@ void Bridge::set_signal(nb::object fn) {
   });
 }
 
-void Bridge::drain() {
+void Bridge::drain() { drain_into(batch_); }
+
+void Bridge::drain_into(std::vector<wh::CompletionQueue::Fn>& batch) {
   for (;;) {
-    batch_.clear();
-    q_->take(batch_);
-    if (batch_.empty()) return;
-    for (auto& fn : batch_) {
+    batch.clear();
+    q_->take(batch);
+    if (batch.empty()) return;
+    for (auto& fn : batch) {
       try {
         fn();
       } catch (nb::python_error& e) {
@@ -57,7 +59,7 @@ void Bridge::drain() {
       }
     }
     // Destroy captured Python references while we still hold the GIL.
-    batch_.clear();
+    batch.clear();
   }
 }
 

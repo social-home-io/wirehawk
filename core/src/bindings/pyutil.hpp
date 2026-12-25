@@ -137,6 +137,10 @@ class Bridge : public std::enable_shared_from_this<Bridge> {
   int fd() const noexcept { return q_->fd(); }
   void set_signal(nb::object fn);
   void drain();
+  // drain() from inside a callback that drain() itself may be running (a
+  // completion handler that feeds a connection served on this thread):
+  // `batch` is the caller's, and not in use.
+  void drain_into(std::vector<wh::CompletionQueue::Fn>& batch);
   void close() { q_->close(); }
 
  private:

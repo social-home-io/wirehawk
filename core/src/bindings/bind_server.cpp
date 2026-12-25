@@ -9,6 +9,7 @@
 #include "server/file_send.hpp"
 #include "server/find_file.hpp"
 #include "server/server.hpp"
+#include "memory_stream.hpp"
 #include "worker_pool.hpp"
 
 namespace whpy {
@@ -249,10 +250,14 @@ class PyServer {
   // `sock` is a socket.socket that the caller has checked. True: the server took its descriptor, and the
   // object is detached here, where no Python exception can come between the two. False: there is no such
   // listener (any more) and `sock` is as it was, as it is when this raises.
-  bool adopt(uint32_t id, nb::object sock, const std::string& address) {
+  static asio::ip::address peer_address(const std::string& address) {
     asio::error_code ec;
     const auto peer = asio::ip::make_address(address, ec);
     if (ec || peer.is_unspecified()) throw nb::value_error(("not the IP address of a peer: " + address).c_str());
+    return peer;
+  }
+  bool adopt(uint32_t id, nb::object sock, const std::string& address) {
+    const auto peer = peer_address(address);
     const int fd = nb::cast<int>(sock.attr("fileno")());
     if (fd < 0) throw nb::value_error("the socket is closed");
     wh::Adopted result;
@@ -263,6 +268,19 @@ class PyServer {
     if (result != wh::Adopted::taken) return false;
     sock.attr("detach")();
     return true;
+  }
+  // The running event loop as an I/O thread of this server's engine, for adopt_loop_stream().
+  nb::object stream_loop(std::shared_ptr<Bridge> bridge, nb::object call_soon, nb::object call_later,
+                         nb::object call_soon_threadsafe) {
+    return make_stream_loop(srv_->core(), std::move(bridge), call_soon, call_later, call_soon_threadsafe);
+  }
+  nb::object adopt_loop_stream(uint32_t id, const std::string& address, nb::object loop, nb::object write, nb::object pause_reading, nb::object resume_reading,
+                               nb::object close, nb::object abort) {
+    return whpy::adopt_loop_stream(*srv_, id, peer_address(address), loop, write, pause_reading, resume_reading,
+                                   close, abort);
+  }
+  nb::object adopt_blocking_stream(uint32_t id, const std::string& address) {
+    return whpy::adopt_blocking_stream(*srv_, id, peer_address(address));
   }
   bool close_adopted_sync(uint32_t id, double grace) {
     auto slot = std::make_shared<wh::SyncSlot<bool>>();
@@ -602,6 +620,27 @@ void init_server(nb::module_& m) {
            "Serve the connected stream socket `sock` as a connection of the adopted listener whose peer is "
            "`address`, an IP address. True: the server owns the descriptor and `sock` is detached. False: no "
            "such listener; `sock` is untouched, as it is when this raises (ValueError for the address).")
+      .def("stream_loop", &PyServer::stream_loop, nb::arg("bridge"), nb::arg("call_soon"), nb::arg("call_later"),
+           nb::arg("call_soon_threadsafe"),
+           nb::sig("def stream_loop(self, bridge: Bridge, call_soon: collections.abc.Callable[..., object], "
+                   "call_later: collections.abc.Callable[..., object], call_soon_threadsafe: "
+                   "collections.abc.Callable[..., object]) -> StreamLoop"),
+           "On the thread of a running event loop: that loop as an I/O thread of the server's engine, on which "
+           "adopt_loop_stream() serves connections. `bridge`: the loop's.")
+      .def("adopt_loop_stream", &PyServer::adopt_loop_stream, nb::arg("listener"), nb::arg("address"),
+           nb::arg("loop"), nb::arg("write"), nb::arg("pause_reading"), nb::arg("resume_reading"), nb::arg("close"),
+           nb::arg("abort"),
+           nb::sig("def adopt_loop_stream(self, listener: int, address: str, loop: StreamLoop, write: "
+                   "collections.abc.Callable[[bytes], object], pause_reading: collections.abc.Callable[[], object], "
+                   "resume_reading: collections.abc.Callable[[], object], close: collections.abc.Callable[[], "
+                   "object], abort: collections.abc.Callable[[], object]) -> LoopStream | bool | None"),
+           "A connection of an adopted listener without a socket, served on the thread of `loop`: feed the "
+           "result; the callables (an asyncio transport's methods) get its output. False: no such listener. "
+           "None: a connection limit refused it.")
+      .def("adopt_blocking_stream", &PyServer::adopt_blocking_stream, nb::arg("listener"), nb::arg("address"),
+           nb::sig("def adopt_blocking_stream(self, listener: int, address: str) -> BlockingStream | bool | None"),
+           "A connection of an adopted listener without a socket, served on an I/O thread: read() and write() "
+           "the result. False: no such listener. None: a connection limit refused it.")
       .def("close_adopted_sync", &PyServer::close_adopted_sync, nb::arg("listener"), nb::arg("grace"),
            "Close one adopted listener and wait until its connections are gone (force-closed after `grace` "
            "seconds). False: no such listener.");
