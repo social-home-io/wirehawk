@@ -16,6 +16,7 @@ import hashlib
 import inspect
 import itertools
 import os
+import socket
 import ssl
 import struct
 import subprocess
@@ -1076,6 +1077,94 @@ async def test_tls_handshake_that_is_none(ca: dict[str, Any]) -> None:
         await env.idle()
 
 
+class EarlyTransport:
+    """Like uvloop's: no ``asyncio.Transport``, and it looks ``data_received`` up once, before ``connection_made()``."""
+
+    def __init__(self, stream: AsyncAdoptedStream) -> None:
+        self.feed = stream.data_received
+        self.output = b""
+        self.closed = asyncio.Event()
+        self.answered = asyncio.Event()
+        stream.connection_made(self)  # type: ignore[arg-type]
+
+    def write(self, data: bytes) -> None:
+        self.output += data
+        self.answered.set()
+
+    def pause_reading(self) -> None:
+        pass
+
+    def resume_reading(self) -> None:
+        pass
+
+    def close(self) -> None:
+        self.closed.set()
+
+    def abort(self) -> None:
+        self.close()
+
+
+async def test_transport_that_binds_the_protocol_early(ca: dict[str, Any]) -> None:
+    async with _env(False, ExecutionMode.AUTO, ca) as env:
+        stream = await env.server.adopt_stream(env.listener, remote_address=PEER)
+        transport = EarlyTransport(stream)
+        for _ in range(2):  # keep-alive
+            transport.answered.clear()
+            transport.output = b""
+            transport.feed(b"GET /who HTTP/1.1\r\nHost: x\r\n\r\n")
+            await asyncio.wait_for(transport.answered.wait(), DEADLINE)
+            assert transport.output.startswith(b"HTTP/1.1 200")
+        stream.connection_lost(None)
+        transport.feed(b"late")  # ignored, as for any transport
+        assert stream.closed
+        await env.idle()
+
+
+async def test_early_transport_of_a_refused_connection(ca: dict[str, Any]) -> None:
+    async with _env(False, ExecutionMode.AUTO, ca) as env:
+        stream = await env.server.adopt_stream(env.listener, remote_address=PEER)
+        await env.server.stop_adopted_listener(env.listener)
+        transport = EarlyTransport(stream)
+        assert transport.closed.is_set() and stream.closed
+        transport.feed(b"GET /who HTTP/1.1\r\nHost: x\r\n\r\n")
+        assert transport.output == b""
+
+
+def test_uvloop_connects_a_stream() -> None:
+    """``create_connection(lambda: stream)`` works with the transports of uvloop too."""
+    uvloop = pytest.importorskip("uvloop")
+
+    async def main() -> None:
+        app = Application()
+
+        async def echo(request: AsyncRequest) -> Response:
+            return Response(body=await request.read())
+
+        app.add_route("POST", "/", echo)
+        server = AsyncServer(app, ServerConfig(listen=[ListenConfig(port=0)]))
+        await server.start()
+        try:
+            listener = await server.start_adopted_listener(AdoptedListenConfig(name="uv"))
+            peer, own = socket.socketpair()
+            with peer:
+                peer.setblocking(False)
+                own.setblocking(False)
+                stream = await server.adopt_stream(listener, remote_address=PEER)
+                loop = asyncio.get_running_loop()
+                await loop.create_connection(lambda: stream, sock=own)
+                body = b"x" * 1_000_000  # more than one read, and more than the transport takes at once
+                head = f"POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {len(body)}\r\n\r\n"
+                await asyncio.wait_for(loop.sock_sendall(peer, head.encode() + body), DEADLINE / 2)
+                answer = b""
+                while part := await asyncio.wait_for(loop.sock_recv(peer, 1 << 16), DEADLINE / 2):
+                    answer += part
+                assert answer.startswith(b"HTTP/1.1 200") and answer.endswith(b"\r\n\r\n" + body)
+        finally:
+            await server.stop()
+
+    asyncio.run(main(), loop_factory=uvloop.new_event_loop)
+
+
 async def test_misuse(ca: dict[str, Any]) -> None:
     with pytest.raises(TypeError, match="AsyncAdoptedStream and SyncAdoptedStream"):
         AdoptedStream(None, PEER)  # type: ignore[arg-type]
@@ -1110,7 +1199,7 @@ async def test_misuse(ca: dict[str, Any]) -> None:
         thread.start()
         thread.join(DEADLINE)
         assert len(errors) == 2 and all("event loop that awaited adopt_stream()" in str(e) for e in errors)
-        with pytest.raises(TypeError, match=r"takes an asyncio\.Transport, not object"):
+        with pytest.raises(TypeError, match=r"takes an asyncio transport, not object: it has no write\(\)"):
             stream.connection_made(object())  # type: ignore[arg-type]
         assert not stream.closed  # as if it had not been called
         wire = Wire(stream, None)

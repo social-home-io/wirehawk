@@ -8,7 +8,7 @@ import stat
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Final, Self
+from typing import Final, Self, cast
 
 from wirehawk import _core
 from wirehawk._checks import check_server_tls
@@ -225,6 +225,10 @@ class AdoptedStream:
         return f"<{type(self).__name__} {self._remote_address} on {self._listener.name!r}>"
 
 
+#: What the server calls on the transport of an async stream.
+_TRANSPORT_METHODS = ("write", "pause_reading", "resume_reading", "close", "abort")
+
+
 class AsyncAdoptedStream(AdoptedStream, asyncio.Protocol):
     """The ``asyncio`` form: an :class:`asyncio.Protocol` for the transport that carries the peer's bytes.
 
@@ -255,13 +259,17 @@ class AsyncAdoptedStream(AdoptedStream, asyncio.Protocol):
         self._native: _core.LoopStream | None = None
         self._closed = False
         # The attribute of the instance, so that the bytes go to the native connection without a frame in between.
+        # A transport that looked it up before connection_made() (uvloop's do) keeps this one, which passes them on.
         self.data_received = self._early  # type: ignore[method-assign]
 
     def _ended(self) -> bool:
         return self._closed or (self._native is not None and self._native.ended)
 
     def _early(self, data: bytes) -> None:
-        raise RuntimeError("data_received() before connection_made()")
+        if self._native is not None:
+            self._native.feed(data)
+        elif not self._closed:
+            raise RuntimeError("data_received() before connection_made()")
 
     def _ignore(self, data: bytes) -> None:
         pass
@@ -273,7 +281,9 @@ class AsyncAdoptedStream(AdoptedStream, asyncio.Protocol):
         stopped meanwhile, is closed at once (``transport.close()``), as an
         accepted one would be. ``RuntimeError`` on another thread than the
         event loop's that awaited ``adopt_stream()``, or when called twice;
-        ``TypeError`` for anything but an :class:`asyncio.Transport`.
+        ``TypeError`` for what is no transport. It need not derive from
+        :class:`asyncio.Transport` (uvloop's don't), but has the methods
+        that the server calls.
         """
         if self._native is not None or self._closed:
             raise RuntimeError("connection_made() was called already")
@@ -282,9 +292,12 @@ class AsyncAdoptedStream(AdoptedStream, asyncio.Protocol):
                 "connection_made() belongs on the event loop that awaited adopt_stream(): the connection is "
                 "served on that loop's thread"
             )
-        if not isinstance(transport, asyncio.Transport):
-            raise TypeError(f"connection_made() takes an asyncio.Transport, not {type(transport).__name__}")
-        native = self._open(self, transport)
+        for name in _TRANSPORT_METHODS:
+            if not callable(getattr(transport, name, None)):
+                raise TypeError(
+                    f"connection_made() takes an asyncio transport, not {type(transport).__name__}: it has no {name}()"
+                )
+        native = self._open(self, cast("asyncio.Transport", transport))
         if native is None:
             self._closed = True
             self.data_received = self._ignore  # type: ignore[method-assign]
