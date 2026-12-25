@@ -158,16 +158,27 @@ def closing_server() -> Iterator[int]:
             s.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
             s.recv(1)
 
+    over = threading.Event()
+
     def accept() -> None:
-        with contextlib.suppress(OSError):
-            while True:
-                threading.Thread(target=handle, args=(listener.accept()[0],), daemon=True).start()
+        while True:
+            conn, _ = listener.accept()
+            if over.is_set():
+                conn.close()
+                return
+            threading.Thread(target=handle, args=(conn,), daemon=True).start()
 
     with socket.create_server(("127.0.0.1", 0)) as listener:
-        threading.Thread(target=accept, daemon=True).start()
-        yield listener.getsockname()[1]
-        with contextlib.suppress(OSError):  # wakes accept() on Linux; macOS refuses it and close() does
-            listener.shutdown(socket.SHUT_RDWR)
+        accepting = threading.Thread(target=accept, daemon=True)
+        accepting.start()
+        try:
+            yield listener.getsockname()[1]
+        finally:
+            # The thread ends before the listener closes, or its accept() could take a connection of the next
+            # test, whose listener may have the same descriptor (seen with musl, which calls the system twice).
+            over.set()
+            socket.create_connection(listener.getsockname(), timeout=5).close()
+            accepting.join(5)
 
 
 async def test_streamed_body_survives_a_closing_keepalive_connection() -> None:

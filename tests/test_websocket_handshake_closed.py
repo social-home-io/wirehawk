@@ -32,7 +32,7 @@ class Upstream:
             conn, _ = self.listener.accept()
             with conn:
                 head = b""
-                while b"\r\n\r\n" not in head:
+                while b"\r\n\r\n" not in head and not self.over:
                     head += conn.recv(4096)
                 self.asked.set()
                 conn.settimeout(0.02)
@@ -60,10 +60,12 @@ def upstream() -> Iterator[Upstream]:
     up = Upstream()
     yield up
     up.over = True
-    with contextlib.suppress(OSError):  # wakes accept()
-        up.listener.shutdown(socket.SHUT_RDWR)
-    up.listener.close()
+    # Wakes accept(). The thread ends before the listener closes, or it could take a connection of the next test,
+    # whose listener may have the same descriptor (musl's accept() may call the system twice).
+    with contextlib.suppress(OSError):
+        socket.create_connection(("127.0.0.1", up.port), timeout=5).close()
     up.thread.join(5)
+    up.listener.close()
 
 
 #: Far longer than a test may take: the close ends the handshake, not a timeout.
