@@ -49,7 +49,7 @@ The profile can't know your proxies, users or sites, so it doesn't guess:
 | [Signed links](signed-routes) | No route needs one | `signed=links` on a route |
 | [CORS](cors.md) | No other origin can read responses | `Application(cors=...)` |
 | [Unix domain sockets](unix-listeners) | None is opened; one you start is owner-only (`0o600`) | `start_unix_listener()`, `request.listener` |
-| [Adopted connections](adopted-listeners) | None is taken; the address you declare for one is believed | `start_adopted_listener()`, `adopt_connection(..., remote_address=...)` |
+| [Adopted connections](adopted-listeners) and [streams](adopted-streams) | None is taken; the address you declare for one is believed | `start_adopted_listener()`, `adopt_connection(..., remote_address=...)`, `adopt_stream(..., remote_address=...)` |
 | [Login limits and bans](login-protection) | **Guesses are not limited** | `Application(login_protection=LoginProtection(...))` with [`identify`](limiting-guesses) or `request.login_attempt()` |
 | [Cancelling on disconnect](client-disconnects) | A handler runs to its end after its client left | `client_disconnect=ClientDisconnect.CANCEL`, once the handlers shield the steps they must finish |
 | [Logins by WebSocket message](websocket-login) | A stranger may send messages up to `websocket.max_message_size`, for as long as it likes | A deadline and a small `max_message_size` in the handler, `ws.set_max_message_size()` after the login |
@@ -91,9 +91,11 @@ the profile applies to their requests too. If local callers should skip one, dec
 that in your application by `request.listener`, never by a header.
 
 The profile has no setting for [adopted listeners](adopted-listeners) either: whether
-your application hands sockets to the server, and which, depends on the deployment.
-Every check of the profile applies to their requests, and the 100-connection limit
-per client counts them by the address that `adopt_connection()` is told. That address
+your application hands sockets or [streams](adopted-streams) to the server, and which,
+depends on the deployment. Every check of the profile applies to their requests, and
+the 100-connection limit per client counts them by the address that
+`adopt_connection()` or `adopt_stream()` is told. A stream adds no setting and no
+trust of its own: it differs from an adopted socket only in how the bytes travel. That address
 also is what `request.client_ip`, `networks`, `trusted_proxies`, rate limits and bans
 see, and wirehawk cannot verify it: the code that hands over a socket vouches for
 it. Declare the address that the component which accepted the client reports, and

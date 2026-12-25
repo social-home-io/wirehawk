@@ -177,6 +177,32 @@ to cover registration would first require a way to undo partial changes to
 connection IDs, the listener's connection table, the handshake count and the
 server registry.
 
+### Loops that an event loop serves
+
+The connections of an [async adopted stream](adopted-streams) live on an
+`IoThread` without a thread of its own (`Engine::add_manual()`): the event
+loop's thread serves it between `enter()` and `leave()`, inside the stream's
+callbacks, and nothing else ever runs its tasks or timers. Three rules follow
+for code on the server side:
+
+- Use `wh::Timer`, never `asio::steady_timer`, and `IoThread::submit()`, never
+  `asio::post()` on `io.context()`. A loop of this kind does not run its
+  `io_context`: it keeps the waiting timer handlers itself, runs those that
+  are due in `pump()` and destroys the rest when it stops. On an I/O thread
+  `wh::Timer` is an `asio::steady_timer` behind one branch.
+- A connection there has no socket. `Transport::socket()` of a
+  `MemoryTransport` is one that was never opened, so every socket call fails
+  with `bad_descriptor`; ask `Transport::is_memory()` before a path that
+  needs a descriptor (`sendfile`).
+- The loop can end before the server does, when its event loop is closed.
+  Whoever serves it loses its connections first, then calls
+  `ServerCore::forsake()` for those that wait for a handler, then
+  `IoThread::stop()`. A stopped loop drops its tasks, its timer handlers and
+  the callbacks of its transports (`IoThread::park()`), with what they hold.
+
+`core/tests/native/test_memory_stream.cpp` covers these; the `sanitizers` job runs it
+under ASan and UBSan.
+
 ### Terminal halt at interpreter exit
 
 During normal shutdown, `Server::stop()` keeps the I/O loops running while

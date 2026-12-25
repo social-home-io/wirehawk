@@ -317,7 +317,7 @@ request then has that very object as its listener and `::` as its address.
 Without it, the listener is the one for TCP and QUIC. Both functions take it.
 For an [adopted listener](adopted-listeners), pass
 `listener=Listener(kind=ListenerKind.ADOPTED, name="cloud")` and the address that
-`adopt_connection()` would be told as `remote=`.
+`adopt_connection()` or `adopt_stream()` would be told as `remote=`.
 
 For code that asks whether its client left, pass `disconnected=True`:
 [`request.disconnected`](client-disconnects) is then `True` from the start. A
