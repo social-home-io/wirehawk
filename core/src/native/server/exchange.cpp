@@ -1,6 +1,7 @@
 #include "server/exchange.hpp"
 
 #include "net/deadline.hpp"
+#include "server/file_pump.hpp"
 #include "server/file_send.hpp"
 
 namespace wh {
@@ -65,8 +66,14 @@ void Exchange::respond_file(int status, Headers headers, std::shared_ptr<FileBod
   });
 }
 
-void Exchange::do_respond_file(int, Headers, std::shared_ptr<FileBody>, DoneCb done) {
-  if (done) done(Error::make(ErrorKind::invalid, "this connection cannot send files directly"));
+void Exchange::do_respond_file(int status, Headers headers, std::shared_ptr<FileBody> file, DoneCb done) {
+  pump_file(shared_from_this(), file_workers(), status, std::move(headers), std::move(file), std::move(done));
+}
+
+void Exchange::run_on_io(std::function<void()> f) {
+  on_io([f = std::move(f)](bool live) {
+    if (live) f();
+  });
 }
 
 void Exchange::abort(bool connection) {

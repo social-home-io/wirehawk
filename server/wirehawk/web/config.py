@@ -371,7 +371,7 @@ class ExecutionConfig:
     mode: ExecutionMode = ExecutionMode.AUTO
     io_threads: int = 0  # native I/O threads; 0 = min(4, cpu count)
     handler_threads: int = 0  # sync-handler threads; 0 = min(32, cpu + 4)
-    file_threads: int = 4  # native threads sending files (plaintext HTTP/1.x), started on demand
+    file_threads: int = 4  # native threads reading and sending files, started on demand
     loop_factory: Callable[[], asyncio.AbstractEventLoop] | None = None  # e.g. uvloop.new_event_loop
 
     def __post_init__(self) -> None:

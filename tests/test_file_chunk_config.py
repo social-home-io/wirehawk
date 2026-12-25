@@ -41,7 +41,7 @@ def test_server_chunk_size(serve, tmp_path, mode, monkeypatch):
         reads.append(size)
         return await async_read(self, size)
 
-    # Plaintext HTTP/1.1 connections send files natively: follow the path of the others.
+    # Connections send files natively: follow the path of a response with another framing.
     monkeypatch.setattr(AsyncChannel, "can_send_file", False)
     monkeypatch.setattr(SyncChannel, "can_send_file", False)
     monkeypatch.setattr(_files.SyncFileReader, "read", track_sync)

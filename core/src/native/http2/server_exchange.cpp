@@ -39,6 +39,8 @@ void H2Exchange::do_abort(bool connection) {
   if (connection) impl->abort_connection();
 }
 
+std::shared_ptr<FileWorkers> H2Exchange::file_workers() const { return impl_->core->file_workers; }
+
 void H2Exchange::do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) {
   auto keep = owner_;
   impl_->accept_websocket(std::static_pointer_cast<H2Exchange>(shared_from_this()), std::move(headers), opts,

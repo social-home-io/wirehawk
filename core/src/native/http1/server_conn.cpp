@@ -793,7 +793,6 @@ void H1ServerConn::send_file(H1Exchange* ex, int status, Headers headers, std::s
   auto fail = [&](Error e) {
     if (done) done(std::move(e));
   };
-  if (!can_send_file()) return fail(Error::make(ErrorKind::invalid, "this connection cannot send files directly"));
   // asio passes MSG_DONTWAIT and may leave the socket itself blocking.
   asio::error_code ec;
   t_->socket().native_non_blocking(true, ec);
@@ -972,7 +971,10 @@ void H1ServerConn::on_output(const Error& err) {
   write_deadline_.clear();  // re-armed by flush() if more output is queued
   auto done_items = std::move(inflight_);
   inflight_.clear();
-  for (auto& it : done_items) unwritten_bytes_ -= it.size();
+  for (auto& it : done_items) {
+    unwritten_bytes_ -= it.size();
+    it.body = {};  // before the callbacks: they may write again, with the same memory
+  }
   size_t finished = 0;
   for (auto& it : done_items) {
     if (it.done) it.done(err);

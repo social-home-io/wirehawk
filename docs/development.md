@@ -62,10 +62,14 @@ CPU time. This isolates the system call from Wirehawk's HTTP stack.
 
 Run `python benchmarks/file_send.py` to measure `FileResponse` over plaintext
 HTTP/1.1 with the server in its own process: sent with `sendfile()` on the
-file threads, and streamed as over TLS. It reports throughput and server
+file threads, and streamed through Python. It reports throughput and server
 CPU time for a cached 32 MiB file with one and eight clients.
 
-CI runs both on macOS with Python 3.14. Rates are informational and have no
+Run `python benchmarks/static_files_tls.py` to measure static files of 300 KiB to
+10 MiB over plain HTTP/1.1, and over TLS with HTTP/1.1, HTTP/2 and HTTP/3. Pass the
+interpreters of other builds to compare them. It needs Linux and the `openssl` command.
+
+CI runs the first two on macOS with Python 3.14. Rates are informational and have no
 pass threshold.
 
 ## Signed route benchmark

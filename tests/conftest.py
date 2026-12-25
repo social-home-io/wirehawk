@@ -187,12 +187,15 @@ def serve() -> ServeFn:
         mode: ExecutionMode = ExecutionMode.AUTO,
         handler_threads: int = 0,
         io_threads: int = 0,
+        file_threads: int = 4,
         **config: object,
     ) -> ServerThread:
         base = replace(
             app.config,
             listen=(ListenConfig(host="127.0.0.1", port=0, tls=tls, http3=http3),),
-            execution=ExecutionConfig(mode=mode, handler_threads=handler_threads, io_threads=io_threads),
+            execution=ExecutionConfig(
+                mode=mode, handler_threads=handler_threads, io_threads=io_threads, file_threads=file_threads
+            ),
             **config,
         )
         return ServerThread(app, base)

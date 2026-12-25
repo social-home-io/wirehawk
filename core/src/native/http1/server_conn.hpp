@@ -34,6 +34,7 @@ class H1ServerConn final : public ServerConnection,
   void send_chunk(H1Exchange* ex, Payload chunk, Exchange::DoneCb done);
   void send_file(H1Exchange* ex, int status, Headers headers, std::shared_ptr<FileBody> file, Exchange::DoneCb done);
   bool can_send_file() const noexcept { return FileBody::supported() && !tls_; }
+  const std::shared_ptr<FileWorkers>& file_workers() const noexcept { return core_->file_workers; }
   // Close the connection unless the file was sent completely.
   void abort_file(const std::weak_ptr<FileBody>& file);
   void send_end(H1Exchange* ex, Headers trailers, Exchange::DoneCb done);
@@ -165,12 +166,11 @@ class H1ServerConn final : public ServerConnection,
 class H1Exchange final : public Exchange {
  public:
   H1Exchange(IoThread& io, std::weak_ptr<Engine> engine, std::shared_ptr<H1ServerConn> conn)
-      : Exchange(io, std::move(engine)), conn_(std::move(conn)), can_send_file_(conn_->can_send_file()) {}
+      : Exchange(io, std::move(engine)), conn_(std::move(conn)) {}
 
   const char* http_version() const noexcept override { return head.version_minor == 0 ? "1.0" : "1.1"; }
   bool attached() const noexcept override { return conn_ != nullptr; }
   void detach() { conn_.reset(); }
-  bool can_send_file() const noexcept override { return can_send_file_; }
 
  protected:
   // The connection may release this exchange (and its last owner) while a
@@ -199,8 +199,12 @@ class H1Exchange final : public Exchange {
     auto c = conn_;
     file_ = file;
     file_conn_ = c;
-    c->send_file(this, status, std::move(headers), std::move(file), std::move(done));
+    if (c->can_send_file())
+      c->send_file(this, status, std::move(headers), std::move(file), std::move(done));
+    else
+      Exchange::do_respond_file(status, std::move(headers), std::move(file), std::move(done));
   }
+  std::shared_ptr<FileWorkers> file_workers() const override { return conn_->file_workers(); }
   void do_abort_detached() override {
     if (auto c = file_conn_.lock()) c->abort_file(file_);
   }
@@ -223,8 +227,7 @@ class H1Exchange final : public Exchange {
 
  private:
   std::shared_ptr<H1ServerConn> conn_;
-  const bool can_send_file_;
-  // The file this exchange sends; it outlives the attachment (see send_file).
+  // The file this exchange sends, with sendfile() or in parts. It outlives the attachment (see send_file).
   std::weak_ptr<FileBody> file_;
   std::weak_ptr<H1ServerConn> file_conn_;
 };
