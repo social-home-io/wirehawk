@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import enum
 import weakref
 from collections.abc import Sequence
 from concurrent.futures import Future
@@ -14,7 +15,7 @@ from wirehawk.exceptions import ConnectionClosedError, ReadTimeout, WirehawkErro
 
 from .context import RequestScope
 
-__all__ = ["AsyncChannel", "SyncChannel"]
+__all__ = ["AsyncChannel", "Cancellable", "Loss", "SyncChannel"]
 
 HeaderList = Sequence[tuple[str, str]]
 
@@ -54,6 +55,66 @@ def _read_failed(channel: AsyncChannel | SyncChannel, exc: BaseException) -> Non
         channel.body_timeout = weakref.ref(exc)
 
 
+class Loss(enum.StrEnum):
+    """Why a request lost its connection or stream before its response was handed over.
+
+    The values are what the engine reports (``_core.Exchange.loss``), and the
+    text for the log and for the handler's error.
+    """
+
+    #: The connection or stream ended, and nothing says who ended it.
+    CLOSED = "connection closed"
+    #: The client closed or reset it, or stopped sending (an HTTP/1.1 half-close).
+    CLIENT = "client disconnected"
+    #: The client took none of the response for its write timeout: the server closed.
+    WRITE_TIMEOUT = "response write timeout"
+    #: The server closed the connection because its listener stops.
+    STOPPED = "listener stopped"
+
+    # Only ``CLIENT`` is the client's leaving. After every other loss the reads and writes of the
+    # request keep their own errors (see ``AsyncChannel._ended``).
+
+
+class Cancellable:
+    """The tasks of ``async def`` handlers that are cancelled when their request loses its connection.
+
+    Apart from the dispatcher, so that the engine's hook can hold it.
+    """
+
+    __slots__ = ("ended", "stopping", "tasks")
+
+    def __init__(self) -> None:
+        #: By exchange: the handlers that did not finish at once, until their exchange is over.
+        self.tasks: dict[_core.Exchange, asyncio.Task[None]] = {}
+        #: The tasks cancelled because not the client ended their exchange (rare): a read or write of
+        #: the exchange that such a task awaits fails by itself instead (:meth:`AsyncChannel._ended`).
+        self.ended: dict[_core.Exchange, asyncio.Task[None]] = {}
+        #: The server stops: it gives the handlers its grace period, then closes their connections and
+        #: cancels them itself. A cancellation from here as well would be a second one, in their cleanup.
+        self.stopping = False
+
+    def gone(self, ex: _core.Exchange) -> None:
+        """``ex`` lost its connection (on the loop): cancel the task that still owes it the response, once.
+
+        The cancellation names the cause, as the log does.
+        """
+        if self.stopping:
+            return
+        task = self.tasks.pop(ex, None)
+        if task is None:
+            return
+        loss = Loss(ex.loss)
+        if loss is not Loss.CLIENT:
+            self.ended[ex] = task
+        task.cancel(loss.value)
+
+    def forget(self, ex: _core.Exchange) -> None:
+        """The exchange is over: its task is no longer cancelled for it."""
+        self.tasks.pop(ex, None)
+        if self.ended:
+            self.ended.pop(ex, None)
+
+
 class AsyncChannel:
     """Exchange operations completing on the event loop.
 
@@ -80,6 +141,7 @@ class AsyncChannel:
         "released",
         "response",
         "scope",
+        "watched",
     )
 
     is_async = True
@@ -106,6 +168,9 @@ class AsyncChannel:
         self.prepare_state: tuple[Any, int] | None = None
         #: The response whose head was sent (see response.py): the access log reports it.
         self.response: Any = None
+        #: Where the dispatcher keeps this exchange's task, to cancel it if the client goes away
+        #: (``ClientDisconnect.CANCEL``); None: it doesn't.
+        self.watched: Cancellable | None = None
 
     @property
     def exchange(self) -> _core.Exchange:
@@ -115,6 +180,46 @@ class AsyncChannel:
     def started(self) -> bool:
         """A response head was (or is being) sent. Not if it was refused as invalid: an error page can follow."""
         return self._ex.response_claimed
+
+    def _ended(self) -> bool:
+        """For the ``except CancelledError`` of a read or write: whether its own error is to be raised instead.
+
+        It is if the caller is the handler's task, cancelled because the
+        request lost its connection to something else than its client leaving
+        (the server's write timeout, a limit, a stopped listener: every
+        :class:`Loss` but ``CLIENT``), and cancelled by nobody else. Such an
+        end fails the reads and writes of the exchange with errors that name
+        it: a handler that awaits one gets that error, as it does without
+        ``ClientDisconnect.CANCEL``, and no ``CancelledError`` in its place.
+        The cancellation is taken back then. A handler that awaits anything
+        else stays cancelled.
+        """
+        watch = self.watched
+        if watch is None or not watch.ended:
+            return False
+        task = asyncio.current_task()
+        if task is None or watch.ended.get(self._ex) is not task or task.cancelling() != 1:
+            return False  # a wait in another task, or somebody else cancelled as well
+        del watch.ended[self._ex]
+        task.uncancel()
+        return True
+
+    def _fails_itself(self, fut: asyncio.Future[Any]) -> None:
+        """For the ``except CancelledError`` of a write that awaited ``fut``: raise its own error (see :meth:`_ended`).
+
+        That is the error the write got, if it came before the cancellation.
+        Otherwise the cancellation took the future, and with it the error that
+        was on its way: the same kind of error, with the cause as its text.
+        """
+        if not self._ended():
+            return
+        error = fut.exception() if fut.done() and not fut.cancelled() else None
+        if error is None:
+            error = ConnectionClosedError(self._ex.loss)
+        try:
+            raise error
+        finally:
+            del error  # its traceback holds this frame
 
     def respond(self, status: int, headers: HeaderList, body: Any, write_timeout: float | None = None) -> None:
         """Send a complete response (fire-and-forget; errors surface as aborted connections)."""
@@ -137,7 +242,14 @@ class AsyncChannel:
         # chunk the native read delivers; the next read() picks it up.
         self._reading = True
         try:
-            chunk = await wait_kept(fut)
+            try:
+                chunk = await wait_kept(fut)
+            except asyncio.CancelledError:
+                if fut.cancelled() or not self._ended():
+                    raise
+                # The exchange is gone, which ends the native read as well: with its own error,
+                # or with what had arrived.
+                chunk = await wait_kept(fut)
         except asyncio.CancelledError:
             # The caller was cancelled; a chunk delivered in the same loop
             # iteration reached no one, so it stays for the next read().
@@ -159,7 +271,11 @@ class AsyncChannel:
         if not self._ex.start_response(status, headers, self._native, fut, write_timeout):
             return False
         try:
-            await fut
+            try:
+                await fut
+            except asyncio.CancelledError:
+                self._fails_itself(fut)
+                raise
         except ConnectionClosedError as exc:
             _lost(self, exc)
             if self._ex.version == "2":
@@ -173,7 +289,11 @@ class AsyncChannel:
         fut: asyncio.Future[None] = self._loop.create_future()
         self._ex.write(data, self._native, fut)
         try:
-            await fut
+            try:
+                await fut
+            except asyncio.CancelledError:
+                self._fails_itself(fut)
+                raise
         except ConnectionClosedError as exc:
             _lost(self, exc)
             raise
@@ -236,7 +356,11 @@ class AsyncChannel:
         fut: asyncio.Future[None] = self._loop.create_future()
         self._ex.finish(trailers or [], self._native, fut)
         try:
-            await fut
+            try:
+                await fut
+            except asyncio.CancelledError:
+                self._fails_itself(fut)
+                raise
         except ConnectionClosedError as exc:
             _lost(self, exc)
             raise
@@ -276,6 +400,8 @@ class SyncChannel:
     )
 
     is_async = False
+    #: Only the task of an async request is cancelled when the client goes away (see AsyncChannel).
+    watched: None = None
 
     def __init__(self, ex: _core.Exchange, parent: AsyncChannel | None = None) -> None:
         self._ex = ex

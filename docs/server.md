@@ -379,9 +379,11 @@ after their own timeout. A response that the server has already handed to the
 stalled connection still arrives if the client reads again, but is logged as
 `aborted`.
 
-For the handler, a write timeout is a lost client: its next write raises
-`ConnectionClosedError`, and if it lets that pass, the request is logged as
-aborted, without a traceback.
+For the handler, a write timeout is a lost client: its write raises
+`ConnectionClosedError` with the message `response write timeout`, and if it
+lets that pass, the request is logged as aborted, without a traceback: one
+DEBUG line, `Aborted GET /videos/{name}: response write timeout`. That holds
+with [`ClientDisconnect.CANCEL`](client-disconnects) as well.
 
 Bodies up to `ServerLimits.inline_body_limit` with a declared length are
 received before the route is known: the server's `body_read` applies to them,
@@ -675,7 +677,9 @@ was accepted just before the stop. None of them stays until
 `ServerTimeouts.request_header` is over. It returns when they are gone. Lifecycle hooks do not run: they belong to the server. Calling
 it again, or after `stop()`, does nothing. A handler that came in on the
 listener may stop it, but waits for its own request then: it gets the whole
-`grace` and loses its connection.
+`grace` and loses its connection. With
+[`ClientDisconnect.CANCEL`](client-disconnects) it is cancelled at that moment
+(`listener stopped`), and the listener stops all the same.
 In an async handler, use `await server.stop_unix_listener(...)` with an
 `AsyncServer`. The blocking `SyncServer` method can stall the event loop for
 the entire grace period.
@@ -1681,19 +1685,215 @@ half-closes the socket and drains unread input for up to two seconds or
 up to `shutdown_grace` to finish. Once the final frames are written, the
 server drains only queued input without waiting for the peer to close.
 
+(client-disconnects)=
 ## Client disconnects
 
-A client that disconnects does not cancel its handler (aiohttp's
-`handler_cancellation=False`): when an HTTP/1.1 or HTTP/2 connection closes
-or an HTTP/2 stream is reset, an `async def` handler keeps running (it gets
-no `CancelledError`) and a `def` handler is not interrupted. Both run to
+By default a client that disconnects does not cancel its handler (aiohttp's
+`handler_cancellation=False`): when a connection closes or an HTTP/2 or HTTP/3
+stream is reset, an `async def` handler keeps running (it gets no
+`CancelledError`) and a `def` handler is not interrupted. Both run to
 completion and their response is discarded; only server shutdown cancels
-handlers. ([`ProxyResponse`](proxying.md) does stop asking the other server.) There is no disconnect event: a handler notices when writing a
-streamed response (`AsyncStreamResponse.write()` or `SyncStreamResponse.write()`) or reading
-the request body raises `ConnectionClosedError`. The handler need not catch it:
-it isn't [logged as an error](error-log). A generator or async generator passed as
+handlers. ([`ProxyResponse`](proxying.md) does stop asking the other server.)
+Writing a streamed response (`AsyncStreamResponse.write()` or
+`SyncStreamResponse.write()`) or reading the request body raises
+`ConnectionClosedError` then. The handler need not catch it: it isn't
+[logged as an error](error-log). A generator or async generator passed as
 `StreamResponse(content=...)` stops at the first failed write and is closed
 right away, so its `finally` blocks run.
+
+A handler that waits for something else, such as a long poll, a camera stream
+between two frames or a request to another server, writes nothing and so
+notices nothing. There are two ways to tell it. Both work in every execution
+mode and over HTTP/1.1, HTTP/2 and HTTP/3, with and without TLS.
+
+### Asking: `request.disconnected`
+
+`request.disconnected` is `True` once the client went away while the handler
+still owed the response. It is a property of `Request`, the same for
+`AsyncRequest` and `SyncRequest`, and it never blocks, so a `def` handler, which
+cannot be cancelled, polls it between two steps:
+
+```python
+import queue
+
+from wirehawk.web import Application, Response, SyncRequest, json_response
+
+app = Application()
+updates: queue.Queue[dict[str, object]] = queue.Queue()
+
+
+@app.get("/updates")
+def next_update(request: SyncRequest) -> Response:
+    while not request.disconnected:
+        try:
+            return json_response(updates.get(timeout=1))
+        except queue.Empty:
+            pass
+    return Response(status=204)  # discarded: nobody is left to read it
+```
+
+An `async def` handler reads the same property (`if request.disconnected:`).
+There is no method that waits for the disconnect: an `async def` handler that
+wants to stop at once is better cancelled (below), and a `def` handler can't
+wait for two things at a time anyway.
+
+- A request is watched from the first time the property is read, so that
+  read answers `False` even if the client is already gone. Ask again, as the
+  loop above does. A request that never asks costs nothing. (With
+  `ClientDisconnect.CANCEL` in `AUTO` mode every request is watched from the
+  start, those of `def` handlers too.)
+- It stays `False` once the complete response was handed over (a `Response`
+  returned, `write_eof()` called, a `FileResponse` or `ProxyResponse` begun),
+  after `request.abort()`, and after a WebSocket was accepted: the
+  [WebSocket](websockets.md) reports its own end. What happens to the connection
+  after that is no news.
+- When the server itself ends the connection or stream of an unanswered
+  request (at the end of `shutdown_grace`, after a write timeout), it is `True`
+  as well: nobody is left to answer. The property does not say why; the
+  failed read or write of the request does.
+
+### Cancelling: `ClientDisconnect.CANCEL`
+
+```python
+from wirehawk.web import Application, ClientDisconnect, ServerConfig
+
+app = Application(config=ServerConfig(client_disconnect=ClientDisconnect.CANCEL))
+```
+
+With `client_disconnect=ClientDisconnect.CANCEL` (aiohttp's
+`handler_cancellation=True`) the task of an `async def` handler is cancelled
+when its client goes away: the handler gets `asyncio.CancelledError` at the
+`await` where it waits, and so do the middlewares around it. `finally` blocks
+and `async with` exits run, as they do for any cancelled task. The default is
+`ClientDisconnect.CONTINUE`. The setting is for the whole server; there is none
+per route. To keep one handler running, shield its work (below).
+
+```python
+@app.get("/camera/{name}")
+async def snapshot(request: AsyncRequest) -> Response:
+    async with camera(request.match_info["name"]) as cam:  # released when the client leaves
+        return Response(body=await cam.next_frame(), content_type="image/jpeg")
+```
+
+- **`def` handlers are never cancelled**, in `AUTO` and in `THREADED` mode: a
+  thread can't be interrupted. The setting is allowed with them, so an
+  application may have both kinds, and it changes nothing in `THREADED` mode.
+  The async middlewares around a `def` handler are not cancelled either, since
+  their cleanup would run while the handler still works. Use
+  `request.disconnected` there. Code that a server runs in a thread for an
+  `async def` handler, such as a blocking `verify` of a login, finishes in its
+  thread; the handler then doesn't start.
+- **Once.** A handler that catches the `CancelledError` and goes on is not
+  cancelled again. What it returns is discarded, without an error in the log.
+- **Only the request's task.** Tasks that the handler started with
+  `asyncio.create_task()` go on. Tasks it waits for, as in `asyncio.gather()` or
+  a `TaskGroup`, are cancelled with it, as asyncio does.
+- **Not after the response.** A handler that goes on working after
+  `write_eof()`, or after a WebSocket was accepted, is left alone. A handler
+  that waits before it accepts a WebSocket is cancelled.
+- **Streams stop between two writes.** A handler that writes an
+  `AsyncStreamResponse`, and an async generator behind `StreamResponse(content=...)`
+  or `EventSourceResponse`, are cancelled where they wait for the next item,
+  not only when the next write fails. A `FileResponse` and a `ProxyResponse`
+  end by their own failed write as before.
+- **Watched by the engine.** It watches every request from the moment it hands
+  it to Python, and Python hears of a client only if it really leaves. A handler
+  that answers without waiting is not even registered for cancellation
+  ([measured](disconnect-cost)).
+- **In the logs:** one DEBUG line on `wirehawk.web`, `Cancelled GET /camera/{name}:
+  client disconnected`, and `aborted` in the access log. The `CancelledError`
+  carries the same message, `client disconnected`. Both name the cause, which
+  need not be the client (see the table below). A handler that
+  [shutdown](shutdown-in-containers) cancels gets neither the line nor the
+  message.
+- **While the server stops,** only the shutdown cancels: a handler whose client
+  leaves during `shutdown_grace` runs until the grace ends and is cancelled
+  then, once, like every handler that is still running. Its cleanup is not
+  interrupted by a second cancellation when the server closes the connection.
+- **What the server ends itself** leaves the handler nobody to answer either,
+  so it is cancelled as well. The line and the message then say what happened,
+  not that the client left:
+
+  | Line and message | What happened |
+  | --- | --- |
+  | `client disconnected` | The client closed or reset the connection or the stream, or stopped sending ([below](what-counts)). |
+  | `response write timeout` | The client took none of the response for its [write timeout](#timeouts), and the server closed the connection or reset the stream. |
+  | `listener stopped` | `stop_unix_listener()` or `stop_adopted_listener()` closed the connection when its grace was over. A handler that stops its own listener is cancelled then, too; the listener stops all the same. |
+  | `connection closed` | The connection or stream ended and nothing says that the client ended it: the server reset an HTTP/2 stream (a request body over its limit after the response began, a response head it can't send), or closed the connection for a protocol error. |
+
+- **Errors of the server's doing stay errors.** Unless the client left, a read
+  or write of the request that the handler awaits at that moment raises its own
+  error, exactly as without `CANCEL`, and no `CancelledError` takes its place:
+  `ConnectionClosedError` (`response write timeout`) from the write that the
+  client did not take, `HTTPRequestEntityTooLarge` from the read of a body over
+  its limit. The log then has the line it has without `CANCEL`, such as
+  `Aborted GET /videos/{name}: response write timeout`. Only a handler that
+  awaits something else is cancelled, with the cause as the message. With a
+  write timeout on HTTP/1.1 that is a handler whose write runs in another task;
+  on HTTP/2 and HTTP/3 also one whose connection stalled on another stream. A
+  handler that catches such an error and goes on is not cancelled afterwards.
+- **The [body read timeout](#timeouts) cancels nobody.** It does not end the
+  connection: the read raises `ReadTimeout`, and the handler answers or the
+  client gets the 408, as without `CANCEL`.
+
+:::{warning}
+A cancelled handler stops in the middle of whatever it awaited. If it has to
+finish a step that it began, such as the second of two writes that belong
+together, a payment or a message that must not be sent twice, protect that
+step. Anyone can disconnect at any moment, on purpose as well.
+
+```python
+@app.post("/orders")
+async def order(request: AsyncRequest) -> Response:
+    data = await request.json()
+    # Runs to its end even if the client leaves; this handler then gets CancelledError here.
+    receipt = await asyncio.shield(place_order(data))
+    return json_response(receipt)
+```
+
+`asyncio.shield()` keeps `place_order()` running, but nobody waits for it any
+more: keep a reference to its task or log its failure yourself if that matters.
+A database transaction opened with `async with` rolls back when it is cancelled,
+which is usually what you want. Handlers that ran under aiohttp without
+`handler_cancellation=True` have never been cancelled this way before.
+:::
+
+(what-counts)=
+### What counts as a disconnect
+
+| | Reported when |
+| --- | --- |
+| HTTP/1.1 | The client closes or resets the connection, **or closes only its sending side** (a TCP half-close, or a TLS `close_notify`), as in aiohttp. A response the handler still returns is sent to a client that only half-closed. |
+| HTTP/2 | The client resets the stream (`RST_STREAM`), or the connection ends. Other streams of the connection go on. |
+| HTTP/3 | The client resets the request stream, or the connection ends (closed, or idle for `HTTP3Config.idle_timeout`). |
+
+HTTP/1.1 has no message for "I left": the server learns it by reading from the
+connection, and it only reads what it may use. So a close is **not** seen
+before the next write or read
+
+- while the request body is being uploaded and more of it waits for the
+  handler than `ServerLimits.body_high_water` (the server then stops reading,
+  to hold the client back), or the body was refused as too large. A body that
+  the handler reads, or that has arrived completely, is no obstacle, nor is a
+  client that waits for `100 Continue`;
+- after the client sent more bytes behind the request (a pipelined request).
+  They wait for their turn, at most one read buffer of them, and nothing is
+  read behind them.
+
+A connection that breaks without a FIN or RST (a pulled cable, a dead NAT entry)
+shows only by its timeouts, in every HTTP version.
+
+(disconnect-cost)=
+### Cost
+
+With the default `CONTINUE`, and for requests that never read
+`request.disconnected`, nothing is added per request but one flag that the
+engine sets and one check when the request ends. Reading the property costs one
+message to the request's I/O thread, the first time. With `CANCEL` the engine
+watches each request without a message between threads (on HTTP/1.1 it starts
+the read that would otherwise start after the response), and a handler that
+waits is entered in one dictionary. [Performance](disconnect-performance) has
+the numbers and the command that measures them.
 
 If shutdown cancels a handler after `write_eof()` returns or a WebSocket
 closes, the access log keeps the response status or the WebSocket handshake

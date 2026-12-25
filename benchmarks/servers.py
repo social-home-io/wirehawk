@@ -4,6 +4,11 @@ impl: wirehawk-async | wirehawk-sync | wirehawk-threaded | aiohttp
 
 ``WH_UNIX=/run/bench.sock`` makes a wirehawk server listen on that Unix domain
 socket as well (one process), for ``client_bench.py --unix``.
+
+``WH_DISCONNECT=cancel`` sets ``ServerConfig(client_disconnect=ClientDisconnect.CANCEL)``.
+The ``/`` handler answers at once; ``/wait`` suspends once first (``wirehawk-async``) or
+reads ``request.disconnected`` (the others), which is what makes the server watch its
+client: ``PATHS="/ /wait" bash run_server_bench.sh`` measures both.
 """
 
 from __future__ import annotations
@@ -13,6 +18,8 @@ import sys
 
 
 def wirehawk(port: int, mode: str) -> None:
+    import asyncio
+
     from wirehawk.web import (
         AccessLogConfig,
         Application,
@@ -33,8 +40,14 @@ def wirehawk(port: int, mode: str) -> None:
         loop_factory = uvloop.new_event_loop
     except ImportError:
         pass
+    extra = {}
+    if os.environ.get("WH_DISCONNECT") == "cancel":
+        from wirehawk.web import ClientDisconnect
+
+        extra["client_disconnect"] = ClientDisconnect.CANCEL
     app = Application(
         config=ServerConfig(
+            **extra,
             listen=[ListenConfig(host="127.0.0.1", port=port)],
             execution=ExecutionConfig(
                 mode=exec_mode,
@@ -59,6 +72,11 @@ def wirehawk(port: int, mode: str) -> None:
         @app.post("/echo")
         async def echo(request):
             return Response(body=await request.read())
+
+        @app.get("/wait")
+        async def wait(request):
+            await asyncio.sleep(0)  # the task doesn't finish at once
+            return Response(text="Hello, World!")
     else:
 
         @app.get("/")
@@ -72,6 +90,11 @@ def wirehawk(port: int, mode: str) -> None:
         @app.post("/echo")
         def echo(request):
             return Response(body=request.read())
+
+        @app.get("/wait")
+        def wait(request):
+            # A version without the property answers like "/".
+            return Response(text="Gone" if getattr(request, "disconnected", False) else "Hello, World!")
 
     unix = os.environ.get("WH_UNIX")
     if not unix:

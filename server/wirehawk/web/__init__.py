@@ -11,6 +11,7 @@ from .app import Application
 from .auth import AuthConfig, AuthPolicy, CredentialSource, CredentialStatus, Identity, LoginCredentials, NetworkList
 from .config import (
     AccessLogConfig,
+    ClientDisconnect,
     CompressionConfig,
     ExecutionConfig,
     ExecutionMode,
@@ -92,6 +93,7 @@ __all__ = [
     "BodyReader",
     "BoundAddress",
     "ClientAuth",
+    "ClientDisconnect",
     "CompressionConfig",
     "CredentialSource",
     "CredentialStatus",

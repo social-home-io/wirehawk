@@ -67,6 +67,8 @@ and iterate with `for`. See [request bodies and state](requests.md).
 | `UnixSite(runner, path)` | `await server.start_unix_listener(UnixListenConfig(path=path))` on the started server | Returns the [`Listener`](unix-listeners) that `request.listener` is for its requests. The mode is `0o600` unless set; `stop_unix_listener()` stops it alone. Omit the awaits for sync. |
 | `loop.connect_accepted_socket(runner.server, sock)`, a custom transport for the server's protocol | `listener = await server.start_adopted_listener(AdoptedListenConfig(name=...))`, then `await server.adopt_connection(listener, sock, remote_address=ip)` | For connections that the application accepted or bridges itself, see [adopted connections](adopted-listeners). The server owns the socket once the call returns. The peer address is declared, not read from the socket, and TLS is ended by the server with `AdoptedListenConfig(tls=...)` in place of `ssl=`. There is no transport or protocol object to hold: an in-memory channel is bridged with a `socket.socketpair()`. Omit the awaits for sync. |
 | `TCPSite(runner, "::", port)` | `ListenConfig(host="::", port=port, ipv6_only=True)` | Without `ipv6_only`, `"::"` also takes IPv4 connections. For IPv6 and IPv4 use `host=""`, like `host=None` in aiohttp. |
+| `web.run_app(app, handler_cancellation=True)`, `AppRunner(app, handler_cancellation=True)` | `ServerConfig(client_disconnect=ClientDisconnect.CANCEL)` | Off by default in both. Cancels `async def` handlers; a `def` handler polls `request.disconnected`. A half-closed HTTP/1.1 connection counts as a disconnect in both. See [client disconnects](client-disconnects). |
+| `request.transport is None` to see whether the client left | `request.disconnected` | Both request forms; watched from the first read of the property. |
 | `OSError` when a port is taken | Same | `wirehawk.BindError` is an `OSError` with `errno` set. |
 | `app[key]`, `web.AppKey("db", Database)` | `app[key]`, `AppKey("db", Database)` | Reuse the same key object. `app.state` exposes the underlying mapping. |
 | `app.on_startup.append(open_db)` | Same | Hooks take the app and may be async or plain functions. |
@@ -277,5 +279,6 @@ middleware and the WebSocket handler unchanged in `AUTO` mode.
 - Keep the WebSocket handler alive while the connection is in use.
   Returning closes an open socket with code 1000. A returned HTTP response
   after the upgrade is ignored.
-- Check long-running handlers on disconnect. A client disconnect does
-  not cancel the handler. See [client disconnects](server.md).
+- Check long-running handlers on disconnect. As in aiohttp by default, a client
+  disconnect does not cancel the handler unless you ask for it. See
+  [client disconnects](client-disconnects).

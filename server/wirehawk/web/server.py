@@ -580,7 +580,13 @@ class Server:
             )
             workers = self._workers = _core.WorkerPool(threads)
             self._dispatcher = AsyncDispatcher(self.app, self._bridge, executor, workers)
-            native = _core.Server(self._engine(), self.config.to_native(), self._dispatcher, self._bridge.native)
+            native = _core.Server(
+                self._engine(),
+                self.config.to_native(),
+                self._dispatcher,
+                self._bridge.native,
+                on_disconnect=self._dispatcher.gone,
+            )
             self._listen(native)
             native.start()
         except BaseException:
@@ -612,6 +618,8 @@ class Server:
         grace = self.config.timeouts.shutdown_grace
         deadline = loop.time() + grace
         fut = loop.create_future()
+        if isinstance(self._dispatcher, AsyncDispatcher):
+            self._dispatcher.stopping()
         native.stop(grace, self._bridge.native, fut)  # closes the listeners now
         try:
             try:

@@ -99,6 +99,19 @@ def test_options(make) -> None:
 
 
 @pytest.mark.parametrize("make", [make_mocked_async_request, make_mocked_sync_request])
+def test_disconnected(make) -> None:
+    request = make("GET", "/")
+    assert request.disconnected is False
+    gone = make("GET", "/", disconnected=True)
+    assert gone.disconnected is True
+    gone.abort()  # nothing changes it: no connection is behind it
+    assert gone.disconnected is True and request.disconnected is False
+    assert isinstance(Request.disconnected, property)
+    with pytest.raises(TypeError, match="disconnected must be a bool, not str"):
+        make("GET", "/", disconnected="yes")
+
+
+@pytest.mark.parametrize("make", [make_mocked_async_request, make_mocked_sync_request])
 def test_listener(make) -> None:
     plain = make("GET", "/")
     assert plain.listener == Listener(kind=ListenerKind.IP)

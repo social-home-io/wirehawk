@@ -55,6 +55,7 @@ int cb_frame_recv(nghttp2_session*, const nghttp2_frame* f, void* ud) {
         if (SStream* s = impl->find(f->hd.stream_id)) impl->on_end_stream(s);
       break;
     case NGHTTP2_RST_STREAM:
+      if (SStream* s = impl->find(f->hd.stream_id); s && s->ex) s->ex->lost_to(Loss::client);
       impl->on_rst_received();
       break;
     default:
@@ -253,7 +254,7 @@ void Impl::on_read(const asio::error_code& ec, size_t n) {
   }
   if (closed) return;
   if (ec) {
-    close_now(h2_closed_error("connection closed by peer"));
+    close_now(h2_closed_error("connection closed by peer"), Loss::client);
     return;
   }
   feed(rbuf.get(), n);
@@ -316,11 +317,14 @@ void Impl::on_written(const asio::error_code& ec) {
   batch_write_timeout = 0;
   auto dones = batch.take_dones();
   batch.clear();
-  Error err = ec ? Error::make(ErrorKind::closed, "write failed: " + ec.message()) : Error{};
+  // The write that close_now() cut off for its timeout reports that, not "operation aborted".
+  Error err = !ec               ? Error{}
+              : closed_for_write_timeout ? Error::make(ErrorKind::closed, loss_text(Loss::write_timeout))
+                                : Error::make(ErrorKind::closed, "write failed: " + ec.message());
   for (auto& d : dones) d(err);
   if (closed) return;
   if (ec) {
-    close_now(err);
+    close_now(err, Loss::client);  // the socket took no more
     return;
   }
   if (streams.empty() && tick_armed) update_timer();  // idle from now on
@@ -345,7 +349,7 @@ void Impl::maybe_finish() {
   if (!nghttp2_session_want_read(ng) && !nghttp2_session_want_write(ng)) close_graceful();
 }
 
-void Impl::finish_streams(Error why) {
+void Impl::finish_streams(Error why, Loss loss) {
   auto ss = std::move(streams);
   streams.clear();
   std::vector<h2::DoneFn> dones;
@@ -354,6 +358,7 @@ void Impl::finish_streams(Error why) {
     if (s->head_done) dones.push_back(std::move(s->head_done));
     if (s->finish_done) dones.push_back(std::move(s->finish_done));
     if (auto ex = s->ex) {
+      ex->lost_to(loss);
       ex->release_body(why);
       ex->detach();
       defer_pump(ex);
@@ -365,15 +370,16 @@ void Impl::finish_streams(Error why) {
   }
 }
 
-void Impl::close_now(Error why) {
+void Impl::close_now(Error why, Loss loss) {
   if (lingering) {  // force_close() during the drain
     finish_linger();
     return;
   }
   if (closed) return;
   closed = true;
+  closed_for_write_timeout = loss == Loss::write_timeout;
   timer.cancel();
-  finish_streams(why);
+  finish_streams(why, loss);
   t->close();
   run_pending();
   remove_once();
@@ -383,7 +389,7 @@ void Impl::close_graceful() {
   if (closed) return;
   closed = true;
   timer.cancel();
-  finish_streams(h2_closed_error("connection closed"));
+  finish_streams(h2_closed_error("connection closed"), Loss::none);
   run_pending();
   lingering = true;
   linger_left = kLingerBytes;
@@ -459,7 +465,7 @@ void Impl::graceful_shutdown() {
   }
   if (closed) return;
   if (!ng) {
-    close_now(h2_closed_error("server shutdown"));
+    close_now(h2_closed_error("server shutdown"), Loss::stopped);
     return;
   }
   shutting = true;
@@ -506,6 +512,7 @@ void Impl::write_timed_out(SStream* s) {
   if (s->head_done) dones.push_back(std::exchange(s->head_done, {}));
   if (s->finish_done) dones.push_back(std::exchange(s->finish_done, {}));
   for (auto& d : dones) defer([d = std::move(d)] { d(Error::make(ErrorKind::closed, "response write timeout")); });
+  if (s->ex) s->ex->lost_to(Loss::write_timeout);
   stream_timeout(s, "response write timeout");
 }
 
@@ -517,7 +524,7 @@ void Impl::on_timer() {
   if (closed) return;
   auto now = Clock::now();
   if (writing && since(write_started, now) > stalled_write_limit()) {
-    close_now(Error::make(ErrorKind::closed, "response write timeout"));
+    close_now(Error::make(ErrorKind::closed, "response write timeout"), Loss::write_timeout);
     return;
   }
   if (writing) {
@@ -813,6 +820,6 @@ H2ServerSession::~H2ServerSession() = default;
 
 void H2ServerSession::start(std::string initial) { impl_->start(std::move(initial)); }
 void H2ServerSession::graceful_shutdown() { impl_->graceful_shutdown(); }
-void H2ServerSession::force_close() { impl_->close_now(h2_closed_error("server shutdown")); }
+void H2ServerSession::force_close() { impl_->close_now(h2_closed_error("server shutdown"), Loss::stopped); }
 
 }  // namespace wh

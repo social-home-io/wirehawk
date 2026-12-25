@@ -561,6 +561,7 @@ void H3ServerConn::on_stream_closed(int64_t sid, bool tx_error) {
   auto ex = it->second;
   streams_.erase(it);
   ex->closed = true;
+  if (!ex->aborted) ex->lost_to(Loss::client);  // not this side's doing: the client reset or stopped the stream
   release_body_credit(ex.get());  // unread request bytes must not keep connection credit
   if (!has_live_streams()) arm_idle();
   bool clean = !tx_error && ex->fin_read;
@@ -651,6 +652,7 @@ void H3ServerConn::on_stream_timer() {
                since(ex->last_in) > to.body_read) {
       expired.emplace_back(ex, "request body read timeout");  // inline body stopped arriving
     } else if (unsent && ex->write_timeout() > 0 && since(ex->last_out) > ex->write_timeout()) {
+      ex->lost_to(Loss::write_timeout);
       expired.emplace_back(ex, "response write timeout");  // peer stopped reading / acking
     }
   }
@@ -780,6 +782,7 @@ void H3ServerConn::force_close() {
     remove_from_core();
     return;
   }
+  for (auto& [sid, ex] : streams_) ex->lost_to(Loss::stopped);
   if (usable_state()) close_application(NGHTTP3_H3_NO_ERROR, "server shutting down");
   remove_from_core();
 }
@@ -792,7 +795,10 @@ void H3ServerConn::on_closed(const Error& err) {
   idle_.cancel();
   auto streams = std::move(streams_);
   streams_.clear();
-  for (auto& [sid, ex] : streams) finalize_stream(ex, false, err ? err : closed_error());
+  for (auto& [sid, ex] : streams) {
+    if (peer_closed()) ex->lost_to(Loss::client);
+    finalize_stream(ex, false, err ? err : closed_error());
+  }
   if (auto l = listener_.lock()) l->conn_gone(this);
   remove_from_core();
 }

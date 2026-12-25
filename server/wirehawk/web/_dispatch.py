@@ -20,12 +20,13 @@ from wirehawk.exceptions import ConnectionClosedError
 from wirehawk.json import default_codec
 from wirehawk.websocket import AsyncWebSocket, CloseCode, SyncWebSocket
 
-from ._channel import AsyncChannel, SyncChannel
+from ._channel import AsyncChannel, Cancellable, SyncChannel
 from ._error_log import ERROR_INTERVAL, _ErrorRateLimit
 from ._forwarded import forwarding_error, has_forwarding_headers, peer_ip, scan_client
 from ._prepare import HookCancelled, ResponsePrepare
 from .access_log import access_log_args
 from .auth import AuthConfig, AuthPolicy, CheckedNetworks, NetworkList
+from .config import ClientDisconnect
 from .context import call_with_request, enter_request, request_scope
 from .cors import cors_policy, requested_method
 from .exceptions import (
@@ -393,6 +394,16 @@ class AsyncDispatcher(_DispatchBase):
         #: Finds static files. These threads never take the GIL, so they don't compete with the event loop.
         self.files = _core.FileWorkers(app.config.execution.resolved_handler_threads)
         self.chain = self._build_chain()
+        #: The tasks to cancel when their client goes away. Empty unless
+        #: ``ServerConfig.client_disconnect`` is ``CANCEL``.
+        self.cancellable = Cancellable()
+        #: For the native server: how it reports a client that went away. None (one check per task that
+        #: waits): nobody is cancelled. It must not hold this dispatcher (see ``_core.DisconnectHook``).
+        self.gone = (
+            _core.DisconnectHook(bridge.native, self.cancellable.gone)
+            if self.config.client_disconnect is ClientDisconnect.CANCEL
+            else None
+        )
 
     def _build_chain(self) -> Callable[[AsyncRequest], Awaitable[Any]] | None:
         """Compose middlewares around the route handler; ``None`` when there are none (fast path)."""
@@ -506,6 +517,28 @@ class AsyncDispatcher(_DispatchBase):
         if not task.done():
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)
+            if self.gone is not None:
+                self._watch(request, task)
+
+    def _watch(self, request: AsyncRequest, task: asyncio.Task[None]) -> None:
+        """Have ``task`` cancelled if the client goes away before the response is handed over.
+
+        Only for an ``async def`` handler: a ``def`` handler behind async
+        middlewares goes on in its thread, and cancelling the middlewares
+        around it would run their cleanup while it still works.
+
+        The engine watches every exchange of this server since it dispatched
+        it, and reports through the queue that brought the exchange: not
+        before this ran.
+        """
+        route = request.match_info.route
+        if route is None or not route.is_async:
+            return
+        channel = request._channel
+        # Until _release(): an entry that stayed until the task is done would keep the exchange for
+        # one turn of the loop longer, and this thread would be the one to free it.
+        channel.watched = watch = self.cancellable
+        watch.tasks[channel.exchange] = task
 
     async def _run(self, request: AsyncRequest, handler: Callable[[AsyncRequest], Awaitable[Any]]) -> None:
         start = time.perf_counter()
@@ -530,6 +563,10 @@ class AsyncDispatcher(_DispatchBase):
                 response = channel.response
             elif ws is None or not ws.closed:
                 channel.abort()
+            if self.gone is not None and not self.cancellable.stopping and (why := channel.exchange.loss):
+                # Not an error of the handler's, and anyone can cause it: the client that left, or a
+                # timeout of the server's, which the line names. Shutdown cancels without this line.
+                log.debug("Cancelled %s %s: %s", request.method, _route_label(request), why)
             self.log_access(request, response, start)
             raise
         except Exception as exc:
@@ -624,6 +661,10 @@ class AsyncDispatcher(_DispatchBase):
         return (
             frame is not None and frame.f_code is AsyncDispatcher._run.__code__ and frame.f_locals.get("self") is self
         )
+
+    def stopping(self) -> None:
+        """The server begins to stop: from now on only the shutdown cancels handlers, once."""
+        self.cancellable.stopping = True
 
     async def drain(self, timeout: float) -> None:
         """Wait up to ``timeout`` seconds for the running handler tasks."""
@@ -783,6 +824,9 @@ def _release(request: Request) -> StreamResponse | None:
     channel.released = True
     channel.response = None
     channel.prepare_state = None
+    if channel.watched is not None:  # no longer to be cancelled when the client goes away
+        channel.watched.forget(channel.exchange)
+        channel.watched = None
     if channel.scope is not None:  # background tasks may still hold it
         channel.scope.request = None
         channel.scope = None

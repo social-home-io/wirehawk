@@ -89,6 +89,7 @@ def describe(request: Request) -> str:
     assert_type(request.listener.kind, ListenerKind)
     assert_type(request.listener.path, str | None)
     assert_type(request.listener.name, str | None)
+    assert_type(request.disconnected, bool)  # both forms: it never blocks
     return f"{request.method} {request.path} {request.content_length} {request.body_exists}"
 
 

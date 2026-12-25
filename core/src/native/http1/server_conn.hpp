@@ -75,7 +75,8 @@ class H1ServerConn final : public ServerConnection,
   void on_file_part(std::shared_ptr<FileBody> file, FileProgress progress);
   void on_written(const asio::error_code& ec);
   void on_output(const Error& err);
-  void close_now();
+  // `why`: what the exchange in flight loses its connection to, if that is known (Exchange::lost_to).
+  void close_now(Loss why = Loss::none);
   bool has_unread_input();
   void linger_close();
   void on_linger_deadline();
@@ -164,6 +165,7 @@ class H1ServerConn final : public ServerConnection,
   std::vector<asio::const_buffer> wbufs_;
   bool writing_ = false;
   bool writing_file_ = false;
+  bool write_timed_out_ = false;  // close_now(Loss::write_timeout): what the write in flight reports
 };
 
 class H1Exchange final : public Exchange {

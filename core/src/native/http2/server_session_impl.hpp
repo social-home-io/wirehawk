@@ -164,6 +164,7 @@ struct H2ServerSession::Impl {
   h2::OutBatch batch;
   bool reading = false, writing = false, in_ng = false, dirty = false;
   bool closed = false, removed = false, shutting = false, terminating = false;
+  bool closed_for_write_timeout = false;  // close_now(Loss::write_timeout): what the write in flight reports
   bool tick_armed = false;
   bool lingering = false;
   bool linger_half_closed = false;
@@ -194,7 +195,8 @@ struct H2ServerSession::Impl {
   void on_written(const asio::error_code& ec);
   void run_pending();
   void maybe_finish();
-  void close_now(Error why);
+  // `loss`: what the streams' exchanges lose the connection to, if that is known (Exchange::lost_to).
+  void close_now(Error why, Loss loss = Loss::none);
   void close_graceful();
   bool stop_linger();
   void linger_notify();
@@ -202,7 +204,7 @@ struct H2ServerSession::Impl {
   void linger_read();
   void on_linger_read(const asio::error_code& ec, size_t n);
   void finish_linger();
-  void finish_streams(Error why);
+  void finish_streams(Error why, Loss loss);
   void graceful_shutdown();
   void remove_once() {
     if (removed) return;

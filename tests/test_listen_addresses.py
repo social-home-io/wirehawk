@@ -296,8 +296,8 @@ def test_ipv6_only_refuses_an_ipv4_address() -> None:
 class _NoIPv6:
     """The native server of a machine without IPv6."""
 
-    def __init__(self, *args: Any) -> None:
-        self._native = _core_server(*args)
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._native = _core_server(*args, **kwargs)
 
     def listen(self, addresses: list[str], *args: Any, **kwargs: Any) -> tuple[int, list[str]]:
         ipv4 = [a for a in addresses if ":" not in a]

@@ -39,6 +39,7 @@ from .access_log import AccessLogFormatter
 
 __all__ = [
     "AccessLogConfig",
+    "ClientDisconnect",
     "CompressionConfig",
     "ExecutionConfig",
     "ExecutionMode",
@@ -366,6 +367,24 @@ class ExecutionMode(StrEnum):
     THREADED = "threaded"
 
 
+class ClientDisconnect(StrEnum):
+    """What becomes of a handler whose client went away (``ServerConfig.client_disconnect``).
+
+    * ``CONTINUE``: it runs to its end, and its response is discarded.
+    * ``CANCEL``: the task of an ``async def`` handler is cancelled, with its
+      middlewares (aiohttp's ``handler_cancellation=True``). A ``def`` handler
+      can't be interrupted and runs on, in either :class:`ExecutionMode`.
+
+    Under both, :attr:`Request.disconnected` tells a handler of either form.
+    With ``CANCEL`` every request is watched from the start (not in
+    ``ExecutionMode.THREADED``, which has nothing to cancel); otherwise only
+    those that read the property.
+    """
+
+    CONTINUE = "continue"
+    CANCEL = "cancel"
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ExecutionConfig:
     mode: ExecutionMode = ExecutionMode.AUTO
@@ -609,6 +628,12 @@ class ServerConfig:
     #: Default bytes per file response chunk, including static files.
     file_chunk_size: int = DEFAULT_FILE_CHUNK_SIZE
 
+    #: What becomes of a handler whose client went away before it answered:
+    #: see :class:`ClientDisconnect`. ``CANCEL`` cancels ``async def`` handlers
+    #: only, so an application may have both kinds, and it changes nothing in
+    #: ``ExecutionMode.THREADED``.
+    client_disconnect: ClientDisconnect = ClientDisconnect.CONTINUE
+
     #: ``trusted_proxies`` as every request needs them, see ``pack_networks()``.
     _trusted: bytes = field(init=False, repr=False, compare=False, default=b"")
 
@@ -630,6 +655,10 @@ class ServerConfig:
             if isinstance(self.proxy_hops, bool) or not isinstance(self.proxy_hops, int):
                 raise TypeError(f"proxy_hops must be an int or None, not {type(self.proxy_hops).__name__}")
             _positive("proxy_hops", self.proxy_hops)
+        if not isinstance(self.client_disconnect, ClientDisconnect):
+            raise TypeError(
+                f"client_disconnect must be a ClientDisconnect (CONTINUE or CANCEL), not {self.client_disconnect!r}"
+            )
         if not isinstance(self.strict_forwarded, bool):
             raise TypeError(f"strict_forwarded must be a bool, not {type(self.strict_forwarded).__name__}")
         self._check_origin()

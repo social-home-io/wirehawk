@@ -57,6 +57,7 @@ class _MockExchange:
         "body_complete",
         "body_read_timeout",
         "content_length",
+        "disconnected",
         "headers",
         "keep_alive",
         "listener",
@@ -101,6 +102,7 @@ class _MockExchange:
         self.content_length = int(cl) if valid else -1
         self.remote = remote
         self.listener: Listener | None = None  # Request.listener: None is the one for TCP and QUIC
+        self.disconnected = False  # Request.disconnected
         self.tls = None
         self.response_claimed = False
         self.body_complete = True  # the whole body is inline: read() / iter_chunks() take it
@@ -167,6 +169,7 @@ class _MockAsyncChannel(AsyncChannel):
         self.finished = False
         self.lost = None
         self.body_timeout = None
+        self.watched = None
 
     @property
     def can_send_file(self) -> bool:
@@ -252,6 +255,7 @@ def make_mocked_async_request(
     http_version: str = "HTTP/1.1",
     scheme: str = "http",
     listener: Listener | None = None,
+    disconnected: bool = False,
 ) -> AsyncRequest:
     """A :class:`~wirehawk.web.AsyncRequest` for ``async`` code, without a server.
 
@@ -279,6 +283,8 @@ def make_mocked_async_request(
       then unless given. Pass ``Listener(kind=ListenerKind.ADOPTED, name=...)``
       for one on an adopted listener, with the address that
       ``adopt_connection()`` would be told as ``remote``.
+    * ``disconnected``: :attr:`~wirehawk.web.Request.disconnected`, for code
+      that asks whether its client went away. It never changes by itself.
 
     A response can be prepared and written: its output is discarded, but an
     invalid status or header raises the :class:`ValueError` a server raises.
@@ -292,6 +298,7 @@ def make_mocked_async_request(
     app = app or Application()
     ex = _exchange(method, path, headers, remote=remote, body=body, http_version=http_version, scheme=scheme)
     _set_listener(ex, listener, remote)
+    ex.disconnected = _flag("disconnected", disconnected)
     ex.max_body_size = app.config.limits.max_body_size
     ex.body_read_timeout = app.config.timeouts.body_read
     return AsyncRequest(_MockAsyncChannel(ex), app, MatchInfo(None, match_info))
@@ -309,6 +316,7 @@ def make_mocked_sync_request(
     http_version: str = "HTTP/1.1",
     scheme: str = "http",
     listener: Listener | None = None,
+    disconnected: bool = False,
 ) -> SyncRequest:
     """A :class:`~wirehawk.web.SyncRequest` for blocking code: the counterpart of :func:`make_mocked_async_request`.
 
@@ -317,6 +325,7 @@ def make_mocked_sync_request(
     app = app or Application()
     ex = _exchange(method, path, headers, remote=remote, body=body, http_version=http_version, scheme=scheme)
     _set_listener(ex, listener, remote)
+    ex.disconnected = _flag("disconnected", disconnected)
     ex.max_body_size = app.config.limits.max_body_size
     ex.body_read_timeout = app.config.timeouts.body_read
     return SyncRequest(_MockSyncChannel(ex), app, MatchInfo(None, match_info))
@@ -363,6 +372,12 @@ def _exchange(
         remote=_remote(remote),
         body=bytes(body),
     )
+
+
+def _flag(name: str, value: bool) -> bool:
+    if not isinstance(value, bool):
+        raise TypeError(f"{name} must be a bool, not {type(value).__name__}")
+    return value
 
 
 def _set_listener(ex: _MockExchange, listener: Listener | None, remote: RemoteInput) -> None:

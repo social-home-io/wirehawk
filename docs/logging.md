@@ -80,6 +80,18 @@ without a traceback. The same goes for an exception group, as
 as an outgoing request of the handler, is logged as an error and answered with
 500 as usual.
 
+With [`ClientDisconnect.CANCEL`](client-disconnects), a handler that is cancelled
+because its client left is one DEBUG line, `Cancelled GET /join/{token}: client
+disconnected`, and `aborted` in the access log. The line names the cause: if
+the server ended the connection or the stream itself, it reads `response write
+timeout` or `listener stopped` instead, and `connection closed` if nothing says
+that the client ended it. A handler that shutdown cancels has no such line.
+
+What the server ends itself shows the same with and without `CANCEL` where the
+handler awaited the read or write that failed. A write timeout is
+`Aborted GET /videos/{name}: response write timeout`, at DEBUG level, and
+`aborted` in the access log.
+
 Neither is a client that stops sending in the middle of the body: a
 `ReadTimeout` of the handler's own body read is
 [answered with 408](timeouts), which only the access log shows. If the
