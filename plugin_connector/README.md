@@ -2,9 +2,9 @@
 
 A connector plugin brings connections into a wirehawk server that did not
 arrive on one of its own sockets, for example the channels of a tunnel. The
-server's core hands the plugin a table of C functions; the plugin feeds bytes
-or HTTP requests through it, and the core runs TLS, HTTP and WebSockets on top
-as it does for every other connection. A plugin is its own distribution and
+server's core hands the plugin a table of C functions; the plugin feeds the
+bytes of each connection through it, and the core runs TLS, HTTP and
+WebSockets on top as it does for every other connection. A plugin is its own distribution and
 its own wheel, imported as `wirehawk.plugins.<name>`.
 
 ## Maintainers
