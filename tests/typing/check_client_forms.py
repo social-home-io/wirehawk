@@ -10,6 +10,7 @@ either form.
 from __future__ import annotations
 
 from collections.abc import AsyncIterable, Mapping
+from os import PathLike
 from pathlib import Path
 from typing import BinaryIO, assert_type
 
@@ -17,13 +18,16 @@ from wirehawk import ConnectionPool
 from wirehawk.client import (
     AsyncClient,
     AsyncResponse,
+    AsyncWebSocket,
     Auth,
     Client,
+    ClientConfig,
     HTTPStatusError,
     Request,
     Response,
     SyncClient,
     SyncResponse,
+    SyncWebSocket,
 )
 from wirehawk.client.auth import AuthFlow
 from wirehawk.http import SetCookie
@@ -136,3 +140,24 @@ def verify_option(ca: Path) -> None:
     SyncClient(verify=None)  # type: ignore[arg-type]
     AsyncClient(verify=b"ca.pem")  # type: ignore[arg-type]
     ConnectionPool(verify=1.5)  # type: ignore[arg-type]
+
+
+async def unix_path_option(socket_file: Path) -> None:
+    """``unix_path=`` is a ``str`` or a path object, the same for both forms, the pool and the configuration."""
+    for path in ("/run/supervisor/api.sock", socket_file):
+        SyncClient(unix_path=path)
+        AsyncClient(unix_path=path)
+        ConnectionPool(unix_path=path)
+        assert_type(ClientConfig(unix_path=path).unix_path, str | PathLike[str] | None)
+    pool = ConnectionPool(unix_path=socket_file)
+    with SyncClient(pool=pool) as sync_client:
+        assert_type(sync_client.get("http://supervisor/info"), SyncResponse)
+        assert_type(sync_client.websocket("ws://supervisor/logs"), SyncWebSocket)
+    async with AsyncClient(pool=pool) as async_client:
+        assert_type(await async_client.get("http://supervisor/info"), AsyncResponse)
+        assert_type(await async_client.websocket("ws://supervisor/logs"), AsyncWebSocket)
+    SyncClient(unix_path=None)
+    SyncClient(unix_path=b"/run/api.sock")  # type: ignore[arg-type]
+    AsyncClient(unix_path=7)  # type: ignore[arg-type]
+    ConnectionPool(unix_path=["/run/api.sock"])  # type: ignore[arg-type]
+    ClientConfig(unix_path=b"/run/api.sock")  # type: ignore[arg-type]

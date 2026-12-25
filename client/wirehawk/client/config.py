@@ -6,6 +6,7 @@ import base64
 import ipaddress
 import math
 import os
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from enum import IntEnum
@@ -19,7 +20,7 @@ from wirehawk._files import DEFAULT_FILE_CHUNK_SIZE, validate_chunk_size
 from wirehawk.http import Headers, HeadersInput
 from wirehawk.http.url import _display_url
 from wirehawk.json import JSONCodec, default_codec
-from wirehawk.tls import TLSConfig
+from wirehawk.tls import StrPath, TLSConfig
 from wirehawk.websocket import WebSocketConfig
 
 from .addresses import AddressFilter, Resolver
@@ -336,6 +337,33 @@ def _no_proxy_matches(entry: str, host: str, port: int | None) -> bool:
         return False  # a host name never matches an IP entry (no DNS lookups here)
 
 
+def _check_unix_path(value: object) -> str:
+    """``ClientConfig.unix_path`` as the ``str`` the native connect takes; raises for what could never connect."""
+    if isinstance(value, bool) or not isinstance(value, str | os.PathLike):
+        raise TypeError(f"unix_path must be a str or a path object, not {type(value).__name__}")
+    path = os.fspath(value)
+    if not isinstance(path, str):
+        raise TypeError(f"unix_path must be a str or a path object, not one that gives {type(path).__name__}")
+    limit = _core.UNIX_PATH_MAX
+    if path.startswith("\0"):
+        # Linux: a name in the abstract namespace, with no file. All of its
+        # bytes count, so no NUL ends it and one more byte fits.
+        if not sys.platform.startswith("linux"):
+            raise ValueError("unix_path: abstract socket names (a leading NUL) exist on Linux only")
+        if len(path) == 1 or "\0" in path[1:]:
+            raise ValueError(f"unix_path must be an absolute path or an abstract name without NUL bytes: {path!r}")
+        limit += 1
+    elif not os.path.isabs(path) or "\0" in path:
+        raise ValueError(f"unix_path must be an absolute path: {path!r}")
+    try:
+        size = len(path.encode())  # the bytes the native connect gets
+    except UnicodeEncodeError:
+        raise ValueError(f"unix_path must be valid Unicode (no lone surrogates): {path!r}") from None
+    if size > limit:
+        raise ValueError(f"unix_path is longer than {limit} bytes, the most a socket address holds: {path!r}")
+    return path
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ClientConfig:
     """Everything a :class:`~wirehawk.client.SyncClient` needs.
@@ -359,6 +387,21 @@ class ClientConfig:
     retries: RetryConfig = field(default_factory=RetryConfig)
     proxy: ProxyConfig | None = None
     trust_env: bool = True
+    #: The Unix domain socket that every connection of this client goes to
+    #: (aiohttp's ``UnixConnector(path=)``, httpx's ``uds=``): requests,
+    #: WebSockets and what a ``ProxyResponse`` passes on. An absolute path, as
+    #: a ``str`` or a path object; kept as a ``str``. On Linux a name that
+    #: starts with ``"\0"`` is an abstract socket. URLs stay ``http://`` or
+    #: ``https://`` and give the ``Host`` header, the path, cookies, and for
+    #: ``https://`` the name the certificate is verified for; nothing is
+    #: resolved and nothing leaves the machine. ``None``: TCP (and QUIC).
+    #:
+    #: What needs an IP address contradicts it and raises ``ValueError``:
+    #: ``proxy``, ``address_filter``, ``resolver``, ``local_address`` and
+    #: HTTP/3. Proxies of the environment (``trust_env``) are not used. A
+    #: redirect to another origin raises ``InvalidRequestError`` instead of
+    #: being sent to the socket under the other name.
+    unix_path: StrPath | None = None
     decompress: bool = True
     #: Keep a :class:`~wirehawk.client.CookieJar`: store ``Set-Cookie`` from
     #: responses and send matching cookies. ``False``: neither (cookies passed
@@ -411,6 +454,25 @@ class ClientConfig:
             isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not math.isfinite(ttl) or ttl < 0
         ):
             raise ValueError(f"dns_cache_ttl must be None or a finite number >= 0, not {ttl!r}")
+        if self.unix_path is not None:
+            object.__setattr__(self, "unix_path", _check_unix_path(self.unix_path))
+            # Each of these needs an IP address to act on. Ignoring one would
+            # leave its user with less than they asked for (an SSRF guard that
+            # vets nothing, a proxy that is bypassed), so none is accepted.
+            contradicts = {
+                "proxy": self.proxy is not None,
+                "address_filter": self.address_filter is not None,
+                "resolver": self.resolver is not None,
+                "local_address": bool(self.local_address),
+                "http3": self.http3,
+                "HTTP/3 (http_version)": self.http_version == HTTPVersion.HTTP_3,
+            }
+            for name, given in contradicts.items():
+                if given:
+                    raise ValueError(
+                        f"unix_path cannot be combined with {name}: every connection goes to the Unix domain "
+                        f"socket; remove one of the two (use a separate client for requests over TCP)"
+                    )
 
     def __repr__(self) -> str:
         return _repr_with_url(self, "base_url")
@@ -448,6 +510,7 @@ class ClientConfig:
         o.force_close = not self.limits.keepalive
         o.happy_eyeballs_delay = self.happy_eyeballs_delay
         o.local_address = self.local_address or ""
+        o.unix_path = "" if self.unix_path is None else os.fspath(self.unix_path)  # a str since __post_init__
         if isinstance(self.resolver, NativeResolver):
             o.dns = self.resolver.to_native()
         if proxy is not None:

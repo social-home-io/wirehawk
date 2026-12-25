@@ -156,6 +156,12 @@ class ClientOptions(ConnectionPoolOptions, total=False):
 _STRIP_ON_REDIRECT = ("authorization", "cookie", "host", "proxy-authorization")
 
 
+def _shown_unix_path(path: object) -> str:
+    """A ``ClientConfig.unix_path`` for a message: an abstract name the way ``ss`` and ``lsof`` show it."""
+    text = str(path)
+    return "@" + text[1:] if text.startswith("\0") else text
+
+
 def _is_async_callable(fn: object) -> bool:
     call = type(fn).__call__ if callable(fn) and not inspect.isfunction(fn) else None
     return inspect.iscoroutinefunction(fn) or (call is not None and inspect.iscoroutinefunction(call))
@@ -338,6 +344,9 @@ class Client:
         self._sockets_prune_at = 16  # drop the closed ones when there are this many
         self._socket_lock = threading.RLock()  # the garbage collector may run a finalizer that closes the client
         self._env_proxies: dict[tuple[str, str, int], ProxyConfig | None] = {}
+        #: Whether the proxies of the environment apply. Not over a Unix domain socket:
+        #: they are set for the network, and the socket is on this machine.
+        self._env_proxy = cfg.trust_env and cfg.unix_path is None
         self._bridge: LoopBridge | None = None  # last event loop bridge (async client)
         self._default_options: list[_core.RequestOptions | None] = [None, None]  # [stream=False, True]
         #: Resolve and vet in Python, then pin the native connect (see addresses.py).
@@ -441,7 +450,7 @@ class Client:
     def _proxy_for(self, url: URL) -> ProxyConfig | None:
         if self.config.proxy is not None:
             return self.config.proxy
-        if self.config.trust_env:
+        if self._env_proxy:
             # Environment proxies are resolved once per (scheme, host, port) per client.
             key = (url.scheme, url.host, url.effective_port)
             try:
@@ -730,7 +739,20 @@ class Client:
             if len(history) >= redirects.max_redirects:
                 raise TooManyRedirects(f"exceeded {redirects.max_redirects} redirects")
             history.append(response)
+            origin = request.url.origin
             request = self._redirect_request(request, response)
+            if self.config.unix_path is not None and request.url.origin != origin:
+                # Every connection of this client goes to the socket, so the
+                # other origin can't be asked. Sending the request to the socket
+                # anyway (as aiohttp's UnixConnector does) would hand a request
+                # meant for another server to the local service, and present
+                # that service's answer as the other origin's.
+                scheme, host, port = request.url.origin
+                raise InvalidRequestError(
+                    f"refusing redirect to another origin ({scheme}://{host}:{port}): this client only connects to the "
+                    f"Unix domain socket {_shown_unix_path(self.config.unix_path)}; "
+                    "pass follow_redirects=False and handle the redirect with a client for that origin"
+                )
 
     def _effective_auth(self, auth: AuthInput | UseClientDefault) -> Auth:
         return self.auth if isinstance(auth, UseClientDefault) else _coerce_auth(auth)

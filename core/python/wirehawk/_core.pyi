@@ -889,6 +889,8 @@ class Exchange:
 
     def abort(self, connection: bool = False) -> None: ...
 
+UNIX_PATH_MAX: int
+
 class Upload:
     def __init__(self) -> None: ...
 
@@ -1181,6 +1183,12 @@ class PoolOptions:
 
     @local_address.setter
     def local_address(self, arg: str, /) -> None: ...
+
+    @property
+    def unix_path(self) -> str: ...
+
+    @unix_path.setter
+    def unix_path(self, arg: str, /) -> None: ...
 
     @property
     def proxy(self) -> ProxyOptions: ...
