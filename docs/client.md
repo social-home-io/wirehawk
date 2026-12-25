@@ -152,6 +152,15 @@ asyncio.run(main())
 :::
 ::::
 
+Settings go to the client as arguments, or together as
+`SyncClient(config=ClientConfig(...))`, the same for `AsyncClient`. A section of a
+`ClientConfig` must be its dataclass: `Timeout`, `Limits`, `TLSConfig`,
+`RedirectConfig`, `RetryConfig`, `WebSocketConfig`, for `proxy` a `ProxyConfig`
+or `None`, and for `json` a `wirehawk.json.JSONCodec` or a subclass of it.
+Anything else raises `TypeError` when the config is made. Short forms are for
+arguments only: `timeout=10` for a client, `proxy="http://proxy.example:3128"`
+for a client or a pool.
+
 (shared-connection-pool)=
 ## Share a pool across clients
 
@@ -218,13 +227,6 @@ destination policies.
 `ConnectionPool(config)` takes only transport settings from the configuration.
 Credentials sent in request headers, cookies, base URLs, retries and timeouts
 belong to individual clients. Each client also keeps its own DNS cache and TTL.
-
-A section of a `ClientConfig` must be its dataclass: `Timeout`, `Limits`,
-`TLSConfig`, `RedirectConfig`, `RetryConfig`, `ProxyConfig`, `WebSocketConfig`,
-and for `json` a `wirehawk.json.JSONCodec` or a subclass of it. Anything else
-raises `TypeError` when the config is made. Short forms are for arguments only:
-`timeout=10` for a client, `proxy="http://proxy.example:3128"` for a client or
-a pool.
 
 (client-unix-socket)=
 ## Unix domain sockets

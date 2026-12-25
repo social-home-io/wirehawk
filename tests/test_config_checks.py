@@ -380,10 +380,30 @@ def test_a_client_section_must_be_its_config(bad, section, expected):
     message = f"^{section} must be an? {expected}, not {type(bad).__name__}$"
     with pytest.raises(TypeError, match=message):
         ClientConfig(**{section: bad})
-    if section != "timeout":  # an option of the client takes numbers, None and tuples, too
+    if section != "timeout":  # as an option of the client it may be a number or None, too
         for client in (SyncClient, AsyncClient):
             with pytest.raises(TypeError, match=message):
                 client(**{section: bad})
+
+
+@pytest.mark.parametrize("client", [SyncClient, AsyncClient])
+@pytest.mark.parametrize("bad", [None, "x", {}, ClientConfig], ids=["none", "str", "dict", "class"])
+@pytest.mark.parametrize(
+    ("section", "expected", "short"),
+    [
+        ("tls", "TLSConfig", {"verify": False}),
+        ("tls", "TLSConfig", {"cert": "client.pem"}),
+        ("redirects", "RedirectConfig", {"follow_redirects": True}),
+        ("redirects", "RedirectConfig", {"max_redirects": 3}),
+    ],
+    ids=["verify", "cert", "follow_redirects", "max_redirects"],
+)
+def test_a_short_form_does_not_hide_the_wrong_section(client, bad, section, expected, short):
+    """The short form changes the section, whichever of the two comes first."""
+    message = f"^{section} must be a {expected}, not {type(bad).__name__}$"
+    for options in ({section: bad, **short}, {**short, section: bad}):
+        with pytest.raises(TypeError, match=message):
+            client(**options)
 
 
 def test_a_proxy_must_be_its_config():
