@@ -48,6 +48,11 @@ struct Connector : std::enable_shared_from_this<Connector> {
   size_t next = 0;
   size_t inflight = 0;
   std::vector<std::shared_ptr<tcp::socket>> attempts;
+  // The connected socket while a proxy is asked for the tunnel, and the
+  // transport while its TLS handshake runs: both belong to pending handlers,
+  // which would keep them open until the peer says something.
+  std::shared_ptr<tcp::socket> tunnel_sock;
+  std::weak_ptr<TlsTransport> handshaking;
   bool done = false;
   std::string last_error;
   std::string connect_host;
@@ -76,6 +81,8 @@ struct Connector : std::enable_shared_from_this<Connector> {
     for (auto& s : attempts)
       if (s) s->close(ec);
     attempts.clear();
+    if (auto s = std::exchange(tunnel_sock, nullptr)) s->close(ec);
+    if (auto h = std::exchange(handshaking, {}).lock(); h && h != t) h->close();
     auto c = std::move(cb);
     c(std::move(t), std::move(info), std::move(e));
   }
@@ -347,7 +354,7 @@ struct Connector : std::enable_shared_from_this<Connector> {
 
   // ---- HTTP CONNECT tunnel
   void http_connect(tcp::socket s) {
-    auto sock = std::make_shared<tcp::socket>(std::move(s));
+    auto sock = tunnel_sock = std::make_shared<tcp::socket>(std::move(s));
     auto req = std::make_shared<std::string>();
     // Pinned: ask the proxy for the vetted address, not the name.
     const std::string& host = spec.origin.pin.empty() ? spec.origin.host : spec.origin.pin.front();
@@ -397,7 +404,7 @@ struct Connector : std::enable_shared_from_this<Connector> {
 
   // ---- SOCKS5 (RFC 1928 / RFC 1929)
   void socks5(tcp::socket s) {
-    auto sock = std::make_shared<tcp::socket>(std::move(s));
+    auto sock = tunnel_sock = std::make_shared<tcp::socket>(std::move(s));
     bool auth = !spec.proxy->username.empty();
     auto greet = std::make_shared<std::string>();
     if (auth)
@@ -489,6 +496,7 @@ struct Connector : std::enable_shared_from_this<Connector> {
 
   // ---- TLS (or plaintext)
   void secure(tcp::socket sock) {
+    tunnel_sock.reset();  // `sock`, from here on
     const bool unix_peer = !spec.unix_path.empty();
     if (!spec.tls) {
       auto plain = std::make_shared<TcpTransport>(io, std::move(sock));
@@ -505,6 +513,7 @@ struct Connector : std::enable_shared_from_this<Connector> {
       return;
     }
     auto self = shared_from_this();
+    handshaking = t;
     t->handshake(asio::ssl::stream_base::client, [self, t](const asio::error_code& ec) {
       if (self->done) return;
       if (ec) {
