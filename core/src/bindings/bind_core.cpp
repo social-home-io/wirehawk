@@ -31,7 +31,14 @@ void init_core(nb::module_& m) {
       .def("drain", &Bridge::drain)
       .def("set_signal", &Bridge::set_signal, nb::arg("fn").none(),
            nb::sig("def set_signal(self, fn: collections.abc.Callable[[], object] | None) -> None"))
-      .def("close", &Bridge::close);
+      .def("close", &Bridge::close)
+      .def("share", [](std::shared_ptr<Bridge> b) {
+        return nb::capsule(new std::shared_ptr<Bridge>(std::move(b)),
+                           [](void* p) noexcept { delete static_cast<std::shared_ptr<Bridge>*>(p); });
+      }, nb::sig("def share(self) -> object"),
+         "An object that owns a native reference to this bridge. While it lives, native calls that are\n"
+         "passed the bridge share that reference instead of taking (and giving back, on an I/O thread\n"
+         "and with the GIL) one of their own.");
 
   // ---- TLS
   nb::class_<wh::TlsOptions>(m, "TlsOptions")

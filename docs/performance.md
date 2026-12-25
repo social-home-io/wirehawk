@@ -144,3 +144,17 @@ with 16 cores, Linux, CPython 3.14 and the default event loop, per message and s
   queue of 64 messages and a writer per socket, every event reached the 30 others, and the
   slow socket was dropped when its queue was full, with 4 MiB queued for it at most.
 
+## WebSocket echo
+
+For the round trip of a small message, which is what a request and its answer over a WebSocket
+cost, run
+
+```bash
+python benchmarks/websocket_echo_bench.py                    # async def and def handlers, 1 and 8 sockets
+python benchmarks/websocket_echo_bench.py --mode auto --sockets 1,8,64 --messages 100000
+```
+
+The server is a child process, and the script reports messages per second, the latency of a
+round trip and the CPU time of the server process per message (user and system, all threads).
+Each socket sends a 400-byte text message, waits for the echo and sends the next one, so one
+socket shows the latency and more sockets the throughput. Compare runs on the same machine only.

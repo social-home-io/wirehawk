@@ -112,6 +112,9 @@ class FakeNative:
     def close(self) -> None:
         pass
 
+    def share(self) -> object:
+        return object()
+
 
 class FakeNativeWithFd(FakeNative):
     fd = 1234

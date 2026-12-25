@@ -117,7 +117,18 @@ inline PyRef ref(nb::handle h) { return std::make_shared<PyHandle>(h); }
 
 // The bridge between I/O threads and one asyncio event loop. Callbacks are
 // queued from I/O threads and executed by drain() on the loop thread.
-class Bridge {
+//
+// enable_shared_from_this is for nanobind's shared_ptr caster, not for
+// shared_from_this(): with it, converting an argument reuses the control
+// block of a std::shared_ptr<Bridge> that is alive, and only makes a new
+// one, which owns a reference to the Python object, when there is none.
+// Without it every call made its own, and the completion handler that
+// dropped it on an I/O thread had to take the GIL for the Py_DECREF: once
+// per request, write or WebSocket message. LoopBridge keeps one alive for
+// as long as it exists (share()), so that only happens to operations that
+// outlive their loop. The Bridge itself lives in its Python object and is
+// destroyed by it, with the GIL held.
+class Bridge : public std::enable_shared_from_this<Bridge> {
  public:
   ~Bridge() { q_->close(); }
   void post(std::function<void()> fn) { q_->push(std::move(fn)); }

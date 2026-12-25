@@ -123,10 +123,20 @@ class Engine : public std::enable_shared_from_this<Engine> {
 // Multi-producer queue of callbacks that must run on the runtime thread.
 // Producers (I/O threads) push; the runtime is woken through a file
 // descriptor (POSIX) or a user-supplied signal function (Windows proactor).
+//
+// The descriptor is written and read only under the lock, together with the
+// flags: it holds a wakeup exactly while `fd_written_` is set, and it is
+// written when the queue becomes signalled, not later. So the descriptor is
+// readable only while callbacks wait, a push into a queue that is signalled
+// already costs no system call, and neither does a take() that has no
+// wakeup to read (the second take() of every drain).
 class CompletionQueue {
  public:
   using Fn = std::function<void()>;
-  CompletionQueue();
+  // PIPE is what every POSIX system but Linux has; Linux uses an eventfd
+  // unless asked (the native tests cover the pipe there, too).
+  enum class WakeFd { DEFAULT, PIPE };
+  explicit CompletionQueue(WakeFd kind = WakeFd::DEFAULT);
   ~CompletionQueue();
 
   void push(Fn fn);
@@ -138,11 +148,14 @@ class CompletionQueue {
   void close();
 
  private:
-  void wake();
+  void write_fd() noexcept;  // mu_ held
+  void read_fd() noexcept;   // mu_ held
   std::mutex mu_;
   std::vector<Fn> q_;
   bool signaled_ = false;
   bool closed_ = false;
+  bool fd_written_ = false;  // the descriptor holds a wakeup that take() has to read
+  bool eventfd_ = false;
   int read_fd_ = -1;
   int write_fd_ = -1;
   std::function<void()> signal_;

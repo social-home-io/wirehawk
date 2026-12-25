@@ -39,6 +39,13 @@ class Bridge:
 
     def close(self) -> None: ...
 
+    def share(self) -> object:
+        """
+        An object that owns a native reference to this bridge. While it lives, native calls that are
+        passed the bridge share that reference instead of taking (and giving back, on an I/O thread
+        and with the GIL) one of their own.
+        """
+
 class TlsOptions:
     def __init__(self) -> None: ...
 

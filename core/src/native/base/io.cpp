@@ -237,10 +237,16 @@ IoThread& Engine::next() noexcept {
 }
 
 // --------------------------------------------------------- CompletionQueue
-CompletionQueue::CompletionQueue() {
+CompletionQueue::CompletionQueue(WakeFd kind) {
 #if defined(__linux__)
-  read_fd_ = write_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-#elif !defined(_WIN32)
+  if (kind == WakeFd::DEFAULT) {
+    read_fd_ = write_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    eventfd_ = true;
+    return;
+  }
+#endif
+#if !defined(_WIN32)
+  (void)kind;
   int fds[2];
   if (::pipe(fds) == 0) {
     for (int f : fds) {
@@ -250,6 +256,8 @@ CompletionQueue::CompletionQueue() {
     read_fd_ = fds[0];
     write_fd_ = fds[1];
   }
+#else
+  (void)kind;
 #endif
 }
 
@@ -268,6 +276,7 @@ void CompletionQueue::close() {
   if (write_fd_ >= 0 && write_fd_ != read_fd_) ::close(write_fd_);
 #endif
   read_fd_ = write_fd_ = -1;
+  fd_written_ = false;
 }
 
 void CompletionQueue::set_signal(std::function<void()> fn) {
@@ -276,56 +285,65 @@ void CompletionQueue::set_signal(std::function<void()> fn) {
 }
 
 void CompletionQueue::push(Fn fn) {
-  bool do_wake = false;
-  {
-    std::lock_guard lk(mu_);
-    q_.push_back(std::move(fn));
-    if (!signaled_) {
-      signaled_ = true;
-      do_wake = true;
-    }
-  }
-  if (do_wake) wake();
-}
-
-void CompletionQueue::wake() {
   std::function<void()> sig;
   {
     std::lock_guard lk(mu_);
+    q_.push_back(std::move(fn));
+    if (signaled_) return;
+    signaled_ = true;
     if (signal_) {
       sig = signal_;
     } else {
-      // Write under the lock so close() cannot close (and the process reuse)
-      // the descriptor in between. The fd is non-blocking: this never waits.
-      if (closed_ || write_fd_ < 0) return;
-#if defined(__linux__)
-      uint64_t one = 1;
-      while (::write(write_fd_, &one, sizeof(one)) < 0 && errno == EINTR) {
-      }
-#elif !defined(_WIN32)
-      char b = 1;
-      while (::write(write_fd_, &b, 1) < 0 && errno == EINTR) {
-      }
-#endif
+      // Under the lock, with the flags: close() cannot close (and the
+      // process reuse) the descriptor in between, and take() never finds
+      // the queue signalled before the descriptor is written, which would
+      // leave it readable with nobody left to read it.
+      write_fd();
       return;
     }
   }
   sig();  // outside the lock: it may call back into the queue
 }
 
+// The descriptor is non-blocking: neither of the two ever waits.
+void CompletionQueue::write_fd() noexcept {
+#if !defined(_WIN32)
+  if (write_fd_ < 0) return;
+  if (eventfd_) {
+    uint64_t one = 1;
+    while (::write(write_fd_, &one, sizeof(one)) < 0 && errno == EINTR) {
+    }
+  } else {
+    char b = 1;
+    while (::write(write_fd_, &b, 1) < 0 && errno == EINTR) {
+    }
+  }
+  // Set after a write that failed as well: reading an empty descriptor is harmless.
+  fd_written_ = true;
+#endif
+}
+
+void CompletionQueue::read_fd() noexcept {
+#if !defined(_WIN32)
+  fd_written_ = false;
+  if (read_fd_ < 0) return;
+  // An eventfd is reset by one read. A pipe holds one byte per write and at
+  // most one write is unread, so one read empties it as well; go on only
+  // while a read fills the buffer.
+  char buf[64];
+  for (;;) {
+    ssize_t n = ::read(read_fd_, buf, sizeof(buf));
+    if (n < 0 && errno == EINTR) continue;
+    if (eventfd_ || n < static_cast<ssize_t>(sizeof(buf))) return;
+  }
+#endif
+}
+
 void CompletionQueue::take(std::vector<Fn>& out) {
   std::lock_guard lk(mu_);
   out.swap(q_);
   signaled_ = false;
-#if defined(__linux__)
-  uint64_t v;
-  if (read_fd_ >= 0) (void)!::read(read_fd_, &v, sizeof(v));
-#elif !defined(_WIN32)
-  char buf[64];
-  if (read_fd_ >= 0)
-    while (::read(read_fd_, buf, sizeof(buf)) > 0) {
-    }
-#endif
+  if (fd_written_) read_fd();
 }
 
 }  // namespace wh

@@ -95,7 +95,7 @@ class LoopBridge:
     _fallback: ClassVar[dict[int, LoopBridge]] = {}
     _lock: ClassVar[threading.Lock] = threading.Lock()
 
-    __slots__ = ("__weakref__", "_closed", "_finalizer", "_loop_ref", "_reader", "native")
+    __slots__ = ("__weakref__", "_closed", "_finalizer", "_loop_ref", "_reader", "_shared", "native")
 
     def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
         loop_ref: _LoopRef
@@ -105,6 +105,9 @@ class LoopBridge:
             loop_ref = _StrongRef(loop)
         self._loop_ref = loop_ref
         self.native = _core.Bridge()
+        # The native reference that every operation of this loop shares. Without it each call
+        # would own one and give it back on an I/O thread, which has to take the GIL for that.
+        self._shared = self.native.share()
         self._closed = False
         self._reader = False
         self._finalizer: weakref.finalize[[_core.Bridge], asyncio.AbstractEventLoop] | None = None
