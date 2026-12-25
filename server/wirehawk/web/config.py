@@ -377,6 +377,11 @@ class ExecutionConfig:
     loop_factory: Callable[[], asyncio.AbstractEventLoop] | None = None  # e.g. uvloop.new_event_loop
 
     def __post_init__(self) -> None:
+        if not isinstance(self.mode, ExecutionMode):  # a string would compare equal, but not be the member
+            raise TypeError(
+                "mode must be an ExecutionMode (ExecutionMode.AUTO or ExecutionMode.THREADED), "
+                f"not {type(self.mode).__name__}"
+            )
         if not 1 <= self.file_threads <= 1024:
             raise ValueError("file_threads must be in [1, 1024]")
 
@@ -712,6 +717,8 @@ class HardenedServerConfig(ServerConfig):
     strict_paths: bool = True
 
     def __post_init__(self) -> None:
+        if not isinstance(self.websocket, WebSocketConfig):
+            raise TypeError(f"websocket must be a WebSocketConfig, not {type(self.websocket).__name__}")
         if self.websocket.allowed_origins is None:  # not set: a section for something else must not open this
             object.__setattr__(self, "websocket", replace(self.websocket, allowed_origins=()))
         ServerConfig.__post_init__(self)  # no super(): slots=True makes another class

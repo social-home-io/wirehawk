@@ -90,6 +90,12 @@ def test_a_websocket_section_for_something_else_keeps_the_origin_check():
     assert ServerConfig(websocket=WebSocketConfig(ping_interval=30)).websocket.allowed_origins is None
 
 
+@pytest.mark.parametrize("bad", [None, {"ping_interval": 30}])
+def test_the_websocket_section_must_be_a_config(bad):
+    with pytest.raises(TypeError, match="websocket must be a WebSocketConfig"):
+        HardenedServerConfig(websocket=bad)
+
+
 def test_replace_keeps_every_setting():
     config = HardenedServerConfig(strict_paths=False, debug=True)
     changed = replace(config, server_header="")

@@ -206,8 +206,8 @@ class _DispatchBase:
         """The 403 for a client that is banned or in none of the allowed networks; ``None``: go on.
 
         Before the middlewares, the route's guard and the handler, also where no route matches: what
-        a client learns there must not depend on whether the path exists. The networks are the
-        route's, or else the application's.
+        a client learns there must not depend on whether the path exists (a CORS preflight, answered
+        before, still tells). The networks are the route's, or else the application's.
         """
         bans, route = self.bans, match.route
         networks = route.networks if route is not None and route.networks is not None else self.networks
@@ -584,7 +584,7 @@ class AsyncDispatcher(_DispatchBase):
                 response = fallback
 
     def _run_sync(self, request: AsyncRequest, route: Route) -> None:
-        """Plain handler without middlewares, networks or a login: the whole exchange runs in the worker thread."""
+        """Plain handler without middlewares or a login: the whole exchange runs in the worker thread."""
         _handler_thread.dispatcher = self
         sreq = _sync_view(request)
         start = time.perf_counter()

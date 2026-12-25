@@ -6,7 +6,7 @@ from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from wirehawk._origin import canonical_origin
+from wirehawk._origin import canonical_origin, shown
 
 from ._fields import is_token
 
@@ -42,7 +42,9 @@ def _origin(origin: str) -> str:
     try:
         return canonical_origin(origin)
     except ValueError as exc:
-        raise ValueError(f"allowed_origins: {origin!r} is not an origin such as 'https://app.example': {exc}") from None
+        raise ValueError(
+            f"allowed_origins: {shown(origin)} is not an origin such as 'https://app.example': {exc}"
+        ) from None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

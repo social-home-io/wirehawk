@@ -6,7 +6,7 @@ import re
 
 from .http.url import URL
 
-__all__ = ["HOST", "canonical_origin"]
+__all__ = ["HOST", "canonical_origin", "shown"]
 
 #: A host name, an IPv4 address or an IPv6 one in brackets, and a port. The URL
 #: parser allows more in a host ("'", ";", ","); no public host name needs it.
@@ -23,7 +23,8 @@ def canonical_origin(text: str) -> str:
     """
     scheme, _, rest = text.partition("://")
     if scheme.lower() not in _WEB:
-        if not _OTHER.fullmatch(text.lower()):
+        # (Some other characters have an ASCII one as their lower case.)
+        if not text.isascii() or not _OTHER.fullmatch(text.lower()):
             raise ValueError("expected scheme://host[:port]")
         return text.lower()
     url = URL.parse(text, strict=True)  # its error is a ValueError that hides credentials
@@ -32,3 +33,8 @@ def canonical_origin(text: str) -> str:
     if not HOST.fullmatch(url.netloc):
         raise ValueError("invalid host name")
     return f"{url.scheme}://{url.netloc}"
+
+
+def shown(text: str) -> str:
+    """``text`` as an error may quote it: not if it could hold credentials."""
+    return "a text with credentials" if "@" in text else repr(text)

@@ -62,11 +62,19 @@ def test_no_origin(read, text: str) -> None:
 def test_other_schemes_are_for_callers_only(read) -> None:
     extension = "chrome-extension://abcdefghijklmnop"
     assert read(extension) == read(extension.upper()) == extension
-    for bad in ("chrome-extension://", "chrome-extension://abc/x", "chrome-extension://bü"):
+    for bad in ("chrome-extension://", "chrome-extension://abc/x", "chrome-extension://bü", "moz-extension://\u212a"):
         with pytest.raises(ValueError, match="origin"):
             read(bad)
     with pytest.raises(ValueError, match=r"public_origin: expected http\(s\)"):
         public(extension)
+
+
+@pytest.mark.parametrize("read", [cors, websocket, public])
+@pytest.mark.parametrize("text", ["https://user:hunter2@app.example", "https://user:hunter2@*.example"])
+def test_errors_hide_credentials(read, text: str) -> None:
+    with pytest.raises(ValueError, match="origin") as info:
+        read(text)
+    assert "hunter2" not in str(info.value)
 
 
 def test_null_is_for_websockets_only() -> None:

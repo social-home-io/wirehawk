@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import _core
 from ._checks import check_duration
-from ._origin import canonical_origin
+from ._origin import canonical_origin, shown
 from ._runtime.bridge import wait_kept
 from .exceptions import WebSocketClosed, WebSocketError
 from .json import JSONCodec, default_codec
@@ -167,13 +167,13 @@ def _normalize_origin(origin: str) -> str:
     if value in (_ANY_ORIGIN, _SAME_ORIGIN):
         return value
     if "*" in value:
-        raise ValueError(f"invalid origin {origin!r}: patterns are not supported, only '*' alone for every origin")
+        raise ValueError(f"invalid origin {shown(origin)}: patterns are not supported, only '*' alone for every origin")
     if value == "null":  # what sandboxed frames and file: pages send
         return value
     try:
         return canonical_origin(origin.strip())
     except ValueError as exc:
-        raise ValueError(f"invalid origin {origin!r}: {exc}") from None
+        raise ValueError(f"invalid origin {shown(origin)}: {exc}") from None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

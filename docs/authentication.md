@@ -1070,7 +1070,8 @@ def webhook(request: SyncRequest) -> Response:  # from everywhere
 
 A client outside these networks gets a 403 for every path whose route has no `networks` of its own,
 also where a client inside gets a 404 or 405: it doesn't learn which paths exist, and none of your
-middlewares runs for it. Only CORS preflights are answered before.
+middlewares runs for it. Only CORS preflights are answered before: with a [`CORSConfig`](cors.md), their answer
+still tells everybody whether a path and method exist.
 
 (network-list)=
 ### Networks that change at runtime
