@@ -407,6 +407,45 @@ class Env:
         raise AssertionError(f"{self.server.connection_count} connections left")
 
 
+class Raising(Wire):
+    """A transport with a bug: ``write()`` number ``at`` or ``close()`` raises, maybe after ``connection_lost()``."""
+
+    def __init__(self, stream: AsyncAdoptedStream, ctx: ssl.SSLContext | None) -> None:
+        self.at = 0  # none yet
+        self.in_close = False
+        self.lose_first = False
+        self.writes = 0
+        self.closed_at_abort: bool | None = None
+        super().__init__(stream, ctx)
+
+    def _fail(self) -> None:
+        if self.lose_first:
+            self.lose()
+        raise OSError("the channel is gone")
+
+    def write(self, data: bytes) -> None:  # type: ignore[override]
+        self.writes += 1
+        if self.writes == self.at:
+            self._fail()
+        super().write(data)
+
+    def abort(self) -> None:
+        self.closed_at_abort = self.stream.closed
+        super().abort()
+
+    def close(self) -> None:
+        super().close()
+        if self.in_close:
+            self._fail()
+
+
+@pytest.fixture
+def unraisable(monkeypatch: pytest.MonkeyPatch) -> list[BaseException | None]:
+    seen: list[BaseException | None] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda args: seen.append(args.exc_value))
+    return seen
+
+
 @contextlib.asynccontextmanager
 async def _env(tls: bool, mode: ExecutionMode, ca: dict[str, Any], **config: Any) -> AsyncIterator[Env]:
     gates = Gates()
@@ -593,6 +632,96 @@ async def test_peer_lost_in_every_phase(env: Env) -> None:
     assert wire.stream.eof_received() is True
     wire.stream.connection_lost(None)
     assert wire.stream.closed
+
+
+@pytest.mark.parametrize("lose_first", [False, True], ids=["raises", "lost-and-raises"])
+async def test_a_write_that_raises_ends_the_connection(env: Env, unraisable: list[Any], lose_first: bool) -> None:
+    """The peer never gets what comes after bytes that are missing: neither the rest nor another response."""
+    stream = await env.server.adopt_stream(env.listener, remote_address=PEER)
+    wire = Raising(stream, env.client)
+    if env.client is not None:
+        await wire.handshake()
+    wire.writes, wire.at, wire.lose_first = 0, 3, lose_first
+    wire.send(b"GET /big HTTP/1.1\r\nHost: x\r\n\r\n" + b"GET /who HTTP/1.1\r\nHost: x\r\n\r\n")
+    await env.idle()
+    assert wire.writes == 3
+    assert [str(e) for e in unraisable] == ["the channel is gone"]
+    assert wire.closed_at_abort is (None if lose_first else True)
+    assert wire.aborted is not lose_first  # after connection_lost() the server calls nothing any more
+    assert stream.closed
+    wire.lose()
+    assert (await (await env.connect()).get())[0] == 200  # the others are served as before
+
+
+async def test_a_close_that_raises(env: Env, unraisable: list[Any]) -> None:
+    for lose_first in (False, True):
+        stream = await env.server.adopt_stream(env.listener, remote_address=PEER)
+        wire = Raising(stream, env.client)
+        if env.client is not None:
+            await wire.handshake()
+        wire.in_close, wire.lose_first = True, lose_first
+        wire.send(b"GET /who HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        assert (await wire.response())[0] == 200
+        await wire.ended()
+        assert stream.closed
+        wire.lose()
+        await env.idle()
+    assert [str(e) for e in unraisable] == ["the channel is gone"] * 2
+
+
+async def test_closed_as_soon_as_the_server_has_closed(env: Env) -> None:
+    wire = await env.connect()
+    wire.send(b"GET /who HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    await wire.ended()
+    assert wire.stream.closed  # before connection_lost()
+    wire.lose()
+    assert wire.stream.closed
+
+
+class Answering(Wire):
+    """A peer that shares the thread and answers inside ``write()``: TLS handshake, next requests and the end."""
+
+    requests = 0  # still to be sent
+    answers = 0
+    eof_at_end = False
+
+    def write(self, data: bytes) -> None:  # type: ignore[override]
+        self.stream.pause_writing()
+        super().write(data)
+        self.stream.resume_writing()
+        if self.ssl is not None and self.ssl.version() is None:
+            with contextlib.suppress(ssl.SSLWantReadError):
+                self.ssl.do_handshake()
+            self._flush()
+        while (end := self.inbox.find(b"cloud")) >= 0:  # the end of the body of /who
+            del self.inbox[: end + 5]
+            self.answers += 1
+            self.next()
+
+    def next(self) -> None:
+        if self.requests:
+            self.requests -= 1
+            self.send(b"GET /who HTTP/1.1\r\nHost: x\r\n\r\n")
+        elif self.eof_at_end:
+            self.stream.eof_received()
+        else:
+            self.lose()
+
+
+@pytest.mark.parametrize("eof", [False, True], ids=["lost", "eof"])
+async def test_a_peer_that_answers_inside_write(env: Env, eof: bool) -> None:
+    wire = Answering(await env.server.adopt_stream(env.listener, remote_address=PEER), env.client)
+    wire.requests, wire.eof_at_end = 50, eof
+    if wire.ssl is not None:
+        with contextlib.suppress(ssl.SSLWantReadError):
+            wire.ssl.do_handshake()
+        wire._flush()
+        assert wire.ssl.version() is not None  # all of the handshake inside data_received()
+    wire.next()
+    await env.idle()
+    assert wire.answers == 50
+    assert wire.stream.closed
+    wire.lose()
 
 
 async def test_eof_gets_the_response_and_then_the_close(env: Env) -> None:

@@ -390,6 +390,9 @@ class LoopStream:
     def pause(self, paused: bool) -> None:
         """The peer takes no more output for now, or again."""
 
+    @property
+    def ended(self) -> bool: ...
+
 class BlockingStream:
     def read(self) -> bytes:
         """

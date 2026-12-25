@@ -68,6 +68,30 @@ size_t MemoryTransport::buffered() const {
   return ssl_ ? BIO_ctrl_pending(rbio_) : rx_.size() - rpos_;
 }
 
+void MemoryTransport::emit(std::string_view data) {
+  struct Inside {
+    explicit Inside(bool& f) : flag(f), outer(std::exchange(f, true)) {}
+    ~Inside() { flag = outer; }  // also if output() is out of memory
+    bool& flag;
+    const bool outer;
+  } inside(in_output_);
+  app_->output(data);
+}
+
+// The application calls from inside output(): the connection, the TLS engine
+// or a loop above is in the middle of something. Its turn comes after that.
+bool MemoryTransport::put_off() {
+  if (!in_output_) return false;
+  if (!std::exchange(put_off_, true))
+    io_.submit([this, keep = shared_from_this()] {
+      put_off_ = false;
+      if (abandoned_) return;
+      drain_output();
+      on_input();
+    });
+  return true;
+}
+
 asio::error_code MemoryTransport::tls_error(int result) {
   const int err = SSL_get_error(ssl_, result);
   if (err == SSL_ERROR_ZERO_RETURN) return asio::error::eof;
@@ -99,16 +123,17 @@ size_t MemoryTransport::take_input(asio::mutable_buffer buf, asio::error_code& e
   }
   ERR_clear_error();
   const int r = SSL_read(ssl_, buf.data(), static_cast<int>(std::min<size_t>(buf.size(), INT_MAX)));
-  if (BIO_ctrl_pending(wbio_)) flush_tls();  // a KeyUpdate's answer
-  if (r > 0) return static_cast<size_t>(r);
-  const int err = SSL_get_error(ssl_, r);
-  if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
-    if (eof_) ec = asio::error::eof;  // the peer went without close_notify
-    return 0;
+  if (r <= 0) {  // asked before output(), whose user may use this thread's error queue
+    const int err = SSL_get_error(ssl_, r);
+    if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+      if (eof_) ec = asio::error::eof;  // the peer went without close_notify
+    } else {
+      ec = tls_error(r);
+      if (ec == asio::error::eof) tls_eof_ = true;
+    }
   }
-  ec = tls_error(r);
-  if (ec == asio::error::eof) tls_eof_ = true;
-  return 0;
+  if (BIO_ctrl_pending(wbio_)) flush_tls();  // a KeyUpdate's answer
+  return r > 0 ? static_cast<size_t>(r) : 0;
 }
 
 void MemoryTransport::input_taken() {
@@ -139,6 +164,7 @@ void MemoryTransport::read_some(asio::mutable_buffer buf, IoCallback cb) {
 }
 
 void MemoryTransport::on_input() {
+  if (put_off()) return;
   if (handshaking_) {
     advance_handshake();
     if (handshaking_ || !open_) return;
@@ -163,7 +189,7 @@ void MemoryTransport::feed(std::string_view data) {
   if (ssl_) {
     // A memory BIO takes all of it or fails for want of memory.
     if (BIO_write(rbio_, data.data(), static_cast<int>(std::min<size_t>(data.size(), INT_MAX))) <= 0) return abort();
-  } else if (rcb_ && rx_.empty()) {
+  } else if (rcb_ && rx_.empty() && !in_output_) {
     // Straight to the read that waits; the rest, if any, is kept.
     const size_t n = std::min(data.size(), rbuf_.size());
     std::memcpy(rbuf_.data(), data.data(), n);
@@ -216,6 +242,7 @@ void MemoryTransport::pause_output(bool paused) {
   if (out_paused_ == paused) return;
   out_paused_ = paused;
   if (!paused) {
+    if (put_off()) return;
     auto keep = shared_from_this();
     drain_output();
   }
@@ -229,7 +256,7 @@ void MemoryTransport::flush_tls() {
   char* p = nullptr;
   const long n = BIO_get_mem_data(wbio_, &p);
   if (n > 0) {
-    app_->output(std::string_view(p, static_cast<size_t>(n)));  // may call pause_output() or lost()
+    emit(std::string_view(p, static_cast<size_t>(n)));  // may call pause_output() or lost()
     (void)BIO_reset(wbio_);
   }
 }
@@ -237,17 +264,17 @@ void MemoryTransport::flush_tls() {
 void MemoryTransport::advance_handshake() {
   ERR_clear_error();
   const int r = SSL_do_handshake(ssl_);
-  if (BIO_ctrl_pending(wbio_)) flush_tls();
-  if (!handshaking_) return;  // lost() or close() from inside output()
   asio::error_code ec;
+  bool more = false;
   if (r != 1) {
-    const int err = SSL_get_error(ssl_, r);
-    if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
-      if (!eof_) return;
-      ec = asio::error::eof;
-    } else {
-      ec = tls_error(r);
-    }
+    const int err = SSL_get_error(ssl_, r);  // before output(), as in take_input()
+    more = err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE;
+    if (!more) ec = tls_error(r);
+  }
+  if (BIO_ctrl_pending(wbio_)) flush_tls();
+  if (more) {
+    if (!eof_) return;
+    ec = asio::error::eof;
   }
   handshaking_ = false;
   handshaken_ = !ec;
@@ -284,8 +311,6 @@ void MemoryTransport::write(const std::vector<asio::const_buffer>& bufs, IoCallb
 }
 
 void MemoryTransport::drain_output() {
-  if (draining_) return;  // pause_output(false) from inside output(): the loop below goes on
-  draining_ = true;
   while (wcb_ && !out_paused_ && open_ && !lost_) {
     while (wi_ < wbufs_.size() && woff_ == wbufs_[wi_].size()) {
       ++wi_;
@@ -308,7 +333,7 @@ void MemoryTransport::drain_output() {
         progress_->bytes += n;
         progress_->fn();
       }
-      app_->output(std::string_view(p, n));  // may call pause_output() or lost()
+      emit(std::string_view(p, n));  // may call pause_output() or lost()
       continue;
     }
     // One record for what is small (a frame's head and its payload), no copy for what is large.
@@ -332,12 +357,13 @@ void MemoryTransport::drain_output() {
     const int r = SSL_write(ssl_, p, static_cast<int>(n));
     if (r <= 0) {
       const int err = SSL_get_error(ssl_, r);
+      const bool more = err == SSL_ERROR_WANT_READ;
+      const asio::error_code ec = more ? asio::error_code() : tls_error(r);
       if (BIO_ctrl_pending(wbio_)) flush_tls();
-      if (err == SSL_ERROR_WANT_READ) {  // a renegotiation: goes on with the next input
+      if (more) {  // a renegotiation: goes on with the next input
         write_wants_input_ = true;
         break;
       }
-      const asio::error_code ec = tls_error(r);
       if (wcb_) {
         wbufs_.clear();
         later(std::exchange(wcb_, nullptr), ec, 0);
@@ -363,7 +389,6 @@ void MemoryTransport::drain_output() {
     }
     if (BIO_ctrl_pending(wbio_) >= kOutputChunk - kTlsRecord) flush_tls();
   }
-  draining_ = false;
 }
 
 void MemoryTransport::end(bool notify) {

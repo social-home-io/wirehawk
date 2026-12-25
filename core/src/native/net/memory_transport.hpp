@@ -52,6 +52,8 @@ class MemoryTransport final : public Transport {
 
   // ---- The application's side. On the I/O thread, and not from inside a
   // callback of the transport's user (the connection): they complete reads.
+  // From inside output() they are allowed: they only take note, and a task of
+  // the loop does the rest. The connection is never entered from its own write.
   // What the peer sent. Kept until it is read, whatever input_wanted() said.
   void feed(std::string_view data);
   // The peer sends no more; it still takes output.
@@ -79,6 +81,8 @@ class MemoryTransport final : public Transport {
   void shutdown(std::function<void()> done) override;
   void send_close_notify(std::function<void()> done) override;
   bool is_open() override { return open_; }
+  // Closed by the server, or lost to it (it may still read what was fed).
+  bool ended() const noexcept { return !open_ || lost_; }
   // Never open. What a connection does with its socket beyond reading and
   // writing is for the kernel's sake and fails here, each in the way that
   // suits a stream in memory: the half-close and the drain of unread input
@@ -106,6 +110,8 @@ class MemoryTransport final : public Transport {
   void on_input();        // complete the handshake or the read that waits, inline
   void input_taken();     // input_wanted(true) once enough was read
   void drain_output();    // go on with the write in flight
+  void emit(std::string_view data);  // Peer::output()
+  bool put_off();         // inside output(): true, and a task goes on with input and output
   void flush_tls();       // records from the TLS engine to the peer
   void advance_handshake();
   void end(bool notify);  // close() / abort()
@@ -129,7 +135,8 @@ class MemoryTransport final : public Transport {
   bool abandoned_ = false;   // the loop stopped: callbacks are not kept any more
   bool out_paused_ = false;
   bool in_paused_ = false;   // input_wanted(false) was said
-  bool draining_ = false;    // inside drain_output()
+  bool in_output_ = false;   // inside Peer::output()
+  bool put_off_ = false;     // the task of put_off() waits
   bool handshaking_ = false;
   bool handshaken_ = false;
   bool tls_eof_ = false;     // close_notify arrived

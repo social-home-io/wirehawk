@@ -258,7 +258,7 @@ class AsyncAdoptedStream(AdoptedStream, asyncio.Protocol):
         self.data_received = self._early  # type: ignore[method-assign]
 
     def _ended(self) -> bool:
-        return self._closed
+        return self._closed or (self._native is not None and self._native.ended)
 
     def _early(self, data: bytes) -> None:
         raise RuntimeError("data_received() before connection_made()")

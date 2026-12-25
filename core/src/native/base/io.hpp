@@ -71,8 +71,8 @@ class IoThread {
   // the serving thread may wait for.
   bool enter_wait();
   // Between enter() and leave(): run the submitted tasks until none is left,
-  // the timers that are due and the handlers that are ready. Bounded: what
-  // then still waits gets a wake() from leave().
+  // and the timers that are due. Not the io_context: nothing may start an
+  // operation on it. Bounded: what then still waits gets a wake() from leave().
   void pump();
   // Submitted tasks wait for pump(). Thread-safe.
   bool has_tasks();

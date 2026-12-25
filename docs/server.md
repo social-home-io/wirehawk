@@ -1168,7 +1168,11 @@ nothing: the server that served them is in the parent.
 - `AsyncAdoptedStream.connection_made()` raises `RuntimeError` on another
   thread or event loop than the one that awaited `adopt_stream()`, and when
   it is called twice. `data_received()` before it raises too.
-- The transport's `write()` must not block and must accept `bytes`.
+- `data_received()` takes `bytes`, as asyncio's transports give it.
+- The transport's `write()` must not block and must accept `bytes`. If it
+  raises, the error goes to `sys.unraisablehook` and the connection is
+  over: the transport's `abort()` is called and nothing is written any more,
+  because the peer could not tell that a part is missing.
 
 ## Running the server
 

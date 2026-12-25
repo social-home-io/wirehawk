@@ -23,21 +23,29 @@ struct LoopPeer final : wh::MemoryTransport::Peer {
   PyRef write, pause_reading, resume_reading, close, abort;
   std::weak_ptr<StreamLoop> loop;
   uint64_t id = 0;  // in StreamLoop::streams_
+  wh::MemoryTransport* t = nullptr;  // owns this
 
-  static void call(const PyRef& fn, PyObject* arg) noexcept {
-    if (!fn) return;
+  // `fn` by value: the call may end in release(). False if it raised.
+  static bool call(PyRef fn, PyObject* arg) noexcept {
+    if (!fn) return true;
     PyObject* r = arg ? PyObject_CallOneArg(fn->get().ptr(), arg) : PyObject_CallNoArgs(fn->get().ptr());
-    if (r)
+    if (r) {
       Py_DECREF(r);
-    else
-      PyErr_WriteUnraisable(fn->get().ptr());
+      return true;
+    }
+    PyErr_WriteUnraisable(fn->get().ptr());
+    return false;
   }
+  void attached(wh::MemoryTransport& transport) override { t = &transport; }
   void output(std::string_view data) override {
     PyObject* b = PyBytes_FromStringAndSize(data.data(), static_cast<Py_ssize_t>(data.size()));
-    if (!b) return PyErr_WriteUnraisable(nullptr);
-    call(write, b);
-    Py_DECREF(b);
+    if (!b) PyErr_WriteUnraisable(nullptr);
+    const bool sent = b && call(write, b);
+    Py_XDECREF(b);
+    if (!sent) broken();
   }
+  // Bytes for the peer are missing: it must get nothing after the hole.
+  void broken();
   void input_wanted(bool wanted) override { call(wanted ? resume_reading : pause_reading, nullptr); }
   void closed(bool reset) override;
   void abandoned() override { release(); }
@@ -314,6 +322,13 @@ class StreamLoop : public std::enable_shared_from_this<StreamLoop> {
   bool retired_ = false;
 };
 
+void LoopPeer::broken() {
+  t->lost();
+  call(abort, nullptr);
+  release();
+  if (auto p = loop.lock()) p->remove(id);
+}
+
 void LoopPeer::closed(bool reset) {
   call(reset ? abort : close, nullptr);
   release();
@@ -354,6 +369,7 @@ struct LoopStream {
     StreamLoop::Scope scope(*loop);
     if (scope.ok()) t->pause_output(paused);
   }
+  bool ended() const { return t->ended(); }
 };
 
 // ----------------------------------------------------------- BlockingStream
@@ -596,7 +612,8 @@ void init_memory_stream(nb::module_& m) {
       .def("feed", &LoopStream::feed, nb::arg("data"), "What the peer sent.")
       .def("eof", &LoopStream::eof, "The peer sends no more.")
       .def("lost", &LoopStream::lost, "The connection is gone.")
-      .def("pause", &LoopStream::pause, nb::arg("paused"), "The peer takes no more output for now, or again.");
+      .def("pause", &LoopStream::pause, nb::arg("paused"), "The peer takes no more output for now, or again.")
+      .def_prop_ro("ended", &LoopStream::ended);
 
   nb::class_<BlockingStream>(m, "BlockingStream")
       .def("read", &BlockingStream::read,
