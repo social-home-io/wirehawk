@@ -1169,8 +1169,13 @@ nothing: the server that served them is in the parent.
 - `AsyncAdoptedStream.connection_made()` raises `RuntimeError` on another
   thread or event loop than the one that awaited `adopt_stream()`, and when
   it is called twice. `data_received()` before it raises too.
-- The transport derives from `asyncio.Transport`; `connection_made()` raises
-  `TypeError` for anything else.
+- The transport has the methods of `asyncio.Transport` that the server calls
+  (see the table above); `connection_made()` raises `TypeError` if one is
+  missing. It need not derive from that class: uvloop's transports don't, and
+  work.
+- The transport must stop calling `data_received()` after `pause_reading()`, as
+  asyncio's do. The server doesn't enforce it: it keeps what it is given, so a
+  transport that ignores the pause lets a peer fill the memory.
 - `data_received()` takes `bytes`, as asyncio's transports give it.
 - The transport's `write()` must not block and must accept `bytes`. If it
   raises, the error goes to `sys.unraisablehook` and the connection is

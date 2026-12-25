@@ -27,7 +27,9 @@ streaming and context-manager behaviour.
 - Method names are identical within a pair. The async class awaits them (`await
   response.read()`, `async for chunk in response.iter_bytes()`, `async with`), the sync
   class blocks. Parameters, defaults, return values (the matching class of the same
-  form), exceptions and behaviour are the same as well.
+  form), exceptions and behaviour are the same as well. The one exception is an async
+  class that an `asyncio` transport drives (`AsyncAdoptedStream`): it has the method names
+  of `asyncio.Protocol`, and `docs/` says why.
 - Names carry the form explicitly on both sides: the async class has the `Async` prefix,
   the sync class the `Sync` prefix (`AsyncClient` / `SyncClient`, `AsyncRequest` /
   `SyncRequest`, `AsyncWebSocket` / `SyncWebSocket`). This holds for the client, the server,
@@ -70,6 +72,7 @@ streaming and context-manager behaviour.
   | Streaming responses | `StreamResponse` | `AsyncStreamResponse` | `SyncStreamResponse` |
   | Server | `Server` | `AsyncServer` | `SyncServer` |
   | WebSockets | `WebSocket` | `AsyncWebSocket` | `SyncWebSocket` |
+  | Adopted streams | `AdoptedStream` | `AsyncAdoptedStream` (an `asyncio.Protocol`) | `SyncAdoptedStream` |
   | Request bodies | `BodyReader`, `MultipartReader`, `BodyPartReader` | `AsyncBodyReader`, `AsyncMultipartReader`, `AsyncBodyPartReader` | `SyncBodyReader`, `SyncMultipartReader`, `SyncBodyPartReader` |
   | Testing | `TestServer`, `TestClient` | `AsyncTestServer`, `AsyncTestClient`, `make_mocked_async_request`, `wirehawk_async_client` | `SyncTestServer`, `SyncTestClient`, `make_mocked_sync_request`, `wirehawk_sync_client` |
 

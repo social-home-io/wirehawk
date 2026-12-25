@@ -95,7 +95,10 @@ your application hands sockets or [streams](adopted-streams) to the server, and 
 depends on the deployment. Every check of the profile applies to their requests, and
 the 100-connection limit per client counts them by the address that
 `adopt_connection()` or `adopt_stream()` is told. A stream adds no setting and no
-trust of its own: it differs from an adopted socket only in how the bytes travel. That address
+trust of its own. For an async stream, though, TLS handshakes and the parsing of what the
+peer sends run on your application's event loop, not on the server's I/O threads: clients
+that keep reconnecting take time from everything else on that loop, and the limit counts
+open connections, not new ones. See [streams or sockets](streams-or-sockets). The declared address
 also is what `request.client_ip`, `networks`, `trusted_proxies`, rate limits and bans
 see, and wirehawk cannot verify it: the code that hands over a socket vouches for
 it. Declare the address that the component which accepted the client reports, and
