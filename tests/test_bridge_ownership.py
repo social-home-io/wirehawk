@@ -29,9 +29,23 @@ CFG = ClientConfig(trust_env=False)
 WS = WebSocketConfig(ping_interval=None, compression=False, close_timeout=2)
 
 
+def count(obj: object) -> int:
+    return sys.getrefcount(obj)
+
+
+def count_of_one_variable() -> int:
+    probe = object()
+    return count(probe)
+
+
+#: What count() reports for an object that only its caller's variable holds. Measured, because
+#: Python 3.14 passes a local variable to a call without taking a reference for each argument.
+ONE_VARIABLE = count_of_one_variable()
+
+
 def refs(native: object) -> int:
     """References to the native bridge besides the caller's variable."""
-    return sys.getrefcount(native) - 3  # the caller's, this function's and the argument of getrefcount()
+    return sys.getrefcount(native) - ONE_VARIABLE
 
 
 async def settles(native: object, expected: int) -> bool:
