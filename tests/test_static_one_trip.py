@@ -156,6 +156,10 @@ def find(root: Path, path: str, index: str | None = None, max_read: int = 100) -
     return _core.find_file(os.fsencode(root), os.fsencode(path), None if index is None else index.encode(), max_read)
 
 
+def content(found: _core.FoundFile) -> bytes | None:
+    return None if found.content is None else bytes(found.content)
+
+
 def test_what_is_found(tree):
     (tree / "a" / "b").mkdir(parents=True)
     (tree / "a" / "b" / "index.html").write_bytes(b"index")
@@ -163,17 +167,17 @@ def test_what_is_found(tree):
     found = find(tree, "small.txt", "index.html")
     assert found is not None
     assert (found.st_mode, found.st_size, found.st_mtime_ns) == (st.st_mode, st.st_size, st.st_mtime_ns)
-    assert (found.content, found.is_index) == (SMALL, False)
+    assert (content(found), found.is_index) == (SMALL, False)
     for path in ("a/b", "a//b/", "./a/./b"):
         found = find(tree, path, "index.html")
         assert found is not None
-        assert (found.content, found.is_index) == (b"index", True)
+        assert (content(found), found.is_index) == (b"index", True)
     found = find(tree / "a" / "b", "", "index.html")
     assert found is not None
     assert found.is_index
     found = find(tree, "a", "b/index.html")  # the index may be further below
     assert found is not None
-    assert found.content == b"index"
+    assert content(found) == b"index"
     for path, index in (("a/b", None), ("", None), ("a", "index.html"), ("a/b/x", "index.html"), ("a", "../small.txt")):
         assert find(tree, path, index) is None
     for path in ("..", "a/../small.txt", "small.txt\0", "a/b/index.html/", "/etc/passwd"):
@@ -182,10 +186,10 @@ def test_what_is_found(tree):
 
 
 def test_how_much_is_read(tree):
-    for limit, content, is_open in ((10, SMALL, False), (9, None, True), (-1, None, False)):
+    for limit, expected, is_open in ((10, SMALL, False), (9, None, True), (-1, None, False)):
         found = find(tree, "small.txt", max_read=limit)
         assert found is not None
-        assert (found.st_size, found.content) == (len(SMALL), content)
+        assert (found.st_size, content(found)) == (len(SMALL), expected)
         fd = found.detach()
         assert (fd is not None) is is_open
         if fd is not None:
@@ -195,7 +199,7 @@ def test_how_much_is_read(tree):
         assert not found.is_open
     empty = find(tree, "empty.txt", max_read=0)
     assert empty is not None
-    assert empty.content == b""
+    assert content(empty) == b""
 
 
 @pytest.mark.parametrize("where", ["file", "directory", "above", "index"])
@@ -229,7 +233,7 @@ def test_a_directory_that_is_swapped_for_a_symlink_never_leads_out(tree):
     thread = threading.Thread(target=swap)
     thread.start()
     try:
-        seen = {None if (found := find(tree, "d/f")) is None else found.content for _ in range(20_000)}
+        seen = {None if (found := find(tree, "d/f")) is None else content(found) for _ in range(20_000)}
     finally:
         stop.set()
         thread.join()
@@ -267,7 +271,7 @@ def test_a_file_that_changes_during_the_lookup(tree, other):
             found = find(tree, "small.txt")
             if found is not None and found.content is not None:
                 assert len(found.content) == found.st_size
-                seen.add(found.content)
+                seen.add(bytes(found.content))
     finally:
         stop.set()
         thread.join()
@@ -345,7 +349,7 @@ async def test_the_threads_never_wait_for_the_gil(tree):
     for future in futures:
         found = future.result()
         assert found is not None
-        assert found.content == SMALL
+        assert content(found) == SMALL
 
 
 async def test_a_lookup_whose_request_is_cancelled(tree):
@@ -363,6 +367,8 @@ async def test_a_lookup_whose_request_is_cancelled(tree):
 @pytest.mark.parametrize("version", [HTTPVersion.HTTP_1_1, HTTPVersion.HTTP_2, HTTPVersion.HTTP_3])
 @MODES
 def test_all_protocols(serve, tree, pki, version, mode):
+    medium = LARGE[:100_003]  # read, and sent in several pieces
+    (tree / "medium.bin").write_bytes(medium)
     app = Application()
     app.add_static("/s", tree)
     config = ClientConfig(trust_env=False, tls=pki.client_tls(), http3=True, http_version=version)
@@ -374,6 +380,9 @@ def test_all_protocols(serve, tree, pki, version, mode):
         assert r.http_version.startswith(f"HTTP/{int(version)}")
         assert r.content == SMALL
         assert c.get("/s/small.txt", headers={"If-None-Match": r.headers["etag"]}).status_code == 304
+        assert c.get("/s/medium.bin").content == medium
+        r = c.get("/s/medium.bin", headers={"Range": "bytes=1001-90000"})
+        assert (r.status_code, r.content) == (206, medium[1001:90001])
         assert c.head("/s/large.bin").headers["content-length"] == str(len(LARGE))
         assert c.get("/s/large.bin").content == LARGE
         assert c.get("/s/large.bin", headers={"Range": "bytes=5-300004"}).content == LARGE[5:300005]
@@ -405,7 +414,25 @@ def test_an_index_that_no_file_can_have(tree):
 def test_a_file_with_more_than_its_size_is_not_taken():
     found = find(Path("/proc"), "version")
     assert found is not None
-    assert (found.st_size, found.content) == (0, None)
+    assert (found.st_size, content(found)) == (0, None)
+
+
+def test_a_part_of_the_content(tree):
+    found = find(tree, "small.txt")
+    assert found is not None
+    whole = found.content
+    assert whole is not None
+    assert len(whole) == 10
+    part = whole.part(2, 5)
+    assert (len(part), bytes(part), bytes(part.part(1, 4))) == (5, SMALL[2:7], SMALL[3:7])
+    assert bytes(whole.part(10, 0)) == bytes(part.part(5, 0)) == b""
+    for piece, offset, length in ((whole, 0, 11), (whole, 11, 0), (part, 1, 5), (whole, 5, 2**64 - 1)):
+        with pytest.raises(ValueError, match="not a part"):
+            piece.part(offset, length)
+    with pytest.raises(TypeError):
+        whole.part(-1, 5)
+    del found, whole
+    assert bytes(part) == SMALL[2:7]  # it owns the memory, too
 
 
 @pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
@@ -459,7 +486,7 @@ def test_a_directory_that_can_not_be_listed(tree):
     try:
         found = find(tree, "d/f")
         assert found is not None
-        assert found.content == b"f"
+        assert content(found) == b"f"
     finally:
         (tree / "d").chmod(0o755)
 
