@@ -114,7 +114,9 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   // when its close is done. Nothing is kept of it afterwards: what it took and
   // still comes late (add(), hold(), watch()) is refused like that of a
   // draining one.
-  void open_listener(uint32_t listener);
+  void open_listener(uint32_t listener, ListenerKind kind);
+  // Whether `listener` is an adopted listener whose close is not done yet.
+  bool closing_adopted(uint32_t listener);
   // add(), hold() and watch() take no more connections of it, and those in the
   // TLS handshake or the h2c preface sniff are closed (each on its own I/O
   // thread): they have no request yet that a grace period would be for.
@@ -165,6 +167,7 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   };
   // The connections of one Unix or adopted listener, from open_listener() to forget_listener().
   struct Group {
+    ListenerKind kind = ListenerKind::unix_socket;
     size_t count = 0;  // registered
     bool draining = false;
     std::function<void()> on_idle;
@@ -214,11 +217,25 @@ struct AdoptedListenSpec {
   std::shared_ptr<const void> tag;  // as UnixListenSpec::tag
 };
 
-// What became of a socket given to Server::adopt().
+// What became of a connection given to Server::adopt() or adopt_memory():
+// served, or why not. The first reason that holds, in this order.
 enum class Adopted {
-  taken,        // the server owns the descriptor and closes it, also if a connection limit refused it at once
-  no_listener,  // no such listener (any more), or the server is stopped: the descriptor is still the caller's
+  taken,             // it is served
+  no_listener,       // no such adopted listener: there never was one, or its close is done
+  draining,          // the listener is being closed and takes no more
+  stopped,           // the server is stopped, or stops
+  address,           // the declared peer is no address of a peer: the unspecified one
+  client_limit,      // ServerLimits::max_connections_per_client
+  connection_limit,  // ServerLimits::max_connections
+  loop_stopped,      // the thread that was to serve it has stopped, or was told to
 };
+
+// Whether a listener answered for the connection. If none did, nothing was
+// done at all: a descriptor given to adopt() is still the caller's then, and
+// otherwise the server's, which closes it (at once, if it refused it).
+constexpr bool took_descriptor(Adopted a) noexcept {
+  return a != Adopted::no_listener && a != Adopted::draining && a != Adopted::stopped;
+}
 
 class Http3Listener;
 
@@ -271,21 +288,22 @@ class Server {
   // Fails with ErrorKind::closed once stop() was called.
   Error open_adopted(const AdoptedListenSpec& spec, uint32_t& id);
   // Serve the connected stream socket `fd` (AF_UNIX, AF_INET or AF_INET6) as a
-  // connection of the adopted listener `id` whose peer is `peer` (not the
-  // unspecified address): for PeerInfo::address and the per-client limit.
-  // With Adopted::taken the descriptor is the server's, which closes it in
-  // every case: at once if max_connections or max_connections_per_client
-  // refuses it, as an accepted connection would be. Otherwise it is left
-  // alone. Thread-safe, never blocks.
-  Adopted adopt(uint32_t id, int fd, const asio::ip::address& peer);
+  // connection of the adopted listener `id` whose peer is `peer`: its address
+  // (not the unspecified one, also not as an IPv4-mapped address) and port
+  // are PeerInfo's, as they are given, and the address counts for the
+  // per-client limit as a TCP peer's does (an IPv4-mapped one as IPv4). The
+  // result says what became of it, and took_descriptor() whose the descriptor
+  // is: the server closes it in every case that it took it, at once if it
+  // refused the connection, as an accepted one would be. Thread-safe, never blocks.
+  Adopted adopt(uint32_t id, int fd, const tcp::endpoint& peer);
   // adopt() for a connection without a socket: the application feeds `out`
   // what the peer sent and is handed its output through `app`, see
   // MemoryTransport. `io`: the thread that serves it, on which the
   // application then calls `out` (a manual loop of the engine, for a
   // connection that is served on the application's own thread); null: one of
-  // the engine's. With Adopted::taken and `out` null a connection limit
-  // refused it: there is no connection, and nothing of `app` was called.
-  Adopted adopt_memory(uint32_t id, const asio::ip::address& peer, std::unique_ptr<MemoryTransport::Peer> app,
+  // the engine's. `out` is set with Adopted::taken only: with any other
+  // result there is no connection, and nothing of `app` was called.
+  Adopted adopt_memory(uint32_t id, const tcp::endpoint& peer, std::unique_ptr<MemoryTransport::Peer> app,
                        IoThread* io, std::shared_ptr<MemoryTransport>& out);
   // Close one adopted listener and nothing else: adopt() takes no more for
   // it, connections in the TLS handshake or the preface sniff are closed,
@@ -300,6 +318,11 @@ class Server {
   struct UnixListener;
   struct AdoptedListener;
   struct Finish;
+  // The admission of a connection for the adopted listener `id`, the same for
+  // adopt() and adopt_memory(): `l` and what the connection holds from now on
+  // (`slots`), or why it is refused.
+  Adopted admit(uint32_t id, const asio::ip::address& peer, std::shared_ptr<AdoptedListener>& l,
+                ConnectionSlots& slots);
   // Let the connections (of the Unix or adopted listener `listener`, or all with 0)
   // finish for up to `grace` seconds, then force-close them; `finish` is
   // released once when that is done.

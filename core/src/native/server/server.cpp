@@ -115,9 +115,15 @@ void ServerCore::set_idle_callback(std::function<void()> cb, uint32_t listener) 
   }
 }
 
-void ServerCore::open_listener(uint32_t listener) {
+void ServerCore::open_listener(uint32_t listener, ListenerKind kind) {
   std::lock_guard lk(mu_);
-  groups_.try_emplace(listener);
+  groups_.try_emplace(listener).first->second.kind = kind;
+}
+
+bool ServerCore::closing_adopted(uint32_t listener) {
+  std::lock_guard lk(mu_);
+  auto it = groups_.find(listener);
+  return it != groups_.end() && it->second.kind == ListenerKind::adopted && it->second.draining;
 }
 
 void ServerCore::drain_listener(uint32_t listener) {
@@ -837,7 +843,7 @@ Error Server::listen_unix(const UnixListenSpec& spec, uint32_t& id) {
   if (Error e = l->open(spec)) return e;
   id = l->id = next_listener_id_++;
   l->tag = spec.tag;
-  core_->open_listener(id);  // before the first accept
+  core_->open_listener(id, ListenerKind::unix_socket);  // before the first accept
   unix_listeners_.push_back(l);
   if (started_)
     l->io.submit([weak = std::weak_ptr<UnixListener>(l)] {
@@ -889,73 +895,75 @@ Error Server::open_adopted(const AdoptedListenSpec& spec, uint32_t& id) {
   // As in listen_unix(): seeing it false means stop() will close this one, too.
   if (stopped_.load()) return Error::make(ErrorKind::closed, "the server is stopped");
   auto l = std::make_shared<AdoptedListener>(next_listener_id_, spec);
-  core_->open_listener(l->id);  // before the first adopt()
+  core_->open_listener(l->id, ListenerKind::adopted);  // before the first adopt()
   adopted_listeners_.push_back(std::move(l));
   id = next_listener_id_++;
   return {};
 }
 
-Adopted Server::adopt(uint32_t id, int fd, const asio::ip::address& peer) {
-  std::shared_ptr<AdoptedListener> l;
+Adopted Server::admit(uint32_t id, const asio::ip::address& peer, std::shared_ptr<AdoptedListener>& l,
+                      ConnectionSlots& slots) {
   {
     std::lock_guard lk(listeners_mu_);
     auto it = std::find_if(adopted_listeners_.begin(), adopted_listeners_.end(), [id](auto& a) { return a->id == id; });
     if (it != adopted_listeners_.end()) l = *it;
   }
-  if (!l) return Adopted::no_listener;
-  ConnectionSlots slots;
   // Null if close_adopted() or stop() ran since the lookup. Held until the
   // connection is registered or closed, as for a Unix listener's.
-  slots.pending = core_->hold(id);
-  if (!slots.pending) return Adopted::no_listener;
-  auto owned = std::make_shared<Fd>();  // out of memory: thrown on, and the descriptor is still the caller's
+  if (l) slots.pending = core_->hold(id);
+  if (!slots.pending) {
+    // stop() sets this before it takes the listeners away: it is the answer for all of them.
+    if (stopped_.load()) return Adopted::stopped;
+    return core_->closing_adopted(id) ? Adopted::draining : Adopted::no_listener;
+  }
+  // The limits of an accepted connection, taken now for the same reason
+  // (TcpListener::admit). No address: nothing to count the client by.
+  if (unmapped(peer).is_unspecified()) return Adopted::address;
+  if (core_->clients->enabled() && !core_->clients->acquire(peer, slots.client)) return Adopted::client_limit;
+  if (!core_->connections->acquire(slots.total)) return Adopted::connection_limit;
+  return Adopted::taken;
+}
+
+Adopted Server::adopt(uint32_t id, int fd, const tcp::endpoint& peer) {
+  std::shared_ptr<AdoptedListener> l;
+  ConnectionSlots slots;
+  const Adopted admitted = admit(id, peer.address(), l, slots);
+  if (!took_descriptor(admitted)) return admitted;
   // The descriptor is the server's from here on, wherever it ends: closed here
-  // if a limit refuses it, or if the target thread never runs the task or is
-  // refused it.
-  *owned = Fd(fd);
+  // if the connection is refused, or if the target thread never runs the task
+  // or is refused it. (Out of memory for this: thrown on, and nothing was taken.)
+  auto owned = std::make_shared<Fd>(fd);
+  if (admitted != Adopted::taken) return admitted;
   try {
-    // The limits of an accepted connection, taken now for the same reason
-    // (TcpListener::admit). No address: nothing to count the client by.
-    if (peer.is_unspecified() ||
-        (core_->clients->enabled() && !core_->clients->acquire(peer, slots.client)) ||
-        !core_->connections->acquire(slots.total))
-      return Adopted::taken;
     IoThread* target = &core_->engine->next();
-    target->try_submit([core = core_, l, target, owned, peer, slots = std::move(slots)]() mutable {
-      core->serve_fd(*target, owned->release(), {ListenerKind::adopted, l->id, l->tag}, tcp::endpoint(peer, 0),
-                     l->tls.get(), std::move(slots));
-    });
+    if (!target->try_submit([core = core_, l, target, owned, peer, slots = std::move(slots)]() mutable {
+          core->serve_fd(*target, owned->release(), {ListenerKind::adopted, l->id, l->tag}, peer, l->tls.get(),
+                         std::move(slots));
+        }))
+      return Adopted::loop_stopped;
   }
   WH_RETHROW_FORCED_UNWIND
   catch (...) {  // out of memory: this connection is lost, as an accepted one would be
+    return Adopted::loop_stopped;
   }
   return Adopted::taken;
 }
 
-Adopted Server::adopt_memory(uint32_t id, const asio::ip::address& peer, std::unique_ptr<MemoryTransport::Peer> app,
+Adopted Server::adopt_memory(uint32_t id, const tcp::endpoint& peer, std::unique_ptr<MemoryTransport::Peer> app,
                              IoThread* io, std::shared_ptr<MemoryTransport>& out) {
   out.reset();
   std::shared_ptr<AdoptedListener> l;
-  {
-    std::lock_guard lk(listeners_mu_);
-    auto it = std::find_if(adopted_listeners_.begin(), adopted_listeners_.end(), [id](auto& a) { return a->id == id; });
-    if (it != adopted_listeners_.end()) l = *it;
-  }
-  if (!l) return Adopted::no_listener;
   ConnectionSlots slots;
-  slots.pending = core_->hold(id);
-  if (!slots.pending) return Adopted::no_listener;
-  if (peer.is_unspecified() || (core_->clients->enabled() && !core_->clients->acquire(peer, slots.client)) ||
-      !core_->connections->acquire(slots.total))
-    return Adopted::taken;
+  const Adopted admitted = admit(id, peer.address(), l, slots);
+  if (admitted != Adopted::taken) return admitted;
   IoThread& target = io ? *io : core_->engine->next();
-  auto t = std::make_shared<MemoryTransport>(target, tcp::endpoint(peer, 0), l->tls.get(), std::move(app));
+  auto t = std::make_shared<MemoryTransport>(target, peer, l->tls.get(), std::move(app));
   t->set_listener({ListenerKind::adopted, l->id, l->tag});
-  // Refused by a loop that stopped, or was told to: no connection, as for a limit.
+  // Refused by a loop that stopped, or was told to: no connection.
   if (!t->watch_loop() || !target.try_submit([core = core_, t, slots = std::move(slots)]() mutable {
         core->serve_memory(std::move(t), std::move(slots));
       }))
-    return Adopted::taken;
+    return Adopted::loop_stopped;
   out = std::move(t);
   return Adopted::taken;
 }

@@ -18,6 +18,14 @@
 
 namespace wh {
 
+// An IPv4-mapped IPv6 address (what a dual-stack socket reports for an IPv4
+// peer) as the IPv4 address it stands for; any other as it is. What decides
+// about a peer by its address asks for this one.
+inline asio::ip::address unmapped(const asio::ip::address& a) {
+  if (a.is_v6() && a.to_v6().is_v4_mapped()) return asio::ip::make_address_v4(asio::ip::v4_mapped, a.to_v6());
+  return a;
+}
+
 // Counts the open connections of each client: one IPv4 address, or one IPv6
 // network of `client_ipv6_prefix` bits. Thread-safe.
 class ClientLimiter : public std::enable_shared_from_this<ClientLimiter> {
@@ -52,6 +60,20 @@ class ClientLimiter : public std::enable_shared_from_this<ClientLimiter> {
 
   bool enabled() const noexcept { return limit_ != 0; }
 
+  // Whether `a` lies in one of ServerLimits::exempt_clients, which hold the
+  // trusted proxies as well (wirehawk.web.ServerConfig adds them): with or
+  // without a limit.
+  bool exempt(const asio::ip::address& a) const {
+    if (exempt_.empty()) return false;
+    const Client c = whole(a);
+    for (const auto& [net, bits] : exempt_) {
+      Client m = c;
+      mask(m.bytes, bits);
+      if (m == net) return true;
+    }
+    return false;
+  }
+
   // False: `a` has as many connections as it may; `slot` is left alone. An
   // unlimited client gets no slot. `unverified`: the address may be forged,
   // so this connection may not take `a` past half of its limit.
@@ -76,11 +98,12 @@ class ClientLimiter : public std::enable_shared_from_this<ClientLimiter> {
   }
 
  private:
-  static Client whole(const asio::ip::address& a) {
+  static Client whole(const asio::ip::address& given) {
+    const asio::ip::address a = unmapped(given);
     Client c;
-    c.v4 = a.is_v4() || a.to_v6().is_v4_mapped();  // a dual-stack socket reports IPv4 peers as mapped
+    c.v4 = a.is_v4();
     if (c.v4) {
-      auto b = (a.is_v4() ? a.to_v4() : asio::ip::make_address_v4(asio::ip::v4_mapped, a.to_v6())).to_bytes();
+      auto b = a.to_v4().to_bytes();
       std::copy(b.begin(), b.end(), c.bytes.begin());
     } else {
       auto b = a.to_v6().to_bytes();
@@ -126,17 +149,7 @@ class ClientLimiter : public std::enable_shared_from_this<ClientLimiter> {
     return c;
   }
 
-  bool unlimited(const asio::ip::address& a) const {
-    if (!limit_) return true;
-    if (exempt_.empty()) return false;
-    const Client c = whole(a);
-    for (const auto& [net, bits] : exempt_) {
-      Client m = c;
-      mask(m.bytes, bits);
-      if (m == net) return true;
-    }
-    return false;
-  }
+  bool unlimited(const asio::ip::address& a) const { return !limit_ || exempt(a); }
 
   void release(const Client& c) {
     std::lock_guard lk(mu_);

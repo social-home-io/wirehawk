@@ -263,9 +263,9 @@ class PyServer {
     wh::Adopted result;
     {
       nb::gil_scoped_release r;
-      result = srv_->adopt(id, fd, peer);
+      result = srv_->adopt(id, fd, wh::tcp::endpoint(peer, 0));
     }
-    if (result != wh::Adopted::taken) return false;
+    if (!wh::took_descriptor(result)) return false;
     sock.attr("detach")();
     return true;
   }

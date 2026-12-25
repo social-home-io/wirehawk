@@ -33,7 +33,9 @@ bool wait_for(Pred pred, int timeout_ms = 5000) {
 
 bool is_open(int fd) { return ::fcntl(fd, F_GETFD) != -1; }
 
-const asio::ip::address kPeer = asio::ip::make_address("203.0.113.7");
+const tcp::endpoint kPeer(asio::ip::make_address("203.0.113.7"), 0);
+
+tcp::endpoint peer_of(const char* address, uint16_t port = 0) { return {asio::ip::make_address(address), port}; }
 
 // The application's end of a connection. `theirs` is what adopt() is given: it
 // is closed here only if the server did not take it.
@@ -48,9 +50,15 @@ struct Pair {
     ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
   }
-  // Adopted: served or refused by a limit, but the server's in both cases.
-  Pair(Server& server, uint32_t id, const asio::ip::address& peer = kPeer) : Pair() {
+  // Adopted and served.
+  Pair(Server& server, uint32_t id, const tcp::endpoint& peer = kPeer) : Pair() {
     CHECK(give(server, id, peer) == Adopted::taken);
+  }
+  // Adopted and refused for `why`: the server's all the same, and closed by it.
+  Pair(Server& server, uint32_t id, const tcp::endpoint& peer, Adopted why) : Pair() {
+    CHECK(why != Adopted::taken && took_descriptor(why));
+    CHECK(give(server, id, peer) == why);
+    CHECK(theirs == -1);
   }
   ~Pair() {
     close();
@@ -58,9 +66,9 @@ struct Pair {
   }
   Pair(const Pair&) = delete;
   Pair& operator=(const Pair&) = delete;
-  Adopted give(Server& server, uint32_t id, const asio::ip::address& peer = kPeer) {
+  Adopted give(Server& server, uint32_t id, const tcp::endpoint& peer = kPeer) {
     const Adopted result = server.adopt(id, theirs, peer);
-    if (result == Adopted::taken) theirs = -1;
+    if (took_descriptor(result)) theirs = -1;
     return result;
   }
   void close() {
@@ -238,7 +246,7 @@ void test_adopted_on_a_running_server() {
   CHECK(first != second);
   CHECK_EQ(srv.server->core()->listener_count(), size_t{2});
 
-  Pair a(*srv.server, first), b(*srv.server, second, asio::ip::make_address("2001:db8::9"));
+  Pair a(*srv.server, first), b(*srv.server, second, peer_of("2001:db8::9"));
   CHECK_EQ(a.get(), seen(first));
   CHECK_EQ(b.get(), seen(second, "2001:db8::9"));
   CHECK_EQ(a.get(), seen(first));  // keep-alive
@@ -246,7 +254,7 @@ void test_adopted_on_a_running_server() {
   CHECK_EQ(srv.server->core()->connection_count(second), size_t{1});
   CHECK_EQ(srv.server->core()->connection_count(), size_t{2});
   // An IPv4-mapped address stays what was declared, as a dual-stack socket reports it.
-  CHECK_EQ(Pair(*srv.server, first, asio::ip::make_address("::ffff:192.0.2.1")).get(), seen(first, "::ffff:192.0.2.1"));
+  CHECK_EQ(Pair(*srv.server, first, peer_of("::ffff:192.0.2.1")).get(), seen(first, "::ffff:192.0.2.1"));
   // TCP is untouched, and listener 0.
   const std::string tcp = run_cmd("curl -s --max-time 5 http://127.0.0.1:" + std::to_string(srv.port) + "/");
   CHECK(tcp.rfind("0 127.0.0.1 ", 0) == 0);
@@ -335,18 +343,18 @@ void test_ownership_of_the_descriptor() {
   CHECK(unknown.give(*srv.server, id) == Adopted::taken);  // and then the very same one is served
   CHECK_EQ(unknown.get(), seen(id));
 
-  // Refused by a limit: taken, and closed at once as an accepted connection is.
-  Pair same(*srv.server, id);  // the second of this client
+  // Refused by a limit: the server's, and closed at once as an accepted connection is. Each for its own reason.
+  Pair same(*srv.server, id, kPeer, Adopted::client_limit);  // the second of this client
   CHECK(same.closed());
-  Pair other(*srv.server, id, asio::ip::make_address("203.0.113.8"));
+  Pair other(*srv.server, id, peer_of("203.0.113.8"));
   CHECK_EQ(other.get(), seen(id, "203.0.113.8"));
-  Pair mapped(*srv.server, id, asio::ip::make_address("::ffff:203.0.113.8"));  // the same client as IPv4
+  Pair mapped(*srv.server, id, peer_of("::ffff:203.0.113.8"), Adopted::client_limit);  // the same client as IPv4
   CHECK(mapped.closed());
-  Pair third(*srv.server, id, asio::ip::make_address("203.0.113.9"));  // max_connections
+  Pair third(*srv.server, id, peer_of("203.0.113.9"), Adopted::connection_limit);
   CHECK(third.closed());
   CHECK(srv.server->core()->connections->full());
-  // No address: nothing to count the client by, and never served.
-  Pair nobody(*srv.server, id, asio::ip::address_v6::any());
+  // No address: nothing to count the client by, and never served. Said before a limit is.
+  Pair nobody(*srv.server, id, tcp::endpoint(asio::ip::address_v6::any(), 0), Adopted::address);
   CHECK(nobody.closed());
   unknown.close();
   other.close();
@@ -359,9 +367,69 @@ void test_ownership_of_the_descriptor() {
   CHECK(is_open(late.theirs));
   const uint32_t again = open_adopted(*srv.server);
   srv.stop();
-  CHECK(late.give(*srv.server, again) == Adopted::no_listener);
+  CHECK(late.give(*srv.server, again) == Adopted::stopped);
+  CHECK(late.give(*srv.server, id) == Adopted::stopped);
+  CHECK(late.give(*srv.server, 9999) == Adopted::stopped);
   CHECK(is_open(late.theirs));
   CHECK(wait_for([&] { return !srv.server->core()->connections->full(); }));
+}
+
+// Why a connection is not served: each cause has its own answer, and only the
+// three that mean "no listener took it" leave the descriptor with the caller.
+void test_refusals_tell_their_cause() {
+  CHECK(took_descriptor(Adopted::taken));
+  CHECK(took_descriptor(Adopted::connection_limit) && took_descriptor(Adopted::client_limit));
+  CHECK(took_descriptor(Adopted::address) && took_descriptor(Adopted::loop_stopped));
+  CHECK(!took_descriptor(Adopted::no_listener) && !took_descriptor(Adopted::draining));
+  CHECK(!took_descriptor(Adopted::stopped));
+
+  auto engine = Engine::create(2);
+  Held held;
+  TestServer srv(engine, {}, [&](std::shared_ptr<Exchange> ex) {
+    if (ex->head.target == "/hold") return held.take(std::move(ex));
+    who(std::move(ex));
+  });
+  const uint32_t id = open_adopted(*srv.server);
+  // The address a peer cannot have, in each of its forms; there is room for every one of them.
+  for (const char* none : {"0.0.0.0", "::", "::ffff:0.0.0.0"}) {
+    Pair nobody(*srv.server, id, peer_of(none), Adopted::address);
+    CHECK(nobody.closed());
+  }
+  CHECK_EQ(srv.server->connection_count(), size_t{0});
+  // The declared port is the peer's, and an IPv4-mapped address stays what was declared.
+  CHECK_EQ(Pair(*srv.server, id, peer_of("203.0.113.7", 4711)).get(), std::to_string(id) + " 203.0.113.7 4711");
+  CHECK_EQ(Pair(*srv.server, id, peer_of("::ffff:203.0.113.7", 65535)).get(),
+           std::to_string(id) + " ::ffff:203.0.113.7 65535");
+#if defined(ASIO_HAS_LOCAL_SOCKETS)
+  {  // A Unix listener's id is none of an adopted listener, open or closing.
+    UnixListenSpec spec;
+    spec.path = (std::filesystem::temp_directory_path() / ("wh_ad_" + std::to_string(::getpid()) + ".sock")).string();
+    uint32_t unix_id = 0;
+    CHECK(!srv.server->listen_unix(spec, unix_id));
+    Pair pair;
+    CHECK(pair.give(*srv.server, unix_id) == Adopted::no_listener);
+    std::promise<void> p;
+    CHECK(srv.server->close_unix(unix_id, 1.0, [&p] { p.set_value(); }));
+    p.get_future().wait();
+    CHECK(pair.give(*srv.server, unix_id) == Adopted::no_listener);
+    CHECK(is_open(pair.theirs));
+  }
+#endif
+  // Closing: for as long as a connection keeps the listener, then gone.
+  Pair busy(*srv.server, id);
+  busy.send("GET /hold HTTP/1.1\r\nHost: x\r\n\r\n");
+  CHECK(wait_for([&] { return held.size() == 1; }));
+  std::promise<void> p;
+  CHECK(srv.server->close_adopted(id, 30.0, [&p] { p.set_value(); }));
+  Pair late;
+  CHECK(late.give(*srv.server, id) == Adopted::draining);
+  CHECK(late.give(*srv.server, id, peer_of("0.0.0.0")) == Adopted::draining);  // the listener answers first
+  CHECK(is_open(late.theirs));
+  held.answer();
+  CHECK(p.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+  CHECK(late.give(*srv.server, id) == Adopted::no_listener);
+  CHECK(is_open(late.theirs));
+  srv.stop();
 }
 
 // Many threads hand sockets over while the listener closes: each one is either
@@ -389,7 +457,12 @@ void test_adopt_races_with_close_and_stop() {
             while (i == 100 && !over.load()) std::this_thread::sleep_for(std::chrono::microseconds(100));
             given.fetch_add(1);
             auto pair = std::make_unique<Pair>();
-            const bool mine = pair->give(*srv.server, id) == Adopted::taken;
+            const Adopted result = pair->give(*srv.server, id);
+            const bool mine = took_descriptor(result);
+            // The listener was there or it was not: nothing else is in the way here.
+            CHECK(result == Adopted::taken || result == Adopted::loop_stopped ||
+                  result == (stop_server ? Adopted::stopped : Adopted::draining) ||
+                  (!stop_server && result == Adopted::no_listener));
             failed += !mine;
             std::lock_guard lk(mu);
             (mine ? taken : refused).push_back(std::move(pair));
@@ -523,7 +596,7 @@ void test_grace_and_force_close() {
     auto finished = done.get_future();
     CHECK(srv.server->close_adopted(id, 5.0, [&done] { done.set_value(); }));
     Pair late;
-    CHECK(late.give(*srv.server, id) == Adopted::no_listener);  // at once
+    CHECK(late.give(*srv.server, id) == Adopted::draining);  // at once
     CHECK(finished.wait_for(std::chrono::milliseconds(200)) == std::future_status::timeout);
     held->answer();
     CHECK(finished.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
@@ -705,7 +778,9 @@ void test_dropped_while_sockets_are_handed_over() {
     CHECK(wait_for([&] { return srv.server->connection_count() == 0 && !srv.server->core()->connections->full(); }));
     engine->stop();  // nothing runs any more
     std::vector<std::unique_ptr<Pair>> pairs;
-    for (int i = 0; i < 3; ++i) pairs.push_back(std::make_unique<Pair>(*srv.server, id));
+    // Taken and closed, and each said to have met a loop that no longer runs.
+    for (int i = 0; i < 3; ++i)
+      pairs.push_back(std::make_unique<Pair>(*srv.server, id, kPeer, Adopted::loop_stopped));
     for (auto& pair : pairs) CHECK(pair->closed(2000));
     srv.server.reset();
     srv.engine.reset();
@@ -722,6 +797,8 @@ int main() {
   test_adopted_before_start_and_other_families();
   std::fprintf(stderr, "[ownership of the descriptor]\n");
   test_ownership_of_the_descriptor();
+  std::fprintf(stderr, "[refusals tell their cause]\n");
+  test_refusals_tell_their_cause();
   std::fprintf(stderr, "[adopt races with close and stop]\n");
   test_adopt_races_with_close_and_stop();
   std::fprintf(stderr, "[tls is ended on adopted sockets]\n");
