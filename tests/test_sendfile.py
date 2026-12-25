@@ -545,6 +545,7 @@ def test_tls_shutdown_during_a_stalled_transfer(peer, path, mode, handler, execu
 @pytest.mark.parametrize("handler", ["async", "sync"])
 def test_tls_pipelining_and_http_1_0(serve, pki, path, data, mode, handler) -> None:
     context = ssl.create_default_context(cafile=pki.ca)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     with serve(make_app(path), tls=pki.server_tls()) as srv:
         port = int(srv.url().rsplit(":", 1)[1])
 
