@@ -1,4 +1,10 @@
-"""Adopted listeners: the application hands connected stream sockets to a running server, in both forms and modes."""
+"""Adopted listeners: the application hands connections to a running server, in both forms and modes.
+
+Every test that needs only a connection runs twice: with a socket that the
+server is handed (``adopt_connection()``) and with a stream in memory
+(``adopt_stream()``) that the test bridges to a socket, as an application
+would.
+"""
 
 from __future__ import annotations
 
@@ -26,6 +32,7 @@ from wirehawk.tls import ClientAuth, TLSConfig
 from wirehawk.web import (
     AdoptedListenConfig,
     Application,
+    AsyncAdoptedStream,
     AsyncRequest,
     AsyncServer,
     ExecutionConfig,
@@ -41,6 +48,7 @@ from wirehawk.web import (
     ServerConfig,
     ServerLimits,
     ServerTimeouts,
+    SyncAdoptedStream,
     SyncRequest,
     SyncServer,
     UnixListenConfig,
@@ -57,6 +65,13 @@ FORMS = [
     for form in (AsyncServer, SyncServer)
     for mode in (ExecutionMode.AUTO, ExecutionMode.THREADED)
 ]
+#: How a connection reaches the server: adopt_connection() or adopt_stream().
+SOCKET, STREAM = "socket", "stream"
+CARRIED = [
+    pytest.param((*form.values[0], carrier), id=f"{form.id}-{carrier}")
+    for form in FORMS
+    for carrier in (SOCKET, STREAM)
+]
 OWN_ALT_SVC = 'h3="relay.example:443"; ma=60'
 BIG = os.urandom(256 * 1024) * 16  # 4 MiB: more than a socketpair buffers
 
@@ -64,8 +79,9 @@ BIG = os.urandom(256 * 1024) * 16  # 4 MiB: more than a socketpair buffers
 class Running:
     """A server of either form behind one blocking interface, so every test covers both."""
 
-    def __init__(self, form: type[Server], mode: ExecutionMode, **config: Any) -> None:
+    def __init__(self, form: type[Server], mode: ExecutionMode, carrier: str = SOCKET, **config: Any) -> None:
         self.mode = mode
+        self.carrier = carrier
         self.app = Application()
         #: Handlers on "/slow" wait for this.
         self.release = threading.Event()
@@ -192,7 +208,24 @@ class Running:
         self.call("stop_adopted_listener", listener, **kwargs)
 
     def adopt(self, listener: Any, sock: Any, **kwargs: Any) -> None:
-        assert self.call("adopt_connection", listener, sock, **kwargs) is None
+        """Hand ``sock`` over as a connection of ``listener``; whatever goes wrong, it is left alone."""
+        if self.carrier == SOCKET:
+            assert self.call("adopt_connection", listener, sock, **kwargs) is None
+        elif self._loop is None:
+            stream = self.server.adopt_stream(listener, **kwargs)
+            assert type(stream) is SyncAdoptedStream
+            SyncRelay(stream, socket.socket(fileno=sock.detach()))
+        else:
+
+            async def connect() -> None:
+                stream = await self.server.adopt_stream(listener, **kwargs)
+                assert type(stream) is AsyncAdoptedStream
+                own = socket.socket(fileno=sock.detach())
+                own.setblocking(False)
+                # The stream is a protocol like any other: the event loop's socket transport carries the bytes.
+                await asyncio.get_running_loop().create_connection(lambda: stream, sock=own)
+
+            asyncio.run_coroutine_threadsafe(connect(), self._loop).result(DEADLINE)
 
     def connect(self, listener: Listener, remote_address: Any = PEER) -> socket.socket:
         """A connection of ``listener``: the application's end of a socket pair whose other end the server has."""
@@ -206,7 +239,7 @@ class Running:
             ours.close()
             theirs.close()
             raise
-        assert theirs.fileno() == -1, "the adopted socket is the server's: detached"
+        assert theirs.fileno() == -1, "the adopted socket is the server's (or the bridge's): detached"
         return ours
 
     @property
@@ -224,13 +257,43 @@ class Running:
                 self._loop.close()
 
 
-@pytest.fixture(params=FORMS)
-def running(request: pytest.FixtureRequest) -> Iterator[Callable[..., Running]]:
-    form, mode = request.param
+class SyncRelay:
+    """What an application does with a SyncAdoptedStream: one thread per direction between it and the peer's socket."""
+
+    def __init__(self, stream: SyncAdoptedStream, sock: socket.socket) -> None:
+        self.stream = stream
+        self.sock = sock
+        self._up = threading.Thread(target=self._to_server, daemon=True)
+        self._up.start()
+        threading.Thread(target=self._to_peer, daemon=True).start()
+
+    def _to_server(self) -> None:
+        try:
+            while data := self.sock.recv(65536):
+                self.stream.write(data)
+            self.stream.write_eof()
+        except OSError:  # the peer is gone, or the connection has ended (BrokenPipeError)
+            self.stream.close()
+
+    def _to_peer(self) -> None:
+        try:
+            while data := self.stream.read():
+                self.sock.sendall(data)
+        except OSError:  # the peer is gone, or the server gave the response up (ConnectionResetError)
+            pass
+        finally:
+            self.stream.close()
+            with contextlib.suppress(OSError):
+                self.sock.shutdown(socket.SHUT_RDWR)  # ends the recv() of the other thread
+            self._up.join(DEADLINE)
+            self.sock.close()
+
+
+def _running(request: pytest.FixtureRequest) -> Iterator[Callable[..., Running]]:
     made: list[Running] = []
 
     def make(**config: Any) -> Running:
-        server = Running(form, mode, **config)
+        server = Running(*request.param, **config)
         made.append(server)
         server.call("start")
         return server
@@ -238,6 +301,18 @@ def running(request: pytest.FixtureRequest) -> Iterator[Callable[..., Running]]:
     yield make
     for server in made:
         server.close()
+
+
+@pytest.fixture(params=CARRIED)
+def running(request: pytest.FixtureRequest) -> Iterator[Callable[..., Running]]:
+    """Servers of one form and mode whose adopted connections are sockets, and then streams."""
+    yield from _running(request)
+
+
+@pytest.fixture(params=FORMS)
+def running_sockets(request: pytest.FixtureRequest) -> Iterator[Callable[..., Running]]:
+    """The same for tests of what only a socket has: its descriptor, its kind, its state."""
+    yield from _running(request)
 
 
 class SocketConnection(http.client.HTTPConnection):
@@ -450,9 +525,9 @@ def test_http2_prior_knowledge_and_http1_only(running: Callable[..., Running]) -
     assert sock_get(only_h1.connect(only_h1.start_adopted()))["version"] == "HTTP/1.1"
 
 
-def test_an_internet_socket_is_adopted_as_well(running: Callable[..., Running]) -> None:
+def test_an_internet_socket_is_adopted_as_well(running_sockets: Callable[..., Running]) -> None:
     """Any connected stream socket: the declared address is the peer, not the socket's own."""
-    server = running()
+    server = running_sockets()
     listener = server.start_adopted()
     for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
         with socket.socket(family, socket.SOCK_STREAM) as accepting:
@@ -859,8 +934,8 @@ async def test_documented_channel_pump(mode: ExecutionMode) -> None:
 
 
 # ------------------------------------------------------------ ownership of the socket
-def test_refused_arguments_leave_the_socket_alone(running: Callable[..., Running], tmp_path: Path) -> None:
-    server = running()
+def test_refused_arguments_leave_the_socket_alone(running_sockets: Callable[..., Running], tmp_path: Path) -> None:
+    server = running_sockets()
     listener = server.start_adopted()
     equal = Listener(kind=ListenerKind.ADOPTED, name="cloud")  # not the one that the server returned
     ours, theirs = socket.socketpair()
@@ -910,8 +985,8 @@ def sock_dir() -> Iterator[Path]:
     shutil.rmtree(path, ignore_errors=True)
 
 
-def test_sockets_that_are_no_connection(running: Callable[..., Running], sock_dir: Path) -> None:
-    server = running()
+def test_sockets_that_are_no_connection(running_sockets: Callable[..., Running], sock_dir: Path) -> None:
+    server = running_sockets()
     listener = server.start_adopted()
     datagram_a, datagram_b = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
     unconnected = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1025,6 +1100,9 @@ def test_no_descriptor_is_left_or_closed_twice(running: Callable[..., Running], 
         refused.close()
         canaries += [os.open(os.devnull, os.O_RDONLY) for _ in range(2)]
         for s in held:
+            # Until the server has let go of it: the client's two places are free for the next round.
+            s.shutdown(socket.SHUT_WR)
+            assert closed_by_peer(s, DEADLINE)
             s.close()
         wait_until(lambda: server.server.connection_count == 0)
         canaries += [os.open(os.devnull, os.O_RDONLY) for _ in range(2)]

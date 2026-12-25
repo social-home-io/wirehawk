@@ -30,7 +30,14 @@ from wirehawk.http import Address
 from ._dispatch import AsyncDispatcher, ThreadedDispatcher, _handler_thread
 from .auth import AuthPolicy
 from .config import ExecutionMode, ServerConfig, ip_version
-from .listener import AdoptedListenConfig, Listener, ListenerKind, UnixListenConfig
+from .listener import (
+    AdoptedListenConfig,
+    AsyncAdoptedStream,
+    Listener,
+    ListenerKind,
+    SyncAdoptedStream,
+    UnixListenConfig,
+)
 from .login import BanScope
 from .middleware import _is_async_middleware
 from .throttle import BanMiddleware
@@ -141,6 +148,9 @@ class Server:
         #: the object: an equal Listener of another server is not this one. They start and stop on any thread.
         self._listeners: dict[int, _RunningListener] = {}
         self._listeners_lock = threading.Lock()
+        #: The event loops whose threads serve adopted streams, each with the native server it serves them for
+        #: and what makes it one of that server's I/O threads. Under _listeners_lock.
+        self._stream_loops: dict[asyncio.AbstractEventLoop, tuple[_core.Server, _core.StreamLoop]] = {}
 
     def _running(self, kind: ListenerKind) -> tuple[Listener, ...]:
         with self._listeners_lock:
@@ -552,10 +562,92 @@ class Server:
             raise RuntimeError("server is not running")
         # The native server refuses as well if the listener was stopped since the lock was released.
         if entry is None or not native.adopt(entry.native_id, sock, peer):
+            raise RuntimeError(_NOT_ADOPTED.format(listener))
+
+    # ------------------------------------------------------------ adopted streams (no socket)
+    def _stream_target(
+        self, listener: Listener, remote_address: str | IPv4Address | IPv6Address
+    ) -> tuple[_core.Server, int, str]:
+        """What ``adopt_stream()`` of both forms checks: the native server, the listener's id and the peer."""
+        if not isinstance(listener, Listener):
+            raise TypeError(f"adopt_stream() takes a Listener, not {type(listener).__name__}")
+        peer = _peer_address(remote_address)
+        if listener.kind is not ListenerKind.ADOPTED:
             raise RuntimeError(
-                f"{listener} is not a running adopted listener of this server: it was stopped, or belongs to "
-                "another server"
+                f"{listener} is not an adopted listener: adopt_stream() takes the Listener that "
+                "start_adopted_listener() returned"
             )
+        with self._listeners_lock:
+            native = self._native
+            entry = self._running_listener(listener, ListenerKind.ADOPTED)
+        if native is None:
+            raise RuntimeError("server is not running")
+        if entry is None:
+            raise RuntimeError(_NOT_ADOPTED.format(listener))
+        return native, entry.native_id, peer
+
+    def _open_stream(self, stream: AsyncAdoptedStream, transport: asyncio.Transport) -> _core.LoopStream | None:
+        """``connection_made()`` of ``stream``, on its event loop: the native connection, or None if there is none."""
+        with self._listeners_lock:
+            native = self._native
+            entry = self._running_listener(stream.listener, ListenerKind.ADOPTED)
+        if native is None or entry is None:
+            return None
+        loop = self._stream_loop(native, stream._loop)
+        if loop is None:  # pragma: no cover - the server stopped just now: a race no test can time
+            return None
+        made = native.adopt_loop_stream(
+            entry.native_id,
+            stream.remote_address,
+            loop,
+            transport.write,
+            transport.pause_reading,
+            transport.resume_reading,
+            transport.close,
+            transport.abort,
+        )
+        return None if made is None or isinstance(made, bool) else made
+
+    def _stream_loop(self, native: _core.Server, loop: asyncio.AbstractEventLoop) -> _core.StreamLoop | None:
+        """The running ``loop`` as an I/O thread of ``native``; None if that server stops."""
+        stale: list[_core.StreamLoop] = []
+        try:
+            with self._listeners_lock:
+                # A loop that was closed with connections open never told them: nothing serves them any more.
+                for known in [known for known in self._stream_loops if known.is_closed()]:
+                    stale.append(self._stream_loops.pop(known)[1])
+                entry = self._stream_loops.get(loop)
+                if entry is not None:
+                    if entry[0] is native:
+                        return entry[1]
+                    # Of an earlier run of this server; its stop retires them all, so this is a safeguard.
+                    stale.append(self._stream_loops.pop(loop)[1])  # pragma: no cover
+            made = native.stream_loop(
+                LoopBridge.for_loop(loop).native, loop.call_soon, loop.call_later, loop.call_soon_threadsafe
+            )
+            with self._listeners_lock:
+                if self._native is native:  # under the lock: _retire_stream_loops() of its stop comes later
+                    self._stream_loops[loop] = (native, made)
+                    return made
+            stale.append(made)  # pragma: no cover - the server stopped while the loop was made
+            return None  # pragma: no cover
+        finally:
+            for old in stale:
+                old.retire()
+
+    def _retire_stream_loops(self) -> None:
+        """The server has stopped: the event loops that served adopted streams are no I/O threads of it any more.
+
+        Connections that are left are lost here: those that a stop without
+        grace period did not wait for, and those of an event loop that does
+        not run. May wait for a call of such a loop's thread that serves a
+        connection right now, never for the loop itself.
+        """
+        with self._listeners_lock:
+            loops = [entry[1] for entry in self._stream_loops.values()]
+            self._stream_loops.clear()
+        for loop in loops:
+            loop.retire()
 
     def _engine(self) -> _core.Engine:
         return EngineProvider.dedicated(self.config.execution.resolved_io_threads)
@@ -638,6 +730,7 @@ class Server:
                     self._dispatcher.close()
         finally:
             self._stop_requested = False
+            self._retire_stream_loops()
             try:
                 await self.app.cleanup()
             finally:
@@ -720,6 +813,7 @@ class Server:
                     self._dispatcher.close()
         finally:
             self._stop_requested = False
+            self._retire_stream_loops()
             try:
                 hooks.run(self.app.cleanup)
             finally:
@@ -968,6 +1062,40 @@ class AsyncServer(Server):
         """
         self._adopt(listener, sock, remote_address)
 
+    async def adopt_stream(
+        self, listener: Listener, *, remote_address: str | IPv4Address | IPv6Address
+    ) -> AsyncAdoptedStream:
+        """A new connection of the adopted ``listener`` whose bytes pass through memory, not through a socket.
+
+        For a peer whose bytes arrive inside another connection (a tunnel's
+        channel) and are in the process already. Returns an
+        :class:`AsyncAdoptedStream`, an :class:`asyncio.Protocol`: connect it
+        to the :class:`asyncio.Transport` that carries the peer's bytes
+        (``stream.connection_made(transport)``), as for any protocol.
+        ``listener`` and ``remote_address`` are as for
+        :meth:`adopt_connection`, and so is everything else: the limits, the
+        TLS settings of the listener, the handlers, ``request.listener``.
+
+        The connection is served on the thread of the event loop that awaits
+        this call: TLS, HTTP parsing and WebSocket framing run there, inside
+        ``data_received()``, and a small request or message costs no thread
+        switch and no system call. Use :meth:`adopt_connection` with a socket
+        pair where that work should leave the event loop (see "Streams or
+        sockets" in the server guide). Works in every execution mode; in
+        ``THREADED`` mode the handlers still run on their worker threads.
+
+        The connection counts for the limits from ``connection_made()`` on.
+        Refused there (a limit, or the listener stopped meanwhile), the
+        server closes the transport at once. Raises like
+        :meth:`adopt_connection`: ``TypeError``, ``ValueError`` for the
+        address, ``RuntimeError`` if the server is not running or
+        ``listener`` is not a running adopted listener of it.
+        """
+        self._stream_target(listener, remote_address)
+        return AsyncAdoptedStream(
+            listener, _peer_address(remote_address), asyncio.get_running_loop(), self._open_stream
+        )
+
     async def reload_tls(self) -> None:
         """Read the certificate files again and use them for new connections, without a restart.
 
@@ -1180,6 +1308,26 @@ class SyncServer(Server):
         """
         self._adopt(listener, sock, remote_address)
 
+    def adopt_stream(self, listener: Listener, *, remote_address: str | IPv4Address | IPv6Address) -> SyncAdoptedStream:
+        """A new connection of the adopted ``listener`` whose bytes pass through memory, not through a socket.
+
+        The blocking :meth:`AsyncServer.adopt_stream`: the same arguments,
+        limits, TLS settings and errors. Returns a
+        :class:`SyncAdoptedStream`, connected: ``write()`` hands the server
+        what the peer sent and ``read()`` returns what the peer shall get,
+        each from a thread of the caller. The connection is served on an I/O
+        thread of the server, in every execution mode, and counts for the
+        limits from this call on. A connection that a limit refuses has
+        ended already: its ``read()`` returns ``b""``.
+
+        It never blocks; ``read()`` and ``write()`` do.
+        """
+        native, native_id, peer = self._stream_target(listener, remote_address)
+        made = native.adopt_blocking_stream(native_id, peer)
+        if made is False:  # stopped since the check
+            raise RuntimeError(_NOT_ADOPTED.format(listener))
+        return SyncAdoptedStream(listener, peer, None if isinstance(made, bool) else made)
+
     def reload_tls(self) -> None:
         """Read the certificate files again and use them for new connections, without a restart.
 
@@ -1315,6 +1463,9 @@ def _running_loop() -> asyncio.AbstractEventLoop | None:
 
 def _current_task() -> asyncio.Task[Any] | None:
     return asyncio.current_task() if _running_loop() is not None else None
+
+
+_NOT_ADOPTED = "{} is not a running adopted listener of this server: it was stopped, or belongs to another server"
 
 
 def _peer_address(remote_address: str | IPv4Address | IPv6Address) -> str:

@@ -2,16 +2,29 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import stat
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Final
+from typing import Final, Self
 
+from wirehawk import _core
 from wirehawk._checks import check_server_tls
 from wirehawk.tls import TLSConfig
 
-__all__ = ["IP_LISTENER", "UNIX_PEER", "AdoptedListenConfig", "Listener", "ListenerKind", "UnixListenConfig"]
+__all__ = [
+    "IP_LISTENER",
+    "UNIX_PEER",
+    "AdoptedListenConfig",
+    "AdoptedStream",
+    "AsyncAdoptedStream",
+    "Listener",
+    "ListenerKind",
+    "SyncAdoptedStream",
+    "UnixListenConfig",
+]
 
 #: What stands for the peer of a Unix domain socket connection wherever an IP
 #: address is expected (``request.remote_address``, ``request.client_ip``): the
@@ -169,3 +182,196 @@ class AdoptedListenConfig:
         if not self.tls.has_identity:
             raise ValueError("server TLS needs a certificate (cert_file/key_file or pkcs12)")
         check_server_tls(self.tls)
+
+
+class AdoptedStream:
+    """A connection of an adopted listener that has no socket: its bytes pass through memory.
+
+    The base of :class:`AsyncAdoptedStream` and :class:`SyncAdoptedStream`
+    with what does not depend on the form; ``adopt_stream()`` of the server
+    returns one of the two. Use it in annotations that accept either.
+    """
+
+    __slots__ = ("_listener", "_remote_address")
+
+    def __init__(self, listener: Listener, remote_address: str) -> None:
+        if type(self) is AdoptedStream:
+            raise TypeError(
+                "AdoptedStream is the base of AsyncAdoptedStream and SyncAdoptedStream: "
+                "AsyncServer.adopt_stream() and SyncServer.adopt_stream() return them"
+            )
+        self._listener = listener
+        self._remote_address = remote_address
+
+    @property
+    def listener(self) -> Listener:
+        """The adopted listener the connection belongs to."""
+        return self._listener
+
+    @property
+    def remote_address(self) -> str:
+        """The address that stands for the peer, as given to ``adopt_stream()``."""
+        return self._remote_address
+
+    @property
+    def closed(self) -> bool:
+        """True once the connection has ended, from either side, or was refused."""
+        return self._ended()
+
+    def _ended(self) -> bool:
+        raise NotImplementedError  # pragma: no cover - both forms have their own
+
+    def __repr__(self) -> str:
+        return f"<{type(self).__name__} {self._remote_address} on {self._listener.name!r}>"
+
+
+class AsyncAdoptedStream(AdoptedStream, asyncio.Protocol):
+    """The ``asyncio`` form: an :class:`asyncio.Protocol` for the transport that carries the peer's bytes.
+
+    :meth:`AsyncServer.adopt_stream() <wirehawk.web.AsyncServer.adopt_stream>`
+    returns it. Whoever owns the byte stream (a tunnel's channel) connects it
+    like any protocol: ``connection_made(transport)`` once, then
+    ``data_received()``, ``eof_received()``, ``pause_writing()`` /
+    ``resume_writing()`` and ``connection_lost()``. The server uses
+    ``transport.write()``, ``pause_reading()`` / ``resume_reading()`` and,
+    when it is done with the connection, ``close()`` (``abort()`` if it gave
+    up in the middle of a response whose end the peer could not tell
+    otherwise). Every call, in both directions, is on the thread of the event
+    loop that awaited ``adopt_stream()``, and the connection is served there.
+    """
+
+    __slots__ = ("__weakref__", "_closed", "_loop", "_native", "_open", "data_received")
+
+    def __init__(
+        self,
+        listener: Listener,
+        remote_address: str,
+        loop: asyncio.AbstractEventLoop,
+        open_native: Callable[[AsyncAdoptedStream, asyncio.Transport], _core.LoopStream | None],
+    ) -> None:
+        super().__init__(listener, remote_address)
+        self._loop = loop
+        self._open = open_native
+        self._native: _core.LoopStream | None = None
+        self._closed = False
+        # The attribute of the instance, so that the bytes go to the native connection without a frame in between.
+        self.data_received = self._early  # type: ignore[method-assign]
+
+    def _ended(self) -> bool:
+        return self._closed
+
+    def _early(self, data: bytes) -> None:
+        raise RuntimeError("data_received() before connection_made()")
+
+    def _ignore(self, data: bytes) -> None:
+        pass
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        """Serve the connection: from now on it counts for the server's limits.
+
+        A connection that a limit refuses, or whose listener or server
+        stopped meanwhile, is closed at once (``transport.close()``), as an
+        accepted one would be. ``RuntimeError`` on another thread than the
+        event loop's that awaited ``adopt_stream()``, or when called twice.
+        """
+        if self._native is not None or self._closed:
+            raise RuntimeError("connection_made() was called already")
+        if asyncio._get_running_loop() is not self._loop:
+            raise RuntimeError(
+                "connection_made() belongs on the event loop that awaited adopt_stream(): the connection is "
+                "served on that loop's thread"
+            )
+        assert isinstance(transport, asyncio.Transport)
+        native = self._open(self, transport)
+        if native is None:
+            self._closed = True
+            self.data_received = self._ignore  # type: ignore[method-assign]
+            transport.close()
+            return
+        self._native = native
+        self.data_received = native.feed  # type: ignore[method-assign]
+
+    def eof_received(self) -> bool:
+        if self._native is not None:
+            self._native.eof()
+        return True  # the transport stays open for the response; the server closes it
+
+    def pause_writing(self) -> None:
+        if self._native is not None:
+            self._native.pause(True)
+
+    def resume_writing(self) -> None:
+        if self._native is not None:
+            self._native.pause(False)
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        native, self._native = self._native, None
+        self._closed = True
+        self.data_received = self._ignore  # type: ignore[method-assign]
+        if native is not None:
+            native.lost()
+
+
+class SyncAdoptedStream(AdoptedStream):
+    """The blocking form: the two ends of the peer's byte stream as blocking calls.
+
+    :meth:`SyncServer.adopt_stream() <wirehawk.web.SyncServer.adopt_stream>`
+    returns it, connected. :meth:`write` hands the server what the peer
+    sent, :meth:`read` returns what the peer shall get; one thread may read
+    while another writes. :meth:`close`, the stop of the listener and the
+    stop of the server release both from any thread. A context manager that
+    closes on exit. The connection is served on an I/O thread of the server.
+    """
+
+    __slots__ = ("_native",)
+
+    def __init__(self, listener: Listener, remote_address: str, native: _core.BlockingStream | None) -> None:
+        super().__init__(listener, remote_address)
+        #: None: a connection limit refused it.
+        self._native = native
+
+    def _ended(self) -> bool:
+        return self._native is None or self._native.ended
+
+    def read(self) -> bytes:
+        """Wait for the next bytes for the peer, in order, as many as there are.
+
+        ``b""`` once the connection has ended and everything was read: the
+        server closed it, :meth:`close` was called, or the listener or the
+        server stopped. ``ConnectionResetError`` instead if the server gave
+        the connection up in the middle of a response whose end the peer
+        could not tell otherwise: what was read is not all of it.
+
+        The server stops writing while about 256 KiB wait to be read: its
+        write timeout then runs, as for a socket whose peer does not read.
+        """
+        if self._native is None:
+            return b""
+        return self._native.read()
+
+    def write(self, data: bytes | bytearray | memoryview) -> None:
+        """Hand the server what the peer sent.
+
+        Waits while the connection has enough input that it has not read
+        (about 256 KiB); the handler's pace is the peer's. ``BrokenPipeError``
+        once the connection has ended.
+        """
+        if self._native is None:
+            raise BrokenPipeError("the connection has ended")
+        self._native.write(data if isinstance(data, bytes) else bytes(data))
+
+    def write_eof(self) -> None:
+        """The peer sends no more; it still takes the response. Nothing if the connection has ended."""
+        if self._native is not None:
+            self._native.write_eof()
+
+    def close(self) -> None:
+        """The peer is gone: end the connection and release :meth:`read` and :meth:`write`. Idempotent."""
+        if self._native is not None:
+            self._native.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
