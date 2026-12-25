@@ -726,6 +726,42 @@ void test_refusals_and_the_declared_port(bool manual) {
   rig.pump();
 }
 
+// The owner of a manual loop does not serve it any more: what lives there cannot let go. A close and a
+// stop wait for it until their patience is over, and are done then without it.
+void test_a_loop_that_nobody_serves() {
+  Rig rig(true, who);
+  Conn served(rig);
+  CHECK_EQ(served.get(), std::to_string(rig.id) + " 203.0.113.7 0");  // registered
+  Conn waiting(rig);  // adopted, and its loop never comes to it
+  CHECK(waiting.result == Adopted::taken);
+  AdoptedListenSpec spec;
+  uint32_t other = 0;  // one that stays open
+  CHECK(!rig.srv->server->open_adopted(spec, other));
+
+  std::promise<void> p;
+  auto started = std::chrono::steady_clock::now();
+  CHECK(rig.srv->server->close_adopted(rig.id, 0.3, [&p] { p.set_value(); }));
+  auto closed = p.get_future();
+  CHECK(closed.wait_for(std::chrono::seconds(5)) == std::future_status::ready);  // nobody pumps
+  auto took = std::chrono::steady_clock::now() - started;
+  CHECK(took >= std::chrono::milliseconds(300) && took < std::chrono::seconds(3));
+  CHECK_EQ(rig.srv->server->core()->listener_count(), size_t{1});
+
+  std::promise<void> s;
+  started = std::chrono::steady_clock::now();
+  rig.srv->server->stop(0.3, [&s] { s.set_value(); });
+  auto stopped = s.get_future();
+  CHECK(stopped.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+  took = std::chrono::steady_clock::now() - started;
+  CHECK(took >= std::chrono::milliseconds(300) && took < std::chrono::seconds(3));
+  CHECK_EQ(rig.srv->server->core()->listener_count(), size_t{0});
+
+  // Served after all: everything that waited in its queue ends as it was told to.
+  rig.pump();
+  for (Conn* c : {&served, &waiting}) CHECK(c->closed());
+  CHECK(rig.idle());
+}
+
 // The engine goes while connections and tasks of a manual loop are left, also from inside a pump().
 void test_engine_dropped() {
   for (int variant = 0; variant < 3; ++variant) {
@@ -1214,6 +1250,8 @@ int main() {
         test_calls_from_inside_output(manual, tls, true, requests);
       }
     }
+  std::fprintf(stderr, "[a loop that nobody serves]\n");
+  test_a_loop_that_nobody_serves();
   std::fprintf(stderr, "[engine dropped with a manual loop]\n");
   test_engine_dropped();
   std::fprintf(stderr, "[a manual loop is retired]\n");

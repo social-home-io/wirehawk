@@ -11,7 +11,10 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <future>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 #include "test_h2_common.hpp"
@@ -788,6 +791,385 @@ void test_dropped_while_sockets_are_handed_over() {
   }
 }
 
+
+// ------------------------------------------------- one drain, and who joins it
+// What waits for a close or a stop.
+struct Waiter {
+  std::promise<void> promise;
+  std::future<void> future = promise.get_future();
+  std::atomic<int> calls{0};
+  std::function<void()> done() {
+    return [this] {
+      if (calls.fetch_add(1) == 0) promise.set_value();
+    };
+  }
+  bool ready(int ms = 5000) { return future.wait_for(std::chrono::milliseconds(ms)) == std::future_status::ready; }
+};
+
+// An owner of a listener without a connection, as a tunnel that waits for its first one.
+struct Tunnel {
+  std::atomic<int> drains{0}, forces{0};
+  std::mutex mu;
+  Clock::time_point deadline{};
+  std::shared_ptr<ListenerHold> hold;
+  bool leave_on_drain = false;
+  explicit Tunnel(ServerCore& core, uint32_t id, bool leave = false) : leave_on_drain(leave) {
+    ListenerOwner owner;
+    owner.drain = [this](Clock::time_point at) {
+      std::shared_ptr<ListenerHold> gone;
+      std::lock_guard lk(mu);
+      deadline = at;
+      ++drains;
+      if (leave_on_drain) gone = std::move(hold);
+    };
+    owner.force = [this] { ++forces; };
+    auto h = core.own(id, std::move(owner));
+    std::lock_guard lk(mu);
+    hold = std::move(h);
+  }
+  bool owns() {
+    std::lock_guard lk(mu);
+    return hold != nullptr;
+  }
+  void leave() {
+    std::shared_ptr<ListenerHold> gone;
+    std::lock_guard lk(mu);
+    gone = std::move(hold);
+  }
+};
+
+using Ms = std::chrono::milliseconds;
+
+// A request that waits for its answer on a connection of the listener.
+struct Waiting {
+  Pair pair;
+  Waiting(Server& server, uint32_t id, Held& held) : pair(server, id) {
+    const size_t before = held.size();
+    pair.send("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    CHECK(wait_for([&] { return held.size() == before + 1; }));
+  }
+};
+
+void test_a_close_is_joined() {
+  auto engine = Engine::create(2);
+  auto held = std::make_shared<Held>();
+  TestServer srv(engine, {}, [held](std::shared_ptr<Exchange> ex) { held->take(std::move(ex)); });
+
+  // The second close of a listener waits with the first, for the same thing.
+  uint32_t id = open_adopted(*srv.server);
+  {
+    Waiting c(*srv.server, id, *held);
+    Waiter first, second;
+    CHECK(srv.server->close_adopted(id, 5.0, first.done()));
+    CHECK(!srv.server->close_adopted(id, 30.0, second.done()));  // not open any more, and not done
+    CHECK(!first.ready(200) && !second.ready(0));
+    held->answer();
+    CHECK(first.ready() && second.ready());
+    CHECK(c.pair.closed());
+    CHECK_EQ(first.calls.load(), 1);
+    CHECK_EQ(second.calls.load(), 1);
+    Waiter late;
+    CHECK(!srv.server->close_adopted(id, 30.0, late.done()));
+    CHECK(late.ready(0));  // on this thread: nothing is left of it
+  }
+
+  // Less patience in the second close ends it sooner; more does not make it longer.
+  for (bool sooner : {true, false}) {
+    id = open_adopted(*srv.server);
+    Waiting c(*srv.server, id, *held);
+    Waiter first, second;
+    const auto started = Clock::now();
+    CHECK(srv.server->close_adopted(id, sooner ? 30.0 : 0.3, first.done()));
+    CHECK(!srv.server->close_adopted(id, sooner ? 0.3 : 30.0, second.done()));
+    CHECK(first.ready() && second.ready());
+    const auto took = Clock::now() - started;
+    CHECK(took >= Ms(300) && took < std::chrono::seconds(5));
+    CHECK(c.pair.closed());
+    CHECK_EQ(srv.server->core()->listener_count(), size_t{0});
+    held->answer();  // too late: goes nowhere
+  }
+  srv.stop();
+}
+
+void test_close_and_stop_overlap() {
+  // The stop comes while a listener closes: it joins that drain, with its own deadline if that is sooner.
+  {
+    auto engine = Engine::create(2);
+    auto held = std::make_shared<Held>();
+    TestServer srv(engine, {}, [held](std::shared_ptr<Exchange> ex) { held->take(std::move(ex)); });
+    const uint32_t id = open_adopted(*srv.server);
+    Waiting c(*srv.server, id, *held);
+    Waiter closed, stopped;
+    const auto started = Clock::now();
+    CHECK(srv.server->close_adopted(id, 30.0, closed.done()));
+    CHECK(!closed.ready(100));
+    srv.server->stop(0.3, stopped.done());
+    CHECK(closed.ready() && stopped.ready());
+    const auto took = Clock::now() - started;
+    CHECK(took >= Ms(400) && took < std::chrono::seconds(5));
+    CHECK(c.pair.closed());
+    CHECK_EQ(srv.server->core()->listener_count(), size_t{0});
+    held->answer();
+  }
+  // The same with a close that has less patience than the stop: the stop does not make it longer.
+  {
+    auto engine = Engine::create(2);
+    auto held = std::make_shared<Held>();
+    TestServer srv(engine, {}, [held](std::shared_ptr<Exchange> ex) { held->take(std::move(ex)); });
+    const uint32_t id = open_adopted(*srv.server);
+    Waiting c(*srv.server, id, *held);
+    Waiter closed, stopped;
+    const auto started = Clock::now();
+    CHECK(srv.server->close_adopted(id, 0.3, closed.done()));
+    srv.server->stop(30.0, stopped.done());
+    CHECK(closed.ready() && stopped.ready());  // it was the only connection
+    CHECK(Clock::now() - started < std::chrono::seconds(5));
+    held->answer();
+  }
+  // The close comes while the server stops: the listener is not open any more, and its drain is
+  // joined all the same. Its deadline is for its own connections only.
+  {
+    auto engine = Engine::create(2);
+    auto held = std::make_shared<Held>();
+    TestServer srv(engine, {}, [held](std::shared_ptr<Exchange> ex) { held->take(std::move(ex)); });
+    const uint32_t id = open_adopted(*srv.server), other = open_adopted(*srv.server);
+    Waiting c(*srv.server, id, *held), d(*srv.server, other, *held);
+    Waiter closed, stopped;
+    srv.server->stop(30.0, stopped.done());
+    CHECK(!stopped.ready(100));
+    const auto started = Clock::now();
+    CHECK(!srv.server->close_adopted(id, 0.3, closed.done()));
+    CHECK(closed.ready());
+    const auto took = Clock::now() - started;
+    CHECK(took >= Ms(300) && took < std::chrono::seconds(5));
+    CHECK(c.pair.closed());
+    CHECK(!stopped.ready(200));  // the other listener's connection has the server's patience
+    CHECK(!d.pair.closed(0));
+    held->answer();
+    CHECK(stopped.ready());
+    // Both are complete: whoever comes now is told so at once.
+    Waiter late, again;
+    CHECK(!srv.server->close_adopted(other, 30.0, late.done()));
+    CHECK(late.ready(0));
+    srv.server->stop(30.0, again.done());
+    CHECK(again.ready(0));
+  }
+  // Stopped twice: one drain, the sooner deadline.
+  {
+    auto engine = Engine::create(2);
+    auto held = std::make_shared<Held>();
+    TestServer srv(engine, {}, [held](std::shared_ptr<Exchange> ex) { held->take(std::move(ex)); });
+    const uint32_t id = open_adopted(*srv.server);
+    Waiting c(*srv.server, id, *held);
+    const std::string tcp = "curl -s --max-time 10 -o /dev/null http://127.0.0.1:" + std::to_string(srv.port) + "/";
+    std::thread client([&] { run_cmd(tcp); });  // and one of the TCP listener, which no listener's drain covers
+    CHECK(wait_for([&] { return held->size() == 2; }));
+    Waiter first, second;
+    const auto started = Clock::now();
+    srv.server->stop(30.0, first.done());
+    CHECK(!first.ready(100));
+    srv.server->stop(0.3, second.done());
+    CHECK(first.ready() && second.ready());
+    const auto took = Clock::now() - started;
+    CHECK(took >= Ms(400) && took < std::chrono::seconds(5));
+    CHECK_EQ(first.calls.load(), 1);
+    CHECK_EQ(second.calls.load(), 1);
+    CHECK_EQ(srv.server->connection_count(), size_t{0});
+    CHECK(c.pair.closed());
+    client.join();
+    held->answer();
+  }
+}
+
+void test_an_owner_without_a_connection() {
+  auto engine = Engine::create(2);
+  TestServer srv(engine, {}, who);
+  ServerCore& core = *srv.server->core();
+
+  // Told once that the listener drains, and by when; then that the patience is over. The close is
+  // done when it lets go, and not a moment before.
+  {
+    const uint32_t id = open_adopted(*srv.server);
+    Tunnel tunnel(core, id);
+    CHECK(tunnel.owns());
+    Waiter closed, joined;
+    const auto started = Clock::now();
+    CHECK(srv.server->close_adopted(id, 0.3, closed.done()));
+    CHECK_EQ(tunnel.drains.load(), 1);  // on this thread
+    {
+      std::lock_guard lk(tunnel.mu);
+      CHECK(tunnel.deadline >= started + Ms(300) && tunnel.deadline <= Clock::now() + Ms(300));
+    }
+    CHECK_EQ(tunnel.forces.load(), 0);
+    Pair late;
+    CHECK(late.give(*srv.server, id) == Adopted::draining);
+    Tunnel second(core, id);
+    CHECK(!second.owns());  // nobody comes to a listener that drains
+    CHECK(wait_for([&] { return tunnel.forces.load() == 1; }));
+    CHECK(Clock::now() - started >= Ms(300));
+    CHECK(!srv.server->close_adopted(id, 0.0, joined.done()));
+    CHECK(!closed.ready(300) && !joined.ready(0));  // no guess: it has not let go
+    CHECK_EQ(core.listener_count(), size_t{1});
+    tunnel.leave();
+    CHECK(closed.ready(0) && joined.ready(0));  // on this thread
+    CHECK_EQ(core.listener_count(), size_t{0});
+    CHECK_EQ(tunnel.drains.load(), 1);
+    CHECK_EQ(tunnel.forces.load(), 1);
+    CHECK_EQ(second.drains.load() + second.forces.load(), 0);
+  }
+  // It lets go when it hears of the drain: done at once, and it is told nothing more. A second close
+  // with less patience tells nobody again.
+  {
+    const uint32_t id = open_adopted(*srv.server);
+    Tunnel quick(core, id, true), slow(core, id);
+    Waiter closed, sooner;
+    CHECK(srv.server->close_adopted(id, 30.0, closed.done()));
+    CHECK(!quick.owns());
+    CHECK(!closed.ready(100));
+    const auto started = Clock::now();
+    CHECK(!srv.server->close_adopted(id, 0.2, sooner.done()));
+    CHECK(wait_for([&] { return slow.forces.load() == 1; }));
+    CHECK(Clock::now() - started >= Ms(200));
+    CHECK_EQ(slow.drains.load(), 1);
+    slow.leave();
+    CHECK(closed.ready(0) && sooner.ready(0));
+    CHECK_EQ(quick.drains.load(), 1);
+    CHECK_EQ(quick.forces.load(), 0);
+  }
+  // Gone before the close: nothing of it is called.
+  {
+    const uint32_t id = open_adopted(*srv.server);
+    Tunnel tunnel(core, id);
+    tunnel.leave();
+    close_and_wait(*srv.server, id, 5.0);
+    CHECK_EQ(tunnel.drains.load() + tunnel.forces.load(), 0);
+    Tunnel late(core, id), never(core, 4242);
+    CHECK(!late.owns() && !never.owns());
+  }
+  // The server's stop is the drain of every listener: it waits for the owner of an open one as well.
+  {
+    const uint32_t id = open_adopted(*srv.server);
+    Tunnel tunnel(core, id);
+    Waiter stopped;
+    srv.server->stop(0.2, stopped.done());
+    CHECK_EQ(tunnel.drains.load(), 1);
+    CHECK(wait_for([&] { return tunnel.forces.load() == 1; }));
+    CHECK(!stopped.ready(200));
+    tunnel.leave();
+    CHECK(stopped.ready(0));
+    CHECK_EQ(core.listener_count(), size_t{0});
+  }
+}
+
+// An I/O thread that is stuck closes nothing. The deadline is the limit all the same for what it was
+// handed and for its connections; an owner is waited for, because its code can still run.
+void test_a_stuck_thread() {
+  // Registered connections on both threads, requests unanswered; then one thread stops running.
+  for (bool stop : {false, true}) {
+    auto engine = Engine::create(2);
+    auto held = std::make_shared<Held>();
+    TestServer srv(engine, {}, [held](std::shared_ptr<Exchange> ex) { held->take(std::move(ex)); });
+    const uint32_t id = open_adopted(*srv.server);
+    std::vector<std::unique_ptr<Waiting>> conns;
+    for (int i = 0; i < 4; ++i) conns.push_back(std::make_unique<Waiting>(*srv.server, id, *held));
+    Blocked busy(*engine, 1);
+    Waiter done;
+    const auto started = Clock::now();
+    if (stop)
+      srv.server->stop(0.3, done.done());
+    else
+      CHECK(srv.server->close_adopted(id, 0.3, done.done()));
+    CHECK(done.ready());
+    const auto took = Clock::now() - started;
+    CHECK(took >= Ms(300) && took < std::chrono::seconds(3));
+    CHECK(srv.server->connection_count() > 0);  // the stuck thread's, which nobody could close
+    busy.go();
+    for (auto& c : conns) CHECK(c->pair.closed(2000));
+    CHECK(wait_for([&] { return srv.server->connection_count() == 0; }));
+    held->answer();  // too late: goes nowhere
+    if (!stop) srv.stop();
+  }
+  // Handed to the stuck thread and never served, and an owner besides: the close waits for the owner
+  // beyond the deadline, and for nothing else.
+  auto engine = Engine::create(2);
+  TestServer srv(engine, slow_config(), who);
+  const uint32_t id = open_adopted(*srv.server);
+  Blocked busy(*engine, 1);
+  Pair one(*srv.server, id), two(*srv.server, id), three(*srv.server, id);
+  Tunnel tunnel(*srv.server->core(), id);
+  Waiter closed;
+  CHECK(srv.server->close_adopted(id, 0.3, closed.done()));
+  CHECK(wait_for([&] { return tunnel.forces.load() == 1; }));
+  CHECK(!closed.ready(500));
+  CHECK_EQ(srv.server->core()->listener_count(), size_t{1});
+  tunnel.leave();
+  CHECK(closed.ready(0));  // on this thread, with the other one still stuck
+  CHECK_EQ(srv.server->core()->listener_count(), size_t{0});
+  busy.go();
+  CHECK(one.closed(2000));
+  CHECK(two.closed(2000));
+  CHECK(three.closed(2000));
+  srv.stop();
+}
+
+void test_owners_when_the_server_or_the_engine_goes() {
+  // The server is destroyed without a stop: nobody drains, and the owner must not wait for it.
+  {
+    auto engine = Engine::create(2);
+    TestServer srv(engine, {}, who);
+    const uint32_t id = open_adopted(*srv.server);
+    const auto core = srv.server->core();
+    Tunnel tunnel(*core, id);
+    srv.server.reset();
+    CHECK_EQ(tunnel.forces.load(), 1);  // on this thread
+    CHECK_EQ(tunnel.drains.load(), 0);
+    tunnel.leave();
+  }
+  // The engine stops in the middle of a drain: nothing makes progress any more, so the drain is
+  // complete, on the thread that stopped it, and the owner hears that it is over.
+  {
+    auto engine = Engine::create(2);
+    TestServer srv(engine, {}, who);
+    const uint32_t id = open_adopted(*srv.server), idle = open_adopted(*srv.server);
+    Tunnel tunnel(*srv.server->core(), id), other(*srv.server->core(), idle);
+    Waiter closed, stopped;
+    CHECK(srv.server->close_adopted(id, 30.0, closed.done()));
+    srv.server->stop(30.0, stopped.done());
+    CHECK(!closed.ready(100) && !stopped.ready(0));
+    engine->stop();
+    CHECK(closed.ready(0) && stopped.ready(0));
+    CHECK_EQ(tunnel.drains.load(), 1);
+    CHECK_EQ(tunnel.forces.load(), 1);
+    CHECK_EQ(other.drains.load(), 1);
+    CHECK_EQ(other.forces.load(), 1);
+    // And whatever is asked of it afterwards is answered at once.
+    Waiter late, again;
+    CHECK(!srv.server->close_adopted(id, 30.0, late.done()));
+    srv.server->stop(30.0, again.done());
+    CHECK(late.ready(0) && again.ready(0));
+    Tunnel nobody(*srv.server->core(), idle);
+    CHECK(!nobody.owns());
+    tunnel.leave();
+    other.leave();
+  }
+  // It stops while nothing drains: the owner hears it, and a close that comes later is done at once.
+  {
+    auto engine = Engine::create(2);
+    TestServer srv(engine, {}, who);
+    const uint32_t id = open_adopted(*srv.server);
+    Tunnel tunnel(*srv.server->core(), id);
+    engine->stop();
+    CHECK_EQ(tunnel.forces.load(), 1);
+    CHECK_EQ(tunnel.drains.load(), 0);
+    Waiter closed;
+    CHECK(srv.server->close_adopted(id, 30.0, closed.done()));
+    CHECK(closed.ready(0));
+    CHECK_EQ(tunnel.drains.load(), 0);  // it knows that it is over
+    CHECK_EQ(tunnel.forces.load(), 1);
+    tunnel.leave();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -813,6 +1195,16 @@ int main() {
   test_tag_and_nothing_kept();
   std::fprintf(stderr, "[http3 is advertised on tcp only]\n");
   test_http3_is_advertised_on_tcp_only();
+  std::fprintf(stderr, "[a close is joined]\n");
+  test_a_close_is_joined();
+  std::fprintf(stderr, "[close and stop overlap]\n");
+  test_close_and_stop_overlap();
+  std::fprintf(stderr, "[an owner without a connection]\n");
+  test_an_owner_without_a_connection();
+  std::fprintf(stderr, "[a stuck thread]\n");
+  test_a_stuck_thread();
+  std::fprintf(stderr, "[owners when the server or the engine goes]\n");
+  test_owners_when_the_server_or_the_engine_goes();
   std::fprintf(stderr, "[dropped while sockets are handed over]\n");
   test_dropped_while_sockets_are_handed_over();
   return finish_tests("test_adopted_listener");
