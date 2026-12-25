@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlsplit
 
 from wirehawk import _core
-from wirehawk._checks import check_duration
+from wirehawk._checks import check_duration, check_type
 from wirehawk._files import DEFAULT_FILE_CHUNK_SIZE, validate_chunk_size
 from wirehawk.http import Headers, HeadersInput
 from wirehawk.http.url import _display_url
@@ -364,6 +364,18 @@ def _check_unix_path(value: object) -> str:
     return path
 
 
+#: The sections of a :class:`ClientConfig`: anything else would only fail in use.
+_SECTIONS: dict[str, type] = {
+    "timeout": Timeout,
+    "limits": Limits,
+    "tls": TLSConfig,
+    "redirects": RedirectConfig,
+    "retries": RetryConfig,
+    "websocket": WebSocketConfig,
+    "json": JSONCodec,
+}
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ClientConfig:
     """Everything a :class:`~wirehawk.client.SyncClient` needs.
@@ -448,6 +460,10 @@ class ClientConfig:
     file_chunk_size: int = DEFAULT_FILE_CHUNK_SIZE
 
     def __post_init__(self) -> None:
+        for name, expected in _SECTIONS.items():
+            check_type(name, getattr(self, name), expected)
+        if self.proxy is not None:
+            check_type("proxy", self.proxy, ProxyConfig)
         validate_chunk_size(self.file_chunk_size, "file_chunk_size")
         ttl = self.dns_cache_ttl
         if ttl is not None and (

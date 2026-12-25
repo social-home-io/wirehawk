@@ -17,6 +17,13 @@ def check_duration(name: str, seconds: float, *, allow_zero: bool = False) -> No
         raise ValueError(f"{name} must be {'>= 0' if allow_zero else '> 0'}, got {seconds!r}")
 
 
+def check_type(name: str, value: object, expected: type) -> None:
+    """Refuse a section that is no ``expected``. The error leaves the value out: it could hold credentials."""
+    if not isinstance(value, expected):
+        article = "an" if expected.__name__[0] in "AEIOU" else "a"
+        raise TypeError(f"{name} must be {article} {expected.__name__}, not {type(value).__name__}")
+
+
 def check_server_tls(tls: TLSConfig) -> None:
     """Refuse the TLS settings that are for clients only: on a server they would not apply."""
     if tls.pinned_sha256:

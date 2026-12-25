@@ -290,7 +290,8 @@ Application(config=config).run()
 
 A section of the wrong type, such as `execution="threaded"` or
 `websocket=None`, raises `TypeError` when the `ServerConfig` is made. Leave a
-section out to keep its defaults.
+section out to keep its defaults. `json` takes a `wirehawk.json.JSONCodec` or a
+subclass of it.
 
 [`HardenedServerConfig`](security-profile.md) is a `ServerConfig` with stricter
 defaults.

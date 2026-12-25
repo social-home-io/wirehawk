@@ -27,7 +27,7 @@ from enum import StrEnum
 from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
 
 from wirehawk import _core
-from wirehawk._checks import check_duration, check_server_tls
+from wirehawk._checks import check_duration, check_server_tls, check_type
 from wirehawk._files import DEFAULT_FILE_CHUNK_SIZE, validate_chunk_size
 from wirehawk.json import JSONCodec, default_codec
 from wirehawk.tls import TLSConfig
@@ -554,12 +554,6 @@ _SECTIONS: dict[str, type] = {
 }
 
 
-def _check_type(name: str, value: object, expected: type) -> None:
-    if not isinstance(value, expected):
-        article = "an" if expected.__name__[0] in "AEIOU" else "a"
-        raise TypeError(f"{name} must be {article} {expected.__name__}, not {type(value).__name__}")
-
-
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ServerConfig:
     """Complete server configuration."""
@@ -639,11 +633,11 @@ class ServerConfig:
 
     def __post_init__(self) -> None:
         for name, expected in _SECTIONS.items():
-            _check_type(name, getattr(self, name), expected)
+            check_type(name, getattr(self, name), expected)
         if isinstance(self.listen, (str, bytes)) or not isinstance(self.listen, Sequence):
             raise TypeError(f"listen must be a sequence of ListenConfig, not {type(self.listen).__name__}")
         for i, spec in enumerate(self.listen):
-            _check_type(f"listen[{i}]", spec, ListenConfig)
+            check_type(f"listen[{i}]", spec, ListenConfig)
         validate_chunk_size(self.file_chunk_size, "file_chunk_size")
         object.__setattr__(self, "error_headers", _error_headers(self.error_headers))
         if self.security_headers is not None and not isinstance(self.security_headers, SecurityHeadersConfig):
@@ -774,7 +768,7 @@ class HardenedServerConfig(ServerConfig):
     strict_paths: bool = True
 
     def __post_init__(self) -> None:
-        _check_type("websocket", self.websocket, WebSocketConfig)
+        check_type("websocket", self.websocket, WebSocketConfig)
         if self.websocket.allowed_origins is None:  # not set: a section for something else must not open this
             object.__setattr__(self, "websocket", replace(self.websocket, allowed_origins=()))
         ServerConfig.__post_init__(self)  # no super(): slots=True makes another class
