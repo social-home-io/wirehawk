@@ -586,20 +586,24 @@ void test_input_is_bounded(bool manual, bool tls) {
   if (tls) CHECK(c.start_tls());
   c.send("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: " + std::to_string(64 * kBig.size()) + "\r\n\r\n");
   CHECK(rig.wait([&] { return held.size() == 1; }));
-  // Nobody reads the body: the transport says "enough" long before all of it was fed.
+  // Nobody reads the body: the connection takes what it has room for and no more, and the
+  // transport says "enough" long before all of it was fed. Fed as an application feeds, while the
+  // transport wants it. The connection reads some tasks behind the feed, so "enough" may be said
+  // while it has room left and be taken back when it has caught up: over when it stands.
+  auto enough = [&] {
+    std::lock_guard lk(c.seen->mu);
+    return c.seen->not_wanted > c.seen->wanted_again;
+  };
   size_t fed = 0;
-  for (int i = 0; i < 64; ++i) {
-    {
-      std::lock_guard lk(c.seen->mu);
-      if (c.seen->not_wanted) break;
-    }
+  while (fed < 64 * 256 * 1024) {
+    if (enough() && !rig.wait([&] { return !enough(); }, 100)) break;
     c.send(std::string_view(kBig).substr(0, 256 * 1024));
     fed += 256 * 1024;
   }
   {
     std::lock_guard lk(c.seen->mu);
-    CHECK_EQ(c.seen->not_wanted, 1);
-    CHECK_EQ(c.seen->wanted_again, 0);
+    CHECK(c.seen->not_wanted >= 1);
+    CHECK(c.seen->not_wanted - c.seen->wanted_again <= 1);
   }
   CHECK(fed <= 8 * 1024 * 1024);
   held.drop();
