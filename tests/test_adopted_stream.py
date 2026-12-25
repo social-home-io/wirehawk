@@ -708,6 +708,32 @@ class Answering(Wire):
             self.lose()
 
 
+async def test_eof_inside_the_write_of_the_tls_handshake(ca: dict[str, Any]) -> None:
+    """The peer has its request and its end ready when the server's handshake arrives: both still count."""
+
+    class AllAtOnce(Wire):
+        asked = False
+
+        def write(self, data: bytes) -> None:  # type: ignore[override]
+            super().write(data)
+            assert self.ssl is not None
+            if self.ssl.version() is not None and not self.asked:  # its last part goes out with the request
+                self.asked = True
+                self.send(b"GET /who HTTP/1.1\r\nHost: x\r\n\r\n")
+                self.stream.eof_received()
+
+    async with _env(True, ExecutionMode.AUTO, ca) as env:
+        wire = AllAtOnce(await env.server.adopt_stream(env.listener, remote_address=PEER), env.client)
+        assert wire.ssl is not None
+        with contextlib.suppress(ssl.SSLWantReadError):
+            wire.ssl.do_handshake()
+        wire._flush()
+        assert (await wire.response())[0] == 200
+        await wire.ended()
+        assert not wire.aborted
+        wire.lose()
+
+
 @pytest.mark.parametrize("eof", [False, True], ids=["lost", "eof"])
 async def test_a_peer_that_answers_inside_write(env: Env, eof: bool) -> None:
     wire = Answering(await env.server.adopt_stream(env.listener, remote_address=PEER), env.client)

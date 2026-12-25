@@ -271,9 +271,10 @@ void MemoryTransport::advance_handshake() {
     more = err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE;
     if (!more) ec = tls_error(r);
   }
+  const bool ended = eof_;  // as it was for SSL_do_handshake(): what comes inside output() has its own turn
   if (BIO_ctrl_pending(wbio_)) flush_tls();
   if (more) {
-    if (!eof_) return;
+    if (!ended) return;
     ec = asio::error::eof;
   }
   handshaking_ = false;

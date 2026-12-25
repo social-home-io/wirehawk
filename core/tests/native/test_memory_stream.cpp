@@ -33,6 +33,7 @@ struct Seen {
   bool ended = false;
   size_t pause_at = 0;  // pause_output(true) from inside output() once this much arrived
   bool paused = false;
+  std::function<void()> inside;  // runs inside every output(); set before the first
   MemoryTransport* t = nullptr;
   std::string take() {
     std::lock_guard lk(mu);
@@ -59,6 +60,7 @@ struct TestPeer final : MemoryTransport::Peer {
       }
     }
     if (pause) pause->pause_output(true);  // on the transport's thread, as the contract allows
+    if (seen->inside) seen->inside();
   }
   void input_wanted(bool wanted) override {
     std::lock_guard lk(seen->mu);
@@ -166,6 +168,16 @@ struct Conn {
     on_io([&] { t->lost(); });
   }
   bool start_tls(std::vector<std::string> alpn = {"http/1.1"}) {
+    make_ssl(std::move(alpn));
+    return rig.wait([&] {
+      const int r = SSL_do_handshake(ssl);
+      flush();
+      if (r == 1) return true;
+      absorb();
+      return false;
+    });
+  }
+  void make_ssl(std::vector<std::string> alpn = {"http/1.1"}) {
     TlsOptions o;
     o.verify = false;
     o.check_hostname = false;
@@ -180,13 +192,6 @@ struct Conn {
     BIO_set_mem_eof_return(in, -1);
     SSL_set_bio(ssl, in, out);
     SSL_set_connect_state(ssl);
-    return rig.wait([&] {
-      const int r = SSL_do_handshake(ssl);
-      flush();
-      if (r == 1) return true;
-      absorb();
-      return false;
-    });
   }
   void flush() {
     char* p = nullptr;
@@ -638,6 +643,89 @@ void test_reset(bool manual, bool tls) {
   rig.srv->stop(0);
 }
 
+// A peer on the transport's own thread does all it does inside output(): it
+// pauses, answers the handshake, sends the next request, resumes, and ends.
+void test_calls_from_inside_output(bool manual, bool tls, bool lose, int requests) {
+  TempCert cert;
+  Rig rig(manual, who, tls ? server_tls(cert) : nullptr);
+  Conn c(rig);
+  if (tls) c.make_ssl();
+  int left = requests, answers = 0, depth = 0;
+  std::atomic<bool> ended{false};
+  std::string got;
+  auto feed = [&] {  // the client's records, at once
+    char* p = nullptr;
+    const long n = BIO_get_mem_data(c.out, &p);
+    if (n <= 0) return;
+    const std::string data(p, static_cast<size_t>(n));
+    (void)BIO_reset(c.out);
+    c.t->feed(data);
+  };
+  auto next = [&] {
+    if (left) {
+      --left;
+      const std::string request = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+      if (!tls) return c.t->feed(request);
+      CHECK(SSL_write(c.ssl, request.data(), static_cast<int>(request.size())) > 0);
+      feed();
+    }
+    if (left || ended) return;
+    if (!lose) {  // with the last request, which is still answered
+      ended = true;
+      c.t->feed_eof();
+    } else if (answers == requests) {
+      ended = true;
+      c.t->lost();
+      std::lock_guard lk(c.seen->mu);
+      c.seen->ended = true;
+    }
+  };
+  c.seen->inside = [&] {
+    CHECK_EQ(++depth, 1);  // never inside itself
+    c.t->pause_output(true);
+    std::string data = c.seen->take();
+    bool start = false;
+    if (tls) {
+      BIO_write(c.in, data.data(), static_cast<int>(data.size()));
+      if (!SSL_is_init_finished(c.ssl)) {
+        start = SSL_do_handshake(c.ssl) == 1;
+        if (!start) feed();
+      }
+      data.clear();
+      char buf[4096];
+      if (SSL_is_init_finished(c.ssl))
+        for (int n; (n = SSL_read(c.ssl, buf, sizeof(buf))) > 0;) data.append(buf, static_cast<size_t>(n));
+    }
+    got += data;
+    c.t->pause_output(false);
+    if (start) next();
+    const std::string body = std::to_string(rig.id) + " 203.0.113.7 0" + (tls ? " http/1.1" : "");
+    for (size_t at; (at = got.find("\r\n\r\n" + body)) != std::string::npos;) {
+      got.erase(0, at + 4 + body.size());
+      ++answers;
+      next();
+    }
+    --depth;
+  };
+  c.on_io([&] {
+    if (!tls) return next();
+    CHECK(SSL_do_handshake(c.ssl) != 1);
+    feed();
+  });
+  // First of all: a connection in the TLS handshake does not count as one yet.
+  CHECK(rig.wait([&] { return ended.load(); }));
+  if (!lose) CHECK(c.closed());
+  CHECK(rig.idle());
+  c.on_io([&] { CHECK_EQ(answers, requests); });
+  {
+    std::lock_guard lk(c.seen->mu);
+    CHECK_EQ(c.seen->after_end, 0);
+    CHECK_EQ(c.seen->resets, 0);
+    CHECK_EQ(c.seen->closed, lose ? 0 : 1);
+  }
+  rig.srv->stop(0);
+}
+
 // Other threads submit to a manual loop while its thread serves it: every task runs once, on that thread.
 void test_manual_loop_from_other_threads() {
   auto engine = Engine::create(1);
@@ -867,6 +955,11 @@ int main() {
     for (bool tls : {false, true}) {
       std::fprintf(stderr, "[reset, %s, %s]\n", manual ? "manual loop" : "engine thread", tls ? "tls" : "plain");
       test_reset(manual, tls);
+      std::fprintf(stderr, "[calls from inside output()]\n");
+      for (int requests : {1, 20}) {  // 1: over TLS the end comes inside the server's handshake flight
+        test_calls_from_inside_output(manual, tls, false, requests);
+        test_calls_from_inside_output(manual, tls, true, requests);
+      }
     }
   std::fprintf(stderr, "[engine dropped with a manual loop]\n");
   test_engine_dropped();
