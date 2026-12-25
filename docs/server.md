@@ -300,6 +300,12 @@ Execution modes: `AUTO` (asyncio loop; `async def` handlers on the loop, plain
 `def` handlers on native worker threads) or `THREADED` (no event loop, lowest
 overhead for blocking code).
 
+In `AUTO` mode the event loop shares Python's global interpreter lock with the
+threads of `def` handlers. A loop that is busy all the time delays them, and
+all other Python threads of the process, for a second or more in the worst
+case. That is true of any asyncio program. If it matters, leave the loop idle
+time: add worker processes (`WorkersConfig`) or move CPU-heavy work elsewhere.
+
 (timeouts)=
 ### Timeouts
 
