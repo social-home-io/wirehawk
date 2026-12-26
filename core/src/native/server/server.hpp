@@ -156,6 +156,9 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
                 std::string initial, ConnectionSlots slots);
   void start_h2(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info,
                 std::string initial, ConnectionSlots slots);
+  // C: H1ServerConn or H2ServerSession, registered. Calls its start(); never throws.
+  template <class C>
+  void begin(C& c, std::string initial);
 
   std::mutex mu_;
   struct Entry {

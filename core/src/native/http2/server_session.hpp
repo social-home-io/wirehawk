@@ -20,6 +20,8 @@ class H2ServerSession final : public ServerConnection,
   void start(std::string initial);
   void graceful_shutdown() override;  // GOAWAY, finish in-flight streams
   void force_close() override;
+  // As H1ServerConn::give_up().
+  void give_up();
 
   struct Impl;
 

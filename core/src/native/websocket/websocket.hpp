@@ -60,6 +60,9 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   ~WebSocket();
 
   void start();
+  // A step of the session threw (out of memory): nothing may be left that only this step would have
+  // gone on with. The session ends as one whose connection was lost. Never throws.
+  void give_up();
   // Thread-safe API; callbacks run on the I/O thread. After release_io() they
   // run on a calling thread, maybe before the call returns.
   // Returns an id for cancel_receive(). After interrupt_receive(), only a
@@ -233,6 +236,7 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   std::optional<WsMessage> pop_locked();
   void resume();
   RecvCb waiter_;
+  bool receiver_threw_ = false;  // deliver(): what was thrown came out of the application's receiver
   uint64_t waiter_id_ = 0;
   std::atomic<uint64_t> next_receive_id_{0};
 

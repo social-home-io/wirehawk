@@ -391,11 +391,108 @@ void test_messages_after_a_callback_that_throws() {
     thrown = true;
   }
   CHECK(thrown);
+  // It reads on before anybody asks for the next message: only a read tells it that the peer is gone.
+  CHECK(s.stream->reading());
   s.ws->receive([&](WsMessage m) { got = m.data; });
   s.turn();
   CHECK(s.stream->reading());
   if (s.stream->reading()) s.stream->feed(std::string_view("\x81\x81\0\0\0\0z", 7));
   CHECK_EQ(got, "y");
+}
+
+// What the application gets, in order; a close as "<close>". Taking a message needs no memory: a
+// receiver that had none would lose the message by itself.
+struct Got {
+  std::vector<std::string> all;
+  Got() { all.reserve(16); }
+  void add(WsMessage&& m) { all.push_back(m.type == WsMessage::close ? std::string("<close>") : std::move(m.data)); }
+};
+void take_all(const std::shared_ptr<WebSocket>& ws, const std::shared_ptr<Got>& got) {
+  ws->receive([ws = std::weak_ptr<WebSocket>(ws), got](WsMessage m) {
+    const bool last = m.type == WsMessage::close;
+    got->add(std::move(m));
+    if (last) return;
+    if (auto s = ws.lock()) take_all(s, got);
+  });
+}
+std::string masked_frame(int first_byte, const std::string& payload) {
+  std::string f;
+  f.push_back(static_cast<char>(first_byte));
+  f.push_back(static_cast<char>(0x80 | payload.size()));
+  f.append(4, '\0');
+  return f + payload;
+}
+
+// A step of a read has no memory, each allocation in turn: the session ends, or the application
+// gets every message whole. It never goes on with a stream that has a hole in it, whether the
+// bytes of a read, a frame or a fragment of a message were lost. `fragments`: the message comes in
+// three of them and the second one's read fails; otherwise a first message's read fails and a
+// second one follows.
+void test_no_message_has_a_hole(bool fragments) {
+  const std::string a(40, 'A'), b(40, 'B'), c(40, 'C');  // more than a string keeps without an allocation
+  const std::string first = fragments ? a + b + c : a;
+  int failed = 0, ended = 0;
+  for (size_t nth = 1; nth < 20; ++nth) {
+    auto got = std::make_shared<Got>();
+    Session s(/*ping_interval=*/0, kNever);
+    take_all(s.ws, got);
+    s.turn();
+    if (fragments) {
+      s.stream->feed(masked_frame(0x01, a));
+      s.turn();
+    }
+    const std::string failing = fragments ? masked_frame(0x00, b) : masked_frame(0x81, a);
+    const std::string next = fragments ? masked_frame(0x80, c) : masked_frame(0x81, b);
+    t_fail_in = nth;
+    try {
+      s.stream->feed(failing);
+    } catch (const std::bad_alloc&) {
+    }
+    const bool hit = std::exchange(t_fail_in, 0) == 0;
+    s.turn();
+    const bool ended_at_once = s.ws->closed();
+    if (s.stream->reading()) s.stream->feed(next);
+    s.turn();
+    while (auto m = s.ws->take()) got->add(std::move(*m));  // what waits, if the step that failed used the receiver up
+    const bool whole = !got->all.empty() && got->all[0] == first && (fragments || (got->all.size() >= 2 && got->all[1] == b));
+    if (!hit) {
+      CHECK(whole);
+      break;
+    }
+    ++failed;
+    ended += ended_at_once;
+    CHECK(ended_at_once || whole);
+    for (auto& m : got->all) CHECK(m == first || m == b || m == "<close>");  // nothing with a hole
+  }
+  CHECK(failed >= 2);
+  CHECK(ended >= 1);
+}
+
+// A receiver that throws when it is told of the end keeps nobody else from hearing of it: the
+// connection's place in the server's books is given back by one of these callbacks.
+void test_the_end_is_told_when_the_receiver_throws(bool lost) {
+  std::string ran;
+  Session s(/*ping_interval=*/0, kNever);
+  s.ws->add_on_close([&] { ran += 'a'; });
+  s.ws->add_on_close([&] { ran += 'b'; });
+  s.ws->receive([](WsMessage) { throw std::bad_alloc(); });
+  s.turn();
+  bool thrown = false;
+  try {
+    if (lost) {
+      s.stream->lose_read();
+      s.turn();
+    } else {
+      s.ws->abort();
+      s.turn();
+    }
+  } catch (const std::bad_alloc&) {
+    thrown = true;
+  }
+  CHECK_EQ(thrown, lost);  // out of the read; a task of the loop that throws is the loop's affair
+  s.turn();
+  CHECK(s.ws->closed());
+  CHECK_EQ(ran, "ab");
 }
 
 // The I/O loop applies a new cap to the whole message, including a fragment it already read.
@@ -1031,5 +1128,9 @@ int main() {
   test_expired_write_timeout_spares_a_closed_session();
   test_every_end_callback_runs_once();
   test_messages_after_a_callback_that_throws();
+  test_no_message_has_a_hole(/*fragments=*/false);
+  test_no_message_has_a_hole(/*fragments=*/true);
+  test_the_end_is_told_when_the_receiver_throws(/*lost=*/true);
+  test_the_end_is_told_when_the_receiver_throws(/*lost=*/false);
   return finish_tests("test_ws_keepalive");
 }

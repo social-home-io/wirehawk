@@ -113,7 +113,14 @@ class MemoryTransport final : public Transport {
  private:
   std::shared_ptr<MemoryTransport> self() { return std::static_pointer_cast<MemoryTransport>(shared_from_this()); }
   // Completions never run inside the call that asked: as with a socket.
-  void later(IoCallback cb, asio::error_code ec, size_t n);
+  // Takes `cb`, and leaves it empty. Without memory for it this throws, and
+  // `cb` is as it was: a completion is never lost on the way.
+  void later(IoCallback& cb, asio::error_code ec, size_t n);
+  // later() for a call that the peer or the end makes, with nobody to throw
+  // to. False: no memory, and `cb` is as it was.
+  bool later_or_keep(IoCallback& cb, asio::error_code ec, size_t n);
+  // The peer's side could not complete what waits here: the end, as reset.
+  void give_up();
   size_t buffered() const;
   // Moves input to `buf`. 0 with `ec` unset: nothing yet.
   size_t take_input(asio::mutable_buffer buf, asio::error_code& ec);
@@ -122,12 +129,15 @@ class MemoryTransport final : public Transport {
   void drain_output();    // go on with the write in flight
   void wrote(size_t n);   // it advances
   void emit(std::string_view data);  // Peer::output()
+  void settle();
   bool put_off();         // inside output(): true, and a task goes on with input and output
   void flush_tls(bool closing = false);  // records from the TLS engine to the peer
   size_t tls_pending() const;            // of them, not handed over yet
   void resume_output();   // pause_output(false)
   void advance_handshake();
-  void end(bool notify);  // close() / abort()
+  // close() / abort(). `inline_ok`: the call is not the connection's own, so
+  // what waits and cannot be posted is called here instead of being dropped.
+  void end(bool notify, bool inline_ok = false);
   // The callbacks that wait here own the connection, which owns this: a loop
   // that stops without closing its connections lets go of them (IoThread::park).
   void abandon();
@@ -150,6 +160,8 @@ class MemoryTransport final : public Transport {
   bool out_paused_ = false;
   bool in_paused_ = false;   // input_wanted(false) was said
   bool in_output_ = false;   // inside Peer::output()
+  bool unsettled_ = false;   // give_up() from inside output(): the end waits for output() to return
+  int own_ = 0;              // calls of the connection on the stack (read_some(), write(), ...)
   bool put_off_ = false;     // the task of put_off() waits
   bool handshaking_ = false;
   bool handshaken_ = false;
