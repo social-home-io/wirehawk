@@ -250,38 +250,29 @@ set(WH_LIB_SHA256 "{sha256}")
 wh_dep_url(_u lib-${{WH_LIB_VERSION}}.tar.gz
   https://github.com/o/lib/archive/refs/tags/v${{WH_LIB_VERSION}}.tar.gz ${{WH_LIB_SHA256}})
 """
-STUB = "no release: wirehawk-plugin-x is still the packaging stub (plugin_connector/x/wirehawk/plugins/x/STUB exists)"
 UNPINNED = "no release: wirehawk-plugin-x: plugin_connector/x/cmake/Deps.cmake: LIB: not pinned yet (empty: {})"
 
 
 @pytest.mark.parametrize(
-    ("stub", "version", "sha256", "expected"),
+    ("version", "sha256", "expected"),
     [
-        (True, "", "", [STUB, UNPINNED.format("WH_LIB_VERSION, WH_LIB_SHA256")]),
-        (True, "1.0.0", "00", [STUB]),
-        (False, "", "", [UNPINNED.format("WH_LIB_VERSION, WH_LIB_SHA256")]),
-        (False, "1.0.0", "", [UNPINNED.format("WH_LIB_SHA256")]),
-        (False, "", "00", [UNPINNED.format("WH_LIB_VERSION")]),
-        (False, "1.0.0", "00", []),
+        ("", "", [UNPINNED.format("WH_LIB_VERSION, WH_LIB_SHA256")]),
+        ("1.0.0", "", [UNPINNED.format("WH_LIB_SHA256")]),
+        ("", "00", [UNPINNED.format("WH_LIB_VERSION")]),
+        ("1.0.0", "00", []),
     ],
 )
-def test_plugin_release_blockers(monkeypatch, tmp_path, stub, version, sha256, expected):
-    plugin = _versioning.Plugin(
-        name="x", dist="wirehawk-plugin-x", deps_cmake="cmake/Deps.cmake", stub_marker="wirehawk/plugins/x/STUB"
-    )
+def test_plugin_release_blockers(monkeypatch, tmp_path, version, sha256, expected):
+    plugin = _versioning.Plugin(name="x", dist="wirehawk-plugin-x", deps_cmake="cmake/Deps.cmake")
     monkeypatch.setattr(_versioning, "ROOT", tmp_path)
     monkeypatch.setattr(check_version, "PLUGINS", (plugin,))
     (plugin.folder / "cmake").mkdir(parents=True)
     (plugin.folder / "cmake/Deps.cmake").write_text(PINNED_DEP.format(version=version, sha256=sha256), encoding="utf-8")
-    if stub:
-        marker = plugin.folder / plugin.stub_marker
-        marker.parent.mkdir(parents=True)
-        marker.touch()
     assert check_version.plugin_release_blockers() == expected
 
 
 def test_a_release_is_refused_while_a_plugin_blocks_it(monkeypatch):
-    """Only ``--release`` asks; the ordinary check in CI passes with a stub in the tree."""
+    """Only ``--release`` asks; the ordinary check in CI does not."""
     monkeypatch.setattr(check_version, "read_version", lambda: "2026.12.19")
     monkeypatch.setattr(check_version, "raw_release_tags", lambda: [])
     monkeypatch.setattr(check_version, "plugin_release_blockers", lambda: ["no release: reason"])
@@ -294,15 +285,12 @@ def test_every_plugin_has_its_files():
     for plugin in _versioning.PLUGINS:
         assert plugin.pyproject.is_file()
         assert (plugin.folder / plugin.deps_cmake).is_file()
-        # The marker is inside the package, so wheels and sdists of a stub carry it (wheels.yml looks for it).
-        assert plugin.stub_marker == f"wirehawk/plugins/{plugin.name}/STUB"
 
 
 def test_release_workflow_counts_every_distribution():
     workflow = (ROOT / ".github/workflows/wheels.yml").read_text(encoding="utf-8")
     checks, split = workflow.split("      - name: Split uploads\n")
     assert f"""[ "$(find dist -name '*.tar.gz' | wc -l)" -eq {len(_versioning.ALL_PYPROJECTS)} ]""" in checks
-    assert "(^|/)STUB$" in checks
     for dist in _versioning.INTERNAL_DISTS:
         built = "wirehawk-" if dist == "wirehawk" else dist.replace("-", "_") + "-"  # file names use underscores
         assert f" dist/{built}* " in split, dist

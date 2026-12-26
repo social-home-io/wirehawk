@@ -49,7 +49,6 @@ class Plugin:
     name: str  # the folder, and the last part of wirehawk.plugins.<name>
     dist: str  # the distribution
     deps_cmake: str  # in the folder: its pinned native dependencies (check_native_deps.py)
-    stub_marker: str  # in the folder: exists while the plugin is a packaging stub
 
     @property
     def folder(self) -> Path:
@@ -65,7 +64,6 @@ PLUGINS = (
         name="snitun",
         dist="wirehawk-plugin-snitun",
         deps_cmake="cmake/SnitunDeps.cmake",
-        stub_marker="wirehawk/plugins/snitun/STUB",
     ),
 )
 

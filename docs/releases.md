@@ -49,10 +49,9 @@ Cutting a release:
    Manual runs of that workflow build `0.0.0.dev0` artefacts and never upload.
 
 A release is refused, before anything is built, while a connector plugin
-cannot be published: its packaging stub is still in the tree
-(`plugin_connector/<name>/wirehawk/plugins/<name>/STUB`), or a native
-dependency in `plugin_connector/<name>/cmake/` has no version or no SHA-256.
-`python scripts/check_version.py --release` reports both. The plugins have no
+cannot be published: a native dependency in `plugin_connector/<name>/cmake/`
+has no version or no SHA-256. `python scripts/check_version.py --release`
+reports it. The plugins have no
 release of their own and the `wirehawk` package has an extra for each, so
 the other distributions are not released without them.
 

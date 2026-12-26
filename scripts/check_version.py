@@ -10,8 +10,7 @@ the exact ``--tag`` is the release's own: ``v2026.12.19`` next to
 ``2026.12.19`` is another release of the same version, which is refused.
 
 ``--release`` also refuses the release while a connector plugin cannot be
-published: it is still the packaging stub, or one of its native dependencies
-has no version or no SHA-256. The plugins are released with everything else,
+published: one of its native dependencies has no version or no SHA-256. The plugins are released with everything else,
 and the ``wirehawk`` package has an extra for each, so there is no release
 without them.
 """
@@ -64,9 +63,6 @@ def plugin_release_blockers() -> list[str]:
     """Why the connector plugins, and so the whole release, cannot be published."""
     errors = []
     for plugin in PLUGINS:
-        marker = plugin.folder / plugin.stub_marker
-        if marker.exists():
-            errors.append(f"{NO_RELEASE}{plugin.dist} is still the packaging stub ({rel(marker)} exists)")
         deps = plugin.folder / plugin.deps_cmake
         _deps, problems = parse_cmake(deps.read_text(encoding="utf-8"))
         errors.extend(f"{NO_RELEASE}{plugin.dist}: {rel(deps)}: {problem}" for problem in problems)

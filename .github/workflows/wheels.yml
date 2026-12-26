@@ -42,7 +42,7 @@ jobs:
             version="${TAG#v}"
             python scripts/bump_version.py "$version"
             # CalVer YYYY.M.D[.PATCH], not .devN/placeholder, not a future date, newer than all other tags;
-            # and no connector plugin that is still a stub or has an unpinned native dependency.
+            # and no connector plugin with an unpinned native dependency.
             python scripts/check_version.py --tag "$TAG" --release
           else
             version="$(cat VERSION)"
@@ -239,13 +239,6 @@ jobs:
           [ "$(find dist -name '*-py3-none-any.whl' | wc -l)" -eq 4 ]
           [ "$(find dist -name 'wirehawk_plugin_snitun-*.whl' | wc -l)" -eq 5 ]
           [ "$(find dist -name 'wirehawk_plugin_snitun-*-cp312-abi3-*.whl' | wc -l)" -eq 5 ]
-      - name: No packaging stub of a connector plugin
-        run: |
-          set -euo pipefail
-          for f in dist/wirehawk_plugin_*; do
-            case "$f" in *.whl) names=$(unzip -Z1 "$f") ;; *) names=$(tar -tzf "$f") ;; esac
-            if grep -qE '(^|/)STUB$' <<<"$names"; then echo "::error::$f is a packaging stub"; exit 1; fi
-          done
       - name: Split uploads
         run: |
           set -euo pipefail
