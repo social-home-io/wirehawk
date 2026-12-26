@@ -94,6 +94,7 @@ class Wire(asyncio.Transport):
         self.stream = stream
         self.inbox = bytearray()  # plaintext from the server
         self.raw = 0  # bytes the server wrote
+        self.pieces: list[int] = []  # and how many each time
         self.arrived = asyncio.Event()
         self.closed = asyncio.Event()
         self.aborted = False
@@ -118,6 +119,7 @@ class Wire(asyncio.Transport):
         assert not self.closed.is_set(), "write() after close()"
         self.threads.add(threading.get_ident())
         self.raw += len(data)
+        self.pieces.append(len(data))
         if self.ssl is None:
             self.inbox += data
         else:
@@ -280,6 +282,10 @@ def make_app(mode: ExecutionMode, gates: Gates, source: Path | None = None) -> A
         def big_sync(request: SyncRequest) -> Response:
             return Response(body=BIG)
 
+        @app.get("/part/{n}")
+        def part_sync(request: SyncRequest) -> Response:
+            return Response(body=BIG[: int(request.match_info["n"])])
+
         @app.get("/file")
         def file_sync(request: SyncRequest) -> StreamResponse:
             assert source is not None
@@ -327,6 +333,10 @@ def make_app(mode: ExecutionMode, gates: Gates, source: Path | None = None) -> A
     @app.get("/big")
     async def big(request: AsyncRequest) -> Response:
         return Response(body=BIG)
+
+    @app.get("/part/{n}")
+    async def part(request: AsyncRequest) -> Response:
+        return Response(body=BIG[: int(request.match_info["n"])])
 
     @app.get("/file")
     async def file(request: AsyncRequest) -> StreamResponse:
@@ -547,6 +557,54 @@ async def test_server_messages_in_a_burst_arrive_in_order(env: Env) -> None:
     wire.send(ws_frame(b"burst"))
     for i in range(2000):
         assert await ws_read(wire) == (1, f"event {i}".encode())
+    wire.lose()
+    await env.idle()
+
+
+async def test_a_small_response_is_one_write(env: Env) -> None:
+    """The head and the body together; a large body takes no more writes than without its head."""
+    wire = await env.connect()
+    for n in (0, 1, 1000, 15_000, 16_384, 50_000, 65_536, 200_000, 1_000_000):
+        wire.pieces.clear()
+        status, _, body = await wire.get(f"/part/{n}")
+        assert (status, body) == (200, BIG[:n])
+        if n <= 15_000:
+            assert len(wire.pieces) == 1
+        elif env.client is None:
+            assert len(wire.pieces) <= 1 + -(-n // 65536)
+    wire.lose()
+    await env.idle()
+
+
+async def test_pause_writing_inside_the_one_write(env: Env) -> None:
+    """The response is out by then; the next one waits until the transport takes output again."""
+    wire = await env.connect()
+    wire.hold_output = 1
+    assert (await wire.get("/part/1000"))[2] == BIG[:1000]
+    assert wire.paused_writing
+    before = wire.raw
+    wire.send(b"GET /part/2000 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    await asyncio.sleep(0.05)
+    assert wire.raw == before
+    wire.hold_output, wire.paused_writing = 0, False
+    wire.stream.resume_writing()
+    assert (await wire.response())[2] == BIG[:2000]
+    assert (await wire.get("/part/3"))[2] == BIG[:3]
+    wire.lose()
+    await env.idle()
+
+
+async def test_pause_writing_after_every_part_of_a_large_body(env: Env) -> None:
+    """The rest follows without a gap, whenever it goes on. (A TLS record takes the first bytes with the head.)"""
+    wire = await env.connect()
+    wire.hold_output = 1
+    wire.send(b"GET /part/200000 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    while len(wire.inbox) < 200_000:
+        await asyncio.sleep(0.001)
+        if wire.paused_writing:
+            wire.hold_output, wire.paused_writing = wire.raw + 1, False  # after every write
+            wire.stream.resume_writing()
+    assert (await wire.response())[2] == BIG[:200_000]
     wire.lose()
     await env.idle()
 
@@ -1631,6 +1689,19 @@ def test_sync_requests_and_the_context_manager(sync_env: SyncEnv) -> None:
         stream.write(b"GET /who HTTP/1.1\r\nHost: localhost\r\n\r\n")
     stream.write_eof()
     stream.close()  # idempotent
+    sync_env.idle()
+
+
+def test_sync_a_small_response_is_read_at_once(sync_env: SyncEnv) -> None:
+    """``test_memory_stream.cpp`` counts the calls: here two could look like one."""
+    with sync_env.connect() as stream:
+        for n in (0, 1000, 15_000):
+            stream.write(f"GET /part/{n} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode())
+            head, _, body = stream.read().partition(b"\r\n\r\n")
+            assert head.startswith(b"HTTP/1.1 200")
+            assert body == BIG[:n]
+        stream.write(b"GET /part/200000 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        assert read_response(stream) == (200, BIG[:200_000], b"")
     sync_env.idle()
 
 
