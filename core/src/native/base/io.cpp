@@ -285,12 +285,17 @@ void IoThread::leak(std::function<void()>& fn) { new std::function<void()>(std::
 
 // In both, `fn` outlives the lock: if it is refused or enqueue() throws, its
 // captures are released unlocked. Their cleanup may submit again.
-void IoThread::submit(std::function<void()> fn) {
+void IoThread::submit(std::function<void()> fn) { submit_kept(fn); }
+
+void IoThread::submit_kept(std::function<void()>& fn) {
   if (inherited()) return leak(fn);
   bool wake_manual;
   {
     std::lock_guard lk(mu_);
-    if (manual_ && dropped_) return;
+    if (manual_ && dropped_) {
+      fn = nullptr;
+      return;
+    }
     wake_manual = enqueue(fn);
   }
   if (wake_manual) wake_();

@@ -968,7 +968,17 @@ void H1ServerConn::flush() {
     if (!it.tail.empty()) wbufs_.emplace_back(it.tail.data(), it.tail.size());
   }
   auto self = shared_from_this();
-  t_->write(wbufs_, [self](const asio::error_code& ec, size_t) { self->on_written(ec); });
+  // As for the read: with nothing else pending, a step without memory in here would leave a
+  // connection that nothing ends, and that an application holding its exchange keeps for good.
+  t_->write(wbufs_, [self](const asio::error_code& ec, size_t) {
+    try {
+      self->on_written(ec);
+    }
+    WH_RETHROW_FORCED_UNWIND
+    catch (...) {
+      self->give_up();
+    }
+  });
 }
 
 void H1ServerConn::on_written(const asio::error_code& ec) {
@@ -1328,8 +1338,11 @@ void H1ServerConn::graceful_shutdown() {
 void H1ServerConn::force_close() { close_now(Loss::stopped); }
 
 void H1ServerConn::give_up() {
-  if (phase_ == Phase::upgraded) return;  // a WebSocket's, which has the entry and ends by itself
+  if (phase_ == Phase::upgraded && !id) return;  // a WebSocket's, which has the entry and ends by itself
   auto keep = shared_from_this();
+  // As a connection that broke, not one that ended: a client must not take what it got for whole.
+  // Before the close, which is what tells it.
+  t_->reset_on_close();
   try {
     close_now(Loss::closed);
   }
@@ -1372,62 +1385,83 @@ void H1ServerConn::upgrade_websocket(H1Exchange* ex, Headers headers, WsOptions 
   head += "\r\n";
   response_started_ = true;
   phase_ = Phase::upgraded;
-  deadline_.cancel();
-  write_deadline_.cancel();
-  t_->set_write_progress(nullptr);  // the WebSocket keeps its own write timeout
-  std::string leftover(rbuf_.get() + rbeg_, rend_ - rbeg_);
-  std::shared_ptr<ByteStream> stream = t_;
-  if (reading_)
-    stream = resumed_ = std::make_shared<H1ResumedStream>(t_);  // the read goes on behind rend_
-  else
-    rbeg_ = rend_ = 0;
-  auto head_ptr = std::make_shared<std::string>(std::move(head));
-  auto self = shared_from_this();
-  opts.is_client = false;
-  std::vector<asio::const_buffer> bufs{asio::buffer(*head_ptr)};
-  auto do_upgrade = [self, head_ptr, stream = std::move(stream), leftover = std::move(leftover), opts, cb = std::move(cb)](
-                        const asio::error_code& ec, size_t) mutable {
-    if (self->cur_) {
-      self->release_exchange(*self->cur_, "connection upgraded");
-      self->cur_.reset();
-    }
-    if (ec) {
-      self->t_->close();
-      self->core_->remove(self->id);
-      cb(nullptr, Error::make(ErrorKind::closed, "handshake write failed"));
+  // From here the connection is the WebSocket's to end, which does not exist before the handshake
+  // is written: a step without memory on the way there ends it here.
+  try {
+    deadline_.cancel();
+    write_deadline_.cancel();
+    t_->set_write_progress(nullptr);  // the WebSocket keeps its own write timeout
+    std::string leftover(rbuf_.get() + rbeg_, rend_ - rbeg_);
+    std::shared_ptr<ByteStream> stream = t_;
+    if (reading_)
+      stream = resumed_ = std::make_shared<H1ResumedStream>(t_);  // the read goes on behind rend_
+    else
+      rbeg_ = rend_ = 0;
+    auto head_ptr = std::make_shared<std::string>(std::move(head));
+    auto self = shared_from_this();
+    opts.is_client = false;
+    std::vector<asio::const_buffer> bufs{asio::buffer(*head_ptr)};
+    auto do_upgrade = [self, head_ptr, stream = std::move(stream), leftover = std::move(leftover), opts, cb = std::move(cb)](
+                          const asio::error_code& ec, size_t) mutable {
+      std::shared_ptr<WebSocket> ws;
+      const auto core = self->core_;
+      const auto id = self->id;
+      try {
+        if (self->cur_) {
+          self->release_exchange(*self->cur_, "connection upgraded");
+          self->cur_.reset();
+        }
+        if (ec) {
+          self->t_->close();
+          self->core_->remove(self->id);
+          cb(nullptr, Error::make(ErrorKind::closed, "handshake write failed"));
+          return;
+        }
+        ws = WebSocket::create(std::move(stream), opts, std::move(leftover));
+        auto conn = std::make_shared<H1WsConnection>(core);
+        conn->io = self->io;
+        conn->attach(ws);
+        core->replace(id, conn);  // the session now answers for this connection
+        self->id = 0;             // and has its entry: this object no longer ends it (give_up())
+        ws->set_keepalive(conn);
+        ws->add_on_close([core, id] { core->remove(id); });
+        bool shutting = self->shutting_down_ || core->draining.load();
+        cb(ws, {});
+        ws->start();
+        if (shutting) ws->close(1001, "server shutting down", nullptr);  // missed the broadcast
+      }
+      WH_RETHROW_FORCED_UNWIND
+      catch (...) {
+        // Out of memory around the handover. Before it this object still answers for the connection;
+        // after it the session does, which may hold itself through what the application gave it and
+        // has no read yet that would tell it of its end. Its entry goes with it (H1WsConnection).
+        if (self->id) return self->give_up();
+        ws->give_up();
+      }
+    };
+    if (writing_ || !outq_.empty()) {
+      // Wait for pending output (e.g. 100-continue) by queueing behind it.
+      OutItem it;
+      it.head = *head_ptr;
+      auto shared_cb = std::make_shared<decltype(do_upgrade)>(std::move(do_upgrade));
+      it.done = [shared_cb](Error e) {
+        (*shared_cb)(e ? asio::error::make_error_code(asio::error::broken_pipe) : asio::error_code{}, 0);
+      };
+      it.last = false;
+      queue_write(std::move(it));
       return;
     }
-    auto ws = WebSocket::create(std::move(stream), opts, std::move(leftover));
-    auto core = self->core_;
-    auto conn = std::make_shared<H1WsConnection>(core);
-    conn->io = self->io;
-    conn->attach(ws);
-    core->replace(self->id, conn);  // the session now answers for this connection
-    ws->set_keepalive(conn);
-    auto id = self->id;
-    ws->add_on_close([core, id] { core->remove(id); });
-    bool shutting = self->shutting_down_ || core->draining.load();
-    cb(ws, {});
-    ws->start();
-    if (shutting) ws->close(1001, "server shutting down", nullptr);  // missed the broadcast
-  };
-  if (writing_ || !outq_.empty()) {
-    // Wait for pending output (e.g. 100-continue) by queueing behind it.
-    OutItem it;
-    it.head = *head_ptr;
-    auto shared_cb = std::make_shared<decltype(do_upgrade)>(std::move(do_upgrade));
-    it.done = [shared_cb](Error e) {
-      (*shared_cb)(e ? asio::error::make_error_code(asio::error::broken_pipe) : asio::error_code{}, 0);
-    };
-    it.last = false;
-    queue_write(std::move(it));
-    return;
+    writing_ = true;
+    t_->write(bufs, [self, fn = std::move(do_upgrade)](const asio::error_code& ec, size_t n) mutable {
+      self->writing_ = false;
+      fn(ec, n);
+    });
   }
-  writing_ = true;
-  t_->write(bufs, [self, fn = std::move(do_upgrade)](const asio::error_code& ec, size_t n) mutable {
-    self->writing_ = false;
-    fn(ec, n);
-  });
+  WH_RETHROW_FORCED_UNWIND
+  catch (...) {
+    give_up();
+    throw;
+  }
 }
 
 }  // namespace wh

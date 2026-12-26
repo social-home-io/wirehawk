@@ -333,8 +333,50 @@ void WebSocket::do_read() {
   if (pause_if_full()) return;  // backpressure until receive() or take()
   reading_ = true;
   auto self = shared_from_this();
-  stream_->read_some(asio::buffer(readchunk_),
-                     [self](const asio::error_code& ec, size_t n) { self->on_read(ec, n); });
+  // The read is what tells the session of its end. If what it brings has no memory, nothing would
+  // read again: a receiver would wait for good, and the server would count the connection for good.
+  stream_->read_some(asio::buffer(readchunk_), [self](const asio::error_code& ec, size_t n) {
+    try {
+      self->on_read(ec, n);
+    }
+    WH_RETHROW_FORCED_UNWIND
+    catch (...) {
+      self->give_up();
+    }
+  });
+}
+
+void WebSocket::give_up() {
+  auto self = shared_from_this();
+  try {
+    lose("out of memory");
+    finish_close(true);
+    return;
+  }
+  WH_RETHROW_FORCED_UNWIND
+  catch (...) {  // again without memory, for what the end tells: the rest of it follows here
+  }
+  state_ = State::closed;
+  try {
+    stream_->abort();
+  }
+  WH_RETHROW_FORCED_UNWIND
+  catch (...) {
+  }
+  for (auto& cb : std::exchange(on_close_, {})) {
+    try {
+      cb();
+    }
+    WH_RETHROW_FORCED_UNWIND
+    catch (...) {
+    }
+  }
+  try {
+    release_when_idle();
+  }
+  WH_RETHROW_FORCED_UNWIND
+  catch (...) {
+  }
 }
 
 void WebSocket::on_read(const asio::error_code& ec, size_t n) {

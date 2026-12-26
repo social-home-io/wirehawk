@@ -396,6 +396,7 @@ void Impl::close_now(Error why, Loss loss) {
 
 void Impl::give_up() {
   auto keep = self();
+  t->reset_on_close();  // as H1ServerConn::give_up()
   try {
     close_now(h2_closed_error("connection closed"), Loss::closed);
   }
@@ -403,6 +404,11 @@ void Impl::give_up() {
   catch (...) {  // again without memory, for what the close tells: the rest of it follows here
   }
   closed = true;
+  // Streams that the close did not reach: their exchanges hold the session, which holds them. Nobody
+  // is told (that is what had no memory); an application that still has an exchange finds it detached.
+  for (auto& [id, s] : streams)
+    if (s->ex) s->ex->detach();
+  streams.clear();
   t->close();
   remove_once();
 }

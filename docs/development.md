@@ -166,32 +166,51 @@ When a task allocation fails, `IoThread::submit()` and `try_submit()` throw
 without queuing the task. Later submissions still work. The TCP listener
 can drop a connection if admission fails and keep accepting others.
 
-An HTTP/1.x or HTTP/2 connection whose own work has no memory is closed, and
-the server's books stay right: the connection counts of its listener and of
-the server, and the client's place in `max_connections` and
-`max_connections_per_client`. Three places see to that:
+A connection whose own work has no memory is closed, and the server's books
+stay right: the connection counts of its listener and of the server, and the
+client's place in `max_connections` and `max_connections_per_client`. This
+holds for HTTP/1.x, HTTP/2 and a WebSocket that was upgraded from HTTP/1.x,
+on sockets with and without TLS and on connections in memory. These places
+see to it:
 
 - `ServerCore::add()` counts a connection only once its entry exists.
 - `ServerCore::begin()` catches what the connection's `start()` throws. With
   cleartext HTTP/2 enabled, `start()` handles the first request of a
   plaintext connection, which arrives with the bytes that were read to tell
   the two protocols apart.
-- The read callbacks of `H1ServerConn` and `H2ServerSession` catch what a
-  later request throws.
+- The read callbacks of `H1ServerConn`, `H2ServerSession` and `WebSocket`
+  catch what the work in them throws, and so does the write callback of
+  `H1ServerConn`, which does not read while a handler streams its answer.
+- `H1ServerConn::upgrade_websocket()` and the handover to the session catch
+  what the upgrade throws. Between the two, neither the HTTP/1 connection
+  nor the session would otherwise answer for the connection.
 
-Each of them calls the connection's `give_up()`, which closes it whatever
-state it is in. The read callback is the one that matters because the
-pending read is often all that keeps the connection object: when it unwinds,
-the object is gone, and without the catch its entry would stay for good,
-with its counts and its limit places. A listener would then never count as
+Each catch calls `give_up()` of the connection or session, which closes it
+whatever state it is in. An HTTP connection is closed as one that broke
+(`Transport::reset_on_close()`): the client must not take what it got for
+the whole answer. The callbacks matter because a pending read or write is
+often all that keeps the connection object, and all that would ever call it
+again. Without the catch a connection with nothing else pending stays for
+good, with its counts and its limit places: a listener would never count as
 idle, and the client would be refused from then on.
-`tests/native/test_connection_nomem.cpp` makes every allocation of a request
-fail in turn, on sockets with and without TLS and on connections in memory.
 
-Other callbacks (the completion of a write, a timer, a response that comes
-from a handler's thread) have no catch. An exception from one of them
-reaches the catch-all of `IoThread::start()`. The connection usually still
-has a pending read or a timer, which close it in the ordinary way; one that
+A connection in memory (`MemoryTransport`) completes reads and writes through
+tasks of the loop. When there is no memory for such a task the callback is
+kept: `read_some()` and `write()` throw to the connection that called them,
+as a socket does; `lost()` and `pause_output(false)`, which the peer's side
+calls, end the transport as reset and complete what waits with
+`operation_aborted`, in the same call if that cannot be posted either.
+
+`tests/native/test_connection_nomem.cpp` makes every allocation of a request,
+of a WebSocket handshake and of a WebSocket message fail in turn, and those of
+a completion that waits for the peer, also with every later allocation
+failing.
+
+The write callbacks of `H2ServerSession` and `WebSocket`, timers and a
+response that comes from a handler's thread have no catch. An
+exception from one of them reaches the catch-all of the loop
+(`IoThread::drain()`, `IoThread::start()`). The connection still has its
+pending read or write as a rule, which ends it in the ordinary way; one that
 has neither is not covered.
 
 `H3Listener::accept()` catches `std::bad_alloc` while reserving connection

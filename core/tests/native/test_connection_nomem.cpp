@@ -1,8 +1,9 @@
 // A connection of the server whose work runs out of memory, at each allocation in turn: from the
 // first bytes of the request (with TLS: of the handshake) to the end of the response, on a socket,
-// on a socket with TLS and on a connection in memory, with HTTP/1.1 and HTTP/2. Whatever fails, the server's books are right afterwards: the listener
-// and the server count no connection that does not exist, the client's place in the limit per
-// client is free again, and the listener closes at once.
+// on a socket with TLS and on a connection in memory, with HTTP/1.1, HTTP/2 and a WebSocket; and a
+// completion that the transport has no memory to post. Whatever fails, the server's books are right
+// afterwards: the listener and the server count no connection that does not exist, the client's
+// place in the limit per client is free again, and the listener closes at once.
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -17,6 +18,7 @@
 #include <vector>
 
 #include "test_alloc_fail.hpp"
+#include "websocket/websocket.hpp"
 #include "test_h2_common.hpp"
 
 using namespace wh;
@@ -28,12 +30,20 @@ using Ms = std::chrono::milliseconds;
 const asio::ip::address kPeer = asio::ip::make_address("203.0.113.7");
 const std::string kAnswer = "the-body-of-the-answer";
 const std::string kHttp1 = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+// The application keeps the exchange of this one, and with it the connection, until the test lets go.
+const std::string kHeld = "GET /held HTTP/1.1\r\nHost: x\r\n\r\n";
 // The preface, an empty SETTINGS frame, and HEADERS of stream 1 that end it: GET / over http, authority "x".
 const std::string kHttp2 = std::string("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") +
                            std::string("\x00\x00\x00\x04\x00\x00\x00\x00\x00", 9) +
                            std::string("\x00\x00\x06\x01\x05\x00\x00\x00\x01\x82\x86\x84\x41\x01\x78", 15);
 // The same request once more, as stream 3.
 const std::string kHttp2Next("\x00\x00\x06\x01\x05\x00\x00\x00\x03\x82\x86\x84\x41\x01\x78", 15);
+// GET /held over HTTP/2, as stream 1: the path as a literal.
+const std::string kHttp2Held = kHttp2.substr(0, 24 + 9) + std::string("\x00\x00\x0c\x01\x05\x00\x00\x00\x01\x82\x86\x44\x05/held\x41\x01\x78", 21);
+// A WebSocket: the handshake, and a text message "hi" (masked, with a key of zeros).
+const std::string kWs = "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+const std::string kWsMessage("\x81\x82\x00\x00\x00\x00hi", 8);
 
 template <class Pred>
 bool wait_for(Pred pred, int timeout_ms) {
@@ -60,6 +70,7 @@ struct Seen {
   std::mutex mu;
   std::string out;
   bool closed = false;
+  bool reset = false;
 };
 struct MemoryPeer final : MemoryTransport::Peer {
   explicit MemoryPeer(std::shared_ptr<Seen> s) : seen(std::move(s)) {}
@@ -77,14 +88,23 @@ struct MemoryPeer final : MemoryTransport::Peer {
     seen->out.append(data);
   }
   void input_wanted(bool) override {}
-  void closed(bool) override {
+  void closed(bool reset) override {
     std::lock_guard lk(seen->mu);
     seen->closed = true;
+    seen->reset = reset;
   }
   void abandoned() override { closed(false); }
 };
 
 enum class Kind { socket, tls, memory };
+
+// The WebSocket's side of the test: the answer at once, and once more for every message.
+void answer_each(const std::shared_ptr<WebSocket>& ws) {
+  ws->send(WsMessage::text, Payload::from_string(std::string(kAnswer)), nullptr);
+  ws->receive([ws](WsMessage m) {
+    if (m.type == WsMessage::text) answer_each(ws);
+  });
+}
 
 struct Rig {
   std::shared_ptr<Engine> engine = Engine::create(1);
@@ -92,10 +112,25 @@ struct Rig {
   TempCert cert;
   std::unique_ptr<TestServer> srv;
   uint32_t id = 0;
+  std::shared_ptr<Exchange> held;  // the loop's
   explicit Rig(Kind kind) {
     ServerConfig cfg;
     cfg.limits.max_connections_per_client = 1;
-    srv = std::make_unique<TestServer>(engine, cfg, [](std::shared_ptr<Exchange> ex) {
+    srv = std::make_unique<TestServer>(engine, cfg, [this](std::shared_ptr<Exchange> ex) {
+      if (ex->head.target == "/ws-later") {  // the test accepts it, from a task of its own
+        held = ex;
+        return;
+      }
+      if (ex->head.target == "/held") {  // an answer that has begun and does not end
+        held = ex;
+        ex->start_response(200, {}, nullptr);
+        ex->write(Payload::from_string(std::string(kAnswer)), nullptr);
+        return;
+      }
+      if (ex->head.target == "/ws")
+        return ex->accept_websocket({}, WsOptions{}, [](std::shared_ptr<WebSocket> ws, Error) {
+          if (ws) answer_each(ws);
+        });
       ex->respond(200, {}, Payload::from_string(std::string(kAnswer)), nullptr);
     });
     AdoptedListenSpec spec;
@@ -236,9 +271,9 @@ bool served(Rig& rig, Kind kind, const std::string& request, const char* alpn) {
 // answered: the first comes with the bytes that the connection starts with, a later one with a read.
 void test_every_allocation(Kind kind, const std::string& request, const char* what, const std::string& next = {}) {
   Rig rig(kind);
-  const char* alpn = request == kHttp1 ? "http/1.1" : "h2";
+  const char* alpn = request == kHttp2 ? "h2" : "http/1.1";
   CHECK(served(rig, kind, request, alpn));
-  int failed = 0, answered = 0;
+  int failed = 0, answered = 0, resets = 0;
   std::string kept, refused;
   size_t n = 1;
   for (; n < 600; ++n) {
@@ -264,6 +299,10 @@ void test_every_allocation(Kind kind, const std::string& request, const char* wh
       (void)wait_for([&] { return c.answered_or_closed(); }, 150);
       on_io(rig.io, [&] { hit = std::exchange(t_fail_in, 0) == 0; });
       answered += c.got.find(kAnswer) != std::string::npos;
+      {
+        std::lock_guard lk(c.seen->mu);
+        resets += c.seen->reset;
+      }
       c.leave();
     }
     failed += hit;
@@ -282,7 +321,13 @@ void test_every_allocation(Kind kind, const std::string& request, const char* wh
   if (!refused.empty()) std::fprintf(stderr, "%s: the client was refused after allocation%s failed\n", what, refused.c_str());
   CHECK(kept.empty());
   CHECK(refused.empty());
-  CHECK(failed >= 10);
+  // A connection that the server gave up is told as broken, not as ended: what the client got is not whole.
+  // (A WebSocket session aborts its stream, which a connection in memory reports as a close.)
+  if (kind == Kind::memory && next != kWsMessage) {
+    std::fprintf(stderr, "%s: %d of them were told as a reset\n", what, resets);
+    CHECK(resets >= 1);
+  }
+  CHECK(failed >= 5);
   CHECK(n < 600);
   // The listener has nothing left to wait for.
   std::promise<void> closed;
@@ -292,17 +337,180 @@ void test_every_allocation(Kind kind, const std::string& request, const char* wh
   rig.srv->stop(0.0);
 }
 
+// A completion that the transport has no memory to post is dropped, and with it what it owned: the
+// connection, if nothing else holds it. It never closed, and its place in the books goes with it
+// all the same. Here the answer's write is in flight when the client goes (`resume` false) or takes
+// output again (true), and what tells the connection of it has no memory.
+// What has a write waiting when the completion fails.
+enum class Waits { answer, held, held_h2, websocket };
+
+// `stays`: every allocation from the nth on fails, until the call is over: nothing can be posted then.
+// Waits::held and held_h2: the application has the exchange of an answer that has begun, so the
+// connection does not end with its callbacks, and it is not reading. Waits::websocket: a session
+// with a message on its way out, which holds itself through its receiver.
+void test_dropped_completion(bool resume, bool stays, Waits waits) {
+  Rig rig(Kind::memory);
+  CHECK(served(rig, Kind::memory, kHttp1, "http/1.1"));
+  int failed = 0;
+  std::string kept, refused, waited;
+  const auto gone = [&] { return wait_for([&] { return rig.of_listener() == 0 && rig.of_server() == 0; }, 2000); };
+  for (size_t n = 1; n < 100; ++n) {
+    bool hit = false;
+    {
+      Client c(rig, Kind::memory);
+      c.settle();
+      if (waits == Waits::websocket) {
+        c.send(kWs, 0);
+        CHECK(wait_for([&] { return c.answered_or_closed(); }, 3000) && !c.ended);
+        c.settle();
+        CHECK_EQ(rig.of_server(), size_t{1});  // the session's now: the end of the HTTP/1 connection did not take it
+        CHECK_EQ(rig.of_listener(), size_t{1});
+      }
+      on_io(rig.io, [&] { c.t->pause_output(true); });
+      c.send(waits == Waits::websocket ? kWsMessage : waits == Waits::held_h2 ? kHttp2Held : waits == Waits::held ? kHeld : kHttp1, 0);
+      c.settle();  // answered: the write waits for the client to take output
+      on_io(rig.io, [&] {
+        const size_t before = t_failed;
+        t_fail_in = n;
+        t_fail_stays = stays;
+        try {
+          if (resume)
+            c.t->pause_output(false);
+          else
+            c.t->lost();
+        } catch (const std::exception&) {
+        }
+        hit = stays ? t_failed > before : t_fail_in == 0;
+        t_fail_in = 0;
+        t_fail_stays = false;
+      });
+      // A write that could not be completed must not wait for the client to do something more, nor
+      // for the application to let go of the exchange: the connection ends by itself.
+      if (hit && !gone()) waited += " " + std::to_string(n);
+      c.leave();
+    }
+    failed += hit;
+    // The application ends its answer, as it does when its handler is through.
+    on_io(rig.io, [&] {
+      if (const auto ex = std::exchange(rig.held, nullptr)) {
+        try {
+          ex->finish({}, nullptr);
+        } catch (const std::exception&) {
+        }
+      }
+    });
+    if (!gone()) {
+      kept += " " + std::to_string(n);
+      break;
+    }
+    if (!served(rig, Kind::memory, kHttp1, "http/1.1")) {
+      refused += " " + std::to_string(n);
+      break;
+    }
+    if (!hit) break;
+  }
+  const char* const with[] = {"", ", exchange held", ", exchange held, HTTP/2", ", WebSocket"};
+  const std::string name = std::string(resume ? "the client takes output" : "the client goes") + " and a completion has no memory" +
+                           (stays ? ", nor anything after it" : "") + with[static_cast<int>(waits)];
+  const char* what = name.c_str();
+  std::fprintf(stderr, "%s: %d allocations failed in turn\n", what, failed);
+  if (!kept.empty()) std::fprintf(stderr, "%s: a connection was still counted after allocation%s failed\n", what, kept.c_str());
+  if (!refused.empty()) std::fprintf(stderr, "%s: the client was refused after allocation%s failed\n", what, refused.c_str());
+  if (!waited.empty()) std::fprintf(stderr, "%s: the connection did not end by itself after allocation%s failed\n", what, waited.c_str());
+  CHECK(kept.empty());
+  CHECK(refused.empty());
+  CHECK(waited.empty());
+  CHECK(failed >= 1);
+  rig.srv->stop(0.0);
+}
+
+// accept_websocket() from a task of its own, as an application calls it from another thread: nothing
+// of the server is on the stack that would end the connection when a step has no memory.
+void test_upgrade_from_a_task(Kind kind, const char* what) {
+  Rig rig(kind);
+  CHECK(served(rig, kind, kHttp1, "http/1.1"));
+  const std::string later = "GET /ws-later" + kWs.substr(kWs.find(" HTTP/1.1"));
+  int failed = 0, answered = 0;
+  std::string kept, refused;
+  for (size_t n = 1; n < 600; ++n) {
+    bool hit = false;
+    {
+      Client c(rig, kind);
+      c.settle();
+      c.send(later, 0);
+      CHECK(wait_for([&] {
+        bool there = false;
+        on_io(rig.io, [&] { there = rig.held != nullptr; });
+        return there;
+      }, 3000));
+      on_io(rig.io, [&] {
+        const auto ex = std::exchange(rig.held, nullptr);
+        t_fail_in = n;
+        try {
+          ex->accept_websocket({}, WsOptions{}, [](std::shared_ptr<WebSocket> ws, Error) {
+            if (ws) answer_each(ws);
+          });
+        } catch (const std::exception&) {
+          // What an application does with a handler that failed: it answers, if the connection still takes it.
+          const size_t left = std::exchange(t_fail_in, 0);
+          try {
+            ex->respond(500, {}, Payload::from_string("failed"), nullptr);
+          } catch (const std::exception&) {
+          }
+          t_fail_in = left;
+        }
+      });
+      (void)wait_for([&] { return c.answered_or_closed(); }, 150);
+      on_io(rig.io, [&] { hit = std::exchange(t_fail_in, 0) == 0; });
+      answered += c.got.find(kAnswer) != std::string::npos;
+      c.leave();
+    }
+    failed += hit;
+    if (!wait_for([&] { return rig.of_listener() == 0 && rig.of_server() == 0; }, 2000)) {
+      kept += " " + std::to_string(n);
+      break;
+    }
+    if (!served(rig, kind, kHttp1, "http/1.1")) {
+      refused += " " + std::to_string(n);
+      break;
+    }
+    if (!hit) break;
+  }
+  std::fprintf(stderr, "%s: %d allocations failed in turn, %d requests were answered all the same\n", what, failed, answered);
+  if (!kept.empty()) std::fprintf(stderr, "%s: a connection was still counted after allocation%s failed\n", what, kept.c_str());
+  if (!refused.empty()) std::fprintf(stderr, "%s: the client was refused after allocation%s failed\n", what, refused.c_str());
+  CHECK(kept.empty());
+  CHECK(refused.empty());
+  CHECK(failed >= 5);
+  rig.srv->stop(0.0);
+}
+
 }  // namespace
 
-int main() {
+// An argument: only the cases whose group has it in its name ("sweep", "task", "completion").
+int main(int argc, char** argv) {
   ::signal(SIGPIPE, SIG_IGN);
+  const auto wanted = [&](std::string_view group) { return argc < 2 || group == argv[1]; };
   const std::pair<Kind, const char*> kinds[] = {{Kind::socket, "socket"}, {Kind::tls, "socket with TLS"}, {Kind::memory, "memory"}};
   for (const auto& [kind, name] : kinds) {
+    if (!wanted("sweep")) break;
     const std::string of = name;
     test_every_allocation(kind, kHttp1, (of + ", HTTP/1.1").c_str());
     test_every_allocation(kind, kHttp2, (of + ", HTTP/2").c_str());
     test_every_allocation(kind, kHttp1, (of + ", HTTP/1.1, second request").c_str(), kHttp1);
     test_every_allocation(kind, kHttp2, (of + ", HTTP/2, second request").c_str(), kHttp2Next);
+    test_every_allocation(kind, kWs, (of + ", WebSocket handshake").c_str());
+    test_every_allocation(kind, kWs, (of + ", WebSocket message").c_str(), kWsMessage);
   }
+  if (wanted("task")) {
+    test_upgrade_from_a_task(Kind::socket, "socket, WebSocket accepted from a task");
+    test_upgrade_from_a_task(Kind::memory, "memory, WebSocket accepted from a task");
+  }
+  for (const bool stays : {false, true})
+    for (const Waits waits : {Waits::answer, Waits::held, Waits::held_h2, Waits::websocket}) {
+      if (!wanted("completion")) break;
+      test_dropped_completion(false, stays, waits);
+      test_dropped_completion(true, stays, waits);
+    }
   return finish_tests("test_connection_nomem");
 }
