@@ -63,7 +63,7 @@ class WaitQueue {
   // With mu_ held: hands out the room of a pool, first of all if something changed there for the origin `key`.
   void scan(Shard& shard, const std::string& key, Waiters& placed) noexcept;
   void take_out(Submission& s, Waiters& to) noexcept;
-  // Without it.
+  // Without it. One in `placed` without a slot found no memory for that, and fails.
   void start(const Waiters& placed) noexcept;
   // In a fork() child: a thread of the parent may have held the mutex.
   bool inherited() const noexcept { return fork_ != fork_generation(); }

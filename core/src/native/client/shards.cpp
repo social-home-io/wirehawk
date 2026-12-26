@@ -4,6 +4,10 @@
 
 namespace wh {
 
+namespace {
+Error no_memory() { return Error::make(ErrorKind::internal, "out of memory"); }
+}  // namespace
+
 // ---------------------------------------------------------------- WaitQueue
 std::shared_ptr<WaitQueue> WaitQueue::create(const std::vector<std::shared_ptr<Pool>>& pools) {
   std::shared_ptr<WaitQueue> queue(new WaitQueue(pools.size()));
@@ -62,8 +66,14 @@ bool WaitQueue::add(const SubmissionPtr& s, size_t first) {
   try {
     if (auto pool = shards_[0].pool.lock()) pool->io_.try_submit([pool] { pool->queue_->expire(*pool); });
   } catch (const std::bad_alloc&) {
-    auto lk = lock();
-    alarm_ = Clock::time_point::max();  // the next request sets it
+    // Nobody would end the wait.
+    Waiters gone;
+    {
+      auto lk = lock();
+      alarm_ = Clock::time_point::max();  // the next request sets it
+      if (s->handle->waiting_) take_out(*s, gone);
+    }
+    if (!gone.empty()) s->fail(no_memory());
   }
   return true;
 }
@@ -83,15 +93,15 @@ void WaitQueue::scan(Shard& shard, const std::string& key, Waiters& placed) noex
   if (!slots) return;
   bool spare = false;             // an older request lacks a slot of the pool: no other gets one
   std::array<bool, 2> refused{};  // the two of `key`
-  try {
-    for (;;) {
-      Waiters* next = spare || shard.starved.empty() ? nullptr : shard.starved.begin()->second;
-      if (auto own = origins_.find(key); own != origins_.end())
-        for (size_t i = 0; i < refused.size(); ++i)
-          if (Waiters& w = own->second[i]; !refused[i] && !w.empty())
-            if (!next || w.front()->ticket < next->front()->ticket) next = &w;
-      if (!next) return;
-      Submission& s = *next->front();
+  for (;;) {
+    Waiters* next = spare || shard.starved.empty() ? nullptr : shard.starved.begin()->second;
+    if (auto own = origins_.find(key); own != origins_.end())
+      for (size_t i = 0; i < refused.size(); ++i)
+        if (Waiters& w = own->second[i]; !refused[i] && !w.empty())
+          if (!next || w.front()->ticket < next->front()->ticket) next = &w;
+    if (!next) return;
+    Submission& s = *next->front();
+    try {
       Refusal why{};
       if (auto slot = slots->try_take(s.key, s.req.stream, s.sharing, spare, why)) {
         s.slot = std::move(slot);
@@ -107,9 +117,10 @@ void WaitQueue::scan(Shard& shard, const std::string& key, Waiters& placed) noex
       } else {
         shard.starved.erase({s.ticket, next});
       }
+    } catch (const std::bad_alloc&) {
+      // Nothing may tell of this room again. Better it ends, in start(), than that it waits beside it.
+      take_out(s, placed);
     }
-  } catch (const std::bad_alloc&) {
-    // They wait for the next change.
   }
 }
 
@@ -133,6 +144,11 @@ void WaitQueue::take_out(Submission& s, Waiters& to) noexcept {
 void WaitQueue::start(const Waiters& placed) noexcept {
   bool stopped = false;
   for (auto& s : placed) {
+    if (!s->slot) {
+      s->fail(no_memory());
+      continue;
+    }
+    PoolSlots::keep_key(s->slot, std::exchange(s->key, {}));
     try {
       const auto pool = s->placed->pool_.lock();
       if (!pool || !pool->start(s)) stopped = true;

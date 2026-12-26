@@ -244,9 +244,10 @@ async def test_a_body_waits_too_async(gated):
         assert ((await streamed).text, (await whole).text) == ("one two", "three")
 
 
+#: The timeout after `seconds`. A request that the test has to see in the queue gets a whole one.
 TIMEOUTS = pytest.mark.parametrize(
     ("timeout", "error"),
-    [(Timeout(pool=0.1), PoolTimeout), (Timeout(pool=5, total=0.1), TotalTimeout)],
+    [(lambda seconds: Timeout(pool=seconds), PoolTimeout), (lambda seconds: Timeout(total=seconds), TotalTimeout)],
     ids=["pool", "total"],
 )
 
@@ -256,8 +257,8 @@ def test_a_timeout_in_the_queue_sync(gated, timeout, error):
     """The request behind it takes its place."""
     with SyncClient(config=gated.config(TWO)) as c, ThreadPoolExecutor(2) as threads, gated.full(c):
         with pytest.raises(error):
-            c.get(gated.url("/?late"), timeout=timeout)
-        late = threads.submit(c.post, gated.url("/?late"), content=iter([b"never"]), timeout=timeout)
+            c.get(gated.url("/?late"), timeout=timeout(0.1))
+        late = threads.submit(c.post, gated.url("/?late"), content=iter([b"never"]), timeout=timeout(1))
         until(lambda: queued(c) == 1)
         answer = threads.submit(c.get, gated.url("/?next"))
         with pytest.raises(error):
@@ -275,8 +276,8 @@ async def test_a_timeout_in_the_queue_async(gated, timeout, error):
 
     async with AsyncClient(config=gated.config(TWO)) as c, gated.full_async(c):
         with pytest.raises(error):
-            await c.get(gated.url("/?late"), timeout=timeout)
-        late = asyncio.create_task(c.post(gated.url("/?late"), content=chunks(), timeout=timeout))
+            await c.get(gated.url("/?late"), timeout=timeout(0.1))
+        late = asyncio.create_task(c.post(gated.url("/?late"), content=chunks(), timeout=timeout(1)))
         await until_async(lambda: queued(c) == 1)
         answer = asyncio.create_task(c.get(gated.url("/?next")))
         with pytest.raises(error):

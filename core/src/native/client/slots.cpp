@@ -8,20 +8,13 @@ struct PoolSlots::Use {
   std::shared_ptr<PoolSlots> slots;
   bool stream = false, alone = false;
   Hosts::value_type* host = nullptr;  // stays: an entry with a request isn't erased
+  std::string key;  // its key, for the queue: the entry may go with the request. Empty without a queue
   ~Use() {
     if (!host) return;
     bool wanted = false;
-    std::string key;
     {
       std::lock_guard lk(slots->mu_);
-      if (slots->queue_ && slots->queue_->waiting()) {
-        wanted = true;
-        try {
-          key = host->first;  // the change may erase the entry
-        } catch (const std::bad_alloc&) {
-          // Without it, those that wait for a slot of the pool still get theirs.
-        }
-      }
+      wanted = slots->queue_ && slots->queue_->waiting();
       slots->change(*host, [this](Host& h) {
         auto& c = alone ? h.alone : h.shared;
         --c.requests;
@@ -83,6 +76,7 @@ std::shared_ptr<void> PoolSlots::take(const Origin& o, bool stream, Sharing shar
   if (!total_ && !per_host_) return nullptr;
   auto use = make_use(stream, sharing);
   std::string key = o.key();
+  if (queue_) use->key = key;
   std::lock_guard lk(mu_);
   add(*use, *hosts_.try_emplace(std::move(key)).first, sharing);
   return use;
@@ -101,6 +95,10 @@ std::shared_ptr<void> PoolSlots::try_take(const std::string& key, bool stream, S
   if (it == hosts_.end()) it = hosts_.try_emplace(key).first;
   add(*use, *it, sharing);
   return use;
+}
+
+void PoolSlots::keep_key(const std::shared_ptr<void>& slot, std::string key) noexcept {
+  static_cast<Use*>(slot.get())->key = std::move(key);
 }
 
 void PoolSlots::connections(const std::string& key, size_t conns, size_t capacity, size_t others) {

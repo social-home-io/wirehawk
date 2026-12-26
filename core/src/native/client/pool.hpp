@@ -150,6 +150,7 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   // ErrorKind::cancelled: dropping the last Pool reference can abandon a
   // queued request, whose callback then runs synchronously on the dropping
   // thread; and so can stopping the engine, or a request() after that.
+  // Out of memory: either throws, and `cb` is never called, or `cb` gets an error, perhaps before this returns.
   RequestHandlePtr request(ClientRequest req, ResponseCb cb);
   RequestHandlePtr websocket(ClientRequest handshake, WsOptions opts, WsConnectCb cb);
   // Thread-safe. Resolve `host` with the native resolver (PoolOptions::dns;

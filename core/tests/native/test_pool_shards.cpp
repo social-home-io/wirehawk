@@ -7,6 +7,7 @@
 #include <random>
 
 #include "client/shards.hpp"
+#include "test_alloc_fail.hpp"
 #include "test_h2_common.hpp"
 
 using namespace wh;
@@ -591,6 +592,96 @@ void test_stress(Load load, int waves) {
                load.per_host, ok.load(), timeouts.load(), cancelled.load(), most.load());
 }
 
+// Both slots of a group, taken as if by requests: giving one back tells the queue, on this thread.
+struct Taken {
+  Group group;
+  std::shared_ptr<void> slots[2];
+  Taken(const Origin& o, bool per_host) : group(2, per_host ? 0 : 2, per_host ? 2 : 0) {
+    for (size_t i = 0; i < 2; ++i) {
+      slots[i] = const_cast<PoolSlots&>(group.pools[i]->slots()).take(o, false, Sharing::never);
+      CHECK(slots[i]);
+    }
+  }
+};
+
+// Runs `f` with its k-th allocation failing. false: it makes fewer.
+template <class F>
+bool fails_at(size_t k, F f) {
+  const size_t failed = t_failed;
+  t_fail_in = k;
+  f();
+  t_fail_in = 0;
+  return t_failed != failed;
+}
+
+// (Cancelled: it was given up on its way to the I/O thread.)
+bool out_of_memory(const Error& e) { return e.kind == ErrorKind::internal || e.kind == ErrorKind::cancelled; }
+
+// Memory runs out while a connection is handed out: no request may be left waiting beside it.
+void test_no_memory_when_there_is_room(bool per_host) {
+  Server server(false);
+  int failed = 0;
+  for (size_t k = 1;; ++k) {
+    Taken t(server.origin(), per_host);
+    auto first = t.group.send(0, server.origin(), "/");
+    auto second = t.group.send(1, server.origin(), "/");
+    CHECK_EQ(t.group.waiting(), 2u);
+    const bool more = fails_at(k, [&] { t.slots[1].reset(); });
+    for (auto* call : {&first, &second}) {
+      const Error e = (*call)->wait();
+      CHECK(!e || out_of_memory(e));
+      failed += static_cast<bool>(e);
+      check_ended(*call);
+    }
+    CHECK_EQ(t.group.waiting(), 0u);
+    if (!more) break;
+  }
+  std::fprintf(stderr, "%d requests failed\n", failed);
+}
+
+// Memory runs out while a request is sent: it goes on, or ends, or the caller has the exception and no callback.
+void test_no_memory_to_send(bool queued) {
+  Server server(false);
+  int thrown = 0, failed = 0, done = 0;
+  for (size_t k = 1;; ++k) {
+    Taken t(server.origin(), false);
+    if (!queued) t.slots[0].reset();
+    auto call = std::make_shared<Call>();
+    ClientRequest r;
+    r.origin = server.origin();
+    r.target = "/";
+    r.upload = call;
+    r.has_body = true;
+    r.pool_timeout = 0.05;
+    ResponseCb cb = [call](std::shared_ptr<ClientResponse>, Error e) {
+      if (++call->results == 1) call->promise.set_value(std::move(e));
+    };
+    bool threw = false;
+    const bool more = fails_at(k, [&] {
+      try {
+        call->handle = t.group.pools[0]->request(std::move(r), std::move(cb));
+      } catch (const std::bad_alloc&) {
+        threw = true;
+      }
+    });
+    r = {};
+    cb = nullptr;
+    if (threw) {
+      ++thrown;
+      CHECK_EQ(call->results.load(), 0);
+      CHECK_EQ(call->ends.load(), 0);
+    } else {
+      const Error e = call->wait();  // the timeout ends the wait whatever failed
+      CHECK(!e || out_of_memory(e) || e.detail == ErrorDetail::pool_timeout);
+      ++(out_of_memory(e) ? failed : done);
+      check_ended(call);
+    }
+    CHECK_EQ(t.group.waiting(), 0u);
+    if (!more) break;
+  }
+  std::fprintf(stderr, "%d thrown, %d failed, %d as usual\n", thrown, failed, done);
+}
+
 // Neither the queue nor the pools keep each other.
 void test_nothing_is_left() {
   Server server(false);
@@ -628,6 +719,8 @@ int main(int argc, char** argv) {
   RUN(test_stress({7, 0, 1, false}, 3 * times));
   RUN(test_stress({0, 5, 3, false}, 3 * times));
   RUN(test_stress({9, 5, 3, true}, 3 * times));
+  for (bool per_host : {false, true}) RUN(test_no_memory_when_there_is_room(per_host));
+  for (bool queued : {false, true}) RUN(test_no_memory_to_send(queued));
   RUN(test_nothing_is_left());
   return finish_tests("test_pool_shards");
 }
