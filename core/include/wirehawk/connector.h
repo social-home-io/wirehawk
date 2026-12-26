@@ -605,8 +605,7 @@ typedef struct wh_connector_host {
 
   /* ---- the attachment (sections 2 and 8). Used by: every connector. */
   /* Any thread. WH_E_VERSION; WH_E_LISTENER_CLOSED: the listener is closed or its server stopped;
-   * WH_E_STOPPED: the engine is stopped, or this is a child of fork(); WH_E_UNSUPPORTED also for a
-   * server whose loop the application runs itself: connectors need the engine's threads; WH_E_NOMEM. */
+   * WH_E_STOPPED: the engine is stopped, or this is a child of fork(); WH_E_NOMEM. */
   int (*attach)(void* listener, const wh_attach* args, wh_att** out) WH_NOEXCEPT;
   /* Any thread, any number of times. WH_E_STOPPED: it has ended or is ending already. */
   int (*detach)(wh_att* att) WH_NOEXCEPT;

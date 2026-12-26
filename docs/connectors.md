@@ -152,8 +152,8 @@ entry for requests that a tunnel has parsed already. Each can be added in a mino
 new functions at the end of the tables, new members at the end of a struct. The tests add a
 made-up second entry that way and run old and new plugins against old and new hosts.
 
-`core/tests/native/connector_abi/examples/` has two connectors written against the header
-alone: the SniTun adapter and a byte test connector with one stream per socket.
+`core/tests/native/connector_abi/examples/` has a connector written against the header
+alone: a byte test connector with one stream per socket.
 
 ## Rules for a plugin
 

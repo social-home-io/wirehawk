@@ -1,8 +1,7 @@
 #!/bin/sh
 # Checks connector.h without a host. With every compiler found (gcc, clang):
 # 1. the header alone as C11, C17, C++17 and C++20, with the warnings of a strict build as errors;
-# 2. the examples (examples/) against it, compile only: a byte test connector, and the SniTun adapter if
-#    SNITUN_CLIENT names a checkout of snitun_client, whose protocol library it drives;
+# 2. the example (examples/) against it, compile only: a byte test connector;
 # 3. the version and lifetime cases (negotiate.c): the stub host and the stub plugin are built on their
 #    own as shared libraries, once against the frozen 1.0 header and once against a made-up 1.1 that
 #    adds a second entry at the end of both tables, the plugin as C and as C++, and the driver runs
@@ -37,17 +36,7 @@ for pair in "gcc g++" "clang clang++"; do
     "$cxx" -std=$std $warn -I"$inc" -c "$here/header_only.cpp" -o "$d/h_$std.o"
   done
   "$cc" -std=c11 $warn -I"$inc" -c "$here/examples/byte_test_connector.c" -o "$d/byte_test_connector.o"
-  if [ -n "${SNITUN_CLIENT:-}" ]; then
-    # The adapter with the protocol library it drives, linked as the plugin would be: no symbol of the
-    # host is needed, because everything of the host comes through the table.
-    "$cxx" -std=c++20 $warn -fPIC -I"$inc" -isystem "$SNITUN_CLIENT/include" -c "$here/examples/snitun_adapter.cpp" \
-      -o "$d/snitun_adapter.o"
-    "$cxx" -std=c++20 -O1 -fPIC -shared -Wl,--no-undefined -I"$SNITUN_CLIENT/include" -I"$SNITUN_CLIENT/src" \
-      "$d/snitun_adapter.o" "$SNITUN_CLIENT"/src/session/*.cpp -o "$d/libsnitun_connector.so"
-    echo "== $cc: examples compiled, snitun adapter linked"
-  else
-    echo "== $cc: byte test connector compiled; snitun adapter skipped (set SNITUN_CLIENT to a snitun_client checkout)"
-  fi
+  echo "== $cc: byte test connector compiled"
 
   for lang in c cxx; do
     if [ $lang = c ]; then p="$cc -std=c11 $warn"; else p="$cxx -std=c++20 -x c++ -Wall -Wextra -Werror"; fi
