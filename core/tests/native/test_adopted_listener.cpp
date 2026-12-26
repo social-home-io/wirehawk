@@ -1433,6 +1433,71 @@ void test_a_halted_engine_completes_what_is_asked_of_it() {
   idle.leave();
 }
 
+// Engine::stop() tells each thread to stop and then waits for it. While the last one still runs, an
+// owner may run on it: a close that comes then, or joins one that runs, is not complete before that
+// thread has stopped, and every owner is told so then.
+void test_a_drain_while_the_engine_stops_waits_for_its_last_thread() {
+  for (const bool joins : {false, true}) {
+    auto engine = Engine::create(2);
+    TestServer srv(engine, {}, who);
+    ServerCore& core = *srv.server->core();
+    const uint32_t id = open_adopted(*srv.server), other = open_adopted(*srv.server);
+    Tunnel tunnel(core, id), idle(core, other);
+    Waiter first, closed;
+    if (joins) CHECK(srv.server->close_adopted(id, 30.0, first.done()));
+    std::promise<void> go;
+    std::atomic<bool> held{false};
+    engine->at(1).submit([&, wait = go.get_future().share()] {  // the last one that stop() waits for
+      held = true;
+      wait.wait();
+    });
+    CHECK(wait_for([&] { return held.load(); }));
+    std::thread stopper([&] { engine->stop(); });
+    CHECK(wait_for([&] { return engine->at(1).stopped(); }));
+    CHECK_EQ(srv.server->close_adopted(id, 30.0, closed.done()), !joins);
+    CHECK(!closed.ready(100));  // the thread runs, and no owner has heard of an end
+    CHECK_EQ(first.calls.load(), 0);
+    CHECK_EQ(tunnel.drains.load(), 1);
+    CHECK_EQ(tunnel.forces.load() + idle.forces.load(), 0);
+    go.set_value();
+    stopper.join();
+    CHECK(closed.ready(0));
+    CHECK_EQ(first.calls.load(), joins ? 1 : 0);
+    CHECK_EQ(tunnel.forces.load(), 1);
+    CHECK_EQ(idle.forces.load(), 1);
+    CHECK(tunnel.why.load() == Forced::engine_stopped && idle.why.load() == Forced::engine_stopped);
+    Tunnel late(core, other);
+    CHECK(late.owned == Owned::engine_stopped);
+    tunnel.leave();
+    idle.leave();
+  }
+}
+
+// A halt is silent for good: a stop() of the engine that follows it drops what the threads kept,
+// and still tells no owner anything. A close that was pending at the halt is complete with it.
+void test_a_stop_after_a_halt_calls_no_owner() {
+  for (const bool pending : {false, true}) {
+    auto engine = Engine::create(2);
+    TestServer srv(engine, {}, who);
+    ServerCore& core = *srv.server->core();
+    const uint32_t id = open_adopted(*srv.server), other = open_adopted(*srv.server);
+    Tunnel tunnel(core, id), idle(core, other);
+    Waiter before, after;
+    if (pending) CHECK(srv.server->close_adopted(id, 30.0, before.done()));
+    engine->halt();
+    CHECK(engine->halted());
+    engine->stop();
+    CHECK_EQ(tunnel.forces.load() + idle.forces.load() + idle.drains.load(), 0);
+    CHECK_EQ(tunnel.drains.load(), pending ? 1 : 0);
+    CHECK_EQ(before.calls.load(), pending ? 1 : 0);
+    srv.server->close_adopted(other, 30.0, after.done());
+    CHECK(after.ready(0));
+    CHECK_EQ(tunnel.forces.load() + idle.forces.load() + idle.drains.load(), 0);
+    tunnel.leave();
+    idle.leave();
+  }
+}
+
 // A fork() child has the objects and none of the threads; the owners' code belongs to the parent.
 // Everything is complete at once there, and nobody is called.
 void test_a_fork_child_calls_no_owner() {
@@ -1640,6 +1705,10 @@ int main() {
   test_drains_in_any_order();
   std::fprintf(stderr, "[a halted engine completes what is asked of it]\n");
   test_a_halted_engine_completes_what_is_asked_of_it();
+  std::fprintf(stderr, "[a drain while the engine stops waits for its last thread]\n");
+  test_a_drain_while_the_engine_stops_waits_for_its_last_thread();
+  std::fprintf(stderr, "[a stop after a halt calls no owner]\n");
+  test_a_stop_after_a_halt_calls_no_owner();
   std::fprintf(stderr, "[a fork child calls no owner]\n");
   test_a_fork_child_calls_no_owner();
   std::fprintf(stderr, "[admission without the server]\n");

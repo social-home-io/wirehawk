@@ -116,7 +116,7 @@ bool ServerCore::open_listener(uint32_t listener, ListenerKind kind, std::shared
                                std::shared_ptr<const void> tag) {
   std::lock_guard lk(mu_);
   // A listener that came now would have no part in the server's drain.
-  if (refuses() || server_.drain || stop_done_) return false;
+  if (refuses()) return false;  // also once the server's drain has begun or is done: it began with this
   Group& g = groups_.try_emplace(listener).first->second;
   g.kind = kind;
   if (kind == ListenerKind::adopted) g.tls = std::make_shared<TlsSlot>(std::move(tls));
@@ -183,8 +183,9 @@ std::shared_ptr<ListenerHold> ServerCore::closing(uint32_t listener) {
   return h;
 }
 
-bool ServerCore::quiet() const {
-  if (engine->inherited()) return true;
+bool ServerCore::quiet() const { return engine->inherited() || engine->halted(); }
+
+bool ServerCore::told_to_stop() const {
   for (size_t i = 0; i < engine->size(); ++i)
     if (!engine->at(i).stopped()) return false;
   return true;
@@ -199,7 +200,7 @@ Owned ServerCore::own(uint32_t listener, ListenerOwner owner, std::shared_ptr<Li
   // Decided under the lock that the calls to owners are collected under: one that is refused is in no such list.
   std::lock_guard lk(mu_);
   if (refuses()) return Owned::stopped;
-  if (quiet || over_) return Owned::engine_stopped;
+  if (quiet || over_ || told_to_stop()) return Owned::engine_stopped;  // nobody new while it stops
   auto it = groups_.find(listener);
   if (it == groups_.end() || it->second.drain) return Owned::closed;
   keep(it->second, *h, std::move(shared));
@@ -349,32 +350,50 @@ void ServerCore::force_owners(Group& group, Owners& owners) {
 
 void ServerCore::park() {
   bool stopped = false;
-  std::call_once(park_once_, [&] {
+  {
+    // Not std::call_once: parking allocates, and what was parked before an allocation failed must
+    // not stay parked beside what the next call parks.
+    std::lock_guard lk(park_mu_);
+    if (!parked_.empty()) return;
     const size_t threads = engine->size();
+    std::vector<IoThread::Ticket> made;
     running_.store(threads);
-    parked_.reserve(threads);
-    for (size_t i = 0; i < threads; ++i) {
-      parked_.push_back(engine->at(i).park([weak = weak_from_this()] {
-        if (auto core = weak.lock()) core->thread_stopped();
-      }));
-      // Stopped before: counted here, and told below, outside the once.
-      if (!parked_.back() && running_.fetch_sub(1) == 1) stopped = true;
+    try {
+      made.reserve(threads);
+      for (size_t i = 0; i < threads; ++i) {
+        made.push_back(engine->at(i).park([weak = weak_from_this()] {
+          if (auto core = weak.lock()) core->thread_stopped();
+        }));
+        // Stopped before: counted here, and told below, outside the lock.
+        if (!made.back() && running_.fetch_sub(1) == 1) stopped = true;
+      }
+    } catch (...) {
+      for (auto& ticket : made) ticket.release();
+      throw;
     }
-  });
-  if (stopped) give_up(Forced::engine_stopped);
+    parked_ = std::move(made);
+  }
+  if (stopped) give_up(stop_reason());
 }
 
 void ServerCore::thread_stopped() {
   // Only the last one: what the others serve may still be in use while one runs.
-  if (running_.fetch_sub(1) == 1) give_up(Forced::engine_stopped);
+  if (running_.fetch_sub(1) == 1) give_up(stop_reason());
+}
+
+// A stop() of the engine that follows a halt drops what its threads kept, and is as silent as the halt.
+std::optional<Forced> ServerCore::stop_reason() const {
+  if (engine->halted()) return std::nullopt;
+  return Forced::engine_stopped;
 }
 
 bool ServerCore::drain(uint32_t listener, Clock::time_point deadline, std::function<void()> done,
                        std::optional<ListenerKind> kind) {
-  // Nobody keeps a deadline and no owner is called where no thread runs: in a fork() child, which
-  // has none of them and whose owners are the parent's, and when every thread was told to stop.
-  // After Engine::stop() the last of them says so itself (thread_stopped()); a halt is terminal
-  // and silent, and without this a drain would wait for ever for what was left pending there.
+  // Nobody keeps a deadline and no owner is called where no thread will ever say that it stopped: in
+  // a fork() child, which has none of them and whose owners are the parent's, and after a halt,
+  // which is terminal and silent (a drain would wait for ever for what was left pending there).
+  // Not so while Engine::stop() waits for its threads: an owner may still run on one, and the last
+  // of them says so itself when it has stopped (thread_stopped()), also to a drain that began since.
   const bool quiet = this->quiet();
   if (!quiet) park();
   std::vector<std::shared_ptr<Transport>> sniffing;
@@ -1219,8 +1238,9 @@ bool Server::close_unix(uint32_t, double, std::function<void()> done) {
 
 Error Server::open_adopted(const AdoptedListenSpec& spec, uint32_t& id) {
   std::lock_guard lk(listeners_mu_);
-  // As in listen_unix(): seeing it false means stop() will close this one, too.
-  if (stopped_ || !core_->open_listener(next_listener_id_, ListenerKind::adopted, spec.tls, spec.tag))
+  // Under the lock that stop() tells the core under that it drains: the core refuses from then on,
+  // and a listener that it takes here is one that stop() will close, too.
+  if (!core_->open_listener(next_listener_id_, ListenerKind::adopted, spec.tls, spec.tag))
     return Error::make(ErrorKind::closed, "the server is stopped");
   id = next_listener_id_++;
   return {};

@@ -85,6 +85,8 @@ class IoThread {
   // (any other thread sees the default id or the I/O thread's, never its own).
   // A manual loop: between enter() and leave(), on the thread that entered.
   bool in_thread() const noexcept { return std::this_thread::get_id() == thread_id_.load(std::memory_order_relaxed); }
+  // The thread of the loop; the default id until that has begun to run (a manual loop: while nobody serves it).
+  std::thread::id thread_id() const noexcept { return thread_id_.load(std::memory_order_relaxed); }
 
   void start();
 
@@ -283,12 +285,20 @@ class Engine : public std::enable_shared_from_this<Engine> {
   static unsigned fork_generation() noexcept { return wh::fork_generation(); }
   size_t size() const noexcept { return threads_.size(); }
   // Stop the loops, join the threads and drop queued tasks. Idempotent.
+  // From one of the engine's own threads, that thread's queued tasks and what
+  // is parked on it (IoThread::park) are dropped only when the engine is
+  // destroyed. Whatever keeps the engine alive until it is told of the stop
+  // waits for ever then: an attachment of a connector plugin on that thread
+  // gets no on_end(). Nothing in wirehawk stops an engine from its own thread.
   void stop();
   // Stop the loops and join the threads, keeping queued tasks (they are
   // dropped by stop() or the destructor). Not from an engine thread. Terminal:
   // what is pending is neither run nor reported as failed (see "Terminal halt"
   // in docs/development.md).
   void halt();
+  // halt() has returned: every thread is joined, and what a later stop()
+  // drops is told nothing any more.
+  bool halted() const noexcept { return halted_.load(std::memory_order_acquire); }
   // Wait until engines handed to a helper thread for destruction (last
   // reference dropped on their own I/O thread) are gone.
   static bool wait_deferred_deletes(std::chrono::milliseconds timeout);
@@ -312,12 +322,14 @@ class Engine : public std::enable_shared_from_this<Engine> {
 
  private:
   std::vector<IoThread*> manual_loops() const;
+  void join();  // halt() for the last owner, which destroys the engine next: not terminal
   std::vector<std::unique_ptr<IoThread>> threads_;
   mutable std::mutex manual_mu_;
   std::vector<std::unique_ptr<IoThread>> manual_;  // under manual_mu_
   const unsigned fork_ = detail::watched_fork_generation();
   std::atomic<size_t> rr_{0};
   std::atomic<bool> stopped_{false};
+  std::atomic<bool> halted_{false};
   std::mutex teardown_mu_;  // serializes stop() / halt() (never taken on I/O threads)
 };
 

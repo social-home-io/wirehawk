@@ -73,7 +73,12 @@ enum class Forced {
 // called from any thread and without a lock of the server held, and possibly
 // while or after the owner lets go: they hold nothing that this would make
 // dangle, and neither blocks. They may call into the server. Their order is
-// not promised: `drain` may still come, or be running, when `force` was called.
+// not promised: `drain` may still come, or be running, when `force` was called,
+// and the drains of closes that race may come out of order: the earliest
+// deadline holds. Either may be called before own() has returned and set its
+// `out`. `force(Forced::engine_stopped)`, and the `done` of a drain that the
+// engine's stop completes, run inside Engine::stop(), which holds the engine's
+// teardown lock: nothing there stops or halts the engine.
 // Nothing is called in a fork() child, and nothing of an owner that own() refused.
 struct ListenerOwner {
   // The listener drains: finish, and let go by `deadline` at the latest. Again,
@@ -216,10 +221,11 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   // told `force`. Not before that: while one thread runs, what it serves may
   // still be in use. In a fork() child every drain is complete at once and no
   // owner is called: their code and their threads belong to the parent. The
-  // same holds for a drain that is asked for, or joined, when every thread of
-  // the engine was told to stop: after Engine::halt(), which is terminal and
-  // reports nothing, and in the moment in which Engine::stop() joins its last
-  // thread (the owners hear `force` when that one has stopped).
+  // same holds for a drain that is asked for, or joined, after Engine::halt()
+  // has returned: a halt is terminal and reports nothing, also not to a later
+  // Engine::stop(). A drain that comes while Engine::stop() still waits for
+  // its last thread is not complete yet: that thread completes it, and tells
+  // the owners `force`, when it has stopped.
   bool drain(uint32_t listener, Clock::time_point deadline, std::function<void()> done,
              std::optional<ListenerKind> kind = std::nullopt);
   static constexpr std::chrono::milliseconds kForcedWait{50};
@@ -321,9 +327,14 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   // With mu_ held.
   Group* find(uint32_t which);  // 0: the server's
   bool refuses() const { return forsaken_ || draining.load(); }  // as a stopped server does
-  // Without it: no thread runs that would keep a deadline or that an owner could feed. A fork()
-  // child has none of them, and the owners there are the parent's.
+  // No thread will ever say that it has stopped, and no owner is called: a fork() child has none of
+  // the threads, and its owners are the parent's; a halted engine is silent for good.
   bool quiet() const;
+  // Every thread of the engine was told to stop; the last may still run until Engine::stop() has
+  // it. own() takes nobody then. A drain still waits for that thread, see drain().
+  bool told_to_stop() const;
+  // What the owners hear when the last thread has stopped: nothing after a halt.
+  std::optional<Forced> stop_reason() const;
   static void keep(Group& group, const ListenerHold& hold, std::shared_ptr<const ListenerOwner> owner);
   bool complete(const Group& group) const;
   // Ends the drain of `which` if it is complete (`every`: of each listener), and then the server's.
@@ -354,7 +365,7 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   bool stop_done_ = false;  // the server's drain is complete
   bool forsaken_ = false;   // forsake_owners()
   bool over_ = false;       // give_up()
-  std::once_flag park_once_;
+  std::mutex park_mu_;  // parked_: set once, by park()
   std::vector<IoThread::Ticket> parked_;  // one per thread of the engine
   std::atomic<size_t> running_{0};        // of those threads, once parked
 };
