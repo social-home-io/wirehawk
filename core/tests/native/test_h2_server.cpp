@@ -394,6 +394,9 @@ void test_idle_timeout(std::shared_ptr<Engine> engine, IoThread& cio) {
   CHECK(!r.err && r.resp && r.resp->status == 200);
   for (int i = 0; i < 300 && owner->closed.load() == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
   CHECK_EQ(owner->closed.load(), 1);
+  // The server half-closes and drops the connection once it has read the client's close.
+  for (int j = 0; j < 300 && srv.server->connection_count() != 0; ++j)
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
   CHECK_EQ(srv.server->connection_count(), size_t(0));
   srv.stop();
 }
