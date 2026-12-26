@@ -20,6 +20,7 @@ import json
 import os
 import random
 import re
+import signal
 import socket
 import ssl
 import struct
@@ -328,6 +329,41 @@ def test_slow_handlers_do_not_hold_the_others(
 # ---- the end of a tunnel
 
 
+def stalled(what: str, connector: SniTunConnector, reference: Reference) -> str:
+    """The message for a caller that cannot send: whether the tunnel still moves, and what the SniTun
+    server holds. A tunnel that stands still stops every caller; a server that does not read one
+    caller stops that one."""
+    before = connector.stats
+    time.sleep(1)
+    after = connector.stats
+    moves = "still takes bytes" if after.bytes_received != before.bytes_received else "takes no bytes"
+    return (
+        f"{what}. The tunnel {moves} (in one second: {before} -> {after}), connected: {connector.connected}. "
+        f"SniTun server: {reference.state()}"
+    )
+
+
+def test_what_a_stuck_caller_is_told(rig: Callable[..., Rig], own_reference: Reference) -> None:
+    """The report of a test that finds a caller stuck: it names the tunnel's state on both sides."""
+    server = rig()
+    connector, hostname = tunnel(server, own_reference, 0)
+    conn = Caller(caller(server.pki, own_reference, hostname))
+    assert get(conn)["sni"] == hostname
+    report = stalled("a caller is stuck", connector, own_reference)
+    assert "The tunnel takes no bytes" in report and "connected: True" in report
+    state = json.loads(report.partition("SniTun server: ")[2])
+    assert "error" not in state, state
+    (held,) = state["tunnels"]
+    assert (held["tunnel"], held["channels"], held["socket_closing"]) == (hostname, 1, False)
+    assert [queued["caller_held_back"] for queued in held["queued"].values()] == [False]
+    conn.close()
+    own_reference.process.send_signal(signal.SIGSTOP)  # a server whose loop does not run
+    try:
+        assert own_reference.state(timeout=0.3) == "no answer in 0.3 s: its loop does not run"
+    finally:
+        own_reference.process.send_signal(signal.SIGCONT)
+
+
 @pytest.mark.timeout(30)  # some 750 MiB through the tunnel: slow runners need longer
 def test_callers_that_send_more_than_their_handlers_read_are_cut(
     rig: Callable[..., Rig], shared_reference: Reference
@@ -340,16 +376,25 @@ def test_callers_that_send_more_than_their_handlers_read_are_cut(
     connector, hostname = tunnel(server, shared_reference, 0)
     total, piece = 400 * MIB, bytes(MIB)
     for number in (1, 2, 3):
-        sock = caller(server.pki, shared_reference, hostname, timeout=3 * DEADLINE)
+        # A piece takes milliseconds. One that takes this long is a caller nobody reads, and the test
+        # says which side stands still while the processes are still there to be asked.
+        sock = caller(server.pki, shared_reference, hostname, timeout=DEADLINE)
         sock.sendall(b"POST /hold HTTP/1.1\r\nhost: tunnel.test\r\ncontent-length: %d\r\n\r\n" % total)
-        sent = 0
+        sent, started, longest = 0, time.monotonic(), 0.0
         try:
             while sent < total:
+                before = time.monotonic()
                 sock.sendall(piece)
                 sent += len(piece)
+                longest = max(longest, time.monotonic() - before)
+        except TimeoutError:
+            pytest.fail(stalled(f"caller {number} is stuck after {sent // MIB} MiB", connector, shared_reference))
         except (OSError, ssl.SSLError):
             pass
         sock.close()
+        # Shown if the test fails: whether the time went evenly or in one place.
+        took = time.monotonic() - started
+        print(f"caller {number}: {sent // MIB} MiB in {took:.1f} s, longest piece {longest:.2f} s")
         assert 200 * MIB < sent < total, f"caller {number} sent {sent // MIB} MiB and was not cut"
         assert wait_until(lambda: connector.stats.channels_open == 0)
     assert connector.connected and connector.stats.channels_opened == 3

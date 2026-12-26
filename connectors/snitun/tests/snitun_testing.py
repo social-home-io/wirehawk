@@ -17,6 +17,8 @@ import importlib.util
 import ipaddress
 import json
 import os
+import select
+import signal
 import socket
 import ssl
 import subprocess
@@ -206,6 +208,14 @@ class Reference:
             aes_iv=iv,
             protocol_version=version,
         )
+
+    def state(self, timeout: float = 2.0) -> str:
+        """What the server holds for its tunnels, for the message of a test that found a caller stuck."""
+        assert self.process.stdout is not None
+        self.process.send_signal(signal.SIGUSR1)
+        if not select.select([self.process.stdout], [], [], timeout)[0]:
+            return f"no answer in {timeout:g} s: its loop does not run"
+        return self.process.stdout.readline().strip()
 
     def stop(self) -> None:
         self.process.kill()
