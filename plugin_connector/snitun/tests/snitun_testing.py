@@ -1,0 +1,425 @@
+"""What the SniTun connector's tests share: certificates, the reference server, and a rig.
+
+The rig is a wirehawk server of one form with an adopted TLS listener and a
+connector of the same form, behind one blocking interface, so that each test is
+written once and runs with ``AsyncSniTunConnector`` on an ``AsyncServer`` and
+with ``SyncSniTunConnector`` on a ``SyncServer``, each in both execution modes.
+
+The folder is self-contained (the wheel tests run it against installed wheels,
+without the repository's ``tests/``).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import importlib.util
+import json
+import os
+import socket
+import ssl
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import pytest
+from cryptography import x509
+from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+from wirehawk.plugins.snitun import (
+    AsyncSniTunConnector,
+    SniTunConfig,
+    SniTunConnector,
+    SniTunCredentials,
+    SyncSniTunConnector,
+)
+from wirehawk.tls import TLSConfig
+from wirehawk.web import (
+    AdoptedListenConfig,
+    Application,
+    AsyncRequest,
+    AsyncServer,
+    ExecutionConfig,
+    ExecutionMode,
+    ListenConfig,
+    Listener,
+    Response,
+    ServerConfig,
+    SyncRequest,
+    SyncServer,
+    json_response,
+)
+
+HERE = Path(__file__).parent
+DEADLINE = 10.0
+#: Every tunnel of a test run has a name of its own below this one; the certificate is for all of them.
+DOMAIN = "tunnel.test"
+BIG = os.urandom(256 * 1024) * 16  # 4 MiB: more than the tunnel and its sockets buffer
+
+
+@dataclass(frozen=True)
+class PKI:
+    ca: Path
+    cert: Path
+    key: Path
+
+    def server_tls(self) -> TLSConfig:
+        return TLSConfig(cert_file=self.cert, key_file=self.key, ca_file=self.ca, use_system_store=False)
+
+    def client_context(self, alpn: tuple[str, ...] = ("http/1.1",)) -> ssl.SSLContext:
+        context = ssl.create_default_context(cafile=str(self.ca))
+        context.set_alpn_protocols(list(alpn))
+        return context
+
+
+def _certificate(
+    subject: str,
+    key: ec.EllipticCurvePrivateKey,
+    issuer: tuple[x509.Certificate, ec.EllipticCurvePrivateKey] | None,
+) -> x509.Certificate:
+    now = dt.datetime.now(dt.UTC)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, subject)])
+    builder = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(issuer[0].subject if issuer else name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - dt.timedelta(minutes=5))
+        .not_valid_after(now + dt.timedelta(days=2))
+        .add_extension(x509.BasicConstraints(ca=issuer is None, path_length=None), critical=True)
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+    )
+    if issuer is None:
+        usage = x509.KeyUsage(
+            digital_signature=False,
+            content_commitment=False,
+            key_encipherment=False,
+            data_encipherment=False,
+            key_agreement=False,
+            key_cert_sign=True,
+            crl_sign=True,
+            encipher_only=False,
+            decipher_only=False,
+        )
+        builder = builder.add_extension(usage, critical=True)
+    else:
+        names = [x509.DNSName(f"*.{DOMAIN}"), x509.DNSName(DOMAIN)]
+        builder = (
+            builder.add_extension(
+                x509.AuthorityKeyIdentifier.from_issuer_public_key(issuer[1].public_key()), critical=False
+            )
+            .add_extension(x509.SubjectAlternativeName(names), critical=False)
+            .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+        )
+    return builder.sign(issuer[1] if issuer else key, hashes.SHA256())
+
+
+def make_pki(directory: Path) -> PKI:
+    ca_key, key = ec.generate_private_key(ec.SECP256R1()), ec.generate_private_key(ec.SECP256R1())
+    ca = _certificate("wirehawk snitun test CA", ca_key, None)
+    cert = _certificate("tunnel", key, (ca, ca_key))
+    paths = PKI(directory / "ca.pem", directory / "server.pem", directory / "server.key")
+    paths.ca.write_bytes(ca.public_bytes(serialization.Encoding.PEM))
+    paths.cert.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    paths.key.write_bytes(
+        key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    )
+    return paths
+
+
+# ---- the reference server
+
+
+class Reference:
+    """The reference SniTun server in a process of its own."""
+
+    def __init__(self) -> None:
+        self.fernet_key = Fernet.generate_key()
+        # "=": a key may begin with "-". The process ends when its standard input closes.
+        command = [sys.executable, str(HERE / "snitun_reference_server.py"), f"--fernet-key={self.fernet_key.decode()}"]
+        self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        assert self.process.stdout is not None
+        line = self.process.stdout.readline()
+        assert line, "the reference SniTun server did not start"
+        ports = json.loads(line)
+        self.peer_port: int = ports["peer_port"]
+        self.sni_port: int = ports["sni_port"]
+        self.sni_port_v6: int | None = ports["sni_port_v6"]
+        self._names = 0
+
+    def hostname(self) -> str:
+        """A name no other tunnel of this server has."""
+        self._names += 1
+        return f"t{os.getpid()}-{self._names}.{DOMAIN}"
+
+    def token(self, *, hostname: str, version: int, key: bytes, iv: bytes, valid_for: float = 300) -> bytes:
+        """What the service that manages the server issues: a Fernet token over these fields."""
+        payload = {
+            "valid": time.time() + valid_for,
+            "hostname": hostname,
+            "aes_key": key.hex(),
+            "aes_iv": iv.hex(),
+            "protocol_version": version,
+        }
+        return Fernet(self.fernet_key).encrypt(json.dumps(payload).encode())
+
+    def credentials(self, hostname: str, version: int, **token: Any) -> SniTunCredentials:
+        key, iv = os.urandom(32), os.urandom(16)
+        return SniTunCredentials(
+            token=self.token(hostname=hostname, version=version, key=key, iv=iv, **token),
+            aes_key=key,
+            aes_iv=iv,
+            protocol_version=version,
+        )
+
+    def stop(self) -> None:
+        self.process.kill()
+        self.process.wait()
+        for pipe in (self.process.stdin, self.process.stdout):
+            if pipe is not None:
+                pipe.close()
+
+
+def reference_available() -> bool:
+    if importlib.util.find_spec("snitun") is not None:
+        return True
+    if os.environ.get("WH_SNITUN_REFERENCE_REQUIRED") == "1":
+        pytest.fail("the reference SniTun server is not installed (plugin_connector/snitun/tests/requirements.txt)")
+    return False
+
+
+# ---- the rig
+
+FORMS = [
+    pytest.param((connector, server, mode), id=f"{name}-{mode.name.lower()}")
+    for name, connector, server in (
+        ("async", AsyncSniTunConnector, AsyncServer),
+        ("sync", SyncSniTunConnector, SyncServer),
+    )
+    for mode in (ExecutionMode.AUTO, ExecutionMode.THREADED)
+]
+
+
+class Rig:
+    """A server, its adopted TLS listener and connectors of one form, driven by blocking calls."""
+
+    def __init__(
+        self, connector: type[SniTunConnector], server: type[Any], mode: ExecutionMode, pki: PKI, **config: Any
+    ) -> None:
+        self.form = connector
+        self.mode = mode
+        self.pki = pki
+        self.app = Application()
+        #: Handlers on "/slow" set `entered` and wait for `release`.
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.connectors: list[SniTunConnector] = []
+        self._routes()
+        config.setdefault("listen", (ListenConfig(host="127.0.0.1", port=0),))
+        cfg = ServerConfig(execution=ExecutionConfig(mode=mode, io_threads=2, handler_threads=8), **config)
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self.server: Any = server(self.app, cfg)
+        if server is AsyncServer:
+            self._loop = asyncio.new_event_loop()
+            self._thread = threading.Thread(target=self._loop.run_forever, daemon=True)
+            self._thread.start()
+        self._on_loop(self.server, "start")
+        self.listener: Listener = self.start_listener("tunnel")
+
+    def _routes(self) -> None:
+        app = self.app
+
+        def who(request: AsyncRequest | SyncRequest) -> Response:
+            tls = request.tls
+            return json_response(
+                {
+                    "listener": str(request.listener),
+                    "remote": [request.remote_address.host, request.remote_address.port],
+                    "client_ip": str(request.client_ip),
+                    "version": request.http_version,
+                    "secure": request.secure,
+                    "alpn": tls.alpn if tls else None,
+                    "sni": tls.sni if tls else None,
+                }
+            )
+
+        if self.mode is ExecutionMode.THREADED:
+
+            @app.get("/who")
+            def who_sync(request: SyncRequest) -> Response:
+                return who(request)
+
+            @app.get("/slow")
+            def slow_sync(request: SyncRequest) -> Response:
+                self.entered.set()
+                self.release.wait(DEADLINE)
+                return Response(text="done")
+
+            @app.get("/big")
+            def big_sync(request: SyncRequest) -> Response:
+                return Response(body=BIG)
+
+            @app.post("/echo")
+            def echo_sync(request: SyncRequest) -> Response:
+                return Response(body=request.read())
+
+            @app.websocket("/ws")
+            def ws_sync(request: SyncRequest) -> None:
+                ws = request.websocket()
+                for message in ws:
+                    if isinstance(message.data, bytes):
+                        ws.send_bytes(message.data)
+                    else:
+                        ws.send_text(str(message.data))
+
+        else:
+
+            @app.get("/who")
+            async def who_async(request: AsyncRequest) -> Response:
+                return who(request)
+
+            @app.get("/slow")
+            async def slow_async(request: AsyncRequest) -> Response:
+                self.entered.set()
+                while not self.release.is_set():
+                    await asyncio.sleep(0.01)
+                return Response(text="done")
+
+            @app.get("/big")
+            async def big_async(request: AsyncRequest) -> Response:
+                return Response(body=BIG)
+
+            @app.post("/echo")
+            async def echo_async(request: AsyncRequest) -> Response:
+                return Response(body=await request.read())
+
+            @app.websocket("/ws")
+            async def ws_async(request: AsyncRequest) -> None:
+                ws = await request.websocket()
+                async for message in ws:
+                    if isinstance(message.data, bytes):
+                        await ws.send_bytes(message.data)
+                    else:
+                        await ws.send_text(str(message.data))
+
+    def _on_loop(self, target: Any, method: str, *args: Any, timeout: float = DEADLINE, **kwargs: Any) -> Any:
+        """``target.method(...)``: called directly in the sync form, awaited on the rig's loop in the async form."""
+        if self._loop is None:
+            return getattr(target, method)(*args, **kwargs)
+
+        async def run() -> Any:
+            result = getattr(target, method)(*args, **kwargs)
+            assert asyncio.iscoroutine(result), f"{type(target).__name__}.{method} must be awaited"
+            return await result
+
+        return self.submit(run()).result(timeout)
+
+    def submit(self, coroutine: Any) -> Any:
+        """Schedule ``coroutine`` on the rig's loop (async form): a ``concurrent.futures.Future``."""
+        assert self._loop is not None
+        return asyncio.run_coroutine_threadsafe(coroutine, self._loop)
+
+    def start_listener(self, name: str, *, tls: bool = True) -> Listener:
+        config = AdoptedListenConfig(name=name, tls=self.pki.server_tls() if tls else None)
+        listener = self._on_loop(self.server, "start_adopted_listener", config)
+        assert isinstance(listener, Listener)
+        return listener
+
+    def stop_listener(self, listener: Listener | None = None, **kwargs: Any) -> None:
+        self._on_loop(self.server, "stop_adopted_listener", listener or self.listener, **kwargs)
+
+    def stop_server(self, **kwargs: Any) -> None:
+        self._on_loop(self.server, "stop", **kwargs)
+
+    def connector(
+        self, reference: Reference | None = None, *, listener: Listener | None = None, **config: Any
+    ) -> SniTunConnector:
+        """A connector of the rig's form. Without ``host`` and ``port`` it points at ``reference``."""
+        if reference is not None:
+            config.setdefault("host", "127.0.0.1")
+            config.setdefault("port", reference.peer_port)
+        config.setdefault("connect_timeout", DEADLINE)
+        made = self.form(listener or self.listener, SniTunConfig(**config))
+        self.connectors.append(made)
+        return made
+
+    def call(self, connector: SniTunConnector, method: str, *args: Any, **kwargs: Any) -> Any:
+        """``connector.method(...)``, blocking in both forms."""
+        return self._on_loop(connector, method, *args, **kwargs)
+
+    def begin(self, connector: SniTunConnector, method: str, *args: Any) -> Callable[[], Any]:
+        """Start ``connector.method(...)`` without waiting for it; the result's ``()`` waits and returns."""
+        if self._loop is not None:
+            future = self.submit(getattr(connector, method)(*args))
+            return lambda: future.result(DEADLINE)
+        box: list[Any] = []
+
+        def run() -> None:
+            try:
+                box.append((True, getattr(connector, method)(*args)))
+            except BaseException as exc:
+                box.append((False, exc))
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+
+        def wait() -> Any:
+            thread.join(DEADLINE)
+            assert box, f"{method} did not return"
+            ok, value = box[0]
+            if not ok:
+                raise value
+            return value
+
+        return wait
+
+    def close(self) -> None:
+        self.release.set()
+        try:
+            for connector in self.connectors:
+                self.call(connector, "close")
+            self.stop_server()
+        finally:
+            if self._loop is not None:
+                self._loop.call_soon_threadsafe(self._loop.stop)
+                self._thread.join(DEADLINE)
+                self._loop.close()
+
+
+# ---- callers: what an end user's browser is to the tunnel
+
+
+def caller(
+    pki: PKI,
+    reference: Reference,
+    hostname: str,
+    *,
+    alpn: tuple[str, ...] = ("http/1.1",),
+    v6: bool = False,
+    timeout: float = DEADLINE,
+) -> ssl.SSLSocket:
+    """A TLS connection to the SniTun server for the tunnel ``hostname``: wirehawk ends the TLS."""
+    address = ("::1", reference.sni_port_v6) if v6 else ("127.0.0.1", reference.sni_port)
+    raw = socket.create_connection(address, timeout=timeout)
+    try:
+        return pki.client_context(alpn).wrap_socket(raw, server_hostname=hostname)
+    except BaseException:
+        raw.close()
+        raise
+
+
+def wait_until(check: Callable[[], bool], timeout: float = DEADLINE) -> bool:
+    deadline = time.monotonic() + timeout
+    while not check():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.005)
+    return True

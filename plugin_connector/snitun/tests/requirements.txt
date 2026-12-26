@@ -1,0 +1,5 @@
+# The connector's tests run the reference SniTun server as a separate process
+# (snitun_reference_server.py). It is pinned to one commit and raised
+# deliberately. Without it those tests are skipped, or fail where
+# WH_SNITUN_REFERENCE_REQUIRED=1 says that it has to be there (CI).
+snitun @ git+https://github.com/NabuCasa/snitun@2b4f2bc5d58a4fd88c4e9e1e057fb0e8c2458191

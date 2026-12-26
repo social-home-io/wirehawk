@@ -87,8 +87,9 @@ def test_a_date_as_version_and_tag() -> None:
     text = """
 set(WH_SNITUN_CLIENT_VERSION "2027.1.8")
 set(WH_SNITUN_CLIENT_SHA256 "00")
-wh_dep_url(_u snitun_client-${WH_SNITUN_CLIENT_VERSION}.tar.gz
-  https://github.com/pvizeli/snitun_client/archive/refs/tags/${WH_SNITUN_CLIENT_VERSION}.tar.gz ${WH_SNITUN_CLIENT_SHA256})
+wh_dep_url(_u snitun_client.tar.gz
+  https://github.com/pvizeli/snitun_client/archive/refs/tags/${WH_SNITUN_CLIENT_VERSION}.tar.gz
+  ${WH_SNITUN_CLIENT_SHA256})
 """
     deps, errors = parse_cmake(text)
     assert errors == []

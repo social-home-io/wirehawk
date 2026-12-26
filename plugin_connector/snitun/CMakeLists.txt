@@ -36,23 +36,24 @@ execute_process(
   OUTPUT_VARIABLE WIREHAWK_CORE_INCLUDE_DIR
   OUTPUT_STRIP_TRAILING_WHITESPACE
   COMMAND_ERROR_IS_FATAL ANY)
-if(WIREHAWK_CORE_INCLUDE_DIR)
-  message(STATUS "wirehawk-core include directory: ${WIREHAWK_CORE_INCLUDE_DIR}")
-elseif(WH_SNITUN_CLIENT_PINNED)
+if(NOT WIREHAWK_CORE_INCLUDE_DIR)
   message(FATAL_ERROR "the installed wirehawk-core ships no include directory (wirehawk/include)")
-else()
-  message(STATUS "the installed wirehawk-core ships no include directory yet; the stub doesn't need it")
 endif()
+message(STATUS "wirehawk-core include directory: ${WIREHAWK_CORE_INCLUDE_DIR}")
 
+# The module is three things: the binding (src/module.cpp), the connector
+# (src/tunnel.cpp) and the protocol, snitun::Session, compiled from the pinned
+# sources of snitun_client: its session needs C++20 and nothing else. Its
+# client, which brings Asio and a crypto library, is not built: the server
+# provides sockets, timers and crypto through wirehawk/connector.h.
+set(WH_SNITUN_SOURCES src/module.cpp src/tunnel.cpp ${WH_SNITUN_SESSION_SOURCES})
 if(NOT "${SKBUILD_SABI_VERSION}" STREQUAL "")
-  python_add_library(_native MODULE src/stub_module.cpp WITH_SOABI USE_SABI ${SKBUILD_SABI_VERSION})
+  python_add_library(_native MODULE ${WH_SNITUN_SOURCES} WITH_SOABI USE_SABI ${SKBUILD_SABI_VERSION})
 else()
-  python_add_library(_native MODULE src/stub_module.cpp WITH_SOABI)
+  python_add_library(_native MODULE ${WH_SNITUN_SOURCES} WITH_SOABI)
 endif()
 target_compile_options(_native PRIVATE -Wall -Wextra)
-if(WIREHAWK_CORE_INCLUDE_DIR)
-  target_include_directories(_native PRIVATE "${WIREHAWK_CORE_INCLUDE_DIR}")
-endif()
+target_include_directories(_native PRIVATE "${WIREHAWK_CORE_INCLUDE_DIR}" "${WH_SNITUN_CLIENT_INCLUDE_DIR}")
 # Nothing but PyInit__native is exported: not what gets linked in statically,
 # and not the inline functions of the C++ library either, which hidden
 # visibility leaves alone (tests/test_snitun_packaging.py checks the list).

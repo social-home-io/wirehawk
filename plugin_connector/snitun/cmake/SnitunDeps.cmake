@@ -33,22 +33,31 @@ function(wh_dep_url out name url sha256)
 endfunction()
 
 if(WH_SNITUN_CLIENT_VERSION STREQUAL "" OR WH_SNITUN_CLIENT_SHA256 STREQUAL "")
-  set(WH_SNITUN_CLIENT_PINNED OFF)
-  message(STATUS "snitun_client is not pinned (cmake/SnitunDeps.cmake): building without it")
-else()
-  set(WH_SNITUN_CLIENT_PINNED ON)
-  include(FetchContent)
-  # snitun_client tags its releases with the bare version, a date
-  # (year.month.day without leading zeros, no "v"). scripts/check_native_deps.py
-  # compares the tag in this URL with the version above.
-  wh_dep_url(_u snitun_client-${WH_SNITUN_CLIENT_VERSION}.tar.gz
-    https://github.com/pvizeli/snitun_client/archive/refs/tags/${WH_SNITUN_CLIENT_VERSION}.tar.gz ${WH_SNITUN_CLIENT_SHA256})
-  FetchContent_Declare(snitun_client
-    URL "${_u}"
-    URL_HASH SHA256=${WH_SNITUN_CLIENT_SHA256}
-    DOWNLOAD_EXTRACT_TIMESTAMP FALSE
-    SOURCE_SUBDIR _only_fetched_not_configured_)
-  # Fetched and verified, not configured: the connector decides how it uses
-  # ${snitun_client_SOURCE_DIR}.
-  FetchContent_MakeAvailable(snitun_client)
+  message(FATAL_ERROR "snitun_client is not pinned: set its version and SHA-256 in cmake/SnitunDeps.cmake")
 endif()
+include(FetchContent)
+# snitun_client tags its releases with the bare version, a date
+# (year.month.day without leading zeros, no "v"). scripts/check_native_deps.py
+# compares the tag in this URL with the version above.
+wh_dep_url(_u snitun_client-${WH_SNITUN_CLIENT_VERSION}.tar.gz
+  https://github.com/pvizeli/snitun_client/archive/refs/tags/${WH_SNITUN_CLIENT_VERSION}.tar.gz ${WH_SNITUN_CLIENT_SHA256})
+FetchContent_Declare(snitun_client
+  URL "${_u}"
+  URL_HASH SHA256=${WH_SNITUN_CLIENT_SHA256}
+  DOWNLOAD_EXTRACT_TIMESTAMP FALSE
+  SOURCE_SUBDIR _only_fetched_not_configured_)
+# Fetched and verified, not configured: its own build would look for Asio and a
+# crypto library, which only its client needs. The session is these files.
+FetchContent_MakeAvailable(snitun_client)
+set(WH_SNITUN_CLIENT_INCLUDE_DIR "${snitun_client_SOURCE_DIR}/include")
+set(WH_SNITUN_SESSION_SOURCES
+  "${snitun_client_SOURCE_DIR}/src/session/session.cpp"
+  "${snitun_client_SOURCE_DIR}/src/session/session_channels.cpp"
+  "${snitun_client_SOURCE_DIR}/src/session/session_input.cpp"
+  "${snitun_client_SOURCE_DIR}/src/session/session_output.cpp"
+  "${snitun_client_SOURCE_DIR}/src/session/types.cpp")
+foreach(_source IN LISTS WH_SNITUN_SESSION_SOURCES)
+  if(NOT EXISTS "${_source}")
+    message(FATAL_ERROR "snitun_client ${WH_SNITUN_CLIENT_VERSION} has no ${_source}: adjust cmake/SnitunDeps.cmake")
+  endif()
+endforeach()
