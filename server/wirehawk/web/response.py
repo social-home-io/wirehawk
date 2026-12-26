@@ -411,14 +411,19 @@ class StreamResponse:
                 ch = ch._parent
                 if ch is None:
                     raise TypeError(f"{type(self).__name__} prepared with a SyncRequest cannot be sent asynchronously")
+            # The channel takes a few chunks ahead: each wait costs a trip to the connection's thread.
             if isinstance(content, AsyncIterable):
                 async for chunk in content:
                     if chunk:
-                        await ch.write(chunk.encode() if isinstance(chunk, str) else chunk)
+                        data = chunk.encode() if isinstance(chunk, str) else chunk
+                        if not ch.write_ahead(data):
+                            await ch.write(data)
             elif content is not None:
                 for chunk in content:
                     if chunk:
-                        await ch.write(chunk.encode() if isinstance(chunk, str) else chunk)
+                        data = chunk.encode() if isinstance(chunk, str) else chunk
+                        if not ch.write_ahead(data):
+                            await ch.write(data)
         finally:
             # A failed write (the client went away) or start stops the
             # iteration: close a generator now so its cleanup runs, not
@@ -444,7 +449,9 @@ class StreamResponse:
                 raise TypeError(f"{type(self).__name__} prepared with an AsyncRequest cannot be sent synchronously")
             for chunk in content or ():
                 if chunk:
-                    ch.write(chunk.encode() if isinstance(chunk, str) else chunk)
+                    data = chunk.encode() if isinstance(chunk, str) else chunk
+                    if not ch.write_ahead(data):
+                        ch.write(data)
         finally:
             self._close_content()  # run its cleanup now (see _send_async)
         self._eof = True

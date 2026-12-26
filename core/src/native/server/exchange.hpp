@@ -75,6 +75,10 @@ constexpr const char* loss_text(Loss why) noexcept {
   return "";
 }
 
+inline Error short_response_error() {
+  return Error::make(ErrorKind::invalid, "response ended before the declared Content-Length was sent");
+}
+
 // One request/response exchange.
 //
 // Application API (respond ... accept_websocket, read_body): thread-safe. Each
@@ -146,6 +150,10 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   // reader takes them): many tiny DATA frames must not become many heap
   // payloads and many handler round trips.
   static constexpr size_t kBodyCoalesce = 64 * 1024;
+  // The window of write_ahead().
+  static constexpr size_t kAheadBytes = 64 * 1024;
+  static constexpr uint32_t kAheadChunks = 16;
+  static constexpr double kAbortGrace = 5;
 
   Exchange(IoThread& io, std::weak_ptr<Engine> engine);
   virtual ~Exchange();
@@ -168,6 +176,14 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   void respond(int status, Headers headers, Payload body, DoneCb done, bool notify_head = false);
   void start_response(int status, Headers headers, DoneCb done);
   void write(Payload chunk, DoneCb done);
+  // Take a chunk of a streamed body without reporting when it is written, for
+  // one sender that hands over its chunks in order. At most kAheadChunks
+  // chunks with kAheadBytes together are under way like that. False: the
+  // chunk was not taken, and the sender uses write() and waits for it. That
+  // is so if the window is full (a larger chunk never fits), an earlier chunk
+  // failed or the exchange was aborted. The first failure is what every later
+  // write() and finish() reports; nothing is sent after it.
+  bool write_ahead(Payload chunk);
   void finish(Headers trailers, DoneCb done);
   // The whole response with `file` as its body, with a Content-Length header
   // of exactly file->remaining; `done` runs once it was written. Plaintext
@@ -183,6 +199,9 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   // resets and stops the request stream (H3_INTERNAL_ERROR). With
   // `connection`, HTTP/2 and HTTP/3 also end the whole connection (GOAWAY /
   // CONNECTION_CLOSE with INTERNAL_ERROR), failing its other exchanges.
+  // Chunks that write_ahead() took are written first, for at most
+  // kAbortGrace seconds, unless the sender still waits in write(). finish()
+  // drops a response that is too short in the same way.
   void abort(bool connection = false);
   void accept_websocket(Headers headers, WsOptions opts, WsCb cb);
   // Call `lost` once (on the I/O thread) when the peer goes away: the
@@ -276,11 +295,21 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   virtual void do_respond(int status, Headers headers, Payload body, DoneCb done, bool notify_head) = 0;
   virtual void do_start_response(int status, Headers headers, DoneCb done) = 0;
   virtual void do_write(Payload chunk, DoneCb done) = 0;
+  // For write_ahead(): `done` runs when an abort can't take the chunk back
+  // any more, which may be later than for do_write().
+  virtual void do_write_ahead(Payload chunk, DoneCb done) { do_write(std::move(chunk), std::move(done)); }
   virtual void do_finish(Headers trailers, DoneCb done) = 0;
   virtual void do_abort(bool connection) = 0;
+  // Ends the connection as do_abort(true) does, but also after the exchange
+  // left it (I/O thread). Doesn't keep the connection alive. HTTP/1.x: none,
+  // the exchange leaves its connection only when that is over.
+  virtual std::function<void()> connection_abort() { return {}; }
   // Abort after the exchange left its connection (e.g. while its file is sent).
   virtual void do_abort_detached() {}
   virtual void do_respond_file(int status, Headers headers, std::shared_ptr<FileBody> file, DoneCb done);
+  // Bytes of a declared Content-Length are missing: do_finish() would drop
+  // the stream, and what is queued on it (HTTP/2, HTTP/3).
+  virtual bool finish_resets() const noexcept { return false; }
   virtual std::shared_ptr<FileWorkers> file_workers() const = 0;
   virtual void do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) = 0;
   // A reader registered (after queued data was offered): e.g. send
@@ -319,13 +348,33 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
  private:
   void seal();
   void arm_body_deadline();
-  void drop_deadline();
+  void drop_deadline(std::unique_ptr<Deadline>& deadline);
+  void drop_deadlines() {
+    if (deadline_) drop_deadline(deadline_);
+    if (abort_deadline_) drop_deadline(abort_deadline_);
+  }
   // The declared length or the inline body exceeds the cap (any thread).
   bool declared_over_limit() const noexcept;
   // I/O thread: fail the body with too_large; true if this set the error.
   bool fail_too_large();
 
+  // Whether the application can still send (I/O thread).
+  bool sendable() const noexcept { return attached() && abort_ == Abort::none; }
+  void ahead_done(size_t size, Error e);
+  void abort_after_chunks(bool connection);
+  void abort_now(bool connection);
+
   std::atomic_flag response_claimed_{};
+  // write_ahead(): what is under way, and whether it refuses more.
+  std::atomic<size_t> ahead_bytes_{0};
+  std::atomic<uint32_t> ahead_chunks_{0};
+  std::atomic<bool> ahead_closed_{false};
+  // I/O thread
+  Error ahead_error_;     // of the first chunk that failed
+  bool awaited_ = false;  // a write() behind such chunks has not reported yet
+  enum class Abort : uint8_t { none, stream, connection };
+  Abort abort_ = Abort::none;               // waits for the chunks
+  std::function<void()> abort_connection_;  // for Abort::connection
   std::deque<Payload> chunks_;
   std::string acc_;  // received bytes not yet sealed into chunks_
   size_t queued_ = 0;
@@ -353,6 +402,7 @@ class Exchange : public std::enable_shared_from_this<Exchange> {
   std::atomic<double> body_timeout_{0};
   std::atomic<double> write_timeout_{0};
   std::unique_ptr<Deadline> deadline_;
+  std::unique_ptr<Deadline> abort_deadline_;  // kAbortGrace
 };
 
 using RequestHandler = std::function<void(std::shared_ptr<Exchange>)>;

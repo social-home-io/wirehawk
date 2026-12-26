@@ -39,6 +39,17 @@ void H2Exchange::do_abort(bool connection) {
   if (connection) impl->abort_connection();
 }
 
+std::function<void()> H2Exchange::connection_abort() {
+  return [session = std::weak_ptr(owner_), impl = impl_] {
+    if (auto keep = session.lock()) impl->abort_connection();
+  };
+}
+
+bool H2Exchange::finish_resets() const noexcept {
+  const SStream* s = impl_->find(id_);
+  return s && s->out_remaining > 0;
+}
+
 std::shared_ptr<FileWorkers> H2Exchange::file_workers() const { return impl_->core->file_workers; }
 
 void H2Exchange::do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) {
@@ -221,7 +232,7 @@ void Impl::finish(int32_t id, Headers trailers, h2::DoneFn done) {
   if (s->out_remaining > 0) {
     // Fewer bytes than declared: never end the stream as if complete.
     reset_stream(id, NGHTTP2_INTERNAL_ERROR);
-    if (done) done(Error::make(ErrorKind::invalid, "response ended before the declared Content-Length was sent"));
+    if (done) done(short_response_error());
     return;
   }
   if (!s->awaits_output()) s->last_out = Clock::now();

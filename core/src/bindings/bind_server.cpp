@@ -768,6 +768,12 @@ void init_server(nb::module_& m) {
         wh::Payload p = to_payload(data, /*borrow_small=*/true);
         op_sync([&](wh::Exchange::DoneCb cb) { ex->write(std::move(p), std::move(cb)); });
       }, nb::arg("data"), nb::sig("def write_sync(self, data: " WH_BODY ") -> None"))
+      .def("write_ahead", [](ExPtr ex, nb::handle data) {
+        // Small chunks are copied: freeing a borrowed one takes the GIL, and the sender goes on using that.
+        return ex->write_ahead(to_payload(data));
+      }, nb::arg("data"), nb::sig("def write_ahead(self, data: " WH_BODY ") -> bool"),
+         "Hand over a chunk without waiting until it is written. False: it was not taken, because too much is "
+         "under way, an earlier chunk failed or the exchange was aborted; use write(), which reports that.")
       .def("respond_file", [](ExPtr ex, int status, nb::handle headers, FileRange& file, std::shared_ptr<Bridge> b,
                               nb::handle fut, std::optional<double> write_timeout) {
         auto f = file.take();  // first: closed as well if the head is refused

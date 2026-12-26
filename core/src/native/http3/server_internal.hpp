@@ -32,7 +32,8 @@
 // * Response DoneCb semantics: start_response() completes once the header
 //   section is queued; write() completes when its chunk has been handed to
 //   QUIC for transmission while the stream has < 1 MiB unacknowledged data,
-//   otherwise when the chunk is acknowledged by the peer; respond() and
+//   otherwise (and always for write_ahead()) when the chunk is acknowledged
+//   by the peer; respond() and
 //   finish() complete when the peer has acknowledged the whole response
 //   (immediately for bodiless HEAD/204/304 responses). Pending callbacks
 //   fail with ErrorKind::closed when the stream is reset or the connection
@@ -124,6 +125,7 @@ class H3Exchange final : public Exchange {
   struct Out {
     Payload data;
     DoneCb done;
+    bool until_acked = false;  // `done` waits for the peer's acknowledgment
   };
   std::deque<Out> outq;
   struct Inflight {
@@ -141,8 +143,12 @@ class H3Exchange final : public Exchange {
   void do_respond(int status, Headers headers, Payload body, DoneCb done, bool /*notify_head*/) override;
   void do_start_response(int status, Headers headers, DoneCb done) override;
   void do_write(Payload chunk, DoneCb done) override;
+  // A reset drops what QUIC has not sent yet.
+  void do_write_ahead(Payload chunk, DoneCb done) override;
   void do_finish(Headers trailers, DoneCb done) override;
   void do_abort(bool connection) override;
+  std::function<void()> connection_abort() override;
+  bool finish_resets() const noexcept override { return out_remaining > 0; }
   std::shared_ptr<FileWorkers> file_workers() const override;
   void do_accept_websocket(Headers headers, WsOptions opts, WsCb cb) override;
   void on_body_consumed(size_t n) override;
@@ -168,7 +174,7 @@ class H3ServerConn final : public QuicConnBase,
   // ---- exchange operations (I/O thread; server_exchange.cpp)
   void ex_respond(H3Exchange* ex, int status, Headers headers, Payload body, Exchange::DoneCb done);
   void ex_start(H3Exchange* ex, int status, Headers headers, Exchange::DoneCb done);
-  void ex_write(H3Exchange* ex, Payload chunk, Exchange::DoneCb done);
+  void ex_write(H3Exchange* ex, Payload chunk, Exchange::DoneCb done, bool until_acked = false);
   // The error for a write/finish that can no longer go out: the stream's or
   // the connection's close reason when known, else a plain "not writable".
   Error not_writable_error(const H3Exchange* ex) const;
