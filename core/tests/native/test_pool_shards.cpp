@@ -604,21 +604,22 @@ struct Taken {
   }
 };
 
-// Runs `f` with its k-th allocation failing. false: it makes fewer.
+// Runs `f` with its k-th allocation failing, and all after it if it `stays` so. false: it makes fewer.
 template <class F>
-bool fails_at(size_t k, F f) {
+bool fails_at(size_t k, F f, bool stays = false) {
   const size_t failed = t_failed;
   t_fail_in = k;
+  t_fail_stays = stays;
   f();
   t_fail_in = 0;
+  t_fail_stays = false;
   return t_failed != failed;
 }
 
-// (Cancelled: it was given up on its way to the I/O thread.)
-bool out_of_memory(const Error& e) { return e.kind == ErrorKind::internal || e.kind == ErrorKind::cancelled; }
+bool out_of_memory(const Error& e) { return e.kind == ErrorKind::internal && e.message == "out of memory"; }
 
 // Memory runs out while a connection is handed out: no request may be left waiting beside it.
-void test_no_memory_when_there_is_room(bool per_host) {
+void test_no_memory_when_there_is_room(bool per_host, bool stays) {
   Server server(false);
   int failed = 0;
   for (size_t k = 1;; ++k) {
@@ -626,7 +627,7 @@ void test_no_memory_when_there_is_room(bool per_host) {
     auto first = t.group.send(0, server.origin(), "/");
     auto second = t.group.send(1, server.origin(), "/");
     CHECK_EQ(t.group.waiting(), 2u);
-    const bool more = fails_at(k, [&] { t.slots[1].reset(); });
+    const bool more = fails_at(k, [&] { t.slots[1].reset(); }, stays);
     for (auto* call : {&first, &second}) {
       const Error e = (*call)->wait();
       CHECK(!e || out_of_memory(e));
@@ -669,7 +670,7 @@ void test_no_memory_for_the_first_of_two() {
 void test_no_memory_on_the_io_thread(bool queued) {
   Server server(false);
   int failed = 0;
-  for (size_t k = 1; k <= (queued ? 6 : 1); ++k) {
+  for (size_t k = 1; k <= (queued ? 6 : 3); ++k) {
     Taken t(server.origin(), false);
     if (!queued) t.slots[0].reset();
     IoThread& io = t.group.engine->next();  // the one of the first pool
@@ -702,7 +703,7 @@ void test_no_memory_on_the_io_thread(bool queued) {
 }
 
 // Memory runs out while a request is sent: it goes on, or ends, or the caller has the exception and no callback.
-void test_no_memory_to_send(bool queued) {
+void test_no_memory_to_send(bool queued, bool stays) {
   Server server(false);
   int thrown = 0, failed = 0, done = 0;
   for (size_t k = 1;; ++k) {
@@ -725,7 +726,7 @@ void test_no_memory_to_send(bool queued) {
       } catch (const std::bad_alloc&) {
         threw = true;
       }
-    });
+    }, stays);
     r = {};
     cb = nullptr;
     if (threw) {
@@ -781,9 +782,11 @@ int main(int argc, char** argv) {
   RUN(test_stress({7, 0, 1, false}, 3 * times));
   RUN(test_stress({0, 5, 3, false}, 3 * times));
   RUN(test_stress({9, 5, 3, true}, 3 * times));
-  for (bool per_host : {false, true}) RUN(test_no_memory_when_there_is_room(per_host));
+  for (bool stays : {false, true})
+    for (bool per_host : {false, true}) RUN(test_no_memory_when_there_is_room(per_host, stays));
   RUN(test_no_memory_for_the_first_of_two());
-  for (bool queued : {false, true}) RUN(test_no_memory_to_send(queued));
+  for (bool stays : {false, true})
+    for (bool queued : {false, true}) RUN(test_no_memory_to_send(queued, stays));
   for (bool queued : {false, true}) RUN(test_no_memory_on_the_io_thread(queued));
   RUN(test_nothing_is_left());
   return finish_tests("test_pool_shards");

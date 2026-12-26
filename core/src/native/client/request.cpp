@@ -139,8 +139,12 @@ void ResponseBody::cancel() {
 }
 
 // ---------------------------------------------------------- PendingRequest
-PendingRequest::PendingRequest(IoThread& io_thread, ClientRequest r, ResponseCb cb)
-    : req(std::move(r)), io(io_thread), deadline(io_thread), total_deadline(io_thread), cb_(std::move(cb)) {}
+PendingRequest::PendingRequest(IoThread& io_thread, ClientRequest&& r, ResponseCb&& cb)
+    : io(io_thread), deadline(io_thread), total_deadline(io_thread) {
+  // Not above: the timers need memory.
+  req = std::move(r);
+  cb_ = std::move(cb);
+}
 
 PendingRequest::~PendingRequest() {
   leave_bulk();

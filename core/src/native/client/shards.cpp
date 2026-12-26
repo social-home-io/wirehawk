@@ -4,10 +4,6 @@
 
 namespace wh {
 
-namespace {
-Error no_memory() { return Error::make(ErrorKind::internal, "out of memory"); }
-}  // namespace
-
 // ---------------------------------------------------------------- WaitQueue
 std::shared_ptr<WaitQueue> WaitQueue::create(const std::vector<std::shared_ptr<Pool>>& pools) {
   std::shared_ptr<WaitQueue> queue(new WaitQueue(pools.size()));
@@ -66,7 +62,7 @@ bool WaitQueue::add(const SubmissionPtr& s, size_t first) {
   try {
     if (auto pool = shards_[0].pool.lock()) pool->io_.try_submit([pool] { pool->queue_->expire(*pool); });
   } catch (const std::bad_alloc&) {
-    lose_alarm();
+    lose_alarm(false);
   }
   return true;
 }
@@ -140,7 +136,7 @@ void WaitQueue::start(const Waiters& placed) noexcept {
   bool stopped = false;
   for (auto& s : placed) {
     if (!s->slot) {
-      s->fail(no_memory());
+      s->fail(no_memory_error());
       continue;
     }
     PoolSlots::keep_key(s->slot, std::exchange(s->key, {}));
@@ -148,7 +144,7 @@ void WaitQueue::start(const Waiters& placed) noexcept {
       const auto pool = s->placed->pool_.lock();
       if (!pool || !pool->start(s)) stopped = true;
     } catch (const std::bad_alloc&) {
-      // It ends with `placed`.
+      s->fail(no_memory_error());
     }
   }
   // Nobody is left to serve the others. (Before the slot of this one is free, and the next one gets it.)
@@ -203,15 +199,11 @@ void WaitQueue::expire(Pool& first) {
         if (auto pool = weak.lock()) pool->queue_->expire(*pool);
       });
     } catch (const std::bad_alloc&) {
-      {
-        auto lk = lock();
-        timer_ = Clock::time_point::max();
-      }
-      lose_alarm();
+      lose_alarm(true);
     }
   }
   for (auto& s : gone) {
-    Error e = no_memory();
+    Error e = no_memory_error();
     try {
       e = s->expired(now);
     } catch (const std::bad_alloc&) {
@@ -221,14 +213,15 @@ void WaitQueue::expire(Pool& first) {
   }
 }
 
-void WaitQueue::lose_alarm() noexcept {
+void WaitQueue::lose_alarm(bool timer) noexcept {
   Waiters gone;
   {
     auto lk = lock();
+    if (timer) timer_ = Clock::time_point::max();
     alarm_ = timer_;
     while (!deadlines_.empty() && deadlines_.begin()->first < timer_) take_out(*deadlines_.begin()->second, gone);
   }
-  for (auto& s : gone) s->fail(no_memory());
+  for (auto& s : gone) s->fail(no_memory_error());
 }
 
 // --------------------------------------------------------------- PoolShards

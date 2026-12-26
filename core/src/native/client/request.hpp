@@ -151,7 +151,8 @@ using BulkCounter = std::shared_ptr<std::atomic<uint32_t>>;
 // I/O thread; it handles decompression, buffering, limits and the callback.
 class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
  public:
-  PendingRequest(IoThread& io, ClientRequest r, ResponseCb cb);
+  // If it throws (out of memory), `r` and `cb` stay with the caller.
+  PendingRequest(IoThread& io, ClientRequest&& r, ResponseCb&& cb);
   ~PendingRequest();
 
   ClientRequest req;

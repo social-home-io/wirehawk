@@ -65,8 +65,9 @@ class WaitQueue {
   void take_out(Submission& s, Waiters& to) noexcept;
   // Without it. One in `placed` without a slot found no memory for that, and fails.
   void start(const Waiters& placed) noexcept;
-  // There was no memory to wait for `alarm_`: fails those that `timer_` would come too late for.
-  void lose_alarm() noexcept;
+  // There was no memory to wait for `alarm_`: fails those that `timer_` would come too late for, or that have a
+  // timeout at all if it is the `timer` that could not be set.
+  void lose_alarm(bool timer) noexcept;
   // In a fork() child: a thread of the parent may have held the mutex.
   bool inherited() const noexcept { return fork_ != fork_generation(); }
 

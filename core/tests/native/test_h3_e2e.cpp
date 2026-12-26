@@ -323,7 +323,7 @@ int main(int argc, char** argv) {
     ClientRequest base = make_req(port, "GET", "/hello");
     *fire = [&cio, conn, b, fire, base] {
       ++b->inflight;
-      auto pr = std::make_shared<PendingRequest>(cio, base, [b, fire](std::shared_ptr<ClientResponse> r, Error e) {
+      auto pr = std::make_shared<PendingRequest>(cio, ClientRequest(base), [b, fire](std::shared_ptr<ClientResponse> r, Error e) {
         if (e || !r || r->status != 200) ++b->errors;
         else ++b->done;
         --b->inflight;
