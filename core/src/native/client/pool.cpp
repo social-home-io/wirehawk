@@ -4,6 +4,7 @@
 #include <cassert>
 #include <charconv>
 
+#include "client/shards.hpp"
 #include "http1/client_conn.hpp"
 #include "http2/client_conn.hpp"
 #include "http3/client_conn.hpp"
@@ -16,6 +17,10 @@ namespace {
 std::string dial_dns_tag(const std::string& origin_key) { return "dial " + origin_key; }
 std::string ws_dns_tag(const RequestHandle& h) {
   return "ws " + std::to_string(reinterpret_cast<std::uintptr_t>(&h));
+}
+
+Error pool_timeout_error() {
+  return Error::make(ErrorKind::timeout, "timed out waiting for a connection (pool timeout)", ErrorDetail::pool_timeout);
 }
 
 bool idempotent(std::string_view m) {
@@ -44,7 +49,7 @@ std::shared_ptr<Pool> Pool::create(std::shared_ptr<Engine> engine, PoolOptions o
 Pool::Pool(std::shared_ptr<Engine> engine, PoolOptions opts)
     : engine_(std::move(engine)), io_(engine_->next()), opts_(std::move(opts)),
       slots_(std::make_shared<PoolSlots>(opts_.max_connections, opts_.max_connections_per_host)),
-      reaper_(io_.context()) {
+      queue_alarm_(io_.context()), reaper_(io_.context()) {
   if (!opts_.unix_path.empty()) {
     // Everything goes to the socket. What needs an IP address is off, here
     // and once: no request and no dial then asks whether the pool is such a
@@ -59,7 +64,10 @@ Pool::Pool(std::shared_ptr<Engine> engine, PoolOptions opts)
   if (opts_.dns.enabled) dns_ = DnsResolver::create(io_, opts_.dns);
 }
 
-Pool::~Pool() = default;
+Pool::~Pool() {
+  // The pools of a group end together. Nobody serves its queue any more.
+  if (queue_) queue_->close(Error::make(ErrorKind::cancelled, "request abandoned"));
+}
 
 void RequestHandle::cancel() {
   auto pool = pool_.lock();
@@ -72,6 +80,10 @@ void Pool::cancel(RequestHandle& h) {
   h.cancelled_ = true;
   ws_connected(h, {}, Error::make(ErrorKind::cancelled, "websocket connect cancelled"));
   if (auto w = h.dns_.lock()) w->cancel();  // lookup: fails it
+  if (h.queued_) {
+    queue_->cancel(h);
+    return;
+  }
   auto pr = h.pr_.lock();
   if (!pr || pr->done()) return;
   unqueue(pr);
@@ -84,6 +96,28 @@ void Submission::fail(Error e) {
   slot.reset();  // before the caller learns of the end, and sends the next one
   if (req.upload) req.upload->ended();
   ended(nullptr, std::move(e));
+}
+
+void Submission::start_clocks() {
+  const auto now = Clock::now();
+  if (req.pool_timeout > 0) pool_until = now + timer_duration(req.pool_timeout);
+  if (req.total_timeout > 0) total_until = now + timer_duration(req.total_timeout);
+}
+
+Error Submission::expired(Clock::time_point now) const {
+  if (std::min(pool_until, total_until) > now) return {};
+  if (pool_until < total_until) return pool_timeout_error();
+  return Error::make(ErrorKind::timeout, "total timeout", ErrorDetail::total_timeout);
+}
+
+Error Submission::resume() {
+  if (!ticket) return {};
+  const auto now = Clock::now();
+  if (Error e = expired(now)) return e;
+  const auto left = [now](Clock::time_point until) { return std::chrono::duration<double>(until - now).count(); };
+  if (pool_until != Clock::time_point::max()) req.pool_timeout = left(pool_until);
+  if (total_until != Clock::time_point::max()) req.total_timeout = left(total_until);
+  return {};
 }
 
 RequestHandlePtr Pool::request(ClientRequest req, ResponseCb user_cb) {
@@ -100,7 +134,17 @@ RequestHandlePtr Pool::request(ClientRequest req, ResponseCb user_cb) {
   s->sharing = s->req.version == 1 || s->req.fresh_connection || opts_.force_close ? Sharing::never
                : s->req.version                                                     ? Sharing::yes
                                                                                     : Sharing::maybe;
-  s->slot = slots_->take(s->req.origin, s->req.stream, s->sharing);
+  if (queue_) {
+    s->key = s->req.origin.key();
+    Refusal why{};
+    if (!queue_->waiting()) s->slot = slots_->try_take(s->key, s->req.stream, s->sharing, false, why);
+    if (!s->slot && !check(s->req)) {  // (what can't be sent has nothing to wait for)
+      handle->queued_ = true;
+      if (queue_->add(s, shard_)) return handle;
+      handle->queued_ = false;  // closed: the I/O thread says so
+    }
+  }
+  if (!s->slot) s->slot = slots_->take(s->req.origin, s->req.stream, s->sharing);
   start(std::move(s));
   return handle;
 }
@@ -121,9 +165,11 @@ bool Pool::start(SubmissionPtr s) {
   inflight_.fetch_add(1, std::memory_order_relaxed);
   s->handle->counted_ = weak_from_this();
   return io_.try_submit([self = shared_from_this(), s = std::move(s)] {
-    Error refused = self->closed_         ? Error::make(ErrorKind::closed, "client is closed")
-                    : s->handle->cancelled_ ? Error::make(ErrorKind::cancelled, "request cancelled")
-                                            : self->check(s->req);
+    RequestHandle& handle = s->placed ? *s->placed : *s->handle;
+    Error refused = self->closed_       ? Error::make(ErrorKind::closed, "client is closed")
+                    : handle.cancelled_ ? Error::make(ErrorKind::cancelled, "request cancelled")
+                                        : self->check(s->req);
+    if (!refused) refused = s->resume();
     if (refused) {
       s->fail(std::move(refused));
       return;
@@ -136,7 +182,7 @@ bool Pool::start(SubmissionPtr s) {
     auto pr = std::make_shared<PendingRequest>(self->io_, std::move(req), std::exchange(s->cb, {}));
     pr->bulk = self->bulk_;
     pr->slot = std::exchange(s->slot, {});
-    s->handle->pr_ = pr;
+    handle.pr_ = pr;
     if (pr->req.total_timeout > 0) {
       // One deadline for the whole exchange: queueing, connecting, retries,
       // sending and the response body. Not moved by any of them.
@@ -225,7 +271,7 @@ void Pool::enqueue(std::shared_ptr<PendingRequest> pr) {
     if (p->dialing)
       p->fail(Error::make(ErrorKind::timeout, "connect timeout", ErrorDetail::connect_timeout));
     else
-      p->fail(Error::make(ErrorKind::timeout, "timed out waiting for a connection (pool timeout)", ErrorDetail::pool_timeout));
+      p->fail(pool_timeout_error());
   });
   // The pool timeout bounds the wait for a connection slot; once a dial
   // serves the request, its connect timeout takes over (start_connect_clock).
@@ -1066,6 +1112,7 @@ void Pool::close(std::function<void()> done) {
     if (self->closed_) return;
     self->closed_ = true;
     self->reaper_.cancel();
+    self->queue_alarm_.cancel();
     self->starved_.clear();
     self->starved_at_.clear();
     for (auto& [key, give_up] : std::exchange(self->races_, {})) give_up();
@@ -1075,6 +1122,7 @@ void Pool::close(std::function<void()> done) {
     for (auto& [_, h] : std::exchange(self->ws_connects_, {}))
       ws_connected(*h, {}, Error::make(ErrorKind::closed, "client closed"));
     if (self->dns_) self->dns_->close();  // ends every lookup: their dials fail and are dropped
+    if (self->queue_) self->queue_->close(Error::make(ErrorKind::closed, "client closed"));
     std::vector<std::shared_ptr<ClientConn>> all;
     for (auto& [k, h] : self->hosts_) {
       self->fail_waiting(h, Error::make(ErrorKind::closed, "client closed"));

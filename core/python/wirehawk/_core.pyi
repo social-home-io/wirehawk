@@ -1400,6 +1400,18 @@ class PoolShards:
         The index of the first pool if its load is below `spill`, else of the least loaded one. -1 if `limited` and a pool has reached a connection limit.
         """
 
+    @property
+    def waiting(self) -> int:
+        """
+        Requests that wait for a connection and belong to no pool yet. For tests.
+        """
+
+    @property
+    def queue_locks(self) -> int:
+        """
+        How often the lock of their queue was taken: never while no limit is reached. For tests.
+        """
+
 def _urlencode(pairs: list[tuple[str, str]], /) -> str | None: ...
 
 def _parse_form(text: str, max_fields: int, /) -> list[tuple[str, str]]: ...

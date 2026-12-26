@@ -14,6 +14,8 @@
 
 namespace wh {
 
+class WaitQueue;
+
 // What a request for an origin has to put up with, the least first.
 enum class Shortage : int {
   none = 0,     // there is a connection to the origin
@@ -43,6 +45,8 @@ class PoolSlots : public std::enable_shared_from_this<PoolSlots> {
  public:
   // 0: no limit.
   PoolSlots(size_t total, size_t per_host) : total_(total), per_host_(per_host) {}
+  // `queue` learns of every change while requests wait there; `shard` is this pool for it. Before the first request.
+  void watch(std::shared_ptr<WaitQueue> queue, size_t shard);
 
   // A request was submitted. It holds a slot until the result is destroyed.
   std::shared_ptr<void> take(const Origin& o, bool stream, Sharing sharing);
@@ -106,6 +110,8 @@ class PoolSlots : public std::enable_shared_from_this<PoolSlots> {
   void change(Hosts::value_type& entry, F f);  // with mu_ held
 
   const size_t total_, per_host_;
+  std::shared_ptr<WaitQueue> queue_;  // may be null
+  size_t shard_ = 0;
   mutable std::mutex mu_;
   Hosts hosts_;  // with a request or a connection
   size_t used_ = 0, held_ = 0, kept_ = 0, full_hosts_ = 0;

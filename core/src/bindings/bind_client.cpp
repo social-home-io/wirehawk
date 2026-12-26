@@ -531,7 +531,11 @@ void init_client(nb::module_& m) {
       }, nb::arg("pools"))
       .def("pick", &wh::PoolShards::pick, nb::arg("spill"), nb::arg("limited"),
            "The index of the first pool if its load is below `spill`, else of the least loaded one. "
-           "-1 if `limited` and a pool has reached a connection limit.");
+           "-1 if `limited` and a pool has reached a connection limit.")
+      .def_prop_ro("waiting", &wh::PoolShards::waiting,
+                   "Requests that wait for a connection and belong to no pool yet. For tests.")
+      .def_prop_ro("queue_locks", &wh::PoolShards::queue_locks,
+                   "How often the lock of their queue was taken: never while no limit is reached. For tests.");
 }
 
 }  // namespace whpy
