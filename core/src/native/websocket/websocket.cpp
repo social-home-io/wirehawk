@@ -271,7 +271,7 @@ WebSocket::WebSocket(std::shared_ptr<ByteStream> s, WsOptions opts, std::string 
       ping_timer_(std::in_place, *io_),
       close_timer_(std::in_place, *io_),
       write_timer_(std::in_place, *io_) {
-  readchunk_.resize(kReadChunk);
+  readchunk_ = std::make_unique_for_overwrite<char[]>(kReadChunk);
   if (opts_.compress) {
     bool client = opts_.is_client;
     int out_bits = client ? opts_.client_max_window_bits : opts_.server_max_window_bits;
@@ -347,7 +347,7 @@ void WebSocket::do_read() {
   };
   reading_ = true;
   try {
-    stream_->read_some(asio::buffer(readchunk_), std::move(on));
+    stream_->read_some(asio::buffer(readchunk_.get(), kReadChunk), std::move(on));
   }
   WH_RETHROW_FORCED_UNWIND
   catch (...) {  // no memory to read with, and a session that does not read never hears of its end
@@ -412,7 +412,7 @@ void WebSocket::on_read(const asio::error_code& ec, size_t n) {
     rpos_ = 0;
   }
   try {
-    rbuf_.append(readchunk_.data(), n);
+    rbuf_.append(readchunk_.get(), n);
   }
   WH_RETHROW_FORCED_UNWIND
   catch (...) {  // these bytes are lost: the stream would go on with a hole

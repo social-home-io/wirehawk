@@ -142,7 +142,7 @@ class UdpSocket {
   bool ecn_ = true;
   bool pktinfo_ = false;
   SockAddr local_;
-  std::vector<uint8_t> rxbuf_;
+  std::unique_ptr<uint8_t[]> rxbuf_;  // not zeroed: only what arrives touches its pages
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
