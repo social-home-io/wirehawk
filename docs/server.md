@@ -1943,7 +1943,9 @@ a small chunk. The same rules hold for async and sync content, in both execution
   are sent before the response is dropped, for at most 5 seconds if the client
   doesn't take them. Over HTTP/3 this doesn't cover a chunk that was waited
   for: dropping the stream can discard the part of it that is still in transit,
-  as after `write()`.
+  as after `write()`. An HTTP/1.0 response without `Content-Length` ends with a
+  TCP reset, which can discard what is still in the socket's send buffer. A
+  server that stops waits for these chunks too, within the same 5 seconds.
 - **Errors.** An exception that the content raises is the error of the
   response, at once. The handler doesn't wait for the chunks under way, so
   the error is logged even if the client was gone already. If the content goes

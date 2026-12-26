@@ -520,6 +520,10 @@ class Request:
         on it (e.g. for an abusive client). An accepted WebSocket is aborted
         too.
 
+        Chunks of ``StreamResponse(content=...)`` that the server took ahead of
+        time are sent first, for at most 5 seconds if the client doesn't take
+        them.
+
         Only the first call counts: a later ``abort(connection=True)`` does
         not escalate a stream reset. Once the complete response was handed
         over (``Response`` sent, ``write_eof()`` returned) there is nothing left

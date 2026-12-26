@@ -10,6 +10,7 @@ bounded.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import queue
 import socket
@@ -25,7 +26,7 @@ import h2.connection
 import h2.events
 import h2.settings
 import pytest
-from wirehawk.client import ClientConfig, HTTPVersion, SyncClient
+from wirehawk.client import ClientConfig, HTTPVersion, Limits, SyncClient
 from wirehawk.exceptions import ConnectionClosedError, WirehawkError
 from wirehawk.testing import make_mocked_async_request, make_mocked_sync_request
 from wirehawk.web import (
@@ -114,17 +115,30 @@ class RawH1:
     def __init__(self, srv, path: str, method: str = "GET") -> None:
         address = srv.server.addresses[0]
         self.sock = socket.create_connection((address.host, address.port), timeout=10)
-        self.sock.sendall(f"{method} {path} HTTP/1.0\r\nHost: x\r\n\r\n".encode())  # 1.0: the body isn't chunked
+        self.sock.sendall(f"{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".encode())
 
     def body(self) -> bytes:
-        """The body, until the connection ends."""
+        """The body, until the connection ends. Of a chunked one, what arrived in complete chunks."""
         out = b""
         try:
             while data := self.sock.recv(65536):
                 out += data
         except ConnectionResetError:
             pass
-        return out.partition(b"\r\n\r\n")[2]
+        head, _, rest = out.partition(b"\r\n\r\n")
+        if b"transfer-encoding: chunked" not in head.lower():
+            return rest
+        data = b""
+        while rest:
+            size, _, rest = rest.partition(b"\r\n")
+            n = int(size or b"0", 16)
+            if n == 0 or len(rest) < n + 2:
+                break
+            data, rest = data + rest[:n], rest[n + 2 :]
+        return data
+
+    def skip(self) -> None:
+        """Nothing to read: ``leave()`` closed the socket."""
 
     def leave(self) -> None:
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\x01\x00\x00\x00\x00\x00\x00\x00")
@@ -160,7 +174,14 @@ class RawH2:
             self.sock.sendall(self.conn.data_to_send())
         return self.data
 
+    def skip(self) -> None:
+        """Take what is there off the connection, without a look at it."""
+        self.sock.settimeout(0)
+        with contextlib.suppress(BlockingIOError):
+            self.sock.recv(1 << 20)
+
     def leave(self) -> None:
+        """Reset the stream. The connection stays, and the server's output for it still wants to be read."""
         self.conn.reset_stream(1)
         self.sock.sendall(self.conn.data_to_send())
 
@@ -477,7 +498,14 @@ def test_fast_content_stops_when_the_client_leaves(serve, pki, caplog, form, raw
         c = raw(srv, "/")
         assert eventually(lambda: count > 100)
         c.leave()
-        assert closed.wait(10)
+
+        def stopped() -> bool:
+            # Where the socket buffers are small, the output of the HTTP/2 connection has stalled by now. The chunk in
+            # it is waited for until the client reads on, whether its stream is reset or not.
+            c.skip()
+            return closed.is_set()
+
+        assert eventually(stopped)
         c.sock.close()
     assert server_lines(caplog) == []
 
@@ -632,6 +660,81 @@ def test_an_abort_of_the_connection_outlives_the_stream(serve, pki, form):
         while data := c.sock.recv(65536):
             events += c.conn.receive_data(data)
         assert any(isinstance(event, h2.events.ConnectionTerminated) and event.error_code == 2 for event in events)
+
+
+@pytest.mark.usefixtures("always_ahead")
+def test_an_abort_of_the_connection_outlives_the_http3_stream(serve, pki, form):
+    """The same over HTTP/3: another stream of the connection fails, long before the grace of the abort is over."""
+    aborted = threading.Event()
+
+    def content(request: Request) -> Iterator[bytes]:
+        for _ in range(4):
+            yield b"x" * 10_000
+        request.abort(connection=True)
+        aborted.set()
+
+    async def other(request: AsyncRequest) -> StreamResponse:
+        response = AsyncStreamResponse()
+        await response.prepare(request)
+        await asyncio.sleep(20)
+        return response
+
+    def sync_other(request: SyncRequest) -> StreamResponse:
+        response = SyncStreamResponse()
+        response.prepare(request)
+        aborted.wait(10)
+        while not request.disconnected:
+            time.sleep(0.01)
+        return response
+
+    app = Application()
+    add(app, form, "/", content)
+    app.get("/other")(sync_other if form in ("def", "threaded") else other)
+    config = ClientConfig(
+        trust_env=False,
+        tls=pki.client_tls(),
+        http3=True,
+        http_version=HTTPVersion.HTTP_3,
+        limits=Limits(h3_initial_max_stream_data=20_000),  # the last chunks can't go out
+    )
+    with (
+        start(serve, pki, app, form, "h3", timeouts=ServerTimeouts(shutdown_grace=0.2)) as srv,
+        SyncClient(config=config) as c,
+        c.stream("GET", srv.url(host="localhost") + "/other") as response,
+    ):
+        with c.stream("GET", srv.url(host="localhost") + "/"):
+            assert aborted.wait(5)
+        since = time.monotonic()
+        with pytest.raises(WirehawkError):
+            next(response.iter_bytes())
+        assert time.monotonic() - since < 3  # less than Exchange::kAbortGrace
+
+
+@pytest.mark.usefixtures("always_ahead")
+def test_a_second_abort_does_not_weaken_the_first(serve, pki):
+    """The dispatcher aborts the exchange itself after a cancellation. The connection's abort still counts."""
+
+    def content(request: Request) -> Iterator[bytes]:
+        for _ in range(8):
+            yield b"x" * 2000
+        request.abort(connection=True)
+        for _ in range(delay):
+            pass
+        request._channel._ex.abort()
+
+    app = Application()
+    add(app, "def", "/", content)
+    with start(serve, pki, app, "def") as srv:
+        for i in range(200):
+            delay = i * 20  # the second one comes before, while or after the chunks are written
+            c = RawH2(srv, "/")
+            c.sock.settimeout(3)
+            events: list[Any] = []
+            with contextlib.suppress(ConnectionResetError):
+                while data := c.sock.recv(65536):
+                    events += c.conn.receive_data(data)
+            c.sock.close()
+            assert any(isinstance(event, h2.events.ConnectionTerminated) and event.error_code == 2 for event in events)
 
 
 @pytest.mark.parametrize("then", ["raise", "return", "more"])

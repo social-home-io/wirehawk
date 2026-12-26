@@ -125,7 +125,7 @@ void Exchange::abort(bool connection) {
     if (!live) return;
     self->response_over();
     if (!self->ahead_chunks_.load(std::memory_order_relaxed) || self->awaited_ || !self->attached())
-      return self->abort_now(connection);
+      return self->abort_now(connection || self->abort_ == Abort::connection);  // one may wait for its chunks
     self->abort_after_chunks(connection);
   });
 }
