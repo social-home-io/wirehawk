@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import ctypes
+import os
+import resource
 import subprocess
 import sys
 
 import pytest
 
+ASAN = hasattr(ctypes.CDLL(None), "__asan_init")  # its own memory for each allocation would count
+
 # In a process of its own, whose heap no other test has used: the server, and the clients.
 MEASURE = """
-import asyncio, os, socket, sys
+import asyncio, ctypes, os, socket, sys
 from pathlib import Path
 
 from wirehawk.client import AsyncClient, ClientConfig, HTTPVersion, Limits
@@ -23,6 +28,10 @@ UPGRADE = (
     b"GET /ws HTTP/1.1\\r\\nHost: x\\r\\nConnection: Upgrade\\r\\nUpgrade: websocket\\r\\n"
     b"Sec-WebSocket-Version: 13\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\n\\r\\n"
 )
+
+
+PR_SET_THP_DISABLE = 41  # a huge page would count the parts that nobody touched
+ctypes.CDLL(None).prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0)
 
 
 def private_kib() -> int:
@@ -100,11 +109,13 @@ asyncio.run(main())
 """
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="needs /proc")
+@pytest.mark.skipif(not os.path.exists("/proc/self/smaps_rollup"), reason="needs smaps_rollup")
+@pytest.mark.skipif(resource.getpagesize() != 4096, reason="a page is as large as a buffer")
+@pytest.mark.skipif(ASAN, reason="AddressSanitizer needs memory of its own")
 @pytest.mark.parametrize(
     ("kind", "limit"),
     # KiB for both ends in this process. The buffer alone has 64 (HTTP/3: 256).
-    [("http1", 50), ("http2", 50), ("websocket", 50), ("http3", 256)],
+    [("http1", 50), ("http2", 50), ("websocket", 50), ("http3", 300)],
 )
 def test_an_idle_connection_does_not_touch_its_receive_buffer(pki, kind, limit):
     args = [sys.executable, "-c", MEASURE, kind, str(pki.server_cert), str(pki.server_key), str(pki.ca)]

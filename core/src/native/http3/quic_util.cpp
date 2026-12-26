@@ -121,7 +121,7 @@ void UdpSocket::setup_options() {
   asio::error_code ec;
   sock_.non_blocking(true, ec);
   rxbuf_ = std::make_unique_for_overwrite<uint8_t[]>(kSlot * kBatch);
-  impl_ = std::make_unique<Impl>();
+  impl_ = std::make_unique_for_overwrite<Impl>();  // recv_batch() fills in what it passes to the kernel
   asio::socket_base::receive_buffer_size rbs(4 * 1024 * 1024);
   sock_.set_option(rbs, ec);
   asio::socket_base::send_buffer_size sbs(4 * 1024 * 1024);
