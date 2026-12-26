@@ -1905,7 +1905,7 @@ void test_tcp_close() {
   for (int i = 0; i < 2 && conn < 0; ++i) {  // the first attempt may have reached the listener too
     const int c = peer.accept();
     CHECK(c >= 0);
-    if (Listen::recv(c, 1, 300) == "w")
+    if (Listen::recv(c, 1) == "w")  // the first attempt's connection is closed: nothing to wait for there
       conn = c;
     else
       ::close(c);
