@@ -302,8 +302,8 @@
  *   listener, and a stop of the server, are complete only when on_end() of
  *   every attachment has returned. The attachment ends as soon as on_drain()
  *   was called and the plugin has no work of the listener open (so at once,
- *   if it has none), and at the deadline at the latest. Its sockets are closed then; what the
- *   kernel has taken of a write is still sent.
+ *   if it has none), and at the deadline at the latest. Its sockets are
+ *   closed then; what the kernel has taken of a write is still sent.
  * - wh_att is valid until the plugin has called release() AND on_end() has
  *   returned, whichever is later. Where on_end() never comes (the three
  *   cases above), release() alone ends it. release() on a live attachment

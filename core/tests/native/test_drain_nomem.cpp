@@ -4,6 +4,7 @@
 // throws keeps no other from being told. Where the drain begins, each allocation fails in turn, and
 // then all of them: the call throws and has begun nothing, or the drain runs as any other.
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <filesystem>
@@ -13,6 +14,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <sys/socket.h>
+#include <sys/time.h>
 
 #include "test_alloc_fail.hpp"
 #include "test_h2_common.hpp"
@@ -173,6 +177,176 @@ bool soon(F cond) {
   return cond();
 }
 
+// One request on `idle`, which then waits for its next: a connection that the server counts.
+void serve_one(tcp::socket& idle, TestServer& srv) {
+  asio::error_code ec;
+  idle.connect(tcp::endpoint(asio::ip::make_address("127.0.0.1"), srv.port), ec);
+  CHECK(!ec);
+  asio::write(idle, asio::buffer(std::string("GET / HTTP/1.1\r\nHost: x\r\n\r\n")), ec);
+  std::string answer;
+  char part[256];
+  while (!ec && answer.find("\r\n\r\nok") == std::string::npos)
+    answer.append(part, idle.read_some(asio::buffer(part), ec));
+  CHECK(!ec);
+  CHECK(soon([&] { return srv.server->connection_count() == 1; }));
+}
+
+// What a drain leaves to the deadline, the deadline does, also when the thread that comes to it
+// has no memory then: the owners are told at once, and the drain ends when they have let go, the
+// connections that nobody could tell being waited for no longer than kForcedWait.
+void test_the_deadline_comes_without_memory(bool server) {
+  auto engine = Engine::create(2);
+  TestServer srv(engine, {}, who);
+  ServerCore& core = *srv.server->core();
+  const uint32_t id = open_adopted(*srv.server);
+  asio::io_context ctx;
+  tcp::socket idle(ctx);
+  if (server) serve_one(idle, srv);
+  std::atomic<int> drains{0}, forced{0}, told{0};
+  ListenerOwner owner;
+  owner.drain = [&drains](Clock::time_point) { ++drains; };
+  owner.force = [&forced](Forced why) {
+    if (why == Forced::deadline) ++forced;
+    throw std::runtime_error("an owner that throws");
+  };
+  std::shared_ptr<ListenerHold> hold, second;
+  CHECK(core.own(id, owner, hold) == Owned::taken);
+  CHECK(core.own(id, owner, second) == Owned::taken);
+  if (server)
+    srv.server->stop(0.3, [&told] { ++told; });
+  else
+    CHECK(srv.server->close_adopted(id, 0.3, [&told] { ++told; }));
+  settle(*engine);  // the deadline is armed on every thread
+  CHECK_EQ(drains.load(), 2);
+  for (size_t i = 0; i < engine->size(); ++i) {
+    std::promise<void> p;
+    engine->at(i).submit([&p] {
+      p.set_value();
+      t_fail_stays = true;  // last: nothing of this task allocates after it
+      t_fail_in = 1;
+    });
+    p.get_future().wait();
+  }
+  CHECK(soon([&] { return forced.load() == 2; }));  // with no memory yet
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));  // and kForcedWait after it
+  static std::atomic<size_t> failed;
+  failed = 0;
+  for (size_t i = 0; i < engine->size(); ++i) {
+    std::promise<void> p;
+    std::function<void()> again = [&p] {
+      t_fail_in = 0;
+      t_fail_stays = false;
+      failed += std::exchange(t_failed, 0);
+      p.set_value();
+    };
+    for (;;) {
+      try {
+        engine->at(i).submit_kept(again);
+        break;
+      } catch (const std::bad_alloc&) {
+      }
+    }
+    p.get_future().wait();
+  }
+  CHECK(failed.load() >= 1);  // the deadline did ask for memory, and got none
+  CHECK_EQ(forced.load(), 2);
+  CHECK_EQ(told.load(), 0);  // the owners have not let go
+  hold.reset();
+  second.reset();
+  CHECK(soon([&] { return told.load() == 1; }));
+  CHECK_EQ(core.listener_count(), size_t{0});
+  engine->stop();
+  CHECK_EQ(told.load(), 1);
+  CHECK_EQ(forced.load(), 2);
+}
+
+// A connection with a request open is closed at the deadline. When the thread that comes to the
+// deadline has no memory for the list of the connections just then, they are told after the wait
+// that follows it.
+// `stays`: there is none for the wait either, `again`: none after it. The drain ends all the same,
+// and the connection with its request.
+enum class Lack { once, stays, again };
+
+void test_a_connection_is_closed_after_a_deadline_without_memory(Lack lack) {
+  const bool stays = lack != Lack::once;
+  static std::shared_ptr<Exchange> open;  // the request that is never answered
+  auto engine = Engine::create(1);
+  TestServer srv(engine, {}, [](std::shared_ptr<Exchange> ex) { open = std::move(ex); });
+  asio::io_context ctx;
+  tcp::socket busy(ctx);
+  asio::error_code ec;
+  busy.connect(tcp::endpoint(asio::ip::make_address("127.0.0.1"), srv.port), ec);
+  CHECK(!ec);
+  asio::write(busy, asio::buffer(std::string("GET / HTTP/1.1\r\nHost: x\r\n\r\n")), ec);
+  CHECK(!ec);
+  CHECK(soon([&] {
+    std::promise<bool> p;
+    engine->at(0).submit([&p] { p.set_value(open != nullptr); });
+    return p.get_future().get();
+  }));
+  std::atomic<int> told{0};
+  srv.server->stop(0.3, [&told] { ++told; });
+  settle(*engine);  // the deadline is armed
+  static size_t failed;
+  {
+    std::promise<void> p;
+    engine->at(0).submit([&p, lack] {
+      p.set_value();
+      failed = t_failed;
+      t_fail_stays = lack == Lack::stays;
+      t_fail_in = 1;  // last: the next allocation of this thread is the deadline's
+    });
+    p.get_future().wait();
+  }
+  if (lack == Lack::again) {  // from the deadline's failure on, which the wait after it survived
+    static std::atomic<bool> armed;
+    armed = false;
+    while (!armed) {
+      engine->at(0).submit([] {
+        if (t_failed == failed) return;
+        armed = true;
+        t_fail_stays = true;
+        t_fail_in = 1;
+      });
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+  const timeval patience{stays ? 1 : 3, 0};  // well past the deadline and the wait after it
+  ::setsockopt(busy.native_handle(), SOL_SOCKET, SO_RCVTIMEO, &patience, sizeof(patience));
+  char byte;
+  const ssize_t got = ::recv(busy.native_handle(), &byte, 1, 0);  // until the server closes it
+  if (stays)
+    CHECK(got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));  // nobody could tell it
+  else
+    CHECK(got == 0 || (got < 0 && errno == ECONNRESET));
+  CHECK(soon([&] { return told.load() == 1; }));
+  {
+    std::promise<void> p;
+    std::function<void()> again = [&p, stays] {
+      failed = t_failed - failed;
+      t_fail_in = 0;
+      t_fail_stays = false;
+      if (auto ex = std::exchange(open, {}); ex && stays) ex->respond(200, {}, Payload::from_string("ok"), nullptr);
+      p.set_value();
+    };
+    for (;;) {
+      try {
+        engine->at(0).submit_kept(again);
+        break;
+      } catch (const std::bad_alloc&) {
+      }
+    }
+    p.get_future().wait();
+  }
+  if (stays) {
+    CHECK(failed >= 2);  // at the deadline, and after the wait
+    CHECK(soon([&] { return srv.server->connection_count() == 0; }));  // answered, and not kept
+  } else {
+    CHECK_EQ(failed, size_t{1});
+  }
+  engine->stop();
+}
+
 // The call that begins a drain, of a listener or of the server. One that throws has kept no waiter
 // and has begun nothing that the next call would not begin, of a listener nothing at all: the call
 // after it sets the deadline, which comes, and the drain ends as any other. Once the drain has
@@ -200,18 +374,7 @@ bool begin_round(size_t n, Fail how, Begin what) {
   // A connection that has been served and waits for its next request: the drain tells it.
   asio::io_context ctx;
   tcp::socket idle(ctx);
-  if (what == Begin::server) {
-    asio::error_code ec;
-    idle.connect(tcp::endpoint(asio::ip::make_address("127.0.0.1"), srv.port), ec);
-    CHECK(!ec);
-    asio::write(idle, asio::buffer(std::string("GET / HTTP/1.1\r\nHost: x\r\n\r\n")), ec);
-    std::string answer;
-    char part[256];
-    while (!ec && answer.find("\r\n\r\nok") == std::string::npos)
-      answer.append(part, idle.read_some(asio::buffer(part), ec));
-    CHECK(!ec);
-    CHECK(soon([&] { return srv.server->connection_count() == 1; }));
-  }
+  if (what == Begin::server) serve_one(idle, srv);
   std::atomic<int> drains{0}, forced{0};
   ListenerOwner owner;
   owner.drain = [&drains](Clock::time_point) {
@@ -291,6 +454,132 @@ void begin_sweep(Begin what) {
   }
 }
 
+bool udp_bound(uint16_t port) {
+  asio::io_context ctx;
+  asio::ip::udp::socket probe(ctx, asio::ip::udp::v4());
+  asio::error_code ec;
+  probe.bind(asio::ip::udp::endpoint(asio::ip::make_address("127.0.0.1"), port), ec);
+  return static_cast<bool>(ec);
+}
+
+// A server with two listeners for TCP and HTTP/3 each stops, and a step of it has no memory: the
+// next call asks every thread that was not asked, so that all four sockets are closed by the time
+// the stop is complete.
+bool h3_stop_round(size_t n, Fail how, const std::shared_ptr<TlsContext>& quic) {
+  auto engine = Engine::create(2);
+  ServerConfig cfg;
+  cfg.http3.enabled = true;
+  auto server = std::make_unique<Server>(engine, cfg, who);
+  uint16_t ports[2] = {};
+  for (uint16_t& port : ports) {
+    ListenSpec spec;
+    spec.addresses = {"127.0.0.1"};
+    spec.http3 = true;
+    spec.quic_tls = quic;
+    const Error err = server->listen(spec, port);
+    CHECK(!err);
+  }
+  server->start();
+  settle(*engine);
+  for (const uint16_t port : ports) CHECK(listens(port) && udp_bound(port));
+  Waiters w;
+  std::function<void()> first = w.done(0), second = w.done(1);
+  bool threw = false;
+  t_fail_stays = how == Fail::all_from_nth;
+  t_fail_in = n;
+  try {
+    server->stop(30.0, std::move(first));
+  } catch (const std::bad_alloc&) {
+    threw = true;
+  }
+  const bool hit = t_failed != 0;
+  t_fail_in = 0;
+  t_fail_stays = false;
+  t_failed = 0;
+  server->stop(1.0, std::move(second));
+  CHECK(soon([&] { return w.calls[1].load() == 1; }));
+  CHECK_EQ(w.calls[0].load(), threw ? 0 : 1);
+  for (const uint16_t port : ports) {
+    CHECK(!listens(port));
+    CHECK(!udp_bound(port));
+  }
+  engine->stop();
+  return hit;
+}
+
+void test_a_server_with_http3_begins_to_stop() {
+  TempCert cert;
+  TlsOptions o;
+  o.server = true;
+  o.quic = true;
+  o.cert_file = cert.cert;
+  o.key_file = cert.key;
+  o.alpn = {"h3"};
+  Error err;
+  const auto quic = TlsContext::create(o, err);
+  CHECK(!err);
+  for (const Fail how : {Fail::nth, Fail::all_from_nth}) {
+    int failed = 0;
+    for (size_t n = 1; n < 200; ++n) {
+      if (!h3_stop_round(n, how, quic)) break;
+      ++failed;
+    }
+    CHECK(failed >= 4);
+    CHECK(failed < 199);
+  }
+}
+
+// The engine stops, and the thread that stops it has no memory: the owners hear that all the same,
+// each once, from the last thread that stops.
+bool engine_stop_round(size_t n, Fail how, bool draining) {
+  auto engine = Engine::create(2);
+  TestServer srv(engine, {}, who);
+  const uint32_t id = open_adopted(*srv.server);
+  std::atomic<int> stopped{0};
+  ListenerOwner owner;
+  owner.force = [&stopped](Forced why) {
+    if (why == Forced::engine_stopped) ++stopped;
+    throw std::runtime_error("an owner that throws");
+  };
+  std::shared_ptr<ListenerHold> hold, second;
+  CHECK(srv.server->core()->own(id, owner, hold) == Owned::taken);
+  CHECK(srv.server->core()->own(id, owner, second) == Owned::taken);
+  std::atomic<int> told{0};
+  if (draining) {  // the listener ends with the engine then, and its owners still hear why
+    CHECK(srv.server->close_adopted(id, 60, [&told] { ++told; }));
+    settle(*engine);
+  }
+  t_fail_stays = how == Fail::all_from_nth;
+  t_fail_in = n;
+  try {
+    engine->stop();
+  } catch (const std::bad_alloc&) {
+  }
+  const bool hit = t_failed != 0;
+  t_fail_in = 0;
+  t_fail_stays = false;
+  t_failed = 0;
+  engine->stop();
+  CHECK_EQ(stopped.load(), 2);
+  CHECK_EQ(told.load(), draining ? 1 : 0);
+  hold.reset();
+  second.reset();
+  return hit;
+}
+
+void test_an_engine_stops_without_memory() {
+  for (const bool draining : {false, true})
+    for (const Fail how : {Fail::nth, Fail::all_from_nth}) {
+      int failed = 0;
+      for (size_t n = 1; n < 100; ++n) {
+        if (!engine_stop_round(n, how, draining)) break;
+        ++failed;
+      }
+      CHECK(failed < 99);
+      std::fprintf(stderr, "the stop of an engine asked for memory %d times\n", failed);
+    }
+}
+
 // A server that is destroyed while it runs, with an owner on a listener: a destructor has nobody
 // to report to. The owner is told, the sockets are closed, and the process lives.
 bool destroy_round(size_t n, Fail how) {
@@ -365,6 +654,15 @@ int main() {
   test_a_listener_begins_to_drain();
   std::fprintf(stderr, "[a server begins to stop]\n");
   test_a_server_begins_to_stop();
+  std::fprintf(stderr, "[a server with HTTP/3 begins to stop]\n");
+  test_a_server_with_http3_begins_to_stop();
+  std::fprintf(stderr, "[the deadline comes without memory]\n");
+  test_the_deadline_comes_without_memory(/*server=*/false);
+  test_the_deadline_comes_without_memory(/*server=*/true);
+  for (const Lack lack : {Lack::once, Lack::stays, Lack::again})
+    test_a_connection_is_closed_after_a_deadline_without_memory(lack);
+  std::fprintf(stderr, "[an engine stops without memory]\n");
+  test_an_engine_stops_without_memory();
   std::fprintf(stderr, "[a server is destroyed]\n");
   test_a_server_is_destroyed();
   return finish_tests("test_drain_nomem");
