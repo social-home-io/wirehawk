@@ -485,7 +485,19 @@ void H1ServerConn::on_read(const asio::error_code& ec, size_t n) {
   // watch_peer() started this read, then the connection became a WebSocket. It
   // must learn the end too, also if stop() closed the connection meanwhile.
   if (auto stream = std::exchange(resumed_, {})) {
-    stream->arrived(ec, std::string(rbuf_.get() + rend_, n));
+    // Without memory to hand these bytes over they are lost, and the session's stream ends here: it
+    // hears of that as of any read that failed. What arrived() itself throws is the session's, which
+    // goes on if it came out of the application's receiver (see give_up()).
+    std::string data;
+    asio::error_code end = ec;
+    try {
+      data.assign(rbuf_.get() + rend_, n);
+    }
+    WH_RETHROW_FORCED_UNWIND
+    catch (...) {
+      end = asio::error::no_memory;
+    }
+    stream->arrived(end, std::move(data));
     return;
   }
   if (phase_ == Phase::closed) return;
@@ -1406,6 +1418,7 @@ void H1ServerConn::upgrade_websocket(H1Exchange* ex, Headers headers, WsOptions 
       std::shared_ptr<WebSocket> ws;
       const auto core = self->core_;
       const auto id = self->id;
+      bool told = false;  // `cb` was called
       try {
         if (self->cur_) {
           self->release_exchange(*self->cur_, "connection upgraded");
@@ -1414,6 +1427,7 @@ void H1ServerConn::upgrade_websocket(H1Exchange* ex, Headers headers, WsOptions 
         if (ec) {
           self->t_->close();
           self->core_->remove(self->id);
+          told = true;
           cb(nullptr, Error::make(ErrorKind::closed, "handshake write failed"));
           return;
         }
@@ -1426,6 +1440,7 @@ void H1ServerConn::upgrade_websocket(H1Exchange* ex, Headers headers, WsOptions 
         ws->set_keepalive(conn);
         ws->add_on_close([core, id] { core->remove(id); });
         bool shutting = self->shutting_down_ || core->draining.load();
+        told = true;
         cb(ws, {});
         ws->start();
         if (shutting) ws->close(1001, "server shutting down", nullptr);  // missed the broadcast
@@ -1435,8 +1450,19 @@ void H1ServerConn::upgrade_websocket(H1Exchange* ex, Headers headers, WsOptions 
         // Out of memory around the handover. Before it this object still answers for the connection;
         // after it the session does, which may hold itself through what the application gave it and
         // has no read yet that would tell it of its end. Its entry goes with it (H1WsConnection).
-        if (self->id) return self->give_up();
-        ws->give_up();
+        if (self->id)
+          self->give_up();
+        else
+          ws->give_up();
+        // Whoever waits for the session hears that there is none.
+        if (!told) {
+          try {
+            cb(nullptr, Error::make(ErrorKind::closed, "out of memory during the upgrade"));
+          }
+          WH_RETHROW_FORCED_UNWIND
+          catch (...) {
+          }
+        }
       }
     };
     if (writing_ || !outq_.empty()) {

@@ -128,6 +128,7 @@ class MemoryTransport final : public Transport {
   void input_taken();     // input_wanted(true) once enough was read
   void drain_output();    // go on with the write in flight
   void emit(std::string_view data);  // Peer::output()
+  void settle();
   bool put_off();         // inside output(): true, and a task goes on with input and output
   void flush_tls(bool closing = false);  // records from the TLS engine to the peer
   size_t tls_pending() const;            // of them, not handed over yet
@@ -158,6 +159,8 @@ class MemoryTransport final : public Transport {
   bool out_paused_ = false;
   bool in_paused_ = false;   // input_wanted(false) was said
   bool in_output_ = false;   // inside Peer::output()
+  bool unsettled_ = false;   // give_up() from inside output(): the end waits for output() to return
+  int own_ = 0;              // calls of the connection on the stack (read_some(), write(), ...)
   bool put_off_ = false;     // the task of put_off() waits
   bool handshaking_ = false;
   bool handshaken_ = false;
