@@ -1,6 +1,7 @@
 version: 2
-# The C/C++ libraries pinned in core/cmake/WirehawkDeps.cmake are invisible to
-# Dependabot; .github/workflows/native-deps.yml covers them.
+# The C/C++ libraries pinned in core/cmake/WirehawkDeps.cmake and in
+# plugin_connector/*/cmake/ are invisible to Dependabot;
+# .github/workflows/native-deps.yml covers them.
 updates:
   - package-ecosystem: github-actions
     # "/" covers the workflows only; composite actions need their own entry.
@@ -14,7 +15,7 @@ updates:
     # Root: requirements-test.txt / requirements-dev.txt; docs: requirements.txt
     # (docs.yml builds every pull request with it); the others: build
     # requirements and runtime dependencies in each pyproject.toml.
-    directories: ["/", "/core", "/client", "/server", "/pytest-plugin", "/meta", "/docs"]
+    directories: ["/", "/core", "/client", "/server", "/pytest-plugin", "/meta", "/plugin_connector/snitun", "/docs"]
     schedule:
       interval: weekly
     ignore:

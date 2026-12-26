@@ -145,6 +145,56 @@ Connections on sockets don't pay for streams: a server that adopts streams
 serves TCP, Unix and adopted socket connections at the same rate as one that
 doesn't (`benchmarks/unix_listener_bench.py`).
 
+(snitun-performance)=
+## SniTun tunnel
+
+`benchmarks/snitun_connector_bench.py` reaches the same application through a
+SniTun tunnel in three ways and, for scale, with no tunnel: with the
+[connector plugin](snitun.md), with `snitun_forward` of snitun_client (a
+process of its own that forwards every caller to the server's TLS port over
+loopback TCP), and with the `snitun` Python client on the application's event
+loop, which forwards the same way. wirehawk ends TLS in all of them.
+
+```bash
+python benchmarks/snitun_connector_bench.py piece plugin 2 --out results.jsonl   # one variant, protocol version 2
+python benchmarks/snitun_connector_bench.py report results.jsonl
+```
+
+The SniTun server of the benchmark is the Python reference server, and with a
+native client it is what limits the rate: it runs at a full core in every
+loaded cell. So the table gives the CPU time the application's side uses per
+operation, which is what a tunnel costs the machine that serves, and not
+requests per second. On the development machine (Linux, 16 cores, CPython
+3.13, three rounds, median; protocol versions 0 and 2 where they differ):
+
+| Workload | Plugin, v0 | Plugin, v2 | `snitun_forward` (server + helper) | Python client | No tunnel |
+|---|---|---|---|---|---|
+| small GETs, 100 kept connections | 14 µs | 14 µs | 17 + 10 µs | 53–55 µs | 15 µs |
+| small GETs, 1000 kept connections | 16 µs | 16 µs | 24 + 12 µs | 76–77 µs | 20 µs |
+| new TLS connection per GET, 100 callers | 178 µs | 177 µs | 220 + 102 µs | 526 µs | 192 µs |
+| WebSocket echo, 100 callers | 14 µs | 13 µs | 17 + 10 µs | 52–54 µs | 14 µs |
+| 8 MiB responses, per MiB | 0.4 ms | 0.4 ms | 0.5 + 0.5 ms | 5.1 ms | 0.6 ms |
+| 8 MiB request bodies, per MiB | 1.8 ms | 1.7 ms | 1.7 + 1.0 ms | 4.4 ms | 1.1 ms |
+| memory per idle caller | 20 KiB | 20 KiB | 62 + 67 KiB | 79 KiB | 62 KiB |
+
+- With the plugin a caller of the tunnel costs the server about what a caller
+  on its own port costs. It has no socket, which is also why an idle caller
+  takes a third of the memory.
+- A client that forwards over loopback pays for a second connection per
+  caller: the helper's time comes on top of the server's. For requests the
+  server's own share is also higher than with no tunnel; for big responses
+  it is lower.
+- Request bodies are the exception: through a tunnel the server's side uses
+  more CPU per MiB than for a caller on its own port, with the plugin as with
+  a client that forwards.
+- The two protocol versions cost the same here.
+- Rates: with 100 or 1000 callers sending GETs or WebSocket messages, the
+  plugin and `snitun_forward` reached the same rate, about half of the rate
+  with no tunnel (three quarters with a new connection per request). That is
+  the reference server's limit on one core, not the client's. With a single
+  caller, where the reference server is not the limit, and for 8 MiB
+  responses the plugin was 10 to 27 % faster than `snitun_forward`.
+
 (route-lookups)=
 ## Route lookups
 

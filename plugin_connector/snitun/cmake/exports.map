@@ -1,0 +1,7 @@
+/* The dynamic symbols of _native on Linux (CMakeLists.txt): the init function and nothing else. */
+{
+  global:
+    PyInit__native;
+  local:
+    *;
+};

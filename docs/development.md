@@ -9,8 +9,42 @@ peers); CI and the wheel builds install the same files.
 python -m venv .venv && . .venv/bin/activate
 pip install -r requirements-dev.txt
 pip install -e ./core -e ./client -e ./server -e ./pytest-plugin
+pip install --no-build-isolation ./plugin_connector/snitun
 python -m pytest -n 4
 ```
+
+The last install is the connector plugin `wirehawk-plugin-snitun`.
+`--no-build-isolation` makes its build use the `wirehawk-core` of the
+environment: the build requirement `wirehawk-core==0.0.0.dev0` is on no index.
+The plugin is installed as a copy, so run the command again after changing it;
+its build refuses `-e` (`plugin_connector/README.md` says why).
+Without the plugin its tests (`plugin_connector/snitun/tests`) are skipped. CI
+sets `WH_PLUGINS_REQUIRED=1`, which turns the skip into a failure.
+
+Most of the plugin's tests run the connector against the reference SniTun
+server, started as a separate process. Install it in two steps, first what it
+imports and then the server by itself:
+
+```bash
+pip install -r plugin_connector/snitun/tests/requirements.txt
+pip install --no-deps --ignore-requires-python -r plugin_connector/snitun/tests/requirements-snitun.txt
+```
+
+The server declares Python 3.13 or later and runs on 3.12 too, the oldest
+version wirehawk supports; the second command installs it there, and its file
+holds nothing else, so that the option applies to nothing else. Without the
+server those tests are skipped, and CI sets `WH_SNITUN_REFERENCE_REQUIRED=1`
+so that they fail instead. The connector's native tests need neither Python nor a
+server and are built on their own for the sanitizers:
+
+```bash
+cmake -S plugin_connector/snitun/tests/native -B build/snitun-asan -G Ninja -DWH_SNITUN_SANITIZE=address
+cmake --build build/snitun-asan && build/snitun-asan/test_tunnel
+```
+
+`-DWH_SNITUN_SANITIZE=thread` builds them with ThreadSanitizer. Use GCC for that build, as CI
+does: the tests replace `operator new` to let allocations fail, which clang's ThreadSanitizer
+runtime does not share, so with clang the test of failing allocations does not run and says so.
 
 The full suite runs on four workers in the command above and in the regular CI jobs.
 Omit `-n 4` for a serial run when debugging or running a few tests. Each test
@@ -73,6 +107,12 @@ Run `benchmarks/static_files_bench.sh` for the requests per second of static fil
 to 10 MiB over plain HTTP/1.1. It takes interpreters to compare as well, and needs `wrk`.
 `DEPTHS="0 1 2 4"` measures files with that many directories above them.
 
+Run `python benchmarks/snitun_connector_bench.py piece plugin 2 --out results.jsonl` to
+measure a server behind a SniTun tunnel: with the connector plugin, with a client that
+forwards to the server's port over loopback TCP, and with no tunnel. `report results.jsonl`
+prints the table. It needs Linux, the plugin and the reference SniTun server (installed as above);
+the script's docstring names the variants, the cells and what the numbers do not compare.
+
 CI runs the first two on macOS with Python 3.14. Rates are informational and have no
 pass threshold.
 
@@ -109,7 +149,7 @@ Before pushing, run what the CI lint job runs:
 
 ```bash
 ruff check . && ruff format --check .
-mypy -p wirehawk.client -p wirehawk.web -p wirehawk.http -p wirehawk.tls -p wirehawk.websocket -p wirehawk.testing
+mypy -p wirehawk.client -p wirehawk.web -p wirehawk.http -p wirehawk.tls -p wirehawk.websocket -p wirehawk.testing -p wirehawk.plugins -p wirehawk.plugins.snitun
 mypy tests/typing                       # typing checks of the public API (expected errors are type: ignore'd)
 python scripts/check_version.py
 python scripts/sync_readme.py --check   # meta/README.md is generated: edit README.md, then run it without --check
@@ -119,7 +159,8 @@ CI (`.github/workflows/`): `ci.yml` runs lint, the test suite on Linux
 x86_64/aarch64 for CPython 3.12–3.15 (with a 99% Python line coverage
 gate on Linux x86_64 with CPython 3.14), ASan/UBSan, ThreadSanitizer and fuzz smoke tests.
 The ThreadSanitizer job runs the native tests only. It and the ASan/UBSan job run only for pull requests and pushes to `main` that change
-the C++ core: native sources, headers and tests, CMake files or the nanobind
+the C++ core or the native side of a connector plugin: native sources, headers
+and tests, CMake files or the nanobind
 version. Changes to Python code (including `core/python`) or documentation skip
 them, and so do the weekly and manual runs. To check other changes with the
 sanitizers, run the commands of the `sanitizers` and `thread-sanitizer` jobs in `ci.yml` locally.
@@ -137,15 +178,21 @@ fire exactly once, file sending (`test_file_send`, `test_file_pump`), the TLS ke
 the full pytest suite against every `wirehawk-core` wheel, including musllinux.
 Each of its jobs compiles the libraries and the engine once and links them into
 the wheels of all CPython versions; no build cache is shared between runs.
+The `wirehawk-plugin-snitun` wheels are built after them, one per platform,
+against the core and server wheels of the same run, and tested with every
+CPython version. The CI jobs build the core as a wheel first for the same
+reason: the plugin's build requires it.
 `native-deps.yml` checks the C/C++ libraries pinned in
-`core/cmake/WirehawkDeps.cmake` weekly (`python scripts/check_native_deps.py`)
+`core/cmake/WirehawkDeps.cmake` and in `plugin_connector/*/cmake/` weekly
+(`python scripts/check_native_deps.py`)
 and keeps one issue listing outdated ones; `release-drafter.yml` keeps the
 draft release and labels pull requests, and `labels.yml` syncs
 `.github/labels.yml`. Dependabot covers GitHub Actions and Python
 dependencies.
 
 When updating a native dependency, change its version and archive SHA-256 in
-`core/cmake/WirehawkDeps.cmake` and its version in `core/THIRD_PARTY_NOTICES.md`.
+`core/cmake/WirehawkDeps.cmake` and its version in `core/THIRD_PARTY_NOTICES.md`
+(for a plugin: `plugin_connector/<name>/cmake/` and its own `THIRD_PARTY_NOTICES.md`).
 Rebuild the extension and run the native and Python suites. The offline
 dependency tests check that the notices match the pins.
 

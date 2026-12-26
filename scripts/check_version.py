@@ -8,6 +8,11 @@ also be publishable: CalVer (final or beta, no .devN, not the 0.0.0.dev0
 placeholder), not a future date, and newer than every other release tag. Only
 the exact ``--tag`` is the release's own: ``v2026.12.19`` next to
 ``2026.12.19`` is another release of the same version, which is refused.
+
+``--release`` also refuses the release while a connector plugin cannot be
+published: one of its native dependencies has no version or no SHA-256. The plugins are released with everything else,
+and the ``wirehawk`` package has an extra for each, so there is no release
+without them.
 """
 
 from __future__ import annotations
@@ -25,6 +30,7 @@ from _versioning import (
     CORE_PYPROJECT,
     INTERNAL_DISTS,
     PIN_RE,
+    PLUGINS,
     STATIC_PYPROJECTS,
     VERSION_PY,
     VERSION_PY_RE,
@@ -36,15 +42,31 @@ from _versioning import (
     release_date,
     tag_version,
 )
+from check_native_deps import parse_cmake
 
+# Prefix of the errors that no version number can fix (plugin_release_blockers).
+NO_RELEASE = "no release: "
 _NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 
 
-def _requirements(project: dict[str, Any]) -> list[str]:
+def _requirements(data: dict[str, Any]) -> list[str]:
+    """Runtime requirements, extras and build requirements of a pyproject.toml."""
+    project = data["project"]
     reqs = list(project.get("dependencies", []))
     for extra in project.get("optional-dependencies", {}).values():
         reqs.extend(extra)
+    reqs.extend(data.get("build-system", {}).get("requires", []))
     return reqs
+
+
+def plugin_release_blockers() -> list[str]:
+    """Why the connector plugins, and so the whole release, cannot be published."""
+    errors = []
+    for plugin in PLUGINS:
+        deps = plugin.folder / plugin.deps_cmake
+        _deps, problems = parse_cmake(deps.read_text(encoding="utf-8"))
+        errors.extend(f"{NO_RELEASE}{plugin.dist}: {rel(deps)}: {problem}" for problem in problems)
+    return errors
 
 
 def check_release(
@@ -95,7 +117,7 @@ def check(tag: str | None = None, release: bool = False) -> list[str]:
         elif path in STATIC_PYPROJECTS and project.get("version") != version:
             errors.append(f"{rel(path)}: version is {project.get('version')!r}, expected {version!r}")
 
-        for req in _requirements(project):
+        for req in _requirements(data):
             name_m = _NAME_RE.match(req)
             name = name_m.group(1).lower().replace("_", "-") if name_m else ""
             if name not in INTERNAL_DISTS:
@@ -111,6 +133,7 @@ def check(tag: str | None = None, release: bool = False) -> list[str]:
         errors.append(f"git tag {tag!r} does not match VERSION {version!r}")
     if release:
         errors.extend(check_release(version, tag=raw_tag))
+        errors.extend(plugin_release_blockers())
     return errors
 
 
@@ -122,8 +145,9 @@ def main() -> int:
     errors = check(args.tag, args.release)
     for e in errors:
         print(e, file=sys.stderr)
-    if errors:
+    if any(not e.startswith(NO_RELEASE) for e in errors):
         print("fix with: python scripts/bump_version.py <version>", file=sys.stderr)
+    if errors:
         return 1
     print(f"all version locations agree: {read_version()}")
     return 0

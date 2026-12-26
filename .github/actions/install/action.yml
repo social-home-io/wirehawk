@@ -17,8 +17,23 @@ runs:
       with:
         path: .deps-cache
         key: deps-${{ hashFiles('core/cmake/WirehawkDeps.cmake') }}
+    # The connector plugin has wirehawk-core==<this version> as a build
+    # requirement, which is on no index: the core is built as a wheel once, and
+    # pip finds it there for the installation and for the plugin's build.
     - name: Build and install packages
       shell: bash
-      run: pip install -v ./core ./client ./server ./pytest-plugin
+      env:
+        PIP_FIND_LINKS: ${{ runner.temp }}/wirehawk-wheels
+      run: |
+        pip wheel -v --no-deps --wheel-dir "$PIP_FIND_LINKS" ./core
+        pip install -v "$PIP_FIND_LINKS"/wirehawk_core-*.whl ./client ./server ./pytest-plugin ./plugin_connector/snitun
+        # The plugin tests skip when the plugin is missing; here that is a failure.
+        echo "WH_PLUGINS_REQUIRED=1" >> "$GITHUB_ENV"
+    # The SniTun connector is tested against the reference SniTun server, which those tests run as a
+    # separate process: with it installed, a test that cannot start it fails instead of being skipped.
     - shell: bash
-      run: pip install -r requirements-test.txt
+      run: |
+        pip install -r requirements-test.txt -r plugin_connector/snitun/tests/requirements.txt
+        # The server by itself, and why in this way: see the file.
+        pip install --no-deps --ignore-requires-python -r plugin_connector/snitun/tests/requirements-snitun.txt
+        echo "WH_SNITUN_REFERENCE_REQUIRED=1" >> "$GITHUB_ENV"
