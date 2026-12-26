@@ -91,6 +91,38 @@ void test_a_forwarded_body_after_the_end(bool between) {
     second.upload->ended();
   });
 }
+
+// A request that the pool refuses, or that its I/O thread never gets to: one callback, too.
+void test_a_request_that_is_not_sent() {
+  enum class Why { invalid, closed, stopped };
+  for (Why why : {Why::invalid, Why::closed, Why::stopped}) {
+    auto engine = Engine::create(1);
+    auto pool = Pool::create(engine, {});
+    if (why == Why::closed) pool->close();
+    if (why == Why::stopped) engine->stop();
+    auto upload = std::make_shared<Counting>();
+    ClientRequest req;
+    req.origin = {"http", "127.0.0.1", 9, {}, {}};
+    if (why == Why::invalid) req.method = "NOT VALID";
+    req.upload = upload;
+    req.has_body = true;
+    std::promise<Error> ended;
+    int calls = 0;
+    pool->request(std::move(req), [&](std::shared_ptr<ClientResponse>, Error e) {
+      check(__LINE__, upload->ends, 1);
+      if (++calls == 1) ended.set_value(std::move(e));
+    });
+    const Error e = ended.get_future().get();
+    const ErrorKind want = why == Why::invalid  ? ErrorKind::invalid
+                           : why == Why::closed ? ErrorKind::closed
+                                                : ErrorKind::cancelled;
+    check(__LINE__, static_cast<int>(e.kind), static_cast<int>(want));
+    engine->stop();
+    pool.reset();
+    check(__LINE__, calls, 1);
+    check(__LINE__, upload->ends, 1);
+  }
+}
 }  // namespace
 
 int main() {
@@ -127,6 +159,7 @@ int main() {
     }
     check(c.line, upload->ends, 1);
   }
+  test_a_request_that_is_not_sent();
   for (bool between : {false, true}) test_a_forwarded_body_after_the_end(between);
   std::fprintf(stderr, "upload end: %d failure(s)\n", g_failures);
   return g_failures ? 1 : 0;

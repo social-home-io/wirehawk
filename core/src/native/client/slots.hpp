@@ -30,6 +30,12 @@ enum class Sharing : int {
   yes,    // HTTP/2 or HTTP/3 only
 };
 
+// Which limit PoolSlots::try_take() ran into.
+enum class Refusal : int {
+  host,   // the one of the host, whatever the one of the pool says
+  total,  // only the one of the pool
+};
+
 // Counts the requests against a pool's connection limits. The pool itself only
 // knows them once its I/O thread runs, too late for whoever chooses a pool
 // right now. Thread-safe.
@@ -40,6 +46,10 @@ class PoolSlots : public std::enable_shared_from_this<PoolSlots> {
 
   // A request was submitted. It holds a slot until the result is destroyed.
   std::shared_ptr<void> take(const Origin& o, bool stream, Sharing sharing);
+  // take(), unless the request had to wait: exactly while shortage() is Shortage::waits or worse. Null then, and
+  // `why` is set. `spare`: only room on a connection that the origin shares already will do, no slot of the pool.
+  // For a pool with a limit. `key`: Origin::key().
+  std::shared_ptr<void> try_take(const std::string& key, bool stream, Sharing sharing, bool spare, Refusal& why);
   // The pool has `conns` HTTP/2 or HTTP/3 connections to the origin. Together
   // they carry `capacity` requests (one that takes no more: those it still has).
   // `others`: how many it has that carry one request at a time.
@@ -85,9 +95,13 @@ class PoolSlots : public std::enable_shared_from_this<PoolSlots> {
   struct Use;
   using Hosts = std::unordered_map<std::string, Host>;
 
+  std::shared_ptr<Use> make_use(bool stream, Sharing sharing);
+  void add(Use& use, Hosts::value_type& entry, Sharing sharing);  // with mu_ held
+
   // Requests that wait behind the limit of their origin take nothing from the others.
   size_t capped(size_t n) const noexcept { return per_host_ ? std::min(n, per_host_) : n; }
   bool full(const Host& h) const noexcept { return per_host_ && h.used() >= per_host_; }
+  bool all_used() const noexcept { return total_ && used_ >= total_; }
   template <class F>
   void change(Hosts::value_type& entry, F f);  // with mu_ held
 

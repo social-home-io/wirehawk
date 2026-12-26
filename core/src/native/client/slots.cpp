@@ -37,26 +37,49 @@ void PoolSlots::change(Hosts::value_type& entry, F f) {
   if (h.empty()) hosts_.erase(hosts_.find(entry.first));
 }
 
-std::shared_ptr<void> PoolSlots::take(const Origin& o, bool stream, Sharing sharing) {
-  if (!total_ && !per_host_) return nullptr;
+std::shared_ptr<PoolSlots::Use> PoolSlots::make_use(bool stream, Sharing sharing) {
   auto use = std::make_shared<Use>();
   use->slots = shared_from_this();
   use->stream = stream;
   use->alone = sharing == Sharing::never;
-  std::string key = o.key();
-  std::lock_guard lk(mu_);
-  auto it = hosts_.try_emplace(std::move(key)).first;
-  use->host = &*it;
-  change(*it, [&](Host& h) {
+  return use;
+}
+
+void PoolSlots::add(Use& use, Hosts::value_type& entry, Sharing sharing) {
+  use.host = &entry;
+  change(entry, [&](Host& h) {
     if (sharing == Sharing::yes && !h.conns && !h.shared.requests) {
       h.conns = 1;
       h.capacity = SIZE_MAX;  // not known yet
       h.guess = true;
     }
-    auto& c = use->alone ? h.alone : h.shared;
+    auto& c = use.alone ? h.alone : h.shared;
     ++c.requests;
-    c.streams += stream;
+    c.streams += use.stream;
   });
+}
+
+std::shared_ptr<void> PoolSlots::take(const Origin& o, bool stream, Sharing sharing) {
+  if (!total_ && !per_host_) return nullptr;
+  auto use = make_use(stream, sharing);
+  std::string key = o.key();
+  std::lock_guard lk(mu_);
+  add(*use, *hosts_.try_emplace(std::move(key)).first, sharing);
+  return use;
+}
+
+std::shared_ptr<void> PoolSlots::try_take(const std::string& key, bool stream, Sharing sharing, bool spare,
+                                          Refusal& why) {
+  auto use = make_use(stream, sharing);
+  std::lock_guard lk(mu_);
+  auto it = hosts_.find(key);
+  const Host h = it == hosts_.end() ? Host{} : it->second;
+  if ((use->alone || !h.room()) && (full(h) || all_used() || spare)) {
+    why = full(h) ? Refusal::host : Refusal::total;
+    return nullptr;
+  }
+  if (it == hosts_.end()) it = hosts_.try_emplace(key).first;
+  add(*use, *it, sharing);
   return use;
 }
 
@@ -84,7 +107,7 @@ Shortage PoolSlots::shortage(const Origin& o, bool alone) const {
   auto it = hosts_.find(key);
   const Host h = it == hosts_.end() ? Host{} : it->second;
   if (!alone && h.room()) return Shortage::none;
-  const bool all = total_ && used_ >= total_;
+  const bool all = all_used();
   if (!all && !full(h)) {
     if (!alone && h.idle()) return Shortage::none;
     return total_ && kept_ >= total_ ? Shortage::evicts : Shortage::opens;

@@ -78,63 +78,65 @@ void Pool::cancel(RequestHandle& h) {
   pr->cancel();
 }
 
+void Submission::fail(Error e) {
+  auto ended = std::exchange(cb, {});
+  if (!ended) return;
+  slot.reset();  // before the caller learns of the end, and sends the next one
+  if (req.upload) req.upload->ended();
+  ended(nullptr, std::move(e));
+}
+
 RequestHandlePtr Pool::request(ClientRequest req, ResponseCb user_cb) {
-  auto self = shared_from_this();
   auto handle = std::make_shared<RequestHandle>();
-  handle->pool_ = self;
-  inflight_.fetch_add(1, std::memory_order_relaxed);
+  handle->pool_ = weak_from_this();
   // Counts requests until their response head (or error) is delivered.
   // A waiting request is owned by hosts_. It must not keep the pool (and
   // thus a stopped engine with no way to deliver the response) alive.
-  ResponseCb cb = [weak = weak_from_this(), user_cb = std::move(user_cb)](std::shared_ptr<ClientResponse> r, Error e) {
-    if (auto pool = weak.lock()) pool->inflight_.fetch_sub(1, std::memory_order_relaxed);
+  ResponseCb cb = [handle, user_cb = std::move(user_cb)](std::shared_ptr<ClientResponse> r, Error e) {
+    if (auto pool = handle->counted_.lock()) pool->inflight_.fetch_sub(1, std::memory_order_relaxed);
     user_cb(std::move(r), std::move(e));
   };
-  const Sharing sharing = req.version == 1 || req.fresh_connection || opts_.force_close ? Sharing::never
-                          : req.version                                                 ? Sharing::yes
-                                                                                        : Sharing::maybe;
-  auto slot = slots_->take(req.origin, req.stream, sharing);
-  io_.submit([self, handle, req = std::move(req), cb = std::move(cb), slot = std::move(slot)]() mutable {
-    if (self->closed_) {
-      cb(nullptr, Error::make(ErrorKind::closed, "client is closed"));
+  auto s = std::make_shared<Submission>(std::move(req), std::move(cb), handle);
+  s->sharing = s->req.version == 1 || s->req.fresh_connection || opts_.force_close ? Sharing::never
+               : s->req.version                                                     ? Sharing::yes
+                                                                                    : Sharing::maybe;
+  s->slot = slots_->take(s->req.origin, s->req.stream, s->sharing);
+  start(std::move(s));
+  return handle;
+}
+
+Error Pool::check(const ClientRequest& req) const {
+  const auto invalid = [](std::string message) { return Error::make(ErrorKind::invalid, std::move(message)); };
+  if (req.origin.scheme != "http" && req.origin.scheme != "https")
+    return invalid("unsupported URL scheme: " + req.origin.scheme);
+  if (!is_token(req.method)) return invalid("invalid HTTP method");
+  if (Error e = check_target_and_host(req)) return e;
+  if (req.version == 3 && !opts_.proxy.scheme.empty()) return invalid("HTTP/3 cannot be used through a proxy");
+  if (req.version == 3 && !opts_.unix_path.empty()) return invalid("HTTP/3 cannot be used over a Unix domain socket");
+  if (req.origin.secure() && !opts_.tls) return invalid("no TLS context configured");
+  return {};
+}
+
+bool Pool::start(SubmissionPtr s) {
+  inflight_.fetch_add(1, std::memory_order_relaxed);
+  s->handle->counted_ = weak_from_this();
+  return io_.try_submit([self = shared_from_this(), s = std::move(s)] {
+    Error refused = self->closed_         ? Error::make(ErrorKind::closed, "client is closed")
+                    : s->handle->cancelled_ ? Error::make(ErrorKind::cancelled, "request cancelled")
+                                            : self->check(s->req);
+    if (refused) {
+      s->fail(std::move(refused));
       return;
     }
-    if (handle->cancelled_) {
-      cb(nullptr, Error::make(ErrorKind::cancelled, "request cancelled"));
-      return;
-    }
-    if (req.origin.scheme != "http" && req.origin.scheme != "https") {
-      cb(nullptr, Error::make(ErrorKind::invalid, "unsupported URL scheme: " + req.origin.scheme));
-      return;
-    }
-    if (!is_token(req.method)) {
-      cb(nullptr, Error::make(ErrorKind::invalid, "invalid HTTP method"));
-      return;
-    }
-    if (Error e = check_target_and_host(req)) {
-      cb(nullptr, std::move(e));
-      return;
-    }
-    if (req.version == 3 && !self->opts_.proxy.scheme.empty()) {
-      cb(nullptr, Error::make(ErrorKind::invalid, "HTTP/3 cannot be used through a proxy"));
-      return;
-    }
-    if (req.version == 3 && !self->opts_.unix_path.empty()) {
-      cb(nullptr, Error::make(ErrorKind::invalid, "HTTP/3 cannot be used over a Unix domain socket"));
-      return;
-    }
-    if (req.origin.secure() && !self->opts_.tls) {
-      cb(nullptr, Error::make(ErrorKind::invalid, "no TLS context configured"));
-      return;
-    }
+    ClientRequest& req = s->req;
     // Grouped apart: a dial for another version, or for a request of the other
     // kind, may not serve it, so it must not count (nor time out) as its dial.
     if (req.version) req.origin.pin_id.insert(0, "v" + std::to_string(req.version) + ",");
     if (req.fresh_connection) req.origin.pin_id.insert(0, "fresh,");
-    auto pr = std::make_shared<PendingRequest>(self->io_, std::move(req), std::move(cb));
+    auto pr = std::make_shared<PendingRequest>(self->io_, std::move(req), std::exchange(s->cb, {}));
     pr->bulk = self->bulk_;
-    pr->slot = std::move(slot);
-    handle->pr_ = pr;
+    pr->slot = std::exchange(s->slot, {});
+    s->handle->pr_ = pr;
     if (pr->req.total_timeout > 0) {
       // One deadline for the whole exchange: queueing, connecting, retries,
       // sending and the response body. Not moved by any of them.
@@ -150,7 +152,6 @@ RequestHandlePtr Pool::request(ClientRequest req, ResponseCb user_cb) {
     }
     self->enqueue(std::move(pr));
   });
-  return handle;
 }
 
 void Pool::unqueue(const std::shared_ptr<PendingRequest>& pr) {
