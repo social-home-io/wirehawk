@@ -187,6 +187,7 @@ def test_the_server_ends_tls(
     listener = server.start_adopted(tls=pki.server_tls())
     connector = attach(listener)
     context = ssl.create_default_context(cafile=str(pki.ca))
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.set_alpn_protocols(["http/1.1"])
     tls = context.wrap_socket(connector.open(), server_hostname="localhost")
     conn = SocketConnection(tls)
