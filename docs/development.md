@@ -96,6 +96,12 @@ Run `benchmarks/static_files_bench.sh` for the requests per second of static fil
 to 10 MiB over plain HTTP/1.1. It takes interpreters to compare as well, and needs `wrk`.
 `DEPTHS="0 1 2 4"` measures files with that many directories above them.
 
+Run `python benchmarks/snitun_connector_bench.py piece plugin 2 --out results.jsonl` to
+measure a server behind a SniTun tunnel: with the connector plugin, with a client that
+forwards to the server's port over loopback TCP, and with no tunnel. `report results.jsonl`
+prints the table. It needs Linux, the plugin and `plugin_connector/snitun/tests/requirements.txt`;
+the script's docstring names the variants, the cells and what the numbers do not compare.
+
 CI runs the first two on macOS with Python 3.14. Rates are informational and have no
 pass threshold.
 
