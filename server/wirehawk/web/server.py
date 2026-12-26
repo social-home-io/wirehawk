@@ -566,7 +566,9 @@ class Server:
                 )
         context = config.tls.build(server=True, alpn=cfg.alpn()) if config.tls is not None else None
         # As for a Unix listener: the native one gets the object that its requests report.
-        listener = Listener(kind=ListenerKind.ADOPTED, name=config.name, _connector_host=_connector_host_of(self))
+        listener = Listener(kind=ListenerKind.ADOPTED, name=config.name)
+        # Not an argument of the public class: what its connector_host() asks is the server's to set.
+        object.__setattr__(listener, "_connector_host", _connector_host_of(self))
         # Opening it takes no time, so the lock is held over it: the name is checked and taken at once,
         # and a stop() of the server, which forgets the listeners under this lock, comes before or after.
         with self._listeners_lock:

@@ -1115,6 +1115,11 @@ void test_fork_child() {
     bad += host->now_ns() == 0;
     host->release(p.att);  // alone ends `att` here
     bad += p.ends.load() != 0 || child.starts.load() != 0;
+    // The server goes, with its listener: the attachment is the parent's, so nothing of the plugin is
+    // called, and nothing waits for a thread that does not exist here.
+    f.listener.reset();
+    f.srv.server.reset();
+    bad += p.ends.load() != 0 || p.drains.load() != 0 || p.dropped.load() != 0;
     ::_exit(bad);
   }
   CHECK(pid > 0);
@@ -1366,6 +1371,94 @@ std::vector<uint8_t> unhex(std::string_view text) {
   return out;
 }
 
+// What a review of the host found, one case each (test_connector_stress.cpp has the races).
+void test_review_findings() {
+  const long before = baseline();
+  Fixture f(1);
+  // A `size` far beyond every length of this major version is no length at all: refused before
+  // anything of the struct is read, however much memory really follows.
+  {
+    std::vector<uint64_t> room(1024 + 1);  // 8 KiB of zeros, aligned
+    Plugin p;
+    const wh_connector_plugin t = p.table();
+    auto* args = reinterpret_cast<wh_attach*>(room.data());
+    args->plugin = &t;
+    args->ctx = &p;
+    args->name = {"big", 3};
+    wh_att* const untouched = reinterpret_cast<wh_att*>(uintptr_t{0x10});
+    wh_att* att = untouched;
+    for (uint32_t size : {uint32_t{8192}, uint32_t{4104}, UINT32_MAX - 7}) {
+      args->size = size;
+      CHECK_EQ(host->attach(f.target(), args, &att), WH_E_INVALID);
+      CHECK(att == untouched);
+    }
+    auto* spec = reinterpret_cast<wh_cipher_spec*>(room.data());
+    uint8_t key[32] = {1}, iv[16] = {2};
+    *spec = {};
+    spec->size = 8192;
+    spec->cipher = WH_CIPHER_AES_256_CBC;
+    spec->key = key;
+    spec->key_size = 32;
+    spec->iv = iv;
+    spec->iv_size = 16;
+    wh_cipher* cipher = nullptr;
+    CHECK_EQ(host->cipher_new(spec, &cipher), WH_E_INVALID);
+    CHECK(cipher == nullptr);
+    spec->size = 4096;  // the longest that is one: taken, with nothing but zeros beyond what is known
+    CHECK_EQ(host->cipher_new(spec, &cipher), WH_OK);
+    host->cipher_free(cipher);
+    CHECK_EQ(p.starts.load() + p.ends.load(), 0);
+  }
+  // detach() on the I/O thread of an attachment that another thread has detached already: it has
+  // ended for the caller when WH_E_STOPPED comes back, as when WH_OK does.
+  {
+    Plugin p;
+    CHECK_EQ(p.attach(f.target()), WH_OK);
+    CHECK(p.wait_started());
+    std::promise<void> inside, go;
+    int second = -1, timer = -1, posted = -1;
+    std::future<int> called;
+    CHECK_EQ(p.post(
+                 [&] {
+                   inside.set_value();
+                   go.get_future().wait();
+                   second = host->detach(p.att);
+                   timer = host->timer_set(p.att, 1, now_ns());
+                   posted = host->post(p.att, [](void*, int) noexcept {}, nullptr);
+                 },
+                 &called),
+             WH_OK);
+    inside.get_future().wait();
+    CHECK_EQ(host->detach(p.att), WH_OK);  // from this thread
+    go.set_value();
+    CHECK_EQ(called.get(), WH_POST_RUN);
+    CHECK_EQ(second, WH_E_STOPPED);
+    CHECK_EQ(timer, WH_E_STOPPED);
+    CHECK_EQ(posted, WH_E_STOPPED);
+    CHECK(p.wait_ended());
+    CHECK_EQ(p.count("timer:"), 0);
+    host->release(p.att);
+    p.check_whole(1);
+  }
+  // detach() from another thread without memory for anything: WH_OK is a promise that on_end() comes.
+  {
+    Plugin p;
+    CHECK_EQ(p.attach(f.target()), WH_OK);
+    CHECK(p.wait_started());
+    CHECK(p.on_io([] {}));  // idle from here on: nothing else brings the loop to this attachment
+    std::this_thread::sleep_for(Ms(20));
+    t_fail_in = 1;
+    const int rc = host->detach(p.att);
+    t_fail_in = 0;
+    CHECK_EQ(rc, WH_OK);
+    CHECK(p.wait_ended());
+    CHECK_EQ(p.reason.load(), WH_END_DETACHED);
+    host->release(p.att);
+    p.check_whole(1);
+  }
+  CHECK(wait_for([&] { return conn::live_attachments() == before; }));
+}
+
 void test_crypto() {
   // SHA-256 (FIPS 180-4, the examples).
   uint8_t digest[32];
@@ -1508,6 +1601,7 @@ int main() {
   RUN(fork_child);
   RUN(overlaps);
   RUN(out_of_memory);
+  RUN(review_findings);
   RUN(crypto);
   return finish_tests("test_connector_host");
 }

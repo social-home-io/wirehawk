@@ -41,10 +41,11 @@
  *
  * Whoever is given a table or a struct checks `size` before it reads
  * anything else, and then:
- * (a) `size` below the 1.0 length, between two lengths the reader knows, or
- *     no multiple of 8 (every length is one): refused (WH_E_INVALID). So is
- *     a table whose `size` is not the length of the version its `minor`
- *     names, where the reader knows that version.
+ * (a) `size` below the 1.0 length, between two lengths the reader knows,
+ *     no multiple of 8 (every length is one) or above 4096 (no length of
+ *     this major version is): refused (WH_E_INVALID). So is a table whose
+ *     `size` is not the length of the version its `minor` names, where the
+ *     reader knows that version.
  * (b) `size` is a length of an earlier version than the reader's: the
  *     members beyond it do not exist. The reader takes them for zero, which
  *     always means "absent" or "the default" (WH_HAS tells).
@@ -142,9 +143,9 @@
  * time. Two attachments are served independently, possibly on two threads at
  * once, also on one listener. The exception: when the engine is stopped,
  * on_end() and the dropped tasks of post() are called on whichever thread
- * stops it. That is still
- * never at the same time as another plugin function of the attachment, but
- * the thread may hold the Python GIL or any lock of the application's.
+ * stops it. That is still never at the same time as another plugin function
+ * of the attachment, but the thread may hold the Python GIL or any lock of
+ * the application's.
  * on_end() and a dropped task therefore never wait for another thread and
  * never take a lock that a Python thread may hold while it calls the host.
  *
@@ -650,7 +651,8 @@ typedef struct wh_connector_host {
    * WH_E_NOMEM. */
   int (*cipher_new)(const wh_cipher_spec* spec, wh_cipher** out) WH_NOEXCEPT;
   /* In place. The state carries over from call to call. WH_E_INVALID: `size` is no multiple of the
-   * block size. */
+   * block size (nothing was changed), or the library failed in the middle, which leaves `data` and the
+   * state of the cipher of no use. */
   int (*cipher_update)(wh_cipher* cipher, uint8_t* data, size_t size) WH_NOEXCEPT;
   void (*cipher_free)(wh_cipher* cipher) WH_NOEXCEPT; /* a null pointer is allowed; the key is wiped */
   int (*sha256)(const uint8_t* data, size_t size, uint8_t out[32]) WH_NOEXCEPT;

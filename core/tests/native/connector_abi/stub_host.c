@@ -60,7 +60,7 @@ static int check_size(const void* theirs, const uint32_t* lengths, uint32_t* siz
   int i;
   if (!theirs) return WH_E_INVALID;
   memcpy(size, theirs, sizeof(*size));
-  if (*size < lengths[0] || *size % 8) return WH_E_INVALID;
+  if (*size < lengths[0] || *size % 8 || *size > 4096) return WH_E_INVALID; /* no length is above 4096 */
   if (*size > lengths[KNOWN - 1]) return WH_OK; /* of a later version */
   for (i = 0; i < KNOWN; ++i)
     if (*size == lengths[i]) return WH_OK;

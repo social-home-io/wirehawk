@@ -68,7 +68,7 @@ class Listener:
     #: The name of an adopted listener (``AdoptedListenConfig.name``); ``None`` for the others.
     name: str | None = None
     #: Set by the server that runs the listener: what :meth:`connector_host` asks. No part of the value.
-    _connector_host: Callable[[Listener], object] | None = field(default=None, repr=False, compare=False)
+    _connector_host: Callable[[Listener], object] | None = field(default=None, init=False, repr=False, compare=False)
 
     def __str__(self) -> str:
         if self.kind is ListenerKind.UNIX:

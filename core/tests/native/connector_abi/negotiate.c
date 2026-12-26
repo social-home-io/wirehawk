@@ -316,6 +316,10 @@ static void refusals(const host_lib* h) {
   CHECK(host->attach(ref->listener, &args.a, &att) == WH_E_INVALID);
   args.a.size = WH_ATTACH_SIZE_1_0 + 4; /* ends inside a member */
   CHECK(host->attach(ref->listener, &args.a, &att) == WH_E_INVALID);
+  args.a.size = 4096 + 8; /* longer than any length of this major version: nothing is read that far */
+  CHECK(host->attach(ref->listener, &args.a, &att) == WH_E_INVALID);
+  args.a.size = 0xfffffff8u;
+  CHECK(host->attach(ref->listener, &args.a, &att) == WH_E_INVALID);
   args.a.plugin = t;
   args.a.size = WH_ATTACH_SIZE_1_0 + 8; /* a later version's, with a member this host does not know */
   args.bytes[WH_ATTACH_SIZE_1_0 + 3] = 1;

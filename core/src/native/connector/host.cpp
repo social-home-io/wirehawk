@@ -26,6 +26,7 @@
 #include <atomic>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <optional>
@@ -46,6 +47,9 @@ constexpr int kMinor = WH_CONNECTOR_MINOR;
 constexpr uint64_t kMagic = 0x77682d636f6e6e31;  // "wh-conn1"
 constexpr uint32_t kTcpReadMax = 64 * 1024;
 constexpr uint32_t kIovMax = 64;
+// No table and no struct of this major version is longer (section 1 (a)): a `size` beyond it is
+// garbage, and nothing is read that far.
+constexpr uint32_t kMaxSize = 4096;
 
 std::atomic<long> g_live{0};
 
@@ -69,7 +73,7 @@ Clock::time_point from_ns(uint64_t ns) noexcept {
 int check_size(const void* theirs, uint32_t known, uint32_t& size) noexcept {
   if (!theirs) return WH_E_INVALID;
   std::memcpy(&size, theirs, sizeof(size));
-  if (size < known || size % 8) return WH_E_INVALID;
+  if (size < known || size % 8 || size > kMaxSize) return WH_E_INVALID;
   return WH_OK;
 }
 
@@ -90,6 +94,39 @@ bool valid_name(const wh_span& name) noexcept {
     return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
   });
 }
+
+// The memory of the one task that brings the loop to an attachment (wh_att::kick): the attachment's
+// own, so that asking for it never fails. Whoever was promised an end (detach() answered WH_OK, the
+// listener closes) gets it also when no memory is left. Kept apart from the attachment, which may
+// be gone before a loop that was stopped lets go of the task.
+struct Wake {
+  alignas(std::max_align_t) unsigned char room[256];
+  std::atomic<bool> taken{false};
+};
+template <class T>
+struct WakeAllocator {
+  using value_type = T;
+  std::shared_ptr<Wake> wake;
+  explicit WakeAllocator(std::shared_ptr<Wake> w) noexcept : wake(std::move(w)) {}
+  template <class U>
+  WakeAllocator(const WakeAllocator<U>& other) noexcept : wake(other.wake) {}  // NOLINT: a converting copy, as an allocator has
+  T* allocate(size_t n) {
+    if (n * sizeof(T) <= sizeof(wake->room) && alignof(T) <= alignof(std::max_align_t) &&
+        !wake->taken.exchange(true, std::memory_order_acq_rel))
+      return reinterpret_cast<T*>(wake->room);
+    return std::allocator<T>().allocate(n);  // a second task at once, which kick() never asks for
+  }
+  void deallocate(T* p, size_t n) noexcept {
+    if (static_cast<void*>(p) == wake->room)
+      wake->taken.store(false, std::memory_order_release);
+    else
+      std::allocator<T>().deallocate(p, n);
+  }
+  template <class U>
+  bool operator==(const WakeAllocator<U>& other) const noexcept {
+    return wake == other.wake;
+  }
+};
 
 }  // namespace
 }  // namespace wh::connector
@@ -142,6 +179,7 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
   std::vector<Task> queue;
   Ptr plugin_ref, host_ref;
   std::shared_ptr<wh::ListenerHold> hold;  // the drain of the listener waits for it
+  std::shared_ptr<conn::Wake> wake;        // fixed by attach()
   IoThread::Ticket parked;
 
   // ---- the I/O thread (the stopping thread once that is joined)
@@ -159,6 +197,8 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
   Clock::time_point waiting_for{};
   uint64_t wait_generation = 0;
   bool rearm = false;  // a wait could not be set up for want of memory: tried again at the next step
+  bool firing = false;  // inside timers_due()
+  Clock::time_point firing_at{};
 
   bool forked() const noexcept { return fork_generation != Engine::fork_generation(); }
   bool on_thread() const noexcept { return std::this_thread::get_id() == thread.load(std::memory_order_relaxed); }
@@ -171,14 +211,17 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
     return closed || life != Life::live || io->stopped() ? WH_E_STOPPED : WH_E_THREAD;
   }
 
-  // With mu held, live: serve() runs soon. The task gives up its reference when it runs: the loop
-  // may keep a task that has run until the rest of its batch is through. Out of memory: whatever the I/O thread does next for
-  // this attachment looks at `reason` as well, so the request is late, not lost.
+  // With mu held, live: serve() runs soon. It takes no memory (Wake), so it cannot fail: one task
+  // at a time is in the loop's queue (`scheduled`), and its room is free again before it runs. A
+  // loop that was stopped never runs it: engine_stopped() ends the attachment then.
   void kick() noexcept {
     if (scheduled) return;
     try {
-      if (io->try_submit([self = shared_from_this()]() mutable { std::exchange(self, {})->serve(); })) scheduled = true;
-    } catch (const std::bad_alloc&) {
+      asio::post(io->context(), asio::bind_allocator(conn::WakeAllocator<char>(wake), [weak = weak_from_this()] {
+                   if (auto self = weak.lock()) self->serve();
+                 }));
+      scheduled = true;
+    } catch (const std::bad_alloc&) {  // not with the room free
     }
   }
 
@@ -219,6 +262,10 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
       std::lock_guard lk(mu);
       scheduled = false;
       if (!started) return;  // start() comes to it
+      // The engine stops: nothing of the plugin is called from the loop any more, and what a
+      // batch has left stays where it is for engine_stopped(), which drops it. (Taking the next
+      // batch here would put tasks that have run back among those that are dropped.)
+      if (io->stopped()) return;
       if (drain_wanted && !drain_seen) {
         drain_seen = drain_now = true;
         deadline = drain_at;
@@ -332,14 +379,17 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
     if (life == Life::live) kick();
   }
   void listener_forces(wh::Forced why) noexcept {
+    // The engine: every one of its threads is joined, and the server takes its stop and the close of
+    // its listeners for complete when this returns. on_end() has to have returned by then (section 8),
+    // so the end is made here, on the thread that stops the engine, if the loop's own word
+    // (engine_stopped(), from what the attachment parked there) has not come yet.
+    if (why == wh::Forced::engine_stopped) return engine_stopped();
     std::lock_guard lk(mu);
     if (life == Life::arming) {
-      refused = why == wh::Forced::engine_stopped ? WH_E_STOPPED : WH_E_LISTENER_CLOSED;
+      refused = WH_E_LISTENER_CLOSED;
       return;
     }
-    // The engine: every one of its threads has stopped, and the attachment's own told it then
-    // (engine_stopped), or does so on the thread that stops it.
-    if (life != Life::live || why == wh::Forced::engine_stopped) return;
+    if (life != Life::live) return;
     int none = 0;
     reason.compare_exchange_strong(none, WH_END_FORCED);
     kick();
@@ -351,10 +401,12 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
     int none = 0;
     if (on_thread()) {
       if (stopped.load(std::memory_order_relaxed) || io->stopped()) return WH_E_STOPPED;
-      if (!reason.compare_exchange_strong(none, WH_END_DETACHED)) return WH_E_STOPPED;
-      // Every handle ends before this returns, and call() does the rest when the plugin function
-      // that called this has returned.
+      // Every handle ends before this returns, also when the end was asked for before (by another
+      // thread, or by the listener): WH_E_STOPPED says that it has ended, to this caller as well.
+      // call() does the rest when the plugin function that called this has returned.
+      const bool first = reason.compare_exchange_strong(none, WH_END_DETACHED);
       stop_handles();
+      if (!first) return WH_E_STOPPED;
       if (depth) return WH_OK;
       // Not from inside a plugin function (no plugin gets here; a test driver does): from the loop.
       std::lock_guard lk(mu);
@@ -402,19 +454,24 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
   void timers_due(uint64_t generation) noexcept {
     if (generation != wait_generation || stopped.load(std::memory_order_relaxed)) return;
     waiting = false;
-    const auto now = Clock::now();
-    while (!due.empty() && due.begin()->first <= now) {
+    // Those that are due now. One that on_timer() sets to the past is due at once, which is the
+    // loop's next turn (timer_set): a plugin that does so every time must not keep the loop.
+    firing = true;
+    firing_at = Clock::now();
+    while (!due.empty() && due.begin()->first <= firing_at) {
       const uint64_t id = due.begin()->second;
       timers.erase(id);
       due.erase(due.begin());
       call([&] { plugin.on_timer(ctx, id); });
-      if (stopped.load(std::memory_order_relaxed)) return;
+      if (stopped.load(std::memory_order_relaxed)) break;
     }
+    firing = false;
     arm();
   }
 
   int timer_set(uint64_t id, uint64_t deadline_ns) noexcept {
-    const auto at = conn::from_ns(deadline_ns);
+    auto at = conn::from_ns(deadline_ns);
+    if (firing && at <= firing_at) at = firing_at + Clock::duration(1);  // after the timers that are due now
     auto old = timers.find(id);
     Due::iterator node;
     try {
@@ -508,6 +565,7 @@ int host_attach(void* listener, const wh_attach* args, wh_att** out) noexcept {
     a->write_timeout_ms = write <= 0 ? 0 : write >= 4294967.0 ? UINT32_MAX : static_cast<uint32_t>(write * 1000.0);
     a->queue.reserve(16);
     a->batch.reserve(16);
+    a->wake = std::make_shared<Wake>();
     a->plugin_ref = a->host_ref = a;
     std::weak_ptr<wh_att> weak = a;
     // Both may be called from here on, on any thread: until the attachment is live they only say
@@ -565,6 +623,9 @@ int host_detach(wh_att* att) noexcept { return att ? att->detach() : WH_E_INVALI
 
 void host_release(wh_att* att) noexcept {
   if (!att) return;
+  // A child of fork(): the attachment is the parent's, and so is its lock, which a thread of the
+  // parent may have held at the fork. Nothing of it is touched or freed here.
+  if (att->forked()) return;
   att->detach();  // a live one; on_end() still comes
   wh_att::Ptr mine;
   std::lock_guard lk(att->mu);
@@ -669,10 +730,11 @@ int host_cipher_new(const wh_cipher_spec* spec, wh_cipher** out) noexcept {
   if (!spec->key || spec->key_size != 32 || !spec->iv || spec->iv_size != 16) return WH_E_INVALID;
   EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
   if (!ctx) return WH_E_NOMEM;
+  // The library refuses the cipher (a build or a mode of it that has none): this host does not have it.
   if (EVP_CipherInit_ex(ctx, EVP_aes_256_cbc(), nullptr, spec->key, spec->iv, spec->encrypt) != 1 ||
       EVP_CIPHER_CTX_set_padding(ctx, 0) != 1) {
     EVP_CIPHER_CTX_free(ctx);
-    return WH_E_NOMEM;
+    return WH_E_UNSUPPORTED;
   }
   *out = reinterpret_cast<wh_cipher*>(ctx);
   return WH_OK;

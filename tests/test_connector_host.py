@@ -15,8 +15,13 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import gc
+import inspect
+import os
 import shutil
+import subprocess
+import sys
 import tempfile
+import textwrap
 import threading
 import weakref
 from collections.abc import Callable, Iterator
@@ -307,6 +312,10 @@ def test_capsule_of_an_adopted_listener(running: Callable[..., Running]) -> None
     assert listener == Listener(kind=ListenerKind.ADOPTED, name="cloud")
     assert "connector" not in repr(listener)
     assert hash(listener) == hash(Listener(kind=ListenerKind.ADOPTED, name="cloud"))
+    # Nor an argument of the public class: only the server that runs a listener makes it one that has a host.
+    assert list(inspect.signature(Listener).parameters) == ["kind", "path", "name"]
+    with pytest.raises(TypeError, match="_connector_host"):
+        Listener(kind=ListenerKind.ADOPTED, name="cloud", _connector_host=lambda _: capsule)  # type: ignore[call-arg]
 
 
 def test_a_plugin_attaches_and_the_listener_stop_ends_it(running: Callable[..., Running]) -> None:
@@ -449,3 +458,88 @@ def test_the_listener_does_not_keep_the_server(form: type[Server]) -> None:
         listener.connector_host()
     # The capsule outlives the server, and says that there is nothing to attach to.
     assert Plugin(capsule).attach() == WH_E_LISTENER_CLOSED
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
+@pytest.mark.parametrize("form", ["AsyncServer", "SyncServer"])
+def test_a_fork_child_leaves_the_attachment_to_the_parent(form: str) -> None:
+    """In a child of fork() the attachment is the parent's: nothing of it is called, waited for or freed."""
+    script = textwrap.dedent(
+        """
+        import importlib.util, os, signal, sys, threading, time, warnings
+
+        warnings.simplefilter("ignore", DeprecationWarning)  # fork() with threads
+        spec = importlib.util.spec_from_file_location("connector_plugin", sys.argv[1])
+        t = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = t
+        spec.loader.exec_module(t)
+        import wirehawk.web
+
+        server = t.Running(getattr(wirehawk.web, sys.argv[2]), wirehawk.web.ExecutionMode.AUTO)
+        server.call("start")
+        listener = server.start_adopted()
+        capsule = listener.connector_host()
+        plugin = t.Plugin(capsule)
+        assert plugin.attach() == t.WH_OK and plugin.started.wait(t.DEADLINE)
+        # A thread of the parent posts all the time. If it is inside post() at the fork, the lock it
+        # holds is held for ever in the child (rare from Python: test_connector_stress.cpp, fork_lock,
+        # does it with native threads).
+        over = threading.Event()
+
+        def post():
+            while not over.is_set():
+                plugin.on_io()
+
+        poster = threading.Thread(target=post)
+        poster.start()
+        for _ in range(20):
+            pid = os.fork()
+            if pid == 0:
+                code = 1
+                try:
+                    assert plugin.detach() == t.WH_E_STOPPED
+                    assert plugin.host.post(plugin.att, plugin._callbacks[3], 0) == t.WH_E_STOPPED
+                    plugin.release()
+                    late = t.Plugin(capsule)
+                    assert late.attach() == t.WH_E_STOPPED and not late.att.value
+                    if sys.argv[2] == "SyncServer":
+                        server.server.stop()  # the parent's: returns at once, and ends nothing
+                    assert not plugin.ended.is_set() and late.events == []
+                    code = 0
+                except BaseException as exc:
+                    print("child failed:", repr(exc), flush=True)
+                finally:
+                    os._exit(code)
+            deadline = time.monotonic() + float(sys.argv[3])
+            while True:
+                done, status = os.waitpid(pid, os.WNOHANG)
+                if done:
+                    break
+                if time.monotonic() > deadline:
+                    os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+                    raise AssertionError("the child hangs")
+                time.sleep(0.005)
+            assert os.waitstatus_to_exitcode(status) == 0, status
+        over.set()
+        poster.join()
+        # The parent's attachment is as it was, and ends as ever.
+        assert not plugin.ended.is_set()
+        server.call("stop_adopted_listener", listener, grace=5.0)
+        assert plugin.ended.is_set() and plugin.reason == t.WH_END_LISTENER_CLOSED
+        plugin.release()
+        server.close()
+        print("done")
+        """
+    )
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
+    proc = subprocess.run(
+        [sys.executable, "-c", script, __file__, form, "4"],
+        capture_output=True,
+        text=True,
+        timeout=9,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "done" in proc.stdout, proc.stdout + proc.stderr
