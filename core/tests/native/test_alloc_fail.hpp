@@ -30,6 +30,19 @@ inline thread_local size_t t_failed = 0;                  // how many failed
 // yet, as the allocator sizes them. For tests that say when memory is given
 // back, which a count of what a container holds cannot (it may keep its room).
 inline std::atomic<long long> g_live_bytes{0};
+// Of all threads, since a test set them to 0: the largest block that was asked for, the bytes
+// asked for in all, and in how many blocks. For tests that say what a step may cost, whatever is
+// free again after it.
+inline std::atomic<size_t> g_largest_block{0};
+inline std::atomic<unsigned long long> g_asked_bytes{0};
+inline std::atomic<unsigned long long> g_asked_blocks{0};
+inline void count_asked(size_t n) {
+  g_asked_bytes.fetch_add(n, std::memory_order_relaxed);
+  g_asked_blocks.fetch_add(1, std::memory_order_relaxed);
+  for (size_t seen = g_largest_block.load(std::memory_order_relaxed);
+       n > seen && !g_largest_block.compare_exchange_weak(seen, n, std::memory_order_relaxed);) {
+  }
+}
 inline size_t block_size(void* p) {
 #if defined(__APPLE__)
   return ::malloc_size(p);
@@ -57,6 +70,7 @@ inline bool allocation_fails() {
 // Not inlined: GCC would take malloc() and free() for a mismatched pair (-Wmismatched-new-delete).
 [[gnu::noinline]] void* operator new(size_t n) {
   if (wh::test::allocation_fails()) throw std::bad_alloc();
+  wh::test::count_asked(n);
   void* p = std::malloc(n ? n : 1);
   if (!p) throw std::bad_alloc();
   ++wh::test::t_live;

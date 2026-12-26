@@ -350,6 +350,25 @@ for code on the server side:
 `core/tests/native/test_memory_stream.cpp` covers these; the `sanitizers` job runs it
 under ASan and UBSan.
 
+### Input that waits for a connection without a socket
+
+`MemoryTransport` keeps what was fed and not read yet in blocks of 64 KiB at most
+(`MemoryTransport::Backlog`), plaintext and TLS records alike, so that a step never
+handles all of it again: the application may let it grow to hundreds of MiB, as the
+SniTun connector does for a tunnel on protocol version 0. A block is freed when it was
+read.
+
+Do not let the TLS engine's memory BIO hold it. A write to a memory BIO moves all the
+BIO holds to its front (`mem_buf_sync()`), onto itself if nothing was read since.
+That costs nothing only where `memmove()` returns for equal pointers: glibc's does on
+x86-64, musl's does not there, and a feed then takes as long as the backlog is large.
+After a read the move is real on every platform. The BIO also grows by a third at a
+time, copying and wiping all it holds, and never gives its room back. So
+`MemoryTransport::feed()` writes to the BIO only when it is empty and nothing waits
+behind it, which is the connection that keeps up, and `tls_refill()` hands it one block
+each time the engine asks for more. The test "a backlog is not copied" in
+`test_memory_stream.cpp` fails if a buffer of the TLS library holds more than that.
+
 ### Directories of static files
 
 `find_file()` uses `openat2()` for two or more nested directories if the build found it
