@@ -437,10 +437,27 @@ moment may share a thread: use `stream()` for parallel downloads.
 goes to a thread that has a connection to spare. Once a thread's share is used up, also by idle
 connections, one with a connection to the same host is the first choice, then one with
 room, then one that would have to close an idle connection to another host. Load still counts: eight
-requests (for `stream()` one) more on a thread weigh as much as one step. If no thread has a connection
-to spare, the request waits on one of them, if possible not behind streamed responses only. It stays there when a
-connection of another thread becomes free first. With a small limit and long
-streams, set `Limits(pool_shards=1)` to keep all connections on one thread.
+requests (for `stream()` one) more on a thread weigh as much as one step.
+
+(client-connection-limit)=
+### Waiting for a connection
+
+A client with a connection limit may keep some connections busy for a long time
+(an event stream, a long poll, a large download) and make short requests next to
+them. A request that finds the limit reached gets the first connection that becomes
+free, on whichever thread that is. Take `Limits(max_connections=2)` with an event
+stream and an export that takes a minute: a token refresh sent meanwhile goes out
+when the export ends. It does not wait for the event stream.
+
+Requests are served in the order they came, across origins and threads. One whose
+host has reached `max_connections_per_host` doesn't hold up requests for other hosts.
+`Timeout(pool=)` limits the wait.
+
+With both limits set, a request needs room under both on the same thread. With
+`Limits(max_connections=4, max_connections_per_host=2)` and two threads, each thread
+may open two connections, one of them to any given host. So a request can wait
+although the client as a whole is below both limits. `Limits(pool_shards=1)` keeps
+all connections on one thread, where the limits are exact.
 
 ## Timeouts
 
@@ -508,7 +525,8 @@ When `Limits(max_connections=)` is reached, requests wait for a slot in the
 order they were queued, across origins: a slot freed by a failed or closed
 connection, or an idle connection (which is then closed), goes to the origin
 whose request has waited longest, before newer requests of the origin that
-freed it.
+freed it. That holds for all I/O threads together, see
+[Waiting for a connection](client-connection-limit).
 
 When a server advertises HTTP/3 (`Alt-Svc`), the client connects over HTTP/3 in
 the background and uses its TCP connection meanwhile. That connection counts

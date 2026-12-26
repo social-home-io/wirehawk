@@ -104,6 +104,11 @@ def loads(client: AsyncClient | SyncClient) -> list[int]:
     return [p.load for group in client._pool._groups.values() for p in group.pools]
 
 
+def queued(client: AsyncClient | SyncClient) -> int:
+    """Requests that wait for a connection. They belong to no thread yet."""
+    return sum(group._shards.waiting for group in client._pool._groups.values())
+
+
 NONE, OPENS, EVICTS, WAITS, STREAMS = _Shortage
 
 
@@ -320,7 +325,7 @@ async def test_a_request_avoids_a_full_thread_async(serve, limits):
 
 @SMALL
 def test_every_thread_is_full_sync(serve, limits):
-    """The request waits where a request ends, not behind event streams."""
+    """The request goes on where a request ends, not behind event streams."""
     with running(serve) as srv, SyncClient(config=small(limits)) as c, ThreadPoolExecutor(1) as threads:
         with c.stream("GET", srv.url() + "/events") as r, c.stream("GET", srv.url() + "/events") as other:
             next(r.iter_bytes())
@@ -361,15 +366,15 @@ def stuck_on_streams(c: AsyncClient | SyncClient, url: str) -> bool:
 
 @SMALL
 def test_every_thread_has_streams_only_sync(serve, limits):
-    """The requests that wait are spread: whichever stream ends first, some of them go on."""
+    """The requests that wait belong to no thread."""
     with running(serve) as srv, SyncClient(config=small(limits)) as c, ThreadPoolExecutor(6) as threads:
         with contextlib.ExitStack() as streams:
             for _ in range(3):
                 next(streams.enter_context(c.stream("GET", srv.url() + "/events")).iter_bytes())
             assert stuck_on_streams(c, srv.url())
             waiting = [threads.submit(c.get, srv.url() + "/") for _ in range(6)]
-            wait_for(lambda: sum(loads(c)) == 6)
-            assert loads(c) == [3, 3]
+            wait_for(lambda: queued(c) == 6)
+            assert loads(c) == [0, 0]
         assert [w.result().text for w in waiting] == ["small"] * 6
 
 
@@ -384,9 +389,9 @@ async def test_every_thread_has_streams_only_async(serve, limits):
                 assert stuck_on_streams(c, srv.url())
                 waiting = [asyncio.create_task(c.get(srv.url() + "/")) for _ in range(6)]
                 async with asyncio.timeout(5):
-                    while sum(loads(c)) < 6:
+                    while queued(c) < 6:
                         await asyncio.sleep(0.01)
-                assert loads(c) == [3, 3]
+                assert loads(c) == [0, 0]
             assert [r.text for r in await asyncio.gather(*waiting)] == ["small"] * 6
 
 
@@ -711,7 +716,7 @@ def test_the_server_changes_how_many_requests_it_takes_sync(limits):
             srv.allow(1)
             wait_for(lambda: shortages(c, srv.url) == [STREAMS, STREAMS])
             waiting = [threads.submit(c.get, srv.url + "/") for _ in range(4)]
-            wait_for(lambda: loads(c) == [2, 2])
+            wait_for(lambda: queued(c) == 4)
             srv.allow(5)
             assert [w.result().text for w in waiting] == ["first"] * 4
 
@@ -736,7 +741,7 @@ async def test_the_server_changes_how_many_requests_it_takes_async(limits):
                     srv.allow(1)
                     await until([STREAMS, STREAMS])
                     waiting = [asyncio.create_task(c.get(srv.url + "/")) for _ in range(4)]
-                    while loads(c) != [2, 2]:
+                    while queued(c) < 4:
                         await asyncio.sleep(0.01)
                     srv.allow(5)
                     assert [r.text for r in await asyncio.gather(*waiting)] == ["first"] * 4
@@ -823,7 +828,7 @@ def test_requests_behind_the_limit_of_their_host_leave_the_others_alone_sync(ser
             for _ in range(2):
                 next(streams.enter_context(c.stream("GET", srv.url() + "/events")).iter_bytes())
             waiting = [threads.submit(c.get, srv.url() + "/") for _ in range(6)]
-            wait_for(lambda: sum(loads(c)) == 6)
+            wait_for(lambda: queued(c) == 6)
             assert shortages(c, srv.url()) == [STREAMS, STREAMS]
             assert shortages(c, other.url()) == [OPENS, OPENS]
         assert [w.result().text for w in waiting] == ["small"] * 6
@@ -838,7 +843,7 @@ async def test_requests_behind_the_limit_of_their_host_leave_the_others_alone_as
                 await anext(r.iter_bytes())
             waiting = [asyncio.create_task(c.get(srv.url() + "/")) for _ in range(6)]
             async with asyncio.timeout(5):
-                while sum(loads(c)) < 6:
+                while queued(c) < 6:
                     await asyncio.sleep(0.01)
             assert shortages(c, srv.url()) == [STREAMS, STREAMS]
             assert shortages(c, other.url()) == [OPENS, OPENS]

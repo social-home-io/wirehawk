@@ -70,6 +70,10 @@ python benchmarks/servers.py wirehawk-async 8080 &
 python benchmarks/client_overhead.py http://127.0.0.1:8080/ --headers 8 before/bin/python after/bin/python
 ```
 
+Both client benchmarks take `--max-connections` and `--shards` for the `Limits` of the
+client: with fewer connections than requests at a time, they show what
+[waiting for a connection](client-connection-limit) costs.
+
 (disconnect-performance)=
 ## Client disconnects
 

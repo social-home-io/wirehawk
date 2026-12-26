@@ -72,6 +72,7 @@ struct WsConnectResult {
 using WsConnectCb = std::function<void(WsConnectResult, Error)>;
 
 class Pool;
+struct Submission;
 
 // Cancels one submitted request or WebSocket connect, from any thread.
 // cancel() is idempotent and harmless once the operation completed. A
@@ -85,7 +86,17 @@ class RequestHandle : public std::enable_shared_from_this<RequestHandle> {
 
  private:
   friend class Pool;
+  friend class WaitQueue;
   std::weak_ptr<Pool> pool_;
+  // The pool whose Pool::inflight_ counts the request until its response head
+  // or error. Set before the callback can run, and only the callback reads it.
+  std::weak_ptr<Pool> counted_;
+  // The request went to the WaitQueue. Set before anybody else has the handle.
+  bool queued_ = false;
+  // Under the mutex of the WaitQueue: the request as long as it waits, then
+  // the handle for the pool that got it (none: it ended before).
+  Submission* waiting_ = nullptr;
+  std::shared_ptr<RequestHandle> placed_;
   // I/O thread only.
   std::weak_ptr<PendingRequest> pr_;
   WsConnectCb connected_;               // WebSocket connect in progress
@@ -95,15 +106,50 @@ class RequestHandle : public std::enable_shared_from_this<RequestHandle> {
 };
 using RequestHandlePtr = std::shared_ptr<RequestHandle>;
 
+// A request on its way to the I/O thread of a pool. It ends once, whatever becomes of it: with a PendingRequest,
+// which takes the callback, or with fail(), at the latest from the destructor (the I/O thread has stopped).
+// In between, it may wait in a WaitQueue.
+struct Submission {
+  ClientRequest req;
+  ResponseCb cb;
+  RequestHandlePtr handle;
+  Sharing sharing = Sharing::maybe;
+  std::shared_ptr<void> slot;  // PoolSlots
+
+  // ---- If it waited in a WaitQueue. That one writes these under its mutex.
+  std::string key;          // Origin::key()
+  uint64_t ticket = 0;      // the order in the queue; 0: it wasn't there
+  RequestHandlePtr placed;  // cancels it in the pool that got it, which needn't be the one of `handle`
+  std::list<std::shared_ptr<Submission>>* group = nullptr;
+  std::list<std::shared_ptr<Submission>>::iterator at;
+  // Where its pool timeout and its total timeout end.
+  Clock::time_point pool_until = Clock::time_point::max(), total_until = Clock::time_point::max();
+  void start_clocks();
+  // The timeout that has ended at `now`, the earlier one of the two.
+  Error expired(Clock::time_point now) const;
+  // After the wait: what is left of them becomes the timeouts of the request, or one has ended.
+  Error resume();
+
+  Submission(ClientRequest r, ResponseCb c, RequestHandlePtr h)
+      : req(std::move(r)), cb(std::move(c)), handle(std::move(h)) {}
+  ~Submission() { fail(Error::make(ErrorKind::cancelled, "request abandoned")); }
+  Submission(const Submission&) = delete;
+  Submission& operator=(const Submission&) = delete;
+  // Does nothing once the callback was taken.
+  void fail(Error e);
+};
+using SubmissionPtr = std::shared_ptr<Submission>;
+
 class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
  public:
   static std::shared_ptr<Pool> create(std::shared_ptr<Engine> engine, PoolOptions opts);
   ~Pool() override;
 
   // Thread-safe. The handle cancels the operation (see RequestHandle).
-  // Callbacks run on the pool's I/O thread, with one exception: dropping
-  // the last Pool reference can abandon a queued request. Its callback
-  // then runs synchronously on the dropping thread with ErrorKind::cancelled.
+  // Callbacks run on the pool's I/O thread, with two exceptions, both with
+  // ErrorKind::cancelled: dropping the last Pool reference can abandon a
+  // queued request, whose callback then runs synchronously on the dropping
+  // thread; and so can stopping the engine, or a request() after that.
   RequestHandlePtr request(ClientRequest req, ResponseCb cb);
   RequestHandlePtr websocket(ClientRequest handshake, WsOptions opts, WsConnectCb cb);
   // Thread-safe. Resolve `host` with the native resolver (PoolOptions::dns;
@@ -167,7 +213,12 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   };
 
   friend class RequestHandle;
+  friend class WaitQueue;
   void cancel(RequestHandle& h);
+  // Why `req` can't be sent, if so. Any thread.
+  Error check(const ClientRequest& req) const;
+  // Hands the request to the I/O thread. Any thread. false: that has stopped.
+  bool start(SubmissionPtr s);
   // A WebSocket connect ended: reports it, unless that happened before.
   static void ws_connected(RequestHandle& h, WsConnectResult r, Error e);
   void enqueue(std::shared_ptr<PendingRequest> pr);
@@ -249,6 +300,9 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   IoThread& io_;
   PoolOptions opts_;
   const std::shared_ptr<PoolSlots> slots_;
+  std::shared_ptr<WaitQueue> queue_;  // of the group; null: requests wait here
+  size_t shard_ = 0;                  // this pool in the group
+  asio::steady_timer queue_alarm_;    // WaitQueue::expire(), for the first pool of the group
   std::shared_ptr<const ProxyOptions> proxy_;  // shared by dials that can outlive this pool
   std::shared_ptr<DnsResolver> dns_;  // opts_.dns.enabled; I/O thread only
   std::unordered_map<std::string, Host> hosts_;
