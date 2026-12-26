@@ -1227,10 +1227,7 @@ void H1ServerConn::linger_close() {
   // TLS: close_notify cannot be written while the stream's read operation
   // runs. Cancel it; on_read() sees operation_aborted and goes on to
   // close_notify. A cancelled read only abandons a partial record (still
-  // buffered, never decrypted; nothing reads the stream afterwards). Only a
-  // read that was itself writing (a TLS 1.3 KeyUpdate answer) could leave a
-  // partial record before the close_notify: the client then sees a broken
-  // record instead of a clean close, on a connection that is closing anyway.
+  // buffered, never decrypted; nothing reads the stream afterwards).
   asio::error_code ec;
   t_->socket().cancel(ec);
   if (ec) finish_linger();

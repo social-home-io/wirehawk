@@ -213,32 +213,67 @@ class TcpTransport final : public Transport {
   tcp::socket sock_;
 };
 
+// TLS on a socket: the engine works on memory, this moves its records. Kept
+// apart from asio::ssl::stream, which sends one record at a time, fills only
+// half of it from small buffers and holds four record buffers per connection.
+// At most one read_some() and one write(), handshake() or shutdown() at a time.
 class TlsTransport final : public Transport {
  public:
   TlsTransport(IoThread& io, tcp::socket s, std::shared_ptr<TlsContext> ctx, std::optional<tcp::endpoint> peer = {});
+  ~TlsTransport() override;
   void handshake(asio::ssl::stream_base::handshake_type type,
                  std::function<void(const asio::error_code&)> cb);
-  void read_some(asio::mutable_buffer buf, IoCallback cb) override {
-    stream_.async_read_some(buf, std::move(cb));
-  }
-  void write(const std::vector<asio::const_buffer>& bufs, IoCallback cb) override {
-    write_on(stream_, bufs, std::move(cb));
-  }
+  void read_some(asio::mutable_buffer buf, IoCallback cb) override;
+  void write(const std::vector<asio::const_buffer>& bufs, IoCallback cb) override;
   void close() override {
     asio::error_code ec;
-    stream_.lowest_layer().close(ec);
+    sock_.close(ec);
   }
   void shutdown(std::function<void()> done) override;
   void send_close_notify(std::function<void()> done) override;
-  tcp::socket& socket() override { return stream_.next_layer(); }
-  SSL* ssl() override { return stream_.native_handle(); }
-  bool is_open() override { return stream_.lowest_layer().is_open(); }
+  tcp::socket& socket() override { return sock_; }
+  SSL* ssl() override { return ssl_; }
+  bool is_open() override { return sock_.is_open(); }
   const std::shared_ptr<TlsContext>& context() const { return ctx_; }
 
  private:
-  std::shared_ptr<TlsContext> ctx_;
-  asio::ssl::context asio_ctx_;
-  asio::ssl::stream<tcp::socket> stream_;
+  using Done = std::function<void(const asio::error_code&)>;
+  // Records on their way to the socket, or collected for it.
+  struct Records {
+    std::unique_ptr<char[]> data;
+    size_t size = 0, cap = 0;
+    bool reserve(size_t total) noexcept;
+  };
+  struct Write;    // a write() in progress
+  struct Sending;  // the records that the socket takes right now
+  struct Reading;  // the read of the socket in progress
+  struct Bio;      // the engine's side of `in_` and `out_`
+
+  std::shared_ptr<TlsTransport> self() { return std::static_pointer_cast<TlsTransport>(shared_from_this()); }
+  void read_on(asio::mutable_buffer buf, IoCallback cb, bool first);
+  void write_on(std::shared_ptr<Write> w, bool first);
+  asio::error_code encrypt(Write& w, size_t& taken);
+  // Calls `step` until it wants no more input, then `done`.
+  void drive(int (*step)(SSL*), Done done, bool first);
+  // Gives `out_` to the socket. `done` may be empty.
+  void send(std::shared_ptr<Progress> progress, size_t plain, Done done);
+  void send_some(std::shared_ptr<Sending> s);
+  // `done` once nothing waits for the socket any more; at once if so already.
+  void flushed(Done done);
+  // One read of the socket into `in_`, which the engine has emptied.
+  void more_input(Done done);
+  asio::error_code error_of(int result);
+
+  const std::shared_ptr<TlsContext> ctx_;
+  tcp::socket sock_;
+  SSL* ssl_ = nullptr;
+  std::unique_ptr<char[]> in_;  // not cleared: an idle connection has touched little of it
+  size_t in_cap_ = 0, in_pos_ = 0, in_end_ = 0;
+  Records out_;  // only while something is written
+  // Owned by the socket's operation, which a stopped loop destroys.
+  std::weak_ptr<Sending> sending_;
+  std::weak_ptr<Reading> reading_;
+  asio::error_code broken_;  // a write to the socket failed, maybe inside a record: nothing may follow
 };
 
 }  // namespace wh
