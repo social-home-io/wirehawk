@@ -48,7 +48,10 @@ message(STATUS "wirehawk-core include directory: ${WIREHAWK_CORE_INCLUDE_DIR}")
 # provides sockets, timers and crypto through wirehawk/connector.h.
 set(WH_SNITUN_SOURCES src/module.cpp src/tunnel.cpp ${WH_SNITUN_SESSION_SOURCES})
 if(NOT "${SKBUILD_SABI_VERSION}" STREQUAL "")
-  python_add_library(_native MODULE ${WH_SNITUN_SOURCES} WITH_SOABI USE_SABI ${SKBUILD_SABI_VERSION})
+  python_add_library(_native MODULE ${WH_SNITUN_SOURCES} USE_SABI ${SKBUILD_SABI_VERSION})
+  # Not WITH_SOABI: built with CPython 3.15 that gives ".abi3-<platform>.so", which 3.12 to 3.14
+  # don't find, in a wheel whose tag promises them. Every version finds this one.
+  set_target_properties(_native PROPERTIES SUFFIX ".abi3.so")
 else()
   python_add_library(_native MODULE ${WH_SNITUN_SOURCES} WITH_SOABI)
 endif()
