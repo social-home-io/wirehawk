@@ -45,6 +45,8 @@ TAG_RES = {
     "axboe/liburing": r"liburing-(\d+(?:\.\d+)+)",
     "nodejs/llhttp": r"release/v(\d+(?:\.\d+)+)",
     "chriskohlhoff/asio": r"asio-(\d+)-(\d+)-(\d+)",
+    # The date of the release, year.month.day without leading zeros and without a "v".
+    "pvizeli/snitun_client": r"(\d{4}\.[1-9]\d?\.[1-9]\d?)",
 }
 
 _SET_RE = re.compile(r"^set\(WH_(\w+)_VERSION\s+(\S+)\)", re.MULTILINE)

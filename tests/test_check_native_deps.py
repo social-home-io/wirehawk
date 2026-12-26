@@ -3,11 +3,20 @@
 from __future__ import annotations
 
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
-from check_native_deps import ALL_DEPS_CMAKE, DEPS_CMAKE, PLUGIN_DEPS_CMAKE, ROOT, parse_all, parse_cmake
+from check_native_deps import (
+    ALL_DEPS_CMAKE,
+    DEPS_CMAKE,
+    PLUGIN_DEPS_CMAKE,
+    ROOT,
+    _tag_version,
+    parse_all,
+    parse_cmake,
+)
 
 
 def test_every_pin_parses() -> None:
@@ -71,6 +80,37 @@ def test_empty_pin_is_an_error() -> None:
     assert parse_cmake(both) == ([], ["BAZ: not pinned yet (empty: WH_BAZ_VERSION, WH_BAZ_SHA256)"])
     assert parse_cmake(PINNED.replace('"1.2.3"', '""')) == ([], ["BAZ: not pinned yet (empty: WH_BAZ_VERSION)"])
     assert parse_cmake(PINNED.replace('"00"', '""')) == ([], ["BAZ: not pinned yet (empty: WH_BAZ_SHA256)"])
+
+
+def test_a_date_as_version_and_tag() -> None:
+    """snitun_client: the tag is the version, a date without leading zeros and without a ``v``."""
+    text = """
+set(WH_SNITUN_CLIENT_VERSION "2027.1.8")
+set(WH_SNITUN_CLIENT_SHA256 "00")
+wh_dep_url(_u snitun_client-${WH_SNITUN_CLIENT_VERSION}.tar.gz
+  https://github.com/pvizeli/snitun_client/archive/refs/tags/${WH_SNITUN_CLIENT_VERSION}.tar.gz ${WH_SNITUN_CLIENT_SHA256})
+"""
+    deps, errors = parse_cmake(text)
+    assert errors == []
+    assert [(d.key, d.version, d.repo) for d in deps] == [("SNITUN_CLIENT", "2027.1.8", "pvizeli/snitun_client")]
+    # Releases compare as dates, number by number: the 8th of January is after the 26th of December.
+    older = replace(deps[0], latest="2026.12.26")
+    newer = replace(deps[0], version="2026.12.26", latest="2027.1.8")
+    assert (older.outdated, newer.outdated) == (False, True)
+    for tag, version in (("2027.1.8", "2027.1.8"), ("v2027.1.8", None), ("2027.01.08", None), ("0.1.0", None)):
+        assert _tag_version(deps[0].tag_re, tag) == version
+    with_v = text.replace("tags/${WH_SNITUN_CLIENT_VERSION}", "tags/v${WH_SNITUN_CLIENT_VERSION}")
+    assert parse_cmake(with_v)[1] == [
+        "SNITUN_CLIENT: download URL tag 'v2027.1.8' does not match WH_SNITUN_CLIENT_VERSION 2027.1.8"
+    ]
+
+
+def test_the_snitun_plugin_is_pinned() -> None:
+    (path,) = [p for p in PLUGIN_DEPS_CMAKE if p.parts[-3] == "snitun"]
+    deps, errors = parse_cmake(path.read_text(encoding="utf-8"))
+    assert errors == []
+    assert [(d.key, d.repo) for d in deps] == [("SNITUN_CLIENT", "pvizeli/snitun_client")]
+    assert _tag_version(deps[0].tag_re, deps[0].version) == deps[0].version
 
 
 def test_plugin_pins_are_read_with_the_core() -> None:

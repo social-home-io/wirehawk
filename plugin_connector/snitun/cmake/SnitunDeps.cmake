@@ -1,14 +1,11 @@
 # The one native dependency of wirehawk-plugin-snitun: the snitun_client library.
 #
-# ==========================================================================
-# FILL IN at the first release of snitun_client: the version of its tag and
-# the SHA-256 of the tag's source archive. Nothing else names the pin.
-# While either value is empty, the plugin is built without the library and
-# scripts/check_version.py --release refuses every wirehawk release.
-# scripts/check_native_deps.py (native-deps.yml) watches the pin for updates.
-# ==========================================================================
-set(WH_SNITUN_CLIENT_VERSION "")
-set(WH_SNITUN_CLIENT_SHA256 "")
+# The pin: the version of a release tag and the SHA-256 of that tag's source
+# archive. Nothing else names it. scripts/check_native_deps.py
+# (native-deps.yml) watches it for updates, and scripts/check_version.py
+# --release refuses a release while either value is empty.
+set(WH_SNITUN_CLIENT_VERSION "2026.12.26")
+set(WH_SNITUN_CLIENT_SHA256 "84fe75a986e0c9a2de346c004a83d773940a10cf08d338cfe5b0765b42ae148e")
 
 # Same contract as wh_dep_url() in core/cmake/WirehawkDeps.cmake, repeated here
 # because the plugin's sdist is built from this folder alone: with
@@ -41,10 +38,11 @@ if(WH_SNITUN_CLIENT_VERSION STREQUAL "" OR WH_SNITUN_CLIENT_SHA256 STREQUAL "")
 else()
   set(WH_SNITUN_CLIENT_PINNED ON)
   include(FetchContent)
-  # The tag is assumed to be "v<version>"; adjust the URL here if the first
-  # release spells it differently (scripts/check_native_deps.py compares the two).
+  # snitun_client tags its releases with the bare version, a date
+  # (year.month.day without leading zeros, no "v"). scripts/check_native_deps.py
+  # compares the tag in this URL with the version above.
   wh_dep_url(_u snitun_client-${WH_SNITUN_CLIENT_VERSION}.tar.gz
-    https://github.com/pvizeli/snitun_client/archive/refs/tags/v${WH_SNITUN_CLIENT_VERSION}.tar.gz ${WH_SNITUN_CLIENT_SHA256})
+    https://github.com/pvizeli/snitun_client/archive/refs/tags/${WH_SNITUN_CLIENT_VERSION}.tar.gz ${WH_SNITUN_CLIENT_SHA256})
   FetchContent_Declare(snitun_client
     URL "${_u}"
     URL_HASH SHA256=${WH_SNITUN_CLIENT_SHA256}
