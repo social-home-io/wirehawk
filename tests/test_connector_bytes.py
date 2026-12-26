@@ -15,6 +15,7 @@ connection: its requests, in handlers of both forms.
 
 from __future__ import annotations
 
+import asyncio
 import ctypes
 import ipaddress
 import json
@@ -22,6 +23,7 @@ import os
 import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import threading
@@ -32,7 +34,8 @@ from typing import Any
 
 import pytest
 from test_adopted_listener import BIG, FORMS, Running, SocketConnection, get, h2_get
-from wirehawk.web import Listener, ServerLimits
+from wirehawk.exceptions import ConnectionClosedError
+from wirehawk.web import AsyncRequest, ExecutionMode, Listener, Response, ServerLimits, SyncRequest
 
 DEADLINE = 10.0
 CAPSULE = b"wirehawk.connector.v1"
@@ -269,6 +272,136 @@ def test_a_client_that_goes_away(running: Callable[..., Running], attach: Callab
     server.release.set()
     # The server goes on, and so does the attachment.
     assert get(SocketConnection(connector.open()))["name"] == "cloud"
+    assert connector.get(ENDED) == 0
+
+
+class Holding(Running):
+    """A server whose handler on "/held" reads the request body only once the test lets it."""
+
+    def __init__(self, *args: Any, **config: Any) -> None:
+        #: What the handler got: the body, or the exception that reading it raised.
+        self.outcome: list[bytes | BaseException] = []
+        self.read_done = threading.Event()
+        super().__init__(*args, **config)
+
+    def _routes(self) -> None:
+        super()._routes()
+        if self.mode is ExecutionMode.THREADED:
+
+            @self.app.post("/held")
+            def held_sync(request: SyncRequest) -> Response:
+                self.entered.set()
+                self.release.wait(DEADLINE)
+                try:
+                    self.outcome.append(request.read())
+                except Exception as exc:
+                    self.outcome.append(exc)
+                self.read_done.set()
+                return Response(text="read")
+
+        else:
+
+            @self.app.post("/held")
+            async def held_async(request: AsyncRequest) -> Response:
+                self.entered.set()
+                while not self.release.is_set():
+                    await asyncio.sleep(0.01)
+                try:
+                    self.outcome.append(await request.read())
+                except Exception as exc:
+                    self.outcome.append(exc)
+                self.read_done.set()
+                return Response(text="read")
+
+
+@pytest.fixture(params=FORMS)
+def holding(request: pytest.FixtureRequest) -> Iterator[Callable[..., Holding]]:
+    made: list[Holding] = []
+
+    def make(**config: Any) -> Holding:
+        server = Holding(*request.param, **config)
+        made.append(server)
+        server.call("start")
+        return server
+
+    yield make
+    for server in made:
+        server.close()
+
+
+def reset(sock: socket.socket) -> None:
+    """Close with an RST: what a connection that broke is to the other side."""
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    sock.close()
+
+
+#: A body that is in the process whole while its handler waits, and not all of it read by the server:
+#: more than the server reads ahead of a handler (ServerLimits.body_high_water and one read of 64 KiB),
+#: by less than the connector's connection holds before it stops the socket (256 KiB).
+HELD_BODY = BIG[: 1024 * 1024 + 160 * 1024]
+
+
+@pytest.mark.parametrize("secure", [False, True], ids=["plain", "tls"])
+@pytest.mark.parametrize("how", ["closed", "reset"])
+def test_a_client_that_goes_before_its_body_is_read(
+    holding: Callable[..., Holding], attach: Callable[[Listener], Connector], pki: Any, secure: bool, how: str
+) -> None:
+    """A client that closed has sent its request, and the handler reads all of it. One whose connection
+    broke has not: the plugin says so (``conn_close(conn, 1)``), the server drops what it has not read,
+    and the handler's read fails as on a socket that was reset."""
+    server = holding(limits=ServerLimits(max_body_size=len(BIG)))
+    listener = server.start_adopted(tls=pki.server_tls() if secure else None)
+    connector = attach(listener)
+    raw = connector.open()
+    sock: socket.socket = raw
+    if secure:
+        context = ssl.create_default_context(cafile=str(pki.ca))
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.set_alpn_protocols(["http/1.1"])
+        sock = context.wrap_socket(raw, server_hostname="localhost")
+    sock.sendall(b"POST /held HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n" % len(HELD_BODY))
+    sock.sendall(HELD_BODY)
+    assert server.entered.wait(DEADLINE)
+    time.sleep(0.3)  # the bytes are with the server and the connector; the handler has read none
+    if how == "reset":
+        reset(sock)
+    else:
+        sock.close()
+    time.sleep(0.3)  # the connector has heard of it
+    server.release.set()
+    assert server.read_done.wait(DEADLINE)
+    (outcome,) = server.outcome
+    if how == "reset":
+        assert isinstance(outcome, ConnectionClosedError), repr(outcome)
+    else:
+        assert outcome == HELD_BODY
+    assert connector.get(ENDED) == 0  # the attachment goes on
+
+
+def test_a_reset_ends_the_streams_of_http2(
+    holding: Callable[..., Holding], attach: Callable[[Listener], Connector], pki: Any
+) -> None:
+    """HTTP/2 on a connector's connection that breaks: the handler that reads a stream's body gets the error."""
+    h2_connection = pytest.importorskip("h2.connection")
+    server = holding()
+    listener = server.start_adopted(tls=pki.server_tls())
+    connector = attach(listener)
+    context = ssl.create_default_context(cafile=str(pki.ca))
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.set_alpn_protocols(["h2"])
+    tls = context.wrap_socket(connector.open(), server_hostname="localhost")
+    conn = h2_connection.H2Connection()
+    conn.initiate_connection()
+    conn.send_headers(1, [(":method", "POST"), (":path", "/held"), (":scheme", "https"), (":authority", "localhost")])
+    conn.send_data(1, b"part of the body")
+    tls.sendall(conn.data_to_send())
+    assert server.entered.wait(DEADLINE)
+    reset(tls)
+    time.sleep(0.3)
+    server.release.set()
+    assert server.read_done.wait(DEADLINE)
+    (outcome,) = server.outcome
+    assert isinstance(outcome, ConnectionClosedError), repr(outcome)
     assert connector.get(ENDED) == 0
 
 

@@ -206,8 +206,11 @@
  *   has to allow for it. A connector with one stream per socket holds its
  *   peer back with tcp_pause_read(). On a socket that carries several
  *   channels that stops all of them for the sake of one, which a tunnel
- *   seldom wants: there the plugin sets a limit per channel and closes the
- *   channel that overruns it.
+ *   seldom wants: there the plugin sets a limit per channel and ends the
+ *   channel that overruns it with conn_close(conn, 1), which drops what was
+ *   fed and is not read yet (section 8). conn_close(conn, 0) leaves that
+ *   with the server until its handler has read it or has ended, however
+ *   long that takes.
  * - What the server sends is bounded by the plugin: conn_pause_output(). The
  *   server's write timeout (wh_info.write_timeout_ms) runs meanwhile.
  * - What a plugin opens for the listener counts against the server's limits
@@ -269,12 +272,12 @@
  *   WH_END_ENGINE_STOPPED.
  * - When the attachment ends, every handle of it ends in the same step: its
  *   sockets are closed, its timers cancelled, its connections are lost to
- *   the server as by conn_close(). No completion and no other call follows
- *   for any of them. Then the tasks of post() that did not run are called
- *   with WH_POST_DROPPED, then on_end(). Bytes the plugin kept for the host
- *   (tcp_writev) are free when on_end() is entered; bytes the host kept for
- *   the plugin, where a function says it keeps any, are gone when on_end()
- *   returns.
+ *   the server as by conn_close(conn, 0). No completion and no other call
+ *   follows for any of them. Then the tasks of post() that did not run are
+ *   called with WH_POST_DROPPED, then on_end(). Bytes the plugin kept for
+ *   the host (tcp_writev) are free when on_end() is entered; bytes the host
+ *   kept for the plugin, where a function says it keeps any, are gone when
+ *   on_end() returns.
  * - In on_end() and in a dropped task the plugin frees its own state. Every
  *   host function that takes a wh_att returns WH_E_STOPPED there and from
  *   then on; release(), now_ns() and the crypto functions work as always.
@@ -366,11 +369,22 @@
  *   ended          conn_close(), or the       nothing
  *                  attachment ended
  *
- * - conn_close() is the one way for the plugin to end a connection, and it
- *   calls it exactly once per connection unless the attachment ends first.
- *   In `open` it means: the client is gone. The server reads what was fed,
- *   sends nothing more and counts the connection as lost. In `server closed`
- *   it means: the output is on the wire or given up.
+ * - conn_close(conn, reset) is the one way for the plugin to end a
+ *   connection, and it calls it exactly once per connection unless the
+ *   attachment ends first. The handle ends at once, in every state and
+ *   whatever `reset` is, and nothing is called for it afterwards. `reset`
+ *   is 0 or 1; any other value counts as 1.
+ * - In `open`, reset = 0: the client is gone. The server still reads what
+ *   was fed, sends nothing more and counts the connection as lost. What was
+ *   fed stays in memory until the server has read it, and when it does is
+ *   up to the handler of the request.
+ * - In `open`, reset = 1: the same, and what was fed and the server has not
+ *   read yet is dropped. Its memory is free when conn_close() returns, from
+ *   wherever it is called. A handler that reads the request body gets what
+ *   the server had read before (its own read-ahead, which its limits bound
+ *   whatever was fed) and then the error of a socket that was reset.
+ * - In `server closed`: the output is on the wire or given up. `reset` has
+ *   no effect there.
  * - on_conn_closed(reset = 0): the plugin sends what it holds for the
  *   channel, closes the channel as the FIN of a socket would, then
  *   conn_close(). reset = 1: it drops what it holds and resets the channel
@@ -676,7 +690,10 @@ typedef struct wh_connector_host {
    * client (handshake, key update, alert) and what the server's close still hands over: together at
    * most conn_output_max bytes. */
   int (*conn_pause_output)(wh_att* att, wh_conn conn, int paused) WH_NOEXCEPT;
-  int (*conn_close)(wh_att* att, wh_conn conn) WH_NOEXCEPT;
+  /* Ends the connection for the plugin, in every state. Before on_conn_closed(): the client is gone.
+   * reset 0: the server still reads what was fed. reset 1, and any other value: what the server has not
+   * read is dropped before the call returns. After on_conn_closed() `reset` has no effect. Section 8. */
+  int (*conn_close)(wh_att* att, wh_conn conn, int reset) WH_NOEXCEPT;
 
 } wh_connector_host;
 #define WH_CONNECTOR_HOST_SIZE_1_0 184u /* 16 + 21 functions */

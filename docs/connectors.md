@@ -73,12 +73,31 @@ the plugin closes the channel: with `reset` 0 as a socket is closed with a FIN, 
 everything the plugin still holds for the channel; with `reset` 1 as with an RST, dropping
 what it holds. `reset` 0 does not say that the answer is complete. That is told by the
 framing of HTTP, as on a socket, where a server that gives up a response half way also
-closes without a reset in most cases. The plugin calls `conn_close()` exactly once: when the
-output is on the tunnel's wire, or at any time before if the client is gone.
+closes without a reset in most cases.
+
+The plugin calls `conn_close(conn, reset)` exactly once per connection: when the output is on
+the tunnel's wire, or at any time before if the client is gone. Either way the handle ends
+with the call. Before `on_conn_closed()` it tells the server that the client is gone, and
+`reset` says what becomes of the input that the server has not read:
+
+- `reset` 0: the server still reads what was fed, and sends nothing more. What was fed stays
+  in memory until the server has read it, and when it does is up to the handler of the
+  request.
+- `reset` 1: what was fed and the server has not read yet is dropped, and its memory is free
+  when `conn_close()` returns, also when the plugin calls it from inside one of its own
+  functions. A handler that reads the request body gets what the server had read before and
+  then `ConnectionClosedError`, as on a socket that was reset. What the server had read
+  before is its own read-ahead, which `ServerLimits.body_high_water` and the flow control of
+  HTTP/2 bound, whatever was fed. Any value other than 0 counts as 1.
+
+After `on_conn_closed()` the value of `reset` changes nothing.
 
 Holding the client back is the plugin's duty, because only the plugin knows the tunnel's flow
 control. What is under way when the peer is told still arrives, so the plugin sets a limit
-per channel and closes the channel that overruns it. A connector with one stream per socket
+per channel and ends the channel that overruns it with `conn_close(conn, 1)`. `reset` 0 is
+the wrong answer to a channel that sent too much: the server would keep all of it until its
+handler has read it or has ended, and a client whose requests go to a handler that does not
+read could make the process grow without a bound. A connector with one stream per socket
 can do without: `tcp_pause_read()` stops the server from reading that socket, and TCP stops
 the peer. On a socket that carries several channels this stops all of them for the sake of
 one, and a paused socket hears nothing, not even a ping; a tunnel seldom wants that.

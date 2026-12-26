@@ -662,7 +662,7 @@ void case_boundary() {
     co.remote.family = WH_IPV4;
     CHECK_EQ(host->conn_open(q.att, &co, &c), WH_E_INVALID);
     CHECK_EQ(host->tcp_close(q.att, 0), WH_E_STALE);
-    CHECK_EQ(host->conn_close(q.att, 0), WH_E_STALE);
+    CHECK_EQ(host->conn_close(q.att, 0, 0), WH_E_STALE);
     CHECK_EQ(host->conn_feed(q.att, 5, nullptr, 0), WH_E_STALE);
     CHECK_EQ(host->conn_pause_output(q.att, 5, 2), WH_E_UNSUPPORTED);
     ran.set_value();

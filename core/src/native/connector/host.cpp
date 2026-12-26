@@ -1050,6 +1050,20 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
     }
   }
 
+  // The client is gone, and what was fed and is not read is dropped now. Never fails:
+  // without memory to tell the server in its own time, the connection ends hard.
+  void conn_reset(Conn& c) noexcept {
+    try {
+      c.t->peer_reset();
+      return;
+    } catch (const std::exception&) {
+    }
+    try {
+      c.t->abort();
+    } catch (const std::exception&) {
+    }
+  }
+
   int conn_feed(wh_conn conn, const uint8_t* data, size_t size) noexcept {
     auto it = conns.find(conn);
     if (it == conns.end() || it->second->lose) return WH_E_STALE;
@@ -1095,12 +1109,19 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
     }
   }
 
-  int conn_close(wh_conn conn) noexcept {
+  int conn_close(wh_conn conn, bool reset) noexcept {
     auto it = conns.find(conn);
     if (it == conns.end() || it->second->lose) return WH_E_STALE;
     const std::shared_ptr<Conn> c = it->second;
     --open_conns;
     c->counted = {};
+    if (reset && !c->server_closed) {
+      // Nothing that waits is read any more, and its memory is free when this returns, also
+      // inside an on_conn_* function. The transport only takes note here; what it completes for
+      // the server runs in tasks of the loop. The rest is what reset 0 does.
+      std::string().swap(c->pending);
+      if (!io->stopped()) conn_reset(*c);
+    }
     if (conn_depth || !c->pending.empty()) {
       // The handle has ended for the plugin; the loop feeds what waits and loses the connection.
       c->lose = true;
@@ -1115,7 +1136,8 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
     return WH_OK;
   }
 
-  // The client is gone: the server reads what was fed and sends nothing more. Not after its own close.
+  // The client is gone: the server reads what was fed (after conn_reset(): nothing) and sends nothing
+  // more. Not after its own close.
   void conn_lose(const std::shared_ptr<Conn>& c) noexcept {
     c->ended = true;
     conns.erase(c->id);
@@ -1431,10 +1453,10 @@ int host_conn_pause_output(wh_att* att, wh_conn conn, int paused) noexcept {
   return att->conn_pause_output(conn, paused == 1);
 }
 
-int host_conn_close(wh_att* att, wh_conn conn) noexcept {
+int host_conn_close(wh_att* att, wh_conn conn, int reset) noexcept {
   if (!att) return WH_E_INVALID;
   if (int e = att->check_io()) return e;
-  return att->conn_close(conn);
+  return att->conn_close(conn, reset != 0);  // a value this version does not know still ends the handle
 }
 
 constexpr wh_connector_host kHost = {

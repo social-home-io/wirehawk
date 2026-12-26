@@ -172,8 +172,8 @@ int conn_feed(wh_att* att, wh_conn conn, const uint8_t* data, size_t size) noexc
 int conn_pause_output(wh_att* att, wh_conn conn, int paused) noexcept {
   return call([&] { return host()->conn_pause_output(att, conn, paused); });
 }
-int conn_close(wh_att* att, wh_conn conn) noexcept {
-  return call([&] { return host()->conn_close(att, conn); });
+int conn_close(wh_att* att, wh_conn conn, int reset) noexcept {
+  return call([&] { return host()->conn_close(att, conn, reset); });
 }
 
 }  // namespace

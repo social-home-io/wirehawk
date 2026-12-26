@@ -862,7 +862,7 @@ void test_handles_and_threads() {
     CHECK_EQ(host->conn_open(p.att, &open, &made), expect == WH_E_STALE ? WH_E_INVALID : expect);
     CHECK_EQ(host->conn_feed(p.att, 7, &byte, 1), expect);
     CHECK_EQ(host->conn_pause_output(p.att, 7, 0), expect);
-    CHECK_EQ(host->conn_close(p.att, 7), expect);
+    CHECK_EQ(host->conn_close(p.att, 7, 0), expect);
     CHECK(sock == 99 && made == 98);
   };
   all(WH_E_THREAD);
@@ -871,7 +871,7 @@ void test_handles_and_threads() {
     all(WH_E_STALE);
     for (wh_sock n : {wh_sock{0}, wh_sock{1}, ~wh_sock{0}}) {
       CHECK_EQ(host->tcp_close(p.att, n), WH_E_STALE);
-      CHECK_EQ(host->conn_close(p.att, n), WH_E_STALE);
+      CHECK_EQ(host->conn_close(p.att, n, 0), WH_E_STALE);
     }
     // Arguments come before the handle.
     CHECK_EQ(host->tcp_writev(p.att, 7, &iov, 0), WH_E_INVALID);
@@ -1755,7 +1755,7 @@ void test_tcp_echo() {
     CHECK_EQ(host->tcp_pause_read(p.att, sock, 2), WH_E_UNSUPPORTED);
     CHECK_EQ(host->tcp_pause_read(p.att, sock, 0), WH_OK);  // the state it has
     // A handle of the other kind is none of this kind.
-    CHECK_EQ(host->conn_close(p.att, sock), WH_E_STALE);
+    CHECK_EQ(host->conn_close(p.att, sock, 0), WH_E_STALE);
     CHECK_EQ(host->conn_feed(p.att, sock, reinterpret_cast<const uint8_t*>("x"), 1), WH_E_STALE);
   }));
   // A second write, of more than one piece of the kernel's buffer, arrives whole and in order.
@@ -2151,8 +2151,8 @@ void test_conn_serves_requests() {
     CHECK_EQ(p.feed(c, kGet), WH_OK);
     CHECK_EQ(p.pause_output(c, 1), WH_OK);
     CHECK_EQ(p.pause_output(c, 0), WH_OK);
-    CHECK_EQ(host->conn_close(p.att, c), WH_OK);
-    CHECK_EQ(host->conn_close(p.att, c), WH_E_STALE);
+    CHECK_EQ(host->conn_close(p.att, c, 0), WH_OK);
+    CHECK_EQ(host->conn_close(p.att, c, 0), WH_E_STALE);
     CHECK_EQ(p.feed(c, kGet), WH_E_STALE);
     CHECK_EQ(p.pause_output(c, 1), WH_E_STALE);
     CHECK_EQ(host->tcp_close(p.att, c), WH_E_STALE);
@@ -2211,7 +2211,7 @@ void test_conn_is_refused() {
     for (const char* ip : {"126.255.255.255", "128.0.0.0", "::2", "::ffff:128.0.0.1"}) {
       const wh_conn c = p.open(9, &rc, ip);
       CHECK_EQ(rc, WH_OK);
-      CHECK_EQ(host->conn_close(p.att, c), WH_OK);
+      CHECK_EQ(host->conn_close(p.att, c, 0), WH_OK);
     }
     // The server's limit per client.
     first = p.open(1, &rc);
@@ -2222,7 +2222,7 @@ void test_conn_is_refused() {
     CHECK_EQ(rc, WH_E_LIMIT);
     const wh_conn other = p.open(3, &rc, "203.0.113.8");
     CHECK_EQ(rc, WH_OK);
-    CHECK_EQ(host->conn_close(p.att, other), WH_OK);
+    CHECK_EQ(host->conn_close(p.att, other, 0), WH_OK);
     // What is no address at all.
     wh_conn_open o{};
     o.size = WH_CONN_OPEN_SIZE_1_0;
@@ -2236,7 +2236,7 @@ void test_conn_is_refused() {
     CHECK_EQ(c, untouched);
   }));
   // The client is gone (conn_close() of an open connection): its place is free again.
-  CHECK(p.on_io([&] { CHECK_EQ(host->conn_close(p.att, first), WH_OK); }));
+  CHECK(p.on_io([&] { CHECK_EQ(host->conn_close(p.att, first, 0), WH_OK); }));
   int rc = -1;
   wh_conn next = 0;
   CHECK(wait_for([&] {
@@ -2252,7 +2252,7 @@ void test_conn_is_refused() {
   CHECK(p.on_io([&] {
     CHECK_EQ(p.open(5, &rc), 0u);
     CHECK_EQ(rc, WH_E_LIMIT);
-    CHECK_EQ(host->conn_close(p.att, next), WH_OK);
+    CHECK_EQ(host->conn_close(p.att, next, 0), WH_OK);
     CHECK(p.open(6, &rc) != 0);  // at once: the place went with the call
     CHECK_EQ(rc, WH_OK);
   }));
@@ -2284,8 +2284,8 @@ void test_conn_calls_from_inside() {
   };
   p.in_conn_closed = [&](wh_conn c, uint64_t user, int) {
     if (user != 1) return;
-    closed = host->conn_close(p.att, c);
-    closed_again = host->conn_close(p.att, c);
+    closed = host->conn_close(p.att, c, 0);
+    closed_again = host->conn_close(p.att, c, 0);
   };
   CHECK_EQ(p.attach(f.target()), WH_OK);
   CHECK(p.wait_started());
@@ -2380,7 +2380,7 @@ void test_conn_input_is_bounded() {
   // The server gives the request up: the connection is reset, and the handle is the plugin's to end.
   held.drop();
   CHECK(wait_for([&] { return p.count("conn_closed:1:") == 1; }));
-  CHECK(p.on_io([&] { CHECK_EQ(host->conn_close(p.att, c), WH_OK); }));
+  CHECK(p.on_io([&] { CHECK_EQ(host->conn_close(p.att, c, 0), WH_OK); }));
   CHECK(wait_for([&] { return f.srv.server->core()->connection_count(f.id) == 0; }));
   host->release(p.att);
   CHECK(p.wait_ended());
@@ -2409,9 +2409,272 @@ void test_conn_reset() {
   CHECK(p.output(2).find("part;") != std::string::npos);
   CHECK(p.output(2).find("\r\n0\r\n") == std::string::npos);  // no last chunk
   CHECK(p.on_io([&] {
-    CHECK_EQ(host->conn_close(p.att, old), WH_OK);
-    CHECK_EQ(host->conn_close(p.att, chunked), WH_OK);
+    CHECK_EQ(host->conn_close(p.att, old, 0), WH_OK);
+    CHECK_EQ(host->conn_close(p.att, chunked, 0), WH_OK);
   }));
+  host->release(p.att);
+  CHECK(p.wait_ended());
+  p.check_whole(p.posts.load());
+}
+
+// What a handler got of a request body, read to its end.
+struct BodyRead {
+  std::string data;
+  Error error;  // none: the whole body
+};
+BodyRead read_all(const std::shared_ptr<Exchange>& ex) {
+  auto got = std::make_shared<BodyRead>();
+  auto done = std::make_shared<std::promise<void>>();
+  auto step = std::make_shared<std::function<void()>>();
+  *step = [ex, got, done, weak = std::weak_ptr<std::function<void()>>(step)] {
+    ex->read_body([got, done, next = weak.lock()](Payload chunk, bool eof, Error err) {
+      got->data.append(chunk.data, chunk.size);
+      if (err) got->error = std::move(err);
+      if (err || eof || !next) return done->set_value();
+      (*next)();
+    });
+  };
+  (*step)();
+  BodyRead out;
+  if (done->get_future().wait_for(std::chrono::seconds(20)) != std::future_status::ready) {
+    out.error = Error::make(ErrorKind::timeout, "the test's read did not end");
+    return out;
+  }
+  out = *got;
+  return out;
+}
+
+std::string post_head(const char* target, size_t length) {
+  return std::string("POST ") + target + " HTTP/1.1\r\nHost: x\r\nContent-Length: " + std::to_string(length) + "\r\n\r\n";
+}
+
+// conn_close(conn, reset) of an open connection whose handler does not read. reset 0: all that was
+// fed stays for the handler. reset 1, and any value that is not 0: what the server has not read is
+// dropped, and its memory is free when the call returns, while the handler still holds the request.
+void test_conn_close_reset() {
+  ServerConfig cfg;
+  cfg.limits.max_body_size = 1 << 30;
+  Held held;
+  Fixture f(2, cfg, who(&held));
+  Plugin p;
+  p.with_conn = true;
+  CHECK_EQ(p.attach(f.target()), WH_OK);
+  CHECK(p.wait_started());
+  const size_t read_ahead = cfg.limits.body_high_water + 256 * 1024;  // what the server may have taken, at most
+  CHECK(kBig.size() >= read_ahead + 2 * 1024 * 1024);
+  uint64_t user = 0;
+  for (int reset : {0, 1, 2, -1}) {
+    ++user;
+    const std::string at = std::to_string(user);
+    wh_conn c = 0;
+    CHECK(p.on_io([&] {
+      c = p.open(user, nullptr, ("203.0.113." + std::to_string(30 + user)).c_str());
+      CHECK_EQ(p.feed(c, post_head("/hold", kBig.size())), WH_OK);
+    }));
+    CHECK(wait_for([&] { return held.size() == 1; }));
+    // The whole body, in pieces. The server stops reading it and says so; it is taken all the same.
+    for (size_t off = 0; off < kBig.size(); off += 256 * 1024)
+      CHECK(p.on_io([&] { CHECK_EQ(p.feed(c, std::string_view(kBig).substr(off, 256 * 1024)), WH_OK); }));
+    CHECK(wait_for([&] { return p.count("wanted:" + at + ":0") == 1; }));
+    std::this_thread::sleep_for(Ms(50));  // the server has read what it reads without the handler
+    long long before = 0, after = 0;
+    CHECK(p.on_io([&] {
+      before = g_live_bytes.load();
+      CHECK_EQ(host->conn_close(p.att, c, reset), WH_OK);
+      after = g_live_bytes.load();
+      CHECK_EQ(host->conn_close(p.att, c, reset), WH_E_STALE);  // whatever the value: the handle has ended
+      CHECK_EQ(p.feed(c, "more"), WH_E_STALE);
+    }));
+    const long long freed = before - after;
+    if (reset) {
+      // Free when the call returns, and the handler has not moved.
+      CHECK(freed >= static_cast<long long>(kBig.size() - read_ahead));
+    } else {
+      CHECK(freed < 64 * 1024);
+    }
+    CHECK_EQ(held.size(), 1u);
+    std::shared_ptr<Exchange> ex;
+    {
+      std::lock_guard lk(held.mu);
+      ex = held.exchanges.at(0);
+    }
+    const BodyRead got = read_all(ex);
+    if (reset) {
+      // What the server had read before, then the error of a socket that was reset.
+      CHECK(got.error.kind == ErrorKind::closed);
+      CHECK(got.data.size() <= read_ahead);
+      CHECK(got.data == kBig.substr(0, got.data.size()));
+    } else {
+      CHECK(!got.error);
+      CHECK(got.data == kBig);
+    }
+    ex.reset();
+    held.drop();
+    CHECK(wait_for([&] { return f.srv.server->core()->connection_count(f.id) == 0; }));
+    CHECK_EQ(p.count("conn_closed:"), 0);  // the handle had ended: nothing is said of the server's close
+    CHECK_EQ(p.outputs.load(), 0);
+  }
+  host->release(p.att);
+  CHECK(p.wait_ended());
+  p.check_whole(p.posts.load());
+}
+
+// reset 1 from inside the functions of the connection: the memory is free when conn_close() returns
+// there too, also what the host kept of a conn_feed() from inside. And after on_conn_closed(), where
+// it changes nothing.
+void test_conn_close_reset_from_inside() {
+  ServerConfig cfg;
+  cfg.limits.max_body_size = 1 << 30;
+  Held held;
+  Fixture f(2, cfg, who(&held));
+  Plugin p;
+  p.with_conn = true;
+  std::atomic<long long> freed_in_wanted{-1}, freed_in_output{-1};
+  std::atomic<int> rc_in_wanted{-1}, rc_in_output{-1}, rc_in_closed{-1}, fed_in_output{-1};
+  p.in_wanted = [&](wh_conn c, uint64_t user, int wanted) {
+    if (user != 1 || wanted) return;
+    const long long before = g_live_bytes.load();
+    rc_in_wanted = host->conn_close(p.att, c, 1);
+    freed_in_wanted = before - g_live_bytes.load();
+  };
+  p.in_output = [&](wh_conn c, uint64_t user, const uint8_t*, size_t) {
+    if (user != 2 || rc_in_output.load() != -1) return;
+    fed_in_output = p.feed(c, std::string_view(kBig).substr(0, 2 * 1024 * 1024));  // kept: this is inside
+    const long long before = g_live_bytes.load();
+    rc_in_output = host->conn_close(p.att, c, 1);
+    freed_in_output = before - g_live_bytes.load();
+  };
+  p.in_conn_closed = [&](wh_conn c, uint64_t user, int) {
+    if (user == 3) rc_in_closed = host->conn_close(p.att, c, 1);
+  };
+  CHECK_EQ(p.attach(f.target()), WH_OK);
+  CHECK(p.wait_started());
+  // 1: one call feeds far more than the server takes, and the host says "enough" from inside it.
+  wh_conn one = 0;
+  CHECK(p.on_io([&] {
+    one = p.open(1);
+    CHECK_EQ(p.feed(one, post_head("/hold", kBig.size())), WH_OK);
+  }));
+  CHECK(wait_for([&] { return held.size() == 1; }));
+  CHECK(p.on_io([&] {
+    CHECK_EQ(p.feed(one, kBig), WH_OK);
+    CHECK_EQ(p.feed(one, "more"), WH_E_STALE);  // closed from inside that call
+  }));
+  CHECK_EQ(rc_in_wanted.load(), WH_OK);
+  CHECK(freed_in_wanted.load() >= 2 * 1024 * 1024);
+  std::shared_ptr<Exchange> ex;
+  {
+    std::lock_guard lk(held.mu);
+    ex = held.exchanges.at(0);
+  }
+  const BodyRead got = read_all(ex);
+  CHECK(got.error.kind == ErrorKind::closed);
+  CHECK(got.data.size() < kBig.size() - 2 * 1024 * 1024);
+  ex.reset();
+  held.drop();
+  // 2: an answer comes, and from inside on_conn_output() the plugin feeds and resets.
+  CHECK(p.on_io([&] { CHECK_EQ(p.feed(p.open(2, nullptr, "203.0.113.32"), kGet), WH_OK); }));
+  CHECK(wait_for([&] { return rc_in_output.load() != -1; }));
+  CHECK_EQ(fed_in_output.load(), WH_OK);
+  CHECK_EQ(rc_in_output.load(), WH_OK);
+  CHECK(freed_in_output.load() >= 2 * 1024 * 1024 - 64 * 1024);  // but for what other threads took meanwhile
+  // 3: the server closed first. reset 1 is then what reset 0 is: the answer was handed over whole.
+  CHECK(p.on_io([&] { CHECK_EQ(p.feed(p.open(3, nullptr, "203.0.113.33"), kLast), WH_OK); }));
+  CHECK(p.wait_event("conn_closed:3:0"));
+  CHECK(wait_for([&] { return rc_in_closed.load() != -1; }));
+  CHECK_EQ(rc_in_closed.load(), WH_OK);
+  CHECK(p.output(3).find("peer=203.0.113.33") != std::string::npos);
+  // 4: the same from outside, after the function has returned.
+  wh_conn four = 0;
+  CHECK(p.on_io([&] {
+    four = p.open(4, nullptr, "203.0.113.34");
+    CHECK_EQ(p.feed(four, kLast), WH_OK);
+  }));
+  CHECK(p.wait_event("conn_closed:4:0"));
+  CHECK(p.on_io([&] {
+    CHECK_EQ(host->conn_close(p.att, four, 1), WH_OK);
+    CHECK_EQ(host->conn_close(p.att, four, 1), WH_E_STALE);
+  }));
+  CHECK(p.output(4).find("peer=203.0.113.34") != std::string::npos);
+  CHECK(wait_for([&] { return f.srv.server->core()->connection_count(f.id) == 0; }));
+  CHECK_EQ(p.count("conn_closed:"), 2);  // 3 and 4: the two that the server closed
+  CHECK_EQ(p.conn_nested.load(), 0);
+  host->release(p.att);
+  CHECK(p.wait_ended());
+  p.check_whole(p.posts.load());
+}
+
+// A handler that waits for the body when the client goes: it gets from conn_close(conn, reset) what
+// it gets from a socket that was closed (0) or reset (1) at the same point.
+void test_conn_close_is_what_a_socket_does() {
+  struct Results {
+    std::mutex mu;
+    std::map<std::string, BodyRead> by_target;
+    std::atomic<int> waiting{0};
+  } results;
+  Fixture f(2, {}, [&results](std::shared_ptr<Exchange> ex) {
+    ++results.waiting;
+    std::thread([&results, ex] {
+      BodyRead got = read_all(ex);
+      {
+        std::lock_guard lk(results.mu);
+        results.by_target[ex->head.target] = std::move(got);
+      }
+      ex->abort();
+    }).detach();
+  });
+  Plugin p;
+  p.with_conn = true;
+  CHECK_EQ(p.attach(f.target()), WH_OK);
+  CHECK(p.wait_started());
+  const std::string part(100, 'p');
+  auto result = [&](const std::string& target) {
+    BodyRead out;
+    CHECK(wait_for([&] {
+      std::lock_guard lk(results.mu);
+      return results.by_target.count(target) == 1;
+    }));
+    std::lock_guard lk(results.mu);
+    out = results.by_target[target];
+    return out;
+  };
+  uint64_t user = 0;
+  for (int reset : {0, 1}) {
+    const std::string name = reset ? "reset" : "closed";
+    // Through the byte entry.
+    wh_conn c = 0;
+    const int waiting = results.waiting.load();
+    CHECK(p.on_io([&] {
+      c = p.open(++user, nullptr, reset ? "203.0.113.41" : "203.0.113.40");
+      CHECK_EQ(p.feed(c, post_head(("/conn-" + name).c_str(), 1000000) + part), WH_OK);
+    }));
+    CHECK(wait_for([&] { return results.waiting.load() == waiting + 1; }));
+    std::this_thread::sleep_for(Ms(100));  // the reader has what came and waits for more
+    CHECK(p.on_io([&] { CHECK_EQ(host->conn_close(p.att, c, reset), WH_OK); }));
+    // A socket of the same server.
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    to.sin_port = htons(f.srv.port);
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK_EQ(::connect(fd, reinterpret_cast<const sockaddr*>(&to), sizeof(to)), 0);
+    const std::string request = post_head(("/socket-" + name).c_str(), 1000000) + part;
+    CHECK_EQ(::send(fd, request.data(), request.size(), MSG_NOSIGNAL), static_cast<ssize_t>(request.size()));
+    CHECK(wait_for([&] { return results.waiting.load() == waiting + 2; }));
+    std::this_thread::sleep_for(Ms(100));
+    if (reset) {
+      linger l{1, 0};
+      ::setsockopt(fd, SOL_SOCKET, SO_LINGER, &l, sizeof(l));
+    }
+    ::close(fd);
+    const BodyRead of_conn = result("/conn-" + name), of_socket = result("/socket-" + name);
+    CHECK(of_socket.error.kind == ErrorKind::closed);
+    CHECK(of_conn.error.kind == of_socket.error.kind);
+    CHECK_EQ(of_conn.error.message, of_socket.error.message);
+    CHECK_EQ(of_conn.data, of_socket.data);
+    CHECK_EQ(of_conn.data, part);
+  }
+  CHECK(wait_for([&] { return f.srv.server->connection_count() == 0; }));
   host->release(p.att);
   CHECK(p.wait_ended());
   p.check_whole(p.posts.load());
@@ -2431,12 +2694,12 @@ void test_conn_close_while_open() {
     CHECK_EQ(p.feed(c, "GET /hold HTTP/1.1\r\nHost: x\r\n\r\n"), WH_OK);
   }));
   CHECK(wait_for([&] { return held.size() == 1; }));
-  CHECK(p.on_io([&] { CHECK_EQ(host->conn_close(p.att, c), WH_OK); }));
+  CHECK(p.on_io([&] { CHECK_EQ(host->conn_close(p.att, c, 0), WH_OK); }));
   // What was fed before the close is still read by the server: fed and closed in one go.
   CHECK(p.on_io([&] {
     const wh_conn d = p.open(2, nullptr, "203.0.113.20");
     CHECK_EQ(p.feed(d, "GET /hold HTTP/1.1\r\nHost: x\r\n\r\n"), WH_OK);
-    CHECK_EQ(host->conn_close(p.att, d), WH_OK);
+    CHECK_EQ(host->conn_close(p.att, d, 0), WH_OK);
   }));
   CHECK(wait_for([&] { return held.size() == 2; }));
   held.drop();
@@ -2480,14 +2743,14 @@ void test_drain_with_connections() {
     CHECK(!closed.ready(0));
     int rc = -1;
     CHECK(p.on_io([&] {
-      CHECK_EQ(host->conn_close(p.att, a), WH_OK);
+      CHECK_EQ(host->conn_close(p.att, a, 0), WH_OK);
       p.open(9, &rc);
     }));
     CHECK_EQ(rc, WH_E_LISTENER_CLOSED);
     std::this_thread::sleep_for(Ms(50));
     CHECK_EQ(p.ends.load(), 0);  // one is left
     // The last one, from inside a task: the task ends, then the attachment.
-    CHECK(p.on_io([&] { CHECK_EQ(host->conn_close(p.att, b), WH_OK); }));
+    CHECK(p.on_io([&] { CHECK_EQ(host->conn_close(p.att, b, 0), WH_OK); }));
     CHECK(p.wait_ended());
     CHECK(closed.ready());
     CHECK_EQ(p.reason.load(), WH_END_LISTENER_CLOSED);
@@ -2538,7 +2801,7 @@ void test_end_with_handles_open() {
       detached = host->detach(p.att);
       // Every handle has ended with that.
       after_feed = p.feed(c, kGet);
-      after_close = host->conn_close(p.att, idle);
+      after_close = host->conn_close(p.att, idle, 0);
       after_tcp = host->tcp_close(p.att, sock);
       int rc = 0;
       p.open(5, &rc);
@@ -2683,7 +2946,7 @@ void test_handles_out_of_memory() {
       hit = t_fail_in == 0;
       t_fail_in = 0;
       if (rc == WH_OK)
-        CHECK_EQ(host->conn_close(p.att, c), WH_OK);
+        CHECK_EQ(host->conn_close(p.att, c, 0), WH_OK);
       else
         CHECK_EQ(c, untouched);
     }));
@@ -2724,7 +2987,7 @@ void test_handles_out_of_memory() {
     CHECK(wait_for([&] { return p.count(closed) == 1; }));
     CHECK_EQ(fed.load(), WH_OK);
     resets += p.count(closed + "1");
-    CHECK(p.on_io([&] { CHECK_EQ(host->conn_close(p.att, c), WH_OK); }));
+    CHECK(p.on_io([&] { CHECK_EQ(host->conn_close(p.att, c, 0), WH_OK); }));
     if (!hit.load()) break;
   }
   CHECK(resets >= 1);
@@ -2763,7 +3026,7 @@ void test_feed_out_of_memory() {
     CHECK(wait_for([&] { return p.count(closed) == 1 || p.output(user).find("peer=") != std::string::npos; }));
     if (!hit) CHECK(p.output(user).find("peer=198.18.2.") != std::string::npos);
     resets += p.count(closed + "1");
-    CHECK(p.on_io([&] { CHECK_EQ(host->conn_close(p.att, c), WH_OK); }));
+    CHECK(p.on_io([&] { CHECK_EQ(host->conn_close(p.att, c, 0), WH_OK); }));
     if (!hit) break;
     ++failed;
   }
@@ -2853,9 +3116,9 @@ void test_ends_out_of_memory() {
       bool hit = false;
       CHECK(w.p.on_io([&] {
         t_fail_in = n;
-        rc = host->conn_close(w.p.att, c);
+        rc = host->conn_close(w.p.att, c, 0);
         hit = std::exchange(t_fail_in, 0) == 0;
-        again = host->conn_close(w.p.att, c);
+        again = host->conn_close(w.p.att, c, 0);
       }));
       CHECK_EQ(rc, WH_OK);
       CHECK_EQ(again, WH_E_STALE);
@@ -2911,7 +3174,7 @@ void test_ends_out_of_memory() {
           ++whole;
         }
       }
-      CHECK(w.p.on_io([&] { CHECK_EQ(host->conn_close(w.p.att, c), WH_OK); }));
+      CHECK(w.p.on_io([&] { CHECK_EQ(host->conn_close(w.p.att, c, 0), WH_OK); }));
       failed += hit;
       if (!hit) break;
     }
@@ -2995,7 +3258,7 @@ void test_fork_child_with_handles() {
     bad += host->conn_open(p.att, &o, &opened) != WH_E_STOPPED || opened != 4711;
     bad += host->conn_feed(p.att, idle, reinterpret_cast<const uint8_t*>("GET"), 3) != WH_E_STOPPED;
     bad += host->conn_pause_output(p.att, busy, 1) != WH_E_STOPPED;
-    bad += host->conn_close(p.att, busy) != WH_E_STOPPED;
+    bad += host->conn_close(p.att, busy, 0) != WH_E_STOPPED;
     bad += host->detach(p.att) != WH_E_STOPPED;
     host->release(p.att);
     f.listener.reset();
@@ -3020,8 +3283,8 @@ void test_fork_child_with_handles() {
   held.drop();
   CHECK(wait_for([&] { return p.count("conn_closed:3:") == 1; }));
   CHECK(p.on_io([&] {
-    CHECK_EQ(host->conn_close(p.att, idle), WH_OK);
-    CHECK_EQ(host->conn_close(p.att, busy), WH_OK);
+    CHECK_EQ(host->conn_close(p.att, idle, 0), WH_OK);
+    CHECK_EQ(host->conn_close(p.att, busy, 0), WH_OK);
     CHECK_EQ(host->tcp_close(p.att, sock), WH_OK);
   }));
   CHECK(Listen::gone(conn));
@@ -3195,6 +3458,9 @@ int main(int argc, char** argv) {
   RUN(conn_input_is_bounded);
   RUN(conn_reset);
   RUN(conn_close_while_open);
+  RUN(conn_close_reset);
+  RUN(conn_close_reset_from_inside);
+  RUN(conn_close_is_what_a_socket_does);
   RUN(drain_with_connections);
   RUN(end_with_handles_open);
   RUN(handles_out_of_memory);

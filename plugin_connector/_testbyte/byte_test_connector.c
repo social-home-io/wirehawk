@@ -75,10 +75,12 @@ static stream* by_conn(connector* c, wh_conn conn, uint64_t user) {
 }
 
 /* Ends a stream from this side. Rule: tcp_close() and conn_close() end their handles at once and nothing
- * is called for either afterwards, so the slot and its buffer can go here. */
-static void drop(connector* c, stream* s) {
+ * is called for either afterwards, so the slot and its buffer can go here. `reset` is what becomes of
+ * the input of an open connection that the server has not read: 0, it is still read (the client sent a
+ * request and closed); 1, it is dropped (the stream broke, or holds more than this side allows). */
+static void drop(connector* c, stream* s, int reset) {
   if (s->sock != 0) c->host->tcp_close(c->att, s->sock);
-  if (s->conn != 0) c->host->conn_close(c->att, s->conn);
+  if (s->conn != 0) c->host->conn_close(c->att, s->conn, reset);
   free(s->out);
   memset(s, 0, sizeof *s);
 }
@@ -88,7 +90,7 @@ static void write_out(connector* c, stream* s) {
   iov.data = s->out;
   iov.size = s->flight;
   /* Rule: the bytes stay valid and unchanged until on_tcp_written() or this side's tcp_close(). */
-  if (c->host->tcp_writev(c->att, s->sock, &iov, 1) != WH_OK) drop(c, s);
+  if (c->host->tcp_writev(c->att, s->sock, &iov, 1) != WH_OK) drop(c, s, 1);
 }
 
 static void on_start(void* ctx, wh_att* att) {
@@ -118,7 +120,7 @@ static void on_tcp_connected(void* ctx, wh_sock sock, uint64_t user, int error, 
   if (s == NULL) return;
   if (error != WH_OK) { /* Rule: the handle has ended already */
     s->sock = 0;
-    drop(c, s);
+    drop(c, s, 0);
     return;
   }
   memset(&args, 0, sizeof args);
@@ -129,7 +131,7 @@ static void on_tcp_connected(void* ctx, wh_sock sock, uint64_t user, int error, 
   rc = c->host->conn_open(c->att, &args, &s->conn);
   atomic_store(&c->seen->value[BYTE_TEST_LAST_OPEN], rc);
   if (rc != WH_OK) {
-    drop(c, s);
+    drop(c, s, 0);
     return;
   }
   atomic_fetch_add(&c->seen->value[BYTE_TEST_OPENED], 1);
@@ -159,7 +161,7 @@ static void on_conn_output(void* ctx, wh_conn conn, uint64_t user, const uint8_t
   /* Rule: valid during the call only, so this copies; one call hands over at most conn_output_max, and
    * while paused at most conn_output_max more comes in all. The buffer holds twice that. */
   if (s->flight + s->queued + size > 2u * (size_t)c->info.conn_output_max) {
-    drop(c, s);
+    drop(c, s, 1);
     return;
   }
   memcpy(s->out + s->flight + s->queued, data, size);
@@ -183,7 +185,7 @@ static void on_tcp_written(void* ctx, wh_sock sock, uint64_t user, int error) {
   if (s->flight != 0) {
     write_out(c, s);
   } else if (s->server_closed) {
-    drop(c, s); /* Rule: conn_close() after on_conn_closed() says the output is on the wire */
+    drop(c, s, 0); /* Rule: conn_close() after on_conn_closed() says the output is on the wire */
   } else {
     /* Rule: paused 0 may call on_conn_output() before it returns; this function is no on_conn_* one. */
     c->host->conn_pause_output(c->att, s->conn, 0);
@@ -193,10 +195,13 @@ static void on_tcp_written(void* ctx, wh_sock sock, uint64_t user, int error) {
 static void on_tcp_closed(void* ctx, wh_sock sock, uint64_t user, int error, int detail) {
   connector* c = (connector*)ctx;
   stream* s = by_sock(c, sock, user);
-  (void)error, (void)detail;
+  (void)detail;
   if (s == NULL) return;
   s->sock = 0; /* Rule: the handle has ended */
-  drop(c, s);  /* Rule: conn_close() before on_conn_closed() says the client is gone */
+  /* Rule: conn_close() before on_conn_closed() says the client is gone, and how: one that closed
+   * (WH_E_EOF) has sent all it meant to, and the server reads it; after a reset or another failure
+   * (WH_E_IO) what waits unread is of no use, and reset 1 frees it at once. */
+  drop(c, s, error == WH_E_EOF ? 0 : 1);
 }
 
 static void on_conn_closed(void* ctx, wh_conn conn, uint64_t user, int reset) {
@@ -205,7 +210,7 @@ static void on_conn_closed(void* ctx, wh_conn conn, uint64_t user, int reset) {
   if (s == NULL) return;
   s->server_closed = 1;
   /* reset 1: drop what is held. Otherwise the socket closes when the last write is done. */
-  if (reset || s->flight == 0) drop(c, s);
+  if (reset || s->flight == 0) drop(c, s, 0); /* Rule: after on_conn_closed() `reset` has no effect */
 }
 
 static const wh_connector_plugin plugin_table = {

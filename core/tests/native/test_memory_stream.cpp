@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "net/deadline.hpp"
+#include "test_alloc_fail.hpp"
 #include "test_h2_common.hpp"
 
 using namespace wh;
@@ -930,6 +931,321 @@ void test_reset(bool manual, bool tls) {
   rig.srv->stop(0);
 }
 
+// ---- The peer resets the connection (peer_reset()), next to the peer that closes it (lost()).
+
+// The TLS library's memory, counted with that of operator new (g_live_bytes).
+void* counted_malloc(size_t n, const char*, int) {
+  void* p = std::malloc(n ? n : 1);
+  if (p) g_live_bytes.fetch_add(static_cast<long long>(block_size(p)), std::memory_order_relaxed);
+  return p;
+}
+void counted_free(void* p, const char*, int) {
+  if (p) g_live_bytes.fetch_sub(static_cast<long long>(block_size(p)), std::memory_order_relaxed);
+  std::free(p);
+}
+void* counted_realloc(void* p, size_t n, const char*, int) {
+  if (!p) return counted_malloc(n, nullptr, 0);
+  if (!n) {
+    counted_free(p, nullptr, 0);
+    return nullptr;
+  }
+  const size_t old = block_size(p);
+  void* q = std::realloc(p, n);
+  if (q) g_live_bytes.fetch_add(static_cast<long long>(block_size(q)) - static_cast<long long>(old), std::memory_order_relaxed);
+  return q;
+}
+
+struct BodyRead {
+  std::string data;
+  Error error;  // none: the whole body
+  bool done = false;
+};
+// Reads the request body to its end, on whatever thread serves the connection.
+BodyRead read_all(Rig& rig, const std::shared_ptr<Exchange>& ex) {
+  struct State {
+    std::mutex mu;
+    BodyRead got;
+  };
+  auto st = std::make_shared<State>();
+  auto step = std::make_shared<std::function<void()>>();
+  *step = [ex, st, weak = std::weak_ptr<std::function<void()>>(step)] {
+    ex->read_body([st, next = weak.lock()](Payload chunk, bool eof, Error err) {
+      std::unique_lock lk(st->mu);
+      st->got.data.append(chunk.data, chunk.size);
+      if (err) st->got.error = std::move(err);
+      if (err || eof || !next) {
+        st->got.done = true;
+        return;
+      }
+      lk.unlock();
+      (*next)();
+    });
+  };
+  (*step)();
+  CHECK(rig.wait([&] {
+    std::lock_guard lk(st->mu);
+    return st->got.done;
+  }, 20000));
+  std::lock_guard lk(st->mu);
+  return st->got;
+}
+
+// A handler that does not read, and a whole body behind it. A peer that closed leaves all of it
+// for the handler. A peer that reset takes with it what the connection has not read: the memory is
+// free when peer_reset() returns, and the handler gets what was read before, then the error.
+void test_peer_goes_with_input_unread(bool manual, bool tls, bool reset) {
+  TempCert cert;
+  ServerConfig cfg;
+  cfg.limits.max_body_size = 1 << 30;
+  Held held;
+  Rig rig(manual, [&](std::shared_ptr<Exchange> ex) { held.take(std::move(ex)); }, tls ? server_tls(cert) : nullptr, cfg);
+  const size_t read_ahead = cfg.limits.body_high_water + 256 * 1024;  // what the server may have taken, at most
+  {
+    Conn c(rig);
+    if (tls) CHECK(c.start_tls());
+    c.send("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: " + std::to_string(kBig.size()) + "\r\n\r\n");
+    CHECK(rig.wait([&] { return held.size() == 1; }));
+    c.send(kBig);
+    size_t unread = 0, left = 1;
+    long long before = 0, after = 0;
+    // The server has read what it reads without the handler; the rest waits in the transport.
+    CHECK(rig.wait([&] {
+      size_t now = 0;
+      c.on_io([&] { now = c.t->unread(); });
+      return now == std::exchange(unread, now) && now != 0;
+    }));
+    CHECK(unread >= kBig.size() - read_ahead);
+    c.on_io([&] {
+      before = g_live_bytes.load();
+      if (reset)
+        c.t->peer_reset();
+      else
+        c.t->lost();
+      after = g_live_bytes.load();
+      left = c.t->unread();
+      if (reset) c.t->peer_reset();  // once is all
+      c.t->feed("more");             // not taken
+      CHECK_EQ(c.t->unread(), left);
+    });
+    if (reset) {
+      CHECK(before - after >= static_cast<long long>(unread) - 64 * 1024);  // but for what other threads took
+      CHECK_EQ(left, 0u);
+    } else {
+      CHECK(before - after < 64 * 1024);
+      CHECK_EQ(left, unread);
+    }
+    CHECK_EQ(held.size(), 1u);
+    std::shared_ptr<Exchange> ex;
+    {
+      std::lock_guard lk(held.mu);
+      ex = held.exchanges.at(0);
+    }
+    const BodyRead got = read_all(rig, ex);
+    if (reset) {
+      CHECK(got.error.kind == ErrorKind::closed);
+      CHECK(got.data.size() <= read_ahead);
+      CHECK(got.data == kBig.substr(0, got.data.size()));
+    } else {
+      CHECK(!got.error);
+      CHECK(got.data == kBig);
+    }
+    ex.reset();
+    held.drop();
+    CHECK(rig.idle());
+    std::lock_guard lk(c.seen->mu);
+    CHECK_EQ(c.seen->closed + c.seen->abandoned + c.seen->after_end, 0);  // the peer went first: nothing is said
+  }
+  rig.srv->stop(0);
+}
+
+// peer_reset() at the other points: with a reader that waits, inside output(), in the middle of
+// the handshake, and after the server's own close.
+void test_peer_reset_elsewhere(bool manual, bool tls) {
+  TempCert cert;
+  ServerConfig cfg;
+  cfg.limits.max_body_size = 1 << 30;
+  Held held;
+  Rig rig(manual, [&](std::shared_ptr<Exchange> ex) {
+    if (ex->head.target == "/hold") return held.take(std::move(ex));
+    who(std::move(ex));
+  }, tls ? server_tls(cert) : nullptr, cfg);
+  // A reader that waits for more gets the error at once.
+  {
+    Conn c(rig);
+    if (tls) CHECK(c.start_tls());
+    c.send("POST /hold HTTP/1.1\r\nHost: x\r\nContent-Length: 1000000\r\n\r\n" + std::string(100, 'p'));
+    CHECK(rig.wait([&] { return held.size() == 1; }));
+    std::shared_ptr<Exchange> ex;
+    {
+      std::lock_guard lk(held.mu);
+      ex = held.exchanges.at(0);
+    }
+    std::mutex mu;
+    std::string data;
+    Error error;
+    bool ended = false;
+    std::function<void()> next = [&] {
+      ex->read_body([&](Payload chunk, bool eof, Error err) {
+        std::unique_lock lk(mu);
+        data.append(chunk.data, chunk.size);
+        if (err) error = std::move(err);
+        if (err || eof) {
+          ended = true;
+          return;
+        }
+        lk.unlock();
+        next();
+      });
+    };
+    next();
+    CHECK(rig.wait([&] {
+      std::lock_guard lk(mu);
+      return data.size() == 100;
+    }));
+    c.on_io([&] { c.t->peer_reset(); });
+    CHECK(rig.wait([&] {
+      std::lock_guard lk(mu);
+      return ended;
+    }));
+    {
+      std::lock_guard lk(mu);
+      CHECK(error.kind == ErrorKind::closed);
+      CHECK_EQ(data.size(), 100u);
+    }
+    ex.reset();
+    held.drop();
+    CHECK(rig.idle());
+    std::lock_guard lk(c.seen->mu);
+    CHECK_EQ(c.seen->closed + c.seen->abandoned + c.seen->after_end, 0);
+  }
+  // Inside output(), with most of a large response still to come.
+  {
+    auto armed = std::make_shared<std::atomic<bool>>(false);
+    auto resets = std::make_shared<std::atomic<int>>(0);
+    Conn c(rig);
+    c.seen->inside = [armed, resets, seen = c.seen.get()] {
+      if (!armed->load() || resets->fetch_add(1) != 0) return;
+      seen->t->peer_reset();
+      std::lock_guard lk(seen->mu);
+      seen->ended = true;  // every call from here on is one too many
+    };
+    if (tls) CHECK(c.start_tls());
+    armed->store(true);
+    c.send("GET /big HTTP/1.1\r\nHost: x\r\n\r\n");
+    CHECK(rig.wait([&] { return resets->load() >= 1; }));
+    CHECK(rig.idle());
+    std::lock_guard lk(c.seen->mu);
+    CHECK(c.seen->out.size() < kBig.size());
+    CHECK_EQ(c.seen->closed + c.seen->abandoned + c.seen->after_end, 0);
+  }
+  // In the middle of the handshake: the server has the first flight and waits for the next.
+  if (tls) {
+    Conn c(rig);
+    c.make_ssl();
+    (void)SSL_do_handshake(c.ssl);
+    c.flush();
+    CHECK(rig.wait([&] { return c.seen->size() != 0; }));
+    c.on_io([&] { c.t->peer_reset(); });
+    // The server lets go of it at once, long before its handshake timeout: nothing else holds it.
+    std::weak_ptr<MemoryTransport> held_by_server = c.t;
+    {
+      std::lock_guard lk(c.seen->mu);
+      c.seen->t = nullptr;
+    }
+    c.t.reset();
+    CHECK(rig.wait([&] { return held_by_server.expired(); }, 3000));
+    CHECK(rig.idle());
+    std::lock_guard lk(c.seen->mu);
+    CHECK_EQ(c.seen->closed + c.seen->abandoned + c.seen->after_end, 0);
+  }
+  // After the server's own close it is nothing.
+  {
+    Conn c(rig);
+    if (tls) CHECK(c.start_tls());
+    c.send("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    CHECK(c.closed());
+    c.on_io([&] { c.t->peer_reset(); });
+    c.absorb();
+    CHECK(c.plain.find(" 203.0.113.7 ") != std::string::npos);
+    CHECK(rig.idle());
+    std::lock_guard lk(c.seen->mu);
+    CHECK_EQ(c.seen->closed, 1);
+    CHECK_EQ(c.seen->abandoned + c.seen->after_end, 0);
+  }
+  rig.srv->stop(0);
+}
+
+std::string h2_frame(uint8_t type, uint8_t flags, uint32_t stream, std::string_view payload) {
+  std::string f;
+  f.push_back(static_cast<char>(payload.size() >> 16));
+  f.push_back(static_cast<char>(payload.size() >> 8));
+  f.push_back(static_cast<char>(payload.size()));
+  f.push_back(static_cast<char>(type));
+  f.push_back(static_cast<char>(flags));
+  for (int shift : {24, 16, 8, 0}) f.push_back(static_cast<char>(stream >> shift));
+  f.append(payload);
+  return f;
+}
+
+// HTTP/2: the reset ends every stream of the connection, each reader with the error.
+void test_peer_reset_h2(bool manual) {
+  TempCert cert;
+  Held held;
+  Rig rig(manual, [&](std::shared_ptr<Exchange> ex) { held.take(std::move(ex)); }, server_tls(cert));
+  {
+    Conn c(rig);
+    CHECK(c.start_tls({"h2"}));
+    // POST /hold on two streams, each with a part of its body.
+    const std::string head = std::string("\x83\x87\x04\x05/hold\x01\x01x", 12);
+    std::string out = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + h2_frame(4, 0, 0, {});
+    for (uint32_t stream : {1u, 3u}) out += h2_frame(1, 4, stream, head) + h2_frame(0, 0, stream, std::string(100, 'p'));
+    c.send(out);
+    CHECK(rig.wait([&] { return held.size() == 2; }));
+    std::vector<std::shared_ptr<Exchange>> both;
+    {
+      std::lock_guard lk(held.mu);
+      both = held.exchanges;
+    }
+    std::mutex mu;
+    size_t got = 0;
+    int ended = 0, failed = 0;
+    std::function<void(std::shared_ptr<Exchange>)> next = [&](std::shared_ptr<Exchange> ex) {
+      ex->read_body([&, ex](Payload chunk, bool eof, Error err) {
+        std::unique_lock lk(mu);
+        got += chunk.size;
+        if (err || eof) {
+          ++ended;
+          failed += err.kind == ErrorKind::closed;
+          return;
+        }
+        lk.unlock();
+        next(ex);
+      });
+    };
+    for (auto& ex : both) next(ex);
+    CHECK(rig.wait([&] {
+      std::lock_guard lk(mu);
+      return got == 200;
+    }));
+    c.on_io([&] { c.t->peer_reset(); });
+    CHECK(rig.wait([&] {
+      std::lock_guard lk(mu);
+      return ended == 2;
+    }));
+    {
+      std::lock_guard lk(mu);
+      CHECK_EQ(failed, 2);
+      CHECK_EQ(got, 200u);
+    }
+    both.clear();
+    held.drop();
+    CHECK(rig.idle());
+    std::lock_guard lk(c.seen->mu);
+    CHECK_EQ(c.seen->closed + c.seen->abandoned + c.seen->after_end, 0);
+  }
+  rig.srv->stop(0);
+}
+
 // A peer on the transport's own thread does all it does inside output(): it
 // pauses, answers the handshake, sends the next request, resumes, and ends.
 void test_calls_from_inside_output(bool manual, bool tls, bool lose, int requests) {
@@ -1225,6 +1541,8 @@ void test_manual_loop_is_quiet(bool tls) {
 }  // namespace
 
 int main() {
+  // Before the library allocates anything: its memory counts as well (peer_reset() frees some of it).
+  CHECK_EQ(CRYPTO_set_mem_functions(counted_malloc, counted_realloc, counted_free), 1);
   for (bool manual : {false, true}) {
     const char* where = manual ? "manual loop" : "engine thread";
     std::fprintf(stderr, "[plain and tls, %s]\n", where);
@@ -1254,6 +1572,20 @@ int main() {
         test_calls_from_inside_output(manual, tls, true, requests);
       }
     }
+  for (bool manual : {false, true}) {
+    for (bool tls : {false, true}) {
+      const char* where = manual ? "manual loop" : "engine thread";
+      for (bool reset : {false, true}) {
+        std::fprintf(stderr, "[the peer %s with input unread, %s, %s]\n", reset ? "resets" : "closes", where,
+                     tls ? "tls" : "plain");
+        test_peer_goes_with_input_unread(manual, tls, reset);
+      }
+      std::fprintf(stderr, "[the peer resets elsewhere, %s, %s]\n", where, tls ? "tls" : "plain");
+      test_peer_reset_elsewhere(manual, tls);
+    }
+    std::fprintf(stderr, "[the peer resets, HTTP/2, %s]\n", manual ? "manual loop" : "engine thread");
+    test_peer_reset_h2(manual);
+  }
   std::fprintf(stderr, "[a loop that nobody serves]\n");
   test_a_loop_that_nobody_serves();
   std::fprintf(stderr, "[engine dropped with a manual loop]\n");

@@ -69,7 +69,8 @@ void MemoryTransport::later(IoCallback cb, asio::error_code ec, size_t n) {
 }
 
 size_t MemoryTransport::buffered() const {
-  return ssl_ ? BIO_ctrl_pending(rbio_) : rx_.size() - rpos_;
+  if (ssl_) return rbio_ ? BIO_ctrl_pending(rbio_) : 0;
+  return rx_.size() - rpos_;
 }
 
 void MemoryTransport::emit(std::string_view data) {
@@ -107,6 +108,10 @@ asio::error_code MemoryTransport::tls_error(int result) {
 }
 
 size_t MemoryTransport::take_input(asio::mutable_buffer buf, asio::error_code& ec) {
+  if (reset_by_peer_) {  // also what the TLS engine had decrypted and not handed out
+    ec = asio::error::connection_reset;
+    return 0;
+  }
   if (!ssl_) {
     const size_t n = std::min(buf.size(), rx_.size() - rpos_);
     if (n) {
@@ -245,6 +250,32 @@ void MemoryTransport::lost() {
     later(std::exchange(wcb_, nullptr), asio::error::connection_reset, 0);
   }
   on_input();  // what was fed is still read; then the end
+}
+
+void MemoryTransport::peer_reset() {
+  if (reset_by_peer_) return;
+  auto keep = shared_from_this();
+  reset_by_peer_ = lost_ = eof_ = told_ = true;
+  // The memory first, and without a step that could fail. The string's room goes with it, and so
+  // does the BIO: BIO_reset() would keep what it has allocated. Nothing reads from the engine after
+  // this (take_input()), and it writes nothing once the connection is lost. What it sent and the
+  // peer has not taken is left to flush_tls(), which may be handing a part of it over right now.
+  std::string().swap(rx_);
+  rpos_ = 0;
+  if (ssl_) {
+    SSL_set0_rbio(ssl_, nullptr);
+    rbio_ = nullptr;
+  }
+  if (!open_) return;
+  if (hcb_) {
+    handshaking_ = false;
+    io_.submit([keep, cb = std::exchange(hcb_, nullptr)] { cb(asio::error::connection_reset); });
+  }
+  if (rcb_) later(std::exchange(rcb_, nullptr), asio::error::connection_reset, 0);
+  if (wcb_) {
+    wbufs_.clear();
+    later(std::exchange(wcb_, nullptr), asio::error::connection_reset, 0);
+  }
 }
 
 void MemoryTransport::pause_output(bool paused) {
