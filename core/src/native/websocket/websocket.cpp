@@ -338,9 +338,10 @@ void WebSocket::do_read() {
     }
     WH_RETHROW_FORCED_UNWIND
     catch (...) {
-      // A receiver threw, or a step had no memory. The session is whole and goes on with what the
-      // application asks for next, but it must read meanwhile: only a read tells it of the peer's
-      // end, and without one the server would count the connection for good.
+      // The application's receiver threw. The session is whole (anything else that fails ends it,
+      // see process_frames()) and goes on with what the application asks for next, but it must
+      // read meanwhile: only a read tells it of the peer's end, and without one the server would
+      // count the connection for good.
       self->do_read();
       throw;
     }
@@ -494,7 +495,20 @@ bool WebSocket::process_frames() {
     }
     std::string_view pl(payload, static_cast<size_t>(len));
     rpos_ += hdr + static_cast<size_t>(len);
-    if (!handle_frame(opcode, fin, rsv1, pl)) return false;
+    bool more;
+    receiver_threw_ = false;
+    try {
+      more = handle_frame(opcode, fin, rsv1, pl);
+    }
+    WH_RETHROW_FORCED_UNWIND
+    catch (...) {
+      // The frame is out of the buffer. A receiver that threw had its whole message, and the
+      // session goes on. Anything else lost the frame, or a part of what it was to do: the session
+      // ends, it does not hand out a message with a hole in it.
+      if (!std::exchange(receiver_threw_, false)) give_up();
+      throw;
+    }
+    if (!more) return false;
   }
   if (rpos_ == rbuf_.size()) {
     rbuf_.clear();
@@ -615,7 +629,14 @@ void WebSocket::deliver(WsMessage m) {
   if (waiter_) {
     auto cb = std::move(waiter_);
     waiter_ = nullptr;
-    cb(std::move(m));
+    try {
+      cb(std::move(m));
+    }
+    WH_RETHROW_FORCED_UNWIND
+    catch (...) {
+      receiver_threw_ = true;  // the message was the application's by then
+      throw;
+    }
     return;
   }
   std::lock_guard lk(inbox_mu_);
@@ -1113,7 +1134,15 @@ void WebSocket::finish_close(bool aborted) {
     m.type = WsMessage::close;
     m.close_code = close_code_;
     m.reason = reason_now();
-    cb(std::move(m));
+    try {
+      cb(std::move(m));
+    }
+    WH_RETHROW_FORCED_UNWIND
+    catch (...) {  // the receiver's: whoever waits for the end (the server's books) hears of it all the same
+      for (auto& done : std::exchange(on_close_, {})) done();
+      release_when_idle();
+      throw;
+    }
   }
   for (auto& cb : std::exchange(on_close_, {})) cb();
   release_when_idle();

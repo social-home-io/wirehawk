@@ -236,6 +236,7 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
   std::optional<WsMessage> pop_locked();
   void resume();
   RecvCb waiter_;
+  bool receiver_threw_ = false;  // deliver(): what was thrown came out of the application's receiver
   uint64_t waiter_id_ = 0;
   std::atomic<uint64_t> next_receive_id_{0};
 

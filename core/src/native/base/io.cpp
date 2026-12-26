@@ -289,11 +289,12 @@ void IoThread::submit(std::function<void()> fn) { submit_kept(fn); }
 
 void IoThread::submit_kept(std::function<void()>& fn) {
   if (inherited()) return leak(fn);
+  std::function<void()> dropped;  // destroyed after the lock
   bool wake_manual;
   {
     std::lock_guard lk(mu_);
     if (manual_ && dropped_) {
-      fn = nullptr;
+      dropped.swap(fn);
       return;
     }
     wake_manual = enqueue(fn);

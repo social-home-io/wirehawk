@@ -181,15 +181,24 @@ see to it:
 - The read callbacks of `H1ServerConn` and `H2ServerSession` catch what the
   work in them throws, and so does the write callback of `H1ServerConn`,
   which does not read while a handler streams its answer.
-- A `WebSocket` keeps reading when its read callback throws. The exception
-  may be the application's, from the function that takes a message, and the
-  session goes on with the next `receive()`; but only a read tells it that
-  the peer is gone. It ends when the bytes of a read have no memory to be
-  kept, since the stream would go on with a hole, and when a read cannot be
-  started.
+- A `WebSocket` tells an exception of the application from its own. When the
+  function that takes a message throws, the message was whole and the session
+  goes on with the next `receive()`; it keeps reading meanwhile, since only a
+  read tells it that the peer is gone. Anything else that fails while a read
+  is worked on ends the session: the bytes of the read, a frame or a fragment
+  would be missing, and the application must never get a message with a hole
+  in it. A read that cannot be started ends it as well.
+- The end of a `WebSocket` reaches everybody who waits for it, the server's
+  registry among them, also when the receiver throws on the close message or
+  when there is no memory to tell it.
 - `H1ServerConn::upgrade_websocket()` and the handover to the session catch
   what the upgrade throws. Between the two, neither the HTTP/1 connection
-  nor the session would otherwise answer for the connection.
+  nor the session would otherwise answer for the connection. The callback of
+  `accept_websocket()` is called without a session then.
+- A handler that watched the peer before it accepted the WebSocket leaves a
+  read of the HTTP/1 connection pending, which brings the session's first
+  bytes. Without memory to hand them over, the session gets a failed read
+  instead and ends.
 
 `give_up()` of the connection or session closes it whatever state it is in.
 An HTTP connection is closed as one that broke
@@ -205,12 +214,24 @@ tasks of the loop. When there is no memory for such a task the callback is
 kept: `read_some()` and `write()` throw to the connection that called them,
 as a socket does; `lost()` and `pause_output(false)`, which the peer's side
 calls, end the transport as reset and complete what waits with
-`operation_aborted`, in the same call if that cannot be posted either.
+`operation_aborted`, in the same call if that cannot be posted either. Not
+from inside `Peer::output()`, where the connection may be in the middle of
+its own call: the end then waits until `output()` has returned. If a call of
+the connection is under way (`write()`, `read_some()`), that call throws and
+the connection ends itself; otherwise what waits is completed there.
+
+One case is left: a connection in memory that closes itself while a write
+has no memory to complete drops that write's callback. Whoever waits for it
+alone, such as the callback of `accept_websocket()` during the handshake's
+write, is not told.
 
 `tests/native/test_connection_nomem.cpp` makes every allocation of a request,
 of a WebSocket handshake and of a WebSocket message fail in turn, and those of
 a completion that waits for the peer, also with every later allocation
-failing.
+failing. It covers a peer that goes while the application holds the session,
+and one that loses the connection from inside `output()`.
+`tests/native/test_ws_keepalive.cpp` does the same for the frames and
+fragments of a message.
 
 The end of a drain asks for no memory. It runs when the last hold of a
 listener or of the server is let go of (`~ListenerHold()`, on any thread),

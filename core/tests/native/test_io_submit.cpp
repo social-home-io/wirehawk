@@ -189,6 +189,18 @@ void test_refused(bool halt) {
   CHECK_EQ(counts.cleanup.load(), 0);  // queued, for no thread
 }
 
+// A manual loop that stop() has emptied takes no task: submit() releases it at once, and
+// without the lock as well.
+void test_dropped_by_a_stopped_manual_loop() {
+  Counts counts;
+  IoThread io([] {});
+  io.stop();
+  io.submit(make_task(io, counts));
+  CHECK_EQ(counts.run.load(), 0);
+  CHECK_EQ(counts.released.load(), 1);
+  CHECK_EQ(counts.cleanup.load(), 0);  // dropped like the task itself
+}
+
 }  // namespace
 
 int main() {
@@ -208,5 +220,8 @@ int main() {
   std::fprintf(stderr, "[refused]\n");
   test_refused(false);
   test_refused(true);
+  std::fprintf(stderr, "[dropped by a stopped manual loop]\n");
+  ::alarm(20);
+  test_dropped_by_a_stopped_manual_loop();
   return finish_tests("test_io_submit");
 }
