@@ -34,7 +34,8 @@ plugin's version does not have, and it refuses what a plugin asks for beyond tha
 instead of doing something else. A plugin that cannot work with an older server says so in
 `attach()` and gets `WH_E_VERSION`.
 
-The header is for 64-bit platforms. wirehawk's tests keep a copy of the header as 1.0 fixed
+The header is for 64-bit platforms. A build of wirehawk for another platform has no connector
+host, and `Listener.connector_host()` raises `RuntimeError` there. wirehawk's tests keep a copy of the header as 1.0 fixed
 it, build a plugin against that copy alone, and load it into every later host
 (`core/tests/native/connector_abi/`).
 

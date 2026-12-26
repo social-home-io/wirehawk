@@ -286,12 +286,17 @@ class PyServer {
   // What a connector plugin attaches to (wirehawk/connector.h, section 2): the capsule owns the ref, which
   // names the listener without keeping it or the server alive.
   nb::object connector_host(uint32_t id) {
+#if WH_CONNECTOR_HOST
     auto listener = wh::connector::make_listener(srv_->core(), id);
     nb::capsule made(&listener->ref, WH_CONNECTOR_CAPSULE, [](void* ref) noexcept {
       delete static_cast<wh::connector::Listener*>(static_cast<wh_connector_ref*>(ref)->listener);
     });
     listener.release();
     return made;
+#else
+    (void)id;
+    throw std::runtime_error("this build of wirehawk has no connector host: the interface is for 64-bit platforms");
+#endif
   }
   bool close_adopted_sync(uint32_t id, double grace) {
     auto slot = std::make_shared<wh::SyncSlot<bool>>();

@@ -5,6 +5,17 @@
 #include <cstdint>
 #include <memory>
 
+// The interface is for 64-bit platforms (the header does not compile for others). A build of the
+// core for another one has no connector host: nothing below exists there, and
+// Listener.connector_host() says so. WH_NO_CONNECTOR_HOST: such a build on any platform, to
+// check that it compiles.
+#if !defined(WH_NO_CONNECTOR_HOST) && UINTPTR_MAX == UINT64_MAX && SIZE_MAX == UINT64_MAX
+#define WH_CONNECTOR_HOST 1
+#else
+#define WH_CONNECTOR_HOST 0
+#endif
+
+#if WH_CONNECTOR_HOST
 #include "wirehawk/connector.h"
 
 namespace wh {
@@ -35,3 +46,4 @@ long live_attachments() noexcept;
 int minor_of(const wh_att* att) noexcept;
 
 }  // namespace wh::connector
+#endif  // WH_CONNECTOR_HOST

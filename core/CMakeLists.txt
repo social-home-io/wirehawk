@@ -95,48 +95,57 @@ endif()
 
 if(WIREHAWK_NATIVE_TESTS)
   file(GLOB WH_NATIVE_TESTS CONFIGURE_DEPENDS tests/native/*.cpp)
+  # The connector interface is for 64-bit platforms (src/native/connector/host.hpp).
+  if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+    set(WH_CONNECTOR_HOST ON)
+  else()
+    set(WH_CONNECTOR_HOST OFF)
+    list(FILTER WH_NATIVE_TESTS EXCLUDE REGEX "/test_connector_[a-z_]*\\.cpp$")
+  endif()
   foreach(src ${WH_NATIVE_TESTS})
     get_filename_component(name ${src} NAME_WE)
     add_executable(${name} ${src})
     target_link_libraries(${name} PRIVATE wh_core)
     wh_warnings(${name})
   endforeach()
-  # The connector interface (include/wirehawk/connector.h). The version and lifetime cases of
-  # tests/native/connector_abi/negotiate.c against wirehawk's own host: the driver and the plugins are
-  # C programs that see nothing of the core but the header, the plugins built on their own as shared
-  # libraries, one against the frozen 1.0 header and one against a made-up 1.1 (stub_1_1.h). The host
-  # of that 1.1 stays a stub. check.sh runs the same driver against the stub host of both versions.
-  set(WH_ABI ${CMAKE_CURRENT_SOURCE_DIR}/tests/native/connector_abi)
-  add_library(connector_real_host MODULE ${WH_ABI}/real_host.cpp)
-  target_link_libraries(connector_real_host PRIVATE wh_core)
-  wh_warnings(connector_real_host)
-  add_library(connector_stub_host_1_1 MODULE ${WH_ABI}/stub_host.c)
-  target_compile_definitions(connector_stub_host_1_1 PRIVATE STUB_MINOR=1)
-  target_include_directories(connector_stub_host_1_1 PRIVATE include)
-  add_library(connector_stub_plugin_1_0 MODULE ${WH_ABI}/stub_plugin.c)
-  target_compile_definitions(connector_stub_plugin_1_0 PRIVATE STUB_MINOR=0)
-  target_include_directories(connector_stub_plugin_1_0 PRIVATE ${WH_ABI}/frozen_1_0)
-  add_library(connector_stub_plugin_1_1 MODULE ${WH_ABI}/stub_plugin.c)
-  target_compile_definitions(connector_stub_plugin_1_1 PRIVATE STUB_MINOR=1)
-  target_include_directories(connector_stub_plugin_1_1 PRIVATE include)
-  add_executable(test_connector_negotiate ${WH_ABI}/negotiate.c)
-  target_include_directories(test_connector_negotiate PRIVATE include)
-  target_link_libraries(test_connector_negotiate PRIVATE ${CMAKE_DL_LIBS})
-  target_compile_definitions(test_connector_negotiate PRIVATE
-    NEGOTIATE_HOST_1_0="$<TARGET_FILE:connector_real_host>"
-    NEGOTIATE_HOST_1_1="$<TARGET_FILE:connector_stub_host_1_1>"
-    NEGOTIATE_PLUGIN_1_0="$<TARGET_FILE:connector_stub_plugin_1_0>"
-    NEGOTIATE_PLUGIN_1_1="$<TARGET_FILE:connector_stub_plugin_1_1>")
-  add_dependencies(test_connector_negotiate connector_real_host connector_stub_host_1_1
-    connector_stub_plugin_1_0 connector_stub_plugin_1_1)
-  set_target_properties(connector_stub_host_1_1 connector_stub_plugin_1_0 connector_stub_plugin_1_1
-    test_connector_negotiate PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
-  # The driver is C, but the host it loads is C++: linked as C++ so that a sanitizer build has the
-  # C++ runtime of the sanitizer in the executable, where a loaded module looks for it.
-  set_target_properties(test_connector_negotiate PROPERTIES LINKER_LANGUAGE CXX)
-  # The header without a host, with every compiler the machine has: see the script.
   enable_testing()
-  add_test(NAME connector_abi COMMAND sh ${WH_ABI}/check.sh ${CMAKE_CURRENT_BINARY_DIR}/connector_abi)
+  if(WH_CONNECTOR_HOST)
+    # The connector interface (include/wirehawk/connector.h). The version and lifetime cases of
+    # tests/native/connector_abi/negotiate.c against wirehawk's own host: the driver and the plugins are
+    # C programs that see nothing of the core but the header, the plugins built on their own as shared
+    # libraries, one against the frozen 1.0 header and one against a made-up 1.1 (stub_1_1.h). The host
+    # of that 1.1 stays a stub. check.sh runs the same driver against the stub host of both versions.
+    set(WH_ABI ${CMAKE_CURRENT_SOURCE_DIR}/tests/native/connector_abi)
+    add_library(connector_real_host MODULE ${WH_ABI}/real_host.cpp)
+    target_link_libraries(connector_real_host PRIVATE wh_core)
+    wh_warnings(connector_real_host)
+    add_library(connector_stub_host_1_1 MODULE ${WH_ABI}/stub_host.c)
+    target_compile_definitions(connector_stub_host_1_1 PRIVATE STUB_MINOR=1)
+    target_include_directories(connector_stub_host_1_1 PRIVATE include)
+    add_library(connector_stub_plugin_1_0 MODULE ${WH_ABI}/stub_plugin.c)
+    target_compile_definitions(connector_stub_plugin_1_0 PRIVATE STUB_MINOR=0)
+    target_include_directories(connector_stub_plugin_1_0 PRIVATE ${WH_ABI}/frozen_1_0)
+    add_library(connector_stub_plugin_1_1 MODULE ${WH_ABI}/stub_plugin.c)
+    target_compile_definitions(connector_stub_plugin_1_1 PRIVATE STUB_MINOR=1)
+    target_include_directories(connector_stub_plugin_1_1 PRIVATE include)
+    add_executable(test_connector_negotiate ${WH_ABI}/negotiate.c)
+    target_include_directories(test_connector_negotiate PRIVATE include)
+    target_link_libraries(test_connector_negotiate PRIVATE ${CMAKE_DL_LIBS})
+    target_compile_definitions(test_connector_negotiate PRIVATE
+      NEGOTIATE_HOST_1_0="$<TARGET_FILE:connector_real_host>"
+      NEGOTIATE_HOST_1_1="$<TARGET_FILE:connector_stub_host_1_1>"
+      NEGOTIATE_PLUGIN_1_0="$<TARGET_FILE:connector_stub_plugin_1_0>"
+      NEGOTIATE_PLUGIN_1_1="$<TARGET_FILE:connector_stub_plugin_1_1>")
+    add_dependencies(test_connector_negotiate connector_real_host connector_stub_host_1_1
+      connector_stub_plugin_1_0 connector_stub_plugin_1_1)
+    set_target_properties(connector_stub_host_1_1 connector_stub_plugin_1_0 connector_stub_plugin_1_1
+      test_connector_negotiate PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+    # The driver is C, but the host it loads is C++: linked as C++ so that a sanitizer build has the
+    # C++ runtime of the sanitizer in the executable, where a loaded module looks for it.
+    set_target_properties(test_connector_negotiate PROPERTIES LINKER_LANGUAGE CXX)
+    # The header without a host, with every compiler the machine has: see the script.
+    add_test(NAME connector_abi COMMAND sh ${WH_ABI}/check.sh ${CMAKE_CURRENT_BINARY_DIR}/connector_abi)
+  endif()
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(test_unix_listener PRIVATE -Wl,--wrap=fchmodat)
     # Counts the system calls on the wakeup descriptor.

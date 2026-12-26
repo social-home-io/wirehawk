@@ -17,6 +17,7 @@
 // engine once the I/O thread is joined.
 #include "connector/host.hpp"
 
+#if WH_CONNECTOR_HOST
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <openssl/sha.h>
@@ -788,3 +789,4 @@ long live_attachments() noexcept { return g_live.load(std::memory_order_relaxed)
 int minor_of(const wh_att* att) noexcept { return att->minor; }
 
 }  // namespace wh::connector
+#endif  // WH_CONNECTOR_HOST
