@@ -494,10 +494,15 @@ async def test_without_a_free_descriptor_nothing_is_missing(tree, base):
     bridge, workers = LoopBridge.for_loop(loop), _core.FileWorkers(1)
     future: asyncio.Future[_core.FoundFile | None] = loop.create_future()
     (tree / base / "f").write_bytes(b"f")
-    with open(tree / "small.txt", "rb") as file:
-        lowest = file.fileno()
+
+    def lowest_free() -> int:
+        """The descriptor that the next open() gets. Only good until something else opens or closes one:
+        asked for directly before the limit is set, with no await in between."""
+        with open(tree / "small.txt", "rb") as file:
+            return file.fileno()
+
     try:
-        resource.setrlimit(resource.RLIMIT_NOFILE, (lowest, limits[1]))
+        resource.setrlimit(resource.RLIMIT_NOFILE, (lowest_free(), limits[1]))
         with pytest.raises(OSError) as at_once:
             find(tree, f"{base}f")
         workers.find_file(os.fsencode(tree), os.fsencode(f"{base}f"), None, 100, bridge.native, future)
@@ -507,7 +512,8 @@ async def test_without_a_free_descriptor_nothing_is_missing(tree, base):
         resource.setrlimit(resource.RLIMIT_NOFILE, limits)
     if base:  # with a descriptor for the root, but none for the directory of the file
         try:
-            resource.setrlimit(resource.RLIMIT_NOFILE, (lowest + 1, limits[1]))
+            # Asked for again: the await above let other code run, which may have closed a lower one.
+            resource.setrlimit(resource.RLIMIT_NOFILE, (lowest_free() + 1, limits[1]))
             with pytest.raises(OSError) as nested:
                 find(tree, f"{base}f")
         finally:
