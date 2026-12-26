@@ -214,7 +214,11 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   // every drain is complete then, on the stopping thread, and all owners are
   // told `force`. Not before that: while one thread runs, what it serves may
   // still be in use. In a fork() child every drain is complete at once and no
-  // owner is called: their code and their threads belong to the parent.
+  // owner is called: their code and their threads belong to the parent. The
+  // same holds for a drain that is asked for, or joined, when every thread of
+  // the engine was told to stop: after Engine::halt(), which is terminal and
+  // reports nothing, and in the moment in which Engine::stop() joins its last
+  // thread (the owners hear `force` when that one has stopped).
   bool drain(uint32_t listener, Clock::time_point deadline, std::function<void()> done,
              std::optional<ListenerKind> kind = std::nullopt);
   static constexpr std::chrono::milliseconds kForcedWait{50};

@@ -363,9 +363,16 @@ void ServerCore::thread_stopped() {
 
 bool ServerCore::drain(uint32_t listener, Clock::time_point deadline, std::function<void()> done,
                        std::optional<ListenerKind> kind) {
-  // A fork() child has none of the threads, and the owners are the parent's.
-  const bool child = engine->inherited();
-  if (!child) park();
+  // Nobody keeps a deadline and no owner is called where no thread runs: in a fork() child, which
+  // has none of them and whose owners are the parent's, and when every thread was told to stop.
+  // After Engine::stop() the last of them says so itself (thread_stopped()); a halt is terminal
+  // and silent, and without this a drain would wait for ever for what was left pending there.
+  bool quiet = engine->inherited();
+  if (!quiet) {
+    park();
+    quiet = true;
+    for (size_t i = 0; i < engine->size() && quiet; ++i) quiet = engine->at(i).stopped();
+  }
   std::vector<std::shared_ptr<Transport>> sniffing;
   Owners owners;
   Ended ended;
@@ -414,11 +421,11 @@ bool ServerCore::drain(uint32_t listener, Clock::time_point deadline, std::funct
     IoThread& io = t->io();
     io.try_submit([t = std::move(t)] { t->close(); });
   }
-  if (!child)
+  if (!quiet)
     for (auto& owner : owners)
       if (owner->drain) owner->drain(deadline);
   if (begun) broadcast(false, listener);
-  if (child) {
+  if (quiet) {
     give_up(std::nullopt);
   } else if (timed) {
     // On every thread: one that is stuck must not keep the deadline from the others. A thread that

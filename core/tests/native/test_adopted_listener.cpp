@@ -1402,6 +1402,31 @@ void test_drains_in_any_order() {
   }
 }
 
+// A halt is terminal: the threads are joined and nothing that was pending is run or reported. A
+// close or stop that comes then is complete at once, as is one that it joins, and no owner is called.
+void test_a_halted_engine_completes_what_is_asked_of_it() {
+  auto engine = Engine::create(2);
+  TestServer srv(engine, {}, who);
+  ServerCore& core = *srv.server->core();
+  const uint32_t id = open_adopted(*srv.server), open = open_adopted(*srv.server);
+  Tunnel tunnel(core, id), idle(core, open);
+  Waiter closed, joined, stopped;
+  CHECK(srv.server->close_adopted(id, 30.0, closed.done()));
+  CHECK_EQ(tunnel.drains.load(), 1);
+  engine->halt();
+  CHECK(!closed.ready(100));  // nobody asked since
+  CHECK(!srv.server->close_adopted(id, 30.0, joined.done()));
+  CHECK(closed.ready(0) && joined.ready(0));
+  srv.server->stop(30.0, stopped.done());
+  CHECK(stopped.ready(0));
+  CHECK_EQ(core.listener_count(), size_t{0});
+  CHECK_EQ(tunnel.forces.load() + idle.forces.load() + idle.drains.load(), 0);
+  Tunnel late(core, open);
+  CHECK(late.owned == Owned::stopped);
+  tunnel.leave();
+  idle.leave();
+}
+
 // A fork() child has the objects and none of the threads; the owners' code belongs to the parent.
 // Everything is complete at once there, and nobody is called.
 void test_a_fork_child_calls_no_owner() {
@@ -1607,6 +1632,8 @@ int main() {
   test_stops_race_with_a_listener_that_opens();
   std::fprintf(stderr, "[drains in any order]\n");
   test_drains_in_any_order();
+  std::fprintf(stderr, "[a halted engine completes what is asked of it]\n");
+  test_a_halted_engine_completes_what_is_asked_of_it();
   std::fprintf(stderr, "[a fork child calls no owner]\n");
   test_a_fork_child_calls_no_owner();
   std::fprintf(stderr, "[admission without the server]\n");
