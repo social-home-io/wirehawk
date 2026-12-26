@@ -372,7 +372,7 @@ void MemoryTransport::drain_output() {
     size_t n = wbufs_[wi_].size() - woff_;
     // One record, or one output(), for what is small (a head and its body), no copy for what is large.
     // A record is filled up with the beginning of a large part. Without TLS that would save nothing.
-    if (n < kTlsRecord && wi_ + 1 < wbufs_.size()) {
+    if (n < kTlsRecord && wi_ + 1 < wbufs_.size() && (ssl_ || wbufs_[wi_ + 1].size() <= kTlsRecord - n)) {
       scratch_.assign(p, n);
       for (size_t i = wi_ + 1; i < wbufs_.size() && scratch_.size() < kTlsRecord; ++i) {
         const size_t take = std::min(wbufs_[i].size(), kTlsRecord - scratch_.size());

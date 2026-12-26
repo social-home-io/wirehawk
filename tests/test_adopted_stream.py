@@ -1693,6 +1693,7 @@ def test_sync_requests_and_the_context_manager(sync_env: SyncEnv) -> None:
 
 
 def test_sync_a_small_response_is_read_at_once(sync_env: SyncEnv) -> None:
+    """``test_memory_stream.cpp`` counts the calls: here two could look like one."""
     with sync_env.connect() as stream:
         for n in (0, 1000, 15_000):
             stream.write(f"GET /part/{n} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode())
