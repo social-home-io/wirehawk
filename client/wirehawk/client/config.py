@@ -132,6 +132,7 @@ class Timeout:
 class Limits:
     """Connection pool and protocol limits."""
 
+    #: Of the client; 0 = unlimited. A WebSocket counts until its handshake is over, and not while it is open.
     max_connections: int = 100
     max_connections_per_host: int = 0  # 0 = unlimited
     #: Seconds an idle pooled connection is kept; 0 keeps idle connections

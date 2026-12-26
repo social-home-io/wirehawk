@@ -713,4 +713,101 @@ void h1_websocket_handshake(std::shared_ptr<Transport> t, std::shared_ptr<const 
   });
 }
 
+// ---------------------------------------------------------- WebSocketDial
+WebSocketDial::WebSocketDial(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> tls, Origin o,
+                             std::weak_ptr<ConnOwner> own)
+    : io_(t->io()), t_(std::move(t)), tls_(std::move(tls)) {
+  origin = std::move(o);
+  owner = std::move(own);
+  single_use = websocket = true;
+}
+
+WebSocketDial::~WebSocketDial() {
+  if (!t_) return;
+  if (io_.in_thread()) {
+    t_->close();
+    return;
+  }
+  // The last owner of the pool went on another thread, and the handshake may be using the transport on its own.
+  try {
+    io_.try_submit([t = std::move(t_)] { t->close(); });
+  } catch (const std::bad_alloc&) {
+    // The timeout of the handshake ends it.
+  }
+}
+
+void WebSocketDial::submit(std::shared_ptr<PendingRequest> pr) {
+  cur_ = std::move(pr);
+  cur_->sent_any = true;
+  cur_->deadline.clear();  // of the connect: the handshake has its own
+  std::weak_ptr<ClientConn> weak = shared_from_this();
+  cur_->set_abort([weak] {  // (the request then fails by itself)
+    if (auto self = std::static_pointer_cast<WebSocketDial>(weak.lock())) self->leave();
+  });
+  // Not in here: a handshake may fail at once, and the pool is still busy with its queue.
+  io_.submit([weak] {
+    if (auto self = std::static_pointer_cast<WebSocketDial>(weak.lock())) self->start();
+  });
+}
+
+void WebSocketDial::start() {
+  if (!cur_) return;
+  // Not kept by the handshake: with the pool, both are gone.
+  std::weak_ptr<ClientConn> weak = shared_from_this();
+  h1_websocket_handshake(t_, tls_, cur_->req, cur_->req.websocket->opts,
+                         [weak](std::shared_ptr<WebSocket> ws, std::shared_ptr<ClientResponse> resp, std::string ext,
+                                Error e) {
+                           if (auto self = std::static_pointer_cast<WebSocketDial>(weak.lock()))
+                             self->answered(std::move(ws), std::move(resp), std::move(ext), std::move(e));
+                           else if (ws)
+                             ws->abort();
+                         });
+}
+
+void WebSocketDial::answered(std::shared_ptr<WebSocket> ws, std::shared_ptr<ClientResponse> resp,
+                             std::string extensions, Error e) {
+  if (!cur_) {  // cancelled, or the pool was closed: nobody takes the session
+    if (ws) ws->abort();
+    return;
+  }
+  WsConnectResult& r = cur_->req.websocket->result;
+  if (resp) {
+    bool chosen = false;
+    for (auto& [k, v] : resp->headers)
+      if (iequals(k, "sec-websocket-protocol")) r.subprotocol += (std::exchange(chosen, true) ? ", " : "") + v;
+  }
+  // RFC 6455 4.1: the server selects one token.
+  if (!e && !r.subprotocol.empty() && !is_token(r.subprotocol)) {
+    e = Error::make(ErrorKind::protocol,
+                    "invalid Sec-WebSocket-Protocol in handshake response: " + printable(r.subprotocol, 64));
+    ws->abort();
+    ws = nullptr;
+  }
+  if (!e) t_.reset();  // the WebSocket has it
+  r.ws = std::move(ws);
+  r.response = resp;
+  r.extensions = std::move(extensions);
+  auto pr = leave();
+  if (e)
+    pr->fail(std::move(e));
+  else
+    pr->upgraded(std::move(resp));
+}
+
+std::shared_ptr<PendingRequest> WebSocketDial::leave() {
+  auto self = shared_from_this();
+  if (auto t = std::exchange(t_, nullptr)) t->close();
+  auto pr = std::exchange(cur_, nullptr);
+  if (auto o = owner.lock()) o->conn_closed(this);
+  return pr;
+}
+
+void WebSocketDial::close() {
+  if (!io_.in_thread()) {
+    io_.submit([self = shared_from_this()] { self->close(); });
+    return;
+  }
+  if (auto pr = leave()) pr->fail(Error::make(ErrorKind::closed, "client closed"));
+}
+
 }  // namespace wh

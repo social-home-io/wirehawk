@@ -82,6 +82,8 @@ class ClientConn : public std::enable_shared_from_this<ClientConn> {
   uint64_t dispatched = 0;  // requests the pool handed to this connection (I/O thread)
   // Dialled for a ClientRequest::fresh_connection: carries such a request, and only one.
   bool single_use = false;
+  // Dialled for a ClientRequest::websocket, and single_use.
+  bool websocket = false;
   // The pool's list of idle connections, least recently idle first (I/O thread).
   std::list<ClientConn*>::iterator idle_pos;
   bool idle_listed = false;

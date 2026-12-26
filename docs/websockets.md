@@ -691,6 +691,10 @@ For longer sessions, use `async for msg in ws` or `for msg in ws`. Iteration
 ends on `CLOSE`, `CLOSING`, `CLOSED` or `ERROR`. Check `ws.exception()` and
 `ws.close_code` afterward to diagnose failures.
 
+A handshake counts towards the client's
+[connection limits](client-connection-limit) and waits for a connection if they are
+reached, for at most `Timeout(pool=)`. Once the WebSocket is open, it doesn't count any more.
+
 With [`unix_path=`](client-unix-socket) the client opens its WebSockets over a
 Unix domain socket; `ws://host/path` then gives the `Host` header and the path.
 

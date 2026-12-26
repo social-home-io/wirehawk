@@ -565,14 +565,14 @@ void test_pool_stopped_mid_lookup(bool h3) {
   req.version = h3 ? 3 : 1;
   auto sentinel = std::make_shared<int>(0);
   std::weak_ptr<int> weak = sentinel;
-  // A WebSocket dial can share the same pending lookup.
+  // A WebSocket dial can share the same pending lookup. (Its connection counts until the handshake is over.)
   auto ws = req;
   ws.origin.scheme = "ws";
   pool->websocket(std::move(ws), {}, [sentinel](WsConnectResult, Error) {});
   pool->request(std::move(req), [sentinel](std::shared_ptr<ClientResponse>, Error) {});
   sentinel.reset();
   on_io(pool->io(), [] {});
-  CHECK_EQ(pool->connection_count(), size_t(1));
+  CHECK_EQ(pool->connection_count(), size_t(2));
   engine->stop();
   pool.reset();
   engine.reset();

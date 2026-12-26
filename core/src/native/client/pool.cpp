@@ -15,9 +15,6 @@ namespace {
 // Native resolver tags (DnsResolver::cancel_tag): an origin's pool dials,
 // one WebSocket connect.
 std::string dial_dns_tag(const std::string& origin_key) { return "dial " + origin_key; }
-std::string ws_dns_tag(const RequestHandle& h) {
-  return "ws " + std::to_string(reinterpret_cast<std::uintptr_t>(&h));
-}
 
 Error pool_timeout_error() {
   return Error::make(ErrorKind::timeout, "timed out waiting for a connection (pool timeout)", ErrorDetail::pool_timeout);
@@ -78,7 +75,6 @@ void RequestHandle::cancel() {
 void Pool::cancel(RequestHandle& h) {
   if (h.cancelled_) return;
   h.cancelled_ = true;
-  ws_connected(h, {}, Error::make(ErrorKind::cancelled, "websocket connect cancelled"));
   if (auto w = h.dns_.lock()) w->cancel();  // lookup: fails it
   if (h.queued_) {
     queue_->cancel(h);
@@ -194,7 +190,10 @@ void Pool::begin(Submission& s) {
   // Grouped apart: a dial for another version, or for a request of the other
   // kind, may not serve it, so it must not count (nor time out) as its dial.
   if (req.version) req.origin.pin_id.insert(0, "v" + std::to_string(req.version) + ",");
-  if (req.fresh_connection) req.origin.pin_id.insert(0, "fresh,");
+  if (req.websocket)
+    req.origin.pin_id.insert(0, "ws,");
+  else if (req.fresh_connection)
+    req.origin.pin_id.insert(0, "fresh,");
   // Without memory for it `s` still has all it needs to fail.
   auto pr = std::make_shared<PendingRequest>(io_, std::move(req), std::move(s.cb));
   s.cb = nullptr;
@@ -313,7 +312,7 @@ bool Pool::use_h3(const Host& h, int version, bool pinned) const {
 
 bool Pool::serves(const ClientRequest& req, const ClientConn& c) const {
   if (one_request(c) && c.dispatched > 0) return false;
-  if (req.fresh_connection != c.single_use) return false;
+  if (req.fresh_connection != c.single_use || static_cast<bool>(req.websocket) != c.websocket) return false;
   const std::string_view v = c.version();
   if (req.version == 1 && v != "1.1") return false;
   if (req.version == 2 && v != "2") return false;
@@ -459,6 +458,12 @@ void Pool::serve(Host& h, bool race) {
   // Index-based: submit() may run callbacks that touch the queue.
   std::vector<std::pair<int, const std::string*>> stuck;  // (version, pin) no connection can take
   uint64_t short_seq = UINT64_MAX;  // the oldest request here that needs a slot and gets none
+  const size_t per_host = opts_.max_connections_per_host;
+  const auto at_limit = [&] {
+    return (per_host && h.conns.size() + h.connecting + h.h3_racing >= per_host) ||
+           (opts_.max_connections && total_conns_ >= opts_.max_connections);
+  };
+  bool passed = false;  // a request that no connection can take, and no dial serves yet
   for (size_t i = 0; i < h.waiting.size();) {
     auto pr = h.waiting[i];
     if (pr->done()) {
@@ -468,6 +473,7 @@ void Pool::serve(Host& h, bool race) {
     int want = pr->req.version;
     const std::string* pid = &pr->req.origin.pin_id;
     if (std::any_of(stuck.begin(), stuck.end(), [&](auto& s) { return s.first == want && *s.second == *pid; })) {
+      passed = passed || !pr->dialing;
       ++i;  // same needs as one already found unservable
       continue;
     }
@@ -482,15 +488,18 @@ void Pool::serve(Host& h, bool race) {
       if (!best || rank(c.get()) > rank(best)) best = c.get();
       if (rank(best) == 2) break;
     }
-    if (best && best->active() == 0 && !best->single_use && older_starved(pr->queue_seq, h)) {
+    if (best && best->active() == 0 && !best->single_use &&
+        (older_starved(pr->queue_seq, h) || (passed && at_limit()))) {
       // An idle connection is a slot: an origin queued earlier and waiting
       // for one gets it first (evicting it), this request waits its turn.
+      // So does one behind a request here that needs a connection of its own.
       // (Not one dialled for a single request: that is this one's slot.)
       short_seq = std::min(short_seq, pr->queue_seq);
       best = nullptr;
     }
     if (!best) {
       stuck.emplace_back(want, pid);
+      passed = passed || !pr->dialing;
       ++i;
       continue;
     }
@@ -606,7 +615,9 @@ void Pool::serve(Host& h, bool race) {
       // Nobody asked for HTTP/3, and UDP may be blocked: leave them time for TCP.
       if (advertised && shortest > 0) timeout = advertised_dial(shortest);
       open_connection(h, front.origin, timeout, front.version, front.fresh_connection,
-                      advertised ? Dial::advertised : Dial::requested);
+                      advertised        ? Dial::advertised
+                      : front.websocket ? Dial::websocket
+                                        : Dial::requested);
     }
     // A request that joins an advertised dial may have less time than those it was made for.
     // (One that needs a connection of its own doesn't join: it waits for its own dial.)
@@ -659,7 +670,7 @@ void Pool::open_connection(Host& h, const Origin& dial, double timeout, int vers
   const uint64_t dial_seq = queue_seq_;  // requests queued so far
   const Clock::time_point dial_until = Clock::now() + timer_duration(timeout);  // its own deadline
 
-  if (mode != Dial::requested || (version == 3 && use_h3(h, 3))) {
+  if (mode == Dial::race || mode == Dial::advertised || (version == 3 && use_h3(h, 3))) {
     uint16_t port = h.origin.port;
     auto it = alt_svc_.find(key);
     if (version != 3 && it != alt_svc_.end()) port = it->second.port;
@@ -692,12 +703,14 @@ void Pool::open_connection(Host& h, const Origin& dial, double timeout, int vers
   spec.proxy = proxy_;
   spec.dns = DnsUse{dns_, dial_dns_tag(key)};
   if (h.origin.secure()) spec.tls = (version == 1 || !opts_.http2) ? opts_.tls_h1 : opts_.tls;
+  const bool websocket = mode == Dial::websocket;
+  spec.force_tunnel = websocket;  // a proxy tunnels ws:// too, by CONNECT or SOCKS
   const bool via_proxy = spec.proxy != nullptr;
   const bool pinned = !dial.pin.empty();
   // Through a proxy the peer that matters is the tunnel target (pinned: pin[0]).
   std::string tunnel_peer = via_proxy && pinned ? dial.pin.front() : std::string();
   connect_transport(io_, std::move(spec),
-                    [weak, key, dial_pin, dial_seq, dial_until, version, fresh, owner, via_proxy, pinned, tunnel_peer](
+                    [weak, key, dial_pin, dial_seq, dial_until, version, fresh, websocket, owner, via_proxy, pinned, tunnel_peer](
                         std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info, Error e) {
                       auto self = weak.lock();
                       if (!self) {
@@ -722,7 +735,9 @@ void Pool::open_connection(Host& h, const Origin& dial, double timeout, int vers
                         return;
                       }
                       std::shared_ptr<ClientConn> conn;
-                      if (h2) {
+                      if (websocket) {
+                        conn = std::make_shared<WebSocketDial>(t, info, origin, owner);
+                      } else if (h2) {
                         conn = make_h2_client_conn(t, info, origin, self->opts_.limits, owner);
                         if (!conn) {
                           t->close();
@@ -1136,8 +1151,6 @@ void Pool::close(std::function<void()> done) {
     self->idle_.clear();
     for (auto& [k, h] : self->hosts_)
       for (auto& c : h.conns) c->idle_listed = false;
-    for (auto& [_, h] : std::exchange(self->ws_connects_, {}))
-      ws_connected(*h, {}, Error::make(ErrorKind::closed, "client closed"));
     if (self->dns_) self->dns_->close();  // ends every lookup: their dials fail and are dropped
     if (self->queue_) self->queue_->close(Error::make(ErrorKind::closed, "client closed"));
     std::vector<std::shared_ptr<ClientConn>> all;
@@ -1155,107 +1168,19 @@ void Pool::close(std::function<void()> done) {
     io_.try_submit(fn);
 }
 
-void Pool::ws_connected(RequestHandle& h, WsConnectResult r, Error e) {
-  auto t = h.transport_.lock();
-  h.transport_.reset();
-  auto cb = std::exchange(h.connected_, {});
-  if (!cb) {  // cancelled, or the pool was closed: nobody takes the session
-    if (r.ws) r.ws->abort();
-    return;
-  }
-  if (auto pool = h.pool_.lock()) {
-    pool->ws_connects_.erase(&h);
-    if (e && pool->dns_) pool->dns_->cancel_tag(ws_dns_tag(h));  // still resolving: ends the lookup
-  }
-  if (e && t) t->close();
-  cb(std::move(r), std::move(e));
-}
-
 RequestHandlePtr Pool::websocket(ClientRequest req, WsOptions opts, WsConnectCb cb) {
-  auto self = shared_from_this();
-  auto handle = std::make_shared<RequestHandle>();
-  handle->pool_ = self;
-  io_.submit([self, handle, req = std::move(req), opts, cb = std::move(cb)]() mutable {
-    if (self->closed_) {
-      cb({}, Error::make(ErrorKind::closed, "client is closed"));
-      return;
-    }
-    if (handle->cancelled_) {
-      cb({}, Error::make(ErrorKind::cancelled, "websocket connect cancelled"));
-      return;
-    }
-    const std::string& scheme = req.origin.scheme;
-    if (scheme != "ws" && scheme != "wss" && scheme != "http" && scheme != "https") {
-      cb({}, Error::make(ErrorKind::invalid, "unsupported URL scheme: " + scheme));
-      return;
-    }
-    if (Error e = check_target_and_host(req)) {
-      cb({}, std::move(e));
-      return;
-    }
-    ConnectSpec spec;
-    spec.origin = req.origin;
-    spec.timeout = req.connect_timeout;
-    spec.happy_eyeballs_delay = self->opts_.happy_eyeballs_delay;
-    spec.local_address = self->opts_.local_address;
-    spec.unix_path = self->opts_.unix_path;
-    spec.dns = DnsUse{self->dns_, ws_dns_tag(*handle)};
-    // Proxies tunnel WebSockets via CONNECT/SOCKS for both ws and wss.
-    if (self->proxy_) {
-      spec.proxy = self->proxy_;
-      spec.force_tunnel = true;
-    }
-    bool secure = req.origin.scheme == "wss" || req.origin.scheme == "https";
-    req.origin.scheme = secure ? "https" : "http";
-    spec.origin = req.origin;
-    if (secure) {
-      if (!self->opts_.tls_h1) {
-        cb({}, Error::make(ErrorKind::invalid, "no TLS context configured"));
-        return;
-      }
-      spec.tls = self->opts_.tls_h1;
-    }
-    handle->connected_ = std::move(cb);
-    self->ws_connects_.emplace(handle.get(), handle);
-    connect_transport(
-        self->io_, std::move(spec),
-        [handle, req = std::move(req), opts](std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info,
-                                             Error e) mutable {
-          if (e) {
-            ws_connected(*handle, {}, std::move(e));
-            return;
-          }
-          if (!handle->connected_) {  // cancelled, or the pool was closed
-            t->close();
-            return;
-          }
-          handle->transport_ = t;
-          h1_websocket_handshake(
-              t, info, req, opts,
-              [handle](std::shared_ptr<WebSocket> ws, std::shared_ptr<ClientResponse> resp, std::string ext, Error err) {
-                WsConnectResult r;
-                r.ws = std::move(ws);
-                r.response = std::move(resp);
-                r.extensions = std::move(ext);
-                if (r.response) {
-                  bool chosen = false;
-                  for (auto& [k, v] : r.response->headers)
-                    if (iequals(k, "sec-websocket-protocol"))
-                      r.subprotocol += (std::exchange(chosen, true) ? ", " : "") + v;
-                }
-                // RFC 6455 4.1: the server selects one token.
-                if (!err && !r.subprotocol.empty() && !is_token(r.subprotocol)) {
-                  if (r.ws) r.ws->abort();
-                  r.ws = nullptr;
-                  err = Error::make(ErrorKind::protocol, "invalid Sec-WebSocket-Protocol in handshake response: " +
-                                                             printable(r.subprotocol, 64));
-                }
-                handle->transport_.reset();  // the handshake is over: it has closed it if it failed
-                ws_connected(*handle, std::move(r), std::move(err));
-              });
-        });
+  if (req.origin.scheme == "ws") req.origin.scheme = "http";
+  if (req.origin.scheme == "wss") req.origin.scheme = "https";
+  req.version = 1;
+  req.fresh_connection = true;
+  req.stream = false;
+  req.total_timeout = 0;
+  auto opening = std::make_shared<WebSocketOpening>();
+  opening->opts = opts;
+  req.websocket = opening;
+  return request(std::move(req), [opening, cb = std::move(cb)](std::shared_ptr<ClientResponse>, Error e) {
+    cb(std::move(opening->result), std::move(e));
   });
-  return handle;
 }
 
 RequestHandlePtr Pool::resolve(std::string host, double timeout, DnsCb cb) {
