@@ -155,8 +155,8 @@ int stub_plugin_connect(void* handle, int want_tls) {
   memset(&c, 0, sizeof(c));
   c10->size = (uint32_t)sizeof(c);
   c10->timeout_ms = 1000;
-  c10->host.data = "example.invalid";
-  c10->host.size = 15;
+  c10->host.data = "127.0.0.1"; /* no lookup; whether something listens there is all the same here */
+  c10->host.size = 9;
   c10->port = 443;
 #if STUB_MINOR >= 1
   if (want_tls) c.tls = 1;

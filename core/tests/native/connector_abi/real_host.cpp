@@ -26,7 +26,7 @@ struct Real {
   std::unique_ptr<connector::Listener> listener;
   wh_connector_host table;  // the real one, each function through the gate
   wh_connector_ref ref;
-  int attached = 0, last_minor = 0;
+  int attached = 0, last_minor = 0, connects = 0, opens = 0;
 
   std::mutex mu;
   std::condition_variable cv;
@@ -144,7 +144,11 @@ int timer_cancel(wh_att* att, uint64_t id) noexcept {
   return call([&] { return host()->timer_cancel(att, id); });
 }
 int tcp_connect(wh_att* att, const wh_tcp_connect* args, wh_sock* out) noexcept {
-  return call([&] { return host()->tcp_connect(att, args, out); });
+  return call([&] {
+    const int rc = host()->tcp_connect(att, args, out);
+    real().connects += rc == WH_OK;
+    return rc;
+  });
 }
 int tcp_writev(wh_att* att, wh_sock sock, const wh_iovec* iov, size_t count) noexcept {
   return call([&] { return host()->tcp_writev(att, sock, iov, count); });
@@ -156,7 +160,11 @@ int tcp_close(wh_att* att, wh_sock sock) noexcept {
   return call([&] { return host()->tcp_close(att, sock); });
 }
 int conn_open(wh_att* att, const wh_conn_open* args, wh_conn* out) noexcept {
-  return call([&] { return host()->conn_open(att, args, out); });
+  return call([&] {
+    const int rc = host()->conn_open(att, args, out);
+    real().opens += rc == WH_OK;
+    return rc;
+  });
 }
 int conn_feed(wh_att* att, wh_conn conn, const uint8_t* data, size_t size) noexcept {
   return call([&] { return host()->conn_feed(att, conn, data, size); });
@@ -205,7 +213,8 @@ int stub_host_get(int which) {
     if (which == STUB_HOST_ATTACHED) value = r.attached;
     if (which == STUB_HOST_LIVE) value = static_cast<int>(connector::live_attachments());
     if (which == STUB_HOST_LAST_MINOR) value = r.last_minor;
-    if (which == STUB_HOST_WITHOUT_ENTRIES) value = 1;
+    if (which == STUB_HOST_PLAIN_CONNECTS) value = r.connects;
+    if (which == STUB_HOST_CONN_OPENS) value = r.opens;
   });
   return value;
 }

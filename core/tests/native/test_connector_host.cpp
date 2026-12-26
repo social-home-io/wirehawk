@@ -4,12 +4,18 @@
 // gets, so each case ends with: on_start() at most once and first, on_end()
 // exactly once and last (or never, where section 8 says so), every posted task
 // called exactly once, and no attachment left.
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <algorithm>
 #include <functional>
 #include <future>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -39,6 +45,9 @@ bool wait_for(Pred pred, int timeout_ms = 5000) {
 
 void handler(std::shared_ptr<Exchange> ex) { ex->respond(200, {}, Payload::from_string("ok"), nullptr); }
 
+// Inside conn_feed() or conn_pause_output(conn, 0) of this thread: the two that may call on_conn_*.
+thread_local int t_feeding = 0;
+
 const wh_connector_host* const host = conn::host();
 
 struct Waiter {
@@ -59,7 +68,8 @@ struct Fixture {
   TestServer srv;
   uint32_t id = 0;
   std::unique_ptr<conn::Listener> listener;
-  explicit Fixture(unsigned threads = 2, ServerConfig cfg = {}) : engine(Engine::create(threads)), srv(engine, std::move(cfg), handler) {
+  explicit Fixture(unsigned threads = 2, ServerConfig cfg = {}, RequestHandler h = handler)
+      : engine(Engine::create(threads)), srv(engine, std::move(cfg), std::move(h)) {
     id = open();
     listener = conn::make_listener(srv.server->core(), id);
   }
@@ -79,7 +89,7 @@ struct Plugin {
   std::atomic<int> late{0};      // calls after on_end(): always 0
   std::atomic<int> early{0};     // calls before on_start() that are not on_end() or a dropped task: always 0
   std::atomic<int> nested{0};    // a plugin function called while another one runs: always 0
-  std::atomic<int> ran{0}, dropped{0};
+  std::atomic<int> ran{0}, dropped{0}, posts{0};
   std::atomic<uint64_t> drain_deadline{0};
   std::atomic<bool> end_returned{false};
   std::atomic<std::thread::id> start_thread{}, end_thread{};
@@ -89,7 +99,31 @@ struct Plugin {
   std::function<void(uint64_t)> in_timer;
   std::mutex mu;
   std::vector<std::string> events;
-  bool with_timer = true, with_drain = true;
+  bool with_timer = true, with_drain = true, with_tcp = false, with_conn = false;
+  // The TCP client and the byte entry. What arrives is kept per `user`.
+  std::function<void(wh_sock, uint64_t, int, int)> in_connected, in_tcp_closed;
+  std::function<void(wh_sock, uint64_t, uint8_t*, size_t)> in_read;
+  std::function<void(wh_sock, uint64_t, int)> in_written;
+  std::function<void(wh_conn, uint64_t, const uint8_t*, size_t)> in_output;
+  std::function<void(wh_conn, uint64_t, int)> in_wanted, in_conn_closed;
+  std::map<uint64_t, std::string> rx, out;  // under mu
+  std::atomic<int> conn_inside{0}, conn_nested{0};  // an on_conn_* function inside another one: always 0
+  std::atomic<int> outputs{0}, biggest_output{0};
+  std::string received(uint64_t user) {
+    std::lock_guard lk(mu);
+    return rx[user];
+  }
+  std::string output(uint64_t user) {
+    std::lock_guard lk(mu);
+    return out[user];
+  }
+  bool saw(const std::string& event) {
+    std::lock_guard lk(mu);
+    return std::find(events.begin(), events.end(), event) != events.end();
+  }
+  bool wait_event(const std::string& event, int ms = 5000) {
+    return wait_for([&] { return saw(event); }, ms);
+  }
 
   void note(std::string what) {
     std::lock_guard lk(mu);
@@ -152,6 +186,128 @@ struct Plugin {
     if (p.in_timer) p.in_timer(id);
   }
 
+  // An on_conn_* function: never inside another one, and inside any other plugin function only when
+  // that one is in conn_feed() or conn_pause_output(conn, 0) (section 6).
+  struct InConn {
+    Plugin& p;
+    explicit InConn(Plugin& plugin) : p(plugin) {
+      if (p.conn_inside.fetch_add(1) != 0) ++p.conn_nested;
+      if (p.inside.fetch_add(1) != 0 && !t_feeding) ++p.nested;
+      if (p.ends.load()) ++p.late;
+      if (!p.starts) ++p.early;
+    }
+    ~InConn() {
+      --p.inside;
+      --p.conn_inside;
+    }
+  };
+  static void on_tcp_connected(void* ctx, wh_sock sock, uint64_t user, int error, int detail) noexcept {
+    auto& p = *static_cast<Plugin*>(ctx);
+    Inside in(p);
+    p.note("connected:" + std::to_string(user) + ":" + std::to_string(error));
+    if (p.in_connected) p.in_connected(sock, user, error, detail);
+  }
+  static void on_tcp_read(void* ctx, wh_sock sock, uint64_t user, uint8_t* data, size_t size) noexcept {
+    auto& p = *static_cast<Plugin*>(ctx);
+    Inside in(p);
+    {
+      std::lock_guard lk(p.mu);
+      p.rx[user].append(reinterpret_cast<char*>(data), size);
+    }
+    if (p.in_read) p.in_read(sock, user, data, size);
+  }
+  static void on_tcp_written(void* ctx, wh_sock sock, uint64_t user, int error) noexcept {
+    auto& p = *static_cast<Plugin*>(ctx);
+    Inside in(p);
+    p.note("written:" + std::to_string(user) + ":" + std::to_string(error));
+    if (p.in_written) p.in_written(sock, user, error);
+  }
+  static void on_tcp_closed(void* ctx, wh_sock sock, uint64_t user, int error, int detail) noexcept {
+    auto& p = *static_cast<Plugin*>(ctx);
+    Inside in(p);
+    p.note("closed:" + std::to_string(user) + ":" + std::to_string(error));
+    if (p.in_tcp_closed) p.in_tcp_closed(sock, user, error, detail);
+  }
+  static void on_conn_output(void* ctx, wh_conn conn, uint64_t user, const uint8_t* data, size_t size) noexcept {
+    auto& p = *static_cast<Plugin*>(ctx);
+    InConn in(p);
+    ++p.outputs;
+    if (static_cast<int>(size) > p.biggest_output.load()) p.biggest_output = static_cast<int>(size);
+    {
+      std::lock_guard lk(p.mu);
+      p.out[user].append(reinterpret_cast<const char*>(data), size);
+    }
+    if (p.in_output) p.in_output(conn, user, data, size);
+  }
+  static void on_conn_input_wanted(void* ctx, wh_conn conn, uint64_t user, int wanted) noexcept {
+    auto& p = *static_cast<Plugin*>(ctx);
+    InConn in(p);
+    p.note("wanted:" + std::to_string(user) + ":" + std::to_string(wanted));
+    if (p.in_wanted) p.in_wanted(conn, user, wanted);
+  }
+  static void on_conn_closed(void* ctx, wh_conn conn, uint64_t user, int reset) noexcept {
+    auto& p = *static_cast<Plugin*>(ctx);
+    InConn in(p);
+    p.note("conn_closed:" + std::to_string(user) + ":" + std::to_string(reset));
+    if (p.in_conn_closed) p.in_conn_closed(conn, user, reset);
+  }
+
+  // ---- for the I/O thread
+  wh_sock connect(uint16_t port, uint64_t user, int* result = nullptr, const char* name = "127.0.0.1", uint32_t timeout_ms = 5000) {
+    wh_tcp_connect c{};
+    c.size = WH_TCP_CONNECT_SIZE_1_0;
+    c.timeout_ms = timeout_ms;
+    c.host = {name, std::strlen(name)};
+    c.user = user;
+    c.port = port;
+    wh_sock sock = 0;
+    const int rc = host->tcp_connect(att, &c, &sock);
+    if (result) *result = rc;
+    return sock;
+  }
+  // The pieces stay where they are until the next write of the same `user`.
+  std::map<uint64_t, std::vector<std::string>> writes;
+  int write(wh_sock sock, uint64_t user, std::vector<std::string> pieces) {
+    auto& kept = writes[user] = std::move(pieces);
+    std::vector<wh_iovec> iov;
+    for (auto& piece : kept) iov.push_back({piece.data(), piece.size()});
+    return host->tcp_writev(att, sock, iov.data(), iov.size());
+  }
+  static wh_address address(const char* ip, uint16_t port) {
+    wh_address a{};
+    a.port = port;
+    if (std::strchr(ip, ':')) {
+      a.family = WH_IPV6;
+      CHECK_EQ(::inet_pton(AF_INET6, ip, a.bytes), 1);
+    } else {
+      a.family = WH_IPV4;
+      CHECK_EQ(::inet_pton(AF_INET, ip, a.bytes), 1);
+    }
+    return a;
+  }
+  wh_conn open(uint64_t user, int* result = nullptr, const char* ip = "203.0.113.7", uint16_t port = 4321) {
+    wh_conn_open o{};
+    o.size = WH_CONN_OPEN_SIZE_1_0;
+    o.user = user;
+    o.remote = address(ip, port);
+    wh_conn c = 0;
+    const int rc = host->conn_open(att, &o, &c);
+    if (result) *result = rc;
+    return c;
+  }
+  int feed(wh_conn c, std::string_view data) {
+    ++t_feeding;
+    const int rc = host->conn_feed(att, c, reinterpret_cast<const uint8_t*>(data.data()), data.size());
+    --t_feeding;
+    return rc;
+  }
+  int pause_output(wh_conn c, int paused) {
+    t_feeding += !paused;
+    const int rc = host->conn_pause_output(att, c, paused);
+    t_feeding -= !paused;
+    return rc;
+  }
+
   wh_connector_plugin table() const {
     wh_connector_plugin t{};
     t.size = WH_CONNECTOR_PLUGIN_SIZE_1_0;
@@ -161,6 +317,17 @@ struct Plugin {
     t.on_end = on_end;
     if (with_drain) t.on_drain = on_drain;
     if (with_timer) t.on_timer = on_timer;
+    if (with_tcp) {
+      t.on_tcp_connected = on_tcp_connected;
+      t.on_tcp_read = on_tcp_read;
+      t.on_tcp_written = on_tcp_written;
+      t.on_tcp_closed = on_tcp_closed;
+    }
+    if (with_conn) {
+      t.on_conn_output = on_conn_output;
+      t.on_conn_input_wanted = on_conn_input_wanted;
+      t.on_conn_closed = on_conn_closed;
+    }
     return t;
   }
   int attach(void* listener, const char* name = "test") {
@@ -201,6 +368,7 @@ struct Plugin {
     if (called) *called = j->done.get_future();
     const int rc = host->post(att, job, j);
     if (rc != WH_OK) delete j;
+    else ++posts;
     return rc;
   }
   // Runs `fn` on the I/O thread and waits for it. False: it was not run.
@@ -222,6 +390,7 @@ struct Plugin {
     CHECK_EQ(late.load(), 0);
     CHECK_EQ(early.load(), 0);
     CHECK_EQ(nested.load(), 0);
+    CHECK_EQ(conn_nested.load(), 0);
     CHECK_EQ(ran.load() + dropped.load(), posted);
     const auto all = seen();
     CHECK(!all.empty() && all.back().rfind("end:", 0) == 0);
@@ -1459,6 +1628,1005 @@ void test_review_findings() {
   CHECK(wait_for([&] { return conn::live_attachments() == before; }));
 }
 
+// ---------------------------------------------------------------- TCP client
+// A TCP listener on the loopback, and what a test does with a connection of it.
+struct Listen {
+  int fd = -1;
+  uint16_t port = 0;
+  explicit Listen(int backlog = 16) {
+    fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0);
+    CHECK(::listen(fd, backlog) == 0);
+    socklen_t len = sizeof(a);
+    ::getsockname(fd, reinterpret_cast<sockaddr*>(&a), &len);
+    port = ntohs(a.sin_port);
+  }
+  ~Listen() { shut(); }
+  void shut() {
+    if (fd >= 0) ::close(fd);
+    fd = -1;
+  }
+  int accept(int timeout_ms = 5000) const {
+    pollfd p{fd, POLLIN, 0};
+    if (::poll(&p, 1, timeout_ms) <= 0) return -1;
+    return ::accept(fd, nullptr, nullptr);
+  }
+  // Up to `n` bytes; fewer if the peer closed or nothing came in time.
+  static std::string recv(int conn, size_t n, int timeout_ms = 5000) {
+    std::string got;
+    char buf[65536];
+    while (got.size() < n) {
+      pollfd p{conn, POLLIN, 0};
+      if (::poll(&p, 1, timeout_ms) <= 0) break;
+      const ssize_t r = ::recv(conn, buf, std::min(sizeof(buf), n - got.size()), 0);
+      if (r <= 0) break;
+      got.append(buf, static_cast<size_t>(r));
+    }
+    return got;
+  }
+  static void send(int conn, std::string_view data) {
+    CHECK_EQ(::send(conn, data.data(), data.size(), MSG_NOSIGNAL), static_cast<ssize_t>(data.size()));
+  }
+  // The other side closed or reset (after whatever it sent, which is read away).
+  static bool gone(int conn, int timeout_ms = 5000) {
+    char buf[65536];
+    for (;;) {
+      pollfd p{conn, POLLIN, 0};
+      if (::poll(&p, 1, timeout_ms) <= 0) return false;
+      if (::recv(conn, buf, sizeof(buf), 0) <= 0) return true;
+    }
+  }
+  // Closes with a reset: what a broken connection is to the other side.
+  static void reset(int conn) {
+    linger l{1, 0};
+    ::setsockopt(conn, SOL_SOCKET, SO_LINGER, &l, sizeof(l));
+    ::close(conn);
+  }
+};
+
+size_t index_of(const std::vector<std::string>& all, const std::string& event) {
+  return static_cast<size_t>(std::find(all.begin(), all.end(), event) - all.begin());
+}
+
+void test_tcp_echo() {
+  const long before = baseline();
+  Fixture f;
+  Listen peer;
+  Plugin p;
+  p.with_tcp = true;
+  std::atomic<int> first{-1}, second{-1}, detail_seen{-1};
+  std::atomic<std::thread::id> connected_on{};
+  p.in_connected = [&](wh_sock sock, uint64_t user, int, int detail) {
+    connected_on = std::this_thread::get_id();
+    detail_seen = detail;
+    first = p.write(sock, user, {"hello ", "", "world"});
+    const wh_iovec more = {"x", 1};
+    second = host->tcp_writev(p.att, sock, &more, 1);  // one is in flight
+  };
+  CHECK_EQ(p.attach(f.target()), WH_OK);
+  CHECK(p.wait_started());
+  wh_sock sock = 0;
+  int rc = -1, early_write = -1, early_pause = -1;
+  CHECK(p.on_io([&] {
+    sock = p.connect(peer.port, 7, &rc);
+    // A handle at once, and connecting: nothing to write to or to pause yet.
+    early_write = p.write(sock, 7, {"too early"});
+    early_pause = host->tcp_pause_read(p.att, sock, 1);
+  }));
+  CHECK_EQ(rc, WH_OK);
+  CHECK(sock != 0);
+  CHECK_EQ(early_write, WH_E_STATE);
+  CHECK_EQ(early_pause, WH_E_STATE);
+  const int conn = peer.accept();
+  CHECK(conn >= 0);
+  CHECK(Listen::recv(conn, 11) == "hello world");
+  CHECK(p.wait_event("written:7:0"));
+  CHECK_EQ(first.load(), WH_OK);
+  CHECK_EQ(second.load(), WH_E_STATE);
+  CHECK_EQ(detail_seen.load(), 0);
+  CHECK(connected_on.load() == p.start_thread.load());
+  Listen::send(conn, "pong");
+  CHECK(wait_for([&] { return p.received(7) == "pong"; }));
+  // What is refused, with a socket that is open.
+  CHECK(p.on_io([&] {
+    const wh_iovec empty[2] = {{"", 0}, {nullptr, 0}};
+    const wh_iovec one = {"x", 1};
+    CHECK_EQ(host->tcp_writev(p.att, sock, empty, 2), WH_E_INVALID);  // no byte
+    CHECK_EQ(host->tcp_writev(p.att, sock, &one, 0), WH_E_INVALID);
+    CHECK_EQ(host->tcp_writev(p.att, sock, &one, 65), WH_E_INVALID);
+    CHECK_EQ(host->tcp_writev(p.att, sock, nullptr, 1), WH_E_INVALID);
+    CHECK_EQ(host->tcp_writev(p.att, sock + 100, empty, 2), WH_E_INVALID);  // the arguments before the handle
+    CHECK_EQ(host->tcp_writev(p.att, sock + 100, &one, 1), WH_E_STALE);
+    CHECK_EQ(host->tcp_pause_read(p.att, sock, 2), WH_E_UNSUPPORTED);
+    CHECK_EQ(host->tcp_pause_read(p.att, sock, 0), WH_OK);  // the state it has
+    // A handle of the other kind is none of this kind.
+    CHECK_EQ(host->conn_close(p.att, sock), WH_E_STALE);
+    CHECK_EQ(host->conn_feed(p.att, sock, reinterpret_cast<const uint8_t*>("x"), 1), WH_E_STALE);
+  }));
+  // A second write, of more than one piece of the kernel's buffer, arrives whole and in order.
+  std::string big(3 * 1024 * 1024, 'a');
+  for (size_t i = 0; i < big.size(); ++i) big[i] = static_cast<char>('a' + i % 23);
+  CHECK(p.on_io([&] { CHECK_EQ(p.write(sock, 7, {big.substr(0, 1000), big.substr(1000)}), WH_OK); }));
+  CHECK(Listen::recv(conn, big.size()) == big);
+  CHECK(wait_for([&] { return p.count("written:7:0") == 2; }));
+  // The peer closes: the handle ends with on_tcp_closed(WH_E_EOF).
+  ::close(conn);
+  CHECK(p.wait_event("closed:7:16"));
+  CHECK(p.on_io([&] {
+    const wh_iovec one = {"x", 1};
+    CHECK_EQ(host->tcp_close(p.att, sock), WH_E_STALE);
+    CHECK_EQ(host->tcp_writev(p.att, sock, &one, 1), WH_E_STALE);
+    CHECK_EQ(host->tcp_pause_read(p.att, sock, 1), WH_E_STALE);
+  }));
+  CHECK_EQ(p.count("connected:"), 1);
+  CHECK_EQ(p.count("closed:"), 1);
+  host->release(p.att);
+  CHECK(p.wait_ended());
+  p.check_whole(p.posts.load());
+  CHECK(wait_for([&] { return conn::live_attachments() == before; }));
+}
+
+void test_tcp_connect_fails() {
+  Fixture f;
+  Plugin p;
+  p.with_tcp = true;
+  std::atomic<int> stale{-1}, refused_detail{0};
+  p.in_connected = [&](wh_sock sock, uint64_t user, int error, int detail) {
+    if (user == 1) refused_detail = detail;
+    if (error) stale = host->tcp_close(p.att, sock);  // ended already
+  };
+  CHECK_EQ(p.attach(f.target()), WH_OK);
+  CHECK(p.wait_started());
+  // Nobody listens there.
+  uint16_t nobody = 0;
+  {
+    Listen once;
+    nobody = once.port;
+  }
+  int rc = -1;
+  CHECK(p.on_io([&] { p.connect(nobody, 1, &rc); }));
+  CHECK_EQ(rc, WH_OK);
+  CHECK(p.wait_event("connected:1:13"));
+  CHECK_EQ(refused_detail.load(), ECONNREFUSED);
+  CHECK_EQ(stale.load(), WH_E_STALE);
+  // A name that is none.
+  CHECK(p.on_io([&] { p.connect(80, 2, &rc, "nowhere.invalid"); }));
+  CHECK_EQ(rc, WH_OK);
+  CHECK(p.wait_event("connected:2:12", 20000));
+#if defined(__linux__)
+  // A listener whose queue is full answers no more: the time limit ends the attempt.
+  {
+    Listen full(0);
+    std::vector<int> fill;
+    for (int i = 0; i < 4; ++i) {
+      const int c = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+      sockaddr_in a{};
+      a.sin_family = AF_INET;
+      a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      a.sin_port = htons(full.port);
+      ::connect(c, reinterpret_cast<sockaddr*>(&a), sizeof(a));
+      fill.push_back(c);
+    }
+    std::this_thread::sleep_for(Ms(50));
+    const uint64_t asked = now_ns();
+    CHECK(p.on_io([&] { p.connect(full.port, 3, &rc, "127.0.0.1", 300); }));
+    CHECK_EQ(rc, WH_OK);
+    CHECK(p.wait_event("connected:3:14"));
+    CHECK(now_ns() - asked >= 250'000'000ull);
+    for (int c : fill) ::close(c);
+  }
+#endif
+  // What tcp_connect() itself refuses.
+  CHECK(p.on_io([&] {
+    p.connect(80, 4, &rc, "127.0.0.1", 0);
+    CHECK_EQ(rc, WH_E_INVALID);  // no time limit
+    p.connect(80, 4, &rc, "");
+    CHECK_EQ(rc, WH_E_INVALID);
+  }));
+  CHECK_EQ(p.count("connected:4"), 0);
+  CHECK_EQ(p.count("closed:"), 0);
+  host->release(p.att);
+  CHECK(p.wait_ended());
+  p.check_whole(p.posts.load());
+}
+
+void test_tcp_close() {
+  Fixture f;
+  Listen peer;
+  Plugin p;
+  p.with_tcp = true;
+  wh_sock held = 0;
+  p.in_connected = [&](wh_sock sock, uint64_t user, int error, int) {
+    CHECK_EQ(error, WH_OK);
+    if (user == 2) {
+      held = sock;
+      CHECK_EQ(p.write(sock, 2, {std::string(32 * 1024 * 1024, 'w')}), WH_OK);  // more than the peer takes unread
+    }
+  };
+  CHECK_EQ(p.attach(f.target()), WH_OK);
+  CHECK(p.wait_started());
+  // While connecting: on_tcp_connected() never comes.
+  int first = -1, again = -1;
+  CHECK(p.on_io([&] {
+    const wh_sock sock = p.connect(peer.port, 1);
+    first = host->tcp_close(p.att, sock);
+    again = host->tcp_close(p.att, sock);
+  }));
+  CHECK_EQ(first, WH_OK);
+  CHECK_EQ(again, WH_E_STALE);
+  // With a write in flight: no on_tcp_written() for it, and the peer sees the end.
+  CHECK(p.on_io([&] { p.connect(peer.port, 2); }));
+  CHECK(p.wait_event("connected:2:0"));
+  int conn = -1;
+  for (int i = 0; i < 2 && conn < 0; ++i) {  // the first attempt may have reached the listener too
+    const int c = peer.accept();
+    CHECK(c >= 0);
+    if (Listen::recv(c, 1, 300) == "w")
+      conn = c;
+    else
+      ::close(c);
+  }
+  CHECK(conn >= 0);
+  CHECK(p.on_io([&] { first = host->tcp_close(p.att, held); }));
+  CHECK_EQ(first, WH_OK);
+  CHECK(Listen::gone(conn));
+  ::close(conn);
+  std::this_thread::sleep_for(Ms(100));
+  CHECK_EQ(p.count("connected:1"), 0);
+  CHECK_EQ(p.count("written:"), 0);
+  CHECK_EQ(p.count("closed:"), 0);
+  host->release(p.att);
+  CHECK(p.wait_ended());
+  p.check_whole(p.posts.load());
+}
+
+void test_tcp_pause() {
+  Fixture f;
+  Listen peer;
+  Plugin p;
+  p.with_tcp = true;
+  wh_sock sock = 0;
+  std::atomic<int> paused_rc{-1}, same_rc{-1};
+  std::string at_close;
+  p.in_connected = [&](wh_sock s, uint64_t, int, int) { sock = s; };
+  p.in_read = [&](wh_sock s, uint64_t user, uint8_t* data, size_t size) {
+    if (user != 1 || paused_rc.load() != -1) return;
+    data[0] = '!';  // the plugin's to change (it was copied before)
+    (void)size;
+    paused_rc = host->tcp_pause_read(p.att, s, 1);  // from inside on_tcp_read(): no further call
+    same_rc = host->tcp_pause_read(p.att, s, 1);
+  };
+  p.in_tcp_closed = [&](wh_sock, uint64_t user, int, int) { at_close = p.received(user); };
+  // on_tcp_closed() may still be running when its event is seen: asked for on its thread.
+  auto seen_at_close = [&] {
+    std::string out;
+    CHECK(p.on_io([&] { out = at_close; }));
+    return out;
+  };
+  CHECK_EQ(p.attach(f.target()), WH_OK);
+  CHECK(p.wait_started());
+
+  // Paused from inside on_tcp_read(): what the peer sends then, and its close, wait for paused 0.
+  CHECK(p.on_io([&] { p.connect(peer.port, 1); }));
+  int conn = peer.accept();
+  CHECK(conn >= 0);
+  Listen::send(conn, "one");
+  CHECK(wait_for([&] { return p.received(1) == "one" && same_rc.load() != -1; }));
+  CHECK_EQ(paused_rc.load(), WH_OK);
+  CHECK_EQ(same_rc.load(), WH_OK);
+  Listen::send(conn, "two");
+  ::close(conn);
+  std::this_thread::sleep_for(Ms(150));
+  CHECK(p.received(1) == "one");
+  CHECK_EQ(p.count("closed:"), 0);
+  std::string inside_call;
+  CHECK(p.on_io([&] {
+    CHECK_EQ(host->tcp_pause_read(p.att, sock, 0), WH_OK);
+    inside_call = p.received(1);
+  }));
+  CHECK(inside_call == "one");
+  CHECK(p.wait_event("closed:1:16"));
+  CHECK(seen_at_close() == "onetwo");  // the bytes before the close
+
+  // Paused while the host reads: what it had read already is held, and comes first after paused 0,
+  // from the loop and not from inside the call. The close after it comes after it.
+  CHECK(p.on_io([&] { p.connect(peer.port, 2); }));
+  conn = peer.accept();
+  CHECK(conn >= 0);
+  CHECK(p.wait_event("connected:2:0"));
+  CHECK(p.on_io([&] { CHECK_EQ(host->tcp_pause_read(p.att, sock, 1), WH_OK); }));
+  Listen::send(conn, "three");
+  std::this_thread::sleep_for(Ms(100));
+  CHECK(p.received(2).empty());
+  // Unpaused and paused again before the loop came to it: still held.
+  CHECK(p.on_io([&] {
+    CHECK_EQ(host->tcp_pause_read(p.att, sock, 0), WH_OK);
+    CHECK_EQ(host->tcp_pause_read(p.att, sock, 1), WH_OK);
+  }));
+  Listen::send(conn, "four");
+  ::close(conn);
+  std::this_thread::sleep_for(Ms(100));
+  CHECK(p.received(2).empty());
+  CHECK(p.on_io([&] {
+    CHECK_EQ(host->tcp_pause_read(p.att, sock, 0), WH_OK);
+    inside_call = p.received(2);
+  }));
+  CHECK(inside_call.empty());
+  CHECK(p.wait_event("closed:2:16"));
+  CHECK(seen_at_close() == "threefour");
+  // Writes go on while reads are paused.
+  CHECK(p.on_io([&] { p.connect(peer.port, 3); }));
+  conn = peer.accept();
+  CHECK(conn >= 0);
+  CHECK(p.wait_event("connected:3:0"));
+  CHECK(p.on_io([&] {
+    CHECK_EQ(host->tcp_pause_read(p.att, sock, 1), WH_OK);
+    CHECK_EQ(p.write(sock, 3, {"written while paused"}), WH_OK);
+  }));
+  CHECK(Listen::recv(conn, 20) == "written while paused");
+  CHECK(p.wait_event("written:3:0"));
+  ::close(conn);
+  host->release(p.att);
+  CHECK(p.wait_ended());
+  CHECK_EQ(p.count("closed:3"), 0);  // the attachment ended first
+  p.check_whole(p.posts.load());
+}
+
+// A socket that fails with a write in flight: on_tcp_written(WH_E_IO), then on_tcp_closed().
+void test_tcp_write_fails() {
+  for (int variant = 0; variant < 3; ++variant) {
+    Fixture f;
+    Listen peer;
+    Plugin p;
+    p.with_tcp = true;
+    std::atomic<int> again{-1}, closed_inside{-1};
+    p.in_connected = [&](wh_sock sock, uint64_t user, int, int) {
+      CHECK_EQ(p.write(sock, user, {std::string(32 * 1024 * 1024, 'w')}), WH_OK);
+    };
+    p.in_written = [&](wh_sock sock, uint64_t user, int error) {
+      CHECK_EQ(error, WH_E_IO);
+      // 1: one more write on the socket that failed: it fails as well, before on_tcp_closed().
+      if (variant == 1 && again.load() == -1) again = p.write(sock, user, {"more"});
+      // 2: the plugin closes it in between: no on_tcp_closed().
+      if (variant == 2) closed_inside = host->tcp_close(p.att, sock);
+    };
+    CHECK_EQ(p.attach(f.target()), WH_OK);
+    CHECK(p.wait_started());
+    CHECK(p.on_io([&] { p.connect(peer.port, 5); }));
+    const int conn = peer.accept();
+    CHECK(conn >= 0);
+    CHECK(Listen::recv(conn, 1) == "w");
+    Listen::reset(conn);
+    CHECK(p.wait_event("written:5:15"));
+    if (variant == 2) {
+      std::this_thread::sleep_for(Ms(100));
+      CHECK_EQ(closed_inside.load(), WH_OK);
+      CHECK_EQ(p.count("closed:"), 0);
+    } else {
+      CHECK(p.wait_event("closed:5:15"));
+      const auto all = p.seen();
+      const size_t written = index_of(all, "written:5:15");
+      const std::vector<std::string> tail(all.begin() + static_cast<long>(written), all.end());
+      const std::vector<std::string> once = {"written:5:15", "closed:5:15"};
+      const std::vector<std::string> twice = {"written:5:15", "written:5:15", "closed:5:15"};
+      CHECK(tail == (variant == 1 ? twice : once));
+      if (variant == 1) CHECK_EQ(again.load(), WH_OK);
+    }
+    host->release(p.att);
+    CHECK(p.wait_ended());
+    p.check_whole(p.posts.load());
+  }
+}
+
+// ---------------------------------------------------------------- byte entry
+const std::string kBig = [] {
+  std::string s(4 * 1024 * 1024, 'x');
+  for (size_t i = 0; i < s.size(); ++i) s[i] = static_cast<char>('a' + i % 26);
+  return s;
+}();
+
+struct Held {
+  std::mutex mu;
+  std::vector<std::shared_ptr<Exchange>> exchanges;
+  void take(std::shared_ptr<Exchange> ex) {
+    std::lock_guard lk(mu);
+    exchanges.push_back(std::move(ex));
+  }
+  size_t size() {
+    std::lock_guard lk(mu);
+    return exchanges.size();
+  }
+  void drop() {
+    std::vector<std::shared_ptr<Exchange>> all;
+    {
+      std::lock_guard lk(mu);
+      all.swap(exchanges);
+    }
+    for (auto& ex : all) ex->abort();
+  }
+};
+
+// Answers with what the server takes the peer for.
+RequestHandler who(Held* held = nullptr) {
+  return [held](std::shared_ptr<Exchange> ex) {
+    if (ex->head.target == "/big") return ex->respond(200, {}, Payload::from_string(std::string(kBig)), nullptr);
+    if (ex->head.target == "/hold" && held) return held->take(std::move(ex));
+    ex->respond(200, {},
+                Payload::from_string("peer=" + ex->peer.address + " port=" + std::to_string(ex->peer.port) +
+                                     " listener=" + std::to_string(ex->peer.listener) + ";"),
+                nullptr);
+  };
+}
+
+const char kGet[] = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+const char kLast[] = "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+
+int count_of(const std::string& in, const std::string& what) {
+  int n = 0;
+  for (size_t at = in.find(what); at != std::string::npos; at = in.find(what, at + 1)) ++n;
+  return n;
+}
+
+void test_conn_serves_requests() {
+  const long before = baseline();
+  Fixture f(2, {}, who());
+  Plugin p;
+  p.with_conn = true;
+  CHECK_EQ(p.attach(f.target()), WH_OK);
+  CHECK(p.wait_started());
+  wh_conn c = 0, six = 0, mapped = 0;
+  int rc = -1, fed = -1;
+  // Fed at once, in the call that opened it.
+  CHECK(p.on_io([&] {
+    c = p.open(1, &rc);
+    fed = p.feed(c, kGet);
+  }));
+  CHECK_EQ(rc, WH_OK);
+  CHECK_EQ(fed, WH_OK);
+  CHECK(c != 0);
+  const std::string listener = "listener=" + std::to_string(f.id) + ";";
+  CHECK(wait_for([&] { return p.output(1).find("peer=203.0.113.7 port=4321 " + listener) != std::string::npos; }));
+  CHECK(p.output(1).rfind("HTTP/1.1 200", 0) == 0);
+  CHECK_EQ(f.srv.server->core()->connection_count(f.id), 1u);
+  // In pieces, and more than one request.
+  CHECK(p.on_io([&] {
+    const std::string_view request(kLast);
+    CHECK_EQ(p.feed(c, request.substr(0, 5)), WH_OK);
+    CHECK_EQ(p.feed(c, {}), WH_OK);
+    CHECK_EQ(host->conn_feed(p.att, c, nullptr, 0), WH_OK);
+    CHECK_EQ(p.feed(c, request.substr(5)), WH_OK);
+  }));
+  CHECK(p.wait_event("conn_closed:1:0"));
+  CHECK_EQ(count_of(p.output(1), "peer=203.0.113.7"), 2);
+  // Server closed: feeding and pausing do nothing, and conn_close() ends the handle.
+  CHECK(p.on_io([&] {
+    CHECK_EQ(p.feed(c, kGet), WH_OK);
+    CHECK_EQ(p.pause_output(c, 1), WH_OK);
+    CHECK_EQ(p.pause_output(c, 0), WH_OK);
+    CHECK_EQ(host->conn_close(p.att, c), WH_OK);
+    CHECK_EQ(host->conn_close(p.att, c), WH_E_STALE);
+    CHECK_EQ(p.feed(c, kGet), WH_E_STALE);
+    CHECK_EQ(p.pause_output(c, 1), WH_E_STALE);
+    CHECK_EQ(host->tcp_close(p.att, c), WH_E_STALE);
+  }));
+  CHECK(wait_for([&] { return f.srv.server->core()->connection_count(f.id) == 0; }));
+  // IPv6, and an IPv4-mapped address, which is the IPv4 address to the server.
+  CHECK(p.on_io([&] {
+    six = p.open(2, &rc, "2001:db8::5", 0);
+    CHECK_EQ(rc, WH_OK);
+    mapped = p.open(3, &rc, "::ffff:198.51.100.9", 99);
+    CHECK_EQ(rc, WH_OK);
+    CHECK(six != c && mapped != six && six != 0 && mapped != 0);
+    CHECK_EQ(p.feed(six, kLast), WH_OK);
+    CHECK_EQ(p.feed(mapped, kLast), WH_OK);
+  }));
+  CHECK(p.wait_event("conn_closed:2:0") && p.wait_event("conn_closed:3:0"));
+  CHECK(p.output(2).find("peer=2001:db8::5 port=0 ") != std::string::npos);
+  CHECK(p.output(3).find("peer=198.51.100.9 port=99 ") != std::string::npos);
+  CHECK_EQ(p.count("conn_closed:"), 3);
+  CHECK_EQ(p.count("wanted:"), 0);
+  // The two are left open: the end of the attachment ends them.
+  host->release(p.att);
+  CHECK(p.wait_ended());
+  p.check_whole(p.posts.load());
+  CHECK(wait_for([&] { return f.srv.server->core()->connection_count(f.id) == 0; }));
+  CHECK(wait_for([&] { return conn::live_attachments() == before; }));
+}
+
+void test_conn_is_refused() {
+  ServerConfig cfg;
+  cfg.limits.exempt_clients = {"10.0.0.0/8", "fd00::/8"};
+  cfg.limits.max_connections_per_client = 1;
+  Held held;
+  Fixture f(2, cfg, who(&held));
+  Plugin p;
+  p.with_conn = true;
+  CHECK_EQ(p.attach(f.target()), WH_OK);
+  CHECK(p.wait_started());
+  wh_conn first = 0;
+  CHECK(p.on_io([&] {
+    int rc = -1;
+    const wh_conn untouched = 4711;
+    // Section 9: no address of a client, or one the server trusts (IPv4-mapped counts as IPv4).
+    for (const char* ip : {"0.0.0.0", "::", "::ffff:0.0.0.0", "10.1.2.3", "::ffff:10.200.0.1", "fd12::1"}) {
+      wh_conn_open o{};
+      o.size = WH_CONN_OPEN_SIZE_1_0;
+      o.remote = Plugin::address(ip, 1);
+      wh_conn c = untouched;
+      CHECK_EQ(host->conn_open(p.att, &o, &c), WH_E_ADDRESS);
+      CHECK_EQ(c, untouched);
+    }
+    // The server's limit per client.
+    first = p.open(1, &rc);
+    CHECK_EQ(rc, WH_OK);
+    CHECK_EQ(p.open(2, &rc), 0u);
+    CHECK_EQ(rc, WH_E_LIMIT);
+    p.open(2, &rc, "::ffff:203.0.113.7");
+    CHECK_EQ(rc, WH_E_LIMIT);
+    const wh_conn other = p.open(3, &rc, "203.0.113.8");
+    CHECK_EQ(rc, WH_OK);
+    CHECK_EQ(host->conn_close(p.att, other), WH_OK);
+    // What is no address at all.
+    wh_conn_open o{};
+    o.size = WH_CONN_OPEN_SIZE_1_0;
+    o.remote = Plugin::address("203.0.113.9", 1);
+    o.remote.family = 5;
+    wh_conn c = untouched;
+    CHECK_EQ(host->conn_open(p.att, &o, &c), WH_E_INVALID);
+    o.remote = Plugin::address("203.0.113.9", 1);
+    o.remote.bytes[9] = 1;  // beyond the four of IPv4
+    CHECK_EQ(host->conn_open(p.att, &o, &c), WH_E_INVALID);
+    CHECK_EQ(c, untouched);
+  }));
+  // The client is gone (conn_close() of an open connection): its place is free again.
+  CHECK(p.on_io([&] { CHECK_EQ(host->conn_close(p.att, first), WH_OK); }));
+  int rc = -1;
+  CHECK(wait_for([&] {
+    wh_conn c = 0;
+    CHECK(p.on_io([&] { c = p.open(4, &rc); }));
+    return rc == WH_OK;
+  }));
+  CHECK_EQ(p.count("conn_closed:"), 0);
+  host->release(p.att);
+  CHECK(p.wait_ended());
+  p.check_whole(p.posts.load());
+}
+
+// From inside on_conn_*: the host takes what the plugin says and calls no on_conn_* before the one
+// that runs has returned (section 6).
+void test_conn_calls_from_inside() {
+  Fixture f(2, {}, who());
+  Plugin p;
+  p.with_conn = true;
+  std::atomic<int> fed{-1}, paused{-1}, resumed{-1}, closed{-1}, closed_again{-1}, opened{-1};
+  std::atomic<int> outputs_at_feed{-1}, outputs_after_feed{-1};
+  p.in_output = [&](wh_conn c, uint64_t user, const uint8_t*, size_t) {
+    if (user != 1 || fed.load() != -1) return;
+    outputs_at_feed = p.outputs.load();
+    fed = p.feed(c, kLast);
+    paused = p.pause_output(c, 1);
+    resumed = p.pause_output(c, 0);
+    // One more connection, opened and fed from in here: its answer waits as well.
+    int rc = -1;
+    const wh_conn other = p.open(2, &rc, "203.0.113.50");
+    opened = rc;
+    CHECK_EQ(p.feed(other, kLast), WH_OK);
+    outputs_after_feed = p.outputs.load();
+  };
+  p.in_conn_closed = [&](wh_conn c, uint64_t user, int) {
+    if (user != 1) return;
+    closed = host->conn_close(p.att, c);
+    closed_again = host->conn_close(p.att, c);
+  };
+  CHECK_EQ(p.attach(f.target()), WH_OK);
+  CHECK(p.wait_started());
+  CHECK(p.on_io([&] { CHECK_EQ(p.feed(p.open(1), kGet), WH_OK); }));
+  CHECK(p.wait_event("conn_closed:1:0") && p.wait_event("conn_closed:2:0"));
+  CHECK_EQ(fed.load(), WH_OK);
+  CHECK_EQ(paused.load(), WH_OK);
+  CHECK_EQ(resumed.load(), WH_OK);
+  CHECK_EQ(opened.load(), WH_OK);
+  CHECK_EQ(closed.load(), WH_OK);
+  CHECK_EQ(closed_again.load(), WH_E_STALE);
+  CHECK_EQ(outputs_at_feed.load(), outputs_after_feed.load());
+  CHECK_EQ(count_of(p.output(1), "peer=203.0.113.7"), 2);
+  CHECK_EQ(count_of(p.output(2), "peer=203.0.113.50"), 1);
+  CHECK_EQ(p.conn_nested.load(), 0);
+  host->release(p.att);
+  CHECK(p.wait_ended());
+  p.check_whole(p.posts.load());
+}
+
+void test_conn_output_pauses() {
+  Fixture f(2, {}, who());
+  Plugin p;
+  p.with_conn = true;
+  wh_info info{};
+  info.size = WH_INFO_SIZE_1_0;
+  std::atomic<int> paused{-1};
+  p.in_output = [&](wh_conn c, uint64_t, const uint8_t*, size_t) {
+    if (paused.load() == -1) paused = p.pause_output(c, 1);  // from inside the call
+  };
+  CHECK_EQ(p.attach(f.target()), WH_OK);
+  CHECK(p.wait_started());
+  wh_conn c = 0;
+  CHECK(p.on_io([&] {
+    CHECK_EQ(host->info(p.att, &info), WH_OK);
+    c = p.open(1);
+    CHECK_EQ(p.feed(c, "GET /big HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"), WH_OK);
+  }));
+  CHECK(wait_for([&] { return p.outputs.load() >= 1; }));
+  std::this_thread::sleep_for(Ms(150));
+  CHECK_EQ(paused.load(), WH_OK);
+  CHECK_EQ(p.outputs.load(), 1);
+  CHECK(p.output(1).size() <= info.conn_output_max);
+  CHECK_EQ(p.count("conn_closed:"), 0);
+  // Paused and unpaused in one go is the state it had; unpaused, the rest comes.
+  CHECK(p.on_io([&] {
+    CHECK_EQ(p.pause_output(c, 1), WH_OK);
+    CHECK_EQ(p.outputs.load(), 1);
+    CHECK_EQ(p.pause_output(c, 0), WH_OK);
+  }));
+  CHECK(p.wait_event("conn_closed:1:0"));
+  const std::string all = p.output(1);
+  const size_t body = all.find("\r\n\r\n");
+  CHECK(body != std::string::npos);
+  CHECK(all.substr(body + 4) == kBig);
+  CHECK(static_cast<uint32_t>(p.biggest_output.load()) <= info.conn_output_max);
+  host->release(p.att);
+  CHECK(p.wait_ended());
+  p.check_whole(p.posts.load());
+}
+
+void test_conn_input_is_bounded() {
+  ServerConfig cfg;
+  cfg.limits.max_body_size = 1 << 30;
+  Held held;
+  Fixture f(2, cfg, who(&held));
+  Plugin p;
+  p.with_conn = true;
+  wh_info info{};
+  info.size = WH_INFO_SIZE_1_0;
+  CHECK_EQ(p.attach(f.target()), WH_OK);
+  CHECK(p.wait_started());
+  wh_conn c = 0;
+  CHECK(p.on_io([&] {
+    CHECK_EQ(host->info(p.att, &info), WH_OK);
+    c = p.open(1);
+    CHECK_EQ(p.feed(c, "POST /hold HTTP/1.1\r\nHost: x\r\nContent-Length: 1000000000\r\n\r\n"), WH_OK);
+  }));
+  CHECK(wait_for([&] { return held.size() == 1; }));
+  // Nobody reads the body: the host says "enough" long before all of it was fed, and takes what
+  // is fed after that all the same.
+  size_t fed = 0;
+  auto enough = [&] { return p.count("wanted:1:0") > p.count("wanted:1:1"); };
+  while (fed < 64u * 256 * 1024) {
+    if (enough() && !wait_for([&] { return !enough(); }, 100)) break;
+    CHECK(p.on_io([&] { CHECK_EQ(p.feed(c, std::string_view(kBig).substr(0, 256 * 1024)), WH_OK); }));
+    fed += 256 * 1024;
+  }
+  CHECK(p.count("wanted:1:0") >= 1);
+  CHECK(fed <= 8u * 1024 * 1024);
+  CHECK(p.on_io([&] { CHECK_EQ(p.feed(c, std::string_view(kBig).substr(0, 256 * 1024)), WH_OK); }));
+  // The server gives the request up: the connection is reset, and the handle is the plugin's to end.
+  held.drop();
+  CHECK(wait_for([&] { return p.count("conn_closed:1:") == 1; }));
+  CHECK(p.on_io([&] { CHECK_EQ(host->conn_close(p.att, c), WH_OK); }));
+  CHECK(wait_for([&] { return f.srv.server->core()->connection_count(f.id) == 0; }));
+  host->release(p.att);
+  CHECK(p.wait_ended());
+  p.check_whole(p.posts.load());
+}
+
+// conn_close() of an open connection: the client is gone. Nothing is called for it any more.
+void test_conn_close_while_open() {
+  Held held;
+  Fixture f(2, {}, who(&held));
+  Plugin p;
+  p.with_conn = true;
+  CHECK_EQ(p.attach(f.target()), WH_OK);
+  CHECK(p.wait_started());
+  wh_conn c = 0;
+  CHECK(p.on_io([&] {
+    c = p.open(1);
+    CHECK_EQ(p.feed(c, "GET /hold HTTP/1.1\r\nHost: x\r\n\r\n"), WH_OK);
+  }));
+  CHECK(wait_for([&] { return held.size() == 1; }));
+  CHECK(p.on_io([&] { CHECK_EQ(host->conn_close(p.att, c), WH_OK); }));
+  // What was fed before the close is still read by the server: fed and closed in one go.
+  CHECK(p.on_io([&] {
+    const wh_conn d = p.open(2, nullptr, "203.0.113.20");
+    CHECK_EQ(p.feed(d, "GET /hold HTTP/1.1\r\nHost: x\r\n\r\n"), WH_OK);
+    CHECK_EQ(host->conn_close(p.att, d), WH_OK);
+  }));
+  CHECK(wait_for([&] { return held.size() == 2; }));
+  held.drop();
+  CHECK(wait_for([&] { return f.srv.server->core()->connection_count(f.id) == 0; }));
+  CHECK_EQ(p.count("conn_closed:"), 0);
+  CHECK_EQ(p.outputs.load(), 0);
+  host->release(p.att);
+  CHECK(p.wait_ended());
+  p.check_whole(p.posts.load());
+}
+
+// The listener closes with connections open: the attachment ends when the plugin has closed the
+// last of them, and at the deadline whatever it has open (section 8).
+void test_drain_with_connections() {
+  // The plugin closes them: WH_END_LISTENER_CLOSED.
+  {
+    Fixture f(2, {}, who());
+    Plugin p;
+    p.with_conn = true;
+    std::atomic<int> opened_in_drain{-1};
+    p.in_drain = [&] {
+      int rc = 0;
+      p.open(9, &rc);
+      opened_in_drain = rc;
+    };
+    CHECK_EQ(p.attach(f.target()), WH_OK);
+    CHECK(p.wait_started());
+    wh_conn a = 0, b = 0;
+    CHECK(p.on_io([&] {
+      a = p.open(1);
+      b = p.open(2, nullptr, "203.0.113.30");
+    }));
+    Waiter closed;
+    CHECK(f.srv.server->close_adopted(f.id, 5.0, closed.done()));
+    CHECK(wait_for([&] { return p.drains.load() == 1; }));
+    CHECK_EQ(opened_in_drain.load(), WH_E_LISTENER_CLOSED);
+    // The server closes the idle connections; the handles are still the plugin's.
+    CHECK(p.wait_event("conn_closed:1:0") && p.wait_event("conn_closed:2:0"));
+    std::this_thread::sleep_for(Ms(100));
+    CHECK_EQ(p.ends.load(), 0);
+    CHECK(!closed.ready(0));
+    int rc = -1;
+    CHECK(p.on_io([&] {
+      CHECK_EQ(host->conn_close(p.att, a), WH_OK);
+      p.open(9, &rc);
+    }));
+    CHECK_EQ(rc, WH_E_LISTENER_CLOSED);
+    std::this_thread::sleep_for(Ms(50));
+    CHECK_EQ(p.ends.load(), 0);  // one is left
+    // The last one, from inside a task: the task ends, then the attachment.
+    CHECK(p.on_io([&] { CHECK_EQ(host->conn_close(p.att, b), WH_OK); }));
+    CHECK(p.wait_ended());
+    CHECK(closed.ready());
+    CHECK_EQ(p.reason.load(), WH_END_LISTENER_CLOSED);
+    host->release(p.att);
+    p.check_whole(p.posts.load());
+  }
+  // It does not: WH_END_FORCED at the deadline.
+  {
+    Held held;
+    Fixture f(2, {}, who(&held));
+    Plugin p;
+    p.with_conn = true;
+    CHECK_EQ(p.attach(f.target()), WH_OK);
+    CHECK(p.wait_started());
+    CHECK(p.on_io([&] { CHECK_EQ(p.feed(p.open(1), "GET /hold HTTP/1.1\r\nHost: x\r\n\r\n"), WH_OK); }));
+    CHECK(wait_for([&] { return held.size() == 1; }));
+    Waiter closed;
+    const uint64_t asked = now_ns();
+    CHECK(f.srv.server->close_adopted(f.id, 0.3, closed.done()));
+    CHECK(p.wait_ended());
+    CHECK(now_ns() - asked >= 250'000'000ull);
+    CHECK_EQ(p.drains.load(), 1);
+    CHECK_EQ(p.reason.load(), WH_END_FORCED);
+    held.drop();
+    CHECK(closed.ready());
+    CHECK_EQ(f.srv.server->core()->connection_count(f.id), 0u);
+    host->release(p.att);
+    p.check_whole(p.posts.load());
+  }
+}
+
+// The attachment ends with a socket and connections open: detached from inside on_conn_output(),
+// and by the engine's stop. Nothing is called for a handle after the end.
+void test_end_with_handles_open() {
+  for (bool engine_stops : {false, true}) {
+    const long before = baseline();
+    Held held;
+    Fixture f(2, {}, who(&held));
+    Listen peer;
+    Plugin p;
+    p.with_conn = p.with_tcp = true;
+    wh_sock sock = 0;
+    wh_conn idle = 0;
+    std::atomic<int> detached{-1}, after_feed{-1}, after_close{-1}, after_tcp{-1}, after_open{-1};
+    p.in_connected = [&](wh_sock s, uint64_t, int, int) { sock = s; };
+    p.in_output = [&](wh_conn c, uint64_t, const uint8_t*, size_t) {
+      if (engine_stops || detached.load() != -1) return;
+      detached = host->detach(p.att);
+      // Every handle has ended with that.
+      after_feed = p.feed(c, kGet);
+      after_close = host->conn_close(p.att, idle);
+      after_tcp = host->tcp_close(p.att, sock);
+      int rc = 0;
+      p.open(5, &rc);
+      after_open = rc;
+    };
+    CHECK_EQ(p.attach(f.target()), WH_OK);
+    CHECK(p.wait_started());
+    CHECK(p.on_io([&] {
+      p.connect(peer.port, 1);
+      idle = p.open(2, nullptr, "203.0.113.40");
+      CHECK_EQ(p.feed(p.open(3, nullptr, "203.0.113.41"), "GET /hold HTTP/1.1\r\nHost: x\r\n\r\n"), WH_OK);
+    }));
+    const int conn = peer.accept();
+    CHECK(conn >= 0);
+    CHECK(p.wait_event("connected:1:0"));
+    CHECK(wait_for([&] { return held.size() == 1; }));
+    if (engine_stops) {
+      f.engine->stop();
+      CHECK(p.wait_ended());
+      CHECK_EQ(p.reason.load(), WH_END_ENGINE_STOPPED);
+      held.drop();
+    } else {
+      CHECK(p.on_io([&] { CHECK_EQ(p.feed(p.open(4, nullptr, "203.0.113.42"), kGet), WH_OK); }));
+      CHECK(p.wait_ended());
+      CHECK_EQ(p.reason.load(), WH_END_DETACHED);
+      CHECK_EQ(detached.load(), WH_OK);
+      CHECK_EQ(after_feed.load(), WH_E_STOPPED);
+      CHECK_EQ(after_close.load(), WH_E_STOPPED);
+      CHECK_EQ(after_tcp.load(), WH_E_STOPPED);
+      CHECK_EQ(after_open.load(), WH_E_STOPPED);
+      CHECK(Listen::gone(conn));  // the socket was closed
+      held.drop();
+      CHECK(wait_for([&] { return f.srv.server->core()->connection_count(f.id) == 0; }));
+    }
+    ::close(conn);
+    std::this_thread::sleep_for(Ms(50));
+    CHECK_EQ(p.count("closed:"), 0);
+    CHECK_EQ(p.count("conn_closed:"), 0);
+    host->release(p.att);
+    p.check_whole(p.posts.load());
+    CHECK(wait_for([&] { return conn::live_attachments() == before; }));
+  }
+}
+
+// Out of memory in the functions that begin something: WH_E_NOMEM and nothing was begun. conn_feed()
+// never fails for it: the connection ends as one that went wrong.
+void test_handles_out_of_memory() {
+  Fixture f(1, {}, who());
+  Listen peer;
+  Plugin p;
+  p.with_conn = p.with_tcp = true;
+  CHECK_EQ(p.attach(f.target()), WH_OK);
+  CHECK(p.wait_started());
+  // tcp_connect()
+  int failed = 0;
+  for (size_t n = 1; n < 64; ++n) {
+    int rc = -1;
+    bool hit = false;
+    const wh_sock untouched = 4711;
+    wh_sock sock = untouched;
+    const uint64_t user = 100 + n;
+    CHECK(p.on_io([&] {
+      wh_tcp_connect c{};
+      c.size = WH_TCP_CONNECT_SIZE_1_0;
+      c.timeout_ms = 5000;
+      c.host = {"127.0.0.1", 9};
+      c.user = user;
+      c.port = peer.port;
+      t_fail_in = n;
+      rc = host->tcp_connect(p.att, &c, &sock);
+      hit = t_fail_in == 0;
+      t_fail_in = 0;
+      if (rc != WH_OK) CHECK_EQ(sock, untouched);
+    }));
+    if (rc == WH_OK) {
+      CHECK(p.wait_event("connected:" + std::to_string(user) + ":0"));
+      CHECK(p.on_io([&] { CHECK_EQ(host->tcp_close(p.att, sock), WH_OK); }));
+      if (!hit) break;
+      continue;
+    }
+    ++failed;
+    CHECK_EQ(rc, WH_E_NOMEM);
+  }
+  CHECK(failed >= 2);
+  std::this_thread::sleep_for(Ms(50));
+  for (const auto& e : p.seen()) CHECK(e.rfind("connected:", 0) != 0 || e.substr(e.size() - 2) == ":0");
+  // tcp_writev()
+  wh_sock sock = 0;
+  p.in_connected = [&](wh_sock s, uint64_t, int, int) { sock = s; };
+  CHECK(p.on_io([&] { p.connect(peer.port, 1); }));
+  CHECK(p.wait_event("connected:1:0"));
+  int refused = 0, accepted = 0;
+  for (size_t n = 1; n < 16; ++n) {
+    int rc = -1;
+    bool hit = false;
+    CHECK(wait_for([&] { return p.count("written:1:0") == accepted; }));
+    CHECK(p.on_io([&] {
+      auto& kept = p.writes[1] = {"abc"};
+      const wh_iovec one = {kept[0].data(), kept[0].size()};
+      t_fail_in = n;
+      rc = host->tcp_writev(p.att, sock, &one, 1);
+      hit = t_fail_in == 0;
+      t_fail_in = 0;
+    }));
+    if (rc == WH_OK) {
+      ++accepted;
+      if (!hit) break;
+      continue;
+    }
+    ++refused;
+    CHECK_EQ(rc, WH_E_NOMEM);
+  }
+  CHECK(accepted >= 1);
+  CHECK(wait_for([&] { return p.count("written:1:0") == accepted; }));  // and none for a refused one
+  CHECK_EQ(p.count("written:1:"), accepted);
+  CHECK_EQ(refused, 0);  // a write allocates nothing: its memory is the socket's
+  // conn_open()
+  failed = 0;
+  for (size_t n = 1; n < 64; ++n) {
+    int rc = -1;
+    bool hit = false;
+    const wh_conn untouched = 4711;
+    wh_conn c = untouched;
+    CHECK(p.on_io([&] {
+      wh_conn_open o{};
+      o.size = WH_CONN_OPEN_SIZE_1_0;
+      o.user = 200 + n;
+      o.remote = Plugin::address("203.0.113.7", 1);
+      t_fail_in = n;
+      rc = host->conn_open(p.att, &o, &c);
+      hit = t_fail_in == 0;
+      t_fail_in = 0;
+      if (rc == WH_OK)
+        CHECK_EQ(host->conn_close(p.att, c), WH_OK);
+      else
+        CHECK_EQ(c, untouched);
+    }));
+    if (rc == WH_OK) {
+      if (!hit) break;
+      continue;
+    }
+    ++failed;
+    CHECK_EQ(rc, WH_E_NOMEM);
+  }
+  CHECK(failed >= 2);
+  CHECK(wait_for([&] { return f.srv.server->core()->connection_count(f.id) == 0; }));
+  // conn_feed() from inside on_conn_output(), where the host keeps the bytes for later: WH_OK in every
+  // case, and without memory for them the connection is reset.
+  std::atomic<size_t> fail_in{0};
+  std::atomic<int> fed{-1};
+  std::atomic<bool> hit{false};
+  const std::string more = std::string(kLast) + std::string(1024, ' ');
+  p.in_output = [&](wh_conn c, uint64_t, const uint8_t*, size_t) {
+    if (fed.load() != -1) return;
+    t_fail_in = fail_in.load();
+    fed = p.feed(c, more);
+    hit = t_fail_in == 0;
+    t_fail_in = 0;
+  };
+  int resets = 0;
+  for (size_t n = 1; n < 8; ++n) {
+    fail_in = n;
+    fed = -1;
+    hit = false;
+    const uint64_t user = 300 + n;
+    wh_conn c = 0;
+    CHECK(p.on_io([&] {
+      c = p.open(user);
+      CHECK_EQ(p.feed(c, kGet), WH_OK);
+    }));
+    const std::string closed = "conn_closed:" + std::to_string(user) + ":";
+    CHECK(wait_for([&] { return p.count(closed) == 1; }));
+    CHECK_EQ(fed.load(), WH_OK);
+    resets += p.count(closed + "1");
+    CHECK(p.on_io([&] { CHECK_EQ(host->conn_close(p.att, c), WH_OK); }));
+    if (!hit.load()) break;
+  }
+  CHECK(resets >= 1);
+  CHECK_EQ(p.conn_nested.load(), 0);
+  host->release(p.att);
+  CHECK(p.wait_ended());
+  p.check_whole(p.posts.load());
+}
+
 void test_crypto() {
   // SHA-256 (FIPS 180-4, the examples).
   uint8_t digest[32];
@@ -1602,6 +2770,20 @@ int main() {
   RUN(overlaps);
   RUN(out_of_memory);
   RUN(review_findings);
+  RUN(tcp_echo);
+  RUN(tcp_connect_fails);
+  RUN(tcp_close);
+  RUN(tcp_pause);
+  RUN(tcp_write_fails);
+  RUN(conn_serves_requests);
+  RUN(conn_is_refused);
+  RUN(conn_calls_from_inside);
+  RUN(conn_output_pauses);
+  RUN(conn_input_is_bounded);
+  RUN(conn_close_while_open);
+  RUN(drain_with_connections);
+  RUN(end_with_handles_open);
+  RUN(handles_out_of_memory);
   RUN(crypto);
   return finish_tests("test_connector_host");
 }

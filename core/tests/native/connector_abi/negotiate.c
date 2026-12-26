@@ -27,8 +27,6 @@ typedef struct host_lib {
   int (*get)(int which);
   void (*run)(void);
   int minor;
-  int entries; /* 0: tcp_connect() and conn_open() end in WH_E_UNSUPPORTED (STUB_HOST_WITHOUT_ENTRIES) */
-  int begun;   /* what they return when nothing is wrong with the call */
 } host_lib;
 typedef struct plugin_lib {
   void* (*make)(void);
@@ -70,8 +68,6 @@ static int load_host(host_lib* h, const char* path, int minor) {
   sym(lib, "stub_host_run", &h->run);
   h->minor = minor;
   if (failures) return 0;
-  h->entries = !h->get(STUB_HOST_WITHOUT_ENTRIES);
-  h->begun = h->entries ? WH_OK : WH_E_UNSUPPORTED;
   return 1;
 }
 static int load_plugin(plugin_lib* p, const char* path, int minor) {
@@ -120,14 +116,14 @@ static void pair(const host_lib* h, const plugin_lib* p) {
 
   /* A struct from the plugin. A 1.1 plugin passes the larger struct also to a 1.0 host: with the new
    * member at zero it is the 1.0 request; with the member set it is refused, not done differently. */
-  CHECK(p->connect(x, 0) == h->begun && h->get(STUB_HOST_PLAIN_CONNECTS) == plain + h->entries);
+  CHECK(p->connect(x, 0) == WH_OK && h->get(STUB_HOST_PLAIN_CONNECTS) == plain + 1);
   if (p->minor >= 1) {
     CHECK(p->connect(x, 1) == (both >= 1 ? WH_OK : WH_E_UNSUPPORTED));
-    CHECK(h->get(STUB_HOST_TLS_CONNECTS) == tls + (both >= 1) && h->get(STUB_HOST_PLAIN_CONNECTS) == plain + h->entries);
+    CHECK(h->get(STUB_HOST_TLS_CONNECTS) == tls + (both >= 1) && h->get(STUB_HOST_PLAIN_CONNECTS) == plain + 1);
     CHECK(p->conn_open(x, 1) == (both >= 1 ? WH_OK : WH_E_UNSUPPORTED)); /* a flag of 1.1 */
   }
-  CHECK(p->conn_open(x, 0) == h->begun);
-  CHECK(h->get(STUB_HOST_CONN_OPENS) == opens + h->entries * (1 + (both >= 1)));
+  CHECK(p->conn_open(x, 0) == WH_OK);
+  CHECK(h->get(STUB_HOST_CONN_OPENS) == opens + 1 + (both >= 1));
 
   /* The struct the host fills: as much as the version that applies has, the rest untouched. */
   CHECK(p->info(x) == WH_OK && p->get(x, STUB_PLUGIN_INFO_IOV) == 64);
@@ -183,7 +179,7 @@ static void several(const host_lib* h, const plugin_lib* p0, const plugin_lib* p
   CHECK(p1->detach(b) == WH_OK);
   h->run();
   CHECK(p1->get(b, STUB_PLUGIN_ENDED) == 1 && p0->get(a, STUB_PLUGIN_ENDED) == 0 && p1->get(c, STUB_PLUGIN_ENDED) == 0);
-  CHECK(p1->connect(b, 0) == WH_E_STOPPED && p0->connect(a, 0) == h->begun && p1->connect(c, 0) == h->begun);
+  CHECK(p1->connect(b, 0) == WH_E_STOPPED && p0->connect(a, 0) == WH_OK && p1->connect(c, 0) == WH_OK);
   p1->release(b);
   CHECK(h->get(STUB_HOST_LIVE) == live + 2);
 
@@ -331,14 +327,14 @@ static void refusals(const host_lib* h) {
 
   memset(&c, 0, sizeof(c));
   c.c.v1_0.timeout_ms = 1000;
-  c.c.v1_0.host.data = "example.invalid";
-  c.c.v1_0.host.size = 15;
+  c.c.v1_0.host.data = "127.0.0.1";
+  c.c.v1_0.host.size = 9;
   c.c.v1_0.size = WH_TCP_CONNECT_SIZE_1_0;
 
   /* The host copied the table during attach(): changing it afterwards changes nothing. An attachment
    * made without a whole group of functions cannot use what needs the group. */
   t->on_tcp_closed = NULL;
-  CHECK(host->tcp_connect(old, &c.c.v1_0, &sock) == h->begun);
+  CHECK(host->tcp_connect(old, &c.c.v1_0, &sock) == WH_OK);
   CHECK(host->attach(ref->listener, &args.a, &att) == WH_OK);
   t->on_tcp_closed = on_tcp_closed;
   CHECK(host->tcp_connect(att, &c.c.v1_0, &sock) == WH_E_INVALID);
@@ -363,7 +359,7 @@ static void refusals(const host_lib* h) {
   c.c.v1_0.size = (uint32_t)sizeof(c.bytes) - 4; /* a part of a member beyond every known version */
   CHECK(host->tcp_connect(att, &c.c.v1_0, &sock) == WH_E_INVALID);
   c.c.v1_0.size = (uint32_t)sizeof(c.bytes); /* two members more than 1.0, all at their defaults */
-  CHECK(host->tcp_connect(att, &c.c.v1_0, &sock) == h->begun);
+  CHECK(host->tcp_connect(att, &c.c.v1_0, &sock) == WH_OK);
   c.bytes[sizeof(c.bytes) - 1] = 1; /* the last one set: no host here knows it */
   CHECK(host->tcp_connect(att, &c.c.v1_0, &sock) == WH_E_UNSUPPORTED);
   c.bytes[sizeof(c.bytes) - 1] = 0;
@@ -374,7 +370,7 @@ static void refusals(const host_lib* h) {
   c.c.v1_0.size = (uint32_t)sizeof(stub_tcp_connect_1_1);
   CHECK(host->tcp_connect(old, &c.c.v1_0, &sock) == WH_E_UNSUPPORTED);
   c.c.tls = 0;
-  CHECK(host->tcp_connect(old, &c.c.v1_0, &sock) == h->begun);
+  CHECK(host->tcp_connect(old, &c.c.v1_0, &sock) == WH_OK);
   c.c.v1_0.zero[1] = 1; /* a reserved member */
   CHECK(host->tcp_connect(old, &c.c.v1_0, &sock) == WH_E_UNSUPPORTED);
 
