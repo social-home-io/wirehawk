@@ -296,19 +296,32 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
     uint32_t listener = 0;
     bool manual = false;  // lives on a manual loop
   };
+  struct Held {
+    std::weak_ptr<Transport> transport;  // once watch() knows it
+    std::shared_ptr<const ListenerOwner> owner;  // own(), closing()
+    bool forced = false;  // the owner was told
+  };
+  // The deadline of a drain on each of the engine's threads, by its index:
+  // whichever comes to it first forces the end. A timer is used on its thread
+  // only, and destroyed there or once that thread has stopped.
+  struct Timers {
+    std::vector<std::shared_ptr<Timer>> list;
+    std::unique_ptr<Timers> next;  // in stale_
+  };
+  // Everything a drain's end needs is made when it begins, where a failure can
+  // still be reported: the end runs in destructors (~ListenerHold(), on any
+  // thread) and asks for no memory.
   struct Drain {
     Clock::time_point deadline;
     bool forced = false;     // the deadline came
     bool abandoned = false;  // and kForcedWait after it
     std::vector<std::function<void()>> waiters;
-    // The deadline on each of the engine's threads, by its index: whichever
-    // comes to it first forces the end. A timer is used on its thread only.
-    std::vector<std::shared_ptr<Timer>> timers;
-  };
-  struct Held {
-    std::weak_ptr<Transport> transport;  // once watch() knows it
-    std::shared_ptr<const ListenerOwner> owner;  // own(), closing()
-    bool forced = false;  // the owner was told
+    std::unique_ptr<Timers> timers;
+    // What is left of a closed listener, see Ended.
+    std::shared_ptr<TlsSlot> tls;
+    std::shared_ptr<const void> tag;
+    std::unordered_map<uint64_t, Held> pending;
+    std::unique_ptr<Drain> next;  // in Ended
   };
   // What a Unix or adopted listener has, from open_listener() until its drain
   // is complete. The server has one as well (server_), for all connections
@@ -328,10 +341,21 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   // What is left to do, and to destroy, once the lock is released: an owner's
   // callbacks and a listener's tag are the application's, and their
   // destructors may come back here.
+  // The drains that ended, in the order in which they did: linked, not copied.
   struct Ended {
-    std::vector<std::function<void()>> waiters;
-    std::vector<std::pair<size_t, std::shared_ptr<Timer>>> timers;  // with the index of their thread
-    std::vector<Groups::node_type> groups;
+    Ended() = default;
+    Ended(const Ended&) = delete;
+    Ended& operator=(const Ended&) = delete;
+    ~Ended() {
+      while (first) first = std::move(first->next);  // not one inside the other: there may be many
+    }
+    void add(std::unique_ptr<Drain> d) noexcept {
+      *last = std::move(d);
+      last = &(*last)->next;
+    }
+    std::function<void()> now;  // drain(): there was nothing to wait for
+    std::unique_ptr<Drain> first;
+    std::unique_ptr<Drain>* last = &first;
   };
   friend struct ListenerHold;
   void release(const ListenerHold& hold);
@@ -353,8 +377,8 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   // Ends the drain of `which` if it is complete (`every`: of each listener), and then the server's.
   void settle(uint32_t which, Ended& ended, bool every = false);
   static void force_owners(Group& group, Owners& owners);
-  // Without it.
-  void finish(Ended& ended);
+  // Without it. Never throws: a waiter that does is not heard, and the others are told.
+  void finish(Ended& ended) noexcept;
   void park();            // once: thread_stopped() as each of the engine's threads stops
   void thread_stopped();
   void arm(uint32_t which, size_t thread);    // the deadline of that drain, on that thread of the engine
@@ -375,6 +399,9 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   Groups groups_;
   Group server_;  // count: all of conns_
   std::atomic<uint64_t> next_id_{1};
+  // Timers of drains that ended when there was no memory to tell their threads: they wait here
+  // for nothing, until those threads have stopped (give_up()) or the core is destroyed.
+  std::unique_ptr<Timers> stale_;
   bool stop_done_ = false;  // the server's drain is complete
   bool forsaken_ = false;   // forsake_owners()
   bool over_ = false;       // give_up()

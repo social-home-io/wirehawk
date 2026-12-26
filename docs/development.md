@@ -212,6 +212,15 @@ of a WebSocket handshake and of a WebSocket message fail in turn, and those of
 a completion that waits for the peer, also with every later allocation
 failing.
 
+The end of a drain asks for no memory. It runs when the last hold of a
+listener or of the server is let go of (`~ListenerHold()`, on any thread),
+where nothing can be reported. What it needs is made when the drain begins:
+`ServerCore::drain()` throws if that fails. A waiter that throws is not
+heard, and the others are still told. Only telling a thread to cancel its
+deadline timer can fail; the timer then waits until it is due and does
+nothing. `tests/native/test_drain_nomem.cpp` fails each allocation in turn
+there.
+
 The write callbacks of `H2ServerSession` and `WebSocket`, timers and a
 response that comes from a handler's thread have no catch. An
 exception from one of them reaches the catch-all of the loop

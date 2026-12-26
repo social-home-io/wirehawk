@@ -321,17 +321,16 @@ bool ServerCore::complete(const Group& group) const {
 }
 
 void ServerCore::settle(uint32_t which, Ended& ended, bool every) {
-  auto end = [&](Drain& d) {
-    for (auto& w : d.waiters) ended.waiters.push_back(std::move(w));
-    for (size_t i = 0; i < d.timers.size(); ++i)
-      if (d.timers[i]) ended.timers.emplace_back(i, std::move(d.timers[i]));
-  };
-  // Nothing is kept of a closed listener: its id is never used again.
+  // Nothing is kept of a closed listener: its id is never used again. What the application gave
+  // it goes with the drain, to be destroyed without the lock.
   auto one = [&](Groups::iterator it) {
-    if (!complete(it->second)) return;
-    end(*it->second.drain);
-    it->second.drain.reset();
-    ended.groups.push_back(groups_.extract(it));
+    Group& group = it->second;
+    if (!complete(group)) return;
+    group.drain->tls.swap(group.tls);
+    group.drain->tag.swap(group.tag);
+    group.drain->pending.swap(group.pending);
+    ended.add(std::move(group.drain));
+    groups_.erase(it);
   };
   if (every) {
     for (auto it = groups_.begin(); it != groups_.end();) one(it++);
@@ -339,17 +338,51 @@ void ServerCore::settle(uint32_t which, Ended& ended, bool every) {
     if (auto it = groups_.find(which); it != groups_.end()) one(it);
   }
   if (complete(server_)) {
-    end(*server_.drain);
-    server_.drain.reset();
+    ended.add(std::move(server_.drain));
     stop_done_ = true;
   }
 }
 
-void ServerCore::finish(Ended& ended) {
-  // A timer is its thread's: cancelled there, or gone with a stopped one.
-  for (auto& [thread, timer] : ended.timers) engine->at(thread).try_submit([timer = timer] { timer->cancel(); });
-  ended.timers.clear();
-  for (auto& done : ended.waiters) done();  // last: what it wakes up may destroy the server
+void ServerCore::finish(Ended& ended) noexcept {
+  // A timer is its thread's: cancelled there, or gone with a stopped one. Without memory to tell
+  // its thread it stays as it is: it does nothing when it is due, and must not be destroyed here,
+  // where its thread may be using it.
+  std::unique_ptr<Timers> stale;
+  for (Drain* d = ended.first.get(); d; d = d->next.get()) {
+    if (!d->timers) continue;
+    bool kept = false;
+    for (size_t i = 0; i < d->timers->list.size(); ++i) {
+      auto& timer = d->timers->list[i];
+      if (!timer) continue;
+      try {
+        engine->at(i).try_submit([timer] { timer->cancel(); });
+        timer.reset();
+      } catch (...) {
+        kept = true;
+      }
+    }
+    if (kept) {
+      d->timers->next = std::move(stale);
+      stale = std::move(d->timers);
+    }
+  }
+  if (stale) {
+    std::lock_guard lk(mu_);
+    Timers* last = stale.get();
+    while (last->next) last = last->next.get();
+    last->next = std::move(stale_);
+    stale_ = std::move(stale);
+  }
+  // Last: what a waiter wakes up may destroy the server, and this with it.
+  auto tell = [](std::function<void()>& done) noexcept {
+    try {
+      done();
+    } catch (...) {
+    }
+  };
+  if (ended.now) tell(ended.now);
+  for (Drain* d = ended.first.get(); d; d = d->next.get())
+    for (auto& done : d->waiters) tell(done);
 }
 
 void ServerCore::force_owners(Group& group, Owners& owners) {
@@ -417,9 +450,11 @@ bool ServerCore::drain(uint32_t listener, Clock::time_point deadline, std::funct
     auto join = [&](Group& group, bool& began, bool& sooner) {
       began = sooner = false;
       if (!group.drain) {
-        group.drain = std::make_unique<Drain>();
-        group.drain->deadline = deadline;
-        group.drain->timers.resize(engine->size());
+        auto drain = std::make_unique<Drain>();  // whole, or not begun
+        drain->deadline = deadline;
+        drain->timers = std::make_unique<Timers>();
+        drain->timers->list.resize(engine->size());
+        group.drain = std::move(drain);
         for (auto& [key, held] : group.pending)
           if (auto t = held.transport.lock()) sniffing.push_back(std::move(t));
         began = sooner = true;
@@ -433,7 +468,7 @@ bool ServerCore::drain(uint32_t listener, Clock::time_point deadline, std::funct
     };
     Group* g = find(listener);
     if (listener ? !g || (kind && g->kind != *kind) : stop_done_) {
-      if (done) ended.waiters.push_back(std::move(done));
+      ended.now = std::move(done);
     } else {
       if (!listener) draining.store(true);
       join(*g, begun, timed);
@@ -479,7 +514,7 @@ void ServerCore::arm(uint32_t which, size_t thread) {
     std::lock_guard lk(mu_);
     Group* g = find(which);
     if (!g || !g->drain || g->drain->forced) return;  // complete, or over, since it was asked for
-    auto& slot = g->drain->timers[thread];
+    auto& slot = g->drain->timers->list[thread];
     if (!slot) slot = std::make_shared<Timer>(engine->at(thread));
     timer = slot;
     deadline = g->drain->deadline;
@@ -507,7 +542,7 @@ void ServerCore::force(uint32_t which, size_t thread) {
     end(*g);
     if (!which)
       for (auto& [id, group] : groups_) end(group);
-    timer = g->drain->timers[thread];
+    timer = g->drain->timers->list[thread];
     settle(which, ended, !which);
   }
   broadcast(true, which);
@@ -543,16 +578,19 @@ void ServerCore::abandon(uint32_t which) {
 void ServerCore::give_up(std::optional<Forced> why) {
   Owners owners;
   Ended ended;
+  std::unique_ptr<Timers> stale;
   {
     std::lock_guard lk(mu_);
     over_ = true;
     if (why)
       for (auto& [id, group] : groups_) force_owners(group, owners);
     settle(0, ended, true);
+    stale = std::move(stale_);
   }
   for (auto& owner : owners)
     if (owner->force) owner->force(*why);
-  ended.timers.clear();  // with their thread
+  for (Drain* d = ended.first.get(); d; d = d->next.get()) d->timers.reset();  // with their thread
+  while (stale) stale = std::move(stale->next);
   finish(ended);
 }
 
