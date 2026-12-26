@@ -1579,6 +1579,7 @@ void test_small_parts_are_joined() {
     void output(std::string_view data) override {
       got.emplace_back(data);
       if (inside) inside();
+      CHECK(data == got.back());  // still there, and the same, whatever was called from inside
     }
     void input_wanted(bool) override {}
     void closed(bool) override {}
@@ -1591,7 +1592,7 @@ void test_small_parts_are_joined() {
     loop.pump();
     loop.leave();
   };
-  enum class Inside { nothing, pause, lose, close };
+  enum class Inside { nothing, pause, lose, reset, close };
   auto run = [&](const std::vector<size_t>& parts, const std::vector<size_t>& expected, Inside what = Inside::nothing) {
     std::vector<std::string> got;
     auto peer = std::make_unique<Pieces>(got);
@@ -1612,6 +1613,7 @@ void test_small_parts_are_joined() {
     p.inside = [&] {
       if (what == Inside::pause) t->pause_output(true);
       if (what == Inside::lose) t->lost();
+      if (what == Inside::reset) t->peer_reset();
       if (what == Inside::close) t->close();
     };
     CHECK(loop.enter());
@@ -1637,11 +1639,11 @@ void test_small_parts_are_joined() {
       serve();
     }
     CHECK_EQ(done, 1);
-    if (what == Inside::lose || what == Inside::close) {
+    if (what == Inside::lose || what == Inside::reset || what == Inside::close) {
       CHECK_EQ(got.size(), size_t{1});
       CHECK_EQ(got.at(0).size(), expected.at(0));
       CHECK(got.at(0) == all.substr(0, expected.at(0)));
-      CHECK(error == (what == Inside::lose ? asio::error::connection_reset : asio::error::operation_aborted));
+      CHECK(error == (what == Inside::close ? asio::error::operation_aborted : asio::error::connection_reset));
     } else {
       std::vector<size_t> sizes;
       std::string joined;
@@ -1659,7 +1661,7 @@ void test_small_parts_are_joined() {
     loop.leave();
     serve();
   };
-  for (Inside what : {Inside::nothing, Inside::pause, Inside::lose, Inside::close}) {
+  for (Inside what : {Inside::nothing, Inside::pause, Inside::lose, Inside::reset, Inside::close}) {
     run({100, 2}, {102}, what);                               // a head and its body
     run({0, 100, 0, 0, 2, 0}, {102}, what);                   // empty parts
     run({100, kJoined - 100}, {kJoined}, what);               // exactly full

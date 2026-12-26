@@ -2551,12 +2551,20 @@ void test_conn_close_reset_from_inside() {
     rc_in_wanted = host->conn_close(p.att, c, 1);
     freed_in_wanted = before - g_live_bytes.load();
   };
-  p.in_output = [&](wh_conn c, uint64_t user, const uint8_t*, size_t) {
+  std::atomic<int> whole_in_output{-1}, same_in_output{-1};
+  std::string seen;
+  seen.reserve(64 * 1024);
+  p.in_output = [&](wh_conn c, uint64_t user, const uint8_t* data, size_t size) {
     if (user != 2 || rc_in_output.load() != -1) return;
+    const std::string_view given(reinterpret_cast<const char*>(data), size);
+    seen.assign(given);
+    // A small head and its body come in one call, from a buffer of the connection.
+    whole_in_output = given.find("\r\n\r\npeer=203.0.113.32") != std::string_view::npos && given.back() == ';';
     fed_in_output = p.feed(c, std::string_view(kBig).substr(0, 2 * 1024 * 1024));  // kept: this is inside
     const long long before = g_live_bytes.load();
     rc_in_output = host->conn_close(p.att, c, 1);
     freed_in_output = before - g_live_bytes.load();
+    same_in_output = given == seen;  // the bytes of this call stay until it returns
   };
   p.in_conn_closed = [&](wh_conn c, uint64_t user, int) {
     if (user == 3) rc_in_closed = host->conn_close(p.att, c, 1);
@@ -2591,6 +2599,8 @@ void test_conn_close_reset_from_inside() {
   CHECK(wait_for([&] { return rc_in_output.load() != -1; }));
   CHECK_EQ(fed_in_output.load(), WH_OK);
   CHECK_EQ(rc_in_output.load(), WH_OK);
+  CHECK_EQ(whole_in_output.load(), 1);
+  CHECK_EQ(same_in_output.load(), 1);
   CHECK(freed_in_output.load() >= 2 * 1024 * 1024 - 64 * 1024);  // but for what other threads took meanwhile
   // 3: the server closed first. reset 1 is then what reset 0 is: the answer was handed over whole.
   CHECK(p.on_io([&] { CHECK_EQ(p.feed(p.open(3, nullptr, "203.0.113.33"), kLast), WH_OK); }));
