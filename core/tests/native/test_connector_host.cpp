@@ -2734,7 +2734,8 @@ void test_drain_with_connections() {
     }));
     Waiter closed;
     CHECK(f.srv.server->close_adopted(f.id, 5.0, closed.done()));
-    CHECK(wait_for([&] { return p.drains.load() == 1; }));
+    // on_drain() counts before it calls in_drain: the answer of its conn_open() is there a moment later.
+    CHECK(wait_for([&] { return p.drains.load() == 1 && opened_in_drain.load() != -1; }));
     CHECK_EQ(opened_in_drain.load(), WH_E_LISTENER_CLOSED);
     // The server closes the idle connections; the handles are still the plugin's.
     CHECK(p.wait_event("conn_closed:1:0") && p.wait_event("conn_closed:2:0"));
@@ -2999,34 +3000,49 @@ void test_handles_out_of_memory() {
 
 // conn_feed() outside of every on_conn_* function, where the server reads at once: whatever has no
 // memory in there, conn_feed() answers WH_OK, and the request is answered all the same or the plugin
-// is told of the reset. Never a connection that nobody reads on and nobody ends. (What the server's
-// own books say after such a failure is the server's, and tested with it.)
-void test_feed_out_of_memory() {
+// is told of the reset (section 3). Never a connection that nobody reads on and nobody ends: after
+// conn_close() the server counts none, for the listener and in all.
+// `established`: the feed that fails is the second request of a connection that has served one. Its
+// read is all that keeps the server's connection then, and what would tell it of the client's end.
+void feed_out_of_memory(bool established) {
   Fixture f(1, {}, who());
   Plugin p;
   p.with_conn = true;
   CHECK_EQ(p.attach(f.target()), WH_OK);
   CHECK(p.wait_started());
+  const auto counted = [&] { return f.srv.server->core()->connection_count(f.id) + f.srv.server->connection_count(); };
   int failed = 0, resets = 0;
   for (size_t n = 1; n < 200; ++n) {
     bool hit = false;
     int opened = -1, fed = -1;
     wh_conn c = 0;
-    const uint64_t user = 1000 + n;
+    const uint64_t user = (established ? 2000 : 1000) + n;
+    const std::string ip = std::string(established ? "198.18.3." : "198.18.2.") + std::to_string(n);
     // Opened in a task of its own: the server reads from the next one on, and the bytes go straight to it.
-    CHECK(p.on_io([&] { c = p.open(user, &opened, ("198.18.2." + std::to_string(n)).c_str()); }));
+    CHECK(p.on_io([&] { c = p.open(user, &opened, ip.c_str()); }));
+    CHECK_EQ(opened, WH_OK);
+    size_t before = 0;
+    if (established) {
+      CHECK(p.on_io([&] { CHECK_EQ(p.feed(c, kGet), WH_OK); }));
+      CHECK(wait_for([&] { return p.output(user).find("peer=") != std::string::npos; }));
+      CHECK(p.on_io([] {}));  // the server reads again
+      before = p.output(user).size();
+    }
     CHECK(p.on_io([&] {
       t_fail_in = n;
       fed = p.feed(c, kGet);
       hit = std::exchange(t_fail_in, 0) == 0;
     }));
-    CHECK_EQ(opened, WH_OK);
     CHECK_EQ(fed, WH_OK);
     const std::string closed = "conn_closed:" + std::to_string(user) + ":";
-    CHECK(wait_for([&] { return p.count(closed) == 1 || p.output(user).find("peer=") != std::string::npos; }));
-    if (!hit) CHECK(p.output(user).find("peer=198.18.2.") != std::string::npos);
+    const auto answered = [&] { return p.output(user).find("peer=", before) != std::string::npos; };
+    CHECK(wait_for([&] { return p.count(closed) == 1 || answered(); }));
+    if (!hit) CHECK(answered());
+    if (!answered()) CHECK_EQ(p.count(closed + "1"), 1);  // never an end that passes for an ordinary one
     resets += p.count(closed + "1");
     CHECK(p.on_io([&] { CHECK_EQ(host->conn_close(p.att, c, 0), WH_OK); }));
+    CHECK(wait_for([&] { return counted() == 0; }));
+    if (counted() != 0) break;  // nothing after it would tell anything
     if (!hit) break;
     ++failed;
   }
@@ -3036,6 +3052,11 @@ void test_feed_out_of_memory() {
   host->release(p.att);
   CHECK(p.wait_ended());
   p.check_whole(p.posts.load());
+}
+
+void test_feed_out_of_memory() {
+  feed_out_of_memory(false);
+  feed_out_of_memory(true);
 }
 
 // The functions that end something never fail, and nothing in them may: without memory inside
@@ -3106,22 +3127,24 @@ void test_ends_out_of_memory() {
       p.check_whole(p.posts.load());
     }
   };
-  // conn_close() of it.
-  {
+  // conn_close() of it, with and without a reset. Each time the server's connection ends as well:
+  // what it had waiting is completed, whether or not there was memory to do that in its own time.
+  for (int reset : {0, 1}) {
     Waiting w(f);
     int failed = 0;
     for (size_t n = 1; n < 32; ++n) {
-      const wh_conn c = w.open(500 + n, kBigGet);
+      const wh_conn c = w.open(500 + 50 * static_cast<uint64_t>(reset) + n, kBigGet);
       int rc = -1, again = -1;
       bool hit = false;
       CHECK(w.p.on_io([&] {
         t_fail_in = n;
-        rc = host->conn_close(w.p.att, c, 0);
+        rc = host->conn_close(w.p.att, c, reset);
         hit = std::exchange(t_fail_in, 0) == 0;
-        again = host->conn_close(w.p.att, c, 0);
+        again = host->conn_close(w.p.att, c, reset);
       }));
       CHECK_EQ(rc, WH_OK);
       CHECK_EQ(again, WH_E_STALE);
+      CHECK(wait_for([&] { return f.srv.server->core()->connection_count(f.id) == 0; }));
       if (!hit) break;
       ++failed;
     }
@@ -3180,6 +3203,7 @@ void test_ends_out_of_memory() {
     }
     CHECK(failed >= 1);
     if (how < 2) CHECK(whole >= 1);
+    CHECK(wait_for([&] { return f.srv.server->core()->connection_count(f.id) == 0; }));
     w.end();
   }
   // The end of the attachment, with a socket that connects and connections of both kinds.

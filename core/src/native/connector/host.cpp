@@ -479,7 +479,7 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
   void bury() noexcept {
     const bool loop = on_thread() && !io->stopped();
     for (auto& [id, c] : buried)
-      if (loop && c->t) conn_gone(*c, false);  // a stopped loop has abandoned them itself
+      if (loop && c->t) conn_gone(*c);  // a stopped loop has abandoned them itself
     buried.clear();
   }
 
@@ -757,7 +757,7 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
                                            else if (t)
                                              t->close();
                                          });
-    } catch (const std::exception&) {  // out of memory
+    } catch (const std::bad_alloc&) {
       if (s) {
         s->ended = true;
         socks.erase(s->id);
@@ -1027,27 +1027,27 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
     }
   }
 
-  // Something of the server had no memory in the middle of this connection's work. What state that
-  // left behind nobody knows: the loop ends the connection hard and tells the plugin of a reset.
+  // Something had no memory in the middle of this connection's work, and bytes of the client may be
+  // missing from what the server reads: the loop tells the server that the client is gone, and the
+  // plugin of a reset. (A server whose own step failed has given the connection up by then.)
   void conn_break(const std::shared_ptr<Conn>& c) noexcept {
     if (c->server_closed || c->ended) return;
     c->broken = true;
     wants_loop(c->id, c->listed);
   }
 
-  // The server's side hears that the client is gone. Never fails, and not after the server's own
-  // close. `hard`: nothing is read or written for it any more, whatever waits. Without memory for
-  // the gentle way it is the hard one: what the server has pending is called with an error either way.
-  void conn_gone(Conn& c, bool hard) noexcept {
+  // The server's side hears that the client is gone: it still reads what was fed, and sends nothing
+  // more. Never fails, and not after the server's own close. Without memory for that the connection
+  // ends hard: what the server has pending is called with an error either way. abort() itself has
+  // nothing left that could fail: what waits is posted, or else dropped, and a handshake that waited
+  // was completed by lost().
+  void conn_gone(Conn& c) noexcept {
     try {
       c.t->lost();  // also keeps the transport from telling the plugin of the close that follows
-      if (!hard) return;
+      return;
     } catch (const std::exception&) {
     }
-    try {
-      c.t->abort();
-    } catch (const std::exception&) {
-    }
+    c.t->abort();
   }
 
   // The client is gone, and what was fed and is not read is dropped now. Never fails:
@@ -1058,10 +1058,7 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
       return;
     } catch (const std::exception&) {
     }
-    try {
-      c.t->abort();
-    } catch (const std::exception&) {
-    }
+    c.t->abort();  // as in conn_gone()
   }
 
   int conn_feed(wh_conn conn, const uint8_t* data, size_t size) noexcept {
@@ -1141,7 +1138,7 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
   void conn_lose(const std::shared_ptr<Conn>& c) noexcept {
     c->ended = true;
     conns.erase(c->id);
-    if (!io->stopped()) conn_gone(*c, false);
+    if (!io->stopped()) conn_gone(*c);
   }
 
   void conn_work(std::shared_ptr<Conn> c) noexcept {
@@ -1154,7 +1151,7 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
       if (c->ended || stopped.load(std::memory_order_relaxed)) return;
     }
     if (c->broken && !c->server_closed) {
-      conn_gone(*c, true);
+      conn_gone(*c);
       c->server_closed = true;
       c->pending.clear();
       conn_call(*c, [&] { plugin.on_conn_closed(ctx, c->id, c->user, 1); });

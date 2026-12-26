@@ -86,9 +86,9 @@ with the call. Before `on_conn_closed()` it tells the server that the client is 
 - `reset` 1: what was fed and the server has not read yet is dropped, and its memory is free
   when `conn_close()` returns, also when the plugin calls it from inside one of its own
   functions. A handler that reads the request body gets what the server had read before and
-  then `ConnectionClosedError`, as on a socket that was reset. What the server had read
-  before is its own read-ahead, which `ServerLimits.body_high_water` and the flow control of
-  HTTP/2 bound, whatever was fed. Any value other than 0 counts as 1.
+  then `ConnectionClosedError`, the error it gets when a socket was reset. What the server
+  had read before is its own read-ahead, which `ServerLimits.body_high_water` and the flow
+  control of HTTP/2 bound, whatever was fed. Any value other than 0 counts as 1.
 
 After `on_conn_closed()` the value of `reset` changes nothing.
 
