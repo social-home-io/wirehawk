@@ -495,6 +495,127 @@ void test_the_end_is_told_when_the_receiver_throws(bool lost) {
   CHECK_EQ(ran, "ab");
 }
 
+// The session ends while a message waits to be written, and the callback of that send throws, as
+// one does that has no memory to pass the result on: the stream is closed and whoever waits for
+// the end hears of it all the same.
+void test_the_end_is_told_when_a_send_callback_throws(bool lost) {
+  std::string ran;
+  Session s(/*ping_interval=*/0, kNever);
+  s.stream->hold = true;
+  s.ws->add_on_close([&] { ran += 'a'; });
+  s.ws->send(WsMessage::text, Payload::from_string(std::string("first")), nullptr);  // in flight, held
+  s.ws->send(WsMessage::text, Payload::from_string(std::string("second")), [&](Error) {
+    ran += '2';
+    throw std::bad_alloc();
+  });
+  s.ws->send(WsMessage::text, Payload::from_string(std::string("third")), [&](Error) { ran += '3'; });
+  s.turn();
+  const int closes = s.stream->closes;
+  bool thrown = false;
+  try {
+    if (lost)
+      s.stream->lose_read();
+    else
+      s.ws->abort();
+    s.turn();
+  } catch (const std::bad_alloc&) {
+    thrown = true;
+  }
+  CHECK_EQ(thrown, lost);  // as with a receiver that throws
+  s.turn();
+  CHECK(s.ws->closed());
+  CHECK(s.stream->closes - closes >= 1);
+  CHECK_EQ(ran, "23a");
+}
+
+// The receiver throws on the close message of a keep-alive timeout, which comes from a timer and
+// not with a frame. The session is closing, its close frame waits for the peer, and it still
+// reads: a fragment whose read then has no memory is not taken for the receiver's exception, and
+// no message with a hole in it is handed out.
+void test_an_old_exception_of_the_receiver_excuses_nothing() {
+  const std::string a(40, 'A'), b(40, 'B'), c(40, 'C');
+  int failed = 0;
+  for (size_t nth = 1; nth < 20; ++nth) {
+    auto got = std::make_shared<Got>();
+    Session s(kSoon, kSoon);
+    s.stream->hold = true;
+    s.ws->receive([](WsMessage) { throw std::runtime_error("the receiver's own"); });
+    bool receiver_threw = false;
+    for (int i = 0; i < 40 && !receiver_threw; ++i) {
+      try {
+        s.turn(std::chrono::milliseconds(15));
+      } catch (const std::runtime_error&) {
+        receiver_threw = true;
+      }
+    }
+    CHECK(receiver_threw);
+    CHECK(s.stream->reading());
+    CHECK(!s.ws->closed());
+    if (!receiver_threw || !s.stream->reading()) break;
+    const std::string fa = masked_frame(0x01, a), fb = masked_frame(0x00, b), fc = masked_frame(0x80, c);
+    s.stream->feed(fa);
+    s.turn();
+    t_fail_in = nth;
+    try {
+      s.stream->feed(fb);
+    } catch (const std::bad_alloc&) {
+    }
+    const bool hit = std::exchange(t_fail_in, 0) == 0;
+    s.turn();
+    if (!hit) break;
+    ++failed;
+    if (s.stream->reading()) {
+      try {
+        s.stream->feed(fc);
+      } catch (const std::exception&) {
+      }
+    }
+    s.turn();
+    while (auto m = s.ws->take()) got->add(std::move(*m));
+    for (auto& m : got->all) CHECK(m == a + b + c || m == "<close>");
+  }
+  CHECK(failed >= 1);
+}
+
+// A session that keeps its engine alive lets go of it when it has ended, also when the receiver
+// threw at the news of the end.
+void test_a_receiver_that_throws_at_the_end_keeps_no_engine() {
+  auto engine = Engine::create(1);
+  std::weak_ptr<Engine> alive = engine;
+  auto stream = std::make_shared<FakeStream>(engine->at(0));
+  WsOptions opts;
+  opts.ping_interval = 0;
+  auto ws = WebSocket::create(stream, opts, "");
+  ws->set_keepalive(engine);
+  ws->start();
+  auto on_loop = [&](std::function<void()> f) {
+    std::promise<void> done;
+    asio::post(engine->at(0).context(), [&] {
+      f();
+      done.set_value();
+    });
+    done.get_future().wait();
+  };
+  for (int i = 0; i < 3; ++i) on_loop([] {});
+  bool thrown = false;
+  ws->receive([](WsMessage) { throw std::runtime_error("the receiver's own"); });
+  on_loop([&] {
+    try {
+      stream->lose_read();
+    } catch (const std::runtime_error&) {
+      thrown = true;
+    }
+  });
+  for (int i = 0; i < 5; ++i) on_loop([] {});
+  CHECK(thrown);
+  CHECK(ws->closed());
+  stream.reset();
+  engine.reset();
+  for (const auto end = Clock::now() + std::chrono::seconds(3); !alive.expired() && Clock::now() < end;)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  CHECK(alive.expired());
+}
+
 // The I/O loop applies a new cap to the whole message, including a fragment it already read.
 void test_change_limit_between_fragments() {
   Session s(0, kNever);
@@ -1132,5 +1253,9 @@ int main() {
   test_no_message_has_a_hole(/*fragments=*/true);
   test_the_end_is_told_when_the_receiver_throws(/*lost=*/true);
   test_the_end_is_told_when_the_receiver_throws(/*lost=*/false);
+  test_the_end_is_told_when_a_send_callback_throws(/*lost=*/true);
+  test_the_end_is_told_when_a_send_callback_throws(/*lost=*/false);
+  test_an_old_exception_of_the_receiver_excuses_nothing();
+  test_a_receiver_that_throws_at_the_end_keeps_no_engine();
   return finish_tests("test_ws_keepalive");
 }

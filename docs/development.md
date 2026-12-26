@@ -263,9 +263,9 @@ as a socket does; `lost()` and `pause_output(false)`, which the peer's side
 calls, end the transport as reset and complete what waits with
 `operation_aborted`, in the same call if that cannot be posted either. Not
 from inside `Peer::output()`, where the connection may be in the middle of
-its own call: the end then waits until `output()` has returned. If a call of
-the connection is under way (`write()`, `read_some()`), that call throws and
-the connection ends itself; otherwise what waits is completed there.
+its own call: the end then waits until `output()` has returned, and what
+waits is completed there, whoever called. Nothing is thrown for it: the
+caller may be the application, sending on a WebSocket it holds.
 
 One case is left: a connection in memory that closes itself while a write
 has no memory to complete drops that write's callback. Whoever waits for it

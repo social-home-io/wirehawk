@@ -123,15 +123,6 @@ void MemoryTransport::give_up() {
   end(false, true);
 }
 
-namespace {
-// A call of the connection itself is on the stack: what fails in it is thrown to the connection.
-struct Own {
-  explicit Own(int& d) : depth(d) { ++depth; }
-  ~Own() { --depth; }
-  int& depth;
-};
-}  // namespace
-
 size_t MemoryTransport::buffered() const {
   if (ssl_) return rbio_ ? BIO_ctrl_pending(rbio_) : 0;
   return rx_.size() - rpos_;
@@ -147,30 +138,30 @@ void MemoryTransport::emit(std::string_view data) {
     } inside(in_output_);
     app_->output(data);
   }
-  if (!in_output_ && unsettled_) settle();
-}
-
-// The peer lost the connection from inside output() when nothing could be posted (give_up()).
-// Under a call of the connection this throws to it, as that call does when it has no memory: the
-// connection ends itself, and its close completes or drops what waits. Otherwise the peer or the
-// loop called, and the end comes here.
-void MemoryTransport::settle() {
-  unsettled_ = false;
-  if (own_) throw std::bad_alloc();
-  end(false, true);
+  // The peer lost the connection in there when nothing could be posted (give_up()): the end comes
+  // here, whoever called. What waits is completed with operation_aborted, as by a close; nothing
+  // is thrown to a caller that may be the application's, with no catch for the peer's sake.
+  if (!in_output_ && std::exchange(unsettled_, false)) end(false, true);
 }
 
 // The application calls from inside output(): the connection, the TLS engine
 // or a loop above is in the middle of something. Its turn comes after that.
 bool MemoryTransport::put_off() {
   if (!in_output_) return false;
-  if (!std::exchange(put_off_, true))
-    io_.submit([this, keep = shared_from_this()] {
-      put_off_ = false;
-      if (abandoned_) return;
+  if (put_off_) return true;
+  io_.submit([this, keep = shared_from_this()] {
+    put_off_ = false;
+    if (abandoned_) return;
+    try {
       resume_output();
       on_input();
-    });
+    }
+    WH_RETHROW_FORCED_UNWIND
+    catch (...) {  // as in pause_output(): nobody here to tell, and nothing may wait for good
+      give_up();
+    }
+  });
+  put_off_ = true;  // not if there was no memory for the task: the next call asks again
   return true;
 }
 
@@ -233,7 +224,6 @@ void MemoryTransport::input_taken() {
 }
 
 void MemoryTransport::read_some(asio::mutable_buffer buf, IoCallback cb) {
-  Own own(own_);
   if (abandoned_) return;
   if (!open_) return later(cb, asio::error::operation_aborted, 0);
   if (rcb_) return later(cb, asio::error::already_started, 0);
@@ -426,7 +416,6 @@ void MemoryTransport::advance_handshake() {
 
 void MemoryTransport::handshake(asio::ssl::stream_base::handshake_type type,
                                 std::function<void(const asio::error_code&)> cb) {
-  Own own(own_);
   if (abandoned_) return;
   if (!ssl_ || !open_ || handshaking_ || handshaken_) {
     io_.submit([cb = std::move(cb)] { cb(asio::error::operation_aborted); });
@@ -442,7 +431,6 @@ void MemoryTransport::handshake(asio::ssl::stream_base::handshake_type type,
 }
 
 void MemoryTransport::write(const std::vector<asio::const_buffer>& bufs, IoCallback cb) {
-  Own own(own_);
   if (abandoned_) return;
   if (!open_) return later(cb, asio::error::operation_aborted, 0);
   if (lost_) return later(cb, asio::error::connection_reset, 0);
@@ -579,7 +567,6 @@ void MemoryTransport::shutdown(std::function<void()> done) {
 }
 
 void MemoryTransport::send_close_notify(std::function<void()> done) {
-  Own own(own_);
   if (ssl_ && open_ && !lost_ && handshaken_ && !notified_) {
     auto keep = shared_from_this();
     notified_ = true;
