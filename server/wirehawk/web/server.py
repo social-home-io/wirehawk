@@ -172,6 +172,7 @@ class Server:
         So nothing of it is stopped, closed or destroyed here: it is not
         running (``stop()`` returns at once and runs no hook), and the
         listeners, their sockets and their files stay the parent's.
+        ``addresses`` stays, as after a ``stop()``: where the parent listens.
         """
         abandon_after_fork(
             self._native,
@@ -191,7 +192,6 @@ class Server:
         self._tls_lock = threading.Lock()
         self._tls_reload_pending = self._tls_reload_queued = False
         self._listeners, self._listeners_lock, self._stream_loops = {}, threading.Lock(), {}
-        self.addresses = []
         router = self.app.router
         router._lock = threading.Lock()  # a thread of the parent may have held it
         if router._check == self._check_routes:

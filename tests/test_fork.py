@@ -378,7 +378,7 @@ def test_tls_key_log_is_closed_per_process(serve, pki, tmp_path):
 
 
 SERVER_PRELUDE = """
-import asyncio, contextlib, http.client, tempfile, threading
+import asyncio, contextlib, ctypes, http.client, tempfile, threading
 from wirehawk.web import (
     Application, AsyncServer, ExecutionConfig, ExecutionMode, ListenConfig, Response, ServerConfig, SyncServer,
     UnixListenConfig,
@@ -407,6 +407,10 @@ def get(port):
     finally:
         conn.close()
 
+# ASan's allocator has locks of its own, which it does not release in a fork() child: a thread that
+# allocates during the fork can leave the child hanging in malloc(). No requests during the forks there.
+ASAN = hasattr(ctypes.CDLL(None), "__asan_init")
+
 class Load:
     # Requests all the time: the I/O threads are inside their locks at many a fork. Each thread
     # keeps one connection: a new one for every request would use up the machine's local ports.
@@ -415,7 +419,7 @@ class Load:
         self.over = threading.Event()
         self.failed = []  # what ended a thread before stop()
         self.requests = self.connections = 0
-        self.threads = [threading.Thread(target=self.run, daemon=True) for _ in range(2)]
+        self.threads = [threading.Thread(target=self.run, daemon=True) for _ in range(0 if ASAN else 2)]
         for thread in self.threads:
             thread.start()
 
@@ -451,15 +455,18 @@ class Load:
             thread.join(30)
         assert not any(thread.is_alive() for thread in self.threads), "a load thread hangs"
         assert not self.failed, self.failed
-        assert self.requests, "no request was answered"
+        assert ASAN or self.requests, "no request was answered"
 
 class Stopping:
     def __init__(self, server):
         self.close = server.stop
 
-def not_running(server):
+def not_running(server, port):
     assert not server.running
-    assert server.addresses == [] and server.unix_listeners == () and server.connection_count == 0
+    assert server.unix_listeners == () and server.connection_count == 0
+    # Where the parent's server listens: the child can still send it requests.
+    assert [address.port for address in server.addresses] == [port]
+    assert get(port) == b"ok"
 """
 
 
@@ -474,10 +481,12 @@ def test_fork_child_of_a_running_sync_server(mode: str) -> None:
             server.start()
             unix = server.start_unix_listener(UnixListenConfig(path=PATH))
             port = server.addresses[0].port
+            # Imports what a request needs: a fork() during an import blocks the import in the child.
+            assert get(port) == b"ok"
             load = Load(port)
 
             def stops():
-                not_running(server)
+                not_running(server, port)
                 server.stop_unix_listener(unix)
                 server.stop()
                 assert os.path.exists(PATH) and hooks == []
@@ -517,13 +526,13 @@ def test_fork_child_of_a_running_async_server(mode: str) -> None:
         SERVER_PRELUDE
         + textwrap.dedent(
             """
-            async def stops(server, unix):
-                not_running(server)
+            async def stops(server, unix, port):
+                await asyncio.to_thread(not_running, server, port)
                 await server.stop_unix_listener(unix)
                 await server.stop()
                 assert os.path.exists(PATH) and hooks == []
 
-            async def serves_itself(server, unix):
+            async def serves_itself(server, unix, port):
                 own = AsyncServer(app, config)
                 await own.start()
                 try:
@@ -563,10 +572,12 @@ def test_fork_child_of_a_running_async_server(mode: str) -> None:
                 await server.start()
                 unix = await server.start_unix_listener(UnixListenConfig(path=PATH))
                 port = server.addresses[0].port
+                # Imports what a request needs: a fork() during an import blocks the import in the child.
+                assert await asyncio.to_thread(get, port) == b"ok"
                 load = Load(port)
                 for _ in range(8):
                     for child in (stops, serves_itself):
-                        pid = fork(child, server, unix)
+                        pid = fork(child, server, unix, port)
                         assert await asyncio.to_thread(wait, pid) == 0
                 await asyncio.to_thread(load.stop)
                 assert server.running and await asyncio.to_thread(get, port) == b"ok"
@@ -579,6 +590,55 @@ def test_fork_child_of_a_running_async_server(mode: str) -> None:
             """
         ),
         mode,
+    )
+    check(proc)
+
+
+def test_fork_child_requests_the_parents_test_server() -> None:
+    """A test that forks: the child finds the parent's SyncTestServer or AsyncTestServer through its URL."""
+    proc = run_script(
+        """
+        import asyncio
+        import wirehawk
+        from wirehawk.testing import AsyncTestServer, SyncTestServer
+        from wirehawk.web import Application, Response
+
+        app = Application()
+
+        @app.get("/")
+        def index(request):
+            return Response(text="ok")
+
+        def request(server, url):
+            assert server.url("/") == url
+            assert wirehawk.get(url, timeout=10).text == "ok"
+
+        with SyncTestServer(app) as server:
+            url = server.url("/")
+            in_child(lambda: request(server, url))
+            request(server, url)
+
+        async def main():
+            async with AsyncTestServer(app) as server:
+                url = server.url("/")
+                pid = os.fork()
+                if pid == 0:
+                    code = 1
+                    try:
+                        request(server, url)
+                        code = 0
+                    except BaseException as exc:
+                        print("child failed:", repr(exc), flush=True)
+                    finally:
+                        os._exit(code)
+                _, status = await asyncio.to_thread(os.waitpid, pid, 0)
+                assert os.waitstatus_to_exitcode(status) == 0
+                await asyncio.to_thread(request, server, url)
+
+        asyncio.run(asyncio.wait_for(main(), 30))
+        print("done")
+        """,
+        "unused",
     )
     check(proc)
 
