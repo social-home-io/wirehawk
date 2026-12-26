@@ -28,7 +28,8 @@ constexpr auto kSlack = std::chrono::milliseconds(5);  // for timers due togethe
 class H2ClientConn final : public ClientConn {
  public:
   H2ClientConn(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> tls, ClientConnLimits limits)
-      : t_(std::move(t)), tls_(std::move(tls)), limits_(limits), rbuf_(std::make_unique<uint8_t[]>(kReadBuf)) {}
+      : t_(std::move(t)), tls_(std::move(tls)), limits_(limits),
+        rbuf_(std::make_unique_for_overwrite<uint8_t[]>(kReadBuf)) {}
   ~H2ClientConn() override {
     if (ng_) nghttp2_session_del(ng_);
   }
@@ -138,7 +139,7 @@ class H2ClientConn final : public ClientConn {
   std::unique_ptr<Deadline> owed_deadline_;
   std::shared_ptr<const TlsInfo> tls_;
   ClientConnLimits limits_;
-  std::unique_ptr<uint8_t[]> rbuf_;
+  std::unique_ptr<uint8_t[]> rbuf_;  // not zeroed: an idle connection doesn't touch it
   std::string remote_addr_;
   uint16_t remote_port_ = 0;
 
