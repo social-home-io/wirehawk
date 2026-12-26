@@ -272,8 +272,9 @@
  *   WH_END_ENGINE_STOPPED.
  * - When the attachment ends, every handle of it ends in the same step: its
  *   sockets are closed, its timers cancelled, its connections are lost to
- *   the server as by conn_close(conn, 0). No completion and no other call
- *   follows for any of them. Then the tasks of post() that did not run are
+ *   the server as by conn_close(conn, 0). What was fed from inside an
+ *   on_conn_* function and not yet handed on to the server is dropped
+ *   there. No completion and no other call follows for any of them. Then the tasks of post() that did not run are
  *   called with WH_POST_DROPPED, then on_end(). Bytes the plugin kept for
  *   the host (tcp_writev) are free when on_end() is entered; bytes the host
  *   kept for the plugin, where a function says it keeps any, are gone when

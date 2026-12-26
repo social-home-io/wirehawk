@@ -237,6 +237,8 @@ void MemoryTransport::on_input() {
   if (!rcb_ || !open_) return;
   asio::error_code ec;
   const size_t n = take_input(rbuf_, ec);
+  // The flush of a TLS alert in there may have called the peer, whose reset completes the read.
+  if (!rcb_) return;
   if (!n && !ec) return;
   auto cb = std::move(rcb_);
   rcb_ = nullptr;

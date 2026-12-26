@@ -1792,11 +1792,17 @@ void test_tcp_connect_fails() {
   };
   CHECK_EQ(p.attach(f.target()), WH_OK);
   CHECK(p.wait_started());
-  // Nobody listens there.
+  // Nobody listens there. The port stays bound, so that nobody else begins to meanwhile.
+  const int bound = ::socket(AF_INET, SOCK_STREAM, 0);
   uint16_t nobody = 0;
   {
-    Listen once;
-    nobody = once.port;
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(::bind(bound, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0);
+    socklen_t len = sizeof(a);
+    ::getsockname(bound, reinterpret_cast<sockaddr*>(&a), &len);
+    nobody = ntohs(a.sin_port);
   }
   int rc = -1;
   CHECK(p.on_io([&] { p.connect(nobody, 1, &rc); }));
@@ -1804,6 +1810,7 @@ void test_tcp_connect_fails() {
   CHECK(p.wait_event("connected:1:13"));
   CHECK_EQ(refused_detail.load(), ECONNREFUSED);
   CHECK_EQ(stale.load(), WH_E_STALE);
+  ::close(bound);
   // A name that is none.
   CHECK(p.on_io([&] { p.connect(80, 2, &rc, "nowhere.invalid"); }));
   CHECK_EQ(rc, WH_OK);
@@ -2475,7 +2482,14 @@ void test_conn_close_reset() {
     // The whole body, in pieces. The server stops reading it and says so; it is taken all the same.
     for (size_t off = 0; off < kBig.size(); off += 256 * 1024)
       CHECK(p.on_io([&] { CHECK_EQ(p.feed(c, std::string_view(kBig).substr(off, 256 * 1024)), WH_OK); }));
-    CHECK(wait_for([&] { return p.count("wanted:" + at + ":0") == 1; }));
+    // The server may have asked for more in between (a slow one drains what it has first): what
+    // counts is that it wants none now.
+    CHECK(wait_for([&] {
+      const auto events = p.seen();
+      for (auto e = events.rbegin(); e != events.rend(); ++e)
+        if (e->rfind("wanted:" + at + ":", 0) == 0) return *e == "wanted:" + at + ":0";
+      return false;
+    }));
     std::this_thread::sleep_for(Ms(50));  // the server has read what it reads without the handler
     long long before = 0, after = 0;
     CHECK(p.on_io([&] {

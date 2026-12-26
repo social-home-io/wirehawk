@@ -1158,6 +1158,35 @@ void test_peer_reset_elsewhere(bool manual, bool tls) {
     std::lock_guard lk(c.seen->mu);
     CHECK_EQ(c.seen->closed + c.seen->abandoned + c.seen->after_end, 0);
   }
+  // Inside the output of a TLS alert, which the read of a broken record sends while the server's
+  // read waits: the reset completes that read, and the feed that brought the record has nothing
+  // left to call.
+  if (tls) {
+    auto armed = std::make_shared<std::atomic<bool>>(false);
+    auto resets = std::make_shared<std::atomic<int>>(0);
+    Conn c(rig);
+    c.seen->inside = [armed, resets, seen = c.seen.get()] {
+      if (!armed->load() || resets->fetch_add(1) != 0) return;
+      seen->t->peer_reset();
+      std::lock_guard lk(seen->mu);
+      seen->ended = true;
+    };
+    CHECK(c.start_tls());
+    armed->store(true);
+    bool thrown = false;
+    c.on_io([&] {
+      try {
+        c.t->feed(std::string("\x17\x03\x03\x00\x20", 5) + std::string(32, 'x'));  // a record that does not decrypt
+      } catch (const std::exception&) {
+        thrown = true;
+      }
+    });
+    CHECK(!thrown);
+    CHECK_EQ(resets->load(), 1);
+    CHECK(rig.idle());
+    std::lock_guard lk(c.seen->mu);
+    CHECK_EQ(c.seen->closed + c.seen->abandoned + c.seen->after_end, 0);
+  }
   // After the server's own close it is nothing.
   {
     Conn c(rig);
