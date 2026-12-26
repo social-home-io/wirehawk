@@ -16,6 +16,7 @@ import os
 import signal
 import sys
 import threading
+import time
 
 from snitun.server.listener_peer import PeerListener
 from snitun.server.listener_sni import SNIProxy
@@ -28,10 +29,12 @@ def _exit_with_parent() -> None:
 
 
 def _state(peers: PeerManager) -> str:
-    """One line on what the server holds for each tunnel, for a test that found a caller stuck.
+    """One line on what the server holds for each tunnel and where its tasks wait, for a test that
+    found a caller stuck. ``at`` is the time of the answer, by the clock the test reads too.
 
     It reads the server's private attributes: a version that names them otherwise gets the error.
     """
+    answer: dict[str, object] = {"at": time.monotonic()}
     tunnels = []
     try:
         for peer in peers.iter_peers():
@@ -39,27 +42,44 @@ def _state(peers: PeerManager) -> str:
             if multiplexer is None:
                 tunnels.append({"tunnel": peer.hostname, "connected": False})
                 continue
-            queue = multiplexer._queue
             transport = multiplexer._writer.transport
+            channels: dict[str, dict[str, object]] = {}
+            # What waits to be sent to the tunnel for a channel, and whether that holds its caller back.
+            for channel_id, queued in multiplexer._queue._channels.items():
+                channels[str(channel_id)[:8]] = {
+                    "queued_bytes": queued.total_bytes,
+                    "queue_holds_caller_back": queued.under_water,
+                    "queue_closing": queued.pending_close,
+                }
+            # Why the server does not read a caller: its own queue, or the tunnel's other end said so.
+            for channel_id, channel in multiplexer._channels.items():
+                channels.setdefault(str(channel_id)[:8], {}).update(
+                    caller_not_read=channel._reader_paused,
+                    held_back_by_own_queue=channel._local_output_under_water,
+                    held_back_by_tunnel_end=channel._remote_input_under_water,
+                    closing=channel._closing,
+                )
             tunnels.append(
                 {
                     "tunnel": peer.hostname,
                     "unsent_on_socket": transport.get_write_buffer_size(),
                     "socket_closing": transport.is_closing(),
-                    "channels": len(multiplexer._channels),
-                    "queued": {
-                        str(channel_id)[:8]: {
-                            "bytes": channel.total_bytes,
-                            "caller_held_back": channel.under_water,
-                            "closing": channel.pending_close,
-                        }
-                        for channel_id, channel in queue._channels.items()
-                    },
+                    "channels": channels,
                 }
             )
+        answer["tunnels"] = tunnels
+        tasks = []
+        for task in asyncio.all_tasks():
+            stack = task.get_stack()
+            where = "done" if task.done() else "running"
+            if stack:
+                code = stack[-1].f_code
+                where = f"{os.path.basename(code.co_filename)}:{stack[-1].f_lineno} {code.co_name}"
+            tasks.append(f"{getattr(task.get_coro(), '__qualname__', task.get_name())} at {where}")
+        answer["tasks"] = sorted(tasks)
     except Exception as exc:
-        return json.dumps({"error": repr(exc), "tunnels": tunnels})
-    return json.dumps({"tunnels": tunnels})
+        answer.update(error=repr(exc), tunnels=tunnels)
+    return json.dumps(answer)
 
 
 async def main() -> None:
@@ -87,14 +107,15 @@ async def main() -> None:
         "sni_port_v6": sni_port_v6,
         "sni_port_loopback": sni_loopback.sockets[0].getsockname()[1],
     }
-    sys.stdout.write(json.dumps(ports) + "\n")
-    sys.stdout.flush()
 
     def report() -> None:  # from the loop: no answer says that the loop does not run
         sys.stdout.write(_state(peers) + "\n")
         sys.stdout.flush()
 
+    # Before the ports are known to anyone: a signal that came earlier would end the process.
     asyncio.get_running_loop().add_signal_handler(signal.SIGUSR1, report)
+    sys.stdout.write(json.dumps(ports) + "\n")
+    sys.stdout.flush()
     threading.Thread(target=_exit_with_parent, daemon=True).start()
     await asyncio.Event().wait()
 
