@@ -1413,14 +1413,15 @@ void test_a_fork_child_calls_no_owner() {
   std::fflush(nullptr);
   const pid_t pid = ::fork();
   if (pid == 0) {
+    ::alarm(30);  // a child that hangs must not hang the test
     int code = 0;
-    Waiter closed, stopped;
+    Waiter closed;
     // Nothing of it is this process's to close: not found, and `done` at once.
     if (srv.server->close_adopted(one, 30.0, closed.done()) || closed.calls.load() != 1) code |= 1;
     std::shared_ptr<ListenerHold> hold;
     if (core.own(two, ListenerOwner{}, hold) != Owned::stopped || hold) code |= 2;
-    srv.server->stop(30.0, stopped.done());
-    if (stopped.calls.load() != 1) code |= 4;
+    // No stop() here: it hands the listening socket to its thread, whose queue lock a thread of
+    // the parent may have held at the fork (what ~Server avoids in a child).
     srv.server.reset();
     if (a.drains.load() + a.forces.load() + b.drains.load() + b.forces.load() != 0) code |= 8;
     std::_Exit(code);
