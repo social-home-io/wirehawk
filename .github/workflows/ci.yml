@@ -180,6 +180,7 @@ jobs:
       - name: Build
         run: cmake --build core/build/asan -j4
       - name: Native tests
+        timeout-minutes: 30
         run: |
           set -e
           export WH_INTEROP_REQUIRED=1 WH_H2_PYTHON=$(which python)
@@ -187,7 +188,14 @@ jobs:
             [ -x "$t" ] || continue
             # bench is not a test; h3 interop is a driver (aioquic interop runs in pytest)
             case "$t" in *bench*|*h3_interop*) continue ;; esac
-            echo "::group::$t"; "$t"; echo "::endgroup::"
+            echo "::group::$t"
+            # A test that hangs fails here, by name, not when the job is cancelled.
+            rc=0; timeout -k 10 300 "$t" || rc=$?
+            echo "::endgroup::"
+            if [ "$rc" != 0 ]; then
+              echo "::error::$t: exit status $rc (124: no end after 5 minutes)"
+              exit "$rc"
+            fi
           done
       - name: Python tests under ASan
         env:
@@ -222,6 +230,7 @@ jobs:
       - name: Build
         run: cmake --build core/build/tsan -j4
       - name: Native tests
+        timeout-minutes: 30
         run: |
           set -e
           # More random bits than TSan can map: it would stop before main().
@@ -230,7 +239,14 @@ jobs:
             [ -x "$t" ] || continue
             # The interop tests run under ASan; they need other programs.
             case "$t" in *bench*|*interop*) continue ;; esac
-            echo "::group::$t"; "$t"; echo "::endgroup::"
+            echo "::group::$t"
+            # A test that hangs fails here, by name, not when the job is cancelled.
+            rc=0; timeout -k 10 300 "$t" || rc=$?
+            echo "::endgroup::"
+            if [ "$rc" != 0 ]; then
+              echo "::error::$t: exit status $rc (124: no end after 5 minutes)"
+              exit "$rc"
+            fi
           done
 
   fuzz-smoke:

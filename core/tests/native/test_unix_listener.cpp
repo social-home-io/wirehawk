@@ -11,6 +11,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <csignal>
 #include <mutex>
 #include <vector>
 
@@ -451,6 +452,7 @@ void test_only_the_own_file_is_removed() {
   CHECK(!srv.server->listen_unix(spec_for(kept), id));
   pid_t pid = ::fork();
   if (pid == 0) {
+    ::alarm(10);  // a child that hangs fails the test, it does not stop it
     srv.server.reset();
     ::_exit(0);
   }
@@ -463,6 +465,49 @@ void test_only_the_own_file_is_removed() {
   // Dropped without stop(): the file goes with the server.
   srv.server.reset();
   CHECK(!exists(kept));
+}
+
+// The I/O threads of the parent do not exist in a fork() child, and one of
+// them may have held the lock of its task queue, or of its io_context, at the
+// moment of the fork. A child that lets go of the server must not take them:
+// it would wait for ever. The threads are kept busy with their queues, so
+// that a fork catches them inside often (about one in twenty-five here).
+void spin(IoThread& io, const std::shared_ptr<std::atomic<bool>>& stop) {
+  io.submit([&io, stop] {
+    if (!stop->load()) spin(io, stop);
+  });
+}
+
+void test_a_fork_child_lets_go_of_the_server_while_the_threads_are_busy() {
+  TempDir dir;
+  auto engine = Engine::create(2);
+  TestServer srv(engine, {}, who);
+  const std::string path = dir.file("a.sock");
+  uint32_t id = 0;
+  CHECK(!srv.server->listen_unix(spec_for(path), id));
+  auto stop = std::make_shared<std::atomic<bool>>(false);
+  for (size_t i = 0; i < engine->size(); ++i) spin(engine->at(i), stop);
+
+  int hung = 0, failed = 0;
+  const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+  for (int n = 0; n < 200 && !hung && std::chrono::steady_clock::now() < end; ++n) {
+    pid_t pid = ::fork();
+    if (pid == 0) {
+      ::alarm(3);
+      srv.server.reset();
+      ::_exit(0);
+    }
+    int status = 0;
+    if (pid < 0 || ::waitpid(pid, &status, 0) != pid) ++failed;
+    else if (WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM) ++hung;
+    else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) ++failed;
+  }
+  stop->store(true);
+  CHECK_EQ(hung, 0);
+  CHECK_EQ(failed, 0);
+  CHECK(exists(path));
+  CHECK_EQ(Client(path).get(), std::to_string(id) + " :: 0");  // the parent still serves it
+  srv.stop();
 }
 
 // With h2c prior knowledge (the default), a plaintext connection is read for
@@ -698,6 +743,8 @@ int main() {
   test_paths_in_the_way();
   std::fprintf(stderr, "[only the own file is removed]\n");
   test_only_the_own_file_is_removed();
+  std::fprintf(stderr, "[a fork child lets go of the server while the threads are busy]\n");
+  test_a_fork_child_lets_go_of_the_server_while_the_threads_are_busy();
   std::fprintf(stderr, "[close ends the sniffing connections]\n");
   test_close_ends_the_sniffing_connections();
   std::fprintf(stderr, "[close ends a connection that waits for its thread]\n");
