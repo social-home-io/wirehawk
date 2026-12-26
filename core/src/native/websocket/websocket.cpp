@@ -331,19 +331,29 @@ void WebSocket::do_read() {
   // rbuf_ already, and what is left there must not wait for new bytes.
   if (reading_ || processing_ || state_ == State::closed) return;
   if (pause_if_full()) return;  // backpressure until receive() or take()
-  reading_ = true;
   auto self = shared_from_this();
-  // The read is what tells the session of its end. If what it brings has no memory, nothing would
-  // read again: a receiver would wait for good, and the server would count the connection for good.
-  stream_->read_some(asio::buffer(readchunk_), [self](const asio::error_code& ec, size_t n) {
+  auto on = [self](const asio::error_code& ec, size_t n) {
     try {
       self->on_read(ec, n);
     }
     WH_RETHROW_FORCED_UNWIND
     catch (...) {
-      self->give_up();
+      // A receiver threw, or a step had no memory. The session is whole and goes on with what the
+      // application asks for next, but it must read meanwhile: only a read tells it of the peer's
+      // end, and without one the server would count the connection for good.
+      self->do_read();
+      throw;
     }
-  });
+  };
+  reading_ = true;
+  try {
+    stream_->read_some(asio::buffer(readchunk_), std::move(on));
+  }
+  WH_RETHROW_FORCED_UNWIND
+  catch (...) {  // no memory to read with, and a session that does not read never hears of its end
+    reading_ = false;
+    give_up();
+  }
 }
 
 void WebSocket::give_up() {
@@ -401,7 +411,13 @@ void WebSocket::on_read(const asio::error_code& ec, size_t n) {
     rbuf_.clear();
     rpos_ = 0;
   }
-  rbuf_.append(readchunk_.data(), n);
+  try {
+    rbuf_.append(readchunk_.data(), n);
+  }
+  WH_RETHROW_FORCED_UNWIND
+  catch (...) {  // these bytes are lost: the stream would go on with a hole
+    return give_up();
+  }
   if (!process()) return;
   do_read();
 }

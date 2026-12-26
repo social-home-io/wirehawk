@@ -178,15 +178,21 @@ see to it:
   cleartext HTTP/2 enabled, `start()` handles the first request of a
   plaintext connection, which arrives with the bytes that were read to tell
   the two protocols apart.
-- The read callbacks of `H1ServerConn`, `H2ServerSession` and `WebSocket`
-  catch what the work in them throws, and so does the write callback of
-  `H1ServerConn`, which does not read while a handler streams its answer.
+- The read callbacks of `H1ServerConn` and `H2ServerSession` catch what the
+  work in them throws, and so does the write callback of `H1ServerConn`,
+  which does not read while a handler streams its answer.
+- A `WebSocket` keeps reading when its read callback throws. The exception
+  may be the application's, from the function that takes a message, and the
+  session goes on with the next `receive()`; but only a read tells it that
+  the peer is gone. It ends when the bytes of a read have no memory to be
+  kept, since the stream would go on with a hole, and when a read cannot be
+  started.
 - `H1ServerConn::upgrade_websocket()` and the handover to the session catch
   what the upgrade throws. Between the two, neither the HTTP/1 connection
   nor the session would otherwise answer for the connection.
 
-Each catch calls `give_up()` of the connection or session, which closes it
-whatever state it is in. An HTTP connection is closed as one that broke
+`give_up()` of the connection or session closes it whatever state it is in.
+An HTTP connection is closed as one that broke
 (`Transport::reset_on_close()`): the client must not take what it got for
 the whole answer. The callbacks matter because a pending read or write is
 often all that keeps the connection object, and all that would ever call it
