@@ -511,7 +511,7 @@ def spread(values: list[float], digits: int = 0) -> str:
 def report(path: Path) -> None:
     records = [json.loads(text) for text in path.read_text(encoding="utf-8").splitlines() if text]
     columns = sorted({(r["variant"], r["protocol"]) for r in records}, key=lambda c: (VARIANTS.index(c[0]), c[1]))
-    rounds = max(r["round"] for r in records)
+    rounds = len({r["round"] for r in records})
     print(f"{rounds} rounds; median (lowest to highest). CPU: of the application's process per operation.")
     print("* the reference server used more than 0.85 of a core: the rate is its limit.\n")
     for cell, kind, callers in CELLS:
