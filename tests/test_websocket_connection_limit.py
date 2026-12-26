@@ -300,10 +300,11 @@ async def test_cancelled(gated, shards):
         await until_async(lambda: gated.ongoing == shards)
         queued = asyncio.ensure_future(c.websocket(gated.url("/ws?never")))
         await until_async(lambda: waiting(c) == shards + 1)
-        for call in (queued, *going):
+        for left, call in zip(range(shards, -1, -1), (queued, *going), strict=True):
             call.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await call
+            await until_async(lambda n=left: waiting(c) == n)  # its I/O thread learns of it later
         assert (await c.get(gated.url("/?then"))).text == "ok"
         assert gated.seen == ["then"]
         await until_async(lambda: waiting(c) == 0)
