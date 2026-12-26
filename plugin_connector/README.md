@@ -70,8 +70,15 @@ plugin:
 
 ## `snitun`
 
-`snitun/` is the SniTun connector, distribution `wirehawk-plugin-snitun`.
-Install it with `pip install "wirehawk[server,snitun]"`.
+`snitun/` is the SniTun connector, distribution `wirehawk-plugin-snitun`,
+under the MPL-2.0. Install it with `pip install "wirehawk[server,snitun]"`;
+`docs/snitun.md` is its page, with what an application still does itself
+(credentials, reconnecting, the certificate).
+
+Its Python tests run it on a real server against the reference SniTun server
+(`snitun/tests/requirements.txt`). Its native tests (`snitun/tests/native`)
+run the connector against a host in memory under ASan/UBSan and TSan; the
+protocol's parser is `snitun_client`'s and is fuzzed there.
 
 Development build, after the editable installs of `docs/development.md`:
 

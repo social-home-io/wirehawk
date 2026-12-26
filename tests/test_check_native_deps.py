@@ -112,6 +112,8 @@ def test_the_snitun_plugin_is_pinned() -> None:
     assert errors == []
     assert [(d.key, d.repo) for d in deps] == [("SNITUN_CLIENT", "pvizeli/snitun_client")]
     assert _tag_version(deps[0].tag_re, deps[0].version) == deps[0].version
+    notices = (path.parents[1] / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+    assert f"](https://github.com/{deps[0].repo}) | {deps[0].version} |" in notices
 
 
 def test_plugin_pins_are_read_with_the_core() -> None:

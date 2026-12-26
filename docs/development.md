@@ -174,7 +174,8 @@ draft release and labels pull requests, and `labels.yml` syncs
 dependencies.
 
 When updating a native dependency, change its version and archive SHA-256 in
-`core/cmake/WirehawkDeps.cmake` and its version in `core/THIRD_PARTY_NOTICES.md`.
+`core/cmake/WirehawkDeps.cmake` and its version in `core/THIRD_PARTY_NOTICES.md`
+(for a plugin: `plugin_connector/<name>/cmake/` and its own `THIRD_PARTY_NOTICES.md`).
 Rebuild the extension and run the native and Python suites. The offline
 dependency tests check that the notices match the pins.
 

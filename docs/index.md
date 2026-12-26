@@ -118,6 +118,7 @@ destinations
 requests
 proxying
 connectors
+snitun
 views
 authentication
 signed-links

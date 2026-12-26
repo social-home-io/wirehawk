@@ -61,7 +61,8 @@ knows nothing of Python.
 A plugin hands the server what its tunnel carries through an entry. Version 1.0 has one, the
 byte entry (`conn_*`): the tunnel carries the bytes of a client connection, and the server
 does on them what it does on a socket: TLS if the listener has it, HTTP/1.1, HTTP/2 and
-WebSockets. One handle is one client connection. SniTun is such a tunnel. A later minor
+WebSockets. One handle is one client connection. SniTun is such a tunnel; its connector is
+[`wirehawk.plugins.snitun`](snitun.md). A later minor
 version may add further entries.
 
 `conn_open()` makes a connection with the address the tunnel declares for the client.

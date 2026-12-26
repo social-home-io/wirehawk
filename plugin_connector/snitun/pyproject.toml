@@ -11,7 +11,7 @@ description = "SniTun connector plugin for wirehawk servers"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MPL-2.0"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 authors = [{ name = "Social Home" }]
 dependencies = ["wirehawk-server==0.0.0.dev0"]
 classifiers = [
