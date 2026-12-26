@@ -22,6 +22,7 @@ namespace wh::test {
 inline thread_local size_t t_allocations = 0;             // made so far
 inline thread_local long t_live = 0;                      // made and not freed yet
 inline thread_local size_t t_fail_in = 0;                 // 1: the next one fails, 2: the one after it, ...
+inline thread_local bool t_fail_stays = false;            // and every one after it, until t_fail_in is set again
 inline thread_local void (*t_on_allocation)() = nullptr;  // called before each one; must not allocate
 inline thread_local size_t t_failed = 0;                  // how many failed
 
@@ -40,7 +41,13 @@ inline size_t block_size(void* p) {
 inline bool allocation_fails() {
   ++t_allocations;
   if (t_on_allocation) t_on_allocation();
-  const bool fail = t_fail_in && --t_fail_in == 0;
+  bool fail = false;
+  if (t_fail_in == 1) {
+    fail = true;
+    if (!t_fail_stays) t_fail_in = 0;
+  } else if (t_fail_in) {
+    --t_fail_in;
+  }
   if (fail) ++t_failed;
   return fail;
 }

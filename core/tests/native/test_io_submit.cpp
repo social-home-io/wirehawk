@@ -107,6 +107,47 @@ void test_each_allocation(Via via, bool new_queues) {
   CHECK(failed >= (new_queues ? 2u : 1u));
 }
 
+// submit_kept(): a task that could not be queued is still the caller's, whole, and runs when it is
+// submitted again; one that was taken leaves the caller with nothing.
+void test_kept(bool new_queues) {
+  size_t failed = 0;
+  for (size_t nth = 1;; ++nth) {
+    CHECK(nth < 10);
+    if (nth >= 10) return;
+    Counts counts;  // outlives the thread
+    IoThread io;
+    io.start();
+    if (!new_queues)
+      for (int i = 0; i < 4; ++i) CHECK(runs(io));
+    std::function<void()> task = make_task(io, counts);
+    t_fail_in = nth;
+    bool ok = true;
+    try {
+      io.submit_kept(task);
+    } catch (const std::bad_alloc&) {
+      ok = false;
+    }
+    t_fail_in = 0;
+    if (!ok) {
+      ++failed;
+      CHECK(static_cast<bool>(task));
+      CHECK_EQ(counts.released.load(), 0);  // nothing of it was dropped
+      CHECK(runs(io));
+      CHECK_EQ(counts.run.load(), 0);
+      io.submit_kept(task);
+    }
+    CHECK(!task);
+    CHECK(wait_for([&] { return counts.cleanup.load() >= 1; }));
+    CHECK(runs(io));
+    CHECK_EQ(counts.run.load(), 1);
+    CHECK_EQ(counts.released.load(), 1);
+    CHECK_EQ(counts.cleanup.load(), 1);
+    io.stop();
+    if (ok) break;
+  }
+  CHECK(failed >= (new_queues ? 2u : 1u));
+}
+
 // Several threads, some of whose submissions fail.
 void test_concurrent_failures() {
   constexpr int kThreads = 4, kTasks = 5000;
@@ -159,6 +200,9 @@ int main() {
     std::fprintf(stderr, "[%s: failed wakeup or queue]\n", name);
     test_each_allocation(via, true);
   }
+  std::fprintf(stderr, "[submit_kept]\n");
+  test_kept(false);
+  test_kept(true);
   std::fprintf(stderr, "[concurrent failures]\n");
   test_concurrent_failures();
   std::fprintf(stderr, "[refused]\n");

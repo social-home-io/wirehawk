@@ -27,6 +27,10 @@ class H1ServerConn final : public ServerConnection,
   void start(std::string initial);
   void graceful_shutdown() override;
   void force_close() override;
+  // A step of this connection threw (out of memory): what it had begun is not finished, and
+  // nothing may be left that only this step would have gone on with. The connection is closed
+  // and the server forgets it, whatever state it is in. Never throws.
+  void give_up();
 
   // ---- called by H1Exchange on the I/O thread
   void send_full(H1Exchange* ex, int status, Headers headers, Payload body, Exchange::DoneCb done);

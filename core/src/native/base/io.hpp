@@ -74,6 +74,9 @@ class IoThread {
   // here, and what it holds (a listener, a socket) is the parent's to end.
   // It counts as accepted: a refusal would make the caller end it here.
   void submit(std::function<void()> fn);
+  // submit(), for a task that must not be lost: without memory this throws
+  // and `fn` stays with the caller. Taken, `fn` is empty afterwards.
+  void submit_kept(std::function<void()>& fn);
   // submit(), unless the loop was told to stop: then `fn` is destroyed here,
   // unrun, and the result is false. For a task that owns the engine (in the
   // queue of a stopped loop it would keep it alive) or that somebody waits for.
