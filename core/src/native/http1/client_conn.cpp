@@ -150,7 +150,7 @@ H1ClientConn::H1ClientConn(std::shared_ptr<Transport> t, std::shared_ptr<const T
   remote_port_ = t_->remote_port();
   llhttp_init(&parser_, HTTP_RESPONSE, &H1ClientCallbacks::settings());
   parser_.data = this;
-  rbuf_ = std::make_unique<char[]>(rcap_);
+  rbuf_ = std::make_unique_for_overwrite<char[]>(rcap_);
 }
 
 H1ClientConn::~H1ClientConn() = default;

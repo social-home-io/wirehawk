@@ -271,7 +271,7 @@ WebSocket::WebSocket(std::shared_ptr<ByteStream> s, WsOptions opts, std::string 
       ping_timer_(std::in_place, *io_),
       close_timer_(std::in_place, *io_),
       write_timer_(std::in_place, *io_) {
-  readchunk_.resize(kReadChunk);
+  readchunk_ = std::make_unique_for_overwrite<char[]>(kReadChunk);
   if (opts_.compress) {
     bool client = opts_.is_client;
     int out_bits = client ? opts_.client_max_window_bits : opts_.server_max_window_bits;
@@ -333,7 +333,7 @@ void WebSocket::do_read() {
   if (pause_if_full()) return;  // backpressure until receive() or take()
   reading_ = true;
   auto self = shared_from_this();
-  stream_->read_some(asio::buffer(readchunk_),
+  stream_->read_some(asio::buffer(readchunk_.get(), kReadChunk),
                      [self](const asio::error_code& ec, size_t n) { self->on_read(ec, n); });
 }
 
@@ -359,7 +359,7 @@ void WebSocket::on_read(const asio::error_code& ec, size_t n) {
     rbuf_.clear();
     rpos_ = 0;
   }
-  rbuf_.append(readchunk_.data(), n);
+  rbuf_.append(readchunk_.get(), n);
   if (!process()) return;
   do_read();
 }

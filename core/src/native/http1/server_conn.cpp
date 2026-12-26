@@ -360,7 +360,7 @@ H1ServerConn::H1ServerConn(std::shared_ptr<ServerCore> core, std::shared_ptr<Tra
   llhttp_init(&parser_, HTTP_REQUEST, &H1Callbacks::settings());
   parser_.data = this;
   rcap_ = kInitialReadBuf;
-  rbuf_ = std::make_unique<char[]>(rcap_);
+  rbuf_ = std::make_unique_for_overwrite<char[]>(rcap_);
 }
 
 H1ServerConn::~H1ServerConn() = default;
@@ -369,7 +369,7 @@ void H1ServerConn::resize_buffer(size_t cap) {
   // Only called while no read is pending (the buffer is not in use by asio).
   size_t used = rend_ - rbeg_;
   if (cap < used) cap = used;
-  auto nb = std::make_unique<char[]>(cap);
+  auto nb = std::make_unique_for_overwrite<char[]>(cap);
   if (used) std::memcpy(nb.get(), rbuf_.get() + rbeg_, used);
   rbuf_ = std::move(nb);
   rcap_ = cap;

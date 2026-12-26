@@ -201,7 +201,7 @@ class WebSocket : public std::enable_shared_from_this<WebSocket> {
 
   std::string rbuf_;
   size_t rpos_ = 0;
-  std::vector<char> readchunk_;
+  std::unique_ptr<char[]> readchunk_;  // kReadChunk bytes, not zeroed: an idle connection doesn't touch them
   bool reading_ = false;      // no whole frame is left in rbuf_, unless the inbox was full
   bool processing_ = false;
   bool started_ = false;

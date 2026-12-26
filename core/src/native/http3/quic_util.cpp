@@ -120,8 +120,8 @@ void UdpSocket::close() {
 void UdpSocket::setup_options() {
   asio::error_code ec;
   sock_.non_blocking(true, ec);
-  rxbuf_.resize(kSlot * kBatch);
-  impl_ = std::make_unique<Impl>();
+  rxbuf_ = std::make_unique_for_overwrite<uint8_t[]>(kSlot * kBatch);
+  impl_ = std::make_unique_for_overwrite<Impl>();  // recv_batch() fills in what it passes to the kernel
   asio::socket_base::receive_buffer_size rbs(4 * 1024 * 1024);
   sock_.set_option(rbs, ec);
   asio::socket_base::send_buffer_size sbs(4 * 1024 * 1024);
@@ -270,7 +270,7 @@ size_t UdpSocket::recv_batch(std::vector<RxPacket>& out, asio::error_code& ec) {
   int fd = sock_.native_handle();
   auto& im = *impl_;
   for (size_t i = 0; i < kBatch; ++i) {
-    im.iovs[i].iov_base = rxbuf_.data() + i * kSlot;
+    im.iovs[i].iov_base = rxbuf_.get() + i * kSlot;
     im.iovs[i].iov_len = kSlot;
     msghdr& mh = im.msgs[i].msg_hdr;
     std::memset(&mh, 0, sizeof(mh));
@@ -294,7 +294,7 @@ size_t UdpSocket::recv_batch(std::vector<RxPacket>& out, asio::error_code& ec) {
     msghdr& mh = im.msgs[i].msg_hdr;
     if (mh.msg_flags & MSG_TRUNC) continue;
     RxPacket p;
-    p.data = rxbuf_.data() + static_cast<size_t>(i) * kSlot;
+    p.data = rxbuf_.get() + static_cast<size_t>(i) * kSlot;
     p.len = im.msgs[i].msg_len;
     p.remote.set(reinterpret_cast<sockaddr*>(&im.names[i]), mh.msg_namelen);
     parse_cmsgs(mh, p, local_);
@@ -306,7 +306,7 @@ size_t UdpSocket::recv_batch(std::vector<RxPacket>& out, asio::error_code& ec) {
   int fd = sock_.native_handle();
   for (size_t i = 0; i < kBatch; ++i) {
     RxPacket p;
-    iovec iov{rxbuf_.data() + i * kSlot, kSlot};
+    iovec iov{rxbuf_.get() + i * kSlot, kSlot};
     alignas(cmsghdr) char ctrl[256];
     msghdr mh{};
     mh.msg_name = &p.remote.ss;
@@ -335,13 +335,13 @@ size_t UdpSocket::recv_batch(std::vector<RxPacket>& out, asio::error_code& ec) {
 #else
   for (size_t i = 0; i < kBatch; ++i) {
     asio::ip::udp::endpoint from;
-    size_t r = sock_.receive_from(asio::buffer(rxbuf_.data() + i * kSlot, kSlot), from, 0, ec);
+    size_t r = sock_.receive_from(asio::buffer(rxbuf_.get() + i * kSlot, kSlot), from, 0, ec);
     if (ec) {
       if (ec == asio::error::would_block || ec == asio::error::message_size) ec.clear();
       break;
     }
     RxPacket p;
-    p.data = rxbuf_.data() + i * kSlot;
+    p.data = rxbuf_.get() + i * kSlot;
     p.len = r;
     p.remote = SockAddr::from(from);
     p.local = local_;
