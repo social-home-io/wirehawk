@@ -10,6 +10,7 @@ it crosses the tunnel, on protocol versions 0, 1 and 2.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
 import gc
@@ -360,6 +361,63 @@ def test_callers_that_send_more_than_their_handlers_read_are_cut(
         assert read <= 2 * MIB and error is not None, server.held
 
 
+@pytest.mark.parametrize("version", [0, 1])
+def test_callers_that_close_leave_no_backlog(
+    rig: Callable[..., Rig], shared_reference: Reference, version: int
+) -> None:
+    """Below the tunnel's limit nothing cuts a caller, and once it has closed nothing counts what the
+    server holds unread for it. So a caller that sends 200 MiB to a handler that does not read and then
+    closes must not leave them behind: several in turn would each add theirs."""
+    server = rig(limits=ServerLimits(max_body_size=0))
+    connector, hostname = tunnel(server, shared_reference, version)
+    piece = bytes(MIB)
+    for _ in range(3):
+        sock = caller(server.pki, shared_reference, hostname, timeout=3 * DEADLINE)
+        sock.sendall(b"POST /hold HTTP/1.1\r\nhost: tunnel.test\r\ncontent-length: %d\r\n\r\n" % (400 * MIB))
+        if version == 0:
+            for _ in range(200):  # nothing holds this caller back, and it stays below the 256 MiB
+                sock.sendall(piece)
+            sock.close()  # by itself
+            assert wait_until(lambda: connector.stats.channels_open == 0)
+        else:
+            # Here the SniTun server holds the caller back, and keeps what it sent and the close behind
+            # it until the handler reads: the caller sends until that reaches it, and goes.
+            sock.settimeout(1.5)
+            with contextlib.suppress(TimeoutError, ssl.SSLError, OSError):
+                for _ in range(200):
+                    sock.sendall(piece)
+            sock.close()
+    assert connector.connected and connector.stats.channels_opened == 3
+    server.release.set()
+    assert wait_until(lambda: len(server.held) == 3), server.held
+    assert wait_until(lambda: connector.stats.channels_open == 0)
+    for read, error in server.held:
+        assert error is not None, server.held  # none of the requests was whole
+        if version == 0:
+            # What a handler still gets is what the server took before it said stop, the allowance, and
+            # its own read-ahead: never the caller's 200 MiB.
+            assert read <= 3 * MIB, server.held
+    assert get(Caller(caller(server.pki, shared_reference, hostname)))["sni"] == hostname
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_a_request_sent_just_before_the_caller_closes_is_whole(
+    rig: Callable[..., Rig], shared_reference: Reference, version: int
+) -> None:
+    server = rig()
+    connector, hostname = tunnel(server, shared_reference, version)
+    body = os.urandom(600 * 1024)  # more than the server takes before it says stop, less than the allowance
+    for _ in range(3):
+        sock = caller(server.pki, shared_reference, hostname)
+        sock.sendall(b"POST /hold HTTP/1.1\r\nhost: tunnel.test\r\ncontent-length: %d\r\n\r\n" % len(body) + body)
+        sock.close()  # at once, without waiting for an answer
+        assert wait_until(lambda: connector.stats.channels_open == 0)
+        assert not server.held  # the handler has not read a byte when the caller is gone
+    server.release.set()
+    assert wait_until(lambda: len(server.held) == 3), server.held
+    assert server.held == [(len(body), None)] * 3
+
+
 def test_the_snitun_server_goes_away(rig: Callable[..., Rig], own_reference: Reference) -> None:
     server = rig()
     connector, hostname = tunnel(server, own_reference, 1)
@@ -554,10 +612,20 @@ def test_a_connector_that_is_dropped_ends_its_tunnel(rig: Callable[..., Rig], sh
     connector, hostname = tunnel(server, shared_reference, 1)
     get(Caller(caller(server.pki, shared_reference, hostname)))
     server.connectors.remove(connector)
+    watched = connector._fd if isinstance(connector, AsyncSniTunConnector) else -1
     with pytest.warns(ResourceWarning, match=f"unclosed <{server.form.__name__} "):
         del connector
         gc.collect()
     assert wait_until(lambda: refused(server.pki, shared_reference, hostname))
+    if watched >= 0:
+        # The awaited form watched a pipe on its loop: the loop has let go of it, and it is closed.
+        async def still_watched() -> bool:
+            await asyncio.sleep(0)
+            return asyncio.get_running_loop().remove_reader(watched)
+
+        assert server.submit(still_watched()).result(DEADLINE) is False
+        with pytest.raises(OSError):
+            os.fstat(watched)
     # The listener is free for the next one, and a closed connector says nothing when it goes.
     connector, hostname = tunnel(server, shared_reference, 1)
     server.connectors.remove(connector)

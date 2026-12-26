@@ -313,8 +313,11 @@ class SniTunConnector:
 
     @property
     def closed(self) -> bool:
-        """Whether the connector is at its end: ``close()`` was called, or its listener has closed."""
-        return self._state().phase == _Phase.CLOSED
+        """Whether the connector is at its end: ``close()`` was called, or its listener has closed.
+
+        In the child of a ``fork()`` it is: the tunnel stayed with the parent.
+        """
+        return not self._mine() or self._state().phase == _Phase.CLOSED
 
     @property
     def stats(self) -> SniTunStats:

@@ -163,6 +163,7 @@ struct Conn {
   bool server_closed = false;
   bool paused = false;
   bool echo = false;        // what is fed comes back as output, from inside conn_feed()
+  bool stopped = false;     // on_conn_input_wanted(0) was sent for stop_input_at
   std::string fed;          // what the plugin fed (the first 64 MiB of it)
   std::size_t fed_bytes = 0;
   std::string pending;      // output the server has not handed over yet
@@ -191,6 +192,7 @@ struct World {
   bool hold_writes = false;     // a tcp_writev() does not complete until release_write()
   bool echo = false;            // for connections opened from now on
   bool silent_peer = false;     // the peer takes the token and never sends its challenge
+  std::size_t stop_input_at = 0;  // not 0: on_conn_input_wanted(0) from inside the conn_feed() that reaches it
   int timer_result = WH_OK;     // of timer_set()
   std::uint32_t write_timeout_ms = 30000;
   std::atomic<long> fail_posted{-1};     // allocations_left while a task of post() runs
@@ -705,7 +707,11 @@ inline int host_conn_feed(wh_att* handle, wh_conn id, const std::uint8_t* data, 
   if (conn.server_closed) return WH_OK;
   conn.fed_bytes += size;
   if (conn.fed.size() < (std::size_t{64} << 20)) conn.fed.append(reinterpret_cast<const char*>(data), size);
-  if (conn.echo) {
+  if (world.stop_input_at != 0 && !conn.stopped && conn.fed_bytes >= world.stop_input_at) {
+    conn.stopped = true;
+    world.conn_input_wanted(id, 0);  // before conn_feed() returns
+  }
+  if (world.conns.count(id) != 0 && conn.echo) {
     conn.pending.append(reinterpret_cast<const char*>(data), size);
     // Before it returns, unless this is called from inside an on_conn_* function: then from the loop.
     if (world.in_conn_callback) {

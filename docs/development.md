@@ -33,7 +33,9 @@ cmake -S plugin_connector/snitun/tests/native -B build/snitun-asan -G Ninja -DWH
 cmake --build build/snitun-asan && build/snitun-asan/test_tunnel
 ```
 
-`-DWH_SNITUN_SANITIZE=thread` builds them with ThreadSanitizer.
+`-DWH_SNITUN_SANITIZE=thread` builds them with ThreadSanitizer. Use GCC for that build, as CI
+does: the tests replace `operator new` to let allocations fail, which clang's ThreadSanitizer
+runtime does not share, so with clang the test of failing allocations does not run and says so.
 
 The full suite runs on four workers in the command above and in the regular CI jobs.
 Omit `-n 4` for a serial run when debugging or running a few tests. Each test

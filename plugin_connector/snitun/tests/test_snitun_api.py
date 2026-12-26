@@ -447,6 +447,55 @@ def test_an_exception_in_a_blocking_connect_ends_the_attempt(
         pending()
 
 
+def test_a_blocking_connect_waits_for_the_attempt_that_is_being_stopped(
+    rig: Callable[..., Rig], mute: socket.socket, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The blocking twin of test_connect_after_a_cancelled_or_timed_out_connect. Here the stop takes its
+    time to reach the server's I/O thread, as it may on a busy one: the next ``connect()`` waits for it."""
+    server = rig()
+    connector = server.connector(host="127.0.0.1", port=mute.getsockname()[1], connect_timeout=120)
+    if not isinstance(connector, SyncSniTunConnector):
+        pytest.skip("the awaited form: test_connect_after_a_cancelled_or_timed_out_connect")
+
+    class Interrupt(BaseException):
+        pass
+
+    native = _connector._native
+    real_wait, real_disconnect = native.wait, native.disconnect
+    interrupt = [False]
+    timers: list[threading.Timer] = []
+
+    def wait(*args: object) -> object:
+        if interrupt[0]:
+            interrupt[0] = False
+            raise Interrupt
+        return real_wait(*args)
+
+    def late_disconnect(*args: object) -> int:
+        timers.append(threading.Timer(0.3, real_disconnect, args))
+        timers[-1].start()
+        return 0
+
+    monkeypatch.setattr(native, "wait", wait)
+    for number in range(1, 4):
+        interrupt[0] = True
+        with monkeypatch.context() as patch:
+            patch.setattr(native, "disconnect", late_disconnect)
+            with pytest.raises(Interrupt):
+                connector.connect(CREDENTIALS)
+        assert "connecting" in repr(connector)  # the stop is still on its way
+        started = time.monotonic()
+        pending = server.begin(connector, "connect", CREDENTIALS)
+        assert wait_until(lambda n=number: connector._state().attempt == 2 * n and "connecting" in repr(connector), 3)
+        assert time.monotonic() - started >= 0.2  # it waited for the stop, and did not fail with "connected already"
+        connector.disconnect()
+        with pytest.raises(SniTunConnectError) as failed:
+            pending()
+        assert failed.value.reason is SniTunConnectFailure.STOPPED
+    for timer in timers:
+        timer.join(DEADLINE)
+
+
 def test_disconnect_returns_while_something_else_reconnects(rig: Callable[..., Rig], mute: socket.socket) -> None:
     """``disconnect()`` waits for the attempt it stopped, not for the one a reconnect loop starts next."""
     server = rig()
@@ -575,7 +624,8 @@ def test_a_forked_child_has_no_connector(rig: Callable[..., Rig]) -> None:
     if pid == 0:
         # The child: report and leave without running the parent's cleanup.
         try:
-            seen = []
+            # Closed, so that a loop on `while not connector.closed` ends here; nothing else works.
+            seen = ["closed" if connector.closed is True else "open"]
             for use in (lambda: connector.connected, lambda: connector.stats, lambda: connector.set_access_list(None)):
                 try:
                     use()
@@ -614,7 +664,7 @@ def test_a_forked_child_has_no_connector(rig: Callable[..., Rig]) -> None:
                 os.waitpid(pid, 0)
                 pytest.fail("the child did not end")
             time.sleep(0.01)
-        assert os.read(read, 500) == b"fork,fork,fork,repr,closed"
+        assert os.read(read, 500) == b"closed,fork,fork,fork,repr,closed"
     finally:
         os.close(read)
     assert not connector.closed  # the parent's is untouched

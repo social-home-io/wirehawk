@@ -18,6 +18,14 @@
 #include "snitun/error.hpp"
 
 // The allocations of the whole program, so that a test can let the plugin's fail (test_host.hpp).
+// Not with clang's ThreadSanitizer, whose runtime has these operators itself: there the test that
+// needs them says that it did not run.
+#if defined(__clang__) && defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define WH_NO_ALLOCATION_TEST 1
+#endif
+#endif
+#ifndef WH_NO_ALLOCATION_TEST
 void* operator new(std::size_t size) {
   if (testhost::allocation_fails()) throw std::bad_alloc();
   if (void* memory = std::malloc(size != 0 ? size : 1)) return memory;
@@ -34,6 +42,7 @@ void operator delete(void* memory, const std::nothrow_t&) noexcept { std::free(m
 void operator delete[](void* memory) noexcept { std::free(memory); }
 void operator delete[](void* memory, std::size_t) noexcept { std::free(memory); }
 void operator delete[](void* memory, const std::nothrow_t&) noexcept { std::free(memory); }
+#endif
 
 namespace {
 
@@ -837,6 +846,10 @@ void a_timer_that_cannot_be_set_ends_the_tunnel() {
 }
 
 void no_memory_ends_an_attempt_and_not_the_process() {
+#ifdef WH_NO_ALLOCATION_TEST
+  std::fprintf(stderr, "  not run: this build cannot make allocations fail (clang with ThreadSanitizer)\n");
+  return;
+#endif
   {  // Before the socket: nothing can be allocated.
     Rig rig;
     rig.started();
@@ -1035,6 +1048,94 @@ void a_caller_beyond_its_input_limit_is_reset() {
   }
 }
 
+void a_caller_that_closes_leaves_no_more_than_its_allowance() {
+  // Below the session's limits nothing ends the channel, and when the caller closes nothing counts
+  // what the server holds unread for it any more. What was fed since the server said stop decides: up
+  // to the allowance the server reads it (a small request sent just before the close), beyond it the
+  // backlog goes with the connection.
+  const std::size_t allowance = whsnitun::closed_unread_allowance;
+  Rig rig;
+  CHECK(rig.up(0));
+  unsigned next = 0;
+  // Feeds `bytes` to a new or an open channel and waits until the server has them.
+  const auto feed = [&](const std::string& id, std::uint64_t conn, std::size_t bytes) {
+    std::size_t before = 0;
+    rig.world.run([&] { before = rig.world.conns.at(conn).fed_bytes; });
+    for (std::size_t left = bytes; left != 0;) {
+      const std::size_t part = std::min<std::size_t>(left, 32 * 1024);
+      rig.world.run([&] { rig.world.peer_send(Peer::payload(id, std::string(part, 'u'))); });
+      left -= part;
+    }
+    CHECK(rig.world.until([&] { return rig.world.conns.at(conn).fed_bytes == before + bytes; }));
+  };
+  // The caller closes; whether the connector reset the connection.
+  const auto closed_with_reset = [&](const std::string& id, std::uint64_t conn) {
+    std::size_t before = 0;
+    rig.world.run([&] {
+      before = rig.world.conns_reset;
+      rig.world.peer_send(Peer::header(id, testhost::type_close, 0));
+    });
+    CHECK(rig.world.until([&] { return rig.world.conns.count(conn) == 0; }));
+    std::size_t after = 0;
+    rig.world.run([&] { after = rig.world.conns_reset; });
+    return after != before;
+  };
+  struct Case {
+    std::size_t before_stop, after_stop;
+    bool reset;
+  };
+  for (const Case& c : {Case{300 * 1024, allowance - 1, false}, Case{300 * 1024, allowance, false},
+                        Case{300 * 1024, allowance + 1, true}, Case{0, 3 * allowance, true},
+                        Case{4 * allowance, 0, false}}) {
+    // The stop comes from the loop, between two reads of the tunnel.
+    const std::string id = id_of(++next);
+    const std::uint64_t conn = rig.open(id, 0);
+    if (c.before_stop != 0) feed(id, conn, c.before_stop);  // the server has not said stop: not counted
+    if (c.after_stop != 0 || c.before_stop == 0) {
+      rig.world.run([&] { rig.world.conn_input_wanted(conn, 0); });
+      feed(id, conn, c.after_stop);
+    }
+    CHECK_EQ(closed_with_reset(id, conn), c.reset);
+  }
+  {  // "Go on" in between: the server has read what was fed, and the next stop counts from zero.
+    const std::string id = id_of(++next);
+    const std::uint64_t conn = rig.open(id, 0);
+    rig.world.run([&] { rig.world.conn_input_wanted(conn, 0); });
+    feed(id, conn, allowance - 1);
+    rig.world.run([&] { rig.world.conn_input_wanted(conn, 1); });
+    feed(id, conn, allowance + 5);  // the server takes input: nothing of it counts
+    rig.world.run([&] { rig.world.conn_input_wanted(conn, 0); });
+    feed(id, conn, allowance);
+    CHECK(!closed_with_reset(id, conn));
+  }
+  {  // And once more over the allowance after it.
+    const std::string id = id_of(++next);
+    const std::uint64_t conn = rig.open(id, 0);
+    rig.world.run([&] { rig.world.conn_input_wanted(conn, 0); });
+    feed(id, conn, allowance + 1);
+    rig.world.run([&] {
+      rig.world.conn_input_wanted(conn, 1);
+      rig.world.conn_input_wanted(conn, 0);
+    });
+    feed(id, conn, allowance + 1);
+    CHECK(closed_with_reset(id, conn));
+  }
+  // The stop comes from inside the conn_feed() that crosses the server's mark, as it does on a real
+  // server: the bytes of that call are not counted, whatever its size.
+  for (const bool over : {false, true}) {
+    const std::string id = id_of(++next);
+    rig.world.run([&] { rig.world.stop_input_at = 100 * 1024; });
+    const std::uint64_t conn = rig.open(id, 0);
+    feed(id, conn, 96 * 1024);   // below the mark
+    feed(id, conn, 32 * 1024);   // crosses it: on_conn_input_wanted(0) inside this feed
+    rig.world.run([&] { CHECK(rig.world.conns.at(conn).stopped); });
+    feed(id, conn, allowance + (over ? 1 : 0));
+    CHECK_EQ(closed_with_reset(id, conn), over);
+    rig.world.run([&] { rig.world.stop_input_at = 0; });
+  }
+  CHECK(whsnitun::state(rig.handle).phase == Phase::connected);
+}
+
 struct Test {
   const char* name;
   void (*run)();
@@ -1068,6 +1169,7 @@ const Test tests[] = {
     {"a_finished_response_waits_for_the_tunnel_as_long_as_the_server_would",
      a_finished_response_waits_for_the_tunnel_as_long_as_the_server_would},
     {"a_caller_beyond_its_input_limit_is_reset", a_caller_beyond_its_input_limit_is_reset},
+    {"a_caller_that_closes_leaves_no_more_than_its_allowance", a_caller_that_closes_leaves_no_more_than_its_allowance},
 };
 
 }  // namespace

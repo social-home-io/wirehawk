@@ -138,6 +138,10 @@ retry need nothing in between.
 after it. To change the credentials of a tunnel that a reconnect loop in another task or
 thread keeps up, call `disconnect()`: the loop sees `STOPPED` and decides what follows.
 
+A connector belongs to the process that made it. In the child of a `fork()` it reports
+`closed`, `close()` does nothing, and everything else raises `RuntimeError`: the child
+makes a server, a listener and a connector of its own.
+
 `SniTunConfig.host` is a host name or an IP address by itself: `"tunnel.example"`, not a
 URL, and the port is `SniTunConfig.port`.
 
@@ -236,11 +240,19 @@ Memory is bounded in both directions, with nothing to configure:
   error after what the server had read ahead (for HTTP/1.1 at most
   `ServerLimits.body_high_water`, 1 MiB by default, plus 64 KiB), which stays until the
   handler has read it or has ended.
+- A caller that closes its connection has closed both directions (the protocol has one
+  close), so no answer can reach it any more. What it sent is still handed to the handler
+  if no more than 1 MiB arrived after the tunnel was told to stop: a form or an API call
+  sent just before the caller went is run. A larger backlog is dropped with the
+  connection, also when the handler is reading it, only slowly, and the handler gets a
+  connection error as above.
 - So the unread input of a tunnel with 1024 callers stays below 64 MiB + 1024 × 256 KiB
-  = 320 MiB on versions 1 and 2, and below 256 MiB + 256 MiB = 512 MiB on version 0,
-  plus the read-ahead of handlers whose callers were cut. On version 0 a caller that
-  uploads faster than its handler reads for more than 256 MiB loses its connection; where
-  that matters, ask the service that issues the token for version 1 or 2.
+  = 320 MiB on versions 1 and 2, and below 256 MiB + 256 MiB = 512 MiB on version 0.
+  Callers that are gone leave behind, for each handler of theirs that still runs, at most
+  the 256 KiB, the 1 MiB, one read of the tunnel (64 KiB) and the server's read-ahead:
+  about 2.4 MiB with the defaults, however much the caller sent. On version 0 a caller
+  that uploads faster than its handler reads for more than 256 MiB loses its connection;
+  where that matters, ask the service that issues the token for version 1 or 2.
 - A tunnel that ends takes its callers with it in the same way: nothing of their unread
   input is kept for a later tunnel to add to.
 - The client pings the SniTun server every 50 seconds and gives the tunnel up after 90

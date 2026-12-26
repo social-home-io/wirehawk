@@ -190,6 +190,8 @@ class Tunnel final : private snitun::SessionEvents {
     wh_conn conn = 0;  // 0: the slot has no connection
     std::uint32_t generation = 0;
     bool closing = false;  // the server closed it (on_conn_closed): only its output is still owed
+    bool stopped = false;  // on_conn_input_wanted(0) is in force
+    std::uint64_t unread = 0;  // bytes fed since then: the server has read none of them
     bool paused = false;  // conn_pause_output(1) is in force
     bool resume = false;  // the session wants more: conn_pause_output(0) is due
     bool listed = false;  // the slot is in resume_; outlives the channel, so the list has a slot once
@@ -480,13 +482,17 @@ class Tunnel final : private snitun::SessionEvents {
     Channel& channel = channels_[id.index];
     channel.conn = conn;
     channel.generation = id.generation;
-    channel.closing = channel.paused = channel.resume = false;
+    channel.closing = channel.stopped = channel.paused = channel.resume = false;
+    channel.unread = 0;
     return true;
   }
 
   void on_data(ChannelId id, std::span<const std::byte> data) noexcept override {
-    const Channel& channel = channels_[id.index];
+    Channel& channel = channels_[id.index];
     if (channel.conn == 0 || channel.generation != id.generation) return;
+    // Counted before the call: an on_conn_input_wanted(0) from inside it starts the count at zero, so
+    // the bytes that made the server say stop are never part of it, wherever that call comes from.
+    if (channel.stopped) channel.unread += data.size();
     // Rule: always taken, and copied. It may call on_conn_output(), on_conn_input_wanted() and
     // on_conn_closed() of this connection before it returns; each of them calls only what the session
     // allows from inside a callback. Nothing of `channel` is used afterwards.
@@ -518,7 +524,12 @@ class Tunnel final : private snitun::SessionEvents {
     // or the whole tunnel ended. That is the RST of a socket. Rule: with reset 1 the server drops
     // what it has not read before the call returns; the session's limits on input bound memory only
     // because of that.
-    host_->conn_close(att_, channel.conn, ec && !channel.closing ? 1 : 0);
+    //
+    // The session's limits count a channel only while it is open. A caller that sent less than the
+    // limit and then closed would leave all of it with the server, counted by nobody, for as long as
+    // its handler runs: beyond closed_unread_allowance that backlog goes with the connection too.
+    const bool backlog = channel.stopped && channel.unread > closed_unread_allowance;
+    host_->conn_close(att_, channel.conn, (ec || backlog) && !channel.closing ? 1 : 0);
     channel.conn = 0;
   }
 
@@ -641,7 +652,11 @@ class Tunnel final : private snitun::SessionEvents {
 
   static void plugin_conn_input_wanted(void* ctx, wh_conn conn, std::uint64_t user, int wanted) noexcept {
     Tunnel& t = self(ctx);
-    if (!t.live() || t.channel_of(conn, user) == nullptr) return;
+    Channel* const channel = t.live() ? t.channel_of(conn, user) : nullptr;
+    if (channel == nullptr) return;
+    // Every stop begins a count of its own, and the server's "go on" says it has read what was fed.
+    channel->stopped = wanted == 0;
+    channel->unread = 0;
     {
       const Call call(t);
       // Rule: the tunnel's socket carries every channel and is never paused for one of them. The

@@ -7,6 +7,7 @@
 // touches the session runs on the attachment's I/O thread, where the host calls the plugin.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -29,6 +30,14 @@ inline constexpr int reason_none = 0;
 inline constexpr int reason_listener_closed = 100;  ///< the listener closed or the server stopped
 inline constexpr int reason_no_tls = 101;           ///< connect(): the listener does not end TLS
 inline constexpr int reason_no_memory = 102;        ///< no memory for the tunnel, or no timer for it
+
+/// What a caller that closes may leave unread with the server, counted from the moment the server said
+/// it wants no more input for it. A close in the SniTun protocol ends both directions, so no answer can
+/// reach that caller any more: a request this small is still run (a form, an API call sent just before
+/// the caller went), and a larger backlog is dropped with the connection instead of staying with the
+/// server until a handler that does not read has ended. 1 MiB is the server's default read-ahead for a
+/// request body, so what stays is of the size the server holds for a handler anyway.
+inline constexpr std::size_t closed_unread_allowance = 1024 * 1024;
 
 enum class Phase : std::uint8_t {
   idle,        ///< no tunnel; connect() is possible
