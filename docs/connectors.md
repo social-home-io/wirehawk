@@ -1,11 +1,5 @@
 # Connector plugins
 
-```{note}
-The server has the attachment, the executor, timers and the crypto functions. The TCP client
-and the byte entry are not in it yet: `tcp_connect()` and `conn_open()` check their arguments
-and return `WH_E_UNSUPPORTED`.
-```
-
 A connector brings requests into a wirehawk server that do not arrive on a socket of the
 server's own: the channels of a tunnel. A connector is a plugin: a Python extension module of
 its own, in a package of its own, that talks to the server through one C header,
@@ -35,9 +29,10 @@ instead of doing something else. A plugin that cannot work with an older server 
 `attach()` and gets `WH_E_VERSION`.
 
 The header is for 64-bit platforms. A build of wirehawk for another platform has no connector
-host, and `Listener.connector_host()` raises `RuntimeError` there. wirehawk's tests keep a copy of the header as 1.0 fixed
-it, build a plugin against that copy alone, and load it into every later host
-(`core/tests/native/connector_abi/`).
+host, and `Listener.connector_host()` raises `RuntimeError` there.
+
+wirehawk's tests keep a copy of the header as 1.0 fixed it, build a plugin against that copy
+alone, and load it into every later host (`core/tests/native/connector_abi/`).
 
 ## From Python to an attachment
 
@@ -90,8 +85,53 @@ one, and a paused socket hears nothing, not even a ping; a tunnel seldom wants t
 The address a plugin gives for a client is a claim of the tunnel. The server uses it for the
 per-client connection limit, rate limits, bans, route networks and
 `Request.remote_address`. It refuses the unspecified address and every address inside
-`trusted_proxies` or `exempt_clients`: a client of a tunnel is never a trusted proxy.
-`X-Forwarded-*` headers inside a tunnelled request get no trust from the tunnel.
+`trusted_proxies` or `exempt_clients` (`WH_E_ADDRESS`): a client of a tunnel is never a
+trusted proxy, and never one the limits pass over. An IPv4-mapped IPv6 address counts as its
+IPv4 address, for the refusal and for everything else. `X-Forwarded-*` headers inside a
+tunnelled request get no trust from the tunnel.
+
+The refusal needs no setting and has none: it follows from `ServerConfig.trusted_proxies` and
+`ServerLimits.exempt_clients` as they are. Connections that the application itself adopts
+(`adopt_connection()`, `adopt_stream()`) are not affected; the application may declare any
+address for those, a trusted proxy included.
+
+## Limits
+
+A connection of a connector is a connection of the server: `ServerLimits.max_connections`
+and `max_connections_per_client` count it, under the address the plugin declared, and
+`conn_open()` answers `WH_E_LIMIT` when there is no room. It counts from `conn_open()` until
+the plugin's `conn_close()`. A connection that the server has closed therefore keeps its
+place while the plugin still passes its output on to the tunnel, so that a client can not
+make a plugin hold more than the limits allow by opening connections faster than its tunnel
+takes their answers.
+
+The server's timeouts and its limits for requests apply as on a socket.
+`info()` tells the numbers a plugin sizes its buffers with: how many bytes one
+`on_conn_output()` or `on_tcp_read()` call hands over at most, when
+`on_conn_input_wanted()` comes, and the server's write timeout.
+
+## The tunnel's socket
+
+The server connects for the plugin: `tcp_connect()` takes a name or an IP literal, a port and
+one timeout for resolving and connecting together, and returns a handle at once. The result
+comes with `on_tcp_connected()`: `WH_OK`, or `WH_E_RESOLVE`, `WH_E_CONNECT` (with the
+`errno`) or `WH_E_TIMEOUT`, after which the handle has ended.
+
+- **Reading.** `on_tcp_read()` hands over what arrived, valid during the call and the
+  plugin's to change in place (a cipher can decrypt it where it is).
+  `tcp_pause_read(sock, 1)` stops the server from reading; what it had read already comes
+  first after `tcp_pause_read(sock, 0)`, and so does the peer's close.
+- **Writing.** `tcp_writev()` takes up to `wh_info.iov_max` pieces and copies nothing: the
+  bytes stay valid and unchanged until `on_tcp_written()`. One write is in flight per socket
+  (`WH_E_STATE` for a second one), so a plugin queues what comes meanwhile and bounds that
+  queue. A write takes no memory and does not fail for the lack of it.
+- **The end.** `on_tcp_closed()` says the peer closed (`WH_E_EOF`) or the socket failed
+  (`WH_E_IO`). If a write was in flight, `on_tcp_written(WH_E_IO)` comes first. `tcp_close()`
+  ends the socket at once from the plugin's side: nothing is called for it afterwards, also
+  not for a write in flight.
+
+The socket is plain TCP. What a tunnel needs on top (a handshake, a cipher, framing) is the
+plugin's protocol; the crypto functions are there for it.
 
 ## Threads, re-entry and Python
 
@@ -153,8 +193,77 @@ entry for requests that a tunnel has parsed already. Each can be added in a mino
 new functions at the end of the tables, new members at the end of a struct. The tests add a
 made-up second entry that way and run old and new plugins against old and new hosts.
 
-`core/tests/native/connector_abi/examples/` has a connector written against the header
-alone: a byte test connector with one stream per socket.
+## Writing a plugin
+
+A plugin is one extension module with a Python class of each form around it. Its build
+requires `wirehawk-core`, whose wheel has the header in `wirehawk/include`:
+
+```python
+from importlib.resources import files
+
+include_dir = files("wirehawk") / "include"  # contains wirehawk/connector.h
+```
+
+The module compiles against that header and links nothing of wirehawk: every function comes
+through the capsule at run time.
+
+```c
+#include <wirehawk/connector.h>
+
+typedef struct tunnel { const wh_connector_host* host; wh_att* att; wh_info info; /* ... */ } tunnel;
+
+static void on_start(void* ctx, wh_att* att) {
+  tunnel* t = ctx;
+  t->att = att;
+  t->info.size = WH_INFO_SIZE_1_0;
+  t->host->info(att, &t->info);
+  /* tcp_connect() to the tunnel's server, timer_set() for its deadlines */
+}
+static void on_end(void* ctx, int reason) { /* every handle has ended: free the state */ }
+
+static const wh_connector_plugin table = {
+    .size = WH_CONNECTOR_PLUGIN_SIZE_1_0, .major = WH_CONNECTOR_MAJOR, .minor = WH_CONNECTOR_MINOR,
+    .on_start = on_start, .on_end = on_end, /* on_tcp_*, on_conn_*, on_timer, on_drain */
+};
+
+/* From the Python method that is given Listener.connector_host(): */
+int tunnel_attach(PyObject* capsule, tunnel* t) {
+  const wh_connector_ref* ref = PyCapsule_GetPointer(capsule, WH_CONNECTOR_CAPSULE);
+  if (!ref || ref->size < WH_CONNECTOR_REF_SIZE_1_0 || ref->host->size < WH_CONNECTOR_HOST_SIZE_1_0 ||
+      ref->host->major != WH_CONNECTOR_MAJOR)
+    return WH_E_VERSION;
+  wh_attach args = {.size = WH_ATTACH_SIZE_1_0, .plugin = &table, .ctx = t,
+                    .name = {"example", 7}};
+  t->host = ref->host;
+  return ref->host->attach(ref->listener, &args, &t->att);
+}
+```
+
+In the order a plugin meets them:
+
+1. **Attach.** `attach()` may be called from any thread. It checks the table and the versions
+   and returns; `on_start()` comes on the I/O thread, possibly before `attach()` has
+   returned. Section 2 of the header has the checks a plugin makes on the capsule first.
+2. **Work on the I/O thread.** Open the tunnel's socket in `on_start()`, speak the tunnel's
+   protocol in `on_tcp_read()`, and for each channel of a client call `conn_open()` with the
+   address the tunnel tells, then `conn_feed()` with the channel's bytes. Send what
+   `on_conn_output()` hands over through the tunnel.
+3. **Hold back.** Follow `on_conn_input_wanted()` with the tunnel's flow control, and use
+   `conn_pause_output()` while the tunnel's socket has a write in flight.
+4. **Calls from Python** (`close()`, a new setting) go through `post()`. The task runs on the
+   I/O thread, or is handed back as dropped: free its argument in both cases.
+5. **The end.** In `on_drain()`, stop taking channels and let the open ones finish. In
+   `on_end()`, free everything; no handle needs closing any more. The Python object calls
+   `release()` when it is done with the attachment, whether or not `on_end()` has come.
+
+Every function returns a result code, `WH_OK` or one of `WH_E_*`; the header lists them and
+says which one a call gets when several apply.
+
+`plugin_connector/_testbyte/byte_test_connector.c` in the repository is a whole connector in
+300 lines, written against the header alone: one TCP socket per client, relayed to one
+connection of the listener, with back-pressure in both directions. Each rule of the header
+that it relies on is named in a comment. wirehawk's tests build it and send requests through
+it to servers of both forms (`tests/test_connector_bytes.py`).
 
 ## Rules for a plugin
 
