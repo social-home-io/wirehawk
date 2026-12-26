@@ -199,6 +199,7 @@ struct H2ServerSession::Impl {
   void maybe_finish();
   // `loss`: what the streams' exchanges lose the connection to, if that is known (Exchange::lost_to).
   void close_now(Error why, Loss loss = Loss::none);
+  void give_up();
   void close_graceful();
   bool stop_linger();
   void linger_notify();

@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include "base/unwind.hpp"
 #include "server/request_head.hpp"
 #include "websocket/websocket.hpp"
 
@@ -458,8 +459,17 @@ void H1ServerConn::do_read() {
   }
   reading_ = true;
   auto self = shared_from_this();
-  t_->read_some(asio::buffer(rbuf_.get() + rend_, rcap_ - rend_),
-                [self](const asio::error_code& ec, size_t n) { self->on_read(ec, n); });
+  // The read is what keeps the connection: if what it brings has no memory and nothing else is
+  // under way, the connection would be gone with its place in the server's books still taken.
+  t_->read_some(asio::buffer(rbuf_.get() + rend_, rcap_ - rend_), [self](const asio::error_code& ec, size_t n) {
+    try {
+      self->on_read(ec, n);
+    }
+    WH_RETHROW_FORCED_UNWIND
+    catch (...) {
+      self->give_up();
+    }
+  });
 }
 
 void H1ServerConn::on_read(const asio::error_code& ec, size_t n) {
@@ -1316,6 +1326,20 @@ void H1ServerConn::graceful_shutdown() {
 }
 
 void H1ServerConn::force_close() { close_now(Loss::stopped); }
+
+void H1ServerConn::give_up() {
+  if (phase_ == Phase::upgraded) return;  // a WebSocket's, which has the entry and ends by itself
+  auto keep = shared_from_this();
+  try {
+    close_now(Loss::closed);
+  }
+  WH_RETHROW_FORCED_UNWIND
+  catch (...) {  // again without memory, for what the close tells: the rest of it follows here
+  }
+  phase_ = Phase::closed;
+  t_->close();
+  core_->remove(id);
+}
 
 void H1ServerConn::upgrade_websocket(H1Exchange* ex, Headers headers, WsOptions opts,
                                      Exchange::WsCb cb) {

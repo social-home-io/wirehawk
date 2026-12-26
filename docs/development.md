@@ -166,6 +166,34 @@ When a task allocation fails, `IoThread::submit()` and `try_submit()` throw
 without queuing the task. Later submissions still work. The TCP listener
 can drop a connection if admission fails and keep accepting others.
 
+An HTTP/1.x or HTTP/2 connection whose own work has no memory is closed, and
+the server's books stay right: the connection counts of its listener and of
+the server, and the client's place in `max_connections` and
+`max_connections_per_client`. Three places see to that:
+
+- `ServerCore::add()` counts a connection only once its entry exists.
+- `ServerCore::begin()` catches what the connection's `start()` throws. With
+  cleartext HTTP/2 enabled, `start()` handles the first request of a
+  plaintext connection, which arrives with the bytes that were read to tell
+  the two protocols apart.
+- The read callbacks of `H1ServerConn` and `H2ServerSession` catch what a
+  later request throws.
+
+Each of them calls the connection's `give_up()`, which closes it whatever
+state it is in. The read callback is the one that matters because the
+pending read is often all that keeps the connection object: when it unwinds,
+the object is gone, and without the catch its entry would stay for good,
+with its counts and its limit places. A listener would then never count as
+idle, and the client would be refused from then on.
+`tests/native/test_connection_nomem.cpp` makes every allocation of a request
+fail in turn, on sockets with and without TLS and on connections in memory.
+
+Other callbacks (the completion of a write, a timer, a response that comes
+from a handler's thread) have no catch. An exception from one of them
+reaches the catch-all of `IoThread::start()`. The connection usually still
+has a pending read or a timer, which close it in the ordinary way; one that
+has neither is not covered.
+
 `H3Listener::accept()` catches `std::bad_alloc` while reserving connection
 slots (`max_connections` and `max_connections_per_client`). At that point
 it can release the slots and drop the datagram. The client can retry.

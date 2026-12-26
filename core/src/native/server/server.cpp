@@ -41,13 +41,16 @@ bool ServerCore::add(const std::shared_ptr<ServerConnection>& c, ConnectionSlots
   // stop() sets `draining` before broadcast() takes this lock for its
   // snapshot: seeing it false here means the snapshot will include `c`.
   if (draining.load() && !always) return false;
+  Group* group = nullptr;
   if (c->listener) {
     auto it = groups_.find(c->listener);
     if (it == groups_.end() || it->second.draining) return false;  // close_unix() ran since the accept
-    ++it->second.count;
+    group = &it->second;
   }
   c->id = next_id_.fetch_add(1, std::memory_order_relaxed);
+  // The entry first: without memory for it nothing is counted, and nothing is left to undo.
   conns_.emplace(c->id, Entry{c, std::move(slots), c->listener});
+  if (group) ++group->count;
   return true;
 }
 
@@ -356,6 +359,20 @@ void ServerCore::serve_plain(std::shared_ptr<Transport> t, ConnectionSlots slots
   st->read();
 }
 
+// The first step of a connection that is registered. If it has no memory, the connection may be
+// left with nothing that would ever call it again, and nothing that would close it: it gives up,
+// and its entry goes with that.
+template <class C>
+void ServerCore::begin(C& c, std::string initial) {
+  try {
+    c.start(std::move(initial));
+  }
+  WH_RETHROW_FORCED_UNWIND
+  catch (...) {
+    c.give_up();
+  }
+}
+
 void ServerCore::start_h1(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info,
                           std::string initial, ConnectionSlots slots) {
   auto keep = t;
@@ -366,7 +383,7 @@ void ServerCore::start_h1(std::shared_ptr<Transport> t, std::shared_ptr<const Tl
     keep->close();
     return;
   }
-  c->start(std::move(initial));
+  begin(*c, std::move(initial));
 }
 
 void ServerCore::start_h2(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> info,
@@ -379,7 +396,7 @@ void ServerCore::start_h2(std::shared_ptr<Transport> t, std::shared_ptr<const Tl
     keep->close();
     return;
   }
-  c->start(std::move(initial));
+  begin(*c, std::move(initial));
 }
 
 // ---------------------------------------------------------------- listeners
