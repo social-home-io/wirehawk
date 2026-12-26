@@ -51,7 +51,7 @@ def rig(request: pytest.FixtureRequest, pki: PKI) -> Iterator[Callable[..., Rig]
 
     def make(**config: Any) -> Rig:
         connector, server, mode = request.param
-        made.append(Rig(connector, server, mode, pki, **config))
+        made.append(Rig(connector, server, mode, config.pop("pki", pki), **config))
         return made[-1]
 
     yield make

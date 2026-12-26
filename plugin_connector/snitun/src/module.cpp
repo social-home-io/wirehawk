@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // wirehawk.plugins.snitun._native: the Python binding of tunnel.hpp. CPython's limited API only, so
 // one binary serves every CPython from 3.12 on. The functions are private to the package: the classes
-// in connector.py are the API, and they check what is passed here.
+// in _connector.py are the API, and they check what is passed here.
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 
@@ -25,12 +25,6 @@ whsnitun::Handle* handle_of(PyObject* capsule) {
   return static_cast<whsnitun::Handle*>(PyCapsule_GetPointer(capsule, handle_name));
 }
 
-void free_handle(PyObject* capsule) {
-  if (auto* handle = static_cast<whsnitun::Handle*>(PyCapsule_GetPointer(capsule, handle_name))) {
-    whsnitun::destroy(handle);
-  }
-}
-
 // Runs `call` without the GIL: the host's functions take locks of their own, and wait() blocks.
 template <typename Call>
 auto without_gil(Call&& call) {
@@ -38,6 +32,15 @@ auto without_gil(Call&& call) {
   auto result = call();
   PyEval_RestoreThread(saved);
   return result;
+}
+
+void free_handle(PyObject* capsule) {
+  if (auto* handle = static_cast<whsnitun::Handle*>(PyCapsule_GetPointer(capsule, handle_name))) {
+    without_gil([&] {
+      whsnitun::destroy(handle);
+      return 0;
+    });
+  }
 }
 
 std::span<const std::byte> bytes_of(const char* data, Py_ssize_t size) {
@@ -63,12 +66,21 @@ PyObject* native_attach(PyObject*, PyObject* args) {
     case whsnitun::no_memory:
     case WH_E_NOMEM:
       return PyErr_NoMemory();
-    case WH_E_VERSION:
-      PyErr_Format(PyExc_RuntimeError,
-                   "this wirehawk-core cannot serve wirehawk-plugin-snitun: the plugin is built for the connector "
-                   "interface %d.%d, and the server offers another version",
-                   WH_CONNECTOR_MAJOR, WH_CONNECTOR_MINOR);
+    case WH_E_VERSION: {
+      unsigned major = 0, minor = 0;
+      if (whsnitun::host_version(ref, &major, &minor)) {
+        PyErr_Format(PyExc_RuntimeError,
+                     "this wirehawk-core cannot serve wirehawk-plugin-snitun: the plugin is built for the connector "
+                     "interface %d.%d, and the server offers %u.%u. Install versions of the two that fit",
+                     WH_CONNECTOR_MAJOR, WH_CONNECTOR_MINOR, major, minor);
+      } else {
+        PyErr_Format(PyExc_RuntimeError,
+                     "this wirehawk-core cannot serve wirehawk-plugin-snitun: the plugin is built for the connector "
+                     "interface %d.%d, and what the server offers is no version of it",
+                     WH_CONNECTOR_MAJOR, WH_CONNECTOR_MINOR);
+      }
       return nullptr;
+    }
     case WH_E_LISTENER_CLOSED:
       PyErr_SetString(PyExc_RuntimeError, "the listener is closed or its server has stopped");
       return nullptr;
@@ -244,7 +256,7 @@ PyMethodDef module_methods[] = {
 };
 
 int module_exec(PyObject* module) {
-  // The results of tunnel.hpp that connector.py tells apart.
+  // The results of tunnel.hpp that _connector.py tells apart.
   return PyModule_AddIntConstant(module, "BUSY", whsnitun::busy) == 0 &&
                  PyModule_AddIntConstant(module, "INVALID", whsnitun::invalid) == 0 &&
                  PyModule_AddIntConstant(module, "CLOSED", whsnitun::closed) == 0 &&

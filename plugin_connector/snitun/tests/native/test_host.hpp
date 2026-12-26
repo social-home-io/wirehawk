@@ -13,6 +13,7 @@
 // nothing and the hash is a toy: the session only needs both ends to agree.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -34,6 +35,24 @@ namespace testhost {
 
 inline std::atomic<std::uint64_t> clock_offset{0};
 inline std::atomic<int> ciphers_alive{0};
+
+// Allocations that fail, for the thread that says so (test_tunnel.cpp replaces operator new and asks
+// here). -1: none. n: the next n succeed, and every one after them fails. The host's own functions
+// put it aside: only the plugin's code is short of memory.
+inline thread_local long allocations_left = -1;
+struct Allocations {
+  explicit Allocations(long left) noexcept : saved_(std::exchange(allocations_left, left)) {}
+  ~Allocations() { allocations_left = saved_; }
+  Allocations(const Allocations&) = delete;
+  Allocations& operator=(const Allocations&) = delete;
+  long saved_;
+};
+inline bool allocation_fails() noexcept {
+  if (allocations_left < 0) return false;
+  if (allocations_left == 0) return true;
+  --allocations_left;
+  return false;
+}
 
 inline std::uint64_t now_ns() noexcept {
   const auto real = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -144,7 +163,8 @@ struct Conn {
   bool server_closed = false;
   bool paused = false;
   bool echo = false;        // what is fed comes back as output, from inside conn_feed()
-  std::string fed;          // what the plugin fed
+  std::string fed;          // what the plugin fed (the first 64 MiB of it)
+  std::size_t fed_bytes = 0;
   std::string pending;      // output the server has not handed over yet
   std::size_t delivered = 0;
 };
@@ -171,12 +191,19 @@ struct World {
   bool hold_writes = false;     // a tcp_writev() does not complete until release_write()
   bool echo = false;            // for connections opened from now on
   bool silent_peer = false;     // the peer takes the token and never sends its challenge
+  int timer_result = WH_OK;     // of timer_set()
+  std::uint32_t write_timeout_ms = 30000;
+  std::atomic<long> fail_posted{-1};     // allocations_left while a task of post() runs
+  std::atomic<long> fail_connected{-1};  // and while on_tcp_connected() runs
+  bool hold_posted = false;     // under mu: tasks of post() wait
 
   // ---- what a test reads inside run()
   Peer peer;
   std::map<std::uint64_t, Conn> conns;  // open: not yet closed by the plugin
   std::vector<int> conn_open_results;
   std::size_t conns_closed = 0;
+  std::size_t conns_reset = 0;  // of them, with reset 1
+  std::size_t stale_calls = 0;  // tcp_writev() and tcp_close() for a socket that has ended
   std::size_t pauses = 0, resumes = 0;
   std::uint64_t sock = 0;       // the open socket, or 0
   std::size_t sockets = 0;      // tcp_connect() calls
@@ -263,6 +290,16 @@ struct World {
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
   }
+  /// Holds the tasks of post() back, or lets them go: in the order they came, or the last one first.
+  /// The interface orders the tasks of one thread only.
+  void hold(bool held, bool reversed = false) {
+    {
+      const std::lock_guard lock(mu);
+      hold_posted = held;
+      if (reversed) std::reverse(posted.begin(), posted.end());
+    }
+    cv.notify_all();
+  }
   /// Moves the clock forward; due timers fire.
   void advance(std::chrono::milliseconds by) {
     clock_offset += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(by).count());
@@ -280,11 +317,14 @@ struct World {
         lock.lock();
         continue;
       }
-      if (!posted.empty() && posted.front().att->started) {
+      if (!posted.empty() && !hold_posted && posted.front().att->started) {
         const Posted task = posted.front();
         posted.pop_front();
         lock.unlock();
-        task.fn(task.arg, WH_POST_RUN);
+        {
+          const Allocations short_of(fail_posted.load());
+          task.fn(task.arg, WH_POST_RUN);
+        }
         lock.lock();
         continue;
       }
@@ -439,6 +479,7 @@ inline int check(Att* att) {
 }
 
 inline int host_attach(void* listener, const wh_attach* args, wh_att** out) noexcept {
+  const Allocations enough(-1);
   World& world = *static_cast<World*>(listener);
   if (world.attach_result != WH_OK) return world.attach_result;
   if (args->size != WH_ATTACH_SIZE_1_0 || args->plugin->size != WH_CONNECTOR_PLUGIN_SIZE_1_0) return WH_E_INVALID;
@@ -460,6 +501,7 @@ inline int host_attach(void* listener, const wh_attach* args, wh_att** out) noex
 }
 
 inline int host_detach(wh_att* handle) noexcept {
+  const Allocations enough(-1);
   Att* att = att_of(handle);
   World& world = *att->world;
   {
@@ -474,12 +516,14 @@ inline int host_detach(wh_att* handle) noexcept {
 }
 
 inline void host_release(wh_att* handle) noexcept {
+  const Allocations enough(-1);
   Att* att = att_of(handle);
   host_detach(handle);
   att->released = true;  // freed by the World: the test may still look at it
 }
 
 inline int host_info(wh_att* handle, wh_info* out) noexcept {
+  const Allocations enough(-1);
   Att* att = att_of(handle);
   if (const int rc = check(att)) return rc;
   if (out->size < WH_INFO_SIZE_1_0) return WH_E_INVALID;
@@ -490,7 +534,7 @@ inline int host_info(wh_att* handle, wh_info* out) noexcept {
   out->conn_output_max = 64 * 1024;
   out->tcp_read_max = 64 * 1024;
   out->iov_max = 64;
-  out->write_timeout_ms = 30000;
+  out->write_timeout_ms = att->world->write_timeout_ms;
   return WH_OK;
 }
 
@@ -509,12 +553,15 @@ inline int host_post(wh_att* handle, void (*fn)(void*, int) noexcept, void* arg)
 inline std::uint64_t host_now() noexcept { return now_ns(); }
 
 inline int host_timer_set(wh_att* handle, std::uint64_t id, std::uint64_t deadline) noexcept {
+  const Allocations enough(-1);
   Att* att = att_of(handle);
   if (const int rc = check(att)) return rc;
+  if (att->world->timer_result != WH_OK) return att->world->timer_result;
   att->world->timers[id] = deadline;
   return WH_OK;
 }
 inline int host_timer_cancel(wh_att* handle, std::uint64_t id) noexcept {
+  const Allocations enough(-1);
   Att* att = att_of(handle);
   if (const int rc = check(att)) return rc;
   att->world->timers.erase(id);
@@ -522,6 +569,7 @@ inline int host_timer_cancel(wh_att* handle, std::uint64_t id) noexcept {
 }
 
 inline int host_tcp_connect(wh_att* handle, const wh_tcp_connect* args, wh_sock* out) noexcept {
+  const Allocations enough(-1);
   Att* att = att_of(handle);
   if (const int rc = check(att)) return rc;
   World& world = *att->world;
@@ -537,6 +585,7 @@ inline int host_tcp_connect(wh_att* handle, const wh_tcp_connect* args, wh_sock*
     if (world.sock != sock || att->ended) return;  // closed meanwhile: nothing is called for it
     if (result != WH_OK) world.sock = 0;
     world.sock_connected = result == WH_OK;
+    const Allocations short_of(world.fail_connected.load());
     att->plugin.on_tcp_connected(att->ctx, sock, world.sock_user, result, 0);
   };
   if (result == WH_E_TIMEOUT) {
@@ -554,11 +603,15 @@ inline int host_tcp_connect(wh_att* handle, const wh_tcp_connect* args, wh_sock*
 }
 
 inline int host_tcp_writev(wh_att* handle, wh_sock sock, const wh_iovec* iov, std::size_t count) noexcept {
+  const Allocations enough(-1);
   Att* att = att_of(handle);
   if (const int rc = check(att)) return rc;
   World& world = *att->world;
   if (count == 0 || count > 64) return WH_E_INVALID;
-  if (sock != world.sock || sock == 0) return WH_E_STALE;
+  if (sock != world.sock || sock == 0) {
+    ++world.stale_calls;
+    return WH_E_STALE;
+  }
   if (world.write_in_flight || !world.sock_connected) return WH_E_STATE;
   world.write_in_flight = true;
   ++world.writes;
@@ -574,10 +627,14 @@ inline int host_tcp_writev(wh_att* handle, wh_sock sock, const wh_iovec* iov, st
 inline int host_tcp_pause_read(wh_att*, wh_sock, int) noexcept { return WH_E_UNSUPPORTED; }
 
 inline int host_tcp_close(wh_att* handle, wh_sock sock) noexcept {
+  const Allocations enough(-1);
   Att* att = att_of(handle);
   if (const int rc = check(att)) return rc;
   World& world = *att->world;
-  if (sock != world.sock || sock == 0) return WH_E_STALE;
+  if (sock != world.sock || sock == 0) {
+    ++world.stale_calls;
+    return WH_E_STALE;
+  }
   world.sock = 0;
   world.write_in_flight = false;
   world.flight.clear();
@@ -589,30 +646,36 @@ struct ToyCipher {
   int unused = 0;
 };
 inline int host_cipher_new(const wh_cipher_spec* spec, wh_cipher** out) noexcept {
+  const Allocations enough(-1);
   if (spec->size != WH_CIPHER_SPEC_SIZE_1_0 || spec->key_size != 32 || spec->iv_size != 16) return WH_E_INVALID;
   ++ciphers_alive;
   *out = reinterpret_cast<wh_cipher*>(new ToyCipher);
   return WH_OK;
 }
 inline int host_cipher_update(wh_cipher*, std::uint8_t*, std::size_t size) noexcept {
+  const Allocations enough(-1);
   return size % 16 == 0 ? WH_OK : WH_E_INVALID;
 }
 inline void host_cipher_free(wh_cipher* cipher) noexcept {
+  const Allocations enough(-1);
   if (cipher == nullptr) return;
   --ciphers_alive;
   delete reinterpret_cast<ToyCipher*>(cipher);
 }
 inline int host_sha256(const std::uint8_t* data, std::size_t size, std::uint8_t out[32]) noexcept {
+  const Allocations enough(-1);
   toy_hash(data, size, out);
   return WH_OK;
 }
 inline int host_random(std::uint8_t* out, std::size_t size) noexcept {
+  const Allocations enough(-1);
   static std::atomic<std::uint32_t> state{12345};
   for (std::size_t i = 0; i < size; ++i) out[i] = static_cast<std::uint8_t>(state.fetch_add(2654435761u) >> 13);
   return WH_OK;
 }
 
 inline int host_conn_open(wh_att* handle, const wh_conn_open* args, wh_conn* out) noexcept {
+  const Allocations enough(-1);
   Att* att = att_of(handle);
   if (const int rc = check(att)) return rc;
   World& world = *att->world;
@@ -632,6 +695,7 @@ inline int host_conn_open(wh_att* handle, const wh_conn_open* args, wh_conn* out
 }
 
 inline int host_conn_feed(wh_att* handle, wh_conn id, const std::uint8_t* data, std::size_t size) noexcept {
+  const Allocations enough(-1);
   Att* att = att_of(handle);
   if (const int rc = check(att)) return rc;
   World& world = *att->world;
@@ -639,7 +703,8 @@ inline int host_conn_feed(wh_att* handle, wh_conn id, const std::uint8_t* data, 
   if (found == world.conns.end()) return WH_E_STALE;
   Conn& conn = found->second;
   if (conn.server_closed) return WH_OK;
-  conn.fed.append(reinterpret_cast<const char*>(data), size);
+  conn.fed_bytes += size;
+  if (conn.fed.size() < (std::size_t{64} << 20)) conn.fed.append(reinterpret_cast<const char*>(data), size);
   if (conn.echo) {
     conn.pending.append(reinterpret_cast<const char*>(data), size);
     // Before it returns, unless this is called from inside an on_conn_* function: then from the loop.
@@ -653,6 +718,7 @@ inline int host_conn_feed(wh_att* handle, wh_conn id, const std::uint8_t* data, 
 }
 
 inline int host_conn_pause_output(wh_att* handle, wh_conn id, int paused) noexcept {
+  const Allocations enough(-1);
   Att* att = att_of(handle);
   if (const int rc = check(att)) return rc;
   World& world = *att->world;
@@ -674,12 +740,14 @@ inline int host_conn_pause_output(wh_att* handle, wh_conn id, int paused) noexce
   return WH_OK;
 }
 
-inline int host_conn_close(wh_att* handle, wh_conn id) noexcept {
+inline int host_conn_close(wh_att* handle, wh_conn id, int reset) noexcept {
+  const Allocations enough(-1);
   Att* att = att_of(handle);
   if (const int rc = check(att)) return rc;
   World& world = *att->world;
   if (world.conns.erase(id) == 0) return WH_E_STALE;
   ++world.conns_closed;
+  if (reset != 0) ++world.conns_reset;
   world.drained();
   return WH_OK;
 }

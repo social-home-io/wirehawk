@@ -6,11 +6,14 @@ import asyncio
 import contextlib
 import math
 import os
+import re
 import threading
 import time
+import warnings
+import weakref
 from dataclasses import dataclass, field
 from enum import IntEnum, StrEnum
-from ipaddress import IPv4Network, IPv6Network
+from ipaddress import IPv4Network, IPv6Network, ip_address
 from types import TracebackType
 from typing import ClassVar, NamedTuple, Self
 
@@ -20,6 +23,20 @@ from . import _native
 
 #: The largest timeout the native side takes: its clock counts milliseconds in 32 bits.
 _MAX_TIMEOUT = 2_000_000.0
+#: A host name: labels of letters, digits, "-" and "_" that neither begin nor end with "-".
+_HOST_NAME = re.compile(r"(?!-)[A-Za-z0-9_-]{1,63}(?<!-)(\.(?!-)[A-Za-z0-9_-]{1,63}(?<!-))*\.?")
+
+
+def _is_host(host: object) -> bool:
+    if not isinstance(host, str) or not 1 <= len(host) <= 253:
+        return False
+    if _HOST_NAME.fullmatch(host):
+        return True
+    try:
+        ip_address(host)
+    except ValueError:
+        return False
+    return True
 
 
 class AccessListAction(StrEnum):
@@ -66,7 +83,8 @@ class AccessList:
 class SniTunConfig:
     """Where the SniTun server is, and who may come through the tunnel."""
 
-    #: Name or IP address of the SniTun server. The wirehawk server resolves a name without blocking.
+    #: Name or IP address of the SniTun server, alone: no scheme, no port, no brackets. The wirehawk
+    #: server resolves a name without blocking.
     host: str
     port: int = 443
     #: Seconds for one ``connect()``: resolving, connecting and the handshake together.
@@ -75,11 +93,11 @@ class SniTunConfig:
     access_list: AccessList | None = None
 
     def __post_init__(self) -> None:
-        host = self.host
-        if not isinstance(host, str) or not 1 <= len(host) <= 253 or not host.isascii() or not host.isprintable():
+        if not _is_host(self.host):
             raise ValueError(
-                "SniTunConfig.host must be a name or an IP address of 1 to 253 printable ASCII characters "
-                "(an internationalized name in its xn-- form)"
+                "SniTunConfig.host must be a host name of at most 253 characters (an internationalized name in "
+                'its xn-- form) or an IP address, without a scheme, a port or brackets: "tunnel.example"; the '
+                "port is SniTunConfig.port"
             )
         if isinstance(self.port, bool) or not isinstance(self.port, int) or not 1 <= self.port <= 65535:
             raise ValueError("SniTunConfig.port must be between 1 and 65535")
@@ -160,7 +178,7 @@ class SniTunConnectFailure(StrEnum):
     PROTOCOL_ERROR = "protocol_error"
     #: ``disconnect()`` or ``close()`` was called, or the listener closed, while the attempt ran.
     STOPPED = "stopped"
-    #: The server's crypto library or the system's memory failed.
+    #: The server's crypto library failed, or the system had no memory for the tunnel.
     INTERNAL_ERROR = "internal_error"
 
 
@@ -177,7 +195,7 @@ class SniTunDisconnectReason(StrEnum):
     PING_TIMEOUT = "ping_timeout"
     #: The server sent something the protocol forbids.
     PROTOCOL_ERROR = "protocol_error"
-    #: The server's crypto library failed.
+    #: The server's crypto library failed, or the system had no memory for the tunnel.
     INTERNAL_ERROR = "internal_error"
 
 
@@ -187,6 +205,10 @@ class SniTunConnectError(ConnectionError):
     def __init__(self, reason: SniTunConnectFailure, target: str) -> None:
         super().__init__(f"no SniTun tunnel to {target}: {reason.value}")
         self.reason = reason
+        self._target = target
+
+    def __reduce__(self) -> tuple[type[SniTunConnectError], tuple[SniTunConnectFailure, str]]:
+        return type(self), (self.reason, self._target)
 
 
 # snitun::errc, whose numbers are part of that library's API, and the two values of tunnel.hpp.
@@ -250,16 +272,31 @@ class SniTunConnector:
         self._target = f"{config.host}:{config.port}"
         self._pid = os.getpid()
         self._busy = False  # a connect() call has not returned yet
+        self._stopping = 0  # the attempt that a connect() which was cancelled or interrupted asked to stop
         self._access_list: AccessList | None = None
         self._handle = _native.attach(listener.connector_host(), self._WAKE_FD)
         if config.access_list is not None:
             self.set_access_list(config.access_list)
 
     def __repr__(self) -> str:
-        return f"<{type(self).__name__} {self._target} on {self.listener} {_Phase(self._state().phase).name.lower()}>"
+        phase = _Phase(self._state().phase).name.lower() if self._mine() else "of another process"
+        return f"<{type(self).__name__} {self._target} on {self.listener} {phase}>"
+
+    def __del__(self) -> None:
+        # A finalizer may run on any thread and at any time: it only says what was forgotten. The
+        # native handle goes with this object and ends the tunnel and the attachment.
+        try:
+            if self._mine() and _native.state(self._handle)[1] != _Phase.CLOSED:
+                warnings.warn(f"unclosed {self!r}", ResourceWarning, source=self, stacklevel=1)
+        except Exception:  # a connector that was never made whole, or the interpreter is going
+            pass
+
+    def _mine(self) -> bool:
+        """False in the child of a ``fork()``: the tunnel, the server and its threads are the parent's."""
+        return os.getpid() == self._pid
 
     def _own(self) -> None:
-        if os.getpid() != self._pid:
+        if not self._mine():
             raise RuntimeError(
                 f"this {type(self).__name__} belongs to the process that made it: after a fork() the child "
                 "makes a server, a listener and a connector of its own"
@@ -321,13 +358,21 @@ class SniTunConnector:
         # On a closed connector there is nothing left to admit anyone to: the list is recorded all the same.
         self._access_list = access_list
 
-    def _begin(self, credentials: SniTunCredentials) -> int:
-        """Start a connect attempt; its number."""
+    def _enter(self, credentials: SniTunCredentials) -> None:
+        """``connect()`` begins: from here to its ``finally`` no other one may."""
         self._own()
         if not isinstance(credentials, SniTunCredentials):
             raise TypeError(f"credentials must be SniTunCredentials, not {type(credentials).__name__}")
         if self._busy:
             raise RuntimeError(f"{type(self).__name__}.connect() is already running")
+        self._busy = True
+
+    def _ending(self, state: _State) -> bool:
+        """Whether the attempt that an earlier ``connect()`` asked to stop is still on its way out."""
+        return state.attempt == self._stopping and state.phase in (_Phase.CONNECTING, _Phase.CONNECTED)
+
+    def _begin(self, credentials: SniTunCredentials) -> int:
+        """Start a connect attempt; its number."""
         result = _native.connect(
             self._handle,
             self.config.host,
@@ -339,7 +384,6 @@ class SniTunConnector:
             credentials.protocol_version,
         )
         if result > 0:
-            self._busy = True
             return result
         if result == _native.BUSY:
             raise RuntimeError(f"{type(self).__name__} is connected already: disconnect() first")
@@ -364,14 +408,26 @@ class SniTunConnector:
         reason = _CONNECT_FAILURES.get(state.connect_error, SniTunConnectFailure.INTERNAL_ERROR)
         raise SniTunConnectError(reason, self._target)
 
-    def _stop(self, attempt: int = 0) -> None:
+    def _stop(self, attempt: int) -> None:
+        """Ask the I/O thread to end this attempt, or the tunnel that came of it, and no later one."""
         if _native.disconnect(self._handle, attempt) == _native.NO_MEMORY:
             raise MemoryError
+
+    def _abandon(self, attempt: int) -> None:
+        """``connect()`` was cancelled or interrupted: its attempt ends, and the next ``connect()`` waits for that."""
+        self._stopping = attempt
+        self._stop(attempt)
+
+    def _live(self, state: _State, attempt: int) -> bool:
+        """Whether the attempt or tunnel ``disconnect()`` saw is still there."""
+        return state.attempt == attempt and state.phase in (_Phase.CONNECTING, _Phase.CONNECTED)
 
     def _last_disconnect(self, state: _State) -> SniTunDisconnectReason:
         return _DISCONNECT_REASONS.get(state.disconnect_reason, SniTunDisconnectReason.INTERNAL_ERROR)
 
-    def _never_connected(self) -> RuntimeError:
+    def _never_connected(self, state: _State) -> RuntimeError:
+        if state.phase == _Phase.CLOSED:
+            return RuntimeError(f"{type(self).__name__} is closed and never had a tunnel")
         return RuntimeError(f"{type(self).__name__} has had no tunnel yet: connect() first")
 
 
@@ -393,6 +449,19 @@ def _deadline(timeout: float | None) -> float | None:
     return time.monotonic() + timeout
 
 
+def _wake(connector: weakref.ref[AsyncSniTunConnector]) -> None:
+    """The loop's reader of the wake pipe. It holds the connector weakly: one that is dropped goes."""
+    alive = connector()
+    if alive is not None:
+        alive._wake()
+
+
+def _drop_reader(loop: asyncio.AbstractEventLoop, fd: int) -> None:
+    if not loop.is_closed():
+        loop.remove_reader(fd)
+    os.close(fd)
+
+
 class AsyncSniTunConnector(SniTunConnector):
     """The connector for ``asyncio`` code. It belongs to the event loop that first awaits one of its methods."""
 
@@ -406,27 +475,42 @@ class AsyncSniTunConnector(SniTunConnector):
         super().__init__(listener, config)
 
     def __del__(self) -> None:
-        self._unwatch()
+        super().__del__()
+        with contextlib.suppress(Exception):  # as in the base
+            self._unwatch()
 
     def _watch(self) -> asyncio.AbstractEventLoop:
+        self._own()
         loop = asyncio.get_running_loop()
         if self._loop is None and not self._released:
             # The native side writes a byte to a pipe with every change of its state, from the server's
             # I/O thread and without the GIL. A copy of the read end is this object's to close.
             self._fd = os.dup(_native.fileno(self._handle))
-            loop.add_reader(self._fd, self._wake)
+            loop.add_reader(self._fd, _wake, weakref.ref(self))
             self._loop = loop
-        elif self._loop is not None and self._loop is not loop:
-            raise RuntimeError(f"this {type(self).__name__} belongs to another event loop")
+        elif self._loop is not None and self._loop is not loop and not self._loop.is_closed():
+            raise RuntimeError(
+                f"this {type(self).__name__} belongs to another event loop: call it there "
+                "(asyncio.run_coroutine_threadsafe() from another thread)"
+            )
         return loop
 
     def _unwatch(self) -> None:
         fd, self._fd = getattr(self, "_fd", -1), -1
-        if fd < 0:
+        loop = getattr(self, "_loop", None)
+        if fd < 0 or not self._mine():  # in a fork's child the descriptor goes with the process
             return
-        if self._loop is not None and not self._loop.is_closed():
-            self._loop.remove_reader(fd)
-        os.close(fd)
+        here = asyncio._get_running_loop() is loop
+        if loop is None or loop.is_closed():
+            os.close(fd)
+        elif here:
+            _drop_reader(loop, fd)
+        else:
+            # From a finalizer on another thread: the loop's reader is the loop's to remove.
+            try:
+                loop.call_soon_threadsafe(_drop_reader, loop, fd)
+            except RuntimeError:  # closed meanwhile
+                os.close(fd)
 
     def _wake(self) -> None:
         with contextlib.suppress(BlockingIOError):  # the loop said readable; a second byte says no more
@@ -462,7 +546,8 @@ class AsyncSniTunConnector(SniTunConnector):
         :class:`SniTunConnectError` if there is no tunnel in the end;
         ``RuntimeError`` while a tunnel is up or another ``connect()`` runs, on
         a closed connector, and for a listener without TLS. Cancelling the call
-        ends the attempt.
+        ends the attempt, and a ``connect()`` that follows waits until it has
+        ended.
 
         The protocol has no message that says "accepted". A server that drops
         the tunnel right after the handshake, as one does for a wrong key, may
@@ -471,14 +556,19 @@ class AsyncSniTunConnector(SniTunConnector):
         returns ``CONNECTION_LOST`` without waiting.
         """
         self._watch()
-        attempt = self._begin(credentials)
+        self._enter(credentials)
         try:
             state = self._state()
-            while self._pending(state, attempt):
+            while self._ending(state):
                 state = await self._changed(state)
-        except BaseException:
-            self._stop(attempt)
-            raise
+            attempt = self._begin(credentials)
+            try:
+                state = self._state()
+                while self._pending(state, attempt):
+                    state = await self._changed(state)
+            except BaseException:
+                self._abandon(attempt)
+                raise
         finally:
             self._busy = False
         self._connect_result(state)
@@ -489,12 +579,16 @@ class AsyncSniTunConnector(SniTunConnector):
         A ``connect()`` that runs meanwhile fails with ``STOPPED``. Open
         requests are cut: to let them finish, stop the listener with a grace
         period instead, which ends the connector with it.
+
+        It returns when the tunnel or the attempt it found is over, whatever
+        another task connects next.
         """
         self._watch()
         state = self._state()
-        if state.phase in (_Phase.CONNECTING, _Phase.CONNECTED):
-            self._stop()
-        while state.phase in (_Phase.CONNECTING, _Phase.CONNECTED):
+        seen = state.attempt
+        if self._live(state, seen):
+            self._stop(seen)
+        while self._live(state, seen):
             state = await self._changed(state)
 
     async def wait_disconnected(self, timeout: float | None = None) -> SniTunDisconnectReason:
@@ -513,7 +607,7 @@ class AsyncSniTunConnector(SniTunConnector):
             while state.disconnects == seen:
                 state = await self._changed(state, deadline)
         elif state.disconnects == 0:
-            raise self._never_connected()
+            raise self._never_connected(state)
         return self._last_disconnect(state)
 
     async def close(self) -> None:
@@ -522,7 +616,10 @@ class AsyncSniTunConnector(SniTunConnector):
         A closed connector cannot connect again: make a new one. The listener
         stays the application's to stop.
         """
-        self._own()
+        if not self._mine():
+            return  # the child of a fork() has nothing to end: the tunnel is the parent's
+        if self._loop is not None:
+            self._watch()  # only on its loop: the waiters and the reader below are that loop's
         _native.close(self._handle)
         self._released = True
         self._release_waiters()
@@ -562,7 +659,8 @@ class SyncSniTunConnector(SniTunConnector):
         :class:`SniTunConnectError` if there is no tunnel in the end;
         ``RuntimeError`` while a tunnel is up or another ``connect()`` runs, on
         a closed connector, and for a listener without TLS. An exception that
-        interrupts the call (``KeyboardInterrupt``) ends the attempt.
+        interrupts the call (``KeyboardInterrupt``) ends the attempt, and a
+        ``connect()`` that follows waits until it has ended.
 
         The protocol has no message that says "accepted". A server that drops
         the tunnel right after the handshake, as one does for a wrong key, may
@@ -571,14 +669,19 @@ class SyncSniTunConnector(SniTunConnector):
         returns ``CONNECTION_LOST`` without waiting.
         """
         with self._lock:
-            attempt = self._begin(credentials)
+            self._enter(credentials)
         try:
             state = self._state()
-            while self._pending(state, attempt):
+            while self._ending(state):
                 state = self._changed(state)
-        except BaseException:
-            self._stop(attempt)
-            raise
+            attempt = self._begin(credentials)
+            try:
+                state = self._state()
+                while self._pending(state, attempt):
+                    state = self._changed(state)
+            except BaseException:
+                self._abandon(attempt)
+                raise
         finally:
             self._busy = False
         self._connect_result(state)
@@ -589,11 +692,15 @@ class SyncSniTunConnector(SniTunConnector):
         A ``connect()`` that runs meanwhile fails with ``STOPPED``. Open
         requests are cut: to let them finish, stop the listener with a grace
         period instead, which ends the connector with it.
+
+        It returns when the tunnel or the attempt it found is over, whatever
+        another thread connects next.
         """
         state = self._state()
-        if state.phase in (_Phase.CONNECTING, _Phase.CONNECTED):
-            self._stop()
-        while state.phase in (_Phase.CONNECTING, _Phase.CONNECTED):
+        seen = state.attempt
+        if self._live(state, seen):
+            self._stop(seen)
+        while self._live(state, seen):
             state = self._changed(state)
 
     def wait_disconnected(self, timeout: float | None = None) -> SniTunDisconnectReason:
@@ -610,7 +717,7 @@ class SyncSniTunConnector(SniTunConnector):
             while state.disconnects == seen:
                 state = self._changed(state, deadline)
         elif state.disconnects == 0:
-            raise self._never_connected()
+            raise self._never_connected(state)
         return self._last_disconnect(state)
 
     def close(self) -> None:
@@ -619,7 +726,8 @@ class SyncSniTunConnector(SniTunConnector):
         A closed connector cannot connect again: make a new one. The listener
         stays the application's to stop.
         """
-        self._own()
+        if not self._mine():
+            return  # the child of a fork() has nothing to end: the tunnel is the parent's
         _native.close(self._handle)
 
     def __enter__(self) -> Self:

@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
@@ -15,6 +16,24 @@
 #include "tunnel.hpp"
 
 #include "snitun/error.hpp"
+
+// The allocations of the whole program, so that a test can let the plugin's fail (test_host.hpp).
+void* operator new(std::size_t size) {
+  if (testhost::allocation_fails()) throw std::bad_alloc();
+  if (void* memory = std::malloc(size != 0 ? size : 1)) return memory;
+  throw std::bad_alloc();
+}
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+  return testhost::allocation_fails() ? nullptr : std::malloc(size != 0 ? size : 1);
+}
+void* operator new[](std::size_t size) { return operator new(size); }
+void* operator new[](std::size_t size, const std::nothrow_t& tag) noexcept { return operator new(size, tag); }
+void operator delete(void* memory) noexcept { std::free(memory); }
+void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
+void operator delete(void* memory, const std::nothrow_t&) noexcept { std::free(memory); }
+void operator delete[](void* memory) noexcept { std::free(memory); }
+void operator delete[](void* memory, std::size_t) noexcept { std::free(memory); }
+void operator delete[](void* memory, const std::nothrow_t&) noexcept { std::free(memory); }
 
 namespace {
 
@@ -47,6 +66,7 @@ constexpr int e_connect_timeout = static_cast<int>(snitun::errc::connect_timeout
 constexpr int e_connection_lost = static_cast<int>(snitun::errc::connection_lost);
 constexpr int e_ping_timeout = static_cast<int>(snitun::errc::ping_timeout);
 constexpr int e_stopped = static_cast<int>(snitun::errc::stopped);
+constexpr std::size_t MiB = 1024 * 1024;
 
 snitun::Secret secret(const std::string& bytes) {
   return snitun::Secret({reinterpret_cast<const std::byte*>(bytes.data()), bytes.size()});
@@ -77,8 +97,10 @@ struct Rig {
   wh_connector_ref ref{WH_CONNECTOR_REF_SIZE_1_0, 0, &testhost::table, &world};
   whsnitun::Handle* handle = nullptr;
 
-  explicit Rig(bool wake = false, std::uint32_t listener_flags = WH_LISTENER_TLS) {
+  explicit Rig(bool wake = false, std::uint32_t listener_flags = WH_LISTENER_TLS,
+               std::uint32_t write_timeout_ms = 30000) {
     world.listener_flags = listener_flags;
+    world.write_timeout_ms = write_timeout_ms;
     const int rc = whsnitun::attach(&ref, wake, &handle);
     if (rc != WH_OK) {
       std::fprintf(stderr, "attach: %d\n", rc);
@@ -90,6 +112,7 @@ struct Rig {
     // The end of the attachment is on its way to the I/O thread: the plugin's context is freed there.
     world.until([&] { return world.ends.load() == 1; });
     CHECK_EQ(world.ends.load(), 1);
+    CHECK(world.att != nullptr && world.att->released.load());  // release(), not detach(): the handle is given up
     CHECK_EQ(world.wrong_thread.load(), 0);
     CHECK_EQ(world.broken_rule.load(), 0);
   }
@@ -117,6 +140,12 @@ struct Rig {
     return wait_phase(Phase::connected).phase == Phase::connected;
   }
   std::uint64_t counter(unsigned which) { return whsnitun::counters(handle).value[which]; }
+  /// Ends the attempt or the tunnel there is.
+  int stop() { return whsnitun::disconnect(handle, whsnitun::state(handle).attempt); }
+  /// Waits until on_start() has run: tasks of post() run from then on.
+  void started() {
+    world.until([&] { return world.att != nullptr && world.att->started; });
+  }
 
   /// The peer opens a channel; returns the connection the connector made for it (0: none).
   std::uint64_t open(const std::string& id, unsigned version, const std::string& address = v4) {
@@ -430,7 +459,7 @@ void a_closing_listener_drains() {
   CHECK_EQ(state.disconnect_reason, whsnitun::reason_listener_closed);
   CHECK_EQ(rig.world.end_reason.load(), WH_END_LISTENER_CLOSED);
   CHECK_EQ(whsnitun::connect(rig.handle, args(1), &attempt), whsnitun::closed);
-  CHECK_EQ(whsnitun::disconnect(rig.handle, 0), whsnitun::closed);
+  CHECK_EQ(whsnitun::disconnect(rig.handle, 1), whsnitun::closed);
 }
 
 void a_closing_listener_ends_an_attempt() {
@@ -451,7 +480,7 @@ void a_connect_on_a_draining_listener() {
   CHECK(rig.up(1));
   rig.open(id, 1);  // keeps the attachment alive through the drain
   rig.world.run([&] { rig.world.drain(); });
-  CHECK_EQ(whsnitun::disconnect(rig.handle, 0), WH_OK);
+  CHECK_EQ(rig.stop(), WH_OK);
   // The tunnel is gone, and with it the connection: the attachment ends.
   const State state = rig.wait_phase(Phase::closed);
   CHECK_EQ(state.disconnects, 1);
@@ -634,7 +663,8 @@ void the_handle() {
   no_host.host.clear();
   CHECK_EQ(whsnitun::connect(rig.handle, std::move(no_host), &attempt), whsnitun::invalid);
   CHECK(whsnitun::state(rig.handle).phase == Phase::idle);
-  CHECK_EQ(whsnitun::disconnect(rig.handle, 0), WH_OK);  // nothing to end
+  CHECK_EQ(whsnitun::disconnect(rig.handle, 0), whsnitun::invalid);  // an attempt has a number
+  CHECK_EQ(whsnitun::disconnect(rig.handle, 1), whsnitun::invalid);  // and there was none yet
 
   // An attempt that is ended before it has a tunnel.
   rig.world.run([&] { rig.world.connect_result = WH_E_TIMEOUT; });
@@ -643,7 +673,7 @@ void the_handle() {
   CHECK_EQ(whsnitun::connect(rig.handle, args(1), &attempt), whsnitun::busy);
   CHECK_EQ(::poll(&poll_fd, 1, 5000), 1);
   CHECK(rig.world.until([&] { return rig.world.sockets == 1; }));
-  CHECK_EQ(whsnitun::disconnect(rig.handle, first + 1), WH_OK);  // another attempt's number: not this one
+  CHECK_EQ(whsnitun::disconnect(rig.handle, first + 1), whsnitun::invalid);  // not one that was begun
   rig.world.run([] {});
   CHECK(whsnitun::state(rig.handle).phase == Phase::connecting);
   CHECK_EQ(whsnitun::disconnect(rig.handle, first), WH_OK);
@@ -655,7 +685,7 @@ void the_handle() {
   rig.world.run([&] { rig.world.connect_result = WH_OK; });
   CHECK(rig.up(1));
   rig.open(id_of(1), 1);
-  CHECK_EQ(whsnitun::disconnect(rig.handle, 0), WH_OK);
+  CHECK_EQ(rig.stop(), WH_OK);
   state = rig.wait_phase(Phase::idle);
   CHECK_EQ(state.disconnects, 1);
   CHECK_EQ(state.disconnect_reason, e_stopped);
@@ -688,7 +718,7 @@ void a_handle_closed_with_commands_on_their_way() {
     std::uint64_t attempt = 0;
     whsnitun::connect(rig.handle, args(round % 3), &attempt);
     whsnitun::set_access_list(rig.handle, snitun::AccessList{});
-    whsnitun::disconnect(rig.handle, 0);
+    rig.stop();
     whsnitun::connect(rig.handle, args(1), &attempt);
   }
 }
@@ -708,7 +738,7 @@ void every_function_from_many_threads() {
         (void)whsnitun::counters(rig.handle);
         if (i % 3 == n % 3) whsnitun::set_access_list(rig.handle, i % 2 ? std::optional(snitun::AccessList{}) : std::nullopt);
         if (rc == WH_OK && i % 2 == 0) whsnitun::disconnect(rig.handle, attempt);
-        if (i % 7 == 0) whsnitun::disconnect(rig.handle, 0);
+        if (i % 7 == 0) whsnitun::disconnect(rig.handle, whsnitun::state(rig.handle).attempt);
       }
     });
   }
@@ -725,6 +755,284 @@ void every_function_from_many_threads() {
   for (std::thread& thread : threads) thread.join();
   closer.join();
   CHECK(whsnitun::state(rig.handle).phase == Phase::closed);
+}
+
+
+void a_disconnect_ends_what_it_names_and_nothing_later() {
+  Rig rig;
+  CHECK(rig.up(1));  // attempt 1
+  CHECK_EQ(whsnitun::disconnect(rig.handle, 1), WH_OK);
+  State state = rig.wait_phase(Phase::idle);
+  CHECK_EQ(state.disconnects, 1);
+  CHECK(rig.up(1));  // attempt 2
+  // A disconnect for the first one that comes late: the second tunnel is not its to end.
+  CHECK_EQ(whsnitun::disconnect(rig.handle, 1), WH_OK);
+  rig.world.run([] {});
+  rig.world.run([] {});
+  state = whsnitun::state(rig.handle);
+  CHECK(state.phase == Phase::connected);
+  CHECK_EQ(state.disconnects, 1);
+  CHECK_EQ(whsnitun::disconnect(rig.handle, 3), whsnitun::invalid);
+  CHECK_EQ(whsnitun::disconnect(rig.handle, 2), WH_OK);
+  state = rig.wait_phase(Phase::idle);
+  CHECK_EQ(state.disconnects, 2);
+  CHECK_EQ(state.disconnect_reason, e_stopped);
+}
+
+void a_disconnect_that_overtakes_its_connect() {
+  // Tasks of two threads have no order between them: the disconnect of another thread may reach the
+  // I/O thread before the connect it means. That attempt must not start behind it.
+  Rig rig;
+  rig.started();
+  rig.world.hold(true);
+  const std::uint64_t attempt = rig.connect(1);
+  CHECK_EQ(whsnitun::disconnect(rig.handle, attempt), WH_OK);
+  rig.world.hold(false, true);
+  State state = rig.wait_phase(Phase::idle);
+  CHECK(state.phase == Phase::idle);
+  CHECK_EQ(state.connect_error, e_stopped);
+  rig.world.run([&] { CHECK_EQ(rig.world.sockets, 0); });
+  // It took nothing from the attempts that follow.
+  CHECK(rig.up(1));
+  CHECK_EQ(rig.stop(), WH_OK);
+  state = rig.wait_phase(Phase::idle);
+  CHECK_EQ(state.disconnects, 1);
+}
+
+void a_timer_that_cannot_be_set_ends_the_tunnel() {
+  {  // In the handshake: nothing would ever end an attempt on a server that says nothing.
+    Rig rig;
+    rig.world.run([&] {
+      rig.world.silent_peer = true;
+      rig.world.timer_result = WH_E_NOMEM;
+    });
+    rig.connect(1);
+    const State state = rig.wait_phase(Phase::idle);
+    CHECK(state.phase == Phase::idle);
+    CHECK_EQ(state.connect_error, whsnitun::reason_no_memory);
+    CHECK_EQ(state.disconnects, 0);
+    rig.world.run([&] {
+      CHECK_EQ(rig.world.sock, 0);
+      CHECK_EQ(rig.world.sock_closes, 1);
+    });
+  }
+  {  // With a tunnel up: without the timer it would send no ping and notice no silence.
+    Rig rig;
+    CHECK(rig.up(1));
+    rig.open(id_of(1), 1);
+    rig.world.run([&] { rig.world.timer_result = WH_E_NOMEM; });
+    rig.world.advance(std::chrono::seconds(51));  // the ping's time: the timer fires and wants setting again
+    const State state = rig.wait_phase(Phase::idle);
+    CHECK(state.phase == Phase::idle);
+    CHECK_EQ(state.disconnects, 1);
+    CHECK_EQ(state.disconnect_reason, whsnitun::reason_no_memory);
+    rig.world.run([&] {
+      CHECK_EQ(rig.world.sock, 0);
+      CHECK(rig.world.conns.empty());
+      CHECK_EQ(rig.world.conns_reset, 1);
+      rig.world.timer_result = WH_OK;
+    });
+    CHECK(rig.up(1));
+  }
+}
+
+void no_memory_ends_an_attempt_and_not_the_process() {
+  {  // Before the socket: nothing can be allocated.
+    Rig rig;
+    rig.started();
+    rig.world.fail_posted = 0;
+    rig.connect(1);
+    State state = rig.wait_phase(Phase::idle);
+    CHECK(state.phase == Phase::idle);
+    CHECK_EQ(state.connect_error, whsnitun::reason_no_memory);
+    rig.world.run([&] { CHECK_EQ(rig.world.sockets, 0); });
+    rig.world.fail_posted = -1;
+    CHECK(rig.up(1));
+  }
+  // When the socket is connected: the session and the channels' table are made. Every allocation of
+  // that step fails in turn, until the step needs no more than it gets.
+  bool came_up = false;
+  long steps = 0;
+  for (; steps < 200 && !came_up; ++steps) {
+    Rig rig;
+    rig.world.fail_connected = steps;
+    rig.connect(1);
+    const State state = rig.wait([](const State& now) { return now.phase != Phase::connecting; });
+    if (state.phase == Phase::connected) {
+      came_up = true;
+      continue;
+    }
+    CHECK(state.phase == Phase::idle);
+    CHECK(state.connect_error != 0);
+    if (steps == 0) CHECK_EQ(state.connect_error, whsnitun::reason_no_memory);
+    rig.world.run([&] { CHECK_EQ(rig.world.sock, 0); });
+    rig.world.fail_connected = -1;
+    CHECK(rig.up(1));  // nothing of the failed one is in the way
+  }
+  CHECK(came_up);
+  CHECK(steps > 3);
+  CHECK_EQ(testhost::ciphers_alive.load(), 0);
+  {  // An access list that cannot be copied for the tunnel that is up: no tunnel rather than the old list.
+    Rig rig;
+    CHECK(rig.up(1));
+    snitun::AccessList list;
+    list.action = snitun::AccessList::Action::block;
+    snitun::Network network;
+    network.address.family = snitun::Address::Family::v4;
+    network.address.bytes = {192, 0, 2, 0};
+    network.prefix_length = 24;
+    list.networks.assign(100, network);
+    rig.world.fail_posted = 0;
+    CHECK_EQ(whsnitun::set_access_list(rig.handle, list), WH_OK);
+    const State state = rig.wait_phase(Phase::idle);
+    CHECK(state.phase == Phase::idle);
+    CHECK_EQ(state.disconnect_reason, whsnitun::reason_no_memory);
+    rig.world.fail_posted = -1;
+    CHECK(rig.up(1));  // and the next tunnel has the list
+    CHECK_EQ(rig.open(id_of(1), 1), 0);
+    CHECK_EQ(rig.counter(Counters::refused_access), 1);
+  }
+}
+
+void counters_are_carried_over_a_reconnect() {
+  Rig rig;
+  rig.world.run([&] {
+    rig.world.echo = true;
+    rig.world.conn_open_result = WH_OK;
+  });
+  CHECK(rig.up(1));
+  rig.open(id_of(1), 1);
+  rig.world.run([&] { rig.world.peer_send(Peer::payload(id_of(1), "hello")); });
+  CHECK(rig.world.until([&] { return rig.world.peer.data[id_of(1)] == "hello"; }));
+  CHECK(rig.world.until([&] { return rig.counter(Counters::bytes_sent) == 5; }));
+  CHECK_EQ(rig.counter(Counters::bytes_received), 5);
+  CHECK_EQ(rig.counter(Counters::channels_opened), 1);
+  CHECK_EQ(rig.stop(), WH_OK);
+  rig.wait_phase(Phase::idle);
+  CHECK_EQ(rig.counter(Counters::channels_open), 0);
+  // The next tunnel counts on from there, from its first moment.
+  CHECK(rig.up(1));
+  CHECK_EQ(rig.counter(Counters::bytes_received), 5);
+  CHECK_EQ(rig.counter(Counters::bytes_sent), 5);
+  CHECK_EQ(rig.counter(Counters::channels_opened), 1);
+  rig.open(id_of(2), 1);
+  rig.world.run([&] { rig.world.peer_send(Peer::payload(id_of(2), "again!")); });
+  CHECK(rig.world.until([&] { return rig.counter(Counters::bytes_sent) == 11; }));
+  CHECK_EQ(rig.counter(Counters::bytes_received), 11);
+  CHECK_EQ(rig.counter(Counters::channels_opened), 2);
+  CHECK_EQ(rig.counter(Counters::channels_open), 1);
+}
+
+void a_write_that_fails_is_not_taken_for_written() {
+  Rig rig;
+  CHECK(rig.up(1));
+  const std::uint64_t conn = rig.open(id_of(1), 1);
+  const std::uint64_t before = rig.counter(Counters::bytes_sent);
+  rig.world.run([&] {
+    rig.world.hold_writes = true;
+    rig.world.conn_send(conn, std::string(600 * 1024, 'w'));  // more than one write takes
+  });
+  CHECK(rig.world.until([&] { return rig.world.write_in_flight; }));
+  std::size_t writes = 0;
+  rig.world.run([&] {
+    writes = rig.world.writes;
+    rig.world.peer_close();  // on_tcp_written(WH_E_IO), then on_tcp_closed()
+  });
+  const State state = rig.wait_phase(Phase::idle);
+  CHECK_EQ(state.disconnect_reason, e_connection_lost);
+  rig.world.run([&] {
+    CHECK_EQ(rig.world.writes, writes);  // no second write on a socket whose write failed
+    CHECK_EQ(rig.world.stale_calls, 0);
+  });
+  CHECK_EQ(rig.counter(Counters::bytes_sent), before);
+}
+
+void a_finished_response_waits_for_the_tunnel_as_long_as_the_server_would() {
+  for (const std::uint32_t write_timeout_ms : {30000u, 0u}) {
+    Rig rig(false, WH_LISTENER_TLS, write_timeout_ms);
+    CHECK(rig.up(1));
+    const std::string id = id_of(1);
+    const std::uint64_t conn = rig.open(id, 1);
+    std::size_t handed_over = 0;
+    rig.world.run([&] {
+      rig.world.hold_writes = true;
+      rig.world.conn_send(conn, std::string(240 * 1024, 'r'));
+    });
+    CHECK(rig.world.until([&] { return rig.world.write_in_flight; }));
+    rig.world.run([&] {
+      rig.world.conn_send(conn, std::string(100 * 1024, 's'));  // queued behind the write in flight
+      handed_over = rig.world.conns.at(conn).delivered;
+      rig.world.conn_closed(conn, 0);
+    });
+    CHECK(handed_over > 256 * 1024);  // more than the write in flight took
+    rig.world.advance(std::chrono::seconds(60));  // more than the server's write timeout, less than a ping's
+    rig.world.run([] {});
+    rig.world.run([] {});
+    CHECK(rig.world.until([&] {
+      rig.world.release_write();
+      return rig.world.conns.empty();
+    }));
+    CHECK(whsnitun::state(rig.handle).phase == Phase::connected);
+    rig.world.run([&] {
+      CHECK_EQ(rig.world.peer.count(testhost::type_close, id), 1);
+      if (write_timeout_ms == 0) {
+        CHECK_EQ(rig.world.peer.data[id].size(), handed_over);  // no limit: all of it, however late
+      } else {
+        CHECK(rig.world.peer.data[id].size() < handed_over);  // given up after 30 seconds
+      }
+      CHECK_EQ(rig.world.conns_reset, 0);  // the server had closed: nothing of its input is in question
+    });
+  }
+}
+
+void a_caller_beyond_its_input_limit_is_reset() {
+  // A handler that does not read, and a caller that sends on: the session ends the channel at its
+  // limit (64 MiB after the stop on version 1, 256 MiB on version 0, which has no stop), and what the
+  // server holds unread for it must go with it.
+  for (const unsigned version : {1u, 0u}) {
+    Rig rig;
+    CHECK(rig.up(version));
+    const std::string id = id_of(1), other = id_of(2);
+    const std::uint64_t conn = rig.open(id, version);
+    const std::uint64_t reader = rig.open(other, version);
+    CHECK(conn != 0 && reader != 0);
+    rig.world.run([&] { rig.world.conn_input_wanted(conn, 0); });
+    const std::size_t limit = (version == 0 ? 256 : 64) * MiB;
+    const std::string piece = Peer::payload(id, std::string(48 * 1024, 'u'));
+    std::size_t sent = 0;
+    while (sent < limit + MiB) {
+      rig.world.run([&] {
+        for (int i = 0; i < 64; ++i) rig.world.peer_send(piece);
+      });
+      sent += 64 * 48 * 1024;
+      rig.world.run([] {});
+      if (sent < limit - 8 * MiB) {
+        rig.world.run([&] { CHECK_EQ(rig.world.conns.count(conn), 1); });
+      }
+    }
+    CHECK(rig.world.until([&] { return rig.world.conns.count(conn) == 0; }));
+    rig.world.run([&] {
+      CHECK_EQ(rig.world.conns_reset, 1);
+      CHECK_EQ(rig.world.conns.count(reader), 1);  // alone: the others keep their connections
+      CHECK_EQ(rig.world.peer.count(testhost::type_close, id), 1);
+    });
+    CHECK(whsnitun::state(rig.handle).phase == Phase::connected);
+    // A caller that goes away by itself is no reset: the server reads what it sent.
+    rig.world.run([&] {
+      rig.world.peer_send(Peer::payload(other, "whole") + Peer::header(other, testhost::type_close, 0));
+    });
+    CHECK(rig.world.until([&] { return rig.world.conns.empty(); }));
+    rig.world.run([&] { CHECK_EQ(rig.world.conns_reset, 1); });
+    // A tunnel that ends takes its callers with it as a lost connection does.
+    const std::uint64_t last = rig.open(id_of(3), version);
+    CHECK(last != 0);
+    CHECK_EQ(rig.stop(), WH_OK);
+    rig.wait_phase(Phase::idle);
+    rig.world.run([&] {
+      CHECK(rig.world.conns.empty());
+      CHECK_EQ(rig.world.conns_reset, 2);
+    });
+  }
 }
 
 struct Test {
@@ -751,6 +1059,15 @@ const Test tests[] = {
     {"the_handle", the_handle},
     {"a_handle_closed_with_commands_on_their_way", a_handle_closed_with_commands_on_their_way},
     {"every_function_from_many_threads", every_function_from_many_threads},
+    {"a_disconnect_ends_what_it_names_and_nothing_later", a_disconnect_ends_what_it_names_and_nothing_later},
+    {"a_disconnect_that_overtakes_its_connect", a_disconnect_that_overtakes_its_connect},
+    {"a_timer_that_cannot_be_set_ends_the_tunnel", a_timer_that_cannot_be_set_ends_the_tunnel},
+    {"no_memory_ends_an_attempt_and_not_the_process", no_memory_ends_an_attempt_and_not_the_process},
+    {"counters_are_carried_over_a_reconnect", counters_are_carried_over_a_reconnect},
+    {"a_write_that_fails_is_not_taken_for_written", a_write_that_fails_is_not_taken_for_written},
+    {"a_finished_response_waits_for_the_tunnel_as_long_as_the_server_would",
+     a_finished_response_waits_for_the_tunnel_as_long_as_the_server_would},
+    {"a_caller_beyond_its_input_limit_is_reset", a_caller_beyond_its_input_limit_is_reset},
 };
 
 }  // namespace

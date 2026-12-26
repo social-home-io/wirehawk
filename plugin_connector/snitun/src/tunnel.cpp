@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -168,7 +169,7 @@ class Tunnel final : private snitun::SessionEvents {
         break;
       case Command::Kind::access_list:
         t.access_ = std::move(command->list);
-        if (t.session_ && !t.dead_) t.session_->set_access_list(t.access_);
+        if (t.live()) t.apply_access_list();
         break;
     }
   }
@@ -188,6 +189,7 @@ class Tunnel final : private snitun::SessionEvents {
   struct Channel {
     wh_conn conn = 0;  // 0: the slot has no connection
     std::uint32_t generation = 0;
+    bool closing = false;  // the server closed it (on_conn_closed): only its output is still owed
     bool paused = false;  // conn_pause_output(1) is in force
     bool resume = false;  // the session wants more: conn_pause_output(0) is due
     bool listed = false;  // the slot is in resume_; outlives the channel, so the list has a slot once
@@ -201,26 +203,29 @@ class Tunnel final : private snitun::SessionEvents {
   bool live() const noexcept { return session_ != nullptr && !dead_; }
 
   // Rule: `user` is an index, not a pointer. A callback for a connection that this side has closed, or
-  // whose slot a later channel took, finds nothing.
+  // whose slot a later channel took, finds nothing: the slot then holds no connection or another one.
   Channel* channel_of(wh_conn conn, std::uint64_t user) noexcept {
     const ChannelId id = unpack(user);
     if (id.index >= channels_.size()) return nullptr;
     Channel& channel = channels_[id.index];
-    return channel.conn == conn && channel.generation == id.generation ? &channel : nullptr;
+    return channel.conn == conn ? &channel : nullptr;
   }
 
   void count(unsigned which) noexcept { shared_->counters[which].fetch_add(1, std::memory_order_relaxed); }
 
   // ---- connect
 
-  void begin(Command& command) {
-    attempt_ = command.attempt;
+  void begin(Command& command) noexcept {
+    attempt_ = begun_ = command.attempt;
     established_ = false;
+    // Its disconnect() was here first: tasks of two threads come in no order.
+    if (attempt_ <= cancelled_) return attempt_over(code_stopped);
     if (draining_) return attempt_over(reason_listener_closed);
     // What a SniTun server forwards is the caller's TLS connection, and nothing in the tunnel
     // authenticates a byte of it: a listener that does not end TLS could serve none of it.
     if ((info_.listener_flags & WH_LISTENER_TLS) == 0) return attempt_over(reason_no_tls);
-    args_ = std::make_unique<ConnectArgs>(std::move(command.args));
+    args_.reset(new (std::nothrow) ConnectArgs(std::move(command.args)));  // the move takes no memory
+    if (args_ == nullptr) return attempt_over(reason_no_memory);
     deadline_ns_ = host_->now_ns() + static_cast<std::uint64_t>(args_->timeout_ms) * 1'000'000u;
     wh_tcp_connect connect{};
     connect.size = WH_TCP_CONNECT_SIZE_1_0;
@@ -236,7 +241,7 @@ class Tunnel final : private snitun::SessionEvents {
     }
   }
 
-  void connected(wh_sock sock, int error) {
+  void connected(wh_sock sock, int error) noexcept {
     if (sock != sock_ || attempt_ == 0) return;
     if (error != WH_OK) {
       sock_ = 0;  // Rule: the handle has ended
@@ -251,27 +256,57 @@ class Tunnel final : private snitun::SessionEvents {
     // channel_output_high, so the session's limit for a producer that does not stop is never met.
     const std::size_t needed = config.budgets.channel_output_high + 3 * static_cast<std::size_t>(info_.conn_output_max);
     if (config.budgets.channel_output_limit < needed) config.budgets.channel_output_limit = needed;
-    channels_.assign(config.max_channels, Channel{});
-    resume_.clear();
-    resume_.reserve(config.max_channels);
-    session_.reset(new (std::nothrow) Session(config, std::move(args_->credentials), crypto_, *this));
-    args_.reset();
-    std::error_code failed = session_ ? std::error_code{} : std::make_error_code(std::errc::not_enough_memory);
-    if (!failed) {
+    int failed = reason_none;
+    try {
+      // The session's constructor takes its memory at once and throws if there is none; so do the
+      // two tables here and the copy of the access list.
+      channels_.assign(config.max_channels, Channel{});
+      resume_.clear();
+      resume_.reserve(config.max_channels);
+      session_.reset(new Session(config, std::move(args_->credentials), crypto_, *this));
       session_->set_access_list(access_);
-      failed = session_->start(time_of(deadline_ns_));
+      if (const std::error_code refused = session_->start(time_of(deadline_ns_))) failed = code_of(refused);
+    } catch (const std::bad_alloc&) {
+      failed = reason_no_memory;
     }
-    if (failed) {
+    args_.reset();
+    if (failed != reason_none) {
       session_.reset();
       host_->tcp_close(att_, sock_);
       sock_ = 0;
-      return attempt_over(code_of(failed));
+      return attempt_over(failed);
     }
     pump();
   }
 
-  void stop(std::uint64_t attempt) {
-    if (attempt_ == 0 || (attempt != 0 && attempt != attempt_)) return;
+  // The list for the tunnel that is up. Without the memory for the session's copy the old list would
+  // stay in force, which may admit whom the new one keeps out: the tunnel ends instead.
+  void apply_access_list() noexcept {
+    try {
+      session_->set_access_list(access_);
+    } catch (const std::bad_alloc&) {
+      lose(reason_no_memory);
+    }
+  }
+
+  // Ends the tunnel or the handshake as a lost connection does, for a reason of this side.
+  void lose(int reason) noexcept {
+    if (!live()) return;
+    end_reason_ = reason;
+    {
+      const Call call(*this);
+      session_->transport_closed();
+    }
+    pump();
+  }
+
+  void stop(std::uint64_t attempt) noexcept {
+    if (attempt > begun_) {
+      // Its connect() is still on its way here: begin() will find this.
+      cancelled_ = std::max(cancelled_, attempt);
+      return;
+    }
+    if (attempt_ == 0 || attempt != attempt_) return;
     if (live()) {
       {
         const Call call(*this);
@@ -306,7 +341,7 @@ class Tunnel final : private snitun::SessionEvents {
 
   // ---- after every call into the session
 
-  void pump() {
+  void pump() noexcept {
     if (depth_ != 0) return;
     resume_connections();
     if (live()) flush();
@@ -373,12 +408,21 @@ class Tunnel final : private snitun::SessionEvents {
     const std::optional<TimePoint> wanted = session_->next_deadline();
     const std::uint64_t deadline = wanted ? ns_of(*wanted) : 0;
     if (deadline == armed_) return;
-    armed_ = deadline;
-    if (deadline != 0) {
-      host_->timer_set(att_, timer_id, deadline);
-    } else {
+    if (deadline == 0) {
+      armed_ = 0;
       host_->timer_cancel(att_, timer_id);
+      return;
     }
+    if (host_->timer_set(att_, timer_id, deadline) == WH_OK) {
+      armed_ = deadline;
+      return;
+    }
+    // Without its timer the session sends no ping, notices no silence and ends no handshake: the
+    // tunnel would look up for ever. It ends here, as a connection that was lost.
+    armed_ = 0;
+    end_reason_ = reason_no_memory;
+    const Call call(*this);
+    session_->transport_closed();
   }
 
   void publish() noexcept {
@@ -403,7 +447,8 @@ class Tunnel final : private snitun::SessionEvents {
     base_.value[Counters::bytes_sent] += stats.bytes_sent;
     session_.reset();
     dead_ = false;
-    attempt_over(code_of(end_code_));
+    const int own = std::exchange(end_reason_, reason_none);
+    attempt_over(own != reason_none ? own : code_of(end_code_));
   }
 
   // ---- SessionEvents: inside a call into the session
@@ -435,7 +480,7 @@ class Tunnel final : private snitun::SessionEvents {
     Channel& channel = channels_[id.index];
     channel.conn = conn;
     channel.generation = id.generation;
-    channel.paused = channel.resume = false;
+    channel.closing = channel.paused = channel.resume = false;
     return true;
   }
 
@@ -460,13 +505,20 @@ class Tunnel final : private snitun::SessionEvents {
     }
   }
 
-  void on_close(ChannelId id, std::error_code) noexcept override {
+  void on_close(ChannelId id, std::error_code ec) noexcept override {
     Channel& channel = channels_[id.index];
     if (channel.conn == 0 || channel.generation != id.generation) return;
     // Rule: conn_close() exactly once per connection. Before on_conn_closed() it says the client is
-    // gone; after it, that the output is on the tunnel's wire or given up. Until here the connection
-    // has kept its place in the server's limits.
-    host_->conn_close(att_, channel.conn);
+    // gone; after it, that the output is on the tunnel's wire or given up, and `reset` has no effect.
+    // Until here the connection has kept its place in the server's limits.
+    //
+    // No error: the caller closed, as with the FIN of a socket, and the server reads what it sent.
+    // An error on a connection the server has not closed: the session ended the channel (it took
+    // more input than its limit after the server said stop, or more output than the tunnel carries)
+    // or the whole tunnel ended. That is the RST of a socket. Rule: with reset 1 the server drops
+    // what it has not read before the call returns; the session's limits on input bound memory only
+    // because of that.
+    host_->conn_close(att_, channel.conn, ec && !channel.closing ? 1 : 0);
     channel.conn = 0;
   }
 
@@ -499,7 +551,7 @@ class Tunnel final : private snitun::SessionEvents {
     // ones go on; an attempt that has no tunnel yet has no reason to go on.
     Tunnel& t = self(ctx);
     t.draining_ = true;
-    if (t.attempt_ != 0 && !t.established_) t.stop(0);
+    if (t.attempt_ != 0 && !t.established_) t.stop(t.attempt_);
   }
 
   static void plugin_end(void* ctx, int reason) noexcept {
@@ -610,12 +662,13 @@ class Tunnel final : private snitun::SessionEvents {
         // Rule: "it drops what it holds and resets the channel, then conn_close()". Nothing of the
         // connection is owed to anyone, so it gives its place in the server's limits back now, and
         // not when a slow tunnel has taken the Close frame; on_close() then finds no connection.
-        t.host_->conn_close(t.att_, conn);
+        t.host_->conn_close(t.att_, conn, 1);
         channel->conn = 0;
         t.session_->abort(unpack(user));
       } else {
         // What is queued goes out first, for as long as the server would wait for a client on a
         // socket; on_close() follows, and conn_close() there.
+        channel->closing = true;
         const std::uint32_t limit = t.info_.write_timeout_ms;
         const auto drain = limit != 0 ? std::chrono::milliseconds(limit) : std::chrono::milliseconds::max();
         t.session_->close(unpack(user), drain, t.now());
@@ -634,6 +687,8 @@ class Tunnel final : private snitun::SessionEvents {
 
   // The attempt, and the tunnel that comes of it.
   std::uint64_t attempt_ = 0;  // 0: none
+  std::uint64_t begun_ = 0;      // the number of the last attempt that got here
+  std::uint64_t cancelled_ = 0;  // attempts up to this number were ended before they got here
   std::unique_ptr<ConnectArgs> args_;  // until the socket is connected
   std::uint64_t deadline_ns_ = 0;
   wh_sock sock_ = 0;
@@ -642,6 +697,7 @@ class Tunnel final : private snitun::SessionEvents {
   bool established_ = false;
   bool dead_ = false;  // the session called on_end(); reap() is due
   std::error_code end_code_;
+  int end_reason_ = reason_none;  // set: the tunnel ends for this reason of the connector, not for end_code_
   std::unique_ptr<Session> session_;
   std::vector<Channel> channels_;  // by ChannelId::index
   std::vector<std::uint32_t> resume_;
@@ -728,6 +784,14 @@ int attach(const wh_connector_ref* ref, bool wake_fd, Handle** out) {
   return WH_OK;
 }
 
+bool host_version(const wh_connector_ref* ref, unsigned* major, unsigned* minor) {
+  if (ref == nullptr || ref->size < WH_CONNECTOR_REF_SIZE_1_0 || ref->host == nullptr) return false;
+  if (ref->host->size < offsetof(wh_connector_host, zero)) return false;
+  *major = ref->host->major;
+  *minor = ref->host->minor;
+  return true;
+}
+
 int connect(Handle* handle, ConnectArgs args, std::uint64_t* attempt) {
   if (args.host.empty() || args.host.size() > 253 || args.timeout_ms == 0) return invalid;
   if (Session::validate(args.credentials)) return invalid;
@@ -768,6 +832,7 @@ int connect(Handle* handle, ConnectArgs args, std::uint64_t* attempt) {
 int disconnect(Handle* handle, std::uint64_t attempt) {
   const std::lock_guard api(handle->api);
   if (handle->closed) return closed;
+  if (attempt == 0 || attempt > state(handle).attempt) return invalid;
   std::unique_ptr<Tunnel::Command> command(
       new (std::nothrow) Tunnel::Command{Tunnel::Command::Kind::disconnect, nullptr, 0, {}, {}});
   if (command != nullptr) command->attempt = attempt;

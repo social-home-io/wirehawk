@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
+import ctypes
 import os
+import pickle
 import signal
 import socket
 import threading
@@ -78,6 +81,16 @@ def test_configuration_is_checked() -> None:
         {"host": b"tunnel.example"},
         {"host": "tunnel\0.example"},
         {"host": "t\u00fcnnel.example"},
+        {"host": " "},
+        {"host": "tunnel example"},
+        {"host": "http://tunnel.example"},
+        {"host": "192.0.2.1:80"},
+        {"host": "tunnel.example:443"},
+        {"host": "[2001:db8::1]"},
+        {"host": "tunnel..example"},
+        {"host": "-tunnel.example"},
+        {"host": "tunnel.example/"},
+        {"host": "x" * 64 + ".example"},
         {"host": "h", "port": 0},
         {"host": "h", "port": 65536},
         {"host": "h", "port": True},
@@ -88,6 +101,15 @@ def test_configuration_is_checked() -> None:
     ):
         with pytest.raises(ValueError, match="SniTunConfig"):
             SniTunConfig(**bad)
+    for good in (
+        "localhost",
+        "tunnel.example.",
+        "xn--tnnel-kva.example",
+        "a_b.c-d.example",
+        "192.0.2.1",
+        "2001:db8::1",
+    ):
+        assert SniTunConfig(host=good).host == good
     with pytest.raises(TypeError, match="AccessList or None"):
         SniTunConfig(host="h", access_list=("10.0.0.0/8",))  # type: ignore[arg-type]
 
@@ -118,6 +140,54 @@ def test_credentials_are_checked_and_never_shown() -> None:
     ):
         with pytest.raises(error, match=f"SniTunCredentials.{name}"):
             SniTunCredentials(**{**good, name: value})  # type: ignore[arg-type]
+
+
+def test_the_error_can_be_pickled_and_copied() -> None:
+    error = SniTunConnectError(SniTunConnectFailure.REJECTED, "tunnel.example:443")
+    assert str(error) == "no SniTun tunnel to tunnel.example:443: rejected"
+    for same in (pickle.loads(pickle.dumps(error)), copy.copy(error), copy.deepcopy(error)):
+        assert type(same) is SniTunConnectError
+        assert same.reason is SniTunConnectFailure.REJECTED
+        assert str(same) == str(error)
+
+
+def test_a_server_of_another_interface_version_is_named() -> None:
+    """What a wirehawk-core that does not fit the plugin looks like to it: a host table of another major version."""
+
+    class Host(ctypes.Structure):
+        _fields_ = (
+            ("size", ctypes.c_uint32),
+            ("major", ctypes.c_uint16),
+            ("minor", ctypes.c_uint16),
+            ("rest", ctypes.c_char * 4096),  # its functions: never called
+        )
+
+    class Ref(ctypes.Structure):
+        _fields_ = (
+            ("size", ctypes.c_uint32),
+            ("zero", ctypes.c_uint32),
+            ("host", ctypes.c_void_p),
+            ("listener", ctypes.c_void_p),
+        )
+
+    native = _connector._native
+    major = int(native.INTERFACE.rsplit("v", 1)[-1])  # "wirehawk.connector.v1"
+    host = Host(size=ctypes.sizeof(Host), major=major + 1, minor=7)
+    ref = Ref(size=ctypes.sizeof(Ref), host=ctypes.addressof(host))
+    name = native.INTERFACE.encode()
+    new_capsule = ctypes.pythonapi.PyCapsule_New
+    new_capsule.restype = ctypes.py_object
+    new_capsule.argtypes = (ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p)
+    capsule = new_capsule(ctypes.addressof(ref), name, None)
+    with pytest.raises(
+        RuntimeError, match=rf"built for the connector interface \d+\.\d+, and the server offers {major + 1}\.7"
+    ):
+        native.attach(capsule, False)
+    ref.size = 8  # too short to say anything
+    with pytest.raises(RuntimeError, match="what the server offers is no version of it"):
+        native.attach(capsule, False)
+    with pytest.raises(TypeError, match="not a connector host"):
+        native.attach(object(), False)
 
 
 def test_the_base_is_not_a_connector(rig: Callable[..., Rig]) -> None:
@@ -166,6 +236,8 @@ def test_a_new_connector(rig: Callable[..., Rig]) -> None:
     assert repr(connector).endswith("closed>")
     with pytest.raises(RuntimeError, match="is closed"):
         server.call(connector, "connect", CREDENTIALS)
+    with pytest.raises(RuntimeError, match="is closed and never had a tunnel"):
+        server.call(connector, "wait_disconnected")
     server.call(connector, "disconnect")
     connector.set_access_list(None)
     assert connector.access_list is None
@@ -184,7 +256,7 @@ def test_several_connectors_and_listeners(rig: Callable[..., Rig]) -> None:
         server.connector(host="127.0.0.1", port=9, listener=other)
     server.stop_server()
     assert wait_until(lambda: connectors[0].closed and connectors[1].closed)
-    with pytest.raises(RuntimeError, match="no tunnel yet"):
+    with pytest.raises(RuntimeError, match="never had a tunnel"):
         server.call(connectors[0], "wait_disconnected")
 
 
@@ -297,7 +369,8 @@ def test_one_connect_at_a_time_and_disconnect_ends_it(rig: Callable[..., Rig], m
 
 def test_cancelling_connect_ends_the_attempt(rig: Callable[..., Rig], mute: socket.socket) -> None:
     server = rig()
-    connector = server.connector(host="127.0.0.1", port=mute.getsockname()[1])
+    # Far more time than the test has: only the stop that the cancellation asks for ends an attempt here.
+    connector = server.connector(host="127.0.0.1", port=mute.getsockname()[1], connect_timeout=120)
     if not isinstance(connector, AsyncSniTunConnector):
         pytest.skip("cancellation is asyncio's; a blocking connect() ends with disconnect() from another thread")
 
@@ -310,11 +383,40 @@ def test_cancelling_connect_ends_the_attempt(rig: Callable[..., Rig], mute: sock
             await task
 
     server.submit(cancel()).result(DEADLINE)
-    assert wait_until(lambda: "idle" in repr(connector))
-    with pytest.raises(SniTunConnectError):  # the attempt is over: a new one may start
-        server.call(
-            server.connector(host="127.0.0.1", port=mute.getsockname()[1], connect_timeout=0.1), "connect", CREDENTIALS
-        )
+    assert wait_until(lambda: "idle" in repr(connector), 3)
+
+
+def test_connect_after_a_cancelled_or_timed_out_connect(rig: Callable[..., Rig], mute: socket.socket) -> None:
+    """The next ``connect()`` may come at once: it waits for the attempt that is being stopped."""
+    server = rig()
+    connector = server.connector(host="127.0.0.1", port=mute.getsockname()[1], connect_timeout=120)
+    if not isinstance(connector, AsyncSniTunConnector):
+        pytest.skip("a blocking connect() is not cancelled: test_an_exception_in_a_blocking_connect_ends_the_attempt")
+
+    async def rounds() -> None:
+        for number in range(1, 6):
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(0.1):
+                    await connector.connect(CREDENTIALS)
+            # Every round got an attempt of its own to the server.
+            assert connector._state().attempt == number
+        # A cancelled one as well, with the next connect() in the same step of the loop.
+        task = asyncio.ensure_future(connector.connect(CREDENTIALS))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        following = asyncio.ensure_future(connector.connect(CREDENTIALS))
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0.2)
+        assert connector._state().attempt == 7 and not following.done()
+        await connector.disconnect()
+        with pytest.raises(SniTunConnectError):
+            await following
+
+    started = time.monotonic()
+    server.submit(rounds()).result(DEADLINE)
+    assert time.monotonic() - started < 5
+    assert "idle" in repr(connector)
 
 
 def test_an_exception_in_a_blocking_connect_ends_the_attempt(
@@ -322,7 +424,7 @@ def test_an_exception_in_a_blocking_connect_ends_the_attempt(
 ) -> None:
     """What Ctrl-C does to a blocking ``connect()``: the attempt does not go on behind the caller's back."""
     server = rig()
-    connector = server.connector(host="127.0.0.1", port=mute.getsockname()[1])
+    connector = server.connector(host="127.0.0.1", port=mute.getsockname()[1], connect_timeout=120)
     if not isinstance(connector, SyncSniTunConnector):
         pytest.skip("an awaited connect() is cancelled: test_cancelling_connect_ends_the_attempt")
 
@@ -337,12 +439,80 @@ def test_an_exception_in_a_blocking_connect_ends_the_attempt(
         patch.setattr(native, "wait", interrupted)
         with pytest.raises(Interrupt):
             connector.connect(CREDENTIALS)
-    assert wait_until(lambda: "idle" in repr(connector))
-    pending = server.begin(connector, "connect", CREDENTIALS)  # the attempt is over: a new one may start
-    assert wait_until(lambda: "connecting" in repr(connector))
+    # The next one may come at once: it waits for the attempt that is being stopped, and gets its own.
+    pending = server.begin(connector, "connect", CREDENTIALS)
+    assert wait_until(lambda: connector._state().attempt == 2 and "connecting" in repr(connector), 3)
     connector.disconnect()
     with pytest.raises(SniTunConnectError):
         pending()
+
+
+def test_disconnect_returns_while_something_else_reconnects(rig: Callable[..., Rig], mute: socket.socket) -> None:
+    """``disconnect()`` waits for the attempt it stopped, not for the one a reconnect loop starts next."""
+    server = rig()
+    connector = server.connector(host="127.0.0.1", port=mute.getsockname()[1], connect_timeout=120)
+    done = threading.Event()
+    stopped: list[SniTunConnectFailure] = []
+
+    if isinstance(connector, AsyncSniTunConnector):
+
+        async def reconnect_async() -> None:
+            while not done.is_set():
+                try:
+                    await connector.connect(CREDENTIALS)
+                except SniTunConnectError as failed:
+                    stopped.append(failed.reason)
+
+        loop = server.submit(reconnect_async())
+        finish = lambda: loop.result(DEADLINE)  # noqa: E731
+    else:
+
+        def reconnect_sync() -> None:
+            assert isinstance(connector, SyncSniTunConnector)
+            while not done.is_set():
+                try:
+                    connector.connect(CREDENTIALS)
+                except SniTunConnectError as failed:
+                    stopped.append(failed.reason)
+
+        thread = threading.Thread(target=reconnect_sync, daemon=True)
+        thread.start()
+        finish = lambda: thread.join(DEADLINE)  # noqa: E731
+
+    try:
+        for number in range(1, 11):
+            assert wait_until(lambda n=number: connector._state().attempt >= n and "connecting" in repr(connector), 3)
+            started = time.monotonic()
+            server.call(connector, "disconnect")
+            assert time.monotonic() - started < 3
+            assert wait_until(lambda n=number: len(stopped) >= n, 3)
+    finally:
+        done.set()
+        server.call(connector, "disconnect")
+        finish()
+    assert set(stopped) == {SniTunConnectFailure.STOPPED}
+
+
+@pytest.mark.parametrize(
+    ("code", "reason"),
+    [
+        (7, SniTunDisconnectReason.CONNECTION_LOST),
+        (8, SniTunDisconnectReason.PING_TIMEOUT),
+        (9, SniTunDisconnectReason.PROTOCOL_ERROR),
+        (10, SniTunDisconnectReason.STOPPED),
+        (11, SniTunDisconnectReason.INTERNAL_ERROR),
+        (100, SniTunDisconnectReason.LISTENER_CLOSED),
+        (999, SniTunDisconnectReason.INTERNAL_ERROR),
+    ],
+)
+def test_the_reasons_of_the_native_side(
+    rig: Callable[..., Rig], monkeypatch: pytest.MonkeyPatch, code: int, reason: SniTunDisconnectReason
+) -> None:
+    """The numbers are ``snitun::errc`` of snitun_client and the two of ``tunnel.hpp``; a tunnel that ended is idle."""
+    server = rig()
+    connector = server.connector(host="127.0.0.1", port=9)
+    monkeypatch.setattr(_connector._native, "state", lambda handle: (5, 0, 1, 0, 1, code))
+    assert server.call(connector, "wait_disconnected", 0) is reason
 
 
 def test_no_memory_is_a_memory_error(
@@ -378,10 +548,20 @@ def test_an_async_connector_belongs_to_one_loop(rig: Callable[..., Rig]) -> None
     server.call(connector, "disconnect")  # binds it to the rig's loop
 
     async def elsewhere() -> None:
-        with pytest.raises(RuntimeError, match="another event loop"):
-            await connector.connect(CREDENTIALS)
+        for call in (
+            lambda: connector.connect(CREDENTIALS),
+            connector.disconnect,
+            connector.wait_disconnected,
+            connector.close,
+        ):
+            with pytest.raises(RuntimeError, match="another event loop"):
+                await call()
 
     asyncio.run(elsewhere())
+    assert not connector.closed
+    # And from a thread that has no loop of its own, as from any other: through the loop it belongs to.
+    server.call(connector, "close")
+    assert connector.closed
 
 
 @pytest.mark.filterwarnings("ignore:This process .* is multi-threaded:DeprecationWarning")
@@ -402,6 +582,25 @@ def test_a_forked_child_has_no_connector(rig: Callable[..., Rig]) -> None:
                     seen.append("ok")
                 except RuntimeError as exc:
                     seen.append("fork" if "fork()" in str(exc) else str(exc))
+            # repr() never raises, and closing does nothing: the tunnel is the parent's.
+            seen.append("repr" if repr(connector).endswith("of another process>") else repr(connector))
+            try:
+                if isinstance(connector, SyncSniTunConnector):
+                    with connector:
+                        pass
+                    connector.close()
+                else:
+                    assert isinstance(connector, AsyncSniTunConnector)
+
+                    async def leave(connector: AsyncSniTunConnector = connector) -> None:
+                        async with connector:
+                            pass
+                        await connector.close()
+
+                    asyncio.run(leave())
+                seen.append("closed")
+            except BaseException as exc:
+                seen.append(f"{type(exc).__name__}: {exc}")
             os.write(write, ",".join(seen).encode())
         finally:
             os._exit(0)
@@ -415,7 +614,8 @@ def test_a_forked_child_has_no_connector(rig: Callable[..., Rig]) -> None:
                 os.waitpid(pid, 0)
                 pytest.fail("the child did not end")
             time.sleep(0.01)
-        assert os.read(read, 100) == b"fork,fork,fork"
+        assert os.read(read, 500) == b"fork,fork,fork,repr,closed"
     finally:
         os.close(read)
     assert not connector.closed  # the parent's is untouched
+    server.call(connector, "disconnect")

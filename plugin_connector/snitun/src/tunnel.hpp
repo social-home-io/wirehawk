@@ -28,6 +28,7 @@ inline constexpr int no_memory = -4;
 inline constexpr int reason_none = 0;
 inline constexpr int reason_listener_closed = 100;  ///< the listener closed or the server stopped
 inline constexpr int reason_no_tls = 101;           ///< connect(): the listener does not end TLS
+inline constexpr int reason_no_memory = 102;        ///< no memory for the tunnel, or no timer for it
 
 enum class Phase : std::uint8_t {
   idle,        ///< no tunnel; connect() is possible
@@ -75,9 +76,14 @@ class Handle;
 /// `wake_fd`: make a pipe whose read end becomes readable with every change of the state.
 /// WH_OK, or WH_E_VERSION, or what attach() of the host returns, or `no_memory`.
 int attach(const wh_connector_ref* ref, bool wake_fd, Handle** out);
+/// The interface version of the host behind `ref`, for the message of a WH_E_VERSION. False: `ref`
+/// is too short to say.
+bool host_version(const wh_connector_ref* ref, unsigned* major, unsigned* minor);
 /// Starts a connect attempt. WH_OK and `*attempt`, or `busy`, `invalid`, `closed`.
 int connect(Handle* handle, ConnectArgs args, std::uint64_t* attempt);
-/// Ends the tunnel or the attempt at once. `attempt` 0: whichever there is; otherwise only that one.
+/// Ends attempt number `attempt`, or the tunnel that came of it, at once: that one and no later one,
+/// whenever the call reaches the I/O thread, also before the connect() it names. `invalid` for a
+/// number that connect() has not given out.
 int disconnect(Handle* handle, std::uint64_t attempt);
 /// For channels opened from now on, and for every later tunnel. Empty: every caller is admitted.
 /// `invalid` for a list with a network whose prefix is too long.

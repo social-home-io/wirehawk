@@ -252,6 +252,9 @@ class Rig:
         #: Handlers on "/slow" set `entered` and wait for `release`.
         self.entered = threading.Event()
         self.release = threading.Event()
+        #: Handlers on "/hold" wait for `release` as well, then read their request body: how many bytes
+        #: they got, and the name of the error that ended the reading (None: the body was whole).
+        self.held: list[tuple[int, str | None]] = []
         self.connectors: list[SniTunConnector] = []
         self._routes()
         config.setdefault("listen", (ListenConfig(host="127.0.0.1", port=0),))
@@ -294,6 +297,18 @@ class Rig:
                 self.release.wait(DEADLINE)
                 return Response(text="done")
 
+            @app.post("/hold")
+            def hold_sync(request: SyncRequest) -> Response:
+                self.release.wait(3 * DEADLINE)
+                read, error = 0, None
+                try:
+                    for chunk in request.iter_chunks():
+                        read += len(chunk)
+                except Exception as exc:
+                    error = type(exc).__name__
+                self.held.append((read, error))
+                return Response(text="held")
+
             @app.get("/big")
             def big_sync(request: SyncRequest) -> Response:
                 return Response(body=BIG)
@@ -323,6 +338,19 @@ class Rig:
                 while not self.release.is_set():
                     await asyncio.sleep(0.01)
                 return Response(text="done")
+
+            @app.post("/hold")
+            async def hold_async(request: AsyncRequest) -> Response:
+                while not self.release.is_set():
+                    await asyncio.sleep(0.01)
+                read, error = 0, None
+                try:
+                    async for chunk in request.iter_chunks():
+                        read += len(chunk)
+                except Exception as exc:
+                    error = type(exc).__name__
+                self.held.append((read, error))
+                return Response(text="held")
 
             @app.get("/big")
             async def big_async(request: AsyncRequest) -> Response:

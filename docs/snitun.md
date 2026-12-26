@@ -123,14 +123,23 @@ The cipher is AES-256-CBC, the protocol's `aes-cbc`.
 | | |
 |---|---|
 | `connect(credentials)` | Brings the tunnel up, or raises `SniTunConnectError`, whose `reason` is a `SniTunConnectFailure`. `RuntimeError` while a tunnel is up or another `connect()` runs, on a closed connector, and for a listener without TLS. |
-| `disconnect()` | Ends the tunnel at once, with every caller's connection in it. Nothing happens without a tunnel. |
+| `disconnect()` | Ends the tunnel at once, with every caller's connection in it, and returns when it is down. Nothing happens without a tunnel. |
 | `wait_disconnected(timeout=None)` | Waits until the tunnel is down and returns the `SniTunDisconnectReason`. Without a tunnel it returns the reason of the last one at once; `RuntimeError` if there never was one, `TimeoutError` after `timeout` seconds. |
-| `close()` | Ends the tunnel and gives up the listener. A closed connector does not connect again. The context manager calls it. |
+| `close()` | Ends the tunnel and gives up the listener. A closed connector does not connect again. The context manager calls it. A connector that is dropped without it ends its tunnel too, with a `ResourceWarning`. |
 | `connected`, `closed` | The state now. |
 | `stats` | A `SniTunStats` snapshot, see [below](#callers-and-limits). |
 
 A connector connects any number of times, one tunnel at a time. Cancelling an awaited
-`connect()`, or an exception in a blocking one (Ctrl-C), ends the attempt.
+`connect()`, or an exception in a blocking one (Ctrl-C), ends the attempt; a `connect()`
+that follows at once waits until it has ended, so a time limit around `connect()` and a
+retry need nothing in between.
+
+`disconnect()` waits for the tunnel or the attempt it found and for nothing that comes
+after it. To change the credentials of a tunnel that a reconnect loop in another task or
+thread keeps up, call `disconnect()`: the loop sees `STOPPED` and decides what follows.
+
+`SniTunConfig.host` is a host name or an IP address by itself: `"tunnel.example"`, not a
+URL, and the port is `SniTunConfig.port`.
 
 | `SniTunConnectFailure` | |
 |---|---|
@@ -140,7 +149,7 @@ A connector connects any number of times, one tunnel at a time. Cancelling an aw
 | `REJECTED` | The server closed the connection during the handshake: a token it cannot read, an expired one, or the wrong key. The protocol does not say which. |
 | `PROTOCOL_ERROR` | The server sent something the protocol forbids. |
 | `STOPPED` | `disconnect()` or `close()` was called, or the listener closed, while the attempt ran. |
-| `INTERNAL_ERROR` | The crypto library or the system's memory failed. |
+| `INTERNAL_ERROR` | The crypto library failed, or the system had no memory for the tunnel. |
 
 | `SniTunDisconnectReason` | |
 |---|---|
@@ -149,7 +158,7 @@ A connector connects any number of times, one tunnel at a time. Cancelling an aw
 | `CONNECTION_LOST` | The server closed the connection, or the connection failed. |
 | `PING_TIMEOUT` | The server answered no ping, or took no data, for 90 seconds. |
 | `PROTOCOL_ERROR` | The server sent something the protocol forbids. |
-| `INTERNAL_ERROR` | The crypto library failed. |
+| `INTERNAL_ERROR` | The crypto library failed, or the system had no memory for the tunnel. |
 
 The protocol has no message that says "accepted": a tunnel counts as up when the client's
 answer to the server's challenge is written. A server that drops the tunnel right after the
@@ -210,10 +219,30 @@ Memory is bounded in both directions, with nothing to configure:
   above 256 KiB queued for one caller the server stops producing for that caller, and goes
   on below 64 KiB. The server's `write_timeout` applies to what a finished response still
   has queued.
-- A handler that reads slower than its caller sends holds the caller back through the
-  tunnel on protocol versions 1 and 2. What still arrives is taken; a caller that goes on
-  for more than 64 MiB after being told to stop is disconnected, alone. Version 0 cannot
-  tell the SniTun server to stop, so the allowance there is 256 MiB.
+- A handler that reads slower than its caller sends: when 256 KiB wait unread for one
+  caller, the tunnel is told to stop for that caller. On protocol versions 1 and 2 the
+  SniTun server then holds the caller back; version 0 has no message for it. What still
+  arrives is kept for the handler, up to a budget that all callers of the tunnel share
+  whose handlers are behind in this way:
+
+  | Protocol version | Unread input one tunnel may hold beyond the 256 KiB per caller |
+  |---|---|
+  | 1 and 2 | 64 MiB |
+  | 0 | 256 MiB |
+
+  A single caller may use the whole budget. When it is exceeded, the caller with the most
+  waiting is disconnected, alone, as a socket is by a reset: what the server has not read
+  of its request is dropped at once, and a handler that reads the body gets a connection
+  error after what the server had read ahead (for HTTP/1.1 at most
+  `ServerLimits.body_high_water`, 1 MiB by default, plus 64 KiB), which stays until the
+  handler has read it or has ended.
+- So the unread input of a tunnel with 1024 callers stays below 64 MiB + 1024 × 256 KiB
+  = 320 MiB on versions 1 and 2, and below 256 MiB + 256 MiB = 512 MiB on version 0,
+  plus the read-ahead of handlers whose callers were cut. On version 0 a caller that
+  uploads faster than its handler reads for more than 256 MiB loses its connection; where
+  that matters, ask the service that issues the token for version 1 or 2.
+- A tunnel that ends takes its callers with it in the same way: nothing of their unread
+  input is kept for a later tunnel to add to.
 - The client pings the SniTun server every 50 seconds and gives the tunnel up after 90
   seconds without an answer.
 
@@ -224,8 +253,14 @@ The connector is the tunnel and nothing around it:
 - **Credentials.** Getting a token and the AES key and IV from the service that runs the
   SniTun server, and getting new ones when a token has expired.
 - **Reconnecting.** A tunnel that ends stays down. Wait in `wait_disconnected()`, then
-  `connect()` again, with a pause that grows after failures and with fresh credentials
-  where the old ones were refused:
+  `connect()` again, with fresh credentials where the old ones were refused. Pause before
+  every reconnect, whatever ended the tunnel: a server that drops the tunnel right after
+  the handshake (a wrong key, or a second installation that uses the same name and takes
+  the tunnel over each time) makes `connect()` succeed and the tunnel end at once, and a
+  loop that pauses only after a failed `connect()` would reconnect thousands of times a
+  second. Let the pause grow, spread it with a random factor so that many installations
+  do not come back in step after an outage, and start over only when a tunnel has stayed
+  up for a while:
 
   ::::{tab-set}
   :::{tab-item} Async
@@ -235,18 +270,20 @@ The connector is the tunnel and nothing around it:
   async def keep_connected(connector: AsyncSniTunConnector) -> None:
       delay = 1.0
       while not connector.closed:
+          up_since = None
           try:
               await connector.connect(await fetch_credentials())
+              up_since = time.monotonic()
+              reason = await connector.wait_disconnected()
+              if reason in (SniTunDisconnectReason.STOPPED, SniTunDisconnectReason.LISTENER_CLOSED):
+                  return
+              log.warning("tunnel down: %s", reason)
           except SniTunConnectError as err:
               log.warning("no tunnel: %s", err.reason)
-              await asyncio.sleep(delay)
-              delay = min(delay * 2, 300.0)
-              continue
-          delay = 1.0
-          reason = await connector.wait_disconnected()
-          if reason in (SniTunDisconnectReason.STOPPED, SniTunDisconnectReason.LISTENER_CLOSED):
-              return
-          log.warning("tunnel down: %s", reason)
+          if up_since is not None and time.monotonic() - up_since >= 60.0:
+              delay = 1.0  # that tunnel worked: start over
+          await asyncio.sleep(delay * random.uniform(0.5, 1.5))
+          delay = min(delay * 2, 300.0)
   ```
 
   :::
@@ -258,22 +295,26 @@ The connector is the tunnel and nothing around it:
   def keep_connected(connector: SyncSniTunConnector) -> None:
       delay = 1.0
       while not connector.closed:
+          up_since = None
           try:
               connector.connect(fetch_credentials())
+              up_since = time.monotonic()
+              reason = connector.wait_disconnected()
+              if reason in (SniTunDisconnectReason.STOPPED, SniTunDisconnectReason.LISTENER_CLOSED):
+                  return
+              log.warning("tunnel down: %s", reason)
           except SniTunConnectError as err:
               log.warning("no tunnel: %s", err.reason)
-              time.sleep(delay)
-              delay = min(delay * 2, 300.0)
-              continue
-          delay = 1.0
-          reason = connector.wait_disconnected()
-          if reason in (SniTunDisconnectReason.STOPPED, SniTunDisconnectReason.LISTENER_CLOSED):
-              return
-          log.warning("tunnel down: %s", reason)
+          if up_since is not None and time.monotonic() - up_since >= 60.0:
+              delay = 1.0  # that tunnel worked: start over
+          time.sleep(delay * random.uniform(0.5, 1.5))
+          delay = min(delay * 2, 300.0)
   ```
 
   :::
   ::::
+
+  `disconnect()` from elsewhere ends the loop (`STOPPED`), and so does `close()`.
 
 - **The certificate.** Obtaining and renewing the certificate for the tunnel's host name.
   Replace the files of the listener's `TLSConfig` and call `server.reload_tls()`: new
