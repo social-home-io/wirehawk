@@ -18,6 +18,7 @@
 #include "client/dns.hpp"
 #include "client/request.hpp"
 #include "client/slots.hpp"
+#include "http1/client_conn.hpp"
 #include "net/transport.hpp"
 #include "websocket/websocket.hpp"
 
@@ -54,12 +55,6 @@ struct PoolOptions {
   DnsOptions dns;
 };
 
-struct WsConnectResult {
-  std::shared_ptr<WebSocket> ws;
-  std::shared_ptr<ClientResponse> response;  // handshake response
-  std::string subprotocol;
-  std::string extensions;
-};
 using WsConnectCb = std::function<void(WsConnectResult, Error)>;
 
 class Pool;
@@ -93,8 +88,6 @@ class RequestHandle : public std::enable_shared_from_this<RequestHandle> {
   std::shared_ptr<RequestHandle> placed_;
   // I/O thread only.
   std::weak_ptr<PendingRequest> pr_;
-  WsConnectCb connected_;               // WebSocket connect in progress
-  std::weak_ptr<Transport> transport_;  // its handshake
   std::weak_ptr<DnsWaiter> dns_;         // Pool::resolve() in progress
   bool cancelled_ = false;
 };
@@ -148,6 +141,7 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   // thread; and so can stopping the engine, or a request() after that.
   // Out of memory: either throws, and `cb` is never called, or `cb` gets an error, perhaps before this returns.
   RequestHandlePtr request(ClientRequest req, ResponseCb cb);
+  // The handshake is a request: it waits for a connection as they do, and counts towards the limits until it ends.
   RequestHandlePtr websocket(ClientRequest handshake, WsOptions opts, WsConnectCb cb);
   // Thread-safe. Resolve `host` with the native resolver (PoolOptions::dns;
   // ErrorKind::invalid without one). `timeout` > 0 bounds the lookup
@@ -218,8 +212,6 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   bool start(const SubmissionPtr& s);
   // There: makes a PendingRequest of it, or fails it. If it throws, one of the two still has the callback.
   void begin(Submission& s);
-  // A WebSocket connect ended: reports it, unless that happened before.
-  static void ws_connected(RequestHandle& h, WsConnectResult r, Error e);
   void enqueue(std::shared_ptr<PendingRequest> pr);
   void unqueue(const std::shared_ptr<PendingRequest>& pr);
   void dispatch(Host& h);
@@ -238,7 +230,8 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   // requested: HTTP/3 if the request forces it, else TCP; advertised: HTTP/3
   // because of Alt-Svc; race: likewise, but in the background next to TCP (not
   // counted in Host::connecting). Decided once, by the caller: Alt-Svc expires.
-  enum class Dial { requested, advertised, race };
+  // websocket: TCP, for the handshake of a WebSocket.
+  enum class Dial { requested, advertised, race, websocket };
   // The longest an advertised HTTP/3 dial keeps requests from TCP, in seconds:
   // a lost first packet is sent again after about one.
   static constexpr double kAdvertisedDial = 2.0;
@@ -305,7 +298,6 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   std::shared_ptr<const ProxyOptions> proxy_;  // shared by dials that can outlive this pool
   std::shared_ptr<DnsResolver> dns_;  // opts_.dns.enabled; I/O thread only
   std::unordered_map<std::string, Host> hosts_;
-  std::unordered_map<RequestHandle*, RequestHandlePtr> ws_connects_;  // in progress
   std::unordered_map<std::string, AltSvc> alt_svc_;
   // Origins whose advertised HTTP/3 endpoint failed: ignore Alt-Svc until then.
   std::unordered_map<std::string, Clock::time_point> alt_svc_broken_;

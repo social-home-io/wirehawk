@@ -453,6 +453,18 @@ Requests are served in the order they came, across origins and threads. One whos
 host has reached `max_connections_per_host` doesn't hold up requests for other hosts.
 `Timeout(pool=)` limits the wait.
 
+A [WebSocket](websockets.md) counts towards the limits until its handshake is over, and
+no longer. A client that opens many at once, for example after a restart of the server,
+sets up at most `max_connections` at a time; the others wait in the same queue as the
+requests. **Open WebSockets don't count**, so they never keep a request waiting, and
+a client can have more of them than `max_connections`. If your application needs a
+limit for those, count them where you open them.
+
+If you cancel a request or a handshake while its connection is still being set up, the
+connection counts at least until it is established or has failed, which
+`Timeout(connect=)` bounds. An established one that other requests can use stays in the
+pool as an idle connection.
+
 With both limits set, a request needs room under both on the same thread. With
 `Limits(max_connections=4, max_connections_per_host=2)` and two threads, each thread
 may open two connections, one of them to any given host. So a request can wait

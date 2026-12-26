@@ -70,6 +70,8 @@ struct Upload {
   std::string length;  // empty for unknown size
 };
 
+struct WebSocketOpening;
+
 struct ClientRequest {
   std::shared_ptr<Upload> upload;
   std::string method = "GET";
@@ -94,6 +96,9 @@ struct ClientRequest {
   // a pooled one, which the server may be closing (bodies that can be sent
   // only once).
   bool fresh_connection = false;
+  // The opening handshake of a WebSocket (Pool::websocket()): needs a connection of its own, which leaves the pool
+  // with the end of the handshake.
+  std::shared_ptr<WebSocketOpening> websocket;
 };
 
 class ResponseBody;
@@ -233,6 +238,8 @@ class PendingRequest : public std::enable_shared_from_this<PendingRequest> {
   bool deliver_data(const char* data, size_t n);
   void deliver_end(Error err);
   void fail(Error err);
+  // The handshake of a WebSocket succeeded: ends the request with the answer to it.
+  void upgraded(std::shared_ptr<ClientResponse> answer);
   // Abandon the request (the application cancelled it): run the
   // connection's abort hook (HTTP/1.1 closes the connection, HTTP/2 and
   // HTTP/3 reset the stream), then fail it with ErrorKind::cancelled.

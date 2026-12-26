@@ -279,6 +279,12 @@ void PendingRequest::deliver_end(Error err) {
   fire({});
 }
 
+void PendingRequest::upgraded(std::shared_ptr<ClientResponse> answer) {
+  if (finished_) return;
+  resp_ = std::move(answer);
+  deliver_end({});
+}
+
 void PendingRequest::cancel() {
   if (finished_) return;
   cancelled_ = true;

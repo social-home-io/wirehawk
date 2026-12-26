@@ -870,12 +870,13 @@ class Client:
         http_url = replace(target, scheme="https" if target.scheme == "wss" else "http")
         req_timeout = None if isinstance(timeout, UseClientDefault) else Timeout.of(timeout)
         req = Request("GET", http_url, hdrs, timeout=req_timeout)
-        return self._handshake(self._pool_for(http_url), req, target, subprotocols, config)
+        return self._handshake(self._pool_for(http_url, alone=True), req, target, subprotocols, config)
 
     def _websocket_forward(
         self, request: _ForwardRequest, subprotocols: Sequence[str], config: WebSocketConfig | None
     ) -> WebSocketOpen:
         """The handshake a server passes on: no headers, cookies or auth of this client."""
+        request.fresh_connection = True  # as in Pool.websocket(): for the choice of the pool
         pool = self._pool_now(request)
         url = request.url
         target = replace(url, scheme="wss" if url.scheme == "https" else "ws")

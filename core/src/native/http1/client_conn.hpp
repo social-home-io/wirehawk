@@ -74,6 +74,47 @@ class H1ClientConn final : public ClientConn {
   std::string out_head_;
 };
 
+struct WsConnectResult {
+  std::shared_ptr<WebSocket> ws;
+  std::shared_ptr<ClientResponse> response;  // handshake response
+  std::string subprotocol;
+  std::string extensions;
+};
+
+// ClientRequest::websocket
+struct WebSocketOpening {
+  WsOptions opts;
+  WsConnectResult result;  // set before the request ends: also of a handshake that was answered, but failed
+};
+
+// A connection for the handshake of one WebSocket. It is gone for its owner once that is over: the WebSocket has the
+// transport then.
+class WebSocketDial final : public ClientConn {
+ public:
+  WebSocketDial(std::shared_ptr<Transport> t, std::shared_ptr<const TlsInfo> tls, Origin origin,
+                std::weak_ptr<ConnOwner> owner);
+  ~WebSocketDial() override;
+
+  const char* version() const noexcept override { return "1.1"; }
+  bool multiplexed() const noexcept override { return false; }
+  size_t active() const noexcept override { return cur_ ? 1 : 0; }
+  size_t capacity() const noexcept override { return 1; }
+  bool usable() const noexcept override { return t_ && !cur_; }
+  void submit(std::shared_ptr<PendingRequest> pr) override;  // on the I/O thread
+  void close() override;
+
+ private:
+  void start();
+  void answered(std::shared_ptr<WebSocket> ws, std::shared_ptr<ClientResponse> resp, std::string extensions, Error e);
+  // Out of the pool. Returns the request, which has not ended.
+  std::shared_ptr<PendingRequest> leave();
+
+  IoThread& io_;
+  std::shared_ptr<Transport> t_;  // null: it has left
+  std::shared_ptr<const TlsInfo> tls_;
+  std::shared_ptr<PendingRequest> cur_;
+};
+
 // Perform an RFC 6455 client handshake over `t` (already connected, TLS
 // done). `req.headers` may carry Sec-WebSocket-Protocol, Origin, auth, ...
 using WsHandshakeCb = std::function<void(std::shared_ptr<WebSocket>, std::shared_ptr<ClientResponse>,
