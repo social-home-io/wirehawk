@@ -1,6 +1,6 @@
-// A read or write of a socket that needs no waiting, begun while no memory is left. asio completes
-// such an operation from inside the call that begins it, and an allocation that fails there must
-// leave the transport as it was: the call throws and nothing was begun, or it returns and the
+// A read or write of a socket that needs no waiting, begun while no memory is left. asio queues
+// the completion of such an operation inside the call that begins it, and an allocation that fails
+// there must leave the transport as it was: the call throws and nothing was begun, or it returns and the
 // callback comes once. Run under ASan, this also shows that nothing is destroyed twice.
 #include <array>
 #include <future>
