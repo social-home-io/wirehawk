@@ -29,7 +29,7 @@ def pki(tmp_path_factory: pytest.TempPathFactory) -> PKI:
 def shared_reference() -> Iterator[Reference]:
     """One server for the tests that leave it running; each tunnel has its own name on it."""
     if not reference_available():
-        pytest.skip("needs the reference SniTun server (plugin_connector/snitun/tests/requirements.txt)")
+        pytest.skip("needs the reference SniTun server (plugin_connector/snitun/tests/requirements-snitun.txt)")
     reference = Reference()
     yield reference
     reference.stop()
@@ -39,7 +39,7 @@ def shared_reference() -> Iterator[Reference]:
 def own_reference() -> Iterator[Reference]:
     """A server for one test, which may stop it."""
     if not reference_available():
-        pytest.skip("needs the reference SniTun server (plugin_connector/snitun/tests/requirements.txt)")
+        pytest.skip("needs the reference SniTun server (plugin_connector/snitun/tests/requirements-snitun.txt)")
     reference = Reference()
     yield reference
     reference.stop()

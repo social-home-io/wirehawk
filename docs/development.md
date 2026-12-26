@@ -22,10 +22,19 @@ Without the plugin its tests (`plugin_connector/snitun/tests`) are skipped. CI
 sets `WH_PLUGINS_REQUIRED=1`, which turns the skip into a failure.
 
 Most of the plugin's tests run the connector against the reference SniTun
-server, started as a separate process. Install it with
-`pip install -r plugin_connector/snitun/tests/requirements.txt`; without it
-those tests are skipped, and CI sets `WH_SNITUN_REFERENCE_REQUIRED=1` so that
-they fail instead. The connector's native tests need neither Python nor a
+server, started as a separate process. Install it in two steps, first what it
+imports and then the server by itself:
+
+```bash
+pip install -r plugin_connector/snitun/tests/requirements.txt
+pip install --no-deps --ignore-requires-python -r plugin_connector/snitun/tests/requirements-snitun.txt
+```
+
+The server declares Python 3.13 or later and runs on 3.12 too, the oldest
+version wirehawk supports; the second command installs it there, and its file
+holds nothing else, so that the option applies to nothing else. Without the
+server those tests are skipped, and CI sets `WH_SNITUN_REFERENCE_REQUIRED=1`
+so that they fail instead. The connector's native tests need neither Python nor a
 server and are built on their own for the sanitizers:
 
 ```bash
@@ -101,7 +110,7 @@ to 10 MiB over plain HTTP/1.1. It takes interpreters to compare as well, and nee
 Run `python benchmarks/snitun_connector_bench.py piece plugin 2 --out results.jsonl` to
 measure a server behind a SniTun tunnel: with the connector plugin, with a client that
 forwards to the server's port over loopback TCP, and with no tunnel. `report results.jsonl`
-prints the table. It needs Linux, the plugin and `plugin_connector/snitun/tests/requirements.txt`;
+prints the table. It needs Linux, the plugin and the reference SniTun server (installed as above);
 the script's docstring names the variants, the cells and what the numbers do not compare.
 
 CI runs the first two on macOS with Python 3.14. Rates are informational and have no

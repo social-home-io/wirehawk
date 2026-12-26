@@ -70,10 +70,15 @@ first: if the plugin's upload then fails for want of the publisher, that
 release has `wirehawk[snitun]` pointing at a distribution PyPI does not have,
 until the publisher exists and the failed job has been run again.
 
-The wheel tests run the plugin's whole suite, with the reference SniTun server
-of `plugin_connector/snitun/tests/requirements.txt` installed in each test
-environment and `WH_SNITUN_REFERENCE_REQUIRED=1`: where that server cannot be
-installed or run, the job fails and does not skip.
+The wheel tests run the plugin's whole suite on every supported CPython, with
+the reference SniTun server installed in each test environment
+(`plugin_connector/snitun/tests/requirements.txt`, then
+`requirements-snitun.txt` next to it, as the test-command in the plugin's
+`pyproject.toml` does) and `WH_SNITUN_REFERENCE_REQUIRED=1`: where that server
+cannot be installed or run, the job fails and does not skip. The server
+declares Python 3.13 or later; on 3.12 it is installed with
+`--ignore-requires-python`, and the suite passing there is what shows that it
+still runs. If a later pin stops working on 3.12, that job fails.
 
 Setting a version by hand (local builds; not to be committed):
 

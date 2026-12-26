@@ -76,8 +76,9 @@ under the MPL-2.0. Install it with `pip install "wirehawk[server,snitun]"`;
 (credentials, reconnecting, the certificate).
 
 Its Python tests run it on a real server against the reference SniTun server
-(`snitun/tests/requirements.txt`). Its native tests (`snitun/tests/native`)
-run the connector against a host in memory under ASan/UBSan and TSan; the
+(`snitun/tests/requirements.txt` and `requirements-snitun.txt`;
+`docs/development.md` has the commands). Its native tests
+(`snitun/tests/native`) run the connector against a host in memory under ASan/UBSan and TSan; the
 protocol's parser is `snitun_client`'s and is fuzzed there.
 
 Development build, after the editable installs of `docs/development.md`:

@@ -1,0 +1,13 @@
+# The reference SniTun server alone, pinned to one commit and raised
+# deliberately. Install requirements.txt first, then this file with
+#
+#   pip install --no-deps --ignore-requires-python -r plugin_connector/snitun/tests/requirements-snitun.txt
+#
+# --ignore-requires-python: snitun declares Python 3.13 or later, and the
+# plugin supports 3.12, which is also what its release wheel is built and
+# first tested with. The server is a process of its own and runs on 3.12 (the
+# plugin's tests show it there). The option applies to everything a pip call
+# installs, so this file holds nothing else, and --no-deps keeps pip from
+# resolving the server's dependencies under it: they are in requirements.txt,
+# where a package that does not support the interpreter is still refused.
+snitun @ git+https://github.com/NabuCasa/snitun@2b4f2bc5d58a4fd88c4e9e1e057fb0e8c2458191

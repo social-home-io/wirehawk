@@ -76,6 +76,9 @@ test-command = [
   # aarch64) these wheels' tests are the only run there is. WH_SNITUN_REFERENCE_REQUIRED below makes
   # a test environment that cannot have the server fail instead of skipping them.
   "python -m pip install -r {project}/plugin_connector/snitun/tests/requirements.txt",
+  # The server by itself: it declares a later Python than the oldest one these wheels are tested with
+  # (requirements-snitun.txt says more).
+  "python -m pip install --no-deps --ignore-requires-python -r {project}/plugin_connector/snitun/tests/requirements-snitun.txt",
   "python -m pytest {project}/plugin_connector/snitun/tests -c {project}/pytest.ini --rootdir {project} -p no:cacheprovider -q -x",
 ]
 

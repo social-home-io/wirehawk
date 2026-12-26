@@ -15,7 +15,7 @@ TLS ended by wirehawk:
 
 One ``piece`` starts three groups of processes, measures every cell once and ends them:
 (A) the reference SniTun server (``plugin_connector/snitun/tests/snitun_reference_server.py``,
-which needs ``plugin_connector/snitun/tests/requirements.txt``), (B) the application, and
+which needs the server installed as docs/development.md says), (B) the application, and
 (C) the callers, up to four processes of ``asyncio`` TLS clients.
 
 Cells: 1000 idle callers (resident memory of B); small GETs on kept connections and with a

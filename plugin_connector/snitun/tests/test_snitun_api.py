@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import copy
 import ctypes
+import inspect
 import os
 import pickle
 import signal
@@ -62,8 +63,8 @@ def test_public_names() -> None:
     assert public == {"connect", "disconnect", "wait_disconnected", "close"}
     assert not public & set(vars(SniTunConnector))
     for name in public:
-        assert asyncio.iscoroutinefunction(getattr(AsyncSniTunConnector, name))
-        assert not asyncio.iscoroutinefunction(getattr(SyncSniTunConnector, name))
+        assert inspect.iscoroutinefunction(getattr(AsyncSniTunConnector, name))
+        assert not inspect.iscoroutinefunction(getattr(SyncSniTunConnector, name))
     for member in (*SniTunConnectFailure, *SniTunDisconnectReason, *AccessListAction):
         assert member.name == member.value.upper()
 

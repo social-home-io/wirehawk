@@ -34,4 +34,6 @@ runs:
     - shell: bash
       run: |
         pip install -r requirements-test.txt -r plugin_connector/snitun/tests/requirements.txt
+        # The server by itself, and why in this way: see the file.
+        pip install --no-deps --ignore-requires-python -r plugin_connector/snitun/tests/requirements-snitun.txt
         echo "WH_SNITUN_REFERENCE_REQUIRED=1" >> "$GITHUB_ENV"
