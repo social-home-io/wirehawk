@@ -64,6 +64,17 @@ distribution on PyPI needs its own trusted publisher; for this one it is the
 repository `social-home-io/wirehawk`, workflow `wheels.yml`, environment
 `pypi`, the same as for the others.
 
+Before the first release that includes it, create the PyPI project's trusted
+publisher (a "pending publisher" is enough). The base packages are uploaded
+first: if the plugin's upload then fails for want of the publisher, that
+release has `wirehawk[snitun]` pointing at a distribution PyPI does not have,
+until the publisher exists and the failed job has been run again.
+
+The wheel tests run the plugin's whole suite, with the reference SniTun server
+of `plugin_connector/snitun/tests/requirements.txt` installed in each test
+environment and `WH_SNITUN_REFERENCE_REQUIRED=1`: where that server cannot be
+installed or run, the job fails and does not skip.
+
 Setting a version by hand (local builds; not to be committed):
 
 ```bash

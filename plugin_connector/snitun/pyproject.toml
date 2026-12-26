@@ -72,6 +72,10 @@ before-test = "python -m pip install --no-index --no-deps --find-links {project}
 test-command = [
   'python -c "import wirehawk, wirehawk.plugins.snitun as p; print(wirehawk.__version__, p.__file__)"',
   "python -m pip install -r {project}/requirements-test.txt",
+  # The reference SniTun server, so that the tunnel tests run here too: for some platforms (musl,
+  # aarch64) these wheels' tests are the only run there is. WH_SNITUN_REFERENCE_REQUIRED below makes
+  # a test environment that cannot have the server fail instead of skipping them.
+  "python -m pip install -r {project}/plugin_connector/snitun/tests/requirements.txt",
   "python -m pytest {project}/plugin_connector/snitun/tests -c {project}/pytest.ini --rootdir {project} -p no:cacheprovider -q -x",
 ]
 
@@ -81,7 +85,7 @@ test-command = [
 # cibuildwheel copies the repository to /project. (For a version PyPI has as
 # well, pip may take the index's wheel for the build; it is that release's own.)
 [tool.cibuildwheel.linux]
-environment = { PIP_FIND_LINKS = "/project/.this-run", UV_FIND_LINKS = "/project/.this-run", WH_PLUGINS_REQUIRED = "1" }
+environment = { PIP_FIND_LINKS = "/project/.this-run", UV_FIND_LINKS = "/project/.this-run", WH_PLUGINS_REQUIRED = "1", WH_SNITUN_REFERENCE_REQUIRED = "1" }
 
 [tool.cibuildwheel.macos]
-environment = { PIP_FIND_LINKS = "$GITHUB_WORKSPACE/.this-run", UV_FIND_LINKS = "$GITHUB_WORKSPACE/.this-run", WH_PLUGINS_REQUIRED = "1", MACOSX_DEPLOYMENT_TARGET = "11.0" }
+environment = { PIP_FIND_LINKS = "$GITHUB_WORKSPACE/.this-run", UV_FIND_LINKS = "$GITHUB_WORKSPACE/.this-run", WH_PLUGINS_REQUIRED = "1", WH_SNITUN_REFERENCE_REQUIRED = "1", MACOSX_DEPLOYMENT_TARGET = "11.0" }
