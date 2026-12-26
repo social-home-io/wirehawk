@@ -8,7 +8,7 @@ import sys
 import textwrap
 
 import pytest
-from wirehawk.web import Application, AsyncRequest, Response
+from wirehawk.web import Application, AsyncRequest, AsyncServer, ListenConfig, Response, ServerConfig, SyncServer
 
 pytestmark = pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
 
@@ -375,3 +375,209 @@ def test_tls_key_log_is_closed_per_process(serve, pki, tmp_path):
             srv.url(host="localhost") + "/",
         )
         check(proc)
+
+
+SERVER_PRELUDE = """
+import asyncio, contextlib, http.client, tempfile, threading
+from wirehawk.web import (
+    Application, AsyncServer, ExecutionConfig, ExecutionMode, ListenConfig, Response, ServerConfig, SyncServer,
+    UnixListenConfig,
+)
+
+MODE = ExecutionMode[URL]
+PATH = os.path.join(tempfile.mkdtemp(), "a.sock")
+hooks = []  # the processes whose shutdown hooks ran
+app = Application()
+app.on_shutdown.append(lambda _app: hooks.append(os.getpid()))
+if MODE is ExecutionMode.THREADED:
+    @app.get("/")
+    def index(request):
+        return Response(text="ok")
+else:
+    @app.get("/")
+    async def index(request):
+        return Response(text="ok")
+config = ServerConfig(listen=[ListenConfig(host="127.0.0.1", port=0)], execution=ExecutionConfig(mode=MODE))
+
+def get(port):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        conn.request("GET", "/")
+        return conn.getresponse().read()
+    finally:
+        conn.close()
+
+class Load:
+    # Requests all the time: the I/O threads are inside their locks at many a fork.
+    def __init__(self, port):
+        self.over = threading.Event()
+        self.threads = [threading.Thread(target=self.run, args=(port,), daemon=True) for _ in range(2)]
+        for thread in self.threads:
+            thread.start()
+
+    def run(self, port):
+        while not self.over.is_set():
+            assert get(port) == b"ok"
+
+    def stop(self):
+        self.over.set()
+        for thread in self.threads:
+            thread.join(30)
+
+class Stopping:
+    def __init__(self, server):
+        self.close = server.stop
+
+def not_running(server):
+    assert not server.running
+    assert server.addresses == [] and server.unix_listeners == () and server.connection_count == 0
+"""
+
+
+@pytest.mark.parametrize("mode", ["AUTO", "THREADED"])
+def test_fork_child_of_a_running_sync_server(mode: str) -> None:
+    """In the child the parent's server is not running: stopping it returns at once, and nothing of it ends."""
+    proc = run_script(
+        SERVER_PRELUDE
+        + textwrap.dedent(
+            """
+            server = SyncServer(app, config)
+            server.start()
+            unix = server.start_unix_listener(UnixListenConfig(path=PATH))
+            port = server.addresses[0].port
+            load = Load(port)
+
+            def stops():
+                not_running(server)
+                server.stop_unix_listener(unix)
+                server.stop()
+                assert os.path.exists(PATH) and hooks == []
+
+            def leaves():
+                with contextlib.suppress(SystemExit), contextlib.closing(Stopping(server)):
+                    sys.exit(0)  # out of a `with` block or a fixture that stops the server
+
+            def serves_itself():
+                own = SyncServer(app, config)
+                own.start()
+                try:
+                    assert get(own.addresses[0].port) == b"ok"
+                finally:
+                    own.stop()
+                assert hooks == [os.getpid()]
+
+            for _ in range(8):
+                for child in (stops, leaves, serves_itself):
+                    in_child(child)
+            load.stop()
+            assert server.running and get(port) == b"ok" and server.unix_listeners == (unix,)
+            server.stop()
+            assert hooks == [os.getpid()] and not os.path.exists(PATH)
+            print("done")
+            """
+        ),
+        mode,
+    )
+    check(proc)
+
+
+@pytest.mark.parametrize("mode", ["AUTO", "THREADED"])
+def test_fork_child_of_a_running_async_server(mode: str) -> None:
+    """The same for the async form. The child leaves the parent's event loop alone and runs its own."""
+    proc = run_script(
+        SERVER_PRELUDE
+        + textwrap.dedent(
+            """
+            async def stops(server, unix):
+                not_running(server)
+                await server.stop_unix_listener(unix)
+                await server.stop()
+                assert os.path.exists(PATH) and hooks == []
+
+            async def serves_itself(server, unix):
+                own = AsyncServer(app, config)
+                await own.start()
+                try:
+                    assert await asyncio.to_thread(get, own.addresses[0].port) == b"ok"
+                finally:
+                    await own.stop()
+                assert hooks == [os.getpid()]
+
+            def fork(child, *args):
+                pid = os.fork()
+                if pid == 0:
+                    code = 1
+                    try:
+                        asyncio.run(asyncio.wait_for(child(*args), 20))
+                        code = 0
+                    except BaseException as exc:
+                        print("child failed:", repr(exc), flush=True)
+                    finally:
+                        # Not through the frames of the parent's event loop: asyncio would end that for both.
+                        sys.stdout.flush()
+                        os._exit(code)
+                return pid
+
+            def wait(pid):
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    done, status = os.waitpid(pid, os.WNOHANG)
+                    if done:
+                        return os.waitstatus_to_exitcode(status)
+                    time.sleep(0.01)
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+                return "hung"
+
+            async def main():
+                server = AsyncServer(app, config)
+                await server.start()
+                unix = await server.start_unix_listener(UnixListenConfig(path=PATH))
+                port = server.addresses[0].port
+                load = Load(port)
+                for _ in range(8):
+                    for child in (stops, serves_itself):
+                        pid = fork(child, server, unix)
+                        assert await asyncio.to_thread(wait, pid) == 0
+                await asyncio.to_thread(load.stop)
+                assert server.running and await asyncio.to_thread(get, port) == b"ok"
+                assert server.unix_listeners == (unix,)
+                await server.stop()
+                assert hooks == [os.getpid()] and not os.path.exists(PATH)
+
+            asyncio.run(asyncio.wait_for(main(), 50))
+            print("done")
+            """
+        ),
+        mode,
+    )
+    check(proc)
+
+
+def _local() -> ServerConfig:
+    return ServerConfig(listen=[ListenConfig(host="127.0.0.1", port=0)])
+
+
+def test_what_a_fork_child_does_to_a_sync_server_leaves_it_usable() -> None:
+    """In this process, on a server that does not run: the same reset, and a start after it."""
+    server = SyncServer(make_app(), _local())
+    server._after_fork()
+    assert not server.running
+    server.stop()
+    server.start()
+    try:
+        assert server.running and server.addresses
+    finally:
+        server.stop()
+
+
+async def test_what_a_fork_child_does_to_an_async_server_leaves_it_usable() -> None:
+    server = AsyncServer(make_app(), _local())
+    server._after_fork()
+    assert not server.running
+    await server.stop()
+    await server.start()
+    try:
+        assert server.running and server.addresses
+    finally:
+        await server.stop()

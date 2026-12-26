@@ -15,6 +15,7 @@ import socket
 import sys
 import threading
 import time
+import weakref
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
@@ -23,7 +24,7 @@ from typing import TYPE_CHECKING, Any
 
 from wirehawk import BindError, _core
 from wirehawk._runtime.bridge import LoopBridge
-from wirehawk._runtime.engine import EngineProvider
+from wirehawk._runtime.engine import EngineProvider, abandon_after_fork, on_fork_child
 from wirehawk.exceptions import ConnectionClosedError
 from wirehawk.http import Address
 
@@ -68,6 +69,16 @@ def _listen_addresses(host: str, *, ipv6_only: bool) -> list[str]:
         # The resolver's own codes (EAI_*) are no errno values and share numbers with them.
         raise BindError(errno.EADDRNOTAVAIL, f"cannot resolve listen host {host}: {exc}") from exc
     return [str(sockaddr[0]) for *_, sockaddr in found]
+
+
+#: Live servers, reset in a fork() child (see Server._after_fork).
+_servers: weakref.WeakSet[Server] = weakref.WeakSet()
+
+
+@on_fork_child
+def _reset_servers_after_fork() -> None:
+    for server in list(_servers):
+        server._after_fork()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -151,6 +162,40 @@ class Server:
         #: The event loops whose threads serve adopted streams, each with the native server it serves them for
         #: and what makes it one of that server's I/O threads. Under _listeners_lock.
         self._stream_loops: dict[asyncio.AbstractEventLoop, tuple[_core.Server, _core.StreamLoop]] = {}
+        _servers.add(self)
+
+    def _after_fork(self) -> None:
+        """In a ``fork()`` child: the server runs in the parent, not here.
+
+        Its I/O threads, its loop thread and its workers do not exist in the
+        child, and their locks may have been held at the moment of the fork.
+        So nothing of it is stopped, closed or destroyed here: it is not
+        running (``stop()`` returns at once and runs no hook), and the
+        listeners, their sockets and their files stay the parent's.
+        """
+        abandon_after_fork(
+            self._native,
+            self._bridge,
+            self._executor,
+            self._workers,
+            self._dispatcher,
+            self._loop_thread,
+            self._stop_event,
+            self._listeners,
+            self._stream_loops,
+        )
+        self._native = self._bridge = self._executor = self._workers = self._dispatcher = None
+        self._loop_thread = self._stop_event = self._stop_loop = None
+        self._stop_requested = self._starting = self._stopping = False
+        self._lifecycle_thread = self._lifecycle_task = None
+        self._tls_lock = threading.Lock()
+        self._tls_reload_pending = self._tls_reload_queued = False
+        self._listeners, self._listeners_lock, self._stream_loops = {}, threading.Lock(), {}
+        self.addresses = []
+        router = self.app.router
+        router._lock = threading.Lock()  # a thread of the parent may have held it
+        if router._check == self._check_routes:
+            router._check = None
 
     def _running(self, kind: ListenerKind) -> tuple[Listener, ...]:
         with self._listeners_lock:
@@ -859,6 +904,10 @@ class AsyncServer(Server):
         self._lock: asyncio.Lock | None = None
         self._lock_loop: asyncio.AbstractEventLoop | None = None
 
+    def _after_fork(self) -> None:
+        super()._after_fork()
+        self._lock = self._lock_loop = None
+
     @contextlib.asynccontextmanager
     async def _lifecycle(self) -> AsyncIterator[None]:
         loop = asyncio.get_running_loop()
@@ -1194,6 +1243,12 @@ class SyncServer(Server):
         self._run_wake: Callable[[], None] | None = None
         #: While run() forks workers: their supervisor (set in the supervisor process and in the workers).
         self._supervisor: WorkerSupervisor | None = None
+
+    def _after_fork(self) -> None:
+        super()._after_fork()
+        self._lock = threading.Lock()  # another thread may have held it
+        abandon_after_fork(self._run_stopped, self._run_wake)
+        self._run_stopped = self._run_wake = None
 
     @contextlib.contextmanager
     def _lifecycle(self) -> Iterator[None]:

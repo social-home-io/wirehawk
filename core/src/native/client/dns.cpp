@@ -483,13 +483,13 @@ std::shared_ptr<DnsResolver> DnsResolver::create(IoThread& io, DnsOptions opts) 
 }
 
 DnsResolver::DnsResolver(IoThread& io, DnsOptions opts)
-    : io_(io), opts_(std::move(opts)), pid_(static_cast<long>(::getpid())) {
+    : io_(io), opts_(std::move(opts)) {
   config_error_ = validate_dns_options(opts_);
   if (!config_error_) servers_csv(opts_, servers_csv_);
 }
 
 DnsResolver::~DnsResolver() {
-  if (static_cast<long>(::getpid()) != pid_) {
+  if (io_.inherited()) {
     // fork() child: the I/O thread does not exist here and a parent thread
     // may have held its locks (or the reactor's) at fork(). Leak everything,
     // as the rest of the core does (Engine::inherited).

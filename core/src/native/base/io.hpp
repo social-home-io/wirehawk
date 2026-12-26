@@ -25,6 +25,20 @@ namespace wh {
 // one IoThread, so protocol state needs no locking.
 class Timer;
 
+// Counts the fork() children this process descends from since the first
+// IoThread was made: what was set up under another value belongs to a parent,
+// whose threads do not exist here and whose locks one of them may have held
+// at the moment of the fork. Written only inside fork(), in the child, by a
+// pthread_atfork handler: every fork() of the C library counts, whoever calls
+// it, and a pid that is used again deceives nobody. A child that is made
+// without fork() (a raw clone) is not counted.
+namespace detail {
+extern std::atomic<unsigned> fork_generation;
+// The generation, after making sure that forks are counted from now on.
+unsigned watched_fork_generation() noexcept;
+}  // namespace detail
+inline unsigned fork_generation() noexcept { return detail::fork_generation.load(std::memory_order_relaxed); }
+
 class IoThread {
  public:
   IoThread();
@@ -47,12 +61,18 @@ class IoThread {
   // thread is busy are coalesced into a single wakeup. If it throws (out of
   // memory), `fn` is gone and never runs; later submissions are not affected.
   // A manual loop that stop() has emptied destroys `fn` here, unrun.
+  // In a fork() child of the process that made the loop, both this and
+  // try_submit() take `fn` and leak it, before any lock: nothing runs it
+  // here, and what it holds (a listener, a socket) is the parent's to end.
+  // It counts as accepted: a refusal would make the caller end it here.
   void submit(std::function<void()> fn);
   // submit(), unless the loop was told to stop: then `fn` is destroyed here,
   // unrun, and the result is false. For a task that owns the engine (in the
   // queue of a stopped loop it would keep it alive) or that somebody waits for.
   // Throws like submit().
   bool try_submit(std::function<void()> fn);
+  // In a fork() child of the process that made the loop: see submit().
+  bool inherited() const noexcept { return fork_ != fork_generation(); }
   // Relaxed is enough: only the I/O thread itself can observe its own id
   // (any other thread sees the default id or the I/O thread's, never its own).
   // A manual loop: between enter() and leave(), on the thread that entered.
@@ -142,7 +162,9 @@ class IoThread {
   void run_timers();   // inside pump(): those that are due
   void drop_timers();  // destroys every handler that waits, uncalled
   bool timers_due() const noexcept;
+  static void leak(std::function<void()>& fn);
 
+  const unsigned fork_ = detail::watched_fork_generation();  // first: before anything a child must not touch
   asio::io_context ctx_;
   asio::executor_work_guard<asio::io_context::executor_type> guard_;
   std::thread thread_;
@@ -249,9 +271,8 @@ class Engine : public std::enable_shared_from_this<Engine> {
   // next() and at(). It lives as long as the engine, because what was served
   // on it refers to it for as long as anything holds on to that.
   IoThread& add_manual(IoThread::Wake wake);
-  // Counts the fork() children this process descends from since the library
-  // was loaded: what was set up under another value belongs to a parent.
-  static unsigned fork_generation() noexcept;
+  // wh::fork_generation().
+  static unsigned fork_generation() noexcept { return wh::fork_generation(); }
   size_t size() const noexcept { return threads_.size(); }
   // Stop the loops, join the threads and drop queued tasks. Idempotent.
   void stop();
@@ -279,17 +300,14 @@ class Engine : public std::enable_shared_from_this<Engine> {
   // its I/O threads do not exist here. Such an engine is never stopped,
   // joined or destroyed (stop()/halt() are no-ops, the last reference
   // leaks it): its locks may have been held by a parent thread.
-  bool inherited() const noexcept;
-  // Call in the child right after fork(): re-initialises process-wide
-  // native state whose locks a parent thread may have held.
-  static void after_fork_child() noexcept;
+  bool inherited() const noexcept { return fork_ != wh::fork_generation(); }
 
  private:
   std::vector<IoThread*> manual_loops() const;
   std::vector<std::unique_ptr<IoThread>> threads_;
   mutable std::mutex manual_mu_;
   std::vector<std::unique_ptr<IoThread>> manual_;  // under manual_mu_
-  const long pid_;
+  const unsigned fork_ = detail::watched_fork_generation();
   std::atomic<size_t> rr_{0};
   std::atomic<bool> stopped_{false};
   std::mutex teardown_mu_;  // serializes stop() / halt() (never taken on I/O threads)

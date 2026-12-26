@@ -1379,6 +1379,16 @@ Worker processes (`WorkersConfig.processes > 1`) are forked by
 running event loop cannot fork safely; `start()` and `serve_forever()` of
 either class serve in the current process.
 
+A process that calls `fork()` itself while a server runs (`multiprocessing`
+with the `fork` start method, `os.fork()`) keeps the server: in the child,
+that server is not running. `running` is false there, `stop()` and the
+`stop_..._listener()` methods return at once without running a hook, and the
+listeners, their sockets and their socket files stay the parent's. This holds
+for `SyncServer` and `AsyncServer` alike. The child can start a server of its
+own, also for the same application. In the child of a process with a running
+event loop, leave through `os._exit()` or start a new event loop; do not
+return into the parent's.
+
 (renewing-tls-certificates)=
 ### Renewing TLS certificates
 

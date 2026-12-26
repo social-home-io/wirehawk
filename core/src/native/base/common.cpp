@@ -55,7 +55,8 @@ std::string printable(std::string_view s, size_t max) {
 
 namespace {
 struct DateCache {
-  std::mutex mu;
+  // Replaced, not written to, in a fork() child (reset_date_cache_after_fork()).
+  std::atomic<std::mutex*> mu{new std::mutex};
   std::atomic<std::time_t> stamp{0};
   char buf[2][32] = {};
   std::atomic<int> current{0};
@@ -64,13 +65,13 @@ DateCache g_date;
 }  // namespace
 
 void reset_date_cache_after_fork() noexcept {
-  new (&g_date.mu) std::mutex;  // the old one may be locked: leaked, never destroyed
+  g_date.mu.store(new std::mutex);  // the old one may be locked: leaked, never destroyed
 }
 
 std::string_view http_date_now() {
   std::time_t now = std::time(nullptr);
   if (g_date.stamp.load(std::memory_order_acquire) != now) {
-    std::lock_guard lk(g_date.mu);
+    std::lock_guard lk(*g_date.mu.load());
     if (g_date.stamp.load(std::memory_order_relaxed) != now) {
       int next = 1 - g_date.current.load(std::memory_order_relaxed);
       std::tm tm{};

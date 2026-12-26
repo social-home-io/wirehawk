@@ -668,18 +668,6 @@ Server::Server(std::shared_ptr<Engine> engine, ServerConfig cfg, RequestHandler 
     : core_(std::make_shared<ServerCore>(std::move(engine), std::move(cfg), std::move(handler))) {}
 
 Server::~Server() {
-  if (core_->engine->inherited()) {
-    // fork() child: the listeners belong to I/O threads that do not exist
-    // here. Their locks (the task queue's, the io_context's) may have been
-    // held by such a thread at fork(), so nothing is submitted and nothing
-    // of a listener is destroyed: they are leaked, as the engine is. The
-    // sockets and their files stay the parent's.
-    new std::vector<std::shared_ptr<TcpListener>>(std::move(listeners_));
-#if defined(ASIO_HAS_LOCAL_SOCKETS)
-    new std::vector<std::shared_ptr<UnixListener>>(std::move(unix_listeners_));
-#endif
-    return;
-  }
   // If the I/O thread is stopped, the sockets close with listeners_ instead.
   for (auto& l : listeners_) {
     auto lp = l;
@@ -703,6 +691,20 @@ Server::~Server() {
 namespace {
 // The machine doesn't have the address, or not its family.
 bool no_such_address(int err) { return err == EADDRNOTAVAIL || err == EAFNOSUPPORT; }
+
+// stop(), close_unix() and close_adopted() in a fork() child that was handed
+// the parent's server: there is nothing of it in this process to stop or to
+// close. No thread would run the tasks, and the locks of the listeners and
+// the connections may have been held by a thread of the parent at the moment
+// of the fork. `done` runs at once and nothing else is done; the listeners
+// and what they serve stay the parent's. The same holds for ~Server, through
+// IoThread::try_submit(): it takes the tasks that would close the listeners
+// and leaks them, and the listeners with them.
+bool inherited(const ServerCore& core, std::function<void()>& done) {
+  if (!core.engine->inherited()) return false;
+  if (auto f = std::exchange(done, {})) f();
+  return true;
+}
 }  // namespace
 
 // One address and port, for TCP and (HTTP/3) UDP.
@@ -845,6 +847,7 @@ Error Server::listen_unix(const UnixListenSpec& spec, uint32_t& id) {
 }
 
 bool Server::close_unix(uint32_t id, double grace, std::function<void()> done) {
+  if (inherited(*core_, done)) return false;
   std::shared_ptr<UnixListener> l;
   {
     std::lock_guard lk(listeners_mu_);
@@ -958,6 +961,7 @@ Adopted Server::adopt_memory(uint32_t id, const asio::ip::address& peer, std::un
 }
 
 bool Server::close_adopted(uint32_t id, double grace, std::function<void()> done) {
+  if (inherited(*core_, done)) return false;
   std::shared_ptr<AdoptedListener> l;
   {
     std::lock_guard lk(listeners_mu_);
@@ -1007,6 +1011,7 @@ Error Server::set_tls(const std::vector<ListenerTls>& contexts,
 }
 
 void Server::stop(double grace, std::function<void()> done) {
+  if (inherited(*core_, done)) return;
   if (stopped_.exchange(true)) {
     if (done) done();
     return;
