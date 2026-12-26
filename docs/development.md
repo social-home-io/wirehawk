@@ -21,6 +21,20 @@ its build refuses `-e` (`plugin_connector/README.md` says why).
 Without the plugin its tests (`plugin_connector/snitun/tests`) are skipped. CI
 sets `WH_PLUGINS_REQUIRED=1`, which turns the skip into a failure.
 
+Most of the plugin's tests run the connector against the reference SniTun
+server, started as a separate process. Install it with
+`pip install -r plugin_connector/snitun/tests/requirements.txt`; without it
+those tests are skipped, and CI sets `WH_SNITUN_REFERENCE_REQUIRED=1` so that
+they fail instead. The connector's native tests need neither Python nor a
+server and are built on their own for the sanitizers:
+
+```bash
+cmake -S plugin_connector/snitun/tests/native -B build/snitun-asan -G Ninja -DWH_SNITUN_SANITIZE=address
+cmake --build build/snitun-asan && build/snitun-asan/test_tunnel
+```
+
+`-DWH_SNITUN_SANITIZE=thread` builds them with ThreadSanitizer.
+
 The full suite runs on four workers in the command above and in the regular CI jobs.
 Omit `-n 4` for a serial run when debugging or running a few tests. Each test
 has a 10-second timeout including fixture setup and teardown. The sanitizer
@@ -118,7 +132,7 @@ Before pushing, run what the CI lint job runs:
 
 ```bash
 ruff check . && ruff format --check .
-mypy -p wirehawk.client -p wirehawk.web -p wirehawk.http -p wirehawk.tls -p wirehawk.websocket -p wirehawk.testing -p wirehawk.plugins
+mypy -p wirehawk.client -p wirehawk.web -p wirehawk.http -p wirehawk.tls -p wirehawk.websocket -p wirehawk.testing -p wirehawk.plugins -p wirehawk.plugins.snitun
 mypy tests/typing                       # typing checks of the public API (expected errors are type: ignore'd)
 python scripts/check_version.py
 python scripts/sync_readme.py --check   # meta/README.md is generated: edit README.md, then run it without --check

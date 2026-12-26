@@ -37,7 +37,7 @@ jobs:
       - run: ruff check .
       - run: ruff format --check .
       - name: mypy
-        run: mypy -p wirehawk.client -p wirehawk.web -p wirehawk.http -p wirehawk.tls -p wirehawk.websocket -p wirehawk.testing -p wirehawk.plugins
+        run: mypy -p wirehawk.client -p wirehawk.web -p wirehawk.http -p wirehawk.tls -p wirehawk.websocket -p wirehawk.testing -p wirehawk.plugins -p wirehawk.plugins.snitun
       - name: mypy (typing checks of the public API)
         run: mypy tests/typing
 
@@ -218,13 +218,21 @@ jobs:
       # loop above ran the same cases against wirehawk's own host (test_connector_negotiate).
       - name: Connector interface
         run: ctest --test-dir core/build/asan -R connector_abi --output-on-failure
+      # The SniTun connector and its protocol against a host in memory. Its tests on a real server
+      # (plugin_connector/snitun/tests/*.py) run in the test jobs, without the sanitizers.
+      - name: SniTun connector, native tests
+        timeout-minutes: 10
+        run: |
+          cmake -S plugin_connector/snitun/tests/native -B build/snitun-asan -G Ninja -DWH_SNITUN_SANITIZE=address
+          cmake --build build/snitun-asan -j4
+          timeout -k 10 300 build/snitun-asan/test_tunnel
       - name: Python tests under ASan
         env:
           ASAN_OPTIONS: detect_leaks=0
           PYTHONMALLOC: malloc
         run: |
           ln -sf "$PWD"/core/build/asan/_core*.so core/python/wirehawk/
-          # No connector plugin here: it isn't built with the sanitizers, and its tests skip.
+          # No connector plugin here: its module isn't built with the sanitizers, and its Python tests skip.
           export PYTHONPATH="$PWD/core/python:$PWD/client:$PWD/server:$PWD/pytest-plugin"
           export LD_PRELOAD="$(gcc -print-file-name=libasan.so) $(gcc -print-file-name=libubsan.so)"
           python -m pytest -q
@@ -270,6 +278,12 @@ jobs:
               exit "$rc"
             fi
           done
+      - name: SniTun connector, native tests
+        timeout-minutes: 10
+        run: |
+          cmake -S plugin_connector/snitun/tests/native -B build/snitun-tsan -G Ninja -DWH_SNITUN_SANITIZE=thread
+          cmake --build build/snitun-tsan -j4
+          timeout -k 10 300 build/snitun-tsan/test_tunnel
 
   fuzz-smoke:
     name: fuzz smoke

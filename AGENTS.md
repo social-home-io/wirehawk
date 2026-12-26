@@ -206,7 +206,7 @@ Run what CI runs (`.github/workflows/ci.yml`):
 
 ```bash
 ruff check . && ruff format --check .
-mypy -p wirehawk.client -p wirehawk.web -p wirehawk.http -p wirehawk.tls -p wirehawk.websocket -p wirehawk.testing -p wirehawk.plugins
+mypy -p wirehawk.client -p wirehawk.web -p wirehawk.http -p wirehawk.tls -p wirehawk.websocket -p wirehawk.testing -p wirehawk.plugins -p wirehawk.plugins.snitun
 mypy tests/typing
 python scripts/check_version.py
 python scripts/sync_readme.py --check
