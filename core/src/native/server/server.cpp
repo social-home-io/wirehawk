@@ -33,6 +33,12 @@ constexpr std::string_view kH2Preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 // --------------------------------------------------------------- ServerCore
 ListenerHold::~ListenerHold() { core->release(*this); }
 
+ServerCore::Group* ServerCore::find(uint32_t which) {
+  if (!which) return &server_;
+  auto it = groups_.find(which);
+  return it == groups_.end() ? nullptr : &it->second;
+}
+
 bool ServerCore::add(const std::shared_ptr<ServerConnection>& c, ConnectionSlots slots, bool always) {
   // Let go of only after the lock, and after `c` counts for its listener: the
   // listener is never idle in between.
@@ -41,13 +47,17 @@ bool ServerCore::add(const std::shared_ptr<ServerConnection>& c, ConnectionSlots
   // stop() sets `draining` before broadcast() takes this lock for its
   // snapshot: seeing it false here means the snapshot will include `c`.
   if (draining.load() && !always) return false;
+  const bool manual = c->io->manual();
   if (c->listener) {
     auto it = groups_.find(c->listener);
-    if (it == groups_.end() || it->second.draining) return false;  // close_unix() ran since the accept
+    if (it == groups_.end() || it->second.drain) return false;  // close_unix() ran since the accept
     ++it->second.count;
+    if (manual) ++it->second.manual_count;
   }
   c->id = next_id_.fetch_add(1, std::memory_order_relaxed);
-  conns_.emplace(c->id, Entry{c, std::move(slots), c->listener});
+  ++server_.count;
+  if (manual) ++server_.manual_count;
+  conns_.emplace(c->id, Entry{c, std::move(slots), c->listener, manual});
   return true;
 }
 
@@ -61,22 +71,26 @@ void ServerCore::replace(uint64_t id, const std::shared_ptr<ServerConnection>& c
 }
 
 void ServerCore::remove(uint64_t id) {
-  std::function<void()> cb, listener_cb;
+  Ended ended;
   {
     std::lock_guard lk(mu_);
     auto it = conns_.find(id);
     if (it == conns_.end()) return;
     const uint32_t listener = it->second.listener;
+    const bool manual = it->second.manual;
     conns_.erase(it);
-    if (listener) {
-      // Gone already if the listener's grace period ended before the connection did.
-      auto g = groups_.find(listener);
-      if (g != groups_.end() && --g->second.count == 0 && g->second.idle()) listener_cb = g->second.on_idle;
+    --server_.count;
+    if (manual) --server_.manual_count;
+    bool drains = server_.drain != nullptr;
+    // Gone already if the listener's drain was complete before the connection ended.
+    if (Group* g = listener ? find(listener) : nullptr) {
+      --g->count;
+      if (manual) --g->manual_count;
+      drains = drains || g->drain != nullptr;
     }
-    if (conns_.empty() && draining.load()) cb = on_idle_;
+    if (drains) settle(listener, ended);
   }
-  if (listener_cb) listener_cb();
-  if (cb) cb();
+  finish(ended);
 }
 
 void ServerCore::forsake(const IoThread& loop) {
@@ -94,41 +108,339 @@ void ServerCore::forsake(const IoThread& loop) {
 
 size_t ServerCore::connection_count(uint32_t listener) {
   std::lock_guard lk(mu_);
-  if (!listener) return conns_.size();
-  auto it = groups_.find(listener);
-  return it == groups_.end() ? 0 : it->second.count;
+  const Group* g = find(listener);
+  return g ? g->count : 0;
 }
 
-bool ServerCore::idle(uint32_t listener) {
+bool ServerCore::open_listener(uint32_t listener, ListenerKind kind, std::shared_ptr<TlsContext> tls,
+                               std::shared_ptr<const void> tag) {
   std::lock_guard lk(mu_);
-  if (!listener) return conns_.empty();
-  auto it = groups_.find(listener);
-  return it == groups_.end() || it->second.idle();
+  // A listener that came now would have no part in the server's drain.
+  if (refuses()) return false;  // also once the server's drain has begun or is done: it began with this
+  Group& g = groups_.try_emplace(listener).first->second;
+  g.kind = kind;
+  if (kind == ListenerKind::adopted) g.tls = std::make_shared<TlsSlot>(std::move(tls));
+  g.tag = std::move(tag);
+  return true;
 }
 
-void ServerCore::set_idle_callback(std::function<void()> cb, uint32_t listener) {
-  std::lock_guard lk(mu_);
-  if (!listener) {
-    on_idle_.swap(cb);
-  } else if (auto it = groups_.find(listener); it != groups_.end()) {
-    it->second.on_idle.swap(cb);
-  }
-}
-
-void ServerCore::open_listener(uint32_t listener) {
-  std::lock_guard lk(mu_);
-  groups_.try_emplace(listener);
-}
-
-void ServerCore::drain_listener(uint32_t listener) {
-  std::vector<std::shared_ptr<Transport>> sniffing;
+std::optional<bool> ServerCore::ends_tls(uint32_t listener) {
+  std::shared_ptr<TlsSlot> slot;
   {
     std::lock_guard lk(mu_);
     auto it = groups_.find(listener);
-    if (it == groups_.end()) return;
-    it->second.draining = true;
-    for (auto& [key, weak] : it->second.pending)
-      if (auto t = weak.lock()) sniffing.push_back(std::move(t));
+    if (it == groups_.end() || it->second.kind != ListenerKind::adopted || it->second.drain) return std::nullopt;
+    slot = it->second.tls;
+  }
+  return slot->get() != nullptr;
+}
+
+void ServerCore::set_tls(uint32_t listener, std::shared_ptr<TlsContext> tls) {
+  std::shared_ptr<TlsSlot> slot;
+  {
+    std::lock_guard lk(mu_);
+    auto it = groups_.find(listener);
+    if (it == groups_.end() || it->second.kind != ListenerKind::adopted || it->second.drain) return;
+    slot = it->second.tls;
+  }
+  // Without the lock: the context that goes may be the application's last reference to it.
+  if (!tls == !slot->get()) slot->set(std::move(tls));
+}
+
+size_t ServerCore::listener_count() {
+  std::lock_guard lk(mu_);
+  return groups_.size();
+}
+
+std::shared_ptr<ListenerHold> ServerCore::new_hold(uint32_t listener) {
+  return std::make_shared<ListenerHold>(shared_from_this(), listener, next_id_.fetch_add(1, std::memory_order_relaxed));
+}
+
+void ServerCore::keep(Group& group, const ListenerHold& hold, std::shared_ptr<const ListenerOwner> owner) {
+  const bool owned = owner != nullptr;
+  group.pending.emplace(hold.key, Held{{}, std::move(owner)});
+  if (owned) ++group.owners;  // after it: counted only if it is kept
+}
+
+// In these, a hold that is refused goes after the lock: release() takes it.
+std::shared_ptr<ListenerHold> ServerCore::hold(uint32_t listener) {
+  auto h = new_hold(listener);
+  std::lock_guard lk(mu_);
+  auto it = groups_.find(listener);
+  if (it == groups_.end() || it->second.drain) return nullptr;
+  keep(it->second, *h, nullptr);
+  return h;
+}
+
+std::shared_ptr<ListenerHold> ServerCore::closing(uint32_t listener) {
+  if (engine->inherited()) return nullptr;
+  static const auto nobody = std::make_shared<const ListenerOwner>();  // waited for like an owner, and told nothing
+  auto h = new_hold(listener);
+  std::lock_guard lk(mu_);
+  Group* g = find(listener);
+  if (!g || over_) return nullptr;
+  keep(*g, *h, nobody);
+  return h;
+}
+
+// From the moment the halt begins: a drain that began while halt() still waited for a thread would
+// wait for a thread to say that it stopped, and after a halt none does.
+bool ServerCore::quiet() const { return engine->inherited() || engine->halting(); }
+
+bool ServerCore::told_to_stop() const {
+  for (size_t i = 0; i < engine->size(); ++i)
+    if (!engine->at(i).stopped()) return false;
+  return true;
+}
+
+Owned ServerCore::own(uint32_t listener, ListenerOwner owner, std::shared_ptr<ListenerHold>& out) {
+  out.reset();
+  const bool quiet = this->quiet();
+  if (!quiet) park();  // an engine that stops tells the owner, drain or not
+  auto shared = std::make_shared<const ListenerOwner>(std::move(owner));
+  auto h = new_hold(listener);
+  // Decided under the lock that the calls to owners are collected under: one that is refused is in no such list.
+  std::lock_guard lk(mu_);
+  if (refuses()) return Owned::stopped;
+  if (quiet || over_ || told_to_stop()) return Owned::engine_stopped;  // nobody new while it stops
+  auto it = groups_.find(listener);
+  if (it == groups_.end() || it->second.drain) return Owned::closed;
+  keep(it->second, *h, std::move(shared));
+  out = std::move(h);
+  return Owned::taken;
+}
+
+bool ServerCore::watch(const ListenerHold& hold, const std::shared_ptr<Transport>& t) {
+  std::lock_guard lk(mu_);
+  auto it = groups_.find(hold.listener);
+  if (it == groups_.end() || it->second.drain) return false;
+  auto p = it->second.pending.find(hold.key);
+  if (p == it->second.pending.end()) return false;
+  p->second.transport = t;
+  return true;
+}
+
+void ServerCore::release(const ListenerHold& hold) {
+  Ended ended;
+  Held gone;  // an owner's callbacks are destroyed after the lock
+  {
+    std::lock_guard lk(mu_);
+    Group* g = find(hold.listener);
+    if (!g) return;
+    auto p = g->pending.find(hold.key);
+    if (p == g->pending.end()) return;
+    if (p->second.owner) --g->owners;
+    gone = std::move(p->second);
+    g->pending.erase(p);
+    if (g->drain) settle(hold.listener, ended);
+  }
+  finish(ended);
+}
+
+// ---------------------------------------------------------------- admission
+Adopted ServerCore::admit(uint32_t listener, const asio::ip::address& peer, Admission& admission) {
+  auto h = new_hold(listener);
+  {
+    std::lock_guard lk(mu_);
+    if (refuses()) return Adopted::stopped;  // the answer for all listeners
+    auto it = groups_.find(listener);
+    if (it == groups_.end() || it->second.kind != ListenerKind::adopted) return Adopted::no_listener;
+    if (it->second.drain) return Adopted::draining;
+    // Held until the connection is registered or closed, as for a Unix listener's.
+    keep(it->second, *h, nullptr);
+    admission.tls = it->second.tls->get();
+    admission.tag = it->second.tag;
+  }
+  admission.slots.pending = std::move(h);
+  // The limits of an accepted connection, taken now for the same reason
+  // (TcpListener::admit). No address: nothing to count the client by.
+  if (unmapped(peer).is_unspecified()) return Adopted::address;
+  if (clients->enabled() && !clients->acquire(peer, admission.slots.client)) return Adopted::client_limit;
+  if (!connections->acquire(admission.slots.total)) return Adopted::connection_limit;
+  return Adopted::taken;
+}
+
+Adopted ServerCore::adopt(uint32_t listener, int fd, const tcp::endpoint& peer) {
+  Admission a;
+  const Adopted admitted = admit(listener, peer.address(), a);
+  if (!took_descriptor(admitted)) return admitted;
+  // The descriptor is the server's from here on, wherever it ends: closed here
+  // if the connection is refused, or if the target thread never runs the task
+  // or is refused it. (Out of memory for this: thrown on, and nothing was taken.)
+  auto owned = std::make_shared<Fd>(fd);
+  if (admitted != Adopted::taken) return admitted;
+  try {
+    IoThread* target = &engine->next();
+    if (!target->try_submit([core = shared_from_this(), listener, target, owned, peer, a = std::move(a)]() mutable {
+          core->serve_fd(*target, owned->release(), {ListenerKind::adopted, listener, std::move(a.tag)}, peer,
+                         std::move(a.tls), std::move(a.slots));
+        }))
+      return Adopted::loop_stopped;
+  }
+  WH_RETHROW_FORCED_UNWIND
+  catch (...) {  // out of memory: this connection is lost, as an accepted one would be
+    return Adopted::loop_stopped;
+  }
+  return Adopted::taken;
+}
+
+Adopted ServerCore::adopt_memory(uint32_t listener, const tcp::endpoint& peer,
+                                 std::unique_ptr<MemoryTransport::Peer> app, IoThread* io,
+                                 std::shared_ptr<MemoryTransport>& out, CountedSlots* counted) {
+  out.reset();
+  Admission a;
+  const Adopted admitted = admit(listener, peer.address(), a);
+  if (admitted != Adopted::taken) return admitted;
+  IoThread& target = io ? *io : engine->next();
+  auto t = std::make_shared<MemoryTransport>(target, peer, std::move(a.tls), std::move(app));
+  t->set_listener({ListenerKind::adopted, listener, std::move(a.tag)});
+  const CountedSlots places{a.slots.total, a.slots.client};
+  // Refused by a loop that stopped, or was told to: no connection.
+  if (!t->watch_loop() || !target.try_submit([core = shared_from_this(), t, slots = std::move(a.slots)]() mutable {
+        core->serve_memory(std::move(t), std::move(slots));
+      }))
+    return Adopted::loop_stopped;
+  out = std::move(t);
+  if (counted) *counted = places;
+  return Adopted::taken;
+}
+
+// ------------------------------------------------------------------- drains
+bool ServerCore::complete(const Group& group) const {
+  const Drain* d = group.drain.get();
+  if (!d) return false;
+  if (over_) return true;
+  if (&group == &server_ && !groups_.empty()) return false;  // each of them is part of it
+  if (!d->forced) return group.count == 0 && group.pending.empty();
+  return group.owners == 0 && (d->abandoned || group.count == group.manual_count);
+}
+
+void ServerCore::settle(uint32_t which, Ended& ended, bool every) {
+  auto end = [&](Drain& d) {
+    for (auto& w : d.waiters) ended.waiters.push_back(std::move(w));
+    for (size_t i = 0; i < d.timers.size(); ++i)
+      if (d.timers[i]) ended.timers.emplace_back(i, std::move(d.timers[i]));
+  };
+  // Nothing is kept of a closed listener: its id is never used again.
+  auto one = [&](Groups::iterator it) {
+    if (!complete(it->second)) return;
+    end(*it->second.drain);
+    it->second.drain.reset();
+    ended.groups.push_back(groups_.extract(it));
+  };
+  if (every) {
+    for (auto it = groups_.begin(); it != groups_.end();) one(it++);
+  } else if (which) {
+    if (auto it = groups_.find(which); it != groups_.end()) one(it);
+  }
+  if (complete(server_)) {
+    end(*server_.drain);
+    server_.drain.reset();
+    stop_done_ = true;
+  }
+}
+
+void ServerCore::finish(Ended& ended) {
+  // A timer is its thread's: cancelled there, or gone with a stopped one.
+  for (auto& [thread, timer] : ended.timers) engine->at(thread).try_submit([timer = timer] { timer->cancel(); });
+  ended.timers.clear();
+  for (auto& done : ended.waiters) done();  // last: what it wakes up may destroy the server
+}
+
+void ServerCore::force_owners(Group& group, Owners& owners) {
+  for (auto& [key, held] : group.pending)
+    if (held.owner && !std::exchange(held.forced, true)) owners.push_back(held.owner);
+}
+
+void ServerCore::park() {
+  bool stopped = false;
+  {
+    // Not std::call_once: parking allocates, and what was parked before an allocation failed must
+    // not stay parked beside what the next call parks.
+    std::lock_guard lk(park_mu_);
+    if (!parked_.empty()) return;
+    const size_t threads = engine->size();
+    std::vector<IoThread::Ticket> made;
+    running_.store(threads);
+    try {
+      made.reserve(threads);
+      for (size_t i = 0; i < threads; ++i) {
+        made.push_back(engine->at(i).park([weak = weak_from_this()] {
+          if (auto core = weak.lock()) core->thread_stopped();
+        }));
+        // Stopped before: counted here, and told below, outside the lock.
+        if (!made.back() && running_.fetch_sub(1) == 1) stopped = true;
+      }
+    } catch (...) {
+      for (auto& ticket : made) ticket.release();
+      throw;
+    }
+    parked_ = std::move(made);
+  }
+  if (stopped) give_up(stop_reason());
+}
+
+void ServerCore::thread_stopped() {
+  // Only the last one: what the others serve may still be in use while one runs.
+  if (running_.fetch_sub(1) == 1) give_up(stop_reason());
+}
+
+// A stop() of the engine that follows a halt drops what its threads kept, and is as silent as the halt.
+std::optional<Forced> ServerCore::stop_reason() const {
+  if (engine->halted()) return std::nullopt;
+  return Forced::engine_stopped;
+}
+
+bool ServerCore::drain(uint32_t listener, Clock::time_point deadline, std::function<void()> done,
+                       std::optional<ListenerKind> kind) {
+  // Nobody keeps a deadline and no owner is called where no thread will ever say that it stopped: in
+  // a fork() child, which has none of them and whose owners are the parent's, and from the moment
+  // a halt begins, which is terminal and silent (a drain would wait for ever for what was left
+  // pending there, also one that begins while halt() still waits for a thread).
+  // Not so while Engine::stop() waits for its threads: an owner may still run on one, and the last
+  // of them says so itself when it has stopped (thread_stopped()), also to a drain that began since.
+  const bool quiet = this->quiet();
+  if (!quiet) park();
+  std::vector<std::shared_ptr<Transport>> sniffing;
+  Owners owners;
+  Ended ended;
+  bool begun = false, timed = false;
+  {
+    std::lock_guard lk(mu_);
+    // Begins the drain of `group`, or joins the one that runs. What waits without a request is closed
+    // when it begins, and the owners hear of it, and again of a deadline that is sooner.
+    auto join = [&](Group& group, bool& began, bool& sooner) {
+      began = sooner = false;
+      if (!group.drain) {
+        group.drain = std::make_unique<Drain>();
+        group.drain->deadline = deadline;
+        group.drain->timers.resize(engine->size());
+        for (auto& [key, held] : group.pending)
+          if (auto t = held.transport.lock()) sniffing.push_back(std::move(t));
+        began = sooner = true;
+      } else if (deadline < group.drain->deadline && !group.drain->forced) {
+        group.drain->deadline = deadline;
+        sooner = true;
+      }
+      if (!sooner) return;
+      for (auto& [key, held] : group.pending)
+        if (held.owner && !held.forced) owners.push_back(held.owner);  // not one that heard it is over
+    };
+    Group* g = find(listener);
+    if (listener ? !g || (kind && g->kind != *kind) : stop_done_) {
+      if (done) ended.waiters.push_back(std::move(done));
+    } else {
+      if (!listener) draining.store(true);
+      join(*g, begun, timed);
+      if (done) g->drain->waiters.push_back(std::move(done));
+      // The server's drain is that of every listener: those that drain already go on, and none of
+      // them later than the server (force() ends them with it).
+      if (!listener) {
+        bool began, sooner;
+        for (auto& [id, group] : groups_) join(group, began, sooner);
+      }
+      settle(listener, ended, !listener);
+    }
   }
   // The pending read ends with an error, and with it the sniff and its hold.
   // A connection whose I/O thread has not come to it yet has no transport:
@@ -137,52 +449,118 @@ void ServerCore::drain_listener(uint32_t listener) {
     IoThread& io = t->io();
     io.try_submit([t = std::move(t)] { t->close(); });
   }
+  if (!quiet)
+    for (auto& owner : owners)
+      if (owner->drain) owner->drain(deadline);
+  if (begun) broadcast(false, listener);
+  if (quiet) {
+    give_up(std::nullopt);
+  } else if (timed) {
+    // On every thread: one that is stuck must not keep the deadline from the others. A thread that
+    // has stopped refuses, and when the last one has, thread_stopped() ends it all.
+    for (size_t i = 0; i < engine->size(); ++i)
+      engine->at(i).try_submit([weak = weak_from_this(), listener, i] {
+        if (auto core = weak.lock()) core->arm(listener, i);
+      });
+  }
+  finish(ended);  // last: `done` may destroy the server, and this with it
+  return begun;
 }
 
-void ServerCore::forget_listener(uint32_t listener) {
-  decltype(groups_)::node_type gone;  // destroyed after the lock, with its callback
-  std::lock_guard lk(mu_);
-  gone = groups_.extract(listener);
-}
-
-size_t ServerCore::listener_count() {
-  std::lock_guard lk(mu_);
-  return groups_.size();
-}
-
-std::shared_ptr<ListenerHold> ServerCore::hold(uint32_t listener) {
-  const uint64_t key = next_id_.fetch_add(1, std::memory_order_relaxed);
-  auto h = std::make_shared<ListenerHold>(shared_from_this(), listener, key);
+void ServerCore::arm(uint32_t which, size_t thread) {
+  std::shared_ptr<Timer> timer;
+  Clock::time_point deadline;
   {
     std::lock_guard lk(mu_);
-    auto it = groups_.find(listener);
-    if (it != groups_.end() && !it->second.draining) {
-      it->second.pending.emplace(h->key, std::weak_ptr<Transport>());
-      return h;
-    }
+    Group* g = find(which);
+    if (!g || !g->drain || g->drain->forced) return;  // complete, or over, since it was asked for
+    auto& slot = g->drain->timers[thread];
+    if (!slot) slot = std::make_shared<Timer>(engine->at(thread));
+    timer = slot;
+    deadline = g->drain->deadline;
   }
-  return nullptr;  // `h` goes after the lock: release() takes it
+  timer->expires_at(deadline);
+  timer->async_wait([weak = weak_from_this(), which, thread](const asio::error_code& e) {
+    if (e) return;  // cancelled: complete, or a sooner deadline waits in its place
+    if (auto core = weak.lock()) core->force(which, thread);
+  });
 }
 
-bool ServerCore::watch(const ListenerHold& hold, const std::shared_ptr<Transport>& t) {
-  std::lock_guard lk(mu_);
-  auto it = groups_.find(hold.listener);
-  if (it == groups_.end() || it->second.draining) return false;
-  auto p = it->second.pending.find(hold.key);
-  if (p == it->second.pending.end()) return false;
-  p->second = t;
-  return true;
-}
-
-void ServerCore::release(const ListenerHold& hold) {
-  std::function<void()> cb;
+void ServerCore::force(uint32_t which, size_t thread) {
+  Owners owners;
+  Ended ended;
+  std::shared_ptr<Timer> timer;
   {
     std::lock_guard lk(mu_);
-    auto it = groups_.find(hold.listener);
-    if (it == groups_.end()) return;
-    if (it->second.pending.erase(hold.key) && it->second.idle()) cb = it->second.on_idle;
+    Group* g = find(which);
+    if (!g || !g->drain || g->drain->forced) return;  // another thread came to it first
+    auto end = [&](Group& group) {
+      if (!group.drain || group.drain->forced) return;
+      group.drain->forced = true;
+      force_owners(group, owners);
+    };
+    end(*g);
+    if (!which)
+      for (auto& [id, group] : groups_) end(group);
+    timer = g->drain->timers[thread];
+    settle(which, ended, !which);
   }
-  if (cb) cb();
+  broadcast(true, which);
+  // A thread that is stuck never closes its connections: the drain does not wait for them much longer.
+  // This is the timer's own thread; it is cancelled like the deadline if the drain is complete before.
+  if (timer) {
+    timer->expires_after(kForcedWait);
+    timer->async_wait([weak = weak_from_this(), which](const asio::error_code& e) {
+      if (e) return;
+      if (auto core = weak.lock()) core->abandon(which);
+    });
+  }
+  for (auto& owner : owners)
+    if (owner->force) owner->force(Forced::deadline);
+  finish(ended);
+}
+
+void ServerCore::abandon(uint32_t which) {
+  Ended ended;
+  {
+    std::lock_guard lk(mu_);
+    Group* g = find(which);
+    if (!g || !g->drain) return;
+    g->drain->abandoned = true;
+    if (!which)
+      for (auto& [id, group] : groups_)
+        if (group.drain) group.drain->abandoned = true;
+    settle(which, ended, !which);
+  }
+  finish(ended);
+}
+
+void ServerCore::give_up(std::optional<Forced> why) {
+  Owners owners;
+  Ended ended;
+  {
+    std::lock_guard lk(mu_);
+    over_ = true;
+    if (why)
+      for (auto& [id, group] : groups_) force_owners(group, owners);
+    settle(0, ended, true);
+  }
+  for (auto& owner : owners)
+    if (owner->force) owner->force(*why);
+  ended.timers.clear();  // with their thread
+  finish(ended);
+}
+
+void ServerCore::forsake_owners() {
+  Owners owners;
+  {
+    std::lock_guard lk(mu_);
+    forsaken_ = true;
+    if (!over_ && !engine->inherited())
+      for (auto& [id, group] : groups_) force_owners(group, owners);
+  }
+  for (auto& owner : owners)
+    if (owner->force) owner->force(Forced::server_destroyed);
 }
 
 void ServerCore::broadcast(bool force, uint32_t listener) {
@@ -637,37 +1015,13 @@ struct Server::UnixListener : std::enable_shared_from_this<UnixListener> {
 #endif
 };
 
-// No socket to accept on: Server::adopt() is given the connections.
-struct Server::AdoptedListener {
-  AdoptedListener(uint32_t id, const AdoptedListenSpec& spec) : id(id), tls(spec.tls), tag(spec.tag) {}
-  const uint32_t id;
-  TlsSlot tls;  // null: plaintext
-  const std::shared_ptr<const void> tag;
-};
-
-// `done` runs when the last holder lets go of this: each listener's thread
-// once it closed its socket (at once if the thread is stopped and refuses the
-// task: ~Server closes the socket then), and Server::drain().
-struct Server::Finish {
-  explicit Finish(std::function<void()> f) : done(std::move(f)) {}
-  void release() {
-    if (left.fetch_sub(1) == 1 && done) std::exchange(done, {})();
-  }
-  // For a listener to hold until it is closed; null in a fork() child, which
-  // has no thread to wait for.
-  static std::shared_ptr<void> token(const std::shared_ptr<Finish>& finish, const Engine& engine) {
-    if (engine.inherited()) return nullptr;
-    finish->left.fetch_add(1);
-    return {finish.get(), [finish](void*) { finish->release(); }};
-  }
-  std::function<void()> done;
-  std::atomic<size_t> left{1};  // Server::drain()
-};
-
 Server::Server(std::shared_ptr<Engine> engine, ServerConfig cfg, RequestHandler handler)
     : core_(std::make_shared<ServerCore>(std::move(engine), std::move(cfg), std::move(handler))) {}
 
 Server::~Server() {
+  // The owners are the parent's in a fork() child: none of them is called
+  // there, and the lock that guards them may have been held at the fork.
+  if (!core_->engine->inherited()) core_->forsake_owners();
   // If the I/O thread is stopped, the sockets close with listeners_ instead.
   for (auto& l : listeners_) {
     auto lp = l;
@@ -826,18 +1180,22 @@ Error Server::listen_unix(const UnixListenSpec& spec, uint32_t& id) {
                                                std::to_string(sizeof(sockaddr_un{}.sun_path) - 1) + " bytes: " + spec.path);
   if (spec.mode & ~0777u) return Error::make(ErrorKind::invalid, "Unix socket mode must be permission bits (0o777)");
   std::lock_guard lk(listeners_mu_);
-  // stop() sets this before it takes the lock for the listeners: seeing it
-  // false here means stop() will close this one, too.
-  if (stopped_.load()) return Error::make(ErrorKind::closed, "the server is stopped");
+  // stop() sets this under the lock: seeing it false here means stop() will
+  // close this one, too.
+  if (stopped_) return Error::make(ErrorKind::closed, "the server is stopped");
   for (auto& l : unix_listeners_)
     if (l->path == spec.path)
       return Error{ErrorKind::bind, "bind " + spec.path + ": this server listens on the socket already",
                    ErrorDetail::none, EADDRINUSE};
   auto l = std::make_shared<UnixListener>(core_->engine->at(listeners_.size() + next_listener_id_), core_);
   if (Error e = l->open(spec)) return e;
+  // Before the first accept. Refused only by a server that stops, which the lock rules out.
+  if (!core_->open_listener(next_listener_id_, ListenerKind::unix_socket)) {
+    l->remove_file();
+    return Error::make(ErrorKind::closed, "the server is stopped");
+  }
   id = l->id = next_listener_id_++;
   l->tag = spec.tag;
-  core_->open_listener(id);  // before the first accept
   unix_listeners_.push_back(l);
   if (started_)
     l->io.submit([weak = std::weak_ptr<UnixListener>(l)] {
@@ -849,29 +1207,28 @@ Error Server::listen_unix(const UnixListenSpec& spec, uint32_t& id) {
 bool Server::close_unix(uint32_t id, double grace, std::function<void()> done) {
   if (inherited(*core_, done)) return false;
   std::shared_ptr<UnixListener> l;
+  std::shared_ptr<ListenerHold> open;
   {
     std::lock_guard lk(listeners_mu_);
     auto it = std::find_if(unix_listeners_.begin(), unix_listeners_.end(), [id](auto& u) { return u->id == id; });
     if (it != unix_listeners_.end()) {
       l = std::move(*it);
       unix_listeners_.erase(it);
+      // Under the lock: a close that finds the listener gone joins a drain that waits for the socket.
+      open = core_->closing(id);
     }
   }
-  if (!l) {
-    if (done) done();
-    return false;
+  if (l) {
+    l->remove_file();  // nobody finds the socket any more; what waits in its queue is dropped below
+    l->io.try_submit([lp = std::move(l), open = std::move(open)]() mutable {
+      asio::error_code ec;
+      lp->acceptor.close(ec);
+      lp.reset();
+      open.reset();  // last: what `done` wakes up may destroy the server
+    });
   }
-  l->remove_file();  // nobody finds the socket any more; what waits in its queue is dropped below
-  core_->drain_listener(id);
-  auto finish = std::make_shared<Finish>(std::move(done));
-  l->io.try_submit([lp = std::move(l), token = Finish::token(finish, *core_->engine)]() mutable {
-    asio::error_code ec;
-    lp->acceptor.close(ec);
-    lp.reset();
-    token.reset();  // last: what `done` wakes up may destroy the server
-  });
-  drain(id, grace, std::move(finish));
-  return true;
+  // Closed already: with that close, if it still runs.
+  return core_->drain(id, Clock::now() + timer_duration(grace), std::move(done), ListenerKind::unix_socket);
 }
 #else
 Error Server::listen_unix(const UnixListenSpec&, uint32_t&) {
@@ -886,113 +1243,31 @@ bool Server::close_unix(uint32_t, double, std::function<void()> done) {
 
 Error Server::open_adopted(const AdoptedListenSpec& spec, uint32_t& id) {
   std::lock_guard lk(listeners_mu_);
-  // As in listen_unix(): seeing it false means stop() will close this one, too.
-  if (stopped_.load()) return Error::make(ErrorKind::closed, "the server is stopped");
-  auto l = std::make_shared<AdoptedListener>(next_listener_id_, spec);
-  core_->open_listener(l->id);  // before the first adopt()
-  adopted_listeners_.push_back(std::move(l));
+  // Under the lock that stop() tells the core under that it drains: the core refuses from then on,
+  // and a listener that it takes here is one that stop() will close, too.
+  if (!core_->open_listener(next_listener_id_, ListenerKind::adopted, spec.tls, spec.tag))
+    return Error::make(ErrorKind::closed, "the server is stopped");
   id = next_listener_id_++;
   return {};
 }
 
-Adopted Server::adopt(uint32_t id, int fd, const asio::ip::address& peer) {
-  std::shared_ptr<AdoptedListener> l;
-  {
-    std::lock_guard lk(listeners_mu_);
-    auto it = std::find_if(adopted_listeners_.begin(), adopted_listeners_.end(), [id](auto& a) { return a->id == id; });
-    if (it != adopted_listeners_.end()) l = *it;
-  }
-  if (!l) return Adopted::no_listener;
-  ConnectionSlots slots;
-  // Null if close_adopted() or stop() ran since the lookup. Held until the
-  // connection is registered or closed, as for a Unix listener's.
-  slots.pending = core_->hold(id);
-  if (!slots.pending) return Adopted::no_listener;
-  auto owned = std::make_shared<Fd>();  // out of memory: thrown on, and the descriptor is still the caller's
-  // The descriptor is the server's from here on, wherever it ends: closed here
-  // if a limit refuses it, or if the target thread never runs the task or is
-  // refused it.
-  *owned = Fd(fd);
-  try {
-    // The limits of an accepted connection, taken now for the same reason
-    // (TcpListener::admit). No address: nothing to count the client by.
-    if (peer.is_unspecified() ||
-        (core_->clients->enabled() && !core_->clients->acquire(peer, slots.client)) ||
-        !core_->connections->acquire(slots.total))
-      return Adopted::taken;
-    IoThread* target = &core_->engine->next();
-    target->try_submit([core = core_, l, target, owned, peer, slots = std::move(slots)]() mutable {
-      core->serve_fd(*target, owned->release(), {ListenerKind::adopted, l->id, l->tag}, tcp::endpoint(peer, 0),
-                     l->tls.get(), std::move(slots));
-    });
-  }
-  WH_RETHROW_FORCED_UNWIND
-  catch (...) {  // out of memory: this connection is lost, as an accepted one would be
-  }
-  return Adopted::taken;
-}
-
-Adopted Server::adopt_memory(uint32_t id, const asio::ip::address& peer, std::unique_ptr<MemoryTransport::Peer> app,
-                             IoThread* io, std::shared_ptr<MemoryTransport>& out) {
-  out.reset();
-  std::shared_ptr<AdoptedListener> l;
-  {
-    std::lock_guard lk(listeners_mu_);
-    auto it = std::find_if(adopted_listeners_.begin(), adopted_listeners_.end(), [id](auto& a) { return a->id == id; });
-    if (it != adopted_listeners_.end()) l = *it;
-  }
-  if (!l) return Adopted::no_listener;
-  ConnectionSlots slots;
-  slots.pending = core_->hold(id);
-  if (!slots.pending) return Adopted::no_listener;
-  if (peer.is_unspecified() || (core_->clients->enabled() && !core_->clients->acquire(peer, slots.client)) ||
-      !core_->connections->acquire(slots.total))
-    return Adopted::taken;
-  IoThread& target = io ? *io : core_->engine->next();
-  auto t = std::make_shared<MemoryTransport>(target, tcp::endpoint(peer, 0), l->tls.get(), std::move(app));
-  t->set_listener({ListenerKind::adopted, l->id, l->tag});
-  // Refused by a loop that stopped, or was told to: no connection, as for a limit.
-  if (!t->watch_loop() || !target.try_submit([core = core_, t, slots = std::move(slots)]() mutable {
-        core->serve_memory(std::move(t), std::move(slots));
-      }))
-    return Adopted::taken;
-  out = std::move(t);
-  return Adopted::taken;
-}
-
 bool Server::close_adopted(uint32_t id, double grace, std::function<void()> done) {
   if (inherited(*core_, done)) return false;
-  std::shared_ptr<AdoptedListener> l;
-  {
-    std::lock_guard lk(listeners_mu_);
-    auto it = std::find_if(adopted_listeners_.begin(), adopted_listeners_.end(), [id](auto& a) { return a->id == id; });
-    if (it != adopted_listeners_.end()) {
-      l = std::move(*it);
-      adopted_listeners_.erase(it);
-    }
-  }
-  if (!l) {
-    if (done) done();
-    return false;
-  }
-  core_->drain_listener(id);
-  drain(id, grace, std::make_shared<Finish>(std::move(done)));
-  return true;
+  // Closed already: with that close, if it still runs.
+  return core_->drain(id, Clock::now() + timer_duration(grace), std::move(done), ListenerKind::adopted);
 }
 
 Error Server::set_tls(const std::vector<ListenerTls>& contexts,
                       const std::vector<std::pair<uint32_t, std::shared_ptr<TlsContext>>>& adopted) {
   if (contexts.size() != listen_calls_)
     return Error::make(ErrorKind::invalid, "set_tls needs the TLS contexts of every listener");
-  // Held to the end: no adopted listener comes or goes in between.
-  std::lock_guard lk(listeners_mu_);
-  std::vector<std::pair<AdoptedListener*, const std::shared_ptr<TlsContext>*>> swaps;
-  for (auto& [id, ctx] : adopted) {
-    auto it = std::find_if(adopted_listeners_.begin(), adopted_listeners_.end(), [&](auto& a) { return a->id == id; });
-    if (it == adopted_listeners_.end()) continue;  // closed meanwhile
-    if (!ctx != !(*it)->tls.get())
+  std::vector<const std::pair<uint32_t, std::shared_ptr<TlsContext>>*> swaps;
+  for (auto& entry : adopted) {
+    const std::optional<bool> ends = core_->ends_tls(entry.first);
+    if (!ends) continue;  // closed meanwhile
+    if (!entry.second != !*ends)
       return Error::make(ErrorKind::invalid, "TLS cannot be turned on or off on a running listener");
-    if (ctx) swaps.emplace_back(it->get(), &ctx);
+    if (entry.second) swaps.push_back(&entry);
   }
   for (auto& l : listeners_) {
     auto& c = contexts[l->group];
@@ -1006,115 +1281,61 @@ Error Server::set_tls(const std::vector<ListenerTls>& contexts,
     l->tls.set(contexts[l->group].tcp);
     if (l->h3) l->h3->set_tls(contexts[l->group].quic);
   }
-  for (auto& [l, ctx] : swaps) l->tls.set(*ctx);
+  for (auto* swap : swaps) core_->set_tls(swap->first, swap->second);  // no-op for one that was closed since
   return {};
 }
 
 void Server::stop(double grace, std::function<void()> done) {
   if (inherited(*core_, done)) return;
-  if (stopped_.exchange(true)) {
-    if (done) done();
-    return;
-  }
-  core_->draining.store(true);
-  auto finish = std::make_shared<Finish>(std::move(done));
-  for (auto& l : listeners_) {
-    l->io.try_submit([lp = l, token = Finish::token(finish, *core_->engine)]() mutable {
-      asio::error_code ec;
-      lp->acceptor.close(ec);
-      lp.reset();
-      token.reset();  // last: what `done` wakes up may destroy the server
-    });
-  }
-  for (auto& h : h3_listeners_) h->stop(Finish::token(finish, *core_->engine));
-#if defined(ASIO_HAS_LOCAL_SOCKETS)
+  const auto deadline = Clock::now() + timer_duration(grace);
+  // What the drain waits for besides the connections: each listening socket, until its thread
+  // has closed it (at once if the thread is stopped and refuses the task: ~Server closes the
+  // socket then). Taken under the lock and before any drain of the server, so a second stop()
+  // joins a drain that waits for them, and reports no sooner than the first.
+  std::vector<std::shared_ptr<ListenerHold>> open;  // of listeners_, then of `closing`
+  std::shared_ptr<ListenerHold> open_h3;
   std::vector<std::shared_ptr<UnixListener>> closing;
+  bool first = false;
   {
-    std::lock_guard lk(listeners_mu_);  // listen_unix() refuses from here on
-    closing.swap(unix_listeners_);
+    std::lock_guard lk(listeners_mu_);  // listen_unix() and open_adopted() refuse from here on
+    first = !std::exchange(stopped_, true);
+    if (first) {
+      open.reserve(listeners_.size() + unix_listeners_.size());
+      for (size_t i = 0; i < listeners_.size(); ++i) open.push_back(core_->closing(0));
+      if (!h3_listeners_.empty()) open_h3 = core_->closing(0);
+      closing.swap(unix_listeners_);
+      for (auto& l : closing) open.push_back(core_->closing(l->id));
+      core_->draining.store(true);
+    }
   }
-  for (auto& l : closing) {
-    l->remove_file();
-    core_->drain_listener(l->id);  // its connections in the h2c sniff close now, not at their timeout
-    l->io.try_submit([lp = std::move(l), token = Finish::token(finish, *core_->engine)]() mutable {
-      asio::error_code ec;
-      lp->acceptor.close(ec);
-      lp.reset();
-      token.reset();
-    });
-  }
+  if (first) {
+    size_t next = 0;
+    for (auto& l : listeners_) {
+      l->io.try_submit([lp = l, token = std::move(open[next++])]() mutable {
+        asio::error_code ec;
+        lp->acceptor.close(ec);
+        lp.reset();
+        token.reset();  // last: what `done` wakes up may destroy the server
+      });
+    }
+    for (auto& h : h3_listeners_) h->stop(open_h3);
+    open_h3.reset();
+#if defined(ASIO_HAS_LOCAL_SOCKETS)
+    for (auto& l : closing) {
+      l->remove_file();
+      l->io.try_submit([lp = std::move(l), token = std::move(open[next++])]() mutable {
+        asio::error_code ec;
+        lp->acceptor.close(ec);
+        lp.reset();
+        token.reset();
+      });
+    }
 #endif
-  std::vector<std::shared_ptr<AdoptedListener>> adopted;
-  {
-    std::lock_guard lk(listeners_mu_);  // open_adopted() and adopt() refuse from here on
-    adopted.swap(adopted_listeners_);
   }
-  // Their connections in the handshake or the sniff close now, not at their timeout.
-  for (auto& l : adopted) core_->drain_listener(l->id);
-  drain(0, grace, std::move(finish));
-}
-
-void Server::drain(uint32_t listener, double grace, std::shared_ptr<Finish> finish) {
-  struct StopState {
-    std::mutex mu;
-    bool fired = false;
-    std::shared_ptr<Timer> timer;
-  };
-  auto st = std::make_shared<StopState>();
-  auto& io = core_->engine->at(0);
-  std::weak_ptr<ServerCore> weak_core = core_;
-  std::weak_ptr<Engine> weak_engine = core_->engine;
-  // Runs once: when the last connection leaves or the grace period ends.
-  // Cancels the grace timer and clears the idle callback so nothing keeps
-  // the ServerCore (and through it the Engine) alive afterwards. It may run
-  // after the core is gone (grace timer), so it holds nothing by reference.
-  auto fire = [st, finish, weak_core, weak_engine, listener] {
-    std::shared_ptr<Timer> timer;
-    {
-      std::lock_guard lk(st->mu);
-      if (st->fired) return;
-      st->fired = true;
-      timer = std::move(st->timer);
-    }
-    if (timer)
-      if (auto engine = weak_engine.lock()) engine->at(0).submit([timer] { timer->cancel(); });
-    if (auto core = weak_core.lock()) {
-      // Nothing is kept of a closed Unix listener: its ids are never used again.
-      if (listener)
-        core->forget_listener(listener);
-      else
-        core->set_idle_callback(nullptr);
-    }
-    finish->release();
-  };
-  core_->set_idle_callback(fire, listener);
-  core_->broadcast(false, listener);
-  if (core_->idle(listener)) {
-    fire();
-    return;
-  }
-  auto timer = std::make_shared<Timer>(io);
-  {
-    std::lock_guard lk(st->mu);
-    if (st->fired) return;  // went idle in the meantime
-    st->timer = timer;
-  }
-  timer->expires_after(timer_duration(grace));
-  const bool armed = io.try_submit([timer, weak_core, fire, listener] {
-    timer->async_wait([weak_core, fire, listener](const asio::error_code& e) {
-      if (e == asio::error::operation_aborted) return;
-      auto core = weak_core.lock();
-      if (!core) {
-        fire();
-        return;
-      }
-      core->broadcast(true, listener);
-      // Give force-closed connections a moment to unregister, then report.
-      auto t2 = std::make_shared<Timer>(core->engine->at(0), std::chrono::milliseconds(50));
-      t2->async_wait([t2, fire](const asio::error_code&) { fire(); });
-    });
-  });
-  if (!armed) fire();  // the threads are stopped: no connection makes progress any more
+  // The connections of Unix and adopted listeners in the handshake or the sniff close now, not at
+  // their timeout: every listener drains with the server. A later call joins: with the first
+  // one, if it still runs.
+  core_->drain(0, deadline, std::move(done));
 }
 
 }  // namespace wh

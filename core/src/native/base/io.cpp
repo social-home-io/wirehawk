@@ -445,7 +445,7 @@ std::shared_ptr<Engine> Engine::create(unsigned threads) {
     if (auto blocking = g_blocking.load()) {
       // Join with the runtime lock released; queued tasks are dropped by
       // the delete below, with the lock held again.
-      blocking([](void* p) { static_cast<Engine*>(p)->halt(); }, e);
+      blocking([](void* p) { static_cast<Engine*>(p)->join(); }, e);
     }
     delete e;
   });
@@ -492,6 +492,13 @@ void Engine::stop() {
 
 void Engine::halt() {
   if (inherited()) return;
+  halting_.store(true, std::memory_order_release);
+  join();
+  // Only now: until the last thread is joined, something may still run on one.
+  halted_.store(true, std::memory_order_release);
+}
+
+void Engine::join() {
   std::lock_guard lk(teardown_mu_);
   for (auto& t : threads_) t->halt();
   for (auto* t : manual_loops()) t->halt();

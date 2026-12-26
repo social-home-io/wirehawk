@@ -843,6 +843,11 @@ class Server:
         A connection of an adopted listener without a socket, served on an I/O thread: read() and write() the result. False: no such listener. None: a connection limit refused it.
         """
 
+    def connector_host(self, listener: int) -> object:
+        """
+        A capsule named 'wirehawk.connector.v1' for a connector plugin to attach to the adopted listener: a wh_connector_ref of wirehawk/connector.h.
+        """
+
     def close_adopted_sync(self, listener: int, grace: float) -> bool:
         """
         Close one adopted listener and wait until its connections are gone (force-closed after `grace` seconds). False: no such listener.

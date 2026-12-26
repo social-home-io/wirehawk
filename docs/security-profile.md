@@ -106,6 +106,16 @@ don't put it in `trusted_proxies` unless that peer really is a proxy of yours. I
 tunnel delivers the clients' TLS streams, set `AdoptedListenConfig.tls`, so the
 server ends TLS itself and `request.secure` is true for them.
 
+A [connector plugin](connectors.md) that feeds an adopted listener gets less trust than
+your own code, with or without the profile and with nothing to set: the server refuses a
+client address from it that is loopback or lies in `trusted_proxies` or `exempt_clients`,
+so a tunnel's client can neither have its forwarding headers believed nor pass for a client
+that the limits or a ban list leave alone. The 100-connection limit per client counts a
+connector's connections by their declared address, each until the plugin has passed on its
+last output. It holds as far as those addresses are true: a tunnel that declares a new
+address for every connection is bound by `max_connections` alone. A plugin is native code
+in your process, though: install only one you would trust with the server itself.
+
 The profile keeps `client_disconnect` at `ClientDisconnect.CONTINUE`. Cancelling
 frees what a handler holds as soon as its client leaves, which helps against
 clients that start expensive requests and drop them. But it is only safe if no

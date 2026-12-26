@@ -14,6 +14,7 @@
 
 #include "base/io.hpp"
 #include "client/conn.hpp"
+#include "client/connect.hpp"
 #include "client/dns.hpp"
 #include "client/request.hpp"
 #include "client/slots.hpp"
@@ -21,16 +22,6 @@
 #include "websocket/websocket.hpp"
 
 namespace wh {
-
-struct ProxyOptions {
-  std::string scheme;  // "" (none) | "http" | "https" | "socks5" | "socks5h"
-  std::string host;
-  uint16_t port = 0;
-  std::string authorization;  // Proxy-Authorization header value (HTTP proxies)
-  std::string username;       // SOCKS5 user/pass auth
-  std::string password;
-  std::shared_ptr<TlsContext> tls;  // for https:// proxies
-};
 
 struct PoolOptions {
   std::shared_ptr<TlsContext> tls;       // client TLS context (ALPN h2, http/1.1)
@@ -276,32 +267,5 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   asio::steady_timer reaper_;
   bool reaper_armed_ = false;
 };
-
-// ---- connection establishment (client/connect.cpp)
-struct ConnectSpec {
-  Origin origin;
-  double timeout = 10.0;
-  double happy_eyeballs_delay = 0.25;
-  std::string local_address;
-  // Not empty: connect to this Unix domain socket instead of the origin's
-  // address. A path of at most kUnixPathMax bytes, or on Linux an abstract
-  // name: a NUL and up to kUnixPathMax more bytes. No lookup, no proxy and no
-  // local_address; `origin` still names the host for TLS. The transport
-  // reports kUnixPeerAddress as its peer.
-  std::string unix_path;
-  std::shared_ptr<const ProxyOptions> proxy;
-  bool force_tunnel = false;  // CONNECT even for plaintext origins (WebSocket)
-  std::shared_ptr<TlsContext> tls;  // null: plaintext
-  DnsUse dns;  // no resolver: getaddrinfo (asio resolver)
-};
-using ConnectCb = std::function<void(std::shared_ptr<Transport>, std::shared_ptr<const TlsInfo>, Error)>;
-// TCP (+proxy) (+TLS) connect with Happy Eyeballs (RFC 8305), or a connect to
-// a Unix domain socket (+TLS).
-void connect_transport(IoThread& io, ConnectSpec spec, ConnectCb cb);
-
-// The longest path of a Unix domain socket, in bytes (sun_path less its NUL).
-extern const size_t kUnixPathMax;
-// `path` (ConnectSpec::unix_path) for a message: an abstract name as "@name".
-std::string unix_path_shown(const std::string& path);
 
 }  // namespace wh

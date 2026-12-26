@@ -117,6 +117,7 @@ aiohttp-migration
 destinations
 requests
 proxying
+connectors
 views
 authentication
 signed-links

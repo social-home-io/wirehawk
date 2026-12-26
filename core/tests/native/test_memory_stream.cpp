@@ -19,7 +19,7 @@ using namespace wh::test;
 
 namespace {
 
-const asio::ip::address kPeer = asio::ip::make_address("203.0.113.7");
+const tcp::endpoint kPeer(asio::ip::make_address("203.0.113.7"), 0);
 const std::string kBig = [] {
   std::string s(4 * 1024 * 1024, '\0');
   for (size_t i = 0; i < s.size(); ++i) s[i] = static_cast<char>((i * 31 + i / 251) & 0xff);
@@ -135,7 +135,7 @@ struct Conn {
   BIO* out = nullptr;
   std::string plain;  // decrypted, or the output itself
 
-  explicit Conn(Rig& r, const asio::ip::address& peer = kPeer) : rig(r) {
+  explicit Conn(Rig& r, const tcp::endpoint& peer = kPeer) : rig(r) {
     result = rig.srv->server->adopt_memory(rig.id, peer, std::make_unique<TestPeer>(seen), rig.loop, t);
     if (t) {
       std::lock_guard lk(seen->mu);
@@ -586,20 +586,24 @@ void test_input_is_bounded(bool manual, bool tls) {
   if (tls) CHECK(c.start_tls());
   c.send("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: " + std::to_string(64 * kBig.size()) + "\r\n\r\n");
   CHECK(rig.wait([&] { return held.size() == 1; }));
-  // Nobody reads the body: the transport says "enough" long before all of it was fed.
+  // Nobody reads the body: the connection takes what it has room for and no more, and the
+  // transport says "enough" long before all of it was fed. Fed as an application feeds, while the
+  // transport wants it. The connection reads some tasks behind the feed, so "enough" may be said
+  // while it has room left and be taken back when it has caught up: over when it stands.
+  auto enough = [&] {
+    std::lock_guard lk(c.seen->mu);
+    return c.seen->not_wanted > c.seen->wanted_again;
+  };
   size_t fed = 0;
-  for (int i = 0; i < 64; ++i) {
-    {
-      std::lock_guard lk(c.seen->mu);
-      if (c.seen->not_wanted) break;
-    }
+  while (fed < 64 * 256 * 1024) {
+    if (enough() && !rig.wait([&] { return !enough(); }, 100)) break;
     c.send(std::string_view(kBig).substr(0, 256 * 1024));
     fed += 256 * 1024;
   }
   {
     std::lock_guard lk(c.seen->mu);
-    CHECK_EQ(c.seen->not_wanted, 1);
-    CHECK_EQ(c.seen->wanted_again, 0);
+    CHECK(c.seen->not_wanted >= 1);
+    CHECK(c.seen->not_wanted - c.seen->wanted_again <= 1);
   }
   CHECK(fed <= 8 * 1024 * 1024);
   held.drop();
@@ -621,8 +625,9 @@ void test_churn_limits_and_stop(bool manual) {
     std::vector<std::unique_ptr<Conn>> conns;
     for (int i = 0; i < 8; ++i) conns.push_back(std::make_unique<Conn>(rig));
     Conn refused(rig);  // the ninth: a limit, no connection, and nothing of its Peer was called
-    CHECK(refused.result == Adopted::taken);
+    CHECK(refused.result == Adopted::connection_limit);
     CHECK(refused.t == nullptr);
+    CHECK_EQ(refused.seen->closed + refused.seen->abandoned + refused.seen->not_wanted, 0);
     for (size_t i = 0; i < conns.size(); ++i) {
       auto& c = *conns[i];
       CHECK(c.t != nullptr);
@@ -656,6 +661,109 @@ void test_churn_limits_and_stop(bool manual) {
   }
   held.drop();
   rig.pump();
+}
+
+// A connection in memory is refused for the same reasons as a socket, each told apart, with nothing of
+// its Peer called; and it has the port that was declared.
+void test_refusals_and_the_declared_port(bool manual) {
+  ServerConfig cfg;
+  cfg.limits.max_connections = 3;
+  cfg.limits.max_connections_per_client = 2;
+  Held held;
+  Rig rig(manual, [&](std::shared_ptr<Exchange> ex) {
+    if (ex->head.target == "/hold") return held.take(std::move(ex));
+    who(std::move(ex));
+  }, nullptr, cfg);
+  const auto quiet = [](Conn& c) {
+    std::lock_guard lk(c.seen->mu);
+    return c.t == nullptr && c.seen->closed + c.seen->abandoned + c.seen->not_wanted == 0 && c.seen->out.empty();
+  };
+  const auto at = [](const char* address, uint16_t port = 0) {
+    return tcp::endpoint(asio::ip::make_address(address), port);
+  };
+  Conn a(rig, at("203.0.113.7", 4711));
+  CHECK(a.result == Adopted::taken);
+  CHECK_EQ(a.get(), std::to_string(rig.id) + " 203.0.113.7 4711");
+  Conn b(rig, at("::ffff:203.0.113.7", 65535));  // the same client, under the name it was declared with
+  CHECK_EQ(b.get(), std::to_string(rig.id) + " ::ffff:203.0.113.7 65535");
+  Conn third(rig, at("203.0.113.7"));
+  CHECK(third.result == Adopted::client_limit);
+  CHECK(quiet(third));
+  for (const char* none : {"0.0.0.0", "::", "::ffff:0.0.0.0"}) {
+    Conn nobody(rig, at(none));
+    CHECK(nobody.result == Adopted::address);
+    CHECK(quiet(nobody));
+  }
+  Conn c(rig, at("203.0.113.8"));
+  CHECK(c.result == Adopted::taken);
+  Conn full(rig, at("203.0.113.9"));
+  CHECK(full.result == Adopted::connection_limit);
+  CHECK(quiet(full));
+  Conn unknown(rig);
+  unknown.result = rig.srv->server->adopt_memory(9999, kPeer, std::make_unique<TestPeer>(unknown.seen), rig.loop,
+                                                 unknown.t);
+  CHECK(unknown.result == Adopted::no_listener);
+  // The listener closes while a request is held: closing, then gone; then the server stops.
+  a.send("GET /hold HTTP/1.1\r\nHost: x\r\n\r\n");
+  CHECK(rig.wait([&] { return held.size() == 1; }));
+  std::promise<void> p;
+  CHECK(rig.srv->server->close_adopted(rig.id, 30.0, [&p] { p.set_value(); }));
+  Conn late(rig);
+  CHECK(late.result == Adopted::draining);
+  CHECK(quiet(late));
+  held.drop();
+  auto closed = p.get_future();
+  CHECK(rig.wait([&] { return closed.wait_for(std::chrono::seconds(0)) == std::future_status::ready; }));
+  Conn gone(rig);
+  CHECK(gone.result == Adopted::no_listener);
+  std::promise<void> s;
+  rig.srv->server->stop(0, [&s] { s.set_value(); });
+  auto stopped = s.get_future();
+  CHECK(rig.wait([&] { return stopped.wait_for(std::chrono::seconds(0)) == std::future_status::ready; }));
+  Conn after(rig);
+  CHECK(after.result == Adopted::stopped);
+  CHECK(quiet(after));
+  for (Conn* x : {&a, &b, &c}) {
+    x->lose();
+    CHECK_EQ(x->seen->after_end, 0);
+  }
+  rig.pump();
+}
+
+// The owner of a manual loop does not serve it any more: what lives there cannot let go. A close and a
+// stop wait for it until their patience is over, and are done then without it.
+void test_a_loop_that_nobody_serves() {
+  Rig rig(true, who);
+  Conn served(rig);
+  CHECK_EQ(served.get(), std::to_string(rig.id) + " 203.0.113.7 0");  // registered
+  Conn waiting(rig);  // adopted, and its loop never comes to it
+  CHECK(waiting.result == Adopted::taken);
+  AdoptedListenSpec spec;
+  uint32_t other = 0;  // one that stays open
+  CHECK(!rig.srv->server->open_adopted(spec, other));
+
+  std::promise<void> p;
+  auto started = std::chrono::steady_clock::now();
+  CHECK(rig.srv->server->close_adopted(rig.id, 0.3, [&p] { p.set_value(); }));
+  auto closed = p.get_future();
+  CHECK(closed.wait_for(std::chrono::seconds(5)) == std::future_status::ready);  // nobody pumps
+  auto took = std::chrono::steady_clock::now() - started;
+  CHECK(took >= std::chrono::milliseconds(300) && took < std::chrono::seconds(3));
+  CHECK_EQ(rig.srv->server->core()->listener_count(), size_t{1});
+
+  std::promise<void> s;
+  started = std::chrono::steady_clock::now();
+  rig.srv->server->stop(0.3, [&s] { s.set_value(); });
+  auto stopped = s.get_future();
+  CHECK(stopped.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+  took = std::chrono::steady_clock::now() - started;
+  CHECK(took >= std::chrono::milliseconds(300) && took < std::chrono::seconds(3));
+  CHECK_EQ(rig.srv->server->core()->listener_count(), size_t{0});
+
+  // Served after all: everything that waited in its queue ends as it was told to.
+  rig.pump();
+  for (Conn* c : {&served, &waiting}) CHECK(c->closed());
+  CHECK(rig.idle());
 }
 
 // The engine goes while connections and tasks of a manual loop are left, also from inside a pump().
@@ -767,6 +875,15 @@ void test_loop_retired() {
     CHECK_EQ(c->seen->after_end, 0);
   }
   held.drop();  // an exchange that outlived its loop: its end is not kept
+  {  // The loop is gone, the listener is not: that is what a connection for it is told, and it took no slot.
+    std::shared_ptr<MemoryTransport> none;
+    auto seen = std::make_shared<Seen>();
+    CHECK(rig.srv->server->adopt_memory(rig.id, kPeer, std::make_unique<TestPeer>(seen), rig.loop, none) ==
+          Adopted::loop_stopped);
+    CHECK(none == nullptr);
+    CHECK_EQ(seen->closed + seen->abandoned, 0);
+    CHECK(!rig.srv->server->core()->connections->full());
+  }
   // The slots are free again, for connections that an engine thread serves.
   rig.loop = nullptr;
   std::vector<std::unique_ptr<Conn>> again;
@@ -1122,6 +1239,8 @@ int main() {
     test_tls_output_waits_while_paused(manual);
     std::fprintf(stderr, "[a tls feed beyond INT_MAX, %s]\n", where);
     test_tls_feed_beyond_int_max(manual);
+    std::fprintf(stderr, "[refusals and the declared port, %s]\n", where);
+    test_refusals_and_the_declared_port(manual);
     std::fprintf(stderr, "[churn, limits and stop, %s]\n", where);
     test_churn_limits_and_stop(manual);
   }
@@ -1135,6 +1254,8 @@ int main() {
         test_calls_from_inside_output(manual, tls, true, requests);
       }
     }
+  std::fprintf(stderr, "[a loop that nobody serves]\n");
+  test_a_loop_that_nobody_serves();
   std::fprintf(stderr, "[engine dropped with a manual loop]\n");
   test_engine_dropped();
   std::fprintf(stderr, "[a manual loop is retired]\n");

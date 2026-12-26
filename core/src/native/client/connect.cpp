@@ -10,7 +10,7 @@
 #include <cstddef>
 #include <cstring>
 
-#include "client/pool.hpp"
+#include "client/connect.hpp"
 
 namespace wh {
 
@@ -32,7 +32,12 @@ Endpoints interleave(const Endpoints& in) {
   return out;
 }
 
-struct Connector : std::enable_shared_from_this<Connector> {
+// The errno of the system call that failed; 0 for an error that is not one of the system's.
+int os_errno_of(const asio::error_code& ec) {
+  return ec.category() == asio::error::get_system_category() ? ec.value() : 0;
+}
+
+struct Connector final : ConnectAttempt, std::enable_shared_from_this<Connector> {
   IoThread& io;
   ConnectSpec spec;
   ConnectCb cb;
@@ -55,6 +60,7 @@ struct Connector : std::enable_shared_from_this<Connector> {
   std::weak_ptr<TlsTransport> handshaking;
   bool done = false;
   std::string last_error;
+  int last_errno = 0;  // of the system call behind it; 0 if there was none
   std::string connect_host;
   uint16_t connect_port = 0;
   bool via_proxy = false;
@@ -83,8 +89,18 @@ struct Connector : std::enable_shared_from_this<Connector> {
     attempts.clear();
     if (auto s = std::exchange(tunnel_sock, nullptr)) s->close(ec);
     if (auto h = std::exchange(handshaking, {}).lock(); h && h != t) h->close();
-    auto c = std::move(cb);
+    auto c = std::exchange(cb, {});
     c(std::move(t), std::move(info), std::move(e));
+  }
+
+  void cancel() override {
+    if (done) return;
+    // Everything is given up here; the callback hears of it as of any failure.
+    auto c = std::exchange(cb, [](std::shared_ptr<Transport>, std::shared_ptr<const TlsInfo>, Error) {});
+    finish(nullptr, nullptr, {});
+    asio::post(io.context(), [c = std::move(c)]() mutable {
+      c(nullptr, nullptr, Error::make(ErrorKind::cancelled, "connect cancelled"));
+    });
   }
 
   // Fail from a later task: the caller never sees its callback run from
@@ -154,6 +170,8 @@ struct Connector : std::enable_shared_from_this<Connector> {
         if (self->done) return;
         self->dns_wait.reset();
         if (e) {
+          // Whatever the resolver could not do: no address, so nothing was dialled.
+          if (e.kind == ErrorKind::connect) e.detail = ErrorDetail::resolve;
           self->finish(nullptr, nullptr, std::move(e));
           return;
         }
@@ -168,9 +186,12 @@ struct Connector : std::enable_shared_from_this<Connector> {
                            [self](const asio::error_code& ec, tcp::resolver::results_type res) {
                              if (self->done) return;
                              if (ec || res.empty()) {
+                               // No errno: the resolver's codes are its own.
                                self->finish(nullptr, nullptr,
-                                            Error::make(ErrorKind::connect, "cannot resolve " + self->connect_host + ": " +
-                                                                                (ec ? ec.message() : "no addresses")));
+                                            Error::make(ErrorKind::connect,
+                                                        "cannot resolve " + self->connect_host + ": " +
+                                                            (ec ? ec.message() : "no addresses"),
+                                                        ErrorDetail::resolve));
                                return;
                              }
                              Endpoints all;
@@ -185,8 +206,10 @@ struct Connector : std::enable_shared_from_this<Connector> {
     if (next >= eps.size()) {
       if (inflight == 0)
         finish(nullptr, nullptr,
-               Error::make(ErrorKind::connect, "cannot connect to " + connect_host + ":" + std::to_string(connect_port) +
-                                                   (last_error.empty() ? "" : ": " + last_error)));
+               Error{ErrorKind::connect,
+                     "cannot connect to " + connect_host + ":" + std::to_string(connect_port) +
+                         (last_error.empty() ? "" : ": " + last_error),
+                     ErrorDetail::none, last_errno});
       return;
     }
     auto ep = eps[next++];
@@ -199,6 +222,7 @@ struct Connector : std::enable_shared_from_this<Connector> {
     }
     if (ec) {
       last_error = ec.message();
+      last_errno = os_errno_of(ec);
       attempt();
       return;
     }
@@ -211,6 +235,7 @@ struct Connector : std::enable_shared_from_this<Connector> {
       if (self->done) return;
       if (e) {
         self->last_error = e.message();
+        self->last_errno = os_errno_of(e);
         // Failure: start the next attempt immediately (RFC 8305 5).
         self->stagger.cancel();
         self->attempt();
@@ -237,8 +262,10 @@ struct Connector : std::enable_shared_from_this<Connector> {
   // ---- Unix domain socket
   void fail_unix(const char* step, int err) {
     finish(nullptr, nullptr,
-           Error::make(ErrorKind::connect, std::string("cannot ") + step + " Unix socket " + unix_path_shown(spec.unix_path) +
-                                               ": " + std::strerror(err)));
+           Error{ErrorKind::connect,
+                 std::string("cannot ") + step + " Unix socket " + unix_path_shown(spec.unix_path) + ": " +
+                     std::strerror(err),
+                 ErrorDetail::none, err});
   }
 
   void open_unix() {
@@ -545,9 +572,10 @@ std::string unix_path_shown(const std::string& path) {
   return path;
 }
 
-void connect_transport(IoThread& io, ConnectSpec spec, ConnectCb cb) {
+std::weak_ptr<ConnectAttempt> connect_transport(IoThread& io, ConnectSpec spec, ConnectCb cb) {
   auto c = std::make_shared<Connector>(io, std::move(spec), std::move(cb));
   c->start();
+  return c;
 }
 
 }  // namespace wh

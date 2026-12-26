@@ -810,6 +810,7 @@ def test_json_module_helpers_and_codec_options():
         (ErrorKind.PROTOCOL, ErrorDetail.DECODING, "invalid zstd response body", DecodingError),
         (ErrorKind.PROTOCOL, ErrorDetail.NONE, "bad compressed data", ProtocolError),
         (ErrorKind.CONNECT, ErrorDetail.NONE, "refused", ConnectError),
+        (ErrorKind.CONNECT, ErrorDetail.RESOLVE, "cannot resolve nowhere.invalid", ConnectError),
         (ErrorKind.TLS, ErrorDetail.NONE, "handshake", TLSError),
         (ErrorKind.CLOSED, ErrorDetail.NONE, "eof", ConnectionClosedError),
         (ErrorKind.TOO_LARGE, ErrorDetail.NONE, "big", PayloadTooLargeError),

@@ -567,6 +567,8 @@ class Server:
         context = config.tls.build(server=True, alpn=cfg.alpn()) if config.tls is not None else None
         # As for a Unix listener: the native one gets the object that its requests report.
         listener = Listener(kind=ListenerKind.ADOPTED, name=config.name)
+        # Not an argument of the public class: what its connector_host() asks is the server's to set.
+        object.__setattr__(listener, "_connector_host", _connector_host_of(self))
         # Opening it takes no time, so the lock is held over it: the name is checked and taken at once,
         # and a stop() of the server, which forgets the listeners under this lock, comes before or after.
         with self._listeners_lock:
@@ -581,6 +583,15 @@ class Server:
             self._listeners[id(listener)] = _RunningListener(listener, native_id, config.tls)
         log.info("listening on %s%s", listener, " (TLS)" if config.tls is not None else "")
         return listener
+
+    def _connector_host(self, listener: Listener) -> object:
+        """``Listener.connector_host()``: the capsule of the native listener, while it runs."""
+        with self._listeners_lock:
+            native = self._native
+            entry = self._running_listener(listener, ListenerKind.ADOPTED)
+        if native is None or entry is None:
+            raise RuntimeError(_NOT_ADOPTED.format(listener))
+        return native.connector_host(entry.native_id)
 
     def _adopt(self, listener: Listener, sock: socket.socket, remote_address: str | IPv4Address | IPv6Address) -> None:
         """``adopt_connection()`` of both forms: it never blocks.
@@ -1518,6 +1529,19 @@ def _running_loop() -> asyncio.AbstractEventLoop | None:
 
 def _current_task() -> asyncio.Task[Any] | None:
     return asyncio.current_task() if _running_loop() is not None else None
+
+
+def _connector_host_of(server: Server) -> Callable[[Listener], object]:
+    """What a ``Listener`` keeps of the server that runs it: no reference that keeps the server alive."""
+    ref = weakref.ref(server)
+
+    def connector_host(listener: Listener) -> object:
+        running = ref()
+        if running is None:
+            raise RuntimeError(_NOT_ADOPTED.format(listener))
+        return running._connector_host(listener)
+
+    return connector_host
 
 
 _NOT_ADOPTED = "{} is not a running adopted listener of this server: it was stopped, or belongs to another server"
