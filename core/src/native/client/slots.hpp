@@ -54,6 +54,8 @@ class PoolSlots : public std::enable_shared_from_this<PoolSlots> {
   // `why` is set. `spare`: only room on a connection that the origin shares already will do, no slot of the pool.
   // For a pool with a limit. `key`: Origin::key().
   std::shared_ptr<void> try_take(const std::string& key, bool stream, Sharing sharing, bool spare, Refusal& why);
+  // The slot of a request that may have waited keeps its key: giving it back needs no memory then.
+  static void keep_key(const std::shared_ptr<void>& slot, std::string key) noexcept;
   // The pool has `conns` HTTP/2 or HTTP/3 connections to the origin. Together
   // they carry `capacity` requests (one that takes no more: those it still has).
   // `others`: how many it has that carry one request at a time.

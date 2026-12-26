@@ -62,8 +62,7 @@ bool WaitQueue::add(const SubmissionPtr& s, size_t first) {
   try {
     if (auto pool = shards_[0].pool.lock()) pool->io_.try_submit([pool] { pool->queue_->expire(*pool); });
   } catch (const std::bad_alloc&) {
-    auto lk = lock();
-    alarm_ = Clock::time_point::max();  // the next request sets it
+    lose_alarm(false);
   }
   return true;
 }
@@ -83,15 +82,15 @@ void WaitQueue::scan(Shard& shard, const std::string& key, Waiters& placed) noex
   if (!slots) return;
   bool spare = false;             // an older request lacks a slot of the pool: no other gets one
   std::array<bool, 2> refused{};  // the two of `key`
-  try {
-    for (;;) {
-      Waiters* next = spare || shard.starved.empty() ? nullptr : shard.starved.begin()->second;
-      if (auto own = origins_.find(key); own != origins_.end())
-        for (size_t i = 0; i < refused.size(); ++i)
-          if (Waiters& w = own->second[i]; !refused[i] && !w.empty())
-            if (!next || w.front()->ticket < next->front()->ticket) next = &w;
-      if (!next) return;
-      Submission& s = *next->front();
+  for (;;) {
+    Waiters* next = spare || shard.starved.empty() ? nullptr : shard.starved.begin()->second;
+    if (auto own = origins_.find(key); own != origins_.end())
+      for (size_t i = 0; i < refused.size(); ++i)
+        if (Waiters& w = own->second[i]; !refused[i] && !w.empty())
+          if (!next || w.front()->ticket < next->front()->ticket) next = &w;
+    if (!next) return;
+    Submission& s = *next->front();
+    try {
       Refusal why{};
       if (auto slot = slots->try_take(s.key, s.req.stream, s.sharing, spare, why)) {
         s.slot = std::move(slot);
@@ -100,16 +99,19 @@ void WaitQueue::scan(Shard& shard, const std::string& key, Waiters& placed) noex
         take_out(s, placed);
         continue;
       }
-      if (s.key == key) refused[s.sharing == Sharing::never] = true;
+      // First what may fail: if it does, the next one with the same needs has its turn. (No memory is needed for
+      // an entry that is there.)
       if (why == Refusal::total) {
+        shard.starved.insert({s.ticket, next});
         spare = true;
-        shard.starved.emplace(s.ticket, next);
       } else {
         shard.starved.erase({s.ticket, next});
       }
+      if (s.key == key) refused[s.sharing == Sharing::never] = true;
+    } catch (const std::bad_alloc&) {
+      // Nothing may tell of this room again. Better it ends, in start(), than that it waits beside it.
+      take_out(s, placed);
     }
-  } catch (const std::bad_alloc&) {
-    // They wait for the next change.
   }
 }
 
@@ -133,11 +135,16 @@ void WaitQueue::take_out(Submission& s, Waiters& to) noexcept {
 void WaitQueue::start(const Waiters& placed) noexcept {
   bool stopped = false;
   for (auto& s : placed) {
+    if (!s->slot) {
+      s->fail(no_memory_error());
+      continue;
+    }
+    PoolSlots::keep_key(s->slot, std::exchange(s->key, {}));
     try {
       const auto pool = s->placed->pool_.lock();
       if (!pool || !pool->start(s)) stopped = true;
     } catch (const std::bad_alloc&) {
-      // It ends with `placed`.
+      s->fail(no_memory_error());
     }
   }
   // Nobody is left to serve the others. (Before the slot of this one is free, and the next one gets it.)
@@ -182,16 +189,39 @@ void WaitQueue::expire(Pool& first) {
   {
     auto lk = lock();
     while (!deadlines_.empty() && deadlines_.begin()->first <= now) take_out(*deadlines_.begin()->second, gone);
-    next = alarm_ = deadlines_.empty() ? Clock::time_point::max() : deadlines_.begin()->first;
+    next = alarm_ = timer_ = deadlines_.empty() ? Clock::time_point::max() : deadlines_.begin()->first;
   }
   if (next != Clock::time_point::max()) {
-    first.queue_alarm_.expires_at(next);
-    first.queue_alarm_.async_wait([weak = first.weak_from_this()](const asio::error_code& ec) {
-      if (ec) return;
-      if (auto pool = weak.lock()) pool->queue_->expire(*pool);
-    });
+    try {
+      first.queue_alarm_.expires_at(next);
+      first.queue_alarm_.async_wait([weak = first.weak_from_this()](const asio::error_code& ec) {
+        if (ec) return;
+        if (auto pool = weak.lock()) pool->queue_->expire(*pool);
+      });
+    } catch (const std::bad_alloc&) {
+      lose_alarm(true);
+    }
   }
-  for (auto& s : gone) s->fail(s->expired(now));
+  for (auto& s : gone) {
+    Error e = no_memory_error();
+    try {
+      e = s->expired(now);
+    } catch (const std::bad_alloc&) {
+      // It ends with the other one.
+    }
+    s->fail(std::move(e));
+  }
+}
+
+void WaitQueue::lose_alarm(bool timer) noexcept {
+  Waiters gone;
+  {
+    auto lk = lock();
+    if (timer) timer_ = Clock::time_point::max();
+    alarm_ = timer_;
+    while (!deadlines_.empty() && deadlines_.begin()->first < timer_) take_out(*deadlines_.begin()->second, gone);
+  }
+  for (auto& s : gone) s->fail(no_memory_error());
 }
 
 // --------------------------------------------------------------- PoolShards

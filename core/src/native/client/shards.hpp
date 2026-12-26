@@ -63,8 +63,11 @@ class WaitQueue {
   // With mu_ held: hands out the room of a pool, first of all if something changed there for the origin `key`.
   void scan(Shard& shard, const std::string& key, Waiters& placed) noexcept;
   void take_out(Submission& s, Waiters& to) noexcept;
-  // Without it.
+  // Without it. One in `placed` without a slot found no memory for that, and fails.
   void start(const Waiters& placed) noexcept;
+  // There was no memory to wait for `alarm_`: fails those that `timer_` would come too late for, or that have a
+  // timeout at all if it is the `timer` that could not be set.
+  void lose_alarm(bool timer) noexcept;
   // In a fork() child: a thread of the parent may have held the mutex.
   bool inherited() const noexcept { return fork_ != fork_generation(); }
 
@@ -78,7 +81,8 @@ class WaitQueue {
   std::unordered_map<std::string, std::array<Waiters, 2>> origins_;
   std::vector<Shard> shards_;
   std::set<std::pair<Clock::time_point, Submission*>> deadlines_;
-  Clock::time_point alarm_ = Clock::time_point::max();  // the next expire()
+  Clock::time_point alarm_ = Clock::time_point::max();  // the next expire(): `timer_`, or one on its way before that
+  Clock::time_point timer_ = Clock::time_point::max();  // what the last expire() set the timer to
 };
 
 // The shards of a PoolGroup, for the choice that needs nothing but their load, and what they share.

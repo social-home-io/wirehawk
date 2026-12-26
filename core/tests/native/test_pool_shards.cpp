@@ -7,6 +7,7 @@
 #include <random>
 
 #include "client/shards.hpp"
+#include "test_alloc_fail.hpp"
 #include "test_h2_common.hpp"
 
 using namespace wh;
@@ -591,6 +592,159 @@ void test_stress(Load load, int waves) {
                load.per_host, ok.load(), timeouts.load(), cancelled.load(), most.load());
 }
 
+// Both slots of a group, taken as if by requests: giving one back tells the queue, on this thread.
+struct Taken {
+  Group group;
+  std::shared_ptr<void> slots[2];
+  Taken(const Origin& o, bool per_host) : group(2, per_host ? 0 : 2, per_host ? 2 : 0) {
+    for (size_t i = 0; i < 2; ++i) {
+      slots[i] = const_cast<PoolSlots&>(group.pools[i]->slots()).take(o, false, Sharing::never);
+      CHECK(slots[i]);
+    }
+  }
+};
+
+// Runs `f` with its k-th allocation failing, and all after it if it `stays` so. false: it makes fewer.
+template <class F>
+bool fails_at(size_t k, F f, bool stays = false) {
+  const size_t failed = t_failed;
+  t_fail_in = k;
+  t_fail_stays = stays;
+  f();
+  t_fail_in = 0;
+  t_fail_stays = false;
+  return t_failed != failed;
+}
+
+bool out_of_memory(const Error& e) { return e.kind == ErrorKind::internal && e.message == "out of memory"; }
+
+// Memory runs out while a connection is handed out: no request may be left waiting beside it.
+void test_no_memory_when_there_is_room(bool per_host, bool stays) {
+  Server server(false);
+  int failed = 0;
+  for (size_t k = 1;; ++k) {
+    Taken t(server.origin(), per_host);
+    auto first = t.group.send(0, server.origin(), "/");
+    auto second = t.group.send(1, server.origin(), "/");
+    CHECK_EQ(t.group.waiting(), 2u);
+    const bool more = fails_at(k, [&] { t.slots[1].reset(); }, stays);
+    for (auto* call : {&first, &second}) {
+      const Error e = (*call)->wait();
+      CHECK(!e || out_of_memory(e));
+      failed += static_cast<bool>(e);
+      check_ended(*call);
+    }
+    CHECK_EQ(t.group.waiting(), 0u);
+    if (!more) break;
+  }
+  std::fprintf(stderr, "%d requests failed\n", failed);
+}
+
+// The same where a request finds out that only a slot of the pool is missing now, not one for its host any more:
+// the next one with the same needs takes its place.
+void test_no_memory_for_the_first_of_two() {
+  Server k(false), other(false);
+  for (size_t at = 1;; ++at) {
+    Group g(2, 4, 2);  // two for each pool, one of them for any host
+    const auto take = [&](size_t i, const Origin& o) {
+      return const_cast<PoolSlots&>(g.pools[i]->slots()).take(o, false, Sharing::never);
+    };
+    std::shared_ptr<void> used[] = {take(0, k.origin()), take(1, k.origin())};
+    auto first = g.send(0, k.origin(), "/"), second = g.send(0, k.origin(), "/");
+    // Submitted from outside of the queue, these have what is left of the pool, and one more than that.
+    std::shared_ptr<void> others[] = {take(0, other.origin()), take(0, {"http", "third.test", 80, {}, {}})};
+    CHECK_EQ(g.waiting(), 2u);
+    const bool more = fails_at(at, [&] { used[0].reset(); });
+    others[0].reset();
+    const Error e = first->wait();
+    CHECK(!e || out_of_memory(e));
+    CHECK(!second->wait());
+    check_ended(first);
+    check_ended(second);
+    CHECK_EQ(g.waiting(), 0u);
+    if (!more) break;
+  }
+}
+
+// Memory runs out on the I/O thread: where a request arrives, or where the timer for the timeouts is set.
+void test_no_memory_on_the_io_thread(bool queued) {
+  Server server(false);
+  int failed = 0;
+  for (size_t k = 1; k <= (queued ? 6 : 3); ++k) {
+    Taken t(server.origin(), false);
+    if (!queued) t.slots[0].reset();
+    IoThread& io = t.group.engine->next();  // the one of the first pool
+    std::promise<void> held, go;
+    io.submit([&, until = go.get_future().share()] {
+      held.set_value();
+      until.wait();
+      t_fail_in = k;
+    });
+    held.get_future().wait();
+    auto call = t.group.send(0, server.origin(), "/", {.pool = 0.05});
+    auto later = t.group.send(0, server.origin(), "/", {.pool = 0.1});
+    go.set_value();
+    for (auto* c : {&call, &later}) {
+      const Error e = (*c)->wait();
+      CHECK(!e || out_of_memory(e) || e.detail == ErrorDetail::pool_timeout);
+      failed += out_of_memory(e);
+      check_ended(*c);
+    }
+    CHECK_EQ(t.group.waiting(), 0u);
+    std::promise<void> done;
+    io.submit([&] {
+      t_fail_in = 0;
+      done.set_value();
+    });
+    done.get_future().wait();
+  }
+  CHECK(failed > 0);
+  std::fprintf(stderr, "%d requests failed\n", failed);
+}
+
+// Memory runs out while a request is sent: it goes on, or ends, or the caller has the exception and no callback.
+void test_no_memory_to_send(bool queued, bool stays) {
+  Server server(false);
+  int thrown = 0, failed = 0, done = 0;
+  for (size_t k = 1;; ++k) {
+    Taken t(server.origin(), false);
+    if (!queued) t.slots[0].reset();
+    auto call = std::make_shared<Call>();
+    ClientRequest r;
+    r.origin = server.origin();
+    r.target = "/";
+    r.upload = call;
+    r.has_body = true;
+    r.pool_timeout = 0.05;
+    ResponseCb cb = [call](std::shared_ptr<ClientResponse>, Error e) {
+      if (++call->results == 1) call->promise.set_value(std::move(e));
+    };
+    bool threw = false;
+    const bool more = fails_at(k, [&] {
+      try {
+        call->handle = t.group.pools[0]->request(std::move(r), std::move(cb));
+      } catch (const std::bad_alloc&) {
+        threw = true;
+      }
+    }, stays);
+    r = {};
+    cb = nullptr;
+    if (threw) {
+      ++thrown;
+      CHECK_EQ(call->results.load(), 0);
+      CHECK_EQ(call->ends.load(), 0);
+    } else {
+      const Error e = call->wait();  // the timeout ends the wait whatever failed
+      CHECK(!e || out_of_memory(e) || e.detail == ErrorDetail::pool_timeout);
+      ++(out_of_memory(e) ? failed : done);
+      check_ended(call);
+    }
+    CHECK_EQ(t.group.waiting(), 0u);
+    if (!more) break;
+  }
+  std::fprintf(stderr, "%d thrown, %d failed, %d as usual\n", thrown, failed, done);
+}
+
 // Neither the queue nor the pools keep each other.
 void test_nothing_is_left() {
   Server server(false);
@@ -628,6 +782,12 @@ int main(int argc, char** argv) {
   RUN(test_stress({7, 0, 1, false}, 3 * times));
   RUN(test_stress({0, 5, 3, false}, 3 * times));
   RUN(test_stress({9, 5, 3, true}, 3 * times));
+  for (bool stays : {false, true})
+    for (bool per_host : {false, true}) RUN(test_no_memory_when_there_is_room(per_host, stays));
+  RUN(test_no_memory_for_the_first_of_two());
+  for (bool stays : {false, true})
+    for (bool queued : {false, true}) RUN(test_no_memory_to_send(queued, stays));
+  for (bool queued : {false, true}) RUN(test_no_memory_on_the_io_thread(queued));
   RUN(test_nothing_is_left());
   return finish_tests("test_pool_shards");
 }

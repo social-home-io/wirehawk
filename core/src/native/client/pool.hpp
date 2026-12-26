@@ -65,6 +65,9 @@ using WsConnectCb = std::function<void(WsConnectResult, Error)>;
 class Pool;
 struct Submission;
 
+// Making it allocates nothing: the text is short enough for the string itself.
+inline Error no_memory_error() { return Error::make(ErrorKind::internal, "out of memory"); }
+
 // Cancels one submitted request or WebSocket connect, from any thread.
 // cancel() is idempotent and harmless once the operation completed. A
 // request still waiting for a connection leaves the queue; one in flight is
@@ -123,7 +126,9 @@ struct Submission {
 
   Submission(ClientRequest r, ResponseCb c, RequestHandlePtr h)
       : req(std::move(r)), cb(std::move(c)), handle(std::move(h)) {}
-  ~Submission() { fail(Error::make(ErrorKind::cancelled, "request abandoned")); }
+  ~Submission() {
+    if (cb) fail(Error::make(ErrorKind::cancelled, "request abandoned"));  // (the text needs memory)
+  }
   Submission(const Submission&) = delete;
   Submission& operator=(const Submission&) = delete;
   // Does nothing once the callback was taken.
@@ -141,6 +146,7 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   // ErrorKind::cancelled: dropping the last Pool reference can abandon a
   // queued request, whose callback then runs synchronously on the dropping
   // thread; and so can stopping the engine, or a request() after that.
+  // Out of memory: either throws, and `cb` is never called, or `cb` gets an error, perhaps before this returns.
   RequestHandlePtr request(ClientRequest req, ResponseCb cb);
   RequestHandlePtr websocket(ClientRequest handshake, WsOptions opts, WsConnectCb cb);
   // Thread-safe. Resolve `host` with the native resolver (PoolOptions::dns;
@@ -208,8 +214,10 @@ class Pool : public ConnOwner, public std::enable_shared_from_this<Pool> {
   void cancel(RequestHandle& h);
   // Why `req` can't be sent, if so. Any thread.
   Error check(const ClientRequest& req) const;
-  // Hands the request to the I/O thread. Any thread. false: that has stopped.
-  bool start(SubmissionPtr s);
+  // Hands the request to the I/O thread. Any thread. false: that has stopped. If it throws, `s` has not ended.
+  bool start(const SubmissionPtr& s);
+  // There: makes a PendingRequest of it, or fails it. If it throws, one of the two still has the callback.
+  void begin(Submission& s);
   // A WebSocket connect ended: reports it, unless that happened before.
   static void ws_connected(RequestHandle& h, WsConnectResult r, Error e);
   void enqueue(std::shared_ptr<PendingRequest> pr);

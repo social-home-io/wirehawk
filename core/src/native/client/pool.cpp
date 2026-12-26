@@ -131,21 +131,28 @@ RequestHandlePtr Pool::request(ClientRequest req, ResponseCb user_cb) {
     user_cb(std::move(r), std::move(e));
   };
   auto s = std::make_shared<Submission>(std::move(req), std::move(cb), handle);
-  s->sharing = s->req.version == 1 || s->req.fresh_connection || opts_.force_close ? Sharing::never
-               : s->req.version                                                     ? Sharing::yes
-                                                                                    : Sharing::maybe;
-  if (queue_) {
-    s->key = s->req.origin.key();
-    Refusal why{};
-    if (!queue_->waiting()) s->slot = slots_->try_take(s->key, s->req.stream, s->sharing, false, why);
-    if (!s->slot && !check(s->req)) {  // (what can't be sent has nothing to wait for)
-      handle->queued_ = true;
-      if (queue_->add(s, shard_)) return handle;
-      handle->queued_ = false;  // closed: the I/O thread says so
+  try {
+    s->sharing = s->req.version == 1 || s->req.fresh_connection || opts_.force_close ? Sharing::never
+                 : s->req.version                                                     ? Sharing::yes
+                                                                                      : Sharing::maybe;
+    if (queue_) {
+      s->key = s->req.origin.key();
+      Refusal why{};
+      if (!queue_->waiting()) s->slot = slots_->try_take(s->key, s->req.stream, s->sharing, false, why);
+      if (s->slot)
+        PoolSlots::keep_key(s->slot, std::exchange(s->key, {}));
+      else if (!check(s->req)) {  // (what can't be sent has nothing to wait for)
+        handle->queued_ = true;
+        if (queue_->add(s, shard_)) return handle;
+        handle->queued_ = false;  // closed: the I/O thread says so
+      }
     }
+    if (!s->slot) s->slot = slots_->take(s->req.origin, s->req.stream, s->sharing);
+    start(s);
+  } catch (const std::bad_alloc&) {
+    // From here on the callback tells, and only that.
+    s->fail(no_memory_error());
   }
-  if (!s->slot) s->slot = slots_->take(s->req.origin, s->req.stream, s->sharing);
-  start(std::move(s));
   return handle;
 }
 
@@ -161,43 +168,53 @@ Error Pool::check(const ClientRequest& req) const {
   return {};
 }
 
-bool Pool::start(SubmissionPtr s) {
+bool Pool::start(const SubmissionPtr& s) {
   inflight_.fetch_add(1, std::memory_order_relaxed);
   s->handle->counted_ = weak_from_this();
-  return io_.try_submit([self = shared_from_this(), s = std::move(s)] {
-    RequestHandle& handle = s->placed ? *s->placed : *s->handle;
-    Error refused = self->closed_       ? Error::make(ErrorKind::closed, "client is closed")
-                    : handle.cancelled_ ? Error::make(ErrorKind::cancelled, "request cancelled")
-                                        : self->check(s->req);
-    if (!refused) refused = s->resume();
-    if (refused) {
-      s->fail(std::move(refused));
-      return;
+  return io_.try_submit([self = shared_from_this(), s] {
+    try {
+      self->begin(*s);
+    } catch (const std::bad_alloc&) {
+      s->fail(no_memory_error());
     }
-    ClientRequest& req = s->req;
-    // Grouped apart: a dial for another version, or for a request of the other
-    // kind, may not serve it, so it must not count (nor time out) as its dial.
-    if (req.version) req.origin.pin_id.insert(0, "v" + std::to_string(req.version) + ",");
-    if (req.fresh_connection) req.origin.pin_id.insert(0, "fresh,");
-    auto pr = std::make_shared<PendingRequest>(self->io_, std::move(req), std::exchange(s->cb, {}));
-    pr->bulk = self->bulk_;
-    pr->slot = std::exchange(s->slot, {});
-    handle.pr_ = pr;
-    if (pr->req.total_timeout > 0) {
-      // One deadline for the whole exchange: queueing, connecting, retries,
-      // sending and the response body. Not moved by any of them.
-      std::weak_ptr<Pool> weak = self;
-      std::weak_ptr<PendingRequest> wpr = pr;
-      pr->total_deadline.on_expire([weak, wpr] {
-        auto p = wpr.lock();
-        if (!p || p->done()) return;
-        if (auto s = weak.lock()) s->unqueue(p);
-        p->expire_total();
-      });
-      pr->total_deadline.expire_after(pr->req.total_timeout);
-    }
-    self->enqueue(std::move(pr));
   });
+}
+
+void Pool::begin(Submission& s) {
+  RequestHandle& handle = s.placed ? *s.placed : *s.handle;
+  Error refused = closed_             ? Error::make(ErrorKind::closed, "client is closed")
+                  : handle.cancelled_ ? Error::make(ErrorKind::cancelled, "request cancelled")
+                                      : check(s.req);
+  if (!refused) refused = s.resume();
+  if (refused) {
+    s.fail(std::move(refused));
+    return;
+  }
+  ClientRequest& req = s.req;
+  // Grouped apart: a dial for another version, or for a request of the other
+  // kind, may not serve it, so it must not count (nor time out) as its dial.
+  if (req.version) req.origin.pin_id.insert(0, "v" + std::to_string(req.version) + ",");
+  if (req.fresh_connection) req.origin.pin_id.insert(0, "fresh,");
+  // Without memory for it `s` still has all it needs to fail.
+  auto pr = std::make_shared<PendingRequest>(io_, std::move(req), std::move(s.cb));
+  s.cb = nullptr;
+  pr->bulk = bulk_;
+  pr->slot = std::exchange(s.slot, {});
+  handle.pr_ = pr;
+  if (pr->req.total_timeout > 0) {
+    // One deadline for the whole exchange: queueing, connecting, retries,
+    // sending and the response body. Not moved by any of them.
+    std::weak_ptr<Pool> weak = weak_from_this();
+    std::weak_ptr<PendingRequest> wpr = pr;
+    pr->total_deadline.on_expire([weak, wpr] {
+      auto p = wpr.lock();
+      if (!p || p->done()) return;
+      if (auto pool = weak.lock()) pool->unqueue(p);
+      p->expire_total();
+    });
+    pr->total_deadline.expire_after(pr->req.total_timeout);
+  }
+  enqueue(std::move(pr));
 }
 
 void Pool::unqueue(const std::shared_ptr<PendingRequest>& pr) {
