@@ -22,6 +22,6 @@ socket per caller and no Python on the data path. `AsyncSniTunConnector` and
 [SniTun connector](https://wirehawk.net/snitun.html).
 
 License: MPL-2.0. Maintainer: Pascal Vizeli. The rules for connector plugins are in
-[`plugin_connector/README.md`](https://github.com/social-home-io/wirehawk/blob/main/plugin_connector/README.md).
+[`connectors/README.md`](https://github.com/social-home-io/wirehawk/blob/main/connectors/README.md).
 
 [Wirehawk documentation](https://wirehawk.net/)

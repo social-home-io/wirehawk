@@ -114,7 +114,7 @@ jobs:
   # version. Same platforms as core-wheels: the build requires wirehawk-core and
   # the test installs wirehawk-core and wirehawk-server, in the version of this
   # run, which PyPI doesn't have yet. They come from .this-run
-  # (PIP_FIND_LINKS and before-test in plugin_connector/snitun/pyproject.toml).
+  # (PIP_FIND_LINKS and before-test in connectors/snitun/pyproject.toml).
   plugin-wheels:
     name: wirehawk-plugin-snitun (${{ matrix.os }}${{ matrix.libc && format(', {0}', matrix.libc) || '' }})
     needs: [version, core-wheels, pure]
@@ -149,7 +149,7 @@ jobs:
         if: matrix.libc
         uses: pypa/cibuildwheel@c00fd09edf27d24e38c7ca523f71e198115bee93  # v4.4.0
         with:
-          package-dir: plugin_connector/snitun
+          package-dir: connectors/snitun
           output-dir: dist
         env:
           CIBW_BUILD: cp312-${{ matrix.libc }}* cp313-${{ matrix.libc }}* cp314-${{ matrix.libc }}* cp315-${{ matrix.libc }}*
@@ -157,7 +157,7 @@ jobs:
         if: ${{ !matrix.libc }}
         uses: pypa/cibuildwheel@c00fd09edf27d24e38c7ca523f71e198115bee93  # v4.4.0
         with:
-          package-dir: plugin_connector/snitun
+          package-dir: connectors/snitun
           output-dir: dist
       - name: One abi3 wheel
         shell: bash
@@ -188,7 +188,7 @@ jobs:
         with:
           name: core-ubuntu-latest-manylinux
           path: .this-run
-      - run: pipx run build --sdist plugin_connector/snitun --outdir dist
+      - run: pipx run build --sdist connectors/snitun --outdir dist
         env:
           PIP_FIND_LINKS: ${{ github.workspace }}/.this-run
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2

@@ -16,7 +16,7 @@ if("${SKBUILD_STATE}" STREQUAL "editable")
   message(FATAL_ERROR
     "wirehawk-plugin-snitun cannot be an editable install: `import wirehawk` would then find an "
     "empty namespace package in place of wirehawk-core. Install it without -e:\n"
-    "  pip install --no-build-isolation ./plugin_connector/snitun")
+    "  pip install --no-build-isolation ./connectors/snitun")
 endif()
 
 include(cmake/SnitunDeps.cmake)

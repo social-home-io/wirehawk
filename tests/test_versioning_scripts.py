@@ -185,7 +185,7 @@ def test_release_drafter_config_matches_v8():
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SNITUN = "plugin_connector/snitun"
+SNITUN = "connectors/snitun"
 
 
 def test_plugins_are_versioned_with_the_other_distributions():
@@ -250,7 +250,7 @@ set(WH_LIB_SHA256 "{sha256}")
 wh_dep_url(_u lib-${{WH_LIB_VERSION}}.tar.gz
   https://github.com/o/lib/archive/refs/tags/v${{WH_LIB_VERSION}}.tar.gz ${{WH_LIB_SHA256}})
 """
-UNPINNED = "no release: wirehawk-plugin-x: plugin_connector/x/cmake/Deps.cmake: LIB: not pinned yet (empty: {})"
+UNPINNED = "no release: wirehawk-plugin-x: connectors/x/cmake/Deps.cmake: LIB: not pinned yet (empty: {})"
 
 
 @pytest.mark.parametrize(

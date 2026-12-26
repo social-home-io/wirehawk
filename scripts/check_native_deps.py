@@ -1,6 +1,6 @@
 """Compare the C/C++ libraries pinned in core/cmake/WirehawkDeps.cmake with upstream releases.
 
-The connector plugins pin theirs in the same form, in ``plugin_connector/<name>/cmake/``
+The connector plugins pin theirs in the same form, in ``connectors/<name>/cmake/``
 (``PLUGINS`` in ``scripts/_versioning.py`` names the files), and are checked with the core's.
 
 Dependabot cannot see these pins, so .github/workflows/native-deps.yml runs this

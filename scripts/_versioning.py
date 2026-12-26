@@ -19,7 +19,7 @@ is derived from it by ``scripts/bump_version.py`` and verified in CI by
 * ``version = "..."`` in the [project] table of the pure-Python distributions
   (client, server, pytest-plugin, meta). They are static because their exact
   ``==`` pins on each other cannot be dynamic with plain hatchling;
-* the same line in the connector plugins (``plugin_connector/<name>``), which
+* the same line in the connector plugins (``connectors/<name>``), which
   are released with the other distributions;
 * every exact pin between the distributions (``wirehawk-core==X`` ...), in
   dependencies, extras and build requirements.
@@ -44,7 +44,7 @@ CORE_PYPROJECT = ROOT / "core" / "pyproject.toml"
 
 @dataclass(frozen=True, slots=True)
 class Plugin:
-    """A connector plugin released from this repository (``plugin_connector/<name>``)."""
+    """A connector plugin released from this repository (``connectors/<name>``)."""
 
     name: str  # the folder, and the last part of wirehawk.plugins.<name>
     dist: str  # the distribution
@@ -52,7 +52,7 @@ class Plugin:
 
     @property
     def folder(self) -> Path:
-        return ROOT / "plugin_connector" / self.name
+        return ROOT / "connectors" / self.name
 
     @property
     def pyproject(self) -> Path:

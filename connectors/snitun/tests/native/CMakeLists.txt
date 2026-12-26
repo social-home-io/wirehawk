@@ -2,7 +2,7 @@
 # host in memory (test_host.hpp), without Python and without the server. Built
 # on its own, for the sanitizers:
 #
-#   cmake -S plugin_connector/snitun/tests/native -B build/snitun-asan -G Ninja -DWH_SNITUN_SANITIZE=address
+#   cmake -S connectors/snitun/tests/native -B build/snitun-asan -G Ninja -DWH_SNITUN_SANITIZE=address
 #   cmake --build build/snitun-asan && build/snitun-asan/test_tunnel
 #
 # WH_SNITUN_SANITIZE: address (with UBSan), thread, or empty.

@@ -62,7 +62,7 @@ musllinux-x86_64-image = "musllinux_1_2"
 musllinux-aarch64-image = "musllinux_1_2"
 build-verbosity = 1
 # cibuildwheel is invoked from the repository root with package-dir =
-# plugin_connector/snitun (.github/workflows/wheels.yml), so {project} is the
+# connectors/snitun (.github/workflows/wheels.yml), so {project} is the
 # root. The wheel under test requires wirehawk-server and wirehawk-core in the
 # same version. They are installed first, from .this-run and nowhere else, where
 # the workflow puts the wheels of the same run: left to the resolver, pip
@@ -75,11 +75,11 @@ test-command = [
   # The reference SniTun server, so that the tunnel tests run here too: for some platforms (musl,
   # aarch64) these wheels' tests are the only run there is. WH_SNITUN_REFERENCE_REQUIRED below makes
   # a test environment that cannot have the server fail instead of skipping them.
-  "python -m pip install -r {project}/plugin_connector/snitun/tests/requirements.txt",
+  "python -m pip install -r {project}/connectors/snitun/tests/requirements.txt",
   # The server by itself: it declares a later Python than the oldest one these wheels are tested with
   # (requirements-snitun.txt says more).
-  "python -m pip install --no-deps --ignore-requires-python -r {project}/plugin_connector/snitun/tests/requirements-snitun.txt",
-  "python -m pytest {project}/plugin_connector/snitun/tests -c {project}/pytest.ini --rootdir {project} -p no:cacheprovider -q -x",
+  "python -m pip install --no-deps --ignore-requires-python -r {project}/connectors/snitun/tests/requirements-snitun.txt",
+  "python -m pytest {project}/connectors/snitun/tests -c {project}/pytest.ini --rootdir {project} -p no:cacheprovider -q -x",
 ]
 
 # The build requires wirehawk-core in a version that isn't on PyPI while the

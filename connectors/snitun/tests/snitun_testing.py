@@ -218,7 +218,7 @@ class Reference:
 def reference_available() -> bool:
     missing = None
     if importlib.util.find_spec("snitun") is None:
-        missing = "the reference SniTun server is not installed (plugin_connector/snitun/tests/requirements-snitun.txt)"
+        missing = "the reference SniTun server is not installed (connectors/snitun/tests/requirements-snitun.txt)"
     elif not CALLER_V4:
         missing = "this machine has no IPv4 address besides loopback for the callers to come from"
     if missing is None:

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Checks connector.h without a host. With every compiler found (gcc, clang):
 # 1. the header alone as C11, C17, C++17 and C++20, with the warnings of a strict build as errors;
-# 2. the byte test connector (plugin_connector/_testbyte/, which only a checkout of the repository
+# 2. the byte test connector (connectors/_testbyte/, which only a checkout of the repository
 #    has) against it, compile only; tests/test_connector_bytes.py runs it;
 # 3. the version and lifetime cases (negotiate.c): the stub host and the stub plugin are built on their
 #    own as shared libraries, once against the frozen 1.0 header and once against a made-up 1.1 that
@@ -12,7 +12,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 inc="$here/../../../include"
 frozen="$here/frozen_1_0"
-testbyte="$here/../../../../plugin_connector/_testbyte/byte_test_connector.c"
+testbyte="$here/../../../../connectors/_testbyte/byte_test_connector.c"
 out=${1:-$(mktemp -d)}
 warn="-Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-aliasing -Werror"
 san="-g -fsanitize=address,undefined -fno-sanitize-recover=undefined"

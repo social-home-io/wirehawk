@@ -61,4 +61,4 @@ closing the file while a transfer is active.
 ## License
 
 MPL-2.0 (Mozilla Public License 2.0). Bundled third-party code: see `core/THIRD_PARTY_NOTICES.md`, and
-`plugin_connector/snitun/THIRD_PARTY_NOTICES.md` for the SniTun connector.
+`connectors/snitun/THIRD_PARTY_NOTICES.md` for the SniTun connector.
