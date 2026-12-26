@@ -6,7 +6,7 @@
 # installing wirehawk-core, so its runtime dependency is listed here too.
 ruff>=0.17.8
 mypy>=2.5.0
-nbjson>=2026.12.12
+nbjson>=2026.12.20
 
 # Building core/ outside pip (CMake presets, sanitizer builds). The versions must
 # satisfy [build-system] requires in core/pyproject.toml, which may allow older ones.
