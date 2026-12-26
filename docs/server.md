@@ -1031,7 +1031,7 @@ call that takes a protocol factory, connects the two.
 
 | The server calls | |
 |---|---|
-| `transport.write(data)` | Bytes for the peer, in order, at most 64 KiB a call. With TLS a call need not end where a record ends. |
+| `transport.write(data)` | Bytes for the peer, in order, at most 64 KiB a call. A small response comes in one call, its head and its body together. With TLS a call need not end where a record ends. |
 | `transport.pause_reading()`, `resume_reading()` | It has enough input that its handler has not read, or wants more again. Stop calling `data_received()` in between. |
 | `transport.close()` | It is done with the connection: the response is out, a timeout ended it, a limit refused it, or the listener or the server stopped. |
 | `transport.abort()` | It gave up a response whose end only the end of the connection marks (HTTP/1.0 without `Content-Length`): the peer must see a reset, not an end. Also for connections that are still open when the server has stopped. |

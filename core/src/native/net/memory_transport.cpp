@@ -335,6 +335,24 @@ void MemoryTransport::write(const std::vector<asio::const_buffer>& bufs, IoCallb
   drain_output();
 }
 
+// The write in flight advances by `n` bytes, over the parts they came from.
+void MemoryTransport::wrote(size_t n) {
+  wtotal_ += n;
+  for (size_t left = n; left;) {
+    const size_t step = std::min(left, wbufs_[wi_].size() - woff_);
+    woff_ += step;
+    left -= step;
+    if (woff_ == wbufs_[wi_].size() && left) {
+      ++wi_;
+      woff_ = 0;
+    }
+  }
+  if (progress_) {
+    progress_->bytes += n;
+    progress_->fn();
+  }
+}
+
 void MemoryTransport::drain_output() {
   while (wcb_ && !out_paused_ && open_ && !lost_) {
     while (wi_ < wbufs_.size() && woff_ == wbufs_[wi_].size()) {
@@ -352,29 +370,25 @@ void MemoryTransport::drain_output() {
     }
     const char* p = static_cast<const char*>(wbufs_[wi_].data()) + woff_;
     size_t n = wbufs_[wi_].size() - woff_;
-    if (!ssl_) {
-      n = std::min(n, kOutputChunk);
-      woff_ += n;
-      wtotal_ += n;
-      if (progress_) {
-        progress_->bytes += n;
-        progress_->fn();
-      }
-      emit(std::string_view(p, n));  // may call pause_output() or lost()
-      continue;
-    }
-    // One record for what is small (a frame's head and its payload), no copy for what is large.
+    // One record, or one output(), for what is small (a head and its body), no copy for what is large.
+    // A record is filled up with the beginning of a large part. Without TLS that would save nothing.
     if (n < kTlsRecord && wi_ + 1 < wbufs_.size()) {
       scratch_.assign(p, n);
       for (size_t i = wi_ + 1; i < wbufs_.size() && scratch_.size() < kTlsRecord; ++i) {
         const size_t take = std::min(wbufs_[i].size(), kTlsRecord - scratch_.size());
+        if (!ssl_ && take < wbufs_[i].size()) break;
         scratch_.append(static_cast<const char*>(wbufs_[i].data()), take);
         if (take < wbufs_[i].size()) break;
       }
       p = scratch_.data();
       n = scratch_.size();
     } else {
-      n = std::min(n, kTlsRecord);
+      n = std::min(n, ssl_ ? kTlsRecord : kOutputChunk);
+    }
+    if (!ssl_) {
+      wrote(n);
+      emit(std::string_view(p, n));  // may call pause_output() or lost(), which leave scratch_ alone
+      continue;
     }
     ERR_clear_error();
     const int r = SSL_write(ssl_, p, static_cast<int>(n));
@@ -393,22 +407,7 @@ void MemoryTransport::drain_output() {
       }
       break;
     }
-    // Advance by what was written, over the parts it came from.
-    size_t left = static_cast<size_t>(r);
-    wtotal_ += left;
-    while (left) {
-      const size_t step = std::min(left, wbufs_[wi_].size() - woff_);
-      woff_ += step;
-      left -= step;
-      if (woff_ == wbufs_[wi_].size() && left) {
-        ++wi_;
-        woff_ = 0;
-      }
-    }
-    if (progress_) {
-      progress_->bytes += static_cast<size_t>(r);
-      progress_->fn();
-    }
+    wrote(static_cast<size_t>(r));
     // Before another record could make it more than one call may carry.
     if (tls_pending() > kOutputChunk - kTlsRecord - kTlsRecordOverhead) flush_tls();
   }
