@@ -17,6 +17,9 @@ out=${1:-$(mktemp -d)}
 warn="-Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-aliasing -Werror"
 san="-g -fsanitize=address,undefined -fno-sanitize-recover=undefined"
 lib="-fPIC -shared -fvisibility=hidden"
+# Apple's clang has no leak check, and its ASan refuses to start when asked for one.
+leaks=1
+[ "$(uname -s)" = Darwin ] && leaks=0
 
 # Version 1.0 is not released yet: until it is, the frozen copy follows the header. From the release on
 # it never changes again, and this check goes.
@@ -50,7 +53,7 @@ for pair in "gcc g++" "clang clang++"; do
     $p $san $lib -DSTUB_MINOR=1 -I"$inc" "$here/stub_plugin.c" -o "$d/plugin_1_1_$lang.so"
     "$cc" -std=c11 $warn $san -I"$inc" "$here/negotiate.c" -ldl -o "$d/negotiate"
     echo "== $cc, plugins as $lang"
-    ASAN_OPTIONS=detect_leaks=1 "$d/negotiate" "$d/host_1_0.so" "$d/host_1_1.so" "$d/plugin_1_0_$lang.so" "$d/plugin_1_1_$lang.so"
+    ASAN_OPTIONS=detect_leaks=$leaks "$d/negotiate" "$d/host_1_0.so" "$d/host_1_1.so" "$d/plugin_1_0_$lang.so" "$d/plugin_1_1_$lang.so"
   done
   ran=$((ran + 1))
 done

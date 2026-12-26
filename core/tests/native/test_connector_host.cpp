@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <csignal>
 #include <algorithm>
 #include <functional>
 #include <future>
@@ -24,6 +25,11 @@
 #include "connector/host.hpp"
 #include "test_alloc_fail.hpp"
 #include "test_h2_common.hpp"
+
+// Without the flag (an older macOS SDK) main() ignores the signal instead.
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 
 using namespace wh;
 using namespace wh::test;
@@ -2761,6 +2767,7 @@ void test_crypto() {
 }  // namespace
 
 int main() {
+  ::signal(SIGPIPE, SIG_IGN);  // a test writes to sockets whose peer may be gone
   g_baseline = conn::live_attachments();
 #define RUN(name)                           \
   std::fprintf(stderr, "[%s]\n", #name); \

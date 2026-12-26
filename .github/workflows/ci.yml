@@ -100,13 +100,15 @@ jobs:
           python: ${{ matrix.python }}
       - name: Test
         run: python -m pytest -q -n 4
-      - name: Native HTTP/2 server, file, key log and completion queue tests with libc++
+      - name: Native HTTP/2 server, file, key log, completion queue and connector tests with libc++
         if: ${{ matrix.python == '3.14' }}
+        timeout-minutes: 30
         run: |
           cmake -S core -B core/build/libcxx -G Ninja \
             -DWIREHAWK_NATIVE_TESTS=ON -DWIREHAWK_PYTHON=OFF
           cmake --build core/build/libcxx \
-            --target test_h2_server test_file_send test_file_pump test_keylog test_completion_queue -j4
+            --target test_h2_server test_file_send test_file_pump test_keylog test_completion_queue \
+            test_adopted_listener test_connector_host test_connector_stress test_connector_negotiate -j4
           # Cleartext HTTP/2 exercises callback ownership without generating a TLS certificate.
           core/build/libcxx/test_h2_server notls
           core/build/libcxx/test_file_send
@@ -114,6 +116,16 @@ jobs:
           core/build/libcxx/test_keylog
           # The event loop is woken through a pipe here, not an eventfd.
           core/build/libcxx/test_completion_queue
+          # The connector host and what it stands on, with kqueue and libc++. A test that hangs is
+          # ended after five minutes (macOS has no timeout command).
+          limited() { perl -e 'alarm shift; exec @ARGV or die "exec: $!"' 300 "$@"; }
+          limited core/build/libcxx/test_adopted_listener
+          limited core/build/libcxx/test_connector_host
+          limited core/build/libcxx/test_connector_stress
+          # Plugins built against the frozen 1.0 header, loaded into this host.
+          limited core/build/libcxx/test_connector_negotiate
+          # connector.h alone and the stub hosts, with Apple's compiler (check.sh).
+          limited ctest --test-dir core/build/libcxx -R connector_abi --output-on-failure
       - name: File I/O measurements on macOS
         if: ${{ matrix.python == '3.14' }}
         shell: bash

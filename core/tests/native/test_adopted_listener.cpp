@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <csignal>
 #include <future>
 #include <mutex>
 #include <random>
@@ -20,6 +21,11 @@
 #include <vector>
 
 #include "test_h2_common.hpp"
+
+// Without the flag (an older macOS SDK) main() ignores the signal instead.
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 
 using namespace wh;
 using namespace wh::test;
@@ -1686,6 +1692,7 @@ void test_owners_when_the_server_or_the_engine_goes() {
 }  // namespace
 
 int main() {
+  ::signal(SIGPIPE, SIG_IGN);  // a test writes to sockets whose peer may be gone
   std::fprintf(stderr, "[adopted on a running server]\n");
   test_adopted_on_a_running_server();
   std::fprintf(stderr, "[adopted before start, and other socket families]\n");
