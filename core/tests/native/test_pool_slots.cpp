@@ -1,6 +1,7 @@
 // PoolSlots: which requests a pool's connection limits hold up.
 #include <cstdio>
 #include <memory>
+#include <random>
 #include <thread>
 #include <vector>
 
@@ -130,6 +131,67 @@ void test_a_dial_is_still_expected_to_be_shared() {
   CHECK(s->shortage(A) == none && s->shortage(B) == waits);
 }
 
+// It takes what does not have to wait, and nothing else.
+void test_try_take_agrees_with_shortage() {
+  std::minstd_rand random(1);
+  const auto below = [&](unsigned n) { return static_cast<size_t>(random() % n); };
+  const Origin hosts[] = {A, B, origin("c")};
+  int took = 0, refused[2] = {};
+  for (int round = 0; round < 300; ++round) {
+    const size_t total = below(4), per_host = total ? below(3) : 1 + below(3);
+    auto s = std::make_shared<PoolSlots>(total, per_host);
+    std::vector<std::shared_ptr<void>> uses;
+    for (int step = 0; step < 100; ++step) {
+      const Origin& o = hosts[below(3)];
+      const auto sharing = static_cast<Sharing>(below(3));
+      if (const size_t what = below(8); what == 0) {
+        s->connections(o.key(), below(3), below(5), below(3));
+      } else if (what < 4 && !uses.empty()) {
+        uses.erase(uses.begin() + static_cast<std::ptrdiff_t>(below(static_cast<unsigned>(uses.size()))));
+      } else {
+        const bool alone = sharing == never;
+        const Shortage before = s->shortage(o, alone);
+        // Room on a connection it shares: only then does nothing else count.
+        const bool spare = what == 7;
+        Refusal why{};
+        auto use = s->try_take(o.key(), below(2), sharing, spare, why);
+        if (!spare) CHECK(!use == (before >= waits));
+        if (spare && use) CHECK(before == none && !alone);
+        if (use) {
+          ++took;
+          uses.push_back(std::move(use));
+        } else {
+          CHECK(s->shortage(o, alone) == before);  // it left nothing behind
+          ++refused[static_cast<int>(why)];
+          if (!per_host) CHECK(why == Refusal::total);
+          if (!total && !spare) CHECK(why == Refusal::host);
+        }
+      }
+    }
+    uses.clear();
+    for (const Origin& o : hosts) s->connections(o.key(), 0, 0);
+    CHECK(!s->tight());
+    for (const Origin& o : hosts) CHECK(s->shortage(o) == opens);
+  }
+  CHECK(took > 1000 && refused[0] > 1000 && refused[1] > 1000);
+}
+
+void test_why_a_slot_is_refused() {
+  auto s = std::make_shared<PoolSlots>(2, 1);
+  Refusal why{};
+  auto first = s->try_take(A.key(), true, maybe, false, why);
+  CHECK(first && !s->try_take(A.key(), false, maybe, false, why) && why == Refusal::host);
+  auto second = s->try_take(B.key(), true, yes, false, why);
+  CHECK(second && !s->try_take(origin("c").key(), false, maybe, false, why) && why == Refusal::total);
+  CHECK(!s->try_take(A.key(), false, maybe, false, why) && why == Refusal::host);  // both: more than a slot is missing
+  s->connections(B.key(), 1, 2);
+  CHECK(!s->try_take(B.key(), false, never, true, why));
+  CHECK(!!s->try_take(B.key(), false, maybe, true, why));  // on the connection to B
+  first.reset();
+  CHECK(!s->try_take(A.key(), false, maybe, true, why) && why == Refusal::total);  // a slot is free, but not wanted
+  CHECK(!!s->try_take(A.key(), false, maybe, false, why));
+}
+
 // Whatever the order, nothing stays behind.
 void test_threads() {
   auto s = std::make_shared<PoolSlots>(4, 2);
@@ -161,6 +223,8 @@ int main() {
   test_requests_of_both_kinds();
   test_idle_connections();
   test_a_dial_is_still_expected_to_be_shared();
+  test_try_take_agrees_with_shortage();
+  test_why_a_slot_is_refused();
   test_threads();
   std::printf("test_pool_slots: %d failure(s)\n", g_failures);
   return g_failures ? 1 : 0;

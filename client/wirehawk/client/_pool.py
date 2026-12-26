@@ -81,7 +81,8 @@ class PoolGroup:
 
         The caller submits the request at once: only then does it count for the next choice. Two
         threads that choose at the same moment may still take the same place. The limits hold
-        anyway, and the second request waits for its connection.
+        anyway: the core gives the second request to another shard with room, or lets it wait for the
+        first connection that becomes free on any of them.
         """
         pools = self.pools
         if len(pools) == 1:
