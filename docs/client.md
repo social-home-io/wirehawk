@@ -753,6 +753,7 @@ and HTTP/2 or HTTP/3 responses use the standard phrase for the status.
 `fork()`: clients (and the module-level `wirehawk.get()` & co.) keep
 working in a forked child; their connections are rebuilt there. Objects that
 were open in the parent at the time of the fork (a streamed response whose
-body was not read yet, a WebSocket, a running server) belong to the parent's
-I/O threads and are unusable in the child: do not touch them there; close
-them in the parent.
+body was not read yet, a WebSocket) belong to the parent's I/O threads and
+are unusable in the child: do not touch them there; close them in the
+parent. A server that runs in the parent is not running in the child, see
+[the server guide](server.md).

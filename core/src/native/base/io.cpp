@@ -10,6 +10,9 @@
 #include <fcntl.h>
 #include <unistd.h>
 #endif
+#if !defined(_WIN32)
+#include <pthread.h>
+#endif
 
 #include <cerrno>
 #include <new>
@@ -277,9 +280,13 @@ void IoThread::Ticket::release() noexcept {
   list_.reset();
 }
 
+// A fork() child: see submit() in the header.
+void IoThread::leak(std::function<void()>& fn) { new std::function<void()>(std::move(fn)); }
+
 // In both, `fn` outlives the lock: if it is refused or enqueue() throws, its
 // captures are released unlocked. Their cleanup may submit again.
 void IoThread::submit(std::function<void()> fn) {
+  if (inherited()) return leak(fn);
   bool wake_manual;
   {
     std::lock_guard lk(mu_);
@@ -290,6 +297,7 @@ void IoThread::submit(std::function<void()> fn) {
 }
 
 bool IoThread::try_submit(std::function<void()> fn) {
+  if (inherited()) return leak(fn), true;
   bool wake_manual;
   {
     std::lock_guard lk(mu_);
@@ -341,7 +349,7 @@ void IoThread::drain() {
 }
 
 // ------------------------------------------------------------------ Engine
-Engine::Engine(unsigned threads) : pid_(static_cast<long>(::getpid())) {
+Engine::Engine(unsigned threads) {
   if (threads == 0) threads = 1;
   threads_.reserve(threads);
   for (unsigned i = 0; i < threads; ++i) {
@@ -352,10 +360,7 @@ Engine::Engine(unsigned threads) : pid_(static_cast<long>(::getpid())) {
 
 Engine::~Engine() { stop(); }
 
-bool Engine::inherited() const noexcept { return static_cast<long>(::getpid()) != pid_; }
-
 namespace {
-std::atomic<unsigned> g_fork_generation{0};
 std::atomic<bool (*)()> g_abandon{nullptr};
 std::atomic<void (*)(void (*)(void*), void*)> g_blocking{nullptr};
 
@@ -368,10 +373,12 @@ struct DeferredDeletes {
   std::condition_variable cv;
   size_t pending = 0;
 };
-DeferredDeletes& deferred() {
-  static auto* d = new DeferredDeletes;
-  return *d;
+// Replaced, not written to, in a fork() child: a thread of the parent may have held the lock.
+std::atomic<DeferredDeletes*>& deferred_now() {
+  static std::atomic<DeferredDeletes*> d{new DeferredDeletes};
+  return d;
 }
+DeferredDeletes& deferred() { return *deferred_now().load(); }
 }  // namespace
 
 bool Engine::wait_deferred_deletes(std::chrono::milliseconds timeout) {
@@ -385,18 +392,28 @@ void Engine::set_teardown_hooks(TeardownHooks hooks) noexcept {
   g_blocking.store(hooks.blocking);
 }
 
-unsigned Engine::fork_generation() noexcept { return g_fork_generation.load(std::memory_order_relaxed); }
+namespace detail {
+std::atomic<unsigned> fork_generation{0};
 
-void Engine::after_fork_child() noexcept {
-  g_fork_generation.fetch_add(1, std::memory_order_relaxed);
+namespace {
+// In the child, inside fork(): only this thread exists.
+void after_fork_child() noexcept {
+  fork_generation.fetch_add(1, std::memory_order_relaxed);
   // A parent thread may have held these at fork(): start over (leaking the
   // old ones; destroying a locked mutex is undefined).
-  auto& d = deferred();
-  new (&d.mu) std::mutex;
-  new (&d.cv) std::condition_variable;
-  d.pending = 0;
+  deferred_now().store(new DeferredDeletes);
   reset_date_cache_after_fork();
 }
+}  // namespace
+
+unsigned watched_fork_generation() noexcept {
+#if !defined(_WIN32)
+  static const int watched = ::pthread_atfork(nullptr, nullptr, &after_fork_child);
+  (void)watched;
+#endif
+  return fork_generation.load(std::memory_order_relaxed);
+}
+}  // namespace detail
 
 std::shared_ptr<Engine> Engine::create(unsigned threads) {
   return std::shared_ptr<Engine>(new Engine(threads), [](Engine* e) {

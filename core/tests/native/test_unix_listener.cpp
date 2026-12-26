@@ -20,6 +20,14 @@
 using namespace wh;
 using namespace wh::test;
 
+#if defined(__SANITIZE_THREAD__)
+#define WH_TEST_TSAN 1
+#elif defined(__has_feature)
+#define WH_TEST_TSAN __has_feature(thread_sanitizer)
+#else
+#define WH_TEST_TSAN 0
+#endif
+
 #ifdef __linux__
 // Older glibc rejects AT_SYMLINK_NOFOLLOW even on a socket.
 static thread_local bool emulate_old_glibc = false;
@@ -468,46 +476,174 @@ void test_only_the_own_file_is_removed() {
 }
 
 // The I/O threads of the parent do not exist in a fork() child, and one of
-// them may have held the lock of its task queue, or of its io_context, at the
-// moment of the fork. A child that lets go of the server must not take them:
-// it would wait for ever. The threads are kept busy with their queues, so
-// that a fork catches them inside often (about one in twenty-five here).
+// them may have held the lock of its task queue, of its io_context or of the
+// connections at the moment of the fork. Whatever a child does with what it
+// was handed (let go of the server, stop it, close a listener, answer or drop
+// a request) must not take them: it would wait for ever. The threads are kept
+// busy with their queues, so that a fork catches them inside often (letting
+// go hung about one child in twenty-five, stop() and close_unix() one in five).
 void spin(IoThread& io, const std::shared_ptr<std::atomic<bool>>& stop) {
   io.submit([&io, stop] {
     if (!stop->load()) spin(io, stop);
   });
 }
 
-void test_a_fork_child_lets_go_of_the_server_while_the_threads_are_busy() {
-  TempDir dir;
-  auto engine = Engine::create(2);
-  TestServer srv(engine, {}, who);
-  const std::string path = dir.file("a.sock");
-  uint32_t id = 0;
-  CHECK(!srv.server->listen_unix(spec_for(path), id));
-  auto stop = std::make_shared<std::atomic<bool>>(false);
-  for (size_t i = 0; i < engine->size(); ++i) spin(engine->at(i), stop);
+struct Forked {
+  int forks = 0, hung = 0, failed = 0;
+};
 
-  int hung = 0, failed = 0;
+// Up to `forks` children, one after the other, each with three seconds for
+// `child`, which says by returning that all was as it should be. Ends with
+// the first that hangs, and after twenty seconds.
+template <class F>
+Forked fork_children(int forks, F child) {
+  Forked r;
   const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-  for (int n = 0; n < 200 && !hung && std::chrono::steady_clock::now() < end; ++n) {
+  while (r.forks < forks && !r.hung && std::chrono::steady_clock::now() < end) {
     pid_t pid = ::fork();
     if (pid == 0) {
       ::alarm(3);
-      srv.server.reset();
-      ::_exit(0);
+      ::_exit(child() ? 0 : 1);
     }
+    ++r.forks;
     int status = 0;
-    if (pid < 0 || ::waitpid(pid, &status, 0) != pid) ++failed;
-    else if (WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM) ++hung;
-    else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) ++failed;
+    if (pid < 0 || ::waitpid(pid, &status, 0) != pid) ++r.failed;
+    else if (WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM) ++r.hung;
+    else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) ++r.failed;
   }
+  return r;
+}
+
+void check(const char* what, const Forked& r) {
+  if (r.hung || r.failed || !r.forks)
+    std::fprintf(stderr, "%s: %d forks, %d hung, %d failed\n", what, r.forks, r.hung, r.failed);
+  CHECK(r.forks > 0);
+  CHECK_EQ(r.hung, 0);
+  CHECK_EQ(r.failed, 0);
+}
+
+size_t open_descriptors() {
+  size_t n = 0;
+  for (int fd = 0; fd < 1024; ++fd) n += ::fcntl(fd, F_GETFD) != -1;
+  return n;
+}
+
+void test_a_fork_child_and_the_parents_server_while_the_threads_are_busy() {
+  TempDir dir;
+  auto engine = Engine::create(2);
+  auto held = std::make_shared<Held>();
+  TestServer srv(engine, {}, [held](std::shared_ptr<Exchange> ex) {
+    if (ex->head.target == "/hold") return held->take(std::move(ex));
+    who(std::move(ex));
+  });
+  const std::string path = dir.file("a.sock");
+  uint32_t id = 0, adopted = 0;
+  CHECK(!srv.server->listen_unix(spec_for(path), id));
+  CHECK(!srv.server->open_adopted({}, adopted));
+  // A request that waits for its answer: a connection that a stop() has to wait for.
+  Client waiting(path);
+  waiting.send("GET /hold HTTP/1.1\r\nHost: x\r\n\r\n");
+  CHECK(wait_for([&] { return held->size() == 1; }));
+  auto stop = std::make_shared<std::atomic<bool>>(false);
+  for (size_t i = 0; i < engine->size(); ++i) spin(engine->at(i), stop);
+  CHECK(!engine->inherited() && !engine->at(0).inherited());
+
+  check("let go", fork_children(200, [&] {
+    srv.server.reset();
+    return true;
+  }));
+  // Told at once, with nothing closed: no thread here would run the tasks.
+  check("stop", fork_children(200, [&] {
+    bool done = false;
+    srv.server->stop(5.0, [&done] { done = true; });
+    srv.server.reset();
+    return done && exists(path);
+  }));
+  check("close_unix", fork_children(200, [&] {
+    bool done = false;
+    const bool found = srv.server->close_unix(id, 5.0, [&done] { done = true; });
+    return done && !found && exists(path);
+  }));
+  check("close_adopted", fork_children(200, [&] {
+    bool done = false;
+    const bool found = srv.server->close_adopted(adopted, 5.0, [&done] { done = true; });
+    return done && !found;
+  }));
+  // A task for a thread of the parent is taken, never run and never refused.
+  check("submit", fork_children(200, [&] {
+    bool ran = false;
+    engine->at(0).submit([&ran] { ran = true; });
+    const bool taken = engine->at(1).try_submit([&ran] { ran = true; });
+    return taken && !ran && engine->inherited() && engine->at(0).inherited();
+  }));
+  // A request that the child was handed with the rest: answered and dropped there, it is the parent's still.
+  check("exchange", fork_children(200, [&] {
+    held->answer();
+    return true;
+  }));
+
   stop->store(true);
-  CHECK_EQ(hung, 0);
-  CHECK_EQ(failed, 0);
   CHECK(exists(path));
   CHECK_EQ(Client(path).get(), std::to_string(id) + " :: 0");  // the parent still serves it
+  held->answer();
+  CHECK_EQ(waiting.get("/"), std::string("late"));  // and answers what a child "answered"
   srv.stop();
+}
+
+// A child keeps the descriptors of the parent's listeners until it ends, also
+// those of an engine that was stopped before the fork: ending them here would
+// need the locks of threads that are not here.
+void test_a_fork_child_closes_nothing_of_a_stopped_engine() {
+  TempDir dir;
+  auto engine = Engine::create(1);
+  TestServer srv(engine, {}, who);
+  uint32_t id = 0;
+  CHECK(!srv.server->listen_unix(spec_for(dir.file("a.sock")), id));
+  engine->stop();
+  check("stopped engine", fork_children(1, [&] {
+    const size_t before = open_descriptors();
+    srv.server.reset();
+    return open_descriptors() == before;
+  }));
+  CHECK(exists(dir.file("a.sock")));
+  srv.server.reset();  // the owner's: the file goes
+  CHECK(!exists(dir.file("a.sock")));
+}
+
+// What a child makes itself is its own, and its child's a parent's again: by
+// the count of the forks, not by the process id, which a grandchild may get
+// again once the first process is gone.
+void test_fork_generations() {
+  auto engine = Engine::create(1);
+  const unsigned before = fork_generation();
+  check("generations", fork_children(1, [&] {
+    if (fork_generation() != before + 1 || !engine->inherited()) return false;
+#if !WH_TEST_TSAN  // TSan starts no thread in the child of a process with threads
+    TempDir dir;
+    auto own = Engine::create(1);
+    if (own->inherited() || own->at(0).inherited()) return false;
+    TestServer srv(own, {}, who);
+    uint32_t id = 0;
+    if (srv.server->listen_unix(spec_for(dir.file("own.sock")), id)) return false;
+    if (Client(dir.file("own.sock")).get() != std::to_string(id) + " :: 0") return false;
+    const Forked grandchild = fork_children(1, [&] {
+      bool done = false;
+      srv.server->stop(5.0, [&done] { done = true; });
+      srv.server.reset();
+      return done && own->inherited() && engine->inherited() && exists(dir.file("own.sock"));
+    });
+    if (grandchild.forks != 1 || grandchild.hung || grandchild.failed) return false;
+    if (Client(dir.file("own.sock")).get() != std::to_string(id) + " :: 0") return false;
+    srv.stop();
+    srv.server.reset();
+    if (exists(dir.file("own.sock"))) return false;
+    ::alarm(0);
+    own.reset();  // joins its thread
+#endif
+    return true;
+  }));
+  CHECK(!engine->inherited());
+  CHECK_EQ(fork_generation(), before);
 }
 
 // With h2c prior knowledge (the default), a plaintext connection is read for
@@ -743,8 +879,12 @@ int main() {
   test_paths_in_the_way();
   std::fprintf(stderr, "[only the own file is removed]\n");
   test_only_the_own_file_is_removed();
-  std::fprintf(stderr, "[a fork child lets go of the server while the threads are busy]\n");
-  test_a_fork_child_lets_go_of_the_server_while_the_threads_are_busy();
+  std::fprintf(stderr, "[a fork child and the parent's server while the threads are busy]\n");
+  test_a_fork_child_and_the_parents_server_while_the_threads_are_busy();
+  std::fprintf(stderr, "[a fork child closes nothing of a stopped engine]\n");
+  test_a_fork_child_closes_nothing_of_a_stopped_engine();
+  std::fprintf(stderr, "[fork generations]\n");
+  test_fork_generations();
   std::fprintf(stderr, "[close ends the sniffing connections]\n");
   test_close_ends_the_sniffing_connections();
   std::fprintf(stderr, "[close ends a connection that waits for its thread]\n");

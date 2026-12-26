@@ -230,7 +230,6 @@ namespace {
 // references to them (wirehawk._runtime.engine).
 void after_fork_child() noexcept {
   new (&registry().mu) std::mutex;  // the old one is leaked, never destroyed
-  wh::Engine::after_fork_child();
 #if WH_GUARD_REPAIR
   note_stale_guards();
 #endif
@@ -243,6 +242,8 @@ void install_exit_hook() {
 #if WH_GUARD_REPAIR
     g_count_guards = reinterpret_cast<CountGuardsFn>(::dlsym(RTLD_DEFAULT, "_PyInterpreterState_GuardCountdown"));
 #endif
+    // The core counts the forks itself; from here on, not from the first engine.
+    (void)wh::detail::watched_fork_generation();
     ::pthread_atfork(nullptr, nullptr, &after_fork_child);
   });
 #if WH_GUARD_REPAIR

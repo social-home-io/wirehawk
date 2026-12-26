@@ -150,7 +150,6 @@ class DnsResolver : public std::enable_shared_from_this<DnsResolver> {
 
   IoThread& io_;
   DnsOptions opts_;
-  const long pid_;           // like Engine::inherited(): a fork() child never tears down
   std::string servers_csv_;  // c-ares form of opts_.nameservers ("" = system)
   Error config_error_;
   std::unordered_map<std::string, std::shared_ptr<DnsLookup>> lookups_;  // by lower-cased name
