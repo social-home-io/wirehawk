@@ -155,10 +155,9 @@ def sizes(fits: int) -> pytest.MarkDecorator:
     return pytest.mark.parametrize(("size", "error"), [(10 * MIB, WriteTimeout), (fits, FITTED)], ids=["write", "read"])
 
 
-#: macOS doubles the buffer of the server at its first read, though not with TLS. Of a plain connection it takes
-#: 590 KB then, and the client's side holds 155 KB more; with TLS it is 344 KB and as much more.
+#: macOS doubles the buffer of the server at its first read. It takes 560 KiB then, with TLS as well, and the
+#: client's side holds 160 KiB more.
 SIZES = sizes(640 * 1024 if sys.platform == "darwin" else MIB)
-TLS_SIZES = sizes(432 * 1024 if sys.platform == "darwin" else MIB)
 
 
 @SIZES
@@ -190,7 +189,7 @@ def tls_config(server: Server, pki: Any) -> ClientConfig:
     return ClientConfig(trust_env=False, http_version=HTTPVersion.HTTP_2, tls=pki.client_tls())
 
 
-@TLS_SIZES
+@SIZES
 def test_a_new_connection_after_a_stalled_upload_with_tls_sync(
     server: Server, tls_config: ClientConfig, size: int, error: type[Exception]
 ) -> None:
@@ -201,7 +200,7 @@ def test_a_new_connection_after_a_stalled_upload_with_tls_sync(
         assert server.connections == 2
 
 
-@TLS_SIZES
+@SIZES
 async def test_a_new_connection_after_a_stalled_upload_with_tls_async(
     server: Server, tls_config: ClientConfig, size: int, error: type[Exception]
 ) -> None:
