@@ -693,7 +693,10 @@ ends on `CLOSE`, `CLOSING`, `CLOSED` or `ERROR`. Check `ws.exception()` and
 
 A handshake counts towards the client's
 [connection limits](client-connection-limit) and waits for a connection if they are
-reached, for at most `Timeout(pool=)`. Once the WebSocket is open, it doesn't count any more.
+reached, for at most `Timeout(pool=)`; then it raises `PoolTimeout`. Once the WebSocket is
+open, it doesn't count any more. A handshake always needs a connection of its own. So if
+the limits are used up by long responses, a WebSocket has to wait for one of them, also
+over HTTP/2, where other requests can still share their connection.
 
 With [`unix_path=`](client-unix-socket) the client opens its WebSockets over a
 Unix domain socket; `ws://host/path` then gives the `Host` header and the path.

@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 from test_pool_spread import queued
+from test_proxy_response import FORMS, proxied
 from wirehawk import ConnectionClosedError, PoolTimeout, ReadTimeout, TransportError, WebSocketHandshakeError
 from wirehawk.client import AsyncClient, ClientConfig, Limits, SyncClient, Timeout
 from wirehawk.web import Application, AsyncRequest, AsyncStreamResponse, Response
@@ -19,6 +20,7 @@ from wirehawk.web import Application, AsyncRequest, AsyncStreamResponse, Respons
 LIMITS = pytest.mark.parametrize(
     "limits", [{"max_connections_per_host": 2}, {"max_connections": 2}], ids=["host", "all"]
 )
+LIMIT = pytest.mark.parametrize("limit", ["max_connections", "max_connections_per_host"])
 SHARDS = pytest.mark.parametrize("shards", [1, 2])
 
 
@@ -145,10 +147,11 @@ async def test_a_burst_keeps_the_limit_async(gated, limits, shards):
         assert not any(ws.closed for ws in sockets)
 
 
+@LIMIT
 @SHARDS
-def test_waits_for_a_connection_sync(gated, shards):
+def test_waits_for_a_connection_sync(gated, limit, shards):
     """In the order they came, together with the requests."""
-    with SyncClient(config=gated.config({"max_connections": shards}, shards)) as c, ThreadPoolExecutor(4) as pool:
+    with SyncClient(config=gated.config({limit: shards}, shards)) as c, ThreadPoolExecutor(4) as pool:
         streams = [c.stream("GET", gated.url("/hold")) for _ in range(shards)]
         for s in streams:
             s.__enter__()
@@ -167,9 +170,10 @@ def test_waits_for_a_connection_sync(gated, shards):
             s.__exit__(None, None, None)
 
 
+@LIMIT
 @SHARDS
-async def test_waits_for_a_connection_async(gated, shards):
-    async with AsyncClient(config=gated.config({"max_connections": shards}, shards)) as c, asyncio.TaskGroup() as tasks:
+async def test_waits_for_a_connection_async(gated, limit, shards):
+    async with AsyncClient(config=gated.config({limit: shards}, shards)) as c, asyncio.TaskGroup() as tasks:
         streams = [c.stream("GET", gated.url("/hold")) for _ in range(shards)]
         for s in streams:
             await s.__aenter__()
@@ -188,8 +192,9 @@ async def test_waits_for_a_connection_async(gated, shards):
             await s.__aexit__(None, None, None)
 
 
-def test_fresh_connection_keeps_its_turn_sync(gated):
-    with SyncClient(config=gated.config({"max_connections": 1})) as c, ThreadPoolExecutor(3) as pool:
+@LIMIT
+def test_fresh_connection_keeps_its_turn_sync(gated, limit):
+    with SyncClient(config=gated.config({limit: 1})) as c, ThreadPoolExecutor(3) as pool:
         with c.stream("GET", gated.url("/hold")):
             calls = []
             for i in range(3):
@@ -200,8 +205,9 @@ def test_fresh_connection_keeps_its_turn_sync(gated):
         assert gated.seen == ["0", "1", "2"]
 
 
-async def test_fresh_connection_keeps_its_turn_async(gated):
-    async with AsyncClient(config=gated.config({"max_connections": 1})) as c, asyncio.TaskGroup() as tasks:
+@LIMIT
+async def test_fresh_connection_keeps_its_turn_async(gated, limit):
+    async with AsyncClient(config=gated.config({limit: 1})) as c, asyncio.TaskGroup() as tasks:
         async with c.stream("GET", gated.url("/hold")):
             calls = []
             for i in range(3):
@@ -311,7 +317,7 @@ async def test_cancelled(gated, shards):
 
 
 @SHARDS
-def test_closing_the_client_ends_them(gated, shards):
+def test_closing_the_client_ends_them_sync(gated, shards):
     c = SyncClient(config=gated.config({"max_connections": shards}, shards))
     with ThreadPoolExecutor(shards + 1) as pool:
         calls = [pool.submit(c.websocket, gated.url("/slow")) for _ in range(shards + 1)]
@@ -322,10 +328,54 @@ def test_closing_the_client_ends_them(gated, shards):
                 call.result(8)
 
 
-def test_without_a_limit(gated):
+@SHARDS
+async def test_closing_the_client_ends_them_async(gated, shards):
+    c = AsyncClient(config=gated.config({"max_connections": shards}, shards))
+    calls = [asyncio.ensure_future(c.websocket(gated.url("/slow"))) for _ in range(shards + 1)]
+    await until_async(lambda: gated.ongoing == shards and waiting(c) == shards + 1)
+    await c.close()
+    for call in calls:
+        with pytest.raises(ConnectionClosedError):
+            await call
+
+
+def test_without_a_limit_sync(gated):
     with SyncClient(config=gated.config({"max_connections": 0}, 2)) as c, ThreadPoolExecutor(9) as pool:
         calls = [pool.submit(c.websocket, gated.url("/slow")) for _ in range(9)]
         until(lambda: gated.ongoing == 9)
         gated.gate.set()
         for call in calls:
             call.result(8)
+
+
+async def test_without_a_limit_async(gated):
+    async with AsyncClient(config=gated.config({"max_connections": 0}, 2)) as c, asyncio.TaskGroup() as tasks:
+        calls = [tasks.create_task(c.websocket(gated.url("/slow"))) for _ in range(9)]
+        await until_async(lambda: gated.ongoing == 9)
+        gated.gate.set()
+        for call in calls:
+            await call
+
+
+@SHARDS
+@pytest.mark.parametrize("form", FORMS)
+def test_passed_on_by_a_server(gated, serve, form, shards):
+    """``ProxyResponse``: at the limit the browser gets a 504, and open ones don't count."""
+    config = gated.config({"max_connections": shards}, shards, pool=0.1)
+    with (
+        proxied(serve, form, str(gated.srv.url()), client=config) as front,
+        SyncClient(config=ClientConfig(trust_env=False)) as browser,
+        ThreadPoolExecutor(shards) as pool,
+    ):
+        calls = [pool.submit(browser.websocket, str(front.url()) + "/slow") for _ in range(shards)]
+        until(lambda: gated.ongoing == shards)
+        with pytest.raises(WebSocketHandshakeError) as refused:
+            browser.websocket(str(front.url()) + "/ws")
+        assert refused.value.status_code == 504
+        gated.gate.set()
+        sockets = [call.result(8) for call in calls]
+        with browser.websocket(str(front.url()) + "/ws") as ws:
+            ws.send_text("a")
+            assert ws.receive_text(timeout=8) == "a"
+        for ws in sockets:
+            ws.close()

@@ -12,8 +12,7 @@
 namespace wh {
 
 namespace {
-// Native resolver tags (DnsResolver::cancel_tag): an origin's pool dials,
-// one WebSocket connect.
+// Native resolver tag (DnsResolver::cancel_tag): an origin's pool dials.
 std::string dial_dns_tag(const std::string& origin_key) { return "dial " + origin_key; }
 
 Error pool_timeout_error() {
@@ -488,14 +487,16 @@ void Pool::serve(Host& h, bool race) {
       if (!best || rank(c.get()) > rank(best)) best = c.get();
       if (rank(best) == 2) break;
     }
-    if (best && best->active() == 0 && !best->single_use &&
-        (older_starved(pr->queue_seq, h) || (passed && at_limit()))) {
+    if (best && best->active() == 0 && !best->single_use) {
       // An idle connection is a slot: an origin queued earlier and waiting
       // for one gets it first (evicting it), this request waits its turn.
-      // So does one behind a request here that needs a connection of its own.
       // (Not one dialled for a single request: that is this one's slot.)
-      short_seq = std::min(short_seq, pr->queue_seq);
-      best = nullptr;
+      if (older_starved(pr->queue_seq, h)) {
+        short_seq = std::min(short_seq, pr->queue_seq);
+        best = nullptr;
+      } else if (passed && at_limit()) {
+        best = nullptr;  // likewise for one queued earlier here: it evicts the connection below
+      }
     }
     if (!best) {
       stuck.emplace_back(want, pid);
