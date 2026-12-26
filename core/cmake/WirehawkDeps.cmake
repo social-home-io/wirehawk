@@ -259,8 +259,12 @@ set_target_properties(wh_ada PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_VISIBIL
 
 add_library(wh_asio INTERFACE)
 target_include_directories(wh_asio SYSTEM INTERFACE ${WH_ASIO_DIR}/asio/include)
-target_compile_definitions(wh_asio INTERFACE ASIO_STANDALONE ASIO_NO_DEPRECATED
-  ASIO_NO_TYPEID ASIO_DISABLE_VISIBILITY)
+# Not ASIO_NO_TYPEID: without typeid asio cannot tell that a socket's executor is its own loop's.
+# It then completes a read or write that needs no waiting through the type-erased executor, which
+# copies the handler and allocates, and when that fails for memory the operation is destroyed
+# twice (asio 1.40; tests/native/test_immediate_nomem.cpp). With typeid the operation is queued as
+# it is, which allocates nothing.
+target_compile_definitions(wh_asio INTERFACE ASIO_STANDALONE ASIO_NO_DEPRECATED ASIO_DISABLE_VISIBILITY)
 
 # ---- Imported targets for the ExternalProject libraries --------------------
 add_library(wh_deps INTERFACE)
