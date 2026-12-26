@@ -84,11 +84,12 @@ struct ListenerOwner {
   std::function<void(Forced why)> force;
 };
 
-// What ServerCore::own() says.
+// What ServerCore::own() says. Of the reasons that hold, the first in this order.
 enum class Owned {
-  taken,    // the listener waits for the owner
-  closed,   // no such listener: it is being closed, its close is done, or it never was
-  stopped,  // the server stops, is stopped or destroyed, the engine has stopped, or this is a fork() child
+  taken,           // the listener waits for the owner
+  stopped,         // the server stops, is stopped or was destroyed
+  engine_stopped,  // no thread serves anything: the engine's threads were told to stop, or this is a fork() child
+  closed,          // no such listener: it is being closed, its close is done, or it never was
 };
 
 // What became of a connection given to adopt() or adopt_memory(): served, or
@@ -320,6 +321,9 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   // With mu_ held.
   Group* find(uint32_t which);  // 0: the server's
   bool refuses() const { return forsaken_ || draining.load(); }  // as a stopped server does
+  // Without it: no thread runs that would keep a deadline or that an owner could feed. A fork()
+  // child has none of them, and the owners there are the parent's.
+  bool quiet() const;
   static void keep(Group& group, const ListenerHold& hold, std::shared_ptr<const ListenerOwner> owner);
   bool complete(const Group& group) const;
   // Ends the drain of `which` if it is complete (`every`: of each listener), and then the server's.

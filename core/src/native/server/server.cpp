@@ -183,15 +183,23 @@ std::shared_ptr<ListenerHold> ServerCore::closing(uint32_t listener) {
   return h;
 }
 
+bool ServerCore::quiet() const {
+  if (engine->inherited()) return true;
+  for (size_t i = 0; i < engine->size(); ++i)
+    if (!engine->at(i).stopped()) return false;
+  return true;
+}
+
 Owned ServerCore::own(uint32_t listener, ListenerOwner owner, std::shared_ptr<ListenerHold>& out) {
   out.reset();
-  if (engine->inherited()) return Owned::stopped;
-  park();  // an engine that stops tells the owner, drain or not
+  const bool quiet = this->quiet();
+  if (!quiet) park();  // an engine that stops tells the owner, drain or not
   auto shared = std::make_shared<const ListenerOwner>(std::move(owner));
   auto h = new_hold(listener);
   // Decided under the lock that the calls to owners are collected under: one that is refused is in no such list.
   std::lock_guard lk(mu_);
-  if (refuses() || over_) return Owned::stopped;
+  if (refuses()) return Owned::stopped;
+  if (quiet || over_) return Owned::engine_stopped;
   auto it = groups_.find(listener);
   if (it == groups_.end() || it->second.drain) return Owned::closed;
   keep(it->second, *h, std::move(shared));
@@ -367,12 +375,8 @@ bool ServerCore::drain(uint32_t listener, Clock::time_point deadline, std::funct
   // has none of them and whose owners are the parent's, and when every thread was told to stop.
   // After Engine::stop() the last of them says so itself (thread_stopped()); a halt is terminal
   // and silent, and without this a drain would wait for ever for what was left pending there.
-  bool quiet = engine->inherited();
-  if (!quiet) {
-    park();
-    quiet = true;
-    for (size_t i = 0; i < engine->size() && quiet; ++i) quiet = engine->at(i).stopped();
-  }
+  const bool quiet = this->quiet();
+  if (!quiet) park();
   std::vector<std::shared_ptr<Transport>> sniffing;
   Owners owners;
   Ended ended;

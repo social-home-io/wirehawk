@@ -1279,23 +1279,27 @@ void test_the_engine_stops_thread_by_thread() {
   CHECK(wait_for([&] { return engine->at(0).stopped() && engine->at(1).stopped(); }));
   CHECK(!closed.ready(200));
   CHECK_EQ(tunnel.forces.load() + idle.forces.load(), 0);
-  Tunnel late(core, open);  // the engine has not stopped yet
-  CHECK(late.owned == Owned::taken);
+  // Every thread was told to stop, and the last one has yet to end: nobody new is taken, while
+  // those that are there hear of it only when it has ended.
+  Tunnel late(core, open);
+  CHECK(late.owned == Owned::engine_stopped);
+  CHECK_EQ(tunnel.forces.load() + idle.forces.load(), 0);
   busy->go();
   stopper.join();
   CHECK(closed.ready(0));
-  for (Tunnel* t : {&tunnel, &idle, &late}) {
+  for (Tunnel* t : {&tunnel, &idle}) {
     CHECK_EQ(t->forces.load(), 1);
     CHECK(t->why.load() == Forced::engine_stopped);
     t->leave();
   }
+  CHECK_EQ(late.drains.load() + late.forces.load(), 0);
   // Stopped before anybody asked: the first one hears it from own().
   auto other = Engine::create(2);
   TestServer second(other, {}, who);
   const uint32_t unheard = open_adopted(*second.server);
   other->stop();
   Tunnel never(*second.server->core(), unheard);
-  CHECK(never.owned == Owned::stopped);
+  CHECK(never.owned == Owned::engine_stopped);
   CHECK_EQ(never.drains.load() + never.forces.load(), 0);
 }
 
@@ -1417,12 +1421,14 @@ void test_a_halted_engine_completes_what_is_asked_of_it() {
   CHECK(!closed.ready(100));  // nobody asked since
   CHECK(!srv.server->close_adopted(id, 30.0, joined.done()));
   CHECK(closed.ready(0) && joined.ready(0));
+  Tunnel refused(core, open);
+  CHECK(refused.owned == Owned::engine_stopped);
   srv.server->stop(30.0, stopped.done());
   CHECK(stopped.ready(0));
   CHECK_EQ(core.listener_count(), size_t{0});
   CHECK_EQ(tunnel.forces.load() + idle.forces.load() + idle.drains.load(), 0);
   Tunnel late(core, open);
-  CHECK(late.owned == Owned::stopped);
+  CHECK(late.owned == Owned::stopped);  // the server is stopped as well
   tunnel.leave();
   idle.leave();
 }
@@ -1444,7 +1450,7 @@ void test_a_fork_child_calls_no_owner() {
     // Nothing of it is this process's to close: not found, and `done` at once.
     if (srv.server->close_adopted(one, 30.0, closed.done()) || closed.calls.load() != 1) code |= 1;
     std::shared_ptr<ListenerHold> hold;
-    if (core.own(two, ListenerOwner{}, hold) != Owned::stopped || hold) code |= 2;
+    if (core.own(two, ListenerOwner{}, hold) != Owned::engine_stopped || hold) code |= 2;
     // No stop() here: it hands the listening socket to its thread, whose queue lock a thread of
     // the parent may have held at the fork (what ~Server avoids in a child).
     srv.server.reset();
@@ -1558,7 +1564,7 @@ void test_owners_when_the_server_or_the_engine_goes() {
     CHECK(late.ready(0) && again.ready(0));
     Tunnel nobody(*srv.server->core(), idle);
     CHECK(!nobody.owns());
-    CHECK(nobody.owned == Owned::stopped);
+    CHECK(nobody.owned == Owned::stopped);  // the server stops as well, and its answer comes first
     tunnel.leave();
     other.leave();
   }
@@ -1573,7 +1579,7 @@ void test_owners_when_the_server_or_the_engine_goes() {
     CHECK(tunnel.why.load() == Forced::engine_stopped);
     CHECK_EQ(tunnel.drains.load(), 0);
     Tunnel late(*srv.server->core(), id);
-    CHECK(late.owned == Owned::stopped);
+    CHECK(late.owned == Owned::engine_stopped);
     Waiter closed;
     CHECK(srv.server->close_adopted(id, 30.0, closed.done()));
     CHECK(closed.ready(0));
