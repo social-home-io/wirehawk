@@ -60,9 +60,10 @@ async def main() -> None:
             async for _ in ws:
                 pass
 
-    tls = TLSConfig(cert_file=cert, key_file=key) if kind == "http3" else None
+    secure = kind in ("https", "http3")
+    tls = TLSConfig(cert_file=cert, key_file=key) if secure else None
     config = ServerConfig(
-        listen=[ListenConfig(host="127.0.0.1", port=0, tls=tls, http3=tls is not None)],
+        listen=[ListenConfig(host="127.0.0.1", port=0, tls=tls, http3=kind == "http3")],
         websocket=WebSocketConfig(ping_interval=None, compression=False),
     )
     server = AsyncServer(app, config)
@@ -89,15 +90,22 @@ async def main() -> None:
             assert (await client.get(f"https://127.0.0.1:{port}/")).http_version == "HTTP/3"
             opened.append(client)
 
-    client = AsyncClient(config=ClientConfig(trust_env=False, limits=Limits(max_connections=2 * N)))
+    trust = TLSConfig(ca_file=ca, use_system_store=False)
+    client = AsyncClient(
+        config=ClientConfig(
+            trust_env=False, tls=trust, limits=Limits(max_connections=2 * N),
+            http_version=HTTPVersion.HTTP_1_1,  # a connection for each request
+        )
+    )
+    scheme = "https" if secure else "http"
     tasks: list[asyncio.Task[object]] = []
 
     async def http1(count: int) -> None:
-        tasks.extend(asyncio.create_task(client.get(f"http://127.0.0.1:{port}/wait")) for _ in range(count))
+        tasks.extend(asyncio.create_task(client.get(f"{scheme}://127.0.0.1:{port}/wait")) for _ in range(count))
         while waiting < len(tasks):
             await asyncio.sleep(0.01)
 
-    connect = {"http1": http1, "http2": raw, "websocket": raw, "http3": http3}[kind]
+    connect = {"http1": http1, "https": http1, "http2": raw, "websocket": raw, "http3": http3}[kind]
     await connect(N // 4)  # what is allocated once
     before = private_kib()
     await connect(N)
@@ -115,7 +123,7 @@ asyncio.run(main())
 @pytest.mark.parametrize(
     ("kind", "limit"),
     # KiB for both ends in this process. The buffer alone has 64 (HTTP/3: 256).
-    [("http1", 50), ("http2", 50), ("websocket", 50), ("http3", 300)],
+    [("http1", 50), ("https", 90), ("http2", 50), ("websocket", 50), ("http3", 300)],
 )
 def test_an_idle_connection_does_not_touch_its_receive_buffer(pki, kind, limit):
     args = [sys.executable, "-c", MEASURE, kind, str(pki.server_cert), str(pki.server_key), str(pki.ca)]
