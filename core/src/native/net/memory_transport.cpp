@@ -10,6 +10,10 @@ namespace wh {
 
 namespace {
 constexpr size_t kTlsRecord = 16384;
+// What a record is longer than its content, at most, with the ciphers in use
+// (a head, a tag or an IV, a MAC and its padding). Only to choose when to
+// hand over: flush_tls() keeps to kOutputChunk whatever a record weighs.
+constexpr size_t kTlsRecordOverhead = 256;
 }
 
 MemoryTransport::MemoryTransport(IoThread& io, const tcp::endpoint& peer, std::shared_ptr<TlsContext> tls,
@@ -86,7 +90,7 @@ bool MemoryTransport::put_off() {
     io_.submit([this, keep = shared_from_this()] {
       put_off_ = false;
       if (abandoned_) return;
-      drain_output();
+      resume_output();
       on_input();
     });
   return true;
@@ -132,7 +136,10 @@ size_t MemoryTransport::take_input(asio::mutable_buffer buf, asio::error_code& e
       if (ec == asio::error::eof) tls_eof_ = true;
     }
   }
-  if (BIO_ctrl_pending(wbio_)) flush_tls();  // a KeyUpdate's answer
+  // An alert, or what the engine did not keep for its next write. It never
+  // grows with the input while the peer takes no output: the engine has one
+  // answer to a KeyUpdate waiting at most, and an alert ends the connection.
+  if (tls_pending()) flush_tls();
   return r > 0 ? static_cast<size_t>(r) : 0;
 }
 
@@ -187,8 +194,10 @@ void MemoryTransport::feed(std::string_view data) {
   if (!open_ || eof_ || data.empty()) return;
   auto keep = shared_from_this();
   if (ssl_) {
-    // A memory BIO takes all of it or fails for want of memory.
-    if (BIO_write(rbio_, data.data(), static_cast<int>(std::min<size_t>(data.size(), INT_MAX))) <= 0) return abort();
+    // A memory BIO takes all of it or fails, for want of memory; a call takes
+    // INT_MAX bytes at most.
+    // Never a part of it: the stream would go on with a hole.
+    if (data.size() > INT_MAX || BIO_write(rbio_, data.data(), static_cast<int>(data.size())) <= 0) return abort();
   } else if (rcb_ && rx_.empty() && !in_output_) {
     // Straight to the read that waits; the rest, if any, is kept.
     const size_t n = std::min(data.size(), rbuf_.size());
@@ -244,20 +253,35 @@ void MemoryTransport::pause_output(bool paused) {
   if (!paused) {
     if (put_off()) return;
     auto keep = shared_from_this();
-    drain_output();
+    resume_output();
   }
 }
 
-void MemoryTransport::flush_tls() {
-  if (lost_) {
-    (void)BIO_reset(wbio_);
-    return;
+// The peer takes output again: first what TLS made meanwhile, then the write in flight.
+void MemoryTransport::resume_output() {
+  if (ssl_ && open_ && tls_pending()) flush_tls();
+  drain_output();
+}
+
+size_t MemoryTransport::tls_pending() const { return BIO_ctrl_pending(wbio_) - wsent_; }
+
+// In parts of kOutputChunk at most, and none while the peer takes no output:
+// the rest waits in the BIO, behind `wsent_`, for pause_output(false) or the
+// close (`closing`), which hands everything over.
+void MemoryTransport::flush_tls(bool closing) {
+  while (!lost_ && (closing || !out_paused_)) {
+    char* p = nullptr;  // asked again each time: the BIO does not change inside output(), but between the parts it may
+    const long have = BIO_get_mem_data(wbio_, &p);
+    const size_t left = have > 0 ? static_cast<size_t>(have) - wsent_ : 0;
+    if (!left) break;
+    const size_t n = std::min(left, kOutputChunk);
+    const std::string_view part(p + wsent_, n);
+    wsent_ += n;
+    emit(part);  // may call pause_output() or lost()
   }
-  char* p = nullptr;
-  const long n = BIO_get_mem_data(wbio_, &p);
-  if (n > 0) {
-    emit(std::string_view(p, static_cast<size_t>(n)));  // may call pause_output() or lost()
+  if (lost_ || wsent_ == BIO_ctrl_pending(wbio_)) {
     (void)BIO_reset(wbio_);
+    wsent_ = 0;
   }
 }
 
@@ -272,7 +296,7 @@ void MemoryTransport::advance_handshake() {
     if (!more) ec = tls_error(r);
   }
   const bool ended = eof_;  // as it was for SSL_do_handshake(): what comes inside output() has its own turn
-  if (BIO_ctrl_pending(wbio_)) flush_tls();
+  if (tls_pending()) flush_tls();
   if (more) {
     if (!ended) return;
     ec = asio::error::eof;
@@ -318,8 +342,10 @@ void MemoryTransport::drain_output() {
       woff_ = 0;
     }
     if (wi_ == wbufs_.size()) {
-      if (ssl_ && BIO_ctrl_pending(wbio_)) flush_tls();
+      if (ssl_ && tls_pending()) flush_tls();
       if (!wcb_) break;  // lost() from inside output()
+      // Not done before the peer has all of it: a part that waits, waits with the write (and its timeout).
+      if (ssl_ && tls_pending()) break;
       wbufs_.clear();
       later(std::exchange(wcb_, nullptr), {}, wtotal_);
       break;
@@ -356,7 +382,7 @@ void MemoryTransport::drain_output() {
       const int err = SSL_get_error(ssl_, r);
       const bool more = err == SSL_ERROR_WANT_READ;
       const asio::error_code ec = more ? asio::error_code() : tls_error(r);
-      if (BIO_ctrl_pending(wbio_)) flush_tls();
+      if (tls_pending()) flush_tls();
       if (more) {  // a renegotiation: goes on with the next input
         write_wants_input_ = true;
         break;
@@ -383,7 +409,8 @@ void MemoryTransport::drain_output() {
       progress_->bytes += static_cast<size_t>(r);
       progress_->fn();
     }
-    if (BIO_ctrl_pending(wbio_) >= kOutputChunk - kTlsRecord) flush_tls();
+    // Before another record could make it more than one call may carry.
+    if (tls_pending() > kOutputChunk - kTlsRecord - kTlsRecordOverhead) flush_tls();
   }
 }
 
@@ -407,7 +434,7 @@ void MemoryTransport::end(bool notify) {
       (void)SSL_shutdown(ssl_);
       ERR_clear_error();
     }
-    if (BIO_ctrl_pending(wbio_)) flush_tls();
+    if (tls_pending()) flush_tls(true);
   }
   parked_.release();
   if (!told_) {
@@ -432,7 +459,7 @@ void MemoryTransport::send_close_notify(std::function<void()> done) {
     ERR_clear_error();
     (void)SSL_shutdown(ssl_);
     ERR_clear_error();
-    if (BIO_ctrl_pending(wbio_)) flush_tls();
+    if (tls_pending()) flush_tls();
   }
   if (done) done();
 }

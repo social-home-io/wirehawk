@@ -3,7 +3,10 @@
 // plain and TLS, output and input flow control, the peer going away, the
 // listener, the loop and the engine ending, the timers of a manual loop, and
 // nothing left behind.
+#include <sys/mman.h>
+
 #include <atomic>
+#include <climits>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -33,6 +36,7 @@ struct Seen {
   bool ended = false;
   size_t pause_at = 0;  // pause_output(true) from inside output() once this much arrived
   bool paused = false;
+  size_t max_piece = 0;  // the largest output() call
   std::function<void()> inside;  // runs inside every output(); set before the first
   MemoryTransport* t = nullptr;
   std::string take() {
@@ -54,6 +58,7 @@ struct TestPeer final : MemoryTransport::Peer {
       std::lock_guard lk(seen->mu);
       if (seen->ended) ++seen->after_end;
       seen->out.append(data);
+      seen->max_piece = std::max(seen->max_piece, data.size());
       if (seen->pause_at && seen->out.size() >= seen->pause_at && !seen->paused) {
         seen->paused = true;
         pause = seen->t;
@@ -400,9 +405,174 @@ void test_output_stops_while_paused(bool manual, bool tls) {
   CHECK(c.closed());
   CHECK(rig.idle());
   CHECK_EQ(c.seen->after_end, 0);
+  CHECK(c.seen->max_piece <= MemoryTransport::kOutputChunk);
   Conn late(rig);
   CHECK(late.result == Adopted::no_listener);
   CHECK(late.t == nullptr);
+  rig.srv->stop(0);
+}
+
+// A certificate so large that the server's handshake flight is more than one output() call may carry.
+struct BigCert : TempCert {
+  BigCert() {
+    std::string names;
+    for (int i = 0; i < 1300; ++i)
+      names += (i ? ",DNS:" : "DNS:") + std::string(50, static_cast<char>('a' + i % 26)) + std::to_string(i) + ".test";
+    const std::string conf = (dir / "san.cnf").string();
+    if (FILE* f = std::fopen(conf.c_str(), "w")) {
+      std::fprintf(f, "[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=localhost\n[ext]\n"
+                      "subjectAltName=%s\n", names.c_str());
+      std::fclose(f);
+    }
+    const std::string cmd = "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 "
+                            "-config " + conf + " -keyout " + key + " -out " + cert + " >/dev/null 2>&1";
+    if (std::system(cmd.c_str()) != 0) std::fprintf(stderr, "openssl failed\n");
+  }
+};
+
+// TLS has output of its own: the handshake, the answer to a KeyUpdate, an
+// alert, close_notify. None of it leaves while the peer takes no output, and
+// no output() call carries more than kOutputChunk, whatever it is made of.
+void test_tls_output_waits_while_paused(bool manual) {
+  const auto quiet = [](Rig& rig, Conn& c) {
+    const size_t before = c.seen->size();
+    for (int i = 0; i < 5; ++i) {
+      rig.pump();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return c.seen->size() == before;
+  };
+  const auto pause = [](Conn& c, bool paused) { c.on_io([&] { c.t->pause_output(paused); }); };
+  const auto handshake = [](Rig& rig, Conn& c) {
+    return rig.wait([&] {
+      const int r = SSL_do_handshake(c.ssl);
+      c.flush();
+      if (r == 1) return true;
+      c.absorb();
+      return false;
+    });
+  };
+  {
+    // Paused before the first byte: the server's flight waits, and goes out when the peer takes output again.
+    BigCert cert;
+    Rig rig(manual, who, server_tls(cert));
+    Conn c(rig);
+    pause(c, true);
+    c.make_ssl();
+    SSL_set_max_cert_list(c.ssl, 1024 * 1024);
+    CHECK(SSL_do_handshake(c.ssl) != 1);
+    c.flush();  // ClientHello
+    CHECK(quiet(rig, c));
+    CHECK_EQ(c.seen->size(), size_t{0});
+    pause(c, false);
+    CHECK(handshake(rig, c));
+    CHECK_EQ(c.get(), std::to_string(rig.id) + " 203.0.113.7 0 http/1.1");
+    {
+      std::lock_guard lk(c.seen->mu);
+      CHECK(c.seen->max_piece <= MemoryTransport::kOutputChunk);
+      CHECK(c.seen->max_piece > 16 * 1024);  // the flight was that large: several records in a call
+    }
+    // The answer to a KeyUpdate, and the response behind it.
+    pause(c, true);
+    CHECK(SSL_key_update(c.ssl, SSL_KEY_UPDATE_REQUESTED) == 1);
+    c.send("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    CHECK(quiet(rig, c));
+    CHECK_EQ(c.seen->size(), size_t{0});
+    pause(c, false);
+    CHECK_EQ(c.body(), std::to_string(rig.id) + " 203.0.113.7 0 http/1.1");
+    // close_notify: the server closes after this response, and says so when the peer takes output.
+    pause(c, true);
+    c.send("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    CHECK(quiet(rig, c));
+    CHECK_EQ(c.seen->size(), size_t{0});
+    CHECK_EQ(c.seen->closed, 0);
+    pause(c, false);
+    CHECK_EQ(c.body(), std::to_string(rig.id) + " 203.0.113.7 0 http/1.1");
+    CHECK(c.closed());
+    c.absorb();
+    CHECK((SSL_get_shutdown(c.ssl) & SSL_RECEIVED_SHUTDOWN) != 0);
+    CHECK(rig.idle());
+    CHECK_EQ(c.seen->after_end, 0);
+    rig.srv->stop(0);
+  }
+  {
+    // Paused in the handshake, then the listener closes: what waited is handed over in parts, then closed().
+    BigCert cert;
+    Rig rig(manual, who, server_tls(cert));
+    Conn c(rig);
+    pause(c, true);
+    c.make_ssl();
+    CHECK(SSL_do_handshake(c.ssl) != 1);
+    c.flush();
+    CHECK(quiet(rig, c));
+    std::promise<void> p;
+    CHECK(rig.srv->server->close_adopted(rig.id, 0, [&p] { p.set_value(); }));
+    auto closed = p.get_future();
+    CHECK(rig.wait([&] { return closed.wait_for(std::chrono::seconds(0)) == std::future_status::ready; }));
+    CHECK(c.closed());
+    {
+      std::lock_guard lk(c.seen->mu);
+      CHECK(c.seen->out.size() > MemoryTransport::kOutputChunk);
+      CHECK(c.seen->max_piece <= MemoryTransport::kOutputChunk);
+    }
+    CHECK(rig.idle());
+    CHECK_EQ(c.seen->after_end, 0);
+    rig.srv->stop(0);
+  }
+  {
+    // A peer that asks for a new key with every byte it sends, and takes no
+    // output: nothing leaves, and what waits does not grow with what it sends.
+    TempCert cert;
+    Held held;
+    Rig rig(manual, [&](std::shared_ptr<Exchange> ex) { held.take(std::move(ex)); }, server_tls(cert));
+    Conn c(rig);
+    CHECK(c.start_tls());
+    c.send("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1000000\r\n\r\n");
+    CHECK(rig.wait([&] { return held.size() == 1; }));
+    c.absorb();
+    pause(c, true);
+    for (int i = 0; i < 4000; ++i) {
+      CHECK(SSL_key_update(c.ssl, SSL_KEY_UPDATE_REQUESTED) == 1);
+      c.send("x");
+    }
+    CHECK(quiet(rig, c));
+    CHECK_EQ(c.seen->size(), size_t{0});
+    size_t handed = 0;
+    c.on_io([&] {
+      c.t->pause_output(false);
+      handed = c.seen->size();
+    });
+    CHECK(handed <= 1024);
+    CHECK_EQ(c.seen->closed, 0);  // 4000 answers were not owed: the connection is as it was
+    held.drop();
+    c.lose();
+    CHECK(rig.idle());
+    CHECK_EQ(c.seen->after_end, 0);
+    rig.srv->stop(0);
+  }
+}
+
+// One feed() of more than a TLS engine takes at once is not cut short without a word.
+void test_tls_feed_beyond_int_max(bool manual) {
+  TempCert cert;
+  Rig rig(manual, who, server_tls(cert));
+  Conn c(rig);
+  CHECK(c.start_tls());
+  CHECK_EQ(c.get(), std::to_string(rig.id) + " 203.0.113.7 0 http/1.1");
+  c.absorb();
+  (void)c.seen->take();
+  // Pages that are never read cost no memory.
+  const size_t size = size_t{INT_MAX} + 4097;
+  void* big = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  CHECK(big != MAP_FAILED);
+  if (big == MAP_FAILED) return;
+  c.on_io([&] { c.t->feed(std::string_view(static_cast<const char*>(big), size)); });
+  ::munmap(big, size);
+  // Nothing of it was taken: the connection ends, and not with the alert that the first 2 GiB of it would earn.
+  CHECK(c.closed());
+  CHECK_EQ(c.seen->size(), size_t{0});
+  CHECK(rig.idle());
+  CHECK_EQ(c.seen->after_end, 0);
   rig.srv->stop(0);
 }
 
@@ -948,6 +1118,10 @@ int main() {
       std::fprintf(stderr, "[input is bounded, %s, %s]\n", where, tls ? "tls" : "plain");
       test_input_is_bounded(manual, tls);
     }
+    std::fprintf(stderr, "[tls output waits while paused, %s]\n", where);
+    test_tls_output_waits_while_paused(manual);
+    std::fprintf(stderr, "[a tls feed beyond INT_MAX, %s]\n", where);
+    test_tls_feed_beyond_int_max(manual);
     std::fprintf(stderr, "[churn, limits and stop, %s]\n", where);
     test_churn_limits_and_stop(manual);
   }

@@ -23,8 +23,9 @@ class MemoryTransport final : public Transport {
     virtual ~Peer() = default;
     // Once, from the constructor of the transport that owns this.
     virtual void attached(MemoryTransport&) {}
-    // Bytes for the peer, in order (TLS: records). Always taken; a peer that
-    // has enough says so with pause_output(), also from inside this call.
+    // Bytes for the peer, in order, kOutputChunk at most (TLS: records, which
+    // need not end where a call ends). Always taken; a peer that has enough
+    // says so with pause_output(), also from inside this call.
     virtual void output(std::string_view data) = 0;
     // false: enough input waits to be read, feed no more (what still comes is
     // kept). true: feed again.
@@ -55,6 +56,8 @@ class MemoryTransport final : public Transport {
   // From inside output() they are allowed: they only take note, and a task of
   // the loop does the rest. The connection is never entered from its own write.
   // What the peer sent. Kept until it is read, whatever input_wanted() said.
+  // TLS: a call with more than INT_MAX bytes ends the connection (abort())
+  // and takes nothing. That bounds one call, not what waits in all.
   void feed(std::string_view data);
   // The peer sends no more; it still takes output.
   void feed_eof();
@@ -63,7 +66,14 @@ class MemoryTransport final : public Transport {
   void lost();
   // The peer takes no more output for now (true), or again (false). A write
   // in flight stops after the part it hands over, and goes on later: this is
-  // what a full socket is to the connection, write timeout included.
+  // what a full socket is to the connection, write timeout included. It holds
+  // for all output, also what TLS sends of its own (the handshake, the
+  // answer to a KeyUpdate, an alert, close_notify): that waits here, the
+  // handshake goes on when the peer takes output again (within
+  // ServerTimeouts::tls_handshake). What waits is a write's last part and
+  // what TLS added, which does not grow with the input. Only the close of
+  // the connection hands it over, in calls of kOutputChunk at most, before
+  // Peer::closed().
   void pause_output(bool paused);
 
   // ---- TLS
@@ -98,7 +108,7 @@ class MemoryTransport final : public Transport {
 
   static constexpr size_t kInputHigh = 256 * 1024;  // input_wanted(false) above
   static constexpr size_t kInputLow = 64 * 1024;    // input_wanted(true) at or below
-  static constexpr size_t kOutputChunk = 64 * 1024;  // one output() call, about
+  static constexpr size_t kOutputChunk = 64 * 1024;  // one output() call, at most
 
  private:
   std::shared_ptr<MemoryTransport> self() { return std::static_pointer_cast<MemoryTransport>(shared_from_this()); }
@@ -112,7 +122,9 @@ class MemoryTransport final : public Transport {
   void drain_output();    // go on with the write in flight
   void emit(std::string_view data);  // Peer::output()
   bool put_off();         // inside output(): true, and a task goes on with input and output
-  void flush_tls();       // records from the TLS engine to the peer
+  void flush_tls(bool closing = false);  // records from the TLS engine to the peer
+  size_t tls_pending() const;            // of them, not handed over yet
+  void resume_output();   // pause_output(false)
   void advance_handshake();
   void end(bool notify);  // close() / abort()
   // The callbacks that wait here own the connection, which owns this: a loop
@@ -126,6 +138,7 @@ class MemoryTransport final : public Transport {
   SSL* ssl_ = nullptr;
   BIO* rbio_ = nullptr;  // owned by ssl_
   BIO* wbio_ = nullptr;
+  size_t wsent_ = 0;  // of what wbio_ holds: handed over already
 
   bool open_ = true;
   bool eof_ = false;         // no more input will come

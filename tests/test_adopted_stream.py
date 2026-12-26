@@ -114,6 +114,7 @@ class Wire(asyncio.Transport):
     # -- asyncio.Transport, called by the server
     def write(self, data: bytes) -> None:  # type: ignore[override]
         assert type(data) is bytes and data
+        assert len(data) <= 64 * 1024, len(data)  # one call's worth at most, whatever it is made of
         assert not self.closed.is_set(), "write() after close()"
         self.threads.add(threading.get_ident())
         self.raw += len(data)
@@ -580,6 +581,40 @@ async def test_pause_writing_stops_the_output(env: Env) -> None:
     assert stalls >= 8
     wire.lose()
     await env.idle()
+
+
+@pytest.mark.parametrize("mode", MODES, ids=lambda mode: mode.name.lower())
+async def test_pause_writing_holds_the_tls_handshake_too(mode: ExecutionMode, ca: dict[str, Any]) -> None:
+    """Paused before the first byte: the server's part of the handshake waits as a response would, then goes on."""
+    async with _env(True, mode, ca) as env:
+        stream = await env.server.adopt_stream(env.listener, remote_address=PEER)
+        wire = Wire(stream, env.client)
+        assert wire.ssl is not None
+        stream.pause_writing()
+        with pytest.raises(ssl.SSLWantReadError):
+            wire.ssl.do_handshake()
+        wire._flush()  # ClientHello
+        await asyncio.sleep(0.05)
+        assert wire.raw == 0
+        assert not wire.closed.is_set()
+        stream.resume_writing()
+        assert wire.raw > 0  # on this thread: it has arrived already
+        await wire.handshake()
+        status, _, body = await wire.get()
+        assert status == 200 and body.startswith(PEER.encode())
+        # And what ends the connection: the server's close_notify comes with the close, not while it is paused.
+        stream.pause_writing()
+        before = wire.raw
+        wire.send(b"GET /who HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        await asyncio.sleep(0.05)
+        assert wire.raw == before
+        assert not wire.closed.is_set()
+        stream.resume_writing()
+        status, _, _ = await wire.response()
+        assert status == 200
+        await wire.ended()
+        assert wire.ssl.read(1) == b""  # close_notify: anything else raises
+        await env.idle()
 
 
 async def test_a_slow_handler_pauses_the_transport(env: Env) -> None:
@@ -1690,13 +1725,37 @@ def test_sync_write_waits_for_the_handler_and_wakes_on_close(sync_env: SyncEnv) 
     sync_env.idle()
 
 
+def sync_handshake(stream: SyncAdoptedStream, ca: dict[str, Any]) -> tuple[ssl.SSLObject, ssl.MemoryBIO, ssl.MemoryBIO]:
+    inbox, outbox = ssl.MemoryBIO(), ssl.MemoryBIO()
+    tls = _with_alpn(ca["client"], ["http/1.1"]).wrap_bio(inbox, outbox, server_hostname="localhost")
+    while True:
+        try:
+            tls.do_handshake()
+            return tls, inbox, outbox
+        except ssl.SSLWantReadError:
+            if data := outbox.read():
+                stream.write(data)
+            inbox.write(stream.read())
+
+
+@pytest.mark.parametrize("tls", [False, True], ids=["plain", "tls"])
 @pytest.mark.parametrize("mode", MODES, ids=lambda mode: mode.name.lower())
-def test_sync_output_is_bounded_and_the_write_timeout_applies(mode: ExecutionMode, ca: dict[str, Any]) -> None:
-    """Nobody reads: the server stops writing after about 256 KiB and gives the response up when its timeout is over."""
-    env = SyncEnv(mode, ca, timeouts=ServerTimeouts(write=0.4, shutdown_grace=0))
+def test_sync_output_is_bounded_and_the_write_timeout_applies(
+    mode: ExecutionMode, tls: bool, ca: dict[str, Any]
+) -> None:
+    """Nobody reads: the server stops writing after about 256 KiB and gives the response up when its timeout is over.
+
+    Over TLS as well, where the server has output of its own: what waited when it gave up is read still, and is whole.
+    """
+    env = SyncEnv(mode, ca, tls=tls, timeouts=ServerTimeouts(write=0.4, shutdown_grace=0))
     try:
         stream = env.connect()
-        stream.write(b"GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        request = b"GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        if tls:
+            client, inbox, outbox = sync_handshake(stream, ca)
+            client.write(request)
+            request = outbox.read()
+        stream.write(request)
         env.idle(left=1)
         start = time.monotonic()
         env.idle()  # the write timeout ended the connection
@@ -1705,9 +1764,16 @@ def test_sync_output_is_bounded_and_the_write_timeout_applies(mode: ExecutionMod
         got = bytearray()
         while part := stream.read():  # what was written before is still read
             got += part
-        assert got.startswith(b"HTTP/1.1 200")
         assert 64 * 1024 <= len(got) <= 1 << 20
         assert stream.read() == b""
+        if tls:
+            inbox.write(bytes(got))
+            got = bytearray()
+            with contextlib.suppress(ssl.SSLWantReadError):  # every record is whole: none fails to decrypt
+                while part := client.read(1 << 20):
+                    got += part
+            assert len(got) >= 64 * 1024
+        assert got.startswith(b"HTTP/1.1 200")
     finally:
         env.close()
 
