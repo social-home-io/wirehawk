@@ -133,7 +133,8 @@ struct Own {
 }  // namespace
 
 size_t MemoryTransport::buffered() const {
-  return ssl_ ? BIO_ctrl_pending(rbio_) : rx_.size() - rpos_;
+  if (ssl_) return rbio_ ? BIO_ctrl_pending(rbio_) : 0;
+  return rx_.size() - rpos_;
 }
 
 void MemoryTransport::emit(std::string_view data) {
@@ -184,6 +185,10 @@ asio::error_code MemoryTransport::tls_error(int result) {
 }
 
 size_t MemoryTransport::take_input(asio::mutable_buffer buf, asio::error_code& ec) {
+  if (reset_by_peer_) {  // also what the TLS engine had decrypted and not handed out
+    ec = asio::error::connection_reset;
+    return 0;
+  }
   if (!ssl_) {
     const size_t n = std::min(buf.size(), rx_.size() - rpos_);
     if (n) {
@@ -261,6 +266,8 @@ void MemoryTransport::on_input() {
   if (!rcb_ || !open_) return;
   asio::error_code ec;
   const size_t n = take_input(rbuf_, ec);
+  // The flush of a TLS alert in there may have called the peer, whose reset completes the read.
+  if (!rcb_) return;
   if (!n && !ec) return;
   auto cb = std::move(rcb_);
   rcb_ = nullptr;
@@ -323,6 +330,31 @@ void MemoryTransport::lost() {
     wbufs_.clear();
   }
   on_input();  // what was fed is still read; then the end
+}
+
+void MemoryTransport::peer_reset() {
+  if (reset_by_peer_) return;
+  auto keep = shared_from_this();
+  reset_by_peer_ = lost_ = eof_ = told_ = true;
+  // The memory first, and without a step that could fail. The string's room goes with it, and so
+  // does the BIO: BIO_reset() would keep what it has allocated. Nothing reads from the engine after
+  // this (take_input()), and it writes nothing once the connection is lost. What it sent and the
+  // peer has not taken is left to flush_tls(), which may be handing a part of it over right now.
+  std::string().swap(rx_);
+  rpos_ = 0;
+  if (ssl_) {
+    SSL_set0_rbio(ssl_, nullptr);
+    rbio_ = nullptr;
+  }
+  if (!open_) return;
+  if (hcb_) {
+    handshaking_ = false;
+    io_.submit([keep, cb = std::exchange(hcb_, nullptr)] { cb(asio::error::connection_reset); });
+  }
+  // Without memory to post one, what waits is completed by the end instead, in this call if need be.
+  if (!later_or_keep(rcb_, asio::error::connection_reset, 0) || !later_or_keep(wcb_, asio::error::connection_reset, 0))
+    return give_up();
+  wbufs_.clear();
 }
 
 void MemoryTransport::pause_output(bool paused) {

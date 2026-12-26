@@ -62,13 +62,18 @@ enum class ErrorDetail : int {
   write_timeout = 4,
   decoding = 5,
   total_timeout = 6,
+  // ErrorKind::connect: the name was not resolved, so nothing was dialled.
+  // For native callers; Python has no type of its own for it and maps the kind.
+  resolve = 7,
 };
 
 struct Error {
   ErrorKind kind = ErrorKind::none;
   std::string message;
   ErrorDetail detail = ErrorDetail::none;
-  int os_errno = 0;  // the failed system call's errno (ErrorKind::bind only)
+  // The failed system call's errno, for ErrorKind::bind and for a connect that failed
+  // (ErrorKind::connect, of the last address tried; not with ErrorDetail::resolve). 0 otherwise.
+  int os_errno = 0;
   bool fatal = false;  // ErrorKind::bind only: whatever os_errno is, don't go on with another address or port
   explicit operator bool() const noexcept { return kind != ErrorKind::none; }
   static Error make(ErrorKind k, std::string m, ErrorDetail d = ErrorDetail::none) {

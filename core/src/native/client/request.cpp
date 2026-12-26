@@ -36,11 +36,7 @@ bool Origin::allows_peer(const std::string& peer) const {
   return !peer.empty() && std::find(pin.begin(), pin.end(), peer) != pin.end();
 }
 
-std::string canonical_address(const asio::ip::address& a) {
-  if (a.is_v6() && a.to_v6().is_v4_mapped())
-    return asio::ip::make_address_v4(asio::ip::v4_mapped, a.to_v6()).to_string();
-  return a.to_string();
-}
+std::string canonical_address(const asio::ip::address& a) { return unmapped(a).to_string(); }
 
 asio::ip::address pinned_address(const std::string& a, asio::error_code& ec) {
   return asio::ip::make_address(a, ec);

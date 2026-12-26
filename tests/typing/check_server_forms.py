@@ -322,6 +322,8 @@ async def async_server() -> None:
     await server.start_unix_listener("/run/app.sock")  # type: ignore[arg-type]
     cloud = await server.start_adopted_listener(AdoptedListenConfig(name="cloud", tls=TLSConfig(cert_file="c.pem")))
     assert_type(cloud, Listener)
+    assert_type(cloud.connector_host(), object)  # the same in both forms: it neither blocks nor waits
+    cloud.connector_host("snitun")  # type: ignore[call-arg]
     ours, theirs = socket.socketpair()
     assert_type(await server.adopt_connection(cloud, theirs, remote_address="203.0.113.7"), None)
     await server.adopt_connection(cloud, theirs, remote_address=IPv4Address("203.0.113.7"))
@@ -376,6 +378,7 @@ def sync_server() -> None:
     server.stop_unix_listener("/run/app.sock")  # type: ignore[arg-type]
     cloud = server.start_adopted_listener(AdoptedListenConfig(name="cloud"))
     assert_type(cloud, Listener)
+    assert_type(cloud.connector_host(), object)
     ours, theirs = socket.socketpair()
     assert_type(server.adopt_connection(cloud, theirs, remote_address="203.0.113.7"), None)
     server.adopt_connection(cloud, theirs, remote_address=IPv6Address("2001:db8::7"))

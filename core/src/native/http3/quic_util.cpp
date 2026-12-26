@@ -58,11 +58,7 @@ asio::ip::udp::endpoint SockAddr::endpoint() const {
 }
 
 std::string SockAddr::ip() const {
-  auto ep = endpoint();
-  auto a = ep.address();
-  if (a.is_v6() && a.to_v6().is_v4_mapped())
-    return asio::ip::make_address_v4(asio::ip::v4_mapped, a.to_v6()).to_string();
-  return a.to_string();
+  return unmapped(endpoint().address()).to_string();
 }
 
 uint16_t SockAddr::port() const noexcept {

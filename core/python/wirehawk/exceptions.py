@@ -64,6 +64,7 @@ class ErrorDetail(IntEnum):
     WRITE_TIMEOUT = 4
     DECODING = 5
     TOTAL_TIMEOUT = 6
+    RESOLVE = 7  # a connect error whose name was not resolved; no exception type of its own
 
 
 class WirehawkError(Exception):

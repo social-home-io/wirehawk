@@ -68,6 +68,20 @@ int main() {
   CHECK(exempt("192.0.2.128/25", "192.0.2.129"));
   CHECK(!exempt("192.0.2.128/25", "192.0.2.127"));
 
+  // Which networks are exempt is known without a limit, too: there is more to ask it for than a slot.
+  for (size_t limit : {size_t{0}, size_t{1}}) {
+    auto l = limiter(limit, {"10.0.0.0/8", "2001:db8::/32", "192.0.2.7/32"});
+    CHECK(l->exempt(ip("10.255.0.1")) && l->exempt(ip("::ffff:10.255.0.1")) && l->exempt(ip("192.0.2.7")));
+    CHECK(l->exempt(ip("2001:db8:ffff::1")));
+    CHECK(!l->exempt(ip("11.0.0.1")) && !l->exempt(ip("192.0.2.8")) && !l->exempt(ip("2001:db9::1")));
+    CHECK(!l->exempt(ip("::10.0.0.1")));  // not IPv4-mapped: an IPv6 address of its own
+    CHECK(!limiter(limit)->exempt(ip("10.0.0.1")));
+  }
+  CHECK(unmapped(ip("::ffff:192.0.2.1")) == ip("192.0.2.1"));
+  CHECK(unmapped(ip("192.0.2.1")) == ip("192.0.2.1"));
+  CHECK(unmapped(ip("2001:db8::1")) == ip("2001:db8::1"));
+  CHECK(unmapped(ip("::ffff:0.0.0.0")).is_unspecified() && !ip("::ffff:0.0.0.0").is_unspecified());
+
   {  // A slot is given back when it goes; it outlives the limiter's owner.
     auto l = limiter(3);
     const auto a = ip("192.0.2.1");

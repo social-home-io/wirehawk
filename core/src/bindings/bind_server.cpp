@@ -5,6 +5,7 @@
 #include <nanobind/stl/optional.h>
 #include <optional>
 #include <utility>
+#include "connector/host.hpp"
 #include "proxy/forward.hpp"
 #include "server/file_send.hpp"
 #include "server/find_file.hpp"
@@ -263,9 +264,9 @@ class PyServer {
     wh::Adopted result;
     {
       nb::gil_scoped_release r;
-      result = srv_->adopt(id, fd, peer);
+      result = srv_->adopt(id, fd, wh::tcp::endpoint(peer, 0));
     }
-    if (result != wh::Adopted::taken) return false;
+    if (!wh::took_descriptor(result)) return false;
     sock.attr("detach")();
     return true;
   }
@@ -281,6 +282,21 @@ class PyServer {
   }
   nb::object adopt_blocking_stream(uint32_t id, const std::string& address) {
     return whpy::adopt_blocking_stream(*srv_, id, peer_address(address));
+  }
+  // What a connector plugin attaches to (wirehawk/connector.h, section 2): the capsule owns the ref, which
+  // names the listener without keeping it or the server alive.
+  nb::object connector_host(uint32_t id) {
+#if WH_CONNECTOR_HOST
+    auto listener = wh::connector::make_listener(srv_->core(), id);
+    nb::capsule made(&listener->ref, WH_CONNECTOR_CAPSULE, [](void* ref) noexcept {
+      delete static_cast<wh::connector::Listener*>(static_cast<wh_connector_ref*>(ref)->listener);
+    });
+    listener.release();
+    return made;
+#else
+    (void)id;
+    throw std::runtime_error("this build of wirehawk has no connector host: the interface is for 64-bit platforms");
+#endif
   }
   bool close_adopted_sync(uint32_t id, double grace) {
     auto slot = std::make_shared<wh::SyncSlot<bool>>();
@@ -643,6 +659,10 @@ void init_server(nb::module_& m) {
            nb::sig("def adopt_blocking_stream(self, listener: int, address: str) -> BlockingStream | bool | None"),
            "A connection of an adopted listener without a socket, served on an I/O thread: read() and write() "
            "the result. False: no such listener. None: a connection limit refused it.")
+      .def("connector_host", &PyServer::connector_host, nb::arg("listener"),
+           nb::sig("def connector_host(self, listener: int) -> object"),
+           "A capsule named 'wirehawk.connector.v1' for a connector plugin to attach to the adopted listener: "
+           "a wh_connector_ref of wirehawk/connector.h.")
       .def("close_adopted_sync", &PyServer::close_adopted_sync, nb::arg("listener"), nb::arg("grace"),
            "Close one adopted listener and wait until its connections are gone (force-closed after `grace` "
            "seconds). False: no such listener.");

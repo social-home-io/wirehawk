@@ -64,6 +64,13 @@ class MemoryTransport final : public Transport {
   // The connection is gone: no more input, and output has nowhere to go.
   // Nothing of Peer is called from now on.
   void lost();
+  // The connection is gone as a socket is that the peer reset: as lost(),
+  // but what was fed and is not read yet is dropped, and its memory is free
+  // when this returns. A read that waits, and every later one, fails with
+  // connection_reset. Also from inside output().
+  void peer_reset();
+  // Input that was fed and that the connection has not read (TLS: records).
+  size_t unread() const { return buffered(); }
   // The peer takes no more output for now (true), or again (false). A write
   // in flight stops after the part it hands over, and goes on later: this is
   // what a full socket is to the connection, write timeout included. It holds
@@ -147,13 +154,14 @@ class MemoryTransport final : public Transport {
   tcp::socket none_;
   std::shared_ptr<TlsContext> tls_;
   SSL* ssl_ = nullptr;
-  BIO* rbio_ = nullptr;  // owned by ssl_
+  BIO* rbio_ = nullptr;  // owned by ssl_; null after peer_reset()
   BIO* wbio_ = nullptr;
   size_t wsent_ = 0;  // of what wbio_ holds: handed over already
 
   bool open_ = true;
   bool eof_ = false;         // no more input will come
   bool lost_ = false;
+  bool reset_by_peer_ = false;  // peer_reset(): lost, and no input is handed out any more
   bool told_ = false;        // Peer::closed() was called, or must not be
   bool reset_ = false;       // reset_on_close()
   bool abandoned_ = false;   // the loop stopped: callbacks are not kept any more

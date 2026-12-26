@@ -12,6 +12,11 @@ from wirehawk.web import Application, AsyncRequest, AsyncServer, ListenConfig, R
 
 pytestmark = pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
 
+# How long a script waits for a child of its fork(), in seconds. Below the suite's timeout per test
+# (pytest.ini): when a child hangs, the script kills it and reports that, before pytest gives up on the
+# test and leaves the child behind.
+CHILD_DEADLINE = 6
+
 
 def make_app() -> Application:
     app = Application()
@@ -28,6 +33,7 @@ def run_script(body: str, url: str) -> subprocess.CompletedProcess[str]:
     prelude = textwrap.dedent(
         """
         import os, signal, sys, time, warnings
+        CHILD_DEADLINE = float(sys.argv[2])
         warnings.simplefilter("ignore", DeprecationWarning)  # fork() with threads
         URL = sys.argv[1]
 
@@ -42,7 +48,7 @@ def run_script(body: str, url: str) -> subprocess.CompletedProcess[str]:
                 # A normal interpreter exit: atexit hooks must not hang either.
                 sys.exit(0)
             # Bounded wait: a hung child is killed (and reported), not orphaned.
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + CHILD_DEADLINE
             while True:
                 done, status = os.waitpid(pid, os.WNOHANG)
                 if done:
@@ -50,14 +56,14 @@ def run_script(body: str, url: str) -> subprocess.CompletedProcess[str]:
                 if time.monotonic() > deadline:
                     os.kill(pid, signal.SIGKILL)
                     os.waitpid(pid, 0)
-                    raise AssertionError("child did not exit within 30 s")
+                    raise AssertionError(f"child did not exit within {CHILD_DEADLINE:g} s")
                 time.sleep(0.01)
             assert os.waitstatus_to_exitcode(status) == 0, status
         """
     )
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
     return subprocess.run(
-        [sys.executable, "-c", prelude + textwrap.dedent(body), url],
+        [sys.executable, "-c", prelude + textwrap.dedent(body), url, str(CHILD_DEADLINE)],
         capture_output=True,
         text=True,
         timeout=60,
@@ -546,7 +552,7 @@ def test_fork_child_of_a_running_async_server(mode: str) -> None:
                 if pid == 0:
                     code = 1
                     try:
-                        asyncio.run(asyncio.wait_for(child(*args), 20))
+                        asyncio.run(asyncio.wait_for(child(*args), CHILD_DEADLINE - 1))
                         code = 0
                     except BaseException as exc:
                         print("child failed:", repr(exc), flush=True)
@@ -557,7 +563,7 @@ def test_fork_child_of_a_running_async_server(mode: str) -> None:
                 return pid
 
             def wait(pid):
-                deadline = time.monotonic() + 30
+                deadline = time.monotonic() + CHILD_DEADLINE
                 while time.monotonic() < deadline:
                     done, status = os.waitpid(pid, os.WNOHANG)
                     if done:

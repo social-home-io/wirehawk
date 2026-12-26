@@ -6,7 +6,7 @@ import asyncio
 import os
 import stat
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Final, Self, cast
 
@@ -67,6 +67,8 @@ class Listener:
     path: str | None = None
     #: The name of an adopted listener (``AdoptedListenConfig.name``); ``None`` for the others.
     name: str | None = None
+    #: Set by the server that runs the listener: what :meth:`connector_host` asks. No part of the value.
+    _connector_host: Callable[[Listener], object] | None = field(default=None, init=False, repr=False, compare=False)
 
     def __str__(self) -> str:
         if self.kind is ListenerKind.UNIX:
@@ -74,6 +76,30 @@ class Listener:
         if self.kind is ListenerKind.ADOPTED:
             return f"adopted:{self.name}"
         return self.kind.value
+
+    def connector_host(self) -> object:
+        """What a connector plugin attaches to: a capsule for this adopted listener.
+
+        A connector plugin is a native extension that brings connections into
+        the server which do not arrive on a socket, such as the channels of a
+        tunnel. Pass the result to the plugin, which attaches itself to the
+        listener through the C interface of ``wirehawk/connector.h``. Python
+        code has no other use for it. See :doc:`/connectors`.
+
+        The same in both forms: it neither blocks nor waits, and may be called
+        from any thread and any number of times. The capsule keeps neither the
+        listener nor the server alive, and a plugin that attaches through it
+        after the listener has stopped is refused.
+
+        ``RuntimeError`` unless this is the object that
+        ``start_adopted_listener()`` returned and that listener still runs.
+        """
+        if self.kind is not ListenerKind.ADOPTED or self._connector_host is None:
+            raise RuntimeError(
+                f"{self} is not a running adopted listener: connector_host() is for the Listener that "
+                "start_adopted_listener() returned"
+            )
+        return self._connector_host(self)
 
 
 #: The listener of every request that came in over TCP or QUIC.

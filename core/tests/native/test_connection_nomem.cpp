@@ -28,7 +28,7 @@ using namespace wh::test;
 namespace {
 
 using Ms = std::chrono::milliseconds;
-const asio::ip::address kPeer = asio::ip::make_address("203.0.113.7");
+const tcp::endpoint kPeer(asio::ip::make_address("203.0.113.7"), 40000);
 const std::string kAnswer = "the-body-of-the-answer";
 const std::string kHttp1 = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
 // The application keeps the exchange of this one, and with it the connection, until the test lets go.

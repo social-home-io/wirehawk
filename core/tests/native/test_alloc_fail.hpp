@@ -3,10 +3,17 @@
 // handlers: include it in one source file only.
 #pragma once
 
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdlib>
 #include <new>
+
+#if defined(__APPLE__)
+#include <malloc/malloc.h>
+#else
+#include <malloc.h>
+#endif
 
 namespace wh::test {
 
@@ -18,6 +25,18 @@ inline thread_local size_t t_fail_in = 0;                 // 1: the next one fai
 inline thread_local bool t_fail_stays = false;            // and every one after it, until t_fail_in is set again
 inline thread_local void (*t_on_allocation)() = nullptr;  // called before each one; must not allocate
 inline thread_local size_t t_failed = 0;                  // how many failed
+
+// Of all threads: the bytes that operator new gave out and that are not freed
+// yet, as the allocator sizes them. For tests that say when memory is given
+// back, which a count of what a container holds cannot (it may keep its room).
+inline std::atomic<long long> g_live_bytes{0};
+inline size_t block_size(void* p) {
+#if defined(__APPLE__)
+  return ::malloc_size(p);
+#else
+  return ::malloc_usable_size(p);
+#endif
+}
 
 inline bool allocation_fails() {
   ++t_allocations;
@@ -41,10 +60,14 @@ inline bool allocation_fails() {
   void* p = std::malloc(n ? n : 1);
   if (!p) throw std::bad_alloc();
   ++wh::test::t_live;
+  wh::test::g_live_bytes.fetch_add(static_cast<long long>(wh::test::block_size(p)), std::memory_order_relaxed);
   return p;
 }
 [[gnu::noinline]] void operator delete(void* p) noexcept {
-  if (p) --wh::test::t_live;
+  if (p) {
+    --wh::test::t_live;
+    wh::test::g_live_bytes.fetch_sub(static_cast<long long>(wh::test::block_size(p)), std::memory_order_relaxed);
+  }
   std::free(p);
 }
 [[gnu::noinline]] void operator delete(void* p, size_t) noexcept { ::operator delete(p); }

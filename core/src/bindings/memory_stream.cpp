@@ -585,7 +585,8 @@ nb::object adopt_loop_stream(wh::Server& server, uint32_t listener, const asio::
   app->loop = loop;
   LoopPeer* raw = app.get();
   std::shared_ptr<wh::MemoryTransport> t;
-  if (server.adopt_memory(listener, peer, std::move(app), &loop->io(), t) != wh::Adopted::taken) return nb::bool_(false);
+  const wh::Adopted result = server.adopt_memory(listener, wh::tcp::endpoint(peer, 0), std::move(app), &loop->io(), t);
+  if (!wh::took_descriptor(result)) return nb::bool_(false);  // no listener for it
   if (!t) return nb::none();
   raw->id = loop->add(t, raw);
   LoopStream st;
@@ -601,9 +602,9 @@ nb::object adopt_blocking_stream(wh::Server& server, uint32_t listener, const as
   wh::Adopted result;
   {
     nb::gil_scoped_release release;
-    result = server.adopt_memory(listener, peer, std::make_unique<BlockingPeer>(pipe), nullptr, t);
+    result = server.adopt_memory(listener, wh::tcp::endpoint(peer, 0), std::make_unique<BlockingPeer>(pipe), nullptr, t);
   }
-  if (result != wh::Adopted::taken) return nb::bool_(false);
+  if (!wh::took_descriptor(result)) return nb::bool_(false);  // no listener for it
   if (!t) return nb::none();
   BlockingStream st;
   st.t = std::move(t);
