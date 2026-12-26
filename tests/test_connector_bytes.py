@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ctypes
 import ipaddress
+import json
 import os
 import shutil
 import socket
@@ -30,7 +31,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_adopted_listener import BIG, FORMS, Running, SocketConnection, get
+from test_adopted_listener import BIG, FORMS, Running, SocketConnection, get, h2_get
 from wirehawk.web import Listener, ServerLimits
 
 DEADLINE = 10.0
@@ -198,14 +199,38 @@ def test_the_server_ends_tls(
     conn.close()
 
 
+def test_http2_through_the_byte_entry(
+    running: Callable[..., Running], attach: Callable[[Listener], Connector], pki: Any
+) -> None:
+    """The server speaks HTTP/2 on a connector's connection as on a socket: ALPN, streams, flow control."""
+    server = running()
+    listener = server.start_adopted(tls=pki.server_tls())
+    connector = attach(listener)
+    context = ssl.create_default_context(cafile=str(pki.ca))
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.set_alpn_protocols(["h2", "http/1.1"])
+    with context.wrap_socket(connector.open("2001:db8::9", 4433), server_hostname="localhost") as tls:
+        assert tls.selected_alpn_protocol() == "h2"
+        _, body = h2_get(tls)
+    seen = json.loads(body)
+    assert (seen["version"], seen["alpn"], seen["secure"]) == ("HTTP/2", "h2", True)
+    assert (seen["kind"], seen["name"], seen["remote"]) == ("adopted", "cloud", ["2001:db8::9", 4433])
+    # An answer of many frames, more than the window of a stream: whole and in order.
+    with context.wrap_socket(connector.open(), server_hostname="localhost") as tls:
+        _, body = h2_get(tls, "/big")
+    assert body == BIG
+    assert (connector.get(OPENED), connector.get(ENDED)) == (2, 0)
+
+
 def test_addresses_that_the_server_refuses(
     running: Callable[..., Running], attach: Callable[[Listener], Connector]
 ) -> None:
-    """A tunnel's client can not pass for a proxy the server trusts, or for a client without limits."""
+    """A tunnel's client passes for no trusted proxy, no client without limits, and not for the machine itself."""
     server = running(trusted_proxies=["203.0.113.0/24"], limits=ServerLimits(exempt_clients=["192.0.2.8"]))
     listener = server.start_adopted()
     connector = attach(listener)
-    for ip in ("203.0.113.7", "::ffff:203.0.113.7", "192.0.2.8", "0.0.0.0", "::"):
+    configured = ("203.0.113.7", "::ffff:203.0.113.7", "192.0.2.8")
+    for ip in (*configured, "0.0.0.0", "::", "127.0.0.1", "::1", "::ffff:127.0.0.2"):
         assert closed_by_peer(connector.open(ip)), ip
         assert connector.wait(LAST_OPEN, WH_E_ADDRESS), ip
     assert connector.get(OPENED) == 0
@@ -215,6 +240,7 @@ def test_addresses_that_the_server_refuses(
     # The application's own adopted connections may still stand for a trusted proxy.
     seen = get(SocketConnection(server.connect(listener, "203.0.113.7")), headers={"X-Forwarded-For": "198.51.100.77"})
     assert (seen["remote"], seen["client_ip"]) == (["203.0.113.7", 0], "198.51.100.77")
+    assert get(SocketConnection(server.connect(listener, "127.0.0.1")))["remote"] == ["127.0.0.1", 0]
 
 
 def test_the_limit_per_client_counts_the_declared_address(
