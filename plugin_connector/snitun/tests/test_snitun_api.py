@@ -514,6 +514,7 @@ def test_disconnect_returns_while_something_else_reconnects(rig: Callable[..., R
                     stopped.append(failed.reason)
 
         loop = server.submit(reconnect_async())
+        over = loop.done
         finish = lambda: loop.result(DEADLINE)  # noqa: E731
     else:
 
@@ -527,6 +528,7 @@ def test_disconnect_returns_while_something_else_reconnects(rig: Callable[..., R
 
         thread = threading.Thread(target=reconnect_sync, daemon=True)
         thread.start()
+        over = lambda: not thread.is_alive()  # noqa: E731
         finish = lambda: thread.join(DEADLINE)  # noqa: E731
 
     try:
@@ -538,7 +540,14 @@ def test_disconnect_returns_while_something_else_reconnects(rig: Callable[..., R
             assert wait_until(lambda n=number: len(stopped) >= n, 3)
     finally:
         done.set()
-        server.call(connector, "disconnect")
+
+        def ended() -> bool:
+            server.call(connector, "disconnect")
+            return over()
+
+        # More than one disconnect(): the loop may have looked at `done` just before, and connects once
+        # more after one that found nothing to end.
+        assert wait_until(ended, DEADLINE / 2)
         finish()
     assert set(stopped) == {SniTunConnectFailure.STOPPED}
 

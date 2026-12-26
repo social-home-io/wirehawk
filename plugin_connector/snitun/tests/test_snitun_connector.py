@@ -328,6 +328,7 @@ def test_slow_handlers_do_not_hold_the_others(
 # ---- the end of a tunnel
 
 
+@pytest.mark.timeout(30)  # some 750 MiB through the tunnel: slow runners need longer
 def test_callers_that_send_more_than_their_handlers_read_are_cut(
     rig: Callable[..., Rig], shared_reference: Reference
 ) -> None:
@@ -361,6 +362,7 @@ def test_callers_that_send_more_than_their_handlers_read_are_cut(
         assert read <= 2 * MIB and error is not None, server.held
 
 
+@pytest.mark.timeout(30)  # up to 600 MiB through the tunnel: slow runners need longer
 @pytest.mark.parametrize("version", [0, 1])
 def test_callers_that_close_leave_no_backlog(
     rig: Callable[..., Rig], shared_reference: Reference, version: int
@@ -564,10 +566,9 @@ def test_disconnect_returns_while_something_else_reconnects(
                     return
                 with contextlib.suppress(SniTunConnectError):  # a disconnect() may find the attempt
                     await connector.connect(shared_reference.credentials(hostname, 1))
-                if not connector.connected and done.is_set():
-                    return
 
         loop = server.submit(reconnect_async())
+        over = loop.done
         finish = lambda: loop.result(DEADLINE)  # noqa: E731
     else:
         errors: list[BaseException] = []
@@ -581,17 +582,15 @@ def test_disconnect_returns_while_something_else_reconnects(
                         return
                     with contextlib.suppress(SniTunConnectError):  # a disconnect() may find the attempt
                         connector.connect(shared_reference.credentials(hostname, 1))
-                    if not connector.connected and done.is_set():
-                        return
             except BaseException as exc:
                 errors.append(exc)
 
         thread = threading.Thread(target=reconnect_sync, daemon=True)
         thread.start()
+        over = lambda: not thread.is_alive()  # noqa: E731
 
         def finish() -> None:
-            thread.join(DEADLINE)
-            assert not thread.is_alive() and not errors, errors
+            assert not errors, errors
 
     try:
         for number in range(1, 6):
@@ -601,7 +600,14 @@ def test_disconnect_returns_while_something_else_reconnects(
             assert time.monotonic() - started < 3
     finally:
         done.set()
-        server.call(connector, "disconnect")
+
+        def ended() -> bool:
+            server.call(connector, "disconnect")
+            return over()
+
+        # More than one disconnect(): the loop may have looked at `done` just before, and connects once
+        # more after one that found nothing to end.
+        assert wait_until(ended, DEADLINE / 2)
         finish()
     assert len(reasons) >= 5 and set(reasons) == {SniTunDisconnectReason.STOPPED}
 
