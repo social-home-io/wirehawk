@@ -107,8 +107,10 @@ def descriptors() -> int:
 
 def settled() -> int:
     """The descriptors that stay after a first server: those of the client's shared engine."""
+    # For a second, not a number of times: in a run of the whole suite one collection takes 0.2 s and more.
     counts = []
-    for _ in range(30):
+    until = time.monotonic() + 1
+    while not counts or time.monotonic() < until:
         gc.collect()
         counts.append(descriptors())
         time.sleep(0.01)
