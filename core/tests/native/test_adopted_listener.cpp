@@ -366,6 +366,9 @@ void test_ownership_of_the_descriptor() {
 
 // Many threads hand sockets over while the listener closes: each one is either
 // the server's (and closed by it, once) or still the caller's (and open).
+// The close begins when a share of the first half is handed over, a larger
+// one in each round, and the second half waits until it has returned: some
+// are refused however the threads are scheduled.
 void test_adopt_races_with_close_and_stop() {
   for (bool stop_server : {false, true}) {
     for (int round = 0; round < 10; ++round) {
@@ -375,13 +378,16 @@ void test_adopt_races_with_close_and_stop() {
       const uint32_t id = open_adopted(*srv.server, round % 2 ? server_tls(cert) : nullptr);
       std::mutex mu;
       std::vector<std::unique_ptr<Pair>> taken, refused;
-      std::atomic<bool> go{false};
+      std::atomic<bool> go{false}, over{false};
+      std::atomic<int> given{0};
       std::vector<std::thread> threads;
       for (int t = 0; t < 4; ++t) {
         threads.emplace_back([&] {
           while (!go.load()) std::this_thread::yield();
           int failed = 0;
           for (int i = 0; i < 200 && failed < 3; ++i) {
+            while (i == 100 && !over.load()) std::this_thread::sleep_for(std::chrono::microseconds(100));
+            given.fetch_add(1);
             auto pair = std::make_unique<Pair>();
             const bool mine = pair->give(*srv.server, id) == Adopted::taken;
             failed += !mine;
@@ -391,11 +397,12 @@ void test_adopt_races_with_close_and_stop() {
         });
       }
       go.store(true);
-      std::this_thread::sleep_for(std::chrono::microseconds(200 * round));
+      while (given.load() < 40 * round) std::this_thread::yield();  // of the 400 that do not wait
       if (stop_server)
         srv.stop(0.5);
       else
         close_and_wait(*srv.server, id, 0.5);
+      over.store(true);
       for (auto& t : threads) t.join();
       CHECK(!refused.empty());
       for (auto& pair : refused) CHECK(is_open(pair->theirs));
