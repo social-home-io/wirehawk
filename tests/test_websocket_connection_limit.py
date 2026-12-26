@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 from test_pool_spread import queued
@@ -314,6 +316,82 @@ async def test_cancelled(gated, shards):
         assert (await c.get(gated.url("/?then"))).text == "ok"
         assert gated.seen == ["then"]
         await until_async(lambda: waiting(c) == 0)
+
+
+@LIMIT
+@pytest.mark.parametrize("cancelled", [False, True], ids=["both-idle", "cancelled"])
+async def test_a_request_behind_a_dial_is_served(serve, pki, limit, cancelled):
+    """A handshake whose connection is on its way holds up nobody behind it.
+
+    Either two connections become idle at once and it needs only one of them, or it
+    takes over the connection of a cancelled one.
+    """
+    gates = [asyncio.Event(), asyncio.Event()]
+    app, held = Application(), []
+
+    @app.get("/hold/{n}")
+    async def hold(request: AsyncRequest) -> AsyncStreamResponse:
+        resp = AsyncStreamResponse()
+        await resp.prepare(request)
+        await resp.write(b"a")
+        while not gates[int(request.match_info["n"])].is_set():
+            await asyncio.sleep(0.002)
+        return resp
+
+    @app.get("/")
+    async def index(request: AsyncRequest) -> Response:
+        return Response(text="ok")
+
+    async def pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        with contextlib.suppress(ConnectionError):
+            while data := await reader.read(65536):
+                writer.write(data)
+        writer.close()
+
+    async def relay(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        held.append(writer)
+        if len(held) <= 2:  # later ones get no answer to their TLS handshake
+            up_reader, up_writer = await asyncio.open_connection("127.0.0.1", urlsplit(srv.url()).port)
+            await asyncio.gather(pipe(reader, up_writer), pipe(up_reader, writer))
+
+    with serve(app, tls=pki.server_tls()) as srv:
+        front = await asyncio.start_server(relay, "127.0.0.1", 0)
+        url = f"https://localhost:{front.sockets[0].getsockname()[1]}"
+        config = ClientConfig(
+            trust_env=False,
+            http2=False,
+            io_threads=1,
+            tls=pki.client_tls(),
+            limits=Limits(pool_shards=1, **{limit: 2}),
+            timeout=Timeout(connect=20, pool=20),
+        )
+        async with AsyncClient(config=config) as c:
+            streams = [c.stream("GET", f"{url}/hold/{n}") for n in range(2)]
+            responses = [await s.__aenter__() for s in streams]
+            calls: list[asyncio.Task[Any]] = []
+            for i, call in enumerate([c.websocket, c.websocket, c.get] if cancelled else [c.websocket, c.get]):
+                calls.append(asyncio.ensure_future(call(url + "/")))
+                await until_async(lambda n=i + 1: waiting(c) == n)
+            if cancelled:
+                gates[0].set()
+                await responses[0].read()
+                await streams[0].__aexit__(None, None, None)
+                await until_async(lambda: len(held) == 3)  # the first handshake's connection
+                calls.pop(0).cancel()
+                await until_async(lambda: waiting(c) == 2)
+            for gate in gates:
+                gate.set()
+            async with asyncio.timeout(5):
+                assert (await calls[1]).text == "ok"
+            assert not calls[0].done()
+            calls[0].cancel()
+            await asyncio.wait(calls)
+            for response, stream in zip(responses[cancelled:], streams[cancelled:], strict=True):
+                await response.read()
+                await stream.__aexit__(None, None, None)
+        for writer in held:
+            writer.close()
+        front.close()
 
 
 @SHARDS

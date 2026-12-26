@@ -487,16 +487,17 @@ void Pool::serve(Host& h, bool race) {
       if (!best || rank(c.get()) > rank(best)) best = c.get();
       if (rank(best) == 2) break;
     }
-    if (best && best->active() == 0 && !best->single_use) {
+    if (best && best->active() == 0 && !best->single_use &&
+        (older_starved(pr->queue_seq, h) || (passed && at_limit()))) {
       // An idle connection is a slot: an origin queued earlier and waiting
       // for one gets it first (evicting it), this request waits its turn.
+      // So does one behind a request here that needs a connection of its own.
       // (Not one dialled for a single request: that is this one's slot.)
-      if (older_starved(pr->queue_seq, h)) {
-        short_seq = std::min(short_seq, pr->queue_seq);
-        best = nullptr;
-      } else if (passed && at_limit()) {
-        best = nullptr;  // likewise for one queued earlier here: it evicts the connection below
-      }
+      // Marked in both cases, for the pass that follows: that request may
+      // need only one of several idle connections, or none, having taken
+      // over the dial of a cancelled one.
+      short_seq = std::min(short_seq, pr->queue_seq);
+      best = nullptr;
     }
     if (!best) {
       stuck.emplace_back(want, pid);
