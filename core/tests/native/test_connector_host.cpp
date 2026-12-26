@@ -2184,12 +2184,24 @@ void test_conn_is_refused() {
   // The client is gone (conn_close() of an open connection): its place is free again.
   CHECK(p.on_io([&] { CHECK_EQ(host->conn_close(p.att, first), WH_OK); }));
   int rc = -1;
+  wh_conn next = 0;
   CHECK(wait_for([&] {
-    wh_conn c = 0;
-    CHECK(p.on_io([&] { c = p.open(4, &rc); }));
+    CHECK(p.on_io([&] { next = p.open(4, &rc); }));
     return rc == WH_OK;
   }));
   CHECK_EQ(p.count("conn_closed:"), 0);
+  // A connection counts from conn_open() to conn_close() (section 7): one that the server has closed
+  // keeps its place for as long as the plugin has its output to pass on.
+  CHECK(p.on_io([&] { CHECK_EQ(p.feed(next, kLast), WH_OK); }));
+  CHECK(p.wait_event("conn_closed:4:0"));
+  std::this_thread::sleep_for(Ms(50));  // the server's own connection is gone by now
+  CHECK(p.on_io([&] {
+    CHECK_EQ(p.open(5, &rc), 0u);
+    CHECK_EQ(rc, WH_E_LIMIT);
+    CHECK_EQ(host->conn_close(p.att, next), WH_OK);
+    CHECK(p.open(6, &rc) != 0);  // at once: the place went with the call
+    CHECK_EQ(rc, WH_OK);
+  }));
   host->release(p.att);
   CHECK(p.wait_ended());
   p.check_whole(p.posts.load());

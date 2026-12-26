@@ -286,7 +286,7 @@ Adopted ServerCore::adopt(uint32_t listener, int fd, const tcp::endpoint& peer) 
 
 Adopted ServerCore::adopt_memory(uint32_t listener, const tcp::endpoint& peer,
                                  std::unique_ptr<MemoryTransport::Peer> app, IoThread* io,
-                                 std::shared_ptr<MemoryTransport>& out) {
+                                 std::shared_ptr<MemoryTransport>& out, CountedSlots* counted) {
   out.reset();
   Admission a;
   const Adopted admitted = admit(listener, peer.address(), a);
@@ -294,12 +294,14 @@ Adopted ServerCore::adopt_memory(uint32_t listener, const tcp::endpoint& peer,
   IoThread& target = io ? *io : engine->next();
   auto t = std::make_shared<MemoryTransport>(target, peer, std::move(a.tls), std::move(app));
   t->set_listener({ListenerKind::adopted, listener, std::move(a.tag)});
+  const CountedSlots places{a.slots.total, a.slots.client};
   // Refused by a loop that stopped, or was told to: no connection.
   if (!t->watch_loop() || !target.try_submit([core = shared_from_this(), t, slots = std::move(a.slots)]() mutable {
         core->serve_memory(std::move(t), std::move(slots));
       }))
     return Adopted::loop_stopped;
   out = std::move(t);
+  if (counted) *counted = places;
   return Adopted::taken;
 }
 

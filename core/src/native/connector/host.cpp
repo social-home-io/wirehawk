@@ -281,6 +281,9 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
     std::weak_ptr<wh_att> att;
     uint64_t id = 0, user = 0;
     std::shared_ptr<wh::MemoryTransport> t;
+    // Its places in the server's limits, held until conn_close() or the end of the attachment: a
+    // connection that the server has closed counts while the plugin passes its output on (section 7).
+    wh::CountedSlots counted;
     bool ended = false;
     bool server_closed = false;  // on_conn_closed() was called
     bool listed = false;         // in `work`
@@ -329,9 +332,11 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
     return closed || life != Life::live || io->stopped() ? WH_E_STOPPED : WH_E_THREAD;
   }
 
-  // With mu held, live: serve() runs soon. It takes no memory (Wake), so it cannot fail: one task
-  // at a time is in the loop's queue (`scheduled`), and its room is free again before it runs. A
-  // loop that was stopped never runs it: engine_stopped() ends the attachment then.
+  // With mu held, live: serve() runs soon. The task's memory is the attachment's own (Wake): one
+  // task at a time is in the loop's queue (`scheduled`), and its room is free again before it runs.
+  // Only start() clears `scheduled` while a task may still be in the queue; the next one then takes
+  // memory like any other and may not get it, which loses nothing: the one in the queue reaches
+  // serve(). A loop that was stopped never runs it: engine_stopped() ends the attachment then.
   void kick() noexcept {
     if (scheduled) return;
     try {
@@ -339,7 +344,7 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
                    if (auto self = weak.lock()) self->serve();
                  }));
       scheduled = true;
-    } catch (const std::bad_alloc&) {  // not with the room free
+    } catch (const std::bad_alloc&) {  // not with the room free; otherwise a task is in the queue
     }
   }
 
@@ -450,7 +455,10 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
     socks.clear();
     // Connections are lost as by conn_close(), which is not done from inside a callback of
     // their transport, where this may be: finish() does it (bury), never from in there.
-    for (auto& [id, c] : conns) c->ended = true;
+    for (auto& [id, c] : conns) {
+      c->ended = true;
+      c->counted = {};
+    }
     buried.swap(conns);
     open_conns = 0;
     work.clear();
@@ -935,7 +943,7 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
       c->user = args->user;
       conns.emplace(id, c);
       adopted = server->adopt_memory(listener_id, wh::tcp::endpoint(address, args->remote.port),
-                                     std::make_unique<Peer>(c), io, c->t);
+                                     std::make_unique<Peer>(c), io, c->t, &c->counted);
     } catch (const std::exception&) {  // out of memory, also for the TLS state of the connection
       conns.erase(id);
       return WH_E_NOMEM;
@@ -1036,6 +1044,7 @@ struct wh_att final : std::enable_shared_from_this<wh_att> {
     if (it == conns.end() || it->second->lose) return WH_E_STALE;
     const std::shared_ptr<Conn> c = it->second;
     --open_conns;
+    c->counted = {};
     if (conn_depth || !c->pending.empty()) {
       // The handle has ended for the plugin; the loop feeds what waits and loses the connection.
       c->lose = true;

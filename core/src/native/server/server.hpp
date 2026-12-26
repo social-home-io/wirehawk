@@ -61,6 +61,13 @@ struct ConnectionSlots {
   std::shared_ptr<ListenerHold> pending;
 };
 
+// The places of a connection in the server's limits, without the connection: they are free again
+// when the last holder lets go.
+struct CountedSlots {
+  ConnectionLimiter::SlotPtr total;
+  ClientLimiter::SlotPtr client;
+};
+
 // Why an owner must let go at once.
 enum class Forced {
   deadline,          // the patience of a close or a stop is over
@@ -186,8 +193,10 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   // any thread, and whatever becomes of the Server meanwhile (stopped, or
   // destroyed on another thread: Adopted::stopped from then on).
   Adopted adopt(uint32_t listener, int fd, const tcp::endpoint& peer);
+  // `counted`, with Adopted::taken: what the connection counts against in the server's limits, for a
+  // caller whose own handle must count for longer than the server's connection does.
   Adopted adopt_memory(uint32_t listener, const tcp::endpoint& peer, std::unique_ptr<MemoryTransport::Peer> app,
-                       IoThread* io, std::shared_ptr<MemoryTransport>& out);
+                       IoThread* io, std::shared_ptr<MemoryTransport>& out, CountedSlots* counted = nullptr);
   // The one drain of `listener` (a Unix or adopted one), or with 0 of the
   // whole server, which is that of every such listener and of all connections.
   // The first call begins it (true): add(), hold(), own(), watch() and adopt()
