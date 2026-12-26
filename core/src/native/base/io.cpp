@@ -492,6 +492,7 @@ void Engine::stop() {
 
 void Engine::halt() {
   if (inherited()) return;
+  halting_.store(true, std::memory_order_release);
   join();
   // Only now: until the last thread is joined, something may still run on one.
   halted_.store(true, std::memory_order_release);

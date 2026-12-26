@@ -299,6 +299,10 @@ class Engine : public std::enable_shared_from_this<Engine> {
   // halt() has returned: every thread is joined, and what a later stop()
   // drops is told nothing any more.
   bool halted() const noexcept { return halted_.load(std::memory_order_acquire); }
+  // halt() was called, and may still wait for a thread. From then on nothing
+  // new is begun that would wait for a thread to say that it stopped: none
+  // ever does.
+  bool halting() const noexcept { return halting_.load(std::memory_order_acquire); }
   // Wait until engines handed to a helper thread for destruction (last
   // reference dropped on their own I/O thread) are gone.
   static bool wait_deferred_deletes(std::chrono::milliseconds timeout);
@@ -330,6 +334,7 @@ class Engine : public std::enable_shared_from_this<Engine> {
   std::atomic<size_t> rr_{0};
   std::atomic<bool> stopped_{false};
   std::atomic<bool> halted_{false};
+  std::atomic<bool> halting_{false};
   std::mutex teardown_mu_;  // serializes stop() / halt() (never taken on I/O threads)
 };
 

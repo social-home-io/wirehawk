@@ -183,7 +183,9 @@ std::shared_ptr<ListenerHold> ServerCore::closing(uint32_t listener) {
   return h;
 }
 
-bool ServerCore::quiet() const { return engine->inherited() || engine->halted(); }
+// From the moment the halt begins: a drain that began while halt() still waited for a thread would
+// wait for a thread to say that it stopped, and after a halt none does.
+bool ServerCore::quiet() const { return engine->inherited() || engine->halting(); }
 
 bool ServerCore::told_to_stop() const {
   for (size_t i = 0; i < engine->size(); ++i)
@@ -390,8 +392,9 @@ std::optional<Forced> ServerCore::stop_reason() const {
 bool ServerCore::drain(uint32_t listener, Clock::time_point deadline, std::function<void()> done,
                        std::optional<ListenerKind> kind) {
   // Nobody keeps a deadline and no owner is called where no thread will ever say that it stopped: in
-  // a fork() child, which has none of them and whose owners are the parent's, and after a halt,
-  // which is terminal and silent (a drain would wait for ever for what was left pending there).
+  // a fork() child, which has none of them and whose owners are the parent's, and from the moment
+  // a halt begins, which is terminal and silent (a drain would wait for ever for what was left
+  // pending there, also one that begins while halt() still waits for a thread).
   // Not so while Engine::stop() waits for its threads: an owner may still run on one, and the last
   // of them says so itself when it has stopped (thread_stopped()), also to a drain that began since.
   const bool quiet = this->quiet();

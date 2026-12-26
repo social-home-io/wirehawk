@@ -1498,6 +1498,35 @@ void test_a_stop_after_a_halt_calls_no_owner() {
   }
 }
 
+// The halt has begun and waits for a thread: a drain that begins then is complete at once, as one
+// that begins after the halt. No thread ever says that it stopped after a halt, so a drain that
+// waited for that would wait until a later stop() of the engine.
+void test_a_drain_during_a_halt_is_complete_at_once() {
+  auto engine = Engine::create(2);
+  TestServer srv(engine, {}, who);
+  ServerCore& core = *srv.server->core();
+  const uint32_t id = open_adopted(*srv.server), other = open_adopted(*srv.server);
+  Tunnel tunnel(core, id), idle(core, other);
+  Blocked busy(*engine, 1);
+  std::thread halter([&] { engine->halt(); });
+  CHECK(wait_for([&] { return engine->at(1).stopped(); }));
+  CHECK(!engine->halted());
+  Waiter closed, stopped;
+  CHECK(srv.server->close_adopted(id, 30.0, closed.done()));
+  CHECK(closed.ready(0));
+  srv.server->stop(30.0, stopped.done());
+  CHECK(stopped.ready(0));
+  Tunnel late(core, other);
+  CHECK(late.owned != Owned::taken);
+  busy.go();
+  halter.join();
+  engine->stop();
+  CHECK_EQ(closed.calls.load() + stopped.calls.load(), 2);
+  CHECK_EQ(tunnel.forces.load() + tunnel.drains.load() + idle.forces.load() + idle.drains.load(), 0);
+  tunnel.leave();
+  idle.leave();
+}
+
 // A fork() child has the objects and none of the threads; the owners' code belongs to the parent.
 // Everything is complete at once there, and nobody is called.
 void test_a_fork_child_calls_no_owner() {
@@ -1710,6 +1739,7 @@ int main() {
   std::fprintf(stderr, "[a stop after a halt calls no owner]\n");
   test_a_stop_after_a_halt_calls_no_owner();
   std::fprintf(stderr, "[a fork child calls no owner]\n");
+  test_a_drain_during_a_halt_is_complete_at_once();
   test_a_fork_child_calls_no_owner();
   std::fprintf(stderr, "[admission without the server]\n");
   test_admission_without_the_server();

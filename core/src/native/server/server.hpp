@@ -328,7 +328,8 @@ class ServerCore : public std::enable_shared_from_this<ServerCore> {
   Group* find(uint32_t which);  // 0: the server's
   bool refuses() const { return forsaken_ || draining.load(); }  // as a stopped server does
   // No thread will ever say that it has stopped, and no owner is called: a fork() child has none of
-  // the threads, and its owners are the parent's; a halted engine is silent for good.
+  // the threads, and its owners are the parent's; an engine that is halted, or is being halted, is
+  // silent for good.
   bool quiet() const;
   // Every thread of the engine was told to stop; the last may still run until Engine::stop() has
   // it. own() takes nobody then. A drain still waits for that thread, see drain().
