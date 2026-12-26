@@ -3,6 +3,8 @@
 // of a connection.
 #include <asio/ssl/error.hpp>
 
+#include <thread>
+
 #include "test_h2_common.hpp"
 
 using namespace wh;
@@ -21,17 +23,28 @@ std::string pattern(size_t n) {
   return s;
 }
 
+// Shared with the callback, which may still wait when a check has failed.
 struct Result {
-  int calls = 0;
-  asio::error_code ec;
-  size_t n = 0;
+  struct State {
+    int calls = 0;
+    asio::error_code ec;
+    size_t n = 0;
+    std::vector<char> buf = std::vector<char>(65536);
+  };
+  std::shared_ptr<State> state = std::make_shared<State>();
+  int& calls = state->calls;
+  asio::error_code& ec = state->ec;
+  size_t& n = state->n;
   IoCallback cb() {
-    return [this](const asio::error_code& e, size_t got) {
-      ++calls;
-      ec = e;
-      n = got;
+    return [s = state](const asio::error_code& e, size_t got) {
+      ++s->calls;
+      s->ec = e;
+      s->n = got;
     };
   }
+  // A read into the buffer that lives as long.
+  void read(TlsTransport& t, size_t most = 1000) { t.read_some(asio::buffer(state->buf.data(), most), cb()); }
+  std::string got() const { return std::string(state->buf.data(), state->n); }
 };
 
 struct Pair {
@@ -198,12 +211,11 @@ void test_reads_join_records() {
   Pair c;
   const std::string data = pattern(300000);
   std::string got;
-  std::vector<char> buf(65536);
   for (size_t at = 0; at < 4000; at += 1000) c.send(std::string_view(data).substr(at, 1000));
   c.flush();
   std::this_thread::sleep_for(std::chrono::milliseconds(20));
   Result r;
-  c.t->read_some(asio::buffer(buf), r.cb());
+  r.read(*c.t, 65536);
   CHECK_EQ(r.calls, 0);
   CHECK(c.wait([&] { return r.calls == 1; }));
   CHECK_EQ(r.n, 4000u);
@@ -211,9 +223,9 @@ void test_reads_join_records() {
   size_t left = data.size();
   while (left) {
     Result part;
-    c.t->read_some(asio::buffer(buf.data(), 777), part.cb());
+    part.read(*c.t, 777);
     if (!c.wait([&] { return part.calls == 1; }) || part.ec || part.n > 777) break;
-    got.append(buf.data(), part.n);
+    got += part.got();
     left -= part.n;
   }
   CHECK(got == data);
@@ -223,11 +235,10 @@ void test_reads_join_records() {
 void test_key_updates_during_a_blocked_write() {
   Pair c;
   const std::string data = pattern(24 << 20);
-  std::vector<char> buf(1000);
   Result w, r;
   c.reading = false;
   c.t->write({asio::buffer(data)}, w.cb());
-  c.t->read_some(asio::buffer(buf), r.cb());
+  r.read(*c.t);
   c.settle();
   CHECK_EQ(w.calls, 0);
   for (int i = 0; i < 5; ++i) {
@@ -236,7 +247,7 @@ void test_key_updates_during_a_blocked_write() {
     CHECK(c.wait([&] { return r.calls == i + 1; }));
     CHECK(!r.ec);
     CHECK_EQ(r.n, 1u);
-    c.t->read_some(asio::buffer(buf), r.cb());
+    r.read(*c.t);
   }
   CHECK_EQ(w.calls, 0);
   c.reading = true;
@@ -285,7 +296,6 @@ void test_progress_while_the_peer_is_slow() {
 
 void test_the_ends_of_the_input(bool notify) {
   Pair c;
-  std::vector<char> buf(1000);
   Result r, end, again;
   c.send("last");
   if (notify) SSL_shutdown(c.ssl);
@@ -293,16 +303,16 @@ void test_the_ends_of_the_input(bool notify) {
   asio::error_code ec;
   c.peer.shutdown(tcp::socket::shutdown_send, ec);
   std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  c.t->read_some(asio::buffer(buf), r.cb());
+  r.read(*c.t);
   CHECK(c.wait([&] { return r.calls == 1; }));
   CHECK(!r.ec);
   CHECK_EQ(r.n, 4u);
   const asio::error_code want =
       notify ? asio::error_code(asio::error::eof) : asio::error_code(asio::ssl::error::stream_truncated);
-  c.t->read_some(asio::buffer(buf), end.cb());
+  end.read(*c.t);
   CHECK(c.wait([&] { return end.calls == 1; }));
   CHECK(end.ec == want);
-  c.t->read_some(asio::buffer(buf), again.cb());
+  again.read(*c.t);
   CHECK(c.wait([&] { return again.calls == 1; }));
   CHECK(again.ec == want);
   // The other direction still works.
@@ -313,24 +323,95 @@ void test_the_ends_of_the_input(bool notify) {
 
 void test_garbage_is_an_error_and_told() {
   Pair c;
-  std::vector<char> buf(1000);
   Result r;
-  c.t->read_some(asio::buffer(buf), r.cb());
+  r.read(*c.t);
   asio::write(c.peer, asio::buffer(std::string("\x17\x03\x03\x00\x20", 5) + std::string(32, 'x')));
   c.reading = false;
   CHECK(c.wait([&] { return r.calls == 1; }));
   CHECK(r.ec.category() == asio::error::get_ssl_category());
   // The alert left before the caller could close.
   asio::error_code ec;
-  CHECK(c.peer.available(ec) > 0);
+  CHECK(c.wait([&] { return c.peer.available(ec) > 0; }));
+}
+
+// The receive buffer grows with a peer that sends much, and a connection that waits doesn't keep it.
+void test_the_receive_buffer_follows_the_peer() {
+  Pair c;
+  const std::string data = pattern(1 << 20);
+  std::thread sender([&] {
+    std::string sealed;
+    for (size_t at = 0; at < data.size(); at += 16384) SSL_write(c.ssl, data.data() + at, 16384);
+    char* p = nullptr;
+    const long n = BIO_get_mem_data(c.out, &p);
+    sealed.assign(p, static_cast<size_t>(n));
+    (void)BIO_reset(c.out);
+    c.peer.non_blocking(false);
+    asio::write(c.peer, asio::buffer(sealed));
+    c.peer.non_blocking(true);
+  });
+  std::string got;
+  size_t largest = 0;
+  const auto end = Clock::now() + std::chrono::seconds(10);
+  while (got.size() < data.size() && Clock::now() < end) {  // not turn(): the peer is the thread's
+    Result r;
+    r.read(*c.t, 65536);
+    while (!r.calls && Clock::now() < end) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));  // more arrives than one record
+      c.io->context().poll();
+      c.io->context().restart();
+    }
+    if (r.ec) break;
+    got += r.got();
+    largest = std::max(largest, r.n);
+  }
+  sender.join();
+  CHECK(got == data);
+  CHECK(largest > 2 * 16384);
+  Result r;  // waits: with the small buffer again
+  r.read(*c.t, 65536);
+  c.settle(20);
+  CHECK_EQ(r.calls, 0);
+  for (int i = 0; i < 3; ++i) c.send(std::string_view(data).substr(0, 16384));
+  c.flush();
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  CHECK(c.wait([&] { return r.calls == 1; }));
+  CHECK_EQ(r.n, 16384u);
+}
+
+// The engine has something to say after a write failed: nobody gets it, and no callback runs inside a call.
+void test_garbage_after_a_cancelled_write() {
+  Pair c;
+  const std::string data = pattern(24 << 20);
+  Result w, r, closing;
+  c.reading = false;
+  c.t->write({asio::buffer(data)}, w.cb());
+  c.settle();
+  c.t->socket().cancel();
+  CHECK(c.wait([&] { return w.calls == 1; }));
+  c.send("abc");
+  c.flush();
+  asio::write(c.peer, asio::buffer(std::string("\x17\x03\x03\x00\x20", 5) + std::string(32, 'x')));
+  r.read(*c.t);
+  CHECK(c.wait([&] { return r.calls == 1; }));
+  CHECK_EQ(r.got(), "abc");
+  for (int i = 0; i < 3; ++i) {
+    Result bad;
+    bad.read(*c.t);
+    CHECK_EQ(bad.calls, 0);
+    CHECK(c.wait([&] { return bad.calls == 1; }));
+    CHECK(bad.ec.category() == asio::error::get_ssl_category());
+  }
+  int done = 0;
+  c.t->send_close_notify([&] { ++done; });
+  CHECK_EQ(done, 0);
+  CHECK(c.wait([&] { return done == 1; }));
 }
 
 // What the connections do to end over TLS: cancel the read, then close_notify.
 void test_close_notify_after_a_cancelled_read() {
   Pair c;
-  std::vector<char> buf(1000);
   Result r;
-  c.t->read_some(asio::buffer(buf), r.cb());
+  r.read(*c.t);
   c.settle(20);
   CHECK_EQ(r.calls, 0);
   c.t->socket().cancel();
@@ -346,6 +427,8 @@ void test_close_notify_after_a_cancelled_read() {
 void test_shutdown_waits_for_the_peer(bool answers) {
   Pair c;
   int done = 0;
+  Result r;  // a read that waits doesn't keep it from the answer
+  r.read(*c.t);
   const auto start = Clock::now();
   c.t->shutdown([&] { ++done; });
   CHECK(c.wait([&] { return (SSL_get_shutdown(c.ssl) & SSL_RECEIVED_SHUTDOWN) != 0; }));
@@ -353,19 +436,20 @@ void test_shutdown_waits_for_the_peer(bool answers) {
   CHECK_EQ(done, 0);
   if (answers) SSL_shutdown(c.ssl);
   CHECK(c.wait([&] { return done == 1; }));
-  CHECK((Clock::now() - start < std::chrono::seconds(1)) == answers);  // two seconds at most
+  CHECK((Clock::now() - start < std::chrono::milliseconds(1900)) == answers);  // two seconds at most
   CHECK(!c.t->is_open());
+  CHECK(c.wait([&] { return r.calls == 1; }));
+  CHECK(r.ec);
 }
 
 // Every callback runs once, with an error, and nothing follows a broken record.
 void test_an_end_in_the_middle_of_a_write(bool by_peer) {
   Pair c;
   const std::string data = pattern(24 << 20);
-  std::vector<char> buf(1000);
   Result w, r, later;
   c.reading = false;
   c.t->write({asio::buffer(data)}, w.cb());
-  c.t->read_some(asio::buffer(buf), r.cb());
+  r.read(*c.t);
   c.settle();
   CHECK_EQ(w.calls + r.calls, 0);
   if (by_peer) {
@@ -401,11 +485,39 @@ void test_a_cancelled_write_is_the_last() {
   CHECK(later.ec == asio::error::operation_aborted);
 }
 
+// A callback may close the connection and let go of it.
+void test_callbacks_that_end_the_connection(bool reading) {
+  Pair c;
+  const std::string data = pattern(24 << 20);
+  std::weak_ptr<TlsTransport> transport = c.t;
+  Result w;
+  int calls = 0;
+  auto last = [&](const asio::error_code&, size_t) {
+    ++calls;
+    c.t->close();
+    c.t.reset();
+  };
+  char buf[1000];
+  if (reading) {
+    c.reading = false;
+    c.t->write({asio::buffer(data)}, w.cb());
+    c.t->read_some(asio::buffer(buf), last);
+    c.settle();
+    c.send("x");
+  } else {
+    c.t->read_some(asio::buffer(buf), w.cb());
+    c.t->write({asio::buffer(data, 200000)}, last);
+  }
+  CHECK(c.wait([&] { return calls && w.calls; }));
+  CHECK(w.ec);
+  CHECK(c.wait([&] { return transport.expired(); }));
+  CHECK_EQ(calls, 1);
+}
+
 // A loop that ends without closing the connection lets go of it and its callbacks.
 void test_the_loop_ends_with_operations_waiting() {
   Pair c;
   const std::string data = pattern(24 << 20);
-  std::vector<char> buf(1000);
   auto held = std::make_shared<int>(0);
   std::weak_ptr<int> gone = held;
   std::weak_ptr<TlsTransport> transport = c.t;
@@ -413,6 +525,7 @@ void test_the_loop_ends_with_operations_waiting() {
   auto cb = [held, t = c.t](const asio::error_code&, size_t) { ++*held; };
   held.reset();
   c.t->write({asio::buffer(data)}, cb);
+  char buf[1000];
   c.t->read_some(asio::buffer(buf), std::move(cb));
   c.settle(20);
   c.t.reset();
@@ -434,12 +547,16 @@ int main() {
   test_the_ends_of_the_input(true);
   test_the_ends_of_the_input(false);
   test_garbage_is_an_error_and_told();
+  test_the_receive_buffer_follows_the_peer();
+  test_garbage_after_a_cancelled_write();
   test_close_notify_after_a_cancelled_read();
   test_shutdown_waits_for_the_peer(true);
   test_shutdown_waits_for_the_peer(false);
   test_an_end_in_the_middle_of_a_write(true);
   test_an_end_in_the_middle_of_a_write(false);
   test_a_cancelled_write_is_the_last();
+  test_callbacks_that_end_the_connection(true);
+  test_callbacks_that_end_the_connection(false);
   test_the_loop_ends_with_operations_waiting();
   return finish_tests("test_tls_transport");
 }

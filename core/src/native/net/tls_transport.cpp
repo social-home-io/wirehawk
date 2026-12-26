@@ -13,8 +13,8 @@ constexpr size_t kRecord = 16384;  // the most a record can carry
 // What a record is longer than its content, at most (head, IV, MAC, padding).
 constexpr size_t kOverhead = 256;
 constexpr size_t kOut = 4 * (kRecord + kOverhead);  // handed to the socket at a time
-// Read from the socket at a time: more while the peer sends that much, so that
-// a connection that waits for its next request doesn't keep the larger one.
+// Read from the socket at a time: more while the peer sends that much and more
+// waits already. A connection that waits for its peer doesn't keep the larger one.
 constexpr size_t kIn = kRecord + kOverhead;
 constexpr size_t kInBusy = 4 * kIn;
 
@@ -53,7 +53,9 @@ struct TlsTransport::Bio {
   static int write(BIO* b, const char* from, int len) {
     BIO_clear_retry_flags(b);
     if (len <= 0) return 0;
-    auto& out = of(b).out_;
+    auto& t = of(b);
+    if (t.broken_) return len;  // nobody will get it
+    auto& out = t.out_;
     const size_t n = static_cast<size_t>(len);
     if (out.size + n > out.cap && !out.reserve(std::max(out.size + n, 2 * out.cap))) return -1;
     std::memcpy(out.data.get() + out.size, from, n);
@@ -150,7 +152,10 @@ void TlsTransport::send_some(std::shared_ptr<Sending> s) {
       if (more) s->progress->fn();
     }
     if (more) return send_some(std::move(s));
-    if (ec) broken_ = ec;
+    if (ec) {
+      broken_ = ec;
+      out_ = {};
+    }
     sending_.reset();
     if (!out_.data && !ec) {  // for the next records of this write
       out_ = std::move(s->records);
@@ -159,7 +164,7 @@ void TlsTransport::send_some(std::shared_ptr<Sending> s) {
     if (s->done) s->done(ec);
     for (auto& f : s->after) f();
     if (!sending_.expired()) return;
-    if (out_.size && !broken_ && sock_.is_open())
+    if (out_.size && sock_.is_open())
       send({}, 0, {});  // from the engine itself, meanwhile
     else
       out_ = {};
@@ -171,7 +176,7 @@ void TlsTransport::flushed(Done done) {
     s->after.push_back([this, done = std::move(done)]() mutable { flushed(std::move(done)); });
     return;
   }
-  if (out_.size && !broken_) return send({}, 0, std::move(done));
+  if (out_.size) return send({}, 0, std::move(done));
   done(broken_);
 }
 
@@ -180,10 +185,12 @@ void TlsTransport::more_input(Done done) {
     r->after.push_back([done = std::move(done)] { done({}); });
     return;
   }
-  if (const size_t cap = in_end_ >= kIn ? kInBusy : kIn; cap != in_cap_) {
+  asio::error_code ignored;
+  if (const size_t cap = in_end_ >= kIn && sock_.available(ignored) ? kInBusy : kIn; cap != in_cap_) {
     in_.reset();
     in_cap_ = in_pos_ = in_end_ = 0;
-    in_ = std::make_unique_for_overwrite<char[]>(cap);
+    in_.reset(new (std::nothrow) char[cap]);
+    if (!in_) return asio::post(io_.context(), [keep = self(), done = std::move(done)] { done(asio::error::no_memory); });
     in_cap_ = cap;
   }
   auto r = std::make_shared<Reading>();
@@ -226,7 +233,7 @@ void TlsTransport::read_on(asio::mutable_buffer buf, IoCallback cb, bool first) 
     break;
   }
   if (more) {
-    if (out_.size && sending_.expired() && !broken_) send({}, 0, {});  // the engine's own
+    if (out_.size && sending_.expired()) send({}, 0, {});  // the engine's own
     return more_input([this, buf, cb = std::move(cb)](const asio::error_code& e) mutable {
       if (e) return cb(e, 0);
       read_on(buf, std::move(cb), false);
@@ -234,7 +241,7 @@ void TlsTransport::read_on(asio::mutable_buffer buf, IoCallback cb, bool first) 
   }
   if (ec && out_.size)  // an alert: before the caller closes
     return flushed([keep = self(), cb = std::move(cb), ec](const asio::error_code&) { cb(ec, 0); });
-  if (out_.size && sending_.expired() && !broken_) send({}, 0, {});
+  if (out_.size && sending_.expired()) send({}, 0, {});
   if (!first) return cb(ec, n);
   asio::post(io_.context(), [keep = self(), cb = std::move(cb), ec, n] { cb(ec, n); });
 }
@@ -297,7 +304,13 @@ void TlsTransport::write_on(std::shared_ptr<Write> w, bool first) {
   }
   size_t taken = 0;
   asio::error_code ec = broken_;
-  if (!ec && w->left) ec = encrypt(*w, taken);
+  if (!ec && w->left) {
+    ec = encrypt(*w, taken);
+    if (ec && taken) {  // some records are lost: none may follow
+      broken_ = ec;
+      out_ = {};
+    }
+  }
   if (!ec && taken) {
     auto progress = w->progress;  // read before `w` is moved
     return send(std::move(progress), taken, [this, w = std::move(w), taken](const asio::error_code& e) mutable {
@@ -318,10 +331,14 @@ void TlsTransport::write_on(std::shared_ptr<Write> w, bool first) {
 // ---- Handshake and close_notify
 
 void TlsTransport::drive(int (*step)(SSL*), Done done, bool first) {
-  ERR_clear_error();
-  const int r = step(ssl_);
-  const bool more = r <= 0 && SSL_get_error(ssl_, r) == SSL_ERROR_WANT_READ;
-  const asio::error_code ec = r > 0 || more ? asio::error_code() : error_of(r);
+  asio::error_code ec = broken_;
+  bool more = false;
+  if (!ec) {
+    ERR_clear_error();
+    const int r = step(ssl_);
+    more = r <= 0 && SSL_get_error(ssl_, r) == SSL_ERROR_WANT_READ;
+    if (r <= 0 && !more) ec = error_of(r);
+  }
   if (out_.size || !sending_.expired())
     return flushed([this, step, done = std::move(done), more, ec](const asio::error_code& e) mutable {
       if (ec || e || !more) return done(ec ? ec : e);

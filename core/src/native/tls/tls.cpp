@@ -127,9 +127,7 @@ bool load_system_store(SSL_CTX* ctx) {
 #endif
 }
 
-// Private ex_data slot for the owning TlsContext. Must not be app_data
-// (index 0): asio::ssl::context, which wraps our SSL_CTX in TlsTransport,
-// treats app_data as its own verify-callback object and deletes it.
+// Private ex_data slot for the owning TlsContext, apart from app_data (index 0).
 int ctx_index() {
   static const int idx = SSL_CTX_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
   return idx;
