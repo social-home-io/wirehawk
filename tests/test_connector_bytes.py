@@ -1,6 +1,6 @@
 """The byte entry of ``wirehawk/connector.h`` from a plugin, in both forms and modes.
 
-The plugin is the byte test connector (``connectors/_testbyte/``): C
+The plugin is the byte test connector (``tests/testbyte/``): C
 against the header alone, built here with the system's compiler and loaded
 with ``ctypes``, as no wheel contains it. For each client it connects to a
 socket that the test listens on and relays between that socket and one
@@ -40,7 +40,7 @@ from wirehawk.web import AsyncRequest, ExecutionMode, Listener, Response, Server
 DEADLINE = 10.0
 CAPSULE = b"wirehawk.connector.v1"
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / "connectors" / "_testbyte" / "byte_test_connector.c"
+SOURCE = ROOT / "tests" / "testbyte" / "byte_test_connector.c"
 
 # wirehawk/connector.h
 WH_OK, WH_E_STOPPED, WH_E_LISTENER_CLOSED, WH_E_LIMIT, WH_E_ADDRESS = 0, 7, 9, 10, 11
