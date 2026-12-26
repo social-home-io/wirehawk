@@ -159,8 +159,9 @@ jobs:
           # core/ as deleted. nanobind is compiled into the extension.
           # The native side of the connector plugins counts too: the macOS job
           # is the only one that builds them there.
+          # tests/testbyte is a connector in C for the tests.
           # An unknown base (after a force push) makes git fail: run the jobs then.
-          if git diff --quiet --no-renames "$BASE" HEAD -- core connectors \
+          if git diff --quiet --no-renames "$BASE" HEAD -- core connectors tests/testbyte \
               ':!core/python' ':!core/*.md' ':!core/LICENSE' ':!core/pyproject.toml' \
               ':!connectors/*.md' ':!connectors/*.py' ':!connectors/*.pyi' \
               ':!connectors/*/LICENSE' ':!connectors/*/pyproject.toml' &&

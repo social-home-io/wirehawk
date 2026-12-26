@@ -306,7 +306,7 @@ In the order a plugin meets them:
 Every function returns a result code, `WH_OK` or one of `WH_E_*`; the header lists them and
 says which one a call gets when several apply.
 
-`connectors/_testbyte/byte_test_connector.c` in the repository is a whole connector in
+`tests/testbyte/byte_test_connector.c` in the repository is a whole connector in
 300 lines, written against the header alone: one TCP socket per client, relayed to one
 connection of the listener, with back-pressure in both directions. Each rule of the header
 that it relies on is named in a comment. wirehawk's tests build it and send requests through
