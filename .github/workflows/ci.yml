@@ -197,6 +197,11 @@ jobs:
               exit "$rc"
             fi
           done
+      # check.sh: connector.h alone as C and C++ with gcc and clang, the frozen 1.0 copy against the
+      # header, and plugins built on their own against 1.0 and a made-up 1.1 on both stub hosts. The
+      # loop above ran the same cases against wirehawk's own host (test_connector_negotiate).
+      - name: Connector interface
+        run: ctest --test-dir core/build/asan -R connector_abi --output-on-failure
       - name: Python tests under ASan
         env:
           ASAN_OPTIONS: detect_leaks=0

@@ -21,7 +21,8 @@ extern "C" {
 #define STUB_EXPORT
 #endif
 
-/* ---- the stub host: one listener, any number of attachments, and a loop that the driver turns */
+/* ---- the stub host: one listener, any number of attachments, and a loop that the driver turns.
+ * real_host.cpp puts wirehawk's own host behind the same three functions. */
 enum {
   STUB_HOST_ATTACHED,       /* attach() calls that succeeded */
   STUB_HOST_LIVE,           /* wh_att objects not yet freed */
@@ -29,7 +30,10 @@ enum {
   STUB_HOST_HTTP_CALLS,     /* callbacks of the 1.1 entry that the host made */
   STUB_HOST_TLS_CONNECTS,   /* tcp_connect() calls that used the 1.1 member */
   STUB_HOST_PLAIN_CONNECTS, /* tcp_connect() calls that did not */
-  STUB_HOST_CONN_OPENS      /* conn_open() calls that succeeded */
+  STUB_HOST_CONN_OPENS,     /* conn_open() calls that succeeded */
+  /* 1: a host that checks the arguments of tcp_connect() and conn_open() and then answers
+   * WH_E_UNSUPPORTED, because its build has neither yet. The stubs: 0. */
+  STUB_HOST_WITHOUT_ENTRIES
 };
 STUB_EXPORT const void* stub_host_ref(void); /* a const wh_connector_ref* */
 STUB_EXPORT int stub_host_get(int which);

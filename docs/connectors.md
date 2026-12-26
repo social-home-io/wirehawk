@@ -1,8 +1,9 @@
 # Connector plugins
 
 ```{note}
-Draft. This page describes the interface as it is designed. The server side of it is not in
-wirehawk yet.
+The server has the attachment, the executor, timers and the crypto functions. The TCP client
+and the byte entry are not in it yet: `tcp_connect()` and `conn_open()` check their arguments
+and return `WH_E_UNSUPPORTED`.
 ```
 
 A connector brings requests into a wirehawk server that do not arrive on a socket of the
@@ -44,7 +45,7 @@ connector host to the plugin:
 
 ```python
 listener = await server.start_adopted_listener(AdoptedListenConfig(name="tunnel", tls=tls))
-tunnel = AsyncExampleTunnel(listener.connector_host(), ...)   # the plugin's own class
+tunnel = AsyncExampleTunnel(listener.connector_host(), ...)  # the plugin's own class
 ```
 
 `Listener.connector_host()` returns a capsule named `wirehawk.connector.v1`. The plugin's

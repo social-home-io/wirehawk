@@ -808,6 +808,10 @@ def main() -> None:
 The three methods work the same in both forms and both execution modes.
 `server.adopted_listeners` lists the adopted listeners that run now.
 
+A [connector plugin](connectors.md), such as a tunnel client, feeds an adopted listener from
+native code instead: give it `listener.connector_host()`, which is the same call in both
+forms.
+
 | `AdoptedListenConfig` | Default | |
 |---|---|---|
 | `name` | required | What the listener is called in logs, `str(listener)` (`adopted:cloud`) and `request.listener.name`. Not empty, printable, and not the name of another adopted listener that runs on the server. |
