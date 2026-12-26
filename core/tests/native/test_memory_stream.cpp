@@ -1567,6 +1567,111 @@ void test_manual_loop_is_quiet(bool tls) {
   rig.srv->stop(0);
 }
 
+// One plaintext write of several parts: small ones reach the peer in one output(), each as a whole, and
+// what the peer does inside that call finds the write where it is.
+void test_small_parts_are_joined() {
+  constexpr size_t kJoined = 16 * 1024;
+  constexpr size_t kChunk = MemoryTransport::kOutputChunk;
+  struct Pieces final : MemoryTransport::Peer {
+    std::vector<std::string>& got;
+    std::function<void()> inside;
+    explicit Pieces(std::vector<std::string>& g) : got(g) {}
+    void output(std::string_view data) override {
+      got.emplace_back(data);
+      if (inside) inside();
+    }
+    void input_wanted(bool) override {}
+    void closed(bool) override {}
+    void abandoned() override {}
+  };
+  auto engine = Engine::create(1);
+  IoThread& loop = engine->add_manual([] {});
+  auto serve = [&] {
+    CHECK(loop.enter());
+    loop.pump();
+    loop.leave();
+  };
+  enum class Inside { nothing, pause, lose, close };
+  auto run = [&](const std::vector<size_t>& parts, const std::vector<size_t>& expected, Inside what = Inside::nothing) {
+    std::vector<std::string> got;
+    auto peer = std::make_unique<Pieces>(got);
+    Pieces& p = *peer;
+    auto t = std::make_shared<MemoryTransport>(loop, kPeer, nullptr, std::move(peer));
+    CHECK(t->watch_loop());
+    std::string all;
+    std::vector<asio::const_buffer> bufs;
+    size_t total = 0;
+    for (size_t n : parts) {
+      bufs.push_back(asio::buffer(kBig.data() + total, n));
+      total += n;
+    }
+    all = kBig.substr(0, total);
+    int done = 0;
+    asio::error_code error;
+    size_t written = 0;
+    p.inside = [&] {
+      if (what == Inside::pause) t->pause_output(true);
+      if (what == Inside::lose) t->lost();
+      if (what == Inside::close) t->close();
+    };
+    CHECK(loop.enter());
+    t->write(bufs, [&](const asio::error_code& ec, size_t n) {
+      ++done;
+      error = ec;
+      written = n;
+    });
+    loop.leave();
+    serve();
+    if (what == Inside::pause) {
+      for (size_t i = 1; i < expected.size(); ++i) {
+        CHECK_EQ(got.size(), i);  // nothing more while the peer takes no output
+        CHECK_EQ(done, 0);
+        CHECK(loop.enter());
+        t->pause_output(false);
+        loop.leave();
+        serve();
+      }
+      CHECK(loop.enter());
+      t->pause_output(false);
+      loop.leave();
+      serve();
+    }
+    CHECK_EQ(done, 1);
+    if (what == Inside::lose || what == Inside::close) {
+      CHECK_EQ(got.size(), size_t{1});
+      CHECK_EQ(got.at(0).size(), expected.at(0));
+      CHECK(got.at(0) == all.substr(0, expected.at(0)));
+      CHECK(error == (what == Inside::lose ? asio::error::connection_reset : asio::error::operation_aborted));
+    } else {
+      std::vector<size_t> sizes;
+      std::string joined;
+      for (const auto& piece : got) {
+        sizes.push_back(piece.size());
+        joined += piece;
+      }
+      CHECK(sizes == expected);
+      CHECK(joined == all);
+      CHECK(!error);
+      CHECK_EQ(written, total);
+    }
+    CHECK(loop.enter());
+    t->close();
+    loop.leave();
+    serve();
+  };
+  for (Inside what : {Inside::nothing, Inside::pause, Inside::lose, Inside::close}) {
+    run({100, 2}, {102}, what);                               // a head and its body
+    run({0, 100, 0, 0, 2, 0}, {102}, what);                   // empty parts
+    run({100, kJoined - 100}, {kJoined}, what);               // exactly full
+    run({100, kJoined - 99}, {100, kJoined - 99}, what);      // one byte too many: not split
+    run({100, 200000, 2}, {100, kChunk, kChunk, kChunk, 200000 - 3 * kChunk + 2}, what);
+    run({70000, 10, 20}, {kChunk, 70000 - kChunk + 30}, what);  // the rest of a large part, and small ones
+    run({9000, 9000, 9000}, {9000, 9000, 9000}, what);          // no two fit
+    run({5, 9000, 5, 9000, 5}, {9010, 9005}, what);
+    run({kChunk, kChunk + 1}, {kChunk, kChunk, 1}, what);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1617,6 +1722,8 @@ int main() {
   }
   std::fprintf(stderr, "[a loop that nobody serves]\n");
   test_a_loop_that_nobody_serves();
+  std::fprintf(stderr, "[small parts of a plaintext write are joined]\n");
+  test_small_parts_are_joined();
   std::fprintf(stderr, "[engine dropped with a manual loop]\n");
   test_engine_dropped();
   std::fprintf(stderr, "[a manual loop is retired]\n");

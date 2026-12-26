@@ -134,6 +134,7 @@ class MemoryTransport final : public Transport {
   void on_input();        // complete the handshake or the read that waits, inline
   void input_taken();     // input_wanted(true) once enough was read
   void drain_output();    // go on with the write in flight
+  void wrote(size_t n);   // it advances
   void emit(std::string_view data);  // Peer::output()
   void settle();
   bool put_off();         // inside output(): true, and a task goes on with input and output
@@ -184,7 +185,7 @@ class MemoryTransport final : public Transport {
   size_t wi_ = 0, woff_ = 0, wtotal_ = 0;
   IoCallback wcb_;
   std::function<void(const asio::error_code&)> hcb_;
-  std::string scratch_;  // small parts of one write, as one TLS record
+  std::string scratch_;  // small parts of one write, as one TLS record or one output()
   IoThread::Ticket parked_;
 };
 
