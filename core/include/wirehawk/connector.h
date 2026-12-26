@@ -274,11 +274,11 @@
  *   sockets are closed, its timers cancelled, its connections are lost to
  *   the server as by conn_close(conn, 0). What was fed from inside an
  *   on_conn_* function and not yet handed on to the server is dropped
- *   there. No completion and no other call follows for any of them. Then the tasks of post() that did not run are
- *   called with WH_POST_DROPPED, then on_end(). Bytes the plugin kept for
- *   the host (tcp_writev) are free when on_end() is entered; bytes the host
- *   kept for the plugin, where a function says it keeps any, are gone when
- *   on_end() returns.
+ *   there. No completion and no other call follows for any of them. Then
+ *   the tasks of post() that did not run are called with WH_POST_DROPPED,
+ *   then on_end(). Bytes the plugin kept for the host (tcp_writev) are free
+ *   when on_end() is entered; bytes the host kept for the plugin, where a
+ *   function says it keeps any, are gone when on_end() returns.
  * - In on_end() and in a dropped task the plugin frees its own state. Every
  *   host function that takes a wh_att returns WH_E_STOPPED there and from
  *   then on; release(), now_ns() and the crypto functions work as always.

@@ -283,11 +283,17 @@ fragments of a message.
 The end of a drain asks for no memory. It runs when the last hold of a
 listener or of the server is let go of (`~ListenerHold()`, on any thread),
 where nothing can be reported. What it needs is made when the drain begins:
-`ServerCore::drain()` throws if that fails. A waiter that throws is not
-heard, and the others are still told. Only telling a thread to cancel its
-deadline timer can fail; the timer then waits until it is due and does
-nothing. `tests/native/test_drain_nomem.cpp` fails each allocation in turn
-there.
+`ServerCore::drain()` throws if that fails, and has then begun nothing and
+kept no waiter: `Server::stop()`, `close_unix()` and `close_adopted()` can be
+called again. Once the drain has begun the call does not fail. What it could
+not do for want of memory (close a connection that waits without a request,
+tell a connection or an owner) is left to the deadline, or to a later call
+with a sooner one. A waiter or an owner
+that throws is not heard, and the others are still told.
+`tests/native/test_drain_nomem.cpp` fails each allocation in turn where a
+drain begins, and all of them where it ends. `Server::~Server()` cannot fail
+either: a listening socket whose thread could not be asked to close it is
+closed with the server.
 
 The write callbacks of `H2ServerSession` and `WebSocket`, timers and a
 response that comes from a handler's thread have no catch. An
