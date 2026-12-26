@@ -3,6 +3,7 @@
 // The response side is in server_exchange.cpp. See server_internal.hpp.
 #include <climits>
 
+#include "base/unwind.hpp"
 #include "http3/server_internal.hpp"
 
 namespace wh::h3::srv {
@@ -33,8 +34,30 @@ void H3ServerConn::on_closing() {
   if (!l || !l->stopping()) return;
   std::weak_ptr<H3ServerConn> w = shared_from_this();
   post(io_, [w] {
-    if (auto c = w.lock()) c->terminate(c->closing_error());
+    auto c = w.lock();
+    if (!c) return;
+    try {
+      c->terminate(c->closing_error());
+    }
+    WH_RETHROW_FORCED_UNWIND
+    catch (...) {  // the listener waits for this connection, and nobody else would end it
+      c->end_untold();
+    }
   });
+}
+
+// The end without memory to tell anybody of it: the listener and the books wait for nothing of
+// this connection any more. What on_closed() does last, if it did not get there.
+void H3ServerConn::end_untold() {
+  auto self = shared_from_this();
+  try {
+    terminate({});
+  }
+  WH_RETHROW_FORCED_UNWIND
+  catch (...) {
+  }
+  if (auto l = listener_.lock()) l->conn_gone(this);
+  remove_from_core();
 }
 
 bool H3ServerConn::init(const ngtcp2_pkt_hd& hd, const ngtcp2_cid* odcid, const uint8_t* token,
@@ -788,9 +811,17 @@ void H3ServerConn::force_close() {
     remove_from_core();
     return;
   }
-  for (auto& [sid, ex] : streams_) ex->lost_to(Loss::stopped);
-  if (usable_state()) close_application(NGHTTP3_H3_NO_ERROR, "server shutting down");
-  remove_from_core();
+  auto self = shared_from_this();
+  try {
+    for (auto& [sid, ex] : streams_) ex->lost_to(Loss::stopped);
+    if (usable_state()) close_application(NGHTTP3_H3_NO_ERROR, "server shutting down");
+    remove_from_core();
+    return;
+  }
+  WH_RETHROW_FORCED_UNWIND
+  catch (...) {  // no memory to tell the peer or the requests: it ends here all the same
+  }
+  end_untold();
 }
 
 void H3ServerConn::on_closed(const Error& err) {

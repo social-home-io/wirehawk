@@ -252,6 +252,11 @@ see to it:
   bytes. Without memory to hand them over, the session gets a failed read
   instead and ends.
 
+- A close by force (the deadline of a drain, a loop that is left) runs in a
+  task of the connection's thread. Without memory for what it tells, an
+  HTTP/1.x or HTTP/2 connection is given up, and an HTTP/3 connection ends
+  untold, so that its listener can close.
+
 `give_up()` of the connection or session closes it whatever state it is in.
 An HTTP connection is closed as one that broke
 (`Transport::reset_on_close()`): the client must not take what it got for
@@ -282,7 +287,9 @@ of an answer of 1 MiB, of an upload, of a WebSocket handshake and of a
 WebSocket message fail in turn, and those of
 a completion that waits for the peer, also with every later allocation
 failing. It covers a peer that goes while the application holds the session,
-and one that loses the connection from inside `output()`.
+and one that loses the connection from inside `output()`, and the forced
+close of a connection with a request open. `tests/native/test_h3_accept_memory.cpp`
+has the forced close of an HTTP/3 connection.
 `tests/native/test_ws_keepalive.cpp` does the same for the frames and
 fragments of a message.
 

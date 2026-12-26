@@ -823,6 +823,92 @@ void test_ws_peer_goes(Kind kind, const char* what) {
   CHECK(refused.empty());
   rig.srv->stop(0.0);
 }
+// A listener's deadline closes its connections by force, each from a task on its own thread. Without
+// memory for what that close tells (the exchange of a request that is open, a handler that waits
+// for a write) the connection is closed and gone from the books all the same, and its client has
+// its place again, on a server that goes on with its other listeners.
+// `forsaken`: the close is that of a loop which is left (ServerCore::forsake()), not of a deadline.
+void test_forced_without_memory(Kind kind, const std::string& request, const char* what, bool forsaken = false) {
+  Rig rig(kind);
+  const char* alpn = request.starts_with("PRI ") ? "h2" : "http/1.1";
+  const auto open = [&] {
+    AdoptedListenSpec spec;
+    if (kind == Kind::tls) spec.tls = server_tls(rig.cert);
+    CHECK(!rig.srv->server->open_adopted(spec, rig.id));
+  };
+  CHECK(served(rig, kind, kHttp1, "http/1.1"));
+  int failed = 0;
+  std::string kept, refused, waited, open_still;
+  size_t n = 1;
+  for (; n < 200; ++n) {
+    bool hit = false;
+    // The owner is told after the connections were asked to close, on the thread that closes them:
+    // the allocations that fail from here on are those of the close.
+    ListenerOwner owner;
+    owner.force = [n, forsaken](Forced) {
+      if (!forsaken) t_fail_in = n;
+    };
+    std::shared_ptr<ListenerHold> hold;
+    CHECK(rig.srv->server->core()->own(rig.id, owner, hold) == Owned::taken);
+    std::promise<void> closed;
+    auto done = closed.get_future();
+    {
+      Client c(rig, kind, alpn);
+      c.settle();
+      c.send(request, 0);
+      CHECK(wait_for([&] { return c.answered_or_closed(); }, 3000) && !c.ended);
+      c.settle();
+      if (forsaken) {
+        on_io(rig.io, [&] {
+          t_fail_in = n;
+          try {
+            rig.srv->server->core()->forsake(rig.io);
+          } catch (const std::bad_alloc&) {  // of its own list: nothing was closed, and the caller knows
+            t_fail_in = 0;
+            rig.srv->server->core()->forsake(rig.io);
+          }
+          hit = std::exchange(t_fail_in, 0) == 0;
+        });
+      }
+      CHECK(rig.srv->server->close_adopted(rig.id, forsaken ? 30.0 : 0.05, [&] { closed.set_value(); }));
+      // The client stays: only the deadline ends the connection.
+      const bool gone = wait_for([&] { return rig.of_server() == 0; }, 2000);
+      on_io(rig.io, [&] {
+        if (!forsaken) hit = std::exchange(t_fail_in, 0) == 0;
+        rig.held.reset();
+        rig.kept_ws.reset();
+      });
+      if (!gone) kept += " " + std::to_string(n);
+      // And the client hears of it: the close is not only in the books.
+      c.got.clear();
+      if (!wait_for([&] { return c.answered_or_closed() && c.ended; }, 2000)) open_still += " " + std::to_string(n);
+      hold.reset();
+      if (done.wait_for(Ms(2000)) != std::future_status::ready) waited += " " + std::to_string(n);
+      c.leave();
+    }
+    failed += hit;
+    open();  // the server goes on, with another listener
+    if (!kept.empty() || !waited.empty() || !open_still.empty()) break;
+    if (!served(rig, kind, kHttp1, "http/1.1")) {
+      refused += " " + std::to_string(n);
+      break;
+    }
+    if (!hit) break;
+  }
+  std::fprintf(stderr, "%s: %d allocations of a forced close failed in turn\n", what, failed);
+  if (!kept.empty()) std::fprintf(stderr, "%s: a connection was still counted after allocation%s failed\n", what, kept.c_str());
+  if (!waited.empty()) std::fprintf(stderr, "%s: the listener's close was not told after allocation%s failed\n", what, waited.c_str());
+  if (!refused.empty()) std::fprintf(stderr, "%s: the client was refused after allocation%s failed\n", what, refused.c_str());
+  if (!open_still.empty()) std::fprintf(stderr, "%s: the client's connection was still open after allocation%s failed\n", what, open_still.c_str());
+  CHECK(kept.empty());
+  CHECK(waited.empty());
+  CHECK(refused.empty());
+  CHECK(open_still.empty());
+  CHECK(failed >= 1);
+  CHECK(n < 200);
+  rig.srv->stop(0.0);
+}
+
 }  // namespace
 
 // An argument: only the cases whose group has it in its name ("sweep", "peergoes", "watched",
@@ -849,6 +935,15 @@ int main(int argc, char** argv) {
     test_every_allocation(kind, kHttp2Wide, (of + ", HTTP/2, answer of 1 MiB").c_str(), kHttp2Big);
     test_every_allocation(kind, kHttp1, (of + ", HTTP/1.1, answer of 1 MiB, the client stays").c_str(), kBig, true);
     test_every_allocation(kind, kHttp2Wide, (of + ", HTTP/2, answer of 1 MiB, the client stays").c_str(), kHttp2Big, true);
+  }
+  for (const auto& [kind, name] : kinds) {
+    if (!wanted("forced")) break;
+    const std::string of = name;
+    test_forced_without_memory(kind, kHeld, (of + ", HTTP/1.1, forced close").c_str());
+    test_forced_without_memory(kind, kHttp2Held, (of + ", HTTP/2, forced close").c_str());
+    test_forced_without_memory(kind, "GET /ws-kept" + kWs.substr(kWs.find(" HTTP/1.1")), (of + ", WebSocket, forced close").c_str());
+    test_forced_without_memory(kind, kHeld, (of + ", HTTP/1.1, forced close of a loop that is left").c_str(), true);
+    test_forced_without_memory(kind, kHttp2Held, (of + ", HTTP/2, forced close of a loop that is left").c_str(), true);
   }
   if (wanted("peergoes")) {
     test_ws_peer_goes(Kind::socket, "socket, peer of a WebSocket goes");

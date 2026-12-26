@@ -1,6 +1,8 @@
 // A QUIC connection for whose slots (ServerLimits::max_connections and
 // max_connections_per_client) there is no memory: its datagram is lost, but
-// neither a slot nor the listener.
+// neither a slot nor the listener. And a connection that is closed by force
+// (the deadline of a stop) without memory for what the close tells: it leaves
+// the books all the same.
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -166,6 +168,77 @@ size_t client_slot_allocations() {
   return t_allocations - before;
 }
 
+// A request is open on an HTTP/3 connection when the server's stop comes to its deadline; the
+// `fail`th allocation of the forced close fails. True: one did.
+// `stays`: and every one after it, until the connection is gone.
+bool force_one(const TempCert& cert, size_t fail, bool stays) {
+  auto engine = Engine::create(1);
+  auto client_engine = Engine::create(1);
+  IoThread& io = engine->at(0);
+  static std::shared_ptr<Exchange> held;  // the loop's
+  ServerConfig cfg;
+  cfg.limits.max_connections = 1;
+  cfg.limits.max_connections_per_client = 1;
+  h3::set_retry_threshold(128);
+  TestServer srv(engine, cfg, [](std::shared_ptr<Exchange> ex) { held = std::move(ex); }, server_quic_tls(cert));
+  auto& connections = *srv.server->core()->connections;
+  auto& clients = *srv.server->core()->clients;
+  // An owner is told of the deadline after the connections were asked to close, on the thread
+  // that closes them: the allocations that fail from there on are those of the close.
+  AdoptedListenSpec spec;
+  uint32_t id = 0;
+  H3CHECK(!srv.server->open_adopted(spec, id));
+  ListenerOwner owner;
+  owner.force = [fail, stays](Forced) {
+    wh::test::t_fail_stays = stays;
+    t_fail_in = fail;
+  };
+  std::shared_ptr<ListenerHold> hold;
+  H3CHECK(srv.server->core()->own(id, owner, hold) == Owned::taken);
+  auto r = connect(client_engine->at(0), srv.port, client_quic_tls(cert.cert_pem()), std::make_shared<Owner>());
+  H3CHECK(!r.err && r.conn);
+  if (!r.conn) return false;
+  auto answer = request_async(client_engine->at(0), r.conn, make_req(srv.port, "GET", "/"));
+  H3CHECK(wait_for([&] { return on_io(io, [] { return held != nullptr; }); }));
+  H3CHECK(srv.server->connection_count() == 1);
+  std::promise<void> stopped;
+  auto done = stopped.get_future();
+  srv.server->stop(0.05, [&] { stopped.set_value(); });
+  const bool gone = wait_for([&] { return srv.server->connection_count() == 0; }, 3000);
+  H3CHECK(gone);
+  bool hit = false;
+  {
+    std::promise<void> p;
+    std::function<void()> again = [&] {
+      hit = t_failed != 0;
+      t_failed = 0;
+      t_fail_in = 0;
+      wh::test::t_fail_stays = false;
+      held.reset();
+      p.set_value();
+    };
+    for (;;) {
+      try {
+        io.submit_kept(again);
+        break;
+      } catch (const std::bad_alloc&) {
+      }
+    }
+    p.get_future().wait();
+  }
+  H3CHECK(wait_for([&] { return !connections.full(); }, 3000));
+  ClientLimiter::SlotPtr slot;
+  H3CHECK(wait_for([&] { return clients.acquire(asio::ip::address_v4::loopback(), slot); }, 3000));
+  slot.reset();
+  hold.reset();
+  H3CHECK(done.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+  r.conn->close();
+  (void)answer.wait_for(std::chrono::seconds(3));
+  client_engine->stop();
+  engine->stop();
+  return hit && gone;
+}
+
 }  // namespace
 
 int main() {
@@ -183,6 +256,14 @@ int main() {
     H3CHECK(accept_one(cert, {false, token}, alone) == alone);
     for (size_t nth = alone; nth < global; ++nth) H3CHECK(accept_one(cert, {true, token}, nth) == 0);
     H3CHECK(accept_one(cert, {true, token}, global) == global);
+  }
+  std::fprintf(stderr, "[a forced close]\n");
+  size_t forced = 0;
+  for (const bool stays : {false, true}) {
+    forced = 0;
+    for (size_t nth = 1; nth < 100 && force_one(cert, nth, stays); ++nth) ++forced;
+    std::fprintf(stderr, "%zu allocations of a forced close failed %s\n", forced, stays ? "with all that followed" : "in turn");
+    H3CHECK(forced >= 1 && forced < 99);
   }
   return finish("test_h3_accept_memory");
 }
