@@ -391,11 +391,44 @@ void test_messages_after_a_callback_that_throws() {
     thrown = true;
   }
   CHECK(thrown);
+  // It reads on before anybody asks for the next message: only a read tells it that the peer is gone.
+  CHECK(s.stream->reading());
   s.ws->receive([&](WsMessage m) { got = m.data; });
   s.turn();
   CHECK(s.stream->reading());
   if (s.stream->reading()) s.stream->feed(std::string_view("\x81\x81\0\0\0\0z", 7));
   CHECK_EQ(got, "y");
+}
+
+// Bytes that were read and have no memory to be kept are lost: the session ends, it does not go
+// on with a stream that has a hole in it.
+void test_a_read_without_memory_ends_the_session() {
+  int ended = 0, failed = 0;
+  const std::string text(100, 'x');  // more than a string keeps without an allocation
+  const std::string frame = std::string("\x81\xe4\0\0\0\0", 6) + text;
+  for (size_t nth = 1; nth < 20; ++nth) {
+    std::string got;
+    Session s(/*ping_interval=*/0, kNever);
+    s.ws->receive([&](WsMessage m) { got = m.data; });
+    s.turn();
+    t_fail_in = nth;
+    try {
+      s.stream->feed(frame);
+    } catch (const std::bad_alloc&) {
+    }
+    const bool hit = std::exchange(t_fail_in, 0) == 0;
+    s.turn();
+    if (!hit) {
+      CHECK_EQ(got, text);
+      break;
+    }
+    ++failed;
+    // Ended with nothing delivered: the bytes were lost. (A later step that fails leaves the frame
+    // where it was, for the next turn.)
+    if (s.ws->closed() && got.empty()) ++ended;
+  }
+  CHECK(failed >= 1);
+  CHECK(ended >= 1);
 }
 
 // The I/O loop applies a new cap to the whole message, including a fragment it already read.
@@ -1031,5 +1064,6 @@ int main() {
   test_expired_write_timeout_spares_a_closed_session();
   test_every_end_callback_runs_once();
   test_messages_after_a_callback_that_throws();
+  test_a_read_without_memory_ends_the_session();
   return finish_tests("test_ws_keepalive");
 }
