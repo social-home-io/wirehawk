@@ -2,7 +2,7 @@
 
 ``wirehawk-core`` owns this file. A plugin ships only its own folder,
 ``wirehawk/plugins/<name>/``, and never this file: two distributions that both
-installed it would overwrite each other's copy. ``plugin_connector/README.md``
+installed it would overwrite each other's copy. ``connectors/README.md``
 in the repository has the rules for plugin authors.
 """
 

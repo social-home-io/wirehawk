@@ -30,7 +30,7 @@ A third party has two ways.
 
 ### Contribute it here
 
-The plugin lives in `plugin_connector/<name>/`, is built, tested and released
+The plugin lives in `connectors/<name>/`, is built, tested and released
 by wirehawk's release workflow, and carries the same version as the other
 wirehawk distributions. For that it needs:
 
@@ -48,7 +48,7 @@ wirehawk distributions. For that it needs:
   every parser of untrusted input;
 - a page in `docs/`;
 - native dependencies pinned by version and SHA-256 in
-  `plugin_connector/<name>/cmake/`, where `scripts/check_native_deps.py` reads
+  `connectors/<name>/cmake/`, where `scripts/check_native_deps.py` reads
   them;
 - a licence compatible with MPL-2.0;
 - exact pins (`==`) on the wirehawk distributions it requires, its
@@ -84,7 +84,7 @@ protocol's parser is `snitun_client`'s and is fuzzed there.
 Development build, after the editable installs of `docs/development.md`:
 
 ```bash
-pip install --no-build-isolation ./plugin_connector/snitun
+pip install --no-build-isolation ./connectors/snitun
 ```
 
 `--no-build-isolation` makes the build use the `wirehawk-core` of your

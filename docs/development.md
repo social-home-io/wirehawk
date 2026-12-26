@@ -9,7 +9,7 @@ peers); CI and the wheel builds install the same files.
 python -m venv .venv && . .venv/bin/activate
 pip install -r requirements-dev.txt
 pip install -e ./core -e ./client -e ./server -e ./pytest-plugin
-pip install --no-build-isolation ./plugin_connector/snitun
+pip install --no-build-isolation ./connectors/snitun
 python -m pytest -n 4
 ```
 
@@ -17,8 +17,8 @@ The last install is the connector plugin `wirehawk-plugin-snitun`.
 `--no-build-isolation` makes its build use the `wirehawk-core` of the
 environment: the build requirement `wirehawk-core==0.0.0.dev0` is on no index.
 The plugin is installed as a copy, so run the command again after changing it;
-its build refuses `-e` (`plugin_connector/README.md` says why).
-Without the plugin its tests (`plugin_connector/snitun/tests`) are skipped. CI
+its build refuses `-e` (`connectors/README.md` says why).
+Without the plugin its tests (`connectors/snitun/tests`) are skipped. CI
 sets `WH_PLUGINS_REQUIRED=1`, which turns the skip into a failure.
 
 Most of the plugin's tests run the connector against the reference SniTun
@@ -26,8 +26,8 @@ server, started as a separate process. Install it in two steps, first what it
 imports and then the server by itself:
 
 ```bash
-pip install -r plugin_connector/snitun/tests/requirements.txt
-pip install --no-deps --ignore-requires-python -r plugin_connector/snitun/tests/requirements-snitun.txt
+pip install -r connectors/snitun/tests/requirements.txt
+pip install --no-deps --ignore-requires-python -r connectors/snitun/tests/requirements-snitun.txt
 ```
 
 The server declares Python 3.13 or later and runs on 3.12 too, the oldest
@@ -38,7 +38,7 @@ so that they fail instead. The connector's native tests need neither Python nor 
 server and are built on their own for the sanitizers:
 
 ```bash
-cmake -S plugin_connector/snitun/tests/native -B build/snitun-asan -G Ninja -DWH_SNITUN_SANITIZE=address
+cmake -S connectors/snitun/tests/native -B build/snitun-asan -G Ninja -DWH_SNITUN_SANITIZE=address
 cmake --build build/snitun-asan && build/snitun-asan/test_tunnel
 ```
 
@@ -183,7 +183,7 @@ against the core and server wheels of the same run, and tested with every
 CPython version. The CI jobs build the core as a wheel first for the same
 reason: the plugin's build requires it.
 `native-deps.yml` checks the C/C++ libraries pinned in
-`core/cmake/WirehawkDeps.cmake` and in `plugin_connector/*/cmake/` weekly
+`core/cmake/WirehawkDeps.cmake` and in `connectors/*/cmake/` weekly
 (`python scripts/check_native_deps.py`)
 and keeps one issue listing outdated ones; `release-drafter.yml` keeps the
 draft release and labels pull requests, and `labels.yml` syncs
@@ -192,7 +192,7 @@ dependencies.
 
 When updating a native dependency, change its version and archive SHA-256 in
 `core/cmake/WirehawkDeps.cmake` and its version in `core/THIRD_PARTY_NOTICES.md`
-(for a plugin: `plugin_connector/<name>/cmake/` and its own `THIRD_PARTY_NOTICES.md`).
+(for a plugin: `connectors/<name>/cmake/` and its own `THIRD_PARTY_NOTICES.md`).
 Rebuild the extension and run the native and Python suites. The offline
 dependency tests check that the notices match the pins.
 

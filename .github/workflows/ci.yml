@@ -160,10 +160,10 @@ jobs:
           # The native side of the connector plugins counts too: the macOS job
           # is the only one that builds them there.
           # An unknown base (after a force push) makes git fail: run the jobs then.
-          if git diff --quiet --no-renames "$BASE" HEAD -- core plugin_connector \
+          if git diff --quiet --no-renames "$BASE" HEAD -- core connectors \
               ':!core/python' ':!core/*.md' ':!core/LICENSE' ':!core/pyproject.toml' \
-              ':!plugin_connector/*.md' ':!plugin_connector/*.py' ':!plugin_connector/*.pyi' \
-              ':!plugin_connector/*/LICENSE' ':!plugin_connector/*/pyproject.toml' &&
+              ':!connectors/*.md' ':!connectors/*.py' ':!connectors/*.pyi' \
+              ':!connectors/*/LICENSE' ':!connectors/*/pyproject.toml' &&
             git diff --quiet --no-renames -G'^nanobind' "$BASE" HEAD -- requirements-dev.txt
           then changed=false; else changed=true; fi
           echo "changed=$changed" | tee -a "$GITHUB_OUTPUT"
@@ -219,11 +219,11 @@ jobs:
       - name: Connector interface
         run: ctest --test-dir core/build/asan -R connector_abi --output-on-failure
       # The SniTun connector and its protocol against a host in memory. Its tests on a real server
-      # (plugin_connector/snitun/tests/*.py) run in the test jobs, without the sanitizers.
+      # (connectors/snitun/tests/*.py) run in the test jobs, without the sanitizers.
       - name: SniTun connector, native tests
         timeout-minutes: 10
         run: |
-          cmake -S plugin_connector/snitun/tests/native -B build/snitun-asan -G Ninja -DWH_SNITUN_SANITIZE=address
+          cmake -S connectors/snitun/tests/native -B build/snitun-asan -G Ninja -DWH_SNITUN_SANITIZE=address
           cmake --build build/snitun-asan -j4
           timeout -k 10 300 build/snitun-asan/test_tunnel
       - name: Python tests under ASan
@@ -281,7 +281,7 @@ jobs:
       - name: SniTun connector, native tests
         timeout-minutes: 10
         run: |
-          cmake -S plugin_connector/snitun/tests/native -B build/snitun-tsan -G Ninja -DWH_SNITUN_SANITIZE=thread
+          cmake -S connectors/snitun/tests/native -B build/snitun-tsan -G Ninja -DWH_SNITUN_SANITIZE=thread
           cmake --build build/snitun-tsan -j4
           timeout -k 10 300 build/snitun-tsan/test_tunnel
 

@@ -8,7 +8,7 @@ append `bN` (`2026.12.19b1`). All of these are valid PEP 440 versions and sort
 correctly on PyPI. The distributions pin each other exactly
 (`wirehawk-client` requires `wirehawk-core==` the same version, and so on).
 The sixth is the connector plugin `wirehawk-plugin-snitun`
-(`plugin_connector/snitun`): it requires `wirehawk-server==` the same version,
+(`connectors/snitun`): it requires `wirehawk-server==` the same version,
 and has `wirehawk-core==` that version as a build requirement, for the header
 it compiles against.
 
@@ -49,7 +49,7 @@ Cutting a release:
    Manual runs of that workflow build `0.0.0.dev0` artefacts and never upload.
 
 A release is refused, before anything is built, while a connector plugin
-cannot be published: a native dependency in `plugin_connector/<name>/cmake/`
+cannot be published: a native dependency in `connectors/<name>/cmake/`
 has no version or no SHA-256. `python scripts/check_version.py --release`
 reports it. The plugins have no
 release of their own and the `wirehawk` package has an extra for each, so
@@ -72,7 +72,7 @@ until the publisher exists and the failed job has been run again.
 
 The wheel tests run the plugin's whole suite on every supported CPython, with
 the reference SniTun server installed in each test environment
-(`plugin_connector/snitun/tests/requirements.txt`, then
+(`connectors/snitun/tests/requirements.txt`, then
 `requirements-snitun.txt` next to it, as the test-command in the plugin's
 `pyproject.toml` does) and `WH_SNITUN_REFERENCE_REQUIRED=1`: where that server
 cannot be installed or run, the job fails and does not skip. The server

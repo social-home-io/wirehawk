@@ -1,7 +1,7 @@
 # The reference SniTun server alone, pinned to one commit and raised
 # deliberately. Install requirements.txt first, then this file with
 #
-#   pip install --no-deps --ignore-requires-python -r plugin_connector/snitun/tests/requirements-snitun.txt
+#   pip install --no-deps --ignore-requires-python -r connectors/snitun/tests/requirements-snitun.txt
 #
 # --ignore-requires-python: snitun declares Python 3.13 or later, and the
 # plugin supports 3.12, which is also what its release wheel is built and

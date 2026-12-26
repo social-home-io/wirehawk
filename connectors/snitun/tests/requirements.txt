@@ -6,7 +6,7 @@
 # requirements-snitun.txt, which is installed after this one and in another
 # way. Both, in this order:
 #
-#   pip install -r plugin_connector/snitun/tests/requirements.txt
-#   pip install --no-deps --ignore-requires-python -r plugin_connector/snitun/tests/requirements-snitun.txt
+#   pip install -r connectors/snitun/tests/requirements.txt
+#   pip install --no-deps --ignore-requires-python -r connectors/snitun/tests/requirements-snitun.txt
 aiohttp>=3.9.3
 cryptography>=38.0.0

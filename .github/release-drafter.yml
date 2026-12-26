@@ -70,7 +70,7 @@ autolabeler:
     files:
       - "requirements-*.txt"
       - "core/cmake/WirehawkDeps.cmake"
-      - "plugin_connector/*/cmake/*Deps.cmake"
+      - "connectors/*/cmake/*Deps.cmake"
   - label: documentation
     branch: ['/^docs?\/.+/']
     files:
@@ -89,9 +89,9 @@ autolabeler:
       - "core/cmake/**"
       - "core/CMakeLists.txt"
       - "fuzz/**"
-      - "plugin_connector/*/src/**"
-      - "plugin_connector/*/cmake/**"
-      - "plugin_connector/*/CMakeLists.txt"
+      - "connectors/*/src/**"
+      - "connectors/*/cmake/**"
+      - "connectors/*/CMakeLists.txt"
   - label: client
     files: ["client/**"]
   - label: server

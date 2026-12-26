@@ -14,7 +14,7 @@ TLS ended by wirehawk:
 - ``direct``: the callers connect to the server's TLS port; no tunnel. The upper bound.
 
 One ``piece`` starts three groups of processes, measures every cell once and ends them:
-(A) the reference SniTun server (``plugin_connector/snitun/tests/snitun_reference_server.py``,
+(A) the reference SniTun server (``connectors/snitun/tests/snitun_reference_server.py``,
 which needs the server installed as docs/development.md says), (B) the application, and
 (C) the callers, up to four processes of ``asyncio`` TLS clients.
 
@@ -50,7 +50,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
-REFERENCE = ROOT / "plugin_connector/snitun/tests/snitun_reference_server.py"
+REFERENCE = ROOT / "connectors/snitun/tests/snitun_reference_server.py"
 VARIANTS = ("python-tcp", "forward-tcp", "plugin", "direct")
 DOMAIN = "tunnel.test"
 BODY = 8 * 1024 * 1024

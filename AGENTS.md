@@ -197,7 +197,7 @@ in the same pull request.
 python -m venv .venv && . .venv/bin/activate
 pip install -r requirements-dev.txt
 pip install -e ./core -e ./client -e ./server -e ./pytest-plugin
-pip install --no-build-isolation ./plugin_connector/snitun  # connector plugin, not editable; its tests skip without it
+pip install --no-build-isolation ./connectors/snitun  # connector plugin, not editable; its tests skip without it
 ```
 
 ## Before pushing
