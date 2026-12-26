@@ -408,21 +408,50 @@ def get(port):
         conn.close()
 
 class Load:
-    # Requests all the time: the I/O threads are inside their locks at many a fork.
+    # Requests all the time: the I/O threads are inside their locks at many a fork. Each thread
+    # keeps one connection: a new one for every request would use up the machine's local ports.
     def __init__(self, port):
+        self.port = port
         self.over = threading.Event()
-        self.threads = [threading.Thread(target=self.run, args=(port,), daemon=True) for _ in range(2)]
+        self.failed = []  # what ended a thread before stop()
+        self.requests = self.connections = 0
+        self.threads = [threading.Thread(target=self.run, daemon=True) for _ in range(2)]
         for thread in self.threads:
             thread.start()
 
-    def run(self, port):
-        while not self.over.is_set():
-            assert get(port) == b"ok"
+    def run(self):
+        conn, requests, connections = None, 0, 0
+        try:
+            while not self.over.is_set():
+                if conn is None:
+                    connections += 1
+                    # A server that closes now and then is fine; one that closes every time is not.
+                    assert connections <= 20 + requests // 10, f"{connections} connections for {requests} requests"
+                    conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+                try:
+                    conn.request("GET", "/")
+                    body = conn.getresponse().read()
+                except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError):
+                    conn.close()  # the server closed the idle connection: once more on a new one
+                    conn = None
+                    continue
+                assert body == b"ok", body
+                requests += 1
+        except BaseException as exc:
+            self.failed.append(exc)
+        finally:
+            if conn is not None:
+                conn.close()
+            self.requests += requests
+            self.connections += connections
 
     def stop(self):
         self.over.set()
         for thread in self.threads:
             thread.join(30)
+        assert not any(thread.is_alive() for thread in self.threads), "a load thread hangs"
+        assert not self.failed, self.failed
+        assert self.requests, "no request was answered"
 
 class Stopping:
     def __init__(self, server):
