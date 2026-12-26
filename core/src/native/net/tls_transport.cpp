@@ -168,7 +168,7 @@ void TlsTransport::send_some(std::shared_ptr<Sending> s) {
 
 void TlsTransport::flushed(Done done) {
   if (auto s = sending_.lock()) {
-    s->after.push_back([this, done = std::move(done)] { flushed(done); });
+    s->after.push_back([this, done = std::move(done)]() mutable { flushed(std::move(done)); });
     return;
   }
   if (out_.size && !broken_) return send({}, 0, std::move(done));
@@ -227,9 +227,9 @@ void TlsTransport::read_on(asio::mutable_buffer buf, IoCallback cb, bool first) 
   }
   if (more) {
     if (out_.size && sending_.expired() && !broken_) send({}, 0, {});  // the engine's own
-    return more_input([this, buf, cb = std::move(cb)](const asio::error_code& e) {
+    return more_input([this, buf, cb = std::move(cb)](const asio::error_code& e) mutable {
       if (e) return cb(e, 0);
-      read_on(buf, cb, false);
+      read_on(buf, std::move(cb), false);
     });
   }
   if (ec && out_.size)  // an alert: before the caller closes
@@ -292,7 +292,7 @@ asio::error_code TlsTransport::encrypt(Write& w, size_t& taken) {
 
 void TlsTransport::write_on(std::shared_ptr<Write> w, bool first) {
   if (auto s = sending_.lock()) {
-    s->after.push_back([this, w = std::move(w)] { write_on(w, false); });
+    s->after.push_back([this, w = std::move(w)]() mutable { write_on(std::move(w), false); });
     return;
   }
   size_t taken = 0;
@@ -300,12 +300,12 @@ void TlsTransport::write_on(std::shared_ptr<Write> w, bool first) {
   if (!ec && w->left) ec = encrypt(*w, taken);
   if (!ec && taken) {
     auto progress = w->progress;  // read before `w` is moved
-    return send(std::move(progress), taken, [this, w = std::move(w), taken](const asio::error_code& e) {
+    return send(std::move(progress), taken, [this, w = std::move(w), taken](const asio::error_code& e) mutable {
       if (e) return w->cb(e, w->written);
       w->written += taken;
       if (!w->left) return w->cb({}, w->written);
       if (w->progress) w->progress->fn();
-      write_on(w, false);
+      write_on(std::move(w), false);
     });
   }
   auto end = [w = std::move(w), ec] { w->cb(ec, w->written); };
@@ -323,14 +323,14 @@ void TlsTransport::drive(int (*step)(SSL*), Done done, bool first) {
   const bool more = r <= 0 && SSL_get_error(ssl_, r) == SSL_ERROR_WANT_READ;
   const asio::error_code ec = r > 0 || more ? asio::error_code() : error_of(r);
   if (out_.size || !sending_.expired())
-    return flushed([this, step, done = std::move(done), more, ec](const asio::error_code& e) {
+    return flushed([this, step, done = std::move(done), more, ec](const asio::error_code& e) mutable {
       if (ec || e || !more) return done(ec ? ec : e);
-      drive(step, done, false);
+      drive(step, std::move(done), false);
     });
   if (more)
-    return more_input([this, step, done = std::move(done)](const asio::error_code& e) {
+    return more_input([this, step, done = std::move(done)](const asio::error_code& e) mutable {
       if (e) return done(e);
-      drive(step, done, false);
+      drive(step, std::move(done), false);
     });
   if (!first) return done(ec);
   asio::post(io_.context(), [keep = self(), done = std::move(done), ec] { done(ec); });
