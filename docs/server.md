@@ -1021,6 +1021,49 @@ If the bytes already arrive through an asyncio transport, there is nothing to
 write: `await loop.create_connection(lambda: stream, sock=sock)`, or any other
 call that takes a protocol factory, connects the two.
 
+(adopted-stream-transports)=
+**Other transports.** This works with every library that provides asyncio
+transports. [aiofastnet](https://github.com/aio-libs/aiofastnet), for example,
+has faster ones for sockets and for TLS. wirehawk doesn't need it and doesn't
+install it: its own listeners and clients don't use asyncio's transports.
+
+```python
+import asyncio
+import socket
+import ssl
+
+import aiofastnet
+from wirehawk.web import AsyncServer, Listener
+
+
+async def serve_socket(
+    server: AsyncServer,
+    cloud: Listener,
+    sock: socket.socket,
+    peer: str,
+    context: ssl.SSLContext | None = None,
+) -> None:
+    sock.setblocking(False)
+    stream = await server.adopt_stream(cloud, remote_address=peer)
+    await aiofastnet.connect_accepted_socket(asyncio.get_running_loop(), lambda: stream, sock, ssl=context)
+```
+
+It pays off if such a transport has to carry the bytes anyway. For a plain
+socket, `adopt_connection()` needs no such library, and the connection is served
+off the event loop. With an `ssl` context as above, TLS ends in the transport,
+not in wirehawk:
+
+- The server sees plaintext: `request.scheme` is `http`, and there is no
+  information about the TLS connection or a client certificate.
+- The transport chooses the protocol (ALPN). wirehawk serves HTTP/1.1, and HTTP/2
+  only as cleartext with prior knowledge (`HTTP2Config.cleartext`).
+- TLS transports have no half-close. A client that ends its side before it has
+  the response may not get it. For every connection that the client closes first,
+  the transport logs the warning `returning true from eof_received() has no effect
+  when using ssl` (logger `aiofastnet`, or `asyncio` for the transports of asyncio).
+
+`AdoptedListenConfig(tls=...)` has none of these limits: leave out the `ssl` argument then.
+
 | The application calls | |
 |---|---|
 | `connection_made(transport)` | Once, first. The server serves the connection from here on. |
